@@ -164,7 +164,7 @@ fn a_studio_that_answers_nothing_is_named_until_it_answers() {
     assert!(bridge.silent_since.lock().unwrap().is_empty());
     assert!(
         silent_text(BRIDGE_ROLE_PLAY_CLIENT, None, Duration::from_secs(9))
-            .contains("`rbx play -x`")
+            .contains("`rbx play -r`")
     );
 }
 
@@ -383,6 +383,44 @@ pub(crate) fn play_info(
     info.launch_nonce = format!("launch-{owner}");
     info.player_name = player.into();
     info
+}
+
+#[test]
+fn a_client_keeps_its_number_when_another_one_leaves() {
+    let bridge = fixture();
+    let mut clients = Vec::new();
+    for number in [10, 3, 2, 1] {
+        let name = format!("Player{number}");
+        let mut info = play_info(&name, "edit", BRIDGE_ROLE_PLAY_CLIENT, &name, 20);
+        info.player_user_id = Some(-number);
+        bridge.routing.lock().unwrap().note_player(&info);
+        clients.push(connect(&bridge, 0, info));
+    }
+    bridge.retire_runtime("Player2");
+    let has = "it has Player1 (-p 1), Player3 (-p 3), Player10 (-p 10)";
+    let known = bridge.play_runtimes(BridgeTarget::Client, Some("edit"));
+    assert!(!BridgeServer::client_may_join(&known));
+    for (selector, told) in [
+        (None, "Player1".to_string()),
+        (Some("3"), "Player3".to_string()),
+        (Some("p10"), "Player10".to_string()),
+        (Some("player3"), "Player3".to_string()),
+        (Some("2"), format!("Player2 has left this Play; {has}")),
+        (
+            Some("Player2"),
+            format!("Player2 has left this Play; {has}"),
+        ),
+        (
+            Some("both"),
+            format!(
+                "No client of this Play is both; {has}. `rbx play --add-players 1` adds one more"
+            ),
+        ),
+    ] {
+        let found = bridge.play_runtime_for_request(BridgeTarget::Client, selector, "edit");
+        let found = found.unwrap_or_else(|| bridge.no_client(&known, selector));
+        assert_eq!(found, told, "{selector:?}");
+    }
 }
 
 #[test]

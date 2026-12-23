@@ -204,6 +204,32 @@ local function setRunnerSource(runner, code)
 	runner.Enabled = true
 end
 
+-- What an Edit chunk changed becomes one step of Studio's undo. A waypoint also
+-- drops the steps the user can still redo, so while there are some it takes a
+-- change that was seen; reading then costs the user nothing.
+local function beginUndoStep(history: ChangeHistoryService): () -> ()
+	if not history:GetCanRedo() then
+		return function()
+			history:SetWaypoint("rbx l")
+		end
+	end
+	local changed = false
+	local connections = {}
+	for _, signal in { (game :: any).ItemChanged, game.DescendantAdded, game.DescendantRemoving } do
+		table.insert(connections, signal:Connect(function()
+			changed = true
+		end))
+	end
+	return function()
+		for _, connection in connections do
+			connection:Disconnect()
+		end
+		if changed then
+			history:SetWaypoint("rbx l")
+		end
+	end
+end
+
 local function stopEditWork(work)
 	if work.closed then
 		return
@@ -608,7 +634,9 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		end
 		local names = params.names or {}
 		local modules = runModules(parent)
-		modules.BridgePlayNames:SetAttribute("Stores", params.stores)
+		if params.stores then
+			modules.BridgePlayNames:SetAttribute("Stores", params.stores)
+		end
 		local runner = Instance.new(className)
 		runner.Name = `{baseName}_{runnerSequence + 1}{if params.file then ` {params.file}` else ""}`
 		runner.Enabled = false
@@ -637,7 +665,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 				.. "local state, print, warn, __reniumTurns = __renium.state, __renium.print, __renium.warn, __renium.turns "
 				.. "__renium.run(function() "
 				.. (if #names > 0
-					then `local {declared} = __renium.names(require, \{ "{table.concat(names, '", "')}" }, {declared}) `
+					then `local {declared} = __renium.names(require, \{ "{table.concat(names, '", "')}"{if params.me then `, me = "{params.me}"` else ""} }, {declared}) `
 					else "")
 				.. `{BridgeWatchdog.instrumentLuau(params.code, "__reniumTurns")}\nend)`
 		)
@@ -1605,6 +1633,26 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		return table.move(standing, 1, #standing, #elements + 1, elements)
 	end
 
+	local SHOWN_ALIKE = 8
+
+	local function hasContent(object): boolean
+		local function tells(instance): boolean
+			return instance:IsA("GuiButton")
+				or instance:IsA("TextBox")
+				or instance:IsA("ScrollingFrame")
+				or instance:IsA("TextLabel") and instance.Text ~= ""
+		end
+		if tells(object) then
+			return true
+		end
+		for _, below in object:GetDescendants() do
+			if tells(below) then
+				return true
+			end
+		end
+		return false
+	end
+
 	-- What `pathText` names, from PlayerGui unless it starts at another root:
 	-- the instances its segments lead to, and the index of the first segment
 	-- that named nothing under them, past the last when all did.
@@ -2071,6 +2119,35 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		return nil, state, missing, #alternatives > 1
 	end
 
+	-- What a listing opens of `parent`: its children, but of more than
+	-- `SHOWN_ALIKE` that share a name and a class and hold nothing to read or to
+	-- press only the first, with how many they are.
+	local function childrenToList(parent): ({ any }, { [any]: number })
+		local named = {}
+		for _, child in parent:GetChildren() do
+			local alike = named[child.Name] or {}
+			named[child.Name] = alike
+			table.insert(alike, child)
+		end
+		local counts = {}
+		for _, alike in named do
+			local first = alike[1]
+			local folds = #alike > SHOWN_ALIKE
+			for _, child in if folds then alike else {} do
+				folds = folds and child.ClassName == first.ClassName and not hasContent(child)
+			end
+			counts[first] = if folds then #alike else nil
+		end
+		local listed = {}
+		for _, child in parent:GetChildren() do
+			local first = named[child.Name][1]
+			if child == first or counts[first] == nil then
+				table.insert(listed, child)
+			end
+		end
+		return listed, counts
+	end
+
 	-- The `ui` listing and, as a second result, the instance behind each item:
 	-- the elements a player can press or type into, or for a path without a
 	-- label that instance and everything below it, nearest levels first, each
@@ -2263,7 +2340,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		else
 			listed = guiElements(playerGui)
 		end
-		local indexByInstance = {}
+		local indexByInstance, alikeByInstance = {}, {}
 		for _, descendant in ipairs(listed) do
 			if not hierarchy and not descendant:IsA("GuiButton") and not descendant:IsA("TextBox") then
 				continue
@@ -2307,12 +2384,18 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 				indexByInstance[descendant] = #items
 				item.n, item.depth, item.parent = descendant.Name, depth, indexByInstance[descendant.Parent]
 				item.props = changedProperties(descendant)
-				local children = descendant:GetChildren()
+				local children, counts = childrenToList(descendant)
 				local opens = depth < maxDepth and (depth == 0 or not descendant:IsA("ViewportFrame"))
 				local opened = if opens then math.min(#children, limit - #listed) else 0
 				table.move(children, 1, opened, #listed + 1, listed)
-				if opened < #children then
-					item.more = #children - opened
+				item.alike = alikeByInstance[descendant]
+				local more = 0
+				for at, child in children do
+					alikeByInstance[child] = counts[child]
+					more += if at > opened then counts[child] or 1 else 0
+				end
+				if more > 0 then
+					item.more = more
 					truncated = truncated or opens
 				end
 			end
@@ -5442,6 +5525,7 @@ updateMouse()
 		local finishedAt = nil
 		local deadline = os.clock() + timeoutSeconds
 		local cancelDeadline = if executionGuard ~= nil then deadline + 0.05 else deadline
+		local finishUndoStep = beginUndoStep(game:GetService("ChangeHistoryService"))
 		local executionThread = task.defer(function()
 			packed = table.pack(xpcall(function()
 				local names = params.names or {}
@@ -5480,6 +5564,7 @@ updateMouse()
 				break
 			end
 		end
+		finishUndoStep()
 		if spanToken ~= nil and watchdog ~= nil then
 			watchdog.popSpan(spanToken)
 		end
@@ -5745,9 +5830,8 @@ updateMouse()
 			callOk, callError = pcall((StudioTestService :: any).AddPlayers, StudioTestService, count)
 			finished = true
 		end)
-		-- The daemon retries startStopPlay on another channel after two seconds without a
-		-- reply, which would add the clients twice. A slow AddPlayers keeps running after
-		-- this reply; only a prompt failure is reported here.
+		-- A slow AddPlayers keeps running after this reply; only a prompt failure is
+		-- reported here.
 		local deadline = os.clock() + 0.5
 		while not finished and os.clock() < deadline do
 			task.wait()

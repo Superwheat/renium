@@ -102,6 +102,8 @@ fn find_filters_by_name_class_tag_property_attribute_and_fields() {
         "Transparency=0.50 CanCollide=true",
         "Owner=A*",
         "Owner='Ada'",
+        "Owner=ada",
+        "Tags=Interactive",
         "@Owner Weight>=2.5",
     ] {
         let found = run(&["--where", query]);
@@ -122,7 +124,6 @@ fn find_filters_by_name_class_tag_property_attribute_and_fields() {
         ("Doorway|Window", "`Doorway or Window`"),
         ("Size>5", "such as Size.X>5"),
         ("Size.W=5", "its parts are Size.X, Size.Y, Size.Z"),
-        ("Owner=ada", "1 in another: Workspace.Lobby.Door"),
         (
             "Owner=Ada Lovelace",
             "goes in quotes: Owner=\"Ada Lovelace\"",
@@ -215,6 +216,10 @@ fn a_find_goes_on_with_what_is_left_out() {
         (
             &["f", "Workspace.Loby", "-n", "Door"],
             "Workspace.Loby is not in Workspace; the closest is Workspace.Lobby.",
+        ),
+        (
+            &["in", "Workspace.Lobby.Dor.Size"],
+            "Workspace.Lobby.Dor.Size is not in Workspace: Workspace.Lobby has no Dor.Size; the closest is Workspace.Lobby.Door.",
         ),
         (
             &["f", "--parent", "Loby", "-n", "Door"],
@@ -345,9 +350,40 @@ fn inspect_reads_properties_attributes_sources_and_references() {
         fx.both(&["in", "Workspace", "-x", "0", "-F", "brief,hpl", "-r", &root]),
         json!({"c": "Workspace", "cc": 4, "hpl": false, "id": "ws", "n": "Workspace", "path": "Workspace"})
     );
+    let shown = |words: &str, props: Value, attrs: Value| {
+        let of =
+            |(name, value): (&str, Value)| (!value.is_null()).then(|| (name.to_string(), value));
+        let path = ("path", json!("Workspace.Lobby.Door"));
+        let record = [path, ("props", props), ("attrs", attrs)].into_iter();
+        let record = Value::Object(record.filter_map(of).collect());
+        let words = words.split(' ').collect::<Vec<_>>();
+        let run = [&["in"], &words[..], &["-r", &root]].concat();
+        assert_eq!(fx.both(&run), record, "{words:?}");
+    };
+    let size = json!({"_type": "Vector3", "x": 4.0, "y": 8.0, "z": 1.0});
+    let none = Value::Null;
+    let owner = json!({"Owner": "Ada"});
+    shown(
+        "Workspace.Lobby.Door.Size",
+        json!({ "Size": &size }),
+        none.clone(),
+    );
+    shown("Lobby.Door.Size.Y", json!({"Size.Y": 8.0}), none);
+    shown(
+        "Workspace Lobby.Door Size Owner",
+        json!({ "Size": &size }),
+        owner.clone(),
+    );
+    shown("Door Size Owner", json!({ "Size": &size }), owner);
+    assert_eq!(
+        fx.text(&["in", "Workspace.Lobby.Border.Size", "-r", &root])
+            .err(),
+        "Workspace.Lobby.Border names 2 instances: Workspace.Lobby.Border[1], Workspace.Lobby.Border[2]. Give one of these paths"
+    );
     let store = fx.store_arg("Workspace");
     for (path, value) in [
         ("Lobby.Door.Anchored", json!(true)),
+        ("Lobby.Door.className", json!("Part")),
         ("Lobby.Door.Size.Y", json!(8.0)),
         ("Lobby.Door.Owner", json!("Ada")),
     ] {
@@ -386,7 +422,10 @@ fn set_property_writes_every_value_form() {
         set(&["Anchored", "--bool", "false"]),
         set_result("Anchored")
     );
-    assert_eq!(get("Anchored"), json!(false));
+    assert_eq!(
+        get("Anchored,Transparency"),
+        json!({"Anchored": false, "Transparency": 0.25})
+    );
     assert_eq!(set(&["Transparency", "--null"]), set_result("Transparency"));
     assert_eq!(get("Transparency"), json!(0.0));
     assert!(
@@ -665,7 +704,7 @@ fn set_property_reparents_and_rewrites_cross_service_references() {
     );
     assert_eq!(
         err(&["Lobby", "-p", "Parent", "--str", "nope"]),
-        "Parent takes a settings ID; `rbx mv SERVICE PATH -I PARENT` moves an instance by path"
+        "Parent takes a settings ID; `rbx mv SERVICE PATH -I nope` moves an instance by path"
     );
     assert_eq!(
         err(&["-p", "Parent", "--str", "lobby"]),
@@ -794,6 +833,8 @@ fn references_into_another_service_follow_renames_and_moves_and_clear_on_removal
 
 #[test]
 fn set_property_where_writes_every_match_or_none() {
+    use crate::bytecode::answer::{listed_paths, unshared};
+    use crate::editor::types::EditorInstancePath;
     let fx = Fixture::new("set-where");
     let store = fx.store_arg("Workspace");
     let set = |args: &[&str]| fx.text(&[&["bs", "-f", &store, "--where"], args].concat());
@@ -822,6 +863,12 @@ fn set_property_where_writes_every_match_or_none() {
         .text(&[&["bs", "-f", &store], &several[..]].concat())
         .ok();
     assert_eq!(several["instances"], json!(["Workspace.Lobby.Border[1-2]"]));
+    let first = ["Lobby.Border[1]", "Lobby.Door", "-p", "Transparency=0.1"];
+    let first = fx.text(&[&["bs", "-f", &store], &first[..]].concat()).ok();
+    assert_eq!(
+        first["instances"],
+        json!(["Workspace.Lobby.Border[1]", "Workspace.Lobby.Door"])
+    );
     let absent = ["Lobby.Border[1]", "Lobby.Rail", "-p", "Anchored=false"];
     fx.text(&[&["bs", "-f", &store], &absent[..]].concat())
         .err();
@@ -830,6 +877,15 @@ fn set_property_where_writes_every_match_or_none() {
         assert_eq!(border.properties["Anchored"], json!(true));
         assert_eq!(border.properties["Transparency"], json!(0.1));
     }
+    let every_other = (1..60).step_by(2).map(|number| EditorInstancePath {
+        path_segments: vec!["Workspace".into(), "Tile".into()],
+        path_ordinals: vec![1, number],
+    });
+    let every_other = every_other.collect::<Vec<_>>();
+    assert_eq!(
+        listed_paths(&every_other, 5, unshared).0,
+        ["Workspace.Tile[1,3,5,7,9,11,13,15,17,19 and 20 more]"]
+    );
     for name in ["A B", "A B", "Car"] {
         fx.text(&["ba", "-f", &store, "-n", name, "-c", "Model"])
             .ok();
@@ -1285,6 +1341,8 @@ fn set_property_stores_a_value_in_the_property_type_or_refuses_it() {
         ("Door", "CFrame+=[0,1,0]", "CFrame=5,10,0;0,90,0"),
         ("Door", "Material=Enum.Material.Neon", "Material=Neon"),
         ("Door", "Tags=Spawn, Safe", r#"Tags=["Spawn","Safe"]"#),
+        ("Door", "Tags+=Safe,Red", r#"Tags=["Spawn","Safe","Red"]"#),
+        ("Door", "Tags-=Safe,Blue", r#"Tags=["Spawn","Red"]"#),
         ("Door", r##"Tags=#Spawn #"A,B""##, r#"Tags=["Spawn","A,B"]"#),
         (
             "Door",
@@ -1827,7 +1885,7 @@ fn ui_reads_a_saved_ui_with_its_layout_and_text_and_without_defaults() {
         "Window Position,Size",
         "Handler ",
     ];
-    assert_eq!(listed(&["StarterGui", "-n", "4"]), nearest);
+    assert_eq!(listed(&["StarterGui", "-l", "4"]), nearest);
     assert_eq!(listed(&["StarterGui", "--depth", "2"]), nearest);
     let missing = fx.text(&["ui", "Nope", "-r", &root]).err();
     assert!(missing.contains("with -p 1"), "{missing}");

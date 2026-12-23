@@ -7,9 +7,10 @@ use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use crate::app::mcp::checks::quoted;
 use crate::app::output::print_json_output;
-use crate::bytecode::answer::{LISTED, Refusals, listed, listed_paths};
-use crate::bytecode::assign::{Assigned, assign, places, split_sign};
+use crate::bytecode::answer::{LISTED, Refusals, listed, listed_paths, unshared};
+use crate::bytecode::assign::{Assigned, Edits, assign, places, split_sign};
 use crate::bytecode::edit::{
     LUAU_AT, NewInstanceValues, bytecode_service_name, change_in_studio, clone_store_subtree,
     luau_target, new_script_source, prepare_new_instance_values,
@@ -38,11 +39,11 @@ use crate::bytecode::{
 use crate::cloud::assets::named::{Assets, note_settled};
 use crate::editor::document::is_protected_engine_container;
 use crate::editor::paths::{
-    build_editor_instance_paths_for_indices, build_editor_source_paths_by_index,
+    StorePaths, build_editor_instance_paths_for_indices, build_editor_source_paths_by_index,
     name_without_file_ending, script_file_names,
 };
 use crate::editor::sync::is_lua_source_class;
-use crate::editor::types::EditorInstancePath;
+use crate::editor::types::{EditedValues, EditorInstancePath};
 use crate::project::package_links::LinkEnforcement;
 use crate::rbx::decode::rbx_reflection_class_is_a;
 use crate::rbx::model::canonicalize_settings_references_for_moves;
@@ -316,6 +317,7 @@ impl BatchOp {
     /// The op at `position` as a refusal names it.
     fn label(&self, position: usize) -> String {
         let kind = match self {
+            Self::Add(item) if item.upsert => "upsert",
             Self::Add(_) => "add",
             Self::Set(_) => "set",
             Self::Clone(_) => "clone",
@@ -354,7 +356,9 @@ pub(crate) struct BatchOutcome {
 pub(crate) struct StorePush {
     pub(crate) service: String,
     pub(crate) settings_file: PathBuf,
+    /// The instances that go with what stands below them.
     pub(crate) settings_ids: Vec<String>,
+    pub(crate) edited: Vec<EditedValues>,
 }
 
 /// A scoped push pairs instances with Studio by path, so the instances that
@@ -411,7 +415,7 @@ pub(crate) fn bytecode_add_batch(
                 crate::bytecode::edit::stored_instances_push(
                     store.settings_file,
                     store.settings_ids,
-                    crate::bytecode::edit::PushedScope::Subtree,
+                    store.edited,
                 ),
                 false,
             )?;
@@ -448,16 +452,14 @@ pub(crate) fn read_batch_input(input: &Path) -> Result<String> {
     fs::read_to_string(input).with_context(|| format!("Failed to read {}", input.display()))
 }
 
-const BATCH_FORM: &str = "Batch input must be {\"ops\":[{\"parent\":\"Workspace\",\"name\":\"Pad\",\"class\":\"Part\"}]} or a JSON array of ops";
-
 pub(crate) fn parse_batch_ops(raw: &str) -> Result<Vec<BatchOp>> {
     let raw = raw.trim_start_matches('\u{feff}');
     let items = match raw.trim_start().chars().next() {
         Some('{') => serde_json::from_str::<BatchRequest>(raw).map(|request| request.ops),
         Some('[') => serde_json::from_str::<Vec<Value>>(raw),
-        _ => return Err(anyhow::anyhow!(BATCH_FORM)),
+        _ => bail!("Batch input is [OP, ...] or {{\"ops\":[OP, ...]}}"),
     }
-    .context(BATCH_FORM)?;
+    .context("Invalid batch input, which is [OP, ...] or {\"ops\":[OP, ...]}")?;
     if items.is_empty() {
         bail!("Batch input has no ops");
     }
@@ -502,6 +504,7 @@ pub(crate) fn apply_store_batch(
     loop {
         let mut batch = BatchState {
             resolve_store,
+            push,
             override_packages,
             locks: BatchLocks::acquire(&ops, resolve_store)?,
             stores: Vec::new(),
@@ -519,7 +522,7 @@ pub(crate) fn apply_store_batch(
         let missing = batch.missing_parents.difference(&asked).cloned();
         let missing = missing.collect::<Vec<_>>();
         if missing.is_empty() {
-            let mut outcome = batch.finish(push)?;
+            let mut outcome = batch.finish()?;
             note_settled(&mut outcome.result, told);
             return Ok(outcome);
         }
@@ -678,6 +681,8 @@ struct StoreState {
     copied_from: HashMap<String, Option<PathBuf>>,
     created_by: HashMap<String, usize>,
     pushed: Vec<usize>,
+    /// The values the ops gave instances the store held before.
+    edits: Edits,
     /// The renamed and moved instances, for `read_references` and from then on
     /// with their descendants.
     moved: HashSet<usize>,
@@ -724,6 +729,7 @@ struct PendingReference {
 
 struct BatchState<'a> {
     resolve_store: &'a StoreResolver<'a>,
+    push: bool,
     override_packages: bool,
     locks: BatchLocks,
     stores: Vec<StoreState>,
@@ -948,9 +954,10 @@ impl BatchState<'_> {
             ("adoptedSource", adopted.map(|_| json!(true))),
             ("action", (op == "upsert").then(|| json!("updated"))),
         ];
-        if !receipt.fields.is_empty() || receipt.script_file || op == "add" {
+        if op == "add" {
             state.touch(at.1);
         }
+        state.touched |= !receipt.fields.is_empty() || receipt.script_file;
         receipt
             .fields
             .insert("id".to_string(), json!(state.id(at.1)));
@@ -1043,7 +1050,7 @@ impl BatchState<'_> {
         if let Some(source) = source {
             state.set_source(at.1, source)?;
         }
-        state.touch(at.1);
+        state.touched = true;
         self.record(None, receipt);
         Ok(())
     }
@@ -1168,15 +1175,19 @@ impl BatchState<'_> {
         let (Some(at), Some((parent_store, parent))) = (at, to) else {
             return Ok(());
         };
-        if parent_store != at.0 {
+        let to = &self.stores[parent_store].service;
+        let to = (parent_store != at.0).then(|| to.clone());
+        let state = &mut self.stores[at.0];
+        if let Some(to) = to {
+            let path = state.index.path_text(&state.document, at.1, None);
             bail!(
-                "parent {} is in {}, not {}; moves between services go through `rbx mv`",
+                "parent {} is in {to}, not {}: `rbx mv {} -I {}` moves between services",
                 op.parent,
-                self.stores[parent_store].service,
-                self.stores[at.0].service
+                state.service,
+                quoted(&path),
+                quoted(&op.parent)
             );
         }
-        let state = &mut self.stores[at.0];
         state.check_links(parent, false)?;
         let mut receipt = Receipt::new("move", at);
         receipt.from = Some(state.change_metadata(at.1, "Parent", json!(parent), Some(parent))?);
@@ -1424,6 +1435,7 @@ impl BatchState<'_> {
             copied_from: HashMap::new(),
             created_by: HashMap::new(),
             pushed: Vec::new(),
+            edits: Edits::new(self.push),
             moved: HashSet::new(),
             restructured: false,
             short_lived: HashSet::new(),
@@ -1598,24 +1610,39 @@ impl BatchState<'_> {
             false => vec![at.1],
         };
         let mut assigned = assign(&mut state.document, &rows, name, value, scope)?;
-        if let Assigned::Value {
-            named,
-            stored,
-            value,
-            scope,
-            ..
-        } = &mut assigned
-        {
-            if let Some(links) = &state.links {
-                (links.file_values).reject(&state.document, at.1, [named, stored], *scope)?;
+        match &mut assigned {
+            Assigned::Moved {
+                place, pivot, rows, ..
+            } => {
+                rows.retain(|row| state.is_held(*row));
+                (state.edits).note_place(&state.document, at.1, (place, pivot), rows);
             }
-            let value = value.take();
-            let is_reference = !WrittenReferences::of(&value).is_empty();
-            instance_api::set_instance_property(&mut state.document, at.1, stored, value, *scope)?;
-            if is_reference {
-                let property = stored.clone();
-                let op = self.running();
-                self.complete_reference(PendingReference { at, property, op }, false);
+            Assigned::Value {
+                named,
+                stored,
+                live,
+                value,
+                scope,
+                others,
+                ..
+            } => {
+                if let Some(links) = &state.links {
+                    (links.file_values).reject(&state.document, at.1, [named, stored], *scope)?;
+                }
+                let value = value.take();
+                let is_reference = !WrittenReferences::of(&value).is_empty();
+                let document = &mut state.document;
+                instance_api::set_instance_property(document, at.1, stored, value, *scope)?;
+                if state.is_held(at.1) {
+                    let id = &state.document.instances[at.1].settings_id;
+                    let others = std::mem::take(others);
+                    (state.edits).note_value(id, (stored, live), others, *scope);
+                }
+                if is_reference {
+                    let property = stored.clone();
+                    let op = self.running();
+                    self.complete_reference(PendingReference { at, property, op }, false);
+                }
             }
         }
         Ok(assigned)
@@ -1699,7 +1726,7 @@ impl BatchState<'_> {
         }
     }
 
-    fn finish(mut self, push: bool) -> Result<BatchOutcome> {
+    fn finish(mut self) -> Result<BatchOutcome> {
         self.complete_references(None);
         for receipt in &mut self.receipts {
             let state = &mut self.stores[receipt.at.0];
@@ -1739,7 +1766,7 @@ impl BatchState<'_> {
         if restructured {
             self.update_references();
         }
-        let mut studio = if push {
+        let mut studio = if self.push {
             self.studio_prep()
         } else {
             StudioPrep::default()
@@ -1854,8 +1881,17 @@ impl BatchState<'_> {
             }
             let from = receipt.from.as_ref().map(|from| &from.path_segments);
             items.push(((store, Value::Object(alike).to_string(), from), path));
-            fields.push((object, receipt.from.as_ref()));
+            let stands = receipt.path.is_none().then_some(receipt.at);
+            fields.push((object, receipt.from.as_ref(), stands));
         }
+        let store_paths = (self.stores.iter())
+            .map(|_| StorePaths::default())
+            .collect::<Vec<_>>();
+        let shared = |item: usize, level| {
+            fields[item].2.is_some_and(|(store, row)| {
+                store_paths[store].shares_name(&self.stores[store].document, row, level)
+            })
+        };
         (listed(&items).into_iter())
             .map(|line| {
                 let mut object = fields[line.items[0]].0.clone();
@@ -1872,30 +1908,37 @@ impl BatchState<'_> {
                     }
                 }
                 let from = line.items.iter().filter_map(|item| fields[*item].1);
-                let (mut from, _) = listed_paths(from);
+                let (mut from, _) = listed_paths(from, LISTED, unshared);
                 match from.len() {
                     0 => {}
                     1 => _ = object.insert("from".to_string(), from.remove(0)),
                     _ => _ = object.insert("from".to_string(), json!(from)),
                 }
-                object.insert("path".to_string(), line.path);
+                object.insert("path".to_string(), line.path(shared));
                 Value::Object(object)
             })
             .collect()
     }
 
-    fn pushes(&self) -> Vec<StorePush> {
-        let mut pushes = (self.stores.iter())
-            .filter(|store| !store.pushed.is_empty())
+    fn pushes(&mut self) -> Vec<StorePush> {
+        let mut pushes = (self.stores.iter_mut())
             .map(|store| {
                 let mut seen = HashSet::new();
                 let pushed = store.pushed.iter().filter(|row| seen.insert(**row));
+                let settings_ids = pushed.map(|row| store.id(*row)).collect();
+                let mut edits = std::mem::take(&mut store.edits);
+                if store.restructured {
+                    let left = store.document.instances.iter();
+                    edits.keep(&left.map(|instance| instance.settings_id.as_str()).collect());
+                }
                 StorePush {
                     service: store.service.clone(),
                     settings_file: store.settings_file.clone(),
-                    settings_ids: pushed.map(|row| store.id(*row)).collect(),
+                    settings_ids,
+                    edited: edits.split().0,
                 }
             })
+            .filter(|push| !push.settings_ids.is_empty() || !push.edited.is_empty())
             .collect::<Vec<_>>();
         pushes.sort_by(|left, right| left.service.cmp(&right.service));
         pushes
@@ -2049,6 +2092,20 @@ impl StoreState {
         self.touched = true;
     }
 
+    /// Whether the store held the instance at `row` before the batch; a push
+    /// sends a new one whole.
+    fn is_held(&self, row: usize) -> bool {
+        row < self.before.instances.len()
+    }
+
+    /// Notes that an op changed the value `name` of the instance at `row`.
+    fn note_edit(&mut self, row: usize, name: &str) {
+        if self.is_held(row) {
+            let id = &self.document.instances[row].settings_id;
+            self.edits.note(id, [name.to_string()]);
+        }
+    }
+
     /// Gives the instances at `rows` that the store held before the batch
     /// their stored values, before an op changes or copies them; an instance
     /// an op read already keeps what the ops gave it since.
@@ -2073,6 +2130,7 @@ impl StoreState {
             bail!("{class_name} is not a Lua source container");
         }
         self.sources.insert(self.id(row), source.into_bytes());
+        self.note_edit(row, "Source");
         Ok(())
     }
 
@@ -2099,7 +2157,8 @@ impl StoreState {
         })?;
         self.moved.insert(row);
         self.restructured = true;
-        self.touch(row);
+        self.touched = true;
+        self.note_edit(row, property);
         Ok(from)
     }
 

@@ -14,12 +14,13 @@ use crate::app::mcp::checks::quoted;
 use crate::app::output::print_json_output;
 use crate::bytecode::answer::Refusals;
 use crate::bytecode::edit::{
-    LUAU_AT, PushedScope, bytecode_add_instance, bytecode_desync_package_link,
+    LUAU_AT, ReadBack, bytecode_add_instance, bytecode_desync_package_link,
     bytecode_remove_instance, luau_target, stored_instance_path,
 };
 use crate::bytecode::missing::add_engine_instances;
 use crate::bytecode::target::{
-    Shared, Target, leading_service, place_parent_words, place_project_target, place_project_words,
+    Shared, Target, leading_service, path_of_file, place_parent_words, place_project_target,
+    place_project_words,
 };
 use crate::bytecode::{
     PushedMatches, UnknownName, apply_file_mutations, bytecode_set_property, find_service_store,
@@ -38,7 +39,7 @@ use crate::cli::{
 };
 use crate::editor::paths::{build_editor_instance_paths_for_indices, infer_source_script};
 use crate::editor::sync::push_editor_changes_result;
-use crate::editor::types::EditorInstancePath;
+use crate::editor::types::{EditedValues, EditorInstancePath};
 use crate::project::config;
 use crate::project::experience::project_path;
 use crate::project::layout::configured_project_layout;
@@ -453,7 +454,7 @@ fn placed_with_name(
     let is_file = word.contains(['/', '\\']) && is_luau_source(Path::new(word));
     if is_file || leading_service(word, is_service).is_some_and(|service| service != word) {
         bail!(
-            "{word} is a path, and the new name is one name alone; `rbx mv` and `rbx cp` take a new parent with -I PARENT"
+            "{word} is a path, and the new name is one name alone; `rbx mv SOURCE PARENT` moves it elsewhere"
         );
     }
     Ok(name)
@@ -666,11 +667,33 @@ pub(crate) fn create_instance_command(
     })
 }
 
+/// The word of `cp` that is the parent the copy goes under: the one after the
+/// source, where it starts with a service or is a folder of one.
+fn parent_word(target: &mut ProjectInstanceArgs, name: &mut Option<String>) -> Option<String> {
+    let is_service = |name: &str| DEFAULT_SYNC_SERVICES.contains(&name);
+    let is_whole = target.settings_id.is_some()
+        || leading_service(&target.service, is_service) != Some(target.service.as_str());
+    let word = match is_whole && target.target.is_some() {
+        true => &mut target.target,
+        false => name,
+    };
+    let path = path_of_file(&target.project_root, word.as_deref()?);
+    let path = path.as_ref().or(word.as_ref())?;
+    leading_service(path, is_service)?;
+    let path = path.clone();
+    *word = None;
+    Some(path)
+}
+
 pub(crate) fn clone_instance_command(
     mut args: CloneInstanceCommandArgs,
     project: Option<&Path>,
 ) -> Result<()> {
     let mut target = args.target;
+    let mut parent = match args.destination.is_given() {
+        true => None,
+        false => parent_word(&mut target, &mut args.name.new_name),
+    };
     let name = placed_with_name(&mut target, args.name)?;
     let loaded = load_structural_project(project, &target.project_root)?;
     let (mut stage, mut structures) = stage_reading(&loaded, &[&target.service])?;
@@ -686,10 +709,16 @@ pub(crate) fn clone_instance_command(
     let source_id = source_id.context("Source instance has no canonical id")?;
     let source_store = service_settings_path(&stage.root().join(&target.service));
     let own = structures.read(&source_store)?;
-    place_parent(&mut args.destination, None, &target.project_root, own)?;
+    place_parent(
+        &mut args.destination,
+        parent.as_mut(),
+        &target.project_root,
+        own,
+    )?;
+    let is_elsewhere = parent.is_some() || args.destination.is_given();
     let beside;
-    let (parent_service, parent) = if args.destination.is_given() {
-        destination(&args.destination, None, &target.service, own)?
+    let (parent_service, parent) = if is_elsewhere {
+        destination(&args.destination, parent.as_deref(), &target.service, own)?
     } else {
         beside = parent_id(own, required(&target)?.find(own, &source_store)?)?;
         (target.service.as_str(), Target::id(&beside))
@@ -731,14 +760,13 @@ pub(crate) fn clone_instance_command(
         result["settingsFile"] = json!(parent_file);
         crate::bytecode::edit::push_stored_instance_reading(
             &mut result,
-            &[],
-            &[],
-            PushedScope::Subtree,
+            &ReadBack::default(),
+            Vec::new(),
             false,
             None,
         )?;
     }
-    let placed = match args.destination.is_given() {
+    let placed = match is_elsewhere {
         true => crate::automation::requires::placed_path(&result),
         false => crate::bytecode::edit::second_of_its_name(&result),
     };
@@ -810,14 +838,18 @@ pub(crate) fn move_instances_command(args: MoveInstanceArgs, project: Option<&Pa
         result["matched"] = json!(ids.len());
     }
     if args.push {
+        let edited = EditedValues {
+            names: ["Parent".to_string()].into(),
+            ids: ids.clone(),
+        };
         let moved = PushedMatches {
             settings_file: &target_file,
             service: target_service,
             ids: &ids,
-            scope: PushedScope::Subtree,
+            edited: vec![edited],
             slow_import: false,
         };
-        moved.push(&mut result, studio, &[], &[])?;
+        moved.push(&mut result, studio, &ReadBack::default())?;
     }
     crate::app::output::print_json_output(&result, false)
 }
@@ -1197,6 +1229,7 @@ pub(crate) fn import_model_command(
             parent_settings_id,
             ..Default::default()
         },
+        push: args.push,
         pretty: false,
     })
 }

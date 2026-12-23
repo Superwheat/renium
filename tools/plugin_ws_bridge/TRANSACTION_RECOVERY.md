@@ -16,7 +16,11 @@ but do not consume the two idle attempts unless cleanup itself starts after the
 idle deadline. A deferred cancellation attempt at operation completion is not
 an idle attempt. Healthy status reads continue to renew healthy transactions.
 
-With instantaneous failures, prompt timers and no further mutations:
+The next begin or export does not wait for the idle attempts: it runs a failed
+rollback once more, and one that fails again transfers to its recovery record
+at once, so a failed push never blocks the request after it.
+
+With instantaneous failures, prompt timers and no request in between:
 
 | Starting path at t=0 | Immediate state | t=120 | t=240 | Rollback attempts through transfer |
 | --- | --- | --- | --- | --- |

@@ -41,8 +41,8 @@ use crate::studio::automation::{
     compact_live_status, condition_client, editor_review_decision_result, execute_luau_result,
     get_console_output_result, goto_result, input_result, kill_orphans_result, orphan_summaries,
     press_result, record_end_result, record_start_result, screen_condition, screen_result,
-    shot_result, start_stop_play_result, studio_change_state_result, type_result, ui_result,
-    wait_until_result,
+    sessions, shot_result, start_stop_play_result, studio_change_state_result, type_result,
+    ui_result, wait_until_result,
 };
 use crate::studio::bridge::{
     BridgeRequestLease, BridgeServer, BridgeTarget, RequestEditRuntime, RequestGateGuard,
@@ -69,7 +69,13 @@ pub(crate) fn respond_to_verified_import(
         .unwrap_or(json!({}));
     let mut result = Value::Object(compact_push_summary(summary, &parameters, false));
     result["filesSettling"] = json!(true);
-    report_persistence(&mut result, bridge, context.runtime_id.as_deref(), true);
+    report_persistence(
+        &mut result,
+        bridge,
+        context.runtime_id.as_deref(),
+        true,
+        &parameters,
+    );
     crate::daemon::respond_before_settle(result);
 }
 
@@ -314,6 +320,10 @@ pub(super) fn automation_push_args(
         .map(|path| bound_context::path(context, path))
         .collect();
     args.target_properties = automation_strings(object, "targetProperties");
+    if let Some(edited) = object.get("editedValues").filter(|v| !v.is_null()) {
+        args.edited_values = serde_json::from_value(edited.clone())
+            .context("editedValues must list the names and ids of edited values")?;
+    }
     args.verify_sources = automation_bool(object, "verifySources", false)?;
     args.verify = automation_bool(object, "verify", false)?;
     args.slow_import = automation_bool(object, "slowImport", false)?;
@@ -675,6 +685,8 @@ fn compact_push_summary(
         "moreReviewRows",
         "next",
         "note",
+        "movedAlong",
+        "collisionGroups",
         "sourceVerified",
         "sourceVerifyFailed",
         "sourceVerifyErrors",
@@ -2311,7 +2323,7 @@ fn luau_operation(
         bail!("The session changed. Check `rbx cs` before running the fixture again.");
     }
     let parsed = studio_args::luau(Path::new(&context.root), parameters)?;
-    if parsed.player.is_none() {
+    if parsed.player.is_none() || parsed.server {
         let target = if parsed.server {
             BridgeTarget::Server
         } else if parsed.edit {
@@ -2319,13 +2331,7 @@ fn luau_operation(
         } else {
             BridgeTarget::main_or_client(parsed.client)
         };
-        let waited = wait_for_play_target(bridge, bridge_wait_seconds, target);
-        if parsed.server && waited.is_err() {
-            bail!(
-                "No play server is connected: Play is stopped or still starting. Start it with rbx play -s, or drop --server to run in the Edit window"
-            );
-        }
-        waited?;
+        wait_for_play_target(bridge, bridge_wait_seconds, target)?;
     }
     if let Some(owned) = parameters["ownedLaunch"].as_str() {
         let server = bridge.cached_bridge_info_for_target(BridgeTarget::Server)?;
@@ -2864,7 +2870,13 @@ fn automation_dispatch_managed(
         && state.live_sync().delivers_file_edits(context.id)
     {
         let mut result = json!({ "ok": true, "pushed": false, "liveSync": true });
-        report_persistence(&mut result, bridge, context.runtime_id.as_deref(), true);
+        report_persistence(
+            &mut result,
+            bridge,
+            context.runtime_id.as_deref(),
+            true,
+            parameters,
+        );
         return Ok(result);
     }
     let writes_project = matches!(
@@ -3048,6 +3060,7 @@ fn automation_dispatch_managed(
             bridge,
             context.runtime_id.as_deref(),
             changes_place,
+            parameters,
         );
     }
     if operation == op::PLAY_START && result["outdated"] == false {
@@ -3150,13 +3163,20 @@ fn report_persistence(
     bridge: &BridgeServer,
     runtime_id: Option<&str>,
     changes_place: bool,
+    parameters: &Value,
 ) {
     let team_create = edit_persistence(bridge, runtime_id);
     attach_persistence(result, team_create);
     let Some(runtime) = bridge.edit_runtime(runtime_id) else {
         return;
     };
-    crate::studio::automation::outdate_launch(&runtime);
+    let changed = if parameters["destructive"] == true {
+        vec!["the project".to_string()]
+    } else {
+        let files = parameters["changedPaths"].as_array().into_iter().flatten();
+        sessions::scripts(files.filter_map(Value::as_str))
+    };
+    sessions::outdate(&runtime, changed);
     if !changes_place || team_create != Some(false) || !crate::daemon::request_takes_notices() {
         return;
     }
@@ -5125,9 +5145,16 @@ fn execute_gated(
     let gate_wait = crate::app::profile::span("wait for the request gate");
     // A console read changes nothing in its play runtime, so it runs beside
     // the request that holds that runtime's gate: `play -x` reads the errors
-    // of a server that a `wait` is still holding.
-    let console_read =
-        request.op == op::CONSOLE && request.p.get("clear").and_then(Value::as_bool) != Some(true);
+    // of a server that an `l` is still holding. A wait takes a turn for each
+    // of its checks, so other commands run between and beside them.
+    let runs_beside = request.op == op::WAIT
+        || request.op == op::CONSOLE && request.p["clear"].as_bool() != Some(true);
+    let play = match &gate {
+        Some(Some(PlayGate::Runtime {
+            runtime_id, owner, ..
+        })) => Some((runtime_id.clone(), owner.clone())),
+        _ => None,
+    };
     let _request_guard = match gate {
         None => None,
         // A play request holds a runtime gate, not the request gate, so it runs
@@ -5149,7 +5176,7 @@ fn execute_gated(
             runtime_id,
             owner,
         })) => Some(RequestGuard::Runtime {
-            _held: if console_read {
+            _held: if runs_beside {
                 None
             } else {
                 Some(play_runtime_gate(
@@ -5175,6 +5202,11 @@ fn execute_gated(
         )?),
     };
     drop(gate_wait);
+    if let Some((_, owner)) = &play {
+        for news in sessions::news(owner, false) {
+            crate::daemon::emit_request_notice(&news);
+        }
+    }
     crate::daemon::memory::request_phase("queued for project", None);
     let _project_access = request_project_access(request, request_lease.map(Arc::as_ref))
         .map_err(automation_failure)?;
@@ -5189,7 +5221,13 @@ fn execute_gated(
     #[cfg(any(windows, target_os = "macos"))]
     let _settlement_cleanup = automation::reconcile::import_settle::RequestCleanup;
     drop(queued);
-    let result = automation_execute_request(request, state, bridge, bridge_wait_seconds);
+    let mut result = automation_execute_request(request, state, bridge, bridge_wait_seconds);
+    if let (Err(failure), Some((runtime_id, owner))) = (&mut result, &play)
+        && !bridge.is_connected(runtime_id)
+        && let Some(ended) = sessions::how_it_ended(owner)
+    {
+        failure.0.m = format!("{ended}, and what this command ran there ended with it");
+    }
     #[cfg(any(windows, target_os = "macos"))]
     if automation::reconcile::import_settle::active() {
         automation::reconcile::import_settle::finish_gated_request(
@@ -5231,8 +5269,7 @@ const EDIT_WAIT_SLICE_SECONDS: f64 = 2.0;
 const EDIT_WAIT_SLICE_PAUSE: Duration = Duration::from_millis(50);
 
 /// An Edit-window wait runs as short slices that each take the Edit gate,
-/// so an `rbx l --edit` run between them can satisfy the condition; a play
-/// wait holds its own runtime's gate for the whole timeout instead.
+/// so an `rbx l --edit` run between them can satisfy the condition.
 fn edit_wait_in_slices(
     request: &automation::Request,
     state: &automation::State,
@@ -5412,6 +5449,29 @@ enum PlayGate {
 /// yet is resolved again while its connection wait runs.
 const PLAY_GATE_POLL: Duration = Duration::from_millis(50);
 
+/// Waits for the plugin channel of a request's target. A Play target of a
+/// window with no Play runtime connected at all fails at once: the wait could
+/// only end in the same error.
+fn wait_for_play_target(
+    bridge: &BridgeServer,
+    wait_seconds: f64,
+    target: BridgeTarget,
+) -> Result<()> {
+    let (side, instead) = match target {
+        BridgeTarget::Server => ("server", ", or drop --server to run in the Edit window"),
+        BridgeTarget::Client => ("client", ""),
+        _ => return bridge.wait_for_target(wait_seconds, target),
+    };
+    let owner = request_edit_runtime();
+    let runs = |target| !bridge.play_runtimes(target, owner.as_deref()).is_empty();
+    if runs(BridgeTarget::Server) || runs(BridgeTarget::Client) {
+        return bridge.wait_for_target(wait_seconds, target);
+    }
+    let ended = owner.as_deref().and_then(sessions::how_it_ended);
+    let why = ended.unwrap_or_else(|| "Play is stopped or still starting".to_string());
+    bail!("No play {side} is connected: {why}. Start it with rbx play -s{instead}")
+}
+
 /// The gate a request that works inside one play runtime queues on: that
 /// runtime's id, resolved among the runtimes the request's bound Edit window
 /// launched once that window is connected, so the request waits for its own
@@ -5421,33 +5481,6 @@ const PLAY_GATE_POLL: Duration = Duration::from_millis(50);
 /// Edit window, never on the Edit gate, so a play request can never hold up
 /// Edit requests or other Studios. A bare selector with no play server is an
 /// Edit request.
-/// Waits for the plugin channel of a request's target. A Play target with no
-/// Play runtime connected at all fails at once: nothing is starting, so the
-/// wait could only end in the same error.
-fn wait_for_play_target(
-    bridge: &BridgeServer,
-    wait_seconds: f64,
-    target: BridgeTarget,
-) -> Result<()> {
-    if matches!(target, BridgeTarget::Server | BridgeTarget::Client) && !bridge.has_play_runtimes()
-    {
-        bail!(
-            "No play {} is connected: Play is stopped. Start it with rbx play -s{}",
-            if target == BridgeTarget::Server {
-                "server"
-            } else {
-                "client"
-            },
-            if target == BridgeTarget::Server {
-                ", or drop --server to run in the Edit window"
-            } else {
-                ""
-            }
-        );
-    }
-    bridge.wait_for_target(wait_seconds, target)
-}
-
 fn play_request_gate(
     state: &automation::State,
     bridge: &BridgeServer,
@@ -5498,7 +5531,7 @@ fn play_gate_for_owner(
         }
         if matches!(target, BridgeTarget::Main | BridgeTarget::Edit)
             || Instant::now() >= deadline
-            || play_selector_cannot_match(bridge, target, player, owner)
+            || play_selector_cannot_match(bridge, target, owner)
         {
             return Ok(
                 play_selector_gate(target, player, owner).map(|gate| PlayGate::Selector {
@@ -5517,22 +5550,18 @@ fn play_gate_for_owner(
 }
 
 /// Whether no wait can satisfy a Play selector that matched nothing: the owner
-/// has no Play runtime at all (no session), or it has clients and the selector
-/// is a number above theirs or a name while the names of all are known (a
-/// session whose clients are still joining has a server and none yet).
-/// The request then fails at once with the operation's own message instead
-/// of after the bridge wait.
-fn play_selector_cannot_match(
-    bridge: &BridgeServer,
-    target: BridgeTarget,
-    player: Option<&str>,
-    owner: &str,
-) -> bool {
-    if bridge.play_runtime_count(BridgeTarget::Client, owner) == 0 {
-        return bridge.play_runtime_count(BridgeTarget::Server, owner) == 0;
+/// has no Play runtime at all (no session), or clients that are all known. The
+/// request then fails at once with the operation's own message instead of
+/// after the bridge wait.
+fn play_selector_cannot_match(bridge: &BridgeServer, target: BridgeTarget, owner: &str) -> bool {
+    let clients = bridge.play_runtimes(BridgeTarget::Client, Some(owner));
+    if clients.is_empty() {
+        return sessions::has_no_clients(owner)
+            || bridge
+                .play_runtimes(BridgeTarget::Server, Some(owner))
+                .is_empty();
     }
-    target == BridgeTarget::Client
-        && (BridgeServer::client_number(player).is_some() || bridge.play_clients_are_named(owner))
+    target == BridgeTarget::Client && !BridgeServer::client_may_join(&clients)
 }
 
 fn play_selector_gate(target: BridgeTarget, player: Option<&str>, owner: &str) -> Option<String> {
@@ -5575,10 +5604,10 @@ fn play_target_selector(
         Value::Number(value) => Some(value.to_string()),
         _ => None,
     });
-    if player.is_some() || flag("client") {
-        Some((BridgeTarget::Client, player))
-    } else if flag("server") || flag("all") {
+    if flag("server") || flag("all") {
         Some((BridgeTarget::Server, None))
+    } else if player.is_some() || flag("client") {
+        Some((BridgeTarget::Client, player))
     } else {
         Some((BridgeTarget::Main, None))
     }
@@ -5645,11 +5674,12 @@ mod tests {
         bridge.remember_team_create("shared", true);
         let reported = |runtime: &str, changes_place: bool| {
             let mut result = json!({ "ok": true });
-            report_persistence(&mut result, &bridge, Some(runtime), changes_place);
+            let edit = json!({});
+            report_persistence(&mut result, &bridge, Some(runtime), changes_place, &edit);
             result["persistence"].clone()
         };
         let told = |runtime: &str, changes_place: bool| {
-            let notices = crate::daemon::fixture_request_notices();
+            let notices = crate::daemon::fixture_request_notices(Default::default());
             (reported(runtime, changes_place), notices())
         };
         let said = vec!["place not saved".to_string()];
@@ -6350,6 +6380,35 @@ mod tests {
                 .iter()
                 .any(|(_, method, _)| method == "executeLuau")
         );
+        let _ = std::fs::remove_dir_all(&studios.root);
+    }
+
+    #[test]
+    fn a_wait_in_play_leaves_its_runtime_to_other_commands() {
+        use crate::automation::authorization::signed_fixture_request;
+        if !runs_in_its_own_process("a_wait_in_play_leaves_its_runtime_to_other_commands") {
+            return;
+        }
+        let studios = TwoStudios::open();
+        studios.connect_test_server();
+        let running = studios
+            .bridge
+            .try_acquire_runtime_gate("gate-a-server", "luau");
+        assert!(running.is_some());
+        let waited = automation_parse_response_with_lease(
+            &signed_fixture_request(
+                &studios.state,
+                json!({
+                    "v": 1, "id": 90, "op": op::WAIT, "cx": studios.a,
+                    "p": { "server": true, "condition": "shared.ready", "timeout": 5 }
+                }),
+            ),
+            &studios.state,
+            &studios.bridge,
+            0.1,
+            None,
+        );
+        assert_eq!(waited.r.unwrap()["ok"], true);
         let _ = std::fs::remove_dir_all(&studios.root);
     }
 

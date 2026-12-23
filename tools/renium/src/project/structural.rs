@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 
 use crate::app::timing::log_timing;
 use crate::bytecode::add_batch::StudioPrep;
-use crate::bytecode::answer::listed_paths;
+use crate::bytecode::answer::{EXAMPLES, listed_paths};
 use crate::bytecode::edit::{
     collect_settings_subtree_preorder, instance_path_parts_key, next_editor_settings_id_fast,
     path_ordinals_from_value, path_segments_from_value, reject_package_link_subtree_mutation,
@@ -24,7 +24,8 @@ use crate::bytecode::{
 };
 use crate::editor::document::is_protected_engine_container;
 use crate::editor::paths::{
-    build_editor_instance_paths_for_indices, build_editor_source_paths_by_index, script_file_names,
+    StorePaths, build_editor_instance_paths_for_indices, build_editor_source_paths_by_index,
+    script_file_names,
 };
 use crate::rbx::model::canonicalize_settings_references_for_move;
 use crate::settings::bytecode::property_edit::RetainedPropertyColumns;
@@ -725,7 +726,10 @@ pub(crate) fn move_instances_between_service_stores(
         result["pathSegments"] = json!(path.path_segments);
         result["pathOrdinals"] = json!(path.path_ordinals);
     } else {
-        let (instances, truncated) = listed_paths(roots.iter().map(|root| &target_paths[root]));
+        let store_paths = StorePaths::default();
+        let shared = |item: usize, level| store_paths.shares_name(target_after, roots[item], level);
+        let paths = roots.iter().map(|root| &target_paths[root]);
+        let (instances, truncated) = listed_paths(paths, EXAMPLES, shared);
         result["instances"] = json!(instances);
         if truncated {
             result["truncated"] = json!(true);

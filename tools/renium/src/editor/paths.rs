@@ -1059,6 +1059,19 @@ impl StorePaths {
         }
     }
 
+    /// Whether a sibling shares the name at `level` of the path of the
+    /// instance at `index`.
+    pub(crate) fn shares_name(
+        &self,
+        document: &SettingsBytecode,
+        index: usize,
+        level: usize,
+    ) -> bool {
+        let line = Self::line(document, index);
+        line.get(level)
+            .is_some_and(|index| self.number(document, *index).1)
+    }
+
     /// The names of a path, each with its number where siblings share it, so
     /// that the path leads to this instance alone.
     pub(crate) fn names<'a>(

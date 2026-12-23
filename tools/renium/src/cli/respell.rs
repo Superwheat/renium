@@ -202,7 +202,9 @@ impl<'a> Line<'a> {
         }
         let is_switch =
             |letter: char| takes().any(|arg| arg.get_short() == Some(letter) && !takes_value(arg));
+        let is_depth = |arg: &Arg| arg.get_long() == Some("depth");
         let mut long = Vec::new();
+        let mut levels = Vec::new();
         let mut at = 1;
         while let Some(word) = self.arguments.get(at).and_then(|word| word.to_str()) {
             let name = word.strip_prefix('-').unwrap_or_default();
@@ -215,6 +217,9 @@ impl<'a> Line<'a> {
             let is_word = letters.peek().is_some() && !letters.all(is_switch);
             if word == "--" || self.command_at == 0 && !word.starts_with('-') {
                 break;
+            } else if word == "-d" && self.is_number(at + 1) && takes().any(is_depth) {
+                levels.push(at);
+                at += 1;
             } else if !is_word || name.starts_with('-') {
                 at += usize::from(takes_next(takes(), word));
             } else if let Some(arg) = words_for(name).find_map(called) {
@@ -228,7 +233,16 @@ impl<'a> Line<'a> {
             word.push(&self.arguments[at]);
             self.arguments[at] = word;
         }
+        // `-d` is the source folder, and a number after it the depth.
+        for at in levels {
+            self.arguments[at] = "--depth".into();
+        }
         self.arguments
+    }
+
+    fn is_number(&self, at: usize) -> bool {
+        let word = self.arguments.get(at).and_then(|word| word.to_str());
+        word.is_some_and(|word| word.parse::<usize>().is_ok())
     }
 
     fn respelled(&self, error: &clap::Error) -> Option<Vec<OsString>> {
@@ -287,6 +301,14 @@ impl<'a> Line<'a> {
             again[at] = "--output-mode=json".into();
             return Some(again);
         }
+        let counts = |arg: &Arg| arg.get_long() == Some("count-by");
+        if again[at] == "--count"
+            && !self.is_number(at + 1)
+            && self.command.get_arguments().any(counts)
+        {
+            again[at] = "--count-by=className".into();
+            return Some(again);
+        }
         let arg = words_for(word).find_map(|name| {
             let mut arguments = self.command.get_arguments();
             arguments.find(|arg| is_called(arg, name) && takes_value(arg))
@@ -328,6 +350,33 @@ impl<'a> Line<'a> {
             arguments.any(|arg| arg.is_positional() && is_called(arg, name))
         };
         words_for(word).any(is_place).then_some(option)
+    }
+
+    /// An option the command does not have, which its place for a text took, so
+    /// that the word behind it had no place left (`l --play CODE`).
+    fn taken_for_a_text(&self) -> Option<String> {
+        let takes = || {
+            self.command
+                .get_arguments()
+                .chain(self.root.get_arguments())
+        };
+        let mut at = self.command_at + 1;
+        while let Some(word) = self.arguments.get(at) {
+            let word = word.to_string_lossy();
+            let is_name = |name: &str| {
+                name.starts_with(|first: char| first.is_ascii_alphabetic())
+                    && (name.chars()).all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+            };
+            let is_option = match word.strip_prefix("--") {
+                Some(name) => is_name(name),
+                None => word.len() == 2 && word.strip_prefix('-').is_some_and(is_name),
+            };
+            if is_option && !takes().any(|arg| is_typed(arg, &word)) {
+                return Some(word.into_owned());
+            }
+            at += 1 + usize::from(takes_next(takes(), &word));
+        }
+        None
     }
 
     /// Where a `NAME=VALUE` stands without its option in the line of a
@@ -449,9 +498,13 @@ impl<'a> Line<'a> {
                 short(&unknown)
             ),
             ErrorKind::UnknownArgument => self.cloud_operation(&unknown).unwrap_or_else(|| {
+                let option = match unknown.starts_with('-') {
+                    true => None,
+                    false => self.taken_for_a_text(),
+                };
                 format!(
                     "`{names}` has no {}; it takes {}",
-                    short(&unknown),
+                    short(&option.unwrap_or(unknown)),
                     self.takes()
                 )
             }),
@@ -592,6 +645,22 @@ mod tests {
                 &["tr", "Workspace", "--depth", "2", "--limit=9"],
             ),
             (
+                &["tr", "Workspace", "-d", "1"],
+                &["tr", "Workspace", "--depth", "1"],
+            ),
+            (
+                &["tr", "Workspace", "-d", "src"],
+                &["tr", "Workspace", "-d", "src"],
+            ),
+            (
+                &["f", "is:Part", "--count"],
+                &["f", "is:Part", "--count-by=className"],
+            ),
+            (
+                &["q", "a.rbxl", "is:Part", "--count", "5"],
+                &["q", "a.rbxl", "is:Part", "--limit", "5"],
+            ),
+            (
                 &["bs", "Lobby", "-props", "A=1", "--set", "B=2"],
                 &["bs", "Lobby", "--property", "A=1", "--property", "B=2"],
             ),
@@ -730,6 +799,15 @@ mod tests {
                 "`rbx co` has no --detail; it takes --limit LIMIT, ",
             ),
             (&["pl", "Lobby"], "`rbx pl` has no Lobby; it takes "),
+            (
+                &["wait", "-t", "3", "--edit", "workspace.Door"],
+                "`rbx wait` has no --edit; it takes ",
+            ),
+            (&["l", "-- x", "Door"], "`rbx l` has no Door; it takes "),
+            (
+                &["bs", "Lobby", "Brightness", "3"],
+                "Add --property NAME=VALUE to `rbx bs Lobby Brightness 3`",
+            ),
             (&["--nope", "play"], "`rbx play` has no --nope; it takes "),
             (&["-w", "30"], "`rbx` has no -w; options stand behind a "),
             (
@@ -757,6 +835,11 @@ mod tests {
             (&["sr", "--outline"], "Add TARGET... to `rbx sr --outline`"),
             (&["sg", "a", "-o", "-c"], "exclude each other"),
             (&["co", "--level", "loud"], "--level LEVEL takes "),
+            (&["wait", "''"], "an empty text is always true; "),
+            (
+                &["play", "--leave", "-p", "both"],
+                "with --leave the player: 2 or Player2",
+            ),
             (&["rv", "maybe"], "DECISION takes apply, skip, not maybe"),
             (
                 &["tr", "Workspace", "--depth", "x"],

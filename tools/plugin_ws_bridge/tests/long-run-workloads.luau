@@ -191,6 +191,7 @@ local playerScripts = newInstance("PlayerScripts")
 local services = {
 	ServerScriptService = newInstance("ServerScriptService"),
 	Players = { LocalPlayer = { FindFirstChildOfClass = function() return playerScripts end } },
+	ChangeHistoryService = { GetCanRedo = function() return false end, SetWaypoint = function() end },
 	HttpService = HttpService,
 	LogService = {
 		MessageOut = {

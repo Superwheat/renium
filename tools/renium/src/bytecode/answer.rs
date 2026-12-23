@@ -1,6 +1,7 @@
 //! What a command that edits many instances answers: every refusal at once,
 //! and its instances in short.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::hash::Hash;
@@ -13,6 +14,12 @@ use crate::editor::types::EditorInstancePath;
 
 /// The most lines an answer lists.
 pub(crate) const LISTED: usize = 50;
+
+/// How many lines an answer shows of what it counts.
+pub(crate) const EXAMPLES: usize = 5;
+
+/// How many runs of numbers (`1-40,52`) one line names.
+const RUNS: usize = 10;
 
 /// What a command refuses, gathered so that one answer names all of it.
 #[derive(Default)]
@@ -86,9 +93,33 @@ impl Refusals {
 }
 
 /// One line of a listing and the positions of the items it stands for.
-pub(crate) struct Listed {
-    pub(crate) path: Value,
+pub(crate) struct Listed<'p> {
+    names: Cow<'p, [String]>,
+    numbers: Vec<Vec<usize>>,
     pub(crate) items: Vec<usize>,
+}
+
+impl Listed<'_> {
+    /// The line as one path. `shared` says of an item and a level of its path
+    /// whether a sibling has the name there too, so that a first one is told
+    /// from the others.
+    pub(crate) fn path(&self, shared: impl Fn(usize, usize) -> bool) -> Value {
+        let numbered = (self.names.iter().zip(&self.numbers).enumerate())
+            .map(|(level, (name, numbers))| match numbers[..] {
+                [1] if !shared(self.items[0], level) => name.clone(),
+                _ => format!("{name}[{}]", ranges(numbers)),
+            })
+            .collect::<Vec<_>>();
+        match self.names.iter().any(|name| split_number(name).is_some()) {
+            true => json!(numbered),
+            false => json!(numbered.join(".")),
+        }
+    }
+}
+
+/// For `Listed::path` of paths that are gone, which nobody goes back to.
+pub(crate) fn unshared(_: usize, _: usize) -> bool {
+    false
 }
 
 struct Alike<'p, K> {
@@ -102,7 +133,9 @@ struct Alike<'p, K> {
 /// of one key whose paths differ in the number at one level alone are one
 /// line, as `rbx tr` prints alike siblings (`Map.Tree[1-40,52].Leaves`,
 /// `Map.Wall1-8`).
-pub(crate) fn listed<K: Clone + Eq + Hash>(items: &[(K, &EditorInstancePath)]) -> Vec<Listed> {
+pub(crate) fn listed<'p, K: Clone + Eq + Hash>(
+    items: &[(K, &'p EditorInstancePath)],
+) -> Vec<Listed<'p>> {
     let mut lines = (items.iter().enumerate())
         .map(|(item, (key, path))| Alike {
             key: key.clone(),
@@ -161,13 +194,15 @@ pub(crate) fn listed<K: Clone + Eq + Hash>(items: &[(K, &EditorInstancePath)]) -
                     *name = run_name(name, last);
                 }
                 vec![Listed {
-                    path: listed_path(&names, &first.numbers),
+                    names: names.into(),
+                    numbers: first.numbers.clone(),
                     items: (run.iter()).flat_map(|line| line.items.clone()).collect(),
                 }]
             }
             _ => (run.iter())
                 .map(|line| Listed {
-                    path: listed_path(line.names, &line.numbers),
+                    names: line.names.into(),
+                    numbers: line.numbers.clone(),
                     items: line.items.clone(),
                 })
                 .collect(),
@@ -175,37 +210,38 @@ pub(crate) fn listed<K: Clone + Eq + Hash>(items: &[(K, &EditorInstancePath)]) -
         .collect()
 }
 
-/// The listed paths of `paths` for a field of an answer, and whether there
-/// are more than it holds.
+/// At most `most` lines of the listing of `paths` for a field of an answer,
+/// and whether there are more.
 pub(crate) fn listed_paths<'p>(
     paths: impl IntoIterator<Item = &'p EditorInstancePath>,
+    most: usize,
+    shared: impl Fn(usize, usize) -> bool,
 ) -> (Vec<Value>, bool) {
     let items = paths.into_iter().map(|path| ((), path)).collect::<Vec<_>>();
     let lines = listed(&items);
-    let cut = lines.len() > LISTED;
-    let shown = lines.into_iter().take(LISTED).map(|line| line.path);
+    let cut = lines.len() > most;
+    let shown = lines.iter().take(most).map(|line| line.path(&shared));
     (shown.collect(), cut)
 }
 
-fn listed_path(names: &[String], numbers: &[Vec<usize>]) -> Value {
-    let numbered = (names.iter().zip(numbers))
-        .map(|(name, numbers)| match numbers[..] {
-            [1] => name.clone(),
-            _ => format!("{name}[{}]", ranges(numbers)),
-        })
-        .collect::<Vec<_>>();
-    match names.iter().any(|name| split_number(name).is_some()) {
-        true => json!(numbered),
-        false => json!(numbered.join(".")),
-    }
+/// `paths` for a field of an answer: how many there are and the first few.
+pub(crate) fn counted_paths(paths: &[&EditorInstancePath]) -> Value {
+    let (shown, _) = listed_paths(paths.iter().copied(), EXAMPLES, unshared);
+    json!({ "count": paths.len(), "paths": shown })
 }
 
+/// `1-40,52`; of many runs the first few and how many numbers follow them.
 fn ranges(numbers: &[usize]) -> String {
-    (numbers.chunk_by(|left, right| left + 1 == *right))
+    let runs = numbers.chunk_by(|left, right| left + 1 == *right);
+    let shown = (runs.clone().take(RUNS))
         .map(|run| match run {
             [only] => only.to_string(),
             run => format!("{}-{}", run[0], run[run.len() - 1]),
         })
         .collect::<Vec<_>>()
-        .join(",")
+        .join(",");
+    match runs.skip(RUNS).map(<[usize]>::len).sum::<usize>() {
+        0 => shown,
+        more => format!("{shown} and {more} more"),
+    }
 }

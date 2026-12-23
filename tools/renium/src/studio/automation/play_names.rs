@@ -168,9 +168,15 @@ fn free_names(code: &str) -> Vec<String> {
 }
 
 /// Asks the plugin to declare the names the chunk of `request` uses without
-/// declaring them, and tells it which saves the game has touched when one of
-/// them is `saved`.
-pub(super) fn add_play_names(request: &mut Value, bridge: &BridgeServer) {
+/// declaring them, and tells it who `me` is on the server when that is not the
+/// first player, and which saves the game has touched when one of the names is
+/// `saved`.
+pub(super) fn add_play_names(
+    request: &mut Value,
+    bridge: &BridgeServer,
+    target: BridgeTarget,
+    player: Option<&str>,
+) {
     let names = free_names(request["code"].as_str().unwrap_or_default());
     if names.is_empty() {
         return;
@@ -179,8 +185,10 @@ pub(super) fn add_play_names(request: &mut Value, bridge: &BridgeServer) {
     if names.iter().any(|name| name == "saved") {
         request["stores"] = json!(saves::used_keys(bridge));
     }
-    #[cfg(not(windows))]
-    let _ = bridge;
+    if target == BridgeTarget::Server && player.is_some() {
+        let clients = bridge.play_runtimes(BridgeTarget::Client, request_edit_runtime().as_deref());
+        request["me"] = json!(BridgeServer::pick_client(&clients, player).map(|me| &me.player));
+    }
     request["names"] = json!(names);
 }
 
@@ -521,7 +529,7 @@ impl<'a> Explainer<'a> {
                     path[0],
                     crate::bytecode::edit::luau_string_list(&path[1..])
                 );
-                self.near_child(&at, "", &name)
+                self.near_child(&at, Vec::new(), &name)
             })
             .map(|near| format!("; {near}"))
             .unwrap_or_default();
@@ -539,12 +547,19 @@ impl<'a> Explainer<'a> {
             crate::bytecode::edit::luau_string_list(&segments),
             luau_literal(&json!(class)),
         );
-        self.near_child(&at, class, name)
+        let properties = crate::bytecode::reflected_property_names(class);
+        if properties.contains(&name) {
+            let at = crate::app::mcp::checks::quoted(path);
+            return Some(format!(
+                "no script can read this property; `rbx bg {at} {name}` reads the saved value"
+            ));
+        }
+        self.near_child(&at, properties, name)
     }
 
     /// The children of what the Luau `at` finds that are close to `name`, with
     /// the properties of its class.
-    fn near_child(&self, at: &str, class: &str, name: &str) -> Option<String> {
+    fn near_child(&self, at: &str, properties: Vec<&str>, name: &str) -> Option<String> {
         let code = format!(
             "{at} local names = {{}} for _, child in at:GetChildren() do if #names == 500 then break end table.insert(names, child.Name) end return true, names"
         );
@@ -553,7 +568,6 @@ impl<'a> Explainer<'a> {
         if !found.success {
             return None;
         }
-        let properties = crate::bytecode::reflected_property_names(class);
         Some(nearest(name, &strings(&found.detail), properties))
     }
 }

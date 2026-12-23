@@ -33,6 +33,31 @@ use crate::project::workflows;
 use crate::roblox::services::{DEFAULT_SYNC_SERVICES, without_game};
 use crate::system::LockRecover;
 
+fn players_argument(value: &str) -> Result<u32, String> {
+    crate::studio::bridge::BridgeServer::client_number(value)
+        .and_then(|number| u32::try_from(number).ok())
+        .ok_or_else(|| {
+            "give a number of players from 1 to 8, or with --leave the player: 2 or Player2"
+                .to_string()
+        })
+}
+
+/// A condition that kept its shell quotes would be a text, which is always
+/// true, so it is read without them.
+fn condition_argument(value: &str) -> Result<String, String> {
+    let text = value.trim();
+    let quoted = ['\'', '"'].iter().find_map(|quote| {
+        let inner = text.strip_prefix(*quote)?.strip_suffix(*quote)?;
+        (!inner.contains(*quote)).then_some(inner)
+    });
+    match quoted {
+        Some(inner) if inner.trim().is_empty() => {
+            Err("an empty text is always true; give what must become true, such as Trade.Window or 'Round.State == \"Playing\"'".to_string())
+        }
+        quoted => Ok(quoted.unwrap_or(value).to_string()),
+    }
+}
+
 fn run_limit_argument(value: &str) -> anyhow::Result<f64> {
     crate::studio::automation::run_limit(value.parse()?)
 }
@@ -239,20 +264,12 @@ pub(super) struct QueryPlaceArgs {
     )]
     pub(super) input: PathBuf,
     #[arg(
-        help = "What to find, written as for `rbx f --where`: words match names, Lobby.Door a path, is:Class, tag:Name, Prop=value",
-        value_name = "QUERY",
-        allow_hyphen_values = true
+        help = "What to find, written as for --where; beside --where, or a path beside another filter, the subtree to search",
+        value_name = "QUERY"
     )]
     pub(super) query: Option<String>,
-    #[arg(help = "Match exact name (repeatable: any of them)", short, long)]
-    pub(super) name: Vec<String>,
-    #[arg(
-        help = "Match a class and those that inherit from it (repeatable: any of them)",
-        short,
-        long,
-        alias = "class"
-    )]
-    pub(super) class_name: Vec<String>,
+    #[command(flatten)]
+    pub(super) search: SearchArgs,
     #[arg(
         help = "Text to match in script sources (repeatable: any of them)",
         short,
@@ -263,17 +280,73 @@ pub(super) struct QueryPlaceArgs {
     pub(super) source: Vec<String>,
     #[arg(
         help = "Print these saved property values for each match (comma separated, or all)",
+        short = 'F',
         long,
         value_name = "NAME,NAME|all",
         value_delimiter = ','
     )]
     pub(super) props: Vec<String>,
-    #[arg(help = "Maximum matches", long, default_value = "20")]
-    pub(super) limit: NonZeroUsize,
-    #[arg(help = "Return every match", short, long)]
-    pub(super) all: bool,
     #[arg(help = "Pretty-print the JSON result", long)]
     pub(super) pretty: bool,
+}
+
+/// What `rbx f` finds in the project files and `rbx q` in a place file, and
+/// how much of it they show.
+#[derive(Args)]
+pub(super) struct SearchArgs {
+    #[arg(
+        long,
+        value_name = "FIELD=TEXT",
+        help = "Match text anywhere in a saved property or @attribute, ignoring case"
+    )]
+    pub(super) contains: Option<String>,
+    #[arg(
+        long,
+        value_name = "FIELD",
+        help = "Group matches by property or @attribute and count each value"
+    )]
+    pub(super) count_by: Option<String>,
+    #[arg(help = "Match exact name (repeatable: any of them)", short, long)]
+    pub(super) name: Vec<String>,
+    #[arg(
+        help = "Match a class and those that inherit from it (repeatable: any of them)",
+        short,
+        long,
+        alias = "class",
+        value_delimiter = ','
+    )]
+    pub(super) class_name: Vec<String>,
+    #[arg(
+        help = "Match instances with this tag (repeatable: any of them)",
+        short,
+        long
+    )]
+    pub(super) tag: Vec<String>,
+    #[arg(
+        help = "Property filter NAME=VALUE, also Size.Y>50 (repeatable: all of them)",
+        short,
+        long = "property",
+        value_name = "NAME=VALUE",
+        alias = "prop"
+    )]
+    pub(super) properties: Vec<String>,
+    #[arg(
+        help = "Attribute filter NAME=VALUE (repeatable: all of them)",
+        short,
+        long = "attribute",
+        value_name = "NAME=VALUE"
+    )]
+    pub(super) attributes: Vec<String>,
+    #[arg(
+        help = "Find what matches this query: words match names, Lobby.Door a path, an asset ID what uses it, is:Class with what inherits from it, tag:Name, Prop=value (the whole value), Text=*Buy*, Text=\"Play now\", Color=#ff0000, Size.Y>50, `not`, `or`",
+        long = "where",
+        value_name = "QUERY"
+    )]
+    pub(super) matching: Option<String>,
+    #[arg(help = "Return every match", long)]
+    pub(super) all: bool,
+    #[arg(help = "Maximum matches", short, long, default_value_t = 20)]
+    pub(super) limit: usize,
 }
 
 #[derive(Parser)]
@@ -354,7 +427,12 @@ pub(super) struct ComparePlaceArgs {
         help = "Compare only these properties, engine-managed ones such as PhysicalConfigData included"
     )]
     pub(super) props: Vec<String>,
-    #[arg(help = "Maximum differences to return", long, default_value = "50")]
+    #[arg(
+        help = "Maximum differences to return",
+        short,
+        long,
+        default_value = "50"
+    )]
     pub(super) limit: NonZeroUsize,
     #[arg(
         help = "Return every difference, with the text of scripts only one side has",
@@ -530,7 +608,11 @@ pub(super) enum Commands {
     ImportPath(ImportPathArgs),
     #[command(name = "cr", alias = "create", about = "Create an instance")]
     Create(CreateInstanceArgs),
-    #[command(name = "cp", alias = "clone", about = "Clone an instance")]
+    #[command(
+        name = "cp",
+        alias = "clone",
+        about = "Copy an instance beside itself, or under a parent given as SERVICE.PATH after it"
+    )]
     Clone(CloneInstanceCommandArgs),
     #[command(
         name = "mv",
@@ -1190,20 +1272,10 @@ impl BridgeConnectionArgs {
 
 #[derive(Parser)]
 pub(super) struct FindArgs {
-    #[arg(
-        long,
-        value_name = "FIELD=TEXT",
-        help = "Match text anywhere in a saved property or @attribute, ignoring case"
-    )]
-    pub(super) contains: Option<String>,
+    #[command(flatten)]
+    pub(super) search: SearchArgs,
     #[arg(long, help = "Search all saved services")]
     pub(super) all_services: bool,
-    #[arg(
-        long,
-        value_name = "FIELD",
-        help = "Group matches by property or @attribute and count each value"
-    )]
-    pub(super) count_by: Option<String>,
     #[arg(
         help = "Service or path to search below (several services as A,B), or what to find in every saved service"
     )]
@@ -1221,15 +1293,6 @@ pub(super) struct FindArgs {
         value_delimiter = ','
     )]
     pub(super) service: Vec<String>,
-    #[arg(help = "Match exact name", short, long)]
-    pub(super) name: Option<String>,
-    #[arg(
-        help = "Match a class and those that inherit from it",
-        short,
-        long,
-        alias = "class"
-    )]
-    pub(super) class_name: Option<String>,
     #[arg(
         help = "Search only this subtree (settings ID or path)",
         short = 'I',
@@ -1249,31 +1312,6 @@ pub(super) struct FindArgs {
         long
     )]
     pub(super) ords: Option<String>,
-    #[arg(help = "Match instances with this tag", short, long)]
-    pub(super) tag: Option<String>,
-    #[arg(
-        help = "Property filter NAME=VALUE, also Size.Y>50 (repeatable)",
-        short,
-        long = "property",
-        alias = "prop"
-    )]
-    pub(super) properties: Vec<String>,
-    #[arg(
-        help = "Find what matches this query under TARGET, the word after the service: words match names, is:Class with what inherits from it, tag:Name, Prop=value (the whole value), Text=*Buy*, Text=\"Play now\", Color=#ff0000, Size.Y>50, `not`, `or`",
-        long = "where",
-        value_name = "QUERY"
-    )]
-    pub(super) matching: Option<String>,
-    #[arg(
-        help = "Attribute filter NAME=VALUE (repeatable)",
-        short,
-        long = "attribute"
-    )]
-    pub(super) attributes: Vec<String>,
-    #[arg(help = "Return every match", long)]
-    pub(super) all: bool,
-    #[arg(help = "Maximum matches", short, long, default_value_t = 20)]
-    pub(super) limit: usize,
     #[arg(
         help = "Detail level: compact, summary, detail or full",
         short,
@@ -1285,6 +1323,7 @@ pub(super) struct FindArgs {
         help = "Fields or preset to return (comma-separated or repeated)",
         short = 'F',
         long,
+        alias = "props",
         value_delimiter = ',',
         default_value = FIND_DEFAULT_FIELDS
     )]
@@ -1353,7 +1392,7 @@ pub(crate) struct InspectArgs {
     #[command(flatten)]
     pub(super) target: HighLevelTargetArgs,
     #[arg(
-        help = "More targets, each printed after the other",
+        help = "More targets, each printed after the other, or properties to read of the one before",
         value_name = "TARGET",
         num_args = 0..
     )]
@@ -1483,7 +1522,7 @@ pub(super) struct ExecuteLuauArgs {
     #[arg(help = "Run on a play client", short, long)]
     pub(super) client: bool,
     #[arg(
-        help = "Play client by name, index or runtimeId",
+        help = "Play client by name, number or runtimeId; with --server the player that `me` is there",
         short,
         long,
         value_name = "NAME|N"
@@ -1492,7 +1531,7 @@ pub(super) struct ExecuteLuauArgs {
     #[arg(
         help = "Run on the play server only; fails instead of falling back to Edit",
         long,
-        conflicts_with_all = ["client", "player", "edit"]
+        conflicts_with_all = ["client", "edit"]
     )]
     pub(super) server: bool,
     #[arg(
@@ -1966,7 +2005,7 @@ pub(super) struct ScriptGrepArgs {
     )]
     pub(super) texts: Vec<String>,
     #[arg(
-        help = "Print the lines that require this module, given by its name, file or instance path, however the script writes the path",
+        help = "Print the lines that require this module, or those of a folder, given by its name, file or instance path, however the script writes the path",
         long,
         value_name = "MODULE",
         conflicts_with_all = ["query", "texts", "count", "functions", "body", "only_matching", "regex", "word", "offset", "context", "before_context", "after_context"]
@@ -2151,12 +2190,13 @@ pub(super) struct StartStopPlayArgs {
     )]
     pub(super) restart: bool,
     #[arg(
-        help = "Launch a server and N clients (N=1 requires --mode play; with --leave: client index)",
+        help = "Launch a server and N clients, or for 1 ordinary Play; with --leave the player: 2 or Player2",
         short,
         long,
         alias = "clients",
         short_alias = 'n',
-        value_name = "N"
+        value_name = "N",
+        value_parser = players_argument
     )]
     pub(super) players: Option<u32>,
     #[arg(
@@ -2189,6 +2229,7 @@ pub(super) struct StartStopPlayArgs {
         help = "After starting, wait until this Luau expression is true on the server, or on the client when it reads PlayerGui or LocalPlayer or is written in paths (Shop.Window, 'Shop.Title.Text~=\"\"')",
         long,
         value_name = "LUAU",
+        value_parser = condition_argument,
         allow_hyphen_values = true,
         conflicts_with = "stop"
     )]
@@ -2197,6 +2238,7 @@ pub(super) struct StartStopPlayArgs {
         help = "After starting (and --until), wait until this Luau expression is true on the first client; the result carries `clientUntil` and `clientUntilSeconds`",
         long,
         value_name = "LUAU",
+        value_parser = condition_argument,
         allow_hyphen_values = true,
         conflicts_with_all = ["stop", "add_players", "leave", "kill_orphans"]
     )]
@@ -2402,12 +2444,13 @@ pub(super) struct TestPlayArgs {
     )]
     pub(super) plain: bool,
     #[arg(
-        help = "Launch a server and N clients (N=1 requires --mode play)",
+        help = "Launch a server and N clients, or for 1 ordinary Play",
         short,
         long,
         alias = "clients",
         short_alias = 'n',
-        value_name = "N"
+        value_name = "N",
+        value_parser = players_argument
     )]
     pub(super) players: Option<u32>,
     #[arg(help = "Session kind", long, value_name = "play|run|server")]
@@ -2431,6 +2474,7 @@ pub(super) struct TestPlayArgs {
         help = "Wait until this Luau expression is true on the server, or on the client when it reads PlayerGui or LocalPlayer or is written in paths (Shop.Window, 'Shop.Title.Text~=\"\"')",
         long,
         value_name = "LUAU",
+        value_parser = condition_argument,
         allow_hyphen_values = true
     )]
     pub(super) until: Option<String>,
@@ -2438,6 +2482,7 @@ pub(super) struct TestPlayArgs {
         help = "Wait until this Luau expression is true on the first client",
         long,
         value_name = "LUAU",
+        value_parser = condition_argument,
         allow_hyphen_values = true
     )]
     pub(super) client_until: Option<String>,
@@ -2610,15 +2655,17 @@ pub(super) struct CreateInstanceArgs {
     #[arg(help = "Script source directory", short = 'd', long)]
     pub(super) src_root: Option<PathBuf>,
     #[arg(
-        help = "Property as NAME=VALUE, or attribute as @NAME=VALUE (repeatable)",
+        help = "Property, or attribute as @NAME=VALUE (repeatable)",
         short,
-        long = "property"
+        long = "property",
+        value_name = "NAME=VALUE"
     )]
     pub(super) properties: Vec<String>,
     #[arg(
-        help = "Attribute as NAME=VALUE (repeatable)",
+        help = "Attribute (repeatable)",
         short,
-        long = "attribute"
+        long = "attribute",
+        value_name = "NAME=VALUE"
     )]
     pub(super) attributes: Vec<String>,
     #[arg(help = "Allow edits inside linked packages", long)]
@@ -2848,6 +2895,11 @@ pub(super) struct ImportModelCommandArgs {
         default_value = "."
     )]
     pub(super) project_root: PathBuf,
+    #[arg(
+        help = "Push the imported instances to the open Studio place right away, no review",
+        long
+    )]
+    pub(super) push: bool,
     #[arg(help = "Allow edits inside linked packages", long)]
     pub(super) override_packages: bool,
 }
@@ -2951,7 +3003,7 @@ pub(super) struct UiArgs {
         value_name = "NAME|N"
     )]
     pub(super) player: Option<String>,
-    #[arg(help = "Maximum elements", short = 'n', long, default_value_t = 200)]
+    #[arg(help = "Maximum elements", short, long, default_value_t = 200)]
     pub(super) limit: usize,
     #[arg(help = "Include off-screen elements", long, alias = "all")]
     pub(super) include_offscreen: bool,
@@ -3045,11 +3097,12 @@ pub(super) struct WaitUntilArgs {
     #[arg(
         help = "What must become true: paths on a client's screen (Trade.Window, 'not Trade.Window', 'Trade.Ask.Text~=\"\" and me@Coins>=50', 'A|B'), a Luau expression (RoundService.State == \"Playing\": any module by its name), or a chunk that returns one; or a duration such as 30s, 500ms or 2m to wait that long",
         value_name = "LUAU_CONDITION",
-        allow_hyphen_values = true
+        allow_hyphen_values = true,
+        value_parser = condition_argument
     )]
     pub(super) condition: String,
     #[arg(
-        help = "Play client by name, index or runtimeId",
+        help = "Play client by name, number or runtimeId; with --server the player that `me` is there",
         short,
         long,
         value_name = "NAME|N"
@@ -3060,7 +3113,7 @@ pub(super) struct WaitUntilArgs {
     #[arg(
         help = "Evaluate on the play server only (fails when no server runs), as Luau and never as a path on a screen; a condition on PlayerGui or LocalPlayer still runs on its client",
         long,
-        conflicts_with_all = ["client", "player"]
+        conflicts_with = "client"
     )]
     pub(super) server: bool,
     #[arg(
@@ -3107,13 +3160,13 @@ pub(super) struct GotoArgs {
     #[command(flatten)]
     pub(super) bridge: BridgeConnectionArgs,
     #[arg(
-        help = "Parts or models to reach in this order",
+        help = "Parts, models or positions (X,Y,Z) to reach in this order",
         value_name = "PART_PATH",
         required_unless_present = "pos"
     )]
     pub(super) targets: Vec<String>,
     #[arg(
-        help = "World position to walk to after the paths (repeatable)",
+        help = "A position to walk to after the others, for one that starts with a minus",
         long,
         value_name = "X,Y,Z",
         allow_hyphen_values = true
@@ -3825,6 +3878,10 @@ pub(super) struct PushEditorChangesArgs {
         alias = "prop"
     )]
     pub(super) target_properties: Vec<String>,
+    /// What an edit of a store gave which instances: Studio's take these
+    /// values alone, and an instance Studio lacks comes whole.
+    #[arg(skip)]
+    pub(crate) edited_values: Vec<crate::editor::types::EditedValues>,
     #[arg(
         help = "Create or update instances without deleting",
         short,
@@ -3913,6 +3970,7 @@ impl PushEditorChangesArgs {
             link_project_root: None,
             defer_to_live_sync: false,
             target_properties: Vec::new(),
+            edited_values: Vec::new(),
             upsert_instances_only: false,
             verify_sources: false,
             verify: false,
@@ -4051,6 +4109,7 @@ pub(super) struct EditorRevertArgs {
     #[arg(long,conflicts_with_all=["sync","preview","through","path","settings_id","service","apply_studio"],help="List what the history holds, newest first: the time, command and files of each entry")]
     pub(super) list: bool,
     #[arg(
+        short,
         long,
         requires = "list",
         help = "Maximum history entries to list (default 20)"
@@ -4212,7 +4271,7 @@ pub(super) struct BytecodeGetPropertyArgs {
     #[command(flatten)]
     pub(super) selector: BytecodeInstanceSelectorArgs,
     #[arg(
-        help = "Property or attribute name (repeatable); also accepted after the target",
+        help = "Property or attribute name (repeatable, or A,B); also accepted after the target",
         short,
         long,
         alias = "prop"
@@ -4257,6 +4316,7 @@ pub(super) struct BytecodeSetPropertyArgs {
         short,
         long,
         alias = "prop",
+        value_name = "NAME=VALUE",
         required = true
     )]
     pub(super) property: Vec<String>,
@@ -4529,9 +4589,10 @@ pub(super) struct BytecodeAddInstanceArgs {
     #[command(flatten)]
     pub(super) parent: BytecodeParentArgs,
     #[arg(
-        help = "Property as NAME=VALUE, or attribute as @NAME=VALUE (repeatable)",
+        help = "Property, or attribute as @NAME=VALUE (repeatable)",
         short,
-        long = "property"
+        long = "property",
+        value_name = "NAME=VALUE"
     )]
     pub(super) properties: Vec<String>,
     #[arg(
@@ -4540,9 +4601,10 @@ pub(super) struct BytecodeAddInstanceArgs {
     )]
     pub(super) push: bool,
     #[arg(
-        help = "Attribute as NAME=VALUE (repeatable)",
+        help = "Attribute (repeatable)",
         short,
-        long = "attribute"
+        long = "attribute",
+        value_name = "NAME=VALUE"
     )]
     pub(super) attributes: Vec<String>,
     #[arg(help = "Allow edits inside linked packages", long)]
@@ -4675,6 +4737,11 @@ pub(super) struct BytecodeImportModelArgs {
     pub(super) model: PathBuf,
     #[command(flatten)]
     pub(super) parent: BytecodeParentArgs,
+    #[arg(
+        help = "Push the imported instances to the open Studio place right away, no review",
+        long
+    )]
+    pub(super) push: bool,
     #[arg(help = "Pretty-print the JSON result", long)]
     pub(super) pretty: bool,
 }

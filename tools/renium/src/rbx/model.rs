@@ -20,7 +20,8 @@ use crate::app::timing::{log_timing, set_quiet_timings};
 use crate::bytecode::edit::{
     bytecode_service_name, collect_settings_subtree_preorder, insert_unique_rbx_path,
     instance_path_key, instance_path_parts_key, next_editor_settings_id_fast,
-    path_ordinals_from_value, path_segments_from_value, unique_editor_child_name,
+    path_ordinals_from_value, path_segments_from_value, push_stored_instances,
+    stored_instances_push, unique_editor_child_name,
 };
 use crate::bytecode::explorer::explorer_daemon_services;
 use crate::bytecode::target::{
@@ -3294,9 +3295,9 @@ pub(crate) fn bytecode_import_model(mut args: BytecodeImportModelArgs) -> Result
         Some(args.service.as_str()),
     )?;
     if let Some(parent) = args.parent.typed() {
-        crate::bytecode::missing::add_missing_parents(&settings_file, &[parent], false)?;
+        crate::bytecode::missing::add_missing_parents(&settings_file, &[parent], args.push)?;
     }
-    let _lock = lock_or_create_service_store(&settings_file, &service_hint)?;
+    let lock = lock_or_create_service_store(&settings_file, &service_hint)?;
     let (mut document, mut stored) = crate::bytecode::read_store_for_structure(&settings_file)?;
     let instances_before = document.instances.len();
     let every = (0..instances_before).collect::<Vec<_>>();
@@ -3352,21 +3353,25 @@ pub(crate) fn bytecode_import_model(mut args: BytecodeImportModelArgs) -> Result
     let imported = instances_before..document.instances.len();
     let mut roots = imported.clone().collect::<Vec<_>>();
     roots.retain(|index| document.instances[*index].parent_index == target_parent_index);
-    print_json_output(
-        &json!({
-            "ok": true,
-            "imported": path_texts(&document, &roots),
-            "instances": imported.len(),
-            "settingsFile": settings_file,
-            "service": service,
-            "model": args.model,
-            "rootSettingsIds": outcome.root_settings_ids,
-            "settingsIds": outcome.settings_ids,
-            "sourceWrites": outcome.source_writes,
-            "changedPaths": changed_paths,
-        }),
-        args.pretty,
-    )
+    drop(lock);
+    let mut result = json!({
+        "ok": true,
+        "imported": path_texts(&document, &roots),
+        "instances": imported.len(),
+        "settingsFile": settings_file,
+        "service": service,
+        "model": args.model,
+        "rootSettingsIds": outcome.root_settings_ids,
+        "settingsIds": outcome.settings_ids,
+        "sourceWrites": outcome.source_writes,
+        "changedPaths": changed_paths,
+    });
+    if args.push {
+        let roots = outcome.root_settings_ids;
+        let push = stored_instances_push(settings_file, roots, Vec::new());
+        result["push"] = push_stored_instances(push, false)?;
+    }
+    print_json_output(&result, args.pretty)
 }
 
 pub(crate) fn import_rbx_model_into_document(

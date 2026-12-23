@@ -13,7 +13,7 @@ rbx inp -p 1 hold W 700            # holds up to 60 s
 rbx inp -p 1 drag "Settings.Volume.Knob" 315,430
 rbx go "Workspace.Shop.Door" -p 1
 rbx go Obby.Stage1 Obby.Stage2 Obby.Finish -p 1   # a course, in order
-rbx go --pos "745,40,510" -p 1
+rbx go 745,40,510 -p 1             # a position; --pos=-745,40,510 when it starts with a minus
 rbx wait "workspace:GetAttribute('Ready') ~= nil" -c -t 20
 ```
 
@@ -94,7 +94,7 @@ rbx inp -p 1 stick L 0,1 wait 500 stick L 0,0
 
 ## Choose a visible target
 
-`rbx ui Shop -p 1` prints that UI of the running client as a tree, hidden and noninteractive instances included: each line has the layout, text and color values that are not the default, then `px=WxH@X,Y` (size and center on the screen) and `offscreen` where the center is off the screen or clipped. The first line ends with `unseen=REASON` where a player cannot see the target. `looks wrong:` under the tree lists what is cut off, overlapping or out of line in it (capture guide).
+`rbx ui Shop -p 1` prints that UI of the running client as a tree, hidden and noninteractive instances included: each line has the layout, text and color values that are not the default, then `px=WxH@X,Y` (size and center on the screen) and `offscreen` where the center is off the screen or clipped. Of more than eight siblings that share a name and hold no text, button or list only the first is shown, as `Ray[1-142]`, and a line under the tree names them. The first line ends with `unseen=REASON` where a player cannot see the target. `looks wrong:` under the tree lists what is cut off, overlapping or out of line in it (capture guide).
 `--depth 3` stops three levels down, `rbx ui PlayerGui` is all of it, and `--include visibility,layout,canvas,overlaps` adds the reason on every line, grid dimensions, canvas and window sizes, and center overlaps. `rbx ui --include screen` names the menu that is open, the button that closes it and a hidden HUD.
 `--output-mode json` returns records with ids, clipping and display order. Use `Shop.Row[2].Buy` for duplicate names or `Shop::Buy` for one visible control with that label; `#ID` with an id from the JSON names that element. A failed path lists the resolved parent and nearby ordinal names.
 

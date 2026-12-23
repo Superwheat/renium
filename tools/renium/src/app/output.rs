@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -217,7 +217,8 @@ fn output_is_captured() -> bool {
 static FIELDS: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
 
 /// `--fields KEY,KEY` keeps only those keys of a printed result and of each
-/// record inside it; `error` always stays.
+/// record inside it; `error` always stays. Where none is there, the keys that
+/// are.
 pub(crate) fn prime_fields(fields: &[String]) {
     let fields = fields
         .iter()
@@ -272,6 +273,16 @@ pub(crate) fn project_fields(value: &Value, fields: &[String]) -> Value {
                 out.insert(key.clone(), Value::Array(projected));
             }
         }
+    }
+    if out.is_empty() && !map.is_empty() {
+        let records = map.values().filter_map(Value::as_array).flatten();
+        let records = records.filter_map(Value::as_object);
+        let held = std::iter::once(map).chain(records);
+        let held = held.flat_map(serde_json::Map::keys);
+        let held = held.map(String::as_str).collect::<BTreeSet<_>>();
+        let held = held.into_iter().collect::<Vec<_>>().join(", ");
+        let note = format!("no {} here; the fields are {held}", fields.join(" or "));
+        out.insert("note".to_string(), Value::String(note));
     }
     Value::Object(out)
 }
