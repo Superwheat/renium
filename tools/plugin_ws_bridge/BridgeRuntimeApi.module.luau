@@ -8,6 +8,7 @@ local BridgeWatchdog = if type(script.Parent) == "table"
 
 local CONSOLE_BUFFER_LIMIT = 1000
 local CONSOLE_MESSAGE_BYTE_LIMIT = 256 * 1024
+local STACK_FRAMES = 4
 local COMMAND_OUTPUT_ENTRY_LIMIT = 256
 local COMMAND_OUTPUT_BYTE_LIMIT = 256 * 1024
 local COMMAND_OUTPUT_MESSAGE_BYTE_LIMIT = 64 * 1024
@@ -47,6 +48,8 @@ local CORE_GUI_DISMISS_LABELS = {
 local CLICKABLE_PATH_LIMIT = 12
 local MENU_CLOSE_LABELS = { "x", "\u{D7}", "\u{2715}", "\u{2716}", "\u{274C}", "exit" }
 local BUTTON_WORDS = { "button", "btn", "image", "text", "icon" }
+-- The part of the screen from which on an element counts as covering it.
+local COVER_SHARE = 0.9
 local HUD_WORDS = { "gui", "frame", "screen", "main", "game", "player" }
 local ENGINE_NAMES = {
 	"SeatWeld",
@@ -700,9 +703,47 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		runtimeContext.assertSessionOwnership(sessionGeneration)
 	end
 
+	local function consoleEntryAt(position)
+		if position < 1 or position > consoleCount then
+			return nil
+		end
+		local index = ((consoleStart + position - 2) % CONSOLE_BUFFER_LIMIT) + 1
+		return consoleBuffer[index]
+	end
+
+	-- Studio logs the stack of an error or a warning after it, a line to a
+	-- frame. The entry keeps the frames its message does not name as `where`:
+	-- the innermost ones and the outermost.
+	local traced = nil
+	local function takesStackLine(text: string, kind: string): boolean
+		if kind ~= "MessageInfo" then
+			traced = nil
+			return false
+		elseif text == "Stack Begin" then
+			local last = consoleEntryAt(consoleCount)
+			local has = last ~= nil and (last.type == "MessageError" or last.type == "MessageWarning")
+			traced = if has then { entry = last, frames = {} } else nil
+			return has
+		elseif traced == nil then
+			return false
+		elseif text == "Stack End" then
+			traced = nil
+			return true
+		end
+		local path, line = string.match(text, "^Script '(.+)', Line (%d+)")
+		if path == nil or not string.find(traced.entry.message, `{path}:{line}:`, 1, true) then
+			traced.frames[math.min(#traced.frames + 1, STACK_FRAMES)] = text
+			traced.entry.where = table.concat(traced.frames, "\n")
+		end
+		return true
+	end
+
 	local function appendConsoleEntry(message, messageType)
-		consoleSeq += 1
 		local text = truncateText(tostring(message), CONSOLE_MESSAGE_BYTE_LIMIT)
+		if takesStackLine(text, consoleTypeName(messageType)) then
+			return
+		end
+		consoleSeq += 1
 		local entry = {
 			seq = consoleSeq,
 			time = math.floor(os.clock() * 1000 + 0.5) / 1000,
@@ -719,14 +760,6 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 			consoleStart = (consoleStart % CONSOLE_BUFFER_LIMIT) + 1
 			consoleDropped = true
 		end
-	end
-
-	local function consoleEntryAt(position)
-		if position < 1 or position > consoleCount then
-			return nil
-		end
-		local index = ((consoleStart + position - 2) % CONSOLE_BUFFER_LIMIT) + 1
-		return consoleBuffer[index]
 	end
 
 	local historyLoading = true
@@ -1539,9 +1572,13 @@ end
 		return object.AbsoluteSize.X <= room.X and object.AbsoluteSize.Y <= room.Y
 	end
 
+	local function isPicture(object): boolean
+		return (object:IsA("ImageLabel") or object:IsA("ImageButton")) and object.Image ~= ""
+	end
+
 	local function draws(object): boolean
-		if object:IsA("ImageLabel") or object:IsA("ImageButton") then
-			if object.Image ~= "" and object.ImageTransparency < 1 then
+		if isPicture(object) then
+			if object.ImageTransparency < 1 then
 				return true
 			end
 		elseif object:IsA("TextLabel") or object:IsA("TextButton") or object:IsA("TextBox") then
@@ -1550,6 +1587,64 @@ end
 			end
 		end
 		return object.BackgroundTransparency < 1
+	end
+
+	-- Whether an element of the screen's size keeps a player from seeing the game
+	-- and every other gui. A picture does when other elements stand on it or its
+	-- gui says that it is loading; one by itself may be a mere vignette.
+	local function hidesScreen(object): boolean
+		local group = if object:IsA("CanvasGroup") then object else object:FindFirstAncestorWhichIsA("CanvasGroup")
+		if group and group.GroupTransparency >= 0.5 then
+			return false
+		elseif object.BackgroundTransparency < 0.5 then
+			return true
+		elseif not isPicture(object) or object.ImageTransparency >= 0.5 then
+			return false
+		elseif string.find(string.lower(layerOf(object).Name), "loading", 1, true) then
+			return true
+		end
+		for _, inner in object:GetDescendants() do
+			if inner:IsA("GuiObject") and draws(inner) and isEffectivelyVisible(inner) then
+				return true
+			end
+		end
+		return false
+	end
+
+	local function screenShare(object, screen: Vector2): number
+		local size = object.AbsoluteSize
+		return math.min(size.X, screen.X) * math.min(size.Y, screen.Y) / (screen.X * screen.Y)
+	end
+
+	-- What a player sees at the middle of the screen, topmost first.
+	local function shownAtCenter(playerGui, canvas)
+		local center = canvas.screen / 2 - canvas.inset
+		local shown = {}
+		for _, hit in playerGui:GetGuiObjectsAtPosition(center.X, center.Y) do
+			if isEffectivelyVisible(hit) and not standsInWorld(layerOf(hit)) then
+				table.insert(shown, hit)
+			end
+		end
+		return shown
+	end
+
+	-- What a player sees in place of `object`, though nothing hides it itself.
+	local function behind(object): string
+		local layer = layerOf(object)
+		local canvas = canvasOf(nil)
+		for _, hit in shownAtCenter(game:GetService("Players").LocalPlayer:FindFirstChildOfClass("PlayerGui"), canvas) do
+			local over = layerOf(hit)
+			if over == layer then
+				break
+			elseif
+				screenShare(hit, canvas.screen) > COVER_SHARE
+				and (standsInWorld(layer) or layer.DisplayOrder < over.DisplayOrder)
+				and hidesScreen(hit)
+			then
+				return `, behind {pathOf(hit)}, which covers the screen`
+			end
+		end
+		return ""
 	end
 
 	-- What a player sees of a button that draws nothing: the siblings it lies
@@ -1800,7 +1895,6 @@ end
 	-- as a second result the element the menu stands in.
 	local function guiScreenNote(playerGui): (string?, any)
 		local canvas = canvasOf(nil)
-		local inset, screen = canvas.inset, canvas.screen
 		local shown, buttons, closers, hud, hudShown = {}, {}, {}, nil, false
 		for _, object in playerGui:GetDescendants() do
 			if not object:IsA("GuiObject") and not object:IsA("ScreenGui") then
@@ -1842,22 +1936,20 @@ end
 		end
 		local function openMenu(): (string?, any)
 			local covered, cover
-			for _, hit in playerGui:GetGuiObjectsAtPosition(screen.X / 2 - inset.X, screen.Y / 2 - inset.Y) do
-				local size = hit.AbsoluteSize
-				local share = math.min(size.X, screen.X) * math.min(size.Y, screen.Y) / (screen.X * screen.Y)
-				local pictured = (hit:IsA("ImageLabel") or hit:IsA("ImageButton"))
-					and hit.Image ~= ""
-					and hit.ImageTransparency < 1
-				if share < 0.05 or not isEffectivelyVisible(hit) or standsInWorld(layerOf(hit)) then
+			for _, hit in shownAtCenter(playerGui, canvas) do
+				local share = screenShare(hit, canvas.screen)
+				if share < 0.05 then
 					continue
 				end
 				local window = hit
-				while share < 0.9 and window.Parent:IsA("GuiObject") and fits(window.Parent, hit) do
+				while share < COVER_SHARE and window.Parent:IsA("GuiObject") and fits(window.Parent, hit) do
 					window = window.Parent
 				end
 				local inside = reachable(buttons, window, 4)
-				local drawn = hit.BackgroundTransparency < 1 or pictured and (share < 0.9 or #inside > 0)
-				if not drawn then
+				local hiding = share > COVER_SHARE and hidesScreen(hit)
+				local pictured = isPicture(hit) and hit.ImageTransparency < 1
+				local drawn = hit.BackgroundTransparency < 1 or pictured and (share < COVER_SHARE or #inside > 0)
+				if not drawn and not hiding then
 					continue
 				end
 				local scope = hit
@@ -1868,9 +1960,9 @@ end
 					end
 					scope = scope.Parent
 				end
-				if #inside > 0 and (covered == nil or share < 0.9 and cover:IsDescendantOf(window)) then
+				if #inside > 0 and (covered == nil or share < COVER_SHARE and cover:IsDescendantOf(window)) then
 					covered, cover = `{guiOrdinalPath(playerGui, window)} is open; its buttons: {table.concat(inside, ", ")}`, window
-				elseif covered == nil and share > 0.9 and hit.BackgroundTransparency < 0.5 then
+				elseif covered == nil and hiding then
 					covered, cover = `{guiOrdinalPath(playerGui, hit)} covers the screen`, hit
 				end
 			end
@@ -2156,9 +2248,9 @@ end
 			end
 			local label = guiLabel(object)
 			local drawn = `{if label then `'{label}' ` else ""}{math.round(size.X)}x{math.round(size.Y)}@{math.round(center.X)},{math.round(center.Y)}`
-			return if hidden then `hidden: {hidden}; {drawn}` else `shown {drawn}`
+			return if hidden then `hidden: {hidden}; {drawn}` else `shown {drawn}{behind(object)}`
 		elseif object:IsA("LayerCollector") then
-			return if object.Enabled then "shown" else "hidden: it has Enabled=false"
+			return if object.Enabled then `shown{behind(object)}` else "hidden: it has Enabled=false"
 		elseif object:IsA("PVInstance") then
 			local position = object:GetPivot().Position
 			return ("%s at %.1f,%.1f,%.1f"):format(object.ClassName, position.X, position.Y, position.Z)
@@ -2652,7 +2744,9 @@ end
 	end
 	api.resolveGui = resolveGui
 
-	local function placeText()
+	-- A child that scripts only wait for is in none of what makes it when
+	-- `awaited` leaves out the names their `WaitForChild` calls give.
+	local function placeText(awaited: boolean?)
 		local names, classes, spelled, moves, unread = {}, {}, {}, false, false
 		for _, service in game:GetChildren() do
 			local readable, class = pcall(function()
@@ -2678,6 +2772,9 @@ end
 					spelled[instance.Value] = true
 				elseif instance:IsA("LuaSourceContainer") then
 					local source = string.lower(instance.Source)
+					if awaited then
+						source = string.gsub(source, "waitforchild%s*%b()", "")
+					end
 					spelled[source] = true
 					unread = unread or source == ""
 					if instance:FindFirstAncestor("PlayerModule") == nil then
@@ -2832,7 +2929,7 @@ end
 			local reason, lasting = missingOnClient(found)
 			return { ok = true, found = true, reason = reason, lasting = lasting }
 		end
-		local place = placeText()
+		local place = placeText(params.awaited)
 		local children = {}
 		for _, child in if parent then parent:GetChildren() else {} do
 			if #children == 8 then

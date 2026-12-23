@@ -2615,7 +2615,7 @@ fn automation_dispatch_operation(
             type_result(&studio_args::type_text(parameters)?, bridge)
         }
         op::WAIT => {
-            let parsed = studio_args::wait(parameters)?;
+            let parsed = studio_args::wait(Path::new(&context.root), parameters)?;
             if let Some(expected) = parameters.get("editRuntimeId").and_then(Value::as_str)
                 && context.runtime_id.as_deref() != Some(expected)
             {

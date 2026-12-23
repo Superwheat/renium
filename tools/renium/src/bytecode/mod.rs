@@ -703,7 +703,7 @@ pub(super) fn high_level_split_path(raw: &str) -> Vec<String> {
         .collect()
 }
 
-pub(super) fn parse_path_segments(raw: &str) -> Result<Vec<String>> {
+pub(crate) fn parse_path_segments(raw: &str) -> Result<Vec<String>> {
     let raw = raw.trim();
     if raw.is_empty() {
         bail!("Path target cannot be empty");
