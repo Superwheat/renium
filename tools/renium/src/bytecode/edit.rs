@@ -26,6 +26,7 @@ use crate::editor::paths::{
 use crate::editor::sync::is_lua_source_class;
 use crate::editor::types::EditorInstancePath;
 use crate::rbx::decode::rbx_reflection_class_is_a;
+use crate::rbx::encode::{json_numbers, refused_value, typed_store_attribute_value};
 use crate::rbx::model::canonicalize_settings_references_for_move;
 use crate::settings::EXTERNAL_SOURCE_MARKER;
 use crate::settings::bytecode::{
@@ -58,11 +59,13 @@ fn ensure_creatable_class(class_name: &str) -> Result<()> {
     Ok(())
 }
 
-/// `-p NAME=JSON` names must be real properties of the class, stored under
-/// their canonical spelling, or every later consumer misses them.
+/// The names must be real properties of the class, stored under their canonical
+/// spelling, or every later consumer misses them. A value or a name the class
+/// does not take is left out and told in `refused`.
 fn canonical_new_instance_properties(
     class_name: &str,
     properties: Map<String, Value>,
+    refused: &mut Vec<anyhow::Error>,
 ) -> Result<Map<String, Value>> {
     let database = rbx_reflection_database::get().context("Failed to load Roblox reflection DB")?;
     if !database.classes.contains_key(class_name) {
@@ -79,18 +82,23 @@ fn canonical_new_instance_properties(
             cframe_parts.push((cframe, name, value));
             continue;
         }
-        let Some(logical) =
-            crate::rbx::encode::rbx_logical_property_name(database, class_name, &name)
-        else {
-            bail!("Property {name} does not exist on {class_name}; use -a for an attribute");
-        };
-        let (saved, value) = crate::rbx::encode::saved_property(class_name, logical, value)?;
-        let value = crate::rbx::encode::typed_store_property_value(class_name, &saved, value)?;
-        out.insert(saved, value);
+        let stored = crate::rbx::encode::rbx_logical_property_name(database, class_name, &name)
+            .with_context(|| {
+                format!("Property {name} does not exist on {class_name}; use -a for an attribute")
+            })
+            .and_then(|logical| {
+                crate::rbx::encode::stored_property_values(class_name, logical, value)
+            });
+        match stored {
+            Ok(stored) => out.extend(stored.into_iter().filter(|(_, value)| !value.is_null())),
+            Err(error) => refused.push(error),
+        }
     }
     for (cframe, name, value) in cframe_parts {
-        let value = cframe_with_part(out.get(cframe), &name, &value)?;
-        out.insert(cframe.to_string(), value);
+        match cframe_with_part(out.get(cframe), &name, &value) {
+            Ok(value) => drop(out.insert(cframe.to_string(), value)),
+            Err(error) => refused.push(error),
+        }
     }
     Ok(out)
 }
@@ -110,29 +118,12 @@ pub(crate) fn cframe_of_part(class_name: &str, name: &str) -> Option<&'static st
     crate::rbx::encode::rbx_property_descriptor(database, class_name, cframe).map(|_| cframe)
 }
 
-fn vector3_components(value: &Value) -> Option<[f64; 3]> {
-    if let Some(items) = value.as_array() {
-        let mut out = [0.0; 3];
-        for (slot, item) in out.iter_mut().zip(items.iter().take(3)) {
-            *slot = item.as_f64()?;
-        }
-        return (items.len() >= 3).then_some(out);
-    }
-    let object = value.as_object()?;
-    Some([
-        object.get("x").or_else(|| object.get("X"))?.as_f64()?,
-        object.get("y").or_else(|| object.get("Y"))?.as_f64()?,
-        object.get("z").or_else(|| object.get("Z"))?.as_f64()?,
-    ])
-}
-
 /// Lighting keeps the time of day as the string `TimeOfDay`; `ClockTime` is
 /// the same value in hours and is never saved, so a stored ClockTime would
 /// fail every push. This turns hours (18.25) into the saved form (18:15:00).
 pub(crate) fn time_of_day_from_hours(value: &Value) -> Result<Value> {
-    let hours = value
-        .as_f64()
-        .with_context(|| format!("ClockTime needs a number of hours, got {value}"))?;
+    let [hours] = json_numbers(value, "Float64", ["value"])
+        .ok_or_else(|| refused_value("ClockTime", value, "a number of hours", "18.25"))?;
     if !(0.0..=24.0).contains(&hours) {
         bail!("ClockTime must be between 0 and 24 hours, got {hours}");
     }
@@ -171,17 +162,16 @@ pub(crate) fn cframe_with_part(
         "rotation" => Some([0, 1, 2]),
         _ => None,
     };
+    let numbers = json_numbers(value, "Vector3", ["x", "y", "z"]);
     if let Some(order) = order {
-        let degrees = vector3_components(value)
-            .with_context(|| format!("{name} needs x, y and z degrees, as [rx,ry,rz]"))?;
+        let degrees = numbers
+            .ok_or_else(|| refused_value(name, value, "x, y and z in degrees", "[0,90,0]"))?;
         let rows = rotation_rows(degrees, order);
         for (slot, value) in components[3..].iter_mut().zip(rows.iter().flatten()) {
             *slot = *value;
         }
     } else {
-        let place = vector3_components(value).with_context(|| {
-            format!("{name} needs x, y and z numbers, as {{\"x\":..,\"y\":..,\"z\":..}} or [x,y,z]")
-        })?;
+        let place = numbers.ok_or_else(|| refused_value(name, value, "a Vector3", "[1,2,3]"))?;
         components[..3].copy_from_slice(&place);
     }
     Ok(json!({ "_type": "CFrame", "components": components }))
@@ -895,19 +885,30 @@ pub(crate) struct NewInstanceValues {
 /// Validates and canonicalizes the values a new instance is created with.
 /// A script stores the external-source marker and keeps the given source for
 /// its file. References are left as written; the caller completes them
-/// against the stores it works on.
+/// against the stores it works on. A value that cannot be stored is left out
+/// and told in `refused`.
 pub(crate) fn prepare_new_instance_values(
     class_name: &str,
     properties: Map<String, Value>,
-    attributes: Map<String, Value>,
+    given_attributes: Map<String, Value>,
+    refused: &mut Vec<anyhow::Error>,
 ) -> Result<NewInstanceValues> {
     if class_name == "PackageLink" {
         bail!("PackageLink instances can only be created by Roblox package workflows");
     }
     ensure_creatable_class(class_name)?;
-    let mut properties = canonical_new_instance_properties(class_name, properties)?;
-    for name in attributes.keys() {
-        super::ensure_settable_attribute_name(name)?;
+    let mut properties = canonical_new_instance_properties(class_name, properties, refused)?;
+    let mut attributes = Map::new();
+    for (name, value) in given_attributes
+        .into_iter()
+        .filter(|(_, value)| !value.is_null())
+    {
+        let stored = super::ensure_settable_attribute_name(&name)
+            .and_then(|()| typed_store_attribute_value(&name, None, value));
+        match stored {
+            Ok(value) => drop(attributes.insert(name, value)),
+            Err(error) => refused.push(error),
+        }
     }
     let given_source = if is_lua_source_class(class_name) {
         match properties.get("Source") {
@@ -973,24 +974,24 @@ pub(crate) fn add_store_instance(request: StoreInstanceRequest) -> Result<Value>
         parent_index = Some(added.index);
         created_folders.push(added.settings_id);
     }
+    let mut refused = Vec::new();
     let NewInstanceValues {
         mut properties,
-        mut attributes,
+        attributes,
         given_source,
     } = prepare_new_instance_values(
         &class_name,
-        parse_property_assignments(&raw_properties)?,
-        parse_property_assignments(&raw_attributes)?,
+        parse_property_assignments(&raw_properties, false)?,
+        parse_property_assignments(&raw_attributes, true)?,
+        &mut refused,
     )?;
+    super::refuse_all(refused)?;
     let mut referenced = ReferencedStores::default();
     let mut to_itself = Vec::new();
     for (name, value) in properties.iter_mut() {
         if referenced.qualify(value, &settings_file, &document, MissingTarget::Defer)? {
             to_itself.push(name.clone());
         }
-    }
-    for value in attributes.values_mut() {
-        referenced.qualify(value, &settings_file, &document, MissingTarget::Refuse)?;
     }
     let added = instance_api::add_instance(
         &mut document,

@@ -2462,10 +2462,10 @@ pub(super) struct CreateInstanceArgs {
     pub(super) project_root: PathBuf,
     #[arg(help = "Script source directory", short = 'd', long)]
     pub(super) src_root: Option<PathBuf>,
-    #[arg(help = "Property as NAME=JSON (repeatable)", short, long = "property")]
+    #[arg(help = "Property as NAME=VALUE (repeatable)", short, long = "property")]
     pub(super) properties: Vec<String>,
     #[arg(
-        help = "Attribute as NAME=JSON (repeatable)",
+        help = "Attribute as NAME=VALUE (repeatable)",
         short,
         long = "attribute"
     )]
@@ -3982,7 +3982,7 @@ pub(super) struct BytecodeSetPropertyArgs {
     )]
     pub(super) where_query: Option<String>,
     #[arg(
-        help = "Property or attribute name, or NAME=JSON to set several in one call (repeatable)",
+        help = "Property or attribute name, or NAME=VALUE to set several in one call (repeatable)",
         short,
         long,
         alias = "prop",
@@ -4005,7 +4005,7 @@ pub(super) struct BytecodeSetPropertyArgs {
         long,
         alias = "value",
         alias = "json",
-        help = "JSON value, or - to read it from stdin",
+        help = "Value as JSON or text, or - to read it from stdin",
         allow_hyphen_values = true
     )]
     pub(super) value_json: Option<String>,
@@ -4266,7 +4266,7 @@ pub(super) struct BytecodeAddInstanceArgs {
     pub(super) batch: Option<PathBuf>,
     #[command(flatten)]
     pub(super) parent: BytecodeParentArgs,
-    #[arg(help = "Property as NAME=JSON (repeatable)", short, long = "property")]
+    #[arg(help = "Property as NAME=VALUE (repeatable)", short, long = "property")]
     pub(super) properties: Vec<String>,
     #[arg(
         help = "Push the new instance (with --batch, every touched instance, one push per store) to the open Studio place right away, no review",
@@ -4274,7 +4274,7 @@ pub(super) struct BytecodeAddInstanceArgs {
     )]
     pub(super) push: bool,
     #[arg(
-        help = "Attribute as NAME=JSON (repeatable)",
+        help = "Attribute as NAME=VALUE (repeatable)",
         short,
         long = "attribute"
     )]

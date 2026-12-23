@@ -1,10 +1,13 @@
 //! Stored values as the text forms of `rbx tr`, `rbx f` and `rbx in` print
 //! them.
 
+use rbx_dom_weak::types::BrickColor;
 use serde_json::{Map, Number, Value};
 
 use crate::bytecode::edit::orientation_from_rotation_rows;
 use crate::bytecode::explorer::compact_path_string;
+use crate::rbx::encode::value_like;
+use crate::settings::bytecode::canonical_attribute_value;
 
 /// Where a value prints: in a row of fields, where a space ends it, or alone
 /// up to the end of its line.
@@ -71,9 +74,14 @@ fn entries(record: Option<&Value>) -> impl Iterator<Item = (&String, &Value)> {
 /// `x,y,z`, a UDim as `scale,offset` and a UDim2 as `{xs,xo},{ys,yo}`, a
 /// color as `#rrggbb`, a CFrame as `x,y,z;rx,ry,rz` (position, then
 /// Orientation in degrees), an enum by its item name, a font as
-/// `GothamSSm,Bold`, a reference as the dotted path of its target or `nil`, a
-/// binary payload as its type and size, and anything else as compact JSON.
+/// `GothamSSm,Bold`, a BrickColor by its name, a Rect, a range and physical
+/// properties as the list of their numbers, a sequence as the list of its
+/// values, with their times unless those are even, a reference as the dotted
+/// path of its target or `nil`, a binary payload as its type and size, and
+/// anything else as compact JSON. `-p NAME=TEXT` takes each of these texts.
 pub(crate) fn value_text(value: &Value, place: Place) -> String {
+    let typed = canonical_attribute_value(value);
+    let value = typed.as_ref().unwrap_or(value);
     match value {
         Value::Null => "nil".to_string(),
         Value::Bool(flag) => flag.to_string(),
@@ -86,8 +94,79 @@ pub(crate) fn value_text(value: &Value, place: Place) -> String {
     }
 }
 
+/// Whether `given`, a value as a command takes it, names the stored `actual`.
+pub(crate) fn is_stored_value(actual: &Value, given: &Value) -> bool {
+    let text = value_text(actual, Place::Line);
+    actual == given
+        || given.as_str() == Some(&text)
+        || value_like(actual, given).is_some_and(|given| value_text(&given, Place::Line) == text)
+}
+
+fn part_text(object: &Map<String, Value>, key: &str) -> Option<String> {
+    object.get(key).and_then(component_text)
+}
+
+fn list_text(object: &Map<String, Value>, names: &[&str]) -> Option<String> {
+    let parts = names.iter().map(|name| part_text(object, name));
+    Some(format!(
+        "[{}]",
+        parts.collect::<Option<Vec<_>>>()?.join(",")
+    ))
+}
+
+fn sequence_text(
+    object: &Map<String, Value>,
+    text: impl Fn(&Map<String, Value>) -> Option<String>,
+) -> Option<String> {
+    let keypoints = object.get("keypoints")?.as_array()?;
+    let last = keypoints.len().checked_sub(1)?.max(1) as f64;
+    let envelope = |keypoint: &Map<String, Value>| {
+        part_text(keypoint, "envelope").filter(|envelope| envelope != "0")
+    };
+    let even = keypoints.iter().enumerate().all(|(index, keypoint)| {
+        let time = keypoint.get("time").and_then(Value::as_f64);
+        time.is_some_and(|time| (time - index as f64 / last).abs() < 1e-6)
+            && keypoint
+                .as_object()
+                .is_some_and(|keypoint| envelope(keypoint).is_none())
+    });
+    let texts = keypoints.iter().map(|keypoint| {
+        let keypoint = keypoint.as_object()?;
+        let value = text(keypoint)?;
+        if even {
+            return Some(value);
+        }
+        let time = part_text(keypoint, "time")?;
+        let envelope = envelope(keypoint).map_or_else(String::new, |height| format!(",{height}"));
+        Some(format!("[{time},{value}{envelope}]"))
+    });
+    Some(format!(
+        "[{}]",
+        texts.collect::<Option<Vec<_>>>()?.join(",")
+    ))
+}
+
+fn physical_text(object: &Map<String, Value>) -> Option<String> {
+    if object.get("customPhysics").and_then(Value::as_bool) == Some(false) {
+        return Some("Default".to_string());
+    }
+    let names = [
+        "density",
+        "friction",
+        "elasticity",
+        "frictionWeight",
+        "elasticityWeight",
+        "acousticAbsorption",
+    ];
+    let shown = match part_text(object, names[5]).is_none_or(|absorption| absorption == "1") {
+        true => 5,
+        false => 6,
+    };
+    list_text(object, &names[..shown])
+}
+
 fn typed_text(object: &Map<String, Value>, place: Place) -> Option<String> {
-    let part = |key: &str| object.get(key).and_then(component_text);
+    let part = |key: &str| part_text(object, key);
     let kind = object.get("_type")?.as_str()?;
     match kind {
         "Vector3" | "Vector3int16" => Some(format!("{},{},{}", part("x")?, part("y")?, part("z")?)),
@@ -102,6 +181,20 @@ fn typed_text(object: &Map<String, Value>, place: Place) -> Option<String> {
         )),
         "Color3" => color_text(object),
         "CFrame" => cframe_text(object.get("components")?.as_array()?),
+        "Rect" => list_text(object, &["minX", "minY", "maxX", "maxY"]),
+        "NumberRange" => list_text(object, &["min", "max"]),
+        "NumberSequence" => sequence_text(object, |keypoint| part_text(keypoint, "value")),
+        "ColorSequence" => sequence_text(object, |keypoint| {
+            color_text(keypoint.get("value")?.as_object()?)
+        }),
+        "PhysicalProperties" => physical_text(object),
+        "BrickColor" => {
+            let number = u16::try_from(object.get("number")?.as_u64()?).ok()?;
+            Some(string_text(
+                &BrickColor::from_number(number)?.to_string(),
+                place,
+            ))
+        }
         "EnumItem" => Some(string_text(object.get("name")?.as_str()?, place)),
         "Ref" => reference_text(object, place),
         _ => wrapped_text(kind, object, place),

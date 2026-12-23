@@ -101,23 +101,19 @@ struct ResolvedBytecodePropertyBatchEntry {
     service: String,
     instance_index: usize,
     scope: PropertyScope,
-    property: String,
-    /// The property is a Roblox property under its logical name.
-    logical: bool,
+    form: StoredPropertyForm,
     value: Value,
 }
 
 impl ResolvedBytecodePropertyBatchEntry {
     fn apply(&self, document: &mut SettingsBytecode) -> Result<()> {
-        if self.logical
-            && let Some(instance) = document.instances.get_mut(self.instance_index)
-        {
-            drop_other_property_spellings(instance, &self.property);
+        if let Some(instance) = document.instances.get_mut(self.instance_index) {
+            self.form.settle(instance);
         }
         instance_api::set_instance_property(
             document,
             self.instance_index,
-            &self.property,
+            &self.form.name,
             self.value.clone(),
             self.scope,
         )
@@ -157,6 +153,7 @@ fn property_affects_source_path(scope: PropertyScope, property: &str) -> bool {
 }
 
 fn parse_cli_value(
+    attribute: bool,
     value_json: Option<&str>,
     value_str: Option<&str>,
     value_num: Option<f64>,
@@ -173,13 +170,10 @@ fn parse_cli_value(
     }
     if let Some(value_json) = value_json {
         if value_json == "-" {
-            return crate::app::context::with_stdin_reader(|reader| {
-                serde_json::from_reader(reader)
-            })
-            .context("Invalid --value-json on stdin");
+            let piped = crate::app::context::read_stdin_to_string()?;
+            return crate::rbx::encode::given_value(piped.trim(), attribute);
         }
-        return serde_json::from_str(value_json)
-            .with_context(|| format!("Invalid --value-json: {value_json}"));
+        return crate::rbx::encode::given_value(value_json, attribute);
     }
     if let Some(value_str) = value_str {
         return Ok(Value::String(value_str.to_string()));
@@ -1796,17 +1790,11 @@ fn find_service(
         properties,
         attributes,
     });
-    let compared = explorer_search_value_names(&groups);
-    let values = structured.as_ref().is_some_and(InstanceQuery::reads_values)
-        || !compared.is_empty()
-        || value_fields.iter().any(Option::is_some);
-    let reads = |name: &str| {
-        value_fields.iter().flatten().any(|field| {
-            field.trim_start_matches('@').eq_ignore_ascii_case(name)
-                || (field.starts_with('@') && name == "Attributes")
-        }) || structured.as_ref().is_some_and(|query| query.reads(name))
-            || !compared.is_empty() && explorer_search_reads(&compared, name)
-    };
+    let filtered = structured.iter().flat_map(InstanceQuery::value_names);
+    let shown = value_fields.iter().flatten();
+    let named = filtered.chain(shown.map(|field| field.trim_start_matches('@')));
+    let compared = explorer_search_value_names(&groups, named);
+    let reads = |name: &str| explorer_search_reads(&compared, name);
     let scoped = (0..ctx.document.instances.len())
         .filter(|index| scope.as_ref().is_none_or(|scope| scope.contains(index)))
         .collect::<Vec<_>>();
@@ -1816,7 +1804,7 @@ fn find_service(
         &mut ctx.document,
         ctx.rows.as_ref(),
         &scoped,
-        values.then_some(reads),
+        (!compared.is_empty()).then_some(reads),
         |document, index| {
             if structured.as_ref().is_some_and(|query| {
                 !instance_api::matches_query(document, &document.instances[index], query)
@@ -2516,7 +2504,9 @@ pub(crate) fn get_property_names(args: &mut BytecodeGetPropertyArgs) -> Result<V
     bail!("Name the property to read from the store file: -p PROPERTY")
 }
 
-fn reflected_property_default(class_name: &str, name: &str) -> Option<(String, Value)> {
+/// The value a class gives a property an instance does not store, under the
+/// name Studio saves it.
+pub(crate) fn reflected_property_default(class_name: &str, name: &str) -> Option<(String, Value)> {
     if ["Source", "Name", "ClassName", "Parent"]
         .iter()
         .any(|key| name.eq_ignore_ascii_case(key))
@@ -2526,6 +2516,16 @@ fn reflected_property_default(class_name: &str, name: &str) -> Option<(String, V
     let database = rbx_reflection_database::get().ok()?;
     let class = database.classes.get(class_name)?;
     let logical_name = rbx_logical_property_name(database, class_name, name)?;
+    if let Some((_, migration)) = legacy_property_migration(database, class_name, logical_name) {
+        let saved = migration.new_property_names();
+        let (saved_name, value) = reflected_property_default(class_name, saved.first()?)?;
+        let name = if saved.len() == 1 {
+            saved_name
+        } else {
+            logical_name.to_string()
+        };
+        return Some((name, value));
+    }
     let property = rbx_property_descriptor(database, class_name, logical_name)?;
     let descriptor =
         rbx_model_property_descriptor(database, class_name, property.name).unwrap_or(property);
@@ -2659,6 +2659,24 @@ struct StoredPropertyForm {
     /// The name Studio saved the property under before its successor, which
     /// the store no longer holds beside it.
     replaces: Option<String>,
+    /// What Studio saves of the same value under other names; a null is
+    /// removed.
+    also: Vec<(String, Value)>,
+}
+
+impl StoredPropertyForm {
+    /// Drops what `instance` holds of the property under other names, which
+    /// would outlive the edit, and gives it the values saved beside this one.
+    fn settle(&self, instance: &mut SettingsBytecodeInstance) {
+        let spelled = |name: &String, other: &String| name.eq_ignore_ascii_case(other);
+        instance.properties.retain(|name, _| {
+            !(self.logical && *name != self.name && spelled(name, &self.name)
+                || self.replaces.iter().any(|old| spelled(name, old))
+                || self.also.iter().any(|(also, _)| spelled(name, also)))
+        });
+        let kept = self.also.iter().filter(|(_, value)| !value.is_null());
+        instance.properties.extend(kept.cloned());
+    }
 }
 
 /// The successor Studio saves a content id under (an Animation's AnimationId
@@ -2690,23 +2708,6 @@ pub(crate) fn decal_texture_mirror(class_name: &str, stored: &str) -> Option<&'s
     crate::rbx::decode::rbx_reflection_class_is_a(database, class_name, "Decal").then_some(mirror)
 }
 
-/// Drops what the store holds of the property `logical_name` under other
-/// names: other spellings, and the names Studio saves an older property under
-/// (a UICorner's CornerRadius as its four radii), which would outlive the edit.
-fn drop_other_property_spellings(instance: &mut SettingsBytecodeInstance, logical_name: &str) {
-    let replacements = rbx_reflection_database::get()
-        .ok()
-        .and_then(|database| {
-            legacy_property_migration(database, &instance.class_name, logical_name)
-        })
-        .map(|(_, migration)| migration.new_property_names())
-        .unwrap_or_default();
-    instance.properties.retain(|name, _| {
-        name == logical_name
-            || !name.eq_ignore_ascii_case(logical_name) && !replacements.contains(&name.as_str())
-    });
-}
-
 /// The name one property of the instance at `index` is stored under, with
 /// `value` turned into its stored form: a Roblox property takes its logical
 /// name and typed value, and a property or an attribute name a push cannot
@@ -2720,19 +2721,7 @@ fn stored_property_edit(
     scope: PropertyScope,
 ) -> Result<(String, bool)> {
     let form = stored_property_form(document, index, property, value, scope)?;
-    if form.logical {
-        drop_other_property_spellings(&mut document.instances[index], &form.name);
-    }
-    if let Some(replaced) = &form.replaces {
-        let properties = &mut document.instances[index].properties;
-        properties.retain(|name, _| !name.eq_ignore_ascii_case(replaced));
-    }
-    let instance = &mut document.instances[index];
-    if let Some(mirror) = decal_texture_mirror(&instance.class_name, &form.name)
-        && !value.is_null()
-    {
-        instance.properties.insert(mirror.into(), value.clone());
-    }
+    form.settle(&mut document.instances[index]);
     Ok((form.name, form.requested_differs))
 }
 
@@ -2771,17 +2760,16 @@ fn stored_property_form(
             None
         };
     let mut successor = None;
+    let mut also = Vec::new();
     if let Some(logical) = logical_property.as_deref() {
-        let (saved, given) = crate::rbx::encode::saved_property(
+        also = crate::rbx::encode::stored_property_values(
             &instance.class_name,
             logical,
             std::mem::take(value),
         )?;
-        *value =
-            crate::rbx::encode::typed_store_property_edit(&instance.class_name, &saved, given)?;
-        successor = (saved != logical)
-            .then_some(saved)
-            .or_else(|| content_successor(&instance.class_name, logical));
+        let (saved, stored) = also.remove(0);
+        *value = stored;
+        successor = (saved != logical).then_some(saved);
     }
     let requested_differs = canonical_property.is_some() || successor.is_some();
     let logical = logical_property.is_some();
@@ -2798,12 +2786,16 @@ fn stored_property_form(
     };
     if sets_attribute && !value.is_null() {
         ensure_settable_attribute_name(&name)?;
+        let current = document.instances[index].attributes.get(&name);
+        let given = std::mem::take(value);
+        *value = crate::rbx::encode::typed_store_attribute_value(&name, current, given)?;
     }
     Ok(StoredPropertyForm {
         name,
         logical,
         requested_differs,
         replaces,
+        also,
     })
 }
 
@@ -2828,14 +2820,16 @@ pub(super) fn bytecode_set_property(mut args: BytecodeSetPropertyArgs) -> Result
 }
 
 /// The assignments of a `bs` call, each a property name and its value: one
-/// `-p NAME` with a value flag, or `-p NAME=JSON` for each property. The flag
+/// `-p NAME` with a value flag, or `-p NAME=VALUE` for each property. The flag
 /// says the values came inline.
 fn parse_set_assignments(args: &BytecodeSetPropertyArgs) -> Result<(Vec<(String, Value)>, bool)> {
+    let attribute = parse_property_scope(&args.scope)? == PropertyScope::Attribute;
     if !args.property.iter().any(|name| name.contains('=')) {
         let [name] = args.property.as_slice() else {
-            bail!("Give one -p NAME with a value flag, or -p NAME=JSON for each property");
+            bail!("Give one -p NAME with a value flag, or -p NAME=VALUE for each property");
         };
         let value = parse_cli_value(
+            attribute,
             args.value_json.as_deref(),
             args.value_str.as_deref(),
             args.value_num,
@@ -2850,7 +2844,7 @@ fn parse_set_assignments(args: &BytecodeSetPropertyArgs) -> Result<(Vec<(String,
         || args.value_bool.is_some()
         || args.value_null
     {
-        bail!("Give values as -p NAME=JSON or with one -p NAME and a value flag, not both");
+        bail!("Give values as -p NAME=VALUE or with one -p NAME and a value flag, not both");
     }
     let assignments = args
         .property
@@ -2858,8 +2852,8 @@ fn parse_set_assignments(args: &BytecodeSetPropertyArgs) -> Result<(Vec<(String,
         .map(|assignment| {
             let (name, value) = assignment
                 .split_once('=')
-                .with_context(|| format!("-p {assignment} needs NAME=JSON"))?;
-            let value = parse_cli_value(Some(value), None, None, None, false)?;
+                .with_context(|| format!("-p {assignment} needs NAME=VALUE"))?;
+            let value = crate::rbx::encode::given_value(value, attribute)?;
             Ok((name.to_string(), value))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -2867,7 +2861,7 @@ fn parse_set_assignments(args: &BytecodeSetPropertyArgs) -> Result<(Vec<(String,
 }
 
 /// What the assignments to one instance print as: the one outcome of
-/// `-p NAME` with a value flag, or for `-p NAME=JSON` the names set, the
+/// `-p NAME` with a value flag, or for `-p NAME=VALUE` the names set, the
 /// changed paths and where the instance is.
 fn assignments_result(
     mut outcomes: Vec<Value>,
@@ -3373,7 +3367,7 @@ pub(crate) fn where_matches(
     let scoped = (0..document.instances.len())
         .filter(|&index| index != scope_index && (whole_service || under_scope(index)))
         .collect::<Vec<_>>();
-    let compared = explorer_search_value_names(&groups);
+    let compared = explorer_search_value_names(&groups, []);
     let reads = |name: &str| explorer_search_reads(&compared, name);
     let mut matched = Vec::new();
     visit_rows(
@@ -3392,7 +3386,7 @@ pub(crate) fn where_matches(
 }
 
 /// A `bs` edit as its result: one `-p NAME` with a value flag, or several
-/// `-p NAME=JSON`, applied to the selected instance.
+/// `-p NAME=VALUE`, applied to the selected instance.
 pub(crate) fn bytecode_set_property_result(args: BytecodeSetPropertyArgs) -> Result<Value> {
     set_property_outcome(args).map(|(result, _)| result)
 }
@@ -3537,18 +3531,39 @@ fn set_store_properties(
     };
     let assigning = crate::app::profile::span("property assignments");
     let mut applied = Vec::with_capacity(indices.len());
+    let mut refused = Vec::new();
     for (index, (_, assignments)) in indices.into_iter().zip(edits) {
         reject_owned_instance_edit(&edit.document, &service, index, &links)?;
-        let outcomes = assignments
-            .iter()
-            .map(|(property, value)| edit.apply(index, property.clone(), value.clone()))
-            .collect::<Result<Vec<_>>>()?;
+        let mut outcomes = Vec::with_capacity(assignments.len());
+        for (property, value) in *assignments {
+            match edit.apply(index, property.clone(), value.clone()) {
+                Ok(outcome) => outcomes.push(outcome),
+                Err(error) => refused.push(error),
+            }
+        }
         applied.push(outcomes);
     }
+    refuse_all(refused)?;
     drop(assigning);
     let finished = edit.finish(applied);
     release_settings_file_locks(locks);
     finished
+}
+
+/// Every refusal of one edit in one error, each once, so that one corrected
+/// call settles them.
+fn refuse_all(mut refused: Vec<anyhow::Error>) -> Result<()> {
+    if refused.len() < 2 {
+        return refused.pop().map_or(Ok(()), Err);
+    }
+    let mut texts = Vec::new();
+    for error in &refused {
+        let text = format!("{error:#}");
+        if !texts.contains(&text) {
+            texts.push(text);
+        }
+    }
+    bail!(texts.join("\n"))
 }
 
 /// One store's document while a `bs` call edits it in memory.
@@ -4007,8 +4022,7 @@ fn resolve_property_batch_entries(
             service,
             instance_index,
             scope,
-            property: form.name,
-            logical: form.logical,
+            form,
             value,
         });
     }
@@ -4020,7 +4034,7 @@ fn apply_non_source_batch_entries(
     entries: &[ResolvedBytecodePropertyBatchEntry],
 ) -> Result<()> {
     for entry in entries {
-        if entry.property == "Source" {
+        if entry.form.name == "Source" {
             continue;
         }
         let document = documents
@@ -4036,7 +4050,7 @@ fn validate_property_batch_entries(
     entries: &[ResolvedBytecodePropertyBatchEntry],
 ) -> Result<()> {
     for entry in entries {
-        if entry.property == "Source" && !entry.value.is_string() {
+        if entry.form.name == "Source" && !entry.value.is_string() {
             bail!("Source must be a string");
         }
     }
@@ -4083,14 +4097,14 @@ fn evaluate_property_batch_filters(
                     &loaded.project.filters,
                     filter_direction,
                     &candidate,
-                    &entry.property,
+                    &entry.form.name,
                 )
             } else {
                 config::filter_allows_property(
                     &loaded.project.filters,
                     filter_direction,
                     &candidate,
-                    &entry.property,
+                    &entry.form.name,
                 )
             }
         })
@@ -4104,7 +4118,7 @@ fn apply_permitted_entries(
     permitted: &[bool],
 ) -> Result<()> {
     for (entry, allowed) in entries.iter().zip(permitted) {
-        if *allowed && entry.property != "Source" {
+        if *allowed && entry.form.name != "Source" {
             entry.apply(document)?;
         }
     }
@@ -4274,13 +4288,13 @@ fn apply_property_batch_entries(
     entries: &[ResolvedBytecodePropertyBatchEntry],
 ) -> Result<()> {
     for entry in entries {
-        if entry.property == "Source" {
+        if entry.form.name == "Source" {
             continue;
         }
         let state = documents
             .get_mut(&entry.service)
             .context("Property batch service disappeared")?;
-        if property_affects_source_path(entry.scope, &entry.property)
+        if property_affects_source_path(entry.scope, &entry.form.name)
             && state.source_paths_before.is_none()
         {
             let service_directory = crate::project::storage::source_directory(&state.settings_file);
@@ -4304,7 +4318,7 @@ fn property_batch_structural_roots(
     let mut roots_by_service = HashMap::<String, HashSet<usize>>::new();
     for entry in entries {
         if matches!(
-            entry.property.to_ascii_lowercase().as_str(),
+            entry.form.name.to_ascii_lowercase().as_str(),
             "name" | "parent"
         ) && matches!(entry.scope, PropertyScope::Auto | PropertyScope::Metadata)
         {
@@ -4384,7 +4398,7 @@ fn property_batch_file_mutations(
     for (service, state) in documents {
         let source_entries = entries
             .iter()
-            .filter(|entry| entry.service == *service && entry.property == "Source")
+            .filter(|entry| entry.service == *service && entry.form.name == "Source")
             .collect::<Vec<_>>();
         if state.source_paths_before.is_some() || !source_entries.is_empty() {
             let service_directory = crate::project::storage::source_directory(&state.settings_file);

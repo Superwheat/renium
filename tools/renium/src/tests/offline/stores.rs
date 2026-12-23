@@ -1,4 +1,6 @@
 use super::*;
+use crate::bytecode::explorer::UI_PROPERTIES;
+use crate::bytecode::value_text::{Place, value_text};
 
 fn door_lookup() -> Value {
     json!({"c": "Part", "id": "door", "n": "Door", "path": "Workspace.Lobby.Door"})
@@ -334,7 +336,7 @@ fn set_property_writes_every_value_form() {
         .text(&["bs", "-f", &store, "VIP Door", "-p", "Size", "--str", "big"])
         .err();
     assert!(
-        typed.contains("Size needs a Vector3 value, got \"big\""),
+        typed.contains("Size needs a Vector3, got \"big\"; for example `-p 'Size=[1,2,3]'`"),
         "{typed}"
     );
 }
@@ -924,11 +926,11 @@ fn set_property_refuses_an_enum_number_that_is_no_item() {
     let set = |value: &str| fx.text(&["bs", "-f", &store, "Door", "-p", "Material", "-j", value]);
     assert_eq!(
         set("99999").err(),
-        "Material needs an Enum.Material item, got 99999"
+        "Material needs an Enum.Material item, got 99999; for example `-p Material=Plastic`"
     );
     assert_eq!(
         set(r#"{"_type":"EnumItem","value":99999}"#).err(),
-        r#"Material needs an Enum.Material item, got {"_type":"EnumItem","value":99999}"#
+        r#"Material needs an Enum.Material item, got {"_type":"EnumItem","value":99999}; for example `-p Material=Plastic`"#
     );
     let added = fx
         .text(&[
@@ -967,7 +969,9 @@ fn set_property_refuses_an_item_of_another_enum() {
     ] {
         assert_eq!(
             set(value).err(),
-            format!("Material needs an Enum.Material item, got {value}")
+            format!(
+                "Material needs an Enum.Material item, got {value}; for example `-p Material=Plastic`"
+            )
         );
     }
     assert_eq!(fs::read(fx.store("Workspace")).unwrap(), before);
@@ -979,10 +983,18 @@ fn set_property_refuses_an_item_of_another_enum() {
 }
 
 #[test]
-fn set_property_stores_a_scalar_in_the_property_type_or_refuses_it() {
-    let fx = Fixture::new("set-scalars");
+fn set_property_stores_a_value_in_the_property_type_or_refuses_it() {
+    let fx = Fixture::new("set-values");
     let store = fx.store_arg("Workspace");
-    for (name, class) in [("Sign", "StringValue"), ("Count", "IntValue")] {
+    for (name, class) in [
+        ("Sign", "StringValue"),
+        ("Count", "IntValue"),
+        ("Icon", "ImageButton"),
+        ("Fade", "UIGradient"),
+        ("Title", "TextLabel"),
+        ("Corner", "UICorner"),
+        ("Spark", "ParticleEmitter"),
+    ] {
         fx.text(&["ba", "-f", &store, "-n", name, "-c", class]).ok();
     }
     let set = |target: &str, args: &[&str]| {
@@ -1002,7 +1014,137 @@ fn set_property_stores_a_scalar_in_the_property_type_or_refuses_it() {
     set("Count", &["Value", "--num", "3"]).ok();
     assert_eq!(stored("Count", "Value"), json!(3));
 
+    let printed = |name: &str, field: &str| {
+        let document = fx.read_store("Workspace");
+        let instance = document.instances.iter().find(|i| i.name == name).unwrap();
+        let value = match field.strip_prefix('@') {
+            Some(attribute) => &instance.attributes[attribute],
+            None => &instance.properties[field],
+        };
+        value_text(value, Place::Line)
+    };
+    let assign = |target: &str, assignment: &str| match assignment.strip_prefix('@') {
+        Some(assignment) => set(target, &[assignment, "-S", "attribute"]),
+        None => set(target, &[assignment]),
+    };
+    for (target, given, saved) in [
+        ("Door", "Color=#ff8800", "Color=#ff8800"),
+        ("Door", "BrickColor=Bright red", "Color=#c4281c"),
+        ("Door", "Size=1,2,3", "Size=1,2,3"),
+        ("Door", "CFrame=[1,2,3]", "CFrame=1,2,3;0,0,0"),
+        ("Door", "CFrame=1,2,3;0,90,0", "CFrame=1,2,3;0,90,0"),
+        ("Door", "Material=Grass", "Material=Grass"),
+        (
+            "Door",
+            "CustomPhysicalProperties=[1,0.3,0.5]",
+            "CustomPhysicalProperties=[1,.3,.5,1,1]",
+        ),
+        ("Icon", "Image=1818", "ImageContent=rbxassetid://1818"),
+        ("Icon", "SliceCenter=[8,8,24,24]", "SliceCenter=[8,8,24,24]"),
+        ("Icon", "Size={.5,0},{1,-8}", "Size={.5,0},{1,-8}"),
+        ("Icon", "Size=[[0.5,0],[0.5,0]]", "Size={.5,0},{.5,0}"),
+        ("Icon", "ScaleType=Fit", "ScaleType=Fit"),
+        (
+            "Fade",
+            "Color=[[255,0,0],[0,0,255]]",
+            "Color=[#ff0000,#0000ff]",
+        ),
+        (
+            "Fade",
+            "Color=[[0,[255,0,0]],[0.25,#00ff00],[1,[0,0,255]]]",
+            "Color=[[0,#ff0000],[.25,#00ff00],[1,#0000ff]]",
+        ),
+        ("Fade", "Transparency=[0,1]", "Transparency=[0,1]"),
+        ("Fade", "Transparency=0.50", "Transparency=[.5,.5]"),
+        ("Spark", "Size=[[0,1,0.5],[1,0]]", "Size=[[0,1,.5],[1,0]]"),
+        ("Spark", "Lifetime=[1,2]", "Lifetime=[1,2]"),
+        ("Spark", "Lifetime=1.50", "Lifetime=[1.5,1.5]"),
+        ("Title", "Text=1.50", "Text=\"1.50\""),
+        ("Title", "Text=Buy now", "Text=Buy now"),
+        ("Title", "Font=GothamBold", "FontFace=GothamSSm,Bold"),
+        (
+            "Title",
+            "FontFace=Montserrat,Bold",
+            "FontFace=Montserrat,Bold",
+        ),
+        ("Corner", "CornerRadius=0,12", "TopLeftRadius=0,12"),
+        ("Door", "@Mode=Hard", "@Mode=Hard"),
+        ("Door", "@At=1,2,3", "@At=1,2,3"),
+        ("Door", "@At=[4,5,6]", "@At=4,5,6"),
+        ("Door", "@Tint=#ff8800", "@Tint=#ff8800"),
+        ("Door", "@Area={.5,0},{1,-8}", "@Area={.5,0},{1,-8}"),
+        (
+            "Door",
+            r#"@Spot={"_type":"CFrame","position":[1,2,3],"orientation":[0,90,0]}"#,
+            "@Spot=1,2,3;0,90,0",
+        ),
+        (
+            "Door",
+            r#"@Glow={"_type":"ColorSequence","keypoints":[{"time":0,"value":[255,0,0]},{"time":1,"value":[0,0,255]}]}"#,
+            "@Glow=[#ff0000,#0000ff]",
+        ),
+        ("Door", r#"@Range={"NumberRange":[1,2]}"#, "@Range=[1,2]"),
+    ] {
+        assign(target, given).ok();
+        let (field, text) = saved.split_once('=').unwrap();
+        assert_eq!(printed(target, field), text, "{given}");
+        let once = fs::read(fx.store("Workspace")).unwrap();
+        assign(target, saved).ok();
+        assert_eq!(fs::read(fx.store("Workspace")).unwrap(), once, "{saved}");
+    }
+    let root = fx.path("");
+    for (flag, query, name) in [
+        ("--where", "Color=[196,40,28]", "Door"),
+        ("--where", "Size=1,2,3", "Door"),
+        ("--where", "Image=rbxassetid", "Icon"),
+        ("-p", "Image=rbxassetid://1818", "Icon"),
+        ("-p", "Material=Grass", "Door"),
+        ("-p", "ScaleType=Stretch", "Shade"),
+    ] {
+        if name == "Shade" {
+            let shade = ["ba", "-f", &store, "-n", name, "-c", "ImageLabel"];
+            fx.text(&shade).ok();
+        }
+        let found = fx.both(&["f", "Workspace", flag, query, "-F", "n", "-r", &root]);
+        assert_eq!(found, json!([{"n": name}]), "{query}");
+    }
+
     let before = fs::read(fx.store("Workspace")).unwrap();
+    for (target, given) in [
+        ("Door", "Size=1,2"),
+        ("Door", "Color=red"),
+        ("Door", "Material=Gras"),
+        ("Icon", "SliceCenter=[8]"),
+        ("Icon", "Image=[1]"),
+        ("Icon", "Size=[0.5,0]"),
+        ("Fade", "Color=[1]"),
+        ("Fade", "Transparency=clear"),
+        ("Corner", "CornerRadius=round"),
+        ("Door", "@New={\"_type\":"),
+        ("Door", "@New={\"a\":1}"),
+        ("Door", "@New=[1,2,3]"),
+    ] {
+        let refusal = assign(target, given).err();
+        assert_eq!(fs::read(fx.store("Workspace")).unwrap(), before, "{given}");
+        let example = refusal.split('`').nth(1).unwrap();
+        let name = given.split('=').next().unwrap();
+        let example = match example.strip_prefix("-p ") {
+            Some(quoted) => quoted.trim_matches('\'').to_string(),
+            None => format!("{name}={example}"),
+        };
+        let marked = if name.starts_with('@') && !example.starts_with('@') {
+            format!("@{example}")
+        } else {
+            example
+        };
+        assign(target, &marked).ok();
+        fs::write(fx.store("Workspace"), &before).unwrap();
+    }
+    let several = set("Door", &["Size=big", "-p", "Material=Gras"]).err();
+    assert!(
+        several.contains("Size needs") && several.contains("Material needs"),
+        "{several}"
+    );
     assert_eq!(
         set("Door", &["Anchored", "--str", "yes"]).err(),
         "Anchored needs true or false, got \"yes\"; for example `-p Anchored=true`"
@@ -1071,7 +1213,7 @@ fn property_batches_store_values_in_the_form_of_the_property() {
     );
     assert_eq!(
         panel_edit(json!([door("Material", json!("NoSuchMaterial"))])).err(),
-        "Material needs an Enum.Material item, got \"NoSuchMaterial\""
+        "Material needs an Enum.Material item, got \"NoSuchMaterial\"; for example `-p Material=Plastic`"
     );
     assert_eq!(fs::read(fx.store("Workspace")).unwrap(), before);
 
@@ -1267,6 +1409,42 @@ fn ui_reads_a_saved_ui_with_its_layout_and_text_and_without_defaults() {
     assert_eq!(listed(&["StarterGui", "--depth", "2"]), nearest);
     let missing = fx.text(&["ui", "Nope", "-r", &root]).err();
     assert!(missing.contains("with -p 1"), "{missing}");
+
+    let database = rbx_reflection_database::get().unwrap();
+    for class in database.classes.values() {
+        let bases = database.superclasses_iter(class);
+        let shown = bases
+            .into_iter()
+            .any(|base| matches!(base.name, "GuiBase2d" | "UIBase"))
+            && class.name != "UIDragDetector";
+        for property in class.properties.values().filter(|_| shown) {
+            use rbx_dom_weak::types::VariantType as Type;
+            let drawn = matches!(
+                &property.data_type,
+                rbx_reflection::DataType::Value(
+                    Type::Color3
+                        | Type::ColorSequence
+                        | Type::Content
+                        | Type::Font
+                        | Type::NumberSequence
+                        | Type::Rect
+                        | Type::UDim
+                        | Type::UDim2
+                        | Type::Vector2
+                )
+            );
+            let saved = matches!(
+                &property.kind,
+                rbx_reflection::PropertyKind::Canonical {
+                    serialization: rbx_reflection::PropertySerialization::Serializes
+                }
+            );
+            if drawn && saved && property.name != "CanvasPosition" {
+                let name = property.name;
+                assert!(UI_PROPERTIES.contains(&name), "{}.{name}", class.name);
+            }
+        }
+    }
 }
 
 #[test]
