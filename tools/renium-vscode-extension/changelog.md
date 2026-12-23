@@ -124,7 +124,8 @@
 - `rbx inp hold W 1500 --read PATH` reads while the key is still down, and `down W` and `up W` hold and release a key.
 - Waiting for a stat the player does not have names the ones there are, and a click behind an open window names the button that closes it.
 - `rbx play -s`, `play -x` and `rbx test` in a running session show only new console errors and count the earlier ones. Folded errors name the asset ids or paths that failed.
-- Pushing a value to many instances takes about 1 second instead of 6 on a big game, and the answer shows only the instances that came out different.
+- Pushing a value to many instances takes about 1 second instead of 6 on a big game, and to 100,000 parts seconds instead of minutes. The answer shows only the instances that came out different.
+- A small push into a big place takes about half a second, also after instances were added, and about 5 seconds instead of 15 when Studio has changes of its own.
 - Each `rbx l --edit` that changes something is an undo step of its own in Studio.
 - Pushing a moved or scaled model also brings what Studio moved along into the files, listed as `movedAlong`.
 - `rbx go 745,40,510` walks to a position, also between parts.
@@ -144,7 +145,7 @@
 - `rbx pl` keeps every local file you haven't pushed yet, also on the first pull. `rbx ps` leaves changes made in Studio alone.
 - `rbx build`, `bep` and publishing from files include scripts you just added and leave out scripts you deleted. New files used to be missing without a word until a sync had seen them.
 - `rbx rev --path FILE` puts a single script back as it was before a sync. It used to print it only.
-- Pulling and pushing a big place no longer takes gigabytes of memory. A place of 200,000 instances with changes on both sides needed 9 GB and a minute.
+- Pulling and pushing a big place no longer takes gigabytes of memory. A place of 200,000 instances with changes on both sides needed 9 GB and a minute, and Live Sync 6 GB. Both now stay under 1.5 GB, and Studio no longer grows by gigabytes instead.
 - Studio never takes the focus while it opens in the background, and neither do the windows of players added to a running test.
 - Edits from several sessions at the same time are all kept.
 - `rbx test --push` no longer opens several clients because an earlier session had them, and Play started right after a stop no longer fails with a timeout in large games.
