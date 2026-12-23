@@ -342,7 +342,6 @@ impl Fixture {
             runtime_id: "push-fixture".into(),
             change_seq: 0,
             tracking_guard_id: None,
-            runtime_bootstrap_safe: true,
             service_generations: BTreeMap::new(),
         };
         self.push_with(
@@ -624,7 +623,36 @@ fn committed_deferred_failures_survive_full_push_readback_without_masking_other_
                     .is_file()
             );
         } else {
-            assert!(result.is_err(), "accepted {mutation}");
+            let named = match mutation {
+                "unreported" => "ReplicatedStorage.Part0.Anchored (Studio holds false)",
+                _ => "ReplicatedStorage.Part0.Transparency (Studio holds 0.0)",
+            };
+            let result = result?;
+            let names = result["unsupportedProperties"].as_array().unwrap();
+            assert_eq!(names.len(), 2, "{mutation}: {names:?}");
+            assert_eq!(names[0], named, "{mutation}");
+            let kept = KnownUnkept::read(unkept_path(
+                root,
+                &PairIdentity::from_context(&fixture.context, fixture.bridge.as_ref().unwrap())?
+                    .pair_key(),
+            ))?;
+            let actual = encode_settings_bytecode(&observed)?;
+            let read = |bytes: &[u8]| Ok(bytes.to_vec());
+            let stood_in = |files: &[u8], studio: &[u8]| {
+                let mut kept = kept.clone();
+                kept.stand_in(&store, || read(files), || read(studio))
+            };
+            let given = decode_settings_bytecode(&stood_in(&bytes, &actual)?.unwrap())?;
+            let mut wanted = observed.clone();
+            let (field, _) = names[0].as_str().unwrap().split_once(" (").unwrap();
+            let field = field.rsplit('.').next().unwrap();
+            wanted.instances[2].properties[field] = desired.instances[2].properties[field].clone();
+            assert_eq!(
+                given.instances[2].properties,
+                wanted.instances[2].properties
+            );
+            assert!(stood_in(&actual, &actual)?.is_none(), "the files changed");
+            assert!(stood_in(&bytes, &bytes)?.is_none(), "Studio changed");
         }
         assert_eq!(
             fs::read(root.join(&store))?,
@@ -761,10 +789,13 @@ fn reconcile_keeps_pending_deferred_fields_and_retries_against_the_actual_baseli
             actual.instances[2]
                 .properties
                 .insert("Anchored".into(), json!(!unreported));
-            let actual = snapshot(&actual)?;
+            let mut settled = actual.clone();
+            settled.instances[2]
+                .properties
+                .insert("Anchored".into(), json!(true));
+            let (actual, settled) = (snapshot(&actual)?, snapshot(&settled)?);
             replace_capture(snapshot(&before)?);
-            let captured = actual.clone();
-            CAPTURES.with(|slot| slot.borrow_mut().push_back(Box::new(move |_| Ok(captured))));
+            CAPTURES.with(|slot| slot.borrow_mut().push_back(Box::new(move |_| Ok(actual))));
             let bridge = fixture.bridge.as_ref().unwrap();
             let coordinator = Coordinator::default();
             let mut setup = coordinator.prepare(
@@ -801,11 +832,14 @@ fn reconcile_keeps_pending_deferred_fields_and_retries_against_the_actual_baseli
                 Ok(StagedPushResult { generated: ProjectSnapshot::default(), summary: committed })
             })));
             let result = coordinator.reconcile_with_gate_held(&fixture.context, bridge, &mut setup);
-            if unreported {
-                assert!(result.is_err(), "unreported loss was hidden");
-                continue;
-            }
             result.with_context(|| format!("pending reconcile remote_edit={remote_edit}"))?;
+            let named = setup.unkept.as_deref().unwrap_or_default();
+            assert_eq!(
+                named.contains("Anchored (Studio holds false)"),
+                unreported,
+                "{named}"
+            );
+            assert!(!named.contains("Transparency"), "{named}");
             assert!(setup.error.as_ref().is_some_and(|message| message.contains("pending") && message.contains("Retry")));
             assert!(setup.unsynced_paths.contains(&store));
             let files = decode_settings_bytecode(&fs::read(root.join(&store))?)?;
@@ -816,7 +850,7 @@ fn reconcile_keeps_pending_deferred_fields_and_retries_against_the_actual_baseli
             assert!(!record.resolution_required && !setup.resolution_required);
             let saved = record.baseline.unwrap().load(root, &setup.key)?;
             assert!(
-                snapshot_path_differences(&saved, &actual, &HashSet::from([store.clone()]))?
+                snapshot_path_differences(&saved, &settled, &HashSet::from([store.clone()]))?
                     .is_empty()
             );
             let undo = root.join(".renium/editor-history/sync");
@@ -2941,7 +2975,6 @@ fn try_zero_capture_bulk_restore_handles_terrain_fallback_without_retry_and_comm
         runtime_id: runtime.clone(),
         change_seq: 0,
         tracking_guard_id: None,
-        runtime_bootstrap_safe: true,
         service_generations: BTreeMap::new(),
     };
     let mut push_args = fixture.push_args();

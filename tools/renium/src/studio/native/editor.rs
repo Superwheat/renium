@@ -6565,6 +6565,10 @@ fn verify_native_property_rows(
         .map(|row| native_roots.verified_fields(row))
         .sum::<u64>();
     let mut mismatches = Vec::new();
+    let refused = summary.get("protectedWrites").and_then(Value::as_array);
+    let not_kept = (refused.into_iter().flatten())
+        .filter(|write| write.get("notKept").is_some())
+        .collect::<Vec<_>>();
     // Credit the native setter's exact readback once. Ask the plugin to read
     // the remaining fields, including native setters that were already equal
     // and therefore needed no native invocation.
@@ -6573,6 +6577,17 @@ fn verify_native_property_rows(
         .cloned()
         .map(|mut row| {
             native_roots.remove_verified_properties(&mut row);
+            for write in &not_kept {
+                let ordinals = write.get("pathOrdinals").cloned().unwrap_or(json!([]));
+                if write["pathSegments"] == json!(row.path_segments)
+                    && ordinals == json!(row.path_ordinals)
+                    && let Some(name) = write["name"].as_str()
+                {
+                    row.properties.remove(name);
+                    row.attributes.remove(name);
+                    row.deleted_attributes.retain(|deleted| deleted != name);
+                }
+            }
             row
         })
         .filter(|row| {

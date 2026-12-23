@@ -1446,29 +1446,15 @@ pub(super) fn try_zero_capture_bulk_restore(
                 None,
                 true,
             )?;
-            let mut prepared_verification = HashMap::new();
-            let (mismatches, details) = verify::verify_committed_push_readback(
-                &before_snapshot,
-                &current,
+            let unkept = unkept::verified_push(
+                active_context,
+                zctx.bridge,
+                (&before_snapshot, &current),
                 &mut readback,
                 &verification_paths,
-                &mut prepared_verification,
-                verify::Verification::of(
-                    false,
-                    &pending_fields,
-                    &verify::NewInstanceValues::of(
-                        zctx.bridge,
-                        active_context.runtime_id.as_deref(),
-                    ),
-                ),
+                &pending_fields,
             )?;
-            if !mismatches.is_empty() {
-                return Err(retention_failure(
-                    "pushed project changes",
-                    &mismatches,
-                    details.as_deref(),
-                ));
-            }
+            unkept::settle(active_context, zctx.bridge, &mut pushed.summary, unkept)?;
         }
         if has_pending_or_unsupported {
             pushed.summary.insert("verified".into(), Value::Bool(false));
@@ -2562,6 +2548,9 @@ pub(crate) fn push_project(
             &mut studio,
         )?;
     }
+    let held = initial_state["pushProofMatches"] == true;
+    let sends_all = !keeps_studio_changes || held;
+    unkept::stand_in_for_push(context, bridge, sends_all, &project, &mut studio)?;
     log_reconcile_timing("full push capture", phase);
     let phase = Instant::now();
     let mut prepared_settings = HashMap::new();
@@ -2633,6 +2622,7 @@ pub(crate) fn push_project(
         phase,
     );
     log_full_push_differences(&differences);
+    super::open_place::learn_studio(context, bridge, &studio, &differences)?;
     if keeps_studio_changes
         && !differences.is_empty()
         && let Some(edits) = super::file_edits::edits_over_studio(
@@ -3289,26 +3279,22 @@ pub(crate) fn push_project(
         verified.desired = None;
         generated.is_some() && generated == now
     });
-    let (mismatches, details) = verify::verify_committed_push_readback(
-        &studio,
-        &current,
-        &mut readback,
-        &verification_paths,
-        &mut prepared_verification,
-        verify::Verification::of(
-            settle_verified_capture,
-            &pending_fields,
-            &verify::NewInstanceValues::of(bridge, context.runtime_id.as_deref()),
-        ),
-    )?;
+    let values = verify::NewInstanceValues::of(bridge, context.runtime_id.as_deref());
+    let policy = verify::Verification::of(settle_verified_capture, &pending_fields, &values);
+    let sides = (&studio, &current);
+    let known = (pending_fields.as_slice(), &values);
+    let unkept = unkept::verified(sides, &mut readback, known, |readback| {
+        verify::verify_committed_push_readback(
+            &studio,
+            &current,
+            readback,
+            &verification_paths,
+            &mut prepared_verification,
+            policy,
+        )
+    })?;
+    unkept::settle(context, bridge, &mut pushed.summary, unkept)?;
     log_reconcile_timing("full push verification", phase);
-    if !mismatches.is_empty() {
-        return Err(retention_failure(
-            "pushed project changes",
-            &mismatches,
-            details.as_deref(),
-        ));
-    }
     if !pending_fields.is_empty() {
         // Keep desired pending values in the files for the retry. Publishing the
         // actual readback would erase them; caching equality would hide them.
@@ -5185,7 +5171,6 @@ mod stores_read_tests {
             runtime_id: "rt-terrain".into(),
             change_seq: 0,
             tracking_guard_id: None,
-            runtime_bootstrap_safe: true,
             service_generations: BTreeMap::new(),
         };
         let push_args = PushEditorChangesArgs::new(

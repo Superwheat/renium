@@ -202,8 +202,12 @@ fn load_record_drops_a_baseline_whose_packs_are_missing() -> Result<()> {
     let intact = load_record(&context, "pair")?.unwrap();
     assert!(intact.baseline.is_some());
     assert!(intact.studio_checkpoint.is_some());
-    let recorded = || recorded_store(&pull_state_path(&root, "pair"), Path::new("src/A.luau"));
-    assert_eq!(recorded(), Some(b"return 1".to_vec()));
+    let recorded = || {
+        let path = PathBuf::from("src/A.luau");
+        recorded_files(&pull_state_path(&root, "pair"), std::slice::from_ref(&path))
+            .and_then(|mut files| files.entries.remove(&path))
+    };
+    assert!(recorded() == Some(SnapshotEntry::File(b"return 1".to_vec())));
     let packs = root.join(".renium/reconcile/pair/packs");
     for entry in fs::read_dir(&packs)? {
         fs::remove_file(entry?.path())?;
@@ -5516,10 +5520,18 @@ fn in_place_edits_preserve_observed_paths_through_reordered_duplicate_ancestors(
             node("b", "Lampost", "Model", Some(0)),
             node("light-a", "Light", "Model", Some(1)),
             node("light-b", "Light", "Model", Some(2)),
-            node("we", "we", "Part", Some(3)),
+            node("we", "we", "Shirt", Some(3)),
         ],
     };
     let mut observed = desired.clone();
+    // Studio states an empty address under its other name. A reset of that
+    // one after the write would empty the first again.
+    observed.instances[5]
+        .properties
+        .insert("ShirtTemplateContent".into(), json!(""));
+    desired.instances[5]
+        .properties
+        .insert("ShirtTemplate".into(), json!("rbxassetid://1"));
     observed.instances.swap(1, 2);
     observed.instances[3].parent_index = Some(2);
     observed.instances[4].parent_index = Some(1);
@@ -5535,6 +5547,7 @@ fn in_place_edits_preserve_observed_paths_through_reordered_duplicate_ancestors(
     )
     .unwrap();
     assert_eq!(plan.target_settings_ids, ["we"]);
+    assert!((plan.property_removals.iter()).all(|row| row.reset_properties.is_empty()));
     let key = |id: &str| ("Workspace".to_string(), id.to_string());
     assert!(plan.in_place_instances.contains(&key("we")));
     assert_eq!(plan.previous_paths[&key("we")].path_ordinals, [1, 2, 1, 1]);
@@ -5942,70 +5955,6 @@ fn a_first_pairing_keeps_the_ids_of_references_into_other_services() {
     assert!(conflicts.open().is_empty(), "{:?}", conflicts.open());
     assert_eq!(studio.instances[1].settings_id, "fresh");
     assert_eq!(*held_reference(&studio), outside_reference_to_id_2());
-}
-
-#[test]
-fn unchanged_local_file_bootstraps_a_replacement_runtime() {
-    let digest = "same-digest";
-
-    assert!(should_bootstrap_studio_from_editor(
-        PairMode::Reconcile,
-        Some("old-runtime"),
-        Some("new-runtime"),
-        Some(digest),
-        Some(digest),
-    ));
-    assert!(!should_bootstrap_studio_from_editor(
-        PairMode::Verify,
-        Some("old-runtime"),
-        Some("new-runtime"),
-        Some(digest),
-        Some(digest),
-    ));
-}
-
-#[test]
-fn changed_or_unknown_local_file_uses_normal_reconciliation() {
-    assert!(!should_bootstrap_studio_from_editor(
-        PairMode::Reconcile,
-        Some("old-runtime"),
-        Some("new-runtime"),
-        Some("previous-digest"),
-        Some("changed-digest"),
-    ));
-    assert!(!should_bootstrap_studio_from_editor(
-        PairMode::Reconcile,
-        None,
-        Some("new-runtime"),
-        Some("digest"),
-        Some("digest"),
-    ));
-    assert!(!should_bootstrap_studio_from_editor(
-        PairMode::Reconcile,
-        Some("old-runtime"),
-        Some("new-runtime"),
-        None,
-        Some("digest"),
-    ));
-}
-
-#[test]
-fn runtime_bootstrap_requires_tracking_without_fresh_edits() {
-    assert!(studio_runtime_bootstrap_safe(&json!({
-        "tracking": true,
-        "dirtyServices": ["ReplicatedStorage"],
-        "restoredPendingServices": ["ReplicatedStorage"],
-    })));
-    assert!(!studio_runtime_bootstrap_safe(&json!({
-        "tracking": false,
-        "dirtyServices": [],
-        "restoredPendingServices": [],
-    })));
-    assert!(!studio_runtime_bootstrap_safe(&json!({
-        "tracking": true,
-        "dirtyServices": ["ReplicatedStorage", "StarterGui"],
-        "restoredPendingServices": ["ReplicatedStorage"],
-    })));
 }
 
 #[test]

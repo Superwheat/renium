@@ -266,33 +266,6 @@ pub(crate) fn place_state_path(root: &Path, place: &Path) -> Result<PathBuf> {
     ))
 }
 
-pub(crate) fn remember_place(
-    root: &Path,
-    place: &Path,
-    replaced: bool,
-    scopes: &[PathBuf],
-    files: &BTreeMap<PathBuf, PublishEntryState>,
-) -> Result<()> {
-    let path = place_state_path(root, place)?;
-    let Some(first) = SyncedFiles::read(path.clone())? else {
-        if replaced {
-            return Ok(());
-        }
-        return SyncedFiles {
-            path,
-            ..Default::default()
-        }
-        .remember(scopes, &[], files);
-    };
-    let guard = first.guard();
-    let changed = files
-        .iter()
-        .filter(|(path, state)| !guard.synced(path, Some(state)))
-        .map(|(path, _)| path.clone())
-        .collect::<Vec<_>>();
-    first.remember(scopes, &changed, files)
-}
-
 /// Remembers what importing `place` left in the files, for `import_guard`
 /// and for a Studio that opens the place.
 pub(crate) fn remember_import(
@@ -301,7 +274,7 @@ pub(crate) fn remember_import(
     scopes: &[PathBuf],
     files: &BTreeMap<PathBuf, PublishEntryState>,
 ) -> Result<()> {
-    remember_place(root, place, false, scopes, files)?;
+    super::open_place::remember_place(root, place, scopes, files)?;
     let path = pull_state_path(root, "import");
     let state = SyncedFiles::read(path.clone())?.unwrap_or(SyncedFiles {
         path,
@@ -335,44 +308,23 @@ pub(crate) fn import_guard(root: &Path) -> Result<PullGuard> {
 }
 
 pub(crate) fn synced_files(context: &BoundContext, bridge: &BridgeServer) -> Result<SyncedFiles> {
-    let key = PairIdentity::from_context(context, bridge)?.pair_key();
-    let root = Path::new(&context.root);
-    if let Some(files) = saved_synced_files(root, &key)? {
-        return Ok(files);
-    }
-    let hashes =
-        if let Some(baseline) = load_record(context, &key)?.and_then(|record| record.baseline) {
-            Arc::new(baseline.file_digests(|_| true).collect())
-        } else {
-            context
-                .runtime_id
-                .as_deref()
-                .and_then(|runtime| local_place_path_for_runtime(bridge, runtime))
-                .and_then(|place| place_state_path(root, &place).ok())
-                .map(SyncedFiles::read)
-                .transpose()?
-                .flatten()
-                .map(|place| place.hashes)
-                .unwrap_or_default()
-        };
-    Ok(SyncedFiles {
-        path: pull_state_path(root, &key),
-        hashes,
-    })
+    let identity = PairIdentity::from_context(context, bridge)?;
+    let last = super::open_place::follow_place(context, bridge, &identity)?;
+    Ok(last.unwrap_or_else(|| SyncedFiles {
+        path: pull_state_path(Path::new(&context.root), &identity.pair_key()),
+        ..Default::default()
+    }))
 }
 
-pub(crate) fn recorded_store(state: &Path, store: &Path) -> Option<Vec<u8>> {
+/// What the copy of the last Live Sync holds at `paths`.
+pub(crate) fn recorded_files(state: &Path, paths: &[PathBuf]) -> Option<ProjectSnapshot> {
     let key = state.file_name()?.to_str()?.strip_suffix(".pull.rmp")?;
     let record = fs::read(state.with_file_name(format!("{key}.rmp"))).ok()?;
-    let mut held = rmp_serde::from_slice::<PairRecord>(&record)
+    rmp_serde::from_slice::<PairRecord>(&record)
         .ok()?
         .baseline?
-        .load_scopes(state.ancestors().nth(3)?, key, &[store.to_path_buf()])
-        .ok()?;
-    match held.entries.remove(store)? {
-        SnapshotEntry::File(bytes) => Some(bytes),
-        _ => None,
-    }
+        .load_scopes(state.ancestors().nth(3)?, key, paths)
+        .ok()
 }
 
 pub(super) fn remember_pushed(
@@ -391,10 +343,11 @@ pub(super) fn remember_sent(
     unsent: &[PathBuf],
     project: &ProjectSnapshot,
 ) -> Result<()> {
-    let synced = synced_files(context, bridge)?;
-    let hashes = project
-        .entries
-        .par_iter()
+    synced_files(context, bridge)?.advance(paths, unsent, file_digests(project).into_iter())
+}
+
+pub(super) fn file_digests(project: &ProjectSnapshot) -> Vec<(PathBuf, String)> {
+    (project.entries.par_iter())
         .filter_map(|(path, entry)| match entry {
             SnapshotEntry::File(bytes) => {
                 Some((path.clone(), crate::system::files::sha256_hex(bytes)))
@@ -402,8 +355,7 @@ pub(super) fn remember_sent(
             SnapshotEntry::Symlink { .. } => Some((path.clone(), "link".into())),
             SnapshotEntry::Directory => None,
         })
-        .collect::<Vec<_>>();
-    synced.advance(paths, unsent, hashes.into_iter())
+        .collect()
 }
 
 /// Takes the runtime's baseline when it still applies to a push of `input`.
@@ -2189,8 +2141,6 @@ pub(crate) struct SnapshotSides<'a> {
 impl PairRecord {
     pub(crate) fn note_setup(&mut self, setup: &PairSetup) {
         self.last_runtime_id.clone_from(&setup.runtime_id);
-        self.local_file_stamp.clone_from(&setup.local_file_stamp);
-        self.local_file_digest.clone_from(&setup.local_file_digest);
     }
 }
 

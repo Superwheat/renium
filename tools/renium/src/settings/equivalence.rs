@@ -9991,8 +9991,13 @@ pub(crate) struct SavedFieldDifference {
 }
 
 impl SavedFieldDifference {
-    pub(crate) fn label(&self) -> String {
-        format!("{}.{}", self.class_name, self.property)
+    /// The field as a write of a push that Studio did not take.
+    pub(crate) fn not_taken(&self, reason: &str) -> Value {
+        serde_json::json!({
+            "pathSegments": self.path_segments, "pathOrdinals": self.path_ordinals,
+            "className": self.class_name, "name": self.property, "value": self.value,
+            "notKept": reason,
+        })
     }
 }
 

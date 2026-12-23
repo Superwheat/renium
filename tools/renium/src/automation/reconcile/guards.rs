@@ -41,25 +41,8 @@ pub(crate) fn studio_change_guard_from_state(
             .as_u64()
             .context("Studio change state did not include its sequence")?,
         tracking_guard_id: None,
-        runtime_bootstrap_safe: studio_runtime_bootstrap_safe(state),
         service_generations,
     })
-}
-
-pub(crate) fn studio_runtime_bootstrap_safe(state: &Value) -> bool {
-    let restored_pending_services = state["restoredPendingServices"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect::<HashSet<_>>();
-    let has_fresh_changes = state["dirtyServices"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .any(|service| !restored_pending_services.contains(service));
-    state["tracking"].as_bool() == Some(true) && !has_fresh_changes
 }
 
 pub(crate) fn read_studio_change_state(
@@ -356,7 +339,6 @@ pub(crate) fn current_studio_change_guard_verifying_continuing(
     )?;
     let mut release = StudioTrackingGuardRelease::new(bridge, runtime_id, Some(guard_id.clone()));
     ensure_plugin_api_ok(&state)?;
-    let tracking_started = state["trackingStarted"].as_bool() != Some(false);
     arm_native(&state)?;
     log_global(
         5,
@@ -400,10 +382,6 @@ pub(crate) fn current_studio_change_guard_verifying_continuing(
     }
     let mut guard = studio_change_guard_from_state(context, &state)?;
     guard.tracking_guard_id = Some(guard_id);
-    if tracking_started || state["trackingStarted"].as_bool() != Some(false) {
-        // Older plugins do not distinguish pre-existing tracking from startup.
-        guard.runtime_bootstrap_safe = false;
-    }
     release.guard_id = None;
     Ok((guard, state))
 }
@@ -591,7 +569,7 @@ pub(crate) fn capture_studio_project_for_comparison(
     context: &BoundContext,
     bridge: &BridgeServer,
 ) -> Result<(ExportProjectStage, ProjectSnapshot)> {
-    retry_transient_studio_capture(|| {
+    retry_where_studio_changed(|| {
         let services = sync_services();
         let mut stage = project_comparison_stage(context, &services)?;
         stage.capture_publish_baseline(Path::new(&context.root))?;
@@ -599,16 +577,16 @@ pub(crate) fn capture_studio_project_for_comparison(
     })
 }
 
-pub(crate) fn retry_transient_studio_capture<T>(
-    mut capture: impl FnMut() -> Result<T>,
-) -> Result<T> {
-    match capture() {
+/// Does `work` again, from what Studio holds by then, where Studio changed
+/// while it was done.
+pub(crate) fn retry_where_studio_changed<T>(mut work: impl FnMut() -> Result<T>) -> Result<T> {
+    match work() {
         Err(error) if is_transient_studio_capture_change(&error) => {
             log_global(
                 5,
-                format_args!("[renium] Studio changed during comparison capture; retrying once"),
+                format_args!("[renium] Studio changed meanwhile; going once more: {error:#}"),
             );
-            capture()
+            work()
         }
         result => result,
     }

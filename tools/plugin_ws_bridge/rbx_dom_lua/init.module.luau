@@ -6,13 +6,19 @@ local referencePropertiesByClass = {}
 local objectContentPropertiesByClass = {}
 local writablePropertiesByClass = {}
 local contentPropertyAliasesByClass = {}
+-- Pairs of names the database does not know.
+local UNKNOWN_CONTENT_ALIASES = {
+	Pants = { pantstemplate = "PantsTemplateContent" },
+	Shirt = { shirttemplate = "ShirtTemplateContent" },
+	ShirtGraphic = { graphic = "TextureContent" },
+}
 
 local function getContentPropertyAliases(className)
 	local cached = contentPropertyAliasesByClass[className]
 	if cached ~= nil then
 		return cached
 	end
-	local aliases, seen = {}, {}
+	local aliases, seen = table.clone(UNKNOWN_CONTENT_ALIASES[className] or {}), {}
 	local currentClassName = className
 	repeat
 		local currentClass = database.Classes[currentClassName]

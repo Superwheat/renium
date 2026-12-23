@@ -674,6 +674,11 @@ impl EditorChangeSet {
                 !change.properties.contains_key(**name)
                     && !matches!(**name, "Name" | "Parent" | "Source")
                     && !super::review::is_engine_managed_editor_property(class, name, database)
+                    && !crate::rbx::encode::states_other_content_uri(
+                        class,
+                        name,
+                        &change.properties,
+                    )
             };
             let gone = properties
                 .iter()

@@ -894,6 +894,11 @@ pub(crate) fn append_aligned_settings_push_plan(
                                         &instance.class_name, name, database,
                                     )
                                     && !instance.properties.contains_key(*name)
+                                    && !crate::rbx::encode::states_other_content_uri(
+                                        &instance.class_name,
+                                        name,
+                                        &instance.properties,
+                                    )
                                     // A store written with the legacy spelling
                                     // still states the script's enabled flag.
                                     && !(name.as_str() == "Enabled"

@@ -2151,6 +2151,10 @@ local function writePropertyForSync(
 	end
 	if not okRead or not propertyValuesEqual(instance, propertyName, current, value) then
 		cancelExpectedEvent(ctx, token)
+		if ctx ~= nil and okRead then
+			-- The write may have changed the value even so, and that is not an edit.
+			ctx.expectPropertyEvent(instance, propertyName, current)
+		end
 		if okBefore and okRead and propertyValuesEqual(instance, propertyName, current, before) then
 			local joint = jointHoldingPart(instance)
 			if joint ~= nil then
@@ -2193,6 +2197,9 @@ local function setAttributeForSync(
 	markLiveMutation(ctx, instance)
 	if not exactValuesEqual(instance:GetAttribute(attributeName), value) then
 		cancelExpectedEvent(ctx, token)
+		if ctx ~= nil then
+			ctx.expectAttributeEvent(instance, attributeName, instance:GetAttribute(attributeName))
+		end
 		return false, `Roblox did not retain attribute {attributeName}`
 	end
 	return true, result
@@ -3173,17 +3180,32 @@ local function errorContains(err, phrases)
 	return false
 end
 
-local PROTECTED_PROPERTY_WRITE_ERRORS = {
-	"read only",
-	"lacking capability",
-	"not accessible",
-	"not a valid member",
+local PROTECTED_WRITE_ERRORS = {
+	property = {
+		"read only",
+		"lacking capability",
+		"not accessible",
+		"not a valid member",
+	},
+	attribute = {
+		"corescript permission required",
+		"read only",
+	},
 }
 
-local PROTECTED_ATTRIBUTE_WRITE_ERRORS = {
-	"corescript permission required",
-	"read only",
-}
+-- A value Studio keeps another one for does not end the push, which names it
+-- as `notKept`; neither does one a script cannot set.
+local function recordRefusedWrite(stats, change, kind, name, value, detail, message)
+	local kept = string.find(tostring(detail), "did not retain", 1, true) == nil
+	if kept and not errorContains(detail, PROTECTED_WRITE_ERRORS[kind]) then
+		error(message)
+	end
+	recordProtectedWrite(stats, change, kind, name, value, value == nil)
+	if not kept then
+		stats.protectedWrites[#stats.protectedWrites].notKept = message
+	end
+	stats.noops += 1
+end
 
 -- The names in the order they are written. A read-back passes
 -- `forVerification` to also get the names a write leaves to the engine.
@@ -3301,7 +3323,7 @@ local function queueNativeRootWrite(instance, propertyName, rawValue, change, ct
 		if not isTerrain and propertyName ~= "Scale" then
 			local okWrite, err = writeDecodedProperty(instance, propertyName, value, ctx, stats, false)
 			if okWrite then return end
-			if not errorContains(err, PROTECTED_PROPERTY_WRITE_ERRORS) then
+			if not errorContains(err, PROTECTED_WRITE_ERRORS.property) then
 				error(`Failed to write {propertyName} on {instance:GetFullName()}: {err}`)
 			end
 		end
@@ -3430,12 +3452,8 @@ local function applyChangedProperty(instance, propertyName, rawValue, change, ct
 	if okWrite then
 		return
 	end
-	if errorContains(err, PROTECTED_PROPERTY_WRITE_ERRORS) then
-		recordProtectedWrite(stats, change, "property", propertyName, rawValue)
-		stats.noops += 1
-		return
-	end
-	error(`Failed to write {propertyName} on {instance:GetFullName()}: {err}`)
+	recordRefusedWrite(stats, change, "property", propertyName, rawValue, err,
+		`Failed to write {propertyName} on {instance:GetFullName()}: {err}`)
 end
 
 local function resetProperty(instance, propertyName, change, ctx, stats, unreadableNames)
@@ -3477,7 +3495,9 @@ local function resetProperty(instance, propertyName, change, ctx, stats, unreada
 	end
 	local okWrite, err = writePropertyForSync(instance, propertyName, defaultValue, ctx)
 	if not okWrite then
-		error(`Failed to reset {propertyName} on {instance:GetFullName()}: {err}`)
+		recordRefusedWrite(stats, change, "property", propertyName, ctx.serializeValue(defaultValue), err,
+			`Failed to reset {propertyName} on {instance:GetFullName()}: {err}`)
+		return
 	end
 	stats.propertyUpdated += 1
 end
@@ -3492,12 +3512,8 @@ local function deleteAttribute(instance, attributeName, change, ctx, stats)
 		stats.attributeUpdated += 1
 		return
 	end
-	if errorContains(err, PROTECTED_ATTRIBUTE_WRITE_ERRORS) then
-		recordProtectedWrite(stats, change, "attribute", attributeName, nil, true)
-		stats.noops += 1
-		return
-	end
-	error(`Failed to delete attribute {attributeName} on {instance:GetFullName()}: {err}`)
+	recordRefusedWrite(stats, change, "attribute", attributeName, nil, err,
+		`Failed to delete attribute {attributeName} on {instance:GetFullName()}: {err}`)
 end
 
 local function applyChangedAttribute(instance, attributeName, rawValue, change, ctx, stats)
@@ -3518,12 +3534,8 @@ local function applyChangedAttribute(instance, attributeName, rawValue, change, 
 		stats.attributeUpdated += 1
 		return
 	end
-	if errorContains(err, PROTECTED_ATTRIBUTE_WRITE_ERRORS) then
-		recordProtectedWrite(stats, change, "attribute", attributeName, rawValue)
-		stats.noops += 1
-		return
-	end
-	error(`Failed to write attribute {attributeName} on {instance:GetFullName()}: {err}`)
+	recordRefusedWrite(stats, change, "attribute", attributeName, rawValue, err,
+		`Failed to write attribute {attributeName} on {instance:GetFullName()}: {err}`)
 end
 
 local function recordVerifyMismatch(stats, change, name: string, detail: string)
@@ -4354,7 +4366,10 @@ local function mutationNeedsStructuralSnapshot(params: { [string]: any }, ctx: {
 	return false
 end
 
-local function captureSnapshotRoots(groups: { any }): ({ [string]: Instance }, { Instance }, { Instance }, number)
+local function captureSnapshotRoots(
+	groups: { any },
+	ctx: { [string]: any }
+): ({ [string]: Instance }, { Instance }, { Instance }, number)
 	local budget = BridgeParallel.newWorkBudget()
 	local pathSnapshot = BridgeIdentity.newPathSnapshot()
 	local function yieldForBudget()
@@ -4379,7 +4394,10 @@ local function captureSnapshotRoots(groups: { any }): ({ [string]: Instance }, {
 				end
 				for _, instance in ipairs(instances) do
 					yieldForBudget()
-					instanceCount += 1
+					-- The serializer leaves what the engine makes for itself out.
+					if includeManagedInstance(ctx, group.serviceName, instance) then
+						instanceCount += 1
+					end
 					if not instance.Archivable then
 						nonArchivable[#nonArchivable + 1] = instance
 					end
@@ -4627,7 +4645,7 @@ function TransactionState.captureSnapshot(serviceNames: { string }, params: { [s
 		fingerprintsByService, generationsByService =
 			TransactionState.captureServiceStates(serviceNames, groups, ctx)
 	end
-	local originalByPath, originalRoots, nonArchivable, instanceCount = captureSnapshotRoots(groups)
+	local originalByPath, originalRoots, nonArchivable, instanceCount = captureSnapshotRoots(groups, ctx)
 	local payload = serializeMutationSnapshot(roots, nonArchivable, ctx)
 	local changedService = TransactionState.changedService(
 		fingerprintsByService,
@@ -11944,6 +11962,19 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				snapshot[key] = value
 			end
 
+			local function noteNotKept(col: any, instance: Instance, desired: any)
+				local message = `Studio did not retain {col.kind} {col.propName} on {instance:GetFullName()}`
+				if col.kind ~= "property" and col.kind ~= "attribute" then
+					error(message)
+				end
+				local pathSegments, pathOrdinals = BridgeIdentity.getRefPathParts(instance)
+				local change = {
+					service = serviceName, pathSegments = pathSegments, pathOrdinals = pathOrdinals,
+					className = instance.ClassName,
+				}
+				recordRefusedWrite(stats, change, col.kind, col.propName, ctx.serializeValue(desired), message, message)
+			end
+
 			local function applyColumn(col: any, first: number, last: number)
 				local colKind, propName, encoding = col.kind, col.propName, col.encoding
 				local rowsBuf, desiredValues, skipIdx = col.rowsBuf, col.desired, col.skipIdx
@@ -12092,7 +12123,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 						stats.exactRetained = false
 						verified += 1
 					else
-						error(`Studio did not retain {colKind} {propName} on {instance:GetFullName()}`)
+						noteNotKept(col, instance, desired)
 					end
 				end
 				if isCFrame and updated > 0 then
@@ -12120,7 +12151,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 						if cframesClose(instance[propName], desiredValues[idx]) then
 							verified += 1
 						else
-							error(`Studio did not retain {propName} on {instance:GetFullName()}`)
+							noteNotKept(col, instance, desiredValues[idx])
 						end
 					end
 				end

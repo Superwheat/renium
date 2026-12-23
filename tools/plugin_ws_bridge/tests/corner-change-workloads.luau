@@ -107,6 +107,7 @@ local valueSibling = instance("StringValue", "ValueDuplicate", left)
 local mesh = instance("MeshPart", "Mesh", storage)
 local camera = instance("Camera", "Camera", storage)
 local beam = instance("Beam", "Beam", storage)
+local shirt = instance("Shirt", "Shirt", storage)
 local texture = instance("Texture", "Texture", storage)
 local gui = instance("ScreenGui", "Gui", storage)
 gui.ScreenInsets = roblox.Enum.ScreenInsets.CoreUISafeInsets
@@ -118,6 +119,7 @@ local terrain = setmetatable(instance("Terrain", "Terrain", storage), { __index 
 	return nil
 end })
 beam.TextureContent = content("")
+shirt.ShirtTemplateContent = content("")
 mesh.MeshContent = content("")
 camera.FieldOfView = 70
 camera.MaxAxisFieldOfView = 70
@@ -321,7 +323,7 @@ lighting.Changed:Fire("ClockTime")
 generation += 1
 assert(tracker.serviceGeneration("ReplicatedStorage") == generation, "an outside change of Lighting's time must still count")
 tracker.drainChangeJournal("corner")
-for _, test in { { beam, "Texture", "TextureContent" }, { mesh, "MeshId", "MeshContent" } } do
+for _, test in { { beam, "Texture", "TextureContent" }, { mesh, "MeshId", "MeshContent" }, { shirt, "ShirtTemplate", "ShirtTemplateContent" } } do
 	local target, alias, canonical = table.unpack(test)
 	for index = 1, 100 do
 		local uri = if index % 3 == 0 then "" else `rbxassetid://{index}`
