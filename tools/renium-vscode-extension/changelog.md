@@ -26,7 +26,7 @@
 - `rbx dev set NAME... --shot` switches the device of a running Play session, with the open screen kept, and captures each one.
 - **Studio on Linux.** `rbx so`, `rbx ro` and every command that opens the place start Studio through Vinegar, and `rbx setup` installs the plugin there once Studio has run. `rbx gfx` and `rbx net` work too.
 - `rbx sc` works on Linux, and on a Mac without the Screen Recording permission: Studio itself takes the picture of the 3D view with the game's interface.
-- Edits can change a value from what it is: `Position.Y+=2`, `Position+=0,2,0`, `Size*=1.5` or `@Price*=2`, for one instance or every `--where` match.
+- Edits can change a value from what it is: `Position.Y+=2`, `Position+=0,2,0`, `Size*=1.5`, `@Price*=2` or `Tags+=Lava`, for one instance or every `--where` match.
 
 ### Improvements
 
@@ -50,9 +50,9 @@
 - A start names a loading picture that still covers the screen.
 - Values can be written the way Renium prints them: `-p Color=#ff8800`, `Size={.5,0},{.5,0}`, `Material=Grass`, `Font=Montserrat,Bold`, a bare asset ID, or a plain list for gradients. A refused value comes with an example that works.
 - Values also take Luau constructors, such as `Size=UDim2.fromScale(.5,.1)`. `-p @Price=250` sets an attribute beside properties, `-p Position.Y=9` one part of a value, and `Tags=A,B` two tags.
-- `rbx bs` and `rbx mv` take several targets in one call.
-- Unknown classes, fonts, properties and settings are refused with the nearest names.
-- Setting a picture, sound, mesh or animation ID checks it with Roblox first. The ID of a decal becomes that of its image, and one that doesn't exist or is of the wrong type is refused with what it really is.
+- `rbx bs` and `rbx mv` take several targets in one call, and `rbx bg Workspace.Door Size,Color` reads several properties. Answers number an instance that shares its name with others, so the path works in the next command.
+- Unknown classes, fonts, properties and settings are refused with the nearest names, and `--fields` lists the fields an answer has when it has none of yours.
+- Setting a picture, sound, mesh or animation ID checks it with Roblox first. The ID of a decal becomes that of its image, as does a shirt's or pants' while the place is open, and one that doesn't exist or is of the wrong type is refused with what it really is.
 - `rbx ai` takes store links, finds the type itself and names the price of an asset you haven't bought. What `rbx ai` and `rbx gm` insert is in the project files at once.
 - `rbx as --type` takes everyday words such as `sound`, `image` and `mesh`, and `rbx as --details` shows prices.
 - Every command that edits instances takes `SERVICE PATH` or `SERVICE.PATH`, also with dots or slashes in names. `rbx mv` and `rbx cp` reach other services, and `rbx tr NAME` and `rbx in NAME` need no service at all.
