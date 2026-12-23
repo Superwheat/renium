@@ -326,13 +326,15 @@ pub(super) struct SearchArgs {
         help = "Property filter NAME=VALUE, also Size.Y>50 (repeatable: all of them)",
         short,
         long = "property",
+        value_name = "NAME=VALUE",
         alias = "prop"
     )]
     pub(super) properties: Vec<String>,
     #[arg(
         help = "Attribute filter NAME=VALUE (repeatable: all of them)",
         short,
-        long = "attribute"
+        long = "attribute",
+        value_name = "NAME=VALUE"
     )]
     pub(super) attributes: Vec<String>,
     #[arg(
