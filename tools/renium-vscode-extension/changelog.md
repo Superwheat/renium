@@ -46,6 +46,8 @@
 - `-r DIR` means exactly that folder, never a project above it, and file arguments always start from the folder you type the command in.
 - At the root of a project with several places, commands that need one name them, and `rbx cfg --place` changes the settings of that place only.
 - Buttons on billboards and signs can be clicked by path. Every click moves the pointer there first, so hover effects play as for a player, and a refused click names what covers or disables the button.
+- `rbx inp` presses what a player would press: the text beside a button finds the button, and a slider drags by its knob. If a window is in the way, the error names the button that closes it.
+- `rbx inp key Slash text "hello" key Return` types into the Roblox chat box, and the reply says when a Roblox menu opened over the game.
 - `rbx inp` can press the keys Roblox uses itself (`1` to `0`, `Tab`, `Escape`, `F9`) and click hotbar slots.
 - Clicking a part, or a player with a ClickDetector, waits until the game sees the pointer there and reports whether the click arrived.
 - In a test with several clients, `--device` and `dev set` reach every client, and a client window that opens too small is enlarged once.
@@ -67,7 +69,7 @@
 - `rbx pl` keeps every local file you haven't pushed yet, also on the first pull. `rbx ps` leaves changes made in Studio alone.
 - `rbx build`, `bep` and publishing from files include scripts you just added and leave out scripts you deleted. New files used to be missing without a word until a sync had seen them.
 - `rbx rev --path FILE` puts a single script back as it was before a sync. It used to print it only.
-- Pushing a big place no longer takes gigabytes of memory. A place of 200,000 instances with changes on both sides needed 9 GB and a minute.
+- Pulling and pushing a big place no longer takes gigabytes of memory. A place of 200,000 instances with changes on both sides needed 9 GB and a minute.
 - Studio never takes the focus while it opens in the background, and neither do the windows of players added to a running test.
 - Script edits from several sessions at the same time are all kept.
 - `rbx pi` over an existing project stops and lists the files changed since the last import or sync instead of overwriting them.
@@ -81,6 +83,7 @@
 - A `place` or `--place` that doesn't exist is refused instead of falling back to the project's own place.
 - A push that waits for approval no longer reports success.
 - A push no longer fails when the files hold no StarterCharacterScripts, Terrain or chat configuration.
+- On a Mac with Studio 0.751, Live Sync sees terrain edits again.
 - `rbx inp dismiss` closes the Roblox menu. It used to hide it only, so the menu kept the keyboard.
 - Devices set for a test no longer stay on in the Edit window afterwards.
 - `rbx sc --preview-set Enabled=true` works on the screen itself.

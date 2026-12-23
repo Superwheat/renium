@@ -1,4 +1,5 @@
 use super::*;
+use crate::tests::support::settings_instance;
 
 fn text(text: &str) -> SnapshotEntry {
     SnapshotEntry::File(text.as_bytes().to_vec())
@@ -458,4 +459,93 @@ fn only_a_script_is_the_same_file_under_other_line_endings() {
     assert!(same("src", None, None));
     assert!(!same("src", Some(&folder), None));
     assert!(!same("src/A.luau", Some(&unix), Some(&folder)));
+}
+
+fn unread(document: &SettingsBytecode) -> Vec<&str> {
+    (document.instances.iter())
+        .filter(|instance| crate::settings::held::stands_unchanged(&instance.properties))
+        .map(|instance| instance.name.as_str())
+        .collect()
+}
+
+#[test]
+fn a_merge_reads_the_instances_that_differ_and_leaves_the_others() -> Result<()> {
+    let path = PathBuf::from("instances/Workspace.renium");
+    let part = |name: &str, clear: f64| {
+        let mut part = settings_instance(name, name, "Part", Some(0));
+        part.properties.insert("Transparency".into(), json!(clear));
+        part
+    };
+    let side = |ids: &str, parts: &[(&str, f64)]| {
+        let mut instances = vec![settings_instance("ws", "Workspace", "Workspace", None)];
+        instances.extend(parts.iter().map(|(name, clear)| part(name, *clear)));
+        for instance in &mut instances {
+            instance.settings_id.insert_str(0, ids);
+        }
+        ProjectSnapshot {
+            entries: BTreeMap::from([(path.clone(), reference_merge_store(instances))]),
+        }
+    };
+    let (merged, conflicts, changes) = merge_snapshots_with_changes(
+        Some(&side("", &[("A", 0.0), ("B", 0.0), ("C", 0.5), ("D", 0.5)])),
+        &side("", &[("A", 0.25), ("B", 0.0), ("C", 0.5), ("D", 0.5)]),
+        &side("debug:", &[("D", 0.5), ("C", 0.5), ("B", 0.75), ("A", 0.0)]),
+        ConflictPreference::None,
+        None,
+    )?;
+    assert!(conflicts.is_empty(), "{conflicts:?}");
+    let merged = settings_document(merged.entries.get(&path))?;
+    let mut held = (merged.instances[1..].iter())
+        .map(|part| (part.settings_id.as_str(), &part.properties["Transparency"]))
+        .collect::<Vec<_>>();
+    held.sort_by_key(|(id, _)| *id);
+    let (a, b, rest) = (json!(0.25), json!(0.75), json!(0.5));
+    assert_eq!(held, [("A", &a), ("B", &b), ("C", &rest), ("D", &rest)]);
+    assert_eq!(unread(&changes.aligned_studio[&path]), ["D", "C"]);
+    Ok(())
+}
+
+#[test]
+fn a_reference_cleared_in_an_instance_no_side_changed_is_pushed() -> Result<()> {
+    let instance = reference_merge_instance;
+    let (workspace, storage) = (
+        PathBuf::from("instances/Workspace.renium"),
+        PathBuf::from("instances/ReplicatedStorage.renium"),
+    );
+    let target = json!({
+        "_type": "Ref",
+        "settingsId": "target",
+        "pathSegments": ["Workspace", "Target"],
+        "pathOrdinals": [1, 1],
+    });
+    let side = |with_target: bool, other: Option<&Value>| {
+        let mut parts = vec![instance("ws", "Workspace", "Workspace", None, None)];
+        parts.extend(with_target.then(|| instance("target", "Target", "Folder", Some(0), None)));
+        let values = vec![
+            instance("rs", "ReplicatedStorage", "ReplicatedStorage", None, None),
+            instance("pointer", "Pointer", "ObjectValue", Some(0), Some(&target)),
+            instance("other", "Other", "NumberValue", Some(0), other),
+        ];
+        ProjectSnapshot {
+            entries: BTreeMap::from([
+                (workspace.clone(), reference_merge_store(parts)),
+                (storage.clone(), reference_merge_store(values)),
+            ]),
+        }
+    };
+    let (merged, _, changes) = merge_snapshots_with_changes(
+        Some(&side(true, Some(&json!(1)))),
+        &side(true, Some(&json!(2))),
+        &side(false, Some(&json!(1))),
+        ConflictPreference::Studio,
+        None,
+    )?;
+    let merged = settings_document(merged.entries.get(&storage))?;
+    assert_eq!(
+        merged.instances[1].properties["Value"],
+        json!({"_type": "Ref"})
+    );
+    let studio = &changes.aligned_studio[&storage];
+    assert_eq!(studio.instances[1].properties.get("Value"), Some(&target));
+    Ok(())
 }

@@ -1,3 +1,4 @@
+use super::unlike_rows::unlike_rows;
 use super::*;
 
 #[cfg(test)]
@@ -29,7 +30,7 @@ pub(crate) fn merge_snapshots_with_changes(
         baseline,
         editor,
         studio,
-        left_to_studio: None,
+        paired: None,
     };
     merge_snapshot_sides(&sides, decisions.into(), known_differences)
 }
@@ -222,13 +223,7 @@ fn merge_sides(
             .is_some_and(is_service_settings_file_name)
         {
             pass("store merge", || {
-                merge_settings_entry(
-                    &path,
-                    sides,
-                    base.is_none(),
-                    known_differences.is_some(),
-                    conflicts,
-                )
+                merge_settings_entry(&path, sides, base.is_none(), conflicts)
             })?
         } else {
             merge_entry(
@@ -1123,7 +1118,6 @@ pub(crate) fn merge_settings_entry(
     path: &Path,
     sides: &SnapshotSides<'_>,
     first_pairing: bool,
-    sides_known_different: bool,
     conflicts: &mut ConflictLog,
 ) -> Result<MergedEntry> {
     let base = sides
@@ -1155,16 +1149,26 @@ pub(crate) fn merge_settings_entry(
             editor_script_paths: None,
         });
     }
-    if !first_pairing
-        && let Some(entry) = try_one_sided_settings_merge(path, sides, sides_known_different)?
-    {
-        return Ok(entry);
-    }
-    let _whole = crate::app::profile::span("store merge: whole documents");
-    let mut editor_doc = pass("store merge: files decoded", || settings_document(editor))
-        .with_context(|| format!("Could not read the store {}", path.display()))?;
-    let mut studio_doc = pass("store merge: Studio decoded", || settings_document(studio))
-        .with_context(|| format!("Could not read Studio's copy of {}", path.display()))?;
+    let unlike = pass("store merge: instances that differ read", || {
+        if first_pairing {
+            Ok(None)
+        } else {
+            let paired = sides.paired.and_then(|changes| changes.get(path));
+            unlike_rows([base, editor, studio], paired)
+        }
+    })
+    .with_context(|| format!("Could not merge {}", path.display()))?;
+    let (rows, base_doc, mut editor_doc, mut studio_doc) = match unlike {
+        Some(([base, editor, studio], rows)) => (Some(rows), Some(base), editor, studio),
+        None => (
+            None,
+            None,
+            pass("store merge: files decoded", || settings_document(editor))
+                .with_context(|| format!("Could not read the store {}", path.display()))?,
+            pass("store merge: Studio decoded", || settings_document(studio))
+                .with_context(|| format!("Could not read Studio's copy of {}", path.display()))?,
+        ),
+    };
     if pass("store merge: sides compared", || {
         settings_documents_equivalent(&editor_doc, &studio_doc)
             || super::verify::differs_only_in_externally_managed_fields(&editor_doc, &studio_doc)
@@ -1182,6 +1186,7 @@ pub(crate) fn merge_settings_entry(
         remove_reconciliation_derived_properties(&mut studio_doc);
     });
     let editor_script_paths;
+    let mut taken_from_files = false;
     let (merged, editor_equivalent, studio_equivalent, aligned_studio) = if first_pairing {
         let previous_conflicts = conflicts.open().len();
         super::verify::align_externally_managed_root_properties(&editor_doc, &mut studio_doc);
@@ -1220,23 +1225,33 @@ pub(crate) fn merge_settings_entry(
             )
         }
     } else {
-        let mut base_doc = pass("store merge: last sync decoded", || settings_document(base))?;
+        let mut base_doc = match base_doc {
+            Some(document) => document,
+            None => pass("store merge: last sync decoded", || settings_document(base))?,
+        };
         pass("store merge: derived properties removed", || {
             remove_reconciliation_derived_properties(&mut base_doc);
         });
-        let referenced_elsewhere = pass("store merge: reassigned ids", || {
-            reassigned_ids_referenced_by_other_stores(path, sides.editor, &base_doc, &editor_doc)
-        })?;
-        release_reassigned_editor_ids(
-            &base_doc,
-            &mut editor_doc,
-            &studio_doc,
-            &referenced_elsewhere,
-        );
-        pass("store merge: ids aligned to the last sync", || {
-            align_observation_ids_to_baseline(&base_doc, &mut editor_doc);
-            align_observation_ids_to_baseline(&base_doc, &mut studio_doc);
-        });
+        if rows.is_none() {
+            let referenced_elsewhere = pass("store merge: reassigned ids", || {
+                reassigned_ids_referenced_by_other_stores(
+                    path,
+                    sides.editor,
+                    &base_doc,
+                    &editor_doc,
+                )
+            })?;
+            release_reassigned_editor_ids(
+                &base_doc,
+                &mut editor_doc,
+                &studio_doc,
+                &referenced_elsewhere,
+            );
+            pass("store merge: ids aligned to the last sync", || {
+                align_observation_ids_to_baseline(&base_doc, &mut editor_doc);
+                align_observation_ids_to_baseline(&base_doc, &mut studio_doc);
+            });
+        }
         pass("store merge: new instances paired", || {
             align_new_instance_ids(&base_doc, &editor_doc, &mut studio_doc)
         })?;
@@ -1315,6 +1330,7 @@ pub(crate) fn merge_settings_entry(
             &editor_doc,
             &studio_doc,
         ) {
+            taken_from_files = true;
             (taken(&mut editor_doc), true, true, None)
         } else if editor_source_changes.is_empty()
             && equivalent(
@@ -1331,6 +1347,7 @@ pub(crate) fn merge_settings_entry(
                 &base_doc,
             )
         {
+            taken_from_files = true;
             (
                 taken(&mut editor_doc),
                 true,
@@ -1368,160 +1385,29 @@ pub(crate) fn merge_settings_entry(
         settled
     };
     let value = SnapshotEntry::File(
-        pass("store merge: merged encoded", || {
-            encode_settings_bytecode(&merged)
+        pass("store merge: merged encoded", || match &rows {
+            Some(rows) if taken_from_files => rows.files.encoded(&merged),
+            Some(rows) => rows.studio.encoded(&merged),
+            None => encode_settings_bytecode(&merged),
         })
         .with_context(|| format!("Failed to merge {}", path.display()))?,
     );
     pass("store merge: documents dropped", || {
         drop_settings_document(merged);
     });
+    let studio_changed = studio.is_none() || !studio_equivalent;
     Ok(MergedEntry {
         value: Some(value),
         editor_changed: editor.is_none() || !editor_equivalent,
-        studio_changed: studio.is_none() || !studio_equivalent,
-        aligned_studio: aligned_studio.filter(|_| studio.is_some()),
+        studio_changed,
+        aligned_studio: aligned_studio
+            .filter(|_| studio.is_some() && studio_changed)
+            .map(|document| match &rows {
+                Some(rows) => rows.studio.with_the_rest_unread(document),
+                None => document,
+            }),
         editor_script_paths: Some(editor_script_paths),
     })
-}
-
-fn side_scripts_unchanged(
-    path: &Path,
-    base: Option<&SnapshotEntry>,
-    side: Option<&SnapshotEntry>,
-    base_entries: &BTreeMap<PathBuf, SnapshotEntry>,
-    side_entries: &BTreeMap<PathBuf, SnapshotEntry>,
-) -> Result<bool> {
-    if base == side {
-        let doc = scripts_document(base)?;
-        let paths = source_paths_by_settings_index(&doc, path)?;
-        return Ok(paths.into_iter().flatten().all(|source| {
-            entries_equivalent(
-                &source,
-                base_entries.get(&source),
-                side_entries.get(&source),
-            )
-        }));
-    }
-    let base_doc = scripts_document(base)?;
-    let mut side_doc = scripts_document(side)?;
-    align_observation_ids_to_baseline(&base_doc, &mut side_doc);
-    Ok(
-        changed_script_source_ids(path, &base_doc, base_entries, &side_doc, side_entries)?
-            .is_empty(),
-    )
-}
-
-fn side_ids_need_no_alignment(base_bytes: &[u8], changed_bytes: &[u8]) -> Result<bool> {
-    if base_bytes == changed_bytes {
-        return Ok(true);
-    }
-    let base = SettingsBytecode::decode_structure(base_bytes)?;
-    let changed = SettingsBytecode::decode_structure(changed_bytes)?;
-    let base_classes = base
-        .instances
-        .iter()
-        .map(|instance| (instance.settings_id.as_str(), instance.class_name.as_str()))
-        .collect::<HashMap<_, _>>();
-    if base_classes.len() != base.instances.len() {
-        return Ok(false);
-    }
-    let mut changed_ids = HashSet::with_capacity(changed.instances.len());
-    let mut has_new = false;
-    for instance in &changed.instances {
-        let id = instance.settings_id.as_str();
-        if !changed_ids.insert(id) {
-            return Ok(false);
-        }
-        match base_classes.get(id) {
-            Some(class_name) if *class_name != instance.class_name => return Ok(false),
-            Some(_) => {}
-            None => has_new = true,
-        }
-    }
-    if !has_new {
-        return Ok(true);
-    }
-    Ok(base_classes.keys().all(|id| changed_ids.contains(id)))
-}
-
-fn try_one_sided_settings_merge(
-    path: &Path,
-    sides: &SnapshotSides<'_>,
-    sides_known_different: bool,
-) -> Result<Option<MergedEntry>> {
-    use crate::settings::bytecode::blocks::{BlockStore, is_block_store};
-    let Some(baseline) = sides.baseline else {
-        return Ok(None);
-    };
-    let base = baseline.entries.get(path);
-    let editor = sides.editor.entries.get(path);
-    let studio = sides.studio.entries.get(path);
-    let (
-        Some(SnapshotEntry::File(base_bytes)),
-        Some(SnapshotEntry::File(editor_bytes)),
-        Some(SnapshotEntry::File(studio_bytes)),
-    ) = (base, editor, studio)
-    else {
-        return Ok(None);
-    };
-    if !is_block_store(base_bytes) || !is_block_store(editor_bytes) || !is_block_store(studio_bytes)
-    {
-        return Ok(None);
-    }
-    if editor_bytes == base_bytes {
-        let Some(change) = sides.left_to_studio.and_then(|changes| changes.get(path)) else {
-            return Ok(None);
-        };
-        let ids = change
-            .previous
-            .instances
-            .iter()
-            .map(|row| row.settings_id.clone());
-        let store = BlockStore::open(studio_bytes.clone())?;
-        let rows = store.structure()?.instances;
-        let value = store.settle_ids_and_rows(rows, &ids.collect::<Vec<_>>(), &BTreeMap::new())?;
-        return Ok(Some(MergedEntry {
-            value: Some(SnapshotEntry::File(value)),
-            editor_changed: true,
-            studio_changed: false,
-            aligned_studio: None,
-            editor_script_paths: None,
-        }));
-    }
-    if holds_package_link(base)? || holds_package_link(editor)? || holds_package_link(studio)? {
-        return Ok(None);
-    }
-    if !sides_known_different {
-        match super::replacement::store_copies_by_changed((path, editor, studio), None)? {
-            Some(true) => {
-                return Ok(Some(MergedEntry {
-                    value: editor.cloned(),
-                    editor_changed: false,
-                    studio_changed: false,
-                    aligned_studio: None,
-                    editor_script_paths: None,
-                }));
-            }
-            Some(false) => {}
-            None => return Ok(None),
-        }
-    }
-    let studio_same_as_base = studio == base
-        || super::replacement::store_copies_by_changed((path, base, studio), None)? == Some(true);
-    if studio_same_as_base
-        && side_scripts_unchanged(path, base, studio, &baseline.entries, &sides.studio.entries)?
-        && side_ids_need_no_alignment(base_bytes, editor_bytes)?
-    {
-        return Ok(Some(MergedEntry {
-            value: editor.cloned(),
-            editor_changed: false,
-            studio_changed: true,
-            aligned_studio: None,
-            editor_script_paths: None,
-        }));
-    }
-    Ok(None)
 }
 
 /// The identities this store reuses for another class that some other store
