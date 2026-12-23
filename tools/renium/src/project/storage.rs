@@ -264,6 +264,35 @@ pub(crate) fn names_above(path: &Path) -> Vec<String> {
     names
 }
 
+/// What tells the store at `path` from the others of its project: the names
+/// from the service down to the instance it holds, with slashes between them.
+pub(crate) fn store_key(path: &Path) -> Option<String> {
+    let mut names = names_above(path);
+    names.push(store_service_name(path)?);
+    Some(names.join("/"))
+}
+
+/// The source root of the project the store at `path` belongs to.
+pub(crate) fn source_root_of(path: &Path) -> Option<PathBuf> {
+    let project = project_of(path).map(|(_, source, _)| source);
+    project.or_else(|| source_directory(path).parent().map(Path::to_path_buf))
+}
+
+/// Every store there is in the project with this source root: those of its
+/// services and of the folders it maps.
+pub(crate) fn stores_beside(source_root: &Path) -> Result<Vec<PathBuf>> {
+    let services = service_directories(source_root)?;
+    let mut stores = (services.iter())
+        .map(|folder| crate::system::files::service_settings_path(folder))
+        .collect::<Vec<_>>();
+    if let Some(layout) = layout_for_source(source_root) {
+        let mapped = mapped_stores(&layout.project).into_iter();
+        stores.extend(mapped.map(|(_, store)| store));
+    }
+    stores.retain(|store| store.is_file());
+    Ok(stores)
+}
+
 /// The service the store at `path` lies in, its own or that of the mapped
 /// folder it holds.
 pub(crate) fn service_of_store(path: &Path) -> Option<String> {
@@ -296,44 +325,6 @@ pub(crate) fn relocated_legacy_path(root: &Path, relative: &Path) -> Option<Path
         .strip_prefix(absolutize_for_daemon(root))
         .ok()
         .map(Path::to_path_buf)
-}
-
-pub(crate) fn legacy_store_paths(root: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
-    let root = absolutize_for_daemon(root);
-    let layouts = LAYOUTS
-        .get()
-        .map(|layouts| {
-            layouts
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .values()
-                .filter(|layout| layout.project.starts_with(&root))
-                .cloned()
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let mut paths = BTreeMap::new();
-    for layout in layouts {
-        for source in service_directories(&layout.source)?
-            .into_iter()
-            .chain(layout.mapped.into_iter().map(|(source, _)| source))
-        {
-            let Some(store) = settings_path(&source) else {
-                continue;
-            };
-            if source_directory(&store) != absolutize_for_daemon(&source) {
-                continue;
-            }
-            paths.insert(
-                source
-                    .join(SERVICE_SETTINGS_FILE_NAME)
-                    .strip_prefix(&root)?
-                    .to_path_buf(),
-                store.strip_prefix(&root)?.to_path_buf(),
-            );
-        }
-    }
-    Ok(paths.into_iter().collect())
 }
 
 pub(crate) fn settings_path(service_dir: &Path) -> Option<PathBuf> {
@@ -425,9 +416,8 @@ pub(crate) fn service_store(folder: &Path) -> PathBuf {
 
 /// Whether a folder of the source root stands for a service.
 pub(crate) fn holds_service(folder: &Path) -> bool {
-    folder
-        .file_name()
-        .and_then(|name| name.to_str())
+    let name = folder.file_name();
+    name.and_then(|name| name.to_str())
         .is_some_and(crate::rbx::model::is_service_class)
         || service_store(folder).is_file()
 }

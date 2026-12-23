@@ -10,7 +10,7 @@ use crate::cli::{
     PluginConsoleOutputArgs, PressArgs, ProjectSourceArgs, SavesMode, ScreenReadArgs, ShotArgs,
     StartStopPlayArgs, StudioChangeStateArgs, StudioDeviceArgs, TypeArgs, UiArgs, WaitUntilArgs,
 };
-use crate::studio::automation::{DEFAULT_LUAU_TIMEOUT_SECONDS, run_limit};
+use crate::studio::automation::{DEFAULT_LUAU_TIMEOUT_SECONDS, PushedScripts, run_limit};
 
 fn object(parameters: &Value) -> Result<&Map<String, Value>> {
     parameters.as_object().context("p must be an object")
@@ -167,6 +167,7 @@ pub(super) fn console(parameters: &Value) -> Result<PluginConsoleOutputArgs> {
     let object = object(parameters)?;
     Ok(PluginConsoleOutputArgs {
         mark_step: boolean(object, "markStep")?,
+        since_step: boolean(object, "sinceStep")?,
         bridge: bridge(object)?,
         limit: number(object, "limit", 200)?,
         since_seq: number(object, "sinceSeq", 0)?,
@@ -195,7 +196,7 @@ pub(super) fn play(operation: u16, parameters: &Value) -> Result<StartStopPlayAr
         bridge: bridge(object)?,
         start: operation == op::PLAY_START && add_players.is_none() && !leave && !probe,
         stop: operation == op::PLAY_STOP,
-        restart: operation == op::PLAY_START && boolean(object, "restart")?,
+        restart: boolean(object, "restart")?,
         players: optional_number(object, "players")?,
         add_players,
         leave,
@@ -326,8 +327,9 @@ pub(super) fn type_text(parameters: &Value) -> Result<TypeArgs> {
     })
 }
 
-pub(super) fn wait(parameters: &Value) -> Result<WaitUntilArgs> {
+pub(super) fn wait(root: &Path, parameters: &Value) -> Result<WaitUntilArgs> {
     let object = object(parameters)?;
+    let pushed = strings(object, "pushed")?.into_iter().map(PathBuf::from);
     Ok(WaitUntilArgs {
         strict: boolean(object, "strict")?,
         tolerant: boolean(object, "tolerant")?,
@@ -347,6 +349,7 @@ pub(super) fn wait(parameters: &Value) -> Result<WaitUntilArgs> {
         client_chosen: boolean(object, "clientChosen")?,
         waited: number(object, "waited", 0.0)?,
         slice: optional_number(object, "slice")?,
+        pushed: PushedScripts::new(root, pushed),
     })
 }
 

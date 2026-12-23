@@ -6,7 +6,7 @@ Installation, benchmarks, and native helper details are in the [main README](../
 
 - `rbx` or `rbx --help` lists every command.
 - `rbx COMMAND --help` (or `rbx help COMMAND`) shows a command's options and examples.
-- `rbx docs [TOPIC]` prints this reference, any topic guide, or Roblox's current documentation of a class, member, enum or datatype (`rbx docs Humanoid.MoveTo`) or of a subject (`rbx docs data stores retry`) right in your terminal (`--serve` opens it over local HTTP). Words for a job (`rbx docs undo a change`) print the command that does it and what its guide says. The first Roblox lookup of a day downloads that documentation (26 MB).
+- `rbx docs` lists the topic guides, `rbx docs readme` prints this reference, and `rbx docs TOPIC` a guide or Roblox's current documentation of a class, member, enum or datatype (`rbx docs Humanoid.MoveTo`) or of a subject (`rbx docs data stores retry`) right in your terminal (`--serve` opens it over local HTTP). Words for a job (`rbx docs undo a change`) print the command that does it and what its guide says. The first Roblox lookup of a day downloads that documentation (26 MB).
 
 ## Global options
 
@@ -55,7 +55,7 @@ sourcemap.json
 
 - **Scripts (`src/`)**: the filename suffix sets the Roblox class — `.server.luau` is a `Script`, `.client.luau` a `LocalScript`, and `.luau` a `ModuleScript`.
 - **Instance stores (`instances/*.renium`)**: compressed per-service stores holding non-script instances, properties, attributes, tags, references, Terrain, and geometry. Do not edit stores by hand; edit in Studio, in the editor extension, or with `rbx` commands. Inspect any store with `rbx vct FILE` or `rbx v FILE [--json]`.
-- **What to commit**: commit `renium.project.jsonc`, `src/`, `instances/`, and the guides (`RENIUM.md`, `RENIUM/`). Keep `sourcemap.json`, `RENIUM/map.md`, root `.rbxl`/`.rbxlx` files, and `.renium/` local (sync state, cache, and undo history).
+- **What to commit**: commit `renium.project.jsonc`, `src/`, `instances/`, and `RENIUM.md` with `RENIUM/` (the guides and kept checks). Keep `sourcemap.json`, `RENIUM/map.md`, root `.rbxl`/`.rbxlx` files, and `.renium/` local (sync state, cache, and undo history).
 - **Multi-place experiences**: place `renium.experience.json` at the root with one project per place under `places/<alias>/`. Work inside a place folder or pass `--place <alias|placeId>`. Manage places with `rbx pa` (add), `rbx pn` (alias), and `rbx po` (reorder).
 
 ### Configuration and Rojo migration
@@ -113,7 +113,7 @@ rbx rev --through ID
 rbx rev --path src/ServerScriptService/Main.server.luau --print
 ```
 
-Commands keep the files they overwrite or delete under `.renium/editor-history`; `rbx rev --list` names them. `rbx rev --path FILE` brings one script back, and `rbx rev --sync latest` (or an ID) undoes a whole entry unless its files changed since. `--preview ID` and `--through ID` inspect and apply a multi-entry chain as one guarded local restore. Live Sync carries restored files to Studio automatically; without Live Sync, add `--apply-studio`.
+Commands keep what they change in scripts and instances under `.renium/editor-history`; `rbx rev --list` names it. `rbx rev --path FILE` brings one script back, and `rbx rev --sync latest` (or an ID) undoes a whole command and leaves later edits alone, or says which of them stand in its way. `--preview ID` and `--through ID` inspect and apply a multi-entry chain as one guarded local restore. Live Sync carries restored files to Studio automatically; without Live Sync, add `--apply-studio`.
 
 ## Scripts and saved data
 
@@ -130,8 +130,8 @@ rbx se src/ServerScriptService/Rounds.server.luau --new draft.luau
 rbx ck                         # offline Luau syntax check (defaults to Git-changed scripts)
 ```
 
-- **`sg` / `ss`**: `sg` greps script source with enclosing function ranges (`-E` regex, `-i` ignore case, `--in PATH|NAME|PATTERN`, `--not TEXT`, `-c` counts, `-o` matches only, `--fn` full matching functions and handlers); `ss` lists scripts containing all keywords.
-- **`sr`**: reads one or more scripts by file path, unique script name, or instance path (`ServerScriptService.Main`), with line ranges (`FILE:1-60,200-`), functions, handlers and table keys (`FILE:NAME,NAME`), `--outline` (automatic for scripts of 120+ lines), or `--all`.
+- **`sg` / `ss`**: `sg` greps script source with enclosing function ranges (`-E` regex, `-i` ignore case, `-w` whole words, `--in PATH|NAME|PATTERN`, `--not TEXT`, `-c` counts, `-o` matches only, `--fn` full matching functions and handlers); `ss` lists scripts containing all keywords.
+- **`sr`**: reads one or more scripts by file path, unique script name, or instance path (`ServerScriptService.Main`), with line ranges (`FILE:1-60,200-`), functions, handlers, constants and table keys (`FILE:NAME,NAME`), `--outline` (automatic for scripts of 120+ lines), or `--all`; a folder lists its scripts.
 - **`se`**: atomic search-and-replace across one or more scripts (`-f OTHER_FILE ...`), with automatic Luau syntax verification and push (`--all`, `--no-push`, `--new` from a file or stdin).
 - **`ck`**: checks Luau syntax offline without executing code (`rbx ck -` reads stdin).
 
@@ -149,14 +149,15 @@ rbx bs Workspace Lobby.Door -p 'Transparency=0.5' -p 'CanCollide=false' --push
 rbx bs Workspace Lobby --where 'is:Part Transparency>0.5' -p CanCollide=false --push
 rbx ba Workspace Lobby -n Pad -c Part -p 'Anchored=true' -p 'Size=[4,1,4]' --push
 rbx cp Workspace Lobby.Pad -I Props -n Pad2 --push
-rbx mv Workspace Lobby.Pad -I ReplicatedStorage.Props --push
+rbx mv Workspace Lobby.Pad Lobby.Sign -I ReplicatedStorage.Props --push
 rbx rn Workspace Lobby --where 'Glass' --replace Glass Window_ --push
 rbx br Workspace Lobby.OldPart Lobby.Sign --push
 ```
 
 - **Targets**: `Workspace Lobby.Door` or `Workspace.Lobby.Door` on every command, `-i ID|PATH`, `-x INDEX`, `-n NAME`, `-c CLASS`, and inline ordinals (`Border[2]`) for same-named siblings. Omit the target on `bg`/`bs` to address the service itself (`rbx bs Lighting -p 'ClockTime=18.25'`).
 - **UI**: `rbx ui TARGET` prints a UI and everything below it with its layout, text, and color values that are not the default, from the project files or, with `-p 1`, from a running client.
-- **Attributes, tags, and batches**: use `-S attribute` for attributes and `-p 'Tags=["Breakable"]'` for tags. Pipe JSON ops (`add`, `upsert`, `set`, `clone`, `rename`, `move`, `remove`) to `rbx ba [SERVICE] --batch - --push` for atomic multi-instance edits, or query stores in bulk with `rbx bb Workspace -j '{"ops":[{"type":"counts"}]}'`.
+- **Values**: JSON, plain text (`Material=Neon`), or a Luau constructor (`Size=UDim2.fromScale(.5,.1)`). `-p @Price=250` sets an attribute, `-p Position.Y=9` one part of a value, `-p Position.Y+=2` changes what each instance has, and `-p Tags=Breakable,Safe` the tags.
+- **Batches**: pipe JSON ops (`add`, `upsert`, `set`, `clone`, `rename`, `move`, `remove`) to `rbx ba [SERVICE] --batch - --push` for atomic multi-instance edits, or query stores in bulk with `rbx bb Workspace -j '{"ops":[{"type":"counts"}]}'`.
 
 ### Offline place and model files
 
@@ -185,11 +186,11 @@ rbx access mode read-only
 rbx native-probe --pid PID
 ```
 
-`access` reads and writes engine properties blocked by Studio's scripting API and calls supported `HttpRbxApiService` functions (`GetAsync`, `GetAsyncFullUrl`, `PostAsync`, `PostAsyncFullUrl`, `GetDocumentationUrl`) in Edit mode via the native helper on Windows and macOS.
+`access` reads and writes engine properties blocked by Studio's scripting API in Edit mode via the native helper on Windows and macOS, and on Windows calls supported `HttpRbxApiService` functions (`GetAsync`, `GetAsyncFullUrl`, `PostAsync`, `PostAsyncFullUrl`, `GetDocumentationUrl`).
 
 - `access read` accepts up to 64 targets for the same property under one approval; `access batch` groups up to 32 ordered function calls under one approval.
 - Default mode (`ask`) returns an `approval-required` request for unlisted operations; approvals expire and are single-use (`access approve ID` / `access reject ID`). `rbx access mode read-only` refuses protected writes and calls; `read-write` requires `--accept-risk`.
-- `rbx native-probe --pid PID [--require-native]` runs read-only structural checks per native operation, and `rbx native-patch status|list|update|clear` manages signed per-Studio-version native hotfix patches.
+- `rbx native-probe --pid PID [--require-native]` runs read-only structural checks per native operation (`--studio PATH_TO_STUDIO_EXECUTABLE` does so without starting that Studio), and `rbx native-patch status|list|update|clear` manages signed per-Studio-version native hotfix patches.
 
 See [data-properties.md](renium-guides/data-properties.md) and [native-compatibility.md](renium-guides/native-compatibility.md) for details.
 
@@ -223,7 +224,7 @@ rbx play -x
 
 - **`test`**: checks and pushes named scripts (bare `--push` pushes all changes), starts or restarts Play, stands the player at `--at`, waits on `--until` / `--client-until` / `--until-console`, evaluates `--server` / `--client` chunks, captures `--shot`, surfaces server and client console errors with local `.luau` source lines, and stops any session it started unless `--keep-open`. Supports `--setup`, `--teardown`, and reusable `--fixture FILE` JSON files.
 - **`play`**: `-s` starts solo Play; `--players N` starts a local server and `N` clients (`--add-players N` and `--leave -p N` test join/leave churn); `-r` restarts your session with `--push` or `--device NAME` in one step; `-x` stops Play and automatically surfaces any console errors (`--kill-orphans` closes orphaned test windows).
-- **`l` / `lc`**: `l` runs Luau in Edit when stopped or on the server during Play (`--edit` and `--server` pin the target; `-f FILE -a ARG` runs a script file with arguments). `lc CODE PLAYER` targets a play client (`--detach NAME` / `--collect NAME` for long-lived samplers). Edit-mode chunks run in Renium's sandbox with auto-yielding to stop runaway loops.
+- **`l` / `lc`**: `l` runs Luau in Edit when stopped or on the server during Play (`--edit` and `--server` pin the target; `-f FILE -a ARG` runs a script file with arguments). `lc CODE PLAYER` targets a play client (`--detach NAME` / `--collect NAME` for long-lived samplers). Edit-mode chunks run in Renium's sandbox with auto-yielding to stop runaway loops; a loop runs up to 0.2 s before it yields, in Play too.
 - **`co` / `wait`**: `co` reads server or client consoles (`--level`, `--grep`, `-F`, `--since-seq`); `wait` polls a Luau condition (`--result`, `--shot`, `-t SECONDS`) or waits a fixed duration (`rbx wait 30s`).
 
 ## Input, captures, audio, and performance
@@ -262,7 +263,7 @@ rbx dev set "iPhone 16 Pro" "iPad 10th Generation" --shot ui.png   # in Edit or 
 rbx audio auto --global        # mute unfocused Studio windows automatically (mute|unmute|auto|off|status)
 rbx fps unlock --global        # Windows: keep unfocused Studio at full FPS (unlock|default|status)
 rbx net set --player 1 --preset mid
-rbx perf start --player 1 --seconds 10
+rbx perf --player 1 --seconds 5   # frame rate, slowest frames and scripts, memory
 rbx perf heap --server
 rbx perf micro-start --player 1 --frames 256
 rbx perf micro-stop --player 1 --out reports/spike.gprx
@@ -270,9 +271,9 @@ rbx perf analyze reports/spike.gprx --frame 84 --scope '*Script*'
 rbx pf use iphone-11           # Windows: constrain Studio CPU/cores/memory (ls|cal|use|show|off|adv)
 ```
 
-- `audio` and `fps` accept `--player N`, `--pid PID`, or `--global` (synced with user settings `studioAudioMode` and `studioFpsMode`).
+- `audio` and `fps` accept `-p N`, `--pid PID`, or `--global` (synced with user settings `studioAudioMode` and `studioFpsMode`).
 - `net` applies per-client latency, jitter, and packet loss (`normal`, `mid`, `high`, `poor`, or custom `--in-delay`/`--out-loss`/etc.) without restarting Play (`rbx net restore --player 1` reverts).
-- `perf` records frame/CPU/GPU/memory/network counters (`snapshot`, `start`, `read`, `stop`, `export`), Luau heap snapshots with unparented instance references (`heap`), and `.gprx` MicroProfiler dumps (`micro-start`, `micro-stop`, `micro`, offline `analyze`).
+- `perf` reads the current counters, measures with `--seconds N` (or `start`, `read`, `stop` and `export` while you act), and takes Luau heap snapshots with unparented instance references (`heap`), and `.gprx` MicroProfiler dumps (`micro-start`, `micro-stop`, `micro`, offline `analyze`).
 
 ## Packages, publishing, Open Cloud, and Git
 
@@ -283,7 +284,7 @@ rbx pd ReplicatedStorage.SharedPackage   # mark Changed
 rbx pp ReplicatedStorage.SharedPackage   # publish without dialogs (needs authorization)
 rbx pu ReplicatedStorage.SharedPackage   # revert to published version
 rbx upl ReplicatedStorage.SharedPackage  # unlink PackageLink while keeping contents
-rbx lkp --share --service ReplicatedStorage --path '["ReplicatedStorage","Public"]'
+rbx lkp --share --path ReplicatedStorage.Public
 rbx lk --experience                      # sync local, Git, and cross-place shared links
 rbx wally                                # install Wally packages from wally.toml
 ```
@@ -314,7 +315,7 @@ rbx oc data get PlayerData 'user-{00..15}' --sum coins
 rbx oc server logs 2797 --active --severity error
 rbx iu icon.png --group 42     # upload via Open Cloud key, or open Studio login (--login on Windows)
 rbx as "wooden crate" --limit 5
-rbx ai ASSET_ID --parent Workspace --wait-job
+rbx ai ASSET_ID --parent Workspace
 rbx gm "small wooden crate" --parent Workspace --name Crate --wait-job
 ```
 

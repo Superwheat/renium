@@ -1045,7 +1045,6 @@ fn main() {
     println!("cargo:rerun-if-changed=native/renium_tagged_callback.h");
     println!("cargo:rerun-if-changed=native/renium_property_task.h");
     println!("cargo:rerun-if-changed=native/renium_batch_pacer.h");
-    println!("cargo:rerun-if-changed=native/tests/macos-task-context-fixture.h");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
     emit_build_metadata();

@@ -44,6 +44,7 @@ pub(crate) struct FpsArgs {
     )]
     pid: Option<u32>,
     #[arg(
+        short,
         long,
         conflicts_with_all = ["pid", "server"],
         help = "Target a test client instead of the Edit window"

@@ -16,7 +16,9 @@ use crate::app::output::{
 };
 use crate::app::timing::{current_millis, elapsed_ms, log_timing};
 use crate::automation::{op, presence::OPENS_STUDIO};
-use crate::bytecode::{SettingsFileLock, acquire_settings_file_locks, place_editor_target};
+use crate::bytecode::{
+    SettingsFileLock, acquire_settings_file_locks, parse_path_and_ordinals, place_editor_target,
+};
 use crate::cli::{
     ApplyEditorDeleteArgs, ApplyEditorPropertyArgs, EditorMutationArgs, PushEditorChangesArgs,
 };
@@ -46,7 +48,7 @@ use crate::editor::review::{
     studio_pid_for_bridge,
 };
 use crate::editor::types::{
-    EditorBinaryImport, EditorChangeSet, EditorHistoryEntry, EditorInstanceChange,
+    EditedValues, EditorBinaryImport, EditorChangeSet, EditorHistoryEntry, EditorInstanceChange,
     EditorInstanceDescriptor, EditorInstancePath, EditorPreserveDescriptor, EditorPropertyChange,
     EditorPropertyFilter, EditorSettingsWrite, EditorSourceChange, EditorSourceTarget,
     PreparedEditorDocuments, ServiceReaderFallback, StoreWrite, take_pre_routed_protected_writes,
@@ -56,7 +58,7 @@ use crate::project::layout::{apply_configured_project_layout, configured_project
 use crate::project::package_links::LinkEnforcement;
 use crate::project::package_links::{
     apply_link_enforcement_to_changed_paths, build_link_enforcement,
-    build_loaded_project_link_enforcement,
+    build_loaded_package_enforcement,
 };
 use crate::rbx::decode::rbx_reflection_class_is_a;
 use crate::rbx::encode::rbx_model_property_descriptor;
@@ -188,8 +190,11 @@ pub(crate) fn ensure_packages_owned(packages: &[EditorPackageTarget]) -> Result<
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct EditorMutationPackages {
-    packages: Vec<EditorPackageTarget>,
+pub(crate) struct EditorMutationPackages {
+    pub(crate) packages: Vec<EditorPackageTarget>,
+    /// The numbers, counted from 1, of the targets that Studio lacks.
+    #[serde(default)]
+    missing: Vec<usize>,
 }
 
 pub(crate) fn package_root_property_is_override(class_name: &str, property_name: &str) -> bool {
@@ -228,11 +233,8 @@ fn editor_transaction_begin_result(
         result => result,
     };
     result.map_err(|error| {
-        let message = format!("{error:#}");
-        if message.contains("Another editor transaction is already active")
-            || message.contains("An earlier editor transaction has a failed rollback")
-        {
-            error.context("Studio still has an active editor transaction; wait for it to finish (`rbx lst` shows Live Sync's, `rbx lof` releases a stuck one). Failed rollback cleanup retries at two-minute idle intervals")
+        if format!("{error:#}").contains("Another editor transaction is already active") {
+            error.context("Studio still has an active editor transaction; wait for it to finish (`rbx lst` shows Live Sync's). One whose command is gone ends by itself within two minutes")
         } else {
             error
         }
@@ -250,7 +252,10 @@ mod transaction_recovery_tests {
     use std::thread::{self, JoinHandle};
     use tungstenite::{Message, WebSocket, protocol::Role};
 
-    fn scripted_bridge(responses: Vec<(&'static str, Value)>) -> (BridgeServer, JoinHandle<()>) {
+    /// A Studio that answers in turn; the thread returns what it was asked.
+    fn scripted_bridge(
+        responses: Vec<(&'static str, Value)>,
+    ) -> (BridgeServer, JoinHandle<Vec<Value>>) {
         let bridge = fixture();
         let stream = connect(&bridge, 0, edit_info("transaction-recovery", 19));
         stream
@@ -258,17 +263,20 @@ mod transaction_recovery_tests {
             .unwrap();
         let peer = thread::spawn(move || {
             let mut socket = WebSocket::from_raw_socket(stream, Role::Client, None);
+            let mut asked = Vec::new();
             for (method, mut response) in responses {
                 let Message::Text(text) = socket.read().unwrap() else {
                     panic!("expected request")
                 };
-                let request: Value = serde_json::from_str(&text).unwrap();
+                let mut request: Value = serde_json::from_str(&text).unwrap();
                 assert_eq!(request["method"], method);
                 response["id"] = request["id"].clone();
                 socket
                     .send(Message::Text(response.to_string().into()))
                     .unwrap();
+                asked.push(request["params"].take());
             }
+            asked
         });
         (bridge, peer)
     }
@@ -376,6 +384,64 @@ mod transaction_recovery_tests {
     }
 
     #[test]
+    fn an_edited_instance_that_studio_lacks_goes_with_what_it_holds() {
+        use crate::settings::bytecode::SettingsBytecodeInstance;
+
+        let (bridge, peer) = scripted_bridge(vec![
+            (
+                "getEditorMutationPackages",
+                json!({"ok": true, "result": {"packages": [], "missing": [1]}}),
+            ),
+            (
+                "getEditorMutationPackages",
+                json!({"ok": false, "error": "enough"}),
+            ),
+        ]);
+        let root = crate::tests::support::temp_dir("edited-and-missing");
+        let store = root.join("instances/Workspace.renium");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("renium.project.jsonc"), r#"{"schemaVersion":1}"#).unwrap();
+        let row = |id: &str, class: &str, parent| {
+            SettingsBytecodeInstance::new(id.into(), id.into(), class.into(), parent)
+        };
+        let mut crate_row = row("Crate", "Model", Some(0));
+        crate_row.attributes.insert("Tier".into(), json!(2));
+        SettingsBytecode {
+            version: crate::settings::bytecode::SETTINGS_BINARY_VERSION,
+            instances: vec![
+                row("Workspace", "Workspace", None),
+                crate_row,
+                row("Lid", "Part", Some(1)),
+            ],
+        }
+        .write_file(&store)
+        .unwrap();
+        let edited = EditedValues {
+            names: ["@Tier".to_string()].into(),
+            ids: vec!["Crate".to_string()],
+        };
+        let mut args =
+            crate::bytecode::edit::stored_instances_push(store, Vec::new(), vec![edited]);
+        args.project.project_root = root.clone();
+        let error = push_editor_changes_with_warm_bridge(args, &bridge).unwrap_err();
+        assert!(format!("{error:#}").contains("enough"), "{error:#}");
+        let asked = peer.join().unwrap();
+        let paths = asked.iter().map(|asked| {
+            let targets = asked["targets"].as_array().unwrap().iter();
+            targets
+                .map(|target| target["pathSegments"].to_string())
+                .collect()
+        });
+        let (alone, below) = (r#"["Workspace","Crate"]"#, r#"["Workspace","Crate","Lid"]"#);
+        assert_eq!(
+            paths.collect::<Vec<BTreeSet<_>>>(),
+            [vec![alone], vec![alone, below]]
+                .map(|paths| paths.into_iter().map(String::from).collect())
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn unconfirmed_rollback_never_restores_package_state() {
         for state in [
             "notFound",
@@ -409,46 +475,50 @@ fn editor_mutation_package_targets(
         .collect::<BTreeSet<_>>();
     let mut keys = BTreeSet::new();
     let mut targets = Vec::new();
-    let mut add =
-        |service: &str, path: &[String], ordinals: &[usize], include_self: bool, kind: &str| {
-            let service_prefixed = path.first().is_some_and(|segment| segment == service);
-            let path = if service_prefixed {
-                path.to_vec()
-            } else {
-                std::iter::once(service.to_string())
-                    .chain(path.iter().cloned())
-                    .collect()
-            };
-            let ordinals = if ordinals.is_empty() || service_prefixed {
-                ordinals.to_vec()
-            } else {
-                std::iter::once(1).chain(ordinals.iter().copied()).collect()
-            };
-            if path.len() < 2 {
-                return;
-            }
-            let key = (
-                service.to_string(),
-                path.clone(),
-                ordinals.clone(),
-                include_self,
-                kind.to_string(),
-            );
-            if keys.insert(key) {
-                targets.push(json!({
-                    "service": service,
-                    "pathSegments": path,
-                    "pathOrdinals": ordinals,
-                    "includeSelf": include_self,
-                    "kind": kind,
-                }));
-            }
+    let mut add = |(service, class): (&str, &str),
+                   path: &[String],
+                   ordinals: &[usize],
+                   include_self: bool,
+                   kind: &str| {
+        let service_prefixed = path.first().is_some_and(|segment| segment == service);
+        let path = if service_prefixed {
+            path.to_vec()
+        } else {
+            std::iter::once(service.to_string())
+                .chain(path.iter().cloned())
+                .collect()
         };
+        let ordinals = if ordinals.is_empty() || service_prefixed {
+            ordinals.to_vec()
+        } else {
+            std::iter::once(1).chain(ordinals.iter().copied()).collect()
+        };
+        if path.len() < 2 {
+            return;
+        }
+        let key = (
+            service.to_string(),
+            path.clone(),
+            ordinals.clone(),
+            include_self,
+            kind.to_string(),
+        );
+        if keys.insert(key) {
+            targets.push(json!({
+                "service": service,
+                "pathSegments": path,
+                "pathOrdinals": ordinals,
+                "className": (!class.is_empty()).then_some(class),
+                "includeSelf": include_self,
+                "kind": kind,
+            }));
+        }
+    };
     for change in &changes.source_changes {
         if change.class_name != "PackageLink" && !native_services.contains(change.service.as_str())
         {
             add(
-                &change.service,
+                (&change.service, &change.class_name),
                 &change.path_segments,
                 &change.path_ordinals,
                 true,
@@ -460,7 +530,7 @@ fn editor_mutation_package_targets(
         if change.class_name != "PackageLink" && !native_services.contains(change.service.as_str())
         {
             add(
-                &change.service,
+                (&change.service, &change.class_name),
                 &change.path_segments,
                 &change.path_ordinals,
                 property_change_can_modify_package_root(change),
@@ -477,7 +547,7 @@ fn editor_mutation_package_targets(
                 continue;
             }
             add(
-                &change.service,
+                (&change.service, &instance.class_name),
                 &instance.path_segments,
                 &instance.path_ordinals,
                 false,
@@ -485,7 +555,7 @@ fn editor_mutation_package_targets(
             );
             if !instance.previous_path_segments.is_empty() {
                 add(
-                    &change.service,
+                    (&change.service, ""),
                     &instance.previous_path_segments,
                     &instance.previous_path_ordinals,
                     false,
@@ -501,7 +571,7 @@ fn editor_mutation_package_targets(
         for group in &binary_import.groups {
             for package_root in &group.mutation_package_roots {
                 add(
-                    &group.service,
+                    (&group.service, ""),
                     &package_root.path_segments,
                     &package_root.path_ordinals,
                     true,
@@ -516,7 +586,7 @@ fn editor_mutation_package_targets(
         }
         for package_root in &patch.package_targets {
             add(
-                &patch.service,
+                (&patch.service, ""),
                 &package_root.path_segments,
                 &package_root.path_ordinals,
                 true,
@@ -532,9 +602,10 @@ pub(crate) fn discover_editor_mutation_packages_with_timeout(
     targets: &[Value],
     runtime_id: Option<&str>,
     timeout: Option<Duration>,
-) -> Result<Vec<EditorPackageTarget>> {
+) -> Result<EditorMutationPackages> {
     let mut packages = BTreeMap::new();
-    for chunk in targets.chunks(256) {
+    let mut missing = Vec::new();
+    for (chunk, before) in targets.chunks(256).zip((0..).step_by(256)) {
         let params = json!({ "targets": chunk });
         let value = if let Some(runtime_id) = runtime_id {
             bridge.call_for_runtime_with_timeout(
@@ -556,6 +627,7 @@ pub(crate) fn discover_editor_mutation_packages_with_timeout(
         let result: EditorMutationPackages = serde_json::from_value(value)
             .context("Studio returned invalid mutation package targets")?;
         ensure_packages_owned(&result.packages)?;
+        missing.extend(result.missing.iter().map(|number| before + number));
         for package in result.packages {
             if package.expected_version <= 0 {
                 bail!("Studio returned an invalid package version");
@@ -568,7 +640,10 @@ pub(crate) fn discover_editor_mutation_packages_with_timeout(
             }
         }
     }
-    Ok(packages.into_values().collect())
+    Ok(EditorMutationPackages {
+        packages: packages.into_values().collect(),
+        missing,
+    })
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -593,7 +668,8 @@ pub(crate) fn resolve_editor_package_target(
         &targets,
         Some(runtime_id),
         Some(timeout),
-    )?;
+    )?
+    .packages;
     packages.retain(|package| {
         package.path_segments == path_segments
             && (path_ordinals.is_empty() || package.path_ordinals == path_ordinals)
@@ -1827,7 +1903,10 @@ fn only_named_scripts(args: &PushEditorChangesArgs) -> bool {
 /// script that goes by that name in the project (`HonkHandler` for
 /// `src/ServerScriptService/HonkHandler.server.luau`); a name no script goes
 /// by stays as it is.
-fn name_script_paths(args: &mut PushEditorChangesArgs, invocation_root: &Path) -> Result<()> {
+pub(crate) fn name_script_paths(
+    args: &mut PushEditorChangesArgs,
+    invocation_root: &Path,
+) -> Result<()> {
     let missing = |path: &Path| !absolutize_under(invocation_root, path).exists();
     if !args.paths.iter().any(|path| missing(path)) {
         return Ok(());
@@ -1967,6 +2046,7 @@ pub(crate) fn push_request_with_reader_setting(
         "movedPaths": args.moved_paths,
         "targetSettingsIdFiles": args.target_settings_id_files,
         "targetProperties": args.target_properties,
+        "editedValues": args.edited_values,
         "upsertInstancesOnly": args.upsert_instances_only,
         "verifySources": args.verify_sources,
         "verify": args.verify,
@@ -1990,15 +2070,18 @@ fn add_service_store_paths(args: &mut PushEditorChangesArgs) -> Result<()> {
     if args.services.is_empty() {
         return Ok(());
     }
-    let stores = crate::project::structural::service_store_paths(&args.project.src_root)?;
+    let stores = crate::project::structural::store_paths(&args.project.src_root)?;
     for service in std::mem::take(&mut args.services) {
-        let Some(path) = stores.get(service.trim()) else {
+        let within = |key: &str| key.split('/').next() == Some(service.trim());
+        let paths = (stores.iter()).filter(|(key, _)| within(key));
+        let paths = paths.map(|(_, store)| store.clone()).collect::<Vec<_>>();
+        if paths.is_empty() {
             bail!(
                 "No store file for {service} under {}; `rbx pl -s {service}` pulls it first",
                 args.project.src_root.display()
             );
-        };
-        args.changed_paths.push(path.clone());
+        }
+        args.changed_paths.extend(paths);
     }
     Ok(())
 }
@@ -2041,17 +2124,63 @@ fn resolve_cli_push_paths(args: &mut PushEditorChangesArgs, invocation_root: &Pa
     Ok(())
 }
 
+/// Instances of `edited_values` that Studio lacks, found before anything
+/// changed.
+#[derive(Debug)]
+struct EditedAreMissing(Vec<String>);
+
+impl std::fmt::Display for EditedAreMissing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Studio lacks {} edited instances", self.0.len())
+    }
+}
+impl std::error::Error for EditedAreMissing {}
+
+/// Pushes what `args` selects. An edited instance that Studio lacks goes with
+/// all its values and what stands below it.
 pub(crate) fn push_editor_changes_with_warm_bridge(
-    args: PushEditorChangesArgs,
+    mut args: PushEditorChangesArgs,
     bridge: &BridgeServer,
 ) -> Result<serde_json::Map<String, Value>> {
-    push_editor_changes_with_warm_bridge_guarded(args, bridge, None)
+    if !args.edited_values.is_empty() {
+        let pushed = push_selected_editor_changes(args.clone(), bridge);
+        let lacking = match pushed.as_ref().map_err(|error| error.downcast_ref()) {
+            Err(Some(EditedAreMissing(lacking))) => lacking,
+            _ => return pushed,
+        };
+        send_whole(&mut args, lacking)?;
+    }
+    push_selected_editor_changes(args, bridge)
 }
 
-pub(crate) fn push_editor_changes_with_warm_bridge_guarded(
+/// Makes a push of edited values send the instances `ids` as it sends new ones.
+fn send_whole(args: &mut PushEditorChangesArgs, ids: &[String]) -> Result<()> {
+    for edit in &mut args.edited_values {
+        edit.ids.retain(|id| !ids.contains(id));
+    }
+    args.edited_values.retain(|edit| !edit.ids.is_empty());
+    args.exact_target_ids = false;
+    let root = &args.project.project_root;
+    let mut scripts = Vec::new();
+    for path in args
+        .changed_paths
+        .iter()
+        .filter(|path| crate::snapshot::export::is_store_path(path))
+    {
+        let store = absolutize_under(root, path);
+        scripts.extend(crate::bytecode::edit::pushed_script_files(
+            &store,
+            ids,
+            &[],
+        )?);
+    }
+    args.changed_paths.extend(scripts);
+    Ok(())
+}
+
+fn push_selected_editor_changes(
     args: PushEditorChangesArgs,
     bridge: &BridgeServer,
-    guard: Option<&StudioChangeGuard>,
 ) -> Result<serde_json::Map<String, Value>> {
     let started = Instant::now();
     if args.verify {
@@ -2076,7 +2205,7 @@ pub(crate) fn push_editor_changes_with_warm_bridge_guarded(
             started,
             projection: projection.as_ref(),
             prepared_binary_import: None,
-            guard,
+            guard: None,
             finalize_settings: None,
         },
     )
@@ -2343,9 +2472,12 @@ fn documents_of_targets(args: &PushEditorChangesArgs) -> Result<PreparedEditorDo
     }
     let (project_root, src_root) = editor_project_roots(args)?;
     let mut prepared = whole();
-    for path in &args.changed_paths {
+    // The files of all scripts are named to find the one of a pushed script.
+    let (scripts, stores) = (args.changed_paths.iter())
+        .partition::<Vec<_>, _>(|path| crate::cli::syntax::is_luau_source(path));
+    for path in stores {
         let path = canonical_editor_changed_path(&project_root, path);
-        // A script or a folder beside the store is read with its instance.
+        // A folder beside the store is read with its instance.
         let names_a_store = path
             .file_name()
             .and_then(|name| name.to_str())
@@ -2365,6 +2497,7 @@ fn documents_of_targets(args: &PushEditorChangesArgs) -> Result<PreparedEditorDo
             .collect::<HashSet<_>>();
         let chosen = |instance: &crate::settings::bytecode::SettingsBytecodeInstance| {
             ids.contains(instance.settings_id.as_str())
+                || !scripts.is_empty() && is_lua_source_class(&instance.class_name)
         };
         let Ok(Some(document)) = document_of_targets(&bytes, chosen, args.exact_target_ids) else {
             return Ok(whole());
@@ -2559,10 +2692,12 @@ fn collect_project_editor_changes_with_documents(
         .map(|root| config::try_load_project(None, Some(root)))
         .transpose()?
         .flatten();
-    let link_enforcement = build_loaded_project_link_enforcement(
-        authored.as_ref().unwrap_or(&loaded),
-        args.override_packages,
-    )?;
+    let linked = authored.as_ref().unwrap_or(&loaded);
+    let link_enforcement = if args.override_packages {
+        LinkEnforcement::default()
+    } else {
+        build_link_enforcement(&linked.root, &linked.project.source_root, None)?
+    };
     log_editor_collection_timing("link enforcement", phase_started);
     let mut changed_paths = expand_editor_changed_paths(args)?;
     let full_selection = changed_paths.is_empty();
@@ -2997,10 +3132,11 @@ fn editor_filter_path_key(path_segments: &[String], path_ordinals: &[usize]) -> 
 
 fn canonical_filter_settings_id(
     projection: Option<&config::ProjectionStage>,
+    service: &str,
     settings_id: &str,
 ) -> String {
     projection
-        .and_then(|stage| stage.canonical_identity(settings_id))
+        .and_then(|stage| stage.canonical_identity(service, settings_id))
         .map_or_else(
             || settings_id.to_string(),
             |(_, canonical_id)| canonical_id.to_string(),
@@ -3110,7 +3246,7 @@ fn attach_ignore_unknown_preserves(
                 }
                 let known = desired.by_id.contains_key(&(
                     change.service.clone(),
-                    canonical_filter_settings_id(projection, &row.settings_id),
+                    canonical_filter_settings_id(projection, &change.service, &row.settings_id),
                 )) || desired.by_path.contains_key(&editor_filter_path_key(
                     &row.path_segments,
                     &row.path_ordinals,
@@ -3272,7 +3408,7 @@ fn attach_whole_instance_removals(
                     && !desired_names.contains(&row.path_segments)
                     && !desired.by_id.contains_key(&(
                         service.clone(),
-                        canonical_filter_settings_id(projection, &row.settings_id),
+                        canonical_filter_settings_id(projection, &service, &row.settings_id),
                     ))
             })
             .collect::<Vec<_>>();
@@ -3378,7 +3514,8 @@ fn build_editor_filter_candidates(
                 continue;
             };
             let candidate_index = candidates.len();
-            let canonical_id = canonical_filter_settings_id(projection, &instance.settings_id);
+            let canonical_id =
+                canonical_filter_settings_id(projection, &service, &instance.settings_id);
             let fields =
                 config::filter_candidate_fields(&instance.properties, &instance.attributes);
             candidates.push(OwnedEditorFilterCandidate {
@@ -3422,7 +3559,7 @@ fn editor_change_filter_candidate<'a>(
     path_ordinals: &[usize],
 ) -> Option<&'a OwnedEditorFilterCandidate> {
     settings_id
-        .map(|id| canonical_filter_settings_id(projection, id))
+        .map(|id| canonical_filter_settings_id(projection, service, id))
         .and_then(|id| index.by_id.get(&(service.to_string(), id)))
         .or_else(|| {
             index
@@ -3545,7 +3682,8 @@ fn attach_live_filter_preserves(
                     })
                     .cloned()
                     .collect();
-                let canonical_id = canonical_filter_settings_id(projection, &row.settings_id);
+                let canonical_id =
+                    canonical_filter_settings_id(projection, &service, &row.settings_id);
                 let candidate = OwnedEditorFilterCandidate {
                     id: canonical_id.clone(),
                     path: config::filter_path_segments(&row.path_segments),
@@ -3921,7 +4059,7 @@ fn apply_saved_field_differences(
                 bridge,
                 runtime,
                 &field.path_segments,
-                &[],
+                &field.path_ordinals,
                 &field.property,
                 &field.value,
             )
@@ -4006,6 +4144,37 @@ fn record_unsupported_properties(
             json!(merged.into_iter().collect::<Vec<_>>()),
         );
     }
+}
+
+/// Says which collision groups the push gave parts that the place has not
+/// registered, and which it has.
+fn note_collision_groups(summary: &mut Map<String, Value>) {
+    let registered = summary.remove("registeredCollisionGroups");
+    let Some(Value::Object(given)) = summary.remove("unregisteredCollisionGroups") else {
+        return;
+    };
+    let names = (given.iter())
+        .map(|(name, parts)| match parts.as_u64() {
+            Some(1) => format!("{name} (1 part)"),
+            _ => format!("{name} ({parts} parts)"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let registered = (registered
+        .as_ref()
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten())
+    .filter_map(Value::as_str)
+    .collect::<Vec<_>>()
+    .join(", ");
+    let first = given.keys().next().map_or("", String::as_str);
+    summary.insert(
+        "collisionGroups".to_string(),
+        json!(format!(
+            "This place has not registered {names}; a part in such a group collides as Default until a script of the running game registers it. Registered: {registered}. To register one here: `rbx l --edit \"game:GetService('PhysicsService'):RegisterCollisionGroup('{first}')\"`"
+        )),
+    );
 }
 
 fn warn_unsupported_properties(summary: &Map<String, Value>) {
@@ -4343,15 +4512,34 @@ fn push_with_reader_platform(
     };
     log_timing("native editor unchanged source filter", phase_started);
     let phase_started = Instant::now();
+    changes.keep_edited(&args.edited_values);
     let ownership_targets = editor_mutation_package_targets(&changes, None);
+    let mut missing = HashSet::new();
     if !ownership_targets.is_empty() {
-        discover_editor_mutation_packages_with_timeout(
+        let found = discover_editor_mutation_packages_with_timeout(
             bridge,
             &ownership_targets,
             None,
             Some(Duration::from_secs(20)),
         )?;
+        missing = (found.missing.iter())
+            .map(|number| {
+                let path = EditorInstancePath::deserialize(&ownership_targets[number - 1])?;
+                Ok((path.path_segments, path.path_ordinals))
+            })
+            .collect::<Result<_>>()?;
+        let lacking = changes.look_up_edited(&args.edited_values, &missing);
+        if !lacking.is_empty() {
+            return Err(EditedAreMissing(lacking).into());
+        }
     }
+    let edited_saved_fields = if args.edited_values.is_empty() {
+        None
+    } else {
+        changes.take_saved_fields(review_project_root(&args), || {
+            Ok((bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?).runtime_id)
+        })?
+    };
     log_timing("native editor package ownership", phase_started);
     let phase_started = Instant::now();
     let mut review_payload = (!args.no_review
@@ -4437,6 +4625,7 @@ fn push_with_reader_platform(
     };
     let supplemental = supplemental_documents(&changes, binary_import.as_mut(), &stores_root)?;
     changes.native_property_documents.extend(supplemental);
+    changes.model_loaded(&missing, binary_import.as_ref())?;
     materialize_native_property_changes(
         &mut changes,
         binary_import.as_ref(),
@@ -4611,14 +4800,15 @@ fn push_with_reader_platform(
         log_timing("native editor protected write preparation", phase_started);
         let phase_started = Instant::now();
         {
+            let transaction_id = transaction.as_ref().map(|value| value.id.as_str());
+            let src_root = &args.project.src_root;
             super::native_geometry::capture_generated(
                 bridge,
                 &mut changes,
-                &args.project.src_root,
-                transaction
-                    .as_ref()
-                    .map(|transaction| transaction.id.as_str()),
+                src_root,
+                transaction_id,
             )?;
+            super::followers::adopt(bridge, &mut changes, src_root, transaction_id, &mut summary)?;
             if let Some(finalize_settings) = finalize_settings {
                 finalize_settings(&mut changes)?;
             }
@@ -4739,35 +4929,41 @@ fn push_with_reader_platform(
         if binary_import.is_some() {
             summary.insert("supplementalImportWrites".into(), json!(supplemental));
         }
-        if crate::app::output::global_log_enabled(5) {
-            let mut logged_summary = summary.clone();
-            logged_summary.remove("_bulkOldValueColumns");
-            logged_summary.remove("_beforeTerrainGrids");
-            logged_summary.remove("_additiveNativeRoots");
-            log_global(
-                5,
-                format_args!(
-                    "[renium] editor push done: elapsed_ms={:.1}, summary={}",
-                    elapsed_ms(started),
-                    Value::Object(logged_summary)
-                ),
-            );
-        }
-        let errors = summary.get("errors").and_then(Value::as_f64).unwrap_or(0.0);
-        if summary.get("ok").and_then(Value::as_bool) == Some(false) || errors > 0.0 {
-            bail!("Studio rejected or failed one or more editor push changes");
-        }
+        log_push_summary(&summary, started);
+        ensure_editor_summary_succeeded(&summary)?;
         if let Some(receipt) = offline_receipt {
             summary.insert("protectedOfflineApply".into(), receipt);
         } else {
             summary.remove("protectedOfflineApply");
         }
-        if args.saved_fields.is_none() {
+        if edited_saved_fields.is_some() {
+            let (saved, project) = (edited_saved_fields.as_ref(), review_project_root(&args));
+            finish_committed_saved_fields(saved, project, bridge, &mut summary);
+        } else if args.saved_fields.is_none() {
             warn_unsupported_properties(&summary);
         }
+        note_collision_groups(&mut summary);
         Ok(summary)
     })();
     EditorTransaction::finish(transaction.as_mut(), result)
+}
+
+fn log_push_summary(summary: &Map<String, Value>, started: Instant) {
+    if !crate::app::output::global_log_enabled(5) {
+        return;
+    }
+    let mut logged_summary = summary.clone();
+    logged_summary.remove("_bulkOldValueColumns");
+    logged_summary.remove("_beforeTerrainGrids");
+    logged_summary.remove("_additiveNativeRoots");
+    log_global(
+        5,
+        format_args!(
+            "[renium] editor push done: elapsed_ms={:.1}, summary={}",
+            elapsed_ms(started),
+            Value::Object(logged_summary)
+        ),
+    );
 }
 
 fn record_unchanged_source_summary(
@@ -5558,14 +5754,10 @@ fn editor_mutation_parameters(target: &EditorMutationArgs) -> Result<Map<String,
         "className".to_string(),
         Value::String(target.class_name.clone()),
     );
-    parameters.insert(
-        "pathSegments".to_string(),
-        serde_json::from_str(&target.path_segments_json).context("Invalid --path-segments-json")?,
-    );
-    parameters.insert(
-        "pathOrdinals".to_string(),
-        serde_json::from_str(&target.path_ordinals_json).context("Invalid --path-ordinals-json")?,
-    );
+    let (segments, ordinals) =
+        parse_path_and_ordinals(&target.path_segments_json, &target.path_ordinals_json)?;
+    parameters.insert("pathSegments".to_string(), json!(segments));
+    parameters.insert("pathOrdinals".to_string(), json!(ordinals));
     parameters.insert(
         "overridePackages".to_string(),
         Value::Bool(target.override_packages),
@@ -5629,10 +5821,8 @@ fn parse_direct_editor_target(target: &EditorMutationArgs) -> Result<DirectEdito
     if service.is_empty() {
         bail!("--service is required");
     }
-    let mut path_segments: Vec<String> = serde_json::from_str(&target.path_segments_json)
-        .context("Failed to parse --path-segments-json")?;
-    let mut path_ordinals: Vec<usize> = serde_json::from_str(&target.path_ordinals_json)
-        .context("Failed to parse --path-ordinals-json")?;
+    let (mut path_segments, mut path_ordinals) =
+        parse_path_and_ordinals(&target.path_segments_json, &target.path_ordinals_json)?;
     if path_segments.first().map(String::as_str) != Some(service.as_str()) {
         path_segments.insert(0, service.clone());
         if !path_ordinals.is_empty() {
@@ -5673,7 +5863,7 @@ fn reject_direct_read_only_package_change(
     let Some(loaded) = config::try_load_project(None, Some(project_root))? else {
         return Ok(());
     };
-    build_loaded_project_link_enforcement(&loaded, false)?.reject_read_only_package_path(
+    build_loaded_package_enforcement(&loaded, false)?.reject_read_only_package_path(
         service,
         path_segments,
         path_ordinals,
@@ -7987,7 +8177,7 @@ fn collect_editor_changes_with_link_enforcement_and_documents(
 
     log_editor_collection_timing("path pass", phase_started);
     let phase_started = Instant::now();
-    widen_target_ids_to_subtrees(&mut property_filter, &documents, args.exact_target_ids);
+    widen_target_ids_to_subtrees(&mut property_filter, &documents, args);
     // The stores a planned push writes get the project's new folders, so
     // Studio gets them as well.
     let planned = args.link_project_root.is_some() && !prepared_documents.adopted.is_empty();
@@ -8050,21 +8240,23 @@ fn collect_editor_changes_with_link_enforcement_and_documents(
 /// A targeted id names one instance. A script keeps that meaning (its child
 /// scripts arrive through the source scopes), but a model or folder carries
 /// its whole subtree, so a newly added model is pushed complete rather than
-/// as an empty root.
+/// as an empty root. One an edit gave values goes alone.
 fn widen_target_ids_to_subtrees(
     filter: &mut EditorPropertyFilter,
     documents: &HashMap<String, Option<Arc<SettingsBytecode>>>,
-    exact: bool,
+    args: &PushEditorChangesArgs,
 ) {
     // A push that names properties edits the targeted instances alone.
-    if exact || !filter.has_target_ids() || !filter.property_names.is_empty() {
+    if args.exact_target_ids || !filter.has_target_ids() || !filter.property_names.is_empty() {
         return;
     }
+    let edited = EditedValues::names_by_id(&args.edited_values);
     for (service, document) in documents {
         let Some(document) = document else {
             continue;
         };
-        let ids = filter.ids_for_service(service);
+        let mut ids = filter.ids_for_service(service);
+        ids.retain(|id| !edited.contains_key(id.as_str()));
         let children = settings_children_by_parent(document);
         let mut widened = Vec::new();
         for (index, instance) in document.instances.iter().enumerate() {
@@ -8353,10 +8545,96 @@ mod sync_tests {
         }
     }
 
+    /// `changes` as the push of an edit of two values of the instances `ids`,
+    /// the first of which Studio lacks, and its models as a push that sends
+    /// that one whole.
+    fn check_value_edit(changes: &EditorChangeSet, ids: &[String]) -> Result<(), String> {
+        let edited = [EditedValues {
+            names: ["Transparency", "@Tier"].map(String::from).into(),
+            ids: ids.to_vec(),
+        }];
+        let copied = || EditorChangeSet {
+            instance_changes: changes.instance_changes.clone(),
+            property_changes: changes.property_changes.clone(),
+            ..Default::default()
+        };
+        let (mut edit, mut whole) = (copied(), copied());
+        edit.keep_edited(&edited);
+        let sent = (edit.instance_changes.iter()).flat_map(|change| &change.instances);
+        let missing = (sent.filter(|instance| instance.settings_id == ids[0]))
+            .map(|instance| {
+                (
+                    instance.path_segments.clone(),
+                    instance.path_ordinals.clone(),
+                )
+            })
+            .collect::<HashSet<_>>();
+        let lacking = edit.look_up_edited(&edited, &missing);
+        if lacking.iter().any(|id| *id != ids[0]) || lacking.is_empty() != missing.is_empty() {
+            return Err(format!("{lacking:?} are told as missing"));
+        }
+        whole
+            .model_loaded(&missing, None)
+            .map_err(|error| format!("{error:#}"))?;
+        for instance in (whole.instance_changes.iter()).flat_map(|change| &change.instances) {
+            let path = (
+                instance.path_segments.clone(),
+                instance.path_ordinals.clone(),
+            );
+            let loaded = instance.class_name == "UnionOperation" && missing.contains(&path);
+            let model = (instance.model.as_ref()).map(|model| {
+                let bytes = base64::decode(model).unwrap();
+                let dom = rbx_binary::from_reader(bytes.as_slice()).unwrap();
+                let union = dom.get_by_ref(dom.root().children()[0]).unwrap();
+                union.class == "UnionOperation"
+                    && union.properties.contains_key(&"AssetId".into())
+                    && !union.properties.contains_key(&"Attributes".into())
+            });
+            if model != loaded.then_some(true) {
+                return Err(format!("{} comes as {model:?}", path.0.join(".")));
+            }
+        }
+        for instance in (edit.instance_changes.iter()).flat_map(|change| &change.instances) {
+            if ids.contains(&instance.settings_id) {
+                let told_by = instance.match_properties.contains_key("Transparency")
+                    || instance.match_attributes.contains_key("Tier");
+                if !instance.anchor_only || told_by {
+                    return Err(format!("{} is not just looked up", instance.settings_id));
+                }
+            }
+        }
+        for row in &changes.property_changes {
+            let id = row.settings_id.as_ref();
+            let mut want = row.clone();
+            if id.is_some_and(|id| ids.contains(id)) {
+                want.properties.retain(|name, _| name == "Transparency");
+                want.attributes.retain(|name, _| name == "Tier");
+            }
+            let now = (edit.property_changes.iter()).find(|now| now.settings_id == row.settings_id);
+            let values = |row: Option<&EditorPropertyChange>| {
+                json!([
+                    row.map(|row| &row.properties)
+                        .filter(|held| !held.is_empty()),
+                    row.map(|row| &row.attributes)
+                        .filter(|held| !held.is_empty()),
+                ])
+            };
+            if values(now) != values(Some(&want)) {
+                return Err(format!(
+                    "{id:?} sends {} for {}",
+                    values(now),
+                    values(Some(&want))
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// A push of chosen instances reads its store for those instances and
     /// what tells them from their siblings. Whatever the store holds and
     /// whichever instances are chosen, it sends what the push that reads the
-    /// whole store sends.
+    /// whole store sends. For an edit of their values it sends those alone,
+    /// and tells which of them Studio lacks.
     #[test]
     fn a_push_of_chosen_instances_reads_them_alone_and_sends_what_the_whole_store_sends() {
         use crate::cli::ProjectSourceArgs;
@@ -8376,7 +8654,14 @@ mod sync_tests {
             )];
             let count = 12 + rng.below(40);
             for index in 1..count {
-                let class = ["Folder", "Part", "ObjectValue", "Camera"][rng.below(4)];
+                let class = [
+                    "Folder",
+                    "Part",
+                    "ObjectValue",
+                    "Camera",
+                    "UnionOperation",
+                    "Script",
+                ][rng.below(6)];
                 let mut instance = SettingsBytecodeInstance::new(
                     format!("id{index}"),
                     ["Crate", "Door", "Lamp", "Spawn"][rng.below(4)].into(),
@@ -8391,6 +8676,17 @@ mod sync_tests {
                         instance
                             .properties
                             .insert("Anchored".into(), json!(rng.below(2) == 0));
+                    }
+                    "Script" => {
+                        instance.properties.insert(
+                            "RunContext".into(),
+                            json!(["Legacy", "Client"][rng.below(2)]),
+                        );
+                    }
+                    "UnionOperation" => {
+                        instance
+                            .properties
+                            .insert("Content".into(), json!("rbxassetid://1"));
                     }
                     "ObjectValue" => {
                         instance.properties.insert(
@@ -8435,12 +8731,28 @@ mod sync_tests {
                 },
                 BridgeConnectionArgs::local(0.1),
             );
-            args.changed_paths.push(store);
             for _ in 0..1 + rng.below(3) {
                 args.target_settings_ids
                     .push(format!("id{}", 1 + rng.below(count - 1)));
             }
             args.exact_target_ids = rng.below(2) == 0;
+            let files = crate::editor::paths::build_editor_source_paths_by_index(
+                &document,
+                service,
+                &root.join("src").join(service),
+            );
+            for (index, path) in files.iter().enumerate() {
+                let Some(path) = path else { continue };
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, format!("return {index}")).unwrap();
+            }
+            let (whole, alone) = match args.exact_target_ids {
+                true => (&[][..], args.target_settings_ids.as_slice()),
+                false => (args.target_settings_ids.as_slice(), &[][..]),
+            };
+            args.changed_paths =
+                crate::bytecode::edit::pushed_script_files(&store, whole, alone).unwrap();
+            args.changed_paths.push(store);
             let sent = |changes: &EditorChangeSet| {
                 json!({
                     "properties": &changes.property_changes,
@@ -8456,9 +8768,13 @@ mod sync_tests {
                 .map(|(changes, _)| sent(&changes))
                 .map_err(|error| format!("{error:#}"));
             let whole = collect_project_editor_changes(&args)
-                .map(|(changes, _)| sent(&changes))
+                .map(|(changes, _)| changes)
                 .map_err(|error| format!("{error:#}"));
             let _ = fs::remove_dir_all(&root);
+            if let Ok(changes) = &whole {
+                check_value_edit(changes, &args.target_settings_ids)?;
+            }
+            let whole = whole.map(|changes| sent(&changes));
             if in_part != whole {
                 return Err(format!(
                     "read for its chosen instances the push sends\n{in_part:?}\nand read whole\n{whole:?}"
@@ -10021,6 +10337,7 @@ mod saved_field_review_tests {
             class_name: "Lighting".into(),
             property: "Technology".into(),
             path_segments: vec!["Lighting".into()],
+            path_ordinals: Vec::new(),
             ambiguous: false,
             value: json!("Compatibility"),
         };
@@ -10029,6 +10346,25 @@ mod saved_field_review_tests {
             runtime: "saved-field-review".into(),
             fields: vec![field],
         };
+        let properties = json!({"Technology": "Compatibility", "Brightness": 2});
+        let mut edit = EditorChangeSet {
+            property_changes: vec![EditorPropertyChange {
+                class_name: "Lighting".into(),
+                path_segments: vec!["Lighting".into()],
+                properties: properties.as_object().unwrap().clone(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let taken = edit.take_saved_fields(&a, || Ok(batch.runtime.clone()));
+        assert_eq!(taken.unwrap().unwrap().fields, batch.fields);
+        assert_eq!(
+            edit.property_changes[0]
+                .properties
+                .keys()
+                .collect::<Vec<_>>(),
+            ["Brightness"]
+        );
         let mut args_a = args_for(&a);
         args_a.saved_fields = Some(Arc::new(batch.clone()));
         let (bridge, calls, plugin) = reviewing_bridge("skip");
@@ -10146,6 +10482,7 @@ mod saved_field_review_tests {
             runtime: "previous".into(),
             fields: vec![crate::settings::equivalence::SavedFieldDifference {
                 path_segments: vec!["A".into()],
+                path_ordinals: Vec::new(),
                 property: "P".into(),
                 class_name: "Folder".into(),
                 ambiguous: true,

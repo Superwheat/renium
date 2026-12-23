@@ -41,7 +41,9 @@ use super::projection::{
     projection_source_owner_paths, refresh_stage_service_settings, stage_adapter, stage_mount,
     stage_project, stage_services, target_segments,
 };
-use super::projection_references::canonicalize_projection_references;
+use super::projection_references::{
+    canonicalize_projection_references, complete_outward_references,
+};
 use super::validation::{validate_nested_project, validate_project};
 use super::{
     AdapterBaseline, AdapterBaselineEntry, AdapterDirection, AdapterSpec, DriftedSource,
@@ -971,6 +973,7 @@ fn plan_composed_services(
         "",
     )?);
     let services = stage_services(loaded, &copy.0, documents.keys().cloned().collect())?;
+    complete_outward_references(&services, &copy.0, stage.root())?;
     let baseline = ProjectionStage::of_copy(copy, services);
     let mut baseline_documents = HashMap::new();
     for service in documents.keys() {

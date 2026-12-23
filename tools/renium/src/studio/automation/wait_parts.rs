@@ -19,7 +19,8 @@ pub(super) struct ConditionParts {
 }
 
 /// An operand, the left side of its comparison when it is one, and Luau that
-/// finds the GUI element it reads and the child it looks up and does not find.
+/// finds the GUI element it reads and the child or `@attribute` it looks up and
+/// does not find.
 struct Part {
     text: String,
     side: Option<String>,
@@ -39,7 +40,7 @@ pub(super) struct Stopped {
 #[derive(Default)]
 struct Reads {
     objects: Vec<String>,
-    lookups: Vec<(String, String)>,
+    lookups: Vec<(String, &'static str, String)>,
 }
 
 impl Reads {
@@ -47,13 +48,20 @@ impl Reads {
         let mut read = prefix.to_string();
         let mut objects = vec![read.clone()];
         for suffix in suffixes {
-            if let Suffix::Call(Call::MethodCall(call)) = suffix
-                && matches!(
-                    call.name().token().to_string().as_str(),
-                    "FindFirstChild" | "WaitForChild"
-                )
-            {
-                self.lookups.push((read.clone(), call.args().to_string()));
+            if let Suffix::Call(Call::MethodCall(call)) = suffix {
+                let looks = match call.name().token().to_string().as_str() {
+                    "FindFirstChild" | "WaitForChild" => {
+                        "(name, deep) return __owner:FindFirstChild(name, deep == true) == nil and { __owner:GetFullName(), name }"
+                    }
+                    "GetAttribute" => {
+                        "(name) return __owner:GetAttribute(name) == nil and { __owner:GetFullName(), '@' .. name }"
+                    }
+                    _ => "",
+                };
+                if !looks.is_empty() {
+                    let arguments = call.args().to_string();
+                    self.lookups.push((read.clone(), looks, arguments));
+                }
             }
             read.push_str(&suffix.to_string());
             objects.push(read.clone());
@@ -71,7 +79,7 @@ impl Reads {
     fn missing(&self) -> String {
         self.lookups
             .iter()
-            .map(|(owner, arguments)| format!("__try(function() local __owner = ({owner}\n) return (function(name, deep) return __owner:FindFirstChild(name, deep == true) == nil and {{ __owner:GetFullName(), name }} end){arguments} end) or "))
+            .map(|(owner, looks, arguments)| format!("__try(function() local __owner = ({owner}\n) return (function{looks} end){arguments} end) or "))
             .collect()
     }
 }
@@ -386,30 +394,14 @@ pub(super) fn missing_member(error: &str) -> Option<(String, String, String)> {
     ))
 }
 
-/// The names a body indexes with the key of an "attempt to index nil" error
-/// and never declares or assigns. `p2` is no such name: he may still join.
-pub(super) fn undeclared_names(body: &str, error: &str) -> Vec<String> {
-    let Some((_, key)) = error.split_once("attempt to index nil with '") else {
-        return Vec::new();
-    };
-    let key = regex::escape(key.split('\'').next().unwrap_or_default());
-    let mut names = Regex::new(&format!(
-        r"(?:^|[^\w.:])([A-Za-z_]\w*)\s*[.:]\s*{key}(?:\W|$)"
-    ))
-    .map(|read| {
-        read.captures_iter(body)
-            .map(|found| found[1].to_string())
-            .collect::<Vec<_>>()
-    })
-    .unwrap_or_default();
-    names.retain(|name| {
-        !matches!(name.as_bytes(), b"me" | [b'p', b'1'..=b'8'])
-            && Regex::new(&format!(
-                r"\b(?:local|for|function)\b[^=]*\b{name}\b|\b{name}\b\s*(?:=[^=]|,)"
-            ))
-            .is_ok_and(|declared| !declared.is_match(body))
+/// The child a `:WaitForChild("Name")` waits for.
+pub(super) fn child_waited_for(call: &str) -> Option<String> {
+    static CHILD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#":WaitForChild\(\s*(?:"([^"]*)"|'([^']*)')"#).expect("valid child pattern")
     });
-    names
+    let found = CHILD.captures(call)?;
+    let name = found.get(1).or_else(|| found.get(2))?;
+    Some(name.as_str().to_string())
 }
 
 /// Whether an error comes from the expression itself, whatever the game does.
@@ -439,6 +431,7 @@ mod tests {
                 made.IsA = function(_, asked) return asked == class end
                 made.FindFirstAncestorOfClass = function(_, asked) return string.find(made.path, asked, 1, true) ~= nil end
                 made.FindFirstChild = function(self, child) return rawget(self, child) end
+                made.GetAttribute = function() return nil end
                 if parent then parent[name] = made end
                 return made
             end
@@ -500,6 +493,15 @@ mod tests {
             assert_eq!(lookup.element, None);
         }
         assert!(look("return workspace.Lobby ~= nil").is_none());
+        for condition in [
+            "return workspace.Lobby:GetAttribute('Open')",
+            "return workspace.Lobby:GetAttribute('Open') >= 1",
+        ] {
+            assert_eq!(
+                look(condition).unwrap().missing,
+                Some(("Workspace.Lobby".to_string(), "@Open".to_string()))
+            );
+        }
     }
 
     #[test]
@@ -598,22 +600,6 @@ mod tests {
                 "Buy Button".to_string()
             )
         );
-        let names = |body: &str| {
-            undeclared_names(body, "Runner:3: attempt to index nil with 'LocalPlayer'")
-        };
-        assert_eq!(names("return (Players.LocalPlayer.Name\n)"), ["Players"]);
-        assert_eq!(names("return (not Players:LocalPlayer())"), ["Players"]);
-        for body in [
-            "local Players = shared.Players return Players.LocalPlayer",
-            "local Players: any = shared.Players return Players.LocalPlayer",
-            "local function first(Players) return Players.LocalPlayer end return first(nil)",
-            "Players = shared.Players return Players.LocalPlayer",
-            "return shared.Players.LocalPlayer",
-            "return Players.LocalPlayers",
-            "return p2.LocalPlayer",
-        ] {
-            assert!(names(body).is_empty(), "{body}");
-        }
         for error in [
             "Leg is not a valid member of \"Enum.Material\"",
             "'Player' is not a valid Service name",

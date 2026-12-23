@@ -1,7 +1,5 @@
 --!strict
 
-local BridgeWatchdog = {}
-
 local DEFAULT_LUAU_SLICE_SECONDS = 0.20
 local DEFAULT_NON_YIELDABLE_ABORT_SECONDS = 3.0
 local DEFAULT_SLOW_SLICE_WARN_SECONDS = 0.50
@@ -10,11 +8,15 @@ local DEFAULT_CIRCUIT_ERROR_LIMIT = 5
 local DEFAULT_CIRCUIT_COOLDOWN_SECONDS = 15.0
 local MAX_INCIDENTS = 64
 local MAX_AUTO_YIELD_LOCATIONS = 5
+local CHECK_SECONDS = 0.001
+local MAX_STRIDE = 64
 local WARN_COOLDOWN_SECONDS = 5.0
 
 local TIMEOUT_MARKER = "__RENIUM_WATCHDOG_TIMEOUT__"
 local STALL_MARKER = "__RENIUM_WATCHDOG_NON_YIELDABLE_STALL__"
 local OWNERSHIP_MARKER = "__RENIUM_WATCHDOG_OWNERSHIP__"
+
+local BridgeWatchdog = { SLICE_SECONDS = DEFAULT_LUAU_SLICE_SECONDS }
 
 local UTF8_BOM = "\239\187\191"
 
@@ -90,8 +92,29 @@ for word in string.gmatch("and break do else elseif end false for function if in
 	keywords[word] = true
 end
 
--- Insert loop checks and track signal connections without changing line numbers.
-function BridgeWatchdog.instrumentLuau(source: string, guardGlobalName: string): (string, string?, number)
+-- How many loop turns may pass before the next check: about a millisecond of
+-- them, so that a check costs the loop it interrupts next to nothing.
+function BridgeWatchdog.nextStride(stride: number, elapsed: number): number
+	return math.clamp(stride * CHECK_SECONDS // elapsed, 1, math.min(stride * 2, MAX_STRIDE))
+end
+
+function BridgeWatchdog.pausedWarning(count: number, seconds: number): string
+	return (`The chunk's loops ran %.1f s without a yield, so Renium let %d frame(s) through: times measured across the whole chunk include %.0f ms of that. Time less than %.1f s at once, or yield between samples.`):format(
+		DEFAULT_LUAU_SLICE_SECONDS,
+		count,
+		seconds * 1000,
+		DEFAULT_LUAU_SLICE_SECONDS
+	)
+end
+
+-- Insert loop checks, and with `trackConnections` track signal connections,
+-- without changing line numbers. A loop counts its turns itself and calls the
+-- guard, which returns the turns until the next call, only when they are over.
+function BridgeWatchdog.instrumentLuau(
+	source: string,
+	guardGlobalName: string,
+	trackConnections: boolean?
+): (string, string?, number)
 	if type(source) ~= "string" or source == "" then
 		return source, nil, 0
 	end
@@ -100,6 +123,8 @@ function BridgeWatchdog.instrumentLuau(source: string, guardGlobalName: string):
 	local len = #source
 
 	local guardLocal = pickUniqueIdentifier(source, "__rwd_g")
+	local turnsLocal = pickUniqueIdentifier(source, "__rwd_n")
+	local loopCheck = ` {turnsLocal}-=1;if {turnsLocal}<1 then {turnsLocal}={guardLocal}()end;`
 	local insertPositions: { number } = {}
 	local snippets: { [number]: string } = {}
 	local function insert(at: number, text: string)
@@ -200,10 +225,10 @@ function BridgeWatchdog.instrumentLuau(source: string, guardGlobalName: string):
 				pos += 1
 			end
 			local word = string.sub(source, wordStart, pos - 1)
-			signalMethod = prevSignificantByte == 58 and signalMethods[word] == true
+			signalMethod = trackConnections == true and prevSignificantByte == 58 and signalMethods[word] == true
 			if prevSignificantByte ~= 46 and prevSignificantByte ~= 58 then
 				if word == "do" or word == "repeat" then
-					insert(pos, ` {guardLocal}();`)
+					insert(pos, loopCheck)
 				end
 				receiver = if declaration or keywords[word] then nil else wordStart
 				declaration = word == "function"
@@ -244,7 +269,7 @@ function BridgeWatchdog.instrumentLuau(source: string, guardGlobalName: string):
 		parts[outIndex] = UTF8_BOM
 		outIndex += 1
 	end
-	parts[outIndex] = `local {guardLocal}={guardGlobalName};`
+	parts[outIndex] = `local {guardLocal},{turnsLocal}={guardGlobalName},1;`
 	outIndex += 1
 
 	table.sort(insertPositions)
@@ -301,7 +326,10 @@ function BridgeWatchdog.createExecutionGuard(options: {
 	local deadline = startedAt + timeoutSeconds
 	local lastYieldAt = startedAt
 	local maxNoYieldSeconds = 0
+	local stride = 1
+	local lastCheckAt = -math.huge
 	local autoYieldCount = 0
+	local pausedSeconds = 0
 	local explicitYieldCount = 0
 	local locations: { string } = {}
 	local locationSeen: { [string]: boolean } = {}
@@ -347,8 +375,10 @@ function BridgeWatchdog.createExecutionGuard(options: {
 		suspended = true
 	end
 
-	function guard.check()
+	function guard.check(): number
 		local now = clock()
+		stride = BridgeWatchdog.nextStride(stride, now - lastCheckAt)
+		lastCheckAt = now
 		if suspended then
 			lastYieldAt = math.min(now, lastYieldAt + frameSeconds)
 			suspended = false
@@ -370,7 +400,7 @@ function BridgeWatchdog.createExecutionGuard(options: {
 			error(TIMEOUT_MARKER .. abortedReason, 0)
 		end
 		if sliceElapsed < sliceSeconds then
-			return
+			return stride
 		end
 		local yieldable = if type(isYieldable) == "function" then isYieldable() else true
 		if yieldable then
@@ -395,6 +425,8 @@ function BridgeWatchdog.createExecutionGuard(options: {
 			end
 			waitFn()
 			lastYieldAt = clock()
+			lastCheckAt = lastYieldAt
+			pausedSeconds += lastYieldAt - now
 			suspended = false
 			if checkOwnership then
 				local owned, ownershipErr = checkOwnership()
@@ -426,6 +458,7 @@ function BridgeWatchdog.createExecutionGuard(options: {
 			)
 			error(STALL_MARKER .. abortedReason, 0)
 		end
+		return stride
 	end
 
 	function guard.classifyError(rawError: any): (string?, string?)
@@ -450,14 +483,8 @@ function BridgeWatchdog.createExecutionGuard(options: {
 		end
 		local elapsedSeconds = now - startedAt
 		local warning: string? = nil
-		local locSummary = if #locations > 0 then table.concat(locations, ", ") else chunkName
 		if autoYieldCount > 0 then
-			warning = (`Chunk ran without yielding and was auto-yielded %d time(s) across %.2fs (hotspot: %s; longest unyielded slice %.2fs). Add task.wait() in long loops so Studio stays responsive.`):format(
-				autoYieldCount,
-				elapsedSeconds,
-				locSummary,
-				maxNoYieldSeconds
-			)
+			warning = BridgeWatchdog.pausedWarning(autoYieldCount, pausedSeconds)
 		elseif maxNoYieldSeconds >= 1.5 then
 			warning = (`Chunk held Studio for %.2fs without yielding (chunk: %s). Break up long synchronous work or yield with task.wait() so Studio stays responsive.`):format(
 				maxNoYieldSeconds,

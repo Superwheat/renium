@@ -143,14 +143,15 @@ local RuntimeApi = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeRuntimeAp
 	environment = {
 		game = place,
 		task = { delay = function() end },
-		script = { Parent = { BridgeValueCodec = codec } },
-		require = function() return codec end,
+		script = { Parent = { BridgeValueCodec = codec, BridgeRun = require("./bridge-run")(codec, { game = place }) } },
+		require = function(module) return module end,
 	},
 })()
 local api = RuntimeApi.create({}, { runtimeId = "reasons", bridgeRole = "play-server" })
 
-local function explain(name, parent, client, seconds)
+local function explain(name, parent, client, seconds, awaited)
 	return api.explainMissing({
+		awaited = awaited,
 		name = name,
 		parent = parent or "Workspace.Lobby",
 		client = client,
@@ -213,6 +214,9 @@ says(explain("Towr"), "no Towr", false)
 says(explain("Towr", nil, false, 20), "no Towr", true)
 rounds.Source = source .. " InsertService:LoadAsset(id)"
 says(explain("Towr", nil, false, 20), "no Towr", false)
+rounds.Source = source .. [[ workspace.Lobby:WaitForChild("Towr")]]
+says(explain("Towr"), "no Towr", false)
+says(explain("Towr", nil, false, 5, true), "no Towr", true)
 rounds.Source = ""
 says(explain("Towr"), "no Towr", false)
 rounds.Source = source

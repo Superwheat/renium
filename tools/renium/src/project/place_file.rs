@@ -1,28 +1,36 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use rbx_dom_weak::types::{Ref as RbxRef, Variant as RbxVariant};
-use rbx_dom_weak::{Instance as RbxInstance, Ustr, WeakDom as RbxWeakDom};
-use rbx_reflection::{DataType, PropertyKind, PropertySerialization, ReflectionDatabase};
+use rbx_dom_weak::{Instance as RbxInstance, InstanceBuilder, Ustr, WeakDom as RbxWeakDom};
+use rbx_reflection::ReflectionDatabase;
 use serde_json::{Map, Value, json};
 
 use crate::app::output::print_json_output;
-use crate::bytecode::edit::{part_of_property, part_of_value};
-use crate::bytecode::explorer::compact_path_string;
-use crate::bytecode::search::{self, Search, Searched, Test};
-use crate::cli::{ComparePlaceArgs, QueryPlaceArgs};
+use crate::bytecode::edit::{PLACED_BY, container_place, place_name};
+use crate::bytecode::search::{
+    self, ClassProperty, Field, FieldScope, Search, Searched, Test, names_asset, part_at,
+};
+use crate::bytecode::target::{leading_service, path_of_file};
+use crate::bytecode::tree_text::{MatchLine, match_lines};
+use crate::bytecode::value_text::{Place, field_texts, value_text};
+use crate::cli::syntax::is_luau_source;
+use crate::cli::{ComparePlaceArgs, ProjectSourceArgs, QueryPlaceArgs};
 use crate::editor::sync::is_lua_source_class;
 use crate::project::config;
+use crate::project::experience::resolve_experience_place;
 use crate::rbx::decode::rbx_variant_to_settings_json;
-use crate::rbx::encode::{
-    enum_item_name_by_value, rbx_logical_property_name, rbx_property_descriptor, strip_enum_prefix,
-};
+use crate::rbx::encode::rbx_property_descriptor;
 use crate::rbx::model::{
     BytecodeModelImportRefs, RbxDomPaths, RbxPlaceFormat, build_rbx_place, is_service_class,
     rbx_dom_instance_path_parts,
+};
+use crate::roblox::services::DEFAULT_SYNC_SERVICES;
+use crate::settings::bytecode::{
+    SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance,
 };
 use crate::system::text::normalized_source_bytes;
 
@@ -47,7 +55,7 @@ impl Iterator for Descendants<'_> {
             let Some(instance) = self.dom.get_by_ref(referent) else {
                 continue;
             };
-            self.pending.extend(instance.children().iter().copied());
+            self.pending.extend(instance.children().iter().rev());
             return Some(referent);
         }
         None
@@ -97,10 +105,106 @@ pub(super) fn sparse_place_dom(path: &Path) -> Result<rbx_binary::SparseDom> {
     file_format(path)?.read_sparse(path)
 }
 
+fn is_model(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("rbxm") || kind.eq_ignore_ascii_case("rbxmx"))
+}
+
+/// The names of a path from its service down, each with its number among its
+/// namesakes.
+fn one_path(path: &str) -> Result<Vec<(String, usize)>> {
+    let (names, ordinals) = crate::bytecode::parse_path_segments(path)
+        .map(crate::bytecode::split_inline_ordinals)
+        .with_context(|| format!("Invalid path {path:?}. Run `rbx cmp --help`"))?;
+    Ok(numbered(names, ordinals))
+}
+
+fn numbered(names: Vec<String>, ordinals: Vec<usize>) -> Vec<(String, usize)> {
+    let ordinals = ordinals.into_iter().chain(std::iter::repeat(1));
+    names.into_iter().zip(ordinals).collect()
+}
+
+/// The classes of what stands around the one instance a model is compared
+/// with, in both places: the comparison pairs instances of one class.
+const AROUND: &str = "Folder";
+const NAMESAKE: &str = "Configuration";
+
+/// Makes a model the place that holds its instance at `path`, and there alone.
+fn stand_model_at(dom: &mut RbxWeakDom, path: &[(String, usize)]) -> Result<()> {
+    let [root] = *dom.root().children() else {
+        bail!(
+            "The model holds {} instances at its top, and `rbx cmp` compares a model of one",
+            dom.root().children().len()
+        );
+    };
+    dom.transfer_within(root, RbxRef::none());
+    let stand_in = stand_in_at(dom, path);
+    let parent = dom.get_by_ref(stand_in).map(RbxInstance::parent);
+    dom.destroy(stand_in);
+    dom.transfer_within(root, parent.context("--path names no instance")?);
+    let root = dom.get_by_ref_mut(root).context("The model is empty")?;
+    root.name.clone_from(&path[path.len() - 1].0);
+    Ok(())
+}
+
+/// The instance at `path`, which stands there from now on if none did.
+fn stand_in_at(dom: &mut RbxWeakDom, path: &[(String, usize)]) -> RbxRef {
+    let mut at = dom.root_ref();
+    for (depth, (name, ordinal)) in path.iter().enumerate() {
+        let mut namesakes = namesakes(dom, at, name);
+        while namesakes.len() < *ordinal {
+            let class = match namesakes.len() + 1 == *ordinal {
+                false => NAMESAKE,
+                true if depth == 0 => name,
+                true => AROUND,
+            };
+            namesakes.push(dom.insert(at, InstanceBuilder::new(class).with_name(name)));
+        }
+        at = namesakes[ordinal - 1];
+    }
+    at
+}
+
+/// Gives what stands around the instance at `path` the classes
+/// `stand_in_at` gives it. False where nothing stands there.
+fn set_apart(dom: &mut RbxWeakDom, path: &[(String, usize)]) -> bool {
+    let mut parent = dom.root_ref();
+    for (depth, (name, ordinal)) in path.iter().enumerate() {
+        let namesakes = namesakes(dom, parent, name);
+        let Some(&chosen) = namesakes.get(ordinal - 1) else {
+            return false;
+        };
+        for namesake in namesakes {
+            let class = match namesake == chosen {
+                false => NAMESAKE,
+                true if depth == 0 || depth + 1 == path.len() => continue,
+                true => AROUND,
+            };
+            if let Some(instance) = dom.get_by_ref_mut(namesake) {
+                instance.class = class.into();
+                instance.properties.clear();
+            }
+        }
+        parent = chosen;
+    }
+    true
+}
+
+fn namesakes(dom: &RbxWeakDom, parent: RbxRef, name: &str) -> Vec<RbxRef> {
+    let named = |child: &RbxRef| {
+        dom.get_by_ref(*child)
+            .is_some_and(|child| child.name == name)
+    };
+    (dom.get_by_ref(parent).into_iter())
+        .flat_map(|parent| parent.children().iter().copied())
+        .filter(named)
+        .collect()
+}
+
 fn descendants(dom: &RbxWeakDom) -> Descendants<'_> {
     Descendants {
         dom,
-        pending: dom.root().children().to_vec(),
+        pending: dom.root().children().iter().rev().copied().collect(),
     }
 }
 
@@ -162,95 +266,26 @@ impl<'a> PropertyRequest<'a> {
     }
 }
 
-fn reference_value(dom: &RbxWeakDom, paths: &mut RbxDomPaths<'_>, target: RbxRef) -> Value {
-    if target == dom.root_ref() || dom.get_by_ref(target).is_none() {
-        return Value::Null;
+/// A value as a record names it: an enum item as `Enum.Type.Item` and a
+/// reference by the path of its target.
+fn named_value(value: Value) -> Value {
+    let text = || value_text(&value, Place::Line);
+    match value["_type"].as_str() {
+        Some("EnumItem") => {
+            let kind = value["enumType"].as_str().unwrap_or("Enum");
+            json!(format!("{kind}.{}", text()))
+        }
+        Some("Ref") => json!(text()),
+        _ => value,
     }
-    let (path, ordinals) = paths.parts(target);
-    compact_path_string(&path, Some(&ordinals)).map_or_else(
-        || json!({"path": path, "ordinals": ordinals}),
-        Value::String,
-    )
 }
 
-/// Values print in the settings-store shape, except enums (`Enum.Type.Item`)
-/// and references (the target's path), which read better by name.
-fn property_value(
-    dom: &RbxWeakDom,
-    paths: &mut RbxDomPaths<'_>,
-    class_name: &str,
-    property_name: &str,
-    value: &RbxVariant,
-    database: &ReflectionDatabase<'_>,
-) -> Value {
-    let descriptor = rbx_property_descriptor(database, class_name, property_name);
-    let enum_item = match value {
-        RbxVariant::Enum(item) => descriptor
-            .and_then(|descriptor| match &descriptor.data_type {
-                DataType::Enum(enum_name) => Some(*enum_name),
-                _ => None,
-            })
-            .map(|enum_name| (enum_name, item.to_u32())),
-        RbxVariant::EnumItem(item) => Some((item.ty.as_str(), item.value)),
-        RbxVariant::Ref(target) => return reference_value(dom, paths, *target),
-        _ => None,
-    };
-    if let Some((enum_name, item_value)) = enum_item
-        && let Some(item_name) = enum_item_name_by_value(database, enum_name, item_value)
-    {
-        return json!(format!("Enum.{}.{item_name}", strip_enum_prefix(enum_name)));
-    }
-    rbx_variant_to_settings_json(
-        value,
-        descriptor,
-        database,
-        &BytecodeModelImportRefs::default(),
-    )
-    .or_else(|| serde_json::to_value(value).ok())
-    .unwrap_or(Value::Null)
-}
-
-fn saved_property<'a>(
-    instance: &'a RbxInstance,
-    logical: Option<&'a str>,
-    requested: &'a str,
-) -> Option<(&'a str, &'a RbxVariant)> {
-    [logical, Some(requested)]
-        .into_iter()
-        .flatten()
-        .find_map(|name| {
-            instance
-                .properties
-                .get(&Ustr::from(name))
-                .map(|value| (logical.unwrap_or(name), value))
-        })
-        .or_else(|| {
-            instance
-                .properties
-                .iter()
-                .find(|(name, _)| name.as_str().eq_ignore_ascii_case(requested))
-                .map(|(name, value)| (name.as_str(), value))
-        })
-}
-
-fn migrated_property<'a>(
-    instance: &'a RbxInstance,
-    class_name: &str,
-    logical: &str,
-    database: &'a ReflectionDatabase<'a>,
-) -> Option<(&'a str, &'a RbxVariant)> {
-    let PropertyKind::Canonical {
-        serialization: PropertySerialization::Migrate(migration),
-    } = &rbx_property_descriptor(database, class_name, logical)?.kind
-    else {
-        return None;
-    };
-    migration.new_property_names().iter().find_map(|name| {
-        instance
-            .properties
-            .get(&Ustr::from(name))
-            .map(|value| (*name, value))
-    })
+fn saved_property<'a>(instance: &'a RbxInstance, name: &str) -> Option<(&'a str, &'a RbxVariant)> {
+    let properties = &instance.properties;
+    let exact = properties.get_key_value(&Ustr::from(name));
+    let any_case = || (properties.iter()).find(|(held, _)| held.eq_ignore_ascii_case(name));
+    let (name, value) = exact.or_else(any_case)?;
+    Some((name.as_str(), value))
 }
 
 /// One instance of a place file as a search reads it.
@@ -265,7 +300,7 @@ struct PlaceInstance<'a> {
 impl PlaceInstance<'_> {
     fn value(&self, name: &str, value: &RbxVariant) -> Value {
         if let RbxVariant::Ref(target) = value {
-            if self.dom.get_by_ref(*target).is_none() {
+            if *target == self.dom.root_ref() || self.dom.get_by_ref(*target).is_none() {
                 return Value::Null;
             }
             let (path, ordinals) = self.paths.borrow_mut().parts(*target);
@@ -274,7 +309,45 @@ impl PlaceInstance<'_> {
         let class_name = self.instance.class.as_str();
         let descriptor = rbx_property_descriptor(self.database, class_name, name);
         let refs = BytecodeModelImportRefs::default();
-        rbx_variant_to_settings_json(value, descriptor, self.database, &refs).unwrap_or(Value::Null)
+        rbx_variant_to_settings_json(value, descriptor, self.database, &refs)
+            .or_else(|| serde_json::to_value(value).ok())
+            .unwrap_or(Value::Null)
+    }
+
+    /// The pivot of a Model, from where it and the rows below it are.
+    fn pivot(&self) -> Option<Value> {
+        let below = Descendants {
+            dom: self.dom,
+            pending: vec![self.referent],
+        };
+        let rows = below.collect::<Vec<_>>();
+        let row_of = (rows.iter().enumerate())
+            .map(|(row, referent)| (*referent, row + 1))
+            .collect::<HashMap<_, _>>();
+        let instances = rows.iter().map(|referent| {
+            let instance = self.dom.get_by_ref(*referent)?;
+            let (name, class) = (instance.name.clone(), instance.class.to_string());
+            let mut row = SettingsBytecodeInstance::new(String::new(), name, class, None);
+            for name in PLACED_BY {
+                let held = saved_property(instance, name);
+                let held = held.or_else(|| saved_property(instance, &format!("{name}Data")));
+                let value = match held {
+                    Some((_, RbxVariant::Ref(part))) => {
+                        json!({ "_type": "Ref", "instanceIndex": row_of.get(part) })
+                    }
+                    Some((_, value)) => self.value(name, value),
+                    None => continue,
+                };
+                row.properties.insert(name.to_string(), value);
+            }
+            Some(row)
+        });
+        let document = SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances: instances.collect::<Option<_>>()?,
+        };
+        let all = (0..rows.len()).collect::<Vec<_>>();
+        Some(container_place(&document, &all).ok()??.pivot)
     }
 
     fn attributes(&self) -> impl Iterator<Item = (&String, &RbxVariant)> {
@@ -308,18 +381,52 @@ impl Searched for PlaceInstance<'_> {
     }
 
     fn property(&self, name: &str) -> Option<Cow<'_, Value>> {
-        let (name, value) = saved_property(self.instance, None, name)?;
+        let Some((name, value)) = saved_property(self.instance, name) else {
+            let placed = place_name(name).is_some() && search::is_model(self.class_name());
+            let pivot = placed.then(|| self.pivot()).flatten()?;
+            return Some(Cow::Owned(search::place_of(&pivot, name)?.into_owned()));
+        };
         Some(Cow::Owned(self.value(name, value)))
     }
 
     fn attribute(&self, name: &str) -> Option<Cow<'_, Value>> {
         let mut attributes = self.attributes();
         let (name, value) = attributes.find(|(held, _)| held.eq_ignore_ascii_case(name))?;
-        Some(Cow::Owned(self.value(name, value)))
+        let text = match value {
+            RbxVariant::BinaryString(text) => std::str::from_utf8(text.as_ref()).ok(),
+            _ => None,
+        };
+        Some(Cow::Owned(
+            text.map_or_else(|| self.value(name, value), Value::from),
+        ))
     }
 
     fn attribute_names(&self) -> Vec<String> {
         self.attributes().map(|(name, _)| name.clone()).collect()
+    }
+
+    fn uses(&self, id: &str) -> bool {
+        let properties = self.instance.properties.iter();
+        let mut held = properties.filter(|(name, value)| {
+            let holds = matches!(
+                value,
+                RbxVariant::String(_)
+                    | RbxVariant::Content(_)
+                    | RbxVariant::ContentId(_)
+                    | RbxVariant::Int64(_)
+                    | RbxVariant::Float64(_)
+                    | RbxVariant::Font(_)
+            );
+            holds && name.as_str() != "Source"
+        });
+        held.any(|(name, value)| names_asset(&self.value(name, value), id))
+            || (self.attribute_names().iter())
+                .filter_map(|name| self.attribute(name))
+                .any(|value| names_asset(&value, id))
+    }
+
+    fn source(&self) -> Option<&str> {
+        script_source(self.dom, self.referent)
     }
 }
 
@@ -327,18 +434,13 @@ impl Searched for PlaceInstance<'_> {
 /// (`defaulted`, e.g. a place saved before the property existed). Properties
 /// Roblox derives from others instead of saving (BrickColor) are `notSaved`;
 /// names the class does not have are `unknown`.
-fn insert_property_values(
+fn insert_property_values<'a>(
     result: &mut Value,
-    dom: &RbxWeakDom,
-    paths: &mut RbxDomPaths<'_>,
-    referent: RbxRef,
-    request: &PropertyRequest<'_>,
-    database: &ReflectionDatabase<'_>,
+    of: &PlaceInstance<'_>,
+    request: &PropertyRequest<'a>,
 ) {
-    let Some(instance) = dom.get_by_ref(referent) else {
-        return;
-    };
-    let class_name = instance.class.as_str();
+    let instance = of.instance;
+    let class_name = of.class_name();
     let mut values = Map::new();
     let mut defaulted = Vec::new();
     let mut not_saved = Vec::new();
@@ -348,80 +450,56 @@ fn insert_property_values(
             let mut properties = instance.properties.iter().collect::<Vec<_>>();
             properties.sort_unstable_by(|(left, _), (right, _)| left.as_str().cmp(right.as_str()));
             for (name, value) in properties {
-                values.insert(
-                    name.to_string(),
-                    property_value(dom, paths, class_name, name.as_str(), value, database),
-                );
+                values.insert(name.to_string(), of.value(name, value));
             }
         }
         PropertyRequest::Named(names) => {
+            let mut attributes = Map::new();
             for requested in names {
-                let logical = rbx_logical_property_name(database, class_name, requested);
-                let intrinsic = match logical.unwrap_or(requested) {
-                    "Name" => Some(json!(instance.name)),
-                    "ClassName" => Some(json!(class_name)),
-                    "Parent" => Some(reference_value(dom, paths, instance.parent())),
+                let metadata = match requested.to_ascii_lowercase().as_str() {
+                    "name" => Some(("Name", json!(instance.name))),
+                    "classname" => Some(("ClassName", json!(class_name))),
+                    "parent" => {
+                        let parent = RbxVariant::Ref(instance.parent());
+                        Some(("Parent", of.value("Parent", &parent)))
+                    }
                     _ => None,
                 };
-                if let Some(value) = intrinsic {
-                    values.insert(logical.unwrap_or(requested).to_string(), value);
+                if let Some((name, value)) = metadata {
+                    values.insert(name.to_string(), value);
                     continue;
                 }
-                if let Some((name, value)) = saved_property(instance, logical, requested) {
-                    values.insert(
-                        name.to_string(),
-                        property_value(dom, paths, class_name, name, value, database),
-                    );
-                    continue;
-                }
-                let Some(logical) = logical else {
-                    unknown.push(*requested);
-                    continue;
-                };
-                // Studio saves a migrated property under its successor's name
-                // (ImageButton.Image as ImageContent); the value answers for
-                // the name that was asked.
-                if let Some((name, value)) =
-                    migrated_property(instance, class_name, logical, database)
-                {
-                    values.insert(
-                        logical.to_string(),
-                        property_value(dom, paths, class_name, name, value, database),
-                    );
-                    continue;
-                }
-                // Position is read from the CFrame it is a part of.
-                let part = part_of_property(class_name, logical).and_then(|whole| {
-                    let (_, value) = saved_property(instance, None, whole)?;
-                    let value = property_value(dom, paths, class_name, whole, value, database);
-                    part_of_value(&value, logical)
-                });
-                if let Some(part) = part {
-                    values.insert(logical.to_string(), part);
-                    continue;
-                }
-                let serialized = !matches!(
-                    rbx_property_descriptor(database, class_name, logical)
-                        .map(|property| &property.kind),
-                    Some(PropertyKind::Canonical {
-                        serialization: PropertySerialization::DoesNotSerialize
-                    })
-                );
-                match database
-                    .classes
-                    .get(class_name)
-                    .filter(|_| serialized)
-                    .and_then(|class| database.find_default_property(class, logical))
-                {
-                    Some(value) => {
-                        values.insert(
-                            logical.to_string(),
-                            property_value(dom, paths, class_name, logical, value, database),
-                        );
-                        defaulted.push(logical);
+                let without_at = |name: &'a str| name.strip_prefix('@').unwrap_or(name);
+                let (asked, part) = match requested.split_once('.') {
+                    Some((asked, part)) if of.attribute(without_at(requested)).is_none() => {
+                        (asked, Some(part))
                     }
-                    None => not_saved.push(logical),
+                    _ => (*requested, None),
+                };
+                let attribute = without_at(asked);
+                let property = ClassProperty::of(class_name, asked);
+                let name = property.name.unwrap_or(asked);
+                let named = |name: &str, value: Cow<'_, Value>| match part {
+                    None => Some((name.to_string(), value.into_owned())),
+                    Some(part) => {
+                        part_at(&value, part).map(|(path, value)| (format!("{name}{path}"), value))
+                    }
+                };
+                if let Some(value) = property.stated(|name| of.property(name)) {
+                    values.extend(named(name, value));
+                } else if let Some(value) = of.attribute(attribute) {
+                    attributes.extend(named(attribute, value));
+                } else if property.name.is_none() {
+                    unknown.push(requested.to_string());
+                } else if let Some(value) = property.read(|_| None) {
+                    values.extend(named(name, value));
+                    defaulted.push(name.to_string());
+                } else {
+                    not_saved.push(name.to_string());
                 }
+            }
+            if !attributes.is_empty() {
+                values.insert("Attributes".to_string(), Value::Object(attributes));
             }
         }
     }
@@ -438,146 +516,229 @@ fn insert_property_values(
 }
 
 pub(crate) fn query_place(args: QueryPlaceArgs) -> Result<()> {
-    let mut tests = Vec::new();
-    tests.extend(
-        args.query
-            .as_deref()
-            .map(Test::query)
-            .transpose()?
-            .flatten(),
-    );
-    // Repeated selectors of one kind match any of their values, so one decode
-    // of the place answers several lookups.
-    let names = non_empty(&args.name);
-    if !names.is_empty() {
-        let named = names.into_iter().map(Test::named);
-        tests.push(Test::Any(named.collect::<Result<_>>()?));
-    }
-    let class_names = non_empty(&args.class_name);
-    if !class_names.is_empty() {
-        tests.push(Test::Any(class_names.into_iter().map(Test::kind).collect()));
-    }
-    let sources = non_empty(&args.source);
-    if tests.is_empty() && sources.is_empty() {
+    // One decode of the place answers several lookups.
+    let mut tests = Test::asked(&args.search)?;
+    tests.extend(Test::any_of(&args.source, Test::in_source)?);
+    let filtered = !tests.is_empty();
+    let query = args.query.as_deref();
+    let file = query.and_then(|query| path_of_file(Path::new("."), query));
+    let query = file
+        .as_deref()
+        .or(query)
+        .map(Test::query)
+        .transpose()?
+        .flatten();
+    let is_words = !filtered && query.as_ref().is_some_and(Test::is_words);
+    let count_by = (args.search.count_by.as_deref())
+        .map(|field| Field::new(field, FieldScope::Any))
+        .transpose()?;
+    if query.is_none() && !filtered && count_by.is_none() {
+        let input = args.input.display();
+        ensure!(
+            args.input.exists(),
+            "There is no place file {input}. `rbx q PLACE.rbxl '{input}'` searches a saved place, `rbx f --where '{input}'` the project files"
+        );
         bail!("Provide a query, --name, --class, or --source");
     }
-    let search = Search::new(tests);
     let properties = PropertyRequest::parse(&args.props)?;
     let database = rbx_reflection_database::get().context("Failed to load Roblox reflection DB")?;
 
     let dom = place_dom(&args.input)?;
-    let limit = if args.all {
-        usize::MAX
-    } else {
-        args.limit.get()
+    let limit = match args.search.limit {
+        limit if limit > 0 && !args.search.all => limit,
+        _ => usize::MAX,
     };
     let paths = RefCell::new(RbxDomPaths::new(&dom));
-    let mut matches = Vec::new();
-    let mut truncated = false;
-    let mut searched = 0usize;
-    for referent in descendants(&dom) {
-        let Some(instance) = dom.get_by_ref(referent) else {
-            continue;
-        };
-        searched += 1;
-        let holds_source = sources.is_empty()
-            || script_source(&dom, referent)
-                .is_some_and(|text| sources.iter().any(|source| text.contains(source)));
-        let candidate = PlaceInstance {
+    let instance_at = |referent| {
+        Some(PlaceInstance {
             dom: &dom,
             paths: &paths,
             referent,
-            instance,
+            instance: dom.get_by_ref(referent)?,
             database,
-        };
-        if !holds_source || !search.matches(&candidate) {
-            continue;
+        })
+    };
+    let mut within = descendants(&dom);
+    match query {
+        Some(place)
+            if filtered
+                && (args.search.matching.is_some()
+                    || place.is_place(!args.search.name.is_empty())) =>
+        {
+            let place = Search::new(vec![place]);
+            let is_at = |at: &RbxRef| instance_at(*at).is_some_and(|at| place.matches(&at));
+            let found = descendants(&dom).filter(is_at).collect::<Vec<_>>();
+            let typed = args.query.as_deref().unwrap_or_default();
+            if found.is_empty() {
+                let hint = place
+                    .hint()
+                    .map_or_else(String::new, |hint| format!("; {hint}"));
+                bail!("Nothing is at {typed}{hint}");
+            }
+            within.pending = topmost(&dom, found, typed);
         }
-        if matches.len() == limit {
-            truncated = true;
+        query => tests.extend(query),
+    }
+    let search = Search::new(tests);
+    let within = within.collect::<Vec<_>>();
+    let searched = within.len();
+    let mut matches = Vec::new();
+    let mut shown = Vec::new();
+    let mut counts = BTreeMap::<String, usize>::new();
+    let mut matched = 0usize;
+    loop {
+        for candidate in within.iter().filter_map(|referent| instance_at(*referent)) {
+            if !search.matches(&candidate) {
+                continue;
+            }
+            matched += 1;
+            if let Some(field) = &count_by {
+                if let Some(text) = field.text(&candidate) {
+                    *counts.entry(text).or_default() += 1;
+                }
+                continue;
+            }
+            if matched > limit {
+                continue;
+            }
+            let referent = candidate.referent;
+            let mut result = query_result(&dom, &mut paths.borrow_mut(), referent);
+            if let Some(properties) = &properties {
+                insert_property_values(&mut result, &candidate, properties);
+            }
+            let names = paths.borrow_mut().names(referent);
+            shown.push((names, candidate.instance.class.as_str()));
+            matches.push(result);
+        }
+        if !search.widens(matched > 0) {
             break;
         }
-        let paths = &mut paths.borrow_mut();
-        let mut result = query_result(&dom, paths, referent);
-        if let Some(properties) = &properties {
-            insert_property_values(&mut result, &dom, paths, referent, properties, database);
-        }
-        matches.push(result);
     }
 
-    if !truncated {
-        search.check(!matches.is_empty())?;
+    search.check(matched > 0)?;
+    let hint = (matched == 0).then(|| {
+        let of_source = || "script source is searched with -s TEXT".to_string();
+        search.hint().or_else(|| is_words.then(of_source))
+    });
+    let hint = hint.flatten();
+    let hint = hint.or_else(|| search.case_note().map(str::to_string));
+    if let Some(field) = &count_by {
+        if let Some(missing) = field.missing().filter(|_| matched > 0 && counts.is_empty()) {
+            bail!("{missing}");
+        }
+        print_json_output(&json!(counts), args.pretty)?;
+        hint.into_iter().for_each(|hint| eprintln!("{hint}"));
+        return Ok(());
+    }
+    if crate::app::output::compact_text_output() {
+        let left_out = format!("{limit} of {matched} shown; --all or -l N shows more");
+        let mut lines = match (matched, hint) {
+            (0, Some(hint)) => vec![format!("no matches; {hint}")],
+            (0, None) => vec!["no matches".to_string()],
+            (_, note) => {
+                let mut lines = query_lines(&shown, &matches, properties.is_some());
+                lines.extend(note);
+                lines
+            }
+        };
+        lines.extend((matched > limit).then_some(left_out));
+        println!("{}", lines.join("\n"));
+        return Ok(());
+    }
+    let props = matches
+        .iter_mut()
+        .filter_map(|found| found.get_mut("props"));
+    for value in props
+        .filter_map(Value::as_object_mut)
+        .flat_map(Map::values_mut)
+    {
+        *value = named_value(value.take());
     }
     let mut result = json!({
         "ok": true,
         "input": args.input,
         "matches": matches,
         "searched": searched,
-        "truncated": truncated,
     });
-    if result["matches"].as_array().is_some_and(Vec::is_empty) && sources.is_empty() {
-        result["hint"] = json!("Script source is searched with -s TEXT");
+    if matched > limit {
+        result["truncated"] = json!(true);
+        result["matched"] = json!(matched);
     }
-    if crate::app::output::compact_text_output() {
-        compact_query_text(&mut result);
+    if let Some(hint) = hint {
+        result["hint"] = json!(hint);
     }
-    crate::app::output::drop_false(&mut result, &["truncated"]);
     print_json_output(&result, args.pretty)
 }
 
-fn non_empty(values: &[String]) -> Vec<&str> {
-    values
+type NumberedNames = Vec<(String, Option<usize>)>;
+
+/// The matches of a place file as `rbx f` prints those of a project, and what
+/// the file does not hold of the properties asked for.
+fn query_lines(
+    shown: &[(NumberedNames, &str)],
+    matches: &[Value],
+    with_fields: bool,
+) -> Vec<String> {
+    let mut absent = BTreeMap::<&str, BTreeSet<&str>>::new();
+    let fields = matches.iter().map(|found| {
+        let mut properties = found["props"].clone();
+        let record = properties.as_object_mut();
+        let attributes = record.and_then(|record| record.remove("Attributes"));
+        let names = |key: &str| {
+            let names = found[key].as_array().into_iter().flatten();
+            names.filter_map(Value::as_str)
+        };
+        let mut fields = field_texts(Some(&properties), attributes.as_ref(), Place::Row);
+        for field in &mut fields {
+            let is_default = |name| field.split('=').next() == Some(name);
+            if names("defaulted").any(is_default) {
+                field.push_str(" (class default)");
+            }
+        }
+        for key in ["notSaved", "unknown"] {
+            absent.entry(key).or_default().extend(names(key));
+        }
+        fields.join(" ")
+    });
+    let fields = fields.collect::<Vec<_>>();
+    let lines = shown
         .iter()
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .collect()
+        .zip(&fields)
+        .map(|((names, class_name), fields)| {
+            let names = names.iter().map(|(name, number)| (name.as_str(), *number));
+            let fields = Some(fields).filter(|fields| !fields.is_empty());
+            MatchLine::new(names.collect(), class_name, fields, with_fields)
+        });
+    let mut texts = vec![match_lines(&lines.collect::<Vec<_>>())];
+    for (key, said) in [
+        ("notSaved", "never saved in a place file"),
+        ("unknown", "no property of a class shown"),
+    ] {
+        let names = absent.remove(key).unwrap_or_default();
+        if !names.is_empty() {
+            let names = names.into_iter().collect::<Vec<_>>().join(", ");
+            texts.push(format!("{names}: {said}"));
+        }
+    }
+    texts
 }
 
-/// Text mode prints each match as the dotted path every other command prints:
-/// `name` repeats the last segment and the input path was the caller's own.
-fn compact_query_text(result: &mut Value) {
-    if let Some(map) = result.as_object_mut() {
-        map.remove("input");
-        map.remove("searched");
+/// Of the instances `found` for something typed as a place those it is the
+/// whole name of, where it is one, without those below another; last first.
+fn topmost(dom: &RbxWeakDom, mut found: Vec<RbxRef>, typed: &str) -> Vec<RbxRef> {
+    let at = |referent: &RbxRef| dom.get_by_ref(*referent);
+    let named =
+        |referent: &RbxRef| at(referent).is_some_and(|at| at.name.eq_ignore_ascii_case(typed));
+    if found.iter().any(named) {
+        found.retain(named);
     }
-    let Some(matches) = result.get_mut("matches").and_then(Value::as_array_mut) else {
-        return;
-    };
-    for entry in matches {
-        let Some(map) = entry.as_object_mut() else {
-            continue;
-        };
-        let segments = map
-            .get("path")
-            .and_then(Value::as_array)
-            .map(|path| {
-                path.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let ordinals = map
-            .get("ordinals")
-            .and_then(Value::as_array)
-            .map(|ordinals| {
-                ordinals
-                    .iter()
-                    .filter_map(Value::as_u64)
-                    .map(|ordinal| ordinal as usize)
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        if let Some(path) = crate::bytecode::explorer::compact_path_string(
-            &segments,
-            (!ordinals.is_empty()).then_some(ordinals.as_slice()),
-        ) {
-            map.insert("path".to_string(), Value::String(path));
-            map.remove("ordinals");
-        }
-        map.remove("name");
-    }
+    let all = found.iter().copied().collect::<HashSet<_>>();
+    found.retain(|referent| {
+        let above = std::iter::successors(at(referent), |below| at(&below.parent()));
+        !above.skip(1).any(|above| all.contains(&above.referent()))
+    });
+    found.reverse();
+    found
 }
 
 fn projected_services(root: &Path) -> Result<Vec<String>> {
@@ -628,7 +789,7 @@ impl PlaceScripts {
     /// script with its Source.
     pub(super) fn of_file(path: &Path) -> Result<Self> {
         if path.is_dir() {
-            return Ok(Self::of_dom(&project_dom(path)?));
+            return Ok(Self::of_dom(&project_dom(path, None)?));
         }
         let format = file_format(path)?;
         let database =
@@ -743,18 +904,59 @@ fn difference_value(
     Value::Object(value)
 }
 
-fn project_dom(root: &Path) -> Result<RbxWeakDom> {
+fn project_dom(root: &Path, instead: Option<String>) -> Result<RbxWeakDom> {
     let loaded = config::load_project(Some(root), None)?;
     let projection = config::stage_project(&loaded)?;
-    Ok(build_rbx_place(
+    stores_dom(
         projection.root(),
         projected_services(projection.root())?,
-        None,
-        false,
-        false,
-        true,
-    )?
-    .dom)
+        instead,
+    )
+}
+
+/// The stores of a project as a place. Those of some services still refer to
+/// what the others hold: something stands there for it, which a comparison of
+/// the services of the project alone does not see. For another one, `instead`
+/// is the command that compares these alone.
+fn stores_dom(root: &Path, services: Vec<String>, instead: Option<String>) -> Result<RbxWeakDom> {
+    if services.is_empty() {
+        return Ok(RbxWeakDom::new(InstanceBuilder::new("DataModel")));
+    }
+    let mut build = build_rbx_place(root, services.clone(), None, false, false, true)?;
+    for mut reference in std::mem::take(&mut build.outside_references) {
+        let Some((names, ordinals)) = reference.path.take() else {
+            continue;
+        };
+        if names.first().is_none_or(|name| services.contains(name)) {
+            continue;
+        }
+        if let Some(instead) = &instead {
+            bail!(
+                "{} refers to {}, which the project does not hold. Compare the services it holds with `{instead}`",
+                reference.from,
+                reference.to
+            );
+        }
+        let target = stand_in_at(&mut build.dom, &numbered(names, ordinals));
+        reference.point_at(target, &mut build.dom);
+    }
+    Ok(build.dom)
+}
+
+/// The services of the project that `input` is compared with. A place file has
+/// services that a project never holds, so it is compared in these alone.
+fn compared_services(
+    root: &Path,
+    loaded: &config::LoadedProject,
+    input: &Path,
+) -> Result<Vec<String>> {
+    let services = projected_services(root)?;
+    anyhow::ensure!(
+        !services.is_empty() || input.is_dir(),
+        "{} is still empty, so there is nothing to compare with; `rbx pi FILE` puts a place into it",
+        loaded.root.display()
+    );
+    Ok(services)
 }
 
 fn side(path: &Path) -> Value {
@@ -772,7 +974,11 @@ fn side(path: &Path) -> Value {
         .and_then(|n| n.to_str())
         .and_then(|n| n.rsplit_once("-v"))
         .and_then(|(_, v)| v.parse::<u64>().ok());
-    json!({"path":path,"placeId":identity.and_then(|i|i.place_id),"universeId":identity.and_then(|i|i.game_id),"version":version,"versionSource":version.map(|_|"filename")})
+    let mut side = json!({"path":path,"placeId":identity.and_then(|i|i.place_id),"universeId":identity.and_then(|i|i.game_id),"version":version,"versionSource":version.map(|_|"filename")});
+    if let Some(side) = side.as_object_mut() {
+        side.retain(|_, value| !value.is_null());
+    }
+    side
 }
 
 fn snapshot_side(path: &Path, label: Option<&str>) -> Result<Value> {
@@ -819,9 +1025,15 @@ fn script_path(root: &Path, relative: &Path) -> Result<std::path::PathBuf> {
     Ok(path)
 }
 
+/// The name of a side of a comparison, for a copy that of what it is one of.
+fn told(path: &Path, copies: &[(PathBuf, String)]) -> String {
+    let copy = copies.iter().find(|(copy, _)| path.starts_with(copy));
+    copy.map_or_else(|| path.display().to_string(), |(_, name)| name.clone())
+}
+
 fn selected_scripts(
-    left: &Path,
-    right: &Path,
+    [left, right]: [&Path; 2],
+    copies: &[(PathBuf, String)],
     files: &[std::path::PathBuf],
     copy: bool,
 ) -> Result<Value> {
@@ -831,6 +1043,11 @@ fn selected_scripts(
         Ok((std::fs::canonicalize(dir)?, loaded.project.source_root))
     };
     let ((a, source_root), (b, target_root)) = (root(left)?, root(right)?);
+    let [before, after] = [left, right].map(|side| told(side, copies));
+    anyhow::ensure!(
+        !copy || !copies.iter().any(|(copy, _)| right.starts_with(copy)),
+        "--copy writes to the second side, and {after} is no folder it can write to"
+    );
     let mut entries = Vec::new();
     let mut writes = BTreeMap::new();
     for path in files.iter().collect::<BTreeSet<_>>() {
@@ -852,22 +1069,25 @@ fn selected_scripts(
         let current = read(&target)?;
         let status = match (&source, &current) {
             (None, None) => "in neither".to_string(),
-            (None, _) => format!("only in {}", right.display()),
-            (_, None) => format!("only in {}", left.display()),
+            (None, _) => format!("only in {after}"),
+            (_, None) => format!("only in {before}"),
             (Some(one), Some(other)) if one == other => "same".to_string(),
             _ => "changed".to_string(),
         };
         entries.push(json!({"path":path,"status":status,"sourceHash":source.as_deref().map(sha256_hex),"targetHash":current.as_deref().map(sha256_hex)}));
         if copy && status != "same" {
-            let source = source
-                .with_context(|| format!("{} has no {} to copy", left.display(), path.display()))?;
+            let source =
+                source.with_context(|| format!("{before} has no {} to copy", path.display()))?;
             writes.insert(target, source);
         }
     }
     crate::bytecode::apply_file_mutations(&writes, &[])?;
-    Ok(
-        json!({"source":side(left),"target":side(right),"scripts":entries,"copiedAndVerified":writes.len()}),
-    )
+    let [source, target] = [(left, before), (right, after)].map(|(path, name)| {
+        let mut side = side(path);
+        side["path"] = json!(name);
+        side
+    });
+    Ok(json!({"source":source,"target":target,"scripts":entries,"copiedAndVerified":writes.len()}))
 }
 
 #[test]
@@ -882,20 +1102,67 @@ fn transfer_only_accepts_project_relative_scripts() {
     }
 }
 
-/// `studio` where a place is expected stands for the open place, and a Git
-/// revision for the project as it was then: `copies` gets a copy of it, made
-/// without touching the place or the project, and its name.
+/// Takes a range of Git revisions apart: `A..B` is from A to B, `A...B` from
+/// where the two parted to B, and a side left out is HEAD.
+fn split_range(args: &mut ComparePlaceArgs, project: Option<&Path>) -> Result<()> {
+    let range = args.input.to_string_lossy().into_owned();
+    let Some((from, to)) = range.split_once("..") else {
+        return Ok(());
+    };
+    let parted = to.strip_prefix('.');
+    let to = parted.unwrap_or(to);
+    if args.input.exists() || to.starts_with(['/', '\\', '.']) {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        args.against.is_none(),
+        "{range} names both sides; run `rbx cmp {range}` alone"
+    );
+    let [from, to] = [from, to].map(|side| if side.is_empty() { "HEAD" } else { side });
+    args.against = Some(to.into());
+    args.input = match parted {
+        Some(_) => super::version_control::merge_base(project, from, to)?.into(),
+        None => from.into(),
+    };
+    Ok(())
+}
+
+/// The alias of a place where a place is expected stands for its folder,
+/// `studio` for the open place, and a Git revision for the project as it was
+/// then, the one in the folder beside it if there is one: `copies` gets a copy
+/// of it, made without touching the place or the project, and its name.
 fn copy_sides(
     args: &mut ComparePlaceArgs,
     project: Option<&Path>,
     copies: &mut Vec<(PathBuf, String)>,
 ) -> Result<()> {
-    for side in std::iter::once(&mut args.input).chain(&mut args.against) {
-        if side.exists()
+    let is_place = |side: &Path| {
+        side.exists()
+            || is_model(side)
             || side
                 .extension()
                 .is_some_and(|kind| kind == "rbxl" || kind == "rbxlx")
-        {
+    };
+    let start = project.unwrap_or(Path::new("."));
+    for side in std::iter::once(&mut args.input).chain(&mut args.against) {
+        let name = side.to_string_lossy().into_owned();
+        if is_place(side) || name == "studio" {
+            continue;
+        }
+        if let Ok(Some(place)) = resolve_experience_place(start, Some(&name)) {
+            anyhow::ensure!(
+                !super::version_control::is_revision(start, &name),
+                "{name} is a place of this project and a Git revision; write {} or refs/heads/{name}",
+                place.root.display()
+            );
+            *side = place.root;
+        }
+    }
+    let folder = std::iter::once(&args.input).chain(&args.against);
+    let folder = folder.clone().find(|side| side.is_dir()).cloned();
+    let project = folder.as_deref().or(project);
+    for side in std::iter::once(&mut args.input).chain(&mut args.against) {
+        if is_place(side) {
             continue;
         }
         let name = side.to_string_lossy().into_owned();
@@ -916,9 +1183,20 @@ fn copy_sides(
 }
 
 pub(crate) fn compare_place(mut args: ComparePlaceArgs, project: Option<&Path>) -> Result<()> {
-    if args.against.is_none() {
-        args.against = args.other.take();
+    if let Some(other) = args.other.take() {
+        let typed = other.to_string_lossy();
+        let service = leading_service(&typed, |name| DEFAULT_SYNC_SERVICES.contains(&name));
+        match is_luau_source(&other) || service.is_some() && !other.exists() {
+            true => args.path.push(typed.into_owned()),
+            false => args.against = Some(other),
+        }
     }
+    anyhow::ensure!(
+        !is_luau_source(&args.input),
+        "{0} is one script of a side; `rbx cmp HEAD {0}` compares it with the last commit",
+        args.input.display()
+    );
+    split_range(&mut args, project)?;
     if args.scripts.is_empty() {
         args.words = !args.values && !args.pretty && crate::app::output::prints_words();
         args.full |= args.words || args.values || args.rows || args.class.is_some();
@@ -940,11 +1218,12 @@ fn compare_places(
 ) -> Result<()> {
     let started = std::time::Instant::now();
     if !args.scripts.is_empty() {
-        let target = args
-            .against
-            .as_deref()
-            .context("Run `rbx cmp SOURCE_DIR TARGET_DIR --scripts FILE...`")?;
-        let result = selected_scripts(&args.input, target, &args.scripts, args.copy)?;
+        let target = match args.against.take() {
+            Some(target) => target,
+            None => config::load_project(project, None)?.root,
+        };
+        let sides = [args.input.as_path(), &target];
+        let result = selected_scripts(sides, copies, &args.scripts, args.copy)?;
         return print_json_output(&result, args.pretty);
     }
     let database = rbx_reflection_database::get()?;
@@ -954,8 +1233,39 @@ fn compare_places(
             *name = known;
         }
     }
+    let models = [
+        is_model(&args.input),
+        args.against.as_deref().is_some_and(is_model),
+    ];
+    let one_model = models[0] != models[1];
+    if one_model && args.path.len() != 1 {
+        bail!(
+            "A model says nothing of where its instance stands. Name the one instance to compare it with: `rbx cmp {}{} --path SERVICE.PATH`",
+            args.input.display(),
+            (args.against.as_ref()).map_or_else(String::new, |path| format!(" {}", path.display()))
+        );
+    }
     let folder = args.against.take_if(|path| path.is_dir());
     let project = folder.as_deref().or(project);
+    let model_path = match one_model {
+        true => {
+            // The instance stands in the project or the place beside the model.
+            let root = match &args.against {
+                _ if args.input.is_dir() => Some(args.input.clone()),
+                Some(_) => None,
+                None => Some(config::load_project(project, None)?.root),
+            };
+            if let Some(root) = root {
+                let project = ProjectSourceArgs::at(&root);
+                crate::bytecode::place_names(&project, &mut args.path, false)?;
+            }
+            let path = one_path(&args.path[0])?;
+            crate::bytecode::target::check_service(&path[0].0)?;
+            path
+        }
+        false => Vec::new(),
+    };
+    let model_service = (model_path.first()).map(|(name, _)| BTreeSet::from([name.clone()]));
     if !args.full {
         return compare_scripts(&args, project, started);
     }
@@ -964,7 +1274,9 @@ fn compare_places(
     let read = |path: &Path| -> Result<RbxWeakDom> {
         let read = std::time::Instant::now();
         let dom = if path.is_dir() {
-            project_dom(path)?
+            let instead = (args.against.as_ref())
+                .map(|place| format!("rbx cmp {} {}", place.display(), path.display()));
+            project_dom(path, instead)?
         } else {
             file_format(path)?.read_for_comparison(path)?
         };
@@ -997,6 +1309,16 @@ fn compare_places(
             unsaved_service.borrow_mut()[side] =
                 super::place_diff::omit_unsaved_service_properties(dom)?;
         }
+        if one_model && models[side] {
+            stand_model_at(dom, &model_path)?;
+        } else if one_model && !set_apart(dom, &model_path) {
+            let place = match &args.against {
+                Some(against) if side == 1 => against.display().to_string(),
+                None if side == 1 => "the project files".to_string(),
+                _ => args.input.display().to_string(),
+            };
+            bail!("{} is not in {place}", args.path[0]);
+        }
         Ok(())
     };
     let (mut result, project_path) = if let Some(against) = &args.against {
@@ -1013,7 +1335,7 @@ fn compare_places(
         let result = super::place_diff::compare(
             &mut || place(&args.input, 0),
             &mut || place(against, 1),
-            None,
+            model_service.as_ref(),
             &args,
         )?;
         (result, against.clone())
@@ -1028,15 +1350,14 @@ fn compare_places(
         let mut read_already = Some(place()?);
         let loaded = config::load_project(project, None)?;
         let projection = config::stage_project(&loaded)?;
-        let services = projected_services(projection.root())?;
+        let services = compared_services(projection.root(), &loaded, &args.input)?;
         let service_set = services.iter().cloned().collect::<BTreeSet<_>>();
         let result = super::place_diff::compare(
             &mut || read_already.take().map_or_else(&place, Ok),
             &mut || -> Result<RbxWeakDom> {
                 let services = services.clone();
                 let built = std::time::Instant::now();
-                let mut dom =
-                    build_rbx_place(projection.root(), services, None, false, false, true)?.dom;
+                let mut dom = stores_dom(projection.root(), services, None)?;
                 let saved = std::time::Instant::now();
                 alike(&mut dom, 1)?;
                 crate::app::output::log_global(
@@ -1050,7 +1371,7 @@ fn compare_places(
                 crate::daemon::memory::release_between_phases();
                 Ok(dom)
             },
-            Some(&service_set),
+            (model_service.as_ref()).or((!args.input.is_dir()).then_some(&service_set)),
             &args,
         )?;
         (result, loaded.path)
@@ -1083,18 +1404,14 @@ fn compare_places(
         );
         return Ok(());
     }
-    let told = |path: &Path| match copies.iter().find(|(copy, _)| path.starts_with(copy)) {
-        Some((_, name)) => json!(name),
-        None => json!(path),
-    };
-    result["input"] = told(&args.input);
-    result["target"] = told(&project_path);
+    result["input"] = json!(told(&args.input, copies));
+    result["target"] = json!(told(&project_path, copies));
     if !args.path.is_empty() {
         let versions = [&args.source_version, &args.target_version];
         let sides = [&args.input, &project_path].into_iter().zip(versions);
         let sides = sides.map(|(path, version)| {
             let mut side = snapshot_side(path, version.as_deref())?;
-            side["path"] = told(path);
+            side["path"] = json!(told(path, copies));
             Ok(side)
         });
         result["sides"] = json!(sides.collect::<Result<Vec<_>>>()?);
@@ -1105,6 +1422,12 @@ fn compare_places(
         "project"
     });
     print_json_output(&result, args.pretty)
+}
+
+fn corner_text(corner: &Value) -> String {
+    let corner = corner.as_array().into_iter().flatten();
+    let corner = corner.map(|number| value_text(number, Place::Row));
+    corner.collect::<Vec<_>>().join(",")
 }
 
 fn compared_in_words(
@@ -1138,8 +1461,15 @@ fn compared_in_words(
     };
     let limit = (!args.all).then_some(args.limit.get());
     let mut text = super::place_diff_words::text(result, &sides, limit);
-    if let Some(subtrees) = result.get("subtrees") {
-        text.push_str(&format!("\n{subtrees}"));
+    if args.bounds {
+        for (key, name) in [("before", before), ("after", after)] {
+            let bounds = &result["subtrees"][key]["bounds"];
+            text.push_str(&format!("\n{name}: {} parts", bounds["parts"]));
+            if !bounds["min"].is_null() {
+                let [low, high] = ["min", "max"].map(|key| corner_text(&bounds[key]));
+                text.push_str(&format!(" from {low} to {high}"));
+            }
+        }
     }
     text
 }
@@ -1166,9 +1496,12 @@ fn compare_scripts(
         let before = PlaceScripts::of_file(&args.input)?;
         let loaded = config::load_project(project, None)?;
         let projection = config::stage_project(&loaded)?;
-        let services = projected_services(projection.root())?;
-        let service_set = services.iter().cloned().collect::<BTreeSet<_>>();
-        let dom = build_rbx_place(projection.root(), services, None, false, false, true)?.dom;
+        let services = compared_services(projection.root(), &loaded, &args.input)?;
+        let mut service_set = services.iter().cloned().collect::<BTreeSet<_>>();
+        if args.input.is_dir() {
+            service_set.extend(before.services.iter().cloned());
+        }
+        let dom = stores_dom(projection.root(), services, None)?;
         (before, PlaceScripts::of_dom(&dom), loaded.path, service_set)
     };
     crate::app::output::log_global(

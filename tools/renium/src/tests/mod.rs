@@ -29,7 +29,7 @@ use crate::editor::types::{
     EditorChangeSet, EditorInstanceChange, EditorInstanceDescriptor, EditorInstancePath,
     EditorPropertyFilter,
 };
-use crate::project::structural::move_instance_between_service_stores;
+use crate::project::structural::move_instances_between_service_stores;
 use crate::project::version_control::merge_settings_documents;
 use crate::rbx::decode::rbx_variant_to_persisted_settings_json;
 use crate::rbx::encode::{
@@ -224,10 +224,14 @@ fn cloning_a_script_keeps_a_file_of_the_copys_name() {
     settings_document(vec![
         settings_instance("root", "Workspace", "Workspace", None),
         settings_instance("script", "Script", "ModuleScript", Some(0)),
+        settings_instance("kit", "Kit", "Folder", Some(0)),
+        settings_instance("inner", "Inner", "ModuleScript", Some(2)),
     ])
     .write_file(&store)
     .unwrap();
     fs::write(dir.join("Script.luau"), "return 1").unwrap();
+    fs::create_dir_all(dir.join("Kit")).unwrap();
+    fs::write(dir.join("Kit/Inner.luau"), "return 3").unwrap();
     let destination = dir.join("Script Copy.luau");
     fs::write(&destination, "return 2").unwrap();
     let copy = clone_stored_instance(
@@ -240,6 +244,16 @@ fn cloning_a_script_keeps_a_file_of_the_copys_name() {
     .unwrap();
     assert_eq!(copy["name"], "Script Copy 2");
     assert_eq!(fs::read_to_string(destination).unwrap(), "return 2");
+    let workspace = (store.as_path(), "Workspace");
+    let copy = clone_stored_instance(workspace, "kit", workspace, "root", None).unwrap();
+    let copied = copy["rootSettingsId"].as_str().unwrap().to_string();
+    let push =
+        crate::bytecode::edit::stored_instances_push(store.clone(), vec![copied], Vec::new());
+    assert_eq!(
+        push.changed_paths,
+        [store, dir.join("Kit Copy/Inner.luau")],
+        "the text of a script in the copy goes along"
+    );
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -564,12 +578,10 @@ fn check_cross_service_move(separate_stores: bool) {
     .write_file(&target_file)
     .unwrap();
 
-    move_instance_between_service_stores(
+    move_instances_between_service_stores(
         &source_file,
-        "StarterGui",
-        "widget",
+        &["widget".to_string()],
         &target_file,
-        "ReplicatedStorage",
         "public",
     )
     .unwrap();
@@ -746,6 +758,7 @@ fn ordinary_remove_rejects_package_bearing_instances_and_links() {
     .unwrap();
 
     let error = bytecode_set_property(BytecodeSetPropertyArgs {
+        more_targets: Vec::new(),
         slow_import: false,
         where_query: None,
         input: BytecodeFileArgs::settings_file(settings_path.clone()),

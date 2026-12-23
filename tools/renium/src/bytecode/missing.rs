@@ -5,16 +5,17 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use rbx_dom_weak::types::VariantType;
 use rbx_reflection::{DataType, PropertyKind, PropertySerialization};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::edit::{luau_string_list, store_index_at_segments};
 use super::query::document_root_service_name;
-use super::target::{Target, last_on_the_way};
+use super::target::{Route, Shared, Target, last_on_the_way};
 use super::{FolderSpellings, SourcePathsBefore};
 use crate::editor::paths::{
     build_editor_instance_paths_for_indices, build_editor_source_paths_by_index,
 };
 use crate::project::config;
+use crate::roblox::services::container_class;
 use crate::settings::bytecode::SettingsBytecode;
 use crate::settings::instance::{self as instance_api, AddInstanceSpec};
 
@@ -37,8 +38,8 @@ for index, names in paths do
 	end
 	if not inst then continue end
 	local roots = if containers[index] then inst:GetChildren() else { inst }
-	if containers[index] and (next(inst:GetAttributes()) or inst:GetTags()[1]) then
-		error(`{inst:GetFullName()} has attributes or tags`, 0)
+	if containers[index] and (not inst:IsA('StarterPlayerScripts') or next(inst:GetAttributes()) or inst:GetTags()[1]) then
+		error(`{inst:GetFullName()} has values of its own`, 0)
 	end
 	if #roots == 0 then continue end
 	local inside = {}
@@ -64,29 +65,109 @@ for index, names in paths do
 end
 return out";
 
-/// Adds to a store the instances that `parents`, paths of parents an edit
-/// names, need and it lacks, as far as something else than the edit makes
-/// them: the containers Studio makes in every place, and what the open place
-/// has there, whole. Nothing the store or a script file holds changes. What
-/// Studio cannot give whole is refused.
+/// `add_missing` of the parents an edit names, which tells what came in.
 pub(crate) fn add_missing_parents(
     settings_file: &Path,
     parents: &[&str],
     pushes: bool,
 ) -> Result<()> {
+    if let Some(added) = add_missing(settings_file, parents, pushes)? {
+        eprintln!("[renium] only Studio had {added}");
+    }
+    Ok(())
+}
+
+/// Whether every place has what `raw` leads to in `service`: the service
+/// itself, or a container Roblox makes in it.
+pub(crate) fn stands_in_every_place(service: &str, raw: &str) -> bool {
+    let path = Route::of(raw.trim());
+    let below = path.below(service).unwrap_or(Some(path));
+    below.is_none_or(|path| {
+        let first = path.names().into_iter().next();
+        first.is_some_and(|name| container_class(service, &name) != "Folder")
+    })
+}
+
+/// Refuses a new instance under the name of a container that Roblox makes in
+/// the service `parent`: a second one of that name runs nothing.
+pub(crate) fn reject_second_container(
+    document: &SettingsBytecode,
+    parent: usize,
+    name: &str,
+    class_name: &str,
+) -> Result<()> {
+    let service = document.instances[parent].class_name.as_str();
+    let container = container_class(service, name);
+    if service != "Workspace"
+        && container != "Folder"
+        && ["Folder", container].contains(&class_name)
+    {
+        bail!(
+            "Every place has {service}.{name} already: `rbx ba {service}.{name} -n NAME -c CLASS` puts an instance into it"
+        );
+    }
+    Ok(())
+}
+
+/// Readies a store for an edit of `targets`, or of the service where there
+/// are none, as far as those stand in every place: a project that began as
+/// files lacks them until then.
+pub(crate) fn add_engine_instances(
+    settings_file: &Path,
+    targets: &[&str],
+    pushes: bool,
+) -> Result<()> {
+    let service = crate::project::storage::store_service_name(settings_file).unwrap_or_default();
+    let everywhere = |target: &&str| stands_in_every_place(&service, target);
+    let (inside, others) = (targets.iter().copied()).partition::<Vec<_>, _>(everywhere);
+    if !inside.is_empty() {
+        add_missing_parents(settings_file, &inside, pushes)?;
+    }
+    let Some(other) = others.first() else {
+        return super::lock_or_create_service_store(settings_file, &service).map(drop);
+    };
+    let of_service = crate::project::storage::service_of_store(settings_file);
+    if super::find_service_store(settings_file).is_err()
+        && of_service.is_some_and(|service| super::check_service(&service).is_ok())
+    {
+        let document = super::add_batch::new_store_document(settings_file, "")?;
+        return Err(Target::path(other).missing(&document, settings_file));
+    }
+    Ok(())
+}
+
+/// Adds to a store the instance a command just made at `path` in the open
+/// place.
+pub(crate) fn add_from_studio(settings_file: &Path, path: &str) -> Result<()> {
+    if path.ends_with(']') {
+        let service = crate::project::storage::service_of_store(settings_file);
+        bail!(
+            "{path} has a sibling of its name; `rbx pl -s {}` brings it into the project files",
+            service.unwrap_or_default()
+        );
+    }
+    add_missing(settings_file, &[path], true).map(drop)
+}
+
+/// Adds to a store the instances that `paths` name and it lacks, or the first
+/// ones on the way to them, as far as something else than an edit makes them:
+/// the containers Studio makes in every place, and what the open place has
+/// there, whole. Nothing the store or a script file holds changes. What
+/// Studio cannot give whole is refused. Says what came from Studio.
+fn add_missing(settings_file: &Path, paths: &[&str], pushes: bool) -> Result<Option<String>> {
     let document = if settings_file.exists() {
         SettingsBytecode::read_structure_file(settings_file)?
     } else {
         super::add_batch::new_store_document(settings_file, "")?
     };
-    let missing = parents
+    let missing = paths
         .iter()
-        .filter_map(|parent| first_missing(&document, parent))
+        .filter_map(|path| first_missing(&document, path))
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
     let Some(service) = missing.first().map(|path| path[0].as_str()) else {
-        return Ok(());
+        return Ok(None);
     };
     let mapped = (crate::project::storage::project_of(settings_file))
         .map_or_else(Vec::new, |(root, ..)| {
@@ -97,8 +178,9 @@ pub(crate) fn add_missing_parents(
         .map(|path| above.iter().chain(path).cloned().collect::<Vec<_>>())
         .collect::<Vec<_>>();
     for path in &in_studio {
-        let folder = (mapped.iter())
-            .find(|(target, _)| target.starts_with(path) || path.starts_with(target));
+        let folder = (mapped.iter()).find(|(target, _)| {
+            target.starts_with(path) || path.starts_with(target) && target.len() > above.len() + 1
+        });
         if let Some((target, _)) = folder {
             bail!(
                 "{} is not in this store; the project file maps {} to a folder with a store of its own. `rbx cp` and `rbx mv` put an instance there, `rbx pl -s {}` pulls what only Studio has",
@@ -109,32 +191,24 @@ pub(crate) fn add_missing_parents(
         }
     }
     let mut containers = Vec::with_capacity(missing.len());
-    for path in &missing {
-        let label = path.join(".");
-        let container = config::engine_container_class(&label);
-        if container.is_none()
-            && path.len() == 2
-            && crate::roblox::services::is_engine_managed_container(service, &path[1])
-        {
-            bail!("{label} is not in the project files; `rbx pl -s {service}` pulls it");
-        }
-        containers.push(container);
+    for path in &in_studio {
+        containers.push(config::engine_container_class(&path.join(".")));
     }
     let unread = || {
-        let labels = missing.iter().map(|path| path.join("."));
+        let labels = in_studio.iter().map(|path| path.join("."));
         format!(
-            "{} is not in the project files and could not be read from Studio alone; `rbx pl -s {service}` pulls the service",
-            labels.collect::<Vec<_>>().join(" or ")
+            "{} is not in the project files and could not be read from Studio alone; `rbx pl -s {}` pulls the service",
+            labels.collect::<Vec<_>>().join(" or "),
+            in_studio[0][0]
         )
     };
     let models =
         models_in_studio(settings_file, &in_studio, &containers, pushes).with_context(unread)?;
     if containers.iter().all(Option::is_none) && models.iter().all(Option::is_none) {
-        return Ok(());
+        return Ok(None);
     }
 
-    super::ensure_service_store_exists(settings_file, service)?;
-    let _lock = super::acquire_settings_file_lock(settings_file)?;
+    let _lock = super::lock_or_create_service_store(settings_file, service)?;
     // What the script files alone name comes from Studio whole here.
     let read = crate::settings::bytecode::property_edit::read_for_structural_edit(settings_file)?;
     let (mut document, mut stored) = super::with_script_contexts(read)?;
@@ -148,10 +222,12 @@ pub(crate) fn add_missing_parents(
     let links = super::store_link_enforcement(settings_file, false)?;
     let mut sources = BTreeMap::new();
     let mut brought = Vec::new();
-    for ((path, container), model) in missing.iter().zip(containers).zip(models) {
+    for (((path, container), model), place) in
+        missing.iter().zip(containers).zip(models).zip(&in_studio)
+    {
         let (mut parent, lacking) = store_index_at_segments(&document, &path[1..])?;
         if lacking.len() != 1
-            || super::reject_read_only_link_edit(&links, &document, service, parent).is_err()
+            || super::reject_read_only_link_edit(&links, &document, settings_file, parent).is_err()
         {
             continue;
         }
@@ -169,7 +245,7 @@ pub(crate) fn add_missing_parents(
                 Some(parent),
             )?;
             sources.extend(imported.source_by_settings_id);
-            brought.push(path.join("."));
+            brought.push(place.join("."));
         }
     }
     let mut writes = BTreeMap::new();
@@ -200,18 +276,17 @@ pub(crate) fn add_missing_parents(
         stored.encode_restructured(&document)?,
     );
     FolderSpellings::respell(&writes, &removals, &[]).apply(&writes, &removals)?;
-    if !brought.is_empty() {
-        let kept = if kept == 0 {
-            String::new()
-        } else {
-            format!(" and kept {kept} script file(s) that Studio has with other text")
-        };
-        eprintln!(
-            "[renium] only Studio had {}; added it to the project files{kept}",
+    let kept = if kept == 0 {
+        String::new()
+    } else {
+        format!(" and kept {kept} script file(s) that Studio has with other text")
+    };
+    Ok((!brought.is_empty()).then(|| {
+        format!(
+            "{}; added it to the project files{kept}",
             brought.join(" and ")
-        );
-    }
-    Ok(())
+        )
+    }))
 }
 
 /// The names from the service down to the first instance on the way to `raw`
@@ -219,11 +294,11 @@ pub(crate) fn add_missing_parents(
 /// is no plain path.
 fn first_missing(document: &SettingsBytecode, raw: &str) -> Option<Vec<String>> {
     let raw = raw.trim();
-    let named = Target::id(raw).matches(document).ok()?;
+    let named = Target::id(raw).matches(document, Shared::Refused).ok()?;
     if !named.is_empty() || !raw.starts_with('[') && raw.contains([':', '[']) {
         return None;
     }
-    let (last, rest) = last_on_the_way(document, raw).ok()?;
+    let (last, rest) = last_on_the_way(document, raw, true).ok()?;
     let service = document_root_service_name(document);
     let mut path = build_editor_instance_paths_for_indices(document, service, &[last]);
     let mut names = path.remove(&last)?.path_segments;
@@ -240,29 +315,12 @@ fn models_in_studio(
     containers: &[Option<&str>],
     pushes: bool,
 ) -> Result<Vec<Option<Vec<u8>>>> {
-    if !crate::daemon::can_ask_daemon(pushes) {
-        return Ok(vec![None; paths.len()]);
-    }
-    let project = config::try_load_project(None, settings_file.parent())?;
     let containers = containers.iter().map(Option::is_some).collect::<Vec<_>>();
-    let answer = crate::daemon::daemon_control_request(
-        crate::automation::op::LUAU,
-        project.as_ref().map(|loaded| loaded.root.as_path()),
-        json!({
-            "code": serialize_luau(paths, &containers)?,
-            "edit": true,
-            "bridgeWaitSeconds": if pushes { 8.0 } else { 1.0 },
-            "bridgePorts": "8781,8782",
-        }),
-        false,
-    );
-    let answer = match answer {
-        Err(error) if crate::automation::script_edit::no_studio(&error) => {
-            return Ok(vec![None; paths.len()]);
-        }
-        answer => answer?,
+    let code = || serialize_luau(paths, &containers);
+    let Some(answer) = edit_answer(settings_file.parent(), code, pushes)? else {
+        return Ok(vec![None; paths.len()]);
     };
-    answer["results"][0]
+    answer
         .as_array()
         .filter(|models| models.len() == paths.len())
         .context("Studio gave no answer")?
@@ -270,6 +328,35 @@ fn models_in_studio(
         .map(|model| model.as_str().map(base64::decode).transpose())
         .collect::<Result<_, _>>()
         .context("Studio sent a damaged model")
+}
+
+/// What `code` returns in the Edit window of the project around `folder`, None
+/// where no Studio is connected. Without `pushes`, only a daemon that runs
+/// already is asked.
+pub(crate) fn edit_answer(
+    folder: Option<&Path>,
+    code: impl FnOnce() -> Result<String>,
+    pushes: bool,
+) -> Result<Option<Value>> {
+    if !crate::daemon::can_ask_daemon(pushes) {
+        return Ok(None);
+    }
+    let project = config::try_load_project(None, folder)?;
+    let answer = crate::daemon::daemon_control_request(
+        crate::automation::op::LUAU,
+        project.as_ref().map(|loaded| loaded.root.as_path()),
+        json!({
+            "code": code()?,
+            "edit": true,
+            "bridgeWaitSeconds": if pushes { 8.0 } else { 1.0 },
+            "bridgePorts": "8781,8782",
+        }),
+        false,
+    );
+    match answer {
+        Err(error) if crate::automation::script_edit::no_studio(&error) => Ok(None),
+        answer => Ok(Some(answer?["results"][0].take())),
+    }
 }
 
 pub(crate) fn serialize_luau(paths: &[Vec<String>], containers: &[bool]) -> Result<String> {

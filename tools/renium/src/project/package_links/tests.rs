@@ -37,7 +37,7 @@ fn test_link_apply_args(dir: &Path) -> LinkApplyArgs {
 
 fn link_target_args(service: &str, path: &str) -> LinkTargetArgs {
     LinkTargetArgs {
-        service: service.into(),
+        service: Some(service.into()),
         path_segments_json: path.into(),
         path_ordinals_json: "[]".into(),
         writable: false,
@@ -229,7 +229,7 @@ fn resolve_editor_instance_by_path(
 
 #[test]
 fn link_add_rejects_target_owned_by_another_link() {
-    let dir = temp_dir("link-add-target-collision");
+    let dir = project_dir("link-add-target-collision");
     let manifest_path = dir.join("renium-link.json");
     write_link_manifest(
         &manifest_path,
@@ -254,7 +254,10 @@ fn link_add_rejects_target_owned_by_another_link() {
     .unwrap();
 
     let error = link_add(LinkAddArgs {
-        project_root: dir.clone(),
+        project: ProjectSourceArgs {
+            project_root: dir.clone(),
+            src_root: PathBuf::from("src"),
+        },
         manifest: PathBuf::from("renium-link.json"),
         id: Some("country-b".into()),
         source_type: "local".into(),
@@ -449,6 +452,16 @@ fn link_target_rejects_filesystem_escape_segments() {
     assert!(validate_link_target_ref(&target).is_ok());
     assert!(validate_filesystem_link_target_ref(&target).is_err());
     assert!(link_target_dir_and_leaf(Path::new("src"), &target).is_err());
+    let target =
+        commands::parse_link_target(None, "ReplicatedStorage.Shared.Logger", "[]").unwrap();
+    assert_eq!(target.service, "ReplicatedStorage");
+    let error = commands::parse_link_target(None, "Shared.Logger", "[]")
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("There is no service Shared"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -1167,7 +1180,7 @@ fn link_manifest_rejects_duplicate_ids() {
 
 #[test]
 fn link_add_unbreaks_matching_target() {
-    let dir = temp_dir("link-add-unbreaks");
+    let dir = project_dir("link-add-unbreaks");
     let manifest_path = dir.join("renium-link.json");
     fs::write(
         &manifest_path,
@@ -1184,7 +1197,10 @@ fn link_add_unbreaks_matching_target() {
     .unwrap();
 
     link_add(LinkAddArgs {
-        project_root: dir.clone(),
+        project: ProjectSourceArgs {
+            project_root: dir.clone(),
+            src_root: PathBuf::from("src"),
+        },
         manifest: PathBuf::from("renium-link.json"),
         id: Some("pkg".into()),
         source_type: "local".into(),
@@ -1205,7 +1221,22 @@ fn link_add_unbreaks_matching_target() {
 #[test]
 fn shared_link_all_places_creates_missing_roots() {
     let fixture = shared_fixture("shared-link-all-places");
+    let status = |experience| {
+        link_status(LinkStatusArgs {
+            project: ProjectSourceArgs::at(&fixture.root),
+            manifest: PathBuf::from("renium-link.json"),
+            cache_dir: None,
+            experience,
+            pretty: false,
+        })
+    };
+    let nothing_shared = status(false).unwrap_err().to_string();
+    assert!(
+        nothing_shared.contains("Choose a place with --place"),
+        "{nothing_shared}"
+    );
     let result = share_public(&fixture, true);
+    assert!(status(false).is_ok());
     assert_eq!(result["linked"], json!(["menu", "race"]));
     assert!(result.get("skipped").is_none());
     let (menu, public) = SharedFixture::public(&fixture.menu);

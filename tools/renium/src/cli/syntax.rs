@@ -10,6 +10,7 @@ use clap::Args;
 use serde_json::{Value, json};
 
 use crate::app::output::{ReportedFailure, print_json_output};
+use crate::project::config;
 use crate::studio::automation::validate_luau_syntax;
 
 #[derive(Args)]
@@ -24,11 +25,18 @@ pub(crate) fn run(args: CheckArgs, project: Option<&Path>) -> Result<()> {
     let files = if args.files.is_empty() {
         let (files, in_git) = default_luau_files(project)?;
         if files.is_empty() {
-            let note = if in_git {
-                "git reports no changed .luau or .lua files; pass files or folders to check specific ones"
-            } else {
-                "the project has no .luau or .lua files"
+            let unbuilt = match in_git {
+                true => None,
+                false => {
+                    let loaded = config::load_project(project, None)?;
+                    let stage = config::stage_project_cached(&loaded, &[])?;
+                    config::unbuilt_sources_note(&loaded, &stage)?
+                }
             };
+            let note = unbuilt.as_deref().unwrap_or(match in_git {
+                true => "git reports no changed .luau or .lua files; pass files or folders to check specific ones",
+                false => "the project has no .luau or .lua files",
+            });
             return print_json_output(&json!({"ok": true, "checked": 0, "note": note}), false);
         }
         whole_project = !in_git;
@@ -52,13 +60,15 @@ pub(crate) fn run(args: CheckArgs, project: Option<&Path>) -> Result<()> {
 }
 
 /// Something that is no file or folder here becomes the scripts it names in
-/// the project (`HonkHandler`, `ReplicatedStorage.Shared`). `-` and the path of
-/// a script file stay as they are.
+/// the project (`HonkHandler`, `ReplicatedStorage.Shared`). `-` stays as it is,
+/// and so does a missing script file that no project can be asked for.
 fn named_scripts(files: Vec<PathBuf>, project: Option<&Path>) -> Result<Vec<PathBuf>> {
+    let in_project = crate::project::config::try_resolve_project_path(project, None)?.is_some();
     let mut named = Vec::new();
     for file in files {
         let name = file.to_str().unwrap_or("-");
-        if name == "-" || is_luau_source(&file) || file.exists() {
+        let of_no_project = is_luau_source(&file) && (file.is_absolute() || !in_project);
+        if name == "-" || file.exists() || of_no_project {
             named.push(file);
         } else {
             named.extend(crate::automation::tools::project_scripts_named(
@@ -325,31 +335,5 @@ mod tests {
             check(&["-".into()], &mut valid.as_bytes()).unwrap()["ok"],
             true
         );
-        assert!(crate::studio::automation::cooperative_luau(invalid).is_err());
-        assert_eq!(
-            crate::studio::automation::cooperative_luau(valid).unwrap(),
-            valid
-        );
-    }
-
-    #[test]
-    fn nested_loop_instrumentation_does_not_overflow_a_request_thread() {
-        let source = format!(
-            "--!strict\nlocal function f() {}return 1 {} end; return f()",
-            "for i = 1, 2 do ".repeat(12),
-            "end ".repeat(12)
-        );
-        let result = std::thread::Builder::new()
-            .stack_size(2 * 1024 * 1024)
-            .spawn(move || {
-                let output = crate::studio::automation::cooperative_luau(&source).unwrap();
-                assert!(output.starts_with("--!strict\n"));
-                assert_eq!(output.matches("__reniumCooperate();").count(), 12);
-                validate_luau_syntax(&output).unwrap();
-                let excessive = format!("{}return 1{}", "do ".repeat(2000), " end".repeat(2000));
-                assert!(crate::studio::automation::cooperative_luau(&excessive).is_err());
-            })
-            .unwrap();
-        result.join().unwrap();
     }
 }

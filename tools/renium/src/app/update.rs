@@ -1662,7 +1662,6 @@ fn default_update_components(components: &PlatformArtifacts) -> Result<Vec<Updat
         requested.push(UpdateComponent::Extension);
     }
     if components.plugin.is_some()
-        && !cfg!(target_os = "linux")
         && crate::app::setup::roblox_plugins_dir()
             .ok()
             .is_some_and(|dir| dir.join(crate::app::setup::PLUGIN_ASSET_NAME).is_file())

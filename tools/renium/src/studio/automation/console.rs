@@ -1,9 +1,12 @@
 use std::collections::HashMap;
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use regex::Regex;
 use serde_json::{Value, json};
 
 use super::{console_entry_level, wait_for_player_bridge};
@@ -14,11 +17,19 @@ use crate::daemon::{daemon_control_request, try_daemon_control_request};
 use crate::snapshot::export::is_transient_bridge_error;
 use crate::studio::bridge::{BridgeServer, BridgeTarget};
 
+/// How Studio's warning about a `WaitForChild` that may never return begins.
+pub(super) const INFINITE_YIELD: &str = "Infinite yield possible on ";
+
+fn is_infinite_yield(entry: &Value) -> bool {
+    let message = entry["message"].as_str();
+    message.is_some_and(|message| message.starts_with(INFINITE_YIELD))
+}
+
 pub(crate) fn attach_step_errors(
     result: &mut Value,
     bridge: &BridgeServer,
     player: Option<&str>,
-    project: &std::path::Path,
+    project: &Path,
 ) {
     for (side, target, selector) in [
         ("server", BridgeTarget::Server, None),
@@ -38,8 +49,11 @@ pub(crate) fn attach_step_errors(
             continue;
         };
         if let Some(errors) = console["errors"].as_array().filter(|v| !v.is_empty()) {
-            result["stepErrors"][side] =
-                json!(play_console_lines_with_source(errors, Some(project)));
+            let mut lines = lines_with_source(errors, Some(project), REPORTED_NAMES);
+            if lines.cut {
+                lines.text.push(Rest::Listed.note().to_string());
+            }
+            result["stepErrors"][side] = json!(lines.text);
         }
     }
 }
@@ -57,7 +71,7 @@ pub(crate) fn get_console_output_command(args: PluginConsoleOutputArgs) -> Resul
     if args.all {
         compact_all_console_result(&mut result);
         if crate::app::output::compact_text_output() {
-            let text = format_all_console_text(&result);
+            let text = format_all_console_text(&result, Rest::Asked);
             crate::app::output::write_stdout(format_args!("{text}\n"));
             return Ok(());
         }
@@ -94,10 +108,43 @@ fn compact_side_console(side: &mut Value) {
     compact_console_entries(side);
 }
 
-pub(super) fn format_all_console_text(result: &Value) -> String {
-    let mut lines = Vec::new();
+/// Where the lines and names are that a console text leaves out.
+#[derive(Clone, Copy)]
+pub(super) enum Rest {
+    /// In the console the call asked for.
+    Asked,
+    /// In the console of a running session, for a reply that reports its errors.
+    Listed,
+    /// Nowhere: the session ended with the call.
+    Gone,
+}
+
+impl Rest {
+    /// How many similar messages a line names.
+    fn names(self) -> usize {
+        match self {
+            Self::Listed => REPORTED_NAMES,
+            Self::Asked | Self::Gone => usize::MAX,
+        }
+    }
+
+    fn note(self) -> &'static str {
+        match self {
+            Self::Asked => "Older lines are left out; a larger -n shows them",
+            Self::Listed => "`rbx co --all --level error -n 1000` lists all of them",
+            Self::Gone => {
+                "Older errors are left out; while Play runs, `rbx co --all --level error -n 1000` lists them"
+            }
+        }
+    }
+}
+
+/// The consoles of a session as text.
+pub(super) fn format_all_console_text(result: &Value, rest: Rest) -> String {
+    let names = rest.names();
+    let mut lines = ConsoleLines::default();
     if let Some(server) = result.get("server") {
-        append_side_console_lines(&mut lines, "server console:", server);
+        append_side_console_lines(&mut lines, "server console:", server, names);
     }
     if let Some(clients) = result.get("clients").and_then(Value::as_array) {
         for (index, client) in clients.iter().enumerate() {
@@ -105,15 +152,19 @@ pub(super) fn format_all_console_text(result: &Value) -> String {
                 .get("player")
                 .and_then(Value::as_u64)
                 .unwrap_or((index + 1) as u64);
-            append_side_console_lines(&mut lines, &format!("client {player} console:"), client);
+            let label = format!("client {player} console:");
+            append_side_console_lines(&mut lines, &label, client, names);
         }
     }
-    lines.join("\n")
+    if lines.cut {
+        lines.text.push(rest.note().to_string());
+    }
+    lines.text.join("\n")
 }
 
-fn append_side_console_lines(lines: &mut Vec<String>, label: &str, side: &Value) {
+fn append_side_console_lines(lines: &mut ConsoleLines, label: &str, side: &Value, names: usize) {
     if let Some(error) = side.get("error").and_then(Value::as_str) {
-        lines.push(format!("{label} error: {error}"));
+        lines.text.push(format!("{label} error: {error}"));
         return;
     }
     let entries = side
@@ -122,15 +173,17 @@ fn append_side_console_lines(lines: &mut Vec<String>, label: &str, side: &Value)
         .map(Vec::as_slice)
         .unwrap_or_default();
     if entries.is_empty() {
-        lines.push(format!("{label} empty"));
+        lines.text.push(format!("{label} empty"));
     } else {
-        lines.push(label.to_string());
+        lines.text.push(label.to_string());
         let root = current_project_root();
-        lines.extend(play_console_lines_with_source(entries, root.as_deref()));
+        let own = lines_with_source(entries, root.as_deref(), names);
+        lines.text.extend(own.text);
+        lines.cut |= own.cut || side["leftOut"].is_u64();
     }
 }
 
-fn current_project_root() -> Option<std::path::PathBuf> {
+fn current_project_root() -> Option<PathBuf> {
     let cwd = std::env::current_dir().ok()?;
     crate::project::config::try_load_project(None, Some(&cwd))
         .ok()
@@ -138,17 +191,14 @@ fn current_project_root() -> Option<std::path::PathBuf> {
         .map(|loaded| loaded.root)
 }
 
-fn play_console_lines_with_source(
-    entries: &[Value],
-    project_root: Option<&std::path::Path>,
-) -> Vec<String> {
-    let mut lines = play_console_lines(entries);
+fn lines_with_source(entries: &[Value], project_root: Option<&Path>, names: usize) -> ConsoleLines {
+    let mut lines = play_console_lines(entries, names);
     let Some(root) = project_root else {
         return lines;
     };
-    for line in &mut lines {
-        if line.starts_with("[error] ")
-            && let Some(snippet) = resolve_console_error_source_line(line, root)
+    for line in &mut lines.text {
+        if (line.starts_with("[error] ") || line.contains(INFINITE_YIELD))
+            && let Some(snippet) = source_snippet(line, root)
         {
             line.push_str("\n  -> ");
             line.push_str(&snippet);
@@ -157,41 +207,51 @@ fn play_console_lines_with_source(
     lines
 }
 
-fn parse_script_line_ref(text: &str) -> Option<(String, usize)> {
-    if let Some(start) = text.find("Script '") {
-        let rest = &text[start + "Script '".len()..];
-        if let Some(end) = rest.find('\'') {
-            let script_path = &rest[..end];
-            let after = &rest[end + 1..];
-            if let Some(line_pos) = after.find("Line ") {
-                let digits: String = after[line_pos + "Line ".len()..]
-                    .chars()
-                    .take_while(char::is_ascii_digit)
-                    .collect();
-                if let Ok(line_no) = digits.parse::<usize>()
-                    && line_no > 0
-                {
-                    return Some((script_path.to_string(), line_no));
-                }
-            }
-        }
-    }
-    for token in text.split_whitespace() {
-        let trimmed = token.trim_matches(|ch: char| matches!(ch, '"' | '\'' | '(' | ')' | ','));
-        let Some((lhs, rhs)) = trimmed.split_once(':') else {
-            continue;
+/// The scripts a message or a stack names with a line, as far as its shape
+/// tells: `Script 'PATH', Line N` or `PATH:N`.
+fn script_lines(text: &str) -> impl Iterator<Item = (String, usize)> {
+    static FRAME: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"Script '([^']+)', Line (\d+)").expect("valid frame"));
+    static PLACE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"^(?:\[error\] )?([^:]+\.[^:]+):(\d+)|([^\s"'(),:]+\.[^\s"'(),:]+):(\d+)"#)
+            .expect("valid place")
+    });
+    text.lines().flat_map(|line| {
+        let named = if line.contains("Script '") {
+            &FRAME
+        } else {
+            &PLACE
         };
-        if !lhs.contains('.') {
-            continue;
-        }
-        let digits: String = rhs.chars().take_while(char::is_ascii_digit).collect();
-        if let Ok(line_no) = digits.parse::<usize>()
-            && line_no > 0
-        {
-            return Some((lhs.to_string(), line_no));
-        }
+        let captured = named.captures_iter(line).filter_map(|captured| {
+            let path = captured.get(1).or_else(|| captured.get(3))?;
+            let line = captured.get(2).or_else(|| captured.get(4))?;
+            Some((path.as_str().to_owned(), line.as_str().parse().ok()?))
+        });
+        captured.collect::<Vec<_>>()
+    })
+}
+
+/// The files and lines of the project that an entry names, from where it
+/// happened out to what called it.
+pub(super) fn script_places(entry: &Value, project_root: &Path) -> Vec<(PathBuf, usize)> {
+    let place = |(path, line): (String, usize)| {
+        let path = normalize_play_script_path(&path);
+        let file = find_script_file_for_instance_path(project_root, &path)?;
+        Some((project_root.join(file), line))
+    };
+    let named = ["message", "where"].map(|part| entry[part].as_str().unwrap_or_default());
+    let lines = named.into_iter().flat_map(script_lines);
+    lines.filter_map(place).collect()
+}
+
+/// An entry on one line, with the line of source it comes from.
+pub(super) fn entry_with_source(entry: &Value, project_root: &Path) -> String {
+    let message = entry["message"].as_str().unwrap_or_default().trim_end();
+    let stack = entry["where"].as_str().unwrap_or_default();
+    match source_snippet(&format!("{message}\n{stack}"), project_root) {
+        Some(snippet) => format!("{message} -> {snippet}"),
+        None => message.to_string(),
     }
-    None
 }
 
 fn normalize_play_script_path(path: &str) -> String {
@@ -207,13 +267,14 @@ fn normalize_play_script_path(path: &str) -> String {
     path.to_string()
 }
 
-pub(crate) fn resolve_console_error_source_line(
-    text: &str,
-    project_root: &std::path::Path,
-) -> Option<String> {
-    let (raw_path, line_no) = parse_script_line_ref(text)?;
-    let normalized = normalize_play_script_path(&raw_path);
-    let rel_file = find_script_file_for_instance_path(project_root, &normalized)?;
+fn source_snippet(text: &str, project_root: &Path) -> Option<String> {
+    let (rel_file, line_no) = script_lines(text).find_map(|(path, line)| {
+        let path = normalize_play_script_path(&path);
+        Some((
+            find_script_file_for_instance_path(project_root, &path)?,
+            line,
+        ))
+    })?;
     let full = project_root.join(&rel_file);
     let content = std::fs::read_to_string(&full).ok()?;
     let source_line = content.lines().nth(line_no.checked_sub(1)?)?.trim();
@@ -224,10 +285,7 @@ pub(crate) fn resolve_console_error_source_line(
     Some(format!("{rel_file}:{line_no} | {clipped}"))
 }
 
-fn find_script_file_for_instance_path(
-    project_root: &std::path::Path,
-    instance_path: &str,
-) -> Option<String> {
+fn find_script_file_for_instance_path(project_root: &Path, instance_path: &str) -> Option<String> {
     if let Ok(Some(root)) = crate::project::sourcemap::load_existing_sourcemap_root(project_root) {
         let mut current = &root;
         let mut matched = true;
@@ -282,7 +340,7 @@ fn print_console_text(result: &Value, since_seq: u64) -> Result<()> {
         .map(Vec::as_slice)
         .unwrap_or_default();
     let root = current_project_root();
-    for line in play_console_lines_with_source(entries, root.as_deref()) {
+    for line in lines_with_source(entries, root.as_deref(), usize::MAX).text {
         println!("{line}");
     }
     io::stdout().flush()?;
@@ -307,39 +365,54 @@ fn console_text_header(result: &Value, since_seq: u64) -> Value {
 
 /// `[level] message`, with a repeat count when consecutive lines were folded
 /// and continuation lines indented so one entry stays one block.
-pub(super) fn console_entry_line(entry: &Value) -> String {
+pub(crate) fn console_entry_line(entry: &Value) -> String {
     let mut line = console_line_start(entry);
     if let Some(repeat) = entry.get("repeat").and_then(Value::as_u64)
         && repeat > 1
     {
         line.push_str(&format!(" (x{repeat})"));
     }
+    add_stack(&mut line, entry);
     line
 }
 
+fn add_stack(line: &mut String, entry: &Value) {
+    if let Some(stack) = entry["where"].as_str() {
+        line.push_str("\n  ");
+        line.push_str(&stack.replace('\n', "\n  "));
+    }
+}
+
 fn console_line_start(entry: &Value) -> String {
-    let level = console_entry_level(entry);
-    let message = entry
-        .get("message")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim_end()
-        .replace('\n', "\n  ");
-    format!("[{level}] {message}")
+    let level = console_level(entry);
+    let message = match entry["values"].as_array() {
+        Some(values) => values
+            .iter()
+            .map(|value| match value.as_str() {
+                Some(text) => text.to_string(),
+                None => super::result_text::value_text(value, values.len() == 1),
+            })
+            .collect::<Vec<_>>()
+            .join("\t"),
+        None => entry["message"].as_str().unwrap_or_default().to_string(),
+    };
+    format!("[{level}] {}", message.trim_end().replace('\n', "\n  "))
 }
 
 /// The text a Play start prints for one console: a line per distinct message
 /// in the `rbx co` shape, without times. Identical messages collapse into the
 /// first with ` (xN)`, messages that differ only in a long number (an asset
-/// or user id) into the first with ` (+N similar)`, and a folded stack frame
-/// follows its error as an indented line; the same message from another
-/// location keeps its own line. Counts, coordinates and line
-/// numbers are short and keep their lines apart.
-pub(super) fn play_console_lines(entries: &[Value]) -> Vec<String> {
+/// or user id) or, for what the engine could not load, in an instance path into
+/// the first with ` (+N similar: IDS OR PATHS)`, at most `names` of them, and
+/// the stack follows its error as indented lines; the same message from another
+/// location keeps its own line. Counts, coordinates and line numbers are short
+/// and keep their lines apart.
+pub(super) fn play_console_lines(entries: &[Value], names: usize) -> ConsoleLines {
     struct Group<'a> {
         entry: &'a Value,
         same: u64,
         similar: u64,
+        names: Vec<&'a str>,
     }
     let mut groups: Vec<Group> = Vec::new();
     let mut positions: HashMap<(&str, String, &str), usize> = HashMap::new();
@@ -357,7 +430,12 @@ pub(super) fn play_console_lines(entries: &[Value]) -> Vec<String> {
             .get("where")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let key = (console_entry_level(entry), digit_pattern(message), place);
+        let pattern = if console_level(entry) == "error" && !names_script(entry) {
+            without_paths(message)
+        } else {
+            digit_pattern(message)
+        };
+        let key = (console_entry_level(entry), pattern, place);
         match positions.get(&key) {
             Some(&position) => {
                 let group = &mut groups[position];
@@ -365,6 +443,12 @@ pub(super) fn play_console_lines(entries: &[Value]) -> Vec<String> {
                     group.same += repeat;
                 } else {
                     group.similar += repeat;
+                    let first = group.entry["message"].as_str().unwrap_or_default();
+                    for name in differing_names(first, message) {
+                        if !group.names.contains(&name) {
+                            group.names.push(name);
+                        }
+                    }
                 }
             }
             None => {
@@ -373,11 +457,13 @@ pub(super) fn play_console_lines(entries: &[Value]) -> Vec<String> {
                     entry,
                     same: repeat,
                     similar: 0,
+                    names: Vec::new(),
                 });
             }
         }
     }
-    groups
+    let cut = groups.iter().any(|group| group.names.len() > names);
+    let text = groups
         .iter()
         .map(|group| {
             let mut line = console_line_start(group.entry);
@@ -385,19 +471,51 @@ pub(super) fn play_console_lines(entries: &[Value]) -> Vec<String> {
                 line.push_str(&format!(" (x{})", group.same));
             }
             if group.similar > 0 {
-                line.push_str(&format!(" (+{} similar)", group.similar));
+                line.push_str(&format!(" (+{} similar", group.similar));
+                let (shown, more) = group.names.split_at(group.names.len().min(names));
+                if !shown.is_empty() {
+                    line.push_str(&format!(": {}", shown.join(", ")));
+                }
+                if !more.is_empty() {
+                    line.push_str(&format!(" and {} more", more.len()));
+                }
+                line.push(')');
             }
-            if let Some(place) = group.entry.get("where").and_then(Value::as_str) {
-                line.push_str("\n  ");
-                line.push_str(place);
-            }
-            line
+            add_stack(&mut line, group.entry);
+            super::own_lines::console_line(&line)
         })
-        .collect()
+        .collect();
+    ConsoleLines { text, cut }
 }
+
+/// Console entries as text, and whether some names are left out.
+#[derive(Default)]
+pub(super) struct ConsoleLines {
+    pub(super) text: Vec<String>,
+    cut: bool,
+}
+
+/// How many similar errors a reply names that was not asked for them.
+const REPORTED_NAMES: usize = 8;
 
 /// The shortest run of digits that reads as an id rather than a value.
 const ID_DIGITS: usize = 6;
+
+/// The ids and paths in `message` that a `first` one like it does not have.
+fn differing_names<'a>(first: &str, message: &'a str) -> Vec<&'a str> {
+    let words = first.split(' ').zip(message.split(' '));
+    let differing = words.filter(|(own, word)| own != word);
+    let names = differing.flat_map(|(_, word)| {
+        let numbers = word.split(|character: char| !character.is_ascii_digit());
+        let ids = numbers.filter(|digits| digits.len() >= ID_DIGITS);
+        let ids = ids.collect::<Vec<_>>();
+        match ids.is_empty() {
+            true => vec![word.trim_end_matches(['.', ':', ','])],
+            false => ids,
+        }
+    });
+    names.filter(|name| !first.contains(name)).collect()
+}
 
 /// A message with every run of `ID_DIGITS` or more digits replaced by one
 /// `0`, so two messages that differ only in an id compare equal while a
@@ -425,6 +543,20 @@ fn digit_pattern(message: &str) -> String {
     pattern
 }
 
+fn without_paths(message: &str) -> String {
+    let words = message.split(' ');
+    let kept = words.map(|word| if word.contains('.') { "." } else { word });
+    digit_pattern(&kept.collect::<Vec<_>>().join(" "))
+}
+
+/// Whether a script had to do with an entry, as with no failed asset.
+fn names_script(entry: &Value) -> bool {
+    entry["where"].is_string()
+        || script_lines(entry["message"].as_str().unwrap_or_default())
+            .next()
+            .is_some()
+}
+
 /// Studio's MessageType names and a wall-clock stamp repeat on every line;
 /// the level word is what a reader filters on and `time` already orders them.
 pub(crate) fn compact_console_entries(result: &mut Value) {
@@ -438,12 +570,16 @@ pub(crate) fn compact_console_entries(result: &mut Value) {
         return;
     };
     for entry in entries {
-        let level = short_console_level(console_entry_level(entry)).to_string();
+        let level = console_level(entry).to_string();
         if let Some(map) = entry.as_object_mut() {
             map.remove("unix");
             map.insert("type".to_string(), Value::String(level));
         }
     }
+}
+
+pub(super) fn console_level(entry: &Value) -> &str {
+    short_console_level(console_entry_level(entry))
 }
 
 /// Studio's MessageType names shortened to the level words `rbx l` prints.
@@ -512,6 +648,7 @@ fn fetch_single_console(
         json!({
             "limit": if filtering { CONSOLE_FILTER_SCAN_LIMIT } else { args.limit },
             "markStep": args.mark_step,
+            "sinceStep": args.since_step,
             "sinceSeq": args.since_seq,
             "fromOldest": args.from_oldest,
             "clear": args.clear,
@@ -525,29 +662,19 @@ fn fetch_single_console(
 
 fn get_all_console_outputs(args: &PluginConsoleOutputArgs, bridge: &BridgeServer) -> Result<Value> {
     let server = fetch_single_console(args, bridge, BridgeTarget::Server, None)?;
-    let client_count = match crate::studio::bridge::request_edit_runtime() {
-        Some(owner) => bridge.play_runtime_count(BridgeTarget::Client, &owner),
-        None => bridge
-            .list_bridge_clients()
-            .into_iter()
-            .filter(|entry| entry.get("role").and_then(Value::as_str) == Some("play-client"))
-            .count(),
-    };
-    let mut clients = Vec::with_capacity(client_count);
-    for index in 1..=client_count {
-        let selector = index.to_string();
-        let entry = match fetch_single_console(args, bridge, BridgeTarget::Client, Some(&selector))
-        {
-            Ok(mut console) => {
-                if let Some(map) = console.as_object_mut() {
-                    map.insert("player".into(), json!(index));
-                }
-                console
-            }
-            Err(error) => json!({ "player": index, "error": format!("{error:#}") }),
-        };
-        clients.push(entry);
-    }
+    let owner = crate::studio::bridge::request_edit_runtime();
+    let clients = bridge.play_runtimes(BridgeTarget::Client, owner.as_deref());
+    let clients = clients
+        .iter()
+        .map(|client| {
+            let selector = client.number.to_string();
+            let console = fetch_single_console(args, bridge, BridgeTarget::Client, Some(&selector));
+            let mut entry =
+                console.unwrap_or_else(|error| json!({ "error": format!("{error:#}") }));
+            entry["player"] = json!(client.number);
+            entry
+        })
+        .collect::<Vec<_>>();
     Ok(json!({
         "ok": true,
         "server": server,
@@ -556,6 +683,9 @@ fn get_all_console_outputs(args: &PluginConsoleOutputArgs, bridge: &BridgeServer
 }
 
 const CONSOLE_FILTER_SCAN_LIMIT: usize = 1000;
+/// The level that a failed start adds to `error`: the warnings about waits that
+/// may never end.
+pub(super) const STALLS: &str = "stalls";
 
 fn update_console_follow_epoch(
     result: &Value,
@@ -672,9 +802,16 @@ fn filtered_console_result(args: &PluginConsoleOutputArgs, mut result: Value) ->
     let scanned = entries.len();
     entries.retain(|entry| matcher.matches(entry));
     let matched = entries.len();
-    if matched > args.limit {
-        entries.drain(..matched - args.limit);
+    let left_out = matched.saturating_sub(args.limit);
+    let mut excess = left_out;
+    if !args.level.is_empty() {
+        entries.retain(|entry| {
+            let kept = excess == 0 || names_script(entry);
+            excess -= usize::from(!kept);
+            kept
+        });
     }
+    entries.drain(..excess);
     let folded = fold_repeated_entries(entries);
     let count = entries.len();
     if let Some(object) = result.as_object_mut() {
@@ -686,48 +823,21 @@ fn filtered_console_result(args: &PluginConsoleOutputArgs, mut result: Value) ->
         if folded > 0 {
             object.insert("folded".to_string(), json!(folded));
         }
+        if left_out > 0 {
+            object.insert("leftOut".to_string(), json!(left_out));
+        }
     }
     Ok(result)
 }
 
-/// The console a Play start returns: Studio's stack-trace framing (`Stack
-/// Begin`, `Script '...', Line N`, `Stack End`) folds into a `where` on the
-/// error or warning it follows, consecutive repeats collapse into `repeat`,
-/// and the sequence numbers go; `time` keeps the order.
+/// The console a Play start returns: consecutive repeats collapse into
+/// `repeat`, and the sequence numbers go; `time` keeps the order.
 pub(crate) fn fold_play_console(entries: &mut Vec<Value>) {
-    let mut kept: Vec<Value> = Vec::with_capacity(entries.len());
-    for mut entry in entries.drain(..) {
-        let message = entry
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        let info = entry.get("type").and_then(Value::as_str) == Some("info");
-        if info && (message == "Stack Begin" || message == "Stack End") {
-            continue;
-        }
-        if info
-            && message.starts_with("Script '")
-            && let Some(previous) = kept.last_mut()
-            && matches!(
-                previous.get("type").and_then(Value::as_str),
-                Some("error") | Some("warn")
-            )
-        {
-            if previous.get("where").is_none() {
-                previous["where"] = Value::String(message);
-            }
-            continue;
-        }
-        if let Some(map) = entry.as_object_mut() {
-            map.remove("seq");
-            map.remove("unix");
-        }
-        kept.push(entry);
+    for map in entries.iter_mut().filter_map(Value::as_object_mut) {
+        map.remove("seq");
+        map.remove("unix");
     }
-    fold_repeated_entries(&mut kept);
-    *entries = kept;
+    fold_repeated_entries(entries);
 }
 
 /// Consecutive identical messages collapse into one entry with `repeat`.
@@ -736,8 +846,9 @@ fn fold_repeated_entries(entries: &mut Vec<Value>) -> usize {
     let mut removed = 0;
     for entry in entries.drain(..) {
         let same = folded.last().is_some_and(|previous: &Value| {
-            previous.get("message") == entry.get("message")
-                && previous.get("type") == entry.get("type")
+            ["message", "type", "where"]
+                .iter()
+                .all(|part| previous.get(part) == entry.get(part))
         });
         if same {
             let last = folded.last_mut().unwrap();
@@ -798,6 +909,8 @@ impl ConsoleMatcher {
             // `output` is the level word the help lists for ordinary prints.
             let wanted = if level.eq_ignore_ascii_case("output") {
                 "print"
+            } else if level == STALLS {
+                return is_infinite_yield(entry);
             } else if level.eq_ignore_ascii_case("warning") {
                 "warn"
             } else {
@@ -836,4 +949,41 @@ fn print_followed_console_entries(args: &PluginConsoleOutputArgs, result: &Value
     }
     io::stdout().flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn similar_messages_become_one_line_that_names_what_differs() {
+        let failed = |id: usize| json!({ "type": "MessageError", "message": format!("Failed to load sound rbxassetid://{id}: no permission") });
+        let lines = |ids: &[usize]| {
+            let entries = ids.iter().copied().map(failed).collect::<Vec<_>>();
+            let lines = play_console_lines(&entries, 3);
+            (lines.text.join("\n"), lines.cut)
+        };
+        let first = "[error] Failed to load sound rbxassetid://100001: no permission";
+        for (ids, similar, cut) in [
+            (
+                &[100_001, 100_002, 100_001, 100_003, 100_002][..],
+                " (x2) (+3 similar: 100002, 100003)",
+                false,
+            ),
+            (
+                &[100_001, 100_002, 100_003, 100_004, 100_005, 100_006],
+                " (+5 similar: 100002, 100003, 100004 and 2 more)",
+                true,
+            ),
+        ] {
+            assert_eq!(lines(ids), (format!("{first}{similar}"), cut));
+        }
+        let moved = ["Workspace.A.Mesh", "Workspace.B.Mesh"].map(|path| {
+            json!({ "type": "MessageError", "message": format!("Failed to fetch {path}. (0)") })
+        });
+        assert_eq!(
+            play_console_lines(&moved, 3).text,
+            ["[error] Failed to fetch Workspace.A.Mesh. (0) (+1 similar: Workspace.B.Mesh)"]
+        );
+    }
 }

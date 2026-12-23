@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use crate::editor::diff::{EditorSiblingGroupCounts, editor_instance_descriptor_from_path};
 use crate::editor::paths::{editor_run_context_value, run_context_name};
 use crate::editor::types::{EditorSourceEnsureResult, EditorSourcePathSpec, EditorSourceTarget};
+use crate::roblox::services::container_class;
 use crate::settings::bytecode::{SettingsBytecode, SettingsBytecodeInstance};
 use crate::settings::instance::{self as instance_api, AddInstanceSpec};
 use crate::settings::tree::{
@@ -211,7 +212,7 @@ pub(crate) fn ensure_editor_source_target_with_index(
         }
 
         let component_class =
-            editor_container_class_for_component(&spec.service, &path_segments, component);
+            container_class(&document.instances[current_index].class_name, component);
         let parent_index = current_index;
         current_index = index.add(
             document,
@@ -353,21 +354,6 @@ pub(crate) fn ensure_editor_source_target_with_index(
         replace_instances,
         changed,
     })
-}
-
-fn editor_container_class_for_component(
-    service: &str,
-    parent_segments: &[String],
-    component: &str,
-) -> &'static str {
-    if service == "StarterPlayer" && parent_segments.len() == 1 {
-        match component {
-            "StarterCharacterScripts" => return "StarterCharacterScripts",
-            "StarterPlayerScripts" => return "StarterPlayerScripts",
-            _ => {}
-        }
-    }
-    "Folder"
 }
 
 pub(crate) fn is_protected_engine_container(document: &SettingsBytecode, index: usize) -> bool {

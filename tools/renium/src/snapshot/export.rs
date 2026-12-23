@@ -19,6 +19,8 @@ use crate::app::timing::{
     elapsed_ms, log_timing_ms, quiet_timings, set_quiet_timings, verbose_timing_logs,
 };
 use crate::automation::{op, presence::OPENS_STUDIO};
+use crate::bytecode::acquire_settings_file_locks;
+use crate::bytecode::references::PlacedStores;
 use crate::cli::PullArgs;
 use crate::daemon::daemon_control_request;
 use crate::editor::types::StoreWrite;
@@ -27,7 +29,7 @@ use crate::project::layout::apply_configured_project_layout;
 use crate::project::package_links::{PullLinkRestore, StudioOverrides};
 use crate::project::sourcemap::generate_project_sourcemap;
 use crate::project::structural::{
-    moved_references_between_documents, rewrite_moved_references, service_store_paths,
+    moved_references_between_documents, rewrite_moved_references, store_paths,
 };
 use crate::roblox::schema::{configure_bridge_property_candidates, load_rbx_dom_property_schema};
 use crate::settings::bytecode::{SettingsBytecode, encode_settings_bytecode};
@@ -842,7 +844,7 @@ impl ExportProjectStage {
         for current_source_root in self.source_roots(project_root)? {
             // The stores of a source root are where its layout keeps them,
             // which need not be under the root itself.
-            let stores = service_store_paths(&current_source_root)?;
+            let stores = store_paths(&current_source_root)?;
             let store_key = stores
                 .values()
                 .map(|path| exact_path_key(path))
@@ -873,7 +875,10 @@ impl ExportProjectStage {
                 before.insert(service.clone(), current);
                 after.insert(service, staged);
             }
-            let moved = moved_references_between_documents(&before, &after);
+            let placed = stores.values().next();
+            let placed =
+                placed.map_or_else(PlacedStores::default, |file| PlacedStores::beside(file));
+            let moved = moved_references_between_documents(&before, &after, &placed);
             if moved.is_empty() {
                 continue;
             }
@@ -930,11 +935,12 @@ impl ExportProjectStage {
         Ok(updated.into_iter().collect())
     }
 
-    /// Makes the publication fail, with nothing written, where it would
-    /// overwrite or delete a file `guard` finds changed.
-    pub(crate) fn stop_at_local_work(&mut self, guard: PullGuard) {
+    /// Makes the publication keep each file `guard` finds changed, or, with
+    /// `stops`, fail with nothing written where it would overwrite or delete
+    /// one.
+    pub(crate) fn guard_local_work(&mut self, guard: PullGuard, stops: bool) {
         self.pull_guard = Some(guard);
-        self.stops_at_local_work = true;
+        self.stops_at_local_work = stops;
     }
 
     pub(crate) fn publish(
@@ -1120,6 +1126,13 @@ impl ExportProjectStage {
             .collect::<Vec<_>>();
         #[cfg(test)]
         publication_step(PublicationStep::BeforeConcurrencyCheck);
+        // An edit of one of these stores is written before the check, or it
+        // waits and reads the published store.
+        let stores = (write_paths.iter())
+            .filter(|path| is_store_path(path))
+            .map(|path| project_root.join(path))
+            .collect::<Vec<_>>();
+        let _locks = acquire_settings_file_locks(stores.iter().map(PathBuf::as_path))?;
         let (latest, stamps) =
             collect_publish_entries(project_root, &concurrency_paths, Some(SystemTime::now()))?;
         ensure_publish_entries_unchanged(&current, &latest, &concurrency_paths)?;
@@ -3058,7 +3071,10 @@ pub(crate) fn prepare_export_execution(
         project_stage.copy_gate(),
     );
     let workers = resolve_direct_import_workers();
-    println!("[renium] direct import workers during export: {workers}");
+    log_global(
+        4,
+        format_args!("[renium] direct import workers during export: {workers}"),
+    );
     let virtual_scripts = project_stage.virtual_scripts.clone();
     let direct_import_dispatcher = DirectImportDispatcher::start(
         DirectImportRoots {
@@ -3075,9 +3091,12 @@ pub(crate) fn prepare_export_execution(
     )?;
     let export_services = direct_import_export_order(services);
     if export_services != services {
-        println!(
-            "[renium] direct import export order: {}",
-            export_services.join(",")
+        log_global(
+            4,
+            format_args!(
+                "[renium] direct import export order: {}",
+                export_services.join(",")
+            ),
         );
     }
     Ok(ExportExecutionSetup {
@@ -3312,7 +3331,6 @@ fn record_pull_undo_history(
         project_root,
         source,
         published,
-        false,
     ) {
         Ok((id, snapshot)) => {
             published.history_id = id;
@@ -3824,7 +3842,9 @@ fn export_paths(
     let mut publish_paths = Vec::new();
     let mut clone_paths = Vec::new();
     if let Some(loaded) = loaded.as_mut() {
+        config::validate_project_header(loaded)?;
         scope_export_project(loaded, services);
+        config::validate_project_targets(loaded)?;
         collect_configured_export_paths(
             loaded,
             project_root,

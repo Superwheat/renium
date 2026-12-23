@@ -73,18 +73,34 @@ pub(super) fn save_capture(path: &Path, result: &Value) -> Result<Value> {
             )
         })?;
     let mut saved = json!({"path":path,"metadata":sidecar,"bytes":bytes.len(),"runtimeId":result["runtimeId"],"format":"gprx"});
-    if let Some(frames) = frame_count(&bytes) {
+    if let Some((frames, covered)) = frame_range(&bytes) {
         saved["frames"] = json!(frames);
+        saved["coversMs"] = json!(covered.round());
         if frames == 0 {
             saved["note"] = json!(NO_FRAMES_NOTE);
+        } else if let Some(collected) = result["collectedMs"].as_f64()
+            && covered < collected * 0.9
+        {
+            let limit = result["frameLimit"].as_u64().unwrap_or(256);
+            let reason = if frames >= limit {
+                format!("--frames {limit} keeps no more")
+            } else {
+                "Studio's profiler log holds no more of a game this busy, whatever --frames says"
+                    .into()
+            };
+            saved["note"] = json!(format!(
+                "The file holds the last {covered:.0} ms of the {:.1} s since micro-start: {reason}. An earlier spike is not in it; run micro-stop within {covered:.0} ms of one, or time all frames with `rbx perf --seconds N`.",
+                collected / 1000.0
+            ));
         }
     }
     Ok(saved)
 }
 
-/// The size of the frame range LibMP can analyze, when the parser is available
-/// and the bytes are a Studio dump; saving a capture never fails over this.
-fn frame_count(bytes: &[u8]) -> Option<u64> {
+/// How many frames LibMP can analyze and the milliseconds they took, when the
+/// parser is available and the bytes are a Studio dump; saving a capture never
+/// fails over this.
+fn frame_range(bytes: &[u8]) -> Option<(u64, f64)> {
     if bytes.len() < 8 || &bytes[4..8] != DUMP_MAGIC {
         return None;
     }
@@ -94,20 +110,29 @@ fn frame_count(bytes: &[u8]) -> Option<u64> {
             "return function(lib, bytes)
                 local session = lib.Session.OpenFromBuffer(bytes)
                 if not (session and session:IsValid()) then return nil end
-                return session:GetFrameIdMin(), session:GetFrameIdMax()
+                local first, last = session:GetFrameIdMin(), session:GetFrameIdMax()
+                if last < first or first <= 0 then return 0, 0 end
+                local ticks = 0
+                for id = first, last do
+                    local frame = session:FetchFrameDesc(id)
+                    ticks += frame.TickEndCpu - frame.TickStartCpu
+                end
+                return last - first + 1, ticks * session:FetchGlobalDesc().TickToMsCpu
             end",
         )
         .set_name("Renium/MicroProfilerFrames")
         .eval()
         .ok()?;
-    let (first, last): (Option<u64>, Option<u64>) =
+    let (frames, covered): (Option<u64>, Option<f64>) =
         span.call((library, lua.create_buffer(bytes).ok()?)).ok()?;
-    let (first, last) = (first?, last?);
-    Some(if last >= first && first > 0 {
-        last - first + 1
-    } else {
-        0
-    })
+    Some((frames?, covered?))
+}
+
+/// What the analysis refused, without Luau's prefix and traceback.
+fn refusal(error: &mlua::Error) -> anyhow::Error {
+    let text = error.to_string();
+    let text = text.split("\nstack traceback:").next().unwrap_or(&text);
+    anyhow::anyhow!("{}", text.strip_prefix("runtime error: ").unwrap_or(text))
 }
 
 fn future_path(path: &Path) -> Result<PathBuf> {
@@ -279,7 +304,11 @@ pub(super) fn analyze(
         .load(include_str!("microprofiler_analysis.luau"))
         .set_name("Renium/MicroProfilerAnalysis")
         .eval()?;
-    let result: mlua::Value = analyze.call((
+    let closest = lua.create_function(|_, (word, names): (String, Vec<String>)| {
+        let names = names.iter().map(String::as_str);
+        Ok(crate::bytecode::closest_property_names(&word, names).join(", "))
+    })?;
+    let result = analyze.call::<mlua::Value>((
         library,
         lua.create_buffer(&bytes)?,
         frame,
@@ -287,7 +316,9 @@ pub(super) fn analyze(
         filters[0],
         filters[1],
         filters[2],
-    ))?;
+        closest,
+    ));
+    let result = result.map_err(|error| refusal(&error))?;
     let mut result: Value = lua.from_value(result)?;
     // Empty Luau tables otherwise become JSON objects instead of empty arrays.
     for key in ["frames", "counters", "segments"] {

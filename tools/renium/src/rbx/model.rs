@@ -20,33 +20,36 @@ use crate::app::timing::{log_timing, set_quiet_timings};
 use crate::bytecode::edit::{
     bytecode_service_name, collect_settings_subtree_preorder, insert_unique_rbx_path,
     instance_path_key, instance_path_parts_key, next_editor_settings_id_fast,
-    path_ordinals_from_value, path_segments_from_value, unique_editor_child_name,
+    path_ordinals_from_value, path_segments_from_value, push_stored_instances,
+    stored_instances_push, unique_editor_child_name,
 };
 use crate::bytecode::explorer::explorer_daemon_services;
-use crate::bytecode::target::{Target, find_parent, path_texts, place_store_target};
+use crate::bytecode::references::PlacedStores;
+use crate::bytecode::target::{
+    Route, Target, find_parent, place_store_parent, place_store_target, place_texts,
+};
 use crate::bytecode::{
-    FolderSpellings, SourcePathsBefore, acquire_settings_file_lock,
-    bytecode_input_looks_like_settings_file, collect_source_path_updates,
-    ensure_service_store_exists, resolve_bytecode_cli_settings_file,
+    FolderSpellings, SourcePathsBefore, bytecode_input_looks_like_settings_file,
+    collect_source_path_updates, lock_or_create_service_store, resolve_bytecode_cli_settings_file,
 };
 use crate::cli::{
     BytecodeExportModelArgs, BytecodeExportPlaceArgs, BytecodeImportModelArgs, BytecodeRepackArgs,
 };
 use crate::editor::paths::{
-    ServiceScripts, build_editor_instance_paths, build_editor_instance_paths_for_indices,
-    build_editor_instance_paths_with_children, build_editor_source_paths_by_index,
-    build_editor_source_paths_by_index_with_children, editor_run_context_value,
-    infer_source_script,
+    ServiceScripts, build_editor_instance_paths, build_editor_instance_paths_with_children,
+    build_editor_source_paths_by_index, build_editor_source_paths_by_index_with_children,
+    editor_run_context_value, infer_source_script,
 };
 use crate::project::config;
 use crate::project::layout::apply_configured_project_layout;
 use crate::project::package_links::local_project_package_paths;
 use crate::rbx::decode::rbx_instance_to_settings_records;
 use crate::rbx::encode::{
-    BytecodeRbxBuildOptions, BytecodeRbxEncoder, collect_rbx_subtree_preorder,
-    rbx_model_top_level_refs, rbx_property_descriptor, settings_root_indices,
+    BytecodeRbxBuildOptions, BytecodeRbxEncoder, OutsideReference, collect_rbx_subtree_preorder,
+    name_outside_references, rbx_model_top_level_refs, rbx_property_descriptor,
+    settings_root_indices,
 };
-use crate::roblox::services::DEFAULT_SYNC_SERVICES;
+use crate::roblox::services::{DEFAULT_SYNC_SERVICES, container_class};
 use crate::settings::bytecode::{
     SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance, encode_settings_bytecode,
     settings_reference_index,
@@ -57,41 +60,7 @@ use crate::system::files::{
     is_service_settings_file_name, resolve_existing_project_root, service_settings_path,
     validate_filesystem_instance_name, write_bytes_if_changed,
 };
-
-enum RbxModelFormat {
-    Binary,
-    Xml,
-}
-
-impl RbxModelFormat {
-    fn parse(raw: &str) -> Result<Self> {
-        match raw
-            .trim()
-            .trim_start_matches('.')
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "rbxm" | "binary" | "bin" => Ok(Self::Binary),
-            "rbxmx" | "xml" => Ok(Self::Xml),
-            other => bail!("Invalid model format {other:?}. Use rbxm or rbxmx."),
-        }
-    }
-
-    fn from_path(path: &Path) -> Result<Self> {
-        let extension = path
-            .extension()
-            .and_then(|value| value.to_str())
-            .with_context(|| format!("Cannot infer model format from {}", path.display()))?;
-        Self::parse(extension)
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Binary => "rbxm",
-            Self::Xml => "rbxmx",
-        }
-    }
-}
+use crate::system::text::few;
 
 /// Service roots are addressed by class, even when their saved Name differs.
 pub(crate) fn is_service_class(class_name: &str) -> bool {
@@ -183,7 +152,7 @@ pub(crate) fn rbx_dom_instance_path_parts(
     dom: &RbxWeakDom,
     referent: RbxRef,
 ) -> (Vec<String>, Vec<usize>) {
-    rbx_dom_path_parts_with(dom, referent, |current, parent, name| {
+    rbx_dom_path_parts_with(dom, referent, 1, |current, parent, name| {
         dom.get_by_ref(parent).map_or(1, |parent| {
             parent
                 .children()
@@ -208,7 +177,9 @@ pub(crate) fn rbx_dom_instance_path_parts(
 /// for instances the caller never asks about.
 pub(crate) struct RbxDomPaths<'a> {
     dom: &'a RbxWeakDom,
-    ordinals: AHashMap<RbxRef, usize>,
+    /// The number of an instance among its siblings of one name, and whether
+    /// it has any.
+    ordinals: AHashMap<RbxRef, (usize, bool)>,
 }
 
 impl<'a> RbxDomPaths<'a> {
@@ -219,37 +190,61 @@ impl<'a> RbxDomPaths<'a> {
         }
     }
 
-    pub(crate) fn parts(&mut self, referent: RbxRef) -> (Vec<String>, Vec<usize>) {
+    fn number(&mut self, current: RbxRef, parent: RbxRef) -> (usize, bool) {
+        if let Some(number) = self.ordinals.get(&current) {
+            return *number;
+        }
         let dom = self.dom;
-        rbx_dom_path_parts_with(dom, referent, |current, parent, name| {
-            if let Some(ordinal) = self.ordinals.get(&current) {
-                return *ordinal;
-            }
-            let mut counts = AHashMap::<&str, usize>::new();
-            if let Some(parent) = dom.get_by_ref(parent) {
-                for child in parent.children() {
-                    #[cfg(test)]
-                    PATH_SIBLING_VISITS.set(PATH_SIBLING_VISITS.get() + 1);
-                    if let Some(instance) = dom.get_by_ref(*child) {
-                        let count = counts.entry(&instance.name).or_default();
-                        *count += 1;
-                        self.ordinals.insert(*child, *count);
-                    }
-                }
-            }
-            self.ordinals
-                .get(&current)
-                .copied()
-                .unwrap_or_else(|| counts.get(name).copied().unwrap_or_default() + 1)
+        let siblings = dom
+            .get_by_ref(parent)
+            .map_or(&[][..], |parent| parent.children());
+        let siblings = siblings.iter().filter_map(|child| {
+            #[cfg(test)]
+            PATH_SIBLING_VISITS.set(PATH_SIBLING_VISITS.get() + 1);
+            Some((*child, dom.get_by_ref(*child)?.name.as_str()))
+        });
+        let mut counts = AHashMap::<&str, usize>::new();
+        let numbered = siblings.map(|(child, name)| {
+            let count = counts.entry(name).or_default();
+            *count += 1;
+            (child, name, *count)
+        });
+        for (child, name, ordinal) in numbered.collect::<Vec<_>>() {
+            self.ordinals.insert(child, (ordinal, counts[name] > 1));
+        }
+        self.ordinals.get(&current).copied().unwrap_or((1, false))
+    }
+
+    pub(crate) fn parts(&mut self, referent: RbxRef) -> (Vec<String>, Vec<usize>) {
+        rbx_dom_path_parts_with(self.dom, referent, 1, |current, parent, _| {
+            self.number(current, parent).0
         })
+    }
+
+    /// The names of a path, each with its number where siblings share it, so
+    /// that the path leads to this instance alone.
+    pub(crate) fn names(&mut self, referent: RbxRef) -> Vec<(String, Option<usize>)> {
+        let (names, numbers) =
+            rbx_dom_path_parts_with(self.dom, referent, (1, false), |current, parent, _| {
+                self.number(current, parent)
+            });
+        let numbers = numbers.into_iter();
+        let numbers = numbers.map(|(ordinal, shared)| shared.then_some(ordinal));
+        names.into_iter().zip(numbers).collect()
     }
 }
 
-fn rbx_dom_path_parts_with(
+/// The names of a path, each with what `number` gives of the instance, or
+/// `of_service` for a service.
+fn rbx_dom_path_parts_with<T>(
     dom: &RbxWeakDom,
     referent: RbxRef,
-    mut sibling_ordinal: impl FnMut(RbxRef, RbxRef, &str) -> usize,
-) -> (Vec<String>, Vec<usize>) {
+    of_service: T,
+    mut number: impl FnMut(RbxRef, RbxRef, &str) -> T,
+) -> (Vec<String>, Vec<T>)
+where
+    T: Copy,
+{
     let mut segments = Vec::new();
     let mut ordinals = Vec::new();
     let mut current = referent;
@@ -265,9 +260,9 @@ fn rbx_dom_path_parts_with(
                 instance.name.clone()
             });
             let ordinal = if service_root {
-                1
+                of_service
             } else {
-                sibling_ordinal(current, parent, &instance.name)
+                number(current, parent, &instance.name)
             };
             ordinals.push(ordinal);
         }
@@ -310,6 +305,28 @@ impl RbxPlaceFormat {
             .and_then(|value| value.to_str())
             .with_context(|| format!("Cannot infer place format from {}", path.display()))?;
         Self::parse(extension)
+    }
+
+    /// The format of a model, by the name of the format or of the file.
+    pub(crate) fn of_model(raw: &str) -> Result<Self> {
+        match raw
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "rbxm" | "binary" | "bin" => Ok(Self::Binary),
+            "rbxmx" | "xml" => Ok(Self::Xml),
+            other => bail!("Invalid model format {other:?}. Use rbxm or rbxmx."),
+        }
+    }
+
+    fn of_model_file(path: &Path) -> Result<Self> {
+        let extension = path
+            .extension()
+            .and_then(|value| value.to_str())
+            .with_context(|| format!("Cannot infer model format from {}", path.display()))?;
+        Self::of_model(extension)
     }
 
     /// The format of a file to read, which may also be a model.
@@ -446,7 +463,7 @@ impl RbxPlaceFormat {
         }?;
         writer.flush()?;
         drop(writer);
-        crate::system::files::replace_file_with_backup(&temporary, path, "place")
+        crate::system::files::replace_file_with_backup(&temporary, path, "file")
     }
 }
 
@@ -646,33 +663,33 @@ fn insert_unique_settings_ref_target(
 
 pub(crate) fn canonicalize_settings_reference_documents(
     documents: &mut BTreeMap<String, SettingsBytecode>,
+    placed: &PlacedStores,
 ) -> BTreeSet<String> {
-    canonicalize_settings_reference_documents_scoped(documents, None)
-}
-
-pub(crate) fn canonicalize_settings_references_for_move(
-    documents: &mut BTreeMap<String, SettingsBytecode>,
-    source_service: &str,
-    moved_indices: &HashSet<usize>,
-) -> BTreeSet<String> {
-    let scope = HashMap::from([(source_service, moved_indices)]);
-    canonicalize_settings_reference_documents_scoped(documents, Some(&scope))
+    placed.respell(documents, true);
+    let changed = canonicalize_settings_reference_documents_scoped(documents, None, placed);
+    placed.respell(documents, false);
+    changed
 }
 
 pub(crate) fn canonicalize_settings_references_for_moves(
     documents: &mut BTreeMap<String, SettingsBytecode>,
     moved_indices: &HashMap<String, HashSet<usize>>,
+    placed: &PlacedStores,
 ) -> BTreeSet<String> {
     let scope = moved_indices
         .iter()
         .map(|(service, indices)| (service.as_str(), indices))
         .collect::<HashMap<_, _>>();
-    canonicalize_settings_reference_documents_scoped(documents, Some(&scope))
+    placed.respell(documents, true);
+    let changed = canonicalize_settings_reference_documents_scoped(documents, Some(&scope), placed);
+    placed.respell(documents, false);
+    changed
 }
 
 fn canonicalize_settings_reference_documents_scoped(
     documents: &mut BTreeMap<String, SettingsBytecode>,
     move_scope: Option<&HashMap<&str, &HashSet<usize>>>,
+    placed: &PlacedStores,
 ) -> BTreeSet<String> {
     let _span = crate::app::profile::span("references canonicalized");
     // A reference resolves to an instance with one of its selectors. Those
@@ -694,7 +711,7 @@ fn canonicalize_settings_reference_documents_scoped(
     let mut segment_paths = HashMap::<String, Option<usize>>::new();
     for (service, document) in documents.iter() {
         let named = keys.named(service, document);
-        let paths = build_editor_instance_paths_for_indices(document, service, &named);
+        let paths = placed.paths(document, service, &named);
         for index in named {
             let instance = &document.instances[index];
             let Some(path) = paths.get(&index) else {
@@ -742,6 +759,7 @@ fn canonicalize_settings_reference_documents_scoped(
         exact_paths: &'a HashMap<String, Option<usize>>,
         segment_paths: &'a HashMap<String, Option<usize>>,
         move_scope: Option<&'a HashMap<&'a str, &'a HashSet<usize>>>,
+        placed: &'a PlacedStores,
     }
 
     fn resolve(
@@ -760,8 +778,7 @@ fn canonicalize_settings_reference_documents_scoped(
         let path_service = object
             .get("pathSegments")
             .and_then(Value::as_array)
-            .and_then(|segments| segments.first())
-            .and_then(Value::as_str);
+            .and_then(|segments| context.placed.store_of(segments));
         if let Some(target) = path_service
             .and_then(|service| context.local_ids.get(service))
             .zip(persistent_id)
@@ -958,6 +975,7 @@ fn canonicalize_settings_reference_documents_scoped(
         exact_paths: &exact_paths,
         segment_paths: &segment_paths,
         move_scope,
+        placed,
     };
     let _rewritten = crate::app::profile::span("references rewritten");
     let mut changed_services = BTreeSet::new();
@@ -1012,6 +1030,8 @@ pub(crate) struct RbxPlaceBuild {
     pub(crate) omitted_properties_by_class: HashMap<String, HashSet<String>>,
     pub(crate) logical_properties_by_ref: HashMap<RbxRef, HashMap<rbx_dom_weak::Ustr, RbxVariant>>,
     pub(crate) unresolved_reference_properties_by_ref: HashMap<RbxRef, HashSet<rbx_dom_weak::Ustr>>,
+    pub(crate) outside_references: Vec<OutsideReference>,
+    pub(crate) left_folders: Vec<String>,
 }
 
 pub(crate) fn source_only_settings_document(
@@ -1084,9 +1104,10 @@ struct SourceSettingsOptions<'a> {
 
 /// The class and properties a source directory has as an instance: those of
 /// the script in its init file (with the file's text when `include_source`),
-/// or a Folder's.
+/// or a container's below a `parent_class`.
 pub(crate) fn source_directory_instance(
     directory: &Path,
+    parent_class: &str,
     naming: &config::ProjectScriptNaming,
     include_source: bool,
 ) -> Result<(String, Map<String, Value>)> {
@@ -1110,7 +1131,8 @@ pub(crate) fn source_directory_instance(
     }
     let [(source_path, class_name, run_context)] = init_sources.as_slice() else {
         if init_sources.is_empty() {
-            return Ok(("Folder".to_string(), Map::new()));
+            let name = directory.file_name().unwrap_or_default().to_string_lossy();
+            return Ok((container_class(parent_class, &name).to_string(), Map::new()));
         }
         bail!(
             "{} contains more than one init source file",
@@ -1182,8 +1204,12 @@ fn append_source_only_children(
         }
         if file_type.is_dir() {
             let child_path_key = format!("{path_key}/{file_name}");
-            let (class_name, properties) =
-                source_directory_instance(&path, &resolved_naming, options.include_source)?;
+            let (class_name, properties) = source_directory_instance(
+                &path,
+                &document.instances[parent_index].class_name,
+                &resolved_naming,
+                options.include_source,
+            )?;
             let index = document.instances.len();
             document.instances.push(SettingsBytecodeInstance {
                 settings_id: source_projection_settings_id(service, &child_path_key, &class_name),
@@ -1257,13 +1283,78 @@ pub(crate) fn bytecode_export_model(mut args: BytecodeExportModelArgs) -> Result
         args.input.service_or_file.as_deref(),
         Some(args.service.as_str()),
     )?;
-    let (mut document, mut rows) = crate::bytecode::read_store_checked(&settings_file)?;
-    let service = bytecode_service_name(&document, &settings_file, &service_hint);
-    let root_index = Target::of(&args.selector)?.find(&document, &settings_file)?;
+    let store = crate::bytecode::read_store_with_files(&settings_file)?;
+    let service = bytecode_service_name(&store.0, &settings_file, &service_hint);
+    let root_index = Target::of(&args.selector)?.find(&store.0, &settings_file)?;
+    let root_id = store.0.instances[root_index].settings_id.clone();
     let format = match args.format.as_deref() {
-        Some(raw) => RbxModelFormat::parse(raw)?,
-        None => RbxModelFormat::from_path(&args.output)?,
+        Some(raw) => RbxPlaceFormat::of_model(raw)?,
+        None => RbxPlaceFormat::of_model_file(&args.output)?,
     };
+    let output = (args.output.as_path(), format);
+    let (instances, warning) = write_model(store, &settings_file, &service, root_index, output)?;
+    let mut result = json!({
+        "ok": true,
+        "settingsFile": settings_file,
+        "service": service,
+        "output": args.output,
+        "format": match format {
+            RbxPlaceFormat::Binary => "rbxm",
+            RbxPlaceFormat::Xml => "rbxmx",
+        },
+        "rootSettingsIds": [root_id],
+        "instances": instances,
+    });
+    if let Some(warning) = warning {
+        result["warning"] = json!(warning);
+    }
+    print_json_output(&result, args.pretty)
+}
+
+/// Writes the instance `target` names in the stores under `src_root` as a
+/// model, as `write_model` does.
+pub(crate) fn build_project_model(
+    src_root: &Path,
+    target: &config::ProjectTarget,
+    output: &Path,
+) -> Result<(usize, Option<String>)> {
+    let format = RbxPlaceFormat::of_model_file(output)?;
+    let path = match target {
+        config::ProjectTarget::Shorthand(path) => path.clone(),
+        config::ProjectTarget::Structured { segments, .. } => json!(segments).to_string(),
+    };
+    let names = Route::of(&path).names();
+    let service =
+        (names.iter().find(|name| *name != "game")).context("The build target is empty")?;
+    let service_dir = src_root.join(service);
+    let settings_file = service_settings_path(&service_dir);
+    let store = match (settings_file.exists(), service_dir.is_dir()) {
+        (true, _) => crate::bytecode::read_store_with_files(&settings_file)?,
+        (false, true) => {
+            let scripts = source_only_settings_document(&service_dir, service)?;
+            (scripts, None, Vec::new())
+        }
+        (false, false) => {
+            return Err(crate::bytecode::missing_service_store_error(&settings_file));
+        }
+    };
+    let target = Target {
+        ordinals: target.ordinals(),
+        ..Target::path(&path)
+    };
+    let root_index = target.find(&store.0, &settings_file)?;
+    write_model(store, &settings_file, service, root_index, (output, format))
+}
+
+/// Writes an instance of a store with what stands below it as a model. Gives
+/// the number of instances and what the model does not hold.
+fn write_model(
+    (mut document, mut rows, moved): crate::bytecode::StoreWithFiles,
+    settings_file: &Path,
+    service: &str,
+    root_index: usize,
+    (output, format): (&Path, RbxPlaceFormat),
+) -> Result<(usize, Option<String>)> {
     let database = rbx_reflection_database::get().context("Failed to load Roblox reflection DB")?;
     let children_by_parent = settings_children_by_parent(&document);
     let mut subtree = Vec::new();
@@ -1277,12 +1368,18 @@ pub(crate) fn bytecode_export_model(mut args: BytecodeExportModelArgs) -> Result
         above = document.instances[index].parent_index;
     }
     crate::bytecode::fill_rows(&mut document, rows.as_mut(), &read)?;
-    let service_dir = crate::project::storage::source_directory(&settings_file);
-    let source_paths = build_editor_source_paths_by_index(&document, &service, &service_dir);
-    let instance_paths_by_index = build_editor_instance_paths(&document, &service);
+    let service_dir = crate::project::storage::source_directory(settings_file);
+    let mut source_paths = build_editor_source_paths_by_index(&document, service, &service_dir);
+    let moved = (moved.into_iter().map(|(file, place)| (place, file))).collect::<HashMap<_, _>>();
+    for path in source_paths.iter_mut().flatten() {
+        if let Some(file) = moved.get(path) {
+            path.clone_from(file);
+        }
+    }
+    let instance_paths_by_index = build_editor_instance_paths(&document, service);
 
     let mut export_refs = BytecodeModelExportRefs {
-        service: Some(service.as_str()),
+        service: Some(service),
         by_index: AHashMap::with_capacity(subtree.len()),
         by_settings_id: AHashMap::with_capacity(subtree.len()),
         by_path_key: HashMap::with_capacity(subtree.len()),
@@ -1313,6 +1410,7 @@ pub(crate) fn bytecode_export_model(mut args: BytecodeExportModelArgs) -> Result
     let mut dom = RbxWeakDom::new(RbxInstanceBuilder::new("DataModel"));
     let mut metadata = BytecodeExportMetadata::new();
     let mut encoder = BytecodeRbxEncoder::new(&document, database, &mut metadata, &export_refs);
+    let mut outside = Vec::new();
     for index in subtree.iter().copied() {
         let parent_ref = if index == root_index {
             dom.root_ref()
@@ -1329,6 +1427,7 @@ pub(crate) fn bytecode_export_model(mut args: BytecodeExportModelArgs) -> Result
             index,
             BytecodeRbxBuildOptions {
                 source_path: source_paths.get(index).and_then(Option::as_deref),
+                outside_references: Some(&mut outside),
                 ..Default::default()
             },
         )?;
@@ -1337,30 +1436,47 @@ pub(crate) fn bytecode_export_model(mut args: BytecodeExportModelArgs) -> Result
 
     crate::rbx::encode::normalize_export_dom(&mut dom, database);
     crate::rbx::encode::finish_place_dom(&mut dom);
-    let writer = create_output_writer(&args.output)?;
     let root_ref = *export_refs
         .by_index
         .get(&root_index)
         .ok_or_else(|| anyhow::anyhow!("Export root referent missing"))?;
-    match format {
-        RbxModelFormat::Binary => rbx_binary::to_writer(writer, &dom, &[root_ref])
-            .with_context(|| format!("Failed to write {}", args.output.display()))?,
-        RbxModelFormat::Xml => rbx_xml::to_writer_default(writer, &dom, &[root_ref])
-            .with_context(|| format!("Failed to write {}", args.output.display()))?,
-    }
+    name_outside_references(&document, outside.iter_mut());
+    let left_empty = settle_outside_references(&mut dom, outside);
+    format.write(output, &dom, &[root_ref])?;
+    Ok((subtree.len(), left_empty))
+}
 
-    print_json_output(
-        &json!({
-            "ok": true,
-            "settingsFile": settings_file,
-            "service": service,
-            "output": args.output,
-            "format": format.label(),
-            "rootSettingsIds": [document.instances[root_index].settings_id.clone()],
-            "instances": subtree.len(),
-        }),
-        args.pretty,
-    )
+/// Points the references that lead out of a build at their targets, where
+/// `dom` holds these. Says which ones stay empty.
+fn settle_outside_references(
+    dom: &mut RbxWeakDom,
+    references: Vec<OutsideReference>,
+) -> Option<String> {
+    let mut empty = BTreeMap::<String, (String, usize)>::new();
+    for reference in references {
+        let target = (reference.path.as_ref()).and_then(|(segments, ordinals)| {
+            rbx_dom_instance_by_path_unique(dom, segments, ordinals).ok()
+        });
+        if let Some(target) = target {
+            reference.point_at(target, dom);
+        } else {
+            let from = empty.entry(reference.to);
+            from.or_insert((reference.from, 0)).1 += 1;
+        }
+    }
+    let empty = empty
+        .into_iter()
+        .map(|(to, (from, count))| match count {
+            1 => format!("{from} (to {to})"),
+            count => format!("{from} and {} more (to {to})", count - 1),
+        })
+        .collect::<Vec<_>>();
+    (!empty.is_empty()).then(|| {
+        format!(
+            "Left empty, as the file does not hold what they refer to: {}",
+            few(&empty)
+        )
+    })
 }
 
 pub(crate) fn encode_settings_model(document: &SettingsBytecode, binary: bool) -> Result<Vec<u8>> {
@@ -1867,12 +1983,14 @@ pub(crate) fn prepare_rbx_place<'a>(
                 None
             };
             let mut actual_source_paths = HashMap::new();
+            let mut left_folders = Vec::new();
             if merge_source_files
                 && settings_file.exists()
                 && let Some(scripts) = ServiceScripts::ahead_of(&settings_file, &document)?
             {
                 document = document.load()?;
-                actual_source_paths = scripts.merge_into(document.to_mut())?;
+                let merged = scripts.merge_into(document.to_mut())?;
+                (actual_source_paths, left_folders) = (merged.files, merged.left_folders);
             }
             let service_name = bytecode_service_name(&document, &settings_file, &service);
             let root_index = editor_service_root_index(&document, &service_name)
@@ -1902,7 +2020,7 @@ pub(crate) fn prepare_rbx_place<'a>(
                     source_paths[index] = Some(path.clone());
                 }
             }
-            Ok(Some((
+            let input = (
                 service_name,
                 settings_file,
                 service_dir,
@@ -1911,16 +2029,23 @@ pub(crate) fn prepare_rbx_place<'a>(
                 children_by_parent,
                 root_index,
                 subtree,
-            )))
+            );
+            Ok(Some((input, left_folders)))
         })
         .collect::<Vec<_>>()
         .into_iter()
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>>>()?;
+    let (export_inputs, left_folders): (Vec<_>, Vec<_>) =
+        export_inputs.into_iter().flatten().unzip();
+    let left_folders = left_folders.concat();
 
     if export_inputs.is_empty() {
+        if requested.is_empty() {
+            bail!(
+                "{} is empty: it has no service folder and no saved instances",
+                src_root.display()
+            );
+        }
         bail!(
             "{} has no folder or saved instances for {requested}",
             src_root.display()
@@ -2068,6 +2193,7 @@ pub(crate) fn prepare_rbx_place<'a>(
             omitted_properties_by_class: HashMap<String, HashSet<String>>,
             logical_properties_by_ref: HashMap<RbxRef, HashMap<rbx_dom_weak::Ustr, RbxVariant>>,
             unresolved_reference_properties_by_ref: HashMap<RbxRef, HashSet<rbx_dom_weak::Ustr>>,
+            outside_references: Vec<OutsideReference>,
         }
         let phase_started = Instant::now();
         let mut import_rows = crate::rbx::import_rows::ImportRowCandidates::default();
@@ -2079,6 +2205,7 @@ pub(crate) fn prepare_rbx_place<'a>(
         let mut omitted_properties_by_class = HashMap::new();
         let mut logical_properties_by_ref = HashMap::new();
         let mut unresolved_reference_properties_by_ref = HashMap::new();
+        let mut outside_references = Vec::new();
         let mut service_roots = Vec::with_capacity(export_inputs.len());
         let mut has_package_links = false;
         let mut inputs = export_inputs
@@ -2209,6 +2336,7 @@ pub(crate) fn prepare_rbx_place<'a>(
                     let mut omitted_properties_by_class = HashMap::new();
                     let mut logical_properties_by_ref = HashMap::new();
                     let mut unresolved_reference_properties_by_ref = HashMap::new();
+                    let mut outside_references = Vec::new();
                     let mut metadata = BytecodeExportMetadata::new();
                     let mut encoder =
                         BytecodeRbxEncoder::new(document, database, &mut metadata, &refs);
@@ -2246,6 +2374,7 @@ pub(crate) fn prepare_rbx_place<'a>(
                                     .then_some(&mut logical_properties),
                                 unresolved_reference_properties: capture_logical_properties
                                     .then_some(&mut unresolved_reference_properties),
+                                outside_references: Some(&mut outside_references),
                             },
                         )?;
                         let referent = refs.by_index[&index];
@@ -2310,6 +2439,7 @@ pub(crate) fn prepare_rbx_place<'a>(
                         omitted_properties_by_class,
                         logical_properties_by_ref,
                         unresolved_reference_properties_by_ref,
+                        outside_references,
                     })
                 })
                 .collect::<Result<Vec<_>>>()
@@ -2338,6 +2468,7 @@ pub(crate) fn prepare_rbx_place<'a>(
                                     let mut omitted_properties_by_class = HashMap::new();
                                     let mut logical_properties_by_ref = HashMap::new();
                                     let mut unresolved_reference_properties_by_ref = HashMap::new();
+                                    let mut outside_references = Vec::new();
                                     let mut metadata = BytecodeExportMetadata::new();
                                     let mut mesh_classes = AHashMap::<&str, bool>::new();
                                     let mut shared_cache = AHashMap::new();
@@ -2413,6 +2544,7 @@ pub(crate) fn prepare_rbx_place<'a>(
                                                 unresolved_reference_properties:
                                                     capture_logical_properties
                                                         .then_some(&mut unresolved_reference_properties),
+                                                outside_references: Some(&mut outside_references),
                                             },
                                         )?;
                                         let built = builder.build_leaf(children[index].len());
@@ -2488,6 +2620,7 @@ pub(crate) fn prepare_rbx_place<'a>(
                                         omitted_properties_by_class,
                                         logical_properties_by_ref,
                                         unresolved_reference_properties_by_ref,
+                                        outside_references,
                                     })
                                 };
                                 const RAW_SUB_CHUNK: usize = 1024;
@@ -2568,6 +2701,8 @@ pub(crate) fn prepare_rbx_place<'a>(
         for (rank, &index) in subtree.iter().enumerate() {
             order[index] = rank;
         }
+        let outside = service_chunks.iter_mut().flat_map(|chunk| &mut chunk.outside_references);
+        name_outside_references(&document, outside);
         // Encoders and their borrowed metadata have ended. Only the converted
         // rows and the owned reference index are needed for DOM assembly.
         document.release();
@@ -2613,6 +2748,7 @@ pub(crate) fn prepare_rbx_place<'a>(
                 logical_properties_by_ref.extend(service.logical_properties_by_ref);
                 unresolved_reference_properties_by_ref
                     .extend(service.unresolved_reference_properties_by_ref);
+                outside_references.extend(service.outside_references);
                 instances.extend(service.instances);
                 kept.extend(service.rows);
                 omitted_properties_by_ref.extend(service.omitted_properties_by_ref);
@@ -2664,26 +2800,23 @@ pub(crate) fn prepare_rbx_place<'a>(
             omitted_properties_by_class,
             logical_properties_by_ref,
             unresolved_reference_properties_by_ref,
+            outside_references,
+            left_folders,
         })
     })
 }
 
 const IMPORT_BASE_FILE: &str = "import-base.json";
 
-/// The place `rbx pi` imported, remembered under `.renium/` so a later build
-/// can take the services it does not track (HttpService, AvatarSettings,
-/// PhysicsService, ...) and the root fields it cannot read from that file.
-pub(crate) struct ImportBase {
-    pub(crate) path: PathBuf,
-    pub(crate) warning: Option<String>,
-}
-
 fn file_sha256(path: &Path) -> Result<String> {
-    let bytes = fs::read(path).with_context(|| format!("Could not read {}", path.display()))?;
-    Ok(format!("{:x}", Sha256::digest(&bytes)))
+    let mut digest = Sha256::new();
+    File::open(path)
+        .and_then(|mut file| std::io::copy(&mut file, &mut digest))
+        .with_context(|| format!("Could not read {}", path.display()))?;
+    Ok(format!("{:x}", digest.finalize()))
 }
 
-pub(crate) fn record_import_base(root: &Path, place: &Path) -> Result<()> {
+fn record_import_base(root: &Path, place: &Path) -> Result<()> {
     let place = crate::system::files::canonical_path(place)
         .map(crate::system::files::strip_extended_prefix)
         .unwrap_or_else(|_| place.to_path_buf());
@@ -2704,9 +2837,11 @@ pub(crate) fn record_import_base(root: &Path, place: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The recorded import base when the file is still the one that was
-/// imported; otherwise the record's path with the reason it is not used.
-pub(crate) fn recorded_import_base(root: &Path) -> Result<Option<ImportBase>> {
+/// The place the project was imported from, remembered under `.renium/` so
+/// that a later build can take the services it does not track (HttpService,
+/// AvatarSettings, PhysicsService, ...) and the root fields it cannot read
+/// from that file. With it stands the hash the file had.
+pub(crate) fn recorded_import_base(root: &Path) -> Result<Option<(PathBuf, String)>> {
     let path = root.join(".renium").join(IMPORT_BASE_FILE);
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
@@ -2717,34 +2852,25 @@ pub(crate) fn recorded_import_base(root: &Path) -> Result<Option<ImportBase>> {
     };
     let record: Value = serde_json::from_slice(&bytes)
         .with_context(|| format!("{} is not valid JSON", path.display()))?;
-    let Some(place) = record
-        .get("path")
-        .and_then(Value::as_str)
-        .map(PathBuf::from)
-    else {
-        return Ok(None);
-    };
-    let recorded = record
-        .get("sha256")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let warning = if !place.is_file() {
-        Some(format!(
-            "built without the imported place's unsynced services and root fields: {} is gone; pass --base",
-            place.display()
-        ))
-    } else if file_sha256(&place)? != recorded {
-        Some(format!(
-            "built without the imported place's unsynced services and root fields: {} changed since the import; pass --base",
-            place.display()
-        ))
-    } else {
-        None
-    };
-    Ok(Some(ImportBase {
-        path: place,
-        warning,
-    }))
+    let field = |name: &str| record[name].as_str().unwrap_or_default().to_string();
+    let place = PathBuf::from(field("path"));
+    Ok((!place.as_os_str().is_empty()).then(|| (place, field("sha256"))))
+}
+
+/// Makes an imported place the base of the project's builds. One that gave
+/// only some services does not take the place of a base that is still there.
+pub(crate) fn record_import(root: &Path, place: &Path, whole: bool) -> Result<bool> {
+    let kept = recorded_import_base(root)?
+        .filter(|(base, _)| !whole && base.is_file() && !same_file(base, place));
+    if kept.is_none() {
+        record_import_base(root, place)?;
+    }
+    Ok(kept.is_none())
+}
+
+fn same_file(one: &Path, other: &Path) -> bool {
+    let real = |path: &Path| canonical_path(path).ok();
+    real(one).is_some_and(|path| real(other) == Some(path))
 }
 
 /// A base place read beside the build that goes into it, never whole, so that
@@ -2755,26 +2881,6 @@ pub(crate) struct PlaceBase {
     dom: RbxWeakDom,
     geometry: crate::rbx::encode::EngineGeometry,
     emptied: Vec<String>,
-}
-
-/// The base a build will go into, read while it is built: the one given, or the
-/// recorded one that is still the imported file. The build brings the
-/// services among `services` that have a store under `src_root`.
-pub(crate) fn read_base_ahead(
-    given: Option<&Path>,
-    recorded: &Result<Option<ImportBase>>,
-    src_root: &Path,
-    services: &[String],
-) -> Option<Result<PlaceBase>> {
-    let path = given.or_else(|| {
-        let recorded = recorded.as_ref().ok()?.as_ref()?;
-        (recorded.warning.is_none()).then_some(recorded.path.as_path())
-    })?;
-    let brought = (services.iter())
-        .filter(|service| service_settings_path(&src_root.join(service)).exists())
-        .cloned()
-        .collect();
-    Some(PlaceBase::read(path, &brought))
 }
 
 impl PlaceBase {
@@ -2904,6 +3010,135 @@ pub(crate) fn merge_build_into_base_dom(
     (dom, kept)
 }
 
+/// The stores of a project built into a place.
+pub(crate) struct ProjectPlace {
+    dom: RbxWeakDom,
+    roots: Vec<RbxRef>,
+    services: Vec<String>,
+    base: Option<PathBuf>,
+    /// What the place lacks or holds beside the project's files, a line each.
+    pub(crate) notes: Vec<String>,
+}
+
+impl ProjectPlace {
+    /// Builds `services` of the stores under `src_root` into the place at
+    /// `given`, or else into the one the project was imported from.
+    pub(crate) fn build(
+        project_root: &Path,
+        src_root: &Path,
+        services: Vec<String>,
+        given: Option<&Path>,
+    ) -> Result<Self> {
+        let recorded = match given {
+            Some(_) => None,
+            None => recorded_import_base(project_root)?,
+        };
+        let mut notes = Vec::new();
+        let from = |path: &Path| {
+            format!(
+                "{} (the place this project was imported from)",
+                path.display()
+            )
+        };
+        let base = given.map(Path::to_path_buf).or_else(|| {
+            let (path, _) = recorded.as_ref()?;
+            if path.is_file() {
+                return Some(path.clone());
+            }
+            notes.push(format!(
+                "Services and fields the project does not hold are missing, as {} is gone; import a place again, or name one with `rbx bep --base FILE`",
+                from(path)
+            ));
+            None
+        });
+        let brought = (services.iter())
+            .filter(|service| service_settings_path(&src_root.join(service)).exists())
+            .cloned()
+            .collect();
+        let read_base = || -> Result<Option<(PlaceBase, bool)>> {
+            let Some(path) = &base else {
+                return Ok(None);
+            };
+            let (read, changed) = rayon::join(
+                || PlaceBase::read(path, &brought),
+                || -> Result<bool> {
+                    match &recorded {
+                        Some((_, hash)) => Ok(file_sha256(path)? != *hash),
+                        None => Ok(false),
+                    }
+                },
+            );
+            let read = match recorded {
+                None => read?,
+                Some(_) => read.with_context(|| {
+                    format!(
+                        "{} cannot be read; import a place again, or name one with `rbx bep --base FILE`",
+                        from(path)
+                    )
+                })?,
+            };
+            Ok(Some((read, changed?)))
+        };
+        let (read, build) = rayon::join(read_base, || {
+            build_rbx_place(src_root, services, None, false, false, true)
+        });
+        let mut build = build?;
+        let mut dom = std::mem::replace(
+            &mut build.dom,
+            RbxWeakDom::new(RbxInstanceBuilder::new("DataModel")),
+        );
+        let mut roots = (build.service_roots.iter())
+            .map(|(_, referent)| *referent)
+            .collect::<Vec<_>>();
+        if let Some((read, changed)) = read? {
+            if changed && let Some(path) = &base {
+                notes.push(format!(
+                    "{} changed since; what the project does not hold is taken from it as it is now",
+                    from(path)
+                ));
+            }
+            (dom, roots) = merge_build_into_read_base(&build, dom, read)?;
+        } else {
+            crate::rbx::encode::finish_place_dom(&mut dom);
+        }
+        notes.extend(settle_outside_references(
+            &mut dom,
+            std::mem::take(&mut build.outside_references),
+        ));
+        if let Some(first) = build.left_folders.first() {
+            notes.push(format!(
+                "Still built as Folders though their script files are gone: {}. `rbx br {first}` removes one",
+                few(&build.left_folders)
+            ));
+        }
+        let services = std::mem::take(&mut build.service_roots);
+        Ok(Self {
+            dom,
+            roots,
+            services: services.into_iter().map(|(service, _)| service).collect(),
+            base,
+            notes,
+        })
+    }
+
+    /// Writes the place and gives its number of instances. Written over the
+    /// place the project was imported from, it stays the base of its builds.
+    pub(crate) fn write(
+        &self,
+        project_root: &Path,
+        output: &Path,
+        format: RbxPlaceFormat,
+    ) -> Result<usize> {
+        format.write(output, &self.dom, &self.roots)?;
+        if (self.base.as_deref()).is_some_and(|base| same_file(base, output))
+            && recorded_import_base(project_root)?.is_some_and(|(base, _)| same_file(&base, output))
+        {
+            record_import_base(project_root, output)?;
+        }
+        Ok(self.dom.descendants().count() - 1)
+    }
+}
+
 pub(crate) fn bytecode_export_place(mut args: BytecodeExportPlaceArgs) -> Result<()> {
     set_quiet_timings(true);
     apply_configured_project_layout(&mut args.project.project_root, &mut args.project.src_root)?;
@@ -2923,13 +3158,14 @@ pub(crate) fn bytecode_export_place(mut args: BytecodeExportPlaceArgs) -> Result
         .map(|(loaded, stage)| config::unbuilt_sources_note(loaded, stage))
         .transpose()?
         .flatten();
-    let services = if args.services.concat().trim().is_empty() {
+    let named = !args.services.concat().trim().is_empty();
+    let services = if named {
+        crate::snapshot::import::parse_services(&args.services)?
+    } else {
         if crate::project::storage::service_directories(active_root)?.is_empty() {
             bail!(config::nothing_to_build(&src_root, unbuilt));
         }
         explorer_daemon_services(active_root, &[])?
-    } else {
-        crate::snapshot::import::parse_services(&args.services)?
     };
     let scopes = services
         .iter()
@@ -2946,46 +3182,20 @@ pub(crate) fn bytecode_export_place(mut args: BytecodeExportPlaceArgs) -> Result
     let built_from = kept_in_project
         .then(|| crate::snapshot::export::collect_publish_hashes(&project_root, &scopes))
         .transpose()?;
-    let recorded = match args.base {
-        Some(_) => Ok(None),
-        None => recorded_import_base(&project_root),
-    };
-    let (ahead, build) = rayon::join(
-        || read_base_ahead(args.base.as_deref(), &recorded, active_root, &services),
-        || build_rbx_place(active_root, services.clone(), None, false, false, true),
-    );
-    let mut build = build?;
-    let mut top_level_refs = build
-        .service_roots
-        .iter()
-        .map(|(_, referent)| *referent)
-        .collect::<Vec<_>>();
-    let mut dom = std::mem::replace(
-        &mut build.dom,
-        RbxWeakDom::new(RbxInstanceBuilder::new("DataModel")),
-    );
-    let mut base_source = args.base.is_some().then(|| "argument".to_string());
-    let mut warning = unbuilt;
-    let mut base = args.base.clone();
-    if let Some(recorded) = recorded? {
-        match recorded.warning {
-            Some(reason) => {
-                warning = Some(warning.map_or(reason.clone(), |note| format!("{reason}\n{note}")));
-            }
-            None => {
-                base = Some(recorded.path);
-                base_source = Some("import".to_string());
-            }
-        }
+    let mut place =
+        ProjectPlace::build(&project_root, active_root, services, args.base.as_deref())?;
+    if let Some(base) = place.base.as_ref().filter(|_| named && args.base.is_none()) {
+        place.notes.insert(
+            0,
+            format!(
+                "Only {} was built from the project's files; every other service is as {} holds it, without changes made to the files since. Leave out -s to build them all",
+                place.services.join(", "),
+                base.display()
+            ),
+        );
     }
-    if let Some(ahead) = ahead {
-        let (merged, refs) = merge_build_into_read_base(&build, dom, ahead?)?;
-        dom = merged;
-        top_level_refs = refs;
-    } else {
-        crate::rbx::encode::finish_place_dom(&mut dom);
-    }
-    format.write(&args.output, &dom, &top_level_refs)?;
+    place.notes.extend(unbuilt);
+    let instances = place.write(&project_root, &args.output, format)?;
     if let Some(files) = built_from {
         crate::automation::reconcile::remember_place(
             &project_root,
@@ -2995,22 +3205,21 @@ pub(crate) fn bytecode_export_place(mut args: BytecodeExportPlaceArgs) -> Result
             &files,
         )?;
     }
-    let exported_services = build
-        .service_roots
-        .iter()
-        .map(|(service, _)| service.clone())
-        .collect::<Vec<_>>();
+    let base_source = match args.base {
+        Some(_) => "argument",
+        None => "import",
+    };
     print_json_output(
         &json!({
             "ok": true,
             "output": args.output,
             "format": format.label(),
-            "services": exported_services,
-            "serviceCount": top_level_refs.len(),
-            "instances": build.total_instances,
-            "base": base,
-            "baseSource": base_source,
-            "warning": warning,
+            "services": place.services,
+            "serviceCount": place.roots.len(),
+            "instances": instances,
+            "base": place.base,
+            "baseSource": place.base.is_some().then_some(base_source),
+            "warning": (!place.notes.is_empty()).then(|| place.notes.join("\n")),
         }),
         args.pretty,
     )
@@ -3084,17 +3293,16 @@ pub(crate) fn coerce_numeric_property_widths(dom: &mut RbxWeakDom) {
 
 pub(crate) fn bytecode_import_model(mut args: BytecodeImportModelArgs) -> Result<()> {
     let service = Some(args.service.as_str());
-    place_store_target(&mut args.input, service, &mut args.parent.parent)?;
+    place_store_parent(&mut args.input, service, &mut args.parent)?;
     let (settings_file, service_hint) = resolve_bytecode_cli_settings_file(
         args.input.settings_file.as_deref(),
         args.input.service_or_file.as_deref(),
         Some(args.service.as_str()),
     )?;
-    ensure_service_store_exists(&settings_file, &service_hint)?;
     if let Some(parent) = args.parent.typed() {
-        crate::bytecode::missing::add_missing_parents(&settings_file, &[parent], false)?;
+        crate::bytecode::missing::add_missing_parents(&settings_file, &[parent], args.push)?;
     }
-    let _lock = acquire_settings_file_lock(&settings_file)?;
+    let lock = lock_or_create_service_store(&settings_file, &service_hint)?;
     let (mut document, mut stored) = crate::bytecode::read_store_for_structure(&settings_file)?;
     let instances_before = document.instances.len();
     let every = (0..instances_before).collect::<Vec<_>>();
@@ -3150,22 +3358,25 @@ pub(crate) fn bytecode_import_model(mut args: BytecodeImportModelArgs) -> Result
     let imported = instances_before..document.instances.len();
     let mut roots = imported.clone().collect::<Vec<_>>();
     roots.retain(|index| document.instances[*index].parent_index == target_parent_index);
-    print_json_output(
-        &json!({
-            "ok": true,
-            "imported": path_texts(&document, &roots),
-            "instances": imported.len(),
-            "settingsFile": settings_file,
-            "service": service,
-            "model": args.model,
-            "format": RbxModelFormat::from_path(&args.model)?.label(),
-            "rootSettingsIds": outcome.root_settings_ids,
-            "settingsIds": outcome.settings_ids,
-            "sourceWrites": outcome.source_writes,
-            "changedPaths": changed_paths,
-        }),
-        args.pretty,
-    )
+    drop(lock);
+    let mut result = json!({
+        "ok": true,
+        "imported": place_texts(&document, &settings_file, &roots),
+        "instances": imported.len(),
+        "settingsFile": settings_file,
+        "service": service,
+        "model": args.model,
+        "rootSettingsIds": outcome.root_settings_ids,
+        "settingsIds": outcome.settings_ids,
+        "sourceWrites": outcome.source_writes,
+        "changedPaths": changed_paths,
+    });
+    if args.push {
+        let roots = outcome.root_settings_ids;
+        let push = stored_instances_push(settings_file, roots, Vec::new());
+        result["push"] = push_stored_instances(push, false)?;
+    }
+    print_json_output(&result, args.pretty)
 }
 
 pub(crate) fn import_rbx_model_into_document(
@@ -3175,15 +3386,7 @@ pub(crate) fn import_rbx_model_into_document(
     model: &Path,
     target_parent_index: Option<usize>,
 ) -> Result<BytecodeModelImportOutcome> {
-    let format = RbxModelFormat::from_path(model)?;
-    let input = File::open(model).with_context(|| format!("Failed to read {}", model.display()))?;
-    let reader = BufReader::new(input);
-    let dom = match format {
-        RbxModelFormat::Binary => rbx_binary::from_reader(reader)
-            .with_context(|| format!("Failed to read {}", model.display()))?,
-        RbxModelFormat::Xml => rbx_xml::from_reader_default(reader)
-            .with_context(|| format!("Failed to read {}", model.display()))?,
-    };
+    let dom = RbxPlaceFormat::of_model_file(model)?.read(model)?;
     import_rbx_dom_into_document(document, settings_file, service, &dom, target_parent_index)
 }
 

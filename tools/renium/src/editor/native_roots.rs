@@ -63,12 +63,17 @@ fn history_capture_properties(class: &str) -> &'static [&'static str] {
     }
 }
 
+/// Every saved field of a service that plugins cannot read.
+#[cfg(any(windows, target_os = "macos", test))]
+pub(crate) fn root_fields(class: &str) -> Result<std::collections::BTreeSet<&'static str>> {
+    let database = rbx_reflection_database::get()?;
+    let mut fields = crate::rbx::decode::unscriptable_root_names(database, class);
+    fields.extend(capture_properties(class));
+    Ok(fields)
+}
+
 pub(crate) fn decode_service_property(class: &str, name: &str, text: &str) -> Result<Value> {
     use rbx_dom_weak::types::{Enum, Variant};
-    ensure!(
-        capture_properties(class).contains(&name),
-        "Unsupported native service field"
-    );
     let database = rbx_reflection_database::get()?;
     let descriptor = crate::rbx::encode::rbx_model_property_descriptor(database, class, name)
         .context("Native service field is missing reflection metadata")?;
@@ -1691,14 +1696,17 @@ mod tests {
             write.path_ordinals.push(1);
             assert!(write.text().is_err());
         }
-        for (class, name) in [
-            ("Workspace", "SignalBehavior"),
-            ("Lighting", "Technology"),
-            ("Lighting", "Outlines"),
+        for (class, name, text) in [
+            ("Workspace", "SignalBehavior", "Deferred"),
+            ("Lighting", "Technology", "Future"),
+            ("Players", "BanningEnabled", "true"),
         ] {
             assert!(!is_property(class, name));
-            assert!(decode_service_property(class, name, "Default").is_err());
+            assert!(root_fields(class).unwrap().contains(name));
+            assert!(decode_service_property(class, name, text).is_ok());
+            assert!(decode_service_property(class, name, "MissingValue").is_err());
         }
+        assert!(!root_fields("Lighting").unwrap().contains("Outlines"));
     }
 
     #[test]

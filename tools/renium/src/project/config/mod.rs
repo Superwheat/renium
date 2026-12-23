@@ -15,15 +15,19 @@ use globset::{Glob, GlobMatcher};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::bytecode::property_derived_from;
 use crate::editor::paths::infer_source_script;
 use crate::project::experience::{
-    AmbiguousExperiencePlace, EXPERIENCE_FILE, no_place_chosen, resolve_experience_place,
+    AmbiguousExperiencePlace, EXPERIENCE_FILE, no_place_chosen, project_path,
+    resolve_experience_place,
 };
+use crate::rbx::encode::stored_property_values;
 use crate::settings::bytecode::SettingsBytecode;
+use crate::settings::instance::PropertyScope;
 use crate::system::files::{
     absolutize_for_daemon as absolute_path, atomic_write_file, canonical_path,
     ends_with_ignore_ascii_case, exact_path_key as path_slash, is_windows_reserved_name,
-    path_extension_is, service_settings_path, write_utf8_file,
+    path_extension_is, path_word, service_settings_path, write_utf8_file,
 };
 
 mod adapter_format;
@@ -47,7 +51,7 @@ use projection::{
     target_segments,
 };
 pub use projection::{
-    compiled_files_to_studio_filters, compiled_files_to_studio_ignore_unknown_targets,
+    compiled_files_to_studio_filters, compiled_files_to_studio_ignore_unknown_targets, map_sources,
     nothing_to_build, project_requires_temporary_stage, project_structural_store,
     project_structural_store_path, stage_project, stage_project_cached,
     staged_target_is_declarative, unbuilt_sources_note,
@@ -59,7 +63,7 @@ use syncback::{
 };
 pub(crate) use syncback::{mirrored_store, projected_settings_writes, syncback_project_projection};
 pub use syncback::{syncback_project_adapters, syncback_project_adapters_from_root};
-pub(crate) use validation::validate_project;
+pub(crate) use validation::{validate_project, validate_project_header, validate_project_targets};
 
 pub const PROJECT_FILE_NAME: &str = "renium.project.jsonc";
 pub const PROJECT_JSON_FILE_NAME: &str = "renium.project.json";
@@ -550,14 +554,14 @@ pub struct ConfigGetArgs {
 
 #[derive(Args)]
 pub struct ConfigSetArgs {
+    #[arg(help = "Setting, or KEY=VALUE as `rbx cfg list` prints it")]
     pub key: String,
-    pub value: String,
+    #[arg(help = "New value; a list as A,B", allow_hyphen_values = true)]
+    pub value: Option<String>,
     #[arg(long, value_enum, default_value_t = ConfigScope::Place)]
     pub scope: ConfigScope,
     #[arg(long, default_value = ".")]
     pub root: PathBuf,
-    #[arg(long)]
-    pub string: bool,
 }
 
 #[derive(Args)]
@@ -612,6 +616,103 @@ struct ConfigSettingSpec {
 }
 
 include!(concat!(env!("OUT_DIR"), "/config_settings.rs"));
+
+/// Settings of earlier versions that a settings file can still hold.
+const RETIRED_SETTINGS: &[&str] = &[
+    "liveSync.conflictResolution",
+    "liveSync.diffLinesLimit",
+    "playTeleportEnabled",
+    "playTeleportNative",
+    "runImport",
+    "studioLiveSyncPollMs",
+];
+
+impl ConfigSettingSpec {
+    /// The value a command line gives, in the form `rbx cfg list` prints it or
+    /// as JSON; a list also as names with commas between them.
+    fn parse(&self, text: &str) -> Result<Value> {
+        let json = serde_json::from_str::<Value>(text).ok();
+        let value = match (self.kind, json) {
+            ("string", Some(Value::String(text))) => Value::String(text),
+            ("array", Some(Value::Array(items))) => Value::Array(items),
+            ("array", _) => {
+                // A shell takes the quotes out of a JSON array.
+                let items = text.trim().trim_start_matches('[').trim_end_matches(']');
+                let items = items.split(',').map(|item| item.trim().trim_matches('"'));
+                items.filter(|item| !item.is_empty()).collect()
+            }
+            ("boolean" | "number" | "integer", Some(value)) => value,
+            _ => Value::String(text.to_string()),
+        };
+        self.check(&value)?;
+        Ok(value)
+    }
+
+    fn check(&self, value: &Value) -> Result<()> {
+        let (fits, wanted) = match self.kind {
+            "boolean" => (value.is_boolean(), "true or false".to_string()),
+            "number" => (value.is_number(), "a number".to_string()),
+            "integer" => (
+                value.is_i64() || value.is_u64(),
+                "a whole number".to_string(),
+            ),
+            "array" => {
+                let items = value.as_array();
+                let fits = items.is_some_and(|items| items.iter().all(Value::is_string));
+                (fits, "a list of names".to_string())
+            }
+            _ if self.values.is_empty() => (value.is_string(), "text".to_string()),
+            _ => {
+                let value = value.as_str();
+                let fits = value.is_some_and(|value| self.values.contains(&value));
+                (fits, format!("one of {}", self.values.join(", ")))
+            }
+        };
+        if !fits {
+            bail!("{} takes {wanted}, as in {}", self.key, self.example());
+        }
+        Ok(())
+    }
+
+    fn example(&self) -> String {
+        let default = self.default_json.map(serde_json::from_str::<Value>);
+        let value = match default {
+            Some(Ok(Value::Array(items))) => {
+                let items = items.iter().filter_map(Value::as_str).take(2);
+                items.collect::<Vec<_>>().join(",")
+            }
+            Some(Ok(Value::String(text))) if !text.is_empty() => text,
+            Some(Ok(value)) if !value.is_string() => value.to_string(),
+            _ => "VALUE".to_string(),
+        };
+        format!("`rbx cfg set {} {value}`", self.key)
+    }
+}
+
+/// The setting a full key names. One that lacks its group or is misspelled is
+/// an error with the key it means.
+fn config_setting(key: &str) -> Result<&'static ConfigSettingSpec> {
+    if let Some(setting) = CONFIG_SETTING_SPECS.iter().find(|spec| spec.key == key) {
+        return Ok(setting);
+    }
+    let leaf = |key: &'static str| key.rsplit('.').next().unwrap_or(key);
+    let keys = || CONFIG_SETTING_SPECS.iter().map(|spec| spec.key);
+    let mut meant = keys()
+        .filter(|full| full.eq_ignore_ascii_case(key) || leaf(full).eq_ignore_ascii_case(key))
+        .collect::<Vec<_>>();
+    if meant.is_empty() {
+        let wanted = key.rsplit('.').next().unwrap_or(key);
+        let near = crate::bytecode::closest_property_names(wanted, keys().map(leaf));
+        meant.extend(keys().filter(|full| near.iter().any(|near| near == leaf(full))));
+    }
+    if meant.is_empty() {
+        bail!("Unknown setting '{key}'; `rbx cfg list` prints every setting");
+    }
+    bail!(
+        "Unknown setting '{key}'; did you mean {}?",
+        meant.join(" or ")
+    )
+}
 
 #[derive(Args)]
 pub struct AdaptersArgs {
@@ -754,6 +855,8 @@ struct StageRecord {
     /// Instances no store of the project holds yet, such as those of new
     /// script files.
     adopted: HashSet<String>,
+    /// The other services its files refer to by path.
+    outward: BTreeSet<String>,
     /// Whether the staged store is more than the bytes of one store.
     composed: bool,
     /// The staged stores, changed here until the service is complete.
@@ -857,11 +960,24 @@ impl ProjectionStage {
             .any(|transform| target.starts_with(&transform.target))
     }
 
-    pub fn canonical_identity(&self, staged_id: &str) -> Option<(&Path, &str)> {
+    pub fn canonical_identity(&self, service: &str, staged_id: &str) -> Option<(&Path, &str)> {
         self.services
-            .values()
-            .find_map(|record| record.identities.get(staged_id))
+            .get(service)?
+            .identities
+            .get(staged_id)
             .map(|identity| (identity.source.as_path(), identity.settings_id.as_str()))
+    }
+
+    /// The model, data or metadata file that makes the instance at `target`.
+    pub(crate) fn source_of(&self, target: &str) -> Option<&Path> {
+        let is = |made: &[String], holds: bool| {
+            let rest = target.strip_prefix(&made.join("."));
+            rest.is_some_and(|rest| rest.is_empty() || holds && rest.starts_with('.'))
+        };
+        let made = (self.transforms()).find(|made| is(&made.target, true));
+        let described = || self.sidecars().find(|owner| is(&owner.target, false));
+        made.map(|made| made.source.as_path())
+            .or_else(|| described()?.sidecar.as_deref())
     }
 }
 
@@ -1734,25 +1850,32 @@ pub(crate) fn scripts_of_folder<T>(
     Ok(kept)
 }
 
-fn source_owner_relative_path(loaded: &LoadedProject, source: &Path) -> Option<PathBuf> {
-    let source = absolute_path(source);
-    let mut roots = vec![absolute_path(
-        &loaded.root.join(&loaded.project.source_root),
-    )];
-    roots.extend(
+/// The source root and what the tree and the mounts map, the deepest first.
+fn mapped_sources(loaded: &LoadedProject) -> Vec<PathBuf> {
+    let mut sources = vec![loaded.project.source_root.clone()];
+    sources.extend(
         project_tree_nodes(&loaded.project.tree)
             .into_iter()
-            .filter_map(|(_, node)| node.path.map(|path| absolute_path(&loaded.root.join(path)))),
+            .filter_map(|(_, node)| node.path),
     );
-    roots.extend(
-        loaded
-            .project
-            .mounts
-            .iter()
-            .map(|mount| absolute_path(&loaded.root.join(&mount.source))),
-    );
-    roots.sort_by_key(|root| std::cmp::Reverse(root.components().count()));
-    roots.into_iter().find_map(|root| {
+    sources.extend((loaded.project.mounts.iter()).map(|mount| mount.source.clone()));
+    let mut sources = sources
+        .iter()
+        .map(|source| absolute_path(&loaded.root.join(source)))
+        .collect::<Vec<_>>();
+    sources.sort_by_key(|source| {
+        (
+            std::cmp::Reverse(source.components().count()),
+            source.clone(),
+        )
+    });
+    sources.dedup();
+    sources
+}
+
+fn source_owner_relative_path(loaded: &LoadedProject, source: &Path) -> Option<PathBuf> {
+    let source = absolute_path(source);
+    mapped_sources(loaded).into_iter().find_map(|root| {
         if root.is_file() {
             (source == root).then(|| root.file_name().map(PathBuf::from).unwrap_or_default())
         } else {
@@ -1872,6 +1995,137 @@ pub(crate) fn project_tree_nodes(
         visit(&mut target, node, &mut output);
     }
     output
+}
+
+/// The values that the project tree and the metadata files give to instances.
+/// They win over those of the stores.
+#[derive(Default)]
+pub(crate) struct FileValues {
+    project_file: PathBuf,
+    /// The folder of the store's root, and the names above that instance.
+    root_folder: PathBuf,
+    above: Vec<String>,
+    nodes: Vec<(Vec<String>, ProjectNode)>,
+    /// The folder of each instance asked about and of those above it, where it
+    /// has one: only a folder holds metadata files.
+    folders: RefCell<HashMap<usize, Option<PathBuf>>>,
+}
+
+impl FileValues {
+    /// Those for the store at `settings_file`.
+    pub(crate) fn of(loaded: &LoadedProject, settings_file: &Path) -> Self {
+        let mut nodes = project_tree_nodes(&loaded.project.tree);
+        nodes.retain(|(_, node)| !node.properties.is_empty() || !node.attributes.is_empty());
+        Self {
+            project_file: loaded.path.clone(),
+            root_folder: crate::project::storage::source_directory(settings_file),
+            above: crate::project::storage::names_above(settings_file),
+            nodes,
+            folders: RefCell::default(),
+        }
+    }
+
+    /// Refuses to store a value of the instance at `row`, under the name typed
+    /// or the one it is saved under, where a file has one.
+    pub(crate) fn reject(
+        &self,
+        document: &SettingsBytecode,
+        row: usize,
+        names: [&str; 2],
+        scope: PropertyScope,
+    ) -> Result<()> {
+        let file = self.metadata_file(document, row);
+        if self.nodes.is_empty() && file.is_none() {
+            return Ok(());
+        }
+        let above = |row: &usize| document.instances[*row].parent_index;
+        let mut path = std::iter::successors(Some(row), above)
+            .map(|row| document.instances[row].name.as_str())
+            .chain(self.above.iter().rev().map(String::as_str))
+            .collect::<Vec<_>>();
+        path.reverse();
+        let class_name = document.instances[row].class_name.as_str();
+        let sets = |properties: &Map<String, Value>, attributes: &Map<String, Value>| {
+            let values = match scope {
+                PropertyScope::Attribute => attributes,
+                _ => properties,
+            };
+            let named = |given: &&String| {
+                if names.contains(&given.as_str()) || scope == PropertyScope::Attribute {
+                    return names.contains(&given.as_str());
+                }
+                if given.as_str() == "Disabled" {
+                    return names.contains(&"Enabled");
+                }
+                if let Some(derived) = property_derived_from(class_name, given) {
+                    return names.contains(&derived);
+                }
+                let saved = stored_property_values(class_name, given, Value::Null);
+                (saved.iter().flatten()).any(|(saved, _)| names.contains(&saved.as_str()))
+            };
+            values.keys().find(named).cloned()
+        };
+        let name = path.join(".");
+        let node = self.nodes.iter().find(|(names, _)| *names == path);
+        if let Some(given) = node.and_then(|(_, node)| sets(&node.properties, &node.attributes)) {
+            let file = self.project_file.file_name().unwrap_or_default().display();
+            bail!(
+                "{name} has its {given} from {file} under tree.{name}, which wins over the store; change it there"
+            );
+        }
+        let Some(file) = file else {
+            return Ok(());
+        };
+        let metadata = read_metadata_sidecar(&file)?;
+        if let Some(given) = sets(&metadata.properties, &metadata.attributes) {
+            let file = file.strip_prefix(self.project_file.parent().unwrap_or(&file));
+            bail!(
+                "{name} has its {given} from {}, which wins over the store; change it there",
+                path_slash(file.unwrap_or(Path::new("its metadata file")))
+            );
+        }
+        Ok(())
+    }
+
+    fn folder(&self, document: &SettingsBytecode, row: usize) -> Option<PathBuf> {
+        if let Some(folder) = self.folders.borrow().get(&row) {
+            return folder.clone();
+        }
+        let instance = &document.instances[row];
+        let folder = match instance.parent_index {
+            Some(parent) => {
+                let above = self.folder(document, parent);
+                above.map(|above| above.join(&instance.name))
+            }
+            None => Some(self.root_folder.clone()),
+        };
+        let folder = folder.filter(|folder| folder.is_dir());
+        self.folders.borrow_mut().insert(row, folder.clone());
+        folder
+    }
+
+    fn metadata_file(&self, document: &SettingsBytecode, row: usize) -> Option<PathBuf> {
+        let instance = &document.instances[row];
+        let own = match instance.parent_index {
+            Some(parent) => self.folder(document, parent)?.join(&instance.name),
+            None => self.root_folder.clone(),
+        };
+        let name = own.file_name()?.to_string_lossy();
+        let mut files = ["meta.json", "meta.jsonc"].into_iter().flat_map(|ending| {
+            [
+                own.join(format!("init.{ending}")),
+                own.with_file_name(format!("{name}.{ending}")),
+            ]
+        });
+        files.find(|file| file.is_file())
+    }
+}
+
+fn read_metadata_sidecar(source: &Path) -> Result<MetadataSidecar> {
+    let text =
+        fs::read_to_string(source).with_context(|| format!("{} is not UTF-8", source.display()))?;
+    serde_json::from_value(parse_jsonc_value(&text)?)
+        .with_context(|| format!("Invalid metadata sidecar {}", source.display()))
 }
 
 pub fn run_fmt_project(args: FmtProjectArgs, global_project: Option<&Path>) -> Result<()> {
@@ -2054,11 +2308,8 @@ fn explain_staged_filter_candidates(
 pub fn run_explain_path(args: ExplainPathArgs, global_project: Option<&Path>) -> Result<()> {
     let loaded = load_project(args.project.as_deref().or(global_project), None)?;
     validate_project(&loaded)?;
-    let absolute = if args.path.is_absolute() {
-        args.path
-    } else {
-        loaded.root.join(args.path)
-    };
+    let path = project_path(&loaded.root, &args.path.to_string_lossy());
+    let absolute = loaded.root.join(path);
     let relative = absolute
         .strip_prefix(&loaded.root)
         .with_context(|| {
@@ -2298,38 +2549,55 @@ pub fn run_config(args: ConfigArgs) -> Result<()> {
         ConfigCommand::Get(args) => {
             let value = load_config_scope_with_defaults(args.scope, &args.root)?;
             let selected = match args.key.as_deref() {
-                Some(key) => get_dotted(&value, key).cloned().with_context(|| {
-                    format!("Unknown setting '{key}'; `rbx cfg list` prints every setting")
-                })?,
+                Some(key) => match get_dotted(&value, key) {
+                    Some(value) => value.clone(),
+                    None => {
+                        config_setting(key)?;
+                        Value::Null
+                    }
+                },
                 None => value,
             };
             crate::app::output::emit_global_output(&selected, &config_value_text(&selected)?)
         }
         ConfigCommand::Set(args) => {
+            let (key, text) = match (args.key.split_once('='), args.value) {
+                (_, Some(value)) => (args.key, value),
+                (Some((key, value)), None) => (key.to_string(), value.to_string()),
+                (None, None) => {
+                    let setting = config_setting(&args.key)?;
+                    bail!("{} needs a value, as in {}", setting.key, setting.example());
+                }
+            };
+            let setting = config_setting(&key)?;
+            if text == "unset" {
+                return run_config(ConfigArgs {
+                    command: ConfigCommand::Unset(ConfigUnsetArgs {
+                        key,
+                        scope: args.scope,
+                        root: args.root,
+                    }),
+                });
+            }
             ensure_writable_scope(args.scope)?;
             let path = writable_config_scope_path(args.scope, &args.root)?;
             let mut value = read_json_object_or_empty(&path)?;
-            let parsed = if args.string {
-                Value::String(args.value)
-            } else {
-                serde_json::from_str(&args.value).unwrap_or(Value::String(args.value))
-            };
             // A stored place applies in every folder of the project, so a path
             // to a place file is kept in full instead of relative to this one.
-            let parsed = match (args.key.as_str(), parsed) {
-                ("place", Value::String(place)) => {
+            let parsed = match setting.parse(&text)? {
+                Value::String(place) if setting.key == "place" => {
                     Value::String(crate::studio::target::resolved_place_selector(&place))
                 }
-                (_, parsed) => parsed,
+                parsed => parsed,
             };
-            set_dotted(&mut value, &args.key, parsed.clone())?;
+            set_dotted(&mut value, setting.key, parsed.clone())?;
             validate_config_scope_change(args.scope, &args.root, &path, &value)?;
             write_json(&path, &value)?;
-            apply_user_audio_change(args.scope, Some(&args.key))?;
-            apply_user_fps_change(args.scope, Some(&args.key))?;
+            apply_user_audio_change(args.scope, Some(setting.key))?;
+            apply_user_fps_change(args.scope, Some(setting.key))?;
             crate::app::output::emit_global_output(
-                &json!({ "ok": true, "key": args.key, "value": parsed }),
-                &format!("{}={}", args.key, config_value_text(&parsed)?),
+                &json!({ "ok": true, "key": setting.key, "value": parsed }),
+                &format!("{}={}", setting.key, config_value_text(&parsed)?),
             )
         }
         ConfigCommand::Unset(args) => {
@@ -2337,11 +2605,8 @@ pub fn run_config(args: ConfigArgs) -> Result<()> {
             let path = writable_config_scope_path(args.scope, &args.root)?;
             let mut value = read_json_object_or_empty(&path)?;
             if !remove_dotted(&mut value, &args.key)? {
-                bail!(
-                    "Configuration key '{}' is not set in {}",
-                    args.key,
-                    path.display()
-                );
+                config_setting(&args.key)?;
+                bail!("{} is not set in {}", args.key, path.display());
             }
             validate_config_scope_change(args.scope, &args.root, &path, &value)?;
             write_config_scope(&path, &value)?;
@@ -2492,8 +2757,13 @@ pub fn run_import_rojo(args: ImportRojoArgs) -> Result<()> {
         requested
     };
     let text = rojo_project_text(&source)?;
+    let left_out = rojo_left_out(&source)?;
+    let note = left_out_note(&left_out);
     if !args.apply || args.preview {
         print!("{text}");
+        if !note.is_empty() {
+            crate::app::output::log_global(3, format_args!("[renium] {}{note}", source.display()));
+        }
         return Ok(());
     }
     let explicit_output = args.output.is_some();
@@ -2513,8 +2783,13 @@ pub fn run_import_rojo(args: ImportRojoArgs) -> Result<()> {
                     "source": source,
                     "output": output,
                     "changed": false,
+                    "leftOut": left_out,
                 }),
-                &format!("{} already matches {}", output.display(), source.display()),
+                &format!(
+                    "{} already matches {}{note}",
+                    output.display(),
+                    source.display()
+                ),
             );
         }
         if !args.force {
@@ -2526,6 +2801,7 @@ pub fn run_import_rojo(args: ImportRojoArgs) -> Result<()> {
     }
     atomic_write_file(&output, text.as_bytes())?;
     if !explicit_output {
+        let output = absolute_path(&output);
         crate::project::workflows::refresh_agent_instructions(
             output.parent().unwrap_or_else(|| Path::new(".")),
         )?;
@@ -2536,23 +2812,80 @@ pub fn run_import_rojo(args: ImportRojoArgs) -> Result<()> {
             "source": source,
             "output": output,
             "changed": true,
+            "leftOut": left_out,
         }),
-        &format!("Imported {} into {}", source.display(), output.display()),
+        &format!(
+            "Imported {} into {}{note}",
+            source.display(),
+            output.display()
+        ),
+    )
+}
+
+/// The fields of a Rojo project that its conversion has no place for, each
+/// with its value.
+pub(crate) fn rojo_left_out(source: &Path) -> Result<Vec<String>> {
+    fn unknown_node_fields(path: &str, node: &Value, fields: &mut Vec<String>) {
+        const KNOWN: [&str; 7] = [
+            "$attributes",
+            "$className",
+            "$id",
+            "$ignoreUnknownInstances",
+            "$path",
+            "$properties",
+            "$tags",
+        ];
+        for (name, value) in node.as_object().into_iter().flatten() {
+            let path = format!("{path}.{name}");
+            if !name.starts_with('$') {
+                unknown_node_fields(&path, value, fields);
+            } else if !KNOWN.contains(&name.as_str()) {
+                fields.push(format!("{path} {value}"));
+            }
+        }
+    }
+    let project = rojo_project_value(source)?;
+    let mut fields = Vec::new();
+    for (name, value) in project.as_object().into_iter().flatten() {
+        match name.as_str() {
+            "$schema" | "globIgnorePaths" | "name" => {}
+            "syncRules" => {
+                let rules = value.as_array().into_iter().flatten();
+                let patterns = rules.filter_map(|rule| rule["pattern"].as_str());
+                let of_a_folder =
+                    patterns.filter(|glob| glob.contains('/') && !glob.starts_with("**/"));
+                fields.extend(of_a_folder.map(|glob| {
+                    format!("syncRules pattern \"{glob}\", as patterns here match instance paths such as ServerScriptService/Main.txt")
+                }));
+            }
+            "emitLegacyScripts" if value == &Value::Bool(true) => {}
+            "tree" => unknown_node_fields("tree", value, &mut fields),
+            _ => fields.push(format!("{name} {value}")),
+        }
+    }
+    Ok(fields)
+}
+
+/// What a conversion says about the fields it left out, after its own text.
+pub(crate) fn left_out_note(left_out: &[String]) -> String {
+    if left_out.is_empty() {
+        return String::new();
+    }
+    format!(
+        "; not taken over, as Renium has no setting for it: {}",
+        left_out.join(", ")
     )
 }
 
 pub(crate) fn rojo_project_text(source: &Path) -> Result<String> {
-    let converted = convert_rojo_project(source)?;
+    let converted = convert_rojo_project(&absolute_path(source))?;
     let value = serde_json::to_value(&converted)?;
     Ok(serde_json::to_string_pretty(&value)? + "\n")
 }
 
 pub(crate) fn engine_container_class(target: &str) -> Option<&'static str> {
-    match target {
-        "StarterPlayer.StarterPlayerScripts" => Some("StarterPlayerScripts"),
-        "StarterPlayer.StarterCharacterScripts" => Some("StarterCharacterScripts"),
-        _ => None,
-    }
+    let (parent, name) = target.split_once('.')?;
+    Some(crate::roblox::services::container_class(parent, name)).filter(|class| *class != "Folder")
 }
 
 pub fn load_project(explicit: Option<&Path>, start: Option<&Path>) -> Result<LoadedProject> {
@@ -2746,8 +3079,9 @@ pub(crate) fn project_or_current_folder(project: Option<&Path>) -> Result<PathBu
 pub(crate) fn no_project(start: Option<&Path>) -> anyhow::Error {
     if let Some(root) = crate::app::context::named_root() {
         return anyhow::anyhow!(
-            "No Renium project in {0}; create one with `rbx init {0}`",
-            root.display()
+            "No Renium project in {}; create one with `rbx init {}`",
+            root.display(),
+            path_word(&root)
         );
     }
     anyhow::anyhow!(
@@ -2761,9 +3095,7 @@ pub(crate) fn no_project(start: Option<&Path>) -> anyhow::Error {
 /// never looks above the current directory.
 fn resolution_start(start: Option<&Path>) -> Result<PathBuf> {
     match start {
-        Some(path) if path.is_absolute() => Ok(path.to_path_buf()),
-        Some(path) => std::path::absolute(path)
-            .with_context(|| format!("Failed to resolve {}", path.display())),
+        Some(path) => Ok(absolute_path(path)),
         None => env::current_dir().context("Failed to read the current directory"),
     }
 }
@@ -2831,7 +3163,8 @@ pub(crate) fn renium_project_file(directory: &Path) -> Result<Option<PathBuf>> {
 /// The Rojo project of a folder: its default.project.json, as in Rojo, or the
 /// only one there is.
 pub(crate) fn rojo_project_in(directory: &Path) -> Result<Option<PathBuf>> {
-    let mut projects = rojo_project_files(directory)?;
+    let directory = absolute_path(directory);
+    let mut projects = rojo_project_files(&directory)?;
     if let Some(default) = (projects.iter()).position(|path| path.ends_with("default.project.json"))
     {
         return Ok(Some(projects.swap_remove(default)));
@@ -2842,9 +3175,12 @@ pub(crate) fn rojo_project_in(directory: &Path) -> Result<Option<PathBuf>> {
             .filter_map(|path| path.file_name()?.to_str())
             .collect::<Vec<_>>()
             .join(", ");
+        let here = env::current_dir().unwrap_or_default();
+        let first = projects[0].strip_prefix(here).unwrap_or(&projects[0]);
         bail!(
-            "{} holds several Rojo projects: {names}. Choose one with `rbx ir FILE --apply`",
-            directory.display()
+            "{} holds several Rojo projects: {names}. Convert the one to use, as in `rbx ir {} --apply`",
+            directory.display(),
+            path_word(first)
         );
     }
     Ok(projects.pop())
@@ -3006,13 +3342,6 @@ fn validate_config_scope_change(
 }
 
 fn validate_merged_config(value: &Value) -> Result<()> {
-    fn require_kind(path: &str, expected: &str, valid: bool) -> Result<()> {
-        if !valid {
-            bail!("Configuration key '{path}' must be {expected}");
-        }
-        Ok(())
-    }
-
     fn visit(prefix: &str, value: &Value) -> Result<()> {
         let object = value
             .as_object()
@@ -3025,134 +3354,10 @@ fn validate_merged_config(value: &Value) -> Result<()> {
             };
             match path.as_str() {
                 "gitSync" | "wallySync" | "liveSync" | "link" => visit(&path, value)?,
-                "schemaVersion" => require_kind(&path, "the integer 1", value.as_u64() == Some(1))?,
-                "services" | "gitSync.stagePaths" => require_kind(
-                    &path,
-                    "an array of strings",
-                    value
-                        .as_array()
-                        .is_some_and(|values| values.iter().all(Value::is_string)),
-                )?,
-                "autoSyncDebounceMs"
-                | "studioLiveSyncPollMs"
-                | "liveSync.changesThreshold"
-                | "liveSync.diffLinesLimit" => require_kind(
-                    &path,
-                    "an integer",
-                    value.as_i64().is_some() || value.as_u64().is_some(),
-                )?,
-                "bridgeWaitSeconds" | "progressHeartbeatSeconds" | "gitSync.timeoutSeconds" => {
-                    require_kind(&path, "a number", value.is_number())?
-                }
-                "yes"
-                | "backtrace"
-                | "verifyEditorPushSources"
-                | "autoSyncOnSave"
-                | "editorLiveSyncEnabled"
-                | "studioLiveSyncEnabled"
-                | "liveSync.overridePackages"
-                | "runImport"
-                | "gitSync.autoFetch"
-                | "gitSync.includeUntracked"
-                | "gitSync.confirmBeforePush"
-                | "gitSync.requireCleanWorktreeBeforePull"
-                | "wallySync.runInstall"
-                | "link.offline"
-                | "link.autoApplyOnManifestChange" => {
-                    require_kind(&path, "a boolean", value.is_boolean())?
-                }
-                "logLevel" => require_kind(
-                    &path,
-                    "off, error, warn, info, debug, or trace",
-                    matches!(
-                        value.as_str(),
-                        Some("off" | "error" | "warn" | "info" | "debug" | "trace")
-                    ),
-                )?,
-                "studioAudioMode" => require_kind(
-                    &path,
-                    "off, mute, or auto",
-                    matches!(value.as_str(), Some("off" | "mute" | "auto")),
-                )?,
-                "studioFpsMode" => require_kind(
-                    &path,
-                    "default or unlock",
-                    matches!(value.as_str(), Some("default" | "unlock")),
-                )?,
-                "color" => require_kind(
-                    &path,
-                    "auto, always, or never",
-                    matches!(value.as_str(), Some("auto" | "always" | "never")),
-                )?,
-                "outputMode" => require_kind(
-                    &path,
-                    "text, json, or pretty",
-                    matches!(value.as_str(), Some("text" | "json" | "pretty")),
-                )?,
-                "liveSync.initialSyncPriority" => require_kind(
-                    &path,
-                    "reconcile or verify",
-                    matches!(value.as_str(), Some("reconcile" | "verify")),
-                )?,
-                "liveSync.initialConflictPreference" => require_kind(
-                    &path,
-                    "none, studio, or editor",
-                    matches!(value.as_str(), Some("none" | "studio" | "editor")),
-                )?,
-                "liveSync.displayPrompts" => require_kind(
-                    &path,
-                    "always, initial, or never",
-                    matches!(value.as_str(), Some("always" | "initial" | "never")),
-                )?,
-                "liveSync.conflictResolution" => require_kind(
-                    &path,
-                    "prompt, filesystem, or studio",
-                    matches!(value.as_str(), Some("prompt" | "filesystem" | "studio")),
-                )?,
-                "gitSync.pullFromStudioBeforePush"
-                | "gitSync.applyPulledChangesToStudio"
-                | "wallySync.applyToStudio"
-                | "link.applyToStudio" => require_kind(
-                    &path,
-                    "ask, always, or never",
-                    matches!(value.as_str(), Some("ask" | "always" | "never")),
-                )?,
-                "gitSync.stageMode" => require_kind(
-                    &path,
-                    "tracked or configuredPaths",
-                    matches!(value.as_str(), Some("tracked" | "configuredPaths")),
-                )?,
-                "gitSync.outputBehavior" => require_kind(
-                    &path,
-                    "onStart, onError, or silent",
-                    matches!(value.as_str(), Some("onStart" | "onError" | "silent")),
-                )?,
-                "projectRoot"
-                | "cliPath"
-                | "bridgePorts"
-                | "place"
-                | "daemon"
-                | "gitSync.gitPath"
-                | "gitSync.remote"
-                | "gitSync.branch"
-                | "gitSync.commitMessageTemplate"
-                | "wallySync.wallyPath"
-                | "wallySync.packagesDir"
-                | "wallySync.targetService"
-                | "wallySync.targetName"
-                | "wallySync.serverPackagesDir"
-                | "wallySync.serverTargetService"
-                | "wallySync.serverTargetName"
-                | "wallySync.devPackagesDir"
-                | "wallySync.devTargetService"
-                | "wallySync.devTargetName"
-                | "wallySync.realms"
-                | "link.manifest"
-                | "link.folder"
-                | "link.cacheDir"
-                | "link.gitPath" => require_kind(&path, "a string", value.is_string())?,
-                "playTeleportEnabled" | "playTeleportNative" => {}
-                _ => bail!("Unknown Renium configuration key '{path}'"),
+                "schemaVersion" if value.as_u64() == Some(1) => {}
+                "schemaVersion" => bail!("Configuration key 'schemaVersion' must be the integer 1"),
+                path if RETIRED_SETTINGS.contains(&path) => {}
+                path => config_setting(path)?.check(value)?,
             }
         }
         Ok(())
@@ -3395,14 +3600,15 @@ fn convert_rojo_value(path: &Path, value: &Value) -> Result<ReniumProject> {
             project.tree.insert(name.clone(), converted);
         }
     }
-    if let Some(rules) = object.get("syncRules").and_then(Value::as_array) {
-        for (index, value) in rules.iter().enumerate() {
-            let rule: SyncRule = serde_json::from_value(value.clone())
-                .with_context(|| format!("Invalid Rojo syncRules[{index}]"))?;
-            project.sync_rules.push(rule);
-        }
-    } else {
-        project.sync_rules = rojo_default_sync_rules();
+    // Rojo takes the first of the project's rules that matches a file, then its
+    // own; here the last match counts.
+    project.sync_rules = rojo_default_sync_rules();
+    let rules = object.get("syncRules").and_then(Value::as_array);
+    let rules = rules.map_or(&[][..], Vec::as_slice);
+    for (index, value) in rules.iter().enumerate().rev() {
+        let rule: SyncRule = serde_json::from_value(value.clone())
+            .with_context(|| format!("Invalid Rojo syncRules[{index}]"))?;
+        project.sync_rules.push(rule);
     }
     project.glob_ignore_paths =
         json_string_array(object.get("globIgnorePaths")).unwrap_or_default();
@@ -4113,6 +4319,12 @@ fn validate_direct_owner_source(source: &Path, field: &str) -> Result<()> {
     {
         return Ok(());
     }
+    if !source.exists() {
+        bail!(
+            "{field}: {} does not exist; create it or correct the path",
+            path_word(source)
+        );
+    }
     bail!("{field} is not a supported direct owner; use an adapter for this file type")
 }
 
@@ -4252,6 +4464,35 @@ mod tests {
         assert_eq!(climbed(None), Some(race.join(PROJECT_FILE_NAME)));
         assert_eq!(climbed(Some(&race)), Some(race.join(PROJECT_FILE_NAME)));
         assert_eq!(climbed(Some(&race.join("src"))), None);
+        let main = race.join("src/Main.luau");
+        fs::write(&main, "").unwrap();
+        let (in_race, in_lobby) = ("places/race/src/Main.luau", "places/lobby/src/Main.luau");
+        for (start, paths, place) in [
+            (&root, &[in_race][..], Some("race")),
+            (&root, &["Main", in_race, in_race], Some("race")),
+            (&root, &[in_race, in_lobby], None),
+            (&root, &["places/race"], None),
+            (&race, &[in_lobby], None),
+        ] {
+            let paths = paths.iter().map(ToString::to_string).collect::<Vec<_>>();
+            assert_eq!(
+                crate::place_around(start, &paths).as_deref(),
+                place,
+                "{paths:?}"
+            );
+        }
+        for (given, path) in [
+            ("src/Main.luau", "src/Main.luau"),
+            (in_race, "src/Main.luau"),
+            (main.to_str().unwrap(), "src/Main.luau"),
+            ("places/race", ""),
+            (in_lobby, in_lobby),
+        ] {
+            assert_eq!(project_path(&race, given), path);
+        }
+        use crate::project::experience::rbx_for;
+        assert_eq!(rbx_for(&race), "rbx --place race");
+        assert_eq!(rbx_for(&root), "rbx");
         let missing = race.join("src/missing");
         assert_eq!(
             try_resolve_project_path_for_place(None, Some(&missing), None, Some(&missing)).unwrap(),
@@ -4338,6 +4579,39 @@ mod tests {
         }
         assert!(validate_merged_config(&json!({"studioAudioMode": true})).is_err());
         assert!(validate_merged_config(&json!({"studioAudioMode": "status"})).is_err());
+    }
+
+    #[test]
+    fn a_setting_is_read_in_the_form_it_is_printed_in() {
+        let services = json!(["Workspace", "Lighting"]);
+        for (key, text, value) in [
+            ("yes", "true", Ok(json!(true))),
+            ("yes", "maybe", Err("yes takes true or false")),
+            ("outputMode", "json", Ok(json!("json"))),
+            ("outputMode", "\"json\"", Ok(json!("json"))),
+            ("outputMode", "xml", Err("one of text, json, pretty")),
+            ("liveSync.changesThreshold", "1.5", Err("a whole number")),
+            ("place", "123", Ok(json!("123"))),
+            ("services", "Workspace,Lighting", Ok(services.clone())),
+            ("services", "[Workspace, Lighting]", Ok(services.clone())),
+            ("services", r#"["Workspace","Lighting"]"#, Ok(services)),
+            (
+                "changesThreshold",
+                "5",
+                Err("mean liveSync.changesThreshold?"),
+            ),
+            ("outputmod", "json", Err("or outputMode?")),
+            ("zzzz", "1", Err("`rbx cfg list` prints")),
+        ] {
+            let read = config_setting(key).and_then(|setting| setting.parse(text));
+            match (read, value) {
+                (Ok(read), Ok(value)) => assert_eq!(read, value, "{key}={text}"),
+                (Err(error), Err(says)) => {
+                    assert!(error.to_string().contains(says), "{key}={text}: {error}");
+                }
+                (read, _) => panic!("{key}={text}: {read:?}"),
+            }
+        }
     }
 
     #[test]

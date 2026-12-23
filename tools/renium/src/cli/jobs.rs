@@ -5,74 +5,97 @@ use clap::Command;
 
 use crate::bytecode::edit_distance;
 
-/// A command line and the words that ask for it.
+/// A command line and the words that ask for it, beside its names.
 const JOBS: &[(&str, &str)] = &[
-    ("rev", "undo rollback revert restore history"),
+    ("rev", "undo redo rollback revert restore history"),
     ("sx", "close quit exit x"),
-    ("play -x", "stop end x"),
-    ("play -s", "start"),
+    ("sx --save", "save"),
+    ("play -x", "stop end x game"),
+    ("play -s", "start game"),
+    ("play -r", "restart rerun game"),
+    ("play -p 2", "two second several players multiplayer"),
+    ("cs", "players"),
     ("so", "open launch"),
+    ("ro", "restart"),
     ("rs", "record recording video clip"),
-    ("sg", "search grep rg"),
+    ("f", "query locate lookup"),
+    ("sg", "search grep rg find text string word"),
     (
         "sg --requires",
-        "refs references requires requirers dependents dependencies usages",
+        "refs references requires requirers dependents dependencies usages used uses",
     ),
     (
         "sg --unrequired",
         "unused unreferenced unrequired dead orphans",
     ),
-    ("se", "replace substitute edit patch e"),
+    ("se", "replace substitute edit patch text e"),
+    ("se --new", "write new create touch"),
     ("iu", "upload"),
     ("co", "logs log console output errors warnings"),
     ("tr", "ls list hierarchy"),
-    ("f", "query locate lookup"),
     ("sr", "cat read"),
     (
         "sc",
         "screenshot capture cap ca snap snapshot picture photo",
     ),
+    ("sc --preview", "preview"),
     ("l", "run ex exec eval e"),
-    ("lon", "sync live"),
-    ("ps", "sync"),
-    ("pl", "sync"),
+    ("lon", "sync live conflict"),
+    ("ps", "sync conflict"),
+    ("pl", "sync conflict"),
     ("br", "delete destroy remove"),
     ("rm", "delete destroy remove"),
-    ("bs", "set property attribute"),
+    ("bs", "set property attribute color"),
+    (
+        "bs --where",
+        "many every each once bulk property attribute color",
+    ),
+    (
+        "bs -p Position.Y+=2",
+        "shift offset raise lower nudge height",
+    ),
     ("bg", "property attribute"),
-    ("ba", "new insert"),
+    ("ba", "new insert add mkdir"),
+    ("ba --batch", "html css figma convert import ui"),
     ("cp", "duplicate copy"),
     ("mv", "reparent"),
     ("rn", "rename"),
-    ("cmp", "diff compare"),
+    ("cmp", "diff compare changed difference"),
     ("ck", "lint syntax"),
-    ("inp", "click tap key keyboard mouse"),
-    ("go", "walk jump"),
-    ("dev", "phone tablet"),
-    ("perf", "profile memory lag"),
+    ("inp", "click tap press button drag key keyboard mouse"),
+    ("go", "walk jump point"),
+    ("do", "check kept again"),
+    ("dev", "phone tablet mobile device switch"),
+    ("perf", "profile memory leak lag laggy slow frame rate fps"),
     ("publish", "deploy release"),
     ("as", "toolbox marketplace"),
+    ("gm", "generate"),
     ("collab", "share"),
     ("upd", "upgrade"),
     ("cfg", "settings"),
-    ("docs", "guide manual"),
+    ("docs", "guide manual api documentation"),
     ("report", "feedback"),
     ("pi", "import"),
     ("mip", "import"),
-    ("bep", "export"),
+    ("ip", "import"),
+    ("bep", "export save"),
     ("mep", "export"),
+    ("fmt", "format"),
+    ("--version", "version"),
 ];
 
 /// Words that say nothing about the job.
-const PLAIN: &str = "a an the all my of in into to from for on with and or how do can i is as it \
-    take make get show go use studio place game file files script scripts source instance \
-    instances object objects change changes image images";
+const PLAIN: &str = "something a an the all my of in into to from for on at with and or how do does can i \
+    is as it by that this what which where who why when take make get show go use studio place game \
+    file files code script scripts source instance instances part parts object objects change \
+    changes changing image images";
 
 /// Words for a job that Roblox's documentation has pages on as well.
-const SHARED: &str = "start end run history property attribute click tap key keyboard mouse walk \
-    jump phone tablet memory lag profile marketplace share settings new import export compare";
+const SHARED: &str = "start end run history property attribute click tap press button drag key \
+    keyboard mouse walk jump phone tablet mobile memory lag profile marketplace share settings \
+    new create import export players color text point";
 
-/// The most commands a misspelled name is answered with.
+/// The most commands a misspelled name or a job is answered with.
 const SHOWN: usize = 4;
 
 fn words(text: &str) -> impl Iterator<Item = &str> {
@@ -80,39 +103,89 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
         .filter(|word| !word.is_empty())
 }
 
-fn jobs(word: &str) -> Vec<String> {
-    JOBS.iter()
-        .filter(|(_, asked)| words(asked).any(|known| known == word))
-        .map(|(line, _)| (*line).to_string())
-        .collect()
+/// `changed` and `changing` as one word.
+fn stem(word: &str) -> &str {
+    let mut endings = ["ing", "ed", "es", "s", "e"].iter();
+    let stem = endings.find_map(|end| word.strip_suffix(end).filter(|stem| stem.len() > 2));
+    stem.unwrap_or(word)
 }
 
-/// The command lines `text` asks for, none when a word of it is neither a job,
-/// a command nor plain, and whether it asks for nothing Roblox's own
-/// documentation could mean: a command's long name, such as `wait`, may.
+fn holds(text: &str, word: &str) -> bool {
+    words(text).any(|known| stem(known).eq_ignore_ascii_case(stem(word)))
+}
+
+/// The command lines that say most of the job in `text`, and whether that
+/// answers it: a word they leave open, or one that Roblox's documentation has
+/// pages on as well, does not, unless a short command's own name stands beside
+/// it. A name of an API is no job.
 pub(crate) fn asked(root: &Command, text: &str) -> (Vec<String>, bool) {
-    let mut lines = Vec::<String>::new();
-    let mut ours = true;
-    for word in words(text) {
-        if words(PLAIN).any(|plain| plain.eq_ignore_ascii_case(word)) {
+    let api = |word: &str| {
+        let inner = word.trim_matches(|letter: char| !letter.is_ascii_alphanumeric());
+        let mut pairs = inner.as_bytes().windows(2);
+        inner.contains(['.', ':'])
+            || pairs.any(|pair| pair[0].is_ascii_lowercase() && pair[1].is_ascii_uppercase())
+    };
+    if text.split_whitespace().any(api) {
+        return (Vec::new(), false);
+    }
+    let text = text.to_ascii_lowercase();
+    let all = words(&text).collect::<Vec<_>>();
+    let plain = words(PLAIN).collect::<Vec<_>>();
+    let job = all.iter().copied().filter(|word| !plain.contains(word));
+    let mut job = job.collect::<Vec<_>>();
+    if job.is_empty() && all.len() == 1 {
+        job.clone_from(&all);
+    }
+    let others = root
+        .get_subcommands()
+        .filter(|command| !command.is_hide_set())
+        .map(Command::get_name)
+        .filter(|name| JOBS.iter().all(|(line, _)| line != name));
+    let lines = JOBS.iter().copied().chain(others.map(|name| (name, "")));
+    let (mut best, mut found) = ((1, 0, 0), Vec::new());
+    let (mut ours, mut named) = (false, false);
+    for (line, asks) in lines {
+        let name = line.split(" -").next().unwrap_or(line);
+        let command = root.find_subcommand(name);
+        let names = command
+            .into_iter()
+            .flat_map(|command| std::iter::once(name).chain(command.get_all_aliases()))
+            .collect::<Vec<_>>();
+        let help = about(root, line);
+        let own = |word: &str| holds(asks, word) || name == line && names.contains(&word);
+        let part = |word: &str| names.iter().any(|name| holds(name, word));
+        let told = |word: &str| own(word) || part(word) || holds(&help, word);
+        let count = |words: &[&str], said: &dyn Fn(&str) -> bool| {
+            words.iter().filter(|word| said(word)).count()
+        };
+        let rank = (
+            count(&job, &told),
+            count(&job, &own),
+            count(&all, &|word| word.len() > 3 && told(word)),
+        );
+        if rank < best {
             continue;
         }
-        let mut meant = jobs(word);
-        ours &= !words(SHARED).any(|shared| shared == word);
-        if meant.is_empty() {
-            let Some(command) = root.find_subcommand(word) else {
-                return (Vec::new(), false);
-            };
-            ours &= word == command.get_name() && word.len() <= 3;
-            meant.push(command.get_name().to_string());
+        if rank > best {
+            (best, ours, named) = (rank, false, false);
+            found.clear();
         }
-        if lines.iter().any(|line| meant.contains(line)) {
-            lines.retain(|line| meant.contains(line));
-        } else {
-            lines.append(&mut meant);
+        if rank.1 > 0 || job.len() > 1 && name == line && count(&job, &part) > 0 {
+            found.push(line.to_string());
         }
+        named |= job.iter().any(|word| *word == line && word.len() <= 3);
+        ours |= job
+            .iter()
+            .any(|word| holds(asks, word) && !holds(SHARED, word));
     }
-    (lines, ours)
+    let whole = best.0 == job.len();
+    let mostly = (ours || named) && best.0 * 2 >= job.len();
+    if !(whole || mostly) {
+        found.clear();
+    }
+    found.truncate(SHOWN);
+    let ours = (ours && whole || named) && !found.is_empty();
+    (found, ours)
 }
 
 /// The command lines whose names, or whose words for a job, are spelled most
@@ -151,34 +224,52 @@ fn near(parent: &Command, top: bool, name: &str) -> Vec<String> {
     lines
 }
 
-/// What a command line does, as its help says: the option's where it has one.
+/// What a command line does, as its help says: the start of the option's where
+/// it has one.
 pub(crate) fn about(parent: &Command, line: &str) -> String {
-    let mut parts = line.split(" -");
-    let command = parts.next().and_then(|name| parent.find_subcommand(name));
-    let option = parts.next().and_then(|option| {
+    let (command, option) = match line.strip_prefix('-') {
+        Some(option) => (Some(parent), Some(option)),
+        None => {
+            let mut parts = line.split(" -");
+            let command = parts.next().and_then(|name| parent.find_subcommand(name));
+            (command, parts.next())
+        }
+    };
+    let option = option.and_then(|option| {
         let long = option.strip_prefix('-');
         command?.get_arguments().find(|arg| match long {
             Some(long) => arg.get_long() == Some(long),
             None => arg.get_short() == option.chars().next(),
         })
     });
-    let text = match option {
-        Some(option) => option.get_help(),
-        None => command.and_then(Command::get_about),
+    let Some(option) = option else {
+        let text = command.and_then(Command::get_about);
+        return text.map(ToString::to_string).unwrap_or_default();
     };
-    text.map(ToString::to_string).unwrap_or_default()
+    let text = option.get_help().map(ToString::to_string);
+    let text = text.unwrap_or_default();
+    let ends = [". ", " (", ": "].iter().filter_map(|end| text.find(end));
+    text[..ends.min().unwrap_or(text.len())].to_owned()
 }
 
 /// The error for a command name Renium does not know.
 pub(crate) fn unknown(path: &[String]) -> anyhow::Error {
-    let Some((name, parents)) = path.split_last() else {
+    if path.is_empty() {
         return anyhow::anyhow!("Missing command. rbx --help lists commands");
-    };
+    }
     let root = super::commands();
     let mut parent = &*root;
-    for segment in parents {
-        parent = parent.find_subcommand(segment).unwrap_or(parent);
-    }
+    let known = path.iter().take_while(|segment| {
+        let below = parent.find_subcommand(segment);
+        parent = below.unwrap_or(parent);
+        below.is_some()
+    });
+    let (parents, words) = path.split_at(known.count());
+    let name = if parents.is_empty() {
+        words.join(" ")
+    } else {
+        words.first().cloned().unwrap_or_default()
+    };
     let lower = name.to_ascii_lowercase();
     let mut lines = match parents {
         [] => asked(&root, &lower).0,

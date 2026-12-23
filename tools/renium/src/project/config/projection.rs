@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::ffi::OsStr;
@@ -10,25 +11,34 @@ use globset::escape as escape_glob;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::bytecode::edit::{cframe_of_part, cframe_with_part};
+use crate::bytecode::fold_derived_property;
 use crate::editor::paths::infer_source_script;
 use crate::editor::sync::is_lua_source_class;
+use crate::project::sourcemap::path_to_sourcemap_relative;
+use crate::rbx::encode::{normalize_project_typed_value, saved_property};
+use crate::roblox::services::container_class;
 use crate::settings::bytecode::{
     SettingsBytecode, SettingsBytecodeInstance, is_reference_object, reindex_reference_indices,
 };
-use crate::settings::equivalence::{reconciliation_maps_equal, reconciliation_values_map_equal};
+use crate::settings::equivalence::{
+    migrate_legacy_property, reconciliation_maps_equal, reconciliation_values_map_equal,
+};
+use crate::settings::instance::PropertyScope;
 use crate::settings::tree::{editor_child_stems, settings_children_by_parent};
 use crate::system::files::{
     atomic_write_file, canonical_path, create_unique_directory, normalized_child_stem_key,
     path_extension_is, sanitize_name, service_settings_path, sha256_hex, unless_gone,
 };
+use crate::system::text::few;
 
 use super::adapter_format::{
     AdapterFormat, adapter_format, localization_csv_to_json, render_adapter,
     validate_adapter_source,
 };
 use super::model_json::{contains_reference_value, stage_model_json};
-use super::projection_references::canonicalize_projection_references;
+use super::projection_references::{
+    canonicalize_projection_references, complete_outward_references,
+};
 use super::syncback::{
     is_nested_project_path, projection_instance_path_parts, stabilize_reference_indices,
     stabilize_reference_indices_with_paths, write_file_transaction,
@@ -36,17 +46,18 @@ use super::syncback::{
 use super::validation::{validate_nested_project, validate_project};
 use super::{
     AdapterDirection, AdapterSpec, CachedProjection, CompiledProjection, DriftedSource,
-    FilterDirection, FilterRule, FilterScope, LoadedProject, MetadataSidecar, MountOwnership,
-    NESTED_STAGE_STACK, OwnedFilterCandidate, PROJECT_SCHEMA_VERSION, PROJECTION_CACHE,
-    ProjectMount, ProjectNode, ProjectTarget, ProjectionEntry, ProjectionFieldOwner,
+    FilterDirection, FilterRule, FilterScope, LoadedProject, MountOwnership, NESTED_STAGE_STACK,
+    OwnedFilterCandidate, PROJECT_SCHEMA_VERSION, PROJECTION_CACHE, ProjectMount, ProjectNode,
+    ProjectScriptNaming, ProjectTarget, ProjectionEntry, ProjectionFieldOwner,
     ProjectionInputStamp, ProjectionInputs, ProjectionStage, ProjectionTransform,
     ScriptExtensionPolicy, StageRecord, StageRoot, SyncRule, absolute_path, active_target_ordinals,
     cache_script_naming, compile_glob, filter_allows_scope, filter_path_segments, folder_project,
-    keep_stage_document, load_nested_project, maps_folder_projects, nested_project_name,
-    note_stage, parse_jsonc_value, path_segments, path_slash, project_script_naming,
+    keep_stage_document, load_nested_project, mapped_sources, maps_folder_projects,
+    nested_project_name, note_stage, path_segments, path_slash, project_script_naming,
     project_source_to_staged_relative, project_source_to_staged_relatives, project_tree_nodes,
-    projection_path_key, record_projection_identity, recording_stage, remove_cached_script_naming,
-    resolve_project_write_path, share_cached_script_naming, take_stage_document,
+    projection_path_key, read_metadata_sidecar, record_projection_identity, recording_stage,
+    remove_cached_script_naming, resolve_project_write_path, rojo_default_sync_rules,
+    share_cached_script_naming, source_owner_relative_path, take_stage_document,
     validate_instance_target, with_project_target,
 };
 use crate::system::LockRecover;
@@ -202,6 +213,7 @@ pub fn stage_project(loaded: &LoadedProject) -> Result<ProjectionStage> {
         "",
     )?);
     let services = stage_services(loaded, &copy.0, staged_services(loaded)?)?;
+    complete_outward_references(&services, &copy.0, &copy.0)?;
     Ok(ProjectionStage::of_copy(copy, services))
 }
 
@@ -309,7 +321,8 @@ fn stage_service(loaded: &LoadedProject, stage: &Path, service: &str) -> Result<
     })?;
     for (settings, mut document) in std::mem::take(&mut record.documents) {
         record.composed = true;
-        canonicalize_projection_references(&mut document)?;
+        let ((), found) = recording_stage(|| canonicalize_projection_references(&mut document))?;
+        record.outward.extend(found.outward);
         document.write_file(&settings)?;
     }
     Ok(record)
@@ -408,6 +421,11 @@ pub fn stage_project_cached(
             .chain((present.iter()).filter(|name| !kept.services.contains_key(*name)))
             .cloned(),
     );
+    let refers = (kept.services.iter())
+        .filter(|(_, record)| !record.outward.is_disjoint(&stale))
+        .map(|(service, _)| service.clone())
+        .collect::<Vec<_>>();
+    stale.extend(refers);
     if !texts.is_empty() || !stale.is_empty() {
         kept.leave_to_readers(&stale)?;
         let mut writes = Vec::with_capacity(texts.len());
@@ -431,8 +449,9 @@ pub fn stage_project_cached(
             }
         }
         stale.retain(|service| present.contains(service));
-        kept.services
-            .extend(stage_services(loaded, &kept.copy.0, stale)?);
+        let restaged = stage_services(loaded, &kept.copy.0, stale)?;
+        complete_outward_references(&restaged, &kept.copy.0, &kept.copy.0)?;
+        kept.services.extend(restaged);
     }
     kept.inputs = inputs;
     let stage = ProjectionStage {
@@ -900,8 +919,13 @@ fn staged_directory_instance(
     {
         return Ok(("Folder".to_string(), Map::new()));
     }
+    let parent = match target {
+        [service, _] => service.as_str(),
+        _ => "",
+    };
     crate::rbx::model::source_directory_instance(
         &directory,
+        parent,
         &super::cached_script_naming(&directory),
         false,
     )
@@ -1047,7 +1071,7 @@ fn update_stage_instance(
         parent_index = index;
     }
     let target_index = if target.len() == 1 { 0 } else { parent_index };
-    let instance = &mut document.instances[target_index];
+    let instance = &document.instances[target_index];
     if target.len() == 1 && instance.class_name != class_name {
         bail!(
             "Projection cannot change service root '{}' from {} to {}",
@@ -1056,19 +1080,9 @@ fn update_stage_instance(
             class_name
         );
     }
-    instance.properties.extend(properties.clone());
-    // A place file saves neither Position nor Orientation: both are read
-    // from the CFrame, so a node that gives them sets the CFrame.
-    for part in ["Position", "Orientation"] {
-        if properties.contains_key(part)
-            && let Some(cframe) = cframe_of_part(&instance.class_name, part)
-            && let Some(value) = instance.properties.remove(part)
-        {
-            let value = cframe_with_part(instance.properties.get(cframe), part, &value)
-                .with_context(|| format!("Invalid placement of '{}'", target.join(".")))?;
-            instance.properties.insert(cframe.to_string(), value);
-        }
-    }
+    set_stage_properties(&mut document, target_index, properties.clone())
+        .with_context(|| format!("Invalid properties on '{}'", target.join(".")))?;
+    let instance = &mut document.instances[target_index];
     instance.attributes.extend(attributes.clone());
     if let Some(tags) = tags {
         if tags.is_empty() {
@@ -1104,6 +1118,27 @@ fn note_adopted(instances: &[SettingsBytecodeInstance]) {
                 .map(|instance| instance.settings_id.clone()),
         );
     });
+}
+
+/// Gives an instance the properties a project file states. What a place file
+/// never saves goes into the property it is read from: Position into the
+/// CFrame, ClockTime into TimeOfDay.
+pub(super) fn set_stage_properties(
+    document: &mut SettingsBytecode,
+    index: usize,
+    properties: Map<String, Value>,
+) -> Result<()> {
+    for (mut name, mut value) in properties {
+        fold_derived_property(
+            document,
+            index,
+            &mut name,
+            &mut value,
+            PropertyScope::Property,
+        )?;
+        document.instances[index].properties.insert(name, value);
+    }
+    Ok(())
 }
 
 fn ensure_stage_parent<'a>(stage: &Path, target: &'a [String]) -> Result<&'a [String]> {
@@ -2291,39 +2326,226 @@ fn stage_source_directory(
     Ok(())
 }
 
-/// What stands directly in the source root and is not built, as no service
-/// holds it and nothing maps it.
+/// What is not built, as no service holds it and nothing maps it: all that
+/// stands directly in the source root, the folders beside it with the name of
+/// a service and, where the project builds nothing else, the other scripts
+/// beside it once a name among them says where Roblox runs it.
 pub fn sources_without_a_service(loaded: &LoadedProject) -> Result<Vec<String>> {
     let source_root = absolute_path(&loaded.root.join(&loaded.project.source_root));
     let claims = projection_source_owner_paths(loaded);
+    let usual = rojo_default_sync_rules();
     let mut left = Vec::new();
-    if !source_root.is_dir() || claims.iter().any(|claim| source_root.starts_with(claim)) {
-        return Ok(left);
-    }
-    for entry in fs::read_dir(&source_root)? {
-        let path = entry?.path();
-        let hidden = path
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().starts_with('.'));
-        let has_scripts = walkdir::WalkDir::new(&path)
-            .into_iter()
-            .flatten()
-            .any(|entry| {
-                crate::cli::syntax::is_luau_source(entry.path())
-                    && !path_is_ignored(loaded, entry.path()).unwrap_or(false)
-            });
-        if hidden
-            || !has_scripts
-            || path_is_ignored(loaded, &path)?
-            || (path.is_dir() && crate::project::storage::holds_service(&path))
-            || claims.iter().any(|claim| claim.starts_with(&path))
+    let mut builds = !claims.is_empty();
+    for folder in [&source_root, &absolute_path(&loaded.root)] {
+        let beside = left.len();
+        let in_source_root = *folder == source_root;
+        if !folder.is_dir()
+            || claims.iter().any(|claim| folder.starts_with(claim))
+            || !in_source_root && folder.starts_with(&source_root)
         {
             continue;
         }
-        left.push(path_slash(path.strip_prefix(&loaded.root).unwrap_or(&path)));
+        let (mut told, mut services) = (false, false);
+        for entry in fs::read_dir(folder)? {
+            let path = entry?.path();
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let is_service = path.is_dir()
+                && match in_source_root {
+                    true => crate::project::storage::holds_service(&path),
+                    false => crate::rbx::model::is_service_class(&name),
+                };
+            builds |= is_service && in_source_root;
+            if name.starts_with('.')
+                || path_is_ignored(loaded, &path)?
+                || match in_source_root {
+                    true => is_service,
+                    // One with a source folder of its own is a project of its own.
+                    false => {
+                        source_root.starts_with(&path)
+                            || builds && !is_service
+                            || path.join(&loaded.project.source_root).is_dir()
+                    }
+                }
+                || claims.iter().any(|claim| claim.starts_with(&path))
+            {
+                continue;
+            }
+            let has_sources = walkdir::WalkDir::new(&path)
+                .into_iter()
+                .flatten()
+                .any(|entry| {
+                    (crate::cli::syntax::is_luau_source(entry.path())
+                        || in_source_root && usual_rule(&usual, entry.path()).is_some())
+                        && !path_is_ignored(loaded, entry.path()).unwrap_or(false)
+                });
+            if has_sources {
+                told |= in_source_root || is_service || named_place(&path).is_some();
+                services |= is_service;
+                left.push(path_slash(path.strip_prefix(&loaded.root).unwrap_or(&path)));
+            }
+        }
+        if !told {
+            left.truncate(beside);
+        } else if services {
+            let mut position = 0;
+            left.retain(|name| {
+                position += 1;
+                position <= beside || crate::rbx::model::is_service_class(name)
+            });
+        }
+        builds |= !left.is_empty();
     }
     left.sort();
     Ok(left)
+}
+
+const SERVER_SIDE: &str = "ServerScriptService";
+const CLIENT_SIDE: &str = "StarterPlayer.StarterPlayerScripts";
+const BOTH_SIDES: &str = "ReplicatedStorage";
+
+/// Where a file or folder belongs by its name alone.
+fn named_place(path: &Path) -> Option<&'static str> {
+    let name = path.file_name()?.to_str()?;
+    if path.is_dir() {
+        return match name.to_ascii_lowercase().as_str() {
+            "server" => Some(SERVER_SIDE),
+            "client" => Some(CLIENT_SIDE),
+            "shared" | "common" => Some(BOTH_SIDES),
+            _ => None,
+        };
+    }
+    match infer_source_script(name, &ProjectScriptNaming::default())? {
+        ("LocalScript", ..) | (_, _, Some("Client")) => Some(CLIENT_SIDE),
+        ("Script", ..) => Some(SERVER_SIDE),
+        _ => None,
+    }
+}
+
+/// The path of the instance that `source` becomes: the place its name says,
+/// else that of the scripts in it, else where both sides reach it.
+fn usual_target(source: &Path) -> Option<Vec<String>> {
+    let name = source.file_name()?.to_str()?;
+    if source.is_dir() && crate::rbx::model::is_service_class(name) {
+        return Some(vec![name.to_string()]);
+    }
+    if container_class("StarterPlayer", name) != "Folder" {
+        return Some(vec!["StarterPlayer".to_string(), name.to_string()]);
+    }
+    let within = || {
+        let entries = walkdir::WalkDir::new(source).into_iter().flatten();
+        let places = entries.filter_map(|entry| named_place(entry.path()));
+        let places = places.collect::<BTreeSet<_>>();
+        [SERVER_SIDE, CLIENT_SIDE]
+            .into_iter()
+            .find(|place| places.contains(place))
+    };
+    let place = named_place(source).or_else(within).unwrap_or(BOTH_SIDES);
+    let name = match infer_source_script(name, &ProjectScriptNaming::default()) {
+        Some((_, stem, _)) if source.is_file() => stem.unwrap_or_else(|| "init".to_string()),
+        _ if source.is_file() => name.split('.').next()?.to_string(),
+        _ if named_place(source).is_some() => {
+            let (first, rest) = name.split_at_checked(1)?;
+            first.to_ascii_uppercase() + rest
+        }
+        _ => name.to_string(),
+    };
+    Some(place.split('.').map(str::to_string).chain([name]).collect())
+}
+
+/// The part of a project tree that builds each of `sources`, and where in the
+/// place it puts it. A second one of the same name is left out.
+fn usual_tree(root: &Path, sources: &[String]) -> (Map<String, Value>, BTreeMap<String, String>) {
+    let mut tree = Map::new();
+    let mut placed = BTreeMap::new();
+    for source in sources {
+        let Some(target) = usual_target(&root.join(source)) else {
+            continue;
+        };
+        let mut nodes = &mut tree;
+        for name in &target {
+            let node = nodes.entry(name.clone()).or_insert_with(|| json!({}));
+            nodes = node.as_object_mut().expect("a tree node is an object");
+        }
+        if nodes.contains_key("$path") {
+            continue;
+        }
+        nodes.insert("$path".to_string(), json!(source));
+        placed.insert(source.clone(), target.join("."));
+    }
+    (tree, placed)
+}
+
+/// Writes into a new project file where its sources belong and which kinds of
+/// files beside the scripts it builds. Returns what it placed where.
+pub fn map_sources(loaded: &mut LoadedProject) -> Result<BTreeMap<String, String>> {
+    let (tree, placed) = usual_tree(&loaded.root, &sources_without_a_service(loaded)?);
+    loaded.project.tree = serde_json::from_value(Value::Object(tree))?;
+    loaded.project.sync_rules = files_without_a_rule(loaded)?.1;
+    if !placed.is_empty() || !loaded.project.sync_rules.is_empty() {
+        let text = serde_json::to_string_pretty(&serde_json::to_value(&loaded.project)?)? + "\n";
+        atomic_write_file(&loaded.path, text.as_bytes())?;
+    }
+    Ok(placed)
+}
+
+/// The rule among `usual` that would make an instance of the file `path`.
+fn usual_rule<'a>(usual: &'a [SyncRule], path: &Path) -> Option<&'a SyncRule> {
+    let name = path.file_name()?.to_str()?.to_ascii_lowercase();
+    usual
+        .iter()
+        .rfind(|rule| (rule.suffix.as_deref()).is_some_and(|suffix| name.ends_with(suffix)))
+        .filter(|rule| rule.middleware != "nested-project" && !is_metadata_sidecar(path))
+}
+
+/// The data and model files that stand among the project's scripts and match
+/// none of its sync rules, and the rules they lack.
+fn files_without_a_rule(loaded: &LoadedProject) -> Result<(Vec<String>, Vec<SyncRule>)> {
+    let usual = rojo_default_sync_rules();
+    let source_root = absolute_path(&loaded.root.join(&loaded.project.source_root));
+    let source_root_mapped = projection_source_owner_paths(loaded).contains(&source_root);
+    let nested = maps_folder_projects(loaded)?;
+    let mut left = Vec::new();
+    let mut lacking = BTreeSet::new();
+    for source in mapped_sources(loaded) {
+        let holds_services = source == source_root && !source_root_mapped;
+        let mut unclaimed = unclaimed_entries(loaded, &source, true);
+        let entries = walkdir::WalkDir::new(&source)
+            .into_iter()
+            .filter_entry(|entry| {
+                let path = entry.path();
+                let wanted = match entry.file_type().is_dir() {
+                    true => {
+                        !(entry.file_name().to_string_lossy().starts_with('.')
+                            || nested && path.join("default.project.json").is_file())
+                    }
+                    false => usual_rule(&usual, path).is_some(),
+                };
+                let in_no_service = holds_services
+                    && entry.depth() == 1
+                    && !crate::project::storage::holds_service(path);
+                entry.depth() == 0 || wanted && !in_no_service && unclaimed(entry)
+            });
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !entry.file_type().is_file() || path_is_ignored(loaded, path)? {
+                continue;
+            }
+            let relative = source_owner_relative_path(loaded, path).unwrap_or_default();
+            let mut ruled = false;
+            for rule in &loaded.project.sync_rules {
+                ruled |= sync_rule_matches(rule, &relative)?;
+            }
+            if let Some(rule) = usual_rule(&usual, path).filter(|_| !ruled) {
+                let path = path_slash(path.strip_prefix(&loaded.root).unwrap_or(path));
+                left.push(path);
+                lacking.insert(rule.pattern.clone());
+            }
+        }
+    }
+    left.sort();
+    let mut rules = usual;
+    rules.retain(|rule| lacking.contains(&rule.pattern));
+    Ok((left, rules))
 }
 
 /// Says which sources are not built and how to place them.
@@ -2331,46 +2553,56 @@ pub fn unbuilt_sources_note(
     loaded: &LoadedProject,
     stage: &ProjectionStage,
 ) -> Result<Option<String>> {
-    let orphans = stage
-        .orphans()
-        .map(|path| path_slash(path.strip_prefix(&loaded.root).unwrap_or(path)))
-        .collect::<Vec<_>>();
-    let orphans = (!orphans.is_empty()).then(|| {
+    let notes = [
+        orphans_note(loaded, stage),
+        folders_note(loaded)?,
+        files_note(loaded)?,
+    ];
+    let notes = notes.into_iter().flatten().collect::<Vec<_>>();
+    Ok((!notes.is_empty()).then(|| notes.join("\n")))
+}
+
+fn orphans_note(loaded: &LoadedProject, stage: &ProjectionStage) -> Option<String> {
+    let orphans = stage.orphans().map(|path| named_in_project(loaded, path));
+    let orphans = orphans.collect::<Vec<_>>();
+    (!orphans.is_empty()).then(|| {
         format!(
             "No instance has the name of {}; add it beside the file, or set $className in the file to create one.",
-            orphans.join(", ")
+            few(&orphans)
         )
-    });
+    })
+}
+
+fn files_note(loaded: &LoadedProject) -> Result<Option<String>> {
+    let (files, rules) = files_without_a_rule(loaded)?;
+    if files.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "Not built, as no sync rule says what they become: {}. Add \"syncRules\": {} to {}, with \"use\": \"ignore\" for files that belong in no place",
+        few(&files),
+        serde_json::to_string(&rules)?,
+        file_name(&loaded.path),
+    )))
+}
+
+fn folders_note(loaded: &LoadedProject) -> Result<Option<String>> {
     let left = sources_without_a_service(loaded)?;
-    let Some(first) = left
-        .iter()
-        .find(|path| loaded.root.join(path).is_dir())
-        .or(left.first())
-    else {
-        return Ok(orphans);
-    };
-    let name = Path::new(first)
-        .file_name()
-        .map(|name| name.to_string_lossy())
-        .unwrap_or_default();
-    let name = name.split('.').next().unwrap_or_default();
-    let unplaced = format!(
-        "Not built, as no service holds them: {}. Move them into a service folder such as {}/ServerScriptService, or map each in the tree of {}: \"tree\": {{ \"ServerScriptService\": {{ \"{name}\": {{ \"$path\": \"{first}\" }} }} }}",
+    if left.is_empty() {
+        return Ok(None);
+    }
+    let (tree, _) = usual_tree(&loaded.root, &left);
+    Ok(Some(format!(
+        "Not built, as no service holds them: {}. Move them into a service folder such as {}/ServerScriptService, or map them in {}: \"tree\": {}",
         left.join(", "),
         path_slash(&loaded.project.source_root),
-        loaded
-            .path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy(),
-    );
-    Ok(Some(
-        orphans
-            .into_iter()
-            .chain([unplaced])
-            .collect::<Vec<_>>()
-            .join(" "),
-    ))
+        file_name(&loaded.path),
+        Value::Object(tree),
+    )))
+}
+
+fn file_name(path: &Path) -> Cow<'_, str> {
+    path.file_name().unwrap_or_default().to_string_lossy()
 }
 
 /// The error of a build that finds no service.
@@ -2395,6 +2627,9 @@ fn unclaimed_entries(
         .map(|path| projection_path_key(&path))
         .collect::<Vec<_>>();
     move |entry| {
+        if claimed_sources.is_empty() {
+            return true;
+        }
         let entry_key = projection_path_key(entry.path());
         !claimed_sources
             .iter()
@@ -2573,10 +2808,7 @@ fn apply_metadata_sidecar(
     source: &Path,
     staged_path: &Path,
 ) -> Result<()> {
-    let text =
-        fs::read_to_string(source).with_context(|| format!("{} is not UTF-8", source.display()))?;
-    let metadata: MetadataSidecar = serde_json::from_value(parse_jsonc_value(&text)?)
-        .with_context(|| format!("Invalid metadata sidecar {}", source.display()))?;
+    let metadata = read_metadata_sidecar(source)?;
     if metadata.schema_version.is_some_and(|version| version != 1) {
         bail!(
             "{} uses unsupported metadata schema version {}",
@@ -2590,8 +2822,10 @@ fn apply_metadata_sidecar(
         bail!("{} doesn't identify a Studio instance", source.display());
     }
     let existing_class = stage_target_class(stage, &target)?;
-    let class_name = metadata.class_name.as_deref();
-    let Some(class_name) = class_name.or(existing_class.as_deref()) else {
+    let class_name = (metadata.class_name.as_deref())
+        .or(existing_class.as_deref())
+        .or(super::engine_container_class(&target.join(".")));
+    let Some(class_name) = class_name else {
         note_stage(|record| record.orphans.push(source.to_path_buf()));
         return Ok(());
     };
@@ -2665,13 +2899,10 @@ pub(super) fn metadata_sidecar_target(
 fn metadata_sidecar_ignore_unknown_targets(loaded: &LoadedProject) -> Result<Vec<Vec<String>>> {
     let mut targets = BTreeSet::new();
     for source in metadata_sidecar_files(loaded)? {
-        let Some(text) = unless_gone(fs::read_to_string(&source))
-            .with_context(|| format!("{} is not UTF-8", source.display()))?
-        else {
-            continue;
+        let metadata = match read_metadata_sidecar(&source) {
+            Err(_) if !source.exists() => continue,
+            metadata => metadata?,
         };
-        let metadata: MetadataSidecar = serde_json::from_value(parse_jsonc_value(&text)?)
-            .with_context(|| format!("Invalid metadata sidecar {}", source.display()))?;
         if metadata.ignore_unknown_instances != Some(true) {
             continue;
         }
@@ -2904,11 +3135,7 @@ pub(super) fn projection_field_owners(
             prefixed.extend(target.iter().cloned());
             owners.push(ProjectionFieldOwner {
                 target: prefixed,
-                source: format!(
-                    "{} tree '{}'",
-                    named_in_project(loaded, &loaded.path),
-                    target.join(".")
-                ),
+                source: named_in_project(loaded, &loaded.path),
                 sidecar: None,
                 class_name: node.class_name.is_some(),
                 settings_id: node.id.is_some(),
@@ -3001,12 +3228,12 @@ pub fn project_structural_store(loaded: &LoadedProject, target: &[String]) -> Re
     let settings = project_structural_store_path(loaded, target)?;
     if !settings.is_file() {
         bail!(
-            "Projected path '{}' is owned by '{}' but it has no Renium settings store",
+            "{} is in {}, which has no instances in the project files yet: rename or move its file there, or `rbx pl` pulls them from Studio",
             target.join("."),
-            settings
-                .parent()
-                .map_or(settings.as_path(), |parent| parent)
-                .display()
+            path_to_sourcemap_relative(
+                &loaded.root,
+                &crate::project::storage::source_directory(&settings)
+            )
         );
     }
     Ok(settings)
@@ -3084,7 +3311,7 @@ fn owned_fields_hold(
             )
         } else {
             anyhow::anyhow!(
-                "Studio removed config-owned instance '{}'; edit {} instead",
+                "The place has no '{}', which {} declares; change that file, or add the instance in the place",
                 owner.target.join("."),
                 owner.source
             )
@@ -3162,6 +3389,8 @@ pub(super) fn normalize_property_map(
     class_name: Option<&str>,
     values: &Map<String, Value>,
 ) -> Result<Map<String, Value>> {
+    let database =
+        rbx_reflection_database::get().context("Roblox reflection database is unavailable")?;
     let mut normalized = Map::new();
     for (name, value) in values {
         if class_name.is_some()
@@ -3171,16 +3400,24 @@ pub(super) fn normalize_property_map(
             normalized.insert("Enabled".to_string(), Value::Bool(!disabled));
             continue;
         }
-        let value = if contains_reference_value(value) {
+        if contains_reference_value(value) {
             if class_name.is_none() {
                 bail!("Attributes cannot contain instance references");
             }
-            value.clone()
-        } else {
-            crate::rbx::encode::normalize_project_typed_value(class_name, Some(name), value)
-                .with_context(|| format!("Invalid value for '{name}'"))?
-        };
-        normalized.insert(name.clone(), value);
+            normalized.insert(name.clone(), value.clone());
+            continue;
+        }
+        let invalid = || format!("Invalid value for '{name}'");
+        let (saved, value) = match class_name {
+            Some(class_name) => saved_property(class_name, name, value.clone()),
+            None => Ok((name.clone(), value.clone())),
+        }
+        .with_context(invalid)?;
+        let value = normalize_project_typed_value(class_name, Some(&saved), &value);
+        normalized.insert(saved.clone(), value.with_context(invalid)?);
+        if let Some(class_name) = class_name {
+            migrate_legacy_property(database, class_name, &saved, &mut normalized);
+        }
     }
     Ok(normalized)
 }

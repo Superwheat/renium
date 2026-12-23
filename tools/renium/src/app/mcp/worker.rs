@@ -76,7 +76,7 @@ impl Worker {
             .arg("mcp-worker")
             .current_dir(base)
             .env("RENIUM_AGENT_CLI", "1")
-            .env("RENIUM_VIA_MCP", "1")
+            .env("RENIUM_VIA_MCP", std::process::id().to_string())
             .env(WORKER_TOKEN_ENV, &token)
             .env("RENIUM_MCP_VERSION_FRAME", "1")
             .stdin(Stdio::piped())

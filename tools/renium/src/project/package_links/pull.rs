@@ -225,10 +225,8 @@ fn capture_outside_references(src_root: &Path, services: &[String]) -> Result<Ou
             let ids = referenced_settings_ids(&document);
             (service, ids)
         };
-        if service
-            .as_ref()
-            .is_some_and(|name| !services.contains(name))
-        {
+        let above = crate::project::storage::names_above(&path);
+        if (above.first().or(service.as_ref())).is_some_and(|name| !services.contains(name)) {
             inputs.push((path, Some(sha256_hex(&bytes))));
             ids.extend(file_ids);
         }

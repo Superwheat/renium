@@ -19,7 +19,7 @@ local sync, protected = luau.load(policy .. upsert .. "\nreturn syncDesiredEntry
 		liveInstance = function(instance) return instance end,
 		resolveEntryInstance = function() return resolved end,
 		resolveEntryParent = function() return workspace end,
-		Instance = { new = function(class) return { ClassName = class } end },
+		BridgeInstanceSwap = { create = function(class) return { ClassName = class } end },
 		setParentForSync = function(instance, parent) instance.Parent = parent end,
 		syncEntryPlacement = function() placements += 1 end,
 		rememberEntryResolution = function(_, _, instance) remembered = instance end,

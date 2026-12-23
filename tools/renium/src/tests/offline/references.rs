@@ -25,23 +25,21 @@ fn stored_reference(fx: &Fixture, service: &str, holder: &str) -> Value {
 }
 
 #[test]
-fn a_partial_place_build_refuses_a_reference_into_a_service_it_leaves_out() {
+fn a_partial_place_build_names_a_reference_into_a_service_it_leaves_out() {
     let fx = outside_reference_fixture("partial-build");
-    set_reference(&fx, "Workspace", "Target", &UTIL.join("."));
+    let store = fx.store_arg("Workspace");
+    fx.text(&["ba", "-f", &store, "-n", "Target", "-c", "ObjectValue"])
+        .ok();
+    set_reference(&fx, "Workspace", "Target[2]", &UTIL.join("."));
     // Workspace.Clash has Util's id and is the only instance with it in a
     // build of Workspace alone.
+    let place = fx.path("partial.rbxl");
+    let build = ["bep", "-r", &fx.path(""), "-s", "Workspace", "-o", &place];
     assert_eq!(
-        fx.text(&[
-            "bep",
-            "-r",
-            &fx.path(""),
-            "-s",
-            "Workspace",
-            "-o",
-            &fx.path("partial.rbxl"),
-        ])
-        .err(),
-        "Workspace.Target (ObjectValue) property Value refers to ServerScriptService.Tools.Util, which is not among the exported instances"
+        fx.text(&build).ok()["warning"],
+        json!(
+            "Left empty, as the file does not hold what they refer to: Workspace.Target[2].Value (to ServerScriptService.Tools.Util)"
+        )
     );
 }
 
@@ -212,4 +210,58 @@ fn a_batch_checks_the_unresolved_references_its_copies_carry() {
             json!(["Workspace", "Lobby", "Border"])
         );
     }
+    // A name starts at the instance that gets the reference, so each match
+    // takes its own part, and a target Roblox would drop is refused.
+    let set = |given: &str, query: &str| {
+        let args = ["bs", "-f", &store, "-p", given, "--where", query];
+        fx.text(&args)
+    };
+    set("PrimaryPart=nil", "is:Model").ok();
+    set("PrimaryPart=Pole", "is:Model").ok();
+    set("Part1=Pole", "is:WeldConstraint").ok();
+    for lamp in ["Lamp", "Lamp2"] {
+        for (path, name) in [("", "PrimaryPart"), (".Weld", "Part1")] {
+            let read = ["bg", "-f", &store, &format!("{lamp}{path}"), name];
+            let segments = &fx.both(&read)["pathSegments"];
+            assert_eq!(*segments, json!(["Workspace", lamp, "Pole"]));
+        }
+    }
+    for (given, query, refusal) in [
+        (
+            "PrimaryPart=Workspace.Lobby",
+            "is:Model",
+            "Workspace.Lamp and 1 more: PrimaryPart takes a part inside the Model, and Workspace.Lobby is a Folder; for example `-p 'PrimaryPart=Pole'`",
+        ),
+        (
+            "PrimaryPart=Workspace.Lobby.Door",
+            "is:Model Lamp2",
+            "PrimaryPart takes a part inside the Model, and Workspace.Lobby.Door is outside it; for example `-p 'PrimaryPart=Pole'`",
+        ),
+        (
+            "PrimaryPart=Door",
+            "is:Model Lamp2",
+            "PrimaryPart takes a part inside the Model, and it holds no Door; for example `-p 'PrimaryPart=Pole'`",
+        ),
+        (
+            "Part0=Lamp2",
+            "is:WeldConstraint",
+            "Workspace.Lamp.Weld: Part0 takes a BasePart, and Workspace.Lamp2 is a Model; for example `-p 'Part0=Workspace.Lamp.Pole'`\nWorkspace.Lamp2.Weld: Part0 takes a BasePart, and Workspace.Lamp2 is a Model; for example `-p 'Part0=Workspace.Lamp2.Pole'`",
+        ),
+    ] {
+        assert_eq!(set(given, query).err(), refusal);
+    }
+    for lamp in ["Lamp", "Lamp2"] {
+        fx.text(&["ba", "-f", &store, lamp, "-n", "Pole", "-c", "Part"])
+            .ok();
+    }
+    assert_eq!(
+        set("PrimaryPart=Pole", "is:Model").err(),
+        "Workspace.Lamp and 1 more: Pole names 2 instances: Pole[1], Pole[2]. Give one of these paths"
+    );
+    set("PrimaryPart=Pole[2]", "is:Model").ok();
+    let refused = r##"[{"parent":"Workspace","name":"Rack","class":"Model","ref":"rack","props":{"PrimaryPart":"Pole"}}]"##;
+    assert_eq!(
+        run_batch(&fx, refused).unwrap_err(),
+        "Batch op 0 (add #rack): PrimaryPart takes a part inside the Model, and it holds no Pole and no other part"
+    );
 }
