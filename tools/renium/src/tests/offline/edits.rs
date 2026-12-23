@@ -214,31 +214,36 @@ fn structure_edits_take_the_files_as_other_tools_left_them() {
             twice,
         ),
     ] {
-        let fx = Fixture::new("files-of-others");
-        fs::create_dir_all(fx.path(&format!("{shared}/Kit"))).unwrap();
-        for file in kept {
-            fs::write(fx.path(&format!("{shared}/{file}")), "return 1\n").unwrap();
-        }
-        // Renamed to Setup.luau by hand.
-        fs::remove_file(fx.path(&format!("{shared}/Config.luau"))).unwrap();
-        let error = match edit.as_slice() {
-            [batch] => run_batch(&fx, batch).err(),
-            edit => {
-                let root = fx.path("");
-                let edit = (edit.iter().map(String::as_str)).chain(["-r", &root]);
-                fx.text(&edit.collect::<Vec<_>>()).error
+        for has_store in [true, false] {
+            let fx = Fixture::new("files-of-others");
+            fs::create_dir_all(fx.path(&format!("{shared}/Kit"))).unwrap();
+            for file in kept {
+                fs::write(fx.path(&format!("{shared}/{file}")), "return 1\n").unwrap();
             }
-        };
-        let gone = edit.iter().any(|argument| argument == "Shared.Config");
-        assert_eq!(error.is_some(), gone, "{edit:?}: {error:?}");
-        assert_eq!(source_tree(&fx), files, "{edit:?}");
-        let scripts = files.iter().filter(|file| !file.ends_with(".txt")).count();
-        if !gone {
-            let stored = ["ReplicatedStorage", "ServerScriptService"]
-                .map(|service| fx.read_store(service).instances)
-                .concat();
-            let stored = stored.iter().filter(|one| one.class_name == "ModuleScript");
-            assert_eq!(stored.count(), scripts, "{edit:?}");
+            // Renamed to Setup.luau by hand.
+            fs::remove_file(fx.path(&format!("{shared}/Config.luau"))).unwrap();
+            if !has_store {
+                fs::remove_file(fx.store("ReplicatedStorage")).unwrap();
+            }
+            let error = match edit.as_slice() {
+                [batch] => run_batch(&fx, batch).err(),
+                edit => {
+                    let root = fx.path("");
+                    let edit = (edit.iter().map(String::as_str)).chain(["-r", &root]);
+                    fx.text(&edit.collect::<Vec<_>>()).error
+                }
+            };
+            let gone = edit.iter().any(|argument| argument == "Shared.Config");
+            assert_eq!(error.is_some(), gone, "{edit:?}, {has_store}: {error:?}");
+            assert_eq!(source_tree(&fx), files, "{edit:?}, {has_store}");
+            let scripts = files.iter().filter(|file| !file.ends_with(".txt")).count();
+            if !gone {
+                let services = ["ReplicatedStorage", "ServerScriptService"].into_iter();
+                let services = services.filter(|service| fx.store(service).exists());
+                let stored = services.flat_map(|service| fx.read_store(service).instances);
+                let stored = stored.filter(|one| one.class_name == "ModuleScript");
+                assert_eq!(stored.count(), scripts, "{edit:?}, {has_store}");
+            }
         }
     }
 }
@@ -387,56 +392,79 @@ fn add_batch_rejects_bad_items_without_writing_any_store() {
     let fx = Fixture::new("add-batch-errors");
     let before = fs::read(fx.store("Workspace")).unwrap();
     let err = |ops: &str| run_batch(&fx, ops).unwrap_err();
-    assert!(err(r##"[{"parent":"Workspace","name":"A","class":"Folder","ref":"a"},{"parent":"#b","name":"B","class":"Folder"}]"##).ends_with("Batch op 1 (add): parent #b does not name an earlier op"));
-    assert!(err(r##"[{"parent":"Workspace","name":"A","class":"Folder","ref":"a"},{"parent":"Workspace","name":"B","class":"Folder","ref":"a"}]"##).ends_with("Batch op 1 (add #a): ref #a is already used by an earlier op"));
-    assert!(
-        err(r##"[{"parent":"Workspace","name":"A","class":"Folder","ref":"#a"}]"##)
-            .ends_with("ref must be a non-empty name without a leading #")
-    );
-    assert!(err(r##"[{"parent":"Workspace","name":"A","class":"Folder","ref":"a"},{"parent":"#a","service":"ReplicatedStorage","name":"B","class":"Folder"}]"##).ends_with("Batch op 1 (add): parent #a lives in Workspace, not ReplicatedStorage"));
-    assert!(
-        err(r#"[{"parent":"editor:1","name":"A","class":"Folder"}]"#).ends_with(
-            "parent editor:1 is a settings id; add \"service\" to say which store it is in"
-        )
-    );
-    assert!(
-        err(r#"[{"parent":"Workspace.Nope","name":"A","class":"Folder"}]"#)
-            .contains("Batch op 0 (add): Workspace.Nope is not in Workspace")
-    );
-    assert!(
-        err(r#"[{"parent":"Workspace.Lobby.Border","name":"A","class":"Folder"}]"#)
-            .contains("Workspace.Lobby.Border names 2 instances: Workspace.Lobby.Border[1], Workspace.Lobby.Border[2]")
-    );
-    assert!(
-        err(r#"[{"parent":"Workspace","name":"A","class":"Folder","source":"x"}]"#)
-            .ends_with("source is only accepted for Script, LocalScript and ModuleScript")
-    );
-    assert!(err(r#"[{"parent":"Workspace","name":"A","class":"ModuleScript","source":"x","props":{"Source":"y"}}]"#).ends_with("give one of source, sourceFile or props.Source"));
-    assert!(
-        err(r#"[{"parent":"Workspace","name":"A","class":"Folder","bogus":1}]"#)
-            .contains("unknown field `bogus`")
-    );
-    assert!(
-        err(r#"[{"parent":"Workspace","name":"A","class":"Part","props":{"Nope":1}}]"#).ends_with(
-            "Property \"Nope\" does not exist on Part, nearest: Name; an attribute is written @Nope"
-        )
-    );
-    assert!(
-        err(r#"[{"parent":"Workspace","name":"A","class":"textlabel"}]"#).contains("TextLabel")
-    );
-    assert!(
-        err(r#"[{"parent":"Workspace","name":"A","class":"Model","props":{"Scale":2}}]"#)
-            .contains(":ScaleTo(2)")
-    );
-    assert!(
-        err(r#"[{"parent":"Workspace","name":"A","class":"PackageLink"}]"#)
-            .ends_with("PackageLink instances can only be created by Roblox package workflows")
-    );
-    assert_eq!(err(r#"{"ops":[]}"#), "Batch input has no ops");
-    assert_eq!(err("[]"), "Batch input has no ops");
-    assert!(err("{bad").starts_with("Invalid batch input"));
-    assert!(err("nope").starts_with("Failed to read nope"));
-    assert!(err(r#"[{"parent":"","name":"A","class":"Folder"}]"#).contains("names no service"));
+    for (ops, said) in [
+        (
+            r##"[{"parent":"Workspace","name":"A","class":"Folder","ref":"a"},{"parent":"#b","name":"B","class":"Folder"}]"##,
+            "Batch op 1 (add): parent #b does not name an earlier op",
+        ),
+        (
+            r##"[{"parent":"Workspace","name":"A","class":"Folder","ref":"a"},{"parent":"Workspace","name":"B","class":"Folder","ref":"a"}]"##,
+            "Batch op 1 (add #a): ref #a is already used by an earlier op",
+        ),
+        (
+            r##"[{"parent":"Workspace","name":"A","class":"Folder","ref":"#a"}]"##,
+            "ref must be a non-empty name without a leading #",
+        ),
+        (
+            r##"[{"parent":"Workspace","name":"A","class":"Folder","ref":"a"},{"parent":"#a","service":"ReplicatedStorage","name":"B","class":"Folder"}]"##,
+            "Batch op 1 (add): parent #a lives in Workspace, not ReplicatedStorage",
+        ),
+        (
+            r##"[{"op":"clone","path":"Workspace.Lobby","name":"Hall","ref":"hall"},{"op":"set","path":"#hall.Dor","props":{"Locked":true}}]"##,
+            "Workspace.Hall has no Dor; the closest is Workspace.Hall.Door",
+        ),
+        (
+            r#"[{"parent":"editor:1","name":"A","class":"Folder"}]"#,
+            "parent editor:1 is a settings id; add \"service\" to say which store it is in",
+        ),
+        (
+            r#"[{"parent":"Workspace.Nope","name":"A","class":"Folder"}]"#,
+            "Batch op 0 (add): Workspace.Nope is not in Workspace",
+        ),
+        (
+            r#"[{"parent":"Workspace.Lobby.Border","name":"A","class":"Folder"}]"#,
+            "Workspace.Lobby.Border names 2 instances: Workspace.Lobby.Border[1], Workspace.Lobby.Border[2]",
+        ),
+        (
+            r#"[{"parent":"Workspace","name":"A","class":"Folder","source":"x"}]"#,
+            "source is only accepted for Script, LocalScript and ModuleScript",
+        ),
+        (
+            r#"[{"parent":"Workspace","name":"A","class":"ModuleScript","source":"x","props":{"Source":"y"}}]"#,
+            "give one of source, sourceFile or props.Source",
+        ),
+        (
+            r#"[{"parent":"Workspace","name":"A","class":"Folder","bogus":1}]"#,
+            "unknown field `bogus`; for example `{\"op\":\"add\",\"parent\":",
+        ),
+        (
+            r#"[{"parent":"Workspace","name":"A","class":"Part","props":{"Nope":1}}]"#,
+            "Property \"Nope\" does not exist on Part, nearest: Name; an attribute is written @Nope",
+        ),
+        (
+            r#"[{"parent":"Workspace","name":"A","class":"textlabel"}]"#,
+            "TextLabel",
+        ),
+        (
+            r#"[{"parent":"Workspace","name":"A","class":"Model","props":{"Scale":2}}]"#,
+            ":ScaleTo(2)",
+        ),
+        (
+            r#"[{"parent":"Workspace","name":"A","class":"PackageLink"}]"#,
+            "PackageLink instances can only be created by Roblox package workflows",
+        ),
+        (r#"{"ops":[]}"#, "Batch input has no ops"),
+        ("[]", "Batch input has no ops"),
+        ("{bad", "Invalid batch input"),
+        ("nope", "Failed to read nope"),
+        (
+            r#"[{"parent":"","name":"A","class":"Folder"}]"#,
+            "names no service",
+        ),
+    ] {
+        let refused = err(ops);
+        assert!(refused.contains(said), "{refused}");
+    }
     let conflict = fx.service_dir("Workspace").join("Conflict.luau");
     fs::write(&conflict, "return 'old'\n").unwrap();
     let refused = run_batch(
@@ -466,7 +494,7 @@ fn add_batch_rejects_bad_items_without_writing_any_store() {
             {"op":"set","path":"Workspace.Lobby.Door","props":{"Transparency":1}},
             {"parent":"Workspace","name":"Hit","class":"Sound","props":{"SoundId":903}}
         ]"##),
-        "Batch op 0 (add #a): Workspace.Nope is not in Workspace. `rbx pl -s Workspace` pulls what only Studio has\n\
+        "Batch op 0 (add #a): Workspace.Nope is not in Workspace. `rbx pl -s Workspace` pulls what only Studio has, and `rbx ba Workspace -n Nope -c Folder` makes a folder of that name\n\
          Batch op 3 (set) and 1 more: Property \"Nope\" does not exist on Part, nearest: Name; an attribute is written @Nope\n\
          Batch op 3 (set): Position needs a Vector3, got \"up\"; for example `-p 'Position=[1,2,3]'`\n\
          Batch op 4: unknown op \"paint\"; use add, upsert, set, clone, rename, move or remove\n\
@@ -681,6 +709,11 @@ fn a_store_its_service_and_a_removed_script_name_the_command_to_undo() {
         undo(&fx, &["--sync", "latest"]).ok();
         assert!(before == project_files(&fx));
     }
+    let instance = undo(&fx, &["--path", "Workspace.Target"]).err();
+    assert!(
+        instance.contains("`rbx rev --service Workspace`"),
+        "{instance}"
+    );
     let before = project_files(&fx);
     fx.text(&["br", "-f", &store, "Spawner"]).ok();
     let removal = newest_entry(&fx);
@@ -725,7 +758,7 @@ fn batch_sets_clones_renames_moves_and_removes_in_order() {
             "ok": true,
             "ops": [
                 {"id": "editor:9", "op": "add", "path": "Workspace.Props", "ref": "props"},
-                {"attrs": ["Owner", "Reviewed"], "op": "set", "path": "Workspace.Lobby.FrontDoor", "props": ["CFrame", "Tags", "Transparency"]},
+                {"attrs": ["Owner", "Reviewed"], "op": "set", "path": "Workspace.Lobby.FrontDoor", "props": ["Position", "Tags", "Transparency"]},
                 {"op": "set", "path": "Workspace", "props": ["Gravity"]},
                 {"from": "Workspace.Lobby.Door", "id": "editor:a", "op": "clone", "path": "Workspace.Props.Gate", "props": ["Anchored"], "ref": "gate"},
                 {"from": "Workspace.Lobby.Door", "op": "rename", "path": "Workspace.Lobby.FrontDoor"},
@@ -3135,7 +3168,8 @@ fn required_modules(tag: &str) -> Fixture {
     let util = settings_instance("util", "Util", "ModuleScript", Some(1));
     shared.instances.push(util);
     fx.write_store("ReplicatedStorage", &shared);
-    fx.write_source("ReplicatedStorage", 2, CONFIG_SOURCE);
+    let gone_before = "require(game.ServerStorage.Gone)\nreturn {}\n";
+    fx.write_source("ReplicatedStorage", 2, gone_before);
     fx.write_source("ReplicatedStorage", 4, "return {}\n");
     let requires = "local Shared = game.ReplicatedStorage.Shared\nrequire(Shared.Config)\npcall(require, Shared.Config)\nrequire(Shared[name])\nrequire(Shared.Util)\n";
     fx.write_source(service, 1, requires);
@@ -3220,7 +3254,7 @@ fn an_edit_takes_a_script_by_its_file_or_name_and_tells_what_it_does_to_requires
             Vec::from_iter((ambiguous > 0).then_some(ambiguous)),
             "{line}"
         );
-        let same_name = "ReplicatedStorage.Shared has 2 children named Util now, and a path finds only the first";
+        let same_name = "ReplicatedStorage.Shared has 2 children named Util now, and scripts find only the first";
         let told = (ambiguous > 0).then(|| json!([same_name]));
         assert_eq!(answer.get("sameName"), told.as_ref(), "{line}");
     }

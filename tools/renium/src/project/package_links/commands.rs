@@ -11,6 +11,7 @@ use crate::bytecode::edit::{
     path_at, plan_editor_source_file_removals, prune_empty_source_dirs, prune_removed_source_dirs,
     strict_ref_old_index,
 };
+use crate::bytecode::target::check_service;
 use crate::bytecode::{
     acquire_settings_file_lock, acquire_settings_file_locks, apply_file_mutations,
     apply_file_mutations_with_permissions, parse_path_and_ordinals,
@@ -451,10 +452,9 @@ fn relink_command(project_root: &Path, target: &ResolvedLinkTarget) -> String {
         format!(" --ords '{}'", json!(target.target_ordinals))
     };
     format!(
-        "{} lka --id {} --service {} --path {path}{ordinals}",
+        "{} lka --id {} --path {path}{ordinals}",
         rbx_for(project_root),
-        target.link_id,
-        target.service
+        target.link_id
     )
 }
 
@@ -474,11 +474,19 @@ fn forget_target(lock: &mut LinkLock, target: &LinkTargetRef) {
 }
 
 pub(super) fn parse_link_target(
-    service: &str,
+    service: Option<&str>,
     path: &str,
     ordinals: &str,
 ) -> Result<LinkTargetRef> {
     let (path, ords) = parse_path_and_ordinals(path, ordinals)?;
+    let service = match service {
+        Some(service) => service,
+        None => {
+            let first = path.first().context("The link target path is empty")?;
+            check_service(first)?;
+            first
+        }
+    };
     let target = LinkTargetRef {
         service: service.to_string(),
         path,
@@ -1365,7 +1373,11 @@ fn load_place_or_experience(
     if experience {
         return Ok(None);
     }
-    no_place_chosen(load_link_project(args, manifest).map(Some))
+    let found = load_link_project(args, manifest).map(Some);
+    match shared::shares_links(&args.project_root)? {
+        true => no_place_chosen(found),
+        false => found,
+    }
 }
 
 pub(crate) fn link_apply(mut args: LinkApplyArgs) -> Result<()> {
@@ -1863,20 +1875,19 @@ pub(crate) fn link_break(mut args: LinkBreakArgs) -> Result<()> {
             .find(|link| &link.id == link_id)
             .ok_or_else(|| no_such_link(&manifest, link_id))?;
         to_break.extend(link.targets.iter().cloned());
-    } else if let (Some(service), Some(path_json)) = (&args.service, &args.path_segments_json) {
-        let target = parse_link_target(service, path_json, &args.path_ordinals_json)?;
+    } else if let Some(path) = &args.path_segments_json {
+        let target = parse_link_target(args.service.as_deref(), path, &args.path_ordinals_json)?;
         validate_link_target_ref(&target)?;
         if !known_target_keys.contains(&link_target_ref_key(&target)) {
             bail!(
-                "{}.{} is not a renium-link target; nothing to break.",
-                target.service,
-                target.path.last().map_or("", String::as_str)
+                "{} is not a renium-link target; nothing to break.",
+                target_path(&target.service, &link_target_segments(&target))
             );
         }
         to_break.push(target);
     } else {
         bail!(
-            "Specify --link <id> to break a whole link, or --service and --path to break one target."
+            "Say which: --link ID for every target of a link, or --path SERVICE.PATH for one target"
         );
     }
 
@@ -2454,7 +2465,7 @@ pub(crate) fn link_add(mut args: LinkAddArgs) -> Result<()> {
         load_link_project(&mut args.project, &args.manifest)?;
 
     let target = parse_link_target(
-        &args.target.service,
+        args.target.service.as_deref(),
         &args.target.path_segments_json,
         &args.target.path_ordinals_json,
     )?;
@@ -2584,12 +2595,12 @@ pub(crate) fn link_move_target(mut args: LinkMoveTargetArgs) -> Result<()> {
         load_link_project(&mut args.project, &args.manifest)?;
 
     let old_target = parse_link_target(
-        &args.old_service,
+        args.old_service.as_deref(),
         &args.old_path_segments_json,
         &args.old_path_ordinals_json,
     )?;
     let new_target = parse_link_target(
-        &args.new_service,
+        args.new_service.as_deref(),
         &args.new_path_segments_json,
         &args.new_path_ordinals_json,
     )?;
@@ -2893,10 +2904,11 @@ pub(crate) fn link_pack(mut args: LinkPackArgs) -> Result<()> {
         load_link_project(&mut args.project, &args.manifest)?;
 
     let target = parse_link_target(
-        &args.target.service,
+        args.target.service.as_deref(),
         &args.target.path_segments_json,
         &args.target.path_ordinals_json,
     )?;
+    let service = target.service.clone();
     let segments_after_service = link_target_segments(&target);
     let target_ordinals = link_target_ordinals(&target);
     if let Some(id) = &args.id {
@@ -2905,7 +2917,7 @@ pub(crate) fn link_pack(mut args: LinkPackArgs) -> Result<()> {
 
     for link in &manifest.links {
         for existing in &link.targets {
-            if existing.service != args.target.service {
+            if existing.service != service {
                 continue;
             }
             let existing_segments = link_target_segments(existing);
@@ -2923,7 +2935,7 @@ pub(crate) fn link_pack(mut args: LinkPackArgs) -> Result<()> {
             if inside_existing {
                 bail!(
                     "{}.{} is inside the existing link \"{}\" ({}). Break that link first, or pack its root instead.",
-                    args.target.service,
+                    service,
                     segments_after_service.join("."),
                     link.id,
                     existing_segments.join(".")
@@ -2939,7 +2951,7 @@ pub(crate) fn link_pack(mut args: LinkPackArgs) -> Result<()> {
             if contains_existing {
                 bail!(
                     "{}.{} contains the existing link \"{}\" ({}). Break that link first.",
-                    args.target.service,
+                    service,
                     segments_after_service.join("."),
                     link.id,
                     existing_segments.join(".")
@@ -3086,7 +3098,7 @@ pub(crate) fn link_pack(mut args: LinkPackArgs) -> Result<()> {
         .find(|link| link.id == id)
         .is_some_and(|link| {
             link.targets.iter().any(|existing| {
-                existing.service == args.target.service
+                existing.service == service
                     && link_target_segments(existing) == segments_after_service
                     && link_target_ordinals(existing) == default_ordinals
             })
@@ -3095,7 +3107,7 @@ pub(crate) fn link_pack(mut args: LinkPackArgs) -> Result<()> {
     lock_entry
         .targets
         .entry(link_target_key(
-            &args.target.service,
+            &service,
             &segments_after_service,
             &target_ordinals,
         ))
@@ -3105,13 +3117,13 @@ pub(crate) fn link_pack(mut args: LinkPackArgs) -> Result<()> {
     if target_ordinals != default_ordinals && !default_target_exists {
         files.remove(&package_lock_key(
             "package",
-            &args.target.service,
+            &service,
             &segments_after_service,
             &default_ordinals,
         ));
         files.remove(&package_lock_key(
             "package-target",
-            &args.target.service,
+            &service,
             &segments_after_service,
             &default_ordinals,
         ));
@@ -3119,7 +3131,7 @@ pub(crate) fn link_pack(mut args: LinkPackArgs) -> Result<()> {
     files.insert(
         package_lock_key(
             "package",
-            &args.target.service,
+            &service,
             &segments_after_service,
             &target_ordinals,
         ),
@@ -3128,7 +3140,7 @@ pub(crate) fn link_pack(mut args: LinkPackArgs) -> Result<()> {
     files.insert(
         package_lock_key(
             "package-target",
-            &args.target.service,
+            &service,
             &segments_after_service,
             &target_ordinals,
         ),
@@ -3232,7 +3244,7 @@ pub(crate) fn link_pack(mut args: LinkPackArgs) -> Result<()> {
             "package": package_file,
             "source": source_rel,
             "instances": package.instances.len(),
-            "service": args.target.service,
+            "service": service,
             "path": segments_after_service,
             "embeddedSourceFiles": embedded_source_paths,
             "deletedSourceFiles": Vec::<String>::new(),

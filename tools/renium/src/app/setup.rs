@@ -45,9 +45,12 @@ pub(crate) fn roblox_plugins_dir() -> Result<PathBuf> {
             .join("Roblox")
             .join("Plugins"))
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
     {
-        bail!("Roblox Studio is only available on Windows and macOS; pass --dir explicitly")
+        let roblox = crate::project::workflows::vinegar::roblox_directory().context(
+            "No Roblox folder of Vinegar exists yet. Start Studio through Vinegar once, or pass --dir",
+        )?;
+        Ok(roblox.join("Plugins"))
     }
 }
 

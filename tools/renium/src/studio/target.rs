@@ -90,21 +90,19 @@ fn own_place_names(project: Option<&Path>) -> Vec<String> {
         .collect()
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn open_place_names() -> Vec<String> {
     use crate::studio::automation::test_processes::{edit_window_pids, studio_process_table};
 
-    let titles = edit_window_pids(&studio_process_table())
-        .into_iter()
-        .filter_map(|pid| crate::studio::input::studio_window_title(pid).ok());
-    titles
-        .filter_map(|title| Some(title.strip_suffix(" - Roblox Studio")?.to_string()))
-        .collect()
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-fn open_place_names() -> Vec<String> {
-    Vec::new()
+    let windows = edit_window_pids(&studio_process_table()).into_iter();
+    #[cfg(target_os = "linux")]
+    let names = windows
+        .filter_map(crate::editor::review::local_place_path_for_pid)
+        .map(|file| file.display().to_string());
+    #[cfg(not(target_os = "linux"))]
+    let names = windows
+        .filter_map(|pid| crate::studio::input::studio_window_title(pid).ok())
+        .filter_map(|title| Some(title.strip_suffix(" - Roblox Studio")?.to_string()));
+    names.collect()
 }
 
 pub(crate) fn names_place_file(selector: &str) -> bool {

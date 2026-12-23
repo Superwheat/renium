@@ -40,7 +40,7 @@ const SAME: &[(&[&str], &[&str])] = &[
     ),
     (&["depth"], &["max-depth", "maxdepth", "levels"]),
     (&["class-name"], &["type"]),
-    (&["property"], &["prop", "props", "properties"]),
+    (&["property"], &["prop", "props", "properties", "set"]),
     (&["attribute"], &["attr", "attrs", "attributes"]),
     (&["target"], &["path"]),
     (&["list"], &["ls"]),
@@ -109,6 +109,15 @@ struct Line<'a> {
 
 fn named(error: &clap::Error, kind: ContextKind) -> String {
     error.get(kind).map(ToString::to_string).unwrap_or_default()
+}
+
+/// What an option takes whose value could not be read as a number.
+fn number_meant(error: &clap::Error) -> Option<&'static str> {
+    match std::error::Error::source(error)?.to_string().as_str() {
+        "invalid digit found in string" => Some("a whole number"),
+        "invalid float literal" => Some("a number"),
+        _ => None,
+    }
 }
 
 fn is_called(arg: &Arg, name: &str) -> bool {
@@ -356,13 +365,11 @@ impl<'a> Line<'a> {
             let mut arguments = self.command.get_arguments();
             arguments.any(|arg| arg.get_long() == Some(name))
         };
-        let named = |argument: &OsString| {
-            let option = argument.to_string_lossy();
-            option.starts_with("-n") || option.starts_with("--name")
+        let typed = |short: &str, long: &str| {
+            (self.arguments.iter().map(|word| word.to_string_lossy()))
+                .any(|word| word.starts_with(short) || word.starts_with(long))
         };
-        if !(long("name") && long("class-name") && long("no-parent"))
-            || self.arguments.iter().any(named)
-        {
+        if !(long("name") && long("class-name") && long("no-parent")) || typed("-n", "--name") {
             return None;
         }
         let bare = self.bare_words();
@@ -370,18 +377,31 @@ impl<'a> Line<'a> {
             .iter()
             .map(|at| self.arguments[*at].to_str())
             .collect::<Option<Vec<_>>>()?;
-        let (class, path) = words.split_last()?;
-        rbx_reflection_database::get().ok()?.classes.get(*class)?;
-        let path = match path {
-            [path] => path.to_string(),
-            [service, path] if path.starts_with(&format!("{service}.")) => path.to_string(),
-            [service, path] => format!("{service}.{path}"),
+        let (class, path) = match typed("-c", "--class") {
+            true => (None, &words[..]),
+            false => {
+                let (class, path) = words.split_last()?;
+                rbx_reflection_database::get().ok()?.classes.get(*class)?;
+                (Some(*class), path)
+            }
+        };
+        let path = match (class, path) {
+            (_, [service, parent, name]) => format!("{service}.{parent}.{name}"),
+            (None, _) => return None,
+            (_, [path]) => path.to_string(),
+            (_, [service, path]) if path.starts_with(&format!("{service}.")) => path.to_string(),
+            (_, [service, path]) => format!("{service}.{path}"),
             _ => return None,
         };
         let path = without_game(&path);
         let (parent, name) = path.rsplit_once('.')?;
         let mut again = self.arguments[..=self.command_at].to_vec();
-        again.extend([parent, "--name", name, "--class-name", class].map(OsString::from));
+        again.extend([parent, "--name", name].map(OsString::from));
+        again.extend(
+            class
+                .iter()
+                .flat_map(|class| ["--class-name", class].map(OsString::from)),
+        );
         let rest = self.arguments.iter().enumerate().skip(self.command_at + 1);
         again.extend(
             rest.filter(|(at, _)| !bare.contains(at))
@@ -420,8 +440,9 @@ impl<'a> Line<'a> {
 
     fn refusal(&self, error: &clap::Error) -> String {
         let names = &self.names;
-        let unknown = named(error, ContextKind::InvalidArg).replace(['<', '>'], "");
-        let other = named(error, ContextKind::PriorArg).replace(['<', '>'], "");
+        let bare = |kind| named(error, kind).replace(['<', '>', '[', ']'], "");
+        let unknown = bare(ContextKind::InvalidArg);
+        let other = bare(ContextKind::PriorArg);
         match error.kind() {
             ErrorKind::UnknownArgument if self.command_at == 0 => format!(
                 "`{names}` has no {0}; options stand behind a command, as in `{names} COMMAND {0}`, and `{names} help` lists the commands",
@@ -458,9 +479,14 @@ impl<'a> Line<'a> {
                 let value = named(error, ContextKind::InvalidValue);
                 let valid = named(error, ContextKind::ValidValue);
                 match value.is_empty() {
+                    true if valid.is_empty() => format!("{unknown} needs a value"),
                     true => format!("{unknown} needs a value: {valid}"),
                     false => format!("{unknown} takes {valid}, not {value}"),
                 }
+            }
+            ErrorKind::ValueValidation if let Some(number) = number_meant(error) => {
+                let value = named(error, ContextKind::InvalidValue);
+                format!("{unknown} takes {number}, not {}", short(&value))
             }
             _ => {
                 let text = error.to_string();
@@ -566,8 +592,8 @@ mod tests {
                 &["tr", "Workspace", "--depth", "2", "--limit=9"],
             ),
             (
-                &["bs", "Lobby", "-props", "A=1"],
-                &["bs", "Lobby", "--property", "A=1"],
+                &["bs", "Lobby", "-props", "A=1", "--set", "B=2"],
+                &["bs", "Lobby", "--property", "A=1", "--property", "B=2"],
             ),
             (
                 &["-place", "Shop", "f", "Door", "-yes"],
@@ -672,6 +698,10 @@ mod tests {
                 ],
             ),
             (
+                &["ba", "Workspace", "Lobby", "Door", "-c", "Part"],
+                &["ba", "Workspace.Lobby", "--name", "Door", "-c", "Part"],
+            ),
+            (
                 &["ba", "Workspace.Door", "Part", "-p", "Anchored=true"],
                 &[
                     "ba",
@@ -731,6 +761,15 @@ mod tests {
             (
                 &["play", "--leave", "-p", "both"],
                 "with --leave the player: 2 or Player2",
+            ),
+            (&["rv", "maybe"], "DECISION takes apply, skip, not maybe"),
+            (
+                &["tr", "Workspace", "--depth", "x"],
+                "--depth DEPTH takes a whole number, not x",
+            ),
+            (
+                &["wait", "X", "-t", "soon"],
+                "--timeout TIMEOUT takes a number, not soon",
             ),
         ] {
             let error = read(typed).unwrap_err().to_string();

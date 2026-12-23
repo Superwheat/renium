@@ -267,11 +267,11 @@ fn move_line(one: &Move) -> String {
         }
     }
     let count = named.len();
-    let mut line = (named.iter().take(6))
+    let mut line = (named.iter().take(NAMED))
         .map(|path| path.as_str())
         .collect::<Vec<_>>()
         .join(", ");
-    let rest = one.paths.len() - count.min(6);
+    let rest = one.paths.len() - count.min(NAMED);
     if rest > 0 {
         let _ = write!(line, " and {rest} more");
     }
@@ -334,6 +334,16 @@ struct Line {
 const FOLDED: usize = 3;
 const NAMED: usize = 6;
 
+/// The first `named` of the names, and how many there are beside them.
+fn some_of<T: AsRef<str>>(names: &[T], named: usize) -> String {
+    let shown = names.iter().take(named).map(AsRef::as_ref);
+    let mut text = shown.collect::<Vec<_>>().join(", ");
+    if names.len() > named {
+        let _ = write!(text, " and {} more", names.len() - named);
+    }
+    text
+}
+
 impl Line {
     fn text(&self, lead: &str, all: bool) -> String {
         let change = match self.change.is_empty() {
@@ -356,14 +366,9 @@ impl Line {
         while !self.paths.iter().all(|path| path.starts_with(&shared)) {
             shared.truncate(above(shared.trim_end_matches('.')));
         }
+        let names = self.paths.iter().map(|path| &path[shared.len()..]);
         let named = if all { self.paths.len() } else { NAMED };
-        let mut names = (self.paths.iter().take(named))
-            .map(|path| &path[shared.len()..])
-            .collect::<Vec<_>>()
-            .join(", ");
-        if self.paths.len() > named {
-            let _ = write!(names, " and {} more", self.paths.len() - named);
-        }
+        let names = some_of(&names.collect::<Vec<_>>(), named);
         let under = match shared.trim_end_matches('.') {
             "" => " instances".to_string(),
             shared => format!(" under {shared}"),
@@ -417,7 +422,8 @@ struct Parts {
 }
 
 impl Parts {
-    fn script_of(&mut self, entry: &Value, side: &str, only_in: &str) -> bool {
+    /// Keeps the text of a script only one place has, to be printed.
+    fn script_text(&mut self, entry: &Value, side: &str, only_in: &str) -> bool {
         let Some(lines) = entry.get("lines").and_then(Value::as_array) else {
             return false;
         };
@@ -429,35 +435,49 @@ impl Parts {
             change: String::new(),
             paths: vec![path],
         };
-        if self.all {
-            self.scripts.push(Script {
-                title: line.text(&format!("only in {only_in}: "), true),
-                lines: strings(lines),
-                indent: "  ",
-            });
-        } else {
-            self.instances.push(line);
-        }
+        self.scripts.push(Script {
+            title: line.text(&format!("only in {only_in}: "), true),
+            lines: strings(lines),
+            indent: "  ",
+        });
         true
     }
 
+    /// An instance only one place has, on one line with what is inside it.
     fn one_sided(&mut self, entry: &Value, side: &str, only_in: &str) {
-        let is_script = self.script_of(entry, side, only_in);
+        let (path, class) = at(entry, side).unwrap_or_default();
         let inside = entry["inside"].as_object();
-        if !is_script || inside.is_some() {
-            let (path, class) = at(entry, side).unwrap_or_default();
-            let inside = inside.map_or_else(String::new, |inside| format!(", {}", counted(inside)));
-            self.instances.push(Line {
-                told: one_sided(side),
-                class: format!("{class}{inside}"),
-                lines: 0,
-                change: String::new(),
-                paths: vec![path],
-            });
+        let scripts = entry["scripts"].as_array().map_or(&[][..], Vec::as_slice);
+        let mut line = Line {
+            told: one_sided(side),
+            class: class.to_string(),
+            lines: 0,
+            change: String::new(),
+            paths: vec![path],
+        };
+        if let Some(inside) = inside {
+            line.class += &format!(", {}", counted(inside));
         }
-        for script in entry["scripts"].as_array().into_iter().flatten() {
-            self.script_of(script, side, only_in);
+        if self.all {
+            let is_script = self.script_text(entry, side, only_in);
+            for script in scripts {
+                self.script_text(script, side, only_in);
+            }
+            if is_script && inside.is_none() {
+                return;
+            }
+        } else {
+            let texts = std::iter::once(entry).chain(scripts);
+            let texts = texts.filter_map(|script| script["lines"].as_array());
+            line.lines = texts.map(Vec::len).sum();
+            if let [_, ..] = scripts {
+                let above = line.paths[0].len() + 1;
+                let names = scripts.iter().filter_map(|script| at(script, side));
+                let names = names.map(|(path, _)| path[above..].to_string());
+                line.change = format!("scripts {}", some_of(&names.collect::<Vec<_>>(), NAMED));
+            }
         }
+        self.instances.push(line);
     }
 
     fn both(&mut self, entry: &Value) {

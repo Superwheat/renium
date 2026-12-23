@@ -879,6 +879,9 @@ impl Server {
             self.end_owned(owned, &mut worker, &cwd);
         }
         if !failures.is_empty() || !skipped.is_empty() {
+            let resumes = !rest.is_empty() || keep.is_some() && !gaps.is_empty();
+            let more = resumes
+                || !(skipped.is_empty() && unmade.reads.is_empty() && owned.play.is_empty());
             let mut message = failure_note(
                 failures,
                 skipped,
@@ -886,7 +889,7 @@ impl Server {
                 &held,
                 !owned.play.is_empty(),
             );
-            if !rest.is_empty() || keep.is_some() && !gaps.is_empty() {
+            if resumes {
                 message.push_str(&self.stopped.keep(
                     options,
                     rest,
@@ -895,7 +898,7 @@ impl Server {
                     &mut owned.tokens,
                 ));
             }
-            reasons.push(message.clone());
+            reasons.extend(more.then(|| message.clone()));
             content.push(text_content(message));
         }
         if let Some(check) = keep.filter(|_| reasons.is_empty()) {
@@ -2142,6 +2145,9 @@ mod tests {
             "rev --preview latest",
             "ck Main.luau",
             "ps --verify Main.luau",
+            "do",
+            "collab status",
+            "access mode",
         ] {
             assert!(step_kind(&step(cmd)).reads(), "{cmd}");
             assert!(
@@ -2234,11 +2240,8 @@ mod tests {
                     let earlier = std::mem::take(&mut owned);
                     owned.follow(earlier);
                 }
-                let args = command
-                    .trim_start_matches('!')
-                    .split_whitespace()
-                    .map(str::to_string)
-                    .collect::<Vec<_>>();
+                let words = command.trim_start_matches('!').split_whitespace();
+                let args = meant(words.map(str::to_string).collect());
                 let kind = step_kind(&args);
                 let held = owned.holds(kind);
                 ran.push(if held { '-' } else { 'x' });
@@ -2261,6 +2264,7 @@ mod tests {
             (ran, owned.play.len(), owned.cause)
         };
         for (steps, one_call, separate_calls, open, cause) in [
+            (&["-w 30 play -s"][..], "x", "x", 1, ""),
             (
                 &["!in Workspace Nope", "bs Lighting -p Brightness=1 --push"][..],
                 "xx",

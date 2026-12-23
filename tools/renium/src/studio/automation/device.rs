@@ -92,7 +92,7 @@ fn stopped_viewport(bridge: &BridgeServer, target: BridgeTarget, runtime: &str) 
 }
 
 fn play_clients(bridge: &BridgeServer, edit: &str, player: Option<&str>) -> Result<Vec<Value>> {
-    let mut clients = PlayState::read(bridge, edit)?.running;
+    let mut clients = PlayState::read(bridge, edit, None)?.running;
     if clients.is_empty() {
         return Ok(clients);
     }

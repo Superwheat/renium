@@ -97,6 +97,9 @@
       "BridgeView": {
         "$path": "BridgeView.module.luau"
       },
+      "BridgePicture": {
+        "$path": "BridgePicture.module.luau"
+      },
       "BridgeWalk": {
         "$path": "BridgeWalk.module.luau"
       },

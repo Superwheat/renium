@@ -73,6 +73,11 @@ fn write(path: &Path, manifest: &Value) -> Result<()> {
 
 fn read(context: &BoundContext) -> Result<(PathBuf, Value)> {
     let path = Path::new(&context.experience).join("renium.experience.json");
+    if !path.is_file() {
+        bail!(
+            "This project has a single place, which has no alias and no order; `rbx pa PLACE_ID NAME` adds another place beside it"
+        );
+    }
     let manifest = serde_json::from_slice(
         &fs::read(&path).with_context(|| format!("Failed to read {}", path.display()))?,
     )?;
@@ -687,6 +692,9 @@ mod tests {
             fingerprint: String::new(),
         };
         let path = root.join("renium.experience.json");
+        let single = rename(&context, &json!({"placeId": 3, "alias": "main"}));
+        let single = single.unwrap_err().to_string();
+        assert!(single.contains("`rbx pa PLACE_ID NAME` adds"), "{single}");
         write(&path, &manifest).unwrap();
         for (id, alias, ids) in [
             (3, "other", Err("lobby (1), main (no id)")),

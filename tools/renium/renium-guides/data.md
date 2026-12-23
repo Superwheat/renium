@@ -29,7 +29,7 @@ rbx sr DataHandler:690-760 src/ReplicatedStorage/Config.luau
 One query language serves `f`, `q`, `bb` and every `--where`. Conditions after one another must all hold; `or`, `not` and parentheses combine them.
 - Names: a word is looked for in names (`Border`), a dotted path ends the instance's path (`Lobby.Door[2]`, `Map.**` for everything below), `*` stands for any text (`SM_*`), quotes hold spaces (`"Wood Crate"`).
 - `is:Class` follows inheritance (`is:BasePart`, `is:GuiObject`), `tag:Name` is a whole tag.
-- `Prop=value` compares the whole value and works for properties at their default: `Transparency=1`, `Material=Neon`, `Color=#ff0000`, `Color=255,0,0`, `Size=4,1,2`, `Text="Play now"`, `Text=*Buy*` for a part of a text. Also `!=`, `<`, `<=`, `>`, `>=`, parts of a value (`Size.Y>50`, `Position.Y<0`, `Size.X.Offset=20`) and attributes (`Owner=Ada`, `@Owner` for having one).
+- `Prop=value` compares the whole value and works for properties at their default: `Transparency=1`, `Material=Neon`, `Color=#ff0000`, `Color=255,0,0`, `BrickColor="Bright red"`, `Size=4,1,2`, `Text="Play now"`, `Text=*Buy*` for a part of a text. Also `!=`, `<`, `<=`, `>`, `>=`, parts of a value (`Size.Y>50`, `Position.Y<0`, `Size.X.Offset=20`) and attributes (`Owner=Ada`, `@Owner` for having one).
 A class, enum item or value nothing could have is an error with the nearest one; `no matches` means there is none and names the nearest names. A last line `20 of 311 shown` says how many `f` and `q` left out, `20 shown, more match` that `f` stopped there (`--all`, `-l N`).
 The options of `f` are the same conditions: `-c Part` is `is:Part`, `-p Anchored=true`, `-a Owner=Ada`, `-t Tag`, `-n Name` the exact name.
 A `Property not found` error lists the nearest stored and class property names; `rbx in SERVICE TARGET -F props` lists the stored ones, as does `rbx bg SERVICE [TARGET]` without a property (`-S attribute` lists the attributes); what the engine computes (cached mesh and physics data, file-local ids) and binary payloads are left out unless named (`-F MeshSize`) or asked for whole (`-o full -F props`).
@@ -63,7 +63,7 @@ A path means what it led to before the batch, so removing, renaming or moving `P
 `props`, `attrs` and `tags` take every name and value that `bs -p` takes (`"Position.Y":9`, `"@Price":250`, `"Color":"#ff8800"`), and a `sourceFile` is syntax-checked as `ck` does. Every touched store and script file is written together; when an op is refused nothing is written, and the error names every refused op and value by op index.
 A `parent` that only Studio has joins the project files whole first, with its class, properties, scripts and children, and nothing already in the files changes; the parent of `ba` and `bim` does the same. What Studio cannot give whole (a package, an instance that is not Archivable or that refers outside itself) is refused with the reason and the pull to run.
 Missing-instance errors include `closest:` name suggestions. The result has a receipt per op in `ops`; ops that did the same to alike siblings share one, with their numbers in `path` and a `count` (`Map.Tree[1-40]`, `Map.Wall1-8`), and `applied` counts all ops. It lists 50 receipts at most and says `truncated` when there are more.
-`bg` with several property names prints one object; `in` with several targets prints one array: one decode, one call. Several reads across instances are one `bb` batch, not a `bg` per value: `'{"ops":[{"type":"search","q":"Door","limit":5,"fields":"lookup,prop:Anchored"},{"type":"counts"}]}' | rbx bb Workspace -J -`; `in SERVICE TARGET -F attrs,props` reads every field of one instance.
+`bg` with several property names prints one object; `in` with several targets prints one array: one decode, one call. Several reads across instances are one `bb` batch, not a `bg` per value: `'{"ops":[{"type":"search","q":"Door","limit":5,"fields":"lookup,prop:Anchored"},{"type":"counts"}]}' | rbx bb Workspace -j -`; `in SERVICE TARGET -F attrs,props` reads every field of one instance.
 Use one lookup on the relevant state: `f` for saved data, `q` for a closed place, `l` for unsaved Studio state. Refine ambiguous results instead of repeating the query through other tools.
 
 ## Edit
@@ -141,21 +141,3 @@ Errors include the file and syntax location, and return a failing exit code. Thi
 ## UI from HTML, CSS or Figma
 
 There is no HTML import. Read the page and write its elements as one `rbx ba --batch` (Frame, TextLabel, TextButton and ImageLabel under a ScreenGui, with UIListLayout, UIPadding, UICorner and UIStroke for the CSS), upload its pictures with `rbx iu`, and look at it with `rbx sc --preview StarterGui.NAME`.
-
-## Bulk and protected properties
-
-See [Bulk and protected properties](data-properties.md).
-
-## Inspect saved files
-
-See [Inspect saved files](data-inspect.md).
-
-## Short forms
-
-- Use the file path suggested for duplicate names by `ck` or `ps`. `f --contains text=Buy --count-by className` scans saved services. Field names ignore case and counts include defaults. Use `sg -i TEXT` for source. `bg SERVICE PATH A B -S attribute --partial` returns missing names.
-- Values are JSON or plain text, shaped by the property's type: `1`, `true`, `Neon` enum item, `Buy now` text, `[x,y,z]` Vector3, `[x,y]` Vector2, `[r,g,b]` (0-255, or 0-1) or `#ff8800` Color3, `Bright red` BrickColor, `GothamBold` or `Montserrat,Bold` font, `[scale,offset]` or pixels UDim, `[xScale,xOffset,yScale,yOffset]` or `{.5,0},{.5,0}` UDim2, `[min,max]` NumberRange, `[minX,minY,maxX,maxY]` Rect,
-  gradients `Color=[#ff0000,#0000ff]` and `Transparency=[0,1]`, or with times `[[0,#ff0000],[0.3,#00ff00],[1,#0000ff]]`, `1818` for an asset id, `x,y,z;rx,ry,rz` CFrame (degrees; or `Position=[x,y,z]` and `Orientation=[rx,ry,rz]` on anything with a CFrame, folded in), `Workspace.Lobby.Pad` for an instance reference (PrimaryPart, Attachment0, SoundGroup, an ObjectValue's Value), or a Luau constructor (`Color3.fromRGB(20,20,30)`);
-  `rbx bg` shows any stored form.
-- Change properties: `rbx bs Workspace Lobby.Pad -p 'Transparency=0.5' -p 'CanCollide=false' --push`; the service itself: `rbx bs Lighting -p 'Brightness=2.5' -p 'ClockTime=18.25' --push` (no target); attributes `-p @MaxSpeed=16`; one part `-p Position.Y=9`; tags `-p Tags=Breakable,Safe` (the whole list); several targets `rbx bs Workspace Lobby.Pad Lobby.Sign -p Anchored=true`.
-  Every match: `rbx bs Workspace Lobby --where 'is:Part Transparency>0.5' -p CanCollide=false --push` (`is:Class`, `tag:Name`, `Prop=v`, `Text=*Buy*`, `Size.Y>50`, `not`, `or`). Copy: `rbx cp Workspace Lobby.Pad -I Props -n Pad2 --push`.
-  Move or rename: `rbx mv Workspace Lobby.Pad Lobby.Sign -I Props --push`, `rbx rn Workspace Props.Pad Goal --push`; every match: `rbx rn Workspace Lobby --where 'Glass' --replace Glass Window_ --push`. Remove: `rbx br Workspace Lobby.OldPart Lobby.Sign --push` (several targets); every match: `rbx br Workspace Lobby --where 'Trim' --push`.

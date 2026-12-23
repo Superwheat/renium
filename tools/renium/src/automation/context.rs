@@ -8,15 +8,12 @@ use sha2::{Digest, Sha256};
 
 use super::{BoundContext, Failure, State, StudioReopenTarget};
 pub(crate) use crate::app::context::Selection;
-#[cfg(any(windows, target_os = "macos"))]
 use crate::editor::review::local_place_path_for_pid;
 use crate::project::experience::{
     AmbiguousExperiencePlace, ExperiencePlace, find_experience_root, resolve_experience_place,
 };
 use crate::project::{config, workflows};
-#[cfg(any(windows, target_os = "macos"))]
-use crate::studio::bridge::BridgeTarget;
-use crate::studio::bridge::{BRIDGE_ROLE_EDIT, BridgeInfoPayload, BridgeServer};
+use crate::studio::bridge::{BRIDGE_ROLE_EDIT, BridgeInfoPayload, BridgeServer, BridgeTarget};
 use crate::studio::target::place_matches;
 use crate::system::files::canonical_path;
 
@@ -194,19 +191,11 @@ fn client_matches_saved_target(
 }
 
 fn client_local_file(bridge: &BridgeServer, entry: &Value) -> Option<PathBuf> {
-    #[cfg(any(windows, target_os = "macos"))]
-    {
-        let runtime = entry["runtimeId"].as_str()?;
-        let pid = bridge
-            .studio_pid_for_runtime(BridgeTarget::Edit, runtime)
-            .ok()?;
-        local_place_path_for_pid(pid)
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        let _ = (bridge, entry);
-        None
-    }
+    let runtime = entry["runtimeId"].as_str()?;
+    let pid = bridge
+        .studio_pid_for_runtime(BridgeTarget::Edit, runtime)
+        .ok()?;
+    local_place_path_for_pid(pid)
 }
 
 /// Keeps the Studios whose document sits in this project root. Without one,
@@ -288,7 +277,18 @@ fn studio_candidates(
         )
     }
     #[cfg(not(any(windows, target_os = "macos")))]
-    Ok(studio_candidates_from(&clients, selector))
+    Ok(studio_candidates_with_titles(
+        &clients,
+        selector,
+        |runtime| {
+            let entry = clients.iter().find(|entry| entry["runtimeId"] == runtime)?;
+            let name = match client_local_file(bridge, entry) {
+                Some(file) => file.display().to_string(),
+                None => entry["placeName"].as_str()?.to_string(),
+            };
+            Some(format!("{name} - Roblox Studio"))
+        },
+    ))
 }
 
 /// A Studio busy with a heavy batch can refuse an accessibility query for a
@@ -364,7 +364,6 @@ fn studio_candidates_with_current_titles(
     Ok(candidates)
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 fn studio_candidates_with_titles(
     clients: &[Value],
     selector: &str,
@@ -412,7 +411,6 @@ fn studio_candidates_with_titles(
 /// "<document> - Roblox Studio"; an open script tab appends " - <Script>" to
 /// the document, so the whole remainder comes first and every shorter prefix
 /// at a " - " boundary follows.
-#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn studio_title_documents(title: &str) -> Vec<&str> {
     let Some(value) = title.strip_suffix(" - Roblox Studio") else {
         return Vec::new();
@@ -1227,5 +1225,18 @@ mod tests {
         assert_eq!(with_tab.len(), 1);
         assert_eq!(with_tab[0]["studioName"], "DTE");
         assert_eq!(ambiguous_studios(&candidates).0.c, "ambiguous_place");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_studio_in_wine_is_found_by_the_name_its_plugin_tells() {
+        use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
+
+        let bridge = fixture();
+        let _studios = [("one", 555), ("two", 556)]
+            .map(|(runtime, place)| connect(&bridge, 0, edit_info(runtime, place)));
+        let found = studio_candidates(&bridge, "place-556").unwrap_or_default();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0]["runtimeId"], "two");
     }
 }

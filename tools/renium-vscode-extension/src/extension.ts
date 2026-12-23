@@ -1886,11 +1886,6 @@ class RobloxSyncController {
 
   public async installStudioPlugin(): Promise<void> {
     const assetName = "Renium.rbxm";
-    if (process.platform !== "win32" && process.platform !== "darwin") {
-      void vscode.window.showErrorMessage("Roblox Studio is only available on Windows and macOS.");
-      return;
-    }
-
     await vscode.window.withProgress(
       { location: vscode.ProgressLocation.Notification, title: "Installing Studio plugin..." },
       async () => {
