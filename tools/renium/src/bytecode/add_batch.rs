@@ -21,7 +21,9 @@ use crate::bytecode::references::{
     read_referring_stores,
 };
 use crate::bytecode::store_index::{Located, StoreIndex};
-use crate::bytecode::target::{Route, SEPARATORS, Target, check_service, leading_service, split_number};
+use crate::bytecode::target::{
+    Route, SEPARATORS, Target, check_service, leading_service, split_number,
+};
 use crate::bytecode::{
     FolderSpellings, SettingsFileLock, SourcePathsBefore, acquire_settings_file_locks,
     check_link_path, check_new_source_file, collect_source_path_updates, fold_derived_property,
@@ -762,7 +764,14 @@ impl BatchState<'_> {
             && let Some(row) = self.stores[store].child(parent, &item.name, &item.class)
         {
             let op = "upsert";
-            return self.add_to_existing(op, (store, row), props, item.attrs, source, item.reference);
+            return self.add_to_existing(
+                op,
+                (store, row),
+                props,
+                item.attrs,
+                source,
+                item.reference,
+            );
         }
         if script
             && item.id.is_none()
@@ -771,7 +780,14 @@ impl BatchState<'_> {
             if let (Some(path), Some(given)) = (self.stores[store].before_file(row), &source) {
                 new_script_source(path, Some(given.as_bytes()))?;
             }
-            return self.add_to_existing("add", (store, row), props, item.attrs, None, item.reference);
+            return self.add_to_existing(
+                "add",
+                (store, row),
+                props,
+                item.attrs,
+                None,
+                item.reference,
+            );
         }
         if let Some(source) = source {
             props.insert("Source".to_string(), Value::String(source));
@@ -855,7 +871,9 @@ impl BatchState<'_> {
         if !receipt.fields.is_empty() || receipt.script_file || op == "add" {
             state.touch(at.1);
         }
-        receipt.fields.insert("id".to_string(), json!(state.id(at.1)));
+        receipt
+            .fields
+            .insert("id".to_string(), json!(state.id(at.1)));
         for (name, value) in fields {
             (receipt.fields).extend(value.map(|value| (name.to_string(), value)));
         }

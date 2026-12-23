@@ -37,11 +37,11 @@ use crate::bytecode::explorer::{
     text_form_prints_fields,
 };
 use crate::bytecode::query::parse_property_scope;
+use crate::bytecode::search::{Field, FieldScope, Search, StoreInstance, Test};
 use crate::bytecode::target::{
     Target, check_service, leading_service, numbered_sibling, path_text, place_store_target,
     place_words, split_number,
 };
-use crate::bytecode::search::{Field, FieldScope, Search, StoreInstance, Test};
 use crate::cli::{
     BytecodeApplyPropertyBatchArgs, BytecodeFileArgs, BytecodeGetPropertyArgs,
     BytecodeInstanceSelectorArgs, BytecodeSetPropertyArgs, BytecodeSetSourceArgs,

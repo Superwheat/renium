@@ -457,11 +457,11 @@ fn add_batch_rejects_bad_items_without_writing_any_store() {
             {"op":"remove","path":"Workspace.Lobby"},
             {"op":"set","path":"Workspace.Lobby.Door","props":{"Transparency":1}}
         ]"##),
-        "Batch op 0 (add #a): No matching instance path: Workspace.Nope\n\
+        "Batch op 0 (add #a): Workspace.Nope is not in Workspace. `rbx pl -s Workspace` pulls what only Studio has\n\
          Batch op 3 (set) and 1 more: Property \"Nope\" does not exist on Part; use --scope property only for an unlisted Roblox property\n\
-         Batch op 3 (set): Position needs x, y and z numbers, as {\"x\":..,\"y\":..,\"z\":..} or [x,y,z]\n\
+         Batch op 3 (set): Position needs a Vector3, got \"up\"; for example `-p 'Position=[1,2,3]'`\n\
          Batch op 4: unknown op \"paint\"; use add, upsert, set, clone, rename, move or remove\n\
-         Batch op 6 (set): No matching instance path: Workspace.Lobby.Border[3]\n\
+         Batch op 6 (set): Workspace.Lobby.Border[3]: only 2 are named Border, Workspace.Lobby.Border[1], Workspace.Lobby.Border[2]\n\
          Batch op 8 (set): path Workspace.Lobby.Door was removed by an earlier op; the paths of a batch mean the place before it"
     );
     assert_eq!(fs::read(fx.store("Workspace")).unwrap(), before);
@@ -1205,7 +1205,6 @@ fn remove_instance_deletes_subtrees_sources_and_keeps_descendants_on_request() {
         fx.text(&["br", "-f", &store, "Lobby.Door"]).ok(),
         json!({
             "changedPaths": ["<root>/instances/ReplicatedStorage.renium", STORE],
-            "instances": 1,
             "ok": true,
             "removed": ["Workspace.Lobby.Door"],
             "removedInstances": 1,
@@ -1225,7 +1224,6 @@ fn remove_instance_deletes_subtrees_sources_and_keeps_descendants_on_request() {
         fx.json(&["br", "-f", &store, "Lobby", "-R"]).ok(),
         json!({
             "changedPaths": [STORE, "<root>/src/Workspace/Helper.client.luau", "<root>/src/Workspace/Lobby/Helper.client.luau"],
-            "instances": 1,
             "ok": true,
             "removed": ["Workspace.Lobby"],
             "removedInstances": 1,
@@ -1255,7 +1253,6 @@ fn remove_instance_deletes_subtrees_sources_and_keeps_descendants_on_request() {
         fx.text(&["br", "-f", &replicated, "Shared"]).ok(),
         json!({
             "changedPaths": ["<root>/instances/ReplicatedStorage.renium", "<root>/src/ReplicatedStorage/Shared/Config.luau"],
-            "instances": 2,
             "ok": true,
             "removed": ["ReplicatedStorage.Shared"],
             "removedInstances": 2,
@@ -1277,7 +1274,7 @@ fn remove_instance_deletes_subtrees_sources_and_keeps_descendants_on_request() {
     assert_eq!(
         fx.text(&["br", &store, "Nope", "Spawner", "Gone.Too"])
             .err(),
-        "No matching instance path: Workspace.Nope\nNo matching instance path: Workspace.Gone.Too"
+        "Nope is not in Workspace. `rbx pl -s Workspace` pulls what only Studio has\nGone.Too is not in Workspace. `rbx pl -s Workspace` pulls what only Studio has"
     );
     assert_eq!(
         fx.text(&["br", "-f", &store, "-n", "Spawner"]).ok()["removedSourcePaths"],

@@ -21,7 +21,7 @@ use crate::roblox::services::DEFAULT_SYNC_SERVICES;
 use crate::settings::bytecode::SettingsBytecode;
 
 pub(crate) const SEPARATORS: [char; 3] = ['.', '/', '\\'];
-const LISTED: usize = 8;
+pub(crate) const LISTED: usize = 8;
 const ONE_TARGET: &str =
     "Give the target once: after the service, or with one of -i, -x, --path, -n and -c";
 
@@ -638,7 +638,7 @@ fn paths_of(document: &SettingsBytecode, indices: &[usize]) -> Vec<EditorInstanc
 }
 
 /// `numbered` where a sibling with the same name is told beside it.
-fn text_of(path: &EditorInstancePath, numbered: bool) -> String {
+pub(crate) fn text_of(path: &EditorInstancePath, numbered: bool) -> String {
     let first = path.path_ordinals.iter().all(|ordinal| *ordinal == 1);
     match compact_path_string(&path.path_segments, Some(&path.path_ordinals)) {
         Some(text) if first && numbered => format!("{text}[1]"),

@@ -13,9 +13,7 @@ use crate::bytecode::missing::add_missing_parents;
 use crate::bytecode::query::parse_property_assignments;
 use crate::bytecode::references::{ReferencedStores, Unresolved};
 use crate::bytecode::store_index::StoreIndex;
-use crate::bytecode::target::{
-    Target, find_parent, place_store_target, place_store_words,
-};
+use crate::bytecode::target::{Target, find_parent, place_store_target, place_store_words};
 use crate::bytecode::value_text::rounded_degrees;
 use crate::bytecode::{
     FolderSpellings, SourcePathsBefore, acquire_settings_file_lock, collect_source_path_updates,

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 use full_moon::ast;
 use full_moon::ast::punctuated::Punctuated;
@@ -6,41 +7,103 @@ use full_moon::node::Node;
 use full_moon::tokenizer::TokenReference;
 use full_moon::visitors::Visitor;
 
+/// What a listed part of a script is, in the order a name is looked up in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Part {
+    Function,
+    /// A function given to a call outside every function.
+    Callback,
+    /// A table held by a statement outside every function, a key of one, or a
+    /// type.
+    Key,
+    /// A value without a key in such a table.
+    Item,
+}
+
+/// A part of a script: its name, lines, and as `depth` the number of listed
+/// functions, or for a key of tables, around it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct LuauFunction {
+pub(crate) struct LuauPart {
     pub(crate) name: String,
+    pub(crate) part: Part,
     pub(crate) parameters: Vec<String>,
     pub(crate) first_line: usize,
     pub(crate) last_line: usize,
     pub(crate) depth: usize,
 }
 
-impl LuauFunction {
-    /// Whether `wanted` is the printed name or its last segment.
+impl LuauPart {
+    /// Whether `wanted` is the printed name or the end of it from one of its
+    /// keys on. A `.` stands for a `:` too, quotes may be left out, and a
+    /// callback goes by the text of its call as well.
     pub(crate) fn is_named(&self, wanted: &str) -> bool {
-        self.name == wanted || self.last_segment() == wanted
+        let plain = |name: &str| {
+            let name = name.replace(['"', '\''], "").replace(':', ".");
+            name.trim_end_matches([')', ']']).to_owned()
+        };
+        let wanted = plain(wanted);
+        let ends = |name: &str| {
+            plain(name).strip_suffix(&wanted).is_some_and(|before| {
+                before.is_empty()
+                    || before.ends_with(['.', '[', '(', '=', ' '])
+                    || wanted.starts_with('[')
+            })
+        };
+        !wanted.is_empty()
+            && (ends(&self.name)
+                || self.part == Part::Function
+                    && ends(&format!("{}({})", self.name, self.parameters.join(", "))))
     }
 
-    /// The printed name after its last `.` or `:`, `b` of `a.b` and of `a:b`.
+    /// The printed name from its last key on: `b` of `a.b` and `a:b`,
+    /// `["b"]` of `a["b"]`.
     pub(crate) fn last_segment(&self) -> &str {
-        self.name.rsplit(['.', ':']).next().unwrap_or(&self.name)
+        let (mut start, mut open) = (0, 0usize);
+        for (at, ch) in self.name.char_indices() {
+            match ch {
+                '[' | '(' => {
+                    if open == 0 && ch == '[' {
+                        start = at;
+                    }
+                    open += 1;
+                }
+                ']' | ')' => open = open.saturating_sub(1),
+                '.' | ':' if open == 0 => start = at + 1,
+                _ => {}
+            }
+        }
+        &self.name[start..]
     }
 
-    /// Whether the function's lines include `line`.
+    /// Whether the part's lines include `line`.
     pub(crate) fn holds(&self, line: usize) -> bool {
         (self.first_line..=self.last_line).contains(&line)
     }
 
-    /// The number of lines from the function's first through its last.
+    /// The number of lines from the part's first through its last.
     pub(crate) fn line_count(&self) -> usize {
         self.last_line - self.first_line + 1
     }
 }
 
+/// The name a statement, a table key or a call gives a function or a table,
+/// and the first and last line of what gives it.
+struct Named {
+    name: String,
+    part: Part,
+    lines: (usize, usize),
+}
+
 struct Outline<'a> {
     source: &'a str,
-    assigned: HashMap<usize, (String, usize, usize)>,
-    found: Vec<(usize, usize, LuauFunction)>,
+    /// The named functions and tables not visited yet, by their first byte.
+    named: HashMap<usize, Named>,
+    /// The names of the tables around the visited node, each with the number
+    /// of its values without a key so far.
+    tables: Vec<(String, usize)>,
+    /// The number of functions and types around the visited node.
+    around: usize,
+    found: Vec<(usize, usize, LuauPart)>,
 }
 
 fn text(token: &TokenReference) -> String {
@@ -49,6 +112,68 @@ fn text(token: &TokenReference) -> String {
 
 fn line(token: &TokenReference) -> usize {
     token.token().start_position().line()
+}
+
+fn start(token: &TokenReference) -> usize {
+    token.token().start_position().bytes()
+}
+
+fn last_line(node: &impl Node) -> usize {
+    let lines = node
+        .tokens()
+        .map(|token| token.token().end_position().line());
+    lines.max().unwrap_or(0)
+}
+
+/// An expression without the parentheses and type assertions around it.
+fn bare(mut value: &ast::Expression) -> &ast::Expression {
+    while let ast::Expression::Parentheses { expression, .. }
+    | ast::Expression::TypeAssertion { expression, .. } = value
+    {
+        value = expression;
+    }
+    value
+}
+
+fn call_arguments(suffix: &ast::Suffix) -> Option<&ast::FunctionArgs> {
+    match suffix {
+        ast::Suffix::Call(ast::Call::AnonymousCall(arguments)) => Some(arguments),
+        ast::Suffix::Call(ast::Call::MethodCall(call)) => Some(call.args()),
+        _ => None,
+    }
+}
+
+/// The first key of a table that holds a text, which tells the table from its
+/// neighbors: `Name="Sword"`.
+fn first_text_key(value: &ast::Expression) -> Option<String> {
+    let ast::Expression::TableConstructor(table) = bare(value) else {
+        return None;
+    };
+    table.fields().iter().find_map(|field| match field {
+        ast::Field::NameKey {
+            key,
+            value: ast::Expression::String(value),
+            ..
+        } => Some(format!("{}={}", text(key), text(value))),
+        _ => None,
+    })
+}
+
+/// The opening braces of the tables given to a call.
+fn table_arguments(arguments: &ast::FunctionArgs) -> Vec<&TokenReference> {
+    let tables = match arguments {
+        ast::FunctionArgs::TableConstructor(table) => vec![table],
+        ast::FunctionArgs::Parentheses { arguments, .. } => arguments
+            .iter()
+            .filter_map(|argument| match bare(argument) {
+                ast::Expression::TableConstructor(table) => Some(table),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let braces = tables.into_iter().map(|table| table.braces().tokens().0);
+    braces.collect()
 }
 
 impl Outline<'_> {
@@ -69,16 +194,10 @@ impl Outline<'_> {
             .join(" ")
     }
 
-    /// Lists one function: `first_line` is where its statement starts, and
+    /// Lists one function: its first line is where its statement starts, and
     /// the bytes from its `function` keyword through its `end` nest it among
     /// the others.
-    fn add(
-        &mut self,
-        name: String,
-        first_line: usize,
-        function_token: &TokenReference,
-        body: &ast::FunctionBody,
-    ) {
+    fn add(&mut self, named: Named, function_token: &TokenReference, body: &ast::FunctionBody) {
         let parameters = body
             .parameters()
             .iter()
@@ -90,47 +209,91 @@ impl Outline<'_> {
             .collect();
         let end = body.end_token().token().end_position();
         self.found.push((
-            function_token.token().start_position().bytes(),
+            start(function_token),
             end.bytes(),
-            LuauFunction {
-                name,
+            LuauPart {
+                name: named.name,
+                part: named.part,
                 parameters,
-                first_line,
-                last_line: end.line(),
+                first_line: named.lines.0,
+                last_line: named.lines.1.max(end.line()),
                 depth: 0,
             },
         ));
     }
 
-    /// Remembers an anonymous function by its `function` keyword, so that the
-    /// visit of the function itself lists it under `name`, from `first_line`
-    /// or else from the line of that keyword.
-    fn name_function(&mut self, value: &ast::Expression, name: String, first_line: Option<usize>) {
-        // A function in parentheses or under a type assertion is still the
-        // assigned function, and its lines run to the end of that expression.
-        let last_line = value
-            .tokens()
-            .map(|token| token.token().end_position().line())
-            .max()
-            .unwrap_or(0);
-        let mut value = value;
-        while let ast::Expression::Parentheses { expression, .. }
-        | ast::Expression::TypeAssertion { expression, .. } = value
-        {
-            value = expression;
-        }
-        if let ast::Expression::Function(function) = value {
-            let start = function.function_token().token().start_position();
-            self.assigned.insert(
-                start.bytes(),
-                (name, first_line.unwrap_or(start.line()), last_line),
-            );
+    fn add_declared(
+        &mut self,
+        name: String,
+        first: &TokenReference,
+        function_token: &TokenReference,
+        body: &ast::FunctionBody,
+    ) {
+        let named = Named {
+            name,
+            part: Part::Function,
+            lines: (line(first), 0),
+        };
+        self.add(named, function_token, body);
+    }
+
+    /// Lists a table or a key outside every function, from its first byte.
+    fn add_key(&mut self, first_byte: usize, named: Named) {
+        if self.around == 0 {
+            self.found.push((
+                first_byte,
+                first_byte,
+                LuauPart {
+                    name: named.name,
+                    part: named.part,
+                    parameters: Vec::new(),
+                    first_line: named.lines.0,
+                    last_line: named.lines.1,
+                    depth: self.tables.len(),
+                },
+            ));
         }
     }
 
-    /// Names the anonymous functions among `values` after the target at the
-    /// same position of an assignment. The first starts on the statement's
-    /// first line, a later one on its own `function` line.
+    /// Names what a statement or a table key holds. The visit of a function
+    /// lists it under that name, and the keys of a table, also of one given
+    /// to a call, continue the name.
+    fn name_value(&mut self, value: &ast::Expression, part: Part, name: String, first_line: usize) {
+        let lines = (first_line, last_line(value));
+        let mut name_at = |token: &TokenReference, name: &str, part: Part| {
+            let name = name.to_owned();
+            self.named.insert(start(token), Named { name, part, lines });
+        };
+        let mut holds_table = false;
+        let path = if name == "return" { "" } else { &name };
+        match bare(value) {
+            ast::Expression::Function(function) => {
+                return name_at(function.function_token(), &name, Part::Function);
+            }
+            ast::Expression::TableConstructor(table) => {
+                name_at(table.braces().tokens().0, path, part);
+                holds_table = true;
+            }
+            ast::Expression::FunctionCall(call) => {
+                for brace in call
+                    .suffixes()
+                    .filter_map(call_arguments)
+                    .flat_map(table_arguments)
+                {
+                    name_at(brace, path, part);
+                    holds_table = true;
+                }
+            }
+            _ => {}
+        }
+        if holds_table || !self.tables.is_empty() {
+            let first_byte = value.start_position().map_or(0, |at| at.bytes());
+            self.add_key(first_byte, Named { name, part, lines });
+        }
+    }
+
+    /// Names the values of a statement after the target at the same position.
+    /// The first starts on the statement's first line, a later one on its own.
     fn name_values(
         &mut self,
         names: impl Iterator<Item = String>,
@@ -138,8 +301,73 @@ impl Outline<'_> {
         first_line: usize,
     ) {
         for (index, (name, value)) in names.zip(values.iter()).enumerate() {
-            self.name_function(value, name, (index == 0).then_some(first_line));
+            let own_line = value.start_position().map_or(first_line, |at| at.line());
+            let first_line = if index == 0 { first_line } else { own_line };
+            self.name_value(value, Part::Key, name, first_line);
         }
+    }
+
+    /// The argument that tells one call of a function from the others: its
+    /// first text, else a name that comes first.
+    fn telling_argument(&self, arguments: &ast::FunctionArgs) -> Option<String> {
+        let arguments = match arguments {
+            ast::FunctionArgs::String(text) => return Some(self.written(text)),
+            ast::FunctionArgs::Parentheses { arguments, .. } => arguments,
+            _ => return None,
+        };
+        let is_text = |argument: &&ast::Expression| {
+            matches!(
+                argument,
+                ast::Expression::String(_) | ast::Expression::InterpolatedString(_)
+            )
+        };
+        let first = arguments.iter().next();
+        let name = first.filter(|first| matches!(first, ast::Expression::Var(_)));
+        let telling = arguments.iter().find(is_text).or(name)?;
+        Some(self.written(telling))
+    }
+
+    /// Names the functions and the tables without a name that one call takes
+    /// after the call. The last function runs to the end of the call.
+    fn name_arguments(
+        &mut self,
+        call: &str,
+        arguments: &ast::FunctionArgs,
+        first_line: usize,
+    ) -> bool {
+        let last = last_line(arguments);
+        for brace in table_arguments(arguments) {
+            let named = || Named {
+                name: call.to_owned(),
+                part: Part::Key,
+                lines: (first_line, last),
+            };
+            if let Entry::Vacant(unnamed) = self.named.entry(start(brace)) {
+                unnamed.insert(named());
+                self.add_key(start(brace), named());
+            }
+        }
+        let ast::FunctionArgs::Parentheses { arguments, .. } = arguments else {
+            return false;
+        };
+        let callbacks = arguments
+            .iter()
+            .filter_map(|argument| match bare(argument) {
+                ast::Expression::Function(function) => Some(function.function_token()),
+                _ => None,
+            });
+        let callbacks = callbacks.collect::<Vec<_>>();
+        for (index, token) in callbacks.iter().enumerate() {
+            let first = if index == 0 { first_line } else { line(token) };
+            let is_last = index + 1 == callbacks.len();
+            let named = Named {
+                name: call.to_owned(),
+                part: Part::Callback,
+                lines: (first, if is_last { last } else { 0 }),
+            };
+            self.named.insert(start(token), named);
+        }
+        !callbacks.is_empty()
     }
 }
 
@@ -160,7 +388,7 @@ impl Visitor for Outline<'_> {
             .attributes()
             .next()
             .map_or(node.function_token(), |attribute| attribute.at_sign());
-        self.add(name, line(first), node.function_token(), node.body());
+        self.add_declared(name, first, node.function_token(), node.body());
     }
 
     fn visit_local_function(&mut self, node: &ast::LocalFunction) {
@@ -168,12 +396,7 @@ impl Visitor for Outline<'_> {
             .attributes()
             .next()
             .map_or(node.local_token(), |attribute| attribute.at_sign());
-        self.add(
-            text(node.name()),
-            line(first),
-            node.function_token(),
-            node.body(),
-        );
+        self.add_declared(text(node.name()), first, node.function_token(), node.body());
     }
 
     fn visit_const_function(&mut self, node: &ast::luau::ConstFunction) {
@@ -181,12 +404,7 @@ impl Visitor for Outline<'_> {
             .attributes()
             .next()
             .map_or(node.const_token(), |attribute| attribute.at_sign());
-        self.add(
-            text(node.name()),
-            line(first),
-            node.function_token(),
-            node.body(),
-        );
+        self.add_declared(text(node.name()), first, node.function_token(), node.body());
     }
 
     fn visit_local_assignment(&mut self, node: &ast::LocalAssignment) {
@@ -217,10 +435,34 @@ impl Visitor for Outline<'_> {
         self.name_values(names.into_iter(), node.expressions(), start.line());
     }
 
+    fn visit_return(&mut self, node: &ast::Return) {
+        if self.around == 0 {
+            let names = std::iter::repeat_with(|| text(node.token()));
+            self.name_values(names, node.returns(), line(node.token()));
+        }
+    }
+
+    fn visit_table_constructor(&mut self, node: &ast::TableConstructor) {
+        let named = self.named.remove(&start(node.braces().tokens().0));
+        let path = named.map(|named| named.name).unwrap_or_default();
+        self.tables.push((path, 0));
+    }
+
+    fn visit_table_constructor_end(&mut self, _: &ast::TableConstructor) {
+        self.tables.pop();
+    }
+
     fn visit_field(&mut self, node: &ast::Field) {
-        match node {
+        let Some((path, items)) = self.tables.last_mut() else {
+            return;
+        };
+        *items += usize::from(matches!(node, ast::Field::NoKey(_)));
+        let (path, item) = (path.clone(), *items);
+        let (value, part, name, first_line) = match node {
             ast::Field::NameKey { key, value, .. } => {
-                self.name_function(value, text(key), Some(line(key)));
+                let dot = if path.is_empty() { "" } else { "." };
+                let name = format!("{path}{dot}{}", text(key));
+                (value, Part::Key, name, line(key))
             }
             ast::Field::ExpressionKey {
                 brackets,
@@ -228,20 +470,84 @@ impl Visitor for Outline<'_> {
                 value,
                 ..
             } => {
-                let name = format!("[{}]", self.written(key));
-                self.name_function(value, name, Some(line(brackets.tokens().0)));
+                let name = format!("{path}[{}]", self.written(key));
+                (value, Part::Key, name, line(brackets.tokens().0))
             }
-            _ => {}
+            ast::Field::NoKey(value) => {
+                let first_line = value.start_position().map_or(0, |at| at.line());
+                let item = first_text_key(value).unwrap_or_else(|| item.to_string());
+                (value, Part::Item, format!("{path}[{item}]"), first_line)
+            }
+            _ => return,
+        };
+        self.name_value(value, part, name, first_line);
+    }
+
+    fn visit_type_declaration(&mut self, node: &ast::luau::TypeDeclaration) {
+        let first = node.type_token();
+        let named = Named {
+            name: format!("type {}", text(node.type_name())),
+            part: Part::Key,
+            lines: (line(first), last_line(node)),
+        };
+        self.add_key(start(first), named);
+        self.around += 1;
+    }
+
+    fn visit_type_declaration_end(&mut self, _: &ast::luau::TypeDeclaration) {
+        self.around -= 1;
+    }
+
+    fn visit_function_call(&mut self, node: &ast::FunctionCall) {
+        if self.around > 0 {
+            return;
+        }
+        let mut name = match node.prefix() {
+            ast::Prefix::Name(name) => text(name),
+            _ => "(\u{2026})".to_owned(),
+        };
+        let mut first_line = node.start_position().map_or(0, |at| at.line());
+        let mut follows_callback = false;
+        let mut called = false;
+        for suffix in node.suffixes() {
+            if follows_callback {
+                first_line = suffix.start_position().map_or(first_line, |at| at.line());
+            }
+            let Some(arguments) = call_arguments(suffix) else {
+                name.push_str(&self.written(suffix));
+                continue;
+            };
+            let mut call = name.clone();
+            if let ast::Suffix::Call(ast::Call::MethodCall(method)) = suffix {
+                call.push(':');
+                call.push_str(&text(method.name()));
+            }
+            let telling = self.telling_argument(arguments);
+            if let Some(argument) = &telling {
+                call.push_str(&format!("({argument})"));
+            }
+            follows_callback = self.name_arguments(&call, arguments, first_line);
+            // `Tween.new(part):Play():Wait()`: a later call in the chain is
+            // named without those between it and the first.
+            if !called {
+                name = call + if telling.is_none() { "()" } else { "" };
+                called = true;
+            }
         }
     }
 
+    fn visit_function_body(&mut self, _: &ast::FunctionBody) {
+        self.around += 1;
+    }
+
+    fn visit_function_body_end(&mut self, _: &ast::FunctionBody) {
+        self.around -= 1;
+    }
+
     fn visit_anonymous_function(&mut self, node: &ast::AnonymousFunction) {
-        let start = node.function_token().token().start_position().bytes();
-        if let Some((name, first_line, last_line)) = self.assigned.remove(&start) {
-            self.add(name, first_line, node.function_token(), node.body());
-            if let Some((_, _, function)) = self.found.last_mut() {
-                function.last_line = function.last_line.max(last_line);
-            }
+        let named = self.named.remove(&start(node.function_token()));
+        if let Some(named) = named {
+            self.add(named, node.function_token(), node.body());
         }
     }
 }
@@ -255,9 +561,9 @@ fn compiler_error(error: mlua::Error) -> String {
     }
 }
 
-/// Parses a script and lists its functions in source order, each with the
+/// Parses a script and lists its parts in source order, a function with the
 /// number of listed functions around it as its depth.
-fn parse_functions(source: &str) -> Result<Vec<LuauFunction>, String> {
+fn parse_parts(source: &str) -> Result<Vec<LuauPart>, String> {
     let parsed = crate::studio::automation::parse_compiled_luau(source);
     if let Some(error) = parsed.errors().first() {
         return Err(format!(
@@ -268,7 +574,9 @@ fn parse_functions(source: &str) -> Result<Vec<LuauFunction>, String> {
     }
     let mut outline = Outline {
         source,
-        assigned: HashMap::new(),
+        named: HashMap::new(),
+        tables: Vec::new(),
+        around: 0,
         found: Vec::new(),
     };
     outline.visit_ast(parsed.ast());
@@ -277,37 +585,47 @@ fn parse_functions(source: &str) -> Result<Vec<LuauFunction>, String> {
     Ok(outline
         .found
         .into_iter()
-        .map(|(start, end, mut function)| {
-            while open.last().is_some_and(|outer| *outer < start) {
-                open.pop();
+        .map(|(start, end, mut part)| {
+            if part.part <= Part::Callback {
+                while open.last().is_some_and(|outer| *outer < start) {
+                    open.pop();
+                }
+                part.depth = open.len();
+                open.push(end);
             }
-            function.depth = open.len();
-            open.push(end);
-            function
+            part
         })
         .collect())
 }
 
-/// The named functions of a Luau script in source order: every `function`
-/// declaration (`function a.b.c()`, `function a:b()`, `local function f()`)
-/// and every anonymous function assigned to a name or a table field
-/// (`local f = function()`, `t.f = function()`, `{ f = function() }`), under
-/// the name it is written with. Lines are 1-based and `depth` counts the
-/// listed functions around one. A script that does not parse gives the first
+/// The parts of a Luau script in source order: every `function` declaration
+/// (`function a.b.c()`, `function a:b()`, `local function f()`), every
+/// anonymous function assigned to a name or a table key (`local f =
+/// function()`, `t.f = function()`, `t = { f = function() }` as `t.f`), and
+/// outside every function the callbacks given to calls, named by the call and
+/// its first text (`Remote.On("Buy")`), the tables and their keys, and the
+/// types. Lines are 1-based. A script that does not parse gives the first
 /// error as `line N: message`. The compiler reads the script first: its
 /// recursion limit turns excessive nesting away before the recursive parser,
 /// which runs on its own deep stack, meets it.
-pub(crate) fn luau_functions(source: &str) -> Result<Vec<LuauFunction>, String> {
+pub(crate) fn luau_parts(source: &str) -> Result<Vec<LuauPart>, String> {
     mlua::Compiler::new()
         .compile(source)
         .map_err(compiler_error)?;
-    crate::studio::automation::on_luau_parser_stack(|| parse_functions(source))
+    crate::studio::automation::on_luau_parser_stack(|| parse_parts(source))
         .map_err(|error| error.to_string())?
+}
+
+/// The functions and callbacks among the parts of a script.
+pub(crate) fn luau_functions(source: &str) -> Result<Vec<LuauPart>, String> {
+    let mut parts = luau_parts(source)?;
+    parts.retain(|part| part.part <= Part::Callback);
+    Ok(parts)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::luau_functions;
+    use super::{Part, luau_functions, luau_parts};
 
     fn outline(source: &str) -> Vec<String> {
         luau_functions(source)
@@ -372,7 +690,7 @@ return Shop
     }
 
     #[test]
-    fn nested_and_table_field_functions_are_listed_and_callbacks_are_not() {
+    fn nested_functions_and_top_level_callbacks_are_listed_and_inner_callbacks_are_not() {
         let source = "\
 local function outer(player)
 \tlocal function inner()
@@ -386,11 +704,26 @@ local Handlers = {
 \tOpen = function(player)
 \tend,
 \t[\"Close\"] = function() end,
-\t[Enum.KeyCode.E] = function() end,
+\tKeys = { [Enum.KeyCode.E] = function() end },
+\t{ Order = 1, Name = \"Buy\", Run = function() end },
 }
 Players.PlayerAdded:Connect(function(player)
-\tprint(player)
+\tlocal function greet() end
 end)
+Remotes.On(
+\t\"Shop:Buy\",
+\tfunction(player)
+\tend
+)
+Remotes.On(Names.Sell, function(player)
+end)
+Promise.new(function(resolve)
+end):andThen(print):catch(function(problem)
+end)
+xpcall(function()
+end, function(problem)
+end)
+return function(props) end
 ";
         assert_eq!(
             outline(source),
@@ -399,9 +732,78 @@ end)
                 " 2-4 inner()",
                 "  3-3 deepest()",
                 " 6-6 spawned()",
-                "10-11 Open(player)",
-                "12-12 [\"Close\"]()",
-                "13-13 [Enum.KeyCode.E]()",
+                "10-11 Handlers.Open(player)",
+                "12-12 Handlers[\"Close\"]()",
+                "13-13 Handlers.Keys[Enum.KeyCode.E]()",
+                "14-14 Handlers[Name=\"Buy\"].Run()",
+                "16-18 Players.PlayerAdded:Connect(player)",
+                " 17-17 greet()",
+                "19-23 Remotes.On(\"Shop:Buy\")(player)",
+                "24-25 Remotes.On(Names.Sell)(player)",
+                "26-27 Promise.new(resolve)",
+                "27-28 Promise.new():catch(problem)",
+                "29-30 xpcall()",
+                "30-31 xpcall(problem)",
+                "32-32 return(props)",
+            ]
+        );
+        let parts = luau_parts(source).unwrap();
+        for (wanted, name) in [
+            ("Open", "Handlers.Open"),
+            ("Handlers:Open", "Handlers.Open"),
+            ("Handlers.Open(player)", "Handlers.Open"),
+            ("Close", "Handlers[\"Close\"]"),
+            ("[Close]", "Handlers[\"Close\"]"),
+            ("Buy", "Handlers[Name=\"Buy\"]"),
+            ("On(\"Shop:Buy\")", "Remotes.On(\"Shop:Buy\")"),
+            ("Shop:Buy", "Remotes.On(\"Shop:Buy\")"),
+            ("Connect", "Players.PlayerAdded:Connect"),
+        ] {
+            let named = parts.iter().filter(|part| part.is_named(wanted));
+            assert!(named.clone().any(|part| part.name == name), "{wanted}");
+        }
+        assert!(!parts.iter().any(|part| part.is_named("pen")));
+        assert_eq!(parts[5].last_segment(), "Open");
+        assert_eq!(parts[6].last_segment(), "[\"Close\"]");
+    }
+
+    #[test]
+    fn the_tables_outside_the_functions_are_listed_with_their_keys() {
+        let source = "\
+type Item = typeof(setmetatable({ Name = \"\" }, {}))
+local Speed = 16
+local Shop = table.freeze({
+\tCash = 5,
+\tItems = { { Name = \"Sword\" }, 2 } :: { any },
+\tBuy = function() end,
+})
+local function build()
+\tlocal inner = { Cash = 1 }
+end
+return {
+\tShop = Shop,
+}
+";
+        let parts = luau_parts(source).unwrap().into_iter();
+        let keys = parts.filter(|part| part.part >= Part::Key).map(|part| {
+            let depth = " ".repeat(part.depth);
+            format!(
+                "{depth}{}-{} {}",
+                part.first_line, part.last_line, part.name
+            )
+        });
+        assert_eq!(
+            keys.collect::<Vec<_>>(),
+            [
+                "1-1 type Item",
+                "3-7 Shop",
+                " 4-4 Shop.Cash",
+                " 5-5 Shop.Items",
+                "  5-5 Shop.Items[Name=\"Sword\"]",
+                "   5-5 Shop.Items[Name=\"Sword\"].Name",
+                "  5-5 Shop.Items[2]",
+                "11-13 return",
+                " 12-12 Shop",
             ]
         );
     }

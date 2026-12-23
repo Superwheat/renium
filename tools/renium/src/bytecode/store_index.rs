@@ -7,7 +7,7 @@ use anyhow::{Result, bail};
 
 use crate::bytecode::edit::collect_settings_subtree_preorder;
 use crate::bytecode::query::{document_root_service_name, prefer_shallowest};
-use crate::bytecode::target::{Route, SEPARATORS, split_number};
+use crate::bytecode::target::{LISTED, Route, SEPARATORS, split_number, text_of};
 use crate::editor::types::EditorInstancePath;
 use crate::settings::bytecode::SettingsBytecode;
 use crate::settings::tree::settings_children_by_parent;
@@ -156,7 +156,7 @@ impl StoreIndex {
         (segments, ordinals): (&[String], &[usize]),
         label: &str,
     ) -> Result<Located> {
-        self.settle(label, |index, as_read| {
+        self.settle(document, label, |index, as_read| {
             let mut level = vec![from];
             for (depth, name) in segments.iter().enumerate() {
                 let ordinal = ordinals.get(depth).copied();
@@ -176,7 +176,7 @@ impl StoreIndex {
         path: &Route<'_>,
         label: &str,
     ) -> Result<Located> {
-        self.settle(label, |index, as_read| {
+        self.settle(document, label, |index, as_read| {
             index.led_to(document, from, path, as_read)
         })
     }
@@ -237,7 +237,10 @@ impl StoreIndex {
                     None => found.push((row, numbered)),
                     Some(rest) => {
                         let rest = self.along(document, (row, rest), plain, as_read);
-                        found.extend(rest.into_iter().map(|(row, below)| (row, numbered || below)));
+                        found.extend(
+                            rest.into_iter()
+                                .map(|(row, below)| (row, numbered || below)),
+                        );
                     }
                 }
             }
@@ -253,7 +256,7 @@ impl StoreIndex {
         };
         let path = Route::of(raw);
         let from_service = path.below(document_root_service_name(document));
-        let found = self.settle(raw, |index, as_read| {
+        let found = self.settle(document, raw, |index, as_read| {
             let found = match &from_service {
                 None => Vec::new(),
                 Some(None) => vec![root],
@@ -273,7 +276,7 @@ impl StoreIndex {
                 false => Located::At(row),
             });
         }
-        self.settle(raw, |index, as_read| {
+        self.settle(document, raw, |index, as_read| {
             let rows = index.named(document, (None, raw), None, as_read);
             prefer_shallowest(document, &rows)
         })
@@ -281,6 +284,7 @@ impl StoreIndex {
 
     fn settle(
         &mut self,
+        document: &SettingsBytecode,
         label: &str,
         mut rows: impl FnMut(&mut Self, bool) -> Vec<usize>,
     ) -> Result<Located> {
@@ -297,10 +301,19 @@ impl StoreIndex {
             [row] => Ok(Located::At(row)),
             [] if was.is_empty() => Ok(Located::Missing),
             [] => Ok(Located::Removed),
-            _ => bail!(
-                "Ambiguous instance path: {label} names {} instances; give the path with the number, as in {label}[2]",
-                found.len()
-            ),
+            _ => {
+                let shown = found.iter().take(LISTED);
+                let paths = shown.map(|row| text_of(&self.path(document, *row), true));
+                let paths = paths.collect::<Vec<_>>().join(", ");
+                let more = match found.len().saturating_sub(LISTED) {
+                    0 => String::new(),
+                    more => format!(" and {more} more"),
+                };
+                bail!(
+                    "{label} names {} instances: {paths}{more}. Give one of these paths",
+                    found.len()
+                )
+            }
         }
     }
 

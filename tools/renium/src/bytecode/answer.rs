@@ -8,6 +8,7 @@ use std::hash::Hash;
 use anyhow::{Error, Result, bail};
 use serde_json::{Value, json};
 
+use crate::bytecode::target::split_number;
 use crate::editor::types::EditorInstancePath;
 
 /// The most lines an answer lists.
@@ -151,10 +152,7 @@ fn listed_path(names: &[String], numbers: &[Vec<usize>]) -> Value {
             _ => format!("{name}[{}]", ranges(numbers)),
         })
         .collect::<Vec<_>>();
-    match names
-        .iter()
-        .any(|name| name.contains(['.', '/', '\\', '[', ']']))
-    {
+    match names.iter().any(|name| split_number(name).is_some()) {
         true => json!(numbered),
         false => json!(numbered.join(".")),
     }

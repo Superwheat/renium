@@ -2472,7 +2472,11 @@ pub(crate) fn stored_property_values(
 /// An older property that Studio still takes and never saves gives its value
 /// to the one that replaced it (a TextLabel's Font to FontFace), and an
 /// Enum.Font item stands for its font.
-pub(crate) fn saved_property(class_name: &str, name: &str, value: Value) -> Result<(String, Value)> {
+pub(crate) fn saved_property(
+    class_name: &str,
+    name: &str,
+    value: Value,
+) -> Result<(String, Value)> {
     let database =
         rbx_reflection_database::get().context("Roblox reflection database is unavailable")?;
     let has = |name: &str| rbx_property_descriptor(database, class_name, name).is_some();
@@ -2853,7 +2857,7 @@ fn value_example(value_type: RbxVariantType) -> (&'static str, &'static str) {
         }
         RbxVariantType::Tags => ("a list of tags", r#"["Enemy"]"#),
         RbxVariantType::Ref => (
-            "the path of an instance",
+            "the path of an instance, or null for none",
             r#""Workspace.Lobby.Pad""#,
         ),
         RbxVariantType::Vector2 | RbxVariantType::Vector2int16 => ("a Vector2", "[10,20]"),

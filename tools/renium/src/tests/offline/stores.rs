@@ -1183,7 +1183,7 @@ fn set_property_stores_a_value_in_the_property_type_or_refuses_it() {
     for (flag, query, name) in [
         ("--where", "Color=[196,40,28]", "Door"),
         ("--where", "Size=1,2,3", "Door"),
-        ("--where", "Image=rbxassetid", "Icon"),
+        ("--where", "Image=rbxassetid*", "Icon"),
         ("-p", "Image=rbxassetid://1818", "Icon"),
         ("-p", "Material=Grass", "Door"),
         ("-p", "ScaleType=Stretch", "Shade"),
@@ -1401,7 +1401,7 @@ fn set_property_edits_the_service_root_and_references() {
     }
     assert_eq!(
         set_value("12").err(),
-        "Value needs an instance path, got 12; for example `-p 'Value=\"Workspace.Lobby.Pad\"'`, or null for none"
+        "Value needs the path of an instance, or null for none, got 12; for example `-p 'Value=\"Workspace.Lobby.Pad\"'`"
     );
     fx.write_store(
         "StarterGui",
