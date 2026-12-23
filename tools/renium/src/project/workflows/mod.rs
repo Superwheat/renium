@@ -17,6 +17,7 @@ use walkdir::WalkDir;
 
 use crate::automation::StudioReopenTarget;
 use crate::automation::tools::{relative, script_files};
+use crate::bytecode::add_batch::{apply_store_batch, parse_batch_ops};
 use crate::bytecode::target::{follows_in_run, run_name};
 use crate::cli::{ProjectSourceArgs, SyncWallyPackagesArgs};
 use crate::editor::sync::is_lua_source_class;
@@ -73,6 +74,10 @@ pub struct InitArgs {
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum, PartialOrd, Ord)]
 pub enum InitFeature {
+    #[value(
+        help = "The floor, spawn, light and settings of a new place in Studio, for a game made from nothing"
+    )]
+    Baseplate,
     Git,
     Wally,
     Selene,
@@ -281,6 +286,13 @@ pub fn run_init(args: InitArgs) -> Result<()> {
         Some(path) => config::convert_rojo_project(path)?.source_root,
         None => detect_init_source_root(&root)?,
     };
+    let baseplate = args.with.contains(&InitFeature::Baseplate);
+    if baseplate && root.join("instances").exists() {
+        bail!(
+            "{} has instances of its own already, so it does not start as a new place",
+            root.display()
+        );
+    }
     let mut files = init_files(&root, &source_root, &args.with, rojo_project.as_deref())?;
     let source_directory = root.join(&source_root);
     validate_init_output_types(&files, &source_directory)?;
@@ -435,6 +447,21 @@ pub fn run_init(args: InitArgs) -> Result<()> {
         }
         return Err(error);
     }
+    if baseplate {
+        plan.create.push("instances/".to_string());
+        let resolve = |service: &str| {
+            crate::bytecode::resolve_bytecode_settings_file(
+                None,
+                Some(service),
+                None,
+                &root,
+                &source_root,
+            )
+        };
+        let ops = parse_batch_ops(include_str!("new_place.json"))?;
+        let mapped = crate::bytecode::target::MappedStores::default();
+        apply_store_batch(ops, &resolve, &mapped, false, false)?;
+    }
     if !holds_places {
         let maps = plan.converted.is_none() && plan.create.iter().any(|p| p == PROJECT_FILE_NAME);
         let loaded = config::load_project(Some(&root), None).and_then(|mut loaded| {
@@ -457,8 +484,8 @@ pub fn run_init(args: InitArgs) -> Result<()> {
     )
 }
 
-/// Says how the place and model files beside a project that builds nothing yet
-/// get into it.
+/// Says how a project that builds nothing yet gets its place: from the place
+/// and model files beside it, from Studio or as a new one.
 fn files_to_import(loaded: &config::LoadedProject) -> Result<Option<String>> {
     let source_root = loaded.root.join(&loaded.project.source_root);
     if !loaded.project.tree.is_empty() || !service_directories(&source_root)?.is_empty() {
@@ -479,7 +506,13 @@ fn files_to_import(loaded: &config::LoadedProject) -> Result<Option<String>> {
     let model = of(&["rbxm", "rbxmx"])
         .map(|name| format!("`rbx bim Workspace --model {name}` puts the model into the project"));
     let notes = place.into_iter().chain(model).collect::<Vec<_>>();
-    Ok((!notes.is_empty()).then(|| notes.join("\n")))
+    if notes.is_empty() {
+        return Ok(Some(
+            "Nothing in it yet: `rbx pl` takes the place that is open in Studio, `rbx init --with baseplate` starts a new one with floor, spawn and light"
+                .to_string(),
+        ));
+    }
+    Ok(Some(notes.join("\n")))
 }
 
 fn validate_init_output_types(files: &[(PathBuf, Vec<u8>)], source_directory: &Path) -> Result<()> {
@@ -4046,6 +4079,33 @@ mod tests {
         assert!(!root.join(PROJECT_FILE_NAME).exists());
         let _ = fs::remove_dir_all(&root);
         Ok(())
+    }
+
+    #[test]
+    fn a_game_made_from_nothing_starts_as_a_new_place() {
+        let root = crate::tests::support::temp_dir("new-place");
+        let init = || {
+            run_init(InitArgs {
+                path: root.clone(),
+                with: vec![InitFeature::Baseplate],
+                preview: false,
+            })
+        };
+        init().unwrap();
+        for (service, names) in [
+            ("Workspace", &["Baseplate", "SpawnLocation"][..]),
+            ("Lighting", &["Sky", "Atmosphere"]),
+            ("TextChatService", &[]),
+        ] {
+            let store = root.join(format!("instances/{service}.renium"));
+            let (document, _) = crate::bytecode::read_store(&store).unwrap();
+            for name in names {
+                let mut instances = document.instances.iter();
+                assert!(instances.any(|instance| instance.name == *name), "{name}");
+            }
+        }
+        assert!(init().unwrap_err().to_string().contains("already"));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

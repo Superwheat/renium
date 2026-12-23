@@ -232,11 +232,7 @@ fn stage_for_push(
     src_dir: &Path,
     services: &[String],
 ) -> Result<(ExportProjectStage, Option<ProjectSnapshot>)> {
-    let loaded = config::try_load_project(None, Some(root))?;
-    let requires_stage = (loaded.as_ref())
-        .map(config::project_requires_temporary_stage)
-        .transpose()?;
-    if requires_stage != Some(true) {
+    if !requires_temporary_stage(root)? {
         let stage = ExportProjectStage::create_for_comparison(root, src_dir, services)?;
         return Ok((stage, None));
     }
@@ -570,121 +566,242 @@ fn capture_scoped_push_baseline(
     Ok(baseline)
 }
 
+pub(super) type BulkPatches = HashMap<PathBuf, crate::editor::types::EditorBulkPropertyPatch>;
+
+/// Tells what a push sends for the stores `paths`: the plain property values
+/// as one patch a store, and the instances that differ in more prepared one by
+/// one. Answers the stores told that way; the others are for the caller.
+pub(super) fn bulk_differences(
+    paths: &[&PathBuf],
+    snapshots: (&ProjectSnapshot, &ProjectSnapshot),
+    aligned_studio: &HashMap<PathBuf, SettingsBytecode>,
+    has_changed_sources: bool,
+    prepared_settings: &mut HashMap<PathBuf, PreparedEditorSettingsChange>,
+    bulk_patches: &mut BulkPatches,
+) -> Result<HashSet<PathBuf>> {
+    let found = paths
+        .par_iter()
+        .map(|path| {
+            let paired = aligned_studio.get(*path);
+            bulk_difference(path, snapshots, paired, has_changed_sources)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut told = HashSet::new();
+    for (path, found) in paths.iter().zip(found) {
+        let Some((patch, prepared)) = found else {
+            continue;
+        };
+        if let Some(patch) = patch {
+            bulk_patches.insert((*path).clone(), patch);
+        }
+        if let Some(prepared) = prepared {
+            prepared_settings.insert((*path).clone(), prepared);
+        }
+        told.insert((*path).clone());
+    }
+    Ok(told)
+}
+
+type BulkDifference = (
+    Option<crate::editor::types::EditorBulkPropertyPatch>,
+    Option<PreparedEditorSettingsChange>,
+);
+
+fn bulk_difference(
+    path: &Path,
+    (project, studio): (&ProjectSnapshot, &ProjectSnapshot),
+    paired: Option<&SettingsBytecode>,
+    has_changed_sources: bool,
+) -> Result<Option<BulkDifference>> {
+    use crate::settings::bytecode::blocks::bulk_diff::{BulkDiffOutcome, diff_v12_bulk_paired};
+    let (
+        Some(service_name),
+        Some(SnapshotEntry::File(desired_bytes)),
+        Some(SnapshotEntry::File(observed_bytes)),
+    ) = (
+        super::replacement::settings_path_service_name(path),
+        project.entries.get(path),
+        studio.entries.get(path),
+    )
+    else {
+        return Ok(None);
+    };
+    let log = |outcome: std::fmt::Arguments<'_>| {
+        crate::app::output::log_global(
+            4,
+            format_args!("[renium] delta bulk route ({service_name}): {outcome}"),
+        );
+    };
+    let started = Instant::now();
+    let outcome = diff_v12_bulk_paired(desired_bytes, observed_bytes, service_name, paired)?;
+    log_reconcile_timing("bulk property diff", started);
+    Ok(match outcome {
+        BulkDiffOutcome::Unchanged => {
+            log(format_args!("unchanged ({})", path.display()));
+            Some((None, None))
+        }
+        BulkDiffOutcome::Patch(patch) => {
+            log(format_args!(
+                "bulk patch instances={} fields={}",
+                patch.instance_count, patch.field_count
+            ));
+            Some((Some(patch), None))
+        }
+        BulkDiffOutcome::Hybrid(mut hybrid) => {
+            let patch = hybrid.patch.take();
+            let Some(prepared) = super::replacement::prepare_hybrid_bulk_delta(
+                desired_bytes,
+                observed_bytes,
+                *hybrid,
+                has_changed_sources,
+            )?
+            else {
+                log(format_args!("hybrid rejected, falling back to full diff"));
+                return Ok(None);
+            };
+            let has_delta = !settings_documents_equivalent(&prepared.current, &prepared.previous);
+            log(format_args!(
+                "hybrid bulk_instances={} delta={has_delta}",
+                patch.as_ref().map_or(0, |patch| patch.instance_count)
+            ));
+            Some((patch, has_delta.then_some(prepared)))
+        }
+        BulkDiffOutcome::Fallback => {
+            log(format_args!("fallback to full diff"));
+            None
+        }
+    })
+}
+
+/// The stores among `paths` whose copies differ.
+fn differing_stores<'a>(
+    paths: &'a HashSet<PathBuf>,
+    (project, studio): (&ProjectSnapshot, &ProjectSnapshot),
+) -> Vec<&'a PathBuf> {
+    paths
+        .iter()
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(is_service_settings_file_name)
+                && project.entries.get(*path) != studio.entries.get(*path)
+        })
+        .collect()
+}
+
+pub(super) fn changes_sources(
+    paths: &HashSet<PathBuf>,
+    (project, studio): (&ProjectSnapshot, &ProjectSnapshot),
+) -> bool {
+    paths.iter().any(|path| {
+        super::merge::is_source_path(path) && project.entries.get(path) != studio.entries.get(path)
+    })
+}
+
 fn collect_delta_bulk_differences(
     project: &ProjectSnapshot,
     studio: &ProjectSnapshot,
     stores_read: StoresRead,
     prepared_settings: &mut HashMap<PathBuf, PreparedEditorSettingsChange>,
-    bulk_patches: &mut HashMap<PathBuf, crate::editor::types::EditorBulkPropertyPatch>,
+    bulk_patches: &mut BulkPatches,
 ) -> Result<HashSet<PathBuf>> {
-    use crate::settings::bytecode::blocks::bulk_diff::{
-        BulkDiffOutcome, diff_v12_bulk_plain_properties,
-    };
     let paths = project_replacement_paths(project, studio);
-    let has_changed_sources = paths.iter().any(|path| {
-        super::merge::is_source_path(path) && project.entries.get(path) != studio.entries.get(path)
-    });
-    let mut non_bulk_project = project.clone();
-    let mut non_bulk_studio = studio.clone();
-    let mut handled_diffs = Vec::new();
-    for path in &paths {
-        let is_store = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(is_service_settings_file_name);
-        if !is_store || project.entries.get(path) == studio.entries.get(path) {
-            continue;
-        }
-        let (Some(SnapshotEntry::File(desired_bytes)), Some(SnapshotEntry::File(observed_bytes))) =
-            (project.entries.get(path), studio.entries.get(path))
-        else {
-            continue;
-        };
-        let Some(service_name) = super::replacement::settings_path_service_name(path) else {
-            continue;
-        };
-        match diff_v12_bulk_plain_properties(desired_bytes, observed_bytes, service_name)? {
-            BulkDiffOutcome::Unchanged => {
-                crate::app::output::log_global(
-                    4,
-                    format_args!(
-                        "[renium] delta bulk route ({service_name}): unchanged ({})",
-                        path.display()
-                    ),
-                );
-                non_bulk_project.entries.remove(path);
-                non_bulk_studio.entries.remove(path);
-            }
-            BulkDiffOutcome::Patch(patch) => {
-                crate::app::output::log_global(
-                    4,
-                    format_args!(
-                        "[renium] delta bulk route ({service_name}): bulk patch instances={} fields={}",
-                        patch.instance_count, patch.field_count
-                    ),
-                );
-                bulk_patches.insert(path.clone(), patch);
-                non_bulk_project.entries.remove(path);
-                non_bulk_studio.entries.remove(path);
-            }
-            BulkDiffOutcome::Hybrid(hybrid) => {
-                let patch = hybrid.patch.clone();
-                if let Some(prepared) = super::replacement::prepare_hybrid_bulk_delta(
-                    desired_bytes,
-                    observed_bytes,
-                    *hybrid,
-                    has_changed_sources,
-                )? {
-                    let has_delta =
-                        !settings_documents_equivalent(&prepared.current, &prepared.previous);
-                    crate::app::output::log_global(
-                        4,
-                        format_args!(
-                            "[renium] delta bulk route ({service_name}): hybrid bulk_instances={} delta={has_delta}",
-                            patch.as_ref().map_or(0, |patch| patch.instance_count)
-                        ),
-                    );
-                    if let Some(patch) = patch {
-                        bulk_patches.insert(path.clone(), patch);
-                    }
-                    if has_delta {
-                        prepared_settings.insert(path.clone(), prepared);
-                        handled_diffs.push(path.clone());
-                    }
-                    non_bulk_project.entries.remove(path);
-                    non_bulk_studio.entries.remove(path);
-                } else {
-                    crate::app::output::log_global(
-                        4,
-                        format_args!(
-                            "[renium] delta bulk route ({service_name}): hybrid rejected, falling back to full diff"
-                        ),
-                    );
-                }
-            }
-            BulkDiffOutcome::Fallback => {
-                crate::app::output::log_global(
-                    4,
-                    format_args!(
-                        "[renium] delta bulk route ({service_name}): fallback to full diff"
-                    ),
-                );
-            }
-        }
-    }
+    let told = bulk_differences(
+        &differing_stores(&paths, (project, studio)),
+        (project, studio),
+        &HashMap::new(),
+        changes_sources(&paths, (project, studio)),
+        prepared_settings,
+        bulk_patches,
+    )?;
+    let without_told = |snapshot: &ProjectSnapshot| {
+        let mut rest = snapshot.clone();
+        rest.entries.retain(|path, _| !told.contains(path));
+        rest
+    };
     let mut diffs = snapshot_differences_prepared(
-        &non_bulk_project,
-        &non_bulk_studio,
+        &without_told(project),
+        &without_told(studio),
         Some(prepared_settings),
         stores_read == StoresRead::ChangedOfBoth,
     )?;
-    diffs.extend(bulk_patches.keys().cloned());
-    diffs.extend(handled_diffs);
+    diffs
+        .extend(told.into_iter().filter(|path| {
+            bulk_patches.contains_key(path) || prepared_settings.contains_key(path)
+        }));
     Ok(diffs)
 }
 
+/// The plan for `differences`, with the bulk patches of the stores that are
+/// not read whole after all.
+pub(super) fn plan_with_bulk_patches(
+    (stores_read, replace, include_reconciled_services): (StoresRead, bool, bool),
+    (project, studio): (&ProjectSnapshot, &ProjectSnapshot),
+    differences: &HashSet<PathBuf>,
+    prepared_settings: &mut HashMap<PathBuf, PreparedEditorSettingsChange>,
+    mut bulk_patches: BulkPatches,
+) -> Result<ReconcilePushPlan> {
+    let non_bulk_differences = differences
+        .iter()
+        .filter(|path| !bulk_patches.contains_key(*path) || prepared_settings.contains_key(*path))
+        .cloned()
+        .collect::<HashSet<_>>();
+    let plan = reconciliation_push_plan_for_paths_with_prepared_settings(
+        studio,
+        project,
+        &non_bulk_differences,
+        prepared_settings,
+        include_reconciled_services,
+        false,
+    )?;
+    let hybrid_sparse_paths = bulk_patches
+        .keys()
+        .filter(|path| {
+            prepared_settings.get(*path).is_some_and(|change| {
+                crate::settings::equivalence::holds_unread_instances(&change.current)
+            })
+        })
+        .cloned()
+        .collect::<HashSet<_>>();
+    let mut plan = plan_from_whole_stores_with(
+        (stores_read, replace, include_reconciled_services, plan),
+        (project, studio),
+        &non_bulk_differences,
+        prepared_settings,
+    )?;
+    drop_promoted_bulk_patches(&mut bulk_patches, &hybrid_sparse_paths, prepared_settings);
+    let mut bulk_entries = bulk_patches.into_iter().collect::<Vec<_>>();
+    bulk_entries.sort_by(|left, right| left.0.cmp(&right.0));
+    for (path, patch) in bulk_entries {
+        plan.bulk_property_paths.push(path);
+        plan.bulk_property_patches.push(patch);
+    }
+    Ok(plan)
+}
+
+pub(super) fn requires_temporary_stage(root: &Path) -> Result<bool> {
+    Ok(config::try_load_project(None, Some(root))?
+        .as_ref()
+        .map(config::project_requires_temporary_stage)
+        .transpose()?
+        .unwrap_or(false))
+}
+
+pub(super) fn takes_bulk_patches(
+    bridge: &BridgeServer,
+    root: &Path,
+    (requires_stage, enforces_links): (bool, bool),
+) -> Result<bool> {
+    Ok(!enforces_links
+        && !requires_stage
+        && crate::editor::sync::files_to_studio_filter_rules(root)?.is_none()
+        && bridge
+            .cached_bridge_info_for_target(BridgeTarget::Edit)
+            .is_ok_and(|info| info.bulk_property_patch))
+}
+
 fn drop_promoted_bulk_patches(
-    bulk_patches: &mut HashMap<PathBuf, crate::editor::types::EditorBulkPropertyPatch>,
+    bulk_patches: &mut BulkPatches,
     hybrid_sparse_paths: &HashSet<PathBuf>,
     prepared_settings: &HashMap<PathBuf, PreparedEditorSettingsChange>,
 ) {
@@ -1207,7 +1324,6 @@ fn services_verified_by(summary: &Map<String, Value>) -> impl Iterator<Item = &s
         .filter_map(Value::as_str)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn zero_capture_verification_paths(
     context: &BoundContext,
@@ -1597,37 +1713,37 @@ fn prepare_replace_push_differences(
     (project, studio): (&ProjectSnapshot, &ProjectSnapshot),
     (bulk_eligible, unenforced): (bool, bool),
     prepared_settings: &mut HashMap<PathBuf, PreparedEditorSettingsChange>,
-    bulk_patches: &mut HashMap<PathBuf, crate::editor::types::EditorBulkPropertyPatch>,
+    bulk_patches: &mut BulkPatches,
 ) -> Result<(HashSet<PathBuf>, HashSet<String>, StoresRead)> {
     let paths = project_replacement_paths(project, studio);
     let stores_read = stores_read_of(unenforced, &paths, project, studio);
     let imported = ImportedStores::default();
-    let collected_bulk = BulkPropertyPatches::default();
     let imports_heavy =
         super::staging::packing_link_enforcement(root, Path::new(&context.source))?.is_none();
-    let unchanged_settings = if bulk_eligible {
-        prepare_project_replacement_with_bulk(
-            project,
-            studio,
-            &paths,
+    let told = if bulk_eligible && stores_read != StoresRead::Whole {
+        bulk_differences(
+            &differing_stores(&paths, (project, studio)),
+            (project, studio),
+            &HashMap::new(),
+            changes_sources(&paths, (project, studio)),
             prepared_settings,
-            stores_read,
-            imports_heavy.then_some(&imported),
-            Some(&collected_bulk),
+            bulk_patches,
         )?
     } else {
-        prepare_project_replacement_importing(
-            project,
-            studio,
-            &paths,
-            prepared_settings,
-            stores_read,
-            imports_heavy.then_some(&imported),
-        )?
+        HashSet::new()
     };
-    *bulk_patches = collected_bulk
-        .into_inner()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut unchanged_settings = prepare_project_replacement_importing(
+        project,
+        studio,
+        &paths.difference(&told).cloned().collect(),
+        prepared_settings,
+        stores_read,
+        imports_heavy.then_some(&imported),
+    )?;
+    unchanged_settings.extend(
+        told.into_iter()
+            .filter(|path| !prepared_settings.contains_key(path)),
+    );
     let native_services = prepared_settings
         .iter()
         .filter(|(_, change)| {
@@ -1701,7 +1817,7 @@ fn prepare_push_differences(
 
 fn target_subtrees_contain_scripts(
     document: &SettingsBytecode,
-    target_ids: &HashSet<String>,
+    target_ids: &HashSet<&str>,
 ) -> bool {
     if target_ids.is_empty() {
         return document
@@ -1715,7 +1831,7 @@ fn target_subtrees_contain_scripts(
         if let Some(parent) = instance.parent_index {
             children_by_parent.entry(parent).or_default().push(index);
         }
-        if target_ids.contains(&instance.settings_id) {
+        if target_ids.contains(instance.settings_id.as_str()) {
             roots.push(index);
         }
     }
@@ -1792,7 +1908,6 @@ fn stage_replace_push_paths(
     }
     let mut full_script_services: HashSet<String> = plan.initial_native_services.clone();
     let changed_set: HashSet<&Path> = plan.changed_paths.iter().map(PathBuf::as_path).collect();
-    let target_ids_set: HashSet<String> = plan.target_settings_ids.iter().cloned().collect();
     for (path, change) in prepared_settings {
         if !changed_set.contains(path.as_path()) {
             continue;
@@ -1801,7 +1916,10 @@ fn stage_replace_push_paths(
         if full_script_services.contains(&service) {
             continue;
         }
-        if target_subtrees_contain_scripts(&change.current, &target_ids_set) {
+        let targets = (plan.target_settings_ids.iter())
+            .filter_map(|id| id.strip_prefix(&service)?.strip_prefix('/'))
+            .collect::<HashSet<_>>();
+        if target_subtrees_contain_scripts(&change.current, &targets) {
             full_script_services.insert(service);
         }
     }
@@ -2186,33 +2304,70 @@ fn retain_push_project_scope(
     );
 }
 
+/// Holds what Studio holds, which a push compared the files with and then
+/// changed nothing of, or nothing more, for the commands after: under
+/// `proof`, or under Studio's proof of now.
 #[cfg(any(windows, target_os = "macos"))]
-pub(super) fn restore_held_baseline_on_noop(
-    (bridge, services, guard): (&BridgeServer, &[String], &StudioChangeGuard),
+fn hold_studio(
+    (bridge, guard): (&BridgeServer, &StudioChangeGuard),
     tracking_release: &mut StudioTrackingGuardRelease<'_>,
-    (initial_state, prior_proof, cache_input): (&Value, Option<Value>, Option<&Value>),
+    (proof, cache_input): (Option<Value>, Option<&Value>),
     source_paths: &[PathBuf],
-    retained: RetainedPushScope,
+    studio: RetainedPushScope,
     #[cfg(windows)] native_relay: &mut Option<NativeRelay>,
-) {
-    if initial_state["pushProofMatches"] == true
-        && let Some(prior_proof) = prior_proof
-        && cache_input.is_some()
-    {
-        tracking_release.proof = Some(prior_proof);
-        if tracking_release.guard_id.is_some() {
-            let _ = acknowledge_verified_push(bridge, services, guard, tracking_release);
-        }
-        retain_full_push_scoped(
-            bridge,
-            cache_input,
-            source_paths,
-            retained,
+) -> Result<()> {
+    if cache_input.is_none() || tracking_release.guard_id.is_none() {
+        return Ok(());
+    }
+    tracking_release.proof = match proof {
+        Some(proof) => Some(proof),
+        None => capture_push_proof(bridge, guard)?,
+    };
+    release_tracking_lease(bridge, guard, tracking_release, json!({}))?;
+    retain_full_push_scoped(
+        bridge,
+        cache_input,
+        source_paths,
+        studio,
+        tracking_release,
+        #[cfg(windows)]
+        native_relay,
+    );
+    Ok(())
+}
+
+/// Pushes the files' edits beside Studio's own changes, and holds what Studio
+/// holds after them.
+#[cfg(any(windows, target_os = "macos"))]
+fn push_edits_over_studio(
+    (context, bridge): (&BoundContext, &BridgeServer),
+    (edits, push): (
+        super::file_edits::FileEdits,
+        super::file_edits::EditsPush<'_>,
+    ),
+    (cache_input, source_paths): (Option<&Value>, &[PathBuf]),
+    tracking_release: &mut StudioTrackingGuardRelease<'_>,
+    #[cfg(windows)] native_relay: &mut Option<NativeRelay>,
+) -> Result<Map<String, Value>> {
+    let guard = push.guard;
+    let (mut summary, held) = edits.push(context, bridge, push, tracking_release)?;
+    let proof = summary.remove("verifiedPushProof");
+    if let Some(project) = held {
+        hold_studio(
+            (bridge, guard),
             tracking_release,
+            (proof, cache_input),
+            source_paths,
+            RetainedPushScope {
+                project,
+                sourcemap: None,
+                pushed_from_pull: None,
+            },
             #[cfg(windows)]
             native_relay,
-        );
+        )?;
     }
+    Ok(summary)
 }
 
 struct BulkPushFallback<'a> {
@@ -2531,12 +2686,8 @@ pub(crate) fn push_project(
         Path::new(&context.root),
         Path::new(&context.source),
     )?;
-    let bulk_eligible = link_enforcement.is_none()
-        && !requires_stage
-        && crate::editor::sync::files_to_studio_filter_rules(&root)?.is_none()
-        && bridge
-            .cached_bridge_info_for_target(BridgeTarget::Edit)
-            .is_ok_and(|info| info.bulk_property_patch);
+    let bulk_eligible =
+        takes_bulk_patches(bridge, &root, (requires_stage, link_enforcement.is_some()))?;
     #[cfg(any(windows, target_os = "macos"))]
     {
         let zctx = ZeroCaptureContext {
@@ -2712,47 +2863,30 @@ pub(crate) fn push_project(
             studio: &studio,
             guard: &guard,
             link_enforcement: link_enforcement.as_ref(),
+            bulk_eligible,
             args: push_args,
         };
-        return edits.push(context, bridge, push, &mut tracking_release);
+        #[cfg(not(any(windows, target_os = "macos")))]
+        return Ok(edits.push(context, bridge, push, &mut tracking_release)?.0);
+        #[cfg(any(windows, target_os = "macos"))]
+        return push_edits_over_studio(
+            (context, bridge),
+            (edits, push),
+            (cache_input.as_ref(), &source_paths),
+            &mut tracking_release,
+            #[cfg(windows)]
+            &mut native_relay,
+        );
     }
     push_args.saved_fields = collect_saved_field_differences(context, &guard, &prepared_settings);
     let phase = Instant::now();
-    let non_bulk_differences = differences
-        .iter()
-        .filter(|path| !bulk_patches.contains_key(*path) || prepared_settings.contains_key(*path))
-        .cloned()
-        .collect::<HashSet<_>>();
-    let plan = reconciliation_push_plan_for_paths_with_prepared_settings(
-        &studio,
-        &project,
-        &non_bulk_differences,
-        &prepared_settings,
-        !requires_stage,
-        false,
-    )?;
-    let hybrid_sparse_paths = bulk_patches
-        .keys()
-        .filter(|path| {
-            prepared_settings.get(*path).is_some_and(|change| {
-                crate::settings::equivalence::holds_unread_instances(&change.current)
-            })
-        })
-        .cloned()
-        .collect::<HashSet<_>>();
-    let mut plan = plan_from_whole_stores_with(
-        (stores_read, replace, !requires_stage, plan),
+    let mut plan = plan_with_bulk_patches(
+        (stores_read, replace, !requires_stage),
         (&project, &studio),
-        &non_bulk_differences,
+        &differences,
         &mut prepared_settings,
+        bulk_patches,
     )?;
-    drop_promoted_bulk_patches(&mut bulk_patches, &hybrid_sparse_paths, &prepared_settings);
-    let mut bulk_entries = bulk_patches.into_iter().collect::<Vec<_>>();
-    bulk_entries.sort_by(|left, right| left.0.cmp(&right.0));
-    for (path, patch) in bulk_entries {
-        plan.bulk_property_paths.push(path);
-        plan.bulk_property_patches.push(patch);
-    }
     extend_replaced_service_references(
         &project,
         &prepared_settings,
@@ -2906,19 +3040,23 @@ pub(crate) fn push_project(
         // Studio holds or skipped the whole push, so there is nothing to
         // record or read back; the summary carries the hold and its next step.
         #[cfg(any(windows, target_os = "macos"))]
-        restore_held_baseline_on_noop(
-            (bridge, services, &guard),
-            &mut tracking_release,
-            (&initial_state, prior_proof, cache_input.as_ref()),
-            &source_paths,
-            RetainedPushScope {
-                project: studio,
-                sourcemap: held_pull.map(|((sm, _), _)| sm),
-                pushed_from_pull: held_pushed_from_pull,
-            },
-            #[cfg(windows)]
-            &mut native_relay,
-        );
+        {
+            let held = prior_proof.filter(|_| initial_state["pushProofMatches"] == true);
+            let as_pulled = held.is_some();
+            hold_studio(
+                (bridge, &guard),
+                &mut tracking_release,
+                (held, cache_input.as_ref()),
+                &source_paths,
+                RetainedPushScope {
+                    project: studio,
+                    sourcemap: held_pull.map(|((sm, _), _)| sm).filter(|_| as_pulled),
+                    pushed_from_pull: held_pushed_from_pull.filter(|_| as_pulled),
+                },
+                #[cfg(windows)]
+                &mut native_relay,
+            )?;
+        }
         return Ok(pushed.summary);
     }
     leave_unread_documents(&mut prepared_verification);
@@ -5349,18 +5487,94 @@ mod stores_read_tests {
             inst.properties.insert("Transparency".into(), json!(0.5));
         }
         observed.instances[1].name = "Part0Renamed".into();
-        let project = ProjectSnapshot {
+        let mut last_sync = observed.clone();
+        last_sync.instances[1].name = "Part0".into();
+        let snapshot = |document: &SettingsBytecode| ProjectSnapshot {
             entries: BTreeMap::from([(
                 store_rel.clone(),
-                SnapshotEntry::File(encode_settings_bytecode(&desired).unwrap()),
+                SnapshotEntry::File(encode_settings_bytecode(document).unwrap()),
             )]),
         };
-        let studio = ProjectSnapshot {
-            entries: BTreeMap::from([(
-                store_rel.clone(),
-                SnapshotEntry::File(encode_settings_bytecode(&observed).unwrap()),
-            )]),
+        let (project, studio) = (snapshot(&desired), snapshot(&observed));
+        let root = crate::tests::support::temp_dir("bulk-routes");
+        let context = BoundContext {
+            id: 1,
+            initialized: true,
+            root: root.display().to_string(),
+            project: root.join("renium.project.json").display().to_string(),
+            experience: "test".into(),
+            source: root.join("src").display().to_string(),
+            resource_lease: None,
+            place_id: None,
+            game_id: None,
+            selector: String::new(),
+            runtime_id: None,
+            plugin_build: None,
+            fingerprint: String::new(),
         };
+
+        let with_twins = |document: &SettingsBytecode, ids: u32| {
+            let mut document = document.clone();
+            document.instances[1].name = "Part0".into();
+            for (place, twin) in [30, 31].into_iter().zip(ids..) {
+                let twin = json!({"_type": "UniqueId", "value": format!("{twin:032x}")});
+                document.instances[place].name = "Twin".into();
+                document.instances[place]
+                    .properties
+                    .insert("UniqueId".into(), twin);
+            }
+            snapshot(&document)
+        };
+        for (last_sync, project, studio) in [
+            (Some(snapshot(&last_sync)), project.clone(), studio.clone()),
+            (None, with_twins(&desired, 800), with_twins(&observed, 900)),
+        ] {
+            let (merged, conflicts, mut changes) = merge_snapshots_with_changes(
+                last_sync.as_ref(),
+                &project,
+                &studio,
+                ConflictPreference::Editor,
+                None,
+            )
+            .unwrap();
+            assert!(conflicts.is_empty(), "{conflicts:?}");
+            let (beside_studio, documents) =
+                crate::automation::reconcile::coordinator::build_reconcile_push_plan(
+                    &context,
+                    (&project, &studio, &merged),
+                    &mut changes,
+                    (None, true),
+                    &mut HashMap::new(),
+                    &mut PushEditorChangesArgs::new(
+                        crate::cli::ProjectSourceArgs {
+                            project_root: root.clone(),
+                            src_root: PathBuf::from("src"),
+                        },
+                        crate::cli::BridgeConnectionArgs::default_connection(),
+                    ),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(
+                beside_studio.bulk_property_patches[0].instance_count,
+                part_count
+            );
+            assert!(beside_studio.target_settings_ids.is_empty() && documents.is_empty());
+        }
+
+        let (mut replaced, mut replaced_in_bulk) = (HashMap::new(), HashMap::new());
+        let (differences, imported, _) = prepare_replace_push_differences(
+            &context,
+            &root,
+            (&project, &studio),
+            (true, true),
+            &mut replaced,
+            &mut replaced_in_bulk,
+        )
+        .unwrap();
+        assert!(differences.contains(&store_rel) && imported.is_empty());
+        assert!(replaced_in_bulk.contains_key(&store_rel) && replaced.contains_key(&store_rel));
+        let _ = fs::remove_dir_all(&root);
 
         let mut prepared_settings = HashMap::new();
         let mut bulk_patches = HashMap::new();
@@ -5379,50 +5593,27 @@ mod stores_read_tests {
             &prepared_settings[&store_rel].current
         ));
 
-        let non_bulk_differences: HashSet<PathBuf> = differences
-            .iter()
-            .filter(|path| {
-                !bulk_patches.contains_key(*path) || prepared_settings.contains_key(*path)
-            })
-            .cloned()
-            .collect();
-        let plan = reconciliation_push_plan_for_paths_with_prepared_settings(
-            &studio,
-            &project,
-            &non_bulk_differences,
-            &prepared_settings,
-            true,
-            false,
+        let sparse = HashSet::from([store_rel.clone()]);
+        let plan = plan_with_bulk_patches(
+            (StoresRead::ChangedOfBoth, false, true),
+            (&project, &studio),
+            &differences,
+            &mut prepared_settings,
+            bulk_patches.clone(),
         )
         .unwrap();
-        assert!(plan.target_settings_ids.contains(&"p-0".to_string()));
+        assert!(plan.bulk_property_paths.contains(&store_rel));
+        assert!(
+            plan.target_settings_ids
+                .contains(&"Workspace/p-0".to_string())
+        );
         assert!(
             plan.target_settings_ids.len() < part_count / 2,
             "hybrid plan should target only delta rows, got {}",
             plan.target_settings_ids.len()
         );
 
-        let hybrid_sparse: HashSet<PathBuf> = bulk_patches
-            .keys()
-            .filter(|path| {
-                prepared_settings.get(*path).is_some_and(|change| {
-                    crate::settings::equivalence::holds_unread_instances(&change.current)
-                })
-            })
-            .cloned()
-            .collect();
-        let mut bulk_kept = bulk_patches.clone();
-        let kept_plan = plan_from_whole_stores(
-            (StoresRead::ChangedOfBoth, false, plan),
-            (&project, &studio),
-            &non_bulk_differences,
-            &mut prepared_settings,
-        )
-        .unwrap();
-        drop_promoted_bulk_patches(&mut bulk_kept, &hybrid_sparse, &prepared_settings);
-        assert!(bulk_kept.contains_key(&store_rel));
-
-        let mut forced_plan = kept_plan;
+        let mut forced_plan = plan;
         forced_plan
             .initial_native_services
             .insert("ReplicatedStorage".into());
@@ -5430,11 +5621,11 @@ mod stores_read_tests {
         let _replanned = plan_from_whole_stores(
             (StoresRead::ChangedOfBoth, false, forced_plan),
             (&project, &studio),
-            &non_bulk_differences,
+            &differences,
             &mut prepared_settings,
         )
         .unwrap();
-        drop_promoted_bulk_patches(&mut bulk_dropped, &hybrid_sparse, &prepared_settings);
+        drop_promoted_bulk_patches(&mut bulk_dropped, &sparse, &prepared_settings);
         assert!(!crate::settings::equivalence::holds_unread_instances(
             &prepared_settings[&store_rel].current
         ));
@@ -5581,49 +5772,24 @@ mod stores_read_tests {
             &prepared_settings[&ws_rel].current
         ));
 
-        let non_bulk_differences: HashSet<PathBuf> = differences
-            .iter()
-            .filter(|path| {
-                !bulk_patches.contains_key(*path) || prepared_settings.contains_key(*path)
-            })
-            .cloned()
-            .collect();
-        let plan = reconciliation_push_plan_for_paths_with_prepared_settings(
-            &studio,
-            &project,
-            &non_bulk_differences,
-            &prepared_settings,
-            true,
-            false,
-        )
-        .unwrap();
-        let hybrid_sparse: HashSet<PathBuf> = bulk_patches
-            .keys()
-            .filter(|path| {
-                prepared_settings.get(*path).is_some_and(|change| {
-                    crate::settings::equivalence::holds_unread_instances(&change.current)
-                })
-            })
-            .cloned()
-            .collect();
-        let replanned = plan_from_whole_stores(
-            (stores_read, false, plan),
+        let replanned = plan_with_bulk_patches(
+            (stores_read, false, true),
             (&project, &studio),
-            &non_bulk_differences,
+            &differences,
             &mut prepared_settings,
+            bulk_patches,
         )
         .unwrap();
-        drop_promoted_bulk_patches(&mut bulk_patches, &hybrid_sparse, &prepared_settings);
 
         assert!(!crate::settings::equivalence::holds_unread_instances(
             &prepared_settings[&ws_rel].current
         ));
-        assert!(!bulk_patches.contains_key(&ws_rel));
+        assert!(replanned.bulk_property_patches.is_empty());
         assert!(
             replanned
                 .target_settings_ids
                 .iter()
-                .any(|id| id == "ws-ref")
+                .any(|id| id == "Workspace/ws-ref")
                 || replanned
                     .extra_property_changes
                     .iter()

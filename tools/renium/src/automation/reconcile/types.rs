@@ -2096,6 +2096,7 @@ pub(crate) use instance_pull::*;
 pub(crate) struct ReconcilePushPlan {
     pub(crate) initial_native_services: HashSet<String>,
     pub(crate) changed_paths: Vec<PathBuf>,
+    /// As `Service/ID`: the stores number their instances alike.
     pub(crate) target_settings_ids: Vec<String>,
     pub(crate) recreated_settings_ids: HashSet<String>,
     /// The recreated identities by service: identities repeat across stores,

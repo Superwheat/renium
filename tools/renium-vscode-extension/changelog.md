@@ -21,6 +21,7 @@
 - `rbx ui StarterGui.Shop` prints a whole UI with its layout, text and colors. Add `-p 1` for the running client, with sizes in pixels.
 - `rbx go A B C` walks and jumps through several targets in order and says where the character fell, died or got stuck.
 - `rbx perf -p 1 --seconds 5` (or `--server`) answers in one call: frame rate, slowest frames, slowest scripts and memory.
+- `rbx init --with baseplate` starts a new game in an empty folder with the floor, spawn, sky, light, chat and settings of a new place in Studio.
 - `rbx cmp main..feature` compares two Git revisions, `rbx cmp lobby arena` two places of a project, and `rbx cmp MODEL --path SERVICE.PATH` a model file with an instance.
 - `rbx oc place list`, `rbx oc badge list` and `rbx oc badge get` need no API key. Users can be named by username or ID, and `rbx oc restriction logs USER` shows one user's bans.
 - `rbx dev set NAME... --shot` switches the device of a running Play session, with the open screen kept, and captures each one.

@@ -363,7 +363,7 @@ pub(crate) fn whole_row_digests_of_both(
     second: &[u8],
     structures: Option<(Vec<SettingsBytecodeInstance>, Vec<SettingsBytecodeInstance>)>,
 ) -> (Result<Option<StoreRows>>, Result<Option<StoreRows>>) {
-    use super::blocks::BlockStore;
+    use super::blocks::{BlockStore, SharedBlocks};
     let open = |bytes| BlockStore::open(bytes).map(BlockStore::holding);
     let shared = match (open(first), open(second)) {
         (Ok(first), Ok(second)) => first.blocks_held_by(&second),
@@ -372,7 +372,11 @@ pub(crate) fn whole_row_digests_of_both(
     let digests = |bytes, structure| {
         let _span = crate::app::profile::span("store instance digests");
         if shared.contains(&true) {
-            open(bytes)?.row_digests(true, &shared, structure, |_| Some((None, None)))
+            let shared = SharedBlocks {
+                blocks: &shared,
+                digested: None,
+            };
+            open(bytes)?.row_digests(true, shared, structure, |_| Some((None, None)))
         } else {
             whole_row_digests(bytes, structure, |_| Some((None, None)))
         }
@@ -392,13 +396,14 @@ fn row_digests_of(
         &[SettingsBytecodeInstance],
     ) -> Option<(Option<usize>, Option<super::captured::Moved>)>,
 ) -> Result<Option<StoreRows>> {
+    use super::blocks::SharedBlocks;
     use super::captured::{UNIQUE_ID, attributes_digest, is_digested, row_digest, value_digest};
 
     let _span = crate::app::profile::span("store instance digests");
     if super::blocks::is_block_store(bytes) {
         return super::blocks::BlockStore::open(bytes)?
             .holding()
-            .row_digests(whole, &[], structure, plan);
+            .row_digests(whole, SharedBlocks::default(), structure, plan);
     }
     let (_, payload) = decode_settings_bytecode_container(bytes)?;
     let budget = DecodeBudget::for_file(bytes.len());

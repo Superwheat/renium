@@ -566,7 +566,8 @@ fn init_maps_the_scripts_a_folder_holds() {
         write_files(&fx, &files.collect::<Vec<_>>());
         let created = fx.json(&["init", &fx.path("")]).ok();
         assert_eq!(created["mapped"], mapped, "{created}");
-        assert_eq!(created["warning"], Value::Null, "{created}");
+        // Of a project with nothing to build it says how to start one.
+        assert_eq!(created["warning"].is_null(), !mapped.is_null(), "{created}");
         if mapped["src/client"].is_null() && mapped["StarterPlayer"].is_null() {
             continue;
         }
