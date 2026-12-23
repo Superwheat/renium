@@ -44,6 +44,7 @@ use crate::project::package_links::{
 use crate::rbx::decode::rbx_reflection_class_is_a;
 use crate::rbx::encode::{json_numbers, refused_value};
 use crate::rbx::model::canonicalize_settings_references_for_move;
+use crate::roblox::services::container_class;
 use crate::settings::EXTERNAL_SOURCE_MARKER;
 use crate::settings::bytecode::blocks::RowReader;
 use crate::settings::bytecode::{
@@ -1287,7 +1288,9 @@ fn add_store_instance(_lock: SettingsFileLock, request: StoreInstanceRequest) ->
     }
     let mut created_folders = Vec::with_capacity(folders.len());
     for name in folders {
-        let spec = AddInstanceSpec::new(None, name, "Folder".to_string(), parent_index);
+        let parent = parent_index.map_or("", |index| &document.instances[index].class_name);
+        let class = container_class(parent, &name).to_string();
+        let spec = AddInstanceSpec::new(None, name, class, parent_index);
         let added = instance_api::add_instance(&mut document, spec)?;
         parent_index = Some(added.index);
         created_folders.push(added.settings_id);

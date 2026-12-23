@@ -2652,7 +2652,8 @@ fn automation_dispatch_operation(
             if parameters.get("player").is_none() {
                 wait_for_play_target(bridge, bridge_wait_seconds, BridgeTarget::Client)?;
             }
-            let mut answer = input_result(parameters, bridge)?;
+            let run = |code: &Value| luau_operation(context, code, bridge, bridge_wait_seconds);
+            let mut answer = input_result(parameters, bridge, &run)?;
             crate::studio::automation::attach_step_errors(
                 &mut answer,
                 bridge,

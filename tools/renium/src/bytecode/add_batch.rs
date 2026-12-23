@@ -44,7 +44,7 @@ use crate::editor::types::{EditedValues, EditorInstancePath};
 use crate::project::package_links::LinkEnforcement;
 use crate::rbx::decode::rbx_reflection_class_is_a;
 use crate::rbx::model::canonicalize_settings_references_for_moves;
-use crate::roblox::services::{explorer_service_order, without_game};
+use crate::roblox::services::{container_class, explorer_service_order, without_game};
 use crate::settings::bytecode::property_edit::RetainedPropertyColumns;
 use crate::settings::bytecode::{
     SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance,
@@ -1010,7 +1010,7 @@ impl BatchState<'_> {
             state.check_links(row, false)?;
             let class = match state.document.instances[row].class_name.as_str() {
                 "StarterGui" if !holds_gui => "ScreenGui",
-                _ => "Folder",
+                parent => container_class(parent, &name),
             };
             row = state.add(AddInstanceSpec::new(
                 None,

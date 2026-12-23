@@ -1065,8 +1065,13 @@ fn staged_directory_instance(
     {
         return Ok(("Folder".to_string(), Map::new()));
     }
+    let parent = match target {
+        [service, _] => service.as_str(),
+        _ => "",
+    };
     crate::rbx::model::source_directory_instance(
         &directory,
+        parent,
         &super::cached_script_naming(&directory),
         true,
     )

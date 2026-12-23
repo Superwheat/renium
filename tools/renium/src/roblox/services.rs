@@ -34,6 +34,17 @@ pub(crate) fn explorer_service_order(class_name: &str) -> Option<usize> {
         .position(|value| *value == class_name)
 }
 
+/// The class of an instance that so far is only a directory or a part of a
+/// path below a `parent_class`: Roblox runs the scripts of a player from two
+/// containers of their own.
+pub(crate) fn container_class(parent_class: &str, name: &str) -> &'static str {
+    match (parent_class, name) {
+        ("StarterPlayer", "StarterPlayerScripts") => "StarterPlayerScripts",
+        ("StarterPlayer", "StarterCharacterScripts") => "StarterCharacterScripts",
+        _ => "Folder",
+    }
+}
+
 pub(crate) fn is_engine_managed_container(service: &str, class_name: &str) -> bool {
     matches!(
         (service, class_name),

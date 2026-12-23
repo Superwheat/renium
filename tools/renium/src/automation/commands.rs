@@ -205,7 +205,7 @@ pub(crate) struct InputArgs {
     #[arg(short = 'p', long)]
     player: Option<String>,
     #[arg(
-        help = "After the actions, evaluate this Luau expression (or chunk) on the same client and return it as result",
+        help = "After the actions, evaluate this Luau expression (or chunk) on the same client and return it as result; when they end with a hold, while the key is still down",
         long,
         value_name = "LUAU",
         allow_hyphen_values = true
@@ -896,6 +896,7 @@ fn needed_by(kind: &str) -> &'static str {
         "stick" => "L or R and X,Y",
         "trigger" => "L2 or R2 and a value in 0..1",
         "drag" => "a start and an end, each a path or X,Y",
+        "mouse-down" | "mouse-up" => "a GUI path, a Workspace path, X,Y or a key",
         _ => "a GUI path, a Workspace path or X,Y",
     }
 }
@@ -1355,6 +1356,20 @@ pub(crate) fn input(mut args: InputArgs, project: Option<&Path>) -> Result<()> {
         .iter_mut()
         .filter_map(|a| a.as_object_mut()?.remove("warning"))
         .collect::<Vec<_>>();
+    let run = args
+        .result
+        .as_deref()
+        .map(|code| {
+            anyhow::Ok(json!({
+                "code": crate::studio::automation::returning_luau_body(code, "result expression")?,
+                "client": true,
+                "player": args.player,
+                "timeout": 10,
+                "bridgeWaitSeconds": args.bridge.wait_seconds,
+                "bridgePorts": args.bridge.ports,
+            }))
+        })
+        .transpose()?;
     let dispatch = || -> Result<Value> {
         if actions.is_empty() {
             let mut result = json!({"ok":true,"actions":0});
@@ -1375,6 +1390,7 @@ pub(crate) fn input(mut args: InputArgs, project: Option<&Path>) -> Result<()> {
                 "timeAction": args.frames_ms.is_some(),
                 "noSettle": args.screen.no_settle,
                 "read": args.screen.read,
+                "result": run,
             }),
             false,
             Some(&args.bridge),
@@ -1421,21 +1437,11 @@ pub(crate) fn input(mut args: InputArgs, project: Option<&Path>) -> Result<()> {
     // The follow-ups run on the same client once the actions are in, so one
     // call covers "act, then look": a typed observation and a screenshot.
     if result.get("ok") != Some(&Value::Bool(false)) {
-        if let Some(code) = args.result.as_deref() {
-            let observed = daemon_result(
-                op::LUAU,
-                project,
-                json!({
-                    "code": crate::studio::automation::returning_luau_body(code, "result expression")?,
-                    "client": true,
-                    "player": args.player,
-                    "timeout": 10,
-                    "bridgeWaitSeconds": args.bridge.wait_seconds,
-                    "bridgePorts": args.bridge.ports,
-                }),
-                false,
-                Some(&args.bridge),
-            ).context("Input completed. Retry just the observation with lc on the same player")?;
+        if let Some(run) = run.clone().filter(|_| result["readWhile"].is_null()) {
+            let observed = daemon_result(op::LUAU, project, run, false, Some(&args.bridge))
+                .context(
+                    "Input completed. Retry just the observation with lc on the same player",
+                )?;
             result["result"] = crate::studio::automation::returned_value(&observed);
         }
         if let Some(path) = &args.shot {
@@ -1820,7 +1826,7 @@ mod open_check_tests {
         let missing = input_actions(&words("up down")).unwrap_err().to_string();
         assert_eq!(
             missing,
-            "Input action 'down' needs a GUI path, a Workspace path or X,Y"
+            "Input action 'down' needs a GUI path, a Workspace path, X,Y or a key"
         );
         for (typed, option) in [
             ("shot out.png", "`--shot out.png`"),
