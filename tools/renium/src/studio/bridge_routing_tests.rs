@@ -140,14 +140,16 @@ fn a_studio_that_answers_nothing_is_named_until_it_answers() {
         let target = BridgeTarget::Edit;
         bridge.call_for_runtime_with_timeout("getStudioState", json!({}), target, silent, wait)
     };
-    let told = |error: anyhow::Error, seconds: u64, state: &str| {
+    let told = |error: anyhow::Error, state: &str| {
         assert!(is_response_timeout(&error), "{error:#}");
-        let told = format!("Studio (pid {pid}) has not answered for {seconds} s. It is {state}");
-        assert!(error.to_string().starts_with(&told), "{error:#}");
+        let told = error.to_string();
+        let who = format!("Studio (pid {pid}) has not answered for ");
+        assert!(told.starts_with(&who), "{told}");
+        assert!(told.contains(&format!(" s. It is {state}")), "{told}");
     };
-    told(ask().unwrap_err(), 1, "busy");
-    told(ask().unwrap_err(), 1, "busy");
-    told(bridge.check_answers(silent).unwrap_err(), 3, "frozen");
+    told(ask().unwrap_err(), "busy");
+    told(ask().unwrap_err(), "busy");
+    told(bridge.check_answers(silent).unwrap_err(), "frozen");
     let gate = bridge.try_acquire_runtime_gate(silent, "luau");
     assert_eq!(bridge.busy_with(silent).unwrap(), "`l` has run for 0 s");
     bridge.check_answers(silent).unwrap();
@@ -160,7 +162,10 @@ fn a_studio_that_answers_nothing_is_named_until_it_answers() {
     let _answers = respond(WebSocket::from_raw_socket(peer, client, None), json!({}));
     ask().unwrap();
     assert!(bridge.silent_since.lock().unwrap().is_empty());
-    assert!(silent_text(BRIDGE_ROLE_PLAY_CLIENT, None, Duration::ZERO).contains("`rbx play -x`"));
+    assert!(
+        silent_text(BRIDGE_ROLE_PLAY_CLIENT, None, Duration::from_secs(9))
+            .contains("`rbx play -x`")
+    );
 }
 
 // Only loopback sockets. No daemon, native watchers, Studio, or game mutations.

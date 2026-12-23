@@ -48,6 +48,13 @@ enum class Route { Direct, Save, Web };
 using Setopt = int (*)(void*, int, void*);
 constexpr int kHttpGet = 80, kHttpVersion = 84, kUrl = 10002, kCustomRequest = 10036, kNoProxy = 10177;
 constexpr int kOutOfMemory = 27;
+#if defined(_M_ARM64)
+constexpr std::uint32_t kWait = 0x14000000;
+constexpr auto kEntry = &CONTEXT::X0, kNext = &CONTEXT::Pc;
+#else
+constexpr std::uint16_t kWait = 0xfeeb;
+constexpr auto kEntry = &CONTEXT::Rcx, kNext = &CONTEXT::Rip;
+#endif
 
 std::mutex mutex;
 std::atomic<const Target*> target{nullptr};
@@ -174,21 +181,20 @@ bool IsSameProgram(HANDLE process) {
 bool LoadUpToEntry(const PROCESS_INFORMATION& child) {
     CONTEXT context{};
     context.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
-    unsigned char entry[2];
-    const unsigned char wait[2] = {0xeb, 0xfe};
+    auto entry = kWait;
     if (!GetThreadContext(child.hThread, &context)) return false;
-    const auto address = context.Rcx;
+    const auto address = context.*kEntry;
     const auto code = reinterpret_cast<void*>(address);
-    if (!ReadProcessMemory(child.hProcess, code, entry, sizeof(entry), nullptr)
-        || !WriteProcessMemory(child.hProcess, code, wait, sizeof(wait), nullptr)) return false;
-    FlushInstructionCache(child.hProcess, code, sizeof(wait));
+    if (!ReadProcessMemory(child.hProcess, code, &entry, sizeof(entry), nullptr)
+        || !WriteProcessMemory(child.hProcess, code, &kWait, sizeof(kWait), nullptr)) return false;
+    FlushInstructionCache(child.hProcess, code, sizeof(kWait));
     const auto deadline = GetTickCount64() + 30'000;
     do {
         if (GetTickCount64() > deadline || ResumeThread(child.hThread) == static_cast<DWORD>(-1)) return false;
         Sleep(5);
         if (SuspendThread(child.hThread) == static_cast<DWORD>(-1) || !GetThreadContext(child.hThread, &context)) return false;
-    } while (context.Rip != address);
-    return WriteProcessMemory(child.hProcess, code, entry, sizeof(entry), nullptr)
+    } while (context.*kNext != address);
+    return WriteProcessMemory(child.hProcess, code, &entry, sizeof(entry), nullptr)
         && FlushInstructionCache(child.hProcess, code, sizeof(entry));
 }
 

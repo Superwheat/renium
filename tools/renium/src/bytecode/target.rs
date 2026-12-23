@@ -10,6 +10,7 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use super::explorer::{display_path, path_of_names};
 use super::query::prefer_shallowest;
+use super::search::ClassProperty;
 use super::{
     high_level_path_ordinals, parse_bracket_path_segments, place_names, project_knows_service,
 };
@@ -550,6 +551,13 @@ impl<'a> Target<'a> {
             .map_or((root, path.to_string()), |(index, rest)| {
                 (index, rest.text())
             });
+        let class_name = &document.instances[parent].class_name;
+        if ClassProperty::of(class_name, &rest).name.is_some() {
+            let owner = quoted(&path_text(document, parent));
+            return anyhow!(
+                "{typed} is no instance but a property of the {class_name}: `rbx bg {owner} {rest}` reads it, `rbx bs {owner} {rest}=VALUE` sets it"
+            );
+        }
         let mut answer = match parent == root {
             true => format!("{typed} is not in {service}"),
             false => format!(

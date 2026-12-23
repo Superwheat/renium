@@ -1080,6 +1080,25 @@ fn batches_and_single_adds_reach_the_parents_a_store_lacks() {
     add("StarterPlayer", "StarterPlayer.StarterPlayerScripts").ok();
     assert_eq!(classes(&fx, "StarterPlayer"), hud);
 
+    let gui = settings_instance("sg", "StarterGui", "StarterGui", None);
+    fx.write_store("StarterGui", &settings_document(vec![gui]));
+    let screens = r#"[
+        {"op":"upsert","parent":"StarterGui.Shop.Body","name":"Buy","class":"TextButton"},
+        {"op":"upsert","parent":"StarterGui.Screens","name":"Hud","class":"ScreenGui"}
+    ]"#;
+    let made = run_batch(&fx, screens).unwrap()["ops"].clone();
+    let made = made.as_array().unwrap().iter();
+    let made = made.filter(|receipt| receipt["op"] == "parent");
+    let made = made.map(|receipt| json!([receipt["path"], receipt["class"]]));
+    assert_eq!(
+        made.collect::<Vec<_>>(),
+        [
+            json!(["StarterGui.Shop", "ScreenGui"]),
+            json!(["StarterGui.Shop.Body", "Folder"]),
+            json!(["StarterGui.Screens", "Folder"]),
+        ]
+    );
+
     let server = fs::read(fx.store("ServerScriptService")).unwrap();
     let in_systems =
         r#"[{"parent":"ServerScriptService.Systems","name":"Rounds","class":"Folder"}]"#;
@@ -1566,6 +1585,13 @@ fn remove_instance_deletes_subtrees_sources_and_keeps_descendants_on_request() {
         fx.text(&["br", "-f", &store, "-n", "Spawner"]).ok()["removedSourcePaths"],
         json!(["<root>/src/Workspace/Spawner.server.luau"])
     );
+    let root = fx.path("");
+    fx.text(&["rm", "Workspace", "Target", "Helper", "-r", &root])
+        .ok();
+    assert_eq!(fx.names("Workspace"), ["Workspace", "Café ☕"]);
+    fx.text(&["rm", "Workspace", "--where", "is:Folder", "-r", &root])
+        .ok();
+    assert_eq!(fx.names("Workspace"), ["Workspace"]);
 }
 
 fn protected_fixture(tag: &str) -> Fixture {
@@ -1820,6 +1846,13 @@ fn move_command_reparents_within_and_across_services() {
     );
     assert!(!fx.exists("src/Workspace/Spawner.server.luau"));
     assert_eq!(fx.names("StarterGui"), ["StarterGui", "Menu", "Spawner"]);
+    let moves_once = |words: &[&str], now: &[&str]| {
+        let line = [&["mv"], words, &["-r", &root]].concat();
+        assert_eq!(fx.text(&line).ok()["instances"], json!(now));
+        let before = fs::read(fx.store("Workspace")).unwrap();
+        fx.text(&line).err();
+        assert_eq!(fs::read(fx.store("Workspace")).unwrap(), before);
+    };
     let shared = "ReplicatedStorage.Shared";
     for (words, now) in [
         (
@@ -1848,11 +1881,7 @@ fn move_command_reparents_within_and_across_services() {
             ["Workspace.Lobby.Door", "Workspace.Lobby.Border[2]"],
         ),
     ] {
-        let line = [&["mv"], words, &["-r", &root]].concat();
-        assert_eq!(fx.text(&line).ok()["instances"], json!(now));
-        let before = fs::read(fx.store("Workspace")).unwrap();
-        fx.text(&line).err();
-        assert_eq!(fs::read(fx.store("Workspace")).unwrap(), before);
+        moves_once(words, &now);
     }
     let itself = "Cannot set Parent to the instance itself or one of its descendants";
     let to_service = "--to-service";
@@ -1884,6 +1913,34 @@ fn move_command_reparents_within_and_across_services() {
         let line = [&["mv", "Workspace"], args, &["-r", &root]].concat();
         let error = fx.text(&line).err();
         assert!(error.starts_with(told), "{args:?}: {error}");
+    }
+    // What lies in another match goes along with it, and the new parent and
+    // what it holds stay.
+    let parts = "is:Part or is:Folder";
+    for (words, now) in [
+        (
+            &["Workspace.Lobby", "--where", "is:Part", "-I", "cafe"][..],
+            &["Workspace.Café ☕.Border[1-2]", "Workspace.Café ☕.Door"][..],
+        ),
+        (
+            &["Workspace", "Lobby", "--where", parts],
+            &["Workspace.Lobby.Café ☕"],
+        ),
+        (
+            &[
+                "Workspace.Lobby",
+                "--where",
+                "Helper or Café* or is:Part",
+                "-I",
+                shared,
+            ],
+            &[
+                "ReplicatedStorage.Shared.Helper",
+                "ReplicatedStorage.Shared.Café ☕",
+            ],
+        ),
+    ] {
+        moves_once(words, now);
     }
 }
 
