@@ -849,7 +849,8 @@ fn prepare_packages(
         &targets,
         Some(&scope.runtime),
         Some(timeout),
-    )?;
+    )?
+    .packages;
     for root in roots {
         let remaining = timeout
             .checked_sub(started.elapsed())
