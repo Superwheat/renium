@@ -24,6 +24,7 @@ pub(crate) mod target;
 pub(crate) mod tree_text;
 pub(crate) mod value_text;
 
+use crate::app::mcp::checks::quoted;
 use crate::app::output::{OutputMode, ReportedFailure, print_json_output};
 use crate::automation::reconcile::history::{KeptFiles, keep_files, record_published_files};
 use crate::automation::tools::{has_script_extension, script_named};
@@ -37,7 +38,7 @@ use crate::bytecode::explorer::{
     text_form_prints_fields,
 };
 use crate::bytecode::query::parse_property_scope;
-use crate::bytecode::search::{Field, FieldScope, Search, StoreInstance, Test};
+use crate::bytecode::search::{Field, FieldScope, Search, Searched, StoreInstance, Test};
 use crate::bytecode::target::{
     Route, Shared, Start, Target, check_service, leading_service, path_text, place_store_target,
     place_store_words, place_words, split_number,
@@ -538,12 +539,7 @@ impl HighLevelBytecodeContext {
     }
 
     fn instance(&self, index: usize) -> StoreInstance<'_> {
-        StoreInstance {
-            document: &self.document,
-            index,
-            paths: &self.paths,
-            folded_names: None,
-        }
+        StoreInstance::new(&self.document, index, &self.paths, None)
     }
 
     fn fill(&mut self, indices: &[usize]) -> Result<()> {
@@ -557,7 +553,7 @@ impl HighLevelBytecodeContext {
 
     fn show_places(&mut self, indices: &[usize]) -> Result<()> {
         let children = self.paths.children(&self.document);
-        let (document, rows) = (&mut self.document, self.rows.as_mut());
+        let (document, rows) = (&mut self.document, self.rows.as_ref());
         edit::show_container_places(document, rows, children, indices)
     }
 
@@ -1383,6 +1379,8 @@ struct Find {
     response: Option<Map<String, Value>>,
     /// The paths nearest to a scope that leads nowhere.
     nearest: Vec<(target::Nearness, String)>,
+    /// Where the word that is a path led.
+    roots: Vec<String>,
 }
 
 /// The services `rbx f` was given, the subtree to search and the words left to
@@ -1444,7 +1442,7 @@ fn find_places(
         services.push(service);
         scope = below;
     }
-    if args.matching.is_some() && scope.is_none() && !words.is_empty() {
+    if args.search.matching.is_some() && scope.is_none() && !words.is_empty() {
         scope = Some(std::mem::take(&mut words).join(" "));
     }
     let text = (!words.is_empty()).then(|| words.join(" and "));
@@ -1455,39 +1453,9 @@ fn find_places(
     Ok((services, scope, text))
 }
 
-/// What the options of `rbx f` ask of an instance.
-fn find_conditions(args: &FindArgs) -> Result<Vec<Test>> {
-    let given = |value: &Option<String>| value.clone().filter(|value| !value.is_empty());
-    let mut tests = Vec::new();
-    if let Some(query) = &args.matching {
-        tests.push(where_test(query)?);
-    }
-    tests.extend(given(&args.name).map(|name| Test::named(&name)));
-    tests.extend(given(&args.class_name).map(|class| Test::kind(&class)));
-    tests.extend(given(&args.tag).map(|tag| Test::tagged(&tag)));
-    for property in &args.properties {
-        tests.push(Test::compared(property, FieldScope::Property)?);
-    }
-    for attribute in &args.attributes {
-        tests.push(Test::compared(attribute, FieldScope::Attribute)?);
-    }
-    let containing = args.contains.as_deref().map(Test::containing);
-    tests.extend(containing.transpose()?);
-    Ok(tests)
-}
-
 pub(super) fn find_command(mut args: FindArgs) -> Result<()> {
-    let filtered = [
-        &args.matching,
-        &args.name,
-        &args.class_name,
-        &args.tag,
-        &args.contains,
-        &args.count_by,
-    ]
-    .into_iter()
-    .any(Option::is_some)
-        || !(args.properties.is_empty() && args.attributes.is_empty());
+    let filters = Test::asked(&args.search)?;
+    let filtered = !filters.is_empty() || args.search.count_by.is_some();
     let project = args.project.clone();
     let mut stores = Stores::new(&project);
     let (services, scope, text) = find_places(&mut args, &mut stores, filtered)?;
@@ -1498,20 +1466,21 @@ pub(super) fn find_command(mut args: FindArgs) -> Result<()> {
             "Say what to find: rbx f {service} NAME or rbx f {service} -c CLASS; rbx tr {service} shows its tree"
         );
     }
-    let count_by = (args.count_by.as_deref())
+    let count_by = (args.search.count_by.as_deref())
         .map(|field| Field::new(field, FieldScope::Any))
         .transpose()?;
     let query = text.as_deref().map(Test::query).transpose()?.flatten();
-    let is_place = (query.as_ref()).is_some_and(|query| query.is_place(args.name.is_some()));
-    let is_word = is_place || matches!(query, Some(Test::Word(_)));
+    let named = !args.search.name.is_empty();
+    let is_place = (query.as_ref()).is_some_and(|query| query.is_place(named));
+    let is_word = query.as_ref().is_some_and(Test::is_words);
     let beside = text.filter(|_| filtered && is_word && scope.is_none());
     let word = match &beside {
         Some(word) if is_place || !several => {
-            Some((word.clone(), Search::new(find_conditions(&args)?)))
+            Some((word.clone(), Search::new(Test::asked(&args.search)?)))
         }
         _ => None,
     };
-    let mut tests = find_conditions(&args)?;
+    let mut tests = filters;
     tests.extend(query);
     let mut find = Find {
         search: Search::new(tests),
@@ -1522,7 +1491,10 @@ pub(super) fn find_command(mut args: FindArgs) -> Result<()> {
         count_by,
         shown: shown_fields(&args.fields)?,
         mode: OutputMode::parse(&args.output)?,
-        limit: if args.all { 0 } else { args.limit },
+        limit: match args.search.all {
+            true => 0,
+            false => args.search.limit,
+        },
         matched: 0,
         printed: 0,
         stopped: false,
@@ -1531,43 +1503,67 @@ pub(super) fn find_command(mut args: FindArgs) -> Result<()> {
         records: Vec::new(),
         response: None,
         nearest: Vec::new(),
+        roots: Vec::new(),
     };
-    let mut searched = false;
-    let mut unread = services.iter();
-    while !find.is_over()
-        && let Some(service) = unread.next()
-    {
-        let service = (service.trim(), several);
-        searched |= find_service(&args, &mut find, &mut stores, service)?;
-    }
-    find.stopped |= unread.len() > 0;
-    find.check_place(&args, searched)?;
-    let search = match &find.word {
-        Some((_, without_it)) if find.placed => without_it,
-        _ => &find.search,
-    };
-    search.check(find.matched > 0)?;
-    if let Some(field) = &find.count_by {
-        if let Some(missing) = field.missing().filter(|_| find.counts.is_empty()) {
-            bail!("{missing}");
+    loop {
+        let mut searched = false;
+        let mut unread = services.iter();
+        while !find.is_over()
+            && let Some(service) = unread.next()
+        {
+            let service = (service.trim(), several);
+            searched |= find_service(&args, &mut find, &mut stores, service)?;
         }
-        return print_json_output(&json!(find.counts), args.pretty);
+        find.stopped |= unread.len() > 0;
+        find.check_place(&args, searched)?;
+        if !find.asked().widens(find.matched > 0) {
+            break;
+        }
+        find.roots.clear();
     }
-    let below = (beside.filter(|_| !find.placed))
-        .map(|word| format!("`--parent {word}` searches below what has that name"));
+    for roots in &find.roots {
+        eprintln!("searched in {roots}");
+    }
+    let search = find.asked();
+    search.check(find.matched > 0)?;
+    let below = (beside.filter(|_| !find.placed)).map(|word| {
+        let word = quoted(&word);
+        format!("`--parent {word}` searches below what has that name")
+    });
     let hints = Vec::from_iter(search.hint().into_iter().chain(below));
-    let note = match (find.matched, find.printed) {
+    let left_out = match (find.matched, find.printed) {
         (0, _) => Some(hints.join("; ")).filter(|hints| !hints.is_empty()),
+        _ if find.count_by.is_some() => None,
         (_, printed) if find.stopped => Some(format!(
             "{printed} shown, more match; --all or -l N shows them"
         )),
         (matched, printed) => (matched > printed)
             .then(|| format!("{printed} of {matched} shown; --all or -l N shows more")),
     };
+    let notes = search.case_note().map(str::to_string).into_iter();
+    let notes = Vec::from_iter(notes.chain(left_out));
+    let note = (!notes.is_empty()).then(|| notes.join("\n"));
+    if let Some(field) = &find.count_by {
+        let uncounted = find.matched > 0 && find.counts.is_empty();
+        if let Some(missing) = field.missing().filter(|_| uncounted) {
+            bail!("{missing}");
+        }
+        print_json_output(&json!(find.counts), args.pretty)?;
+        note.into_iter().for_each(|note| eprintln!("{note}"));
+        return Ok(());
+    }
     find.print(&args, note)
 }
 
 impl Find {
+    /// The search that was run.
+    fn asked(&self) -> &Search {
+        match &self.word {
+            Some((_, without_it)) if self.placed => without_it,
+            _ => &self.search,
+        }
+    }
+
     /// Whether more match than the limit shows.
     fn is_over(&self) -> bool {
         self.count_by.is_none() && self.matched > self.printed
@@ -1673,8 +1669,8 @@ fn note_missing_fields(fields: &[Field]) {
     }
 }
 
-/// The instances at `indices` that `search` matches, in rising order, each
-/// given to `found` while it holds the values the search and `counted` read;
+/// The instances at `indices` that `search` matches, in rising order but for
+/// the Models whose place it reads, which come last, each given to `found` while it holds the values the search and `counted` read;
 /// `found` ends the search with false.
 fn search_rows(
     document: &mut SettingsBytecode,
@@ -1685,16 +1681,32 @@ fn search_rows(
     mut found: impl FnMut(&StoreInstance<'_>) -> bool,
 ) -> Result<()> {
     let names = search.reads(document, counted);
-    let reads = names
-        .as_ref()
-        .map(|names| |name: &str| names.contains(&name.to_ascii_lowercase()));
-    visit_rows(document, rows, indices, reads, |document, index| {
-        let instance = StoreInstance {
-            document,
-            index,
-            paths,
-            folded_names: None,
-        };
+    let reads = || {
+        let names = names.as_ref()?;
+        Some(|name: &str| names.contains(&name.to_ascii_lowercase()))
+    };
+    let counts_place = counted.is_some_and(|field| edit::names_place(field.base()));
+    // A Model is matched once the rows below it said where it is.
+    let mut unplaced = Vec::new();
+    let mut goes_on = true;
+    visit_rows(document, rows, indices, reads(), |document, index| {
+        let instance = StoreInstance::new(document, index, paths, None);
+        let matches = search.matches(&instance);
+        let counts = matches && counts_place && search::is_model(instance.class_name());
+        if instance.lacks_pivot.get() || counts {
+            unplaced.push(index);
+            return true;
+        }
+        goes_on = !matches || found(&instance);
+        goes_on
+    })?;
+    if !goes_on || unplaced.is_empty() {
+        return Ok(());
+    }
+    let children = paths.children(document);
+    let pivots = edit::container_pivots(document, rows, children, &unplaced)?;
+    visit_rows(document, rows, &unplaced, reads(), |document, index| {
+        let instance = StoreInstance::new(document, index, paths, pivots.get(&index));
         !search.matches(&instance) || found(&instance)
     })
 }
@@ -1744,7 +1756,7 @@ fn find_service(
             let more = found.len().saturating_sub(target::LISTED);
             let more = (more > 0).then(|| format!("{more} more"));
             let paths = paths.chain(more).collect::<Vec<_>>();
-            eprintln!("searched in {}", paths.join(", "));
+            find.roots.push(paths.join(", "));
             find.placed = true;
             search = without_it;
             roots = Some(found);
@@ -1768,11 +1780,7 @@ fn find_service(
         |instance| {
             find.matched += 1;
             if let Some(field) = &find.count_by {
-                if let Some(value) = field.value(instance) {
-                    let text = match &*value {
-                        Value::String(text) => text.clone(),
-                        value => value_text::value_text(value, value_text::Place::Line),
-                    };
+                if let Some(text) = field.text(instance) {
                     *find.counts.entry(text).or_default() += 1;
                 }
             } else if find.limit == 0 || find.printed < find.limit {
@@ -3367,10 +3375,6 @@ fn names_property(instance: &SettingsBytecodeInstance, name: &str, scope: Proper
     }
 }
 
-fn where_test(query: &str) -> Result<Test> {
-    Test::query(query)?.with_context(|| format!("--where needs a query: {}", search::FORMS))
-}
-
 /// The store indices under `scope_index` (every instance when the scope is
 /// the service root) that match a `--where` query. A store read by its rows
 /// gives each instance the values the query compares while it is matched
@@ -3383,7 +3387,9 @@ pub(crate) fn where_matches(
     scope_index: usize,
     query: &str,
 ) -> Result<Vec<usize>> {
-    let search = Search::new(vec![where_test(query)?]);
+    let test = Test::query(query)?;
+    let test = test.with_context(|| format!("--where needs a query: {}", search::FORMS))?;
+    let search = Search::new(vec![test]);
     let paths = StorePaths::default();
     let whole_service = editor_service_root_index(document, service) == Some(scope_index);
     let under_scope = |index: usize| {
@@ -3411,6 +3417,7 @@ pub(crate) fn where_matches(
             true
         },
     )?;
+    matched.sort_unstable();
     search.check(!matched.is_empty())?;
     if matched.is_empty() {
         let scope = path_of_names(&paths.names(document, scope_index));

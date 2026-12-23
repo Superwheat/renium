@@ -1,17 +1,19 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use rbx_dom_weak::types::{Ref as RbxRef, Variant as RbxVariant};
 use rbx_dom_weak::{Instance as RbxInstance, InstanceBuilder, Ustr, WeakDom as RbxWeakDom};
-use rbx_reflection::{PropertyKind, PropertySerialization, ReflectionDatabase};
+use rbx_reflection::ReflectionDatabase;
 use serde_json::{Map, Value, json};
 
 use crate::app::output::print_json_output;
-use crate::bytecode::edit::{part_of_property, part_of_value};
-use crate::bytecode::search::{self, Search, Searched, Test};
+use crate::bytecode::edit::{PLACED_BY, container_place, names_place};
+use crate::bytecode::search::{
+    self, ClassProperty, Field, FieldScope, Search, Searched, Test, names_asset,
+};
 use crate::bytecode::target::{leading_service, path_of_file};
 use crate::bytecode::tree_text::{MatchLine, match_lines};
 use crate::bytecode::value_text::{Place, field_texts, value_text};
@@ -21,12 +23,15 @@ use crate::editor::sync::is_lua_source_class;
 use crate::project::config;
 use crate::project::experience::resolve_experience_place;
 use crate::rbx::decode::rbx_variant_to_settings_json;
-use crate::rbx::encode::{rbx_logical_property_name, rbx_property_descriptor};
+use crate::rbx::encode::rbx_property_descriptor;
 use crate::rbx::model::{
     BytecodeModelImportRefs, RbxDomPaths, RbxPlaceFormat, build_rbx_place, is_service_class,
     rbx_dom_instance_path_parts,
 };
 use crate::roblox::services::DEFAULT_SYNC_SERVICES;
+use crate::settings::bytecode::{
+    SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance,
+};
 use crate::system::text::normalized_source_bytes;
 
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
@@ -275,47 +280,12 @@ fn named_value(value: Value) -> Value {
     }
 }
 
-fn saved_property<'a>(
-    instance: &'a RbxInstance,
-    logical: Option<&'a str>,
-    requested: &'a str,
-) -> Option<(&'a str, &'a RbxVariant)> {
-    [logical, Some(requested)]
-        .into_iter()
-        .flatten()
-        .find_map(|name| {
-            instance
-                .properties
-                .get(&Ustr::from(name))
-                .map(|value| (logical.unwrap_or(name), value))
-        })
-        .or_else(|| {
-            instance
-                .properties
-                .iter()
-                .find(|(name, _)| name.as_str().eq_ignore_ascii_case(requested))
-                .map(|(name, value)| (name.as_str(), value))
-        })
-}
-
-fn migrated_property<'a>(
-    instance: &'a RbxInstance,
-    class_name: &str,
-    logical: &str,
-    database: &'a ReflectionDatabase<'a>,
-) -> Option<(&'a str, &'a RbxVariant)> {
-    let PropertyKind::Canonical {
-        serialization: PropertySerialization::Migrate(migration),
-    } = &rbx_property_descriptor(database, class_name, logical)?.kind
-    else {
-        return None;
-    };
-    migration.new_property_names().iter().find_map(|name| {
-        instance
-            .properties
-            .get(&Ustr::from(name))
-            .map(|value| (*name, value))
-    })
+fn saved_property<'a>(instance: &'a RbxInstance, name: &str) -> Option<(&'a str, &'a RbxVariant)> {
+    let properties = &instance.properties;
+    let exact = properties.get_key_value(&Ustr::from(name));
+    let any_case = || (properties.iter()).find(|(held, _)| held.eq_ignore_ascii_case(name));
+    let (name, value) = exact.or_else(any_case)?;
+    Some((name.as_str(), value))
 }
 
 /// One instance of a place file as a search reads it.
@@ -342,6 +312,42 @@ impl PlaceInstance<'_> {
         rbx_variant_to_settings_json(value, descriptor, self.database, &refs)
             .or_else(|| serde_json::to_value(value).ok())
             .unwrap_or(Value::Null)
+    }
+
+    /// The pivot of a Model, from where it and the rows below it are.
+    fn pivot(&self) -> Option<Value> {
+        let below = Descendants {
+            dom: self.dom,
+            pending: vec![self.referent],
+        };
+        let rows = below.collect::<Vec<_>>();
+        let row_of = (rows.iter().enumerate())
+            .map(|(row, referent)| (*referent, row + 1))
+            .collect::<HashMap<_, _>>();
+        let instances = rows.iter().map(|referent| {
+            let instance = self.dom.get_by_ref(*referent)?;
+            let (name, class) = (instance.name.clone(), instance.class.to_string());
+            let mut row = SettingsBytecodeInstance::new(String::new(), name, class, None);
+            for name in PLACED_BY {
+                let held = saved_property(instance, name);
+                let held = held.or_else(|| saved_property(instance, &format!("{name}Data")));
+                let value = match held {
+                    Some((_, RbxVariant::Ref(part))) => {
+                        json!({ "_type": "Ref", "instanceIndex": row_of.get(part) })
+                    }
+                    Some((_, value)) => self.value(name, value),
+                    None => continue,
+                };
+                row.properties.insert(name.to_string(), value);
+            }
+            Some(row)
+        });
+        let document = SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances: instances.collect::<Option<_>>()?,
+        };
+        let all = (0..rows.len()).collect::<Vec<_>>();
+        Some(container_place(&document, &all).ok()??.pivot)
     }
 
     fn attributes(&self) -> impl Iterator<Item = (&String, &RbxVariant)> {
@@ -375,7 +381,11 @@ impl Searched for PlaceInstance<'_> {
     }
 
     fn property(&self, name: &str) -> Option<Cow<'_, Value>> {
-        let (name, value) = saved_property(self.instance, None, name)?;
+        let Some((name, value)) = saved_property(self.instance, name) else {
+            let placed = names_place(name) && search::is_model(self.class_name());
+            let pivot = placed.then(|| self.pivot()).flatten()?;
+            return Some(Cow::Owned(search::place_of(&pivot, name)?.into_owned()));
+        };
         Some(Cow::Owned(self.value(name, value)))
     }
 
@@ -394,6 +404,30 @@ impl Searched for PlaceInstance<'_> {
     fn attribute_names(&self) -> Vec<String> {
         self.attributes().map(|(name, _)| name.clone()).collect()
     }
+
+    fn uses(&self, id: &str) -> bool {
+        let properties = self.instance.properties.iter();
+        let mut held = properties.filter(|(name, value)| {
+            let holds = matches!(
+                value,
+                RbxVariant::String(_)
+                    | RbxVariant::Content(_)
+                    | RbxVariant::ContentId(_)
+                    | RbxVariant::Int64(_)
+                    | RbxVariant::Float64(_)
+                    | RbxVariant::Font(_)
+            );
+            holds && name.as_str() != "Source"
+        });
+        held.any(|(name, value)| names_asset(&self.value(name, value), id))
+            || (self.attribute_names().iter())
+                .filter_map(|name| self.attribute(name))
+                .any(|value| names_asset(&value, id))
+    }
+
+    fn source(&self) -> Option<&str> {
+        script_source(self.dom, self.referent)
+    }
 }
 
 /// A serialized property missing from the file loads as the class default
@@ -405,7 +439,7 @@ fn insert_property_values(
     of: &PlaceInstance<'_>,
     request: &PropertyRequest<'_>,
 ) {
-    let (instance, database) = (of.instance, of.database);
+    let instance = of.instance;
     let class_name = of.class_name();
     let mut values = Map::new();
     let mut defaulted = Vec::new();
@@ -420,64 +454,39 @@ fn insert_property_values(
             }
         }
         PropertyRequest::Named(names) => {
+            let mut attributes = Map::new();
             for requested in names {
-                let logical = rbx_logical_property_name(database, class_name, requested);
-                let intrinsic = match logical.unwrap_or(requested) {
-                    "Name" => Some(json!(instance.name)),
-                    "ClassName" => Some(json!(class_name)),
-                    "Parent" => Some(of.value("Parent", &RbxVariant::Ref(instance.parent()))),
+                let metadata = match requested.to_ascii_lowercase().as_str() {
+                    "name" => Some(("Name", json!(instance.name))),
+                    "classname" => Some(("ClassName", json!(class_name))),
+                    "parent" => {
+                        let parent = RbxVariant::Ref(instance.parent());
+                        Some(("Parent", of.value("Parent", &parent)))
+                    }
                     _ => None,
                 };
-                if let Some(value) = intrinsic {
-                    values.insert(logical.unwrap_or(requested).to_string(), value);
+                if let Some((name, value)) = metadata {
+                    values.insert(name.to_string(), value);
                     continue;
                 }
-                if let Some((name, value)) = saved_property(instance, logical, requested) {
-                    values.insert(name.to_string(), of.value(name, value));
-                    continue;
+                let attribute = requested.strip_prefix('@').unwrap_or(requested);
+                let property = ClassProperty::of(class_name, requested);
+                let name = property.name.unwrap_or(requested);
+                if let Some(value) = property.stated(|name| of.property(name)) {
+                    values.insert(name.to_string(), value.into_owned());
+                } else if let Some(value) = of.attribute(attribute) {
+                    attributes.insert(attribute.to_string(), value.into_owned());
+                } else if property.name.is_none() {
+                    unknown.push(requested.to_string());
+                } else if let Some(value) = property.read(|_| None) {
+                    values.insert(name.to_string(), value.into_owned());
+                    defaulted.push(name.to_string());
+                } else {
+                    not_saved.push(name.to_string());
                 }
-                let Some(logical) = logical else {
-                    unknown.push(*requested);
-                    continue;
-                };
-                // Studio saves a migrated property under its successor's name
-                // (ImageButton.Image as ImageContent); the value answers for
-                // the name that was asked.
-                if let Some((name, value)) =
-                    migrated_property(instance, class_name, logical, database)
-                {
-                    values.insert(logical.to_string(), of.value(name, value));
-                    continue;
-                }
-                // Position is read from the CFrame it is a part of.
-                let part = part_of_property(class_name, logical).and_then(|whole| {
-                    let (_, value) = saved_property(instance, None, whole)?;
-                    let value = of.value(whole, value);
-                    part_of_value(&value, logical)
-                });
-                if let Some(part) = part {
-                    values.insert(logical.to_string(), part);
-                    continue;
-                }
-                let serialized = !matches!(
-                    rbx_property_descriptor(database, class_name, logical)
-                        .map(|property| &property.kind),
-                    Some(PropertyKind::Canonical {
-                        serialization: PropertySerialization::DoesNotSerialize
-                    })
-                );
-                match database
-                    .classes
-                    .get(class_name)
-                    .filter(|_| serialized)
-                    .and_then(|class| database.find_default_property(class, logical))
-                {
-                    Some(value) => {
-                        values.insert(logical.to_string(), of.value(logical, value));
-                        defaulted.push(logical);
-                    }
-                    None => not_saved.push(logical),
-                }
+            }
+            if !attributes.is_empty() {
+                values.insert("Attributes".to_string(), Value::Object(attributes));
             }
         }
     }
@@ -494,19 +503,10 @@ fn insert_property_values(
 }
 
 pub(crate) fn query_place(args: QueryPlaceArgs) -> Result<()> {
-    // Repeated selectors of one kind match any of their values, so one decode
-    // of the place answers several lookups.
-    let mut tests = Vec::new();
-    let names = non_empty(&args.name);
-    if !names.is_empty() {
-        tests.push(Test::Any(names.into_iter().map(Test::named).collect()));
-    }
-    let class_names = non_empty(&args.class_name);
-    if !class_names.is_empty() {
-        tests.push(Test::Any(class_names.into_iter().map(Test::kind).collect()));
-    }
-    let sources = non_empty(&args.source);
-    let filtered = !tests.is_empty() || !sources.is_empty();
+    // One decode of the place answers several lookups.
+    let mut tests = Test::asked(&args.search)?;
+    tests.extend(Test::any_of(&args.source, Test::in_source)?);
+    let filtered = !tests.is_empty();
     let query = args.query.as_deref();
     let file = query.and_then(|query| path_of_file(Path::new("."), query));
     let query = file
@@ -515,17 +515,19 @@ pub(crate) fn query_place(args: QueryPlaceArgs) -> Result<()> {
         .map(Test::query)
         .transpose()?
         .flatten();
-    if query.is_none() && !filtered {
+    let count_by = (args.search.count_by.as_deref())
+        .map(|field| Field::new(field, FieldScope::Any))
+        .transpose()?;
+    if query.is_none() && !filtered && count_by.is_none() {
         bail!("Provide a query, --name, --class, or --source");
     }
     let properties = PropertyRequest::parse(&args.props)?;
     let database = rbx_reflection_database::get().context("Failed to load Roblox reflection DB")?;
 
     let dom = place_dom(&args.input)?;
-    let limit = if args.all {
-        usize::MAX
-    } else {
-        args.limit.get()
+    let limit = match args.search.limit {
+        limit if limit > 0 && !args.search.all => limit,
+        _ => usize::MAX,
     };
     let paths = RefCell::new(RbxDomPaths::new(&dom));
     let instance_at = |referent| {
@@ -539,7 +541,11 @@ pub(crate) fn query_place(args: QueryPlaceArgs) -> Result<()> {
     };
     let mut within = descendants(&dom);
     match query {
-        Some(place) if filtered && place.is_place(!args.name.is_empty()) => {
+        Some(place)
+            if filtered
+                && (args.search.matching.is_some()
+                    || place.is_place(!args.search.name.is_empty())) =>
+        {
             let place = Search::new(vec![place]);
             let is_at = |at: &RbxRef| instance_at(*at).is_some_and(|at| place.matches(&at));
             let found = descendants(&dom).filter(is_at).collect::<Vec<_>>();
@@ -555,44 +561,68 @@ pub(crate) fn query_place(args: QueryPlaceArgs) -> Result<()> {
         query => tests.extend(query),
     }
     let search = Search::new(tests);
+    let within = within.collect::<Vec<_>>();
+    let searched = within.len();
     let mut matches = Vec::new();
     let mut shown = Vec::new();
+    let mut counts = BTreeMap::<String, usize>::new();
     let mut matched = 0usize;
-    let mut searched = 0usize;
-    for candidate in within.filter_map(instance_at) {
-        let referent = candidate.referent;
-        searched += 1;
-        let holds_source = sources.is_empty()
-            || script_source(&dom, referent)
-                .is_some_and(|text| sources.iter().any(|source| text.contains(source)));
-        if !holds_source || !search.matches(&candidate) {
-            continue;
+    loop {
+        for candidate in within.iter().filter_map(|referent| instance_at(*referent)) {
+            if !search.matches(&candidate) {
+                continue;
+            }
+            matched += 1;
+            if let Some(field) = &count_by {
+                if let Some(text) = field.text(&candidate) {
+                    *counts.entry(text).or_default() += 1;
+                }
+                continue;
+            }
+            if matched > limit {
+                continue;
+            }
+            let referent = candidate.referent;
+            let mut result = query_result(&dom, &mut paths.borrow_mut(), referent);
+            if let Some(properties) = &properties {
+                insert_property_values(&mut result, &candidate, properties);
+            }
+            let names = paths.borrow_mut().names(referent);
+            shown.push((names, candidate.instance.class.as_str()));
+            matches.push(result);
         }
-        matched += 1;
-        if matched > limit {
-            continue;
+        if !search.widens(matched > 0) {
+            break;
         }
-        let mut result = query_result(&dom, &mut paths.borrow_mut(), referent);
-        if let Some(properties) = &properties {
-            insert_property_values(&mut result, &candidate, properties);
-        }
-        let names = paths.borrow_mut().names(referent);
-        shown.push((names, candidate.instance.class.as_str()));
-        matches.push(result);
     }
 
     search.check(matched > 0)?;
     let hint = (matched == 0).then(|| {
         let of_source = || "script source is searched with -s TEXT".to_string();
-        search.hint().or_else(|| sources.is_empty().then(of_source))
+        search
+            .hint()
+            .or_else(|| args.source.is_empty().then(of_source))
     });
     let hint = hint.flatten();
+    let hint = hint.or_else(|| search.case_note().map(str::to_string));
+    if let Some(field) = &count_by {
+        if let Some(missing) = field.missing().filter(|_| matched > 0 && counts.is_empty()) {
+            bail!("{missing}");
+        }
+        print_json_output(&json!(counts), args.pretty)?;
+        hint.into_iter().for_each(|hint| eprintln!("{hint}"));
+        return Ok(());
+    }
     if crate::app::output::compact_text_output() {
-        let left_out = format!("{limit} of {matched} shown; --all or --limit N shows more");
+        let left_out = format!("{limit} of {matched} shown; --all or -l N shows more");
         let mut lines = match (matched, hint) {
             (0, Some(hint)) => vec![format!("no matches; {hint}")],
             (0, None) => vec!["no matches".to_string()],
-            _ => query_lines(&shown, &matches, properties.is_some()),
+            (_, note) => {
+                let mut lines = query_lines(&shown, &matches, properties.is_some());
+                lines.extend(note);
+                lines
+            }
         };
         lines.extend((matched > limit).then_some(left_out));
         println!("{}", lines.join("\n"));
@@ -692,15 +722,6 @@ fn topmost(dom: &RbxWeakDom, mut found: Vec<RbxRef>, typed: &str) -> Vec<RbxRef>
     });
     found.reverse();
     found
-}
-
-fn non_empty(values: &[String]) -> Vec<&str> {
-    values
-        .iter()
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .collect()
 }
 
 fn projected_services(root: &Path) -> Result<Vec<String>> {

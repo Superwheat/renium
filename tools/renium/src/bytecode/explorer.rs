@@ -1295,7 +1295,7 @@ fn bytecode_explorer_batch_op_json(
             let mut tests = Vec::new();
             tests.extend((op.name.as_deref()).map(Test::named));
             tests.extend(op.class_name.as_deref().map(Test::kind));
-            tests.extend(op.tag.as_deref().map(Test::tagged));
+            tests.extend(op.tag.as_deref().map(Test::tagged).transpose()?);
             for property in &op.properties {
                 tests.push(Test::compared(property, FieldScope::Property)?);
             }
@@ -2009,12 +2009,9 @@ impl ExplorerDaemonState {
                 let mut visible = vec![false; document.instances.len()];
                 let mut matches_by_index = vec![false; document.instances.len()];
                 for (index, match_entry) in matches_by_index.iter_mut().enumerate() {
-                    let matches = search.matches(&StoreInstance {
-                        document,
-                        index,
-                        paths: &state.paths,
-                        folded_names: Some(&state.name_search_text),
-                    });
+                    let mut instance = StoreInstance::new(document, index, &state.paths, None);
+                    instance.folded_names = Some(&state.name_search_text);
+                    let matches = search.matches(&instance);
                     if !matches {
                         continue;
                     }

@@ -3628,7 +3628,7 @@ fn json_to_rbx_physical_properties(value: &Value) -> Option<RbxPhysicalPropertie
 }
 
 /// The families Studio installs, as their files are named.
-const FONT_FAMILIES: [&str; 45] = [
+pub(crate) const FONT_FAMILIES: [&str; 45] = [
     "AccanthisADFStd",
     "AmaticSC",
     "Arial",
