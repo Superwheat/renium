@@ -2130,6 +2130,53 @@ fn store_edits_refuse_changes_inside_a_read_only_link() {
 }
 
 #[test]
+fn an_imported_model_is_edited_under_one_name_per_value() {
+    use rbx_dom_weak::types::{CFrame, Color3uint8, Matrix3, Variant, Vector3};
+    use rbx_dom_weak::{InstanceBuilder, WeakDom};
+
+    let fx = Fixture::new("model-names");
+    let root = fx.path("");
+    let at = |x, y| CFrame::new(Vector3::new(x, y, 0.0), Matrix3::identity());
+    let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let tree = InstanceBuilder::new("Model").with_name("Tree");
+    let tree = tree.with_property(
+        "WorldPivotData",
+        Variant::OptionalCFrame(Some(at(4.0, 1.0))),
+    );
+    let tree = dom.insert(dom.root_ref(), tree);
+    let trunk = InstanceBuilder::new("Part").with_name("Trunk");
+    let trunk = trunk.with_property("CFrame", at(4.0, 3.0));
+    let trunk = trunk.with_property("Color3uint8", Color3uint8::new(1, 2, 3));
+    dom.insert(
+        tree,
+        trunk.with_property("size", Vector3::new(1.0, 4.0, 1.0)),
+    );
+    let file = fx.root.join("tree.rbxm");
+    write_model_file(&file, &dom);
+    let file = file.to_string_lossy();
+    fx.text(&["mip", "Workspace", "-m", &file, "-r", &root])
+        .ok();
+    let store = fx.store_arg("Workspace");
+    let bs = |target: &str, values: &[&str]| {
+        let values = values.iter().flat_map(|value| ["-p", *value]);
+        let start = ["bs", store.as_str(), target];
+        fx.json(&start.into_iter().chain(values).collect::<Vec<_>>())
+            .ok()
+    };
+    bs("Tree", &["Position=0,30,0"]);
+    bs("Tree.Trunk", &["Color=#ff8800", "Size=2,4,2"]);
+    let mut document = fx.read_store("Workspace");
+    crate::settings::equivalence::canonicalize_instances(&mut document.instances).unwrap();
+    let place = |name: &str, property: &str| {
+        let mut held = document.instances.iter();
+        let held = held.find(|instance| instance.name == name).unwrap();
+        held.properties[property]["components"].as_array().unwrap()[..2].to_vec()
+    };
+    assert_eq!(place("Tree", "WorldPivot"), [json!(0.0), json!(30.0)]);
+    assert_eq!(place("Trunk", "CFrame"), [json!(0.0), json!(32.0)]);
+}
+
+#[test]
 fn model_import_and_export_commands_use_project_targets() {
     let fx = Fixture::new("model-commands");
     let root = fx.path("");
