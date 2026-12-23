@@ -167,6 +167,7 @@ pub(super) fn console(parameters: &Value) -> Result<PluginConsoleOutputArgs> {
     let object = object(parameters)?;
     Ok(PluginConsoleOutputArgs {
         mark_step: boolean(object, "markStep")?,
+        since_step: boolean(object, "sinceStep")?,
         bridge: bridge(object)?,
         limit: number(object, "limit", 200)?,
         since_seq: number(object, "sinceSeq", 0)?,

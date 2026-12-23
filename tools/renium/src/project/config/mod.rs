@@ -2643,11 +2643,8 @@ pub(crate) fn rojo_project_text(source: &Path) -> Result<String> {
 }
 
 pub(crate) fn engine_container_class(target: &str) -> Option<&'static str> {
-    match target {
-        "StarterPlayer.StarterPlayerScripts" => Some("StarterPlayerScripts"),
-        "StarterPlayer.StarterCharacterScripts" => Some("StarterCharacterScripts"),
-        _ => None,
-    }
+    let (parent, name) = target.split_once('.')?;
+    Some(crate::roblox::services::container_class(parent, name)).filter(|class| *class != "Folder")
 }
 
 pub fn load_project(explicit: Option<&Path>, start: Option<&Path>) -> Result<LoadedProject> {

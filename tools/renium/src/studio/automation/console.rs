@@ -49,8 +49,11 @@ pub(crate) fn attach_step_errors(
             continue;
         };
         if let Some(errors) = console["errors"].as_array().filter(|v| !v.is_empty()) {
-            result["stepErrors"][side] =
-                json!(play_console_lines_with_source(errors, Some(project)));
+            let mut lines = lines_with_source(errors, Some(project), REPORTED_NAMES);
+            if lines.cut {
+                lines.text.push(Rest::Listed.note().to_string());
+            }
+            result["stepErrors"][side] = json!(lines.text);
         }
     }
 }
@@ -68,7 +71,7 @@ pub(crate) fn get_console_output_command(args: PluginConsoleOutputArgs) -> Resul
     if args.all {
         compact_all_console_result(&mut result);
         if crate::app::output::compact_text_output() {
-            let text = format_all_console_text(&result);
+            let text = format_all_console_text(&result, Rest::Asked);
             crate::app::output::write_stdout(format_args!("{text}\n"));
             return Ok(());
         }
@@ -105,10 +108,43 @@ fn compact_side_console(side: &mut Value) {
     compact_console_entries(side);
 }
 
-pub(super) fn format_all_console_text(result: &Value) -> String {
-    let mut lines = Vec::new();
+/// Where the lines and names are that a console text leaves out.
+#[derive(Clone, Copy)]
+pub(super) enum Rest {
+    /// In the console the call asked for.
+    Asked,
+    /// In the console of a running session, for a reply that reports its errors.
+    Listed,
+    /// Nowhere: the session ended with the call.
+    Gone,
+}
+
+impl Rest {
+    /// How many similar messages a line names.
+    fn names(self) -> usize {
+        match self {
+            Self::Listed => REPORTED_NAMES,
+            Self::Asked | Self::Gone => usize::MAX,
+        }
+    }
+
+    fn note(self) -> &'static str {
+        match self {
+            Self::Asked => "Older lines are left out; a larger -n shows them",
+            Self::Listed => "`rbx co --all --level error -n 1000` lists all of them",
+            Self::Gone => {
+                "Older errors are left out; while Play runs, `rbx co --all --level error -n 1000` lists them"
+            }
+        }
+    }
+}
+
+/// The consoles of a session as text.
+pub(super) fn format_all_console_text(result: &Value, rest: Rest) -> String {
+    let names = rest.names();
+    let mut lines = ConsoleLines::default();
     if let Some(server) = result.get("server") {
-        append_side_console_lines(&mut lines, "server console:", server);
+        append_side_console_lines(&mut lines, "server console:", server, names);
     }
     if let Some(clients) = result.get("clients").and_then(Value::as_array) {
         for (index, client) in clients.iter().enumerate() {
@@ -116,15 +152,19 @@ pub(super) fn format_all_console_text(result: &Value) -> String {
                 .get("player")
                 .and_then(Value::as_u64)
                 .unwrap_or((index + 1) as u64);
-            append_side_console_lines(&mut lines, &format!("client {player} console:"), client);
+            let label = format!("client {player} console:");
+            append_side_console_lines(&mut lines, &label, client, names);
         }
     }
-    lines.join("\n")
+    if lines.cut {
+        lines.text.push(rest.note().to_string());
+    }
+    lines.text.join("\n")
 }
 
-fn append_side_console_lines(lines: &mut Vec<String>, label: &str, side: &Value) {
+fn append_side_console_lines(lines: &mut ConsoleLines, label: &str, side: &Value, names: usize) {
     if let Some(error) = side.get("error").and_then(Value::as_str) {
-        lines.push(format!("{label} error: {error}"));
+        lines.text.push(format!("{label} error: {error}"));
         return;
     }
     let entries = side
@@ -133,11 +173,13 @@ fn append_side_console_lines(lines: &mut Vec<String>, label: &str, side: &Value)
         .map(Vec::as_slice)
         .unwrap_or_default();
     if entries.is_empty() {
-        lines.push(format!("{label} empty"));
+        lines.text.push(format!("{label} empty"));
     } else {
-        lines.push(label.to_string());
+        lines.text.push(label.to_string());
         let root = current_project_root();
-        lines.extend(play_console_lines_with_source(entries, root.as_deref()));
+        let own = lines_with_source(entries, root.as_deref(), names);
+        lines.text.extend(own.text);
+        lines.cut |= own.cut || side["leftOut"].is_u64();
     }
 }
 
@@ -149,12 +191,12 @@ fn current_project_root() -> Option<PathBuf> {
         .map(|loaded| loaded.root)
 }
 
-fn play_console_lines_with_source(entries: &[Value], project_root: Option<&Path>) -> Vec<String> {
-    let mut lines = play_console_lines(entries);
+fn lines_with_source(entries: &[Value], project_root: Option<&Path>, names: usize) -> ConsoleLines {
+    let mut lines = play_console_lines(entries, names);
     let Some(root) = project_root else {
         return lines;
     };
-    for line in &mut lines {
+    for line in &mut lines.text {
         if (line.starts_with("[error] ") || line.contains(INFINITE_YIELD))
             && let Some(snippet) = source_snippet(line, root)
         {
@@ -298,7 +340,7 @@ fn print_console_text(result: &Value, since_seq: u64) -> Result<()> {
         .map(Vec::as_slice)
         .unwrap_or_default();
     let root = current_project_root();
-    for line in play_console_lines_with_source(entries, root.as_deref()) {
+    for line in lines_with_source(entries, root.as_deref(), usize::MAX).text {
         println!("{line}");
     }
     io::stdout().flush()?;
@@ -361,14 +403,16 @@ fn console_line_start(entry: &Value) -> String {
 /// in the `rbx co` shape, without times. Identical messages collapse into the
 /// first with ` (xN)`, messages that differ only in a long number (an asset
 /// or user id) or, for what the engine could not load, in an instance path into
-/// the first with ` (+N similar)`, and the stack follows its error as indented
-/// lines; the same message from another location keeps its own line. Counts,
-/// coordinates and line numbers are short and keep their lines apart.
-pub(super) fn play_console_lines(entries: &[Value]) -> Vec<String> {
+/// the first with ` (+N similar: IDS OR PATHS)`, at most `names` of them, and
+/// the stack follows its error as indented lines; the same message from another
+/// location keeps its own line. Counts, coordinates and line numbers are short
+/// and keep their lines apart.
+pub(super) fn play_console_lines(entries: &[Value], names: usize) -> ConsoleLines {
     struct Group<'a> {
         entry: &'a Value,
         same: u64,
         similar: u64,
+        names: Vec<&'a str>,
     }
     let mut groups: Vec<Group> = Vec::new();
     let mut positions: HashMap<(&str, String, &str), usize> = HashMap::new();
@@ -399,6 +443,12 @@ pub(super) fn play_console_lines(entries: &[Value]) -> Vec<String> {
                     group.same += repeat;
                 } else {
                     group.similar += repeat;
+                    let first = group.entry["message"].as_str().unwrap_or_default();
+                    for name in differing_names(first, message) {
+                        if !group.names.contains(&name) {
+                            group.names.push(name);
+                        }
+                    }
                 }
             }
             None => {
@@ -407,11 +457,13 @@ pub(super) fn play_console_lines(entries: &[Value]) -> Vec<String> {
                     entry,
                     same: repeat,
                     similar: 0,
+                    names: Vec::new(),
                 });
             }
         }
     }
-    groups
+    let cut = groups.iter().any(|group| group.names.len() > names);
+    let text = groups
         .iter()
         .map(|group| {
             let mut line = console_line_start(group.entry);
@@ -419,16 +471,51 @@ pub(super) fn play_console_lines(entries: &[Value]) -> Vec<String> {
                 line.push_str(&format!(" (x{})", group.same));
             }
             if group.similar > 0 {
-                line.push_str(&format!(" (+{} similar)", group.similar));
+                line.push_str(&format!(" (+{} similar", group.similar));
+                let (shown, more) = group.names.split_at(group.names.len().min(names));
+                if !shown.is_empty() {
+                    line.push_str(&format!(": {}", shown.join(", ")));
+                }
+                if !more.is_empty() {
+                    line.push_str(&format!(" and {} more", more.len()));
+                }
+                line.push(')');
             }
             add_stack(&mut line, group.entry);
             super::own_lines::console_line(&line)
         })
-        .collect()
+        .collect();
+    ConsoleLines { text, cut }
 }
+
+/// Console entries as text, and whether some names are left out.
+#[derive(Default)]
+pub(super) struct ConsoleLines {
+    pub(super) text: Vec<String>,
+    cut: bool,
+}
+
+/// How many similar errors a reply names that was not asked for them.
+const REPORTED_NAMES: usize = 8;
 
 /// The shortest run of digits that reads as an id rather than a value.
 const ID_DIGITS: usize = 6;
+
+/// The ids and paths in `message` that a `first` one like it does not have.
+fn differing_names<'a>(first: &str, message: &'a str) -> Vec<&'a str> {
+    let words = first.split(' ').zip(message.split(' '));
+    let differing = words.filter(|(own, word)| own != word);
+    let names = differing.flat_map(|(_, word)| {
+        let numbers = word.split(|character: char| !character.is_ascii_digit());
+        let ids = numbers.filter(|digits| digits.len() >= ID_DIGITS);
+        let ids = ids.collect::<Vec<_>>();
+        match ids.is_empty() {
+            true => vec![word.trim_end_matches(['.', ':', ','])],
+            false => ids,
+        }
+    });
+    names.filter(|name| !first.contains(name)).collect()
+}
 
 /// A message with every run of `ID_DIGITS` or more digits replaced by one
 /// `0`, so two messages that differ only in an id compare equal while a
@@ -561,6 +648,7 @@ fn fetch_single_console(
         json!({
             "limit": if filtering { CONSOLE_FILTER_SCAN_LIMIT } else { args.limit },
             "markStep": args.mark_step,
+            "sinceStep": args.since_step,
             "sinceSeq": args.since_seq,
             "fromOldest": args.from_oldest,
             "clear": args.clear,
@@ -714,7 +802,8 @@ fn filtered_console_result(args: &PluginConsoleOutputArgs, mut result: Value) ->
     let scanned = entries.len();
     entries.retain(|entry| matcher.matches(entry));
     let matched = entries.len();
-    let mut excess = matched.saturating_sub(args.limit);
+    let left_out = matched.saturating_sub(args.limit);
+    let mut excess = left_out;
     if !args.level.is_empty() {
         entries.retain(|entry| {
             let kept = excess == 0 || names_script(entry);
@@ -733,6 +822,9 @@ fn filtered_console_result(args: &PluginConsoleOutputArgs, mut result: Value) ->
         }
         if folded > 0 {
             object.insert("folded".to_string(), json!(folded));
+        }
+        if left_out > 0 {
+            object.insert("leftOut".to_string(), json!(left_out));
         }
     }
     Ok(result)
@@ -857,4 +949,41 @@ fn print_followed_console_entries(args: &PluginConsoleOutputArgs, result: &Value
     }
     io::stdout().flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn similar_messages_become_one_line_that_names_what_differs() {
+        let failed = |id: usize| json!({ "type": "MessageError", "message": format!("Failed to load sound rbxassetid://{id}: no permission") });
+        let lines = |ids: &[usize]| {
+            let entries = ids.iter().copied().map(failed).collect::<Vec<_>>();
+            let lines = play_console_lines(&entries, 3);
+            (lines.text.join("\n"), lines.cut)
+        };
+        let first = "[error] Failed to load sound rbxassetid://100001: no permission";
+        for (ids, similar, cut) in [
+            (
+                &[100_001, 100_002, 100_001, 100_003, 100_002][..],
+                " (x2) (+3 similar: 100002, 100003)",
+                false,
+            ),
+            (
+                &[100_001, 100_002, 100_003, 100_004, 100_005, 100_006],
+                " (+5 similar: 100002, 100003, 100004 and 2 more)",
+                true,
+            ),
+        ] {
+            assert_eq!(lines(ids), (format!("{first}{similar}"), cut));
+        }
+        let moved = ["Workspace.A.Mesh", "Workspace.B.Mesh"].map(|path| {
+            json!({ "type": "MessageError", "message": format!("Failed to fetch {path}. (0)") })
+        });
+        assert_eq!(
+            play_console_lines(&moved, 3).text,
+            ["[error] Failed to fetch Workspace.A.Mesh. (0) (+1 similar: Workspace.B.Mesh)"]
+        );
+    }
 }

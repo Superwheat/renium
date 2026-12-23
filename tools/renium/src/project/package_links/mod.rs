@@ -25,6 +25,7 @@ use crate::project::experience::rbx_for;
 use crate::rbx::decode::rbx_reflection_class_is_a;
 use crate::rbx::encode::settings_root_indices;
 use crate::rbx::model::canonicalize_settings_reference_documents;
+use crate::roblox::services::container_class;
 use crate::settings::EXTERNAL_SOURCE_MARKER;
 use crate::settings::bytecode::{
     SETTINGS_BINARY_VERSION, SETTINGS_REFERENCE_SELECTOR_KEYS, SettingsBytecode,
@@ -1530,9 +1531,10 @@ fn ensure_editor_container_path(
             current = child;
             continue;
         }
+        let class = container_class(&document.instances[current].class_name, component);
         let added = instance_api::add_instance(
             document,
-            AddInstanceSpec::new(None, component.clone(), "Folder".to_string(), Some(current)),
+            AddInstanceSpec::new(None, component.clone(), class.to_string(), Some(current)),
         )?;
         current = added.index;
     }
