@@ -124,7 +124,12 @@ impl Edits {
         (place, pivot): (&str, &Value),
         rows: &[usize],
     ) {
+        if !self.pushed {
+            return;
+        }
         for instance in rows.iter().map(|row| &document.instances[*row]) {
+            // One placed before has gone along with this one since.
+            self.read.places.remove(&instance.settings_id);
             let held = ["CFrame", "WorldPivot"].into_iter();
             let held = held.filter(|name| instance.properties.contains_key(*name));
             self.note(&instance.settings_id, held.map(str::to_string));

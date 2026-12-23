@@ -2678,6 +2678,12 @@ fn a_store_edit_notes_the_values_its_push_sends_and_reads_back() {
     );
     assert_eq!(read[0], json!(["Position"]));
     assert_eq!(read[2]["spare"]["components"][1], json!(2.0));
+    let (_, read) = edit(
+        "spare",
+        &["Position=[1,2,3]", "Position.Y+=2", "Orientation.Y=90"],
+    );
+    assert_eq!(read[0], json!(["Position", "Orientation"]));
+    assert_eq!(read[2]["spare"]["components"][1], json!(4.0));
 }
 
 #[test]
