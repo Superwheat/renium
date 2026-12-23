@@ -12,9 +12,21 @@ use crate::studio::automation::{check_luau, check_play, check_wait};
 pub(crate) enum StepKind {
     Read,
     Look,
+    /// Acts in Studio or in a running Play.
     Session,
-    PlayEnd,
-    Change,
+    /// Starts Play with what Studio holds.
+    Start,
+    /// Changes files or settings and sends nothing.
+    Edit,
+    /// Sends the project's state to Studio or to Roblox.
+    Push,
+}
+
+impl StepKind {
+    /// Whether later pushes and Play starts build on it.
+    pub(crate) fn writes(self) -> bool {
+        matches!(self, Self::Edit | Self::Push)
+    }
 }
 
 fn typed(args: &[String]) -> Vec<OsString> {
@@ -46,6 +58,13 @@ pub(crate) fn read(args: &[String]) -> Result<Commands> {
     Ok(parse(args)?.0.command)
 }
 
+/// Whether a line of words starts with a command or the name of a plugin.
+pub(crate) fn names_a_command(args: &[String]) -> bool {
+    crate::app::mcp::step_subcommand(args).is_some_and(|(_, name)| {
+        super::commands().find_subcommand(name).is_some() || crate::plugins::is_installed(name)
+    })
+}
+
 pub(crate) fn asks_for_help(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<clap::Error>()
@@ -54,30 +73,38 @@ pub(crate) fn asks_for_help(error: &anyhow::Error) -> bool {
 
 fn play_kind(play: &StartStopPlayArgs) -> StepKind {
     if play.push.is_some() {
-        StepKind::Change
-    } else if play.stop || play.restart {
-        StepKind::PlayEnd
-    } else {
+        StepKind::Push
+    } else if play.stop
+        || play.probe
+        || play.leave
+        || play.kill_orphans
+        || play.add_players.is_some()
+    {
         StepKind::Session
+    } else {
+        StepKind::Start
     }
 }
 
 /// What a command leaves behind when nothing on its line says otherwise.
 fn usual_kind(command: &str) -> StepKind {
-    use StepKind::{Change, Look, Read, Session};
+    use StepKind::{Edit, Look, Push, Read, Session, Start};
 
     match command {
-        "help" | "ck" | "ss" | "sg" | "sr" | "f" | "tr" | "in" | "bg" | "q" | "v" | "xp" | "pv"
-        | "docs" | "ui" | "cs" | "as" | "js" | "lst" | "status" | "lks" => Read,
-        "l" | "lc" | "wait" | "sc" | "co" | "rf" | "perf" | "do" => Look,
-        "play" | "test" | "inp" | "pr" | "ty" | "go" | "rs" | "re" | "pf" | "dev" | "audio"
-        | "fps" | "gfx" | "net" | "so" => Session,
-        _ => Change,
+        "help" | "ck" | "ss" | "sg" | "sr" | "f" | "tr" | "in" | "bg" | "bb" | "q" | "v" | "xp"
+        | "pv" | "docs" | "ui" | "cs" | "as" | "js" | "lst" | "status" | "lks" | "dr" => Read,
+        "l" | "lc" | "wait" | "sc" | "co" | "rf" | "perf" => Look,
+        "inp" | "pr" | "ty" | "go" | "rs" | "re" | "pf" | "dev" | "audio" | "fps" | "gfx"
+        | "net" | "so" => Session,
+        "play" | "test" | "do" => Start,
+        "ps" | "se" | "me" | "prop" | "del" | "rv" | "rp" | "lon" | "st" | "collab" | "publish"
+        | "pd" | "pp" | "pu" | "oc" | "iu" | "access" => Push,
+        _ => Edit,
     }
 }
 
 pub(crate) fn step_kind(args: &[String]) -> StepKind {
-    use StepKind::{Change, Read};
+    use StepKind::{Edit, Push, Read};
 
     let (cli, matches) = match parse(args) {
         Ok(parsed) => parsed,
@@ -86,13 +113,27 @@ pub(crate) fn step_kind(args: &[String]) -> StepKind {
             let root = super::commands();
             return crate::app::mcp::step_subcommand(args)
                 .and_then(|(_, name)| root.find_subcommand(name))
-                .map_or(Change, |command| usual_kind(command.get_name()));
+                .map_or(Edit, |command| usual_kind(command.get_name()));
         }
     };
+    let (name, options) = matches.subcommand().unwrap_or(("", &matches));
+    let given = |option: &str| matches!(options.try_get_one::<bool>(option), Ok(Some(true)));
+    if given("push") || given("apply_studio") || given("save") {
+        return Push;
+    }
     let reads = match cli.command {
         Commands::StartStopPlay(play) => return play_kind(&play),
         Commands::Test(test) => return play_kind(&test.into_play_args()),
         Commands::Input(input) if commands::input_only_waits(&input) => return StepKind::Look,
+        Commands::ScriptEdit(edit) => return if edit.stays_local() { Edit } else { Push },
+        Commands::External(plugin) => {
+            let name = plugin.first().and_then(|name| name.to_str());
+            return if name.is_some_and(crate::plugins::is_installed) {
+                Push
+            } else {
+                Edit
+            };
+        }
         Commands::ExecuteLuau(luau) => luau.read_output.is_some(),
         Commands::GetConsoleOutput(console) => !console.clear && !console.follow,
         Commands::RecordReview(args) => args.review.output.is_none(),
@@ -116,11 +157,7 @@ pub(crate) fn step_kind(args: &[String]) -> StepKind {
         Commands::EditorRevert(args) => args.list || args.preview.is_some() || args.print,
         _ => false,
     };
-    if reads {
-        Read
-    } else {
-        usual_kind(matches.subcommand_name().unwrap_or_default())
-    }
+    if reads { Read } else { usual_kind(name) }
 }
 
 pub(crate) fn check(command: Commands) -> Result<()> {

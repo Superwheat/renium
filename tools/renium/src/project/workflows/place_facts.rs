@@ -37,11 +37,20 @@ pub(crate) fn keep_place_facts(root: &Path, client: &Value) -> Result<()> {
     )
 }
 
+fn kept_place_facts(root: &Path) -> Option<Value> {
+    let bytes = fs::read(root.join(".renium").join(PLACE_FACTS_FILE)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// What Studio called the project's place when it was last connected.
+pub(crate) fn last_place_name(root: &Path) -> Option<String> {
+    kept_place_facts(root)?["name"].as_str().map(str::to_string)
+}
+
 /// `Start.rbxl, a local file with place 20 of universe 10; streaming on; max
 /// players 8`, from the last Edit window the project had connected.
 pub(super) fn known_place(root: &Path) -> Option<String> {
-    let bytes = fs::read(root.join(".renium").join(PLACE_FACTS_FILE)).ok()?;
-    let facts = serde_json::from_slice::<Value>(&bytes).ok()?;
+    let facts = kept_place_facts(root)?;
     let name = facts["name"].as_str()?;
     let local = [".rbxl", ".rbxlx"]
         .iter()

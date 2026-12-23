@@ -65,6 +65,13 @@ pub(crate) struct ScriptEditArgs {
     new: bool,
 }
 
+impl ScriptEditArgs {
+    /// Whether it writes files and pushes nothing.
+    pub(crate) fn stays_local(self) -> bool {
+        self.no_push || edit_request(self).is_ok_and(|request| request.no_push)
+    }
+}
+
 struct Pair {
     old: String,
     new: String,
@@ -1305,16 +1312,18 @@ pub(crate) fn run(
         return create(&loaded, args, stdin, push);
     }
     let request = edit_request(args)?;
-    if let Some(place) = request.place.clone() {
-        crate::app::context::set_place_selector(Some(place));
+    if let Some(place) = &request.place {
+        crate::studio::target::choose_place(place, request.project.as_deref().or(project))?;
     }
     let loaded = config::load_project(request.project.as_deref().or(project), None)?;
     let source = loaded.root.join(&loaded.project.source_root);
+    let editing = crate::system::project_access::edit_scripts(&loaded.root)?;
     let changes = match plan(&loaded.root, &source, &request)? {
         Ok(changes) => changes,
         Err(refusals) => return refuse(&refusals),
     };
     let written = write_changes(&changes)?;
+    drop(editing);
     let outcome = if written.is_empty() {
         json!({ "pushed": false, "reason": "noChange" })
     } else if request.no_push {

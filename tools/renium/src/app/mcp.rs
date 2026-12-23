@@ -1,7 +1,7 @@
 //! `rbx mcp`: Renium as one MCP tool over stdio. An agent passes `rbx`
 //! arguments as a list, so no shell, quoting or shell choice stands between
 //! it and the command; the reply is the command's own output.
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -17,12 +17,13 @@ use serde_json::{Map, Value, json};
 
 use crate::cli::DoArgs;
 use crate::cli::queue::{StepKind, meant, step_kind};
-use crate::studio::automation::{EDIT_WINDOW, MAX_RUN_SECONDS};
+use crate::studio::automation::MAX_RUN_SECONDS;
 use crate::system::LockRecover;
 use crate::system::captures::is_image_file_name;
 
 mod batch;
 pub(crate) mod checks;
+mod given;
 pub(crate) mod register;
 mod replay;
 mod replies;
@@ -165,7 +166,7 @@ fn tool(base: &Path) -> Value {
                         "properties":{"args":arguments, "stdin":{"type":"string"}},
                         "additionalProperties":false
                     }]},
-                    "description": "Ordered commands, e.g. [[\"lc\",\"return game:IsLoaded()\"],[\"sc\",\"-p\",\"1\"],[\"play\",\"-x\"]]. After a failed read, l, lc or wait the later steps run, except push, save, publish and play -x; after a failed change or input only reads run. Play stays open.",
+                    "description": "Ordered commands, e.g. [[\"lc\",\"return game:IsLoaded()\"],[\"sc\",\"-p\",\"1\"],[\"play\",\"-x\"]]. After a failed step the later ones run, except what pushes, saves or publishes, and a Play start after a failed edit or push.",
                 },
                 "resume": {
                     "type": "string",
@@ -316,26 +317,6 @@ impl Drop for CommandJob {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum StepInput {
-    List(Vec<String>),
-    Object {
-        args: Vec<String>,
-        #[serde(default)]
-        stdin: Option<String>,
-    },
-}
-
-impl StepInput {
-    fn into_parts(self) -> (Vec<String>, Option<String>) {
-        match self {
-            Self::List(args) => (args, None),
-            Self::Object { args, stdin } => (args, stdin),
-        }
-    }
-}
-
 #[derive(Clone, Copy, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 enum Images {
@@ -346,6 +327,7 @@ enum Images {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CallArguments {
     images: Option<Images>,
     more: Option<String>,
@@ -355,10 +337,12 @@ struct CallArguments {
     output_mode: Option<String>,
     #[serde(default)]
     timing: bool,
-    args: Option<Vec<String>>,
-    steps: Option<Vec<StepInput>>,
+    args: Option<Value>,
+    steps: Option<Value>,
+    #[serde(default, deserialize_with = "given::optional_text")]
     stdin: Option<String>,
     cwd: Option<PathBuf>,
+    #[serde(default, deserialize_with = "given::optional_text")]
     place: Option<String>,
 }
 
@@ -577,6 +561,7 @@ impl Server {
             }
             call => call,
         };
+        let meant_to_write = call.is_err() && meant_to_write(&params["arguments"]);
         let steps = call.as_ref().map(|call| call.steps.as_slice());
         let (turn, earlier) = self.turns.arrive(steps.unwrap_or_default(), began);
         let key = id.to_string();
@@ -599,14 +584,14 @@ impl Server {
             let result = match call {
                 Ok(call) => Ok(server.run_call(call, began, &mut owned, &turn.cancelled)),
                 Err(refusal) => {
-                    owned.hold = Hold::AllButReads;
+                    if meant_to_write {
+                        owned.missed(StepKind::Edit);
+                    }
                     refusal
                 }
             };
             server.calls.lock_recover().remove(&key);
-            if turn.cancelled.load(Ordering::Relaxed) {
-                owned.hold = Hold::AllButReads;
-            } else {
+            if !turn.cancelled.load(Ordering::Relaxed) {
                 outlet.send(reply(&id, result));
             }
             turn.settle();
@@ -663,11 +648,9 @@ impl Server {
             }
             return Err(Ok(self.replies.next(token)));
         }
-        let usage =
-            "Pass args for one command or steps for a queue of lists or {args,stdin} objects";
         let batch = arguments.steps.is_some() || arguments.resume.is_some();
-        let given = given_steps(arguments.args.take(), arguments.steps.take())
-            .ok_or_else(|| refuse(usage.into()))?;
+        let given =
+            given::commands(arguments.args.as_ref(), arguments.steps.as_ref()).map_err(refuse)?;
         let cwd = match arguments.cwd.take() {
             Some(folder) => self.base.join(folder),
             None => self.base.clone(),
@@ -700,7 +683,7 @@ impl Server {
             (steps, ran) = self.stopped.resume(token, steps).map_err(refuse)?;
         }
         if steps.is_empty() {
-            return Err(refuse(usage.into()));
+            return Err(refuse(given::FORMS.into()));
         }
         let keep = arguments.keep.as_deref().map(checks::read_keep);
         let keep = keep.transpose().map_err(refuse)?;
@@ -749,19 +732,21 @@ impl Server {
         let mut worker = None;
         let mut refused = self.refused(&mut worker, &steps, cancelled);
         let mut content = Vec::new();
-        let mut failed = false;
         let mut failures = Vec::new();
+        let mut reasons = Vec::new();
         let mut skipped = Vec::new();
         let mut gaps = Vec::new();
         let mut rest = Vec::new();
         let mut images = Vec::new();
         let cleanup_token = AtomicBool::new(false);
         for (index, (step, sent)) in steps.iter().zip(&mut as_sent).enumerate() {
-            if let Some(reason) = refused.remove(&index) {
-                owned.refuse(&step.args);
+            let kind = step_kind(&step.args);
+            if let Some(answer) = refused.remove(&index) {
+                owned.missed(kind);
                 failures.push(step.number);
                 gaps.push((rest.len(), step.number));
-                content.push(text_content(format!("step {}: {reason}", step.number)));
+                reasons.push(reason(step.number, &answer));
+                content.push(text_content(format!("step {}: {answer}", step.number)));
                 continue;
             }
             let mut args = step.args.clone();
@@ -770,16 +755,16 @@ impl Server {
             let runs = if cancelled_now {
                 owned_cleanup
             } else {
-                owned.runs(&args) || owned_cleanup && !is_play_stop_step(&args)
+                !owned.holds(kind)
             };
             if !runs {
+                owned.missed(kind);
                 skipped.push(step.number);
                 rest.push(sent.clone());
                 continue;
             }
             if owned_cleanup {
-                let recovering = cancelled_now || owned.hold == Hold::AllButReads;
-                owned.pin_cleanup(&mut args, recovering);
+                owned.pin_cleanup(&mut args, cancelled_now);
             }
             let projection = step_projection(&mut args);
             let queued = began.elapsed();
@@ -821,7 +806,10 @@ impl Server {
                 ),
             };
             let started = self.memory.note_session(&args, &answer);
-            if !answer.failed {
+            let due_again = due_again(kind, answer.failed, &rest);
+            if due_again {
+                rest.push(sent.clone());
+            } else if !answer.failed {
                 sent.args.extend(started.taken);
                 let lines = match &mut again {
                     Some(again) => std::mem::take(&mut again.lines),
@@ -837,14 +825,14 @@ impl Server {
                     line,
                 }));
             }
-            failed |= answer.failed;
             owned.after(&args, &answer);
-            if answer.failed && steps.len() > 1 {
-                failures.push(step.number);
-                if rest.is_empty() {
-                    gaps.push((0, step.number));
-                } else {
-                    rest.push(sent.clone());
+            if answer.failed {
+                reasons.push(reason(step.number, &answer.text));
+                if steps.len() > 1 {
+                    failures.push(step.number);
+                    if !due_again {
+                        gaps.push((rest.len(), step.number));
+                    }
                 }
             }
             if arguments.images != Some(Images::None) {
@@ -877,7 +865,6 @@ impl Server {
             self.end_owned(owned, &mut worker, &cwd);
         }
         if !failures.is_empty() || !skipped.is_empty() {
-            failed = true;
             let mut message = failure_note(failures, skipped, held, !owned.play.is_empty());
             if !rest.is_empty() || keep.is_some() && !gaps.is_empty() {
                 message.push_str(&self.stopped.keep(
@@ -888,16 +875,17 @@ impl Server {
                     &mut owned.tokens,
                 ));
             }
+            reasons.push(message.clone());
             content.push(text_content(message));
         }
-        if let Some(check) = keep.filter(|_| !failed) {
+        if let Some(check) = keep.filter(|_| reasons.is_empty()) {
             let name = check.name.clone();
             let kept = replay::keep(check, ran, &opened, &cwd);
-            failed = kept.is_err();
-            content.push(text_content(match kept {
-                Ok(text) => text,
-                Err(error) => format!("{name} is not kept: {error:#}"),
-            }));
+            content.push(text_content(kept.unwrap_or_else(|error| {
+                let wrong = format!("{name} is not kept: {error:#}");
+                reasons.push(wrong.clone());
+                wrong
+            })));
         }
         let worker_version = worker.as_ref().and_then(|w| w.version.clone());
         if let Some(worker) = worker {
@@ -908,13 +896,13 @@ impl Server {
             &mut self.single_step_streak.lock_recover(),
             &steps[0].args,
             began,
-            steps.len() != 1 || failed || overlap,
+            steps.len() != 1 || !reasons.is_empty() || overlap,
         ) {
             content.push(text_content(hint.to_string()));
         }
         content.extend(self.condition_hint(&steps));
         content.extend(self.update_notice(&cwd, cancelled, worker_version.as_deref()));
-        self.replies.finish(content, images, failed)
+        self.replies.finish(content, images, &reasons)
     }
 
     /// Says once how to wait for a condition, after a wait for a fixed time.
@@ -1284,10 +1272,41 @@ fn project_step_output(text: String, projection: Option<Vec<String>>) -> String 
     }
 }
 
+/// What came after a skipped step may have needed it, and what acts in Play
+/// is due again once a skipped start has run.
+fn due_again(kind: StepKind, failed: bool, skipped: &[Queued]) -> bool {
+    let missed = failed && !skipped.is_empty();
+    match kind {
+        StepKind::Read => missed,
+        StepKind::Look | StepKind::Session => {
+            missed || skipped.iter().any(|step| is_play_start_step(&step.args))
+        }
+        _ => false,
+    }
+}
+
+/// What went wrong in a step, in a line.
+fn reason(number: usize, answer: &str) -> String {
+    let told = answer.lines().find(|line| line.contains("error"));
+    format!(
+        "step {number} failed: {}",
+        checks::cut(told.unwrap_or(answer), 300)
+    )
+}
+
+/// Whether a refused call may have held a write that later calls build on.
+fn meant_to_write(arguments: &Value) -> bool {
+    let steps = given::commands(arguments.get("args"), arguments.get("steps"));
+    arguments["resume"].is_string()
+        || steps.map_or(true, |steps| {
+            steps.iter().any(|(args, _)| step_kind(args).writes())
+        })
+}
+
 fn failure_note(failures: Vec<usize>, skipped: Vec<usize>, held: bool, play_open: bool) -> String {
     let mut parts = Vec::new();
     if held && !skipped.is_empty() {
-        parts.push("the call before this one failed".to_string());
+        parts.push("a change sent before this call failed".to_string());
     }
     if !failures.is_empty() {
         parts.push(format!("{} failed", named(failures.into_iter())));
@@ -1330,23 +1349,6 @@ fn with_values(steps: &[Queued], check: Option<&checks::Check>) -> Vec<Queued> {
         }
     }
     steps
-}
-
-fn given_steps(
-    args: Option<Vec<String>>,
-    steps: Option<Vec<StepInput>>,
-) -> Option<Vec<(Vec<String>, Option<String>)>> {
-    match (args, steps) {
-        (Some(args), None) => Some(vec![(args, None)]),
-        (None, steps) => Some(
-            steps
-                .into_iter()
-                .flatten()
-                .map(StepInput::into_parts)
-                .collect(),
-        ),
-        (Some(_), Some(_)) => None,
-    }
 }
 
 fn without_launch_nonce(args: &[String], text: String) -> String {
@@ -1518,19 +1520,20 @@ fn with_step_place(args: &[String], place: Option<&str>) -> Vec<String> {
     pinned
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Default, PartialEq, PartialOrd)]
 enum Hold {
     #[default]
     Nothing,
-    Lasting,
-    AllButReads,
+    /// After any failure: what pushes, saves or publishes.
+    Pushes,
+    /// After a write that failed or was skipped: a Play start as well.
+    PushesAndStarts,
 }
 
 #[derive(Clone, Default)]
 struct OwnedSteps {
     hold: Hold,
     tokens: Vec<String>,
-    failed_in: HashSet<String>,
     play: HashMap<String, PlayCleanup>,
     recording: HashMap<String, String>,
     graphics: HashMap<(String, String), Value>,
@@ -1594,9 +1597,10 @@ impl PlayCleanup {
 
 impl OwnedSteps {
     fn follow(&mut self, earlier: Self) {
-        self.hold = self.hold.max(earlier.hold);
+        if earlier.hold == Hold::PushesAndStarts {
+            self.hold = earlier.hold;
+        }
         self.tokens.extend(earlier.tokens);
-        self.failed_in.extend(earlier.failed_in);
         self.play.extend(earlier.play);
         self.recording.extend(earlier.recording);
         self.graphics.extend(earlier.graphics);
@@ -1612,76 +1616,42 @@ impl OwnedSteps {
         ends
     }
 
-    fn runs(&mut self, args: &[String]) -> bool {
-        if self.hold == Hold::Nothing {
-            return true;
+    fn holds(&self, kind: StepKind) -> bool {
+        match kind {
+            StepKind::Push => self.hold != Hold::Nothing,
+            StepKind::Start => self.hold == Hold::PushesAndStarts,
+            _ => false,
         }
-        let runs = match step_kind(args) {
-            StepKind::Read => true,
-            _ if self.hold == Hold::AllButReads => false,
-            StepKind::Look | StepKind::Session => true,
-            StepKind::PlayEnd => !self.failed_in.contains(&option_value(args, &["--place"])),
-            StepKind::Change => false,
-        };
-        if !runs {
-            self.hold = Hold::AllButReads;
-        }
-        runs
     }
 
-    /// A step whose command line cannot run left nothing behind: what waits
-    /// for it is what builds on its change, and the Play session it was to read.
-    fn refuse(&mut self, args: &[String]) {
-        let hold = match step_kind(args) {
-            StepKind::Read => return,
-            StepKind::Look => {
-                self.failed_in.insert(option_value(args, &["--place"]));
-                Hold::Lasting
-            }
-            _ => Hold::AllButReads,
-        };
-        self.hold = self.hold.max(hold);
+    /// Notes a step that failed, was refused or was skipped.
+    fn missed(&mut self, kind: StepKind) {
+        if kind.writes() {
+            self.hold = Hold::PushesAndStarts;
+        } else if self.hold == Hold::Nothing {
+            self.hold = Hold::Pushes;
+        }
     }
 
     fn after(&mut self, args: &[String], step: &Step) {
-        if step.cancelled {
-            return;
+        let start = is_play_start_step(args) && !step.cancelled;
+        let answer = step_output(&step.text)
+            .filter(|_| start)
+            .unwrap_or_default();
+        // A push went through where the Play after it came up.
+        let launched = answer["alreadyRunning"] == true || answer["launchNonce"].is_string();
+        if step.failed {
+            self.missed(if launched {
+                StepKind::Start
+            } else {
+                step_kind(args)
+            });
         }
-        let place = option_value(args, &["--place"]);
-        let mut launched = false;
-        let mut stopped = false;
-        if is_play_start_step(args) {
-            let answer = step_output(&step.text).unwrap_or_default();
-            let joined = answer["alreadyRunning"] == true;
-            launched = joined || answer["launchNonce"].is_string();
-            stopped = answer["stopped"] == true;
-            if launched && !joined {
-                self.failed_in.remove(&place);
-            }
-            if stopped || step.failed && !launched {
-                self.play.remove(&place);
-            }
+        if start && (answer["stopped"] == true || step.failed && !launched) {
+            self.play.remove(&option_value(args, &["--place"]));
+        }
+        if start || !step.failed {
             self.observe(args, &step.text);
-        } else if !step.failed {
-            self.observe(args, &step.text);
-        }
-        if !step.failed {
-            return;
-        }
-        let kind = step_kind(args);
-        let hold = if launched || matches!(kind, StepKind::Read | StepKind::Look) {
-            Hold::Lasting
-        } else {
-            Hold::AllButReads
-        };
-        self.hold = self.hold.max(hold);
-        let in_play = match kind {
-            StepKind::Read => matches!(step_subcommand(args), Some((_, "ui"))),
-            StepKind::Look => !step.text.contains(&format!("[{EDIT_WINDOW}]")),
-            _ => launched && !stopped,
-        };
-        if in_play || self.play.contains_key(&place) {
-            self.failed_in.insert(place);
         }
     }
 
@@ -1988,11 +1958,8 @@ mod tests {
                 MAX_INLINE_IMAGE_BYTES,
                 false,
             );
-            let result = replies::Replies::default().finish(
-                vec![text_content("after".into())],
-                images,
-                false,
-            );
+            let result =
+                replies::Replies::default().finish(vec![text_content("after".into())], images, &[]);
             assert_eq!(result["content"][0]["text"], "after");
             assert_eq!(result["content"][1]["type"], "image", "{cmd}");
         }
@@ -2007,7 +1974,7 @@ mod tests {
             MAX_INLINE_IMAGE_BYTES,
             false,
         );
-        let result = replies::Replies::default().finish(Vec::new(), images, false);
+        let result = replies::Replies::default().finish(Vec::new(), images, &[]);
         assert!(
             result["content"][0]["text"]
                 .as_str()
@@ -2042,7 +2009,7 @@ mod tests {
             assert_eq!(images.len(), 1, "{cmd}");
             images[0].beside = 1;
             let content = vec![text_content("before".into()), text_content(text.into())];
-            let result = replies::Replies::default().finish(content, images, false);
+            let result = replies::Replies::default().finish(content, images, &[]);
             let shown = base64::decode(result["content"][2]["data"].as_str().unwrap()).unwrap();
             let shown = png::Decoder::new(&shown[..]).read_info().unwrap();
             assert_eq!(shown.info().width, width, "{cmd}");
@@ -2164,15 +2131,13 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_step_holds_only_what_must_wait_for_it() {
+    fn a_failure_holds_pushes_and_a_failed_write_play_starts_too() {
         const STARTED: &str = r#"{"ok":true,"launchNonce":"play-1"}"#;
-        const EDIT: &str = "error: [Edit window] Missing is not a valid member";
-        const LATE: &str = r#"{"ok":false,"launchNonce":"play-1","until":{"timedOut":true}}"#;
         const TESTED: &str = r#"{"ok":false,"launchNonce":"play-1","stopped":true}"#;
-        let ran = |steps: &[(&str, &str)], one_call: bool| {
+        let ran = |steps: &[&str], one_call: bool| {
             let mut owned = OwnedSteps::default();
             let mut ran = String::new();
-            for (command, text) in steps {
+            for command in steps {
                 if !one_call {
                     let earlier = std::mem::take(&mut owned);
                     owned.follow(earlier);
@@ -2182,121 +2147,109 @@ mod tests {
                     .split_whitespace()
                     .map(str::to_string)
                     .collect::<Vec<_>>();
-                let runs = owned.runs(&args);
-                ran.push(if runs { 'x' } else { '-' });
-                if runs {
-                    owned.after(
-                        &args,
-                        &Step {
-                            text: (*text).to_string(),
-                            failed: command.starts_with('!'),
-                            cancelled: false,
-                        },
-                    );
+                let kind = step_kind(&args);
+                let held = owned.holds(kind);
+                ran.push(if held { '-' } else { 'x' });
+                if held {
+                    owned.missed(kind);
+                    continue;
                 }
+                let text = match step_subcommand(&args) {
+                    Some((_, "test")) => TESTED,
+                    Some((_, "play")) if !command.starts_with('!') => STARTED,
+                    _ => "",
+                };
+                let step = Step {
+                    text: text.into(),
+                    failed: command.starts_with('!'),
+                    cancelled: false,
+                };
+                owned.after(&args, &step);
             }
             (ran, owned.play.len())
         };
-        for (steps, expected, open) in [
+        for (steps, one_call, separate_calls, open) in [
             (
                 &[
-                    ("!l return(workspace.Missing)", EDIT),
-                    ("play -s", STARTED),
-                    ("sc -p 1", ""),
-                    ("inp -p 1 click Shop", ""),
-                    ("play -x", ""),
-                    ("ps Main.luau", ""),
-                    ("l return(1)", ""),
-                    ("co", ""),
+                    "!sr Missing",
+                    "play -s",
+                    "inp -p 1 click Shop",
+                    "l return(1)",
+                    "se --no-push A.luau a b",
+                    "bs Lighting -p Brightness=1",
+                    "play -x",
+                    "bs Lighting -p Brightness=1 --push",
+                    "publish",
+                    "play -s",
+                    "co",
                 ][..],
-                "xxxxx--x",
+                "xxxxxxx---x",
+                "xxxxxxxxxxx",
                 0,
             ),
             (
                 &[
-                    ("!l return(workspace.Missing)", EDIT),
-                    ("play -r --device iPad", STARTED),
-                    ("play -r --device off", STARTED),
+                    "play -s",
+                    "!inp -p 1 click Shop",
+                    "l --server return(1)",
+                    "play -r",
+                    "ps",
                 ],
-                "xxx",
+                "xxxx-",
+                "xxxxx",
                 1,
             ),
             (
                 &[
-                    ("play -s", STARTED),
-                    ("!wait --server workspace.Ready", r#"{"timedOut":true}"#),
-                    ("l --server return(1)", ""),
-                    ("play -r", ""),
-                    ("sc -p 1", ""),
-                    ("ui", ""),
+                    "!ps Main.luau",
+                    "play -s",
+                    "do shop",
+                    "play -x",
+                    "lc return(1)",
+                    "ps",
+                    "ui",
                 ],
-                "xxx--x",
-                1,
-            ),
-            (
-                &[("!lc return(nothing.x)", "[client 1] nil"), ("play -x", "")],
-                "x-",
-                0,
-            ),
-            (
-                &[("!sr Missing", ""), ("play -x", ""), ("publish", "")],
-                "xx-",
+                "x--xx-x",
+                "x--xx-x",
                 0,
             ),
             (
                 &[
-                    ("!play -s --until workspace.Ready", LATE),
-                    ("l --server return(1)", ""),
-                    ("play -x", ""),
+                    "!se --no-push A.luau a b",
+                    "bem Workspace",
+                    "se A.luau a b",
+                    "test",
                 ],
-                "xx-",
-                1,
-            ),
-            (
-                &[
-                    ("!test --push Main.luau --until workspace.Ready", TESTED),
-                    ("test --until workspace.Other", TESTED),
-                    ("play -r", STARTED),
-                    ("ps Main.luau", ""),
-                ],
-                "xxx-",
-                1,
-            ),
-            (
-                &[
-                    ("play -s", STARTED),
-                    ("!play -r --device Nokia", r#"{"error":"Unknown device"}"#),
-                    ("l return(1)", ""),
-                    ("play -x", ""),
-                ],
+                "xx--",
                 "xx--",
                 0,
             ),
             (
                 &[
-                    ("play -s", STARTED),
-                    ("!inp -p 1 click Shop", ""),
-                    ("inp -p 1 click Buy", ""),
-                    ("co", ""),
-                    ("play -x", ""),
+                    "!refs Data",
+                    "callers Data.Set",
+                    "bim X --model a.rbxm",
+                    "sx --save",
                 ],
-                "xx-x-",
-                1,
-            ),
-            (
-                &[("!inp -p 1 wait-for Shop 5s", ""), ("lc return(1)", "")],
-                "xx",
+                "xxx-",
+                "xxx-",
                 0,
             ),
-            (&[("!ps Main.luau", "conflict"), ("play -s", "")], "x-", 0),
+            (
+                &[
+                    "!test --push Main.luau --until X",
+                    "test --until Y",
+                    "play -r",
+                    "ps",
+                ],
+                "xxx-",
+                "xxxx",
+                1,
+            ),
         ] {
-            for one_call in [true, false] {
-                assert_eq!(
-                    ran(steps, one_call),
-                    (expected.to_string(), open),
-                    "{steps:?}"
-                );
-            }
+            assert_eq!(ran(steps, true), (one_call.into(), open), "{steps:?}");
+            let (ran, _) = ran(steps, false);
+            assert_eq!(ran, separate_calls, "{steps:?}");
         }
     }
 

@@ -3,7 +3,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 #[path = "explorer_tests.rs"]
 mod workload_tests;
 use std::fs;
-use std::io::{self, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -383,9 +383,7 @@ fn read_bytecode_explorer_batch_ops(
     } else if let Some(path) = args.ops_file.as_deref() {
         let inline = path.to_str().map(str::trim_start);
         if path == Path::new("-") {
-            let mut raw = String::new();
-            io::stdin().read_to_string(&mut raw)?;
-            raw
+            crate::app::context::read_stdin_to_string()?
         } else if let Some(inline) = inline.filter(|text| text.starts_with(['{', '['])) {
             inline.to_string()
         } else {

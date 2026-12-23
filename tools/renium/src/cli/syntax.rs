@@ -269,10 +269,8 @@ fn check(files: &[PathBuf], stdin: &mut (impl Read + ?Sized)) -> Result<Value> {
         .iter()
         .map(|file| {
             let source = if file == Path::new("-") {
-                let mut source = String::new();
-                stdin
-                    .read_to_string(&mut source)
-                    .map(|_| source.trim_start_matches('\u{feff}').to_string())
+                crate::app::context::read_given_text(stdin)
+                    .map(|source| source.trim_start_matches('\u{feff}').to_string())
                     .map_err(anyhow::Error::from)
             } else {
                 fs::read_to_string(file)

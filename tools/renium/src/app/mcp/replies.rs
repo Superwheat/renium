@@ -31,16 +31,15 @@ impl Replies {
     }
 
     pub(super) fn next(&self, token: &str) -> Value {
-        let mut pages = self.pages.lock_recover();
-        let Some(index) = pages.iter().position(|(id, _)| id == token) else {
+        let pages = self.pages.lock_recover();
+        let Some((_, text)) = pages.iter().find(|(id, _)| id == token).cloned() else {
             return tool_result(
                 vec![text_content(
-                    "Page expired. Request a narrower range.".into(),
+                    "No page goes by this token; the last 8 are kept. Run the command again for a narrower range.".into(),
                 )],
                 true,
             );
         };
-        let (_, text) = pages.remove(index).unwrap();
         drop(pages);
         tool_result(self.page(text), false)
     }
@@ -94,11 +93,13 @@ impl Replies {
         }
     }
 
+    /// `failures` says what went wrong. A long reply is not marked as an
+    /// error, so it starts with them.
     pub(super) fn finish(
         &self,
         mut content: Vec<Value>,
         images: Vec<Image>,
-        failed: bool,
+        failures: &[String],
     ) -> Value {
         // Reserve room for every saved path before inlining anything.
         let capped = self.limited.load(Ordering::Relaxed);
@@ -125,11 +126,15 @@ impl Replies {
                 content.push(image.notice);
             }
         }
-        // Even a control character expands to at most six JSON bytes.
         let raw_len: usize = content
             .iter()
             .map(|v| v["text"].as_str().unwrap_or_default().len() + 30)
             .sum();
+        let long = raw_len > ERROR_TEXT;
+        if long && !failures.is_empty() {
+            content.insert(0, text_content(failures.join("\n")));
+        }
+        // Even a control character expands to at most six JSON bytes.
         if raw_len > PAGE || raw_len > PAGE / 6 && encoded_len(&content) > PAGE {
             content = self.page(
                 content
@@ -140,7 +145,7 @@ impl Replies {
             );
         }
         content.extend(inline);
-        tool_result(content, failed && raw_len <= ERROR_TEXT)
+        tool_result(content, !failures.is_empty() && !long)
     }
 }
 
@@ -185,13 +190,15 @@ pub(super) fn capture(file: &Path, mime: &'static str, limit: usize, full: bool)
 }
 
 #[test]
-fn a_long_reply_with_a_failed_step_is_not_marked_as_an_error() {
-    let finish = |len: usize| {
+fn a_long_reply_with_a_failed_step_says_so_first() {
+    for (len, marked) in [(5000, true), (20_000, false), (2 * PAGE, false)] {
         let text = vec![text_content("x".repeat(len))];
-        Replies::default().finish(text, Vec::new(), true)["isError"].clone()
-    };
-    assert_eq!(finish(5000), true);
-    assert_eq!(finish(20_000), false);
+        let failures = ["step 2 failed: no Door".to_string()];
+        let reply = Replies::default().finish(text, Vec::new(), &failures);
+        let first = reply["content"][0]["text"].as_str().unwrap();
+        assert_eq!(reply["isError"], marked);
+        assert_eq!(first.starts_with(&failures[0]), !marked, "{len}");
+    }
 }
 
 #[test]
@@ -211,7 +218,7 @@ fn text_survives_captures_and_continues_without_reexecution() {
             text_content("verdict".into()),
         ],
         vec![image],
-        false,
+        &[],
     );
     assert!(serde_json::to_vec(&response).unwrap().len() < 65500);
     let (beginning, prompt) = response["content"][0]["text"]
@@ -222,6 +229,7 @@ fn text_survives_captures_and_continues_without_reexecution() {
     let token: Value =
         serde_json::from_str(prompt.split_once("Continue with ").unwrap().1).unwrap();
     let rest = replies.next(token["more"].as_str().unwrap());
+    assert_eq!(replies.next(token["more"].as_str().unwrap()), rest);
     assert_eq!(
         format!(
             "{beginning}{}",

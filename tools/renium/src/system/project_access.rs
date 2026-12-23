@@ -19,20 +19,32 @@ thread_local! {
     static HELD: RefCell<HashMap<PathBuf, Weak<File>>> = RefCell::new(HashMap::new());
 }
 
+/// Opens a lock file of the project. It is never unlinked: another process
+/// may already have it open.
+fn lock_file(root: &Path, name: &str) -> Result<File> {
+    let directory = root.join(".renium");
+    fs::create_dir_all(&directory)?;
+    let mut options = File::options();
+    options.create(true).truncate(false).read(true).write(true);
+    Ok(options.open(directory.join(name))?)
+}
+
+/// Held from reading a script to writing it back, so that edits from several
+/// processes follow each other. Nothing else is locked while it is held.
+pub(crate) fn edit_scripts(root: &Path) -> Result<File> {
+    let file = lock_file(root, "script-edits.lock")?;
+    file.lock()
+        .context("Cannot lock the project's scripts; nothing was written")?;
+    crate::project::version_control::ensure_renium_local_state_ignored(root)?;
+    Ok(file)
+}
+
 pub(crate) fn try_acquire(root: &Path) -> Result<Option<ProjectAccess>> {
     let root = fs::canonicalize(root).context("Cannot resolve the project lock directory")?;
     if let Some(file) = HELD.with(|held| held.borrow().get(&root).and_then(Weak::upgrade)) {
         return Ok(Some(ProjectAccess { _file: file }));
     }
-    let directory = root.join(".renium");
-    fs::create_dir_all(&directory)?;
-    // Never unlink this file: another process may already have it open.
-    let file = File::options()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(directory.join("project-access.lock"))?;
+    let file = lock_file(&root, "project-access.lock")?;
     match file.try_lock() {
         Ok(()) => {
             let file = Rc::new(file);
