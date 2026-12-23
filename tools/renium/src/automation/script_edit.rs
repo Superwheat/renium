@@ -17,7 +17,7 @@ use super::tools::{
 };
 use crate::app::output::{ReportedFailure, emit_global_output};
 use crate::bytecode::apply_file_mutations;
-use crate::bytecode::edit::{PushedScope, ScriptFileEntry, register_script_file};
+use crate::bytecode::edit::{ScriptFileEntry, register_script_file};
 use crate::cli::syntax::syntax_failure;
 use crate::cli::{BridgeConnectionArgs, ProjectSourceArgs, PushEditorChangesArgs};
 use crate::project::config::{self, LoadedProject};
@@ -1034,7 +1034,7 @@ fn push_to_studio(root: &Path, target: &PushTarget) -> Result<Value> {
         } => crate::bytecode::edit::stored_instances_push(
             settings_file.to_path_buf(),
             settings_ids.to_vec(),
-            PushedScope::Subtree,
+            Vec::new(),
         ),
     };
     args.project.project_root = root.to_path_buf();

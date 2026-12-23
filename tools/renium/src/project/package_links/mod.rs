@@ -3303,12 +3303,14 @@ fn placement_anchors(
     Ok(anchors)
 }
 
+/// Moves the parts and the pivots at `indexes`, and returns those moved.
 pub(crate) fn transform_linked_model(
     document: &mut SettingsBytecode,
     indexes: &[usize],
     transform: LinkCFrame,
     quantize: bool,
-) -> Result<()> {
+) -> Result<Vec<usize>> {
+    let mut moved = Vec::new();
     for index in indexes {
         let Some(instance) = document.instances.get_mut(*index) else {
             continue;
@@ -3327,8 +3329,9 @@ pub(crate) fn transform_linked_model(
             property.to_string(),
             transform.then(current).to_json(quantize),
         );
+        moved.push(*index);
     }
-    Ok(())
+    Ok(moved)
 }
 
 fn package_target_matches(

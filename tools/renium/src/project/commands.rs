@@ -12,8 +12,8 @@ use walkdir::WalkDir;
 
 use crate::app::output::print_json_output;
 use crate::bytecode::edit::{
-    LUAU_AT, bytecode_add_instance, bytecode_desync_package_link, bytecode_remove_instance,
-    luau_target, stored_instance_path,
+    LUAU_AT, ReadBack, bytecode_add_instance, bytecode_desync_package_link,
+    bytecode_remove_instance, luau_target, stored_instance_path,
 };
 use crate::bytecode::target::{Target, leading_service, place_parent_words, place_project_words};
 use crate::bytecode::{
@@ -31,7 +31,7 @@ use crate::cli::{
 };
 use crate::editor::paths::{build_editor_instance_paths_for_indices, infer_source_script};
 use crate::editor::sync::push_editor_changes_result;
-use crate::editor::types::EditorInstancePath;
+use crate::editor::types::{EditedValues, EditorInstancePath};
 use crate::project::config;
 use crate::project::layout::configured_project_layout;
 use crate::project::package_links::build_loaded_project_link_enforcement;
@@ -511,9 +511,8 @@ pub(crate) fn clone_instance_command(
         result["settingsFile"] = json!(parent_file);
         crate::bytecode::edit::push_stored_instance_reading(
             &mut result,
-            &[],
-            &[],
-            crate::bytecode::edit::PushedScope::Subtree,
+            &ReadBack::default(),
+            Vec::new(),
             false,
             None,
         )?;
@@ -749,11 +748,15 @@ fn push_move(
         if let (Some(instance), Some(parent)) = (&source, live_parent) {
             result["reparented"] = reparent_live(instance, parent)?;
         }
+        let id = result["settingsId"].as_str().unwrap_or_default();
+        let moved = EditedValues {
+            names: [String::from("Parent")].into(),
+            ids: vec![id.to_string()],
+        };
         crate::bytecode::edit::push_stored_instance_reading(
             result,
-            &[],
-            &[],
-            crate::bytecode::edit::PushedScope::Subtree,
+            &ReadBack::default(),
+            vec![moved],
             false,
             source.clone().filter(|_| live_parent.is_none()),
         )

@@ -745,6 +745,8 @@ fn references_into_another_service_follow_renames_and_moves_and_clear_on_removal
 
 #[test]
 fn set_property_where_writes_every_match_or_none() {
+    use crate::bytecode::answer::listed_paths;
+    use crate::editor::types::EditorInstancePath;
     let fx = Fixture::new("set-where");
     let store = fx.store_arg("Workspace");
     let set = |args: &[&str]| fx.text(&[&["bs", "-f", &store, "--where"], args].concat());
@@ -763,7 +765,7 @@ fn set_property_where_writes_every_match_or_none() {
             "matched": 2,
             "ok": true,
             "scope": "Workspace",
-            "set": ["Anchored", "Transparency"],
+            "set": {"Anchored": true, "Transparency": 0.1},
             "settingsFile": "<root>/instances/Workspace.renium",
             "where": "Border",
         })
@@ -773,9 +775,18 @@ fn set_property_where_writes_every_match_or_none() {
         assert_eq!(border.properties["Anchored"], json!(true));
         assert_eq!(border.properties["Transparency"], json!(0.1));
     }
+    let every_other = (1..60).step_by(2).map(|number| EditorInstancePath {
+        path_segments: vec!["Workspace".into(), "Tile".into()],
+        path_ordinals: vec![1, number],
+    });
+    let every_other = every_other.collect::<Vec<_>>();
+    assert_eq!(
+        listed_paths(&every_other, 5).0,
+        ["Workspace.Tile[1,3,5,7,9,11,13,15,17,19 and 20 more]"]
+    );
     assert_eq!(
         set(&["Border", "-p", "Transparency", "--num", "0.2"]).ok()["set"],
-        json!(["Transparency"])
+        json!({"Transparency": 0.2})
     );
     assert_eq!(
         fx.read_store("Workspace").instances[4].properties["Transparency"],

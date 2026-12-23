@@ -1667,6 +1667,7 @@ fn targeted_step(
         previous_ids: HashSet::new(),
         exact,
         whole_rows: true,
+        edited: Vec::new(),
     };
     let kept = targeted_baseline(&held.project, (&before, &before), &summary, &pushed, |_| {
         Some(SERVICE.to_string())
@@ -3040,16 +3041,31 @@ fn a_targeted_baseline_holds_only_rows_a_push_sends() {
     };
     let ids = HashSet::from(["row".to_string()]);
     let empty = HashSet::new();
-    let kept = |class: &str, property: &str, was: Value, now: Value| {
+    let kept_edit = |class: &str, property: &str, was: Value, now: Value, edited: &[_]| {
         store_rows_differ_only_at(
             &store(class, property, was),
             &store(class, property, now),
             &ids,
             true,
             &empty,
+            edited,
         )
         .unwrap()
     };
+    let kept = |class: &str, property: &str, was: Value, now: Value| {
+        kept_edit(class, property, was, now, &[])
+    };
+    for (name, keeps) in [("Transparency", true), ("Color", false)] {
+        let edited = crate::editor::types::EditedValues {
+            names: [name.to_string()].into(),
+            ids: vec!["row".into()],
+        };
+        let (was, now) = (json!(0.0), json!(0.5));
+        assert_eq!(
+            kept_edit("Part", "Transparency", was, now, &[edited]),
+            keeps
+        );
+    }
     assert!(kept("Part", "Transparency", json!(0.0), json!(0.5)));
     assert!(!kept("Camera", "FieldOfView", json!(70.0), json!(40.0)));
     assert!(!kept(
@@ -3091,7 +3107,7 @@ fn a_targeted_baseline_holds_only_rows_a_push_sends() {
         .unwrap()
     };
     let held = decal("rbxassetid://1", "rbxassetid://1");
-    let kept = |now: &[u8]| store_rows_differ_only_at(&held, now, &ids, true, &empty).unwrap();
+    let kept = |now: &[u8]| store_rows_differ_only_at(&held, now, &ids, true, &empty, &[]).unwrap();
     assert!(kept(&decal("rbxassetid://2", "rbxassetid://2")));
     assert!(!kept(&decal("rbxassetid://1", "rbxassetid://2")));
     assert!(!kept(&decal("rbxassetid://2", "rbxassetid://1")));

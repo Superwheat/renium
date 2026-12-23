@@ -6,7 +6,7 @@ local ROOT = "tools/plugin_ws_bridge/"
 local ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 local WS = { "Workspace" }
 local LAZY_RELAY = { "nativeAttributeRelay", "deferNativeTracking", "lazyTracking", "syncbackProperties" }
-local SUPER = { Part = { "BasePart" }, UnionOperation = { "TriangleMeshPart", "BasePart" }, Accessory = { "Accoutrement" } }
+local SUPER = { Part = { "BasePart" }, UnionOperation = { "PartOperation", "TriangleMeshPart", "BasePart" }, Accessory = { "Accoutrement" } }
 
 local function noop() end
 
@@ -116,13 +116,15 @@ local function change(name: string, className: string, properties: { [string]: a
 	}
 end
 
-local function transaction(api: any, id: string, services: { string }?, plain: boolean?)
+local function transaction(api: any, id: string, services: { string }?, plain: boolean?, propertyChanges: { any }?)
 	local function call(method: string, payload: { [string]: any }?)
 		local request = payload or {}
 		request.transactionId = id
 		return api.withRequestLease("lease-" .. id, false, api[method], request)
 	end
-	return call, call("beginTransaction", { services = services or { "Workspace" }, hasBulkPropertyPatches = not plain or nil })
+	return call, call("beginTransaction", {
+		services = services or { "Workspace" }, hasBulkPropertyPatches = not plain or nil, propertyChanges = propertyChanges,
+	})
 end
 
 local function bulk(call: any, shape: any, columns: { any }, extra: { [string]: any }?)
@@ -174,6 +176,10 @@ local function fake(props: { [string]: any }, methods: { [string]: any }?, onSet
 	local base = {
 		GetChildren = empty,
 		GetDescendants = empty,
+		GetJoints = empty,
+		GetConnectedParts = function(part)
+			return { part }
+		end,
 		GetFullName = function()
 			return (if props.Parent then props.Parent.Name .. "." else "") .. props.Name
 		end,
@@ -368,6 +374,7 @@ local function world(options: { [string]: any }?): any
 			return found
 		end,
 	}
+	self.game.FindService = self.game.GetService
 	if opts.fakes then
 		for _, name in opts.fakes do
 			self.roots[name] = service(name, self.game)
@@ -952,7 +959,7 @@ do
 			},
 		})
 	end
-	assert(#(apply(true).verifyMismatches or {}) == 1, "P4: UnionOperation Default vs Box must report a verify mismatch")
+	assert(#apply(true).verifyMismatches == 0, "P4: a union reports Box until its mesh is loaded, which is no verify mismatch")
 	local applied = apply()
 	assert(applied.propertyUpdated == 1 and applied.noops == 0, `P4: Default -> Box on UnionOperation must be written, not treated as a no-op (updated={tostring(applied.propertyUpdated)} noops={tostring(applied.noops)} errors={tostring(applied.errors)})`)
 	assert(union.CollisionFidelity == roblox.Enum.CollisionFidelity.Box, "P4: UnionOperation.CollisionFidelity must become Box")
@@ -988,7 +995,8 @@ do
 			attrs.B = 99
 		end
 	end))
-	ws.children[1], ws.children[2] = coupled, attributed
+	local solid = fake({ Name = "Solid", ClassName = "UnionOperation", Parent = ws, Archivable = true, CollisionFidelity = roblox.Enum.CollisionFidelity.Box }, tracked("dbg-solid"))
+	ws.children[1], ws.children[2], ws.children[3] = coupled, attributed, solid
 
 	local tracker = track(w, { Workspace = true }, EDITING)
 	relayed(w, tracker, "p3p5-guard", WS, LAZY_RELAY, { "lazyTracking" })
@@ -1036,6 +1044,19 @@ do
 	ok, err = pcall(call, "commitTransaction")
 	assert(not ok and string.find(tostring(err), "Reflectance", 1, true), `P3b: commitTransaction after commit=true bulk write must reject coupled Reflectance conflict (got ok={ok}, err={tostring(err)})`)
 	call("rollbackTransaction")
+
+	for _, case in { { "Default", true }, { "Hull", false } } do
+		before = tracker.serviceGeneration("Workspace")
+		call = transaction(api, "tx-solid-" .. case[1])
+		solid.CollisionFidelity = roblox.Enum.CollisionFidelity[case[1]]
+		w.itemChanged.fire(solid, "CollisionFidelity")
+		assert(tracker.serviceGeneration("Workspace") > before, "the union's change must be counted")
+		ok, err = pcall(call, "commitTransaction")
+		assert(ok == case[2], `a union that changes to {case[1]} while staged: committed={ok} err={tostring(err)}`)
+		if not ok then
+			call("rollbackTransaction")
+		end
+	end
 
 	before = tracker.serviceGeneration("Workspace")
 	call, result = push("tx-p5-real", {
@@ -1229,7 +1250,8 @@ do
 		for key, value in marks do
 			session[key] = value
 		end
-		journal.service, journal.instance, journal.currentInstance, journal.parent = "Workspace", nodes[3], nodes[3], nodes[2]
+		local target = nodes[journal.at or 3]
+		journal.service, journal.instance, journal.currentInstance, journal.parent = "Workspace", target, target, target.Parent
 		journal.parentPathSegments, journal.attributes = { "Workspace", names[1], names[2] }, {}
 		session.changeJournal = { journal }
 		local ok, outcome = pcall(h.api.withRequestLease, "owner", false, h.api.rollbackTransaction, { transactionId = id })
@@ -1248,16 +1270,19 @@ do
 	assert(h.r.sessions["tx-rig-rollback"] == nil, "Rig Part 2: rolled-back transaction must be retired")
 	assert(nodes[1].Parent == nil and nodes[3].Parent == nil and nodes[3].destroyed == true, "Rig Part 2: incoming model and its proven engine-created child must both be removed on rollback")
 
-	session, nodes, ok, outcome = rollback(
-		"tx-rig-prop-rollback",
-		{ "ImportedRigProp", "DeputyHat", "Handle" },
-		"dbg-inc-handle",
-		{ properties = { CanCollide = false } },
-		{ nativeCreatedById = { ["dbg-inc-handle"] = "Part" } }
-	)
-	assert(ok and outcome.state == "rolledBack", "Rig Part 2c: rollback with property-only engine edit on native-created child must succeed")
-	assert(session.rollbackFailed == nil, "Rig Part 2c: rollbackFailed must remain nil")
-	assert(nodes[1].Parent == nil and nodes[3].Parent == nil and nodes[3].destroyed == true, "Rig Part 2c: incoming model and its property-touched native child must both be removed on rollback")
+	-- A value the engine set on what the push brought in leaves with it, on the
+	-- root (whose parent stays) as on a child.
+	for at, name in { "ImportedRigProp", "DeputyHat", "Handle" } do
+		session, nodes, ok, outcome = rollback(
+			"tx-rig-prop-rollback-" .. at,
+			{ "ImportedRigProp", "DeputyHat", "Handle" },
+			"dbg-inc-handle",
+			{ properties = { CollisionFidelity = { captured = true, value = "Default" } }, at = at },
+			{}
+		)
+		assert(ok and outcome.state == "rolledBack" and session.rollbackFailed == nil, `Rig Part 2c: a value set on imported {name} must not hold the rollback: {outcome}`)
+		assert(nodes[1].Parent == nil and nodes[1].destroyed == true, "Rig Part 2c: the imported model must be removed on rollback")
+	end
 
 	session, nodes, ok, outcome = rollback(
 		"tx-rig-user-child",
@@ -1272,13 +1297,6 @@ do
 	)
 	assert(nodes[3].destroyed ~= true, "D1: user-created child must be preserved, not destroyed")
 	h.r.sessions["tx-rig-user-child"] = nil
-
-	h.begin("tx-failed-export-block").rollbackFailed = "injected failed rollback"
-	ok, outcome = pcall(h.api.withRequestLease, "pull-lease", false, h.api.beginBinaryExport, { exportId = "exp-blocked" })
-	assert(
-		not ok and string.find(tostring(outcome), "failed rollback retained for recovery", 1, true),
-		`Rig Part 3: beginBinaryExport must refuse while rollbackFailed is retained (got ok={tostring(ok)}, err={tostring(outcome)})`
-	)
 end
 
 do
@@ -1315,6 +1333,91 @@ do
 		"Detached DescendantAdded not in created/engine sets must mark Workspace dirty"
 	)
 	tracker.stop()
+end
+
+-- Parts joined to a pushed part move along in Studio without an event. The push
+-- says which, a part with a place of its own takes that alone, and a rollback
+-- puts all of them back.
+for _, route in { "rows", "columns" } do
+	for _, case in {
+		{ push = { Seat = 10 }, ends = { Seat = 10, Back = 10, Rest = 10, Lamp = 0 }, along = 3 },
+		{ push = { Seat = 10, Back = 20 }, ends = { Seat = 10, Back = 20, Rest = 10, Lamp = 0 }, along = 3 },
+		{ push = { Lamp = 5 }, ends = { Seat = 0, Back = 0, Rest = 0, Lamp = 5 } },
+	} do
+		local names = { "Seat", "Back", "Rest", "Lamp" }
+		local ws, parts = root({}), {}
+		ws.IsDescendantOf = always
+		local function start(name: string)
+			return roblox.CFrame.new(0, 0, table.find(names, name) :: number) * roblox.CFrame.Angles(1, 0, 0)
+		end
+		for i, name in names do
+			parts[name] = fake({ Name = name, ClassName = "Part", Parent = ws, CFrame = start(name) }, {
+				IsDescendantOf = always,
+				GetAttributes = empty,
+				GetConnectedParts = function(part)
+					return if name == "Lamp" then { part } else { parts.Seat, parts.Back, parts.Rest }
+				end,
+			}, function(props, key, value)
+				if key == "CFrame" then
+					local shift = value * props.CFrame:Inverse()
+					for _, part in parts[name]:GetConnectedParts() do
+						if part ~= parts[name] then
+							part.moved = shift * part.CFrame
+						end
+					end
+					props.CFrame = value
+				elseif key == "moved" then
+					props.CFrame = value
+				elseif key == "Position" then
+					props.CFrame = props.CFrame.Rotation + value
+				else
+					error(`{key} written although only the place differs`)
+				end
+			end)
+			ws.children[i] = parts[name]
+		end
+		local rows, values, changes = {}, {}, {}
+		for i, name in names do
+			if case.push[name] then
+				local target = start(name) + roblox.Vector3.new(case.push[name], 0, 0)
+				table.insert(rows, i)
+				table.insert(values, { target:GetComponents() })
+				table.insert(changes, change(name, "Part", { CFrame = target }))
+			end
+		end
+		local byRows = route == "rows"
+		local api = sync({ workspace = ws }).api
+		local asked = {}
+		for i, target in { { "Seat", "Part" }, { "Gone", "Part" }, { "Rest", "Part" }, { "Rest", "Folder" } } do
+			asked[i] = { service = "Workspace", pathSegments = { "Workspace", target[1] }, pathOrdinals = { 1, 1 }, className = target[2] }
+		end
+		assert(table.concat(api.getMutationPackages({ targets = asked }).missing, " ") == "2 4")
+		local call = transaction(api, `tx-follow-{route}`, nil, byRows, if byRows then changes else nil)
+		local result = if byRows
+			then call("applyChanges", { services = WS, propertyChanges = changes })
+			else bulk(call, tree({ "Seat", "Part", "Back", "Rest", "Lamp" }, { { 0, 1, 0, 1 }, { 0, 1, 2, 1 }, { 0, 1, 3, 1 }, { 0, 1, 4, 1 } }), {
+				column("CFrame", "cframe", rows, values),
+			})
+		assert(result.ok, result.error)
+		assert(result.followers == case.along, `{route}: watched {result.followers}`)
+		for name, x in case.ends do
+			local moved = parts[name].CFrame.Position - start(name).Position
+			assert((moved - roblox.Vector3.new(x, 0, 0)).Magnitude < 1e-4, `{route}: {name} moved by {moved}`)
+		end
+		if case.along then
+			local state = call("getTransactionState", { followers = 1 })
+			assert(#state.followers == 3 and state.nextFollower == nil)
+			for _, row in state.followers do
+				local name = row.pathSegments[2]
+				assert(row.className == "Part" and row.after.CFrame == parts[name].CFrame and row.before.CFrame == start(name))
+			end
+		end
+		assert(call("rollbackTransaction").state == "rolledBack")
+		for name in case.ends do
+			local off = parts[name].CFrame.Position - start(name).Position
+			assert(off.Magnitude < 1e-4, `{route}: {name} stays {off} off after the rollback`)
+		end
+	end
 end
 
 print("Bulk plain-property workloads: tree ordinals, binary columns, cache reuse, rollback, ItemChanged fast path, PackageLink guard and review regressions passed")

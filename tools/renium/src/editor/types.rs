@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -8,11 +8,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::cli::PushEditorChangesArgs;
+use crate::rbx::encode::rbx_logical_property_name;
 use crate::roblox::schema::{
     EnumValueNameMap, MATERIAL_SERVICE_CLASS, PropertySchemaMap, TEXTURE_PACK_PROPERTY,
     USE_2022_MATERIALS_PROPERTY, has_protected_texture_pack,
 };
-use crate::settings::bytecode::SettingsBytecode;
+use crate::settings::bytecode::{SettingsBytecode, SettingsBytecodeInstance};
+use crate::settings::equivalence::SavedFieldDifference;
 
 fn is_false(value: &bool) -> bool {
     !*value
@@ -156,6 +158,12 @@ pub(crate) struct EditorInstanceDescriptor {
     pub(crate) match_properties: Map<String, Value>,
     #[serde(skip_serializing_if = "Map::is_empty")]
     pub(crate) match_attributes: Map<String, Value>,
+    /// The row of an instance that Studio has to load.
+    #[serde(skip)]
+    pub(crate) loaded: Option<Box<SettingsBytecodeInstance>>,
+    /// That row as a model, for an instance Studio lacks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) model: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -184,7 +192,8 @@ pub(crate) struct EditorSourceTarget {
     pub(crate) path_ordinals: Vec<usize>,
     pub(crate) class_name: String,
 }
-#[derive(Clone)]
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct EditorInstancePath {
     pub(crate) path_segments: Vec<String>,
     pub(crate) path_ordinals: Vec<usize>,
@@ -573,32 +582,61 @@ pub(crate) struct EditorChangeSet {
     pub(crate) unchanged_native_root_properties: HashMap<(String, String), Vec<String>>,
 }
 
+impl EditorPropertyChange {
+    /// Drops the values `names` lists, but what a mesh is cooked into anew
+    /// when another value of the row cooks it.
+    fn leave_out(&mut self, names: &[String]) {
+        use crate::editor::native_geometry::is_mesh_geometry_property as generated;
+        use crate::editor::native_roots::is_property as cooks;
+        let cooked = (self.properties.keys())
+            .filter(|name| !names.contains(name))
+            .chain(&self.reset_properties)
+            .any(|name| cooks(&self.class_name, name));
+        for name in names {
+            if !cooked || !generated(&self.class_name, name) {
+                self.properties.remove(name);
+            }
+        }
+    }
+}
+
+/// Values an edit gave to instances of a store.
+#[derive(Clone, Default, Deserialize, Serialize)]
+pub(crate) struct EditedValues {
+    /// As the store names them, an attribute with `@` before its name.
+    pub(crate) names: BTreeSet<String>,
+    pub(crate) ids: Vec<String>,
+}
+
+impl EditedValues {
+    pub(crate) fn names_by_id(edited: &[Self]) -> HashMap<&str, &BTreeSet<String>> {
+        (edited.iter())
+            .flat_map(|edit| edit.ids.iter().map(|id| (id.as_str(), &edit.names)))
+            .collect()
+    }
+}
+
+/// Gives instances of a store read for an edit their stored values.
+pub(crate) type ReadRows<'a> = dyn FnMut(&mut SettingsBytecode, &[usize]) -> Result<()> + 'a;
+
 impl EditorChangeSet {
     pub(crate) fn strip_unchanged_native_root_properties(&mut self) {
         if self.unchanged_native_root_properties.is_empty() {
             return;
         }
-        use crate::editor::native_geometry::is_mesh_geometry_property as generated;
-        use crate::editor::native_roots::is_property as cooks;
         for change in &mut self.property_changes {
             if let Some(id) = &change.settings_id
                 && let Some(names) = self
                     .unchanged_native_root_properties
                     .get(&(change.service.clone(), id.clone()))
             {
-                let re_cooks = change
-                    .properties
-                    .keys()
-                    .filter(|name| !names.iter().any(|unchanged| unchanged == *name))
-                    .chain(&change.reset_properties)
-                    .any(|name| cooks(&change.class_name, name));
-                for name in names {
-                    if !re_cooks || !generated(&change.class_name, name) {
-                        change.properties.remove(name);
-                    }
-                }
+                change.leave_out(names);
             }
         }
+        self.drop_empty_rows();
+    }
+
+    fn drop_empty_rows(&mut self) {
         self.property_changes.retain(|change| {
             !change.properties.is_empty()
                 || !change.reset_properties.is_empty()
@@ -606,6 +644,219 @@ impl EditorChangeSet {
                 || !change.deleted_attributes.is_empty()
         });
     }
+
+    /// Leaves of the rows of `edited` instances the values the edit gave
+    /// them; one the files hold no more goes back to its default. Returns the
+    /// rows as they were.
+    pub(crate) fn keep_edited(&mut self, edited: &[EditedValues]) -> Vec<EditorPropertyChange> {
+        let edited = EditedValues::names_by_id(edited);
+        let Some(database) = (!edited.is_empty())
+            .then(|| rbx_reflection_database::get().ok())
+            .flatten()
+        else {
+            return Vec::new();
+        };
+        let whole = self.property_changes.clone();
+        for change in &mut self.property_changes {
+            let Some(names) = (change.settings_id.as_deref()).and_then(|id| edited.get(id)) else {
+                continue;
+            };
+            let (attributes, properties) = names
+                .iter()
+                .partition::<Vec<_>, _>(|name| name.starts_with('@'));
+            let class = change.class_name.as_str();
+            let properties = (properties.into_iter())
+                .map(|name| rbx_logical_property_name(database, class, name).unwrap_or(name))
+                .collect::<HashSet<_>>();
+            let others = (change.properties.keys())
+                .filter(|name| !properties.contains(name.as_str()))
+                .cloned()
+                .collect::<Vec<_>>();
+            let gone = |name: &&&str| {
+                !change.properties.contains_key(**name)
+                    && !matches!(**name, "Name" | "Parent" | "Source")
+                    && !super::review::is_engine_managed_editor_property(class, name, database)
+            };
+            let gone = properties
+                .iter()
+                .filter(gone)
+                .map(|name| (*name).to_string());
+            change.reset_properties = gone.collect();
+            change.leave_out(&others);
+            let held = std::mem::take(&mut change.attributes);
+            change.attributes_complete = false;
+            for name in attributes.into_iter().map(|name| &name[1..]) {
+                match held.get(name) {
+                    Some(value) => drop(change.attributes.insert(name.to_string(), value.clone())),
+                    None => change.deleted_attributes.push(name.to_string()),
+                }
+            }
+        }
+        self.drop_empty_rows();
+        whole
+    }
+
+    /// Gives each `edited` instance that Studio has a mere lookup, by values
+    /// other than the edited ones, and each at a path of `missing` its `whole`
+    /// row back.
+    pub(crate) fn place_edited(
+        &mut self,
+        edited: &[EditedValues],
+        whole: Vec<EditorPropertyChange>,
+        missing: &HashSet<(Vec<String>, Vec<usize>)>,
+    ) {
+        let edited = EditedValues::names_by_id(edited);
+        let mut created = HashSet::new();
+        for instance in self
+            .instance_changes
+            .iter_mut()
+            .flat_map(|change| &mut change.instances)
+        {
+            let Some(names) = edited.get(instance.settings_id.as_str()) else {
+                continue;
+            };
+            let path = (
+                instance.path_segments.clone(),
+                instance.path_ordinals.clone(),
+            );
+            if missing.contains(&path) {
+                created.insert(instance.settings_id.clone());
+                continue;
+            }
+            instance.anchor_only = true;
+            for name in *names {
+                match name.strip_prefix('@') {
+                    Some(name) => instance.match_attributes.remove(name),
+                    None => instance.match_properties.remove(name),
+                };
+            }
+        }
+        let is_created = |row: &EditorPropertyChange| {
+            (row.settings_id.as_ref()).is_some_and(|id| created.contains(id))
+        };
+        self.property_changes.retain(|row| !is_created(row));
+        self.property_changes
+            .extend(whole.into_iter().filter(is_created));
+    }
+
+    /// Takes out of the rows the values no plugin API sets, for the native
+    /// property writer to write once the push is through.
+    pub(crate) fn take_saved_fields(
+        &mut self,
+        project: &Path,
+        runtime: impl FnOnce() -> Result<String>,
+    ) -> Result<Option<PushSavedFields>> {
+        let database = rbx_reflection_database::get()?;
+        let mut fields = Vec::new();
+        for change in &mut self.property_changes {
+            let class = &change.class_name;
+            let names = (change.properties.keys())
+                .filter(|name| super::review::plugin_cannot_write_property(database, class, name))
+                .cloned()
+                .collect::<Vec<_>>();
+            fields.extend(names.iter().map(|name| SavedFieldDifference {
+                path_segments: change.path_segments.clone(),
+                path_ordinals: change.path_ordinals.clone(),
+                class_name: change.class_name.clone(),
+                property: name.clone(),
+                value: change.properties[name].clone(),
+                ambiguous: false,
+            }));
+            change.leave_out(&names);
+        }
+        if fields.is_empty() {
+            return Ok(None);
+        }
+        self.drop_empty_rows();
+        Ok(Some(PushSavedFields {
+            project: project.to_path_buf(),
+            runtime: runtime()?,
+            fields,
+        }))
+    }
+
+    /// Makes the models of the instances Studio creates from this push: those
+    /// at a path of `missing` and those made anew, unless `import` brings them.
+    pub(crate) fn model_loaded(
+        &mut self,
+        missing: &HashSet<(Vec<String>, Vec<usize>)>,
+        import: Option<&EditorBinaryImport>,
+    ) -> Result<()> {
+        for change in &mut self.instance_changes {
+            for instance in &mut change.instances {
+                let Some(row) = instance.loaded.take() else {
+                    continue;
+                };
+                let (segments, ordinals) = (&instance.path_segments, &instance.path_ordinals);
+                let created =
+                    instance.recreate || missing.contains(&(segments.clone(), ordinals.clone()));
+                if !created
+                    || import.is_some_and(|import| {
+                        import.imports_path(&change.service, segments, ordinals)
+                    })
+                {
+                    continue;
+                }
+                let document = SettingsBytecode {
+                    version: crate::settings::bytecode::SETTINGS_BINARY_VERSION,
+                    instances: vec![*row],
+                };
+                let model = crate::rbx::model::encode_settings_model(&document, true)
+                    .with_context(|| format!("{} cannot be loaded", segments.join(".")))?;
+                instance.model = Some(base64::encode(model));
+            }
+        }
+        Ok(())
+    }
+
+    /// Changes values of a few instances of the store at `path` in what this
+    /// push writes there: `edit` reads each instance it changes whole first,
+    /// and says whether it changed any. The store is never whole in memory.
+    pub(crate) fn edit_store_values(
+        &mut self,
+        path: PathBuf,
+        edit: impl FnOnce(&mut SettingsBytecode, &mut ReadRows<'_>) -> Result<bool>,
+    ) -> Result<()> {
+        use crate::settings::bytecode::property_edit::{
+            decode_for_property_edit, read_for_property_edit,
+        };
+        let at = (self.settings_writes.iter()).position(|write| write.path == path);
+        let held = at.map(|at| self.settings_writes.swap_remove(at));
+        let written = held.is_some();
+        let (expected_hash, mut document, mut rows) = match held {
+            Some(EditorSettingsWrite {
+                expected_hash,
+                document,
+                encoded: None,
+                ..
+            }) => (expected_hash, document, None),
+            Some(write) => {
+                let (document, rows) = decode_for_property_edit(&write.store_bytes()?)?;
+                (write.expected_hash, document.into(), Some(rows))
+            }
+            None => {
+                let expected_hash = super::sync::settings_file_hash(&path)?;
+                let (document, rows) = read_for_property_edit(&path)?;
+                (expected_hash, document.into(), Some(rows))
+            }
+        };
+        let edited = Arc::make_mut(&mut document);
+        let changed = edit(edited, &mut |document, indices| match &mut rows {
+            Some(rows) => rows.materialize(document, indices),
+            None => Ok(()),
+        })?;
+        if written || changed {
+            let encoded = rows.map(|rows| rows.encode(edited)).transpose()?;
+            self.settings_writes.push(EditorSettingsWrite {
+                path,
+                expected_hash,
+                document,
+                encoded,
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) fn known_before_terrain(&self) -> Option<&[u8]> {
         (!self.capture_before_terrain)
             .then_some(self.before_terrain_smooth.as_deref())
@@ -854,7 +1105,7 @@ pub(crate) enum ServiceReaderFallback {
 pub(crate) struct PushSavedFields {
     pub(crate) project: PathBuf,
     pub(crate) runtime: String,
-    pub(crate) fields: Vec<crate::settings::equivalence::SavedFieldDifference>,
+    pub(crate) fields: Vec<SavedFieldDifference>,
 }
 
 impl PushSavedFields {

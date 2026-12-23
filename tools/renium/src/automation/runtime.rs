@@ -314,6 +314,10 @@ pub(super) fn automation_push_args(
         .map(|path| bound_context::path(context, path))
         .collect();
     args.target_properties = automation_strings(object, "targetProperties");
+    if let Some(edited) = object.get("editedValues").filter(|v| !v.is_null()) {
+        args.edited_values = serde_json::from_value(edited.clone())
+            .context("editedValues must list the names and ids of edited values")?;
+    }
     args.verify_sources = automation_bool(object, "verifySources", false)?;
     args.verify = automation_bool(object, "verify", false)?;
     args.slow_import = automation_bool(object, "slowImport", false)?;
@@ -676,6 +680,8 @@ fn compact_push_summary(
         "moreReviewRows",
         "next",
         "note",
+        "movedAlong",
+        "collisionGroups",
         "sourceVerified",
         "sourceVerifyFailed",
         "sourceVerifyErrors",

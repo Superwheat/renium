@@ -4527,6 +4527,8 @@ function BridgePluginRuntime.start(context)
 			and type(result) == "table"
 			and result.ok == true
 			and result.fallbackFullCapture ~= true
+			-- The files take in what moved along before the commit.
+			and result.followers == nil
 			and (tonumber(result.errors) or 0) == 0
 			and (type(result.protectedWrites) ~= "table" or #result.protectedWrites == 0)
 		then

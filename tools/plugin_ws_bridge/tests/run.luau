@@ -266,6 +266,7 @@ do
 			luau.load(editorSyncSource:sub(first, last - 1), { environment = {
 				api = api, ctx = ctx, binaryExports = exports, NativeSerialization = native,
 				BridgeConnection = Connection,
+				editorTransactions = {}, settleTransactions = function() end,
 				pruneExpiredSessions = function() end, armSessionExpiry = function() end,
 				captureOperationCancellation = function() return {} end,
 				assertSessionOwnership = function() end, currentRequestLeaseId = function() return "lease" end,
