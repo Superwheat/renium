@@ -188,6 +188,9 @@ fn classify_failure(error: &anyhow::Error) -> automation::Failure {
         .filter(|line| !line.contains("--help"))
         .collect::<Vec<_>>()
         .join("\n");
+    if crate::studio::bridge::is_response_timeout(error) {
+        return automation::Failure::new("timeout", message, false, "studios");
+    }
     let lower = message.to_ascii_lowercase();
     if lower.contains("rollback also failed")
         || lower.contains("did not roll the transaction back")
@@ -1976,6 +1979,52 @@ fn log_status_overrun(
     );
 }
 
+/// How long an inventory waits for a plugin to connect: one of an open Studio
+/// comes back within a second or two of the daemon starting.
+fn reconnect_wait(bridge: &BridgeServer) -> Duration {
+    let started = crate::daemon::memory::uptime() < Duration::from_secs(3)
+        && bridge.list_bridge_clients().is_empty()
+        && !crate::studio::diagnosis::studio_process_ids().is_empty();
+    Duration::from_secs(if started { 2 } else { 0 })
+}
+
+/// Says of each client which command has kept it busy for a second or more.
+fn note_busy(bridge: &BridgeServer, clients: &mut [Value]) {
+    for client in clients {
+        let runtime_id = client["runtimeId"].as_str().unwrap_or_default();
+        let holder = bridge.runtime_gate_holder(runtime_id);
+        if holder.is_some_and(|(_, age)| age >= Duration::from_secs(1)) {
+            client["busy"] = json!(bridge.busy_with(runtime_id));
+        }
+    }
+}
+
+/// The state Studio tells, asked again until the wait is over where the caller
+/// waits for its turn.
+fn studio_state_within(bridge: &BridgeServer, runtime_id: &str, seconds: f64) -> Result<Value> {
+    let wait = if presence::waits_for_turn(seconds) {
+        Duration::from_secs_f64(seconds.max(0.0))
+    } else {
+        Duration::ZERO
+    };
+    let deadline = Instant::now() + wait;
+    loop {
+        let answer = bridge.call_for_runtime_with_timeout(
+            "getStudioState",
+            json!({}),
+            BridgeTarget::Edit,
+            runtime_id,
+            Some(Duration::from_secs(2)),
+        );
+        match &answer {
+            Err(error)
+                if crate::studio::bridge::is_response_timeout(error)
+                    && Instant::now() < deadline => {}
+            _ => return answer,
+        }
+    }
+}
+
 fn studio_status_result(
     context: &automation::BoundContext,
     parameters: &Value,
@@ -2005,17 +2054,7 @@ fn studio_status_result(
     let mut diagnosis = None;
     let mut note = presence::WaitNote::new();
     if !has_edit_client(&clients) {
-        // A plugin reconnects within a second of the daemon starting; report it
-        // rather than a transient gap.
-        if bridge.list_bridge_clients().is_empty()
-            && crate::daemon::memory::uptime() < Duration::from_secs(3)
-        {
-            bridge.wait_for_ready_channels_for_target(
-                1,
-                Duration::from_secs(2),
-                BridgeTarget::Edit,
-            );
-        }
+        bridge.wait_for_ready_channels_for_target(1, reconnect_wait(bridge), BridgeTarget::Edit);
         before_wait = entered.elapsed();
         let deadline = Instant::now() + wait;
         loop {
@@ -2069,13 +2108,7 @@ fn studio_status_result(
     let has_edit = has_edit_client(&clients);
     let studio_state = if let Some(runtime_id) = context.runtime_id.as_deref().filter(|_| has_edit)
     {
-        match bridge.call_for_runtime_with_timeout(
-            "getStudioState",
-            json!({}),
-            BridgeTarget::Edit,
-            runtime_id,
-            Some(Duration::from_secs(2)),
-        ) {
+        match studio_state_within(bridge, runtime_id, bridge_wait_seconds) {
             Ok(state) => Some(state),
             Err(error) => {
                 result["stateError"] = json!(format!("{error:#}"));
@@ -2121,6 +2154,7 @@ fn studio_status_result(
             );
         }
     }
+    note_busy(bridge, &mut clients);
     result["clients"] = json!(clients);
     let mut available = Vec::new();
     if has_edit {
@@ -4329,7 +4363,7 @@ fn request_runtime_gate<'a>(
             ),
         )
         .map_err(|error| automation::Failure::new("cancelled", error.to_string(), false, "retry"))?
-        .ok_or_else(|| busy_failure(operation, bridge.runtime_gate_holder(runtime_id)))
+        .ok_or_else(|| busy_failure(operation, bridge, Some(runtime_id)))
 }
 
 /// A play request queues behind the request that holds its server or client:
@@ -4343,21 +4377,19 @@ fn play_runtime_gate<'a>(
     bridge
         .acquire_runtime_gate_within(runtime_id, operation_name(operation), lease, None)
         .map_err(|error| automation::Failure::new("cancelled", error.to_string(), false, "retry"))?
-        .ok_or_else(|| busy_failure(operation, bridge.runtime_gate_holder(runtime_id)))
+        .ok_or_else(|| busy_failure(operation, bridge, Some(runtime_id)))
 }
 
-fn busy_failure(operation: u16, holder: Option<(&'static str, Duration)>) -> automation::Failure {
-    let name = match operation {
-        op::LUAU => "l",
-        op::CONSOLE => "co",
-        op::SHOT => "sc",
-        op::UI => "ui",
-        _ => automation::opcode_by_id(operation).map_or("request", |opcode| opcode.name),
-    };
-    let state = match holder {
-        Some((running, age)) => format!("`{running}` has run for {}s", age.as_secs()),
-        None => "another request holds this target".to_string(),
-    };
+fn busy_failure(
+    operation: u16,
+    bridge: &BridgeServer,
+    runtime_id: Option<&str>,
+) -> automation::Failure {
+    let name = crate::cli::command_of(operation_name(operation));
+    let holder = runtime_id.and_then(|id| bridge.runtime_gate_holder(id));
+    let state = runtime_id
+        .and_then(|id| bridge.busy_with(id))
+        .unwrap_or_else(|| "another request holds this target".to_string());
     automation::Failure::new(
         "busy",
         format!(
@@ -4561,19 +4593,22 @@ fn automation_execute_request_inner(
             {
                 workflows::expect_launched_studio(pid);
             }
-            let wait_seconds = request
-                .p
-                .get("waitSeconds")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0);
-            if wait_seconds.is_finite() && wait_seconds > 0.0 {
-                bridge.wait_for_ready_channels_for_target(
-                    1,
-                    Duration::from_secs_f64(wait_seconds.min(bridge_wait_seconds)),
-                    BridgeTarget::Edit,
-                );
+            let asked = request.p["waitSeconds"].as_f64().unwrap_or(0.0);
+            let asked = Duration::try_from_secs_f64(asked.min(bridge_wait_seconds));
+            let wait = asked.unwrap_or_default().max(reconnect_wait(bridge));
+            bridge.wait_for_ready_channels_for_target(1, wait, BridgeTarget::Edit);
+            let mut clients = studio_clients(bridge);
+            if let Some(pid) = request.p["answers"].as_u64()
+                && let Some(client) = clients
+                    .iter()
+                    .find(|client| client["role"] == "edit" && client["pid"] == pid)
+                && let Some(runtime_id) = client["runtimeId"].as_str()
+            {
+                bridge
+                    .check_answers(runtime_id)
+                    .map_err(automation_failure)?;
             }
-            let clients = studio_clients(bridge);
+            note_busy(bridge, &mut clients);
             let orphans = orphan_summaries(&clients, None);
             let mut result = json!({
                 "studios": bound_context::studio_candidates_from(&clients, ""),
@@ -5066,7 +5101,14 @@ fn open_check(
         .filter(|_| check && request.op == op::STUDIO_OPEN)?;
     Some(
         bound_context::resolve_project(state, id).and_then(|context| {
-            check_open(&context, &request.p, state, &bridge.list_bridge_clients())
+            let clients = bridge.list_bridge_clients();
+            check_open(&context, &request.p, state, &clients)
+                .and_then(|answer| {
+                    if let Some(runtime_id) = answer["runtimeId"].as_str() {
+                        bridge.check_answers(runtime_id)?;
+                    }
+                    Ok(answer)
+                })
                 .map_err(automation_failure)
         }),
     )
@@ -5367,10 +5409,10 @@ fn edit_request_guard<'a>(
                 (Some(lease), limit) => bridge
                     .acquire_request_gate_for_lease_within(lease, limit)
                     .map_err(cancelled)?
-                    .ok_or_else(|| busy_failure(request.op, None))?,
+                    .ok_or_else(|| busy_failure(request.op, bridge, None))?,
                 (None, Some(limit)) => bridge
                     .acquire_request_gate_within(limit)
-                    .ok_or_else(|| busy_failure(request.op, None))?,
+                    .ok_or_else(|| busy_failure(request.op, bridge, None))?,
                 (None, None) => bridge.acquire_request_gate(),
             };
             (None, Some(request))

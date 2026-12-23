@@ -48,15 +48,10 @@ fn connect_daemon() -> Option<TcpStream> {
 
 fn send_on_stream(stream: &TcpStream, request: &super::Request) -> Result<super::Response> {
     let timeout = match request.op {
-        op::PERFORMANCE_MONITOR
-            if matches!(request.p["action"].as_str(), Some("micro" | "micro-stop")) =>
-        {
-            Duration::from_secs(30)
-        }
+        // Studio takes long over a heap report or MicroProfiler dump of a large game.
+        op::PERFORMANCE_MONITOR => Duration::from_secs(60),
         op::STUDIOS if request.p["killOrphans"] == true => Duration::from_secs(60),
-        op::CAP | op::BIND | op::STUDIOS | op::PROPERTY_ACCESS | op::PERFORMANCE_MONITOR => {
-            Duration::from_secs(5)
-        }
+        op::CAP | op::BIND | op::STUDIOS | op::PROPERTY_ACCESS => Duration::from_secs(5),
         op::STUDIO_STATUS => status_response_limit(
             request.p["bridgeWaitSeconds"]
                 .as_f64()
@@ -148,7 +143,11 @@ fn send_on_stream_with_timeout(
         )? {
             BoundedLineRead::Line => {}
             BoundedLineRead::Eof => {
-                bail!("Renium daemon closed the connection before responding")
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "Renium daemon closed the connection before responding",
+                )
+                .into());
             }
             BoundedLineRead::TooLong => {
                 bail!("Renium daemon response exceeded the protocol limit")
@@ -226,55 +225,105 @@ fn daemon_active_operations(timeout: Duration) -> Option<Vec<serde_json::Value>>
     response.r?.get("active")?.as_array().cloned()
 }
 
-/// Whether a daemon request failed because its response deadline passed.
-pub(crate) fn is_response_timeout(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        cause.downcast_ref::<io::Error>().is_some_and(|error| {
-            matches!(
-                error.kind(),
-                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-            )
+/// What a command is told when the daemon left its request unanswered: what
+/// it serves, or that it ended and cut the work off. Any other error stays.
+pub(crate) fn unanswered(operation: u16, waited: Duration, error: anyhow::Error) -> anyhow::Error {
+    let failed = |kinds: &[io::ErrorKind]| {
+        error.chain().any(|cause| {
+            let error = cause.downcast_ref::<io::Error>();
+            error.is_some_and(|error| kinds.contains(&error.kind()))
         })
-    })
+    };
+    if failed(&[io::ErrorKind::TimedOut, io::ErrorKind::WouldBlock]) {
+        return daemon_busy_error(waited);
+    }
+    if failed(&[
+        io::ErrorKind::UnexpectedEof,
+        io::ErrorKind::ConnectionReset,
+        io::ErrorKind::ConnectionAborted,
+        io::ErrorKind::BrokenPipe,
+    ]) {
+        let name = super::opcode_by_id(operation).map_or("", |operation| operation.name);
+        let command = crate::cli::command_of(name);
+        let cut_off = match crate::cli::queue::usual_kind(&command).reads() {
+            true => "",
+            false => ", so that was cut off and may be half done. Check what it did",
+        };
+        return anyhow::anyhow!(
+            "The Renium daemon was stopped or crashed before `rbx {command}` was done{cut_off}, then run it again. If nobody stopped it, `rbx report` collects the crash log"
+        );
+    }
+    error
 }
 
 /// The error for a command the daemon did not answer within `waited`, naming
 /// what the daemon reports it is serving.
-pub(crate) fn daemon_busy_error(command: &str, waited: Duration) -> anyhow::Error {
-    anyhow::anyhow!(daemon_busy_message(
-        command,
-        waited,
-        daemon_active_operations(Duration::from_secs(2)).as_deref()
-    ))
+pub(crate) fn daemon_busy_error(waited: Duration) -> anyhow::Error {
+    let active = daemon_active_operations(Duration::from_secs(2));
+    anyhow::anyhow!(daemon_busy_message(waited, active.as_deref()))
 }
 
-fn daemon_busy_message(
-    command: &str,
-    waited: Duration,
-    active: Option<&[serde_json::Value]>,
-) -> String {
-    let serving = active
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|entry| {
-            Some(format!(
-                "{} ({}s)",
-                entry["op"].as_str()?,
-                entry["seconds"].as_u64().unwrap_or_default()
-            ))
-        })
-        .collect::<Vec<_>>();
-    let state = match active {
-        None => "it is not answering requests".to_string(),
-        Some(_) if serving.is_empty() => {
-            "it is busy and did not say which operation it is serving".to_string()
+fn daemon_busy_message(waited: Duration, active: Option<&[serde_json::Value]>) -> String {
+    let state = match active.map(serving) {
+        None => "It answers nothing else either: `rbx dm stop --force` ends it, and the next command starts a new one".to_string(),
+        Some(serving) if serving.is_empty() => {
+            "It serves nothing else, so run the command again; if that repeats, `rbx report` collects a bug report".to_string()
         }
-        Some(_) => format!("it is busy serving {}", serving.join(", ")),
+        Some(serving) => format!(
+            "It is busy with {serving}: run the command again when that is done, which `rbx dm status` shows"
+        ),
     };
     format!(
-        "The Renium daemon did not answer `{command}` within {}s; {state}. Studio operations run one at a time: wait for the running one to finish and retry; `rbx dm status` shows whether the daemon responds and `rbx report` collects a bug report",
+        "The Renium daemon has not answered for {} s. {state}",
         waited.as_secs()
     )
+}
+
+/// The requests a daemon says it serves, as a sentence names them.
+pub(crate) fn serving(active: &[serde_json::Value]) -> String {
+    let mut serving = Vec::new();
+    for entry in active {
+        let Some(operation) = entry["op"].as_str() else {
+            continue;
+        };
+        let command = crate::cli::command_of(operation);
+        let seconds = entry["seconds"].as_u64().unwrap_or_default();
+        serving.push(format!("`{command}` ({seconds} s)"));
+    }
+    serving.dedup();
+    serving.join(", ")
+}
+
+#[test]
+fn an_unanswered_command_is_told_what_became_of_the_daemon() {
+    let told = |operation: u16, kind: io::ErrorKind| {
+        let error = anyhow::Error::from(io::Error::from(kind)).context("Waiting for the daemon");
+        unanswered(operation, Duration::from_secs(5), error).to_string()
+    };
+    let luau = told(op::LUAU, io::ErrorKind::UnexpectedEof);
+    assert!(
+        luau.contains("`rbx l`") && luau.contains("half done"),
+        "{luau}"
+    );
+    let status = told(op::STUDIO_STATUS, io::ErrorKind::ConnectionReset);
+    assert!(
+        status.contains("`rbx status`") && !status.contains("half done"),
+        "{status}"
+    );
+    assert_eq!(
+        told(op::LUAU, io::ErrorKind::NotFound),
+        "Waiting for the daemon"
+    );
+    let busy = json!([{ "op": "luau", "seconds": 4 }, { "op": "luau", "seconds": 4 }]);
+    for (active, expected) in [
+        (None, "`rbx dm stop --force`"),
+        (Some(json!([])), "It serves nothing else"),
+        (Some(busy), "for 5 s. It is busy with `l` (4 s): run"),
+    ] {
+        let active = active.map(|active| active.as_array().unwrap().clone());
+        let told = daemon_busy_message(Duration::from_secs(5), active.as_deref());
+        assert!(told.contains(expected), "{told}");
+    }
 }
 
 fn forward_proxy_request(

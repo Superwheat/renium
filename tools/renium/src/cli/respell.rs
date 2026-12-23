@@ -94,10 +94,11 @@ fn other_name(root: &Command, matches: &ArgMatches) -> Option<(String, String)> 
     }
     let [line] = <[String; 1]>::try_from(super::jobs::asked(root, typed).0).ok()?;
     let kind = usual_kind(line.split(' ').next()?);
-    matches!(kind, StepKind::Read | StepKind::Look).then(|| (typed.to_owned(), line))
+    (kind.reads() || kind == StepKind::Look).then(|| (typed.to_owned(), line))
 }
 
 struct Line<'a> {
+    root: &'a Command,
     arguments: Vec<OsString>,
     command: &'a Command,
     /// The names of the command as typed, up to the last one.
@@ -171,6 +172,7 @@ impl<'a> Line<'a> {
             at += 1;
         }
         Self {
+            root,
             arguments,
             command,
             names,
@@ -261,6 +263,9 @@ impl<'a> Line<'a> {
             let rest = argument.strip_prefix(&unknown);
             rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
         })?;
+        if self.command_at == 0 || at < self.command_at {
+            return self.behind_its_command(again, at);
+        }
         let Some(word) = unknown.strip_prefix("--") else {
             return self.placed(again, at);
         };
@@ -280,6 +285,22 @@ impl<'a> Line<'a> {
             (None, Some(value)) => again[at] = value.into(),
             (None, None) => drop(again.remove(at)),
         }
+        Some(again)
+    }
+
+    /// An option typed before its command (`-w 30 l CODE`): the command, the
+    /// first word that names one with such an option, moves in front of it.
+    fn behind_its_command(&self, mut again: Vec<OsString>, at: usize) -> Option<Vec<OsString>> {
+        let option = again[at].to_str()?.split('=').next()?;
+        let words = again.iter().enumerate().skip(at + 1);
+        let mut commands =
+            words.filter_map(|(at, word)| Some((at, self.root.find_subcommand(word)?)));
+        let has_it = |(_, command): &(usize, &Command)| {
+            command.get_arguments().any(|arg| is_typed(arg, option))
+        };
+        let (command_at, _) = commands.clone().find(has_it).or_else(|| commands.next())?;
+        let command = again.remove(command_at);
+        again.insert(at, command);
         Some(again)
     }
 
@@ -385,6 +406,10 @@ impl<'a> Line<'a> {
         let unknown = named(error, ContextKind::InvalidArg).replace(['<', '>'], "");
         let other = named(error, ContextKind::PriorArg).replace(['<', '>'], "");
         match error.kind() {
+            ErrorKind::UnknownArgument if self.command_at == 0 => format!(
+                "`{names}` has no {0}; options stand behind a command, as in `{names} COMMAND {0}`, and `{names} help` lists the commands",
+                short(&unknown)
+            ),
             ErrorKind::UnknownArgument => self.cloud_operation(&unknown).unwrap_or_else(|| {
                 format!(
                     "`{names}` has no {}; it takes {}",
@@ -564,6 +589,16 @@ mod tests {
             ),
             (&["rs", "stop"], &["re"]),
             (&["dm", "ls"], &["dm", "list"]),
+            (
+                &["-w", "30", "l", "return 3"],
+                &["l", "-w", "30", "return 3"],
+            ),
+            (
+                &["--place", "Shop", "-p", "1", "-n", "5", "co"],
+                &["--place", "Shop", "co", "-p", "1", "-n", "5"],
+            ),
+            (&["--limit=3", "co"], &["co", "--limit=3"]),
+            (&["-s", "play"], &["play", "-s"]),
             (&["oc", "bans"], &["oc", "restriction"]),
             (
                 &["oc", "--universe", "5", "ban", "1", "Cheating"],
@@ -644,6 +679,8 @@ mod tests {
                 "`rbx co` has no --detail; it takes --limit LIMIT, ",
             ),
             (&["pl", "Lobby"], "`rbx pl` has no Lobby; it takes "),
+            (&["--nope", "play"], "`rbx play` has no --nope; it takes "),
+            (&["-w", "30"], "`rbx` has no -w; options stand behind a "),
             (
                 &["sg", "--nope", "Door"],
                 "`rbx sg` has no --nope; it takes [QUERY], ",

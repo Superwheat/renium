@@ -801,6 +801,17 @@ fn set_property_where_writes_every_match_or_none() {
         fx.read_store("Workspace").instances[4].properties["Transparency"],
         json!(0.2)
     );
+    let read_as = |given: &[&str]| {
+        let line = [&["bs", "-f", &store, "Door", "-p"], given].concat();
+        fx.text(&line).ok()["attributeTypes"].clone()
+    };
+    assert_eq!(
+        read_as(&[
+            "@Id=007", "-p", "@Level=3", "-p", "@On=true", "-p", "@By=Ada"
+        ]),
+        json!({"Id": "string", "Level": "number", "On": "boolean"})
+    );
+    assert_eq!(read_as(&["@Level=4"]), Value::Null);
 }
 
 fn project_node(id: &str, name: &str, class: &str, child_count: usize) -> Value {
@@ -1160,6 +1171,7 @@ fn set_property_stores_a_value_in_the_property_type_or_refuses_it() {
             "CustomPhysicalProperties=[1,0.3,0.5]",
             "CustomPhysicalProperties=[1,.3,.5,1,1]",
         ),
+        ("Icon", "Image=901", "ImageContent=rbxassetid://911"),
         ("Icon", "Image=1818", "ImageContent=rbxassetid://1818"),
         ("Icon", "SliceCenter=[8,8,24,24]", "SliceCenter=[8,8,24,24]"),
         ("Icon", "Size={.5,0},{1,-8}", "Size={.5,0},{1,-8}"),
@@ -1256,14 +1268,6 @@ fn set_property_stores_a_value_in_the_property_type_or_refuses_it() {
         super::edits::run_batch(&fx, &batch.to_string()).unwrap();
         assert_eq!(printed(target, field), text, "{batch}");
     }
-    let read_as = |given: &[&str]| set("Door", given).ok()["attributeTypes"].clone();
-    assert_eq!(
-        read_as(&[
-            "@Id=007", "-p", "@Level=3", "-p", "@On=true", "-p", "@By=Ada"
-        ]),
-        json!({"Id": "string", "Level": "number", "On": "boolean"})
-    );
-    assert_eq!(read_as(&["@Level=4"]), Value::Null);
     let root = fx.path("");
     for (flag, query, name) in [
         ("--where", "Color=[255,136,255]", "Door"),
@@ -1303,6 +1307,17 @@ fn set_property_stores_a_value_in_the_property_type_or_refuses_it() {
         assign(target, example.trim_matches('\'')).ok();
         fs::write(fx.store("Workspace"), &before).unwrap();
     }
+    assert_eq!(
+        assign("Icon", "Image=903").err(),
+        "Image takes an asset of type Image, and 903 is of type Model (\"Trees\"); `rbx as \"TEXT\" --type Decal` finds pictures"
+    );
+    let audit = fx.text(&[
+        "iu",
+        "--audit",
+        "--project",
+        &fx.path("renium.project.jsonc"),
+    ]);
+    assert_eq!(audit.ok()["references"], json!([]));
     let several = set("Door", &["Size=big", "-p", "Material=Gras"]).err();
     assert!(
         several.contains("Size needs") && several.contains("Material needs"),

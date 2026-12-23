@@ -104,6 +104,15 @@ pub(crate) fn commands_entering_a_project() -> clap::Command {
     entering(command())
 }
 
+/// The command a daemon operation serves, as it is typed.
+pub(crate) fn command_of(operation: &str) -> String {
+    let command = commands();
+    let served = command.find_subcommand(operation);
+    served
+        .map_or(operation, |command| command.get_name())
+        .to_owned()
+}
+
 pub(crate) fn command() -> clap::Command {
     let mut command = Cli::command().mut_subcommands(|cmd| {
         if cmd
@@ -504,7 +513,7 @@ pub(super) enum Commands {
     NativePackage(NativePackageArgs),
     #[command(
         name = "native-probe",
-        about = "Read-only compatibility probes for a selected Studio process"
+        about = "Read-only compatibility probes for a Studio process or executable"
     )]
     NativeProbe(NativeProbeArgs),
     #[command(
@@ -1060,7 +1069,7 @@ pub(crate) fn run_help(args: HelpArgs) -> anyhow::Result<()> {
 #[derive(Clone, clap::Args)]
 pub(super) struct BridgeConnectionArgs {
     #[arg(
-        help = "Seconds to wait for the open place to connect (a Studio that is starting gets 120 anyway, a place that is not open is an error at once). More than 8 also waits for a turn: while Studio is busy with another request, and before `play -s`, `test` and Edit changes until the Play running there has ended",
+        help = "Seconds to wait for the open place to connect (a Studio that is starting gets 120 anyway, a place that is not open is an error at once). More than 8 also waits for a turn: while Studio is busy with another request, for `status` until a Studio that hangs answers, and before `play -s`, `test` and Edit changes until the Play running there has ended",
         short,
         long,
         default_value_t = crate::automation::presence::DEFAULT_WAIT_SECONDS
@@ -1773,23 +1782,37 @@ pub(super) struct AssetSearchArgs {
     pub(super) query: String,
     #[arg(help = "Maximum results", short, long, default_value_t = 5)]
     pub(super) limit: u32,
-    #[arg(help = "Asset type to search", long = "type", default_value = "Model")]
-    pub(super) asset_type: String,
+    #[arg(
+        help = "Asset type to search",
+        long = "type",
+        default_value = "Model",
+        ignore_case = true
+    )]
+    pub(super) asset_type: crate::cloud::assets::named::StoreType,
     #[arg(help = "Continue from a previous result cursor", long)]
     pub(super) cursor: Option<String>,
-    #[arg(help = "Include creator, description and price", long)]
+    #[arg(
+        help = "Everything the store says of each result: description, votes, mesh and script counts, duration",
+        long
+    )]
     pub(super) details: bool,
 }
 
 #[derive(Parser)]
 pub(super) struct AssetInsertArgs {
-    #[arg(help = "Creator Store asset ID")]
+    #[arg(
+        help = "Asset to insert: its ID, rbxassetid://ID or its store link",
+        value_parser = crate::cloud::assets::named::given_id
+    )]
     pub(super) asset_id: NonZeroU64,
     #[arg(help = "Parent path in Studio", long, default_value = "Workspace")]
     pub(super) parent: String,
     #[arg(help = "Name for the inserted instance", long)]
     pub(super) name: Option<String>,
-    #[arg(help = "Asset type (Model, Decal, Audio, ...)", long = "type")]
+    #[arg(
+        help = "Refuse the asset unless it is of this type (Model, Decal, Audio, ...)",
+        long = "type"
+    )]
     pub(super) asset_type: Option<String>,
     #[arg(help = "Return the job result when ready (up to 120 seconds)", long, num_args=0..=1, default_missing_value="120", value_name="SECONDS")]
     pub(super) wait_job: Option<f64>,
@@ -1801,7 +1824,11 @@ pub(super) struct AssetInsertArgs {
 pub(super) struct GenerateModelArgs {
     #[arg(help = "Description of the model to generate")]
     pub(super) prompt: Option<String>,
-    #[arg(help = "Reference image asset ID", long)]
+    #[arg(
+        help = "Reference image asset ID",
+        long,
+        value_parser = crate::cloud::assets::named::given_id
+    )]
     pub(super) image_asset_id: Option<NonZeroU64>,
     #[arg(help = "Parent path in Studio", long, default_value = "Workspace")]
     pub(super) parent: String,
@@ -3509,8 +3536,19 @@ impl From<LiveControlArgs> for StudioChangeStateArgs {
 
 #[derive(Parser)]
 pub(crate) struct NativeProbeArgs {
-    #[arg(long, required_unless_present = "launch", conflicts_with = "launch")]
+    #[arg(
+        long,
+        required_unless_present_any = ["launch", "studio"],
+        conflicts_with = "launch"
+    )]
     pub(crate) pid: Option<u32>,
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with_all = ["pid", "launch", "title"],
+        help = "Probe this Studio executable as a file, without starting it"
+    )]
+    pub(crate) studio: Option<PathBuf>,
     #[arg(
         long,
         requires = "file",

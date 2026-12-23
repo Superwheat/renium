@@ -3,6 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use clap::ValueEnum;
+use clap::builder::PossibleValue;
 use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -15,12 +17,13 @@ use crate::cli::{
     AssetInsertArgs, AssetSearchArgs, BridgeConnectionArgs, GenerateModelArgs, JobStatusArgs,
     ScriptGrepArgs, ScriptReadArgs, ScriptSearchArgs,
 };
+use crate::cloud::assets::named;
 use crate::project::config;
 use crate::project::experience::{find_experience_root, project_path};
 use crate::project::sourcemap::{
     SourcemapNode, build_project_sourcemap_with_loaded, load_existing_sourcemap_root,
 };
-use crate::system::files::canonical_path;
+use crate::system::files::{canonical_path, service_settings_path};
 
 use super::commands::daemon_result;
 
@@ -115,42 +118,78 @@ fn one_or_several<'de, D: serde::Deserializer<'de>>(
     })
 }
 
+/// A search result as one flat record: what tells the results apart, or with
+/// `details` everything the store says of the asset.
+fn store_result(item: &Value, details: bool) -> Value {
+    let (asset, creator) = (&item["asset"], &item["creator"]);
+    let mut record = if details { asset.clone() } else { json!({}) };
+    let (image, price) = (json!(named::store_image(item)), json!(named::price(item)));
+    for (key, value) in [
+        ("id", &asset["id"]),
+        ("name", &asset["name"]),
+        ("assetTypeId", &asset["assetTypeId"]),
+        ("textureId", &image),
+        ("hasScripts", &asset["hasScripts"]),
+        ("price", &price),
+        ("creator", &creator["name"]),
+        ("creatorId", &creator["userId"]),
+        ("verified", &creator["verified"]),
+    ] {
+        if !value.is_null() {
+            record[key] = value.clone();
+        }
+    }
+    if details {
+        for votes in ["upVotes", "downVotes"] {
+            record[votes] = item["voting"][votes].clone();
+        }
+    }
+    record
+}
+
 pub(crate) fn asset_search_command(args: AssetSearchArgs) -> anyhow::Result<()> {
+    let asset_type = args.asset_type.to_possible_value();
+    let asset_type = asset_type.as_ref().map(PossibleValue::get_name);
     let mut result = crate::cloud::assets::search(
         &json!({
             "scope": "creator-store",
             "query": args.query,
-            "assetType": args.asset_type,
+            "assetType": asset_type,
             "maxResults": args.limit,
             "cursor": args.cursor,
         }),
         None,
     )
     .map_err(|failure| anyhow::anyhow!(failure.0.m))?;
-    result["assetType"] = json!(args.asset_type);
-    if !args.details {
-        let compact = result
-            .get("results")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .map(|item| {
-                let asset = item.get("asset").unwrap_or(&Value::Null);
-                let creator = item.get("creator").unwrap_or(&Value::Null);
-                json!({
-                    "id": asset.get("id"),
-                    "name": asset.get("name"),
-                    "assetTypeId": asset.get("assetTypeId"),
-                    "creator": creator.get("name"),
-                    "creatorId": creator.get("userId"),
-                    "verified": creator.get("verified"),
-                    "hasScripts": asset.get("hasScripts"),
-                })
-            })
-            .collect::<Vec<_>>();
-        result["results"] = json!(compact);
-    }
+    result["assetType"] = json!(asset_type);
+    let records = (items(&result, "results").iter())
+        .map(|item| store_result(item, args.details))
+        .collect::<Vec<_>>();
+    result["results"] = json!(records);
     print_json_output(&result, false)
+}
+
+/// Adds what a creator command made in Studio to the project files, so that
+/// the store commands know its path at once.
+fn add_to_files(result: &mut Value, project: Option<&Path>) -> anyhow::Result<()> {
+    let made = match &result["result"] {
+        Value::Null => &*result,
+        made => made,
+    };
+    let Some(path) = made["path"].as_str().map(str::to_string) else {
+        return Ok(());
+    };
+    let Some(loaded) = config::try_load_project(project, None)? else {
+        return Ok(());
+    };
+    let service = path.split('.').next().unwrap_or_default();
+    let folder = loaded.root.join(&loaded.project.source_root).join(service);
+    let added = crate::bytecode::missing::add_from_studio(&service_settings_path(&folder), &path);
+    result["filesPulled"] = json!(added.is_ok());
+    if let Err(error) = added {
+        result["filesError"] = json!(format!("{error:#}"));
+    }
+    Ok(())
 }
 
 fn creator_command(
@@ -192,6 +231,7 @@ fn creator_command(
         print_json_output(&result, false)?;
         return Err(crate::app::output::ReportedFailure.into());
     }
+    add_to_files(&mut result, project)?;
     print_json_output(&result, false)
 }
 
@@ -199,19 +239,22 @@ pub(crate) fn asset_insert_command(
     args: AssetInsertArgs,
     project: Option<&Path>,
 ) -> anyhow::Result<()> {
+    let id = args.asset_id.get();
+    let asset_type = named::inserted_kind(id, args.asset_type.as_deref())?;
     let bridge = args.bridge;
     creator_command(
         op::ASSET_INSERT,
         project,
         json!({
-            "assetId": args.asset_id.get(),
+            "assetId": id,
             "parentPath": args.parent,
             "name": args.name,
-            "assetType": args.asset_type,
+            "assetType": asset_type,
         }),
         Some(&bridge),
         args.wait_job,
     )
+    .map_err(|error| named::insert_error(id, error))
 }
 
 fn model_size(value: &str) -> anyhow::Result<[f64; 3]> {
@@ -2613,6 +2656,29 @@ mod tests {
         crate::daemon::TEST_DAEMON.set(None);
         assert!(result.is_err());
         assert_eq!(output.unwrap()["ok"], false);
+    }
+
+    #[test]
+    fn a_search_result_is_one_record_with_the_image_and_the_price() {
+        let item = |image: u64, cents: u64| {
+            json!({
+                "asset": {"id": 7, "name": "Coin", "textureId": image, "description": "Shiny"},
+                "creator": {"name": "Ada", "userId": 5},
+                "creatorStoreProduct": {"purchasePrice": {"currencyCode": "USD", "quantity": {"significand": cents, "exponent": -2}}},
+                "voting": {"upVotes": 3, "downVotes": 1},
+            })
+        };
+        let plain = json!({"id": 7, "name": "Coin", "creator": "Ada", "creatorId": 5});
+        let mut told = plain.clone();
+        assert_eq!(super::store_result(&item(0, 0), false), plain);
+        told["textureId"] = json!(9);
+        told["price"] = json!("4.99 USD");
+        assert_eq!(super::store_result(&item(9, 499), false), told);
+        let details = super::store_result(&item(9, 499), true);
+        assert_eq!(
+            (&details["description"], &details["upVotes"]),
+            (&json!("Shiny"), &json!(3))
+        );
     }
 
     #[test]

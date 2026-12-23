@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use full_moon::ast::{Expression, Field, LastStmt, Parameter, Prefix, Stmt, Var};
+use full_moon::node::Node;
 use full_moon::tokenizer::TokenReference;
+use full_moon::visitors::Visitor;
 use regex::Regex;
 
 use super::*;

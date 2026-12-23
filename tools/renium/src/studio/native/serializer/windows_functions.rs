@@ -1,5 +1,9 @@
 use super::*;
 use crate::studio::native::serializer::functions::{PostPlan, YieldContract};
+use iced_x86::{
+    Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess,
+    OpKind, Register,
+};
 use std::collections::{BTreeMap, VecDeque};
 
 #[derive(Clone)]
@@ -14,35 +18,29 @@ static BINDINGS: OnceLock<Mutex<HashMap<BindingKey, Binding>>> = OnceLock::new()
 
 #[path = "windows_functions_yield.rs"]
 mod yield_abi;
-pub(in super::super) use yield_abi::{ContinuationAbi, Member};
+pub(in super::super) use yield_abi::Member;
+
+type StatusError = (usize, usize, Functions);
+static POSTS: PerBuild<(requests::PostTrace, Functions), usize> = PerBuild::new();
+static STATUS_ERRORS: PerBuild<StatusError> = PerBuild::new();
 
 pub(super) fn post_plan(
     memory: &ProcessMemory,
     studio: &ModuleEntry,
-    layout: &PackageLayout,
-    entry: usize,
+    member: usize,
     string_layout: u32,
 ) -> Result<PostPlan> {
-    let mut cache = HashMap::new();
-    let (http_ctor, http_post, http_dtor, size_slot, data_slot, what_slot) =
-        extract_post_calls(entry as u64, &mut |at| {
-            cache
-                .entry(at)
-                .or_insert_with(|| dispatch_code(memory, studio, layout, at as usize).ok())
-                .clone()
-        })?;
-    let (status_error_vtable, body_offset) = match find_status_error_layout(
-        memory,
-        studio,
-        layout,
-        &mut |at| {
-            cache
-                .entry(at)
-                .or_insert_with(|| dispatch_code(memory, studio, layout, at as usize).ok())
-                .clone()
-        },
-    ) {
-        Ok(layout) => layout,
+    let member = properties::code_rva(studio, member)?;
+    let (post, functions) = POSTS
+        .keyed(&studio.path, member, |image| {
+            let post = requests::post(image, member)?;
+            let used = [post.constructor, post.send, post.destructor];
+            Ok((post, Functions::of(image, &used)?))
+        })
+        .context("post-call-contract")?;
+    functions.verify(memory, studio)?;
+    let (status_error_vtable, body_offset) = match status_error(memory, studio) {
+        Ok((table, response)) => ((studio.base + table) as u64, u32::try_from(response)?),
         Err(error) => {
             crate::app::output::log_global(
                 3,
@@ -53,6 +51,8 @@ pub(super) fn post_plan(
             (0, 0)
         }
     };
+    let [http_ctor, http_post, http_dtor] =
+        [post.constructor, post.send, post.destructor].map(|rva| (studio.base + rva) as u64);
     Ok(PostPlan {
         layout: string_layout,
         http_ctor,
@@ -60,486 +60,19 @@ pub(super) fn post_plan(
         http_dtor,
         status_error_vtable,
         body_offset,
-        size_slot,
-        data_slot,
-        what_slot,
+        size_slot: u32::try_from(post.size)?,
+        data_slot: u32::try_from(post.data)?,
+        what_slot: u32::try_from(post.what)?,
     })
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PostVal {
-    Url,
-    Data,
-    ContentType,
-    Zero,
-    Stack(i64),
-    Image(u64),
-}
-
-#[derive(Clone)]
-struct PostState {
-    regs: HashMap<Register, PostVal>,
-    stack_alloc: u64,
-    ctor: Option<(i64, u64)>,
-    post: Option<(i64, u64)>,
-    dtor: Option<(i64, u64)>,
-    saw_compress_compare: bool,
-    byte_28_zero: bool,
-    byte_30_one: bool,
-}
-
-impl PostState {
-    fn initial() -> Self {
-        Self {
-            regs: HashMap::from([
-                (Register::RSP, PostVal::Stack(0)),
-                (Register::RDX, PostVal::Url),
-                (Register::R8, PostVal::Data),
-                (Register::R9, PostVal::ContentType),
-            ]),
-            stack_alloc: 0,
-            ctor: None,
-            post: None,
-            dtor: None,
-            saw_compress_compare: false,
-            byte_28_zero: false,
-            byte_30_one: false,
-        }
-    }
-
-    fn adjust_rsp(&mut self, delta: i64) {
-        if let Some(PostVal::Stack(off)) = self.regs.get(&Register::RSP).copied() {
-            self.regs.insert(Register::RSP, PostVal::Stack(off + delta));
-        }
-    }
-
-    fn clear_volatile(&mut self) {
-        for reg in [
-            Register::RAX,
-            Register::RCX,
-            Register::RDX,
-            Register::R8,
-            Register::R9,
-            Register::R10,
-            Register::R11,
-        ] {
-            self.regs.remove(&reg);
-        }
-    }
-}
-
-fn step_post_instruction(i: &Instruction, state: &mut PostState, adapters: &mut Vec<u64>) {
-    let dst = i.op0_register().full_register();
-    match i.mnemonic() {
-        Mnemonic::Sub
-            if i.op0_kind() == OpKind::Register
-                && i.op0_register() == Register::RSP
-                && matches!(
-                    i.op1_kind(),
-                    OpKind::Immediate8to64 | OpKind::Immediate32to64
-                ) =>
-        {
-            let delta = i.immediate(1) as i64;
-            state.stack_alloc = state.stack_alloc.saturating_add(delta.unsigned_abs());
-            state.adjust_rsp(-delta);
-        }
-        Mnemonic::Add
-            if i.op0_kind() == OpKind::Register
-                && i.op0_register() == Register::RSP
-                && matches!(
-                    i.op1_kind(),
-                    OpKind::Immediate8to64 | OpKind::Immediate32to64
-                ) =>
-        {
-            state.adjust_rsp(i.immediate(1) as i64);
-        }
-        Mnemonic::Push => state.adjust_rsp(-8),
-        Mnemonic::Pop => {
-            state.adjust_rsp(8);
-            state.regs.remove(&dst);
-        }
-        Mnemonic::Xor
-            if i.op0_kind() == OpKind::Register
-                && i.op1_kind() == OpKind::Register
-                && i.op0_register() == i.op1_register() =>
-        {
-            state.regs.insert(dst, PostVal::Zero);
-        }
-        Mnemonic::Mov if i.op0_kind() == OpKind::Register && i.op1_kind() == OpKind::Register => {
-            if let Some(v) = state.regs.get(&i.op1_register().full_register()).copied() {
-                state.regs.insert(dst, v);
-            } else {
-                state.regs.remove(&dst);
-            }
-        }
-        Mnemonic::Mov if i.op0_kind() == OpKind::Memory && i.memory_base() == Register::RSP => {
-            let disp = i.memory_displacement64();
-            let is_zero = (i.op1_kind() == OpKind::Register
-                && state.regs.get(&i.op1_register().full_register()) == Some(&PostVal::Zero))
-                || (matches!(i.op1_kind(), OpKind::Immediate8 | OpKind::Immediate32)
-                    && i.immediate(1) == 0);
-            let is_one = matches!(i.op1_kind(), OpKind::Immediate8 | OpKind::Immediate32)
-                && i.immediate(1) == 1;
-            if disp == 0x28 && is_zero {
-                state.byte_28_zero = true;
-            } else if disp == 0x30 && is_one {
-                state.byte_30_one = true;
-            }
-        }
-        Mnemonic::Lea if i.op0_kind() == OpKind::Register => {
-            if i.is_ip_rel_memory_operand() {
-                let target = i.ip_rel_memory_address();
-                state.regs.insert(dst, PostVal::Image(target));
-                adapters.push(target);
-            } else if i.memory_index() == Register::None
-                && let Some(PostVal::Stack(base)) =
-                    state.regs.get(&i.memory_base().full_register()).copied()
-            {
-                let off = base.wrapping_add(i.memory_displacement64() as i64);
-                state.regs.insert(dst, PostVal::Stack(off));
-            } else {
-                state.regs.remove(&dst);
-            }
-        }
-        Mnemonic::Cmp
-            if i.op0_kind() == OpKind::Memory
-                && state.regs.get(&i.memory_base().full_register()) == Some(&PostVal::Data)
-                && i.memory_displacement64() == 0x10 =>
-        {
-            state.saw_compress_compare = true;
-        }
-        Mnemonic::Call => {
-            if i.flow_control() == FlowControl::Call
-                && let Some(PostVal::Stack(slot)) = state.regs.get(&Register::RCX).copied()
-            {
-                record_post_call(slot, i.near_branch_target(), state);
-            }
-            state.clear_volatile();
-        }
-        Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Nop => {}
-        _ => {
-            if i.op0_kind() == OpKind::Register {
-                state.regs.remove(&dst);
-            }
-        }
-    }
-}
-
-fn record_post_call(slot: i64, target: u64, state: &mut PostState) {
-    if state.ctor.is_none()
-        && state.regs.get(&Register::RDX) == Some(&PostVal::Url)
-        && state.regs.get(&Register::R9) == Some(&PostVal::Zero)
-    {
-        state.ctor = Some((slot, target));
-    } else if let Some((ctor_slot, _)) = state.ctor
-        && slot == ctor_slot
-    {
-        if state.post.is_none()
-            && state.regs.get(&Register::RDX) == Some(&PostVal::Data)
-            && state.regs.get(&Register::R8) == Some(&PostVal::ContentType)
-            && state.saw_compress_compare
-            && state.byte_28_zero
-            && state.byte_30_one
-        {
-            state.post = Some((slot, target));
-        } else if state.post.is_some() && state.dtor.is_none() {
-            state.dtor = Some((slot, target));
-        }
-    }
-}
-
-fn verify_post_adapter(candidate: u64, code: &mut impl FnMut(u64) -> Option<Vec<u8>>) -> bool {
-    let Some(adapter_bytes) = code(candidate) else {
-        return false;
-    };
-    let mut saw_slot8 = 0usize;
-    let mut saw_slot16 = 0usize;
-    for i in Decoder::with_ip(64, &adapter_bytes, candidate, DecoderOptions::NONE) {
-        if i.flow_control() == FlowControl::IndirectCall
-            && i.op0_kind() == OpKind::Memory
-            && i.memory_index() == Register::None
-        {
-            match i.memory_displacement64() {
-                8 => saw_slot8 += 1,
-                16 => saw_slot16 += 1,
-                _ => {}
-            }
-        }
-    }
-    saw_slot8 >= 2 && saw_slot16 >= 1
-}
-
-fn find_post_calls_in_function(
-    entry: u64,
-    bytes: &[u8],
-    code: &mut impl FnMut(u64) -> Option<Vec<u8>>,
-) -> Option<(u64, u64, u64, u32, u32, u32)> {
-    let mut insns = Vec::new();
-    let mut ip_to_idx = HashMap::new();
-    for i in Decoder::with_ip(64, bytes, entry, DecoderOptions::NONE) {
-        if i.is_invalid() {
-            return None;
-        }
-        ip_to_idx.insert(i.ip(), insns.len());
-        insns.push(i);
-    }
-    let mut queue = VecDeque::from([(0usize, PostState::initial())]);
-    let mut visited: HashSet<(usize, bool, bool)> = HashSet::new();
-    let mut adapters: Vec<u64> = Vec::new();
-    let mut matches: Vec<(u64, u64, u64)> = Vec::new();
-
-    while let Some((mut idx, mut state)) = queue.pop_front() {
-        let key = (idx, state.ctor.is_some(), state.post.is_some());
-        if !visited.insert(key) || visited.len() > 512 {
-            continue;
-        }
-        while let Some(i) = insns.get(idx) {
-            step_post_instruction(i, &mut state, &mut adapters);
-            if state.stack_alloc > 4096 {
-                return None;
-            }
-            if let (Some((s1, c)), Some((s2, p)), Some((s3, d))) =
-                (state.ctor, state.post, state.dtor)
-                && s1 == s2
-                && s2 == s3
-            {
-                matches.push((c, p, d));
-                break;
-            }
-            match i.flow_control() {
-                FlowControl::Return | FlowControl::IndirectBranch | FlowControl::Exception => break,
-                FlowControl::UnconditionalBranch => {
-                    if let Some(&next) = ip_to_idx.get(&i.near_branch_target()) {
-                        queue.push_back((next, state));
-                    }
-                    break;
-                }
-                FlowControl::ConditionalBranch => {
-                    if let Some(&taken) = ip_to_idx.get(&i.near_branch_target()) {
-                        queue.push_back((taken, state.clone()));
-                    }
-                    idx += 1;
-                }
-                _ => idx += 1,
-            }
-        }
-    }
-    matches.sort_unstable();
-    matches.dedup();
-    if matches.len() != 1 {
-        return None;
-    }
-    let (http_ctor, http_post, http_dtor) = matches[0];
-    adapters.sort_unstable();
-    adapters.dedup();
-    adapters
-        .into_iter()
-        .any(|candidate| verify_post_adapter(candidate, code))
-        .then_some((http_ctor, http_post, http_dtor, 8, 16, 8))
-}
-
-pub(super) fn extract_post_calls(
-    entry: u64,
-    code: &mut impl FnMut(u64) -> Option<Vec<u8>>,
-) -> Result<(u64, u64, u64, u32, u32, u32)> {
-    let entry_bytes = code(entry).context("post-call-contract: HttpPostAsync code unavailable")?;
-    let mut candidates = vec![(entry, entry_bytes.clone())];
-    for i in Decoder::with_ip(64, &entry_bytes, entry, DecoderOptions::NONE) {
-        if matches!(
-            i.flow_control(),
-            FlowControl::Call | FlowControl::UnconditionalBranch
-        ) {
-            let target = i.near_branch_target();
-            if !candidates.iter().any(|(at, _)| *at == target)
-                && let Some(bytes) = code(target)
-            {
-                candidates.push((target, bytes));
-            }
-        }
-    }
-    let mut found = Vec::new();
-    for (at, bytes) in candidates {
-        if let Some(plan) = find_post_calls_in_function(at, &bytes, code) {
-            found.push(plan);
-        }
-    }
-    found.sort_unstable();
-    found.dedup();
-    anyhow::ensure!(
-        found.len() == 1,
-        "post-call-contract: could not uniquely verify Http::Http/post/~Http inside DataModel.HttpPostAsync"
-    );
-    Ok(found[0])
-}
-
-fn read_chained_function(
-    start: u64,
-    code: &mut impl FnMut(u64) -> Option<Vec<u8>>,
-) -> Option<Vec<u8>> {
-    let mut combined = code(start)?;
-    for _ in 0..4 {
-        let last = Decoder::with_ip(64, &combined, start, DecoderOptions::NONE)
-            .into_iter()
-            .last()?;
-        if matches!(
-            last.flow_control(),
-            FlowControl::Return | FlowControl::UnconditionalBranch | FlowControl::IndirectBranch
-        ) {
-            break;
-        }
-        let Some(next) = code(start + combined.len() as u64) else {
-            break;
-        };
-        if next.is_empty() {
-            break;
-        }
-        combined.extend_from_slice(&next);
-    }
-    Some(combined)
-}
-
-pub(super) fn extract_status_error_body_offset(
-    deleting_dtor: u64,
-    code: &mut impl FnMut(u64) -> Option<Vec<u8>>,
-) -> Result<u32> {
-    let deleting = read_chained_function(deleting_dtor, code)
-        .context("post-call-contract: http_status_error dtor unavailable")?;
-    let mut targets = vec![(deleting_dtor, deleting.clone())];
-    for i in Decoder::with_ip(64, &deleting, deleting_dtor, DecoderOptions::NONE) {
-        if i.flow_control() == FlowControl::Call {
-            let target = i.near_branch_target();
-            if let Some(bytes) = read_chained_function(target, code) {
-                targets.push((target, bytes));
-            }
-            break;
-        }
-    }
-    let mut offsets = HashSet::new();
-    for (at, bytes) in targets {
-        let mut this_regs = HashSet::from([Register::RCX]);
-        let mut field_regs: HashMap<Register, u32> = HashMap::new();
-        for i in Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE) {
-            let dst = i.op0_register().full_register();
-            if i.mnemonic() == Mnemonic::Mov && i.op0_kind() == OpKind::Register {
-                if i.op1_kind() == OpKind::Register
-                    && this_regs.contains(&i.op1_register().full_register())
-                {
-                    this_regs.insert(dst);
-                } else if i.op1_kind() == OpKind::Memory
-                    && i.memory_index() == Register::None
-                    && this_regs.contains(&i.memory_base().full_register())
-                {
-                    let disp = i.memory_displacement64();
-                    if (16..=256).contains(&disp) && disp % 8 == 0 {
-                        field_regs.insert(dst, disp as u32);
-                    }
-                } else {
-                    this_regs.remove(&dst);
-                    field_regs.remove(&dst);
-                }
-            } else if i.mnemonic() == Mnemonic::Xadd
-                && i.has_lock_prefix()
-                && i.op0_kind() == OpKind::Memory
-                && i.memory_displacement64() == 8
-                && let Some(&ctrl_offset) = field_regs.get(&i.memory_base().full_register())
-            {
-                offsets.insert(ctrl_offset - 8);
-            }
-        }
-    }
-    anyhow::ensure!(
-        offsets.len() == 1,
-        "post-call-contract: could not uniquely verify http_status_error body offset ({offsets:?})"
-    );
-    Ok(*offsets.iter().next().unwrap())
-}
-
-fn find_rtti_vtable_rva(
-    image: &PeImage<'_>,
-    rdata: &PeSection,
-    needle: &[u8],
-) -> Result<(usize, usize)> {
-    let mut td_rvas = Vec::new();
-    for section in &image.sections {
-        let start = section.raw_offset;
-        let end = start
-            .saturating_add(section.raw_size)
-            .min(image.bytes.len());
-        let slice = &image.bytes[start..end];
-        let mut pos = 0;
-        while let Some(found) = slice[pos..].windows(needle.len()).position(|w| w == needle) {
-            let off = pos + found;
-            let name_rva = section.virtual_address + off;
-            if name_rva >= 16 {
-                td_rvas.push(name_rva - 16);
-            }
-            pos = off + 1;
-        }
-    }
-    anyhow::ensure!(
-        td_rvas.len() == 1,
-        "post-call-contract: expected unique http_status_error TypeDescriptor"
-    );
-    let td_rva = td_rvas[0] as u32;
-    let rdata_start = rdata.raw_offset;
-    let rdata_end = rdata_start
-        .saturating_add(rdata.raw_size)
-        .min(image.bytes.len());
-    let rdata_bytes = &image.bytes[rdata_start..rdata_end];
-    let mut cols = Vec::new();
-    for off in (0..rdata_bytes.len().saturating_sub(23)).step_by(4) {
-        let sig = u32::from_le_bytes(rdata_bytes[off..off + 4].try_into().unwrap());
-        let offset = u32::from_le_bytes(rdata_bytes[off + 4..off + 8].try_into().unwrap());
-        let type_rva = u32::from_le_bytes(rdata_bytes[off + 12..off + 16].try_into().unwrap());
-        let self_rva = u32::from_le_bytes(rdata_bytes[off + 20..off + 24].try_into().unwrap());
-        if sig == 1
-            && offset == 0
-            && type_rva == td_rva
-            && self_rva == (rdata.virtual_address + off) as u32
-        {
-            cols.push(rdata.virtual_address + off);
-        }
-    }
-    anyhow::ensure!(
-        cols.len() == 1,
-        "post-call-contract: expected unique http_status_error CompleteObjectLocator"
-    );
-    let col_rva = cols[0];
-    let col_va = (image.image_base as u64 + col_rva as u64).to_le_bytes();
-    let mut vtables = Vec::new();
-    for off in (0..rdata_bytes.len().saturating_sub(15)).step_by(8) {
-        if rdata_bytes[off..off + 8] == col_va {
-            vtables.push(rdata.virtual_address + off + 8);
-        }
-    }
-    anyhow::ensure!(
-        vtables.len() == 1,
-        "post-call-contract: expected unique http_status_error vtable"
-    );
-    Ok((vtables[0], col_rva))
-}
-
-fn find_status_error_layout(
-    memory: &ProcessMemory,
-    studio: &ModuleEntry,
-    layout: &PackageLayout,
-    code: &mut impl FnMut(u64) -> Option<Vec<u8>>,
-) -> Result<(u64, u32)> {
-    let mapped = ImageView::open(&studio.path)?;
-    let image = PeImage::parse(mapped.bytes())?;
-    let rdata = layout
-        .rdata
-        .context("post-call-contract: Studio .rdata section missing")?;
-    let (vtable_rva, col_rva) =
-        find_rtti_vtable_rva(&image, &rdata, b".?AVhttp_status_error@RBX@@\0")?;
-    let vtable = studio.base + vtable_rva;
-    anyhow::ensure!(
-        memory.read_u64(vtable - 8)? as usize == studio.base + col_rva,
-        "post-call-contract: live http_status_error vtable locator mismatch"
-    );
-    let deleting_dtor = memory.read_u64(vtable)?;
-    let body_offset = extract_status_error_body_offset(deleting_dtor, code)?;
-    Ok((vtable as u64, body_offset))
+fn status_error(memory: &ProcessMemory, studio: &ModuleEntry) -> Result<(usize, usize)> {
+    let (table, response, functions) = STATUS_ERRORS.get(&studio.path, |image| {
+        let (table, destroy, response) = requests::status_error(image)?;
+        Ok((table, response, Functions::of(image, &[destroy])?))
+    })?;
+    functions.verify(memory, studio)?;
+    Ok((table, response))
 }
 
 pub(super) fn qualify_yield(
@@ -550,6 +83,10 @@ pub(super) fn qualify_yield(
     binding: (usize, usize),
     member: Member,
 ) -> Result<YieldContract> {
+    anyhow::ensure!(
+        layout.tasks.abi == ContinuationAbi::Tagged,
+        "yield-callback-construction: this Studio build hands callbacks over as std::function"
+    );
     let methods = properties::vtable_methods(memory, studio, layout, table)?;
     let copies = byte_copy_imports(memory, studio)?;
     let mut cache = HashMap::new();
@@ -588,65 +125,51 @@ fn byte_copy_imports(
 ) -> Result<HashMap<usize, usize>> {
     let mapped = ImageView::open(&studio.path)?;
     let image = PeImage::parse(mapped.bytes())?;
-    let (rva, size) = probes::directory(&image, 1)?;
-    let table = image.rva_to_offset(rva)?;
-    let loaded = modules(memory.pid)?;
+    let loaded = match &memory.file {
+        Some(_) => Vec::new(),
+        None => modules(memory.pid)?,
+    };
     let mut copies = HashMap::new();
-    for offset in (0..size.saturating_sub(19)).step_by(20) {
-        let row = table + offset;
-        let name = read_u32(image.bytes, row + 12)? as usize;
-        if name == 0 {
-            break;
-        }
-        let dll = probes::image_string(&image, name)?;
-        if !dll.to_ascii_lowercase().starts_with("vcruntime")
-            && !dll.eq_ignore_ascii_case("ucrtbase.dll")
+    for import in image.imports()? {
+        let library = import.library.to_ascii_lowercase();
+        if !(library.starts_with("vcruntime") || library == "ucrtbase.dll")
+            || !matches!(import.name, "memcpy" | "memmove")
         {
             continue;
         }
-        let names = image.rva_to_offset(read_u32(image.bytes, row)? as usize)?;
-        let iat = read_u32(image.bytes, row + 16)? as usize;
-        for slot in 0..4096 {
-            let entry = read_u64(image.bytes, names + slot * 8)?;
-            if entry == 0 {
-                break;
-            }
-            if entry >> 63 != 0 {
-                continue;
-            }
-            let name = probes::image_string(&image, entry as usize + 2)?;
-            if !matches!(name, "memcpy" | "memmove") {
-                continue;
-            }
-            let module = loaded
-                .iter()
-                .find(|m| m.name.eq_ignore_ascii_case(dll))
-                .context("yield-payload-string: byte-copy module missing")?;
-            let mapped = ImageView::open(&module.path)?;
-            let imported = PeImage::parse(mapped.bytes())?;
-            verify_loaded_image(memory, module, imported.image_stamp)?;
-            let target = probes::exported_rva(&imported, name)?;
-            // The export and each routine it jumps to are the file's code.
-            let (mut at, mut proved) = (target, false);
-            for _ in 0..3 {
-                let live = memory.read_vec(module.base + at, 32)?;
-                let file = (imported.require_executable_rva(at).is_ok()
-                    && imported.require_executable_rva(at + 31).is_ok())
-                .then(|| imported.rva_to_offset(at).ok())
-                .flatten()
-                .and_then(|offset| slice(imported.bytes, offset, 32).ok());
-                match file.and_then(|file| copy_entry(&live, file, at)) {
-                    Some(next) if next == at => {
-                        proved = true;
-                        break;
-                    }
-                    Some(next) => at = next,
-                    None => break,
-                }
-            }
-            anyhow::ensure!(proved, "yield-payload-string: byte-copy export changed");
-            copies.insert(studio.base + iat + slot * 8, module.base + target);
+        let slot = studio.base + import.slot;
+        if memory.file.is_some() {
+            copies.insert(slot, memory.read_u64(slot)? as usize);
+            continue;
         }
+        let module = loaded
+            .iter()
+            .find(|m| m.name.eq_ignore_ascii_case(import.library))
+            .context("yield-payload-string: byte-copy module missing")?;
+        let mapped = ImageView::open(&module.path)?;
+        let imported = PeImage::parse(mapped.bytes())?;
+        verify_loaded_image(memory, module, imported.image_stamp)?;
+        let target = imported.export(import.name)?;
+        // The export and each routine it jumps to are the file's code.
+        let (mut at, mut proved) = (target, false);
+        for _ in 0..3 {
+            let live = memory.read_vec(module.base + at, 32)?;
+            let file = (imported.require_executable_rva(at).is_ok()
+                && imported.require_executable_rva(at + 31).is_ok())
+            .then(|| imported.rva_to_offset(at).ok())
+            .flatten()
+            .and_then(|offset| slice(imported.bytes, offset, 32).ok());
+            match file.and_then(|file| copy_entry(&live, file, at)) {
+                Some(next) if next == at => {
+                    proved = true;
+                    break;
+                }
+                Some(next) => at = next,
+                None => break,
+            }
+        }
+        anyhow::ensure!(proved, "yield-payload-string: byte-copy export changed");
+        copies.insert(slot, module.base + target);
     }
     Ok(copies)
 }
@@ -1357,27 +880,6 @@ fn dispatch_fields(
     Some(fields)
 }
 
-fn dispatch_field(entry: u64, mut code: impl FnMut(u64) -> Option<Vec<u8>>) -> Option<usize> {
-    dispatch_field_for(entry, &mut code, false)
-}
-
-fn dispatch_field_for(
-    entry: u64,
-    mut code: impl FnMut(u64) -> Option<Vec<u8>>,
-    lua_callback: bool,
-) -> Option<usize> {
-    dispatch_field_checked(entry, &mut code, lua_callback, &mut |_, _| true)
-}
-
-fn dispatch_field_checked(
-    entry: u64,
-    code: &mut impl FnMut(u64) -> Option<Vec<u8>>,
-    lua_callback: bool,
-    accept: &mut impl FnMut(usize, &State) -> bool,
-) -> Option<usize> {
-    dispatch_field_fetch(entry, &mut |at, _| code(at), lua_callback, None, accept)
-}
-
 fn dispatch_field_fetch(
     entry: u64,
     code: &mut impl FnMut(u64, bool) -> Option<Vec<u8>>,
@@ -1594,43 +1096,6 @@ fn member_field_for(
     Ok(result)
 }
 
-pub(super) fn void_dispatch_field(code: &[u8]) -> Option<usize> {
-    let mut calls = 0;
-    let mut inputs = HashSet::from([Register::R8, Register::R9]);
-    for i in Decoder::new(64, code, DecoderOptions::NONE) {
-        if i.is_invalid() {
-            return None;
-        }
-        if i.flow_control() == FlowControl::IndirectCall {
-            calls += 1;
-        } else if !matches!(i.flow_control(), FlowControl::Next | FlowControl::Return) {
-            return None;
-        }
-        let mut info = InstructionInfoFactory::new();
-        for reg in info.info(&i).used_registers() {
-            let register = reg.register().full_register();
-            if inputs.contains(&register)
-                && matches!(
-                    reg.access(),
-                    OpAccess::Read
-                        | OpAccess::CondRead
-                        | OpAccess::ReadWrite
-                        | OpAccess::ReadCondWrite
-                )
-            {
-                return None;
-            }
-            if reg.access() == OpAccess::Write {
-                inputs.remove(&register);
-            }
-        }
-    }
-    if calls != 1 {
-        return None;
-    }
-    dispatch_field(0, |address| (address == 0).then(|| code.to_vec()))
-}
-
 fn leaf_dispatch_length(bytes: &[u8]) -> Option<usize> {
     let mut boundaries = HashSet::new();
     let mut branches = Vec::new();
@@ -1721,6 +1186,18 @@ fn resolve(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn bound(code: &[u8], lua_callback: bool) -> Option<usize> {
+        dispatch_field_fetch(
+            0,
+            &mut |at, _| (at == 0).then(|| code.to_vec()),
+            lua_callback,
+            None,
+            &mut |_, _| true,
+        )
+    }
+
     #[test]
     fn custom_lua_callback_requires_the_original_lua_state() {
         for field in [0xa8i32, 0x300, 0x2000] {
@@ -1729,14 +1206,11 @@ mod tests {
             code.extend([0x48, 0x63, 0x89]);
             code.extend((field + 8).to_le_bytes());
             code.extend([0x48, 0x01, 0xd1, 0x4c, 0x89, 0xc2, 0xff, 0xe0]);
-            assert_eq!(
-                dispatch_field_for(0, |_| Some(code.clone()), true),
-                Some(field as usize)
-            );
+            assert_eq!(bound(&code, true), Some(field as usize));
             // An output buffer substituted for the Lua state must not bind.
             let position = code.len() - 5;
             code.splice(position..position + 3, [0x48, 0x89, 0xe2]);
-            assert_eq!(dispatch_field_for(0, |_| Some(code.clone()), true), None);
+            assert_eq!(bound(&code, true), None);
         }
     }
     #[test]
@@ -1763,32 +1237,6 @@ mod tests {
         assert_eq!(leaf_dispatch_length(&[0x74, 1, 0xcc, 0xc3]), None);
     }
 
-    use super::*;
-
-    #[test]
-    fn void_dispatch_preserves_virtual_base_adjustment() {
-        let template = vec![
-            0x48, 0x83, 0xec, 0x28, 0xf, 0x10, 0x89, 0x90, 0x0, 0x0, 0x0, 0x66, 0xf, 0x6f, 0xc1,
-            0x66, 0xf, 0x73, 0xd8, 0x8, 0x66, 0x49, 0xf, 0x7e, 0xc1, 0x49, 0x8b, 0xc1, 0x48, 0xc1,
-            0xe8, 0x20, 0x48, 0x63, 0xc8, 0x48, 0x8b, 0x82, 0xd0, 0x0, 0x0, 0x0, 0x48, 0x63, 0x4,
-            0x1, 0x48, 0x3, 0xc2, 0x49, 0x63, 0xc9, 0x48, 0x81, 0xc1, 0xd0, 0x0, 0x0, 0x0, 0x48,
-            0x3, 0xc8, 0x66, 0x48, 0xf, 0x7e, 0xc8, 0xff, 0xd0, 0x33, 0xc0, 0x48, 0x83, 0xc4, 0x28,
-            0xc3,
-        ];
-        for field in [0x90i32, 0x300, 0x2000] {
-            for vbtable in [0xd0i32, 0x180, 0x400] {
-                let mut code = template.clone();
-                code[7..11].copy_from_slice(&field.to_le_bytes());
-                code[38..42].copy_from_slice(&vbtable.to_le_bytes());
-                code[55..59].copy_from_slice(&vbtable.to_le_bytes());
-                assert_eq!(void_dispatch_field(&code), Some(field as usize));
-                // A mismatched adjustment must not certify an instance receiver.
-                code[55..59].copy_from_slice(&(vbtable + 8).to_le_bytes());
-                assert_eq!(void_dispatch_field(&code), None);
-            }
-        }
-    }
-
     fn scalar(field: i32, adjustment: i32) -> Vec<u8> {
         let mut code = vec![0x49, 0x89, 0xcb, 0x48, 0x63, 0x89];
         code.extend_from_slice(&adjustment.to_le_bytes());
@@ -1812,7 +1260,7 @@ mod tests {
     }
 
     fn inline(code: &[u8]) -> Option<usize> {
-        dispatch_field(0, |address| (address == 0).then(|| code.to_vec()))
+        bound(code, false)
     }
 
     #[test]

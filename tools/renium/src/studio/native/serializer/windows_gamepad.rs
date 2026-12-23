@@ -15,7 +15,7 @@ pub(super) struct Member {
 
 const CONNECT: Member = Member {
     name: "HandleGamepadConnect",
-    signature: ".?AV?$BoundFuncDesc@VVirtualInputManager@RBX@@$$A6AXH@Z$0A@$00@Reflection@RBX@@",
+    signature: ".?AV?$BoundFuncDesc@VVirtualInputManager@RBX@@$$A6AXH@Z$0A@",
 };
 const DISCONNECT: Member = Member {
     name: "HandleGamepadDisconnect",
@@ -23,19 +23,19 @@ const DISCONNECT: Member = Member {
 };
 const BUTTON: Member = Member {
     name: "HandleGamepadButtonInput",
-    signature: ".?AV?$BoundFuncDesc@VVirtualInputManager@RBX@@$$A6AXHW4KeyCode@2@H@Z$0A@$02@Reflection@RBX@@",
+    signature: ".?AV?$BoundFuncDesc@VVirtualInputManager@RBX@@$$A6AXHW4KeyCode@2@H@Z$0A@",
 };
 const AXIS: Member = Member {
     name: "HandleGamepadAxisInput",
-    signature: ".?AV?$BoundFuncDesc@VVirtualInputManager@RBX@@$$A6AXHW4KeyCode@2@MMM@Z$0A@$04@Reflection@RBX@@",
+    signature: ".?AV?$BoundFuncDesc@VVirtualInputManager@RBX@@$$A6AXHW4KeyCode@2@MMM@Z$0A@",
 };
 pub(super) const KEY: Member = Member {
     name: "SendKeyEvent",
-    signature: ".?AV?$BoundFuncDesc@VVirtualInputManager@RBX@@$$A6AX_NW4KeyCode@2@0V?$shared_ptr@VInstance@RBX@@@std@@@Z$0A@$03@Reflection@RBX@@",
+    signature: ".?AV?$BoundFuncDesc@VVirtualInputManager@RBX@@$$A6AX_NW4KeyCode@2@0V?$shared_ptr@VInstance@RBX@@@std@@@Z$0A@",
 };
 pub(super) const MOUSE_BUTTON: Member = Member {
     name: "SendMouseButtonEvent",
-    signature: ".?AV?$BoundFuncDesc@VVirtualInputManager@RBX@@$$A6AXHHH_NV?$shared_ptr@VInstance@RBX@@@std@@H@Z$0A@$05@Reflection@RBX@@",
+    signature: ".?AV?$BoundFuncDesc@VVirtualInputManager@RBX@@$$A6AXHHH_NV?$shared_ptr@VInstance@RBX@@@std@@H@Z$0A@",
 };
 const MEMBERS: [Member; 6] = [CONNECT, DISCONNECT, BUTTON, AXIS, KEY, MOUSE_BUTTON];
 
@@ -619,10 +619,7 @@ pub(super) fn probe(
     title: &str,
     loaded: &[ModuleEntry],
 ) -> Result<Value> {
-    let studio = loaded
-        .iter()
-        .find(|module| module.name.eq_ignore_ascii_case("RobloxStudioBeta.exe"))
-        .context("Roblox Studio module was not found")?;
+    let studio = studio_module(loaded)?;
     let layout = package_layout(&studio.path)?;
     verify_loaded_image(memory, studio, layout.image_stamp)?;
 
@@ -655,12 +652,20 @@ pub(super) fn probe(
             );
         }
     }
+    if memory.file.is_some() {
+        return Ok(json!({
+            "imageStamp": layout.image_stamp,
+            "submitTaskRva": layout.tasks.submit,
+            "bindings": functions,
+            "runningOnly": "the DataModel of a Play client and its task context",
+        }));
+    }
     let task_context = data_model_task_context(memory, studio, &layout, &model)?;
     properties::verified_code(
         memory,
         studio,
         &layout,
-        studio.base + layout.submit_task,
+        studio.base + layout.tasks.submit,
         64,
     )?;
     let task_abi = task_abi::resolve(memory, studio, &layout, task_context)? as u32;
@@ -669,7 +674,7 @@ pub(super) fn probe(
         "dataModel": model.outer,
         "virtualInputManager": vim.instance,
         "taskContext": task_context,
-        "submitTaskRva": layout.submit_task,
+        "submitTaskRva": layout.tasks.submit,
         "taskContinuationAbi": task_abi,
         "bindings": functions,
     }))
@@ -781,10 +786,7 @@ fn discover_session(
         &format!("player:{}:{}", init.player_name, init.nonce),
     )?;
     let loaded = modules(pid)?;
-    let studio = loaded
-        .iter()
-        .find(|module| module.name.eq_ignore_ascii_case("RobloxStudioBeta.exe"))
-        .context("Roblox Studio module was not found in the Play client process")?;
+    let studio = studio_module(&loaded)?;
     let layout = package_layout(&studio.path)?;
     verify_loaded_image(memory, studio, layout.image_stamp)?;
 
@@ -858,7 +860,7 @@ fn build_helper_parameters(
     let mut parameters = vec![0u8; properties::SIZE];
     for (offset, value) in [
         (0, task_context),
-        (8, studio.base + layout.submit_task),
+        (8, studio.base + layout.tasks.submit),
         (16, vim.instance),
         (24, vim.owner),
         (32, model.owner),
@@ -943,7 +945,7 @@ fn resolve_binding(
     let signature =
         read_rtti_type(memory, descriptor, studio.base, studio.size).context("it has no RTTI")?;
     anyhow::ensure!(
-        matches_bound_func_rtti(&signature, member.signature),
+        signature.starts_with(member.signature),
         "its signature changed to {signature}"
     );
     let table = memory.read_u64(descriptor)? as usize;
@@ -1249,33 +1251,6 @@ mod tests {
         disconnect_gamepad_runtimes(std::slice::from_ref(&active_id));
         assert!(matches!(*slot_active.lock_recover(), SessionSlot::Closed));
         assert!(!sessions().lock_recover().contains_key(&active_id));
-    }
-
-    #[test]
-    #[ignore = "set RENIUM_STUDIO_EXES to inspect installed Studio executables"]
-    fn installed_studio_has_every_input_function_and_refusal() -> Result<()> {
-        for path in std::env::var("RENIUM_STUDIO_EXES")?.split(';') {
-            let mapped = ImageView::open(Path::new(path))?;
-            let bytes = mapped.bytes();
-            for member in MEMBERS {
-                let prefix = &member.signature[..member.signature.rfind("$0").context("arity")?];
-                assert!(
-                    memmem::find_iter(bytes, prefix.as_bytes()).any(|start| {
-                        let end = start + memmem::find(&bytes[start..], b"\0").unwrap_or(0);
-                        std::str::from_utf8(&bytes[start..end])
-                            .is_ok_and(|actual| matches_bound_func_rtti(actual, member.signature))
-                    }),
-                    "{path}: VirtualInputManager.{}",
-                    member.name
-                );
-            }
-            assert!(
-                memmem::find(bytes, b"VirtualInput::SendKey: CoreGUI has keyboard focus.")
-                    .is_some(),
-                "{path}: the refusal of keys while CoreGui has keyboard focus"
-            );
-        }
-        Ok(())
     }
 
     #[test]

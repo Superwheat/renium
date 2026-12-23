@@ -12,7 +12,7 @@ Do what was asked and nothing more. See each asked thing work once, then stop: o
 - Behavior: set up the state (money, place, timer, one hit from dying), do it as a player does (`inp`, `go`), read the value it changes. A range, price or cooldown: one value just inside, one just outside. If it must last: the one next moment that could break it (respawn, second round, other tab, rejoin with `--saves copy`).
 - Motion, handling, effects: real client and input, frames (`rs`, `inp`, `re`). Measure what has a number, then hand over: feel and taste are the user's.
 - A second player (`-p 2`) only when they must act or see. A clone of the character can be hit.
-- Lag, leaks: once reading shows the cause, fix it, then count for 15 s what should be gone. `rbx perf heap --server` names what stays in memory.
+- Lag, leaks: once reading shows the cause, fix it, then count for 15 s what should be gone. `rbx perf -p 1 --seconds 5` (or `--server`) names the frame rate and the slowest scripts, `rbx perf heap --server` what stays in memory.
 - Reported again: first do what the user did, with the same input.
 - A Play the user started: read in it, change nothing, leave it running.
 
@@ -28,7 +28,7 @@ Use these instead of working them out or testing them; change them only where th
 
 ## Calling rbx
 
-- `args` for one command, `steps` for several; `place`, `cwd` and `outputMode` once per call. After a failed step the rest still runs, except pushes, saves and publishes, and after a failed edit or push also a Play start.
+- `args` for one command, `steps` for several; `place`, `cwd` and `outputMode` once per call. After a failed step the rest still runs, except pushes, saves and publishes (a failed lookup holds nothing back), and after a failed edit or push also a Play start.
 - Edits, then `play -s` (or `play -r`, `test --push --keep-open`) and the checks as separate calls in the same message: calls for one place run in the order sent, and the last check ends with `play -x`.
 - A failed step: `{"resume":"TOKEN","steps":[["lc","return 1"]]}` runs the corrected one, those skipped and again the file reads after a missing edit. A long reply starts with what failed; `{"more":"TOKEN"}` reads on.
 - Beside `steps` that prove something add `"keep":"shop: buying takes the price"`. After a later change `{"steps":[["ps"],["do","shop"]]}` runs them again and tells only what changed; `RENIUM/map.md` lists the kept ones.

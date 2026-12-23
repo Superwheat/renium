@@ -75,13 +75,16 @@ During Play, what an `l` or `lc` chunk connects or schedules (`:Connect`, `task.
 To sample for longer or keep output, detach a runner: `rbx lc --detach NAME CODE PLAYER` returns as soon as the code first yields and keeps its threads alive (`--lifetime` seconds, default 600); record into the `state` table, act, then read it with `rbx lc --collect NAME PLAYER` (`--stop` removes it).
 The result carries `state`, captured `output`, `done` and the final `results`. A Renium call takes about 30 ms inside the process; the rest of what you measure is your shell.
 
+To time code, take `os.clock` around it in `lc` or `l --server`: a chunk's loop runs as in a game script and yields only after 0.2 s without a yield, which stops runaway loops. The answer then has a `warning` with the frames let through and their milliseconds; time less at once. Each turn of a loop costs about 3 ns more than in a game script.
+Edit runs the same code several times slower, so its times say nothing about the game. For the frame rate and the slowest scripts use `rbx perf -p 1 --seconds 5` ([performance](performance.md)).
+
 For larger programs, pipe code to `rbx l -` or `rbx lc - PLAYER`, or run a file with `rbx l -f FILE` or `rbx lc -f FILE PLAYER` (`-a VALUE` passes it arguments). In PowerShell, single-quote code and double an embedded apostrophe. Windows PowerShell 5.1 also drops double quotes inside an argument; Renium notices and runs nothing. There, put a backslash before each one (`'return game:GetService(\"Players\")'`), write Luau strings as `[[text]]` or pipe the code.
 
 ## Repeat a probe
 
 Steps that check something and will run again belong in a kept check (`RENIUM/playtest.md`). Pass one-off code inline. Keep a reusable helper in the project and run `rbx l --client -p 1 -f tests/menu.luau -a Shop`. File failures include the original source location when mapped. `-t SECONDS` increases the time limit. For a cached long answer, run `rbx l --read-output FILE --offset 12000` or add `--grep TEXT` to filter lines before paging.
 
-After a failed step only what could spread a broken state is held: later pushes, saves and publishes, and after a failed edit or push also a Play start. Reads, `l`, `lc`, input, `play -x`, captures and edits that only touch files still run. Between calls sent together for one place only a failed change holds them; a failed read holds nothing.
+After a failed step only what could spread a broken state is held: later pushes, saves and publishes, and after a failed edit or push also a Play start. Reads, `l`, `lc`, input, `play -x`, captures and edits that only touch files still run. A failed lookup (`sr`, `sg`, `in`, `q`, `status`) holds nothing; a failed `ck` does. Between calls sent together for one place only a failed change holds them, and the held one names it.
 A step whose arguments or Luau cannot run is refused before step 1 and counts as failed; the other steps run by the same rule.
 The answer names the failed and the skipped steps, a long one at its very start. `{"resume":"TOKEN"}` runs the skipped ones, with `steps` the corrected ones too, each in its place: several failed steps take several corrected `steps`. A file read after the missing edit is named too (`step 3 read the files without that edit`), and the resume runs it again. When a Play start was skipped, the resume also repeats the runtime steps after it.
 A long reply comes in pages: `{"more":"TOKEN"}` reads the next one, and the last eight pages can be read again.

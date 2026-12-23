@@ -13,10 +13,9 @@ pub(crate) struct MonitorArgs {
     frame: Option<u32>,
     #[arg(
         long,
-        default_value_t = 10,
-        help = "Maximum scopes/counters in an analysis (1–50)"
+        help = "Entries in each list, 1–50: 10 in an analysis, 5 in heap"
     )]
-    top: usize,
+    top: Option<usize>,
     #[arg(
         long,
         help = "MicroProfiler rolling frame limit (1–256), micro-start only"
@@ -24,22 +23,31 @@ pub(crate) struct MonitorArgs {
     frames: Option<u32>,
     #[arg(
         long,
-        help = "Analyze matching scope names; * wildcard and | alternatives"
+        help = "Analyze scopes whose name holds this; * wildcard and | alternatives"
     )]
     scope: Option<String>,
-    #[arg(long, help = "Analyze matching thread names")]
+    #[arg(long, help = "Analyze threads whose name holds this")]
     thread: Option<String>,
-    #[arg(long, help = "Analyze matching counter paths, e.g. **/Luau/**")]
+    #[arg(
+        long,
+        help = "List counters whose path holds this, e.g. Luau or **/Luau/**"
+    )]
     counter: Option<String>,
-    #[arg(long, help = "Capture ID returned by start")]
+    #[arg(
+        long,
+        help = "Capture to read, stop or export; without it the latest of that runtime"
+    )]
     capture: Option<String>,
-    #[arg(long, help = "Capture duration, 0.1–120 seconds; start defaults to 10")]
+    #[arg(
+        long,
+        help = "Measure for 0.1–120 seconds and answer with frames, slowest scripts and memory; `start` returns at once instead (10 seconds by default)"
+    )]
     seconds: Option<f64>,
     #[arg(long, help = "Read one page of 1000 frames")]
     page: Option<usize>,
-    #[arg(short, long, conflicts_with = "server")]
+    #[arg(short, long, conflicts_with = "server", help = "Measure a play client")]
     player: Option<String>,
-    #[arg(long, help = "Sample the play server; default is Edit mode")]
+    #[arg(long, help = "Measure the play server; default is Edit mode")]
     server: bool,
     #[arg(
         long,
@@ -58,6 +66,8 @@ struct Parameters {
     capture_id: Option<String>,
     seconds: Option<f64>,
     page: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top: Option<usize>,
     player: Option<String>,
     #[serde(default)]
     server: bool,
@@ -70,6 +80,9 @@ struct Parameters {
 /// Studio answers a heap request within HeapProfilerTimeoutSeconds (20 s)
 /// and the plugin gives up at 30 s; the bridge waits a little longer.
 const HEAP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(45);
+/// The plugin gives Studio's script profiler 2 s to report on a capture that
+/// ended and 1 s to read the game's Luau memory.
+const ENDED_CAPTURE_TIMEOUT: Duration = Duration::from_secs(6);
 
 impl Parameters {
     fn validate(&self) -> Result<()> {
@@ -105,20 +118,22 @@ impl Parameters {
             .is_some_and(|s| !s.is_finite() || !(0.1..=120.0).contains(&s))
             || self.seconds.is_some() && self.action != "start"
         {
-            bail!("Only start accepts --seconds (0.1–120)");
+            bail!(
+                "--seconds takes 0.1–120, as `rbx perf --seconds N` (measures and answers) or `rbx perf start --seconds N` (returns at once)"
+            );
         }
         if self.page.is_some_and(|p| !(1..=60).contains(&p))
             || self.page.is_some() && self.action != "read"
         {
             bail!("Only read accepts --page (1–60)");
         }
-        if matches!(self.action.as_str(), "stop" | "read") != self.capture_id.is_some()
-            || self
-                .capture_id
-                .as_ref()
-                .is_some_and(|id| id.is_empty() || id.len() > 128)
-        {
-            bail!("Stop/read require a capture ID; snapshot/start do not accept one");
+        if self.capture_id.as_ref().is_some_and(|id| {
+            id.is_empty() || id.len() > 128 || !matches!(self.action.as_str(), "stop" | "read")
+        }) {
+            bail!("--capture takes the ID that start returned, and goes with read, stop or export");
+        }
+        if self.top.is_some_and(|top| !(1..=50).contains(&top)) {
+            bail!("--top takes 1–50");
         }
         if self.player.is_some() && self.server
             || self
@@ -158,7 +173,7 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
             &super::microprofiler::analyze(
                 path,
                 args.frame,
-                args.top,
+                args.top.unwrap_or(10),
                 [
                     args.scope.as_deref(),
                     args.thread.as_deref(),
@@ -169,17 +184,20 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
             false,
         );
     }
+    let export = args.action == "export";
+    let heap = args.action == "heap";
     if args.file.is_some()
         || args.frame.is_some()
-        || args.top != 10
+        || args.top.is_some() && !heap
         || args.scope.is_some()
         || args.thread.is_some()
         || args.counter.is_some()
     {
-        bail!("FILE, --frame, --top and analysis filters apply only to analyze");
+        bail!(
+            "FILE, --frame, --scope, --thread and --counter go with `rbx perf analyze FILE.gprx`, --top with it or `rbx perf heap`"
+        );
     }
-    let export = args.action == "export";
-    let heap = args.action == "heap";
+    let measured = args.seconds.filter(|_| args.action == "snapshot");
     let saved = heap || matches!(args.action.as_str(), "micro" | "micro-stop");
     if args.out.is_some() && !(export || saved) || export && args.page.is_some() {
         bail!("--out applies to export/micro/heap; export reads every frame");
@@ -197,10 +215,15 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
     };
     let mut parameters = Parameters {
         frames: args.frames,
-        action: if export { "read".into() } else { args.action },
+        action: match measured {
+            Some(_) => "start".into(),
+            None if export => "read".into(),
+            None => args.action,
+        },
         capture_id: args.capture,
         seconds: args.seconds,
         page: if export { Some(1) } else { args.page },
+        top: args.top,
         player: args.player,
         server: args.server,
         target: heap.then(|| if args.server { "server" } else { "client" }.to_string()),
@@ -217,12 +240,19 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
         )
     };
     let mut result = call(&parameters)?;
+    if let Some(seconds) = measured {
+        thread::sleep(Duration::from_secs_f64(seconds));
+        parameters.action = "stop".into();
+        parameters.seconds = None;
+        parameters.capture_id = result["captureId"].as_str().map(str::to_owned);
+        result = call(&parameters)?;
+    }
     if saved {
         return print_json_output(&result, false);
     }
     if let Some(path) = out {
         if result["state"] != "complete" {
-            bail!("Stop the capture before exporting a stable, complete recording");
+            bail!("This capture is still recording; `rbx perf stop` ends it");
         }
         let runtime = result["runtimeId"].clone();
         let capture = result["captureId"].clone();
@@ -348,10 +378,10 @@ pub(crate) fn result(
             target,
             parameters.player.as_deref(),
             Some(&runtime_id),
-            Some(if heap {
-                HEAP_RESPONSE_TIMEOUT
-            } else {
-                Duration::from_secs(3)
+            Some(match parameters.action.as_str() {
+                "heap" => HEAP_RESPONSE_TIMEOUT,
+                "stop" | "read" => ENDED_CAPTURE_TIMEOUT,
+                _ => Duration::from_secs(3),
             }),
         )?;
         ensure_plugin_api_ok(&result)?;
@@ -414,7 +444,7 @@ pub(crate) fn result(
         result["target"] = json!(parameters.target.clone());
     }
     match output_path {
-        Some(path) if heap => super::heap::save_report(&path, &result),
+        Some(path) if heap => super::heap::save_report(&path, &result, parameters.top),
         Some(path) => super::microprofiler::save_capture(&path, &result),
         None => Ok(result),
     }
@@ -453,18 +483,27 @@ mod tests {
     }
 
     #[test]
-    fn a_heap_snapshot_needs_no_file_name() {
+    fn one_command_measures_and_a_heap_snapshot_needs_no_file_name() {
         use clap::Parser;
-        crate::daemon::TEST_DAEMON.set(Some(|_, params| json!({"path":params["outputPath"]})));
-        let saved = |out: &[&str]| {
-            let args = ["rbx", "perf", "heap", "--server"].iter().chain(out);
+        crate::daemon::TEST_DAEMON.set(Some(
+            |_, params| json!({"path":params["outputPath"], "captureId":"one", "asked":params}),
+        ));
+        let run = |words: &[&str]| {
+            let args = ["rbx", "perf"].iter().chain(words);
             let crate::cli::Commands::PerformanceMonitor(args) =
                 crate::cli::Cli::try_parse_from(args).unwrap().command
             else {
                 panic!("expected perf")
             };
-            let result = crate::app::output::capture_json_output(|| command(args));
-            result.unwrap()["path"].as_str().map(PathBuf::from).unwrap()
+            crate::app::output::capture_json_output(|| command(args)).unwrap()
+        };
+        let measured = run(&["-p", "1", "--seconds", "0.1"]);
+        assert_eq!(measured["asked"]["action"], "stop");
+        assert_eq!(measured["asked"]["captureId"], "one");
+        assert_eq!(run(&["heap", "--server", "--top", "2"])["asked"]["top"], 2);
+        let saved = |out: &[&str]| {
+            let result = run(&[&["heap", "--server"], out].concat());
+            result["path"].as_str().map(PathBuf::from).unwrap()
         };
         let here = std::env::current_dir().unwrap();
         let [unnamed, named] = [saved(&[]), saved(&["--out", "heap.json"])];
@@ -483,7 +522,9 @@ mod tests {
             ("read", Some("id"), None, Some(2), None, false, true),
             ("start", None, Some(f64::NAN), None, None, false, false),
             ("start", None, Some(121.), None, None, false, false),
-            ("stop", None, None, None, None, false, false),
+            ("stop", None, None, None, None, false, true),
+            ("start", Some("id"), None, None, None, false, false),
+            ("heap", None, Some(5.), None, None, true, false),
             ("read", Some("id"), None, Some(0), None, false, false),
             ("read", Some("id"), None, None, Some("1"), true, false),
             ("snapshot", None, Some(10.), None, None, false, false),
@@ -495,8 +536,9 @@ mod tests {
                     capture_id: capture.map(str::to_owned),
                     seconds,
                     page,
+                    top: None,
                     player: player.map(str::to_owned),
-                    target: None,
+                    target: (action == "heap").then(|| "server".into()),
                     server,
                     output_path: None,
                 }

@@ -10,6 +10,7 @@
 - **Pictures say what looks wrong.** Captures of a running game, `dev set` and `ui PATH -p 1` name cut-off or overlapping text, controls that are off the screen or too small to tap, stretched images, and parts that float or are sunk into the ground. `rbx sc --look-at Workspace.Map` checks every model in a folder or a whole map.
 - **See what changed.** `rbx cmp studio` says what differs between the open place and your files, `rbx cmp Old.rbxl` what differs from an older version: the changed lines of each script, changed values, and what was moved, added or removed.
 - **One search language everywhere.** `rbx f`, `rbx q`, every `--where` and the Explorer search take queries such as `is:BasePart Size.Y>50 not tag:Keep`, `Text=*Buy*`, quotes, `or` and parentheses, for every property, attribute and tag. A misspelled property, class or enum item is an error with the nearest valid name.
+- **Undo the last command.** `rbx rev --sync latest` takes back the newest command whole, whatever it was: script and instance edits, batches, deletions, moves, renames and copies. What you changed afterwards stays, and `rbx rev --service NAME` undoes the newest change of one service.
 - **Every overwritten script can be brought back.** Each command that overwrites, moves or deletes a script keeps its text first. `rbx rev --list` shows them by time and command, `rbx rev --path FILE` brings one back, and running it again takes that back.
 - `rbx sg --requires MODULE` shows who requires a module, and `--unrequired` lists the modules nobody requires. Renaming, moving or removing a script lists the `require` lines that no longer find it.
 - `rbx cmp` and `rbx q` read model files, and `rbx cmp` takes a Git revision such as `HEAD` or a project folder on either side.
@@ -19,6 +20,8 @@
 - `rbx docs Humanoid.MoveTo` prints Roblox's current documentation for a class, member, enum or datatype, and `rbx docs data stores retry` the matching part of a creator guide.
 - `rbx ui StarterGui.Shop` prints a whole UI with its layout, text and colors. Add `-p 1` for the running client, with sizes in pixels.
 - `rbx go A B C` walks and jumps through several targets in order and says where the character fell, died or got stuck.
+- `rbx perf -p 1 --seconds 5` (or `--server`) answers in one call: frame rate, slowest frames, slowest scripts and memory.
+- `rbx cmp main..feature` compares two Git revisions, `rbx cmp lobby arena` two places of a project, and `rbx cmp MODEL --path SERVICE.PATH` a model file with an instance.
 - `rbx oc place list`, `rbx oc badge list` and `rbx oc badge get` need no API key. Users can be named by username or ID, and `rbx oc restriction logs USER` shows one user's bans.
 - `rbx dev set NAME... --shot` switches the device of a running Play session, with the open screen kept, and captures each one.
 
@@ -33,18 +36,30 @@
 - The agent guide is half as long.
 - Luau runs, waits and walks last as long as their `-t`, up to an hour. A run that times out still prints what it had logged.
 - Values can be written the way Renium prints them: `-p Color=#ff8800`, `Size={.5,0},{.5,0}`, `Material=Grass`, `Font=Montserrat,Bold`, a bare asset ID, or a plain list for gradients. A refused value comes with an example that works.
+- Values also take Luau constructors, such as `Size=UDim2.fromScale(.5,.1)`. `-p @Price=250` sets an attribute beside properties, `-p Position.Y=9` one part of a value, and `Tags=A,B` two tags.
+- `rbx bs` and `rbx mv` take several targets in one call.
+- Unknown classes, fonts, properties and settings are refused with the nearest names.
+- Setting a picture, sound, mesh or animation ID checks it with Roblox first. The ID of a decal becomes that of its image, and one that doesn't exist or is of the wrong type is refused with what it really is.
+- `rbx ai` takes store links, finds the type itself and names the price of an asset you haven't bought. What `rbx ai` and `rbx gm` insert is in the project files at once.
+- `rbx as --type` takes everyday words such as `sound`, `image` and `mesh`, and `rbx as --details` shows prices.
 - Every command that edits instances takes `SERVICE PATH` or `SERVICE.PATH`, also with dots or slashes in names. `rbx mv` and `rbx cp` reach other services, and `rbx tr NAME` and `rbx in NAME` need no service at all.
+- Commands that edit take a script by its file, with or without `src/`, or by a name only one instance has. A script named after its file, such as `Shop.server.luau`, becomes `Shop`.
+- Moving, renaming, copying or deleting a module lists the `require` lines it breaks, `pcall(require, PATH)` included, and says when a name now exists twice.
 - `Prop=value` in a `--where` compares the whole value, and `is:Script` and `-c Script` include the classes that inherit from it. `ClassName=Script` matches that class alone.
 - A batch reads its paths as the place was before it, lists all its mistakes at once and writes nothing when there are any. 3,600 changes take about a second, and `--where` edits have no limit of 500 instances anymore.
 - Setting `Position`, `Orientation` or `CFrame` of a Model or Folder in the files moves its parts together.
 - `rbx sg` shows where a word is used across the whole project, not only the first scripts, and names the remote handler a line is in. It takes `-e TEXT`, file patterns such as `--in '*.server.luau'`, and patterns without `-E`.
 - The outline of a long script lists its remote handlers, big tables and types too, and `rbx sr FILE:NAME` reads any of them.
 - Script files that another tool creates, renames or deletes are picked up at once by every command.
-- Editing files never opens Studio. With the place closed, an edit that asks for a push is kept and the reply says it was not pushed.
+- Editing files never opens Studio or waits for it. With the place closed, an edit that asks for a push is kept and the reply says at once that it was not pushed.
 - `rbx docs undo a change` finds the Renium command for a job, and an unknown command names the one that does it.
 - A Rojo project converted with `rbx init` builds the same instances as Rojo, packages with their own project file included.
 - `-r DIR` means exactly that folder, never a project above it, and file arguments always start from the folder you type the command in.
 - At the root of a project with several places, commands that need one name them, and `rbx cfg --place` changes the settings of that place only.
+- In a project with several places, a path that holds the place, such as `places/lobby/src/Main.luau`, needs no `--place`, and `rbx pn PLACE_ID ALIAS` gives a place its ID.
+- `rbx cfg set` takes `KEY=VALUE` and lists as `A,B`. `rbx cfg set --string` is gone, the type of the setting decides.
+- Builds say in one line each what is missing or left over, such as a changed base, empty references or data files no sync rule covers.
+- `rbx cmp` names one-sided and retyped scripts in one line each, `--class BasePart` includes derived classes, and `--props` knows `Position` and `ClockTime`.
 - Buttons on billboards and signs can be clicked by path. Every click moves the pointer there first, so hover effects play as for a player, and a refused click names what covers or disables the button.
 - `rbx inp` presses what a player would press: the text beside a button finds the button, and a slider drags by its knob. If a window is in the way, the error names the button that closes it.
 - `rbx inp key Slash text "hello" key Return` types into the Roblox chat box, and the reply says when a Roblox menu opened over the game.
@@ -52,6 +67,10 @@
 - Clicking a part, or a player with a ClickDetector, waits until the game sees the pointer there and reports whether the click arrived.
 - In a test with several clients, `--device` and `dev set` reach every client, and a client window that opens too small is enlarged once.
 - A failed step no longer ends an MCP batch. Only what would push, save or publish a broken state waits, and an agent can send just the corrected step. A long reply starts with what failed.
+- Each result of an MCP batch starts with its step number, and a step that is held back names the command that caused it. A failed lookup holds nothing back.
+- A frozen or blocked Studio is named as such, with how long it has been silent and the commands that wait for it or close it. `rbx status` shows which command keeps Studio busy.
+- Code timed in `rbx l` and `rbx lc` is no longer spread over many frames. Loops run up to 0.2 seconds before they yield, and the reply says when they did.
+- `rbx perf heap` groups what repeats and leaves out Renium's own scripts. `rbx perf read`, `stop` and `export` need no capture ID.
 - The MCP tool takes numbers, a whole command line as one string and objects as `stdin`, and answers unclear input with the step and the form that works.
 - `rbx oc` lists all take `-l`, `--all`, `--pages` and `--cursor` and say when they are cut. Options an operation has no use for are refused, words such as `ban`, `bans`, `datastore`, `gamepass` and `players` lead to the right command, and no read opens Studio.
 - `rbx oc server list` covers the servers of every version in one request, and `rbx oc server find` finds servers that have ended.
@@ -71,17 +90,22 @@
 - `rbx rev --path FILE` puts a single script back as it was before a sync. It used to print it only.
 - Pulling and pushing a big place no longer takes gigabytes of memory. A place of 200,000 instances with changes on both sides needed 9 GB and a minute.
 - Studio never takes the focus while it opens in the background, and neither do the windows of players added to a running test.
-- Script edits from several sessions at the same time are all kept.
+- Edits from several sessions at the same time are all kept.
 - `rbx pi` over an existing project stops and lists the files changed since the last import or sync instead of overwriting them.
+- Building onto the place you imported keeps its other services and settings, however often you build.
+- `rbx build` includes scripts made by custom sync rules again, and a missing link source no longer stops builds and edits of other files.
 - A wrong path no longer changes a similar instance, and a misspelled service no longer gets a store file.
 - Scripts that share a name are told apart instead of the first one being edited, and a read-only link copy is no longer edited in place of its source.
 - Script text piped in from Windows PowerShell keeps its accents and emoji, and line endings of unchanged lines stay as they were.
 - Renaming or moving a folder takes every file in it along.
 - `rbx wally` no longer replaces folders it did not install.
 - `BrickColor` now sets the color of a part in the files, and attributes keep their type.
+- Setting `Scale` of a Model in the files is refused with the line that resizes everything in it. It used to change only a number.
+- Setting the template of a Shirt or Pants no longer leaves the old one under its other name, which made later compares and builds fail.
 - Comparing a place with the project it was built from no longer lists differences that aren't there.
 - A `place` or `--place` that doesn't exist is refused instead of falling back to the project's own place.
 - A push that waits for approval no longer reports success.
+- `rbx ro` and `rbx so` no longer report a frozen Studio as connected, and a command cut off by a stopped daemon says that its work may be half done.
 - A push no longer fails when the files hold no StarterCharacterScripts, Terrain or chat configuration.
 - On a Mac with Studio 0.751, Live Sync sees terrain edits again.
 - `rbx inp dismiss` closes the Roblox menu. It used to hide it only, so the menu kept the keyboard.

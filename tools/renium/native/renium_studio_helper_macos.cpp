@@ -32,6 +32,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -47,6 +48,7 @@
 #include "renium_tagged_callback.h"
 
 extern "C" bool ReniumArmLaunchGuard();
+extern "C" bool ReniumLaunchGuardInstalled();
 void ReniumStudioWindow(const std::string&, std::vector<unsigned char>&);
 void ReniumStudioAction(const std::string&, std::vector<unsigned char>&);
 void ReniumStudioUiTask(void*, void (*)(void*));
@@ -114,7 +116,7 @@ struct DataModelScanStats
 };
 
 static constexpr std::uint32_t Magic = 0x4d4e4552;
-static constexpr std::uint32_t Version = 21;
+static constexpr std::uint32_t Version = 22;
 // Typed deadline verdict; keep in sync with serializer/macos_deadline.rs.
 static constexpr std::uint32_t PropertyDeadlineStatus = 21;
 // Command 3 does not use factoryRva as a function address. Its top bit opts in
@@ -122,7 +124,6 @@ static constexpr std::uint32_t PropertyDeadlineStatus = 21;
 static constexpr std::uint64_t PropertyPhaseTimingFlag = std::uint64_t{1} << 63;
 static constexpr std::size_t DataModelInstanceOffsetMin = 0x100;
 static constexpr std::size_t DataModelInstanceOffsetMax = 0x400;
-static constexpr std::size_t InstanceClassDescriptorOffset = 0x18;
 static constexpr std::size_t InstanceChildrenOffsetMin = 0x40;
 static constexpr std::size_t InstanceChildrenOffsetMax = 0xc0;
 static constexpr std::size_t InstanceNameOffsetMin = 0x20;
@@ -286,16 +287,35 @@ static bool ReadLibcppName(std::uintptr_t address, std::string& value)
     return ReadLibcppString(address + 8, value) && !value.empty();
 }
 
+static bool ReadClassName(std::uintptr_t instance, std::size_t offset, std::string& value)
+{
+    std::uintptr_t descriptor = 0, name = 0;
+    return ReadValue(instance + offset, descriptor) && descriptor >= 0x10000 &&
+        ReadValue(descriptor + 8, name) && name >= 0x10000 && ReadLibcppName(name, value);
+}
+
+// Where every instance holds its class. A DataModel shows it, whose class is known.
+static std::atomic<std::size_t> InstanceClassOffset{0};
+
+static void FindInstanceClassOffset(std::uintptr_t dataModel)
+{
+    std::size_t found = 0;
+    for (std::size_t offset = 0x10; offset <= 0x80; offset += sizeof(void*))
+    {
+        std::string name;
+        if (!ReadClassName(dataModel, offset, name) || name != "DataModel")
+            continue;
+        if (found)
+            return;
+        found = offset;
+    }
+    InstanceClassOffset.store(found, std::memory_order_relaxed);
+}
+
 static bool ReadInstanceClass(std::uintptr_t instance, std::string& value)
 {
-    std::uintptr_t descriptor = 0;
-    if (!ReadValue(instance + InstanceClassDescriptorOffset, descriptor) || !descriptor)
-        return false;
-    std::uintptr_t name = 0;
-    if (ReadValue(descriptor + 8, name) && name &&
-        ReadLibcppName(name, value) && !value.empty())
-        return true;
-    return ReadLibcppName(descriptor + 8, value) && !value.empty();
+    const auto offset = InstanceClassOffset.load(std::memory_order_relaxed);
+    return offset && ReadClassName(instance, offset, value);
 }
 
 static std::vector<std::string> ExpectedDataModelNames(const std::string& title)
@@ -534,6 +554,8 @@ static bool FindDataModelInstanceOffset(
         if (!IsRttiType(instance, "N3RBX9DataModelE"))
             continue;
         ++stats.instanceRtti;
+        if (!InstanceClassOffset.load(std::memory_order_relaxed))
+            FindInstanceClassOffset(instance);
         if (!FindChildrenOffset(instance, childrenOffset, rootMask, rootCount, stats))
             continue;
         instanceOffset = current;
@@ -894,52 +916,11 @@ static bool CompleteObject(std::uintptr_t object, const char* type)
         ReadValue(table - 16, top) && top == 0 && IsRttiType(object, type);
 }
 
-static bool ImageCode(const mach_header_64* header, std::uintptr_t address, std::vector<std::uint32_t>& code)
-{
-    Dl_info info{};
-    if (!LikelyCodePointer(address) || !dladdr(reinterpret_cast<void*>(address), &info) || info.dli_fbase != header)
-        return false;
-    bool executable = false;
-    auto command = reinterpret_cast<const unsigned char*>(header) + sizeof(*header);
-    for (std::uint32_t i = 0; i < header->ncmds; ++i) {
-        const auto load = reinterpret_cast<const load_command*>(command);
-        if (load->cmdsize < sizeof(load_command)) return false;
-        if (load->cmd == LC_SEGMENT_64) {
-            const auto segment = reinterpret_cast<const segment_command_64*>(load);
-            if (std::strcmp(segment->segname, "__TEXT") == 0 && (segment->initprot & VM_PROT_EXECUTE)) {
-                const auto sections = reinterpret_cast<const section_64*>(segment + 1);
-                for (std::uint32_t n = 0; n < segment->nsects; ++n) {
-                    const auto& section = sections[n];
-                    const auto start = reinterpret_cast<std::uintptr_t>(header) + section.addr - segment->vmaddr;
-                    if ((section.flags & S_ATTR_PURE_INSTRUCTIONS) && section.size >= 512 &&
-                        address >= start && address - start <= section.size - 512) executable = true;
-                }
-            }
-        }
-        command += load->cmdsize;
-    }
-    if (!executable) return false;
-    // All analyzed methods are leaf/forwarding methods. The decoder terminates
-    // at RET and rejects paths outside this bounded window before any call.
-    code.resize(128);
-    return ReadMemory(address, code.data(), code.size() * sizeof(code[0]));
-}
-
 static bool ResolveDataModelTaskContext(
-    void* model, const DataModelLayout& layout, const mach_header_64* header, std::uintptr_t submit,
+    void* model, const DataModelLayout& layout, const renium_task_context::Queue& queue,
     void*& context, std::string& error)
 {
     error = "macOS DataModel queue context has no verified structural locator; use the plugin path";
-    std::vector<std::uint32_t> code;
-    if (!ImageCode(header, submit, code)) return false;
-    // The host locates this EngineContext submitter at a Mach-O function start.
-    // Decode its receiver field and virtual slot; neither is an object offset
-    // guessed from a nearby allocation or a particular Studio release.
-    if ((code[19] & 0xffc003ff) != 0xf94002a0 || code[23] != 0xf9400008 ||
-        (code[24] & 0xffc003ff) != 0xf9400108 || code[25] != 0xaa1403e1 ||
-        code[26] != 0xaa1303e2 || code[27] != 0xd63f0100) return false;
-    const auto managerOffset = ((code[19] >> 10) & 4095) * 8;
-    const auto dispatchSlot = ((code[24] >> 10) & 4095) * 8;
     const auto outer = reinterpret_cast<std::uintptr_t>(model);
     const auto instance = outer + layout.instanceOffset;
     std::uintptr_t owner = 0, instanceTable = 0, outerTable = 0, instanceType = 0, outerType = 0;
@@ -951,10 +932,8 @@ static bool ResolveDataModelTaskContext(
     // The already-validated children member bounds a readable Instance prefix.
     // A candidate must be a complete EngineContext, whose actual queue method
     // dereferences this exact DataModel and its same shared owner.
-    const auto found = renium_task_context::ContextForModel(instance, outer, owner, layout.childrenOffset,
-        managerOffset, dispatchSlot,
-        [](std::uintptr_t at, std::uintptr_t& value) { return ReadValue(at, value); }, CompleteObject,
-        [header](std::uintptr_t at, std::vector<std::uint32_t>& words) { return ImageCode(header, at, words); });
+    const auto found = renium_task_context::ContextForModel(instance, outer, owner, layout.childrenOffset, queue,
+        [](std::uintptr_t at, std::uintptr_t& value) { return ReadValue(at, value); }, CompleteObject);
     if (!found) return false;
     context = reinterpret_cast<void*>(*found);
     error.clear();
@@ -973,13 +952,6 @@ static const mach_header_64* MainStudioImage(std::intptr_t& slide)
         }
     }
     return nullptr;
-}
-
-static Response PackageAction(const Request&, const std::string&, const std::string&)
-{
-    Response response{Magic, 10, 0, 0, {}};
-    SetError(response, "Native macOS package actions have no verified structural bindings; use the plugin package path");
-    return response;
 }
 
 static void ReleaseQString(StudioQString& value)
@@ -1212,6 +1184,7 @@ struct PropertyCallTask
     // their task references. A timed-out client must not reopen queue capacity.
     std::shared_ptr<PropertyPermit> permit;
     std::shared_ptr<PropertyTiming> timing;
+    renium_task_context::Queue queue{};
     PropertyCallParams params{};
     std::string extraInput;
     std::shared_ptr<renium_functions::Completion> function;
@@ -1288,20 +1261,19 @@ static void CapturePropertyIdentities(const std::shared_ptr<PropertyCallTask>& t
     const bool detailed = timing && timing->detailed;
     if (timing) timing->captureBegin = timing->now();
     const auto& p = task->params;
-    std::uint64_t fields[8]{};
+    std::uint64_t fields[6]{};
     if (p.inputSize < sizeof(fields))
         throw std::runtime_error("Native identity request is truncated");
     std::memcpy(fields, p.input, sizeof(fields));
-    const auto descriptor = fields[0], table = fields[1], slot = fields[2], invoker = fields[3];
-    const auto memberOffset = fields[4], function = fields[5], childrenOffset = fields[6], count = fields[7];
+    const auto descriptor = fields[0], table = fields[1], memberOffset = fields[2], function = fields[3];
+    const auto childrenOffset = fields[4], count = fields[5];
     const auto equal = [](std::uintptr_t at, std::uintptr_t expected) {
         std::uintptr_t value = 0;
         return ReadValue(at, value) && value == expected;
     };
     if (count < 1 || count > 64 || p.inputSize != sizeof(fields) + count * sizeof(SharedInstance) ||
-        slot >= 32 || slot % 8 || memberOffset < 64 || memberOffset >= 256 ||
-        childrenOffset > 2048 || childrenOffset % 8 ||
-        !equal(descriptor, table) || !equal(table + slot, invoker) ||
+        memberOffset < 8 || memberOffset > 4096 || memberOffset % 8 ||
+        childrenOffset > 2048 || childrenOffset % 8 || !equal(descriptor, table) ||
         !equal(descriptor + memberOffset, function) || !equal(descriptor + memberOffset + 8, 0))
         throw std::runtime_error("Native identity binding changed");
     struct Entry { SharedInstance value; std::uintptr_t parent; };
@@ -1537,15 +1509,18 @@ static void SubmitPropertyCall(void* context, std::uintptr_t submit, const std::
     });
 }
 
-static bool RunPropertyCall(const std::string& payload, const std::string& title,
+static bool RunPropertyCall(std::string_view payload, const std::string& title,
     const mach_header_64* header, std::intptr_t slide, std::uintptr_t submit,
     std::vector<unsigned char>& output, std::string& error, bool prepareOnly,
     const std::shared_ptr<PropertyPermit>& permit,
     const std::shared_ptr<PropertyTiming>& timing)
 {
+    auto task = std::make_shared<PropertyCallTask>();
+    const auto queue = payload.substr(0, sizeof(task->queue));
+    payload.remove_prefix(queue.size());
     if (prepareOnly ? payload.size() != 20 : payload.size() < sizeof(PropertyCallParams) || payload.size() > sizeof(PropertyCallParams) + 128 * 1024 * 1024)
         throw std::runtime_error("Invalid protected-property request size");
-    auto task = std::make_shared<PropertyCallTask>();
+    std::memcpy(&task->queue, queue.data(), queue.size());
     task->permit = permit;
     task->timing = timing;
     task->prepareOnly = prepareOnly;
@@ -1599,7 +1574,7 @@ static bool RunPropertyCall(const std::string& payload, const std::string& title
             void* context = nullptr;
             std::string problem;
             const DataModelLayout layout{static_cast<std::size_t>(cached->instance - cached->model), cached->childrenOffset};
-            if (!ResolveDataModelTaskContext(reinterpret_cast<void*>(cached->model), layout, header, submit, context, problem) ||
+            if (!ResolveDataModelTaskContext(reinterpret_cast<void*>(cached->model), layout, task->queue, context, problem) ||
                 context != cached->context) throw std::runtime_error(problem.empty() ? "DataModel queue context changed" : problem);
             SubmitPropertyCall(context, submit, task);
         }
@@ -1635,7 +1610,7 @@ static bool RunPropertyCall(const std::string& payload, const std::string& title
             if (!FindDataModel(state->header, state->slide, state->title, model, layout, problem, current->timing.get(), params.model) ||
                 reinterpret_cast<std::uintptr_t>(model) != params.model ||
                 params.ancestors[params.ancestorCount - 1] != params.model + layout.instanceOffset ||
-                !ResolveDataModelTaskContext(model, layout, state->header, state->submit, context, problem) ||
+                !ResolveDataModelTaskContext(model, layout, current->queue, context, problem) ||
                 !ReadValue(params.model + layout.instanceOffset + 16, owner))
                 throw std::runtime_error(problem.empty() ? "Protected property DataModel was replaced" : problem);
             state->modelOwner = RetainModelOwner(reinterpret_cast<void*>(owner), current->permit);
@@ -1723,7 +1698,7 @@ static Response PropertyTransport(
         const std::uint64_t context[] = {
             reinterpret_cast<std::uintptr_t>(header), instance, owner,
             layout.childrenOffset, CachedInstanceNameOffset.load(std::memory_order_relaxed),
-            InstanceClassDescriptorOffset, 8, reinterpret_cast<std::uintptr_t>(model)};
+            InstanceClassOffset.load(std::memory_order_relaxed), 8, reinterpret_cast<std::uintptr_t>(model)};
         output.resize(sizeof(context));
         std::memcpy(output.data(), context, sizeof(context));
     }
@@ -1742,7 +1717,7 @@ static Response PropertyTransport(
             const std::uint64_t context[] = {
                 reinterpret_cast<std::uintptr_t>(header), instance, owner,
                 candidate.childrenOffset, CachedInstanceNameOffset.load(std::memory_order_relaxed),
-                InstanceClassDescriptorOffset, 8, model};
+                InstanceClassOffset.load(std::memory_order_relaxed), 8, model};
             const auto bytes = reinterpret_cast<const unsigned char*>(context);
             output.insert(output.end(), bytes, bytes + sizeof(context));
         }
@@ -1856,9 +1831,7 @@ static void RespondToClient(int client, const Request& request, const std::strin
         if (request.command == 3)
             response = PropertyTransport(request, path, title, propertyOutput, permit, timing);
         else
-            response = request.command == 1
-                ? Serialize(request, path, title)
-                : PackageAction(request, path, title);
+            response = Serialize(request, path, title);
     }
     catch (const PropertyDeadlineExceeded& exception)
     {
@@ -2068,10 +2041,9 @@ static bool HandleClient(int client)
     Request request{};
     Response response{Magic, 7, 0, 0, {}};
     if (!ReadExact(client, &request, sizeof(request)) || request.magic != Magic ||
-        (request.command != 1 && request.command != 2 && request.command != 3 &&
-            request.command != 4 && request.command != 5 && request.command != 6 && request.command != 7) ||
+        request.command < 1 || request.command == 2 || request.command > 7 ||
         (request.command < 4 && request.pathLength == 0) ||
-        request.pathLength >= (request.command == 3 ? 128u * 1024 * 1024 + 66216u : PATH_MAX) || request.titleLength >= PATH_MAX)
+        request.pathLength >= (request.command == 3 ? 128u * 1024 * 1024 + sizeof(PropertyCallParams) + sizeof(renium_task_context::Queue) : PATH_MAX) || request.titleLength >= PATH_MAX)
     {
         SetError(response, "invalid serializer request");
         WriteExact(client, &response, sizeof(response));
@@ -2079,7 +2051,8 @@ static bool HandleClient(int client)
     }
     // Existing operation layouts are unchanged. Older clients can keep using
     // unrelated open places; playtest operations require the current generation.
-    if (request.version != Version && !(request.version == 12 && !(request.command == 3 && request.reserved >= 7)))
+    const bool current = request.command == 3 && (request.reserved == 2 || request.reserved == 4 || request.reserved >= 7);
+    if (request.version != Version && (request.version != 12 || current))
     {
         SetError(response, "incompatible native helper protocol; restart Studio with the matching Renium build");
         WriteExact(client, &response, sizeof(response));
@@ -2102,9 +2075,9 @@ static bool HandleClient(int client)
     {
         // No Studio engine calls or global application changes: arm this
         // process's AppKit guard before it starts its own test processes.
-        if (request.pathLength != 0 || request.titleLength != 0 || request.reserved != 0)
+        if (request.pathLength != 0 || request.titleLength != 0 || request.reserved > 1)
             SetError(response, "invalid background launch request");
-        else if (ReniumArmLaunchGuard())
+        else if (request.reserved == 1 ? ReniumLaunchGuardInstalled() : ReniumArmLaunchGuard())
             response.status = 0;
         else
             SetError(response, "could not arm background launch");

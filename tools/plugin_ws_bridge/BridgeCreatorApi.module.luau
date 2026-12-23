@@ -68,10 +68,20 @@ local function resolvePath(path: any): Instance
 end
 
 local function instanceResult(instance: Instance): { [string]: any }
+	local path = instance:GetFullName()
+	local ordinal, count = 0, 0
+	for _, sibling in (instance.Parent :: Instance):GetChildren() do
+		if sibling.Name == instance.Name then
+			count += 1
+			if sibling == instance then
+				ordinal = count
+			end
+		end
+	end
 	return {
 		name = instance.Name,
 		className = instance.ClassName,
-		path = instance:GetFullName(),
+		path = if count > 1 then `{path}[{ordinal}]` else path,
 	}
 end
 
@@ -199,19 +209,8 @@ function BridgeCreatorApi.create(runtimeContext)
 		local name = tostring(params.assetName or params.name or ("Asset" .. assetId))
 		local loadedInstance = nil
 		local ok, result = pcall(function()
-			if assetType == "" then
-				local info = game:GetService("MarketplaceService"):GetProductInfoAsync(assetId, Enum.InfoType.Asset)
-				assertRequestLeaseActive()
-				local typeId = tonumber(info.AssetTypeId)
-				for _, item in ipairs(Enum.AssetType:GetEnumItems()) do
-					if item.Value == typeId then
-						assetType = item.Name
-						break
-					end
-				end
-			end
 			local instance
-			if assetType == "Image" or assetType == "Decal" then
+			if assetType == "Image" then
 				instance = Instance.new("Decal")
 				instance.Texture = "rbxassetid://" .. assetId
 			elseif assetType == "Audio" then

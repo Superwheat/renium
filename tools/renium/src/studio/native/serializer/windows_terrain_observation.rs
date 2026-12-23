@@ -1,6 +1,8 @@
 //! Resolve the Terrain listener interface and Instance property notification ABI.
 use super::*;
 
+static LISTENERS: PerBuild<x64::terrain::ListenerTrace> = PerBuild::new();
+
 pub(crate) fn observe_terrain(
     pid: u32,
     title: &str,
@@ -79,27 +81,20 @@ pub(crate) fn observe_terrain(
 
 fn binding(property: &NativeProperty, pid: u32) -> Result<Vec<u8>> {
     let modules = modules(pid)?;
-    let studio = modules
-        .iter()
-        .find(|m| m.name.eq_ignore_ascii_case("RobloxStudioBeta.exe"))
-        .context("Missing Studio")?;
-    let layout = package_layout(&studio.path)?;
-    let memory = &property.memory;
+    let studio = studio_module(&modules)?;
     let instance = read_u64(&property.parameters, 16)? as usize;
-    binding_for_instance(memory, studio, &layout, instance)
+    binding_for_instance(&property.memory, studio, instance)
 }
 
 pub(super) fn probe_binding(
     memory: &ProcessMemory,
     studio: &ModuleEntry,
-    layout: &PackageLayout,
     model: &ActiveDataModel,
 ) -> Result<Vec<u8>> {
     let terrain = resolve_path(memory, model, &["Workspace".into(), "Terrain".into()], &[])?;
     binding_for_instance(
         memory,
         studio,
-        layout,
         terrain.last().context("Missing Terrain")?.instance,
     )
 }
@@ -107,138 +102,42 @@ pub(super) fn probe_binding(
 fn binding_for_instance(
     memory: &ProcessMemory,
     studio: &ModuleEntry,
-    layout: &PackageLayout,
     instance: usize,
 ) -> Result<Vec<u8>> {
-    let primary = memory.read_u64(instance)? as usize;
-    let locator = memory.read_u64(primary - 8)? as usize;
-    anyhow::ensure!(memory.read_u32(locator)? == 1, "Unsupported Terrain RTTI");
-    let hierarchy = studio.base + memory.read_u32(locator + 16)? as usize;
-    let count = memory.read_u32(hierarchy + 8)? as usize;
-    anyhow::ensure!(count < 100, "Unexpected Terrain inheritance count");
-    let array = studio.base + memory.read_u32(hierarchy + 12)? as usize;
-    let mut offsets = Vec::new();
-    for i in 0..count {
-        let descriptor = studio.base + memory.read_u32(array + i * 4)? as usize;
-        let name = read_c_string(
-            memory,
-            studio.base + memory.read_u32(descriptor)? as usize + 16,
-            4096,
+    let listener = LISTENERS.get(&studio.path, x64::terrain::listener)?;
+    anyhow::ensure!(
+        memory.read_u64(instance)? as usize == studio.base + listener.terrain,
+        "Studio's Terrain is of another type"
+    );
+    let table = studio.base + listener.table;
+    let live = memory.read_u64(instance + listener.offset)? as usize;
+    // A helper observes Terrain by pointing the listener at a private copy of
+    // its table. A later helper generation must not hook that copy in turn:
+    // every generation hooks the engine's own, so older copies simply fall out
+    // of use. The copy keeps the type and every function no helper took over.
+    let own = |address: usize| (studio.base..studio.base + studio.size).contains(&address);
+    let copy = live != table;
+    anyhow::ensure!(
+        !copy || !own(live) && memory.read_u64(live - 8)? == memory.read_u64(table - 8)?,
+        "Studio's Terrain listener is of another type"
+    );
+    for (slot, method) in listener.methods.iter().enumerate() {
+        let original = studio.base + method;
+        let current = memory.read_u64(live + slot * 8)? as usize;
+        anyhow::ensure!(
+            memory.read_u64(table + slot * 8)? as usize == original
+                && (current == original || copy && !own(current)),
+            "Studio's Terrain listener table changed"
         );
-        if name.as_deref() == Some(".?AVGridListener@Voxel2@RBX@@")
-            && memory.read_u32(descriptor + 12)? == u32::MAX
-        {
-            offsets.push(memory.read_u32(descriptor + 8)? as usize);
-        }
     }
-    anyhow::ensure!(
-        offsets.len() == 1,
-        "Terrain listener base is missing or ambiguous"
-    );
-    let offset = offsets[0];
-    let table = original_listener_table(
-        memory,
-        studio,
-        layout,
-        memory.read_u64(instance + offset)? as usize,
-    )?;
-    let secondary = memory.read_u64(table - 8)? as usize;
-    anyhow::ensure!(
-        memory.read_u32(secondary + 4)? as usize == offset
-            && memory.read_u32(secondary + 12)? == memory.read_u32(locator + 12)?,
-        "Terrain listener complete-object identity changed"
-    );
-    let mut count = 0;
-    let mut slots = Vec::new();
-    for slot in (0..128).step_by(8) {
-        let target = memory.read_u64(table + slot)? as usize;
-        let Ok(code) = verified_code(memory, studio, layout, target, 256) else {
-            break;
-        };
-        count += 1;
-        let i = Decoder::with_ip(64, &code, target as u64, DecoderOptions::NONE)
-            .into_iter()
-            .take(2)
-            .collect::<Vec<_>>();
-        if i.len() == 2
-            && i[0].mnemonic() == Mnemonic::Test
-            && i[0].op0_register() == Register::R8D
-            && i[0].op1_register() == Register::R8D
-            && i[1].mnemonic() == Mnemonic::Jne
-        {
-            slots.push(slot);
-        }
-    }
-    anyhow::ensure!(
-        count < 16 && slots.len() == 1,
-        "Terrain change callback is missing or ambiguous"
-    );
-    Ok([table, offset, count, slots[0]]
-        .into_iter()
-        .flat_map(|v| (v as u64).to_le_bytes())
-        .collect())
-}
-
-// A helper observes Terrain by pointing the listener at a private copy of its
-// vtable. A later helper generation must not hook that copy in turn: it finds
-// the engine's own table through the RTTI locator the copy preserved, so every
-// generation hooks the same original and older copies simply fall out of use.
-fn original_listener_table(
-    memory: &ProcessMemory,
-    studio: &ModuleEntry,
-    layout: &PackageLayout,
-    table: usize,
-) -> Result<usize> {
-    let image = studio.base..studio.base + studio.size;
-    if image.contains(&table) {
-        return Ok(table);
-    }
-    let text = studio.base + layout.text.virtual_address
-        ..studio.base + layout.text.virtual_address + layout.text.virtual_size;
-    let locator = memory.read_u64(table - 8)? as usize;
-    let rdata = layout
-        .rdata
-        .context("Studio executable has no .rdata section")?;
-    let start = studio.base + rdata.virtual_address;
-    let bytes = memory.read_vec(start, rdata.virtual_size)?;
-    let mut candidates = Vec::new();
-    for position in (0..bytes.len().saturating_sub(8)).step_by(8) {
-        if read_u64(&bytes, position)? as usize != locator {
-            continue;
-        }
-        let candidate = start + position + 8;
-        // The engine table is the run of code entries after the locator; the
-        // copy must agree on each of them except where a helper hooked one.
-        let mut entries = 0;
-        while entries < 16 {
-            let Ok(original) = memory.read_u64(candidate + entries * 8) else {
-                break;
-            };
-            if !text.contains(&(original as usize)) {
-                break;
-            }
-            entries += 1;
-        }
-        if !(2..16).contains(&entries) {
-            continue;
-        }
-        let consistent = (0..entries).all(|index| {
-            let (Ok(original), Ok(copy)) = (
-                memory.read_u64(candidate + index * 8),
-                memory.read_u64(table + index * 8),
-            ) else {
-                return false;
-            };
-            original == copy || !image.contains(&(copy as usize))
-        });
-        if consistent {
-            candidates.push(candidate);
-        }
-    }
-    anyhow::ensure!(
-        candidates.len() == 1,
-        "Terrain listener original table is missing or ambiguous ({} candidates)",
-        candidates.len()
-    );
-    Ok(candidates[0])
+    verify_functions(memory, studio, &[listener.methods[listener.callback]])?;
+    Ok([
+        table,
+        listener.offset,
+        listener.methods.len(),
+        listener.callback * 8,
+    ]
+    .into_iter()
+    .flat_map(|value| (value as u64).to_le_bytes())
+    .collect())
 }

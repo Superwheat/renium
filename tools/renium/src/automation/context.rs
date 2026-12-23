@@ -275,8 +275,7 @@ fn studio_candidates(
                 if let Some(title) = titles.get(&pid) {
                     return Ok(Some(String::clone(title)));
                 }
-                let title = studio_window_title_with_retries(pid)
-                    .with_context(|| format!("Could not read Studio {pid}'s window name"));
+                let title = studio_window_title_with_retries(pid, || bridge.check_answers(runtime));
                 // The process can exit during the accessibility query too.
                 if title.is_err() && !crate::daemon::is_process_alive(pid) {
                     return Ok(None);
@@ -294,23 +293,26 @@ fn studio_candidates(
 
 /// A Studio busy with a heavy batch can refuse an accessibility query for a
 /// moment; one such refusal must not fail the selection of another place, so
-/// the read is retried briefly before it counts as unavailable.
+/// the read is retried briefly before it counts as unavailable. One that does
+/// not answer its plugin's channel either hangs, and that is what is told.
 #[cfg(any(windows, target_os = "macos"))]
-fn studio_window_title_with_retries(pid: u32) -> Result<String> {
-    let mut last = None;
-    for attempt in 0..4u32 {
-        if attempt > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(150 * u64::from(attempt)));
-        }
-        match crate::studio::input::studio_window_title(pid) {
+fn studio_window_title_with_retries(
+    pid: u32,
+    check_answers: impl Fn() -> Result<()>,
+) -> Result<String> {
+    let mut attempt = 0;
+    loop {
+        let error = match crate::studio::input::studio_window_title(pid) {
             Ok(title) => return Ok(title),
-            Err(error) => last = Some(error),
+            Err(error) => error,
+        };
+        attempt += 1;
+        if attempt == 4 || !crate::daemon::is_process_alive(pid) {
+            return Err(error.context(format!("Could not read Studio {pid}'s window name")));
         }
-        if !crate::daemon::is_process_alive(pid) {
-            break;
-        }
+        check_answers()?;
+        std::thread::sleep(std::time::Duration::from_millis(150 * attempt));
     }
-    Err(last.unwrap_or_else(|| anyhow::anyhow!("Studio exposed no window name")))
 }
 
 #[cfg(any(windows, target_os = "macos", test))]
@@ -347,6 +349,9 @@ fn studio_candidates_with_current_titles(
             .is_some_and(|id| current.contains(id))
     });
     if let Some((_, error)) = failures.into_iter().find(|(id, _)| current.contains(id)) {
+        if crate::studio::bridge::is_response_timeout(&error) {
+            return Err(Failure::new("timeout", error.to_string(), true, "studios"));
+        }
         return Err(Failure::new(
             "studio_name_unavailable",
             format!(

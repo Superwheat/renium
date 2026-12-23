@@ -46,12 +46,14 @@ pub(crate) fn wait_for_launched_studio(
     let deadline = started + Duration::from_secs_f64(wait);
     let mut delay = Duration::from_millis(250);
     let mut empty_probes = 0;
+    let answers = (result["alreadyOpen"] == true).then_some(pid);
     loop {
-        let clients = daemon_control_request(op::STUDIOS, root, json!({}), false)?
-            .get("clients")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let clients =
+            daemon_control_request(op::STUDIOS, root, json!({ "answers": answers }), false)?
+                .get("clients")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
         if clients.iter().any(|client| {
             client["pid"].as_u64() == Some(u64::from(pid)) && client["role"] == "edit"
         }) {
@@ -324,7 +326,6 @@ pub(super) fn run_daemon(
 }
 
 pub(crate) fn studio_status(args: StudioStatusArgs, project: Option<&Path>) -> Result<()> {
-    let started = Instant::now();
     let deadline = STATUS_DEADLINE.max(client::status_response_limit(args.bridge.wait_seconds));
     let project = project.map(Path::to_path_buf);
     let (sender, receiver) = mpsc::channel();
@@ -332,11 +333,8 @@ pub(crate) fn studio_status(args: StudioStatusArgs, project: Option<&Path>) -> R
         let _ = sender.send(studio_status_result(&args, project.as_deref()));
     });
     let mut result = match receiver.recv_timeout(deadline) {
-        Ok(Err(error)) if client::is_response_timeout(&error) => {
-            Err(client::daemon_busy_error("rbx status", started.elapsed()))
-        }
         Ok(result) => result,
-        Err(RecvTimeoutError::Timeout) => Err(client::daemon_busy_error("rbx status", deadline)),
+        Err(RecvTimeoutError::Timeout) => Err(client::daemon_busy_error(deadline)),
         Err(RecvTimeoutError::Disconnected) => Err(anyhow!("rbx status stopped without a result")),
     }?;
     if app::output::compact_text_output() {

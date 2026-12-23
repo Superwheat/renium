@@ -60,6 +60,7 @@ do
 	local instrumented, guardLocal, count = Watchdog.instrumentLuau(src, "__wd")
 	assert(count == 3, `expected exactly 3 loop injections, got {count}`)
 	assert(guardLocal == "__rwd_g", `unexpected guard local {tostring(guardLocal)}`)
+	assert(not string.find(Watchdog.instrumentLuau("for i = 1, 5 do signal:Connect(f) end", "__wd"), "_track", 1, true))
 	assert(countLines(instrumented) == countLines(src), "instrumentation must preserve exact line count")
 
 	local checks = 0
@@ -68,6 +69,7 @@ do
 		environment = {
 			__wd = function()
 				checks += 1
+				return 1
 			end,
 		},
 	})
@@ -84,20 +86,39 @@ do
 	assert(count == 1 and guardLocal == "__rwd_g1", `expected collision-safe local, got {tostring(guardLocal)}`)
 	local fn = luau.load(instrumented, {
 		chunkName = "CollisionTest",
-		environment = { __wd = function() end },
+		environment = { __wd = function() return 1 end },
 	})
 	assert(fn() == 13, "user variable named __rwd_g must not collide")
 end
 
 -- Track the connection itself, even in a module with no loops.
 do
-	local code = Watchdog.instrumentLuau("return get().Heartbeat:Connect(function() end)", "__wd")
+	local code = Watchdog.instrumentLuau("return get().Heartbeat:Connect(function() end)", "__wd", true)
 	local signal = { Connect = function() return "connection" end }
 	local env = {
 		get = function() return { Heartbeat = signal } end,
 		__wd_track = function(c) return "tracked " .. c end,
 	}
 	assert(luau.load(code, { environment = env })() == "tracked connection")
+end
+
+-- A check comes about every millisecond of a loop, whatever one turn costs.
+for turnSeconds, expected in { [0.05] = 100, [0.00001] = 50, [0.0000001] = 40 } do
+	local now, checks = 0, 0
+	local guard = Watchdog.createExecutionGuard({ timeoutSeconds = 10, clock = function() return now end, wait = function() end })
+	local turns = if turnSeconds > 0.01 then 100 else 2000
+	luau.load(Watchdog.instrumentLuau(`for _ = 1, {turns} do turn() end`, "__wd"), {
+		environment = {
+			__wd = function()
+				checks += 1
+				return guard.check()
+			end,
+			turn = function()
+				now += turnSeconds
+			end,
+		},
+	})()
+	assert(checks <= expected, `{checks} checks of {turns} turns of {turnSeconds} s`)
 end
 
 -- 4. Execution guard: auto-yields long loop, records location, emits warning and incident.
@@ -141,7 +162,8 @@ do
 	assert(fn() == 12)
 	local summary = guard.finish()
 	assert(waits >= 2 and summary.autoYields == waits, `expected auto-yields, got {summary.autoYields}`)
-	assert(summary.warning ~= nil and string.find(summary.warning, "auto-yielded", 1, true) ~= nil, "expected warning")
+	assert(summary.warning ~= nil and string.find(summary.warning, `let {waits} frame(s) through`, 1, true) ~= nil, "expected warning")
+	assert(string.find(summary.warning, `include {16 * waits} ms`, 1, true), summary.warning)
 	assert(#summary.locations >= 1, "expected hotspot location")
 	assert(
 		string.find(summary.locations[1], "AutoYieldTest", 1, true) ~= nil
@@ -408,8 +430,8 @@ do
 	end
 	frame = 1 / 60
 	for code, expected in {
-		["fetch(1) for i = 1, 6 do hold(0.25) end"] = "auto-yielded 5 time",
-		["for i = 1, 3 do fetch(0.9) hold(0.3) end"] = "auto-yielded 2 time",
+		["fetch(1) for i = 1, 6 do hold(0.25) end"] = "let 5 frame(s) through",
+		["for i = 1, 3 do fetch(0.9) hold(0.3) end"] = "let 2 frame(s) through",
 		["hold(2) fetch(1)"] = "held Studio for 2",
 		["fetch(1) hold(2)"] = "held Studio for 2",
 		["fetch(1) hold(2) task.wait()"] = "held Studio for 2",

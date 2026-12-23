@@ -186,11 +186,11 @@ rbx access mode read-only
 rbx native-probe --pid PID
 ```
 
-`access` reads and writes engine properties blocked by Studio's scripting API and calls supported `HttpRbxApiService` functions (`GetAsync`, `GetAsyncFullUrl`, `PostAsync`, `PostAsyncFullUrl`, `GetDocumentationUrl`) in Edit mode via the native helper on Windows and macOS.
+`access` reads and writes engine properties blocked by Studio's scripting API in Edit mode via the native helper on Windows and macOS, and on Windows calls supported `HttpRbxApiService` functions (`GetAsync`, `GetAsyncFullUrl`, `PostAsync`, `PostAsyncFullUrl`, `GetDocumentationUrl`).
 
 - `access read` accepts up to 64 targets for the same property under one approval; `access batch` groups up to 32 ordered function calls under one approval.
 - Default mode (`ask`) returns an `approval-required` request for unlisted operations; approvals expire and are single-use (`access approve ID` / `access reject ID`). `rbx access mode read-only` refuses protected writes and calls; `read-write` requires `--accept-risk`.
-- `rbx native-probe --pid PID [--require-native]` runs read-only structural checks per native operation, and `rbx native-patch status|list|update|clear` manages signed per-Studio-version native hotfix patches.
+- `rbx native-probe --pid PID [--require-native]` runs read-only structural checks per native operation (`--studio PATH_TO_STUDIO_EXECUTABLE` does so without starting that Studio), and `rbx native-patch status|list|update|clear` manages signed per-Studio-version native hotfix patches.
 
 See [data-properties.md](renium-guides/data-properties.md) and [native-compatibility.md](renium-guides/native-compatibility.md) for details.
 
@@ -224,7 +224,7 @@ rbx play -x
 
 - **`test`**: checks and pushes named scripts (bare `--push` pushes all changes), starts or restarts Play, stands the player at `--at`, waits on `--until` / `--client-until` / `--until-console`, evaluates `--server` / `--client` chunks, captures `--shot`, surfaces server and client console errors with local `.luau` source lines, and stops any session it started unless `--keep-open`. Supports `--setup`, `--teardown`, and reusable `--fixture FILE` JSON files.
 - **`play`**: `-s` starts solo Play; `--players N` starts a local server and `N` clients (`--add-players N` and `--leave -p N` test join/leave churn); `-r` restarts your session with `--push` or `--device NAME` in one step; `-x` stops Play and automatically surfaces any console errors (`--kill-orphans` closes orphaned test windows).
-- **`l` / `lc`**: `l` runs Luau in Edit when stopped or on the server during Play (`--edit` and `--server` pin the target; `-f FILE -a ARG` runs a script file with arguments). `lc CODE PLAYER` targets a play client (`--detach NAME` / `--collect NAME` for long-lived samplers). Edit-mode chunks run in Renium's sandbox with auto-yielding to stop runaway loops.
+- **`l` / `lc`**: `l` runs Luau in Edit when stopped or on the server during Play (`--edit` and `--server` pin the target; `-f FILE -a ARG` runs a script file with arguments). `lc CODE PLAYER` targets a play client (`--detach NAME` / `--collect NAME` for long-lived samplers). Edit-mode chunks run in Renium's sandbox with auto-yielding to stop runaway loops; a loop runs up to 0.2 s before it yields, in Play too.
 - **`co` / `wait`**: `co` reads server or client consoles (`--level`, `--grep`, `-F`, `--since-seq`); `wait` polls a Luau condition (`--result`, `--shot`, `-t SECONDS`) or waits a fixed duration (`rbx wait 30s`).
 
 ## Input, captures, audio, and performance
@@ -263,7 +263,7 @@ rbx dev set "iPhone 16 Pro" "iPad 10th Generation" --shot ui.png   # in Edit or 
 rbx audio auto --global        # mute unfocused Studio windows automatically (mute|unmute|auto|off|status)
 rbx fps unlock --global        # Windows: keep unfocused Studio at full FPS (unlock|default|status)
 rbx net set --player 1 --preset mid
-rbx perf start --player 1 --seconds 10
+rbx perf --player 1 --seconds 5   # frame rate, slowest frames and scripts, memory
 rbx perf heap --server
 rbx perf micro-start --player 1 --frames 256
 rbx perf micro-stop --player 1 --out reports/spike.gprx
@@ -271,9 +271,9 @@ rbx perf analyze reports/spike.gprx --frame 84 --scope '*Script*'
 rbx pf use iphone-11           # Windows: constrain Studio CPU/cores/memory (ls|cal|use|show|off|adv)
 ```
 
-- `audio` and `fps` accept `--player N`, `--pid PID`, or `--global` (synced with user settings `studioAudioMode` and `studioFpsMode`).
+- `audio` and `fps` accept `-p N`, `--pid PID`, or `--global` (synced with user settings `studioAudioMode` and `studioFpsMode`).
 - `net` applies per-client latency, jitter, and packet loss (`normal`, `mid`, `high`, `poor`, or custom `--in-delay`/`--out-loss`/etc.) without restarting Play (`rbx net restore --player 1` reverts).
-- `perf` records frame/CPU/GPU/memory/network counters (`snapshot`, `start`, `read`, `stop`, `export`), Luau heap snapshots with unparented instance references (`heap`), and `.gprx` MicroProfiler dumps (`micro-start`, `micro-stop`, `micro`, offline `analyze`).
+- `perf` reads the current counters, measures with `--seconds N` (or `start`, `read`, `stop` and `export` while you act), and takes Luau heap snapshots with unparented instance references (`heap`), and `.gprx` MicroProfiler dumps (`micro-start`, `micro-stop`, `micro`, offline `analyze`).
 
 ## Packages, publishing, Open Cloud, and Git
 
@@ -315,7 +315,7 @@ rbx oc data get PlayerData 'user-{00..15}' --sum coins
 rbx oc server logs 2797 --active --severity error
 rbx iu icon.png --group 42     # upload via Open Cloud key, or open Studio login (--login on Windows)
 rbx as "wooden crate" --limit 5
-rbx ai ASSET_ID --parent Workspace --wait-job
+rbx ai ASSET_ID --parent Workspace
 rbx gm "small wooden crate" --parent Workspace --name Crate --wait-job
 ```
 
