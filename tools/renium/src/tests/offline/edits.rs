@@ -3381,7 +3381,7 @@ fn a_word_names_the_scripts_of_a_service_without_a_store_and_of_a_mapped_folder(
         let words = line.split(' ').chain(["--project", &project]);
         fx.text(&words.collect::<Vec<_>>())
     };
-    for file in ["src/StarterPack/Tools/Axe.luau", "srv/Kit.luau"] {
+    for file in ["src/StarterPack/Tools/Axe.luau", "srv/Tray.luau"] {
         fs::create_dir_all(fx.root.join(file).parent().unwrap()).unwrap();
         fs::write(fx.root.join(file), "return 1\n").unwrap();
     }
@@ -3400,8 +3400,8 @@ fn a_word_names_the_scripts_of_a_service_without_a_store_and_of_a_mapped_folder(
         "tree": {"ServerStorage": {"Kits": {"$path": "srv"}}},
     });
     fs::write(&project, mapped.to_string()).unwrap();
-    assert_eq!(run("f Kit").ok()[0]["path"], "ServerStorage.Kits.Kit");
-    assert_eq!(run("ck Kit").ok()["checked"], 1);
+    assert_eq!(run("f Tray").ok()[0]["path"], "ServerStorage.Kits.Tray");
+    assert_eq!(run("ck Tray").ok()["checked"], 1);
 }
 
 const NESTED_LINK_REFUSAL: &str = "Cannot edit read-only link \"shared\" at ReplicatedStorage.Outer.Shared. Use --override-packages to replace it intentionally.";
