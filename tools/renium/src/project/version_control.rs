@@ -1328,6 +1328,12 @@ impl VcMergeContext<'_> {
         theirs: &Map<String, Value>,
         label: &str,
     ) -> Map<String, Value> {
+        if ours == theirs || theirs == base {
+            return ours.clone();
+        }
+        if ours == base {
+            return theirs.clone();
+        }
         let mut keys: Vec<&String> = base
             .keys()
             .chain(ours.keys())
@@ -2338,10 +2344,12 @@ fn finish_settings_merge(
         .find(|instance| instance.parent_index.is_none())
         .map(|instance| instance.name.clone())
         .unwrap_or_default();
-    for instance in &mut instances {
-        reindex_store_reference_indices(&mut instance.properties, &indices_by_id, &service);
-        reindex_store_reference_indices(&mut instance.attributes, &indices_by_id, &service);
-    }
+    instances.par_iter_mut().for_each(|instance| {
+        for values in [&mut instance.properties, &mut instance.attributes] {
+            reindex_store_reference_indices(values, &indices_by_id, &service);
+            values.share();
+        }
+    });
     (SettingsBytecode { version, instances }, conflicts)
 }
 
@@ -2746,10 +2754,10 @@ fn stabilize_settings_document_references(document: &mut SettingsBytecode) {
         .iter()
         .map(|instance| instance.settings_id.clone())
         .collect::<Vec<_>>();
-    for instance in &mut document.instances {
+    document.instances.par_iter_mut().for_each(|instance| {
         stabilize_record_references(&mut instance.properties, &ids);
         stabilize_record_references(&mut instance.attributes, &ids);
-    }
+    });
 }
 
 fn read_settings_doc_or_empty(path: &Path, label: &str) -> Result<SettingsBytecode> {
@@ -3098,7 +3106,7 @@ pub(crate) fn merge_stores_by_rows(
 /// a reference, where a merge writes the id of that place beside it and
 /// `Moved` places nothing.
 pub(crate) fn rows_beside(base: &[u8], ours: &[u8], theirs: &[u8]) -> Result<Option<RowsBeside>> {
-    use crate::settings::bytecode::blocks::BlockStore;
+    use crate::settings::bytecode::blocks::{BlockStore, SharedBlocks};
     use crate::settings::bytecode::property_edit::Moved;
 
     let open = |file| BlockStore::open(file).map(BlockStore::holding);
@@ -3112,6 +3120,10 @@ pub(crate) fn rows_beside(base: &[u8], ours: &[u8], theirs: &[u8]) -> Result<Opt
         .zip(stores[2].blocks_held_by(&stores[0]))
         .map(|(ours, theirs)| ours && theirs)
         .collect::<Vec<_>>();
+    let shared = |digested| SharedBlocks {
+        blocks: &shared,
+        digested,
+    };
     // An instance is told by the digest of its UniqueId; the ids of every
     // instance of three stores together would hold hundreds of megabytes.
     let bare = |mut rows: StoreRows| {
@@ -3119,7 +3131,7 @@ pub(crate) fn rows_beside(base: &[u8], ours: &[u8], theirs: &[u8]) -> Result<Opt
         rows
     };
     let Some(base_rows) =
-        (stores[0].row_digests(true, &shared, None, |_| Some((None, None)))?).map(bare)
+        (stores[0].row_digests(true, shared(None), None, |_| Some((None, None)))?).map(bare)
     else {
         return Ok(None);
     };
@@ -3128,7 +3140,7 @@ pub(crate) fn rows_beside(base: &[u8], ours: &[u8], theirs: &[u8]) -> Result<Opt
     };
     let beside = |store: &BlockStore<'_>| {
         let (mut in_base, mut parents) = (Vec::new(), Vec::new());
-        let rows = store.row_digests(true, &shared, None, |instances| {
+        let rows = store.row_digests(true, shared(Some(&base_rows)), None, |instances| {
             parents.extend(instances.iter().map(|row| row.parent_index));
             in_base = (instances.iter())
                 .map(|row| base_by_id.get(row.settings_id.as_str()).copied())
@@ -3152,8 +3164,9 @@ pub(crate) fn rows_beside(base: &[u8], ours: &[u8], theirs: &[u8]) -> Result<Opt
         });
         anyhow::Ok(of_base.map(|of_base| (rows, in_base, of_base)))
     };
+    let (ours, theirs) = rayon::join(|| beside(&stores[1]), || beside(&stores[2]));
     let (Some((ours_rows, ours_in_base, in_ours)), Some((theirs_rows, theirs_in_base, in_theirs))) =
-        (beside(&stores[1])?, beside(&stores[2])?)
+        (ours?, theirs?)
     else {
         return Ok(None);
     };

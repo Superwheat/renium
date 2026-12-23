@@ -649,7 +649,7 @@ pub(super) fn changed_document_rows(
             || {
                 let _span = crate::app::profile::span("store instance digests");
                 store
-                    .row_digests_of_instances_with_structure(instances, false, &[], camera, moved)
+                    .row_digests_of_instances_with_structure(instances, false, camera, moved)
                     .map(Some)
             },
             || document_row_digests(state, &records, &lookup, stored.len()),

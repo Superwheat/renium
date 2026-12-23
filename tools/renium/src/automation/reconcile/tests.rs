@@ -394,7 +394,7 @@ fn native_bootstrap_preserves_retained_root_edits_and_source_paths() {
     )
     .unwrap();
     assert_eq!(full.changed_paths, vec![path.clone()]);
-    assert_eq!(full.target_settings_ids, vec!["root"]);
+    assert_eq!(full.target_settings_ids, ["Workspace/root"]);
     assert!(full.recreated_settings_ids.is_empty());
     assert_eq!(
         full.property_removals[0].deleted_attributes,
@@ -449,7 +449,7 @@ fn native_bootstrap_preserves_retained_root_edits_and_source_paths() {
         true,
     )
     .unwrap();
-    assert_eq!(replaced.target_settings_ids, vec!["root"]);
+    assert_eq!(replaced.target_settings_ids, ["Workspace/root"]);
     assert!(replaced.initial_native_services.contains("Workspace"));
     assert!(replaced.recreated_settings_ids.is_empty());
     assert!(replaced.instance_deletes.is_empty());
@@ -570,7 +570,7 @@ fn full_push_reuses_populated_instances_and_plans_only_the_delta() {
     .unwrap();
     assert!(plan.initial_native_services.is_empty());
     assert!(plan.recreated_settings_ids.is_empty());
-    assert_eq!(plan.target_settings_ids, vec!["part-42"]);
+    assert_eq!(plan.target_settings_ids, ["ServerStorage/part-42"]);
     assert!(
         plan.attribute_only_instances
             .contains(&("ServerStorage".into(), "part-42".into()))
@@ -1990,7 +1990,7 @@ fn a_script_the_merge_brings_back_keeps_its_source_file() {
     )
     .unwrap();
     assert!(conflicts.is_empty(), "{conflicts:?}");
-    assert_eq!(names(&merged), ["ReplicatedStorage", "Pointer", "Logic"]);
+    assert_eq!(names(&merged), ["ReplicatedStorage", "Logic", "Pointer"]);
     assert!(merged.entries.get(&source_path) == referred.entries.get(&source_path));
     assert!(changes.editor.contains(&source_path));
     assert!(!changes.studio.contains(&source_path));
@@ -2850,7 +2850,10 @@ fn reconciliation_pushes_only_semantically_changed_instances() {
     );
     assert_eq!(
         plan.target_settings_ids,
-        vec!["changed-folder", "replacement"]
+        [
+            "ReplicatedStorage/changed-folder",
+            "ServerStorage/replacement"
+        ]
     );
     assert_eq!(
         plan.previous_class_names
@@ -2862,7 +2865,7 @@ fn reconciliation_pushes_only_semantically_changed_instances() {
         !plan
             .target_settings_ids
             .iter()
-            .any(|id| id == "package-link")
+            .any(|id| id.ends_with("/package-link"))
     );
     assert!(plan.instance_deletes.is_empty());
 
@@ -2982,8 +2985,16 @@ fn incremental_cross_service_recreation_reapplies_target_service_referrers() {
     )
     .unwrap();
 
-    assert!(plan.target_settings_ids.iter().any(|id| id == "target"));
-    assert!(plan.target_settings_ids.iter().any(|id| id == "holder"));
+    assert!(
+        plan.target_settings_ids
+            .iter()
+            .any(|id| id.ends_with("/target"))
+    );
+    assert!(
+        plan.target_settings_ids
+            .iter()
+            .any(|id| id.ends_with("/holder"))
+    );
 }
 
 #[test]
@@ -5534,7 +5545,7 @@ fn in_place_edits_preserve_observed_paths_through_reordered_duplicate_ancestors(
         &mut plan,
     )
     .unwrap();
-    assert_eq!(plan.target_settings_ids, ["we"]);
+    assert_eq!(plan.target_settings_ids, ["Workspace/we"]);
     let key = |id: &str| ("Workspace".to_string(), id.to_string());
     assert!(plan.in_place_instances.contains(&key("we")));
     assert_eq!(plan.previous_paths[&key("we")].path_ordinals, [1, 2, 1, 1]);
@@ -5619,7 +5630,7 @@ fn incremental_editor_plan_uses_persisted_ids_for_duplicate_siblings() {
     assert_eq!(plan.changed_paths, vec![path]);
     assert_eq!(
         plan.target_settings_ids,
-        vec!["debug:1000".to_string(), "debug:new".to_string()]
+        ["Workspace/debug:1000", "Workspace/debug:new"]
     );
     assert_eq!(plan.instance_deletes.len(), 1);
     assert_eq!(plan.instance_deletes[0].instances.len(), 1);

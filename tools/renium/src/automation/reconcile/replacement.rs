@@ -1,8 +1,9 @@
 use super::*;
 use crate::settings::bytecode::blocks::store_payload_len;
 use crate::settings::bytecode::property_edit::Moved;
-use crate::settings::equivalence::{ByOrder, run_is_told};
+use crate::settings::equivalence::{ByOrder, canonicalize_instances, run_is_told};
 use crate::settings::tree::settings_children_by_parent;
+use crate::snapshot::refs::stabilize_record_references;
 
 pub(crate) fn project_replacement_paths(
     desired: &ProjectSnapshot,
@@ -800,15 +801,9 @@ pub(super) fn sparse_document(
 pub(super) fn rows_read(
     mut document: SettingsBytecode,
     read: &[usize],
-    rows: Vec<SettingsBytecodeInstance>,
+    mut rows: Vec<SettingsBytecodeInstance>,
     as_stored: bool,
 ) -> Result<SettingsBytecode> {
-    for (index, mut row) in read.iter().zip(rows) {
-        for value in row.properties.values_mut() {
-            *value = crate::settings::held::held(std::mem::take(value));
-        }
-        document.instances[*index] = row;
-    }
     fn has_ref(value: &Value) -> bool {
         match value {
             Value::Object(map) => {
@@ -818,31 +813,32 @@ pub(super) fn rows_read(
             _ => false,
         }
     }
-    let ids = read
-        .iter()
-        .any(|&i| {
-            let r = &document.instances[i];
-            r.properties
-                .values()
-                .chain(r.attributes.values())
-                .any(has_ref)
-        })
+    let ids = (rows.par_iter())
+        .any(|row| (row.properties.values().chain(row.attributes.values())).any(has_ref))
         .then(|| {
-            document
-                .instances
-                .iter()
-                .map(|i| i.settings_id.clone())
+            (document.instances.iter())
+                .map(|instance| instance.settings_id.clone())
                 .collect::<Vec<_>>()
         });
-    for &index in read {
-        if let Some(ids) = &ids {
-            crate::settings::equivalence::stabilize_rows(&mut document, index..index + 1, ids);
+    rows.par_chunks_mut(256).try_for_each(|rows| {
+        for row in rows.iter_mut() {
+            crate::settings::held::hold_payloads(&mut row.properties);
+            if let Some(ids) = &ids {
+                stabilize_record_references(&mut row.properties, ids);
+                stabilize_record_references(&mut row.attributes, ids);
+            }
         }
         if !as_stored {
-            crate::settings::equivalence::canonicalize_instances(
-                &mut document.instances[index..index + 1],
-            )?;
+            canonicalize_instances(rows)?;
         }
+        for row in rows {
+            row.properties.share();
+            row.attributes.share();
+        }
+        anyhow::Ok(())
+    })?;
+    for (index, row) in read.iter().zip(rows) {
+        document.instances[*index] = row;
     }
     Ok(document)
 }

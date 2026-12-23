@@ -1185,7 +1185,6 @@ fn services_verified_by(summary: &Map<String, Value>) -> impl Iterator<Item = &s
         .filter_map(Value::as_str)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn zero_capture_verification_paths(
     context: &BoundContext,
@@ -1643,7 +1642,7 @@ fn prepare_replace_push_differences(
 
 fn target_subtrees_contain_scripts(
     document: &SettingsBytecode,
-    target_ids: &HashSet<String>,
+    target_ids: &HashSet<&str>,
 ) -> bool {
     if target_ids.is_empty() {
         return document
@@ -1657,7 +1656,7 @@ fn target_subtrees_contain_scripts(
         if let Some(parent) = instance.parent_index {
             children_by_parent.entry(parent).or_default().push(index);
         }
-        if target_ids.contains(&instance.settings_id) {
+        if target_ids.contains(instance.settings_id.as_str()) {
             roots.push(index);
         }
     }
@@ -1734,7 +1733,6 @@ fn stage_replace_push_paths(
     }
     let mut full_script_services: HashSet<String> = plan.initial_native_services.clone();
     let changed_set: HashSet<&Path> = plan.changed_paths.iter().map(PathBuf::as_path).collect();
-    let target_ids_set: HashSet<String> = plan.target_settings_ids.iter().cloned().collect();
     for (path, change) in prepared_settings {
         if !changed_set.contains(path.as_path()) {
             continue;
@@ -1743,7 +1741,10 @@ fn stage_replace_push_paths(
         if full_script_services.contains(&service) {
             continue;
         }
-        if target_subtrees_contain_scripts(&change.current, &target_ids_set) {
+        let targets = (plan.target_settings_ids.iter())
+            .filter_map(|id| id.strip_prefix(&service)?.strip_prefix('/'))
+            .collect::<HashSet<_>>();
+        if target_subtrees_contain_scripts(&change.current, &targets) {
             full_script_services.insert(service);
         }
     }
@@ -2132,33 +2133,70 @@ fn retain_push_project_scope(
     );
 }
 
+/// Holds what Studio holds, which a push compared the files with and then
+/// changed nothing of, or nothing more, for the commands after: under
+/// `proof`, or under Studio's proof of now.
 #[cfg(any(windows, target_os = "macos"))]
-pub(super) fn restore_held_baseline_on_noop(
-    (bridge, services, guard): (&BridgeServer, &[String], &StudioChangeGuard),
+fn hold_studio(
+    (bridge, guard): (&BridgeServer, &StudioChangeGuard),
     tracking_release: &mut StudioTrackingGuardRelease<'_>,
-    (initial_state, prior_proof, cache_input): (&Value, Option<Value>, Option<&Value>),
+    (proof, cache_input): (Option<Value>, Option<&Value>),
     source_paths: &[PathBuf],
-    retained: RetainedPushScope,
+    studio: RetainedPushScope,
     #[cfg(windows)] native_relay: &mut Option<NativeRelay>,
-) {
-    if initial_state["pushProofMatches"] == true
-        && let Some(prior_proof) = prior_proof
-        && cache_input.is_some()
-    {
-        tracking_release.proof = Some(prior_proof);
-        if tracking_release.guard_id.is_some() {
-            let _ = acknowledge_verified_push(bridge, services, guard, tracking_release);
-        }
-        retain_full_push_scoped(
-            bridge,
-            cache_input,
-            source_paths,
-            retained,
+) -> Result<()> {
+    if cache_input.is_none() || tracking_release.guard_id.is_none() {
+        return Ok(());
+    }
+    tracking_release.proof = match proof {
+        Some(proof) => Some(proof),
+        None => capture_push_proof(bridge, guard)?,
+    };
+    release_tracking_lease(bridge, guard, tracking_release, json!({}))?;
+    retain_full_push_scoped(
+        bridge,
+        cache_input,
+        source_paths,
+        studio,
+        tracking_release,
+        #[cfg(windows)]
+        native_relay,
+    );
+    Ok(())
+}
+
+/// Pushes the files' edits beside Studio's own changes, and holds what Studio
+/// holds after them.
+#[cfg(any(windows, target_os = "macos"))]
+fn push_edits_over_studio(
+    (context, bridge): (&BoundContext, &BridgeServer),
+    (edits, push): (
+        super::file_edits::FileEdits,
+        super::file_edits::EditsPush<'_>,
+    ),
+    (cache_input, source_paths): (Option<&Value>, &[PathBuf]),
+    tracking_release: &mut StudioTrackingGuardRelease<'_>,
+    #[cfg(windows)] native_relay: &mut Option<NativeRelay>,
+) -> Result<Map<String, Value>> {
+    let guard = push.guard;
+    let (mut summary, held) = edits.push(context, bridge, push, tracking_release)?;
+    let proof = summary.remove("verifiedPushProof");
+    if let Some(project) = held {
+        hold_studio(
+            (bridge, guard),
             tracking_release,
+            (proof, cache_input),
+            source_paths,
+            RetainedPushScope {
+                project,
+                sourcemap: None,
+                pushed_from_pull: None,
+            },
             #[cfg(windows)]
             native_relay,
-        );
+        )?;
     }
+    Ok(summary)
 }
 
 struct BulkPushFallback<'a> {
@@ -2651,7 +2689,17 @@ pub(crate) fn push_project(
             link_enforcement: link_enforcement.as_ref(),
             args: push_args,
         };
-        return edits.push(context, bridge, push, &mut tracking_release);
+        #[cfg(not(any(windows, target_os = "macos")))]
+        return Ok(edits.push(context, bridge, push, &mut tracking_release)?.0);
+        #[cfg(any(windows, target_os = "macos"))]
+        return push_edits_over_studio(
+            (context, bridge),
+            (edits, push),
+            (cache_input.as_ref(), &source_paths),
+            &mut tracking_release,
+            #[cfg(windows)]
+            &mut native_relay,
+        );
     }
     push_args.saved_fields = collect_saved_field_differences(context, &guard, &prepared_settings);
     if differences.is_empty() {
@@ -2860,19 +2908,23 @@ pub(crate) fn push_project(
         // Studio holds or skipped the whole push, so there is nothing to
         // record or read back; the summary carries the hold and its next step.
         #[cfg(any(windows, target_os = "macos"))]
-        restore_held_baseline_on_noop(
-            (bridge, services, &guard),
-            &mut tracking_release,
-            (&initial_state, prior_proof, cache_input.as_ref()),
-            &source_paths,
-            RetainedPushScope {
-                project: studio,
-                sourcemap: held_pull.map(|((sm, _), _)| sm),
-                pushed_from_pull: held_pushed_from_pull,
-            },
-            #[cfg(windows)]
-            &mut native_relay,
-        );
+        {
+            let held = prior_proof.filter(|_| initial_state["pushProofMatches"] == true);
+            let as_pulled = held.is_some();
+            hold_studio(
+                (bridge, &guard),
+                &mut tracking_release,
+                (held, cache_input.as_ref()),
+                &source_paths,
+                RetainedPushScope {
+                    project: studio,
+                    sourcemap: held_pull.map(|((sm, _), _)| sm).filter(|_| as_pulled),
+                    pushed_from_pull: held_pushed_from_pull.filter(|_| as_pulled),
+                },
+                #[cfg(windows)]
+                &mut native_relay,
+            )?;
+        }
         return Ok(pushed.summary);
     }
     leave_unread_documents(&mut prepared_verification);
@@ -5356,7 +5408,10 @@ mod stores_read_tests {
             false,
         )
         .unwrap();
-        assert!(plan.target_settings_ids.contains(&"p-0".to_string()));
+        assert!(
+            plan.target_settings_ids
+                .contains(&"Workspace/p-0".to_string())
+        );
         assert!(
             plan.target_settings_ids.len() < part_count / 2,
             "hybrid plan should target only delta rows, got {}",
@@ -5584,7 +5639,7 @@ mod stores_read_tests {
             replanned
                 .target_settings_ids
                 .iter()
-                .any(|id| id == "ws-ref")
+                .any(|id| id == "Workspace/ws-ref")
                 || replanned
                     .extra_property_changes
                     .iter()

@@ -213,6 +213,18 @@ pub(crate) fn held(value: Value) -> Value {
     }
 }
 
+/// `held` of each payload among `properties`.
+pub(crate) fn hold_payloads(properties: &mut Map<String, Value>) {
+    if properties
+        .values()
+        .any(|value| payload_text(value).is_some())
+    {
+        for value in properties.values_mut() {
+            *value = held(std::mem::take(value));
+        }
+    }
+}
+
 /// `held` of a value another holder keeps: the two share it, and its text
 /// is never copied.
 pub(crate) fn held_copy(value: &Arc<Value>) -> Value {

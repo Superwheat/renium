@@ -1258,6 +1258,11 @@ fn apply_decoded_property_groups_in_range<T: DecodedPropertyTarget>(
                     }
                 }
             }
+            for instance in instances {
+                let (properties, attributes) = instance.maps();
+                properties.share();
+                attributes.share();
+            }
         });
     decoded_groups.into_par_iter().for_each(drop);
 }
@@ -1473,67 +1478,10 @@ fn decode_property_group_body_filtered(
         .property_group(value_count, property_name, kind)?;
     let mut reader = BytecodeReader::new(body);
     let cframe_group_decoder = decode_cframe_group_header(kind, &mut reader)?;
-    let numeric_bytes = match kind {
-        11 | 13 => Some(8),
-        12 | 15 => Some(12),
-        14 | 18 => Some(16),
-        16 => Some(match &cframe_group_decoder {
-            CFrameGroupDecoder::Inline => 48,
-            CFrameGroupDecoder::RotationTable(_) => 12,
-        }),
-        _ => None,
-    };
-    if let Some(numeric_bytes) = numeric_bytes
-        && value_count >= SETTINGS_BINARY_PARALLEL_CHUNK_SIZE
-        && rayon::current_num_threads() > 1
-    {
-        let mut values = Vec::new();
-        let mut instance_index = 0_usize;
-        for position in 0..value_count {
-            instance_index = next_group_instance(
-                instance_index,
-                reader.read_len("property instance index")?,
-                position,
-            )?;
-            if instance_index >= limit {
-                if max_row.is_some() {
-                    bail!("A value block gives a value to a row it does not hold");
-                }
-                bail!("Invalid property instance index {instance_index}");
-            }
-            let start = reader.position();
-            reader.read_bytes(numeric_bytes)?;
-            if matches!(cframe_group_decoder, CFrameGroupDecoder::RotationTable(_)) {
-                reader.read_len("CFrame rotation index")?;
-            }
-            if keep(instance_index) {
-                values.push((instance_index, &body[start..reader.position()]));
-            }
-        }
-        reader.finish()?;
-        return values
-            .into_par_iter()
-            .with_min_len(SETTINGS_BINARY_PARALLEL_CHUNK_SIZE)
-            .map(|(index, bytes)| {
-                let mut reader = BytecodeReader::new(bytes);
-                let value = match &cframe_group_decoder {
-                    CFrameGroupDecoder::Inline => {
-                        decode_raw_value_payload(&mut reader, kind, scope, 0)?
-                    }
-                    CFrameGroupDecoder::RotationTable(rotations) => {
-                        decode_cframe_rotation_table_payload(&mut reader, rotations)?
-                    }
-                };
-                Ok(DecodedGroupEntry::Property(
-                    index,
-                    scope.budget.property(value),
-                ))
-            })
-            .collect();
-    }
     let mut previous_instance_index = 0_usize;
     let mut previous_ref_target_index = 0_usize;
     let mut entries = Vec::new();
+    let mut objects = AHashMap::<&[u8], Value>::new();
     for position in 0..value_count {
         let instance_index = next_group_instance(
             previous_instance_index,
@@ -1569,7 +1517,8 @@ fn decode_property_group_body_filtered(
             )?;
             continue;
         }
-        entries.push(decode_property_group_entry(
+        let start = reader.position();
+        let mut entry = decode_property_group_entry(
             &mut reader,
             property_name,
             kind,
@@ -1577,7 +1526,21 @@ fn decode_property_group_body_filtered(
             scope,
             &cframe_group_decoder,
             &mut previous_ref_target_index,
-        )?);
+        )?;
+        // Instances of one value hold one object. A reference by place is
+        // written as its distance from the one before.
+        if kind != 17
+            && let DecodedGroupEntry::Property(_, value) = &mut entry
+            && let Value::Object(object) = value
+        {
+            *value = (objects.entry(&body[start..reader.position()]))
+                .or_insert_with(|| {
+                    object.share();
+                    Value::Object(std::mem::take(object))
+                })
+                .clone();
+        }
+        entries.push(entry);
     }
     reader.finish()?;
     Ok(entries)
@@ -6459,7 +6422,7 @@ pub(crate) fn visit_reference_objects_mut(
     record: &mut Map<String, Value>,
     mut visitor: impl FnMut(&mut Map<String, Value>),
 ) {
-    for value in record.values_mut() {
+    for value in referring_values_mut(record) {
         for_each_reference_mut(value, &mut visitor);
     }
 }
@@ -6489,6 +6452,27 @@ pub(crate) fn for_each_reference(value: &Value, visit: &mut impl FnMut(&Map<Stri
     }
 }
 
+fn holds_reference(value: &Value) -> bool {
+    match value {
+        Value::Array(values) => values.iter().any(holds_reference),
+        Value::Object(object) => {
+            is_reference_object(object) || object.values().any(holds_reference)
+        }
+        _ => false,
+    }
+}
+
+/// The values of `object`, to change the references in them. The instances
+/// of a store share what they hold alike, and an object whose values are
+/// given to be changed is no longer shared: one without a reference gives
+/// none.
+pub(crate) fn referring_values_mut(
+    object: &mut Map<String, Value>,
+) -> impl Iterator<Item = &mut Value> {
+    let refers = object.values().any(holds_reference);
+    refers.then(|| object.values_mut()).into_iter().flatten()
+}
+
 /// `for_each_reference` over a value the visitor may change.
 pub(crate) fn for_each_reference_mut(
     value: &mut Value,
@@ -6506,10 +6490,8 @@ pub(crate) fn for_each_reference_mut(
             if is_reference_object(object) {
                 visit(object);
             }
-            for value in object.values_mut() {
-                if matches!(value, Value::Array(_) | Value::Object(_)) {
-                    for_each_reference_mut(value, visit);
-                }
+            for value in referring_values_mut(object) {
+                for_each_reference_mut(value, visit);
             }
         }
         _ => {}

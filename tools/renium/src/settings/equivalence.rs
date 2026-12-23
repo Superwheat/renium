@@ -7945,9 +7945,7 @@ pub(crate) fn read_instances(
                 && row.parent_index == held.parent_index,
             STORE_CHANGED
         );
-        for value in row.properties.values_mut() {
-            *value = crate::settings::held::held(std::mem::take(value));
-        }
+        crate::settings::held::hold_payloads(&mut row.properties);
         partly.instances[*index] = row;
     }
     for &index in &rows {
@@ -10079,9 +10077,14 @@ pub(crate) fn saved_field_differences(
 
 pub(crate) fn remove_reconciliation_derived_properties(document: &mut SettingsBytecode) {
     let remove = |instance: &mut SettingsBytecodeInstance| {
-        instance
-            .properties
-            .retain(|name, _| !reconciliation_property_is_derived(name));
+        let properties = &mut instance.properties;
+        if properties
+            .keys()
+            .any(|name| reconciliation_property_is_derived(name))
+        {
+            properties.retain(|name, _| !reconciliation_property_is_derived(name));
+            properties.share();
+        }
     };
     if document.instances.len() >= 2_048 && rayon::current_num_threads() > 1 {
         document.instances.par_iter_mut().for_each(remove);
@@ -10137,10 +10140,13 @@ fn align_equivalent_property_map_values(
     reference: &Map<String, Value>,
     observed: &mut Map<String, Value>,
 ) {
+    if reference == observed {
+        return;
+    }
     let geometry_same = geometry_sources_equal(class_name, reference, observed);
     let terrain_same = terrain_physics_caches_match(class_name, reference, observed);
     for (name, reference_value) in reference {
-        let Some(observed_value) = observed.get_mut(name) else {
+        let Some(observed_value) = observed.get(name) else {
             continue;
         };
         if name == crate::rbx::encode::COLLISION_HULL_PROPERTY && !geometry_same {
@@ -10157,7 +10163,7 @@ fn align_equivalent_property_map_values(
                 ))
             && !reference_loses_enum_types(reference_value, observed_value)
         {
-            observed_value.clone_from(reference_value);
+            observed.insert(name.clone(), reference_value.clone());
         }
     }
 }
@@ -10250,14 +10256,14 @@ fn align_equivalent_map_values(
     observed: &mut Map<String, Value>,
 ) {
     for (name, reference_value) in reference {
-        let Some(observed_value) = observed.get_mut(name) else {
+        let Some(observed_value) = observed.get(name) else {
             continue;
         };
         if reference_value != observed_value
             && reconciliation_store_values_equal(service, reference_value, observed_value, false)
             && !reference_loses_enum_types(reference_value, observed_value)
         {
-            observed_value.clone_from(reference_value);
+            observed.insert(name.clone(), reference_value.clone());
         }
     }
 }

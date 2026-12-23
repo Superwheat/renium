@@ -5,7 +5,7 @@ use serde_json::{Map, Value, json};
 
 use crate::settings::bytecode::{
     SETTINGS_REFERENCE_SELECTOR_KEYS, SettingsBytecode, SettingsBytecodeInstance,
-    settings_reference_index,
+    referring_values_mut, settings_reference_index,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -300,10 +300,8 @@ pub(crate) fn order_reparented_instances_last(
 
 fn remap_ref_indices(document: &mut SettingsBytecode, old_to_new: &[Option<usize>]) {
     for instance in &mut document.instances {
-        for value in instance.properties.values_mut() {
-            remap_ref_indices_in_value(value, old_to_new);
-        }
-        for value in instance.attributes.values_mut() {
+        let properties = referring_values_mut(&mut instance.properties);
+        for value in properties.chain(referring_values_mut(&mut instance.attributes)) {
             remap_ref_indices_in_value(value, old_to_new);
         }
     }
@@ -325,10 +323,12 @@ pub(crate) fn remap_ref_indices_in_value(value: &mut Value, old_to_new: &[Option
             if object.get("_type").and_then(Value::as_str) == Some("Ref") {
                 changed |= remap_ref_object_index(object, old_to_new);
             }
-            if let Some(Value::Object(ref_object)) = object.get_mut("Ref") {
+            if object.get("Ref").is_some_and(Value::is_object)
+                && let Some(Value::Object(ref_object)) = object.get_mut("Ref")
+            {
                 changed |= remap_ref_object_index(ref_object, old_to_new);
             }
-            for item in object.values_mut() {
+            for item in referring_values_mut(object) {
                 changed |= remap_ref_indices_in_value(item, old_to_new);
             }
         }

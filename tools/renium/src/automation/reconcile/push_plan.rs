@@ -574,9 +574,10 @@ pub(crate) fn append_recreated_reference_pushes(
     recreated.extend(
         plan.instance_deletes
             .iter()
-            .flat_map(|change| &change.instances)
-            .map(|instance| instance.settings_id.as_str())
-            .filter(|settings_id| targeted.contains(settings_id)),
+            .flat_map(|change| change.instances.iter().map(|gone| (&change.service, gone)))
+            .map(|(service, gone)| (service, gone.settings_id.as_str()))
+            .filter(|(service, id)| targeted.contains(format!("{service}/{id}").as_str()))
+            .map(|(_, id)| id),
     );
     recreated.extend(
         plan.previous_class_names
@@ -639,7 +640,7 @@ pub(crate) fn append_recreated_reference_pushes(
     for (path, service, ids) in referring {
         for id in ids {
             plan.changed_paths.push(path.clone());
-            plan.target_settings_ids.push(id.clone());
+            plan.target_settings_ids.push(format!("{service}/{id}"));
             plan.attribute_only_instances.remove(&(service.clone(), id));
         }
     }
@@ -785,7 +786,7 @@ pub(crate) fn append_aligned_settings_push_plan(
     {
         // Keep collection explicitly targeted even when no retained field differs.
         // Newly inserted descendants are already covered by the binary import.
-        plan.target_settings_ids.push(root.settings_id.clone());
+        (plan.target_settings_ids).push(format!("{service}/{}", root.settings_id));
     }
     let database = rbx_reflection_database::get()?;
     let (desired_by_id, observed_by_id) = rayon::join(
@@ -959,7 +960,7 @@ pub(crate) fn append_aligned_settings_push_plan(
     };
     for delta in instance_deltas {
         let instance = &desired.instances[delta.desired_index];
-        plan.target_settings_ids.push(instance.settings_id.clone());
+        (plan.target_settings_ids).push(format!("{service}/{}", instance.settings_id));
         let Some(observed_index) = delta.observed_index else {
             plan.recreated_settings_ids
                 .insert(instance.settings_id.clone());
