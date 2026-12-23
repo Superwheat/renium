@@ -213,12 +213,16 @@ fn subtree_selectors_cover_moves_literal_names_ordinals_and_descendant_values() 
     };
     let services = BTreeSet::from(["Workspace".to_owned()]);
     let path = r#"["Workspace","Map.v1","Pad[2]"]"#;
-    let result = compare(
-        place(false),
-        place(true),
-        &services,
-        &args(&["--path", path, "--values"]),
-    )?;
+    let compared = |path| {
+        let args = args(&["--path", path, "--values"]);
+        compare(place(false), place(true), &services, &args)
+    };
+    let result = compared(path)?;
+    for same in ["Workspace.Map.v1.Pad[2]", "map.v1/Pad[2]"] {
+        let mut other = compared(same)?;
+        other["subtrees"]["paths"] = json!([path]);
+        assert_eq!(other, result, "{same}");
+    }
     assert_eq!(result["subtrees"]["before"]["count"], 4, "{result}");
     assert_eq!(result["subtrees"]["after"]["count"], 1);
     assert_eq!(result["matches"], false);
@@ -672,7 +676,7 @@ Workspace.Shop (Model): PrimaryPart none -> Workspace.Shop.Counter
     );
     assert_eq!(
         asked(&["--path", "Trnk"]).unwrap_err(),
-        "Trnk was not found on either side; nearest: Trunk, Tree"
+        "Trnk was not found on either side; the closest is Workspace.Tree.Trunk"
     );
     let kept = |class: &str, x: f32| {
         let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
