@@ -1344,10 +1344,15 @@ fn set_property_stores_a_value_in_the_property_type_or_refuses_it() {
         assert_eq!(printed(target, field), text, "{batch}");
     }
     let root = fx.path("");
-    let grid = fx.both(&["bg", "-f", &store, "Ground", "SmoothGrid"]);
-    assert_eq!(grid, json!({"_type": "BinaryString", "bytes": 2}));
-    let colors = fx.both(&["bg", "-f", &store, "Ground", "MaterialColors"]);
-    assert_eq!(colors["Rock"], json!("#102030"));
+    let [grid, colors] =
+        ["SmoothGrid", "MaterialColors"].map(|name| fx.both(&["bg", "-f", &store, "Ground", name]));
+    assert_eq!(
+        (grid, &colors["Rock"]),
+        (
+            json!({"_type": "BinaryString", "bytes": 2}),
+            &json!("#102030")
+        )
+    );
     for (flag, query, name) in [
         ("--where", "Color=[255,136,255]", "Door"),
         ("--where", "Size=1,4,6", "Door"),
