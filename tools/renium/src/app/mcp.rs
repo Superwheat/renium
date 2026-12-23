@@ -16,10 +16,11 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::cli::DoArgs;
-use crate::cli::queue::{StepKind, meant, step_kind};
+use crate::cli::queue::{StepKind, meant, step_kind, uses_files};
 use crate::studio::automation::MAX_RUN_SECONDS;
 use crate::system::LockRecover;
 use crate::system::captures::is_image_file_name;
+use crate::system::files::home_directory;
 
 mod batch;
 pub(crate) mod checks;
@@ -156,7 +157,7 @@ fn tool(base: &Path) -> Value {
                 "args": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "One command after rbx, e.g. [\"sr\",\"Main\",\"--fn\",\"start\"]",
+                    "description": "One command after rbx, a word each and no shell line, e.g. [\"sr\",\"Main\",\"--fn\",\"start\"]",
                 },
                 "steps": {
                     "type": "array",
@@ -166,11 +167,11 @@ fn tool(base: &Path) -> Value {
                         "properties":{"args":arguments, "stdin":{"type":"string"}},
                         "additionalProperties":false
                     }]},
-                    "description": "Ordered commands, e.g. [[\"lc\",\"return game:IsLoaded()\"],[\"sc\",\"-p\",\"1\"],[\"play\",\"-x\"]]. After a failed step the later ones run, except what pushes, saves or publishes, and a Play start after a failed edit or push.",
+                    "description": "Ordered commands, e.g. [[\"lc\",\"return game:IsLoaded()\"],[\"sc\",\"-p\",\"1\"],[\"play\",\"-x\"]]. After a failed step the later ones run, except what pushes, saves or publishes, and a Play start after a failed edit or push. Each answer starts with its step's number",
                 },
                 "resume": {
                     "type": "string",
-                    "description": "Go on with a stopped batch: its token, with steps holding only the corrected step. The skipped steps follow as first written",
+                    "description": "Go on with a stopped batch: its token, with steps holding only the corrected step. The skipped steps, and file reads made without the missing edit, follow as first written",
                 },
                 "keep": {
                     "type": "string",
@@ -186,7 +187,7 @@ fn tool(base: &Path) -> Value {
                 "timing":{"type":"boolean","description":"Per-step queue, startup and execution times"},
                 "cwd": {
                     "type": "string",
-                    "description": "Only for a project in another folder; leave out for this one",
+                    "description": "Only for a project in another folder, ~ is the home folder; leave out for this one",
                 },
                 "place": {
                     "type": "string",
@@ -652,7 +653,10 @@ impl Server {
         let given =
             given::commands(arguments.args.as_ref(), arguments.steps.as_ref()).map_err(refuse)?;
         let cwd = match arguments.cwd.take() {
-            Some(folder) => self.base.join(folder),
+            Some(folder) => match folder.strip_prefix("~").ok().zip(home_directory()) {
+                Some((below, home)) => home.join(below),
+                None => self.base.join(folder),
+            },
             None => self.base.clone(),
         };
         if !cwd.is_dir() {
@@ -735,13 +739,17 @@ impl Server {
         let mut failures = Vec::new();
         let mut reasons = Vec::new();
         let mut skipped = Vec::new();
+        let mut unmade = Unmade::default();
         let mut gaps = Vec::new();
         let mut rest = Vec::new();
         let mut images = Vec::new();
         let cleanup_token = AtomicBool::new(false);
+        let numbered =
+            steps.len() > 1 && (arguments.output_mode.as_deref()).is_none_or(|mode| mode == "text");
         for (index, (step, sent)) in steps.iter().zip(&mut as_sent).enumerate() {
             let kind = step_kind(&step.args);
             if let Some(answer) = refused.remove(&index) {
+                unmade.add(kind, step);
                 owned.missed(kind);
                 failures.push(step.number);
                 gaps.push((rest.len(), step.number));
@@ -758,6 +766,7 @@ impl Server {
                 !owned.holds(kind)
             };
             if !runs {
+                unmade.add(kind, step);
                 owned.missed(kind);
                 skipped.push(step.number);
                 rest.push(sent.clone());
@@ -806,7 +815,8 @@ impl Server {
                 ),
             };
             let started = self.memory.note_session(&args, &answer);
-            let due_again = due_again(kind, answer.failed, &rest);
+            let early = unmade.seen_by(kind, step, answer.failed);
+            let due_again = early || due_again(kind, answer.failed, &rest);
             if due_again {
                 rest.push(sent.clone());
             } else if !answer.failed {
@@ -827,6 +837,7 @@ impl Server {
             }
             owned.after(&args, &answer);
             if answer.failed {
+                unmade.add(kind, step);
                 reasons.push(reason(step.number, &answer.text));
                 if steps.len() > 1 {
                     failures.push(step.number);
@@ -853,10 +864,11 @@ impl Server {
                     arguments.images == Some(Images::Last),
                 );
             }
-            content.push(text_content(match projection {
+            let text = match projection {
                 None => without_launch_nonce(&args, answer.text),
                 fields => project_step_output(answer.text, fields),
-            }));
+            };
+            content.push(text_content(under_number(text, numbered.then_some(step))));
             if arguments.timing {
                 content.push(text_content(json!({"step":step.number,"batchQueueMs":queued.as_millis(),"workerStartupMs":startup.as_millis(),"executionMs":executing.elapsed().as_millis()}).to_string()));
             }
@@ -865,7 +877,13 @@ impl Server {
             self.end_owned(owned, &mut worker, &cwd);
         }
         if !failures.is_empty() || !skipped.is_empty() {
-            let mut message = failure_note(failures, skipped, held, !owned.play.is_empty());
+            let mut message = failure_note(
+                failures,
+                skipped,
+                unmade.reads,
+                held,
+                !owned.play.is_empty(),
+            );
             if !rest.is_empty() || keep.is_some() && !gaps.is_empty() {
                 message.push_str(&self.stopped.keep(
                     options,
@@ -881,11 +899,9 @@ impl Server {
         if let Some(check) = keep.filter(|_| reasons.is_empty()) {
             let name = check.name.clone();
             let kept = replay::keep(check, ran, &opened, &cwd);
-            content.push(text_content(kept.unwrap_or_else(|error| {
-                let wrong = format!("{name} is not kept: {error:#}");
-                reasons.push(wrong.clone());
-                wrong
-            })));
+            content.push(text_content(
+                kept.unwrap_or_else(|error| format!("{name} is not kept: {error:#}")),
+            ));
         }
         let worker_version = worker.as_ref().and_then(|w| w.version.clone());
         if let Some(worker) = worker {
@@ -959,7 +975,8 @@ impl Server {
                 break;
             };
             if answer.failed {
-                refused.insert(index, answer.text);
+                let told = given::shell_line(&step.args);
+                refused.insert(index, told.unwrap_or(answer.text));
             } else if let Some(error) = replay::asks_wrongly(step) {
                 refused.insert(index, error);
             }
@@ -975,18 +992,25 @@ impl Server {
         cwd: &Path,
         cancelled: &AtomicBool,
     ) -> Step {
-        if worker::is_update_command(args) {
+        let in_worker = if worker::is_update_command(args) {
             if let Some(active) = worker.take() {
                 active.shutdown();
             }
             self.shutdown_workers();
-        } else if self.use_workers
-            && worker::uses_persistent_worker(args)
-            && let Some(step) = self.run_in_worker(worker, args, input, cwd, cancelled, false)
+            None
+        } else if self.use_workers && worker::uses_persistent_worker(args) {
+            self.run_in_worker(worker, args, input, cwd, cancelled, false)
+        } else {
+            None
+        };
+        let mut step =
+            in_worker.unwrap_or_else(|| self.run_step_subprocess(args, input, cwd, cancelled));
+        if step.failed
+            && let Some(told) = given::shell_line(args)
         {
-            return step;
+            step.text = told;
         }
-        self.run_step_subprocess(args, input, cwd, cancelled)
+        step
     }
 
     fn run_in_worker(
@@ -1303,7 +1327,42 @@ fn meant_to_write(arguments: &Value) -> bool {
         })
 }
 
-fn failure_note(failures: Vec<usize>, skipped: Vec<usize>, held: bool, play_open: bool) -> String {
+fn under_number(answer: String, step: Option<&Queued>) -> String {
+    match step {
+        Some(step) => format!("step {}: {answer}", step.number),
+        None => answer,
+    }
+}
+
+/// The edits a batch did not make, and the reads that ran without them.
+#[derive(Default)]
+struct Unmade {
+    any: bool,
+    reads: Vec<usize>,
+}
+
+impl Unmade {
+    fn add(&mut self, kind: StepKind, step: &Queued) {
+        self.any = self.any || kind.writes() && uses_files(&step.args);
+    }
+
+    /// Whether a step read the files without one of those edits.
+    fn seen_by(&mut self, kind: StepKind, step: &Queued, failed: bool) -> bool {
+        let seen = self.any && kind == StepKind::Read && uses_files(&step.args);
+        if seen && !failed {
+            self.reads.push(step.number);
+        }
+        seen
+    }
+}
+
+fn failure_note(
+    failures: Vec<usize>,
+    skipped: Vec<usize>,
+    unedited_reads: Vec<usize>,
+    held: bool,
+    play_open: bool,
+) -> String {
     let mut parts = Vec::new();
     if held && !skipped.is_empty() {
         parts.push("a change sent before this call failed".to_string());
@@ -1313,6 +1372,12 @@ fn failure_note(failures: Vec<usize>, skipped: Vec<usize>, held: bool, play_open
     }
     if !skipped.is_empty() {
         parts.push(format!("skipped {}", named(skipped.into_iter())));
+    }
+    if !unedited_reads.is_empty() {
+        parts.push(format!(
+            "{} read the files without that edit",
+            named(unedited_reads.into_iter())
+        ));
     }
     if play_open {
         parts.push("Play stays open".to_string());

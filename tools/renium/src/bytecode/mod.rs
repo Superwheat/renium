@@ -1,10 +1,8 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::thread;
-use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use rbx_dom_weak::types::VariantType as RbxVariantType;
@@ -26,7 +24,6 @@ pub(crate) mod tree_text;
 pub(crate) mod value_text;
 
 use crate::app::output::{OutputMode, ReportedFailure, print_json_output};
-use crate::app::timing::current_millis;
 use crate::automation::reconcile::history::{SyncHistory, keep_scripts, record_published_files};
 use crate::bytecode::answer::{LISTED, Refusals, listed, listed_paths};
 use crate::bytecode::edit::{
@@ -48,7 +45,6 @@ use crate::cli::{
     EditorMutationArgs, FIND_DEFAULT_FIELDS, FindArgs, HighLevelTargetArgs, INSPECT_DEFAULT_FIELDS,
     InspectArgs, ProjectSourceArgs, TREE_DEFAULT_FIELDS, TreeArgs, UiArgs,
 };
-use crate::daemon::is_process_alive;
 use crate::editor::document::is_protected_engine_container;
 use crate::editor::paths::{
     ServiceScripts, build_editor_instance_path_parts, build_editor_instance_paths,
@@ -75,7 +71,7 @@ use crate::settings::bytecode::property_edit::{
     read_for_structural_edit,
 };
 use crate::settings::bytecode::{
-    SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance, encode_settings_bytecode,
+    SettingsBytecode, SettingsBytecodeInstance, encode_settings_bytecode,
     stabilize_reference_objects,
 };
 use crate::settings::equivalence::legacy_property_migration;
@@ -2531,13 +2527,11 @@ impl PushedMatches<'_> {
 /// sends the matches together and `studio` reads them back.
 fn bytecode_set_property_where(mut args: BytecodeSetPropertyArgs, query: &str) -> Result<()> {
     place_store_target(&mut args.input, None, &mut args.selector.target)?;
-    let (settings_file, service_hint) = resolve_bytecode_cli_settings_file(
-        args.input.settings_file.as_deref(),
-        args.input.service_or_file.as_deref(),
-        None,
-    )?;
-    let (mut document, rows) = read_existing_service_store(&settings_file)?;
-    let service = bytecode_service_name(&document, &settings_file, &service_hint);
+    let (assignments, inline_values) = parse_set_assignments(&args)?;
+    let stores = EditedStores::lock(&args, &assignments)?;
+    let settings_file = stores.edited.clone();
+    let (mut document, rows) = read_whole_store(&settings_file)?;
+    let service = bytecode_service_name(&document, &settings_file, &stores.service_hint);
     let scope = Target::of(&args.selector)?.find_or_service(&document, &settings_file)?;
     let matched = where_matches(&mut document, rows, &service, scope, query)?;
     let (instances, truncated) = listed_paths(&instance_paths(&document, &service, &matched));
@@ -2546,11 +2540,10 @@ fn bytecode_set_property_where(mut args: BytecodeSetPropertyArgs, query: &str) -
         .map(|&index| document.instances[index].settings_id.clone())
         .collect::<Vec<_>>();
     let push = args.push;
-    let (assignments, inline_values) = parse_set_assignments(&args)?;
     let edits = (ids.iter())
         .map(|id| (Edited::Id(id), assignments.as_slice()))
         .collect::<Vec<_>>();
-    let (outcomes, studio) = set_store_properties(&args, &edits)?;
+    let (outcomes, studio) = set_store_properties(&args, stores, &edits)?;
     // One write covers every match, so the first match's outcome names the
     // properties set and every changed path.
     let outcome = assignments_result(outcomes[0].clone(), &args.property, inline_values);
@@ -2632,7 +2625,25 @@ pub(crate) fn bytecode_rename_where(
     if from.is_empty() {
         bail!("--replace FROM must not be empty");
     }
-    let (mut document, rows) = read_existing_service_store(&settings_file)?;
+    let args = BytecodeSetPropertyArgs {
+        slow_import: false,
+        where_query: None,
+        input: BytecodeFileArgs::settings_file(settings_file.clone()),
+        selector: BytecodeInstanceSelectorArgs::by_settings_id(None),
+        property: vec!["Name".to_string()],
+        value_json: None,
+        value_str: None,
+        value_num: None,
+        value_bool: None,
+        value_null: false,
+        scope: "metadata".to_string(),
+        // Every rename is checked against the read-only links below.
+        override_packages: true,
+        push: false,
+        pretty: false,
+    };
+    let stores = EditedStores::lock(&args, &[("Name".to_string(), Value::Null)])?;
+    let (mut document, rows) = read_whole_store(&settings_file)?;
     let service = bytecode_service_name(&document, &settings_file, "");
     let scope = Target {
         id: scope_settings_id.as_deref(),
@@ -2670,26 +2681,7 @@ pub(crate) fn bytecode_rename_where(
     let edits = (ids.iter().zip(&named))
         .map(|(id, name)| (Edited::Id(id), name.as_slice()))
         .collect::<Vec<_>>();
-    let (outcomes, studio) = set_store_properties(
-        &BytecodeSetPropertyArgs {
-            slow_import: false,
-            where_query: None,
-            input: BytecodeFileArgs::settings_file(settings_file.clone()),
-            selector: BytecodeInstanceSelectorArgs::by_settings_id(None),
-            property: vec!["Name".to_string()],
-            value_json: None,
-            value_str: None,
-            value_num: None,
-            value_bool: None,
-            value_null: false,
-            scope: "metadata".to_string(),
-            // Every rename was checked against the read-only links above.
-            override_packages: true,
-            push: false,
-            pretty: false,
-        },
-        &edits,
-    )?;
+    let (outcomes, studio) = set_store_properties(&args, stores, &edits)?;
     // One write covers every rename, so each outcome lists every changed path.
     let changed_paths = outcomes
         .first()
@@ -2837,10 +2829,9 @@ pub(crate) fn set_property_outcome(
 ) -> Result<(Value, add_batch::StudioPrep)> {
     place_store_target(&mut args.input, None, &mut args.selector.target)?;
     let (assignments, inline_values) = parse_set_assignments(&args)?;
-    let (mut outcomes, studio) = set_store_properties(
-        &args,
-        &[(Edited::Selected(&args.selector), assignments.as_slice())],
-    )?;
+    let stores = EditedStores::lock(&args, &assignments)?;
+    let edits = [(Edited::Selected(&args.selector), assignments.as_slice())];
+    let (mut outcomes, studio) = set_store_properties(&args, stores, &edits)?;
     let result = assignments_result(outcomes.swap_remove(0), &args.property, inline_values);
     Ok((result, studio))
 }
@@ -2887,6 +2878,47 @@ enum Edited<'a> {
     Id(&'a str),
 }
 
+/// The store an edit of properties changes, locked from before its instances
+/// are looked up until its files are written.
+struct EditedStores {
+    edited: PathBuf,
+    service_hint: String,
+    /// The edited store, and every other of the project where it renames or
+    /// moves instances.
+    locked: BTreeSet<PathBuf>,
+    locks: Vec<SettingsFileLock>,
+    structural: bool,
+}
+
+impl EditedStores {
+    fn lock(args: &BytecodeSetPropertyArgs, assignments: &[(String, Value)]) -> Result<Self> {
+        let names = || assignments.iter().map(|(property, _)| property);
+        if names().any(|property| property.eq_ignore_ascii_case("classname")) {
+            bail!("ClassName is read-only");
+        }
+        let (edited, service_hint) = resolve_bytecode_cli_settings_file(
+            args.input.settings_file.as_deref(),
+            args.input.service_or_file.as_deref(),
+            None,
+        )?;
+        let scope = parse_property_scope(&args.scope)?;
+        let structural = names().any(|property| is_structural_property(property, scope));
+        let locked = if structural {
+            project_store_files(&edited)?
+        } else {
+            BTreeSet::from([edited.clone()])
+        };
+        let locks = lock_existing_service_stores(locked.iter().map(PathBuf::as_path))?;
+        Ok(Self {
+            edited,
+            service_hint,
+            locked,
+            locks,
+            structural,
+        })
+    }
+}
+
 /// Applies to each edited instance of one store its assignments and returns
 /// one result per instance and assignment. The instances are resolved before
 /// anything changes and the files are written once, after every assignment
@@ -2898,25 +2930,18 @@ enum Edited<'a> {
 /// create a copy at the new path and leave the original.
 fn set_store_properties(
     args: &BytecodeSetPropertyArgs,
+    stores: EditedStores,
     edits: &[(Edited<'_>, &[(String, Value)])],
 ) -> Result<(Vec<Vec<Value>>, add_batch::StudioPrep)> {
+    let EditedStores {
+        edited: settings_file,
+        service_hint,
+        locked: locked_stores,
+        locks,
+        structural,
+    } = stores;
     let assigned = || edits.iter().flat_map(|(_, assignments)| assignments.iter());
-    if assigned().any(|(property, _)| property.eq_ignore_ascii_case("classname")) {
-        bail!("ClassName is read-only");
-    }
-    let (settings_file, service_hint) = resolve_bytecode_cli_settings_file(
-        args.input.settings_file.as_deref(),
-        args.input.service_or_file.as_deref(),
-        None,
-    )?;
     let scope = parse_property_scope(&args.scope)?;
-    let structural = assigned().any(|(property, _)| is_structural_property(property, scope));
-    let locked_stores = if structural {
-        project_store_files(&settings_file)?
-    } else {
-        BTreeSet::from([settings_file.clone()])
-    };
-    let locks = lock_existing_service_stores(locked_stores.iter().map(PathBuf::as_path))?;
     // An edit that may change a script path reads the store by its instances,
     // each script with what its path depends on; any other edit keeps the
     // columns of a store of an older version. Either way the edited instances
@@ -4973,18 +4998,17 @@ fn write_file_mutations(
     }
 }
 
+/// Held from reading a store to writing it back, so that edits from several
+/// processes follow each other. The system owns the lock and releases it when
+/// its process ends.
 pub(super) struct SettingsFileLock {
     path: PathBuf,
-    token: String,
+    _file: same_file::Handle,
 }
 
 impl Drop for SettingsFileLock {
     fn drop(&mut self) {
-        let still_ours =
-            fs::read_to_string(&self.path).is_ok_and(|content| content.trim() == self.token);
-        if still_ours {
-            let _ = fs::remove_file(&self.path);
-        }
+        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -5056,45 +5080,28 @@ pub(super) fn missing_service_store_error(settings_file: &Path) -> anyhow::Error
     }
 }
 
-pub(super) fn ensure_service_store_exists(settings_file: &Path, service_hint: &str) -> Result<()> {
-    pull_missing_service_store(settings_file);
-    if settings_file.exists() {
-        return Ok(());
-    }
-    if !service_hint.trim().is_empty() {
-        check_service(service_hint.trim())?;
-    }
-    let mut document = SettingsBytecode {
-        version: SETTINGS_BINARY_VERSION,
-        instances: Vec::new(),
-    };
-    let service = Some(service_hint.trim().to_string())
-        .filter(|service| !service.is_empty())
-        .or_else(|| crate::project::storage::store_service_name(settings_file))
-        .unwrap_or_default();
-    if !service.is_empty() {
-        document.instances.push(SettingsBytecodeInstance::new(
-            "editor:0".to_string(),
-            service.clone(),
-            service,
-            None,
-        ));
-    }
-    document
-        .write_file(settings_file)
-        .with_context(|| format!("Failed to create {}", settings_file.display()))
-}
-
-/// Reads a store for a query that answers for all of it (`read_whole_store`),
-/// pulling it first when the project does not have it yet.
-fn read_existing_service_store(
+/// Locks the store of a service, with an empty one made where the project has
+/// none.
+pub(super) fn lock_or_create_service_store(
     settings_file: &Path,
-) -> Result<(SettingsBytecode, Option<RowReader>)> {
+    service_hint: &str,
+) -> Result<SettingsFileLock> {
     pull_missing_service_store(settings_file);
-    if !settings_file.exists() {
-        return Err(missing_service_store_error(settings_file));
+    let hinted = service_hint.trim();
+    if !hinted.is_empty() && !settings_file.exists() {
+        check_service(hinted)?;
     }
-    read_whole_store(settings_file)
+    let lock = acquire_settings_file_lock(settings_file)?;
+    if !settings_file.exists() {
+        let service = match hinted {
+            "" => crate::project::storage::store_service_name(settings_file),
+            hinted => Some(hinted.to_string()),
+        };
+        add_batch::new_service_document(&service.unwrap_or_default())
+            .write_file(settings_file)
+            .with_context(|| format!("Failed to create {}", settings_file.display()))?;
+    }
+    Ok(lock)
 }
 
 pub(super) fn lock_existing_service_store(settings_file: &Path) -> Result<SettingsFileLock> {
@@ -5175,54 +5182,25 @@ pub(super) fn locked_store_key(settings_file: &Path) -> String {
 }
 
 pub(super) fn acquire_settings_file_lock(settings_file: &Path) -> Result<SettingsFileLock> {
-    if let Some(parent) = settings_file.parent()
-        && !parent.exists()
-    {
+    if let Some(parent) = settings_file.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create {}", parent.display()))?;
     }
-    let lock_path = settings_lock_path(settings_file);
-    for attempt in 0..240 {
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-        {
-            Ok(mut file) => {
-                let token = format!("{} {}", std::process::id(), current_millis());
-                let _ = writeln!(file, "{token}");
-                return Ok(SettingsFileLock {
-                    path: lock_path,
-                    token,
-                });
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                if attempt > 10 {
-                    let owner_alive = fs::read_to_string(&lock_path)
-                        .ok()
-                        .and_then(|content| {
-                            content
-                                .split_whitespace()
-                                .next()
-                                .and_then(|pid| pid.parse::<u32>().ok())
-                        })
-                        .is_some_and(is_process_alive);
-                    if !owner_alive {
-                        let _ = fs::remove_file(&lock_path);
-                    }
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("Failed to lock {}", settings_file.display()));
+    let path = settings_lock_path(settings_file);
+    let locked = || -> io::Result<same_file::Handle> {
+        loop {
+            let mut options = OpenOptions::new();
+            let file = options.create(true).truncate(false).write(true).open(&path);
+            let file = same_file::Handle::from_file(file?)?;
+            file.as_file().lock()?;
+            // The holder before removed the file; one made since is another lock.
+            if same_file::Handle::from_path(&path).is_ok_and(|current| current == file) {
+                return Ok(file);
             }
         }
-    }
-    bail!(
-        "Timed out waiting for settings file lock: {}",
-        settings_file.display()
-    )
+    };
+    let file = locked().with_context(|| format!("Failed to lock {}", settings_file.display()))?;
+    Ok(SettingsFileLock { path, _file: file })
 }
 
 #[cfg(test)]
@@ -5273,6 +5251,7 @@ mod case_move_tests {
 #[cfg(test)]
 mod content_successor_tests {
     use super::*;
+    use crate::settings::bytecode::SETTINGS_BINARY_VERSION;
 
     #[test]
     fn a_content_id_is_stored_under_the_name_studio_saves_it() {

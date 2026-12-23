@@ -13,7 +13,9 @@ use yrs::{ClientID, MapRef, Subscription, Transact};
 use super::document::{self, Content};
 use crate::app::output::log_global;
 use crate::automation::reconcile::history::keep_scripts;
+use crate::bytecode::acquire_settings_file_lock;
 use crate::project::config;
+use crate::snapshot::export::is_store_path;
 use crate::system::LockRecover;
 use crate::system::files::{atomic_write_file, fnv1a};
 use crate::system::watch::FileWatcher;
@@ -724,6 +726,9 @@ impl Mirror {
                 refuse_key(&key);
                 continue;
             };
+            let _lock = is_store_path(&path)
+                .then(|| acquire_settings_file_lock(&path))
+                .transpose()?;
             match content {
                 Some(content) => {
                     if let Some(rewritten) = self.absorb_pending_save(&key, &path)? {

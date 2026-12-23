@@ -726,7 +726,7 @@ pub(super) enum Commands {
         alias = "clients",
         alias = "studios",
         alias = "list-clients",
-        about = "List connected Studio instances"
+        about = "List the open Studio windows, and the players of a running Play"
     )]
     ListClients(ListClientsArgs),
     #[command(
@@ -1918,7 +1918,7 @@ pub(super) struct ScriptGrepArgs {
     )]
     pub(super) requires: Option<String>,
     #[arg(
-        help = "List the modules no script requires, and the scripts that require what a variable holds",
+        help = "Find unused modules, those no script requires, and the scripts that require what a variable holds",
         long,
         conflicts_with_all = ["query", "texts", "requires", "count", "functions", "body", "only_matching", "regex", "offset", "context", "before_context", "after_context"]
     )]
@@ -3037,7 +3037,7 @@ pub(super) struct GotoArgs {
 
 #[derive(Parser)]
 pub(super) struct ShotArgs {
-    #[arg(long,conflicts_with_all=["client","player"],help="Clone a StarterGui screen for this Edit capture only")]
+    #[arg(long,conflicts_with_all=["client","player"],help="Show a closed StarterGui screen or window, on a clone, for this Edit capture only")]
     pub(super) preview: Option<String>,
     #[arg(
         long,
@@ -4110,7 +4110,7 @@ pub(super) struct BytecodeSetPropertyArgs {
     #[command(flatten)]
     pub(super) selector: BytecodeInstanceSelectorArgs,
     #[arg(
-        help = "Set the properties on every instance under the target (the whole service without one) that matches this query, written as for `rbx f --where` (Text=Buy is the whole text, Text=*Buy* a part of it)",
+        help = "Set the properties on every instance that matches this query under the target (the whole service without one), written as for `rbx f --where` (Text=Buy is the whole text, Text=*Buy* a part of it)",
         long = "where",
         value_name = "QUERY"
     )]
@@ -4375,7 +4375,7 @@ pub(super) struct BytecodeAddInstanceArgs {
     #[arg(help = "Settings ID to assign", short = 'i', long, alias = "id")]
     pub(super) settings_id: Option<String>,
     #[arg(
-        help = "Apply JSON ops (add, upsert, set, clone, rename, move, remove) in one write: a file, - for stdin, or inline JSON",
+        help = "Apply many edits at once, given as JSON ops (add, upsert, set, clone, rename, move, remove): a file, - for stdin, or inline JSON",
         short = 'J',
         long,
         value_name = "PATH",

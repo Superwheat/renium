@@ -16,8 +16,8 @@ use crate::bytecode::store_index::StoreIndex;
 use crate::bytecode::target::{Target, find_parent, place_store_target, place_store_words};
 use crate::bytecode::value_text::rounded_degrees;
 use crate::bytecode::{
-    FolderSpellings, SourcePathsBefore, acquire_settings_file_lock, collect_source_path_updates,
-    ensure_service_store_exists, lock_existing_service_store, preserve_source_path_extension,
+    FolderSpellings, SettingsFileLock, SourcePathsBefore, collect_source_path_updates,
+    lock_existing_service_store, lock_or_create_service_store, preserve_source_path_extension,
     resolve_bytecode_cli_settings_file,
 };
 use crate::cli::{
@@ -406,7 +406,8 @@ pub(crate) fn bytecode_add_instance(mut args: BytecodeAddInstanceArgs) -> Result
     if let Some(parent) = args.parent.typed() {
         add_missing_parents(&settings_file, &[parent], args.push)?;
     }
-    let mut result = add_store_instance(StoreInstanceRequest {
+    let lock = lock_or_create_service_store(&settings_file, &service_hint)?;
+    let request = StoreInstanceRequest {
         settings_file,
         service_hint,
         name,
@@ -417,7 +418,8 @@ pub(crate) fn bytecode_add_instance(mut args: BytecodeAddInstanceArgs) -> Result
         properties: args.properties,
         attributes: args.attributes,
         override_packages: args.override_packages,
-    })?;
+    };
+    let mut result = add_store_instance(lock, request)?;
     if args.push {
         push_stored_instance_reading(
             &mut result,
@@ -880,9 +882,7 @@ pub(crate) fn register_script_file(
         &loaded.root,
         &src_root,
     )?;
-    if source.is_some() {
-        ensure_service_store_exists(&settings_file, &service_hint)?;
-    } else if !settings_file.is_file() {
+    if source.is_none() && !settings_file.is_file() {
         return Ok(None);
     }
     crate::project::config::cache_script_naming(&loaded.root, &loaded.project);
@@ -902,6 +902,7 @@ pub(crate) fn register_script_file(
         let path = json!(parents).to_string();
         add_missing_parents(&settings_file, &[path.as_str()], pushes)?;
     }
+    let lock = lock_or_create_service_store(&settings_file, &service_hint)?;
     let (document, _) = super::read_store(&settings_file)?;
     let (parent_index, folders) = store_index_at_segments(&document, &parents[1..])?;
     if source.is_none() && !folders.is_empty() {
@@ -946,7 +947,7 @@ pub(crate) fn register_script_file(
     if let Some(source) = source {
         properties.push(format!("Source={}", serde_json::to_string(source)?));
     }
-    add_store_instance(StoreInstanceRequest {
+    let request = StoreInstanceRequest {
         settings_file,
         service_hint,
         name: name.clone(),
@@ -963,8 +964,8 @@ pub(crate) fn register_script_file(
         // do not guard `ip`; a script created here is refused inside one as
         // any added instance is.
         override_packages: source.is_none(),
-    })
-    .map(Some)
+    };
+    add_store_instance(lock, request).map(Some)
 }
 
 /// The store instance a path below the service root names, by exact name at
@@ -1059,7 +1060,7 @@ pub(crate) fn prepare_new_instance_values(
     })
 }
 
-pub(crate) fn add_store_instance(request: StoreInstanceRequest) -> Result<Value> {
+fn add_store_instance(_lock: SettingsFileLock, request: StoreInstanceRequest) -> Result<Value> {
     let StoreInstanceRequest {
         settings_file,
         service_hint,
@@ -1072,8 +1073,6 @@ pub(crate) fn add_store_instance(request: StoreInstanceRequest) -> Result<Value>
         attributes: raw_attributes,
         override_packages,
     } = request;
-    ensure_service_store_exists(&settings_file, &service_hint)?;
-    let _lock = acquire_settings_file_lock(&settings_file)?;
     let (mut document, mut stored) = super::read_store_for_structure(&settings_file)?;
     let service = bytecode_service_name(&document, &settings_file, &service_hint);
     let service_directory = crate::project::storage::source_directory(&settings_file);

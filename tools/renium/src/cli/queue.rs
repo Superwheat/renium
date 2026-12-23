@@ -86,13 +86,45 @@ fn play_kind(play: &StartStopPlayArgs) -> StepKind {
     }
 }
 
+/// Whether a step reads or changes the project's files, so that a read shows
+/// whether the edit before it was made.
+pub(crate) fn uses_files(args: &[String]) -> bool {
+    let root = super::commands();
+    crate::app::mcp::step_subcommand(args)
+        .and_then(|(_, name)| root.find_subcommand(name))
+        .is_some_and(|command| {
+            !matches!(
+                command.get_name(),
+                "help"
+                    | "docs"
+                    | "cs"
+                    | "as"
+                    | "js"
+                    | "lst"
+                    | "status"
+                    | "ps"
+                    | "lon"
+                    | "st"
+                    | "collab"
+                    | "publish"
+                    | "pd"
+                    | "pp"
+                    | "pu"
+                    | "oc"
+                    | "iu"
+                    | "access"
+            )
+        })
+}
+
 /// What a command leaves behind when nothing on its line says otherwise.
 pub(super) fn usual_kind(command: &str) -> StepKind {
     use StepKind::{Edit, Look, Push, Read, Session, Start};
 
     match command {
-        "help" | "ck" | "ss" | "sg" | "sr" | "f" | "tr" | "in" | "bg" | "bb" | "q" | "v" | "xp"
-        | "pv" | "docs" | "ui" | "cs" | "as" | "js" | "lst" | "status" | "lks" | "dr" => Read,
+        "--version" | "help" | "ck" | "ss" | "sg" | "sr" | "f" | "tr" | "in" | "bg" | "bb"
+        | "q" | "v" | "xp" | "pv" | "docs" | "ui" | "cs" | "as" | "js" | "lst" | "status"
+        | "lks" | "dr" => Read,
         "l" | "lc" | "wait" | "sc" | "co" | "rf" | "perf" => Look,
         "inp" | "pr" | "ty" | "go" | "rs" | "re" | "pf" | "dev" | "audio" | "fps" | "gfx"
         | "net" | "so" => Session,

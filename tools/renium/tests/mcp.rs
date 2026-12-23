@@ -233,7 +233,7 @@ fn persistent_worker_isolates_per_step_stdin_fields_and_cwd() {
 
     let check_a = server.call(json!({"cwd": "proj_a", "args": ["ck", "a.luau"]}));
     assert_eq!(check_a["isError"], false, "{check_a}");
-    let check_b = server.call(json!({"cwd": "proj_b", "args": ["ck", "b.luau"]}));
+    let check_b = server.call(json!({"cwd": "~/proj_b", "args": ["ck", "b.luau"]}));
     assert_eq!(check_b["isError"], false, "{check_b}");
     let missing_a_in_b = server.call(json!({"cwd": "proj_b", "args": ["ck", "a.luau"]}));
     assert_eq!(missing_a_in_b["isError"], true, "{missing_a_in_b}");
@@ -439,6 +439,36 @@ fn a_stopped_batch_goes_on_with_only_the_corrected_step() {
         let again = server.request("tools/call", json!({"name": "rbx", "arguments": resume}));
         assert_eq!(again["error"]["code"], -32602, "{again}");
     }
+
+    let scratch = Scratch::new("stopped-edit");
+    let script = scratch.0.join("src/ReplicatedStorage/Prices.luau");
+    fs::create_dir_all(script.parent().unwrap()).unwrap();
+    fs::write(
+        scratch.0.join("renium.project.jsonc"),
+        "{\"schemaVersion\": 1}",
+    )
+    .unwrap();
+    fs::write(&script, "return 1\n").unwrap();
+    let mut server = Server::start(&scratch);
+    let result = server.call(json!({"steps": [
+        ["sr", "Prices"],
+        ["se", "Prices", "--no-push", "return 7", "return 2"],
+        ["sr", "Prices"],
+    ]}));
+    let shown = texts(&result);
+    assert!(shown[0].starts_with("step 1: "), "{result}");
+    assert!(
+        shown[3].starts_with("step 2 failed; step 3 read the files without that edit. "),
+        "{result}"
+    );
+    let edit = json!(["se", "Prices", "--no-push", "return 1", "return 2"]);
+    let resumed = server.call(json!({"resume": batch_token(&result), "steps": [edit]}));
+    let shown = texts(&resumed);
+    assert_eq!(shown.len(), 2, "{resumed}");
+    assert!(
+        shown[1].starts_with("step 3: ") && shown[1].contains("return 2"),
+        "{resumed}"
+    );
 }
 
 #[test]
@@ -626,6 +656,13 @@ fn a_key_or_place_that_does_not_exist_is_named() {
         "<roblox version=\"4\"></roblox>",
     )
     .unwrap();
+    fs::write(scratch.0.join("Exported.rbxl"), "").unwrap();
+    fs::create_dir(scratch.0.join(".renium")).unwrap();
+    fs::write(
+        scratch.0.join(".renium/studio-target.json"),
+        json!({"file": scratch.0.join("Shop.rbxlx")}).to_string(),
+    )
+    .unwrap();
     let mut server = Server::start(&scratch);
     for (arguments, named) in [
         (json!({"keep": "a x=1", "args": ["wait", "1ms"]}), "{x}"),
@@ -700,6 +737,10 @@ fn a_kept_check_runs_by_name_and_tells_only_what_changed() {
         said.starts_with("coins: same as before (2 steps, ") && said.len() < 50,
         "{said}"
     );
+    let unkept = server.call(json!({"keep": "none", "steps": [["init"], ["--version"]]}));
+    let said = text(&unkept);
+    assert_eq!(unkept["isError"], false, "{said}");
+    assert!(said.contains("none is not kept: "), "{said}");
     assert_eq!(kept("coins"), file);
 
     coins(0);
