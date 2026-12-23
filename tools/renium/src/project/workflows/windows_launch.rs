@@ -584,12 +584,11 @@ pub(crate) fn watch_and_protect_children(
 ) -> ChildLaunchGuard {
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
     let worker = std::thread::spawn(move || {
-        let mut seen = baseline;
-        seen.insert(parent_pid);
-        let mut tracked_parents = HashSet::from([parent_pid]);
+        let mut known = baseline;
+        known.insert(parent_pid);
         loop {
             let entries = snapshot_process_entries();
-            for pid in new_child_studio_pids(&entries, &mut tracked_parents, &mut seen) {
+            for pid in new_child_studio_pids(&entries, &mut known) {
                 if let Some(thread_id) = first_thread_of(pid) {
                     let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
                     if !handle.is_null() {
@@ -654,19 +653,16 @@ fn snapshot_process_entries() -> Vec<(u32, u32, String)> {
 
 fn new_child_studio_pids(
     entries: &[(u32, u32, String)],
-    tracked_parents: &mut HashSet<u32>,
-    seen: &mut HashSet<u32>,
+    known: &mut HashSet<u32>,
 ) -> Vec<u32> {
     let mut discovered = Vec::new();
     loop {
         let mut added = false;
         for (pid, parent_pid, name) in entries {
-            if !tracked_parents.contains(parent_pid) || seen.contains(pid) {
-                continue;
-            }
-            if name.eq_ignore_ascii_case("RobloxStudioBeta.exe") {
-                seen.insert(*pid);
-                tracked_parents.insert(*pid);
+            if known.contains(parent_pid)
+                && name.eq_ignore_ascii_case("RobloxStudioBeta.exe")
+                && known.insert(*pid)
+            {
                 discovered.push(*pid);
                 added = true;
             }
@@ -833,13 +829,12 @@ mod tests {
             (102, 100, "RobloxStudioBeta.exe".to_string()),
             (103, 102, "RobloxStudioBeta.exe".to_string()),
             (104, 100, "cmd.exe".to_string()),
+            (105, 101, "RobloxStudioBeta.exe".to_string()),
             (200, 1, "RobloxStudioBeta.exe".to_string()),
             (201, 200, "RobloxStudioBeta.exe".to_string()),
         ];
-        let mut parents = HashSet::from([100]);
-        let mut seen = HashSet::from([100, 101]);
-        let found = new_child_studio_pids(&entries, &mut parents, &mut seen);
-        assert_eq!(found, vec![102, 103]);
-        assert!(new_child_studio_pids(&entries, &mut parents, &mut seen).is_empty());
+        let mut known = HashSet::from([100, 101]);
+        assert_eq!(new_child_studio_pids(&entries, &mut known), [102, 103, 105]);
+        assert!(new_child_studio_pids(&entries, &mut known).is_empty());
     }
 }
