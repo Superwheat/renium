@@ -204,6 +204,32 @@ local function setRunnerSource(runner, code)
 	runner.Enabled = true
 end
 
+-- What an Edit chunk changed becomes one step of Studio's undo. A waypoint also
+-- drops the steps the user can still redo, so while there are some it takes a
+-- change that was seen; reading then costs the user nothing.
+local function beginUndoStep(history: ChangeHistoryService): () -> ()
+	if not history:GetCanRedo() then
+		return function()
+			history:SetWaypoint("rbx l")
+		end
+	end
+	local changed = false
+	local connections = {}
+	for _, signal in { (game :: any).ItemChanged, game.DescendantAdded, game.DescendantRemoving } do
+		table.insert(connections, signal:Connect(function()
+			changed = true
+		end))
+	end
+	return function()
+		for _, connection in connections do
+			connection:Disconnect()
+		end
+		if changed then
+			history:SetWaypoint("rbx l")
+		end
+	end
+end
+
 local function stopEditWork(work)
 	if work.closed then
 		return
@@ -5497,6 +5523,7 @@ updateMouse()
 		local finishedAt = nil
 		local deadline = os.clock() + timeoutSeconds
 		local cancelDeadline = if executionGuard ~= nil then deadline + 0.05 else deadline
+		local finishUndoStep = beginUndoStep(game:GetService("ChangeHistoryService"))
 		local executionThread = task.defer(function()
 			packed = table.pack(xpcall(function()
 				local names = params.names or {}
@@ -5535,6 +5562,7 @@ updateMouse()
 				break
 			end
 		end
+		finishUndoStep()
 		if spanToken ~= nil and watchdog ~= nil then
 			watchdog.popSpan(spanToken)
 		end

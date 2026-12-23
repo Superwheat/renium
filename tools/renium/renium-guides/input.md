@@ -13,7 +13,7 @@ rbx inp -p 1 hold W 700            # holds up to 60 s
 rbx inp -p 1 drag "Settings.Volume.Knob" 315,430
 rbx go "Workspace.Shop.Door" -p 1
 rbx go Obby.Stage1 Obby.Stage2 Obby.Finish -p 1   # a course, in order
-rbx go --pos "745,40,510" -p 1
+rbx go 745,40,510 -p 1             # a position; --pos=-745,40,510 when it starts with a minus
 rbx wait "workspace:GetAttribute('Ready') ~= nil" -c -t 20
 ```
 

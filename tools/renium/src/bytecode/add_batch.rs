@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 
 use crate::app::output::print_json_output;
 use crate::bytecode::answer::{LISTED, Refusals, listed, listed_paths};
-use crate::bytecode::assign::{Assigned, assign, places, split_sign};
+use crate::bytecode::assign::{Assigned, Edits, assign, places, split_sign};
 use crate::bytecode::edit::{
     LUAU_AT, NewInstanceValues, bytecode_service_name, change_in_studio, clone_store_subtree,
     luau_target, new_script_source, prepare_new_instance_values,
@@ -40,7 +40,7 @@ use crate::editor::paths::{
     name_without_file_ending, script_file_names,
 };
 use crate::editor::sync::is_lua_source_class;
-use crate::editor::types::EditorInstancePath;
+use crate::editor::types::{EditedValues, EditorInstancePath};
 use crate::project::package_links::LinkEnforcement;
 use crate::rbx::decode::rbx_reflection_class_is_a;
 use crate::rbx::model::canonicalize_settings_references_for_moves;
@@ -352,7 +352,9 @@ pub(crate) struct BatchOutcome {
 pub(crate) struct StorePush {
     pub(crate) service: String,
     pub(crate) settings_file: PathBuf,
+    /// The instances that go with what stands below them.
     pub(crate) settings_ids: Vec<String>,
+    pub(crate) edited: Vec<EditedValues>,
 }
 
 /// A scoped push pairs instances with Studio by path, so the instances that
@@ -409,7 +411,7 @@ pub(crate) fn bytecode_add_batch(
                 crate::bytecode::edit::stored_instances_push(
                     store.settings_file,
                     store.settings_ids,
-                    crate::bytecode::edit::PushedScope::Subtree,
+                    store.edited,
                 ),
                 false,
             )?;
@@ -498,6 +500,7 @@ pub(crate) fn apply_store_batch(
     loop {
         let mut batch = BatchState {
             resolve_store,
+            push,
             override_packages,
             locks: BatchLocks::acquire(&ops, resolve_store)?,
             stores: Vec::new(),
@@ -515,7 +518,7 @@ pub(crate) fn apply_store_batch(
         let missing = batch.missing_parents.difference(&asked).cloned();
         let missing = missing.collect::<Vec<_>>();
         if missing.is_empty() {
-            let mut outcome = batch.finish(push)?;
+            let mut outcome = batch.finish()?;
             note_settled(&mut outcome.result, told);
             return Ok(outcome);
         }
@@ -674,6 +677,8 @@ struct StoreState {
     copied_from: HashMap<String, Option<PathBuf>>,
     created_by: HashMap<String, usize>,
     pushed: Vec<usize>,
+    /// The values the ops gave instances the store held before.
+    edits: Edits,
     /// The renamed and moved instances, for `read_references` and from then on
     /// with their descendants.
     moved: HashSet<usize>,
@@ -720,6 +725,7 @@ struct PendingReference {
 
 struct BatchState<'a> {
     resolve_store: &'a StoreResolver<'a>,
+    push: bool,
     override_packages: bool,
     locks: BatchLocks,
     stores: Vec<StoreState>,
@@ -942,9 +948,10 @@ impl BatchState<'_> {
             ("adoptedSource", adopted.map(|_| json!(true))),
             ("action", (op == "upsert").then(|| json!("updated"))),
         ];
-        if !receipt.fields.is_empty() || receipt.script_file || op == "add" {
+        if op == "add" {
             state.touch(at.1);
         }
+        state.touched |= !receipt.fields.is_empty() || receipt.script_file;
         receipt
             .fields
             .insert("id".to_string(), json!(state.id(at.1)));
@@ -1037,7 +1044,7 @@ impl BatchState<'_> {
         if let Some(source) = source {
             state.set_source(at.1, source)?;
         }
-        state.touch(at.1);
+        state.touched = true;
         self.record(None, receipt);
         Ok(())
     }
@@ -1413,6 +1420,7 @@ impl BatchState<'_> {
             copied_from: HashMap::new(),
             created_by: HashMap::new(),
             pushed: Vec::new(),
+            edits: Edits::new(self.push),
             moved: HashSet::new(),
             restructured: false,
             short_lived: HashSet::new(),
@@ -1587,20 +1595,35 @@ impl BatchState<'_> {
             false => vec![at.1],
         };
         let mut assigned = assign(&mut state.document, &rows, name, value, scope)?;
-        if let Assigned::Value {
-            stored,
-            value,
-            scope,
-            ..
-        } = &mut assigned
-        {
-            let value = value.take();
-            let is_reference = !WrittenReferences::of(&value).is_empty();
-            instance_api::set_instance_property(&mut state.document, at.1, stored, value, *scope)?;
-            if is_reference {
-                let property = stored.clone();
-                let op = self.running();
-                self.complete_reference(PendingReference { at, property, op }, false);
+        match &mut assigned {
+            Assigned::Moved {
+                place, pivot, rows, ..
+            } => {
+                rows.retain(|row| state.is_held(*row));
+                (state.edits).note_place(&state.document, at.1, (place, pivot), rows);
+            }
+            Assigned::Value {
+                stored,
+                live,
+                value,
+                scope,
+                others,
+                ..
+            } => {
+                let value = value.take();
+                let is_reference = !WrittenReferences::of(&value).is_empty();
+                let document = &mut state.document;
+                instance_api::set_instance_property(document, at.1, stored, value, *scope)?;
+                if state.is_held(at.1) {
+                    let id = &state.document.instances[at.1].settings_id;
+                    let others = std::mem::take(others);
+                    (state.edits).note_value(id, (stored, live), others, *scope);
+                }
+                if is_reference {
+                    let property = stored.clone();
+                    let op = self.running();
+                    self.complete_reference(PendingReference { at, property, op }, false);
+                }
             }
         }
         Ok(assigned)
@@ -1684,7 +1707,7 @@ impl BatchState<'_> {
         }
     }
 
-    fn finish(mut self, push: bool) -> Result<BatchOutcome> {
+    fn finish(mut self) -> Result<BatchOutcome> {
         self.complete_references(None);
         for receipt in &mut self.receipts {
             let state = &mut self.stores[receipt.at.0];
@@ -1724,7 +1747,7 @@ impl BatchState<'_> {
         if restructured {
             self.update_references();
         }
-        let mut studio = if push {
+        let mut studio = if self.push {
             self.studio_prep()
         } else {
             StudioPrep::default()
@@ -1857,7 +1880,7 @@ impl BatchState<'_> {
                     }
                 }
                 let from = line.items.iter().filter_map(|item| fields[*item].1);
-                let (mut from, _) = listed_paths(from);
+                let (mut from, _) = listed_paths(from, LISTED);
                 match from.len() {
                     0 => {}
                     1 => _ = object.insert("from".to_string(), from.remove(0)),
@@ -1869,18 +1892,25 @@ impl BatchState<'_> {
             .collect()
     }
 
-    fn pushes(&self) -> Vec<StorePush> {
-        let mut pushes = (self.stores.iter())
-            .filter(|store| !store.pushed.is_empty())
+    fn pushes(&mut self) -> Vec<StorePush> {
+        let mut pushes = (self.stores.iter_mut())
             .map(|store| {
                 let mut seen = HashSet::new();
                 let pushed = store.pushed.iter().filter(|row| seen.insert(**row));
+                let settings_ids = pushed.map(|row| store.id(*row)).collect();
+                let mut edits = std::mem::take(&mut store.edits);
+                if store.restructured {
+                    let left = store.document.instances.iter();
+                    edits.keep(&left.map(|instance| instance.settings_id.as_str()).collect());
+                }
                 StorePush {
                     service: store.service.clone(),
                     settings_file: store.settings_file.clone(),
-                    settings_ids: pushed.map(|row| store.id(*row)).collect(),
+                    settings_ids,
+                    edited: edits.split().0,
                 }
             })
+            .filter(|push| !push.settings_ids.is_empty() || !push.edited.is_empty())
             .collect::<Vec<_>>();
         pushes.sort_by(|left, right| left.service.cmp(&right.service));
         pushes
@@ -2034,6 +2064,20 @@ impl StoreState {
         self.touched = true;
     }
 
+    /// Whether the store held the instance at `row` before the batch; a push
+    /// sends a new one whole.
+    fn is_held(&self, row: usize) -> bool {
+        row < self.before.instances.len()
+    }
+
+    /// Notes that an op changed the value `name` of the instance at `row`.
+    fn note_edit(&mut self, row: usize, name: &str) {
+        if self.is_held(row) {
+            let id = &self.document.instances[row].settings_id;
+            self.edits.note(id, [name.to_string()]);
+        }
+    }
+
     /// Gives the instances at `rows` that the store held before the batch
     /// their stored values, before an op changes or copies them; an instance
     /// an op read already keeps what the ops gave it since.
@@ -2058,6 +2102,7 @@ impl StoreState {
             bail!("{class_name} is not a Lua source container");
         }
         self.sources.insert(self.id(row), source.into_bytes());
+        self.note_edit(row, "Source");
         Ok(())
     }
 
@@ -2084,7 +2129,8 @@ impl StoreState {
         })?;
         self.moved.insert(row);
         self.restructured = true;
-        self.touch(row);
+        self.touched = true;
+        self.note_edit(row, property);
         Ok(from)
     }
 
