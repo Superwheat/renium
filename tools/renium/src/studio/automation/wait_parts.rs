@@ -19,7 +19,8 @@ pub(super) struct ConditionParts {
 }
 
 /// An operand, the left side of its comparison when it is one, and Luau that
-/// finds the GUI element it reads and the child it looks up and does not find.
+/// finds the GUI element it reads and the child or `@attribute` it looks up and
+/// does not find.
 struct Part {
     text: String,
     side: Option<String>,
@@ -39,7 +40,7 @@ pub(super) struct Stopped {
 #[derive(Default)]
 struct Reads {
     objects: Vec<String>,
-    lookups: Vec<(String, String)>,
+    lookups: Vec<(String, &'static str, String)>,
 }
 
 impl Reads {
@@ -47,13 +48,20 @@ impl Reads {
         let mut read = prefix.to_string();
         let mut objects = vec![read.clone()];
         for suffix in suffixes {
-            if let Suffix::Call(Call::MethodCall(call)) = suffix
-                && matches!(
-                    call.name().token().to_string().as_str(),
-                    "FindFirstChild" | "WaitForChild"
-                )
-            {
-                self.lookups.push((read.clone(), call.args().to_string()));
+            if let Suffix::Call(Call::MethodCall(call)) = suffix {
+                let looks = match call.name().token().to_string().as_str() {
+                    "FindFirstChild" | "WaitForChild" => {
+                        "(name, deep) return __owner:FindFirstChild(name, deep == true) == nil and { __owner:GetFullName(), name }"
+                    }
+                    "GetAttribute" => {
+                        "(name) return __owner:GetAttribute(name) == nil and { __owner:GetFullName(), '@' .. name }"
+                    }
+                    _ => "",
+                };
+                if !looks.is_empty() {
+                    let arguments = call.args().to_string();
+                    self.lookups.push((read.clone(), looks, arguments));
+                }
             }
             read.push_str(&suffix.to_string());
             objects.push(read.clone());
@@ -71,7 +79,7 @@ impl Reads {
     fn missing(&self) -> String {
         self.lookups
             .iter()
-            .map(|(owner, arguments)| format!("__try(function() local __owner = ({owner}\n) return (function(name, deep) return __owner:FindFirstChild(name, deep == true) == nil and {{ __owner:GetFullName(), name }} end){arguments} end) or "))
+            .map(|(owner, looks, arguments)| format!("__try(function() local __owner = ({owner}\n) return (function{looks} end){arguments} end) or "))
             .collect()
     }
 }
@@ -423,6 +431,7 @@ mod tests {
                 made.IsA = function(_, asked) return asked == class end
                 made.FindFirstAncestorOfClass = function(_, asked) return string.find(made.path, asked, 1, true) ~= nil end
                 made.FindFirstChild = function(self, child) return rawget(self, child) end
+                made.GetAttribute = function() return nil end
                 if parent then parent[name] = made end
                 return made
             end
@@ -484,6 +493,15 @@ mod tests {
             assert_eq!(lookup.element, None);
         }
         assert!(look("return workspace.Lobby ~= nil").is_none());
+        for condition in [
+            "return workspace.Lobby:GetAttribute('Open')",
+            "return workspace.Lobby:GetAttribute('Open') >= 1",
+        ] {
+            assert_eq!(
+                look(condition).unwrap().missing,
+                Some(("Workspace.Lobby".to_string(), "@Open".to_string()))
+            );
+        }
     }
 
     #[test]

@@ -50,7 +50,7 @@ Use these instead of working them out or testing them; change them only where th
 - Walk, or prove a course can be finished: `rbx go Obby.Stage1 Obby.Finish -p 1` walks and jumps there and says where it fell, died or got stuck. Write no walking code.
 - Every Luau chunk in Play has `me`, `p1` to `p8`, `char(p)`, `root(p)`, `hum(p)` and any ModuleScript by its name (`DataService.get(me).Coins`): no `require`, `GetPlayers` or `WaitForChild`. Act and read in one call: `rbx l --server "stand(me, workspace.Shop.Pad) return change(function() return DataService.get(me).Coins end, function() Shop.Buy(me, 'Sword') end)"`. `rec(me, Shop)`, later `return rec()`, lists what happened; `saved(me)` reads the saves of a `--saves copy` test.
 - A state, and the answer the moment it holds: `rbx wait -p 1 'Main.Trade and me@Coins>=50' --read Main.Trade.Title.Text --shot` on the screen (`not PATH`, `=`, `~=`, `<`, `or`), `rbx wait 'RoundService.State == "Playing"' --result 'LUAU' -t 30` on the server. `--until` takes both.
-- Tests that earn, spend, buy or save: `--saves copy` on `play` or `test`. The game runs on its real saves, writes go to a copy, and the next start goes on with it.
+- Tests that earn, spend, buy or save: `--saves copy` on `play` or `test`. The game runs on its real saves, writes go to a copy, and the next start goes on with it. The option needs Studio on Windows; elsewhere test a place that is not published, without it.
 
 ## Instances
 

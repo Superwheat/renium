@@ -1484,7 +1484,9 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 	end
 
 	-- A button that draws nothing goes by the name of what it lies in as well.
-	local function closesMenu(button): boolean
+	-- The second result is whether it only leads back, which a menu may have
+	-- beside its close button.
+	local function closesMenu(button): (boolean, boolean?)
 		local label = string.match(string.lower(guiLabel(button) or ""), "^%s*(.-)%s*$")
 		for _, named in if draws(button) then { button } else { button, button.Parent } do
 			local name = bareName(named, BUTTON_WORDS)
@@ -1495,6 +1497,9 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 				if table.find(labels, name) or table.find(labels, label) then
 					return true
 				end
+			end
+			if name == "back" or label == "back" then
+				return true, true
 			end
 		end
 		return false
@@ -1511,7 +1516,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 	-- as a second result the element the menu stands in.
 	local function guiScreenNote(playerGui): (string?, any)
 		local canvas = canvasOf(nil)
-		local shown, buttons, closers, hud, hudShown = {}, {}, {}, nil, false
+		local shown, buttons, closers, backs, hud, hudShown = {}, {}, {}, {}, nil, false
 		for _, object in playerGui:GetDescendants() do
 			if not object:IsA("GuiObject") and not object:IsA("ScreenGui") then
 				continue
@@ -1531,9 +1536,11 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		end
 		for _, button in shown do
 			if not isCatcher(button, shown) then
-				table.insert(if closesMenu(button) then closers else buttons, button)
+				local closes, back = closesMenu(button)
+				table.insert(if back then backs elseif closes then closers else buttons, button)
 			end
 		end
+		table.move(backs, 1, #backs, #closers + 1, closers)
 		local function reachable(candidates, scope, limit, panel): { string }
 			local paths = {}
 			for _, button in candidates do
@@ -1627,6 +1634,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 			for _, node in found.nodes do
 				local named = if name == "LocalPlayer" and node.ClassName == "Players"
 					then { localPlayer }
+					elseif name == "Character" and node.ClassName == "Player" then { node.Character }
 					else sameNameChildren(node, name)
 				if ordinal then
 					named = { named[ordinal] }
@@ -1642,25 +1650,60 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		return found
 	end
 
+	-- What a game keeps on `object`: its leaderstats and the names of its
+	-- attributes.
+	local function valuesOn(object): { any }
+		local names = {}
+		for name in object:GetAttributes() do
+			if not string.find(name, "^RBX") and not string.find(name, "^_") then
+				table.insert(names, name)
+			end
+		end
+		table.sort(names)
+		local stats = object:FindFirstChild("leaderstats")
+		local values = if stats then stats:GetChildren() else {}
+		return table.move(names, 1, #names, #values + 1, values)
+	end
+
+	-- The paths of up to eight of `candidates`, the children of `object` and the
+	-- names of its attributes, those called like `name` first.
+	local function nearby(object, name: string, candidates: { any }): string
+		local wanted = string.lower(name)
+		local close, others = {}, {}
+		for _, candidate in candidates do
+			local other = string.lower(if type(candidate) == "string" then candidate else candidate.Name)
+			local alike = string.find(other, wanted, 1, true) or string.find(wanted, other, 1, true)
+			table.insert(if alike then close else others, candidate)
+		end
+		table.move(others, 1, #others, #close + 1, close)
+		local paths = {}
+		for index = 1, math.min(#close, 8) do
+			local candidate = close[index]
+			paths[index] = if type(candidate) == "string" then `{pathOf(object)}@{candidate}` else pathOf(candidate)
+		end
+		return if #paths > 0 then `. Nearby: {table.concat(paths, ", ")}` else ""
+	end
+
+	local function noAttribute(object, name: string): string
+		local path = pathOf(object)
+		local okRead, value = pcall(function()
+			return object[name]
+		end)
+		return if okRead and value ~= nil
+			then `{path} has no attribute {name}; read {path}.{name}`
+			else `{path} has no attribute {name}{nearby(object, name, valuesOn(object))}`
+	end
+
 	local function absence(found): string
 		local parent, root = found.nodes[1], found.root
 		local segment = found.segments[found.index]
 		local name = parseGuiSegment(segment)
-		local wanted = string.lower(name)
-		local close, others = {}, {}
-		for _, child in parent:GetChildren() do
-			local other = string.lower(child.Name)
-			local alike = string.find(other, wanted, 1, true) or string.find(wanted, other, 1, true)
-			table.insert(if alike then close else others, child)
-		end
-		table.move(others, 1, #others, #close + 1, close)
-		local nearby = {}
-		for index = 1, math.min(#close, 8) do
-			nearby[index] = guiOrdinalPath(root, close[index])
-		end
+		local candidates = if parent:IsA("Player") then valuesOn(parent) else {}
+		local children = parent:GetChildren()
+		table.move(children, 1, #children, #candidates + 1, candidates)
 		local under = if parent == root then root.Name else guiOrdinalPath(root, parent)
 		local elsewhere = root ~= game and root:FindFirstChild(name, true)
-		return `Path segment '{segment}' matched nothing under {under}. Nearby: {table.concat(nearby, ", ")}{if elsewhere then `. Elsewhere: {pathOf(elsewhere)}` else ""}`
+		return `Path segment '{segment}' matched nothing under {under}{nearby(parent, name, candidates)}{if elsewhere then `. Elsewhere: {pathOf(elsewhere)}` else ""}`
 	end
 
 	local function findGui(params): (any, any)
@@ -1844,6 +1887,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 			if attribute then
 				reading.path ..= `@{attribute}`
 				reading.object, reading.value = nil, node:GetAttribute(attribute)
+				reading.absent = if reading.value == nil then noAttribute(node, attribute) else nil
 			elseif typeof(value) == "Instance" then
 				reading.object = value
 			elseif #names > 0 then
@@ -1896,8 +1940,8 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 			if object and object:IsA("ValueBase") then
 				reading.value = object.Value
 			end
-			values[reading.path] = if object and not object:IsA("ValueBase")
-				then describe(object)
+			values[reading.path] = if object and not object:IsA("ValueBase") then describe(object)
+				elseif reading.absent then `missing: {reading.absent}`
 				else plainValue(reading.value)
 		end
 		return if #found == 1 then values[found[1].path] else values
@@ -1952,7 +1996,9 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 			local value = reading.value
 			if isNil ~= nil then
 				met = ((object or value) == nil) == isNil
-				state = `{reading.path} is {if object then "there" else shownAs(value)}`
+				state = if reading.absent and not met
+					then reading.absent
+					else `{reading.path} is {if object then "there" else shownAs(value)}`
 			elseif operator then
 				if object then
 					local readable, held = pcall(function()
@@ -1964,10 +2010,10 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 					value = held
 				end
 				met = compares(value, operator, literal)
-				state = `{reading.path} is {shownAs(value)}`
+				state = reading.absent or `{reading.path} is {shownAs(value)}`
 			elseif object == nil then
 				met = value ~= nil and value ~= false
-				state = `{reading.path} is {shownAs(value)}`
+				state = reading.absent or `{reading.path} is {shownAs(value)}`
 			else
 				local hidden = if object:IsA("GuiObject")
 					then guiNotVisibleReason(object, canvasOf(layerOf(object)))
@@ -2543,6 +2589,10 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		for _, segment in string.split(params.parent, ".") do
 			local matches = if parent then sameNameChildren(parent, segment) else {}
 			parent = if #matches == 1 then matches[1] else nil
+		end
+		local attribute = string.match(name, "^@(.+)$")
+		if attribute then
+			return { ok = true, reason = if parent then noAttribute(parent, attribute) else nil, lasting = false }
 		end
 		local found = if parent then parent:FindFirstChild(name) else nil
 		if found ~= nil then
@@ -3299,11 +3349,19 @@ updateMouse()
 		end
 		-- Returns false, with nothing sent, for a key the daemon has to send:
 		-- the engine refuses it here while it takes other keys, or it opens and
-		-- closes the Roblox menu, or it lets go of a key under that menu.
+		-- closes the Roblox menu, or it lets go of a key under that menu. A text
+		-- box of Roblox, such as the chat that Slash opens, gives the keyboard
+		-- away for as long as a key goes up.
 		local function sendKey(down, keyCode, sent): boolean
 			if not sent then
 				restoreCoreGui()
 				local okSend, sendError = pcall(virtualInput.SendKey, virtualInput, down, keyCode, false)
+				local box = if okSend or down then nil else robloxTextBox()
+				if box then
+					box:ReleaseFocus()
+					okSend = pcall(virtualInput.SendKey, virtualInput, down, keyCode, false)
+					box:CaptureFocus()
+				end
 				if not okSend then
 					if down and keyCode ~= Enum.KeyCode.Escape and tostring(sendError) == keyboardProbe() then
 						error(keyboardRefusal(sendError), 0)
@@ -4528,18 +4586,31 @@ updateMouse()
 	end
 
 	local lastStepSeq = 0
+	local function isError(entry): boolean
+		return string.find(string.lower(entry.type), "error", 1, true) ~= nil
+	end
 	function api.getConsoleOutput(params)
 		if params.stepErrors then
 			local errors = {}
 			for position = consoleCount, 1, -1 do
 				local entry = consoleEntryAt(position)
 				if entry.seq <= lastStepSeq then break end
-				if string.find(string.lower(entry.type), "error", 1, true) then
+				if isError(entry) then
 					table.insert(errors, 1, entry)
 				end
 			end
 			lastStepSeq = consoleSeq
 			return { ok = true, errors = errors }
+		end
+		local sinceSeq = tonumber(params.sinceSeq) or tonumber(params.since) or tonumber(params.cursorSeq) or 0
+		local earlierErrors
+		if params.sinceStep then
+			sinceSeq, earlierErrors = lastStepSeq, 0
+			for position = 1, consoleCount do
+				local entry = consoleEntryAt(position)
+				if entry.seq > sinceSeq then break end
+				earlierErrors += if isError(entry) then 1 else 0
+			end
 		end
 		if params.markStep then
 			lastStepSeq = consoleSeq
@@ -4547,7 +4618,6 @@ updateMouse()
 		local limit = if params.clear == true
 			then CONSOLE_BUFFER_LIMIT
 			else math.clamp(tonumber(params.limit) or 200, 1, CONSOLE_BUFFER_LIMIT)
-		local sinceSeq = tonumber(params.sinceSeq) or tonumber(params.since) or tonumber(params.cursorSeq) or 0
 		local entries = {}
 		local truncated = false
 		local hasMore = false
@@ -4599,6 +4669,7 @@ updateMouse()
 			truncated = truncated,
 			hasMore = hasMore,
 			epoch = consoleEpoch,
+			earlierErrors = earlierErrors,
 		}
 	end
 
