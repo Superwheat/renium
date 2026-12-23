@@ -1106,7 +1106,7 @@ impl VcResolve for VcPreference {
 struct MergeSides<'a> {
     documents: [&'a SettingsBytecode; 2],
     remaps: [&'a HashMap<String, String>; 2],
-    ids: [HashMap<String, usize>; 2],
+    ids: [HashMap<&'a str, usize>; 2],
     service: &'a str,
 }
 
@@ -1185,10 +1185,10 @@ struct VcMergedInstance {
     attributes: Map<String, Value>,
 }
 
-fn settings_ids_by_index(document: &SettingsBytecode) -> HashMap<String, usize> {
-    let mut out = HashMap::new();
+fn settings_ids_by_index(document: &SettingsBytecode) -> HashMap<&str, usize> {
+    let mut out = HashMap::with_capacity(document.instances.len());
     for (index, instance) in document.instances.iter().enumerate() {
-        out.entry(instance.settings_id.clone()).or_insert(index);
+        out.entry(instance.settings_id.as_str()).or_insert(index);
     }
     out
 }
@@ -1449,9 +1449,9 @@ fn prepare_settings_merge(
     let mut theirs_id_remap = HashMap::new();
     for (theirs_index, instance) in theirs.instances.iter().enumerate() {
         let id = &instance.settings_id;
-        if let Some(ours_index) = ours_ids.get(id).copied()
+        if let Some(ours_index) = ours_ids.get(id.as_str()).copied()
             && !aligned_additions.contains(id)
-            && !base_ids.contains_key(id)
+            && !base_ids.contains_key(id.as_str())
             && !vc_instance_same_identity(&ours, ours_index, &theirs, theirs_index)
         {
             let fresh = next_editor_settings_id_fast(&mut all_ids, &mut id_seed);
@@ -2437,11 +2437,9 @@ fn merge_prepared_settings_documents(
     let theirs = &theirs;
     let mut conflicts: Vec<VcMergeConflict> = Vec::new();
     let base_ids = settings_ids_by_index(base);
-    let ours_ids = settings_ids_by_index(ours);
-    let theirs_ids = settings_ids_by_index(theirs);
 
     let mut merged: Vec<VcMergedInstance> = Vec::new();
-    let mut merged_ids: HashSet<String> = HashSet::new();
+    let mut merged_ids: HashSet<&str> = HashSet::new();
     let empty_properties = Map::new();
     let mut removals = Removals::new();
     let no_remap = HashMap::new();
@@ -2449,14 +2447,13 @@ fn merge_prepared_settings_documents(
 
     for (ours_index, instance) in ours.instances.iter().enumerate() {
         let id = &instance.settings_id;
-        if merged_ids.contains(id) {
+        if merged_ids.contains(id.as_str()) {
             continue;
         }
-        let theirs_index = theirs_ids
-            .get(id)
-            .copied()
+        let theirs_index = sides
+            .index(false, id)
             .filter(|_| !theirs_id_remap.contains_key(id));
-        match (base_ids.get(id).copied(), theirs_index) {
+        match (base_ids.get(id.as_str()).copied(), theirs_index) {
             (base_index, Some(theirs_index)) => {
                 let base_inst = base_index.map(|index| &base.instances[index]);
                 let theirs_inst = &theirs.instances[theirs_index];
@@ -2540,7 +2537,7 @@ fn merge_prepared_settings_documents(
                     properties,
                     attributes,
                 });
-                merged_ids.insert(id.clone());
+                merged_ids.insert(id);
             }
             (Some(base_index), None) => {
                 if vc_instance_equal(base, base_index, ours, ours_index)
@@ -2568,12 +2565,12 @@ fn merge_prepared_settings_documents(
                 }
                 if side != Some(false) {
                     merged.push(merged_instance_from(ours, ours_index));
-                    merged_ids.insert(id.clone());
+                    merged_ids.insert(id);
                 }
             }
             (None, _) => {
                 merged.push(merged_instance_from(ours, ours_index));
-                merged_ids.insert(id.clone());
+                merged_ids.insert(id);
             }
         }
     }
@@ -2582,8 +2579,8 @@ fn merge_prepared_settings_documents(
         let id = &instance.settings_id;
         let remapped_parent = settings_parent_id(theirs, theirs_index)
             .map(|pid| theirs_id_remap.get(&pid).cloned().unwrap_or(pid));
-        if ours_ids.contains_key(id) {
-            if let Some(fresh) = theirs_id_remap.get(id).cloned() {
+        if sides.index(true, id).is_some() {
+            if let Some(fresh) = theirs_id_remap.get(id) {
                 let mut properties = instance.properties.clone();
                 let mut attributes = instance.attributes.clone();
                 remap_store_reference_ids(&mut properties, &theirs_id_remap, &service);
@@ -2600,7 +2597,7 @@ fn merge_prepared_settings_documents(
             }
             continue;
         }
-        if let Some(base_index) = base_ids.get(id).copied() {
+        if let Some(base_index) = base_ids.get(id.as_str()).copied() {
             if vc_instance_equal(base, base_index, theirs, theirs_index)
                 && !theirs_source_changes.contains(id)
             {
@@ -2636,7 +2633,7 @@ fn merge_prepared_settings_documents(
                         properties,
                         attributes,
                     });
-                    merged_ids.insert(id.clone());
+                    merged_ids.insert(id);
                 }
                 None => conflicts.push(conflict),
             }
@@ -2657,18 +2654,13 @@ fn merge_prepared_settings_documents(
             properties,
             attributes,
         });
-        merged_ids.insert(
-            theirs_id_remap
-                .get(id)
-                .cloned()
-                .unwrap_or_else(|| id.clone()),
-        );
+        merged_ids.insert(theirs_id_remap.get(id).unwrap_or(id));
     }
 
     let mut placement = Placement {
         kept: removals
             .iter()
-            .filter(|(id, removal)| removal.side.is_some() && merged_ids.contains(*id))
+            .filter(|(id, removal)| removal.side.is_some() && merged_ids.contains(id.as_str()))
             .map(|(id, _)| id.clone())
             .collect(),
         ..Placement::default()

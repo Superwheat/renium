@@ -864,12 +864,9 @@ impl ConflictLog {
         self.open
             .dedup_by(|later, first| later.id == first.id && later.detail == first.detail);
         self.open.sort_by(|left, right| {
-            let at = |conflict: &Conflict| {
-                conflict
-                    .instance
-                    .as_ref()
-                    .map(|instance| instance.path.clone())
-            };
+            fn at(conflict: &Conflict) -> Option<&str> {
+                Some(conflict.instance.as_ref()?.path.as_str())
+            }
             (&left.path, at(left), &left.detail).cmp(&(&right.path, at(right), &right.detail))
         });
     }

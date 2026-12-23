@@ -1522,6 +1522,30 @@ pub(crate) fn merge_reconciliation_settings_documents(
     studio_source_changes: &HashSet<String>,
 ) -> SettingsBytecode {
     let [base, editor, studio] = documents;
+    let aligned_additions = aligned_additions(editor, studio);
+    let (merged, open) = merge_aligned_settings_documents(
+        base,
+        studio,
+        editor,
+        &mut StoreResolver {
+            store,
+            log: conflicts,
+        },
+        (studio_source_changes, editor_source_changes),
+        &aligned_additions,
+    );
+    // An orphan that is itself one side's removal is that removal's
+    // conflict, which is open on its own.
+    for conflict in open {
+        if !conflict.part_of_removal {
+            conflicts.record(store_conflict(store, &conflict));
+        }
+    }
+    merged
+}
+
+/// The ids of the instances both sides hold as one.
+fn aligned_additions(editor: &SettingsBytecode, studio: &SettingsBytecode) -> HashSet<String> {
     let mut interner = PathInterner::new();
     let editor_paths = structural_path_ids(editor, &mut interner);
     let studio_paths = structural_path_ids(studio, &mut interner);
@@ -1533,7 +1557,7 @@ pub(crate) fn merge_reconciliation_settings_documents(
         .collect::<HashMap<_, _>>();
     let editor_persistent = persistent_identity_index(editor);
     let studio_persistent = persistent_identity_index(studio);
-    let aligned_additions = studio
+    studio
         .instances
         .iter()
         .zip(studio_paths)
@@ -1552,24 +1576,7 @@ pub(crate) fn merge_reconciliation_settings_documents(
                 })
         })
         .map(|(_, (instance, _))| instance.settings_id.clone())
-        .collect();
-    let (merged, open) = merge_aligned_settings_documents(
-        base,
-        studio,
-        editor,
-        &mut StoreResolver {
-            store,
-            log: conflicts,
-        },
-        (studio_source_changes, editor_source_changes),
-        &aligned_additions,
-    );
-    // An orphan that is itself one side's removal is that removal's
-    // conflict, which is open on its own.
-    for conflict in open.iter().filter(|conflict| !conflict.part_of_removal) {
-        conflicts.record(store_conflict(store, conflict));
-    }
-    merged
+        .collect()
 }
 
 /// Settles a store merge's conflicts by the comparison's decisions. The

@@ -552,6 +552,9 @@ fn compared_capture(
         Some(&mut side_prepared),
         true,
     )?;
+    // The merge reads a much changed store itself, and its push goes as one
+    // patch: only a few changed instances are worth holding until then.
+    side_prepared.retain(|_, change| !reads_more_than(&change.previous, SENT_ONE_BY_ONE));
     log_reconcile_timing("side comparison", phase);
     Ok((capture, side_differences, side_prepared))
 }
@@ -1003,11 +1006,14 @@ pub(super) fn build_reconcile_push_plan(
         };
     let (mut prepared, mut bulk_patches) = (HashMap::new(), HashMap::new());
     if bulk_eligible {
-        let heavy = (changes.aligned_studio.iter())
-            .filter(|(path, document)| {
-                changes.studio.contains(*path) && reads_more_than(document, SENT_ONE_BY_ONE)
+        let read = |path: &PathBuf| {
+            let aligned = changes.aligned_studio.get(path);
+            aligned.or_else(|| Some(&side_prepared.get(path)?.previous))
+        };
+        let heavy = (changes.studio.iter())
+            .filter(|path| {
+                read(path).is_none_or(|document| reads_more_than(document, SENT_ONE_BY_ONE))
             })
-            .map(|(path, _)| path)
             .collect::<Vec<_>>();
         let told = super::push_flow::bulk_differences(
             &heavy,
