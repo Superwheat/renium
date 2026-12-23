@@ -2,14 +2,52 @@ name: Studio native canary
 on:
   workflow_dispatch:
   schedule:
-    - cron: '43 6 * * *'
+    - cron: '43 */4 * * *'
 permissions:
   contents: read
 concurrency:
   group: studio-native-canary
   cancel-in-progress: false
 jobs:
+  # A released build is probed once for the locators as they are now.
+  newest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.newest.outputs.code }}
+      windows: ${{ steps.newest.outputs.WindowsStudio64 }}
+      mac: ${{ steps.newest.outputs.MacStudio }}
+      windows-probed: ${{ steps.windows.outputs.cache-hit }}
+      mac-probed: ${{ steps.mac.outputs.cache-hit }}
+    steps:
+      - uses: actions/checkout@v6
+      - id: newest
+        env:
+          CODE: ${{ hashFiles('tools/renium/native/**', 'tools/renium/src/studio/native/**', 'tools/renium/tests/native-canary.*') }}
+        run: |
+          echo "code=$CODE" >> "$GITHUB_OUTPUT"
+          for platform in WindowsStudio64 MacStudio; do
+            upload=$(curl -fsS --retry 5 --retry-all-errors "https://clientsettingscdn.roblox.com/v2/client-version/$platform/channel/LIVE" | jq -er .clientVersionUpload)
+            [[ $upload =~ ^version-[0-9a-f]+$ ]]
+            echo "$platform=$upload" >> "$GITHUB_OUTPUT"
+          done
+      - id: windows
+        uses: actions/cache/restore@v4
+        with:
+          path: probed.txt
+          key: native-canary-${{ steps.newest.outputs.WindowsStudio64 }}-${{ steps.newest.outputs.code }}
+          lookup-only: true
+          enableCrossOsArchive: true
+      - id: mac
+        uses: actions/cache/restore@v4
+        with:
+          path: probed.txt
+          key: native-canary-${{ steps.newest.outputs.MacStudio }}-${{ steps.newest.outputs.code }}
+          lookup-only: true
+          enableCrossOsArchive: true
   windows:
+    needs: newest
+    if: github.event_name == 'workflow_dispatch' || needs.newest.outputs.windows-probed != 'true'
     runs-on: [self-hosted, Windows, X64]
     timeout-minutes: 45
     steps:
@@ -19,9 +57,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.95.0
       - name: Build the candidate CLI and helpers
         run: cargo build --locked --manifest-path tools/renium/Cargo.toml
-      - name: Probe current Studio deployment in a scratch installation
+      - name: Probe the newest Studio deployment in a scratch installation
+        id: probe
         shell: pwsh
-        run: ./tools/renium/tests/native-canary.ps1
+        run: |
+          "probed=true" | Add-Content -LiteralPath $env:GITHUB_OUTPUT
+          "${{ needs.newest.outputs.windows }}" | Set-Content -LiteralPath probed.txt
+          ./tools/renium/tests/native-canary.ps1
+      - uses: actions/cache/save@v4
+        if: always() && steps.probe.outputs.probed == 'true'
+        with:
+          path: probed.txt
+          key: native-canary-${{ needs.newest.outputs.windows }}-${{ needs.newest.outputs.code }}
+          enableCrossOsArchive: true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -32,3 +80,32 @@ jobs:
             .native-canary/**/summary.md
             .native-canary/**/deployment.json
             .native-canary/**/rbxPkgManifest.txt
+  mac:
+    needs: newest
+    if: github.event_name == 'workflow_dispatch' || needs.newest.outputs.mac-probed != 'true'
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tools/renium
+      - name: Build the candidate CLI
+        run: cargo build --locked --profile fast --manifest-path tools/renium/Cargo.toml
+      - name: Probe the newest Studio executable
+        id: probe
+        run: |
+          echo "${{ needs.newest.outputs.mac }}" > probed.txt
+          bash tools/renium/tests/native-canary.sh tools/renium/target/fast/renium "${{ needs.newest.outputs.mac }}" "$RUNNER_TEMP/native-canary"
+      - uses: actions/cache/save@v4
+        if: always() && hashFiles('probes.json') != ''
+        with:
+          path: probed.txt
+          key: native-canary-${{ needs.newest.outputs.mac }}-${{ needs.newest.outputs.code }}
+          enableCrossOsArchive: true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-canary-evidence-mac
+          path: probes.json
