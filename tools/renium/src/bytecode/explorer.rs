@@ -994,7 +994,7 @@ pub(crate) fn bytecode_explorer_batch_result(mut args: BytecodeExplorerBatchArgs
         .and_then(|index| {
             projection
                 .as_ref()?
-                .canonical_identity(&document.instances[index].settings_id)
+                .canonical_identity(&service, &document.instances[index].settings_id)
         })
         .map(|(path, _)| path.to_path_buf())
         .or_else(|| {
@@ -1032,7 +1032,7 @@ pub(crate) fn bytecode_explorer_batch_result(mut args: BytecodeExplorerBatchArgs
         }
         for (index, instance) in document.instances.iter().enumerate() {
             if let Some((settings_file, settings_id)) =
-                stage.canonical_identity(&instance.settings_id)
+                stage.canonical_identity(&service, &instance.settings_id)
             {
                 if let Some(target) = service_settings_files_by_index.get_mut(index) {
                     *target = Some(settings_file.to_path_buf());
@@ -1816,7 +1816,7 @@ impl ExplorerDaemonState {
                         if let Some(document) = state.document.as_ref() {
                             for (index, instance) in document.instances.iter().enumerate() {
                                 if let Some((settings_file, settings_id)) =
-                                    projection.canonical_identity(&instance.settings_id)
+                                    projection.canonical_identity(service, &instance.settings_id)
                                 {
                                     state.settings_files_by_index[index] =
                                         Some(settings_file.to_path_buf());

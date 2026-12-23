@@ -4139,6 +4139,7 @@ pub(crate) struct LinkEnforcement {
     mirror_to_canonical: HashMap<String, (PathBuf, bool)>,
     canonical_to_mirrors: HashMap<String, Vec<PathBuf>>,
     pub(crate) read_only_packages: Vec<ReadOnlyPackageEnforcement>,
+    pub(crate) file_values: crate::project::config::FileValues,
     active: bool,
 }
 

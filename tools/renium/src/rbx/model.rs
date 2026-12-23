@@ -2835,7 +2835,7 @@ fn record_import_base(root: &Path, place: &Path) -> Result<()> {
 /// that a later build can take the services it does not track (HttpService,
 /// AvatarSettings, PhysicsService, ...) and the root fields it cannot read
 /// from that file. With it stands the hash the file had.
-fn recorded_import_base(root: &Path) -> Result<Option<(PathBuf, String)>> {
+pub(crate) fn recorded_import_base(root: &Path) -> Result<Option<(PathBuf, String)>> {
     let path = root.join(".renium").join(IMPORT_BASE_FILE);
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,

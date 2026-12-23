@@ -4,7 +4,7 @@
 //! and `Name[2]` is the second of the siblings with that name.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 
@@ -419,13 +419,14 @@ impl<'a> Target<'a> {
         let name = self.path.or(self.id);
         name.is_some_and(|name| {
             document.instances[found].name == name
-                && document.instances[found].parent_index != root(document)
-                && declared_in(
+                && (document.instances[found].parent_index)
+                    .is_some_and(|parent| Some(parent) != root(document))
+                && Declared::of(
                     store,
                     super::query::document_root_service_name(document),
                     name,
                 )
-                .is_some()
+                .is_some_and(|declared| !declared.below)
         })
     }
 
@@ -457,16 +458,17 @@ impl<'a> Target<'a> {
         store: &Path,
     ) -> Result<usize> {
         self.find_or_service(document, store)
-            .map_err(|error| self.with_creation(document, error))
+            .map_err(|error| self.with_creation(document, store, error))
     }
 
     /// The error of a parent the store lacks, with the command that makes it.
     pub(crate) fn with_creation(
         &self,
         document: &SettingsBytecode,
+        store: &Path,
         error: anyhow::Error,
     ) -> anyhow::Error {
-        match self.creation(document) {
+        match self.creation(document, store) {
             Some(creation) => anyhow!("{error}, and {creation}"),
             None => error,
         }
@@ -474,7 +476,7 @@ impl<'a> Target<'a> {
 
     /// The command that makes the first instance on the way to a path that
     /// the store lacks.
-    fn creation(&self, document: &SettingsBytecode) -> Option<String> {
+    fn creation(&self, document: &SettingsBytecode, store: &Path) -> Option<String> {
         let path = self
             .path
             .or(self.id)
@@ -486,7 +488,10 @@ impl<'a> Target<'a> {
                 .1
                 .is_empty()
         };
-        if other.is_some_and(|other| other != service) || named() {
+        if other.is_some_and(|other| other != service)
+            || named()
+            || Declared::anywhere(store, service, path).is_some()
+        {
             return None;
         }
         let (parent, rest) = last_on_the_way(document, path, false).ok()?;
@@ -519,10 +524,8 @@ impl<'a> Target<'a> {
         let Some(path) = self.path.or(self.id).or(self.name) else {
             return anyhow!("{typed} is not in {service}");
         };
-        if let Some(file) = declared_in(store, service, path) {
-            return anyhow!(
-                "{typed} is defined in {file}, not in the {service} store; change it there"
-            );
+        if let Some(declared) = Declared::anywhere(store, service, path) {
+            return declared.refusal(typed, service);
         }
         let other = leading_service(path, |name| DEFAULT_SYNC_SERVICES.contains(&name));
         if let Some(other) = other
@@ -953,17 +956,76 @@ fn listed(document: &SettingsBytecode, found: &[usize]) -> String {
     }
 }
 
-/// The project file and the place in it that define `path`, for an instance
-/// that is no part of the store.
-fn declared_in(store: &Path, service: &str, path: &str) -> Option<String> {
-    let loaded = config::try_load_project(None, store.parent()).ok()??;
-    let nodes = config::project_tree_nodes(&loaded.project.tree);
-    let (names, _) = nodes.into_iter().find(|(names, _)| {
-        let below = names[1..].join(".");
-        names[0] == service && (path == names.join(".") || path == below)
-    })?;
-    let file = loaded.path.file_name()?.to_string_lossy();
-    Some(format!("{file} under tree.{}", names.join(".")))
+/// What defines an instance that is no part of the store.
+struct Declared {
+    /// The place in the project file, or the file that makes the instance.
+    node: String,
+    /// The file or folder whose contents it builds.
+    source: Option<PathBuf>,
+    /// Whether the instance is in the contents of `source`.
+    below: bool,
+}
+
+impl Declared {
+    /// By the project file or by a model, data or metadata file.
+    fn anywhere(store: &Path, service: &str, path: &str) -> Option<Self> {
+        Self::of(store, service, path).or_else(|| {
+            let loaded = config::try_load_project(None, store.parent()).ok()??;
+            let source = config::instance_source(&loaded, &whole_path(service, path)).ok()??;
+            let source = source.strip_prefix(&loaded.root).unwrap_or(&source);
+            Some(Self {
+                node: source.to_string_lossy().replace('\\', "/"),
+                source: None,
+                below: false,
+            })
+        })
+    }
+
+    /// By the project file.
+    fn of(store: &Path, service: &str, path: &str) -> Option<Self> {
+        let loaded = config::try_load_project(None, store.parent()).ok()??;
+        let path = whole_path(service, path);
+        let nodes = config::project_tree_nodes(&loaded.project.tree);
+        let nodes = nodes.into_iter().filter_map(|(names, node)| {
+            let name = names.join(".");
+            let rest = path.strip_prefix(&name)?;
+            let below = rest.starts_with('.');
+            let defined = rest.is_empty() || below && node.path.is_some();
+            defined.then(|| Self {
+                node: format!("{} under tree.{name}", project_file_name(&loaded.path)),
+                source: node.path,
+                below,
+            })
+        });
+        nodes.max_by_key(|declared| declared.node.len())
+    }
+
+    fn refusal(&self, typed: String, service: &str) -> anyhow::Error {
+        let node = &self.node;
+        let Some(source) = &self.source else {
+            return anyhow!(
+                "{typed} is defined in {node}, not in the {service} store; change it there"
+            );
+        };
+        let source = source.to_string_lossy().replace('\\', "/");
+        anyhow!(
+            "{typed} comes from the files in {source} ({node}), not from the {service} store. `rbx se {source}/NAME.luau --new CODE` makes a script there, and NAME.meta.json beside it holds its properties"
+        )
+    }
+}
+
+/// A typed path with dots and its service.
+fn whole_path(service: &str, path: &str) -> String {
+    let path = path.replace(SEPARATORS, ".");
+    match leading_service(&path, |name| name == service) {
+        Some(_) => path,
+        None => format!("{service}.{path}"),
+    }
+}
+
+fn project_file_name(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default();
+    name.to_string_lossy().into_owned()
 }
 
 /// How far off a name is, whether it lies where the path says (0), below that

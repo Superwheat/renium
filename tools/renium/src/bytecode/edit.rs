@@ -11,7 +11,7 @@ use walkdir::WalkDir;
 use crate::app::output::print_json_output;
 use crate::bytecode::answer::{EXAMPLES, LISTED, Refusals, listed_paths, unshared};
 use crate::bytecode::assign::{Assigned, assign, is_assignment};
-use crate::bytecode::missing::add_missing_parents;
+use crate::bytecode::missing::{add_missing_parents, reject_second_container};
 use crate::bytecode::query::parse_property_assignments;
 use crate::bytecode::references::{Holder, ReferencedStores, Unresolved, WrittenReferences};
 use crate::bytecode::search::unknown_class;
@@ -1351,6 +1351,9 @@ fn add_store_instance(_lock: SettingsFileLock, request: StoreInstanceRequest) ->
         let added = instance_api::add_instance(&mut document, spec)?;
         parent_index = Some(added.index);
         created_folders.push(added.settings_id);
+    }
+    if let Some(parent) = parent_index {
+        reject_second_container(&document, parent, &name, &class_name)?;
     }
     let mut refused = Vec::new();
     let NewInstanceValues {

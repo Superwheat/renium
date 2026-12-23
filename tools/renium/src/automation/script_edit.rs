@@ -168,6 +168,7 @@ fn edit_request(mut args: ScriptEditArgs) -> Result<Request> {
             _ if request.new && request.draft.is_none() && !value.starts_with('-') => {
                 request.draft = Some(value);
             }
+            "-" if request.new => {}
             _ if request.new => bail!(
                 "--new takes one FILE and its source, from a file or stdin (rbx se FILE --new DRAFT), no OLD NEW pairs"
             ),

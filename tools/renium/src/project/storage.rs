@@ -347,13 +347,14 @@ pub(crate) fn copy_stores_to_stage(source: &Path, destination: &Path, mapped: bo
     Ok(())
 }
 
-/// Whether a folder of the source root stands for a service.
+/// Whether a folder of the source root stands for a service. One that the
+/// project maps to a service has the store of that service and another name.
 pub(crate) fn holds_service(folder: &Path) -> bool {
-    folder
-        .file_name()
-        .and_then(|name| name.to_str())
+    let name = folder.file_name();
+    let store = service_settings_path(folder);
+    name.and_then(|name| name.to_str())
         .is_some_and(crate::rbx::model::is_service_class)
-        || service_settings_path(folder).is_file()
+        || (store.starts_with(folder) || store.file_stem() == name) && store.is_file()
 }
 
 /// Include services with instance data but no script directory (also after clone).

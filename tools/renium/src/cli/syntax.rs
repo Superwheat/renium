@@ -24,11 +24,15 @@ pub(crate) fn run(args: CheckArgs, project: Option<&Path>) -> Result<()> {
     let files = if args.files.is_empty() {
         let (files, in_git) = default_luau_files(project)?;
         if files.is_empty() {
-            let note = if in_git {
-                "git reports no changed .luau or .lua files; pass files or folders to check specific ones"
-            } else {
-                "the project has no .luau or .lua files"
+            let unbuilt = match in_git {
+                true => None,
+                false => crate::project::config::load_project(project, None)
+                    .and_then(|loaded| crate::project::config::unbuilt_sources_note(&loaded))?,
             };
+            let note = unbuilt.as_deref().unwrap_or(match in_git {
+                true => "git reports no changed .luau or .lua files; pass files or folders to check specific ones",
+                false => "the project has no .luau or .lua files",
+            });
             return print_json_output(&json!({"ok": true, "checked": 0, "note": note}), false);
         }
         whole_project = !in_git;

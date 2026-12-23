@@ -28,7 +28,22 @@ Optional client/server mappings in `renium.project.jsonc`:
 Mappings choose parents; `.server.luau`, `.client.luau` and `.luau` choose script
 types. Mapped stores remain under `instances/` at their Roblox target path.
 These folders are opt-in; the default service-based script layout still works.
-A folder directly in `src/` must be named as a service or be mapped; builds, `init` and `pv` name the files they leave out for that, and the data and model files that no sync rule covers.
+A folder directly in `src/` must be named as a service or be mapped. `rbx init` in a folder that holds scripts already maps them itself and prints where each goes: `client`, `server` and `shared` folders, service folders beside `src/`, loose `*.server.luau` files, with `syncRules` for the data and model files among them. What you add later and nothing covers is named by builds and `pv`, with the `tree` or `syncRules` text to put into the project file.
+
+## Metadata and model files
+
+```jsonc
+// src/Lighting/init.meta.json: the service itself; Main.meta.json is for Main.server.luau
+{ "properties": { "ClockTime": 18, "Brightness": 3 } }
+// src/StarterGui/Menu/init.meta.json: the folder becomes this instance
+{ "className": "ScreenGui", "properties": { "ResetOnSpawn": false }, "attributes": { "Page": 1 }, "tags": ["Menu"] }
+// src/Workspace/Gate.model.json, once a sync rule covers **/*.model.json
+{ "className": "Model", "properties": { "PrimaryPart": "Door" }, "children": [
+  { "name": "Door", "className": "Part", "properties": { "Size": [1, 10, 10], "Position": [0, 5, 0], "Anchored": true, "Color": "#ffaa00" } }
+] }
+```
+
+Values take the forms `rbx bs -p` takes (RENIUM/data.md), a reference the path of its instance, below a service or from the instance itself outward. These files and the `tree` win over the stores: `bs` and `ba` on what they define are refused and name the file to change.
 
 ## Settings and validation
 

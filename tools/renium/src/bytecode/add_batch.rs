@@ -17,7 +17,9 @@ use crate::bytecode::edit::{
     reject_package_link_subtree_mutation, taken_in_script,
 };
 use crate::bytecode::explorer::compact_path_string;
-use crate::bytecode::missing::add_missing_parents;
+use crate::bytecode::missing::{
+    add_missing_parents, reject_second_container, stands_in_every_place,
+};
 use crate::bytecode::references::{
     Holder, ReferenceStores, Start, StoreView, Unresolved, WrittenReferences,
     follow_edited_references_with_short_lived, materialize_referrers, names_of_moved, qualify,
@@ -856,6 +858,8 @@ impl BatchState<'_> {
                 item.reference,
             );
         }
+        let document = &self.stores[store].document;
+        reject_second_container(document, parent, &item.name, &item.class)?;
         if script
             && item.id.is_none()
             && let Some(row) = self.stores[store].taken_in(parent, &item.name, &item.class)?
@@ -1272,7 +1276,7 @@ impl BatchState<'_> {
             ),
             Located::Missing => {}
         }
-        if role == "parent" {
+        if role == "parent" || stands_in_every_place(&self.stores[store].service, raw) {
             self.note_missing_parent(store, raw);
         }
         if self.refusals.is_full() {
@@ -1288,7 +1292,7 @@ impl BatchState<'_> {
         let place = Target::path(place.as_deref().unwrap_or(raw));
         let missing = place.missing(&state.document, &state.settings_file);
         Err(match role {
-            "parent" => place.with_creation(&state.document, missing),
+            "parent" => place.with_creation(&state.document, &state.settings_file, missing),
             _ => missing,
         })
     }
@@ -1358,6 +1362,11 @@ impl BatchState<'_> {
             Some(store) => *store,
             None => {
                 let (settings_file, service_hint) = (self.resolve_store)(&service)?;
+                let create = create || stands_in_every_place(&service, raw);
+                if !create && !settings_file.exists() && check_service(&service).is_ok() {
+                    let document = new_service_document(&service);
+                    return Err(Target::path(raw).missing(&document, &settings_file));
+                }
                 let store = self.load(settings_file, &service_hint, create)?;
                 self.services.insert(service.clone(), store);
                 store
@@ -1609,6 +1618,7 @@ impl BatchState<'_> {
                 (state.edits).note_place(&state.document, at.1, (place, pivot), rows);
             }
             Assigned::Value {
+                named,
                 stored,
                 live,
                 value,
@@ -1616,6 +1626,9 @@ impl BatchState<'_> {
                 others,
                 ..
             } => {
+                if let Some(links) = &state.links {
+                    (links.file_values).reject(&state.document, at.1, [named, stored], *scope)?;
+                }
                 let value = value.take();
                 let is_reference = !WrittenReferences::of(&value).is_empty();
                 let document = &mut state.document;

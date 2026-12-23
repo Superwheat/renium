@@ -366,7 +366,9 @@ pub(crate) fn how_to_add(selector: &str) -> String {
         .chars()
         .all(|character| character.is_ascii_alphanumeric() || character == '_')
     {
-        format!("`rbx pa PLACE_ID NAME --alias {selector}` adds it")
+        format!(
+            "`rbx pa PLACE_ID NAME --alias {selector}` adds it, with 0 as the id of one that is not published"
+        )
     } else {
         format!("`rbx pa PLACE_ID \"{selector}\"` adds it")
     }
