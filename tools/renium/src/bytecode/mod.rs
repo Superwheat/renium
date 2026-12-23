@@ -17,6 +17,7 @@ pub(crate) mod explorer;
 pub(crate) mod missing;
 pub(crate) mod query;
 pub(crate) mod references;
+pub(crate) mod target;
 pub(crate) mod tree_text;
 pub(crate) mod value_text;
 
@@ -29,22 +30,22 @@ use crate::bytecode::explorer::{
     BytecodeNodeProjection, TextForm, explorer_search_groups, explorer_search_instance_matches,
     explorer_search_reads, explorer_search_value_names, insert_top_field, parse_requested_fields,
 };
-use crate::bytecode::query::{
-    BytecodeInstanceTarget, parse_property_predicates, parse_property_scope,
-    resolve_bytecode_instance_index,
+use crate::bytecode::query::{parse_property_predicates, parse_property_scope};
+use crate::bytecode::target::{
+    Target, check_service, leading_service, numbered_sibling, path_text, place_store_target,
+    place_words, split_number,
 };
 use crate::cli::{
     BytecodeApplyPropertyBatchArgs, BytecodeFileArgs, BytecodeGetPropertyArgs,
     BytecodeInstanceSelectorArgs, BytecodeSetPropertyArgs, BytecodeSetSourceArgs,
-    FIND_DEFAULT_FIELDS, FindArgs, HighLevelTargetArgs, INSPECT_DEFAULT_FIELDS, InspectArgs,
-    ProjectSourceArgs, TREE_DEFAULT_FIELDS, TreeArgs, UiArgs,
+    EditorMutationArgs, FIND_DEFAULT_FIELDS, FindArgs, HighLevelTargetArgs, INSPECT_DEFAULT_FIELDS,
+    InspectArgs, ProjectSourceArgs, TREE_DEFAULT_FIELDS, TreeArgs, UiArgs,
 };
 use crate::daemon::is_process_alive;
 use crate::editor::document::is_protected_engine_container;
 use crate::editor::paths::{
     build_editor_instance_path_parts, build_editor_instance_paths,
-    build_editor_instance_paths_for_indices, build_editor_source_paths_by_index,
-    document_instance_index_by_path_unique, path_ordinals_match, script_file_names,
+    build_editor_instance_paths_for_indices, build_editor_source_paths_by_index, script_file_names,
 };
 use crate::editor::sync::is_lua_source_class;
 use crate::project::commands::load_structural_project;
@@ -347,6 +348,10 @@ fn with_run_contexts(
 /// `read_store`, or the whole decode of a store that decode refuses
 /// (`blocks::damaged`), for a command that read its store whole.
 pub(crate) fn read_store_checked(path: &Path) -> Result<(SettingsBytecode, Option<RowReader>)> {
+    pull_missing_service_store(path);
+    if !path.exists() {
+        return Err(missing_service_store_error(path));
+    }
     if crate::settings::bytecode::blocks::damaged(path) {
         return Ok((SettingsBytecode::read_file(path)?, None));
     }
@@ -557,78 +562,6 @@ pub(crate) fn stabilize_reference_output(
     });
 }
 
-struct HighLevelSelection {
-    service: String,
-    value: Option<String>,
-    /// The value is the dotted path that followed the service in one positional.
-    path_from_service: bool,
-}
-
-fn high_level_service_and_value(
-    explicit_service: Option<&str>,
-    first: Option<&str>,
-    second: Option<&str>,
-    command: &str,
-    known_service: impl Fn(&str) -> bool,
-) -> Result<HighLevelSelection> {
-    if let Some(service) = explicit_service.filter(|value| !value.trim().is_empty()) {
-        let value = match (first, second) {
-            (Some(first), Some(second))
-                if !first.trim().is_empty() && !second.trim().is_empty() =>
-            {
-                Some(format!("{} {}", first.trim(), second.trim()))
-            }
-            (Some(first), _) if !first.trim().is_empty() => Some(first.to_string()),
-            (_, Some(second)) if !second.trim().is_empty() => Some(second.to_string()),
-            _ => None,
-        };
-        return Ok(HighLevelSelection {
-            service: service.to_string(),
-            value,
-            path_from_service: false,
-        });
-    }
-
-    let service = first
-        .filter(|value| !value.trim().is_empty())
-        .with_context(|| format!("Provide a service: {command} <SERVICE> [TARGET_OR_QUERY]"))?;
-    let value = second
-        .filter(|value| !value.trim().is_empty())
-        .map(ToString::to_string);
-    // The whole dotted string stays the target: the service becomes the
-    // root segment, so a child that carries the service's own name still
-    // resolves as a child.
-    if value.is_none()
-        && let Some((split_service, _)) = split_leading_service(service, known_service)
-    {
-        return Ok(HighLevelSelection {
-            service: split_service,
-            value: Some(service.to_string()),
-            path_from_service: true,
-        });
-    }
-    Ok(HighLevelSelection {
-        service: service.to_string(),
-        value,
-        path_from_service: false,
-    })
-}
-
-/// `StarterGui.Main.HUD.Timer` given as the only positional names the service
-/// first; the rest is the dotted path inside it.
-fn split_leading_service(
-    raw: &str,
-    known_service: impl Fn(&str) -> bool,
-) -> Option<(String, String)> {
-    let (service, path) = raw.trim().split_once(['.', '/', '\\'])?;
-    let service = service.trim();
-    let path = path.trim();
-    if service.is_empty() || path.is_empty() || !known_service(service) {
-        return None;
-    }
-    Some((service.to_string(), path.to_string()))
-}
-
 /// A sync service class, or any service whose store the project holds.
 fn project_knows_service(project_root: &Path, src_root: &Path, name: &str) -> bool {
     if crate::roblox::services::DEFAULT_SYNC_SERVICES.contains(&name) {
@@ -689,17 +622,6 @@ pub(super) fn parse_bracket_path_segments(raw: &str) -> Result<Vec<String>> {
     Ok(segments)
 }
 
-pub(super) fn high_level_path_segments(raw: &str, service: &str) -> Result<Vec<String>> {
-    let mut segments = parse_path_segments(raw)?;
-    if segments
-        .first()
-        .is_none_or(|segment| segment.as_str() != service)
-    {
-        segments.insert(0, service.to_string());
-    }
-    Ok(segments)
-}
-
 /// A dotted path may carry `[n]` after a segment, as compact output prints
 /// duplicates. Returns the bare segments and, when any ordinal was given,
 /// one ordinal per segment.
@@ -708,18 +630,10 @@ pub(super) fn split_inline_ordinals(segments: Vec<String>) -> (Vec<String>, Vec<
     let mut ordinals = Vec::with_capacity(segments.len());
     let mut any = false;
     for segment in segments {
-        let ordinal = segment
-            .strip_suffix(']')
-            .and_then(|rest| rest.rsplit_once('['))
-            .filter(|(name, digits)| {
-                !name.is_empty() && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
-            })
-            .and_then(|(name, digits)| digits.parse::<usize>().ok().map(|n| (name.to_string(), n)))
-            .filter(|(_, n)| *n >= 1);
-        match ordinal {
+        match split_number(&segment) {
             Some((name, n)) => {
                 any = true;
-                bare.push(name);
+                bare.push(name.to_string());
                 ordinals.push(n);
             }
             None => {
@@ -732,13 +646,6 @@ pub(super) fn split_inline_ordinals(segments: Vec<String>) -> (Vec<String>, Vec<
         ordinals.clear();
     }
     (bare, ordinals)
-}
-
-const HIGH_LEVEL_AMBIGUITY_LIMIT: usize = 20;
-
-enum HighLevelTargetResolution {
-    Found(usize),
-    Ambiguous(Vec<usize>),
 }
 
 pub(super) fn high_level_path_ordinals(raw: Option<&str>) -> Result<Vec<usize>> {
@@ -766,11 +673,8 @@ pub(super) fn high_level_path_ordinals(raw: Option<&str>) -> Result<Vec<usize>> 
 
 pub(super) fn bytecode_input_looks_like_settings_file(raw: &str) -> bool {
     let raw = raw.trim();
-    !raw.is_empty()
-        && (raw.contains(['/', '\\'])
-            || raw
-                .get(raw.len().saturating_sub(7)..)
-                .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".renium")))
+    raw.get(raw.len().saturating_sub(7)..)
+        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".renium"))
 }
 
 pub(super) fn resolve_bytecode_settings_file(
@@ -819,7 +723,9 @@ pub(super) fn resolve_bytecode_settings_file(
         } else {
             explicit_service
         };
-        validate_filesystem_instance_name(&service, "service")?;
+        if validate_filesystem_instance_name(&service, "service").is_err() {
+            check_service(&service)?;
+        }
         return Ok((service_settings_path(&src_root.join(&service)), service));
     }
 
@@ -834,40 +740,6 @@ pub(super) fn resolve_bytecode_settings_file(
     }
 
     bail!("Provide a settings file or service")
-}
-
-/// With `-f STORE` or `-s SERVICE` the store is named, so the first
-/// positional is the target, not a service; clap still parses it into the
-/// service slot. Returns the positional the target displaced, if any.
-pub(super) fn adopt_positional_target(
-    input: &mut BytecodeFileArgs,
-    explicit_service: Option<&str>,
-    selector: &mut BytecodeInstanceSelectorArgs,
-) -> Option<String> {
-    let store_named = input.settings_file.is_some()
-        || explicit_service.is_some_and(|service| !service.trim().is_empty());
-    if !store_named
-        || input
-            .service_or_file
-            .as_deref()
-            .is_none_or(bytecode_input_looks_like_settings_file)
-    {
-        return None;
-    }
-    let target = input.service_or_file.take();
-    std::mem::replace(&mut selector.target, target)
-}
-
-/// Commands with one target refuse a second positional after it.
-pub(crate) fn adopt_single_positional_target(
-    input: &mut BytecodeFileArgs,
-    explicit_service: Option<&str>,
-    selector: &mut BytecodeInstanceSelectorArgs,
-) -> Result<()> {
-    if adopt_positional_target(input, explicit_service, selector).is_some() {
-        bail!("Give the target once: as the positional argument, --path or one selector option");
-    }
-    Ok(())
 }
 
 pub(super) fn resolve_bytecode_cli_settings_file(
@@ -903,140 +775,6 @@ pub(super) fn resolve_bytecode_read_input(
     Ok((settings_file, document, rows, service))
 }
 
-pub(super) fn parse_bytecode_path_segments(
-    raw: Option<&str>,
-    service: &str,
-) -> Result<Option<Vec<String>>> {
-    match raw.map(str::trim).filter(|value| !value.is_empty()) {
-        Some(raw) if service.is_empty() && raw.starts_with('[') => Ok(Some(
-            serde_json::from_str::<Vec<String>>(raw)
-                .with_context(|| format!("Invalid path JSON: {raw}"))?,
-        )),
-        Some(raw) if service.is_empty() => {
-            let segments = high_level_split_path(raw);
-            if segments.is_empty() {
-                bail!("Path target cannot be empty");
-            }
-            Ok(Some(segments))
-        }
-        Some(raw) => Ok(Some(high_level_path_segments(raw, service)?)),
-        None => Ok(None),
-    }
-}
-
-pub(super) struct ResolvedBytecodeSelector {
-    pub index: usize,
-    pub path_segments: Option<Vec<String>>,
-}
-
-pub(super) fn resolve_bytecode_selector(
-    document: &SettingsBytecode,
-    service: &str,
-    selector: &BytecodeInstanceSelectorArgs,
-    not_found: &str,
-) -> Result<ResolvedBytecodeSelector> {
-    let _span = crate::app::profile::span("edit target resolve");
-    if let Some(target) = selector
-        .target
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        if bytecode_selector_args_specified(selector) {
-            bail!(
-                "Give the target once: as the positional argument, --path or one selector option"
-            );
-        }
-        return Ok(ResolvedBytecodeSelector {
-            index: query::resolve_document_target(document, target)?,
-            path_segments: None,
-        });
-    }
-    let path_segments =
-        parse_bytecode_path_segments(selector.path_segments_json.as_deref(), service)?;
-    let path_ordinals = if path_segments.is_some() {
-        high_level_path_ordinals(Some(&selector.path_ordinals_json))?
-    } else {
-        Vec::new()
-    };
-    let index = resolve_bytecode_instance_index(
-        document,
-        BytecodeInstanceTarget {
-            path_segments: path_segments.as_deref(),
-            path_ordinals: &path_ordinals,
-            index: selector.index,
-            settings_id: selector.settings_id.as_deref(),
-            name: selector.name.as_deref(),
-            class_name: selector.class_name.as_deref(),
-        },
-        not_found,
-    )?;
-    Ok(ResolvedBytecodeSelector {
-        index,
-        path_segments,
-    })
-}
-
-/// Property reads and writes without a selector address the service itself,
-/// so `bg Workspace -p Gravity` works like `in Workspace`.
-pub(super) fn resolve_bytecode_selector_or_service_root(
-    document: &SettingsBytecode,
-    service: &str,
-    selector: &BytecodeInstanceSelectorArgs,
-    not_found: &str,
-) -> Result<ResolvedBytecodeSelector> {
-    let unselected = !service.is_empty()
-        && selector
-            .target
-            .as_deref()
-            .is_none_or(|value| value.trim().is_empty())
-        && !bytecode_selector_args_specified(selector);
-    if unselected && let Some(index) = editor_service_root_index(document, service) {
-        return Ok(ResolvedBytecodeSelector {
-            index,
-            path_segments: None,
-        });
-    }
-    resolve_bytecode_selector(document, service, selector, not_found)
-}
-
-fn bytecode_selector_args_specified(selector: &BytecodeInstanceSelectorArgs) -> bool {
-    selector
-        .path_segments_json
-        .as_deref()
-        .is_some_and(|value| !value.trim().is_empty())
-        || selector.index.is_some()
-        || selector
-            .settings_id
-            .as_deref()
-            .is_some_and(|value| !value.is_empty())
-        || selector
-            .name
-            .as_deref()
-            .is_some_and(|value| !value.is_empty())
-        || selector
-            .class_name
-            .as_deref()
-            .is_some_and(|value| !value.is_empty())
-}
-
-pub(super) fn ensure_bytecode_service_path_segments(
-    path_segments: &[String],
-    service: &str,
-) -> Vec<String> {
-    if path_segments
-        .first()
-        .is_some_and(|segment| segment == service)
-    {
-        path_segments.to_vec()
-    } else {
-        let mut out = Vec::with_capacity(path_segments.len() + 1);
-        out.push(service.to_string());
-        out.extend(path_segments.iter().cloned());
-        out
-    }
-}
-
 /// For a Luau error "X is not a valid member of Class "Service.Path"": that X
 /// is there in the saved place, as a line to print under the error.
 pub(crate) fn saved_children_line(error: &str) -> Option<String> {
@@ -1050,8 +788,7 @@ pub(crate) fn saved_children_line_in(root: &Path, src: &Path, error: &str) -> Op
     });
     let captures = MEMBER.captures(error)?;
     let (missing, path) = (&captures[1], &captures[2]);
-    let segments = path.split('.').map(str::to_string).collect::<Vec<_>>();
-    let service = segments.first()?;
+    let service = path.split('.').next()?;
     let (project_root, src_root) = configured_project_layout(root, src).ok()?;
     if validate_filesystem_instance_name(service, "service").is_err()
         || !service_settings_path(&absolutize_under(&project_root, &src_root).join(service))
@@ -1060,7 +797,7 @@ pub(crate) fn saved_children_line_in(root: &Path, src: &Path, error: &str) -> Op
         return None;
     }
     let ctx = high_level_context(root, src, service).ok()?;
-    let [index] = high_level_match_path_candidates(&ctx, &segments)[..] else {
+    let [index] = Target::path(path).matches(&ctx.document).ok()?[..] else {
         return None;
     };
     ctx.children_by_parent
@@ -1070,317 +807,6 @@ pub(crate) fn saved_children_line_in(root: &Path, src: &Path, error: &str) -> Op
         .then(|| format!(
             "the saved place has {missing} in {path}; it is not there in this session (not replicated or streamed in yet, or removed by a script)"
         ))
-}
-
-fn high_level_match_path_candidates(
-    ctx: &HighLevelBytecodeContext,
-    segments: &[String],
-) -> Vec<usize> {
-    ctx.path_segments_by_index
-        .iter()
-        .enumerate()
-        .filter_map(|(index, candidate)| {
-            candidate
-                .as_ref()
-                .is_some_and(|path_segments| path_segments == segments)
-                .then_some(index)
-        })
-        .collect()
-}
-
-fn high_level_match_name_candidates(ctx: &HighLevelBytecodeContext, name: &str) -> Vec<usize> {
-    let named = ctx
-        .document
-        .instances
-        .iter()
-        .enumerate()
-        .filter_map(|(index, instance)| (instance.name == name).then_some(index))
-        .collect::<Vec<_>>();
-    query::prefer_shallowest(&ctx.document, &named)
-}
-
-fn high_level_match_class_candidates(
-    ctx: &HighLevelBytecodeContext,
-    class_name: &str,
-) -> Vec<usize> {
-    ctx.document
-        .instances
-        .iter()
-        .enumerate()
-        .filter_map(|(index, instance)| (instance.class_name == class_name).then_some(index))
-        .collect()
-}
-
-fn high_level_candidate_resolution(candidates: Vec<usize>) -> Result<HighLevelTargetResolution> {
-    match candidates.len() {
-        0 => bail!("No matching instance"),
-        1 => Ok(HighLevelTargetResolution::Found(candidates[0])),
-        _ => Ok(HighLevelTargetResolution::Ambiguous(candidates)),
-    }
-}
-
-fn high_level_ambiguity_nodes(
-    ctx: &HighLevelBytecodeContext,
-    indices: &[usize],
-    mode: OutputMode,
-) -> Vec<Value> {
-    let fields = parse_requested_fields(Some("lookup,ords"));
-    let projection = ctx.projection(mode, fields.as_ref());
-    indices
-        .iter()
-        .take(HIGH_LEVEL_AMBIGUITY_LIMIT)
-        .map(|index| projection.node(*index, false))
-        .collect()
-}
-
-/// Same-named matches under one parent share their path; compact output
-/// prints it once and lists each match by id and ordinal.
-fn high_level_shared_ambiguity(
-    ctx: &HighLevelBytecodeContext,
-    indices: &[usize],
-) -> Option<(Value, Option<String>, Vec<Value>)> {
-    let shown = &indices[..indices.len().min(HIGH_LEVEL_AMBIGUITY_LIMIT)];
-    let first = ctx.path_segments_by_index.get(*shown.first()?)?.as_ref()?;
-    if !shown.iter().all(|index| {
-        ctx.path_segments_by_index
-            .get(*index)
-            .and_then(|segments| segments.as_ref())
-            == Some(first)
-    }) {
-        return None;
-    }
-    let path = match crate::bytecode::explorer::compact_path_string(first, None) {
-        Some(path) => Value::String(path),
-        None => Value::Array(
-            first
-                .iter()
-                .map(|segment| Value::String(segment.clone()))
-                .collect(),
-        ),
-    };
-    let class_name = &ctx.document.instances[shown[0]].class_name;
-    let same_class = shown
-        .iter()
-        .all(|index| &ctx.document.instances[*index].class_name == class_name);
-    let matches = shown
-        .iter()
-        .map(|index| {
-            let instance = &ctx.document.instances[*index];
-            let ordinal = ctx
-                .path_ordinals_by_index
-                .get(*index)
-                .and_then(|ordinals| ordinals.as_ref())
-                .and_then(|ordinals| ordinals.last().copied())
-                .unwrap_or(1);
-            let mut node = Map::new();
-            node.insert(
-                "id".to_string(),
-                Value::String(instance.settings_id.clone()),
-            );
-            node.insert("ord".to_string(), json!(ordinal as u64));
-            if !same_class {
-                node.insert("c".to_string(), Value::String(instance.class_name.clone()));
-            }
-            Value::Object(node)
-        })
-        .collect();
-    Some((path, same_class.then(|| class_name.clone()), matches))
-}
-
-fn high_level_print_ambiguity(
-    ctx: &mut HighLevelBytecodeContext,
-    mode: OutputMode,
-    indices: &[usize],
-    pretty: bool,
-) -> Result<()> {
-    let mut response = Map::new();
-    insert_top_field(
-        &mut response,
-        mode,
-        "error",
-        Value::String("ambiguous".to_string()),
-    );
-    insert_top_field(&mut response, mode, "count", json!(indices.len() as u64));
-    if indices.len() > HIGH_LEVEL_AMBIGUITY_LIMIT {
-        insert_top_field(&mut response, mode, "truncated", Value::Bool(true));
-    }
-    let shared = if mode.uses_short_keys() {
-        high_level_shared_ambiguity(ctx, indices)
-    } else {
-        None
-    };
-    match shared {
-        Some((path, class_name, matches)) => {
-            response.insert("path".to_string(), path);
-            if let Some(class_name) = class_name {
-                response.insert("c".to_string(), Value::String(class_name));
-            }
-            insert_top_field(&mut response, mode, "matches", Value::Array(matches));
-        }
-        None => {
-            ctx.fill(&indices[..indices.len().min(HIGH_LEVEL_AMBIGUITY_LIMIT)])?;
-            let mut nodes = high_level_ambiguity_nodes(ctx, indices, mode);
-            if mode.uses_short_keys() {
-                // A field every match shares is printed once at the top.
-                for key in ["n", "c"] {
-                    let shared = nodes
-                        .first()
-                        .and_then(|node| node.get(key))
-                        .cloned()
-                        .filter(|value| nodes.iter().all(|node| node.get(key) == Some(value)));
-                    if let Some(value) = shared {
-                        for node in nodes.iter_mut().filter_map(Value::as_object_mut) {
-                            node.remove(key);
-                        }
-                        response.insert(key.to_string(), value);
-                    }
-                }
-            }
-            insert_top_field(&mut response, mode, "matches", Value::Array(nodes));
-        }
-    }
-    print_json_output(&Value::Object(response), pretty)?;
-    Err(ReportedFailure.into())
-}
-
-/// The instance a path ending in `Spawn3` means when nothing has that name
-/// but several siblings are named `Spawn`: the third of them, which the tree
-/// prints inside `Spawn[1-10]`. Says on stderr how the path was read.
-fn numbered_sibling(ctx: &HighLevelBytecodeContext, segments: &[String]) -> Option<usize> {
-    let last = segments.last()?;
-    let name = last.trim_end_matches(|character: char| character.is_ascii_digit());
-    if name.is_empty() || name.len() == last.len() {
-        return None;
-    }
-    let number = last[name.len()..].parse::<usize>().ok()?;
-    let mut siblings = segments.to_vec();
-    *siblings.last_mut()? = name.to_string();
-    let named = high_level_match_path_candidates(ctx, &siblings);
-    let count = named.len();
-    let mut numbered = named.into_iter().filter(|index| {
-        ctx.path_ordinals_by_index
-            .get(*index)
-            .and_then(|ordinals| ordinals.as_ref())
-            .and_then(|ordinals| ordinals.last().copied())
-            == Some(number)
-    });
-    let found = numbered
-        .next()
-        .filter(|_| count > 1 && numbered.next().is_none())?;
-    eprintln!("nothing is named {last}; read as {name}[{number}], one of {count} named {name}");
-    Some(found)
-}
-
-fn high_level_resolve_path_candidates(
-    ctx: &HighLevelBytecodeContext,
-    segments: &[String],
-    ordinals: &[usize],
-) -> Result<HighLevelTargetResolution> {
-    let path_label = segments.join(".");
-    let candidates = high_level_match_path_candidates(ctx, segments);
-    if candidates.is_empty()
-        && ordinals.is_empty()
-        && let Some(index) = numbered_sibling(ctx, segments)
-    {
-        return Ok(HighLevelTargetResolution::Found(index));
-    }
-    if !ordinals.is_empty() {
-        let matched = candidates
-            .into_iter()
-            .filter(|index| {
-                ctx.path_ordinals_by_index
-                    .get(*index)
-                    .and_then(|candidate| candidate.as_ref())
-                    .is_some_and(|candidate| path_ordinals_match(candidate, ordinals))
-            })
-            .collect::<Vec<_>>();
-        return match matched.len() {
-            0 => Err(anyhow::anyhow!(
-                "No matching instance path: {path_label}; `rbx f SERVICE NAME` searches by name, `rbx tr SERVICE.PATH` lists children, `rbx pl` refreshes the store from Studio"
-            )),
-            1 => Ok(HighLevelTargetResolution::Found(matched[0])),
-            _ => Ok(HighLevelTargetResolution::Ambiguous(matched)),
-        };
-    }
-
-    match candidates.len() {
-        0 => bail!(
-            "No matching instance path: {path_label}{}; `rbx f SERVICE NAME` searches by name, `rbx tr SERVICE.PATH` lists children, `rbx pl` refreshes the store from Studio",
-            closest_instance_hint(ctx, &path_label)
-        ),
-        1 => Ok(HighLevelTargetResolution::Found(candidates[0])),
-        _ => Ok(HighLevelTargetResolution::Ambiguous(candidates)),
-    }
-}
-
-fn high_level_resolve_simple_target(
-    ctx: &HighLevelBytecodeContext,
-    raw_target: &str,
-) -> Result<HighLevelTargetResolution> {
-    let name_candidates = high_level_match_name_candidates(ctx, raw_target);
-    match name_candidates.len() {
-        1 => return Ok(HighLevelTargetResolution::Found(name_candidates[0])),
-        count if count > 1 => return Ok(HighLevelTargetResolution::Ambiguous(name_candidates)),
-        _ => {}
-    }
-
-    let segments = high_level_path_segments(raw_target, &ctx.service)?;
-    let direct_candidates = high_level_match_path_candidates(ctx, &segments);
-    match direct_candidates.len() {
-        0 => bail!(
-            "No matching instance: {raw_target}{}; `rbx f SERVICE NAME` searches by name, `rbx tr SERVICE.PATH` lists children, `rbx pl` refreshes the store from Studio",
-            closest_instance_hint(ctx, raw_target)
-        ),
-        1 => Ok(HighLevelTargetResolution::Found(direct_candidates[0])),
-        _ => Ok(HighLevelTargetResolution::Ambiguous(direct_candidates)),
-    }
-}
-
-fn closest_instance_hint(ctx: &HighLevelBytecodeContext, raw_target: &str) -> String {
-    closest_instance_hint_for_instances(&ctx.document.instances, raw_target)
-}
-
-fn closest_instance_hint_for_instances(
-    instances: &[SettingsBytecodeInstance],
-    raw_target: &str,
-) -> String {
-    let needle = raw_target
-        .rsplit('.')
-        .next()
-        .unwrap_or(raw_target)
-        .trim()
-        .to_ascii_lowercase();
-    if needle.is_empty() {
-        return String::new();
-    }
-    let mut scored: Vec<(usize, String)> = Vec::new();
-    let mut seen = HashSet::new();
-    for instance in instances {
-        if instance.parent_index.is_none() || !seen.insert(instance.name.clone()) {
-            continue;
-        }
-        let cand = instance.name.to_ascii_lowercase();
-        let score = if cand.starts_with(&needle) || needle.starts_with(&cand) {
-            0
-        } else if cand.contains(&needle) || needle.contains(&cand) {
-            1
-        } else {
-            let dist = small_edit_distance(&needle, &cand);
-            if dist <= 2 {
-                1 + dist
-            } else {
-                continue;
-            }
-        };
-        scored.push((score, instance.name.clone()));
-    }
-    scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    scored.truncate(5);
-    if scored.is_empty() {
-        return String::new();
-    }
-    let names: Vec<&str> = scored.iter().map(|(_, name)| name.as_str()).collect();
-    format!(" (closest: {})", names.join(", "))
 }
 
 fn small_edit_distance(a: &str, b: &str) -> usize {
@@ -1400,120 +826,6 @@ fn small_edit_distance(a: &str, b: &str) -> usize {
         std::mem::swap(&mut prev, &mut curr);
     }
     prev[b.len()]
-}
-
-#[derive(Clone, Copy)]
-struct HighLevelTarget<'a> {
-    index: Option<usize>,
-    settings_id: Option<&'a str>,
-    name: Option<&'a str>,
-    class_name: Option<&'a str>,
-    path: Option<&'a str>,
-    ordinals: Option<&'a str>,
-    positional: Option<&'a str>,
-}
-
-fn high_level_target<'a>(
-    args: &'a HighLevelTargetArgs,
-    positional: Option<&'a str>,
-) -> HighLevelTarget<'a> {
-    HighLevelTarget {
-        index: args.index,
-        settings_id: args.settings_id.as_deref(),
-        name: args.name.as_deref(),
-        class_name: args.class_name.as_deref(),
-        path: args.path.as_deref(),
-        ordinals: args.ords.as_deref(),
-        positional,
-    }
-}
-
-impl HighLevelTarget<'_> {
-    fn has_selector(&self) -> bool {
-        self.index.is_some()
-            || self.settings_id.is_some_and(|value| !value.is_empty())
-            || self.name.is_some_and(|value| !value.is_empty())
-            || self.class_name.is_some_and(|value| !value.is_empty())
-    }
-}
-
-fn high_level_target_resolution(
-    ctx: &HighLevelBytecodeContext,
-    target: HighLevelTarget<'_>,
-) -> Result<HighLevelTargetResolution> {
-    let has_selector = target.has_selector();
-    let path = target.path.filter(|value| !value.trim().is_empty());
-    let positional_target = target.positional.filter(|value| !value.trim().is_empty());
-
-    if path.is_some() && positional_target.is_some() {
-        bail!("Provide either --path or a positional target, not both");
-    }
-
-    if let Some(raw_target) = path.or(positional_target) {
-        if has_selector {
-            bail!("Path target cannot be combined with another selector");
-        }
-        let ordinals = high_level_path_ordinals(target.ordinals)?;
-        if path.is_some()
-            || !ordinals.is_empty()
-            || raw_target.starts_with('[')
-            || raw_target.ends_with(']')
-            || raw_target.chars().any(|ch| matches!(ch, '/' | '\\' | '.'))
-        {
-            let segments = high_level_path_segments(raw_target, &ctx.service)?;
-            let (segments, inline) = if raw_target.starts_with('[') {
-                (segments, Vec::new())
-            } else {
-                split_inline_ordinals(segments)
-            };
-            if !inline.is_empty() && !ordinals.is_empty() {
-                bail!("Give duplicate ordinals inline (Name[2]) or with --ords, not both");
-            }
-            let ordinals = if inline.is_empty() { ordinals } else { inline };
-            return high_level_resolve_path_candidates(ctx, &segments, &ordinals);
-        }
-        return high_level_resolve_simple_target(ctx, raw_target);
-    }
-
-    if target
-        .ordinals
-        .is_some_and(|value| !value.trim().is_empty())
-    {
-        bail!("--ords requires --path or a positional target");
-    }
-
-    if !has_selector {
-        return editor_service_root_index(&ctx.document, &ctx.service)
-            .map(HighLevelTargetResolution::Found)
-            .ok_or_else(|| anyhow::anyhow!("No service root in settings bytecode"));
-    }
-
-    if let Some(index) = target.index {
-        if index < ctx.document.instances.len() {
-            return Ok(HighLevelTargetResolution::Found(index));
-        }
-        bail!("No matching instance index {index}");
-    }
-
-    if let Some(settings_id) = target.settings_id.filter(|value| !value.is_empty()) {
-        return ctx
-            .document
-            .instances
-            .iter()
-            .position(|instance| instance.settings_id == settings_id)
-            .map(HighLevelTargetResolution::Found)
-            .ok_or_else(|| anyhow::anyhow!("No matching instance"));
-    }
-
-    if let Some(name) = target.name.filter(|value| !value.is_empty()) {
-        return high_level_candidate_resolution(high_level_match_name_candidates(ctx, name));
-    }
-
-    if let Some(class_name) = target.class_name.filter(|value| !value.is_empty()) {
-        return high_level_candidate_resolution(high_level_match_class_candidates(ctx, class_name));
-    }
-
-    bail!("Provide a target, --path, --index, --settings-id, --name, or --class-name");
 }
 
 fn high_level_visible_tree(
@@ -1557,15 +869,12 @@ pub(super) fn find_command(mut args: FindArgs) -> Result<()> {
     let known = |name: &str| {
         project_knows_service(&args.project.project_root, &args.project.src_root, name)
     };
-    let place = |word: &str| {
-        split_leading_service(word, known)
-            .or_else(|| known(word).then(|| (word.to_string(), String::new())))
-    };
+    let service_of = |word: &str| leading_service(word, known).map(str::to_string);
     let first = args.query_or_service.as_deref();
-    if args.service.is_empty() && first.is_none_or(|word| word != "*" && place(word).is_none()) {
-        if let Some((service, below)) = args.path.as_deref().and_then(place) {
+    if args.service.is_empty() && first.is_none_or(|word| word != "*" && service_of(word).is_none())
+    {
+        if let Some(service) = args.path.as_deref().and_then(service_of) {
             args.service = vec![service];
-            args.path = Some(below).filter(|below| !below.is_empty());
         } else if args.query.is_none() {
             args.query = args.query_or_service.take();
         }
@@ -1578,12 +887,20 @@ pub(super) fn find_command(mut args: FindArgs) -> Result<()> {
             (args.path, args.query) = (text, Some(query));
         }
     }
-    let scoped = args.query.is_some() && args.path.is_none() && args.service.is_empty();
-    let first = args.query_or_service.as_deref().filter(|_| scoped);
-    if let Some((service, below)) = first.and_then(|word| split_leading_service(word, known)) {
-        args.service = vec![service];
-        args.path = Some(below);
-        args.query_or_service = None;
+    if args.service.is_empty()
+        && let Some(first) = args
+            .query_or_service
+            .take_if(|word| service_of(word).is_some())
+    {
+        let (service, below) = place_words(
+            [Some(first), args.path.take()]
+                .into_iter()
+                .flatten()
+                .collect(),
+            known,
+        );
+        args.service.extend(service);
+        args.path = below.into_iter().next();
     }
     let source = |field: &str| field.eq_ignore_ascii_case("Source");
     if let Some((field, text)) = args.contains.as_deref().and_then(|s| s.split_once('='))
@@ -1685,105 +1002,55 @@ fn find_service(
         .map(|(field, text)| (field, text.to_lowercase()));
     let value_fields = [contains.as_ref().map(|v| v.0), args.count_by.as_deref()];
 
-    let selection = high_level_service_and_value(
-        service,
-        args.query_or_service.as_deref(),
-        args.query.as_deref(),
-        "find",
-        |name| project_knows_service(&args.project.project_root, &args.project.src_root, name),
-    )?;
-    let service = selection.service;
-    let (query_text, path_from_service) = if selection.path_from_service {
-        (None, selection.value)
-    } else {
-        (selection.value, None)
-    };
-    let mut ctx = high_level_context(&args.project.project_root, &args.project.src_root, &service)?;
+    let words = [args.query_or_service.as_deref(), args.query.as_deref()];
+    let mut words = words.into_iter().flatten();
+    let service = service
+        .or_else(|| words.next())
+        .context("Name a service: rbx f SERVICE NAME")?;
+    let query_text = words.collect::<Vec<_>>().join(" ");
+    let mut ctx = high_level_context(&args.project.project_root, &args.project.src_root, service)?;
     let mode = OutputMode::parse(&args.output)?;
     let requested = args.fields.join(",");
     let fields = parse_requested_fields(Some(&requested));
     let properties = parse_property_predicates(&args.properties)?;
     let attributes = parse_property_predicates(&args.attributes)?;
-    let scope_path = args
-        .path
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-        .or(path_from_service.as_deref());
+    let scope = Target {
+        path: args.path.as_deref().filter(|path| !path.trim().is_empty()),
+        id: (args.parent_settings_id.as_deref()).filter(|parent| !parent.trim().is_empty()),
+        ordinals: high_level_path_ordinals(args.ords.as_deref())?,
+        ..Target::default()
+    };
     let has_structured_filters = value_fields.iter().any(Option::is_some)
         || args.name.as_deref().is_some_and(|value| !value.is_empty())
         || args
             .class_name
             .as_deref()
             .is_some_and(|value| !value.is_empty())
-        || args
-            .parent_settings_id
-            .as_deref()
-            .is_some_and(|value| !value.is_empty())
-        || scope_path.is_some()
+        || scope.is_given()
         || args.tag.as_deref().is_some_and(|value| !value.is_empty())
         || !properties.is_empty()
         || !attributes.is_empty();
-    let groups = query_text
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(explorer_search_groups)
-        .unwrap_or_default();
+    let groups = explorer_search_groups(&query_text);
     if groups.is_empty() && !has_structured_filters {
         bail!(
             "Say what to find: rbx f {service} NAME or rbx f {service} -c CLASS; rbx tr {service} shows its tree"
         );
     }
 
-    let scope_parent = args
-        .parent_settings_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    if scope_path.is_some() && scope_parent.is_some() {
-        bail!("Scope the search with --path or -I, not both");
-    }
-    let scope = match scope_path {
-        Some(path) => {
-            let target = HighLevelTarget {
-                index: None,
-                settings_id: None,
-                name: None,
-                class_name: None,
-                path: Some(path),
-                ordinals: args.ords.as_deref(),
-                positional: None,
-            };
-            let resolved = match high_level_target_resolution(&ctx, target) {
-                Err(_) if args.all_services => return Ok(()),
-                resolved => resolved?,
-            };
-            match resolved {
-                HighLevelTargetResolution::Found(root_index) => Some(high_level_visible_tree(
-                    &ctx.children_by_parent,
-                    root_index,
-                    usize::MAX,
-                    usize::MAX,
-                    |_| true,
-                )),
-                HighLevelTargetResolution::Ambiguous(indices) => {
-                    return high_level_print_ambiguity(&mut ctx, mode, &indices, args.pretty);
-                }
-            }
-        }
-        None => scope_parent
-            .map(|raw| {
-                query::resolve_document_id_or_target(&ctx.document, raw).map(|root_index| {
-                    high_level_visible_tree(
-                        &ctx.children_by_parent,
-                        root_index,
-                        usize::MAX,
-                        usize::MAX,
-                        |_| true,
-                    )
-                })
-            })
-            .transpose()?,
+    let scope = match scope
+        .is_given()
+        .then(|| scope.find(&ctx.document, &ctx.settings_file))
+    {
+        Some(Err(_)) if args.all_services => return Ok(()),
+        scope => scope.transpose()?.map(|root| {
+            high_level_visible_tree(
+                &ctx.children_by_parent,
+                root,
+                usize::MAX,
+                usize::MAX,
+                |_| true,
+            )
+        }),
     };
 
     let structured = has_structured_filters.then_some(InstanceQuery {
@@ -1893,29 +1160,19 @@ fn find_service(
     print_json_output(&Value::Object(response), args.pretty)
 }
 
-pub(super) fn tree_command(args: TreeArgs) -> Result<()> {
-    let HighLevelSelection {
-        service,
-        value: positional,
-        ..
-    } = high_level_service_and_value(
-        args.target.service.as_deref(),
-        args.target.service_or_target.as_deref(),
-        args.target.target.as_deref(),
-        "tree",
-        |name| project_knows_service(&args.project.project_root, &args.project.src_root, name),
-    )?;
+pub(super) fn tree_command(mut args: TreeArgs) -> Result<()> {
+    let (service, target) = place_read_words(&mut args.target, &args.project, Vec::new())?;
+    if !target.is_empty() {
+        bail!("`rbx tr` shows one tree; give one path");
+    }
     let mut ctx = high_level_context(&args.project.project_root, &args.project.src_root, &service)?;
     let mode = OutputMode::parse(&args.output)?;
     let requested = args.fields.join(",");
     let fields = parse_requested_fields(Some(&requested));
-    let root_index = match high_level_target_resolution(
-        &ctx,
-        high_level_target(&args.target, positional.as_deref()),
-    )? {
-        HighLevelTargetResolution::Found(index) => index,
-        HighLevelTargetResolution::Ambiguous(indices) => {
-            return high_level_print_ambiguity(&mut ctx, mode, &indices, args.pretty);
+    let root_index = match &read_matches(&ctx, &Target::of(&args.target.selector)?)?[..] {
+        [index] => *index,
+        several => {
+            return Err(Target::of(&args.target.selector)?.ambiguous(&ctx.document, several));
         }
     };
     let of_ui = fields.as_ref().is_some_and(|fields| fields.contains("ui"));
@@ -1980,16 +1237,17 @@ pub(super) fn tree_command(args: TreeArgs) -> Result<()> {
 }
 
 pub(crate) fn stored_ui_command(args: UiArgs) -> Result<()> {
-    let in_starter_gui = args.target.first().is_some_and(|target| {
-        let service = target.split(['.', '/', '\\']).next().unwrap_or_default();
-        !project_knows_service(&args.project.project_root, &args.project.src_root, service)
-    });
-    let mut words = args.target.into_iter();
+    let path = args.path();
+    let known = |name: &str| {
+        project_knows_service(&args.project.project_root, &args.project.src_root, name)
+    };
+    let in_starter_gui = path
+        .as_ref()
+        .is_some_and(|path| leading_service(path, known).is_none());
     tree_command(TreeArgs {
         target: HighLevelTargetArgs {
             service: in_starter_gui.then(|| "StarterGui".to_string()),
-            service_or_target: words.next(),
-            target: words.next(),
+            service_or_target: path,
             ..HighLevelTargetArgs::default()
         },
         project: args.project,
@@ -2007,7 +1265,7 @@ pub(crate) fn stored_ui_command(args: UiArgs) -> Result<()> {
     })
 }
 
-pub(crate) fn inspect_command(args: InspectArgs) -> Result<()> {
+pub(crate) fn inspect_command(mut args: InspectArgs) -> Result<()> {
     if let Some(depth) = args.depth {
         if !args.more_targets.is_empty() {
             bail!(
@@ -2029,109 +1287,179 @@ pub(crate) fn inspect_command(args: InspectArgs) -> Result<()> {
             pretty: args.pretty,
         });
     }
-    let HighLevelSelection {
-        service,
-        value: positional,
-        ..
-    } = high_level_service_and_value(
-        args.target.service.as_deref(),
-        args.target.service_or_target.as_deref(),
-        args.target.target.as_deref(),
-        "inspect",
-        |name| project_knows_service(&args.project.project_root, &args.project.src_root, name),
-    )?;
+    let more = std::mem::take(&mut args.more_targets);
+    let (service, more) = place_read_words(&mut args.target, &args.project, more)?;
     let mut ctx = high_level_context(&args.project.project_root, &args.project.src_root, &service)?;
     let mode = OutputMode::parse(&args.output)?;
     let requested = args.fields.join(",");
     let fields = parse_requested_fields(Some(&requested));
-    // The first target may carry flag selectors; the extra positionals are
-    // names or dotted paths in the same store, resolved on the same decode.
     let mut inspected = Vec::new();
-    let mut targets = vec![high_level_target(&args.target, positional.as_deref())];
-    targets.extend(args.more_targets.iter().map(|target| HighLevelTarget {
-        index: None,
-        settings_id: None,
-        name: None,
-        class_name: None,
-        path: None,
-        ordinals: None,
-        positional: Some(target.as_str()),
-    }));
     // Siblings that share a name are shown by their first, with a line
     // saying how to pick another: asking for one of them is no failure.
     let mut same_named = Vec::new();
-    for target in targets {
-        match high_level_target_resolution(&ctx, target)? {
-            HighLevelTargetResolution::Found(index) => inspected.push(index),
-            HighLevelTargetResolution::Ambiguous(indices) => {
-                if !mode.uses_short_keys()
-                    || high_level_shared_ambiguity(&ctx, &indices).is_none()
-                    || indices.len() > HIGH_LEVEL_AMBIGUITY_LIMIT
-                {
-                    return high_level_print_ambiguity(&mut ctx, mode, &indices, args.pretty);
-                }
-                inspected.push(indices[0]);
-                same_named.push(indices);
+    let mut unclear = None;
+    let first = Target::of(&args.target.selector)?;
+    for target in std::iter::once(first).chain(more.iter().map(|path| Target::path(path))) {
+        let found = read_matches(&ctx, &target)?;
+        let shared = |index: &usize| {
+            let instance = &ctx.document.instances[*index];
+            let first = &ctx.document.instances[found[0]];
+            instance.parent_index == first.parent_index && instance.name == first.name
+        };
+        if found.len() > 1 {
+            let ambiguous = target.ambiguous(&ctx.document, &found);
+            if !mode.uses_short_keys() || !found.iter().all(shared) {
+                return Err(ambiguous);
             }
+            unclear = Some(ambiguous);
+            let last = path_text(&ctx.document, found[found.len() - 1]);
+            same_named.push(match found.len() {
+                2 => format!("2 share this name; the first is shown, the other is {last}"),
+                count => format!(
+                    "{count} share this name; the first is shown, the others are {} to {last}",
+                    path_text(&ctx.document, found[1])
+                ),
+            });
         }
+        inspected.push(found[0]);
     }
     ctx.fill(&inspected)?;
     let projection = ctx.projection(mode, fields.as_ref());
     if let Some(text) = tree_text::inspect_text(&projection, &requested, &inspected) {
         println!("{text}");
-        for indices in &same_named {
-            let name = &ctx.document.instances[indices[0]].name;
-            let others = match indices.len() {
-                2 => format!("{name}[2] is the other"),
-                count => format!("{name}[2] to {name}[{count}] are the others"),
-            };
-            println!(
-                "{name}: the first of {} with this name is shown; {others}",
-                indices.len()
-            );
+        for note in &same_named {
+            println!("{note}");
         }
         return Ok(());
     }
-    if let Some(indices) = same_named.first() {
-        return high_level_print_ambiguity(&mut ctx, mode, indices, args.pretty);
+    if let Some(ambiguous) = unclear {
+        return Err(ambiguous);
     }
     let projection = ctx.projection(mode, fields.as_ref());
     let mut nodes = inspected
         .into_iter()
         .map(|index| projection.node(index, true))
         .collect::<Vec<_>>();
-    if args.more_targets.is_empty() {
+    if more.is_empty() {
         return print_json_output(&nodes.remove(0), args.pretty);
     }
     print_json_output(&Value::Array(nodes), args.pretty)
 }
 
-/// `bg Lighting Ambient` names a property of the service where no instance of
-/// it goes by that word.
-pub(super) fn bytecode_get_property(mut args: BytecodeGetPropertyArgs) -> Result<()> {
-    let service = args.input.service_or_file.as_deref().unwrap_or_default();
-    let word = args.selector.target.as_deref().unwrap_or_default();
-    let Some((property, _)) = reflected_property_default(service, word) else {
-        return read_properties(args);
+/// The service a read names and the targets after its first, which stays in
+/// `args`.
+fn place_read_words(
+    args: &mut HighLevelTargetArgs,
+    project: &ProjectSourceArgs,
+    more: Vec<String>,
+) -> Result<(String, Vec<String>)> {
+    let known = |name: &str| project_knows_service(&project.project_root, &project.src_root, name);
+    let words = [args.service_or_target.take(), args.selector.target.take()];
+    let words = words.into_iter().flatten().chain(more).collect::<Vec<_>>();
+    let (service, mut targets) = match args.service.take() {
+        Some(service) => (Some(service), words),
+        None => place_words(words, known),
     };
-    match read_properties(args.clone()) {
-        Err(error) if !error.is::<ReportedFailure>() => {
-            args.selector.target = None;
-            args.property.insert(0, property);
-            read_properties(args)
-        }
-        read => read,
+    let service = service.context("Say which instance: SERVICE PATH or SERVICE.PATH")?;
+    if !targets.is_empty() {
+        args.selector.target = Some(targets.remove(0));
     }
+    Ok((service, targets))
+}
+
+/// Finds the target of `prop` and `del` in the project files, unless its path
+/// was given as Studio has it.
+pub(crate) fn place_editor_target(args: &mut EditorMutationArgs) -> Result<()> {
+    if args.path_segments_json != "[]" {
+        return Ok(());
+    }
+    let mut words = std::mem::take(&mut args.words).into_iter();
+    let mut named = HighLevelTargetArgs {
+        service: Some(std::mem::take(&mut args.service)).filter(|service| !service.is_empty()),
+        service_or_target: words.next(),
+        selector: BytecodeInstanceSelectorArgs {
+            target: words.next(),
+            settings_id: args.settings_id.take(),
+            path_ordinals_json: std::mem::take(&mut args.path_ordinals_json),
+            ..BytecodeInstanceSelectorArgs::default()
+        },
+    };
+    let (service, more) = place_read_words(&mut named, &args.project, Vec::new())?;
+    if !more.is_empty() {
+        bail!("Give one target: SERVICE PATH or SERVICE.PATH");
+    }
+    let ctx = high_level_context(&args.project.project_root, &args.project.src_root, &service)?;
+    let index = Target::of(&named.selector)?.find(&ctx.document, &ctx.settings_file)?;
+    args.service = service;
+    args.settings_id = ctx.canonical_settings_ids_by_index[index].clone();
+    args.class_name = ctx.document.instances[index].class_name.clone();
+    args.path_segments_json = serde_json::to_string(&ctx.path_segments_by_index[index])?;
+    args.path_ordinals_json = serde_json::to_string(&ctx.path_ordinals_by_index[index])?;
+    Ok(())
+}
+
+/// What a read finds for `target`, one instance or more. `Spawn3` where
+/// siblings are named `Spawn` is read as the third of them.
+fn read_matches(ctx: &HighLevelBytecodeContext, target: &Target<'_>) -> Result<Vec<usize>> {
+    let found = match target.is_given() {
+        true => target.matches(&ctx.document)?,
+        false => Vec::new(),
+    };
+    if !found.is_empty() {
+        return Ok(found);
+    }
+    let sibling = target
+        .path
+        .and_then(|path| Some((path, numbered_sibling(&ctx.document, path)?)));
+    if let Some((path, index)) = sibling {
+        eprintln!(
+            "nothing is named {path}; read as {}",
+            path_text(&ctx.document, index)
+        );
+        return Ok(vec![index]);
+    }
+    let found = target.find_or_service(&ctx.document, &ctx.settings_file)?;
+    Ok(vec![found])
+}
+
+/// Reads properties of the instance the words name. The word after a service
+/// or after `SERVICE.PATH` is a property where no instance goes by it: `bg
+/// Lighting Ambient`, `bg Workspace.Door Size`.
+pub(super) fn bytecode_get_property(mut args: BytecodeGetPropertyArgs) -> Result<()> {
+    let word = args.selector.target.take();
+    let by_option = selects_by_option(&args.selector);
+    if args.input.settings_file.is_some() || by_option {
+        let first = match args.input.settings_file {
+            Some(_) => args.input.service_or_file.take(),
+            None => None,
+        };
+        let mut words = first.into_iter().chain(word);
+        place_store_target(&mut args.input, None, &mut args.selector.target)?;
+        if !by_option {
+            args.selector.target = words.next();
+        }
+        args.property_after_target.splice(0..0, words);
+        return read_properties(args);
+    }
+    let mut below = args.clone();
+    below.selector.target.clone_from(&word);
+    place_store_target(&mut below.input, None, &mut below.selector.target)?;
+    let read = read_properties(below);
+    let Some(word) = word.filter(|word| read.is_err() && !word.contains(['.', '/', '\\'])) else {
+        return read;
+    };
+    place_store_target(&mut args.input, None, &mut args.selector.target)?;
+    let service = args.input.service_or_file.as_deref().unwrap_or_default();
+    if args.selector.target.is_none() && reflected_property_default(service, &word).is_none() {
+        return read;
+    }
+    args.property_after_target.insert(0, word);
+    read_properties(args)
 }
 
 fn read_properties(mut args: BytecodeGetPropertyArgs) -> Result<()> {
     if let Some(inspect) = stored_properties_request(&args) {
         return inspect_command(inspect);
-    }
-    if let Some(property) = adopt_positional_target(&mut args.input, None, &mut args.selector) {
-        // The store file took the first positional; the word that was parsed
-        // as the target is really the first property name.
-        args.property_after_target.insert(0, property);
     }
     let properties = get_property_names(&mut args)?;
     let projected_service = project_service_input(
@@ -2145,15 +1473,10 @@ fn read_properties(mut args: BytecodeGetPropertyArgs) -> Result<()> {
         None,
     )?;
     let direct = read_bytecode_document_if_present(&settings_file, &service_hint)?;
+    let target = Target::of(&args.selector)?;
     let use_project = projected_service.is_some()
-        && direct.as_ref().is_none_or(|(document, service, _)| {
-            resolve_bytecode_selector_or_service_root(
-                document,
-                service,
-                &args.selector,
-                "No matching instance",
-            )
-            .is_err()
+        && direct.as_ref().is_none_or(|(document, _, _)| {
+            target.is_given() && target.find(document, &settings_file).is_err()
         });
     let (mut document, service, mut rows, source_paths, canonical_settings_ids) = if use_project {
         let service = projected_service.context("Project service is missing")?;
@@ -2171,13 +1494,7 @@ fn read_properties(mut args: BytecodeGetPropertyArgs) -> Result<()> {
         (document, service, rows, None, None)
     };
     let scope = parse_property_scope(&args.scope)?;
-    let index = resolve_bytecode_selector_or_service_root(
-        &document,
-        &service,
-        &args.selector,
-        "No matching instance",
-    )?
-    .index;
+    let index = target.find_or_service(&document, &settings_file)?;
     fill_rows(&mut document, rows.as_mut(), &[index])?;
     let (path_segments, path_ordinals) = build_editor_instance_path_parts(&document, &service);
     let mut values = Map::new();
@@ -2355,8 +1672,7 @@ fn property_not_found_message(
         ));
     }
     let path = match explorer::compact_path_string(segments, ordinals) {
-        Some(path) if segments.first().is_some_and(|s| s == service) => format!("'{path}'"),
-        Some(path) => format!("{service} '{path}'"),
+        Some(path) => format!("'{path}'"),
         None => format!(
             "{service} --path '{}' --ords '{}'",
             json!(segments),
@@ -2449,37 +1765,32 @@ fn selects_by_option(selector: &BytecodeInstanceSelectorArgs) -> bool {
         || selector.path_segments_json.is_some()
 }
 
-/// A `bg SERVICE [TARGET]` call that names no property, as the
-/// `in SERVICE TARGET -F props` call that lists the stored ones. A store file
+/// A `bg SERVICE [TARGET]` call that names no property, as the `in SERVICE
+/// TARGET -F props` (or `attrs`) call that lists the stored ones. A store file
 /// (`-f`) still needs a property.
 pub(crate) fn stored_properties_request(args: &BytecodeGetPropertyArgs) -> Option<InspectArgs> {
-    let selector = &args.selector;
     let names_property = !args.property.is_empty() || !args.property_after_target.is_empty();
     let service = args.input.service_or_file.as_deref()?;
     if names_property
         || args.input.settings_file.is_some()
         || bytecode_input_looks_like_settings_file(service)
-        || selects_by_option(selector) && selector.target.is_some()
     {
         return None;
     }
+    let attributes = matches!(
+        parse_property_scope(&args.scope),
+        Ok(PropertyScope::Attribute)
+    );
     Some(InspectArgs {
         target: HighLevelTargetArgs {
             service_or_target: Some(service.to_string()),
-            target: selector.target.clone(),
             service: None,
-            settings_id: selector.settings_id.clone(),
-            index: selector.index,
-            name: selector.name.clone(),
-            class_name: selector.class_name.clone(),
-            path: selector.path_segments_json.clone(),
-            ords: (selector.path_ordinals_json != "[]")
-                .then(|| selector.path_ordinals_json.clone()),
+            selector: args.selector.clone(),
         },
         more_targets: Vec::new(),
         project: ProjectSourceArgs::current(),
         output: "compact".to_string(),
-        fields: vec!["props".to_string()],
+        fields: vec![if attributes { "attrs" } else { "props" }.to_string()],
         depth: None,
         pretty: args.pretty,
     })
@@ -2497,16 +1808,6 @@ pub(crate) fn get_property_names(args: &mut BytecodeGetPropertyArgs) -> Result<V
         if !properties.contains(&property) {
             properties.push(property);
         }
-    }
-    // With a flag selector (-i, -x, -n, -c, --path) the first positional word
-    // is a property name, not a target.
-    let flagged = selects_by_option(&args.selector);
-    let selector = &mut args.selector;
-    if flagged
-        && let Some(property) = selector.target.take()
-        && !properties.contains(&property)
-    {
-        properties.insert(0, property);
     }
     if !properties.is_empty() {
         return Ok(properties);
@@ -2908,21 +2209,15 @@ fn finish_set_property(
 ) -> Result<()> {
     if args.push {
         if result.get("settingsId").is_none() {
-            let (settings_file, service_hint) = resolve_bytecode_cli_settings_file(
+            let (settings_file, _) = resolve_bytecode_cli_settings_file(
                 args.input.settings_file.as_deref(),
                 args.input.service_or_file.as_deref(),
                 None,
             )?;
             // The instance is found by where it stands; no value is read.
             let document = SettingsBytecode::read_structure_file(&settings_file)?;
-            let service = bytecode_service_name(&document, &settings_file, &service_hint);
-            let resolved = resolve_bytecode_selector_or_service_root(
-                &document,
-                &service,
-                &args.selector,
-                "No matching instance",
-            )?;
-            result["settingsId"] = json!(document.instances[resolved.index].settings_id);
+            let index = Target::of(&args.selector)?.find_or_service(&document, &settings_file)?;
+            result["settingsId"] = json!(document.instances[index].settings_id);
         }
         let names = result
             .get("set")
@@ -2966,7 +2261,7 @@ const WHERE_READ_BACK_LIMIT: usize = 64;
 /// target (the whole service without one) that matches the query; `--push`
 /// sends the matches together and `studio` reads them back.
 fn bytecode_set_property_where(mut args: BytecodeSetPropertyArgs, query: &str) -> Result<()> {
-    adopt_single_positional_target(&mut args.input, None, &mut args.selector)?;
+    place_store_target(&mut args.input, None, &mut args.selector.target)?;
     let (settings_file, service_hint) = resolve_bytecode_cli_settings_file(
         args.input.settings_file.as_deref(),
         args.input.service_or_file.as_deref(),
@@ -2974,13 +2269,8 @@ fn bytecode_set_property_where(mut args: BytecodeSetPropertyArgs, query: &str) -
     )?;
     let (mut document, rows) = read_existing_service_store(&settings_file)?;
     let service = bytecode_service_name(&document, &settings_file, &service_hint);
-    let scope = resolve_bytecode_selector_or_service_root(
-        &document,
-        &service,
-        &args.selector,
-        "No matching instance",
-    )?;
-    let matched = where_matches(&mut document, rows, &service, scope.index, query)?;
+    let scope = Target::of(&args.selector)?.find_or_service(&document, &settings_file)?;
+    let matched = where_matches(&mut document, rows, &service, scope, query)?;
     let store_paths = build_editor_instance_paths(&document, &service);
     let path_of = |index: usize| {
         store_paths
@@ -2990,16 +2280,13 @@ fn bytecode_set_property_where(mut args: BytecodeSetPropertyArgs, query: &str) -
             .unwrap_or_else(|| document.instances[index].name.clone())
     };
     if matched.is_empty() {
-        bail!(
-            "No instance under {} matches '{query}'",
-            path_of(scope.index)
-        );
+        bail!("No instance under {} matches '{query}'", path_of(scope));
     }
     if matched.len() > WHERE_LIMIT {
         bail!(
             "{} instances under {} match '{query}'; narrow the query ({WHERE_LIMIT} at most per call)",
             matched.len(),
-            path_of(scope.index)
+            path_of(scope)
         );
     }
     let ids = matched
@@ -3042,7 +2329,7 @@ fn bytecode_set_property_where(mut args: BytecodeSetPropertyArgs, query: &str) -
     let mut result = json!({
         "ok": true,
         "where": query,
-        "scope": path_of(scope.index),
+        "scope": path_of(scope),
         "matched": ids.len(),
         "instances": matched.iter().map(|&index| path_of(index)).collect::<Vec<_>>(),
         "set": set_names,
@@ -3139,14 +2426,12 @@ pub(crate) fn bytecode_rename_where(
     }
     let (mut document, rows) = read_existing_service_store(&settings_file)?;
     let service = bytecode_service_name(&document, &settings_file, "");
-    let selector = BytecodeInstanceSelectorArgs::by_settings_id(scope_settings_id);
-    let scope = resolve_bytecode_selector_or_service_root(
-        &document,
-        &service,
-        &selector,
-        "No matching instance",
-    )?;
-    let matched = where_matches(&mut document, rows, &service, scope.index, query)?;
+    let scope = Target {
+        id: scope_settings_id.as_deref(),
+        ..Target::default()
+    };
+    let scope = scope.find_or_service(&document, &settings_file)?;
+    let matched = where_matches(&mut document, rows, &service, scope, query)?;
     let store_paths = build_editor_instance_paths(&document, &service);
     let path_of = |index: usize| {
         store_paths
@@ -3168,14 +2453,14 @@ pub(crate) fn bytecode_rename_where(
     if renames.is_empty() {
         bail!(
             "No instance under {} matching '{query}' has '{from}' in its name",
-            path_of(scope.index)
+            path_of(scope)
         );
     }
     if renames.len() > WHERE_LIMIT {
         bail!(
             "{} instances under {} match '{query}'; narrow the query ({WHERE_LIMIT} at most per call)",
             renames.len(),
-            path_of(scope.index)
+            path_of(scope)
         );
     }
     let names = renames
@@ -3226,7 +2511,7 @@ pub(crate) fn bytecode_rename_where(
     let mut result = json!({
         "ok": true,
         "where": query,
-        "scope": path_of(scope.index),
+        "scope": path_of(scope),
         "matched": matched.len(),
         "renamed": renames.iter().map(|(_, path, name)| json!({ "from": path, "to": name })).collect::<Vec<_>>(),
         "set": ["Name"],
@@ -3398,7 +2683,7 @@ pub(crate) fn bytecode_set_property_result(args: BytecodeSetPropertyArgs) -> Res
 pub(crate) fn set_property_outcome(
     mut args: BytecodeSetPropertyArgs,
 ) -> Result<(Value, add_batch::StudioPrep)> {
-    adopt_single_positional_target(&mut args.input, None, &mut args.selector)?;
+    place_store_target(&mut args.input, None, &mut args.selector.target)?;
     let (assignments, inline_values) = parse_set_assignments(&args)?;
     let (mut outcomes, studio) =
         set_store_properties(&args, &[(args.selector.clone(), assignments.as_slice())])?;
@@ -3489,15 +2774,7 @@ fn set_store_properties(
     let service = bytecode_service_name(&document, &settings_file, &service_hint);
     let indices = edits
         .iter()
-        .map(|(selector, _)| {
-            resolve_bytecode_selector_or_service_root(
-                &document,
-                &service,
-                selector,
-                "No matching instance",
-            )
-            .map(|resolved| resolved.index)
-        })
+        .map(|(selector, _)| Target::of(selector)?.find_or_service(&document, &settings_file))
         .collect::<Result<Vec<_>>>()?;
     let materialized = crate::app::profile::span("edited rows read");
     stored.materialize(&mut document, &indices)?;
@@ -3965,11 +3242,13 @@ fn resolve_property_batch_entries(
             if entry.path_segments.first().map(String::as_str) != Some(service.as_str()) {
                 bail!("Property batch path must start with service {service}");
             }
-            document_instance_index_by_path_unique(
-                &state.document,
-                &entry.path_segments,
-                &entry.path_ordinals,
-            )?
+            let path = json!(entry.path_segments).to_string();
+            let target = Target {
+                path: Some(&path),
+                ordinals: entry.path_ordinals.clone(),
+                ..Target::default()
+            };
+            target.find(&state.document, &state.settings_file)?
         };
         let instance = &state.document.instances[instance_index];
         reject_package_link_instance_mutation(&state.document, instance_index, "edited")?;
@@ -4498,7 +3777,8 @@ fn apply_property_batch_to_root(
 }
 
 pub(super) fn bytecode_set_source(mut args: BytecodeSetSourceArgs) -> Result<()> {
-    adopt_single_positional_target(&mut args.input, args.service.as_deref(), &mut args.selector)?;
+    let service = args.service.as_deref();
+    place_store_target(&mut args.input, service, &mut args.selector.target)?;
     let (settings_file, service_hint) = resolve_bytecode_cli_settings_file(
         args.input.settings_file.as_deref(),
         args.input.service_or_file.as_deref(),
@@ -4514,12 +3794,12 @@ pub(super) fn bytecode_set_source(mut args: BytecodeSetSourceArgs) -> Result<()>
         .then(|| lock_existing_service_store(&settings_file))
         .transpose()?;
     let direct = read_bytecode_document_if_present(&settings_file, &service_hint)?;
+    let target = Target::of(&args.selector)?;
     let use_project = project_service.is_some()
-        && direct.as_ref().is_none_or(|(document, service, _)| {
-            resolve_bytecode_selector(document, service, &args.selector, "No matching instance")
-                .is_err()
-        });
-    let (document, inferred_service, source_paths, path_segments) = if use_project {
+        && direct
+            .as_ref()
+            .is_none_or(|(document, _, _)| target.find(document, &settings_file).is_err());
+    let (document, service, source_paths, path_segments) = if use_project {
         let service = project_service.context("Project service is missing")?;
         let context = high_level_context(Path::new("."), Path::new("src"), service)?;
         (
@@ -4533,13 +3813,7 @@ pub(super) fn bytecode_set_source(mut args: BytecodeSetSourceArgs) -> Result<()>
             direct.ok_or_else(|| missing_service_store_error(&settings_file))?;
         (document, service, None, None)
     };
-    let resolved = resolve_bytecode_selector(
-        &document,
-        &inferred_service,
-        &args.selector,
-        "No matching instance",
-    )?;
-    let index = resolved.index;
+    let index = target.find(&document, &settings_file)?;
 
     let source = match &args.source_file {
         Some(path) => {
@@ -4550,15 +3824,6 @@ pub(super) fn bytecode_set_source(mut args: BytecodeSetSourceArgs) -> Result<()>
                 .with_context(|| format!("Failed to read source file {}", path.display()))?
         }
         None => parse_cli_source_text(args.value_json.as_deref(), args.value_str.as_deref())?,
-    };
-    let service = if inferred_service.trim().is_empty() {
-        resolved
-            .path_segments
-            .as_ref()
-            .and_then(|segments| segments.first().cloned())
-            .ok_or_else(|| anyhow::anyhow!("Could not infer service for source path"))?
-    } else {
-        inferred_service
     };
     let links = store_link_enforcement(&settings_file, args.override_packages)?;
     reject_read_only_link_edit(&links, &document, &service, index)?;
@@ -5378,8 +4643,8 @@ pub(crate) fn pull_missing_service_store(settings_file: &Path) {
     if settings_file.exists() || !crate::daemon::can_ask_daemon(false) {
         return;
     }
-    let Some(service) =
-        crate::project::storage::store_service_name(settings_file).filter(|name| !name.is_empty())
+    let Some(service) = crate::project::storage::store_service_name(settings_file)
+        .filter(|name| check_service(name).is_ok())
     else {
         return;
     };
@@ -5422,12 +4687,12 @@ pub(super) fn missing_service_store_error(settings_file: &Path) -> anyhow::Error
     let service =
         crate::project::storage::store_service_name(settings_file).filter(|name| !name.is_empty());
     match service {
-        Some(service) => anyhow::anyhow!(
-            "No synced Renium store for service '{service}' at {}.\n       \
-             Check the service name, pull from Studio, or create it by adding an instance:\n         \
-             rbx ba {service} --name <Name> --class-name <Class>",
-            settings_file.display()
-        ),
+        Some(service) => match check_service(&service) {
+            Err(unknown) => unknown,
+            Ok(()) => anyhow::anyhow!(
+                "{service} has no instances in the project files. `rbx pl -s {service}` pulls it from Studio, `rbx ba {service} -n NAME -c CLASS` starts it here"
+            ),
+        },
         None => anyhow::anyhow!(
             "No Renium settings store at {}. Pass a synced service name or a .renium file.",
             settings_file.display()
@@ -5439,6 +4704,9 @@ pub(super) fn ensure_service_store_exists(settings_file: &Path, service_hint: &s
     pull_missing_service_store(settings_file);
     if settings_file.exists() {
         return Ok(());
+    }
+    if !service_hint.trim().is_empty() {
+        check_service(service_hint.trim())?;
     }
     let mut document = SettingsBytecode {
         version: SETTINGS_BINARY_VERSION,

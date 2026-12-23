@@ -23,11 +23,11 @@ use crate::bytecode::edit::{
     path_ordinals_from_value, path_segments_from_value, unique_editor_child_name,
 };
 use crate::bytecode::explorer::explorer_daemon_services;
-use crate::bytecode::query::bytecode_parent_index;
+use crate::bytecode::target::{Target, find_parent, path_texts, place_store_target};
 use crate::bytecode::{
-    FolderSpellings, SourcePathsBefore, acquire_settings_file_lock, adopt_single_positional_target,
+    FolderSpellings, SourcePathsBefore, acquire_settings_file_lock,
     bytecode_input_looks_like_settings_file, collect_source_path_updates,
-    ensure_service_store_exists, resolve_bytecode_cli_settings_file, resolve_bytecode_selector,
+    ensure_service_store_exists, resolve_bytecode_cli_settings_file,
 };
 use crate::cli::{
     BytecodeExportModelArgs, BytecodeExportPlaceArgs, BytecodeImportModelArgs, BytecodeRepackArgs,
@@ -1233,10 +1233,10 @@ fn source_projection_settings_id(service: &str, path: &str, class_name: &str) ->
 }
 
 pub(crate) fn bytecode_export_model(mut args: BytecodeExportModelArgs) -> Result<()> {
-    adopt_single_positional_target(
+    place_store_target(
         &mut args.input,
         Some(args.service.as_str()),
-        &mut args.selector,
+        &mut args.selector.target,
     )?;
     let (settings_file, service_hint) = resolve_bytecode_cli_settings_file(
         args.input.settings_file.as_deref(),
@@ -1245,13 +1245,7 @@ pub(crate) fn bytecode_export_model(mut args: BytecodeExportModelArgs) -> Result
     )?;
     let (mut document, mut rows) = crate::bytecode::read_store_checked(&settings_file)?;
     let service = bytecode_service_name(&document, &settings_file, &service_hint);
-    let root_index = resolve_bytecode_selector(
-        &document,
-        &service,
-        &args.selector,
-        "No instance matches the export selector in this store; `rbx f SERVICE NAME` finds its path and `rbx pl` refreshes the store from Studio",
-    )?
-    .index;
+    let root_index = Target::of(&args.selector)?.find(&document, &settings_file)?;
     let format = match args.format.as_deref() {
         Some(raw) => RbxModelFormat::parse(raw)?,
         None => RbxModelFormat::from_path(&args.output)?,
@@ -3075,14 +3069,16 @@ pub(crate) fn coerce_numeric_property_widths(dom: &mut RbxWeakDom) {
     }
 }
 
-pub(crate) fn bytecode_import_model(args: BytecodeImportModelArgs) -> Result<()> {
+pub(crate) fn bytecode_import_model(mut args: BytecodeImportModelArgs) -> Result<()> {
+    let service = Some(args.service.as_str());
+    place_store_target(&mut args.input, service, &mut args.parent.parent)?;
     let (settings_file, service_hint) = resolve_bytecode_cli_settings_file(
         args.input.settings_file.as_deref(),
         args.input.service_or_file.as_deref(),
         Some(args.service.as_str()),
     )?;
     ensure_service_store_exists(&settings_file, &service_hint)?;
-    if let Some(parent) = args.parent.parent_settings_id.as_deref() {
+    if let Some(parent) = args.parent.typed() {
         crate::bytecode::missing::add_missing_parents(&settings_file, &[parent], false)?;
     }
     let _lock = acquire_settings_file_lock(&settings_file)?;
@@ -3096,14 +3092,7 @@ pub(crate) fn bytecode_import_model(args: BytecodeImportModelArgs) -> Result<()>
         &document,
         &build_editor_source_paths_by_index(&document, &service, &service_dir),
     );
-    let target_parent_index = bytecode_parent_index(
-        &document,
-        args.parent.no_parent,
-        args.parent.parent_index,
-        args.parent.parent_settings_id.as_deref(),
-        args.parent.parent_name.as_deref(),
-        args.parent.parent_class_name.as_deref(),
-    )?;
+    let target_parent_index = find_parent(&args.parent, &document, &settings_file)?;
     let mut outcome = import_rbx_model_into_document(
         &mut document,
         &settings_file,
@@ -3145,9 +3134,14 @@ pub(crate) fn bytecode_import_model(args: BytecodeImportModelArgs) -> Result<()>
             write["path"] = json!(folders.spelled(path, true));
         }
     }
+    let imported = instances_before..document.instances.len();
+    let mut roots = imported.clone().collect::<Vec<_>>();
+    roots.retain(|index| document.instances[*index].parent_index == target_parent_index);
     print_json_output(
         &json!({
             "ok": true,
+            "imported": path_texts(&document, &roots),
+            "instances": imported.len(),
             "settingsFile": settings_file,
             "service": service,
             "model": args.model,

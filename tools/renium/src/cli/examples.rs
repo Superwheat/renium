@@ -86,7 +86,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "ip",
-        "Examples:\n  rbx ip ./Shared.server.luau --path-json '[\"ServerScriptService\",\"Shared\"]'\n  rbx ip ./SharedFolder --destination src/ReplicatedStorage/Shared --dry-run\n  rbx mip ServerStorage -I editor:parent -m car.rbxm   # model files",
+        "Examples:\n  rbx ip ./Shared.server.luau --path-json '[\"ServerScriptService\",\"Shared\"]'\n  rbx ip ./SharedFolder --destination src/ReplicatedStorage/Shared --dry-run\n  rbx mip ServerStorage Cars -m car.rbxm   # model files",
     ),
     (
         "cr",
@@ -94,24 +94,18 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "cp",
-        "Examples:\n  rbx cp Workspace --settings-id editor:source --parent-settings-id editor:parent",
+        "Examples:\n  rbx cp Workspace Lobby.Pad -n Pad2\n  rbx cp Workspace Lobby.Pad -I ReplicatedStorage.Models",
     ),
     (
         "mv",
-        "Examples:\n  rbx mv Workspace -i editor:item -I editor:parent\n  rbx mv Workspace -i editor:item --to-service ReplicatedStorage",
+        "Examples:\n  rbx mv Workspace Lobby.Pad -I Props\n  rbx mv Workspace Lobby.Pad -I ReplicatedStorage.Props",
     ),
     (
         "rn",
-        "Examples:\n  rbx rn Workspace Door --settings-id editor:item",
+        "Examples:\n  rbx rn Workspace Lobby.Door Gate\n  rbx rn Workspace Lobby --where Glass --replace Glass Window",
     ),
-    (
-        "rm",
-        "Examples:\n  rbx rm Workspace --settings-id editor:item",
-    ),
-    (
-        "upl",
-        "Examples:\n  rbx upl ReplicatedStorage --settings-id editor:package",
-    ),
+    ("rm", "Examples:\n  rbx rm Workspace Lobby.Door"),
+    ("upl", "Examples:\n  rbx upl ReplicatedStorage.testPackage"),
     ("pd", "Examples:\n  rbx pd ReplicatedStorage.testPackage"),
     (
         "pp",
@@ -120,11 +114,11 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ("pu", "Examples:\n  rbx pu ReplicatedStorage.testPackage"),
     (
         "mip",
-        "Examples:\n  rbx mip ReplicatedStorage --parent-settings-id editor:parent --model car.rbxm",
+        "Examples:\n  rbx mip ReplicatedStorage Cars --model car.rbxm",
     ),
     (
         "mep",
-        "Examples:\n  rbx mep Workspace --settings-id editor:model --output model.rbxm",
+        "Examples:\n  rbx mep Workspace Lobby.Car --output model.rbxm",
     ),
     ("pl", "Examples:\n  rbx pl"),
     ("bd", "Examples:\n  rbx bd"),
@@ -241,11 +235,11 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ("ps", "Examples:\n  rbx ps src/StarterGui/Menu.client.luau"),
     (
         "prop",
-        "Examples:\n  rbx prop --service Workspace --path-segments-json '[\"Door\"]' --property Name --value-json '\"Gate\"'",
+        "Examples:\n  rbx prop Workspace Lobby.Door --property Transparency --value-json 0.5",
     ),
     (
         "del",
-        "Examples:\n  rbx del --service Workspace --path-segments-json '[\"TemporaryPart\"]'",
+        "Examples:\n  rbx del Workspace Lobby.Door\n  rbx del --service Workspace --path-segments-json '[\"OnlyInStudio\"]'",
     ),
     (
         "rev",
@@ -260,18 +254,21 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
         "Examples:\n  rbx f Workspace -n Door --limit 5\n  rbx f ReplicatedStorage --path Vehicles.Cars -c Model",
     ),
     ("tr", "Examples:\n  rbx tr Workspace Door --depth 2"),
-    ("in", "Examples:\n  rbx in Workspace -i editor:item"),
+    (
+        "in",
+        "Examples:\n  rbx in Workspace Lobby.Door\n  rbx in Workspace.Lobby.Door -F props",
+    ),
     (
         "bg",
-        "Examples:\n  rbx bg Workspace Lobby.Door Anchored\n  rbx bg Workspace -i editor:item Name\n  rbx bg Workspace -p Gravity\n  rbx bg Workspace Lobby.Door",
+        "Examples:\n  rbx bg Workspace Lobby.Door Anchored\n  rbx bg Workspace.Lobby.Door Size\n  rbx bg Workspace -p Gravity\n  rbx bg Workspace Lobby.Door",
     ),
     (
         "bs",
-        "Examples:\n  rbx bs Workspace -i editor:item -p Name --str Gate",
+        "Examples:\n  rbx bs Workspace Lobby.Door -p Transparency=0.5\n  rbx bs Workspace Lobby.Door -p Title -S attribute --str Gate",
     ),
     (
         "bss",
-        "Examples:\n  rbx bss ServerScriptService -i editor:script --str \"print('hello')\"",
+        "Examples:\n  rbx bss ServerScriptService Main --str \"print('hello')\"",
     ),
     (
         "bb",
@@ -279,15 +276,15 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "ba",
-        "Examples:\n  rbx ba Workspace -n Door -c Part -I editor:parent\n  '{\"ops\":[{\"parent\":\"ServerScriptService\",\"name\":\"Battle\",\"class\":\"Folder\",\"ref\":\"battle\"},{\"parent\":\"#battle\",\"name\":\"Rounds\",\"class\":\"ModuleScript\",\"sourceFile\":\"src/ServerScriptService/Battle/Rounds.luau\"},{\"op\":\"set\",\"path\":\"Workspace.Lobby.Door\",\"props\":{\"Anchored\":true}},{\"op\":\"rename\",\"path\":\"Workspace.Lobby.Sign\",\"name\":\"Board\"},{\"op\":\"remove\",\"path\":\"Workspace.Old\"}]}' | rbx ba --batch - --push\n  rbx ba --batch ops.json",
+        "Examples:\n  rbx ba Workspace Lobby -n Door -c Part\n  '{\"ops\":[{\"parent\":\"ServerScriptService\",\"name\":\"Battle\",\"class\":\"Folder\",\"ref\":\"battle\"},{\"parent\":\"#battle\",\"name\":\"Rounds\",\"class\":\"ModuleScript\",\"sourceFile\":\"src/ServerScriptService/Battle/Rounds.luau\"},{\"op\":\"set\",\"path\":\"Workspace.Lobby.Door\",\"props\":{\"Anchored\":true}},{\"op\":\"rename\",\"path\":\"Workspace.Lobby.Sign\",\"name\":\"Board\"},{\"op\":\"remove\",\"path\":\"Workspace.Old\"}]}' | rbx ba --batch - --push\n  rbx ba --batch ops.json",
     ),
     (
         "br",
-        "Examples:\n  rbx br Workspace -i editor:item\n  rbx br Workspace Lobby.OldPart",
+        "Examples:\n  rbx br Workspace Lobby.OldPart Lobby.Sign",
     ),
     (
         "bem",
-        "Examples:\n  rbx bem Workspace -i editor:model -o model.rbxm",
+        "Examples:\n  rbx bem Workspace Lobby.Car -o model.rbxm",
     ),
     (
         "bep",
@@ -296,7 +293,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ("pi", "Examples:\n  rbx pi Place.rbxl"),
     (
         "bim",
-        "Examples:\n  rbx bim ReplicatedStorage --model model.rbxm -I editor:parent",
+        "Examples:\n  rbx bim ReplicatedStorage Models --model model.rbxm",
     ),
     ("wally", "Examples:\n  rbx wally"),
     ("lk", "Examples:\n  rbx lk\n  rbx lk --experience"),

@@ -11,10 +11,10 @@ rbx f Workspace -n Door --limit 5
 rbx f ServerScriptService -c Script --limit 5
 rbx f ReplicatedStorage --path Vehicles.Cars -c Model
 rbx tr Workspace Door --depth 2 --limit 100
-rbx in Workspace -i editor:id
+rbx in StarterGui.Main.HUD.Timer
 rbx in ReplicatedStorage Cars.Deltor.Engine Cars.Deltor.Wheels
 rbx bg Workspace Lobby.Door Anchored Transparency CanCollide
-rbx bg Workspace -i editor:id Name
+rbx bg Workspace Lobby.Door -S attribute
 rbx bg Workspace Gravity
 rbx ss DataStoreService UpdateAsync --limit 20
 rbx sg RemoteEvent --limit 100
@@ -23,8 +23,8 @@ rbx sg DataStoreService -c
 rbx sr DataHandler:690-760 src/ReplicatedStorage/Config.luau
 ```
 
-`f SERVICE text` searches text and `f text` does it in every saved service; `-n` matches an exact name; `--path` limits the search to one subtree, and `f SERVICE TARGET --where QUERY` takes the query of `bs --where`. `tr`, `in` and `f` also take one dotted argument (`rbx tr StarterGui.Main.HUD.Timer`; the first segment is the service).
-A `Property not found` error lists the nearest stored and class property names; `rbx in SERVICE TARGET -F props` lists the stored ones, as does `rbx bg SERVICE [TARGET]` without a property; what the engine computes (cached mesh and physics data, file-local ids) and binary payloads are left out unless named (`-F MeshSize`) or asked for whole (`-o full -F props`).
+`f SERVICE text` searches text and `f text` does it in every saved service; `-n` matches an exact name; `--path` limits the search to one subtree, and `f SERVICE TARGET --where QUERY` takes the query of `bs --where`. Every command takes its target as `SERVICE PATH` or `SERVICE.PATH`.
+A `Property not found` error lists the nearest stored and class property names; `rbx in SERVICE TARGET -F props` lists the stored ones, as does `rbx bg SERVICE [TARGET]` without a property (`-S attribute` lists the attributes); what the engine computes (cached mesh and physics data, file-local ids) and binary payloads are left out unless named (`-F MeshSize`) or asked for whole (`-o full -F props`).
 `tr` prints an indented tree of `Name Class` lines (` +N`: children not shown, `Crate[1-4]`: four alike siblings) and `f` prints `path Class` lines, a shared parent once as `path:`.
 Properties, attributes and tags asked for with `-F` follow on each line: `rbx tr StarterGui Main.Shop -F tree,Size,Visible` prints `Shop Frame Size={1,0},{1,0} Visible=false` (`f`: `-F lookup,Size`), and `in ... -F props` prints `path Class`, then a line per value and, where the instance has children, the command that shows them too.
 `rbx ui StarterGui.Shop` prints a UI and everything below it in the form of `tr`, each line with the values for position, size, layout, text, font and color that are not the default (`Title TextLabel FontFace=GothamSSm,Bold Text="Buy pets" TextSize=20`); `Shop` alone is looked up in StarterGui, and `ReplicatedStorage.Card` or `Workspace.Board` work too.
@@ -50,7 +50,7 @@ An op is an `add` (default when `op` is omitted: `parent`, `name`, `class`, opti
 `clone` (`path`, `name`, optional `parent`, `ref`, `props`, `attrs`), `rename` (`path`, `name`), `move` (`path`, `parent` in the same service) or `remove` (`path`).
 Ops apply in order, except that moves count by where an instance ends up: one moved away and back keeps its place, and instances moved under one parent follow its children in the order the store held them. `path` and `parent` take a dotted path from the service, the service name for its root, or `#ref` for an instance an earlier op created.
 Values are handled as `bs` handles them, and a `sourceFile` is syntax-checked as `ck` does. Every touched store and script file is written together; a failing op writes nothing and the error names its index.
-A `parent` that only Studio has joins the project files whole first, with its class, properties, scripts and children, and nothing already in the files changes; `ba -I` and `bim -I` do the same. What Studio cannot give whole (a package, an instance that is not Archivable or that refers outside itself) is refused with the reason and the pull to run.
+A `parent` that only Studio has joins the project files whole first, with its class, properties, scripts and children, and nothing already in the files changes; the parent of `ba` and `bim` does the same. What Studio cannot give whole (a package, an instance that is not Archivable or that refers outside itself) is refused with the reason and the pull to run.
 Missing-instance errors include `closest:` name suggestions. The result has one receipt per op in `ops`.
 `bg` with several property names prints one object; `in` with several targets prints one array: one decode, one call. Several reads across instances are one `bb` batch, not a `bg` per value: `'{"ops":[{"type":"search","q":"Door","limit":5,"fields":"lookup,prop:Anchored"},{"type":"counts"}]}' | rbx bb Workspace -J -`; `in SERVICE TARGET -F attrs,props` reads every field of one instance.
 Use one lookup on the relevant state: `f` for saved data, `q` for a closed place, `l` for unsaved Studio state. Refine ambiguous results instead of repeating the query through other tools.
@@ -58,35 +58,38 @@ Use one lookup on the relevant state: `f` for saved data, `q` for a closed place
 ## Edit
 
 ```powershell
-rbx bs Workspace -i editor:id -p Name --str "VIP Man"
 rbx bs Workspace Lobby.Door -p Transparency --num 0.5
 rbx bs Workspace -p Gravity --num 120
-rbx bs Workspace -i editor:id -p Reviewed --scope attribute --bool true
+rbx bs Workspace Lobby.Door -p Reviewed --scope attribute --bool true
 rbx ba Workspace -n NewModel -c Model
-rbx ba Workspace -I Lobby.Props -n NewPart -c Part -p 'Anchored=true' --push
+rbx ba Workspace Lobby.Props -n NewPart -c Part -p 'Anchored=true' --push
 rbx bs Workspace Lobby.Door -p 'Transparency=0.5' -p 'CanCollide=false' --push
 rbx bs Workspace Lobby --where 'is:Part Transparency>0.5' -p 'CanCollide=false' --push   # every match under Lobby
-rbx bss Workspace -i editor:script --str "return 1"
+rbx bss Workspace Lobby.Door.Script --str "return 1"
 rbx se src/ServerScriptService/Main.server.luau 'local speed = 16' 'local speed = 24'   # replace, check, push
 rbx se ServerScriptService.Main 'oldCall()' 'newCall()' -f src/ReplicatedStorage/Config.luau 'Rounds = 3' 'Rounds = 5'
 Get-Content -Raw draft.luau | rbx se src/ServerScriptService/Rounds.server.luau --new   # new script from stdin
-rbx mv Workspace -i editor:id -I editor:parent --push
-rbx mv StarterGui -i editor:id --to-service ReplicatedStorage -I editor:parent
-rbx cp Workspace -i Lobby.Pad -I Props -n Pad2 --push           # copy, name the copy, push it
+rbx mv Workspace Lobby.Pad -I Props --push
+rbx mv StarterGui Main.Card -I ReplicatedStorage.Templates --push   # into another service
+rbx cp Workspace Lobby.Pad -n Pad2 --push                       # copy beside it, name the copy, push it
+rbx cp Workspace Lobby.Pad -I ReplicatedStorage.Models          # copy into another service
+rbx rn Workspace Lobby.Pad Goal --push
 rbx br Workspace Lobby.OldPart Lobby.Kiosk.Sign --push          # several targets in one call
 rbx br Workspace Lobby --where 'Trim or is:PointLight' --push   # every match under Lobby
-rbx rn Workspace -i Lobby --where 'Glass' --replace Glass Window_ --push   # Glass3 becomes Window_3
+rbx rn Workspace Lobby --where 'Glass' --replace Glass Window_ --push   # Glass3 becomes Window_3
 ```
 
-Every store command takes the target the same way: a positional name (the instance nearest the service when it is the only one of that name at its depth) or dotted path (`Lobby.Door`), `-i ID`, `-x INDEX`, `-n NAME` or `-c CLASS`.
-`bg` takes the property after the target or as `-p`, and with a target and no property prints the instance's stored properties as `in -F props` does; `bs` takes `-p`. `bg`/`bs` with no target address the service itself. Parent options (`-I`) take an ID or a dotted path. Duplicates take inline ordinals (`Borders.Border[4]`, the form compact output prints) or `--ords`.
+Every store command takes the target the same way: `SERVICE PATH` or `SERVICE.PATH`, or after the service `-i ID|PATH`, `-x INDEX`, `-n NAME` or `-c CLASS`. A bare name is the instance nearest the service when it is the only one of that name at its depth.
+Dots and slashes in a name are written as they are (`Map.Tyres.Meshes/Tyre.001`), and siblings that share a name take a number (`Borders.Border[4]`, the form output prints) or `--ords`. A target or parent that does not exist changes nothing; the error names the closest path.
+`ba` and `bim` take the parent as their target, `rn` the new name after it. `-I PARENT` takes a path in the same service, a path that starts with another service (`cp`, `mv`), or an ID; `cp` without it copies beside the original.
+`bg` takes the property after the target or as `-p`, and with a target and no property prints the instance's stored properties as `in -F props` does; `bs` takes `-p`. `bg`/`bs` with no target address the service itself.
 Use a service name or `-f STORE`, not both.
 
 Values: `--str`, `--num`, `--bool`, `--null`, or `-j JSON` (`-j -` reads stdin); several `-p NAME=JSON` set several properties at once.
 Composite values take the property's type: `[x,y,z]` Vector3, `[x,y]` Vector2, `[r,g,b]` Color3 (bytes when any channel is above 1), `"Neon"` or `{"_type":"EnumItem","name":"Neon"}` for enums, `"Bright red"` or `{"_type":"BrickColor","number":21}` for a BrickColor, `[scale,offset]` UDim, `[xScale,xOffset,yScale,yOffset]` UDim2, `[min,max]` NumberRange,
 `{"_type":"CFrame","position":[x,y,z],"orientation":[rx,ry,rz]}` with the orientation in degrees (`Position` and `Orientation` given as properties fold into the CFrame of a part, attachment or camera, since Studio saves only the CFrame), and an instance path such as `"SoundService.SFX"` for a reference property (PrimaryPart, Attachment0/1, SoundGroup, Part0/Part1, an ObjectValue's Value), in any service;
 the path must name an instance of the stores (`Pad[2]` picks the second of two pads; a service without a store is not checked) and the reference then follows that instance through renames and moves and clears when it is removed; the stores keep the canonical form `rbx bg` shows.
-`--push` on `ba`, `bs`, `mv` and `rn` pushes that instance at once, no review; `mv --to-service --push` moves the instance in the open place and pushes it in its new service.
+`--push` on `ba`, `bs`, `mv` and `rn` pushes that instance at once, no review; `mv --push` into another service moves the instance in the open place and pushes it there.
 A `--push` edit finds an existing instance in Studio by its path and tells same-named siblings apart by position in the store's order, not by identity: after same-named siblings were added, removed or reordered in Studio, pull first (`rbx pl -s SERVICE`), and give siblings distinct names where an edit must not reach the wrong one.
 A moved instance becomes the last child of its new parent, in the store as in Studio. `ba --batch --push` renames, moves and removes the existing instances in the open place first, also into parents the same batch creates, then pushes each touched store once and reports one `verified`; if Studio lacks a new parent, nothing changes, in Studio or in the files.
 
@@ -94,14 +97,14 @@ A moved instance becomes the last child of its new parent, in the store as in St
 An older name that Studio takes and never saves sets the property that replaced it: `Font` sets `FontFace` (`"GothamBold"`, any Enum.Font item; `FontFace` takes one too), `FontSize` `TextSize`, `TextWrap` `TextWrapped`, `TextColor`, `BackgroundColor` and `BorderColor` the Color3 property of that name, a Sound's `Pitch` `PlaybackSpeed` and its `MaxDistance` and `MinDistance` the `RollOff` pair.
 `Position`, `Orientation` and a part's `Rotation` fold into `CFrame`, a Tool's `GripPos` into `Grip`. Other properties a push cannot set (hidden or engine-managed in Studio's API, such as a TextLabel's `Transparency`) are refused with the replacement named (`--null` still removes a stored one).
 A `--push` result carries `studio`, the live read-back of the pushed instance (or the first 64 matches), and `verified`: `true` when every pushed property and attribute reads back equal and the instance sits at its path with its class, `false` when one differs or the instance is missing (the `studio` row shows which), absent when a live value's shape cannot be compared.
-`rn -i SCOPE --where QUERY --replace FROM TO` renames every match under the scope whose name contains FROM, in one push with `renamed`, `studio` and `verified`.
+`rn SCOPE --where QUERY --replace FROM TO` renames every match under the scope whose name contains FROM, in one push with `renamed`, `studio` and `verified`.
 `br` takes several targets after the first; `br --push` also destroys the removed instances in the open place (`studio.destroyed`, `studio.missing`; `verified` compares those counts, and with `-R` the kept descendants move to the parent there too); `br --where QUERY` removes every match under the target, 500 at most.
 `bs --where QUERY` applies the assignments to every instance under the target (the whole service without one) that matches the bulk-read query language: words match names, `is:Class`, `tag:Name`, `Prop=value`, `Prop>0.5` (also `!=`, `<`, `<=`, `>=`), `or` between alternatives. 500 matches at most per call; `--push` pushes them together and `studio` reads each back (the first 64).
 The result lists `instances` and `matched`.
 `--null` removes an override; writing the default stores one.
 Unknown properties are rejected. `--scope property` explicitly selects a real property absent from the schema; `--scope attribute` selects an attribute.
 
-References use `-j '{"_type":"Ref","settingsId":"editor:target"}'`; clear with `--null`. Without an ID, use `pathSegments` and `pathOrdinals`.
+References take a path (`-p 'PrimaryPart="Workspace.Lobby.Car.Body"'`) or `{"_type":"Ref","settingsId":"ID"}`; clear with `--null`.
 
 Scripts: `rbx se FILE OLD NEW [OLD NEW ...] [-f FILE OLD NEW ...]` changes script text, checks it and pushes it in one call. FILE is a script file or its instance path (`ServerScriptService.Main`), as `sr` takes it.
 Each OLD is replaced by its NEW in order and must occur exactly once in the file as the earlier pairs left it (`--all`: every occurrence, at least one); an empty NEW deletes; `-f FILE` goes on in another file. CRLF and LF match each other, and the file keeps its own line endings.
@@ -116,7 +119,7 @@ The class comes from the file name (`.server.luau` Script, `.client.luau` LocalS
 Check changed scripts together with `rbx ck`, which takes the `.luau`/`.lua` files git reports as changed in the project (every script of a project that is not in git); name files, folders or scripts (`rbx ck src/ServerScriptService HonkHandler`) otherwise. It parses Luau offline without executing it; use `rbx ck -` for UTF-8 source on stdin.
 Errors include the file and syntax location, and return a failing exit code. This is not type checking, lint, or a behavior test. `se` and `ps` run this check themselves on the script files they are given and stop on its error, so no `ck` step goes before them. `rbx ps FILE --no-check` pushes a script that holds text other than Luau.
 
-`changedPaths` lists actual file changes; empty means no-op. Live Sync sends them automatically; without it, push returned paths with their settings IDs, not an entire service.
+`changedPaths` lists actual file changes; empty means no-op. Live Sync sends them automatically; without it, push returned paths, not an entire service. Results name instances by path; `--output-mode json` adds their settings IDs.
 
 ## Bulk and protected properties
 
@@ -133,5 +136,5 @@ See [Inspect saved files](data-inspect.md).
   `{"_type":"CFrame","position":[x,y,z],"orientation":[rx,ry,rz]}` (degrees; or `Position=[x,y,z]` and `Orientation=[rx,ry,rz]` on anything with a CFrame, folded in), `"Workspace.Lobby.Pad"` for an instance reference (PrimaryPart, Attachment0, SoundGroup, an ObjectValue's Value);
   `rbx bg` shows any stored form.
 - Change properties: `rbx bs Workspace Lobby.Pad -p 'Transparency=0.5' -p 'CanCollide=false' --push`; the service itself: `rbx bs Lighting -p 'Brightness=2.5' -p 'ClockTime=18.25' --push` (no target); attributes `-S attribute -p MaxSpeed=16`; tags `-p 'Tags=["Breakable"]'` (the whole list).
-  Every match: `rbx bs Workspace Lobby --where 'is:Part Transparency>0.5' -p CanCollide=false --push` (`is:Class`, `tag:Name`, `Prop=v`, `<`/`>`, `or`). Copy: `rbx cp Workspace -i Lobby.Pad -I Props -n Pad2 --push`.
-  Move or rename: `rbx mv Workspace -i Lobby.Pad -I Props --push`, `rbx rn Workspace -i Props.Pad Goal --push`; every match: `rbx rn Workspace -i Lobby --where 'Glass' --replace Glass Window_ --push`. Remove: `rbx br Workspace Lobby.OldPart Lobby.Sign --push` (several targets); every match: `rbx br Workspace Lobby --where 'Trim' --push`.
+  Every match: `rbx bs Workspace Lobby --where 'is:Part Transparency>0.5' -p CanCollide=false --push` (`is:Class`, `tag:Name`, `Prop=v`, `<`/`>`, `or`). Copy: `rbx cp Workspace Lobby.Pad -I Props -n Pad2 --push`.
+  Move or rename: `rbx mv Workspace Lobby.Pad -I Props --push`, `rbx rn Workspace Props.Pad Goal --push`; every match: `rbx rn Workspace Lobby --where 'Glass' --replace Glass Window_ --push`. Remove: `rbx br Workspace Lobby.OldPart Lobby.Sign --push` (several targets); every match: `rbx br Workspace Lobby --where 'Trim' --push`.

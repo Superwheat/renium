@@ -231,7 +231,13 @@ fn cloning_a_script_refuses_to_overwrite_an_untracked_destination() {
     let destination = dir.join("Script Copy.luau");
     fs::write(&destination, "return 2").unwrap();
     let before = fs::read(&store).unwrap();
-    let result = clone_stored_instance(&store, "Workspace", "script", "root", None);
+    let result = clone_stored_instance(
+        (&store, "Workspace"),
+        "script",
+        (&store, "Workspace"),
+        "root",
+        None,
+    );
     assert!(result.unwrap_err().to_string().contains("already exists"));
     assert_eq!(fs::read(&store).unwrap(), before);
     assert_eq!(fs::read_to_string(destination).unwrap(), "return 2");
@@ -910,7 +916,14 @@ fn clone_instance_rebinds_internal_ref_properties() {
     ]);
     document.write_file(&settings_path).unwrap();
 
-    clone_stored_instance(&settings_path, "Workspace", "model", "root", None).unwrap();
+    clone_stored_instance(
+        (&settings_path, "Workspace"),
+        "model",
+        (&settings_path, "Workspace"),
+        "root",
+        None,
+    )
+    .unwrap();
 
     let cloned = SettingsBytecode::read_file(&settings_path).unwrap();
     let cloned_model_index = cloned

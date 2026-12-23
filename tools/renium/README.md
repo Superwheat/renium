@@ -146,14 +146,14 @@ rbx ui StarterGui.Shop
 rbx bg Workspace Lobby.Door Anchored Transparency
 rbx bs Workspace Lobby.Door -p 'Transparency=0.5' -p 'CanCollide=false' --push
 rbx bs Workspace Lobby --where 'is:Part Transparency>0.5' -p CanCollide=false --push
-rbx ba Workspace -I Lobby -n Pad -c Part -p 'Anchored=true' -p 'Size=[4,1,4]' --push
-rbx cp Workspace -i Lobby.Pad -I Props -n Pad2 --push
-rbx mv Workspace -i Lobby.Pad --to-service ReplicatedStorage -I Props --push
-rbx rn Workspace -i Lobby --where 'Glass' --replace Glass Window_ --push
+rbx ba Workspace Lobby -n Pad -c Part -p 'Anchored=true' -p 'Size=[4,1,4]' --push
+rbx cp Workspace Lobby.Pad -I Props -n Pad2 --push
+rbx mv Workspace Lobby.Pad -I ReplicatedStorage.Props --push
+rbx rn Workspace Lobby --where 'Glass' --replace Glass Window_ --push
 rbx br Workspace Lobby.OldPart Lobby.Sign --push
 ```
 
-- **Targets**: a dotted path (`Lobby.Door`, or `Workspace.Lobby.Door` on `f`/`tr`/`in`), `-i ID`, `-x INDEX`, `-n NAME`, `-c CLASS`, and inline ordinals (`Border[2]`) for same-named siblings. Omit the target on `bg`/`bs` to address the service itself (`rbx bs Lighting -p 'ClockTime=18.25'`).
+- **Targets**: `Workspace Lobby.Door` or `Workspace.Lobby.Door` on every command, `-i ID|PATH`, `-x INDEX`, `-n NAME`, `-c CLASS`, and inline ordinals (`Border[2]`) for same-named siblings. Omit the target on `bg`/`bs` to address the service itself (`rbx bs Lighting -p 'ClockTime=18.25'`).
 - **UI**: `rbx ui TARGET` prints a UI and everything below it with its layout, text, and color values that are not the default, from the project files or, with `-p 1`, from a running client.
 - **Attributes, tags, and batches**: use `-S attribute` for attributes and `-p 'Tags=["Breakable"]'` for tags. Pipe JSON ops (`add`, `upsert`, `set`, `clone`, `rename`, `move`, `remove`) to `rbx ba [SERVICE] --batch - --push` for atomic multi-instance edits, or query stores in bulk with `rbx bb Workspace -j '{"ops":[{"type":"counts"}]}'`.
 
@@ -167,8 +167,8 @@ rbx cmp Before.rbxl --full --path Workspace.Map --bounds
 rbx bep -o place.rbxl          # build a place file offline from the stores
 rbx build -o place.rbxl        # full project build (also supports --watch, --plugin, --sourcemap, Wally, roblox-ts)
 rbx pi Place.rbxl              # import a place file into the project offline
-rbx bem Workspace -i editor:id -o model.rbxm
-rbx bim Workspace --model model.rbxm -I editor:parent
+rbx bem Workspace Lobby.Car -o model.rbxm
+rbx bim Workspace Lobby.Props --model model.rbxm
 ```
 
 `q` searches `.rbxl`/`.rbxlx` files without Studio, including `NotScriptable` saved fields. `cmp` compares scripts by default, or all instances, properties, attributes, references, and serialized Terrain with `--full` (and compares selected scripts between two project folders with `--scripts`). `bep` builds directly from stores and preserves unsynced services and engine geometry from `--base ORIGINAL.rbxl` (or automatically from the place imported by `pi`); `build` adds optional Wally, `roblox-ts`, sourcemap, and watch orchestration.
@@ -281,7 +281,7 @@ rbx pf use iphone-11           # Windows: constrain Studio CPU/cores/memory (ls|
 rbx pd ReplicatedStorage.SharedPackage   # mark Changed
 rbx pp ReplicatedStorage.SharedPackage   # publish without dialogs (needs authorization)
 rbx pu ReplicatedStorage.SharedPackage   # revert to published version
-rbx upl ReplicatedStorage -i editor:pkg  # unlink PackageLink while keeping contents
+rbx upl ReplicatedStorage.SharedPackage  # unlink PackageLink while keeping contents
 rbx lkp --share --service ReplicatedStorage --path '["ReplicatedStorage","Public"]'
 rbx lk --experience                      # sync local, Git, and cross-place shared links
 rbx wally                                # install Wally packages from wally.toml

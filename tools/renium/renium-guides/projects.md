@@ -3,8 +3,8 @@
 ## Files
 
 ```powershell
-rbx bem Workspace -i editor:id -o model.rbxm
-rbx bim Workspace --model model.rbxm --parent-settings-id editor:parent
+rbx bem Workspace Lobby.Car -o model.rbxm
+rbx bim Workspace Lobby.Props --model model.rbxm
 rbx bep -o place.rbxl
 rbx pi Place.rbxl
 rbx q Place.rbxl -n RewardHandler
@@ -12,7 +12,7 @@ rbx q Place.rbxl -c Workspace --props PlayerCharacterDestroyBehavior,Gravity
 rbx cmp Before.rbxl After.rbxlx
 ```
 
-`bem`/`bim` copy model trees; use `mv --to-service` for an existing subtree. `bim` and script cloning refuse to overwrite a different source file already at the destination; identical source is reused. One import while Live Sync runs is pushed as a native replacement when it is heavy; for a batch of imports run `rbx lof`, the imports, `rbx ps SERVICE`, then `rbx lon`.
+`bem`/`bim` copy model trees; use `mv` or `cp` with `-I OTHERSERVICE.PATH` for an existing subtree. `bim` names what it made in `imported`, `NAME Copy` where the parent already had a `NAME`. `bim` and script cloning refuse to overwrite a different source file already at the destination; identical source is reused. One import while Live Sync runs is pushed as a native replacement when it is heavy; for a batch of imports run `rbx lof`, the imports, `rbx ps SERVICE`, then `rbx lon`.
 `bep` builds a place without Studio; `--base ORIGINAL.rbxl` keeps its unsynced services and root fields (HttpService, AvatarSettings, PhysicsService, ...). `pi` records the imported place, and `bep`/`build` use it as the base while it is unchanged on disk (`baseSource: import`); the result carries a `warning` when it cannot.
 Model exports and native insertions also avoid mixed collision-hull columns. The base supplies engine geometry the files lack: MeshPart collision hulls, union meshes, Terrain.Materials. A class with any part whose hull is unknown (new or imported parts) is written without hulls so Studio rebuilds them on load; the build logs it, and `rbx q` lists such values under `defaulted`.
 Stores imported before 2026-10-11 lack this data; re-import their places with `pi` before `bem` moves parts elsewhere. `pi` imports a saved `.rbxl`/`.rbxlx` into the files, saved service fields the plugin cannot read included; once Studio opens that place, run `pl` once before Live Sync or pushes so files adopt Studio's ids.
@@ -27,7 +27,7 @@ To pull or import into another folder, pass `-r DIR` (`rbx -r DIR pi FILE`); an 
 rbx pd ReplicatedStorage.SharedPackage
 rbx pp ReplicatedStorage.SharedPackage
 rbx pu ReplicatedStorage.SharedPackage
-rbx upl ReplicatedStorage --settings-id editor:package
+rbx upl ReplicatedStorage.SharedPackage
 ```
 
 Files → Studio edits mark affected linked packages **Changed** before editing descendants and list them in `autoDesyncedPackages`; report those paths. Failed edits also report packages already marked Changed. PackageLinks stay intact.

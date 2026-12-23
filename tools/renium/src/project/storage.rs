@@ -3,6 +3,7 @@
 //! Loaded projects register their exact source root. Temporary projections keep
 //! the self-contained legacy layout; they must never resolve into a real project.
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -285,12 +286,14 @@ pub(crate) fn settings_path(service_dir: &Path) -> Option<PathBuf> {
             return Some(store.clone());
         }
     }
-    let service = service_dir.file_name()?;
-    Some(
-        instances_root(service_dir.parent()?)?
-            .join(service)
-            .with_extension("renium"),
-    )
+    let instances = instances_root(service_dir.parent()?)?;
+    Some(store_file(&instances, service_dir.file_name()?))
+}
+
+fn store_file(instances: &Path, service: &OsStr) -> PathBuf {
+    let mut name = service.to_os_string();
+    name.push(".renium");
+    instances.join(name)
 }
 
 pub(crate) fn source_directory(settings: &Path) -> PathBuf {
@@ -331,9 +334,7 @@ pub(crate) fn copy_stores_to_stage(source: &Path, destination: &Path) -> Result<
             let Some(settings) = settings_path(&service).filter(|path| path.is_file()) else {
                 continue;
             };
-            let expected = instances
-                .join(service.file_name().unwrap_or_default())
-                .with_extension("renium");
+            let expected = store_file(&instances, service.file_name().unwrap_or_default());
             if settings != expected {
                 continue;
             }
@@ -404,13 +405,7 @@ fn migrate_legacy_stores(layout: &StoreLayout) -> Result<()> {
             .iter()
             .find(|(source, _)| *source == entry.path())
             .map(|(_, store)| store.clone())
-            .unwrap_or_else(|| {
-                layout
-                    .project
-                    .join("instances")
-                    .join(entry.file_name())
-                    .with_extension("renium")
-            });
+            .unwrap_or_else(|| store_file(&layout.project.join("instances"), &entry.file_name()));
         moves.push((old, new));
     }
     for (source, store) in &layout.mapped {

@@ -16,15 +16,15 @@ use crate::bytecode::edit::{
 };
 use crate::bytecode::explorer::compact_path_string;
 use crate::bytecode::missing::add_missing_parents;
-use crate::bytecode::query::resolve_document_id_or_target;
 use crate::bytecode::references::{
     MissingTarget, WrittenReferences, follow_edited_references_with_short_lived,
     qualify_reference_targets,
 };
+use crate::bytecode::target::{Target, check_service, last_on_the_way, leading_service};
 use crate::bytecode::{
     FolderSpellings, SettingsFileLock, SourcePathsBefore, acquire_settings_file_locks,
     apply_file_mutations, check_new_source_file, collect_source_path_updates,
-    ensure_settable_attribute_name, fold_derived_property, high_level_split_path, locked_store_key,
+    ensure_settable_attribute_name, fold_derived_property, locked_store_key,
     missing_service_store_error, preserve_source_path_extension, read_store_for_structure,
     reject_owned_instance_edit, reject_read_only_link_edit, reject_read_only_link_subtree_edit,
     release_settings_file_locks, resolve_bytecode_cli_settings_file, settings_lock_order_key,
@@ -43,7 +43,7 @@ use crate::settings::bytecode::{
     SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance, encode_settings_bytecode,
 };
 use crate::settings::instance::{self as instance_api, AddInstanceSpec, PropertyScope};
-use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
+use crate::settings::tree::settings_children_by_parent;
 use crate::snapshot::export::is_store_path;
 use crate::system::files::{
     exact_path_key, path_key, read_file_if_present, service_settings_path,
@@ -182,15 +182,10 @@ impl BatchOp {
 
     fn apply_default_service(&mut self, default_service: &str) {
         let should_fill = |raw: &str, service: &Option<String>| {
-            if service.is_some() {
-                return false;
-            }
+            let known =
+                |name: &str| crate::roblox::services::explorer_service_order(name).is_some();
             let raw = raw.trim();
-            if raw.starts_with('#') {
-                return false;
-            }
-            let first = high_level_split_path(raw).into_iter().next();
-            first.is_none_or(|seg| crate::roblox::services::explorer_service_order(&seg).is_none())
+            service.is_none() && !raw.starts_with('#') && leading_service(raw, known).is_none()
         };
         match self {
             Self::Add(item) => {
@@ -231,14 +226,18 @@ impl BatchOp {
         match self {
             Self::Add(item) => vec![(item.parent.as_str(), item.service.as_deref())],
             Self::Set(op) => vec![(op.path.as_str(), op.service.as_deref())],
-            Self::Clone(op) => std::iter::once(op.path.as_str())
-                .chain(op.parent.as_deref())
-                .map(|raw| (raw, op.service.as_deref()))
-                .collect(),
+            Self::Clone(op) => {
+                std::iter::once((op.path.as_str(), op.service.as_deref()))
+                    .chain(op.parent.iter().flat_map(|parent| {
+                        [(parent.as_str(), op.service.as_deref()), (parent, None)]
+                    }))
+                    .collect()
+            }
             Self::Rename(op) => vec![(op.path.as_str(), op.service.as_deref())],
             Self::Move(op) => vec![
                 (op.path.as_str(), op.service.as_deref()),
                 (op.parent.as_str(), op.service.as_deref()),
+                (op.parent.as_str(), None),
             ],
             Self::Remove(op) => vec![(op.path.as_str(), op.service.as_deref())],
         }
@@ -458,8 +457,9 @@ fn named_service(raw: &str, service: Option<&str>) -> Option<String> {
     }
     match service.map(str::trim).filter(|value| !value.is_empty()) {
         Some(service) => Some(service.to_string()),
-        None if raw.contains(':') => None,
-        None => high_level_split_path(raw).into_iter().next(),
+        None => {
+            leading_service(raw, |name| !name.is_empty() && !name.contains(':')).map(str::to_string)
+        }
     }
 }
 
@@ -795,26 +795,9 @@ impl BatchState<'_> {
             .with_context(|| format!("parent {raw_trimmed:?} names no service"))?;
         let (settings_file, service_hint) = (self.resolve_store)(&service_name)?;
         let store = self.load(settings_file, &service_hint, true)?;
-        let mut segments = high_level_split_path(raw_trimmed);
-        if segments.first().is_some_and(|first| first == &service_name) {
-            segments.remove(0);
-        }
-        let mut parent_index =
-            editor_service_root_index(&self.stores[store].document, &service_name)
-                .with_context(|| format!("The {service_name} store has no root"))?;
-        for segment in segments {
-            if let Some(child_index) =
-                self.stores[store]
-                    .document
-                    .instances
-                    .iter()
-                    .position(|instance| {
-                        instance.parent_index == Some(parent_index) && instance.name == segment
-                    })
-            {
-                parent_index = child_index;
-                continue;
-            }
+        let (mut parent_index, folders) =
+            last_on_the_way(&self.stores[store].document, raw_trimmed)?;
+        for folder in folders.names() {
             self.stores[store].reject_read_only_link_edit(parent_index)?;
             let state = &mut self.stores[store];
             state.next_id_seed = state.next_id_seed.max(state.document.instances.len());
@@ -824,7 +807,7 @@ impl BatchState<'_> {
                 &mut state.document,
                 AddInstanceSpec {
                     settings_id: Some(settings_id),
-                    name: segment,
+                    name: folder,
                     class_name: "Folder".to_string(),
                     parent_index: Some(parent_index),
                     properties: Map::new(),
@@ -873,25 +856,14 @@ impl BatchState<'_> {
         else {
             bail!("Service roots cannot be copied");
         };
-        let parent_index = match op.parent.as_deref() {
-            Some(parent) => {
-                let (parent_store, parent_index) =
-                    self.resolve(parent, op.service.as_deref(), "parent", false)?;
-                if parent_store != store {
-                    bail!(
-                        "parent {parent} is in {}, not {}; a copy stays in its store",
-                        self.stores[parent_store].service,
-                        self.stores[store].service
-                    );
-                }
-                parent_index
-            }
-            None => source_parent,
+        let (parent_store, parent_index) = match op.parent.as_deref() {
+            Some(parent) => self.resolve_parent(parent, op.service.as_deref())?,
+            None => (store, source_parent),
         };
         let mut props = op.props;
         let source = given_source(None, None, &mut props)?;
+        self.stores[parent_store].reject_read_only_link_edit(parent_index)?;
         let state = &mut self.stores[store];
-        state.reject_read_only_link_edit(parent_index)?;
         if state.stored.is_some() {
             let children = settings_children_by_parent(&state.document);
             let mut subtree = Vec::new();
@@ -899,49 +871,71 @@ impl BatchState<'_> {
             state.read_values(&subtree)?;
         }
         let from = state.path_of(source_index);
+        let source_service = state.service.clone();
+        let across = (parent_store != store)
+            .then(|| std::mem::replace(&mut state.document, new_service_document("")));
+        let target = &mut self.stores[parent_store];
         let cloned = clone_store_subtree(
-            &mut state.document,
-            &state.service,
+            &mut target.document,
+            (across.as_ref(), &source_service),
             source_index,
             parent_index,
             Some(&op.name),
-            &state.reserved_ids,
-        )?;
+            &target.reserved_ids,
+        );
+        if let Some(document) = across {
+            self.stores[store].document = document;
+        }
+        let cloned = cloned?;
         let mut copy_ids = HashMap::with_capacity(cloned.copies.len());
         for &(old_index, new_index) in &cloned.copies {
-            let new_id = state.id(new_index);
+            let state = &self.stores[store];
             let old_id = state.id(old_index);
-            state.reserved_ids.insert(new_id.clone());
-            state.touch(new_index);
-            copy_ids.insert(old_id.clone(), new_id.clone());
-            if script_file_names(&state.document.instances[old_index].class_name).is_none() {
-                continue;
-            }
-            if let Some(source) = state.current_source(&old_id)? {
-                state.sources.insert(new_id.clone(), source);
-            }
+            let scripted =
+                script_file_names(&state.document.instances[old_index].class_name).is_some();
+            let source = match scripted {
+                true => state.current_source(&old_id)?,
+                false => None,
+            };
             let origin = match state.copied_from.get(&old_id) {
                 Some(origin) => origin.clone(),
                 None => state.before_file(&old_id).map(Path::to_path_buf),
             };
-            state.copied_from.insert(new_id.clone(), origin);
-            state.created_by.insert(new_id, position);
+            let target = &mut self.stores[parent_store];
+            let new_id = target.id(new_index);
+            target.reserved_ids.insert(new_id.clone());
+            target.touch(new_index);
+            copy_ids.insert(old_id, new_id.clone());
+            if scripted {
+                if let Some(source) = source {
+                    target.sources.insert(new_id.clone(), source);
+                }
+                target.copied_from.insert(new_id.clone(), origin);
+                target.created_by.insert(new_id, position);
+            }
         }
-        self.defer_copied_references(store, &copy_ids);
+        self.defer_copied_references((store, parent_store), &copy_ids);
         let root_index = cloned.root_index;
         let mut fields = if props.is_empty() && op.attrs.is_empty() {
             Map::new()
         } else {
-            self.set_values(store, root_index, props, op.attrs)?
+            self.set_values(parent_store, root_index, props, op.attrs)?
         };
-        let state = &mut self.stores[store];
+        let state = &mut self.stores[parent_store];
         if let Some(source) = source {
             state.set_source(root_index, source)?;
         }
         let script = is_lua_source_class(&state.document.instances[root_index].class_name);
         fields.insert("from".to_string(), from);
         fields.insert("id".to_string(), json!(state.id(root_index)));
-        self.record("clone", store, root_index, op.reference, fields, script);
+        self.record(
+            "clone",
+            parent_store,
+            root_index,
+            op.reference,
+            fields,
+            script,
+        );
         Ok(())
     }
 
@@ -961,7 +955,7 @@ impl BatchState<'_> {
     fn move_instance(&mut self, op: BatchMoveOp) -> Result<()> {
         let (store, index) = self.resolve(&op.path, op.service.as_deref(), "path", false)?;
         let (parent_store, parent_index) =
-            self.resolve(&op.parent, op.service.as_deref(), "parent", false)?;
+            self.resolve_parent(&op.parent, op.service.as_deref())?;
         if parent_store != store {
             bail!(
                 "parent {} is in {}, not {}; moves between services go through `rbx mv`",
@@ -1139,22 +1133,42 @@ impl BatchState<'_> {
         };
         let (settings_file, service_hint) = (self.resolve_store)(&service)?;
         let store = self.load(settings_file, &service_hint, create)?;
-        let document = &self.stores[store].document;
-        // A bare service name is the store root, never a search for an
-        // instance that happens to carry the service's name.
-        let index = if raw == service {
-            editor_service_root_index(document, &service)
-                .with_context(|| format!("The {service} store has no root"))?
-        } else {
-            resolve_document_id_or_target(document, raw).inspect_err(|_| {
-                if role == "parent" {
-                    let settings_file = self.stores[store].settings_file.clone();
-                    self.missing_parents
-                        .insert((settings_file, raw.to_string()));
-                }
-            })?
+        let StoreState {
+            document,
+            settings_file,
+            ..
+        } = &self.stores[store];
+        // The text is a path, and a settings id only where it is none.
+        let named = Target::path(raw).matches(document)?;
+        let target = match named.is_empty() {
+            true => Target::id(raw),
+            false => Target::path(raw),
         };
+        let index = target.find(document, settings_file).inspect_err(|_| {
+            if role == "parent" && named.is_empty() {
+                self.missing_parents
+                    .insert((settings_file.clone(), raw.to_string()));
+            }
+        })?;
         Ok((store, index))
+    }
+
+    /// `resolve` for the parent of a copy or a move, which may start with
+    /// another service than the op's.
+    fn resolve_parent(&mut self, raw: &str, service: Option<&str>) -> Result<(usize, usize)> {
+        let known = |name: &str| crate::roblox::services::explorer_service_order(name).is_some();
+        let other = leading_service(raw.trim(), known)
+            .filter(|other| service.is_some_and(|own| own != *other));
+        let Some(other) = other else {
+            return self.resolve(raw, service, "parent", false);
+        };
+        if !raw.trim().starts_with("game.") && self.resolve(raw, service, "path", false).is_ok() {
+            let own = service.unwrap_or_default();
+            bail!(
+                "parent {raw} is in {own} and {other} is a service too; give {own}.{raw} or game.{raw}"
+            );
+        }
+        self.resolve(raw, None, "parent", false)
     }
 
     fn load(&mut self, settings_file: PathBuf, service_hint: &str, create: bool) -> Result<usize> {
@@ -1185,7 +1199,10 @@ impl BatchState<'_> {
         let _span = crate::app::profile::span("batch store load");
         let (document, stored) = match decoded {
             Some(document) => (document, None),
-            None if !settings_file.exists() => (new_service_document(service_hint), None),
+            None if !settings_file.exists() => {
+                check_service(service_hint)?;
+                (new_service_document(service_hint), None)
+            }
             None if self.by_instances
                 && !crate::settings::bytecode::blocks::damaged(&settings_file) =>
             {
@@ -1339,14 +1356,18 @@ impl BatchState<'_> {
     /// when the original got it is looked up again for the copy too, under
     /// the running op that made the copy. `copies` maps the settings ids of
     /// the originals to those of their copies.
-    fn defer_copied_references(&mut self, store: usize, copies: &HashMap<String, String>) {
+    fn defer_copied_references(
+        &mut self,
+        (store, copied_to): (usize, usize),
+        copies: &HashMap<String, String>,
+    ) {
         let copied = self
             .pending
             .iter()
             .filter(|pending| pending.store == store)
             .filter_map(|pending| {
                 Some(PendingReference {
-                    store,
+                    store: copied_to,
                     settings_id: copies.get(&pending.settings_id)?.clone(),
                     property: pending.property.clone(),
                     op: self.running,

@@ -429,6 +429,7 @@ fn automation_editor_mutation_args(
             src_root: source_dir,
         },
         bridge: automation_bridge(object, 2.0)?,
+        words: Vec::new(),
         service,
         settings_id,
         class_name,
@@ -514,6 +515,7 @@ fn automation_batch(context: &automation::BoundContext, parameters: &Value) -> R
     };
     bytecode_explorer_batch_result(BytecodeExplorerBatchArgs {
         input: BytecodeFileArgs::default(),
+        target: None,
         service,
         project_root: Some(PathBuf::from(&context.root)),
         ops_json: Some(serde_json::to_string(&ops)?),

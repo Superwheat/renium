@@ -16,15 +16,6 @@ pub(crate) enum PropertyScope {
     Attribute,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum InstanceSelector<'a> {
-    Index(usize),
-    SettingsId(&'a str),
-    Name(&'a str),
-    ClassName(&'a str),
-    NameAndClassName(&'a str, &'a str),
-}
-
 #[derive(Default)]
 pub(crate) struct InstanceQuery {
     pub(crate) name: Option<String>,
@@ -165,16 +156,6 @@ pub(crate) fn add_instance_where(
         attributes: spec.attributes,
     });
     Ok(AddedInstance { index, settings_id })
-}
-
-pub(crate) fn remove_instance(
-    document: &mut SettingsBytecode,
-    selector: InstanceSelector<'_>,
-    recursive: bool,
-) -> Result<Vec<usize>> {
-    let target_index = find_unique_instance_index(document, selector)?
-        .ok_or_else(|| anyhow::anyhow!("No matching instance"))?;
-    remove_instances_at_indices(document, &[target_index], recursive)
 }
 
 pub(crate) fn remove_instances_at_indices(
@@ -427,60 +408,6 @@ fn remap_ref_object_index(object: &mut Map<String, Value>, old_to_new: &[Option<
     removed
 }
 
-pub(crate) fn find_unique_instance_index(
-    document: &SettingsBytecode,
-    selector: InstanceSelector<'_>,
-) -> Result<Option<usize>> {
-    match selector {
-        InstanceSelector::Index(index) => Ok((index < document.instances.len()).then_some(index)),
-        InstanceSelector::SettingsId(settings_id) => Ok(document
-            .instances
-            .iter()
-            .position(|instance| instance.settings_id == settings_id)),
-        InstanceSelector::Name(name) => unique_position(
-            document,
-            |instance| instance.name == name,
-            &format!("name {name:?}"),
-        ),
-        InstanceSelector::ClassName(class_name) => unique_position(
-            document,
-            |instance| instance.class_name == class_name,
-            &format!("className {class_name:?}"),
-        ),
-        InstanceSelector::NameAndClassName(name, class_name) => unique_position(
-            document,
-            |instance| instance.name == name && instance.class_name == class_name,
-            &format!("name {name:?} className {class_name:?}"),
-        ),
-    }
-}
-
-fn unique_position(
-    document: &SettingsBytecode,
-    mut matches: impl FnMut(&SettingsBytecodeInstance) -> bool,
-    label: &str,
-) -> Result<Option<usize>> {
-    let mut found = None;
-    let mut duplicates = Vec::new();
-    for (index, instance) in document.instances.iter().enumerate() {
-        if !matches(instance) {
-            continue;
-        }
-        duplicates.push(index);
-        if found.is_none() {
-            found = Some(index);
-        } else if duplicates.len() >= 6 {
-            break;
-        }
-    }
-    if duplicates.len() > 1 {
-        bail!(
-            "Ambiguous selector {label}; matched multiple instances at indexes {duplicates:?}. Use --index/-x or --id/-i."
-        );
-    }
-    Ok(found)
-}
-
 pub(crate) fn get_instance_property(
     document: &SettingsBytecode,
     index: usize,
@@ -711,7 +638,7 @@ fn resolve_parent_index(document: &SettingsBytecode, value: &Value) -> Result<Op
             .iter()
             .position(|instance| instance.settings_id == *settings_id)
             .map(Some)
-            .ok_or_else(|| anyhow::anyhow!("Parent settings id was not found")),
+            .ok_or_else(|| anyhow::anyhow!("Parent takes a settings ID; `rbx mv SERVICE PATH -I PARENT` moves an instance by path")),
         _ => bail!("Parent must be null, an index, or a settings id"),
     }
 }
@@ -809,8 +736,7 @@ mod tests {
             ],
         };
 
-        let removed =
-            remove_instance(&mut document, InstanceSelector::SettingsId("remove"), true).unwrap();
+        let removed = remove_instances_at_indices(&mut document, &[1], true).unwrap();
 
         assert_eq!(removed, vec![1]);
         assert_eq!(

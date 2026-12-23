@@ -13,10 +13,11 @@ use serde_json::{Map, Value, json};
 use crate::app::output::{OutputMode, print_json_output};
 use crate::app::timing::elapsed_ms;
 use crate::bytecode::edit::has_direct_package_link_child;
-use crate::bytecode::query::{bytecode_selector, parse_property_predicates};
+use crate::bytecode::query::parse_property_predicates;
+use crate::bytecode::target::{Target, check_service, place_store_target, split_number};
 use crate::bytecode::{
-    bytecode_input_looks_like_settings_file, ensure_bytecode_service_path_segments, fill_rows,
-    read_store, resolve_bytecode_read_input, visit_rows,
+    bytecode_input_looks_like_settings_file, fill_rows, read_store, resolve_bytecode_read_input,
+    visit_rows,
 };
 use crate::cli::{
     BytecodeBatchFields, BytecodeExplorerBatchArgs, BytecodeExplorerBatchOp,
@@ -26,7 +27,7 @@ use crate::daemon::transport::{BoundedLineRead, MAX_DAEMON_LINE_BYTES, read_boun
 use crate::editor::document::is_protected_engine_container;
 use crate::editor::paths::{
     build_editor_instance_path_parts, build_editor_instance_paths,
-    build_editor_source_paths_by_index, document_instance_index_by_path,
+    build_editor_source_paths_by_index,
 };
 use crate::project::commands::load_structural_project;
 use crate::project::config;
@@ -261,7 +262,6 @@ fn text_field(field: &str, form: TextForm) -> TextField {
 struct BytecodeExplorerBatchContext<'a> {
     document: &'a mut SettingsBytecode,
     rows: Option<&'a mut RowReader>,
-    service: &'a str,
     children_by_parent: &'a [Vec<usize>],
     service_path_segments_by_index: &'a [Option<Vec<String>>],
     service_path_ordinals_by_index: &'a [Option<Vec<usize>>],
@@ -440,45 +440,36 @@ fn normalize_bytecode_batch_op(raw: &str) -> Result<&'static str> {
     }
 }
 
-fn bytecode_batch_selector_specified(op: &BytecodeExplorerBatchOp) -> bool {
-    op.index.is_some()
-        || op
-            .settings_id
-            .as_deref()
-            .is_some_and(|value| !value.is_empty())
-        || op.name.as_deref().is_some_and(|value| !value.is_empty())
-        || op
-            .class_name
-            .as_deref()
-            .is_some_and(|value| !value.is_empty())
+/// The instance an op names, the service where it names none and
+/// `or_service` allows that. Without one, `response` says what is missing.
+fn op_target(op: &BytecodeExplorerBatchOp) -> Target<'_> {
+    Target {
+        path: op.path.as_deref(),
+        id: op.settings_id.as_deref().filter(|id| !id.is_empty()),
+        index: op.index,
+        name: op.name.as_deref().filter(|name| !name.is_empty()),
+        class_name: op.class_name.as_deref().filter(|name| !name.is_empty()),
+        ordinals: op.path_ordinals.clone(),
+    }
 }
 
 fn bytecode_batch_instance_index(
     document: &SettingsBytecode,
-    service: &str,
     op: &BytecodeExplorerBatchOp,
-    default_to_service_root: bool,
+    or_service: bool,
+    (response, mode): (&mut Map<String, Value>, OutputMode),
 ) -> Result<Option<usize>> {
-    if let Some(path_segments) = op.path_segments.as_deref() {
-        if bytecode_batch_selector_specified(op) {
-            bail!("pathSegments cannot be combined with another selector");
-        }
-        let path_segments = ensure_bytecode_service_path_segments(path_segments, service);
-        return document_instance_index_by_path(document, &path_segments, &op.path_ordinals);
-    }
-    if !bytecode_batch_selector_specified(op) {
-        if default_to_service_root {
-            return Ok(editor_service_root_index(document, service));
-        }
+    let target = op_target(op);
+    if !target.is_given() && !or_service {
         bail!("Select the instance: id, path, index, name or className")
     }
-    let selector = bytecode_selector(
-        op.index,
-        op.settings_id.as_deref(),
-        op.name.as_deref(),
-        op.class_name.as_deref(),
-    )?;
-    instance_api::find_unique_instance_index(document, selector)
+    if target.is_given() && target.matches(document)?.is_empty() {
+        let missing = target.missing(document, Path::new("")).to_string();
+        insert_top_field(response, mode, "found", Value::Bool(false));
+        insert_top_field(response, mode, "error", Value::String(missing));
+        return Ok(None);
+    }
+    target.find_or_service(document, Path::new("")).map(Some)
 }
 
 /// Saved fields a reader does not ask for: what the engine recomputes on
@@ -494,8 +485,8 @@ fn hidden_by_default(name: &str, value: &Value) -> bool {
 }
 
 /// Compact output prints a path as one dotted string with `[n]` after any
-/// duplicate-name segment, the same form every path argument accepts. Names
-/// holding a separator or bracket keep the array form so they stay parseable.
+/// duplicate-name segment, the same form every path argument accepts. A name
+/// that itself ends in `[n]` keeps the array form.
 pub(crate) fn compact_path_string(
     segments: &[String],
     ordinals: Option<&[usize]>,
@@ -503,7 +494,7 @@ pub(crate) fn compact_path_string(
     if segments.is_empty()
         || segments
             .iter()
-            .any(|segment| segment.contains(['.', '/', '\\', '[', ']']))
+            .any(|segment| split_number(segment).is_some())
     {
         return None;
     }
@@ -752,9 +743,15 @@ pub(crate) fn bytecode_explorer_batch(args: BytecodeExplorerBatchArgs) -> Result
 }
 
 pub(crate) fn bytecode_explorer_batch_result(mut args: BytecodeExplorerBatchArgs) -> Result<Value> {
-    let ops = read_bytecode_explorer_batch_ops(&args)?;
+    let mut ops = read_bytecode_explorer_batch_ops(&args)?;
     if ops.is_empty() {
         bail!("Batch request is empty")
+    }
+    place_store_target(&mut args.input, Some(&args.service), &mut args.target)?;
+    for op in &mut ops {
+        if !op_target(op).is_given() {
+            op.path.clone_from(&args.target);
+        }
     }
     if args.project_root.is_none() && args.input.settings_file.is_none() {
         let positional_service = args
@@ -793,6 +790,7 @@ pub(crate) fn bytecode_explorer_batch_result(mut args: BytecodeExplorerBatchArgs
         let (document, rows) = if staged_settings.is_file() {
             read_store(&staged_settings)?
         } else {
+            check_service(&service)?;
             let document = SettingsBytecode {
                 version: SETTINGS_BINARY_VERSION,
                 instances: vec![SettingsBytecodeInstance::new(
@@ -974,7 +972,6 @@ pub(crate) fn bytecode_explorer_batch_result(mut args: BytecodeExplorerBatchArgs
     let mut ctx = BytecodeExplorerBatchContext {
         document: &mut document,
         rows: rows.as_mut(),
-        service: &service,
         children_by_parent: &children_by_parent,
         service_path_segments_by_index: &service_path_segments_by_index,
         service_path_ordinals_by_index: &service_path_ordinals_by_index,
@@ -1045,7 +1042,8 @@ fn bytecode_explorer_batch_op_json(
 
     match kind {
         "sources" => {
-            let root = bytecode_batch_instance_index(ctx.document, ctx.service, op, true)?;
+            let answer = (&mut response, mode);
+            let root = bytecode_batch_instance_index(ctx.document, op, true, answer)?;
             let mut pending = root.into_iter().collect::<Vec<_>>();
             let mut visited = HashSet::new();
             let mut sources = BTreeSet::new();
@@ -1064,30 +1062,15 @@ fn bytecode_explorer_batch_op_json(
             insert_top_field(&mut response, mode, "found", json!(root.is_some()));
         }
         "counts" => {
-            let root_index = bytecode_batch_instance_index(ctx.document, ctx.service, op, true)?;
-            if root_index.is_none() {
-                insert_top_field(&mut response, mode, "found", Value::Bool(false));
+            let answer = (&mut response, mode);
+            let Some(root) = bytecode_batch_instance_index(ctx.document, op, true, answer)? else {
                 return Ok(Value::Object(response));
-            }
-            let (root_id, root_children, descendants) = if let Some(index) = root_index {
-                let root_children = ctx
-                    .children_by_parent
-                    .get(index)
-                    .map(Vec::len)
-                    .unwrap_or_default();
-                (
-                    ctx.document
-                        .instances
-                        .get(index)
-                        .map(|instance| instance.settings_id.clone()),
-                    root_children,
-                    count_settings_descendants(ctx.children_by_parent, index),
-                )
-            } else {
-                (None, 0, 0)
             };
+            let children = ctx.children_by_parent.get(root).map_or(0, Vec::len);
+            let descendants = count_settings_descendants(ctx.children_by_parent, root);
+            let root_id = &ctx.document.instances[root].settings_id;
             insert_top_field(&mut response, mode, "rootId", json!(root_id));
-            insert_top_field(&mut response, mode, "rootChildren", json!(root_children));
+            insert_top_field(&mut response, mode, "rootChildren", json!(children));
             insert_top_field(&mut response, mode, "descendants", json!(descendants));
             insert_top_field(
                 &mut response,
@@ -1097,10 +1080,9 @@ fn bytecode_explorer_batch_op_json(
             );
         }
         "children" => {
-            let Some(parent_index) =
-                bytecode_batch_instance_index(ctx.document, ctx.service, op, true)?
+            let answer = (&mut response, mode);
+            let Some(parent_index) = bytecode_batch_instance_index(ctx.document, op, true, answer)?
             else {
-                insert_top_field(&mut response, mode, "found", Value::Bool(false));
                 return Ok(Value::Object(response));
             };
             let children = ctx
@@ -1154,9 +1136,9 @@ fn bytecode_explorer_batch_op_json(
         "search" => {
             let query = op.query.as_deref().unwrap_or_default();
             let limit = op.limit.unwrap_or(20);
-            let root_index = bytecode_batch_instance_index(ctx.document, ctx.service, op, true)?;
+            let answer = (&mut response, mode);
+            let root_index = bytecode_batch_instance_index(ctx.document, op, true, answer)?;
             let Some(root_index) = root_index else {
-                insert_top_field(&mut response, mode, "found", Value::Bool(false));
                 return Ok(Value::Object(response));
             };
             let groups = explorer_search_groups(query);
@@ -1264,9 +1246,9 @@ fn bytecode_explorer_batch_op_json(
             insert_top_field(&mut response, mode, "nodes", Value::Array(nodes));
         }
         "instance" => {
-            let Some(index) = bytecode_batch_instance_index(ctx.document, ctx.service, op, false)?
+            let answer = (&mut response, mode);
+            let Some(index) = bytecode_batch_instance_index(ctx.document, op, false, answer)?
             else {
-                insert_top_field(&mut response, mode, "found", Value::Bool(false));
                 return Ok(Value::Object(response));
             };
             ctx.fill(&[index], mode, fields.as_ref())?;

@@ -278,11 +278,11 @@ fn add_batch_rejects_bad_items_without_writing_any_store() {
     );
     assert!(
         err(r#"[{"parent":"Workspace.Nope","name":"A","class":"Folder"}]"#)
-            .ends_with("Batch op 0 (add): No matching instance path: Workspace.Nope")
+            .contains("Batch op 0 (add): Workspace.Nope is not in Workspace")
     );
     assert!(
         err(r#"[{"parent":"Workspace.Lobby.Border","name":"A","class":"Folder"}]"#)
-            .contains("Ambiguous instance path: Workspace.Lobby.Border")
+            .contains("Workspace.Lobby.Border names 2 instances: Workspace.Lobby.Border[1], Workspace.Lobby.Border[2]")
     );
     assert!(
         err(r#"[{"parent":"Workspace","name":"A","class":"Folder","source":"x"}]"#)
@@ -336,7 +336,9 @@ fn batch_sets_clones_renames_moves_and_removes_in_order() {
             {"op":"move","path":"Workspace.Lobby.Border[2]","parent":"#props"},
             {"op":"remove","path":"Workspace.Lobby.Border"},
             {"op":"set","path":"#gate","attrs":{"Kind":"gate"}},
-            {"op":"move","path":"Workspace.Lobby.Helper","parent":"#props"}
+            {"op":"move","path":"Workspace.Lobby.Helper","parent":"#props"},
+            {"op":"clone","path":"ReplicatedStorage.Shared","name":"Config/v1.2","parent":"ServerScriptService"},
+            {"op":"set","path":"ServerScriptService.Config/v1.2","attrs":{"Kind":"copy"}}
         ]}"##,
     )
     .unwrap();
@@ -348,6 +350,8 @@ fn batch_sets_clones_renames_moves_and_removes_in_order() {
                 "<root>/src/Workspace/Lobby/Helper.client.luau",
                 "<root>/src/Workspace/Props/Helper.client.luau",
                 "<root>/instances/ReplicatedStorage.renium",
+                "<root>/instances/ServerScriptService.renium",
+                "<root>/src/ServerScriptService/Config_v1.2/Config.luau",
             ],
             "ok": true,
             "ops": [
@@ -360,8 +364,10 @@ fn batch_sets_clones_renames_moves_and_removes_in_order() {
                 {"op": "remove", "path": "Workspace.Lobby.Border", "removed": 1},
                 {"attrs": ["Kind"], "op": "set", "path": "Workspace.Props.Gate"},
                 {"from": "Workspace.Lobby.Helper", "op": "move", "path": "Workspace.Props.Helper"},
+                {"from": "ReplicatedStorage.Shared", "id": "editor:1", "op": "clone", "path": "ServerScriptService.Config/v1.2"},
+                {"attrs": ["Kind"], "op": "set", "path": "ServerScriptService.Config/v1.2"},
             ],
-            "stores": 2,
+            "stores": 3,
         })
     );
     assert_eq!(
@@ -834,6 +840,7 @@ fn cloned(
     json!({
         "changedPaths": [STORE],
         "className": class,
+        "instances": ids.len(),
         "name": name,
         "ok": true,
         "pathOrdinals": ordinals,
@@ -907,6 +914,7 @@ fn clone_command_copies_subtrees_with_unique_names_scripts_and_references() {
         json!({
             "changedPaths": [STORE, "<root>/src/Workspace/Spawner Copy.server.luau"],
             "className": "Script",
+            "instances": 1,
             "name": "Spawner Copy",
             "ok": true,
             "pathOrdinals": [1, 1],
@@ -962,6 +970,24 @@ fn clone_command_copies_subtrees_with_unique_names_scripts_and_references() {
         json!(["Workspace", "Café ☕ Copy", "Door"])
     );
     assert_eq!(cafe_copy["name"], json!("Café ☕ Copy"));
+    let beside = fx.text(&["cp", "Workspace.Lobby.Door", "-n", "Exit", "-r", &root]);
+    assert_eq!(
+        beside.ok()["pathSegments"],
+        json!(["Workspace", "Lobby", "Exit"])
+    );
+    let across = ["cp", "Workspace", "Lobby", "-I", "ReplicatedStorage.Shared"];
+    let across = fx.text(&[&across[..], &["-r", &root]].concat()).ok();
+    assert_eq!(
+        across["pathSegments"],
+        json!(["ReplicatedStorage", "Shared", "Lobby"])
+    );
+    assert_eq!(across["instances"], json!(9));
+    let helper = "src/ReplicatedStorage/Shared/Lobby/Helper.client.luau";
+    assert_eq!(
+        fs::read_to_string(fx.root.join(helper)).unwrap(),
+        HELPER_SOURCE
+    );
+    assert!(fx.exists("src/Workspace/Lobby/Helper.client.luau"));
 }
 
 #[test]
@@ -973,6 +999,7 @@ fn remove_instance_deletes_subtrees_sources_and_keeps_descendants_on_request() {
         fx.text(&["br", "-f", &store, "Lobby.Door"]).ok(),
         json!({
             "changedPaths": ["<root>/instances/ReplicatedStorage.renium", STORE],
+            "instances": 1,
             "ok": true,
             "removed": ["Workspace.Lobby.Door"],
             "removedSettingsIds": ["door"],
@@ -992,6 +1019,7 @@ fn remove_instance_deletes_subtrees_sources_and_keeps_descendants_on_request() {
         fx.json(&["br", "-f", &store, "Lobby", "-R"]).ok(),
         json!({
             "changedPaths": [STORE, "<root>/src/Workspace/Helper.client.luau", "<root>/src/Workspace/Lobby/Helper.client.luau"],
+            "instances": 1,
             "ok": true,
             "removed": ["Workspace.Lobby"],
             "removedSettingsIds": ["lobby"],
@@ -1021,6 +1049,7 @@ fn remove_instance_deletes_subtrees_sources_and_keeps_descendants_on_request() {
         fx.text(&["br", "-f", &replicated, "Shared"]).ok(),
         json!({
             "changedPaths": ["<root>/instances/ReplicatedStorage.renium", "<root>/src/ReplicatedStorage/Shared/Config.luau"],
+            "instances": 2,
             "ok": true,
             "removed": ["ReplicatedStorage.Shared"],
             "removedSettingsIds": ["shared", "config"],
@@ -1176,25 +1205,21 @@ fn move_command_reparents_within_and_across_services() {
         })
     );
     assert_eq!(
-        fx.text(&["mv", "Workspace", "-i", "Café ☕.Door", "-r", &root])
+        fx.text(&["mv", "Workspace.Café ☕.Door", "Workspace", "-r", &root])
             .ok()["pathSegments"],
         json!(["Workspace", "Door"])
     );
     assert_eq!(
-        fx.json(&["mv", "Workspace", "-i", "door", "-I", "Lobby", "-r", &root])
+        fx.json(&["mv", "Workspace", "Door", "Lobby", "-r", &root])
             .ok()["pathSegments"],
         json!(["Workspace", "Lobby", "Door"])
     );
     let crossed = fx
         .text(&[
             "mv",
-            "Workspace",
-            "-i",
-            "lobby",
-            "--to-service",
-            "ReplicatedStorage",
+            "Workspace.Lobby",
             "-I",
-            "shared",
+            "ReplicatedStorage.Shared",
             "-r",
             &root,
         ])
@@ -1258,20 +1283,9 @@ fn move_command_reparents_within_and_across_services() {
         fx.both(&["bg", "-f", &replicated, "Link", "Value"]),
         json!({"_type": "Ref", "pathOrdinals": [1, 1, 1], "pathSegments": ["Workspace", "Lobby", "Door"], "settingsId": "door"})
     );
-    assert_eq!(
-        fx.text(&[
-            "mv",
-            "Workspace",
-            "-i",
-            "spawner",
-            "--to-service",
-            "StarterGui",
-            "-r",
-            &root
-        ])
-        .err(),
-        "Target service 'StarterGui' has no Renium store"
-    );
+    let no_store = ["mv", "Workspace.Spawner", "--to-service", "StarterGui"];
+    let no_store = fx.text(&[&no_store[..], &["-r", &root]].concat()).err();
+    assert!(no_store.starts_with("StarterGui has no instances in the project files"));
     assert!(fx.exists("src/Workspace/Spawner.server.luau"));
     fx.text(&[
         "cr",
@@ -1312,41 +1326,37 @@ fn move_command_reparents_within_and_across_services() {
     );
     assert!(!fx.exists("src/Workspace/Spawner.server.luau"));
     assert_eq!(fx.names("StarterGui"), ["StarterGui", "Menu", "Spawner"]);
-    let err = |args: &[&str]| {
-        fx.text(&[&["mv", "Workspace"], args, &["-r", &root]].concat())
-            .err()
-    };
-    assert_eq!(
-        err(&["-i", "door", "-I", "door"]),
-        "Cannot set Parent to the instance itself or one of its descendants"
-    );
-    assert_eq!(
-        err(&["-i", "ws", "-I", "cafe"]),
-        "The service root cannot be moved under another instance"
-    );
-    assert_eq!(
-        err(&["-i", "ws", "--to-service", "ReplicatedStorage"]),
-        "Service roots cannot be moved"
-    );
-    assert!(
-        err(&["-i", "nope", "-I", "cafe"])
-            .contains("Projected service 'Workspace' has no instance 'nope'")
-    );
-    assert!(
-        err(&[
-            "-i",
-            "lobby",
-            "--to-service",
-            "ReplicatedStorage",
-            "-I",
-            "nope"
-        ])
-        .contains("Projected service 'ReplicatedStorage' has no instance 'nope'")
-    );
-    assert!(
-        err(&["-i", "lobby", "--to-service", "Workspace", "-I", "lobby"])
-            .contains("itself or one of its descendants")
-    );
+    let itself = "Cannot set Parent to the instance itself or one of its descendants";
+    let to_service = "--to-service";
+    for (args, told) in [
+        (
+            &["Lobby.Door"][..],
+            "Say where it goes: rbx mv Workspace PATH -I PARENT",
+        ),
+        (
+            &["Lobby.Dor", "Lobby"],
+            "Lobby.Dor is not in Workspace: Workspace.Lobby has no Dor; the closest is Workspace.Lobby.Door",
+        ),
+        (&["-i", "door", "-I", "door"], itself),
+        (&["Lobby", to_service, "Workspace", "-I", "Lobby"], itself),
+        (
+            &["-i", "ws", "-I", "cafe"],
+            "The service root cannot be moved under another instance",
+        ),
+        (
+            &["-i", "ws", to_service, "ReplicatedStorage"],
+            "Service roots cannot be moved",
+        ),
+        (&["-i", "nope", "-I", "cafe"], "nope is not in Workspace"),
+        (
+            &["Lobby", to_service, "ReplicatedStorage", "-I", "nope"],
+            "nope is not in ReplicatedStorage",
+        ),
+    ] {
+        let line = [&["mv", "Workspace"], args, &["-r", &root]].concat();
+        let error = fx.text(&line).err();
+        assert!(error.starts_with(told), "{args:?}: {error}");
+    }
 }
 
 #[test]
@@ -1392,7 +1402,7 @@ fn project_commands_keep_references_from_other_services_current() {
             "editor:2"
         ))
     );
-    run(&["rn", "ServerScriptService", "-i", "Tools.Util", "Helper"]);
+    run(&["rn", "ServerScriptService.Tools.Util", "Helper"]);
     assert_eq!(
         held(),
         all(outside_reference(
@@ -1401,7 +1411,12 @@ fn project_commands_keep_references_from_other_services_current() {
             "editor:2"
         ))
     );
-    run(&["mv", "ServerScriptService", "-i", "Tools.Helper"]);
+    run(&[
+        "mv",
+        "ServerScriptService",
+        "Tools.Helper",
+        "ServerScriptService",
+    ]);
     assert_eq!(
         held(),
         all(outside_reference(
@@ -1437,7 +1452,7 @@ fn project_commands_keep_references_from_other_services_current() {
             &helper.settings_id
         ))
     );
-    run(&["rm", "Workspace", "-i", &helper.settings_id]);
+    run(&["rm", "Workspace", "Lobby.Helper[2]"]);
     assert_eq!(held(), all(json!({"_type": "Ref"})));
 }
 
@@ -1548,6 +1563,8 @@ fn model_import_and_export_commands_use_project_targets() {
         json!({
             "changedPaths": [STORE, "<root>/src/Workspace/Café ☕/Kit/Setup.luau"],
             "format": "rbxm",
+            "imported": ["Workspace.Café ☕.Kit"],
+            "instances": 4,
             "model": "<root>/kit.rbxm",
             "ok": true,
             "rootSettingsIds": ["editor:9"],
@@ -1648,84 +1665,36 @@ fn model_import_and_export_commands_use_project_targets() {
         .ok()["format"],
         json!("rbxmx")
     );
-    let err = |args: &[&str]| fx.text(&[args, &["-r", &root]].concat()).err();
-    assert_eq!(
-        err(&[
-            "mep",
-            "Workspace",
-            "-i",
-            "cafe",
-            "-o",
-            &out_txt.to_string_lossy()
-        ]),
-        "Invalid model format \"txt\". Use rbxm or rbxmx."
-    );
-    assert!(
-        err(&[
-            "mep",
-            "Workspace",
-            "-i",
-            "nope",
-            "-o",
-            &out.to_string_lossy()
-        ])
-        .contains("Projected service 'Workspace' has no instance 'nope'")
-    );
-    assert!(
-        err(&[
-            "mep",
-            "Workspace",
-            "-i",
-            "Border",
-            "-o",
-            &out.to_string_lossy()
-        ])
-        .contains("2 instances are named \"Border\"")
-    );
-    assert!(
-        err(&[
-            "mep",
-            "StarterPack",
-            "-i",
-            "x",
-            "-o",
-            &out.to_string_lossy()
-        ])
-        .contains("Projected service 'StarterPack' has no Renium store")
-    );
-    assert!(
-        err(&[
-            "mip",
-            "Workspace",
-            "-I",
-            "nope",
-            "--model",
-            &kit.to_string_lossy()
-        ])
-        .contains("Projected service 'Workspace' has no instance 'nope'")
-    );
-    assert_eq!(
-        err(&[
-            "mip",
-            "Workspace",
-            "-I",
-            "cafe",
-            "--model",
-            &out_txt.to_string_lossy()
-        ]),
-        "Invalid model format \"txt\". Use rbxm or rbxmx."
-    );
-    assert!(
-        err(&[
-            "mip",
-            "Workspace",
-            "-I",
-            "cafe",
-            "--model",
-            &fx.path("nope.rbxm")
-        ])
-        .starts_with("Failed to read")
-    );
+    let (out, kit_text) = (out.to_string_lossy(), kit.to_string_lossy());
+    let (txt, no_file) = (out_txt.to_string_lossy(), fx.path("nope.rbxm"));
+    let format = "Invalid model format \"txt\". Use rbxm or rbxmx.";
+    for (args, told) in [
+        (&["mep", "Workspace", "-i", "cafe", "-o", &txt][..], format),
+        (
+            &["mep", "Workspace", "-i", "nope", "-o", &out],
+            "nope is not in Workspace",
+        ),
+        (
+            &["mep", "Workspace", "Border", "-o", &out],
+            "Border names 2 instances: Workspace.Lobby.Border[1], ",
+        ),
+        (
+            &["mep", "StarterPack", "-i", "x", "-o", &out],
+            "StarterPack has no instances in the project files",
+        ),
+        (
+            &["mip", "Workspace", "-I", "nope", "--model", &kit_text],
+            "nope is not in Workspace",
+        ),
+        (&["mip", "Workspace", "-I", "cafe", "--model", &txt], format),
+        (
+            &["mip", "Workspace", "-I", "cafe", "--model", &no_file],
+            "Failed to read",
+        ),
+    ] {
+        let error = fx.text(&[args, &["-r", &root]].concat()).err();
+        assert!(error.starts_with(told), "{args:?}: {error}");
+    }
     let menu = fx
         .text(&[
             "cr",
@@ -1740,17 +1709,8 @@ fn model_import_and_export_commands_use_project_targets() {
         .ok();
     assert_eq!(menu["ok"], true);
     assert_eq!(
-        fx.text(&[
-            "mip",
-            "StarterGui",
-            "-I",
-            "Menu",
-            "--model",
-            &kit.to_string_lossy(),
-            "-r",
-            &root
-        ])
-        .ok()["rootSettingsIds"],
+        fx.text(&["mip", "StarterGui.Menu", "--model", &kit_text, "-r", &root])
+            .ok()["rootSettingsIds"],
         json!(["editor:2"])
     );
 }
@@ -2664,20 +2624,18 @@ fn remove_instance_refuses_roots_ambiguous_and_missing_targets() {
     let before = fs::read(fx.store("Workspace")).unwrap();
     let err = |args: &[&str]| fx.text(&[&["br", "-f", &store], args].concat()).err();
     assert_eq!(err(&["-i", "ws"]), "Refusing to remove root instance");
-    assert!(err(&["Nope"]).contains("No matching instance path: Workspace.Nope"));
-    assert!(err(&["Border"]).contains("2 instances are named \"Border\""));
-    assert_eq!(err(&["-i", "nope"]), "No matching instance");
-    assert!(err(&[]).contains("Select the instance: a name or dotted path"));
-    assert_eq!(
-        err(&["Door", "-i", "door"]),
-        "Give the target once: as the positional argument, --path or one selector option"
-    );
+    assert!(err(&["Nope"]).starts_with("Nope is not in Workspace"));
+    assert!(err(&["Lobby.Door", "Lobby.Nope"]).contains("Workspace.Lobby has no Nope"));
+    assert!(err(&["Border"]).starts_with("Border names 2 instances: "));
+    assert!(err(&["-i", "nope"]).starts_with("nope is not in Workspace"));
+    assert!(err(&[]).starts_with("Say which instance"));
+    assert!(err(&["Lobby", "-i", "door"]).starts_with("Give the targets after the service or"));
     assert_eq!(fs::read(fx.store("Workspace")).unwrap(), before);
     let missing = fx.store_arg("StarterGui");
     assert!(
         fx.text(&["br", "-f", &missing, "-n", "X"])
             .err()
-            .contains("No synced Renium store for service 'StarterGui'")
+            .contains("StarterGui has no instances in the project files")
     );
 }
 
@@ -2702,17 +2660,9 @@ fn clone_command_refuses_roots_cycles_duplicates_and_missing_targets() {
         err(&["-i", "lobby", "-I", "lobby"]),
         "Cannot copy an instance into itself or one of its descendants"
     );
-    assert!(err(&["-i", "Border", "-I", "cafe"]).contains(
-        "Projected service 'Workspace' has no instance 'Border': 2 instances are named \"Border\""
-    ));
-    assert!(
-        err(&["-i", "nope", "-I", "cafe"])
-            .contains("Projected service 'Workspace' has no instance 'nope'")
-    );
-    assert!(
-        err(&["-i", "door", "-I", "nope"])
-            .contains("Projected service 'Workspace' has no instance 'nope'")
-    );
+    assert!(err(&["Border", "-I", "cafe"]).starts_with("Border names 2 instances: "));
+    assert!(err(&["nope", "-I", "cafe"]).starts_with("nope is not in Workspace"));
+    assert!(err(&["Lobby.Door", "-I", "nope"]).starts_with("nope is not in Workspace"));
     let collision = fx.service_dir("Workspace").join("Spawner Copy.server.luau");
     fs::write(&collision, "return 2").unwrap();
     assert!(err(&["-i", "Spawner", "-I", "ws"]).contains("already exists with different contents"));
@@ -2721,7 +2671,7 @@ fn clone_command_refuses_roots_cycles_duplicates_and_missing_targets() {
     assert!(
         fx.text(&["cp", "StarterGui", "-i", "x", "-I", "y", "-r", &root])
             .err()
-            .contains("Projected service 'StarterGui' has no Renium store")
+            .contains("StarterGui")
     );
 }
 

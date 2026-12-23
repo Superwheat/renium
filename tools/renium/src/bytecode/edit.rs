@@ -8,15 +8,19 @@ use serde_json::{Map, Value, json};
 
 use crate::app::output::print_json_output;
 use crate::bytecode::missing::add_missing_parents;
-use crate::bytecode::query::{bytecode_parent_index, parse_property_assignments};
+use crate::bytecode::query::parse_property_assignments;
 use crate::bytecode::references::{MissingTarget, ReferencedStores};
+use crate::bytecode::target::{
+    Target, find_parent, path_text, path_texts, place_store_target, place_store_words,
+};
 use crate::bytecode::{
-    FolderSpellings, SourcePathsBefore, acquire_settings_file_lock, adopt_single_positional_target,
-    collect_source_path_updates, ensure_service_store_exists, lock_existing_service_store,
-    preserve_source_path_extension, resolve_bytecode_cli_settings_file, resolve_bytecode_selector,
+    FolderSpellings, SourcePathsBefore, acquire_settings_file_lock, collect_source_path_updates,
+    ensure_service_store_exists, lock_existing_service_store, preserve_source_path_extension,
+    resolve_bytecode_cli_settings_file,
 };
 use crate::cli::{
-    BytecodeAddInstanceArgs, BytecodeDesyncPackageLinkArgs, BytecodeRemoveInstanceArgs,
+    BytecodeAddInstanceArgs, BytecodeDesyncPackageLinkArgs, BytecodeParentArgs,
+    BytecodeRemoveInstanceArgs,
 };
 use crate::editor::document::is_protected_engine_container;
 use crate::editor::paths::{
@@ -235,7 +239,7 @@ pub(crate) struct StoreInstanceRequest {
     pub(crate) name: String,
     pub(crate) class_name: String,
     pub(crate) settings_id: Option<String>,
-    pub(crate) parent: StoreParentSelector,
+    pub(crate) parent: BytecodeParentArgs,
     /// The names of new folders below `parent`, each inside the one before,
     /// that hold the instance.
     pub(crate) folders: Vec<String>,
@@ -244,17 +248,13 @@ pub(crate) struct StoreInstanceRequest {
     pub(crate) override_packages: bool,
 }
 
-#[derive(Default)]
-pub(crate) struct StoreParentSelector {
-    pub(crate) no_parent: bool,
-    pub(crate) parent_index: Option<usize>,
-    pub(crate) parent_settings_id: Option<String>,
-    pub(crate) parent_name: Option<String>,
-    pub(crate) parent_class_name: Option<String>,
-}
-
-pub(crate) fn bytecode_add_instance(args: BytecodeAddInstanceArgs) -> Result<()> {
+pub(crate) fn bytecode_add_instance(mut args: BytecodeAddInstanceArgs) -> Result<()> {
+    let service = args.service_hint.as_deref();
+    place_store_target(&mut args.input, service, &mut args.parent.parent)?;
     if let Some(batch) = args.batch.as_deref() {
+        if args.parent.parent.is_some() {
+            bail!("--batch takes the service alone; put the rest of the path in each op");
+        }
         return crate::bytecode::add_batch::bytecode_add_batch(
             batch,
             args.input.service_or_file.as_deref(),
@@ -283,7 +283,7 @@ pub(crate) fn bytecode_add_instance(args: BytecodeAddInstanceArgs) -> Result<()>
             .collect::<Vec<_>>()
     };
     let (property_names, attribute_names) = (names(&args.properties), names(&args.attributes));
-    if let Some(parent) = args.parent.parent_settings_id.as_deref() {
+    if let Some(parent) = args.parent.typed() {
         add_missing_parents(&settings_file, &[parent], args.push)?;
     }
     let mut result = add_store_instance(StoreInstanceRequest {
@@ -292,13 +292,7 @@ pub(crate) fn bytecode_add_instance(args: BytecodeAddInstanceArgs) -> Result<()>
         name,
         class_name,
         settings_id: args.settings_id,
-        parent: StoreParentSelector {
-            no_parent: args.parent.no_parent,
-            parent_index: args.parent.parent_index,
-            parent_settings_id: args.parent.parent_settings_id,
-            parent_name: args.parent.parent_name,
-            parent_class_name: args.parent.parent_class_name,
-        },
+        parent: args.parent,
         folders: Vec::new(),
         properties: args.properties,
         attributes: args.attributes,
@@ -820,9 +814,9 @@ pub(crate) fn register_script_file(
         name: name.clone(),
         class_name: class_name.to_string(),
         settings_id: None,
-        parent: StoreParentSelector {
+        parent: BytecodeParentArgs {
             parent_index: Some(parent_index),
-            ..StoreParentSelector::default()
+            ..BytecodeParentArgs::default()
         },
         folders: folders.to_vec(),
         properties,
@@ -939,14 +933,7 @@ pub(crate) fn add_store_instance(request: StoreInstanceRequest) -> Result<Value>
         &document,
         &build_editor_source_paths_by_index(&document, &service, service_dir),
     );
-    let mut parent_index = bytecode_parent_index(
-        &document,
-        parent.no_parent,
-        parent.parent_index,
-        parent.parent_settings_id.as_deref(),
-        parent.parent_name.as_deref(),
-        parent.parent_class_name.as_deref(),
-    )?;
+    let mut parent_index = find_parent(&parent, &document, &settings_file)?;
     if let Some(parent_index) = parent_index {
         let links = super::store_link_enforcement(&settings_file, override_packages)?;
         super::reject_read_only_link_edit(&links, &document, &service, parent_index)?;
@@ -1082,8 +1069,8 @@ pub(crate) fn new_script_source(
     }
 }
 
-/// Copies the instance `source_id` of a store, with its subtree and script
-/// files, under `parent_id` in the same store. In the result
+/// Copies the instance `source_id` of a store, `(file, service)`, with its
+/// subtree and script files, under `parent_id` in a store. In the result
 /// `rootSettingsId` names the copy and `settingsIds` every copied instance.
 /// The caller applies the read-only link check.
 ///
@@ -1091,41 +1078,52 @@ pub(crate) fn new_script_source(
 /// `renamed_copy`), and the store is written once, with the name; the
 /// result is the copy's, with the name and the path it gives.
 pub(crate) fn clone_stored_instance(
-    settings_file: &Path,
-    service: &str,
+    (source_file, source_service): (&Path, &str),
     source_id: &str,
+    (settings_file, service): (&Path, &str),
     parent_id: &str,
     name: Option<&str>,
 ) -> Result<Value> {
     let (settings_file, service_hint) =
         resolve_bytecode_cli_settings_file(Some(settings_file), None, Some(service))?;
-    let project_stores = match name {
+    let across = source_file != settings_file;
+    let mut project_stores = match name {
         Some(_) => super::project_store_files(&settings_file)?,
-        None => BTreeSet::new(),
+        None => BTreeSet::from([settings_file.clone()]),
     };
-    let locks = match name {
-        Some(_) => {
-            super::lock_existing_service_stores(project_stores.iter().map(PathBuf::as_path))?
-        }
-        None => vec![lock_existing_service_store(&settings_file)?],
-    };
+    if across {
+        project_stores.insert(source_file.to_path_buf());
+    }
+    let locks = super::lock_existing_service_stores(project_stores.iter().map(PathBuf::as_path))?;
     let (mut document, mut stored) = super::read_store_for_structure(&settings_file)?;
     let service = bytecode_service_name(&document, &settings_file, &service_hint);
-    let index_of = |settings_id: &str| {
-        document
-            .instances
-            .iter()
-            .position(|instance| instance.settings_id == settings_id)
+    let index_of = |document: &SettingsBytecode, settings_id: &str| {
+        let mut instances = document.instances.iter();
+        instances.position(|instance| instance.settings_id == settings_id)
     };
-    let source_index = index_of(source_id).context("Source instance was not found")?;
-    if document.instances[source_index].parent_index.is_none() {
+    let target_parent_index =
+        index_of(&document, parent_id).context("Parent instance was not found")?;
+    let mut original = match across {
+        true => Some(super::read_store_for_structure(source_file)?),
+        false => None,
+    };
+    let (from, values) = match &mut original {
+        Some((document, stored)) => (document, stored),
+        None => (&mut document, &mut stored),
+    };
+    let source_index = index_of(from, source_id).context("Source instance was not found")?;
+    if from.instances[source_index].parent_index.is_none() {
         bail!("Service roots cannot be copied");
     }
-    let target_parent_index = index_of(parent_id).context("Parent instance was not found")?;
     let mut copied = Vec::new();
-    let children = settings_children_by_parent(&document);
+    let children = settings_children_by_parent(from);
     collect_settings_subtree_preorder(&children, source_index, &mut copied);
-    stored.materialize(&mut document, &copied)?;
+    values.materialize(from, &copied)?;
+    let original = original.map(|(document, _)| document);
+    let original_paths = original.as_ref().map(|document| {
+        let source_dir = crate::project::storage::source_directory(source_file);
+        build_editor_source_paths_by_index(document, source_service, &source_dir)
+    });
 
     let service_dir = crate::project::storage::source_directory(&settings_file);
     let source_paths_before = build_editor_source_paths_by_index(&document, &service, &service_dir);
@@ -1133,7 +1131,7 @@ pub(crate) fn clone_stored_instance(
     let _cloning = crate::app::profile::span("subtree copy");
     let cloned = clone_store_subtree(
         &mut document,
-        &service,
+        (original.as_ref(), source_service),
         source_index,
         target_parent_index,
         None,
@@ -1157,14 +1155,12 @@ pub(crate) fn clone_stored_instance(
         &mut removals,
     )?;
     let mut source_copies = Vec::new();
+    let original_paths = original_paths.as_ref().unwrap_or(&source_paths_before);
     for &(old_index, new_index) in &cloned.copies {
-        let Some(instance) = document.instances.get(old_index) else {
-            continue;
-        };
-        if script_file_names(&instance.class_name).is_none() {
+        if script_file_names(&document.instances[new_index].class_name).is_none() {
             continue;
         }
-        let Some(Some(from)) = source_paths_before.get(old_index) else {
+        let Some(Some(from)) = original_paths.get(old_index) else {
             continue;
         };
         let Some(Some(to)) = source_paths_after.get_mut(new_index) else {
@@ -1200,6 +1196,7 @@ pub(crate) fn clone_stored_instance(
             "pathSegments": path.as_ref().map(|path| &path.path_segments),
             "pathOrdinals": path.as_ref().map(|path| &path.path_ordinals),
             "settingsIds": cloned_settings_ids,
+            "instances": cloned_settings_ids.len(),
             "sourceCopies": source_copies,
             "changedPaths": changed_paths,
         })
@@ -1424,21 +1421,22 @@ fn exact_keys<'p>(paths: impl IntoIterator<Item = &'p PathBuf>) -> HashSet<Strin
     paths.into_iter().map(|path| exact_path_key(path)).collect()
 }
 
-/// A subtree copied inside its store: the copy's root and, in subtree
-/// order, each original's index paired with its copy's.
+/// A copied subtree: the copy's root and, in subtree order, each original's
+/// index paired with its copy's.
 pub(crate) struct ClonedSubtree {
     pub(crate) root_index: usize,
     pub(crate) copies: Vec<(usize, usize)>,
 }
 
-/// Copies the subtree at `source_index` under `parent_index` in memory. The
+/// Copies the subtree at `source_index`, of `document` or of the store `from`
+/// of another service, under `parent_index` of `document` in memory. The
 /// copy's root takes `name`, or a name unique among its new siblings; every
 /// copy gets a fresh id that is not in `reserved`, scripts drop their stored
 /// source, no copy keeps the UniqueId of its original, and references inside
 /// the subtree point at the copies.
 pub(crate) fn clone_store_subtree(
     document: &mut SettingsBytecode,
-    service: &str,
+    (from, source_service): (Option<&SettingsBytecode>, &str),
     source_index: usize,
     parent_index: usize,
     name: Option<&str>,
@@ -1446,17 +1444,23 @@ pub(crate) fn clone_store_subtree(
 ) -> Result<ClonedSubtree> {
     let _span = crate::app::profile::span("subtree copy in memory");
     let children_before = settings_children_by_parent(document);
+    let source = from.unwrap_or(&*document);
     let mut source_subtree = Vec::new();
-    collect_settings_subtree_preorder(&children_before, source_index, &mut source_subtree);
-    reject_package_link_subtree_mutation(document, &source_subtree, "copied")?;
-    let source_set = source_subtree.iter().copied().collect::<HashSet<_>>();
-    if source_set.contains(&parent_index) {
+    let source_children = from.map(settings_children_by_parent);
+    collect_settings_subtree_preorder(
+        source_children.as_ref().unwrap_or(&children_before),
+        source_index,
+        &mut source_subtree,
+    );
+    reject_package_link_subtree_mutation(source, &source_subtree, "copied")?;
+    if from.is_none() && source_subtree.contains(&parent_index) {
         bail!("Cannot copy an instance into itself or one of its descendants");
     }
-    let mut path_segments_before = vec![None; document.instances.len()];
-    let mut path_ordinals_before = vec![None; document.instances.len()];
-    for (index, path) in build_editor_instance_paths_for_indices(document, service, &source_subtree)
-    {
+    let mut path_segments_before = vec![None; source.instances.len()];
+    let mut path_ordinals_before = vec![None; source.instances.len()];
+    let source_paths =
+        build_editor_instance_paths_for_indices(source, source_service, &source_subtree);
+    for (index, path) in source_paths {
         path_segments_before[index] = Some(path.path_segments);
         path_ordinals_before[index] = Some(path.path_ordinals);
     }
@@ -1467,7 +1471,7 @@ pub(crate) fn clone_store_subtree(
                 children_before
                     .get(parent_index)
                     .map_or(&[][..], Vec::as_slice),
-                &document.instances[source_index].name,
+                &source.instances[source_index].name,
             )
         },
         str::to_string,
@@ -1482,7 +1486,7 @@ pub(crate) fn clone_store_subtree(
     let mut old_to_new_index = HashMap::<usize, usize>::with_capacity(source_subtree.len());
     let mut copies = Vec::with_capacity(source_subtree.len());
     for old_index in source_subtree.iter().copied() {
-        let old_instance = document.instances[old_index].clone();
+        let old_instance = from.unwrap_or(&*document).instances[old_index].clone();
         let new_parent_index = if old_index == source_index {
             Some(parent_index)
         } else {
@@ -1519,7 +1523,7 @@ pub(crate) fn clone_store_subtree(
         copies.push((old_index, new_index));
     }
     let mut ref_map = build_clone_ref_map(
-        document,
+        from.unwrap_or(&*document),
         CloneRefMapInput {
             source_subtree: &source_subtree,
             old_to_new_index: &old_to_new_index,
@@ -1527,7 +1531,7 @@ pub(crate) fn clone_store_subtree(
             path_ordinals_before: &path_ordinals_before,
         },
     );
-    ref_map.store_service = Some(service.to_string());
+    ref_map.store_service = Some(source_service.to_string());
     for new_index in old_to_new_index.values().copied() {
         if let Some(instance) = document.instances.get_mut(new_index) {
             remap_internal_clone_refs_in_record(&mut instance.properties, &ref_map);
@@ -1541,7 +1545,7 @@ pub(crate) fn clone_store_subtree(
 }
 
 pub(crate) struct BytecodeCloneRefMap {
-    /// The service of the store the instances are copied in. With it, a
+    /// The service of the store the instances are copied from. With it, a
     /// reference whose path leads into another service is not one to a
     /// copied instance, even when its settings id matches one: ids are
     /// unique within a store only.
@@ -2065,7 +2069,9 @@ pub(crate) fn plan_editor_source_file_removals(
 }
 
 pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> Result<()> {
-    adopt_single_positional_target(&mut args.input, None, &mut args.selector)?;
+    let words = args.selector.target.take().into_iter();
+    let words = words.chain(std::mem::take(&mut args.more_targets));
+    let more_targets = place_store_words(&mut args.input, None, words);
     let (settings_file, service_hint) = resolve_bytecode_cli_settings_file(
         args.input.settings_file.as_deref(),
         args.input.service_or_file.as_deref(),
@@ -2104,42 +2110,41 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
             .map(|path| path.path_segments.clone())
             .unwrap_or_else(|| vec![before_document.instances[index].name.clone()])
     };
-    let path_of = |index: usize| segments_of(&paths_of(&[index]), index);
+    let mut targets = more_targets
+        .iter()
+        .map(|path| Target::path(path))
+        .collect::<Vec<_>>();
+    let selected = Target::of(&args.selector)?;
+    if selected.is_given() && !targets.is_empty() {
+        bail!("Give the targets after the service or one with an option, not both");
+    }
+    if targets.is_empty() {
+        targets.push(selected);
+    }
     let indices = if let Some(query) = args.where_query.as_deref() {
-        let scope = super::resolve_bytecode_selector_or_service_root(
-            &document,
-            &service,
-            &args.selector,
-            "No matching instance",
-        )?;
-        let matched = super::where_matches(&mut document, queried, &service, scope.index, query)?;
+        let [scope] = &targets[..] else {
+            bail!("--where removes what matches under one target; give one");
+        };
+        let scope = scope.find_or_service(&document, &settings_file)?;
+        let matched = super::where_matches(&mut document, queried, &service, scope, query)?;
         if matched.is_empty() {
             bail!(
                 "No instance under {} matches '{query}'",
-                path_of(scope.index).join(".")
+                path_text(&document, scope)
             );
         }
         if matched.len() > 500 {
             bail!(
                 "{} instances under {} match '{query}'; narrow the query (500 at most per call)",
                 matched.len(),
-                path_of(scope.index).join(".")
+                path_text(&document, scope)
             );
         }
         matched
     } else {
-        let mut indices = vec![
-            resolve_bytecode_selector(&document, &service, &args.selector, "No matching instance")?
-                .index,
-        ];
-        for target in &args.more_targets {
-            let selector = crate::cli::BytecodeInstanceSelectorArgs {
-                target: Some(target.clone()),
-                ..Default::default()
-            };
-            let index =
-                resolve_bytecode_selector(&document, &service, &selector, "No matching instance")?
-                    .index;
+        let mut indices = Vec::with_capacity(targets.len());
+        for target in &targets {
+            let index = target.find(&document, &settings_file)?;
             if !indices.contains(&index) {
                 indices.push(index);
             }
@@ -2162,6 +2167,7 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
         .iter()
         .map(|&index| segments_of(&paths_before, index))
         .collect::<Vec<_>>();
+    let removed_labels = path_texts(&before_document, &indices);
     let removed_targets = indices
         .iter()
         .filter_map(|index| paths_before.get(index).cloned())
@@ -2250,8 +2256,9 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
         "ok": true,
         "settingsFile": settings_file,
         "storeRemoved": removed_settings_file,
-        "removed": removed_instance_paths.iter().map(|path| path.join(".")).collect::<Vec<_>>(),
+        "removed": removed_labels,
         "removedSettingsIds": removed_settings_ids,
+        "instances": removed_settings_ids.len(),
         "removedSourcePaths": removed_source_paths_json,
         "changedPaths": changed_paths,
     });
@@ -2406,10 +2413,10 @@ pub(crate) fn change_in_studio(code: &str) -> Result<Value> {
 }
 
 pub(crate) fn bytecode_desync_package_link(mut args: BytecodeDesyncPackageLinkArgs) -> Result<()> {
-    adopt_single_positional_target(
+    place_store_target(
         &mut args.input,
         Some(args.service.as_str()),
-        &mut args.selector,
+        &mut args.selector.target,
     )?;
     let explicit_service = (!args.service.trim().is_empty()).then_some(args.service.as_str());
     let (settings_file, service_hint) = resolve_bytecode_cli_settings_file(
@@ -2426,9 +2433,7 @@ pub(crate) fn bytecode_desync_package_link(mut args: BytecodeDesyncPackageLinkAr
         &document,
         &build_editor_source_paths_by_index(&document, &service, service_dir),
     );
-    let target_index =
-        resolve_bytecode_selector(&document, &service, &args.selector, "No matching instance")?
-            .index;
+    let target_index = Target::of(&args.selector)?.find(&document, &settings_file)?;
     let path_segments_by_index = build_editor_instance_paths(&document, &service)
         .into_iter()
         .map(|path| path.map(|path| path.path_segments))
@@ -2677,11 +2682,8 @@ mod add_instance_tests {
                 batch: None,
                 push: false,
                 parent: BytecodeParentArgs {
-                    parent_index: None,
-                    parent_settings_id: None,
-                    parent_name: None,
-                    parent_class_name: None,
                     no_parent: true,
+                    ..BytecodeParentArgs::default()
                 },
                 properties,
                 attributes: Vec::new(),
