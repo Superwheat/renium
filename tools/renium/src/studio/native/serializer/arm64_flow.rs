@@ -1166,7 +1166,6 @@ impl<'a> Flow<'a> {
 
 /// The instructions the synthetic code of tests is written with.
 #[cfg(test)]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(super) mod assembly {
     pub const RET: u32 = super::RETURN;
     pub const SP: u32 = 31;
