@@ -12,7 +12,7 @@ Do what was asked and nothing more. See each asked thing work once, then stop: o
 - Behavior: set up the state (money, place, timer, one hit from dying), do it as a player does (`inp`, `go`), read the value it changes. A range, price or cooldown: one value just inside, one just outside. If it must last: the one next moment that could break it (respawn, second round, other tab, rejoin with `--saves copy`).
 - Motion, handling, effects: real client and input, frames (`rs`, `inp`, `re`). Measure what has a number, then hand over: feel and taste are the user's.
 - A second player (`-p 2`) only when they must act or see. A clone of the character can be hit.
-- Lag, leaks: once reading shows the cause, fix it, then count for 15 s what should be gone. `rbx perf heap --server` names what stays in memory.
+- Lag, leaks: once reading shows the cause, fix it, then count for 15 s what should be gone. `rbx perf -p 1 --seconds 5` (or `--server`) names the frame rate and the slowest scripts, `rbx perf heap --server` what stays in memory.
 - Reported again: first do what the user did, with the same input.
 - A Play the user started: read in it, change nothing, leave it running.
 
@@ -28,7 +28,7 @@ Use these instead of working them out or testing them; change them only where th
 
 ## Calling rbx
 
-- `args` for one command, `steps` for several; `place`, `cwd` and `outputMode` once per call. After a failed step the rest still runs, except pushes, saves and publishes, and after a failed edit or push also a Play start.
+- `args` for one command, `steps` for several; `place`, `cwd` and `outputMode` once per call. After a failed step the rest still runs, except pushes, saves and publishes (a failed lookup holds nothing back), and after a failed edit or push also a Play start.
 - Edits, then `play -s` (or `play -r`, `test --push --keep-open`) and the checks as separate calls in the same message: calls for one place run in the order sent, and the last check ends with `play -x`.
 - A failed step: `{"resume":"TOKEN","steps":[["lc","return 1"]]}` runs the corrected one, those skipped and again the file reads after a missing edit. A long reply starts with what failed; `{"more":"TOKEN"}` reads on.
 - Beside `steps` that prove something add `"keep":"shop: buying takes the price"`. After a later change `{"steps":[["ps"],["do","shop"]]}` runs them again and tells only what changed; `RENIUM/map.md` lists the kept ones.
@@ -37,7 +37,7 @@ Use these instead of working them out or testing them; change them only where th
 
 ## Scripts
 
-- Names are in the prompt and in `RENIUM/map.md` (in context), with every script's path. `rbx sg TEXT` (`-E` regex, `-i`, `--in NAME` or `'*.server.luau'`, `--not TEXT`, `-c` counts) prints matching lines under the function or remote handler they are in; `--fn` prints those whole. `rbx sg --requires MODULE` prints who requires a module, `rbx sg --unrequired` the modules nobody requires.
+- Names are in the prompt and in `RENIUM/map.md` (in context), with every script's path. `rbx sg TEXT` (`-E` regex, `-i`, `-w` whole words, `--in NAME` or `'*.server.luau'`, `--not TEXT`, `-c` counts) prints matching lines under the function or remote handler they are in; `--fn` prints those whole. `rbx sg --requires MODULE` prints who requires a module, `rbx sg --unrequired` the modules nobody requires.
 - `rbx sr A B:20-90 DataHandler:GetProfile,Save` reads several scripts, ranges and functions in one call; a script of 120 lines or more alone prints its outline (`--all`: whole), and every name in it works after `FILE:`. Not `cat`, `grep` or a file read: these print less.
 - `rbx se FILE OLD NEW [OLD NEW ...] [-f FILE OLD NEW ...]` replaces exact text, checks syntax and pushes, all or nothing. New script: its source as `stdin` to `rbx se src/ServerScriptService/Name.server.luau --new`. A file edited another way: `rbx ps FILE`. A clean push means Studio has it: do not read it back.
 - `rbx docs Humanoid.MoveTo` prints Roblox's current documentation; look a name up instead of guessing it. `rbx docs undo a change` names the command for a job.

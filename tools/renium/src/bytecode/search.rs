@@ -8,6 +8,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
+use ahash::AHashSet;
 use anyhow::{Context, Result, bail, ensure};
 use rbx_dom_weak::types::{Color3uint8, TerrainMaterials};
 use rbx_reflection::DataType;
@@ -15,11 +16,13 @@ use serde_json::{Map, Value, json};
 
 use crate::bytecode::edit::{cframe_with_part, part_of_property, part_of_value};
 use crate::bytecode::explorer::compact_path_string;
+use crate::bytecode::target::SEPARATORS;
 use crate::bytecode::value_text::{Place, same_number, value_text};
 use crate::bytecode::{
     closest_property_names, high_level_split_path, reflected_property_default,
     reflected_property_names, split_inline_ordinals,
 };
+use crate::editor::paths::StorePaths;
 use crate::project::place_diff_values::{ALL_TERRAIN_MATERIALS, decode_material_colors};
 use crate::rbx::decode::rbx_reflection_class_is_a;
 use crate::rbx::encode::{
@@ -63,32 +66,16 @@ pub(crate) fn reference_to(segments: &[String], ordinals: &[usize]) -> Value {
     json!({ "_type": "Ref", "pathSegments": segments, "pathOrdinals": ordinals })
 }
 
-pub(crate) type PathParts<'a> = (&'a [Option<Vec<String>>], &'a [Option<Vec<usize>>]);
-
 /// One instance of a store, whose document holds the values a search reads.
 pub(crate) struct StoreInstance<'a> {
     pub(crate) document: &'a SettingsBytecode,
     pub(crate) index: usize,
-    pub(crate) paths: PathParts<'a>,
+    pub(crate) paths: &'a StorePaths,
     /// The `folded` names of the document's instances, where they are kept.
     pub(crate) folded_names: Option<&'a [String]>,
 }
 
 impl StoreInstance<'_> {
-    fn path_of(&self, index: usize) -> (&[String], &[usize]) {
-        let (segments, ordinals) = self.paths;
-        (
-            segments
-                .get(index)
-                .and_then(Option::as_deref)
-                .unwrap_or(&[]),
-            ordinals
-                .get(index)
-                .and_then(Option::as_deref)
-                .unwrap_or(&[]),
-        )
-    }
-
     fn reference(&self, object: &Map<String, Value>) -> Value {
         if object.contains_key("pathSegments") {
             return Value::Object(object.clone());
@@ -102,8 +89,8 @@ impl StoreInstance<'_> {
             instances.iter().position(|other| other.settings_id == id)
         });
         target.map_or(Value::Null, |target| {
-            let (segments, ordinals) = self.path_of(target);
-            reference_to(segments, ordinals)
+            let path = self.paths.of(self.document, target);
+            reference_to(&path.path_segments, &path.path_ordinals)
         })
     }
 }
@@ -128,8 +115,8 @@ impl Searched for StoreInstance<'_> {
     }
 
     fn path(&self) -> (Cow<'_, [String]>, Cow<'_, [usize]>) {
-        let (segments, ordinals) = self.path_of(self.index);
-        (segments.into(), ordinals.into())
+        let path = self.paths.of(self.document, self.index);
+        (path.path_segments.into(), path.path_ordinals.into())
     }
 
     fn property(&self, name: &str) -> Option<Cow<'_, Value>> {
@@ -274,6 +261,10 @@ impl Field {
         })
     }
 
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
     /// The property it names, without the part of it.
     pub(crate) fn base(&self) -> &str {
         self.name.split('.').next().unwrap_or(&self.name)
@@ -363,11 +354,10 @@ impl Field {
         held
     }
 
-    /// The items of the enum `value`, read of an instance of a class, is of.
+    /// The items of the enum the property is of, or else of the one `value`,
+    /// read of an instance of a class, is of.
     fn enum_items(&self, class_name: &str, value: &Value) -> Vec<&'static str> {
-        let Some(database) =
-            (rbx_reflection_database::get().ok()).filter(|_| value["_type"] == "EnumItem")
-        else {
+        let Ok(database) = rbx_reflection_database::get() else {
             return Vec::new();
         };
         let property = (self.of_class(class_name).name)
@@ -724,6 +714,11 @@ impl Wanted {
                 (items.is_empty() || items.into_iter().any(is_item)).then_some(Fit::No)
             }
             Some("Color3") => Some(Fit::from(self.color()? == printed)),
+            _ if value.get("family").is_some() => {
+                // An item of Enum.Font stands for the font it names.
+                let (_, named) = saved_property("TextLabel", "FontFace", json!(self.text)).ok()?;
+                Some(Fit::from(value_text(&named, Place::Line) == printed))
+            }
             _ => {
                 let (values, wanted) = (numbers_of(value)?, self.numbers()?);
                 let same = || values.iter().zip(&wanted).all(|(a, b)| same_number(*a, *b));
@@ -985,6 +980,8 @@ fn alternatives(prefix: &str, listed: &str) -> String {
 /// A word of a name, or the end of a path (`Lobby.Door`, `*.Door`, `Map.**`).
 pub(crate) struct Word {
     text: String,
+    /// It is the whole name.
+    whole: bool,
     folded: String,
     /// The names of a path with the ordinal each asks for; none for a word
     /// that is no path.
@@ -992,15 +989,26 @@ pub(crate) struct Word {
     /// What else the word may have meant, said where nothing matched.
     hint: Option<String>,
     matched: Cell<bool>,
+    /// The names it was looked for in until one matched.
+    names: RefCell<AHashSet<String>>,
 }
 
 impl Word {
+    fn whole(name: &str) -> Self {
+        Self {
+            whole: true,
+            ..Self::new(name.to_string(), true)
+        }
+    }
+
     fn new(text: String, quoted: bool) -> Self {
         let mut word = Self {
+            whole: false,
             folded: folded(&text),
             steps: Vec::new(),
             hint: None,
             matched: Cell::new(false),
+            names: RefCell::default(),
             text,
         };
         if quoted {
@@ -1049,11 +1057,28 @@ impl Word {
         ))
     }
 
-    fn fits(&self, instance: &impl Searched) -> bool {
-        let name = instance.folded_name();
-        let fits = name.contains(&self.folded) || self.ends_path(&name, instance);
-        self.matched.set(self.matched.get() || fits);
-        fits
+    fn fit(&self, instance: &impl Searched) -> Fit {
+        let fit = if self.whole {
+            Wanted::exact(&self.text).fit(instance.name())
+        } else {
+            let name = instance.folded_name();
+            Fit::from(name.contains(&self.folded) || self.ends_path(&name, instance))
+        };
+        self.matched.set(self.matched.get() || fit != Fit::No);
+        if !self.matched.get() {
+            let mut names = self.names.borrow_mut();
+            if !names.contains(instance.name()) {
+                names.insert(instance.name().to_string());
+            }
+        }
+        fit
+    }
+
+    /// The names nearest to the word, or to the last name of a path.
+    fn nearest(&self) -> Vec<String> {
+        let last = self.text.rsplit(SEPARATORS).next().unwrap_or(&self.text);
+        let names = self.names.borrow();
+        closest_property_names(last, names.iter().map(String::as_str))
     }
 
     fn ends_path(&self, name: &str, instance: &impl Searched) -> bool {
@@ -1082,6 +1107,16 @@ impl Word {
     }
 }
 
+/// Whether a query is one path whose names hold spaces (`Old Town.Shop`) and
+/// not several conditions.
+fn is_spaced_path(text: &str) -> bool {
+    let is_joint = |word: &str| ["and", "or", "not"].contains(&word.to_ascii_lowercase().as_str());
+    text.contains(' ')
+        && text.contains(SEPARATORS)
+        && !text.contains(|ch| "=<>:@\"'()!|,".contains(ch))
+        && !text.split_whitespace().any(is_joint)
+}
+
 /// One condition on an instance.
 pub(crate) enum Test {
     All(Vec<Test>),
@@ -1096,7 +1131,11 @@ pub(crate) enum Test {
 impl Test {
     /// A whole query; `None` for a blank one.
     pub(crate) fn query(text: &str) -> Result<Option<Self>> {
-        let mut parser = Parser(text.trim());
+        let text = text.trim();
+        if is_spaced_path(text) {
+            return Ok(Some(Self::Word(Word::new(text.to_string(), false))));
+        }
+        let mut parser = Parser(text);
         if parser.0.is_empty() {
             return Ok(None);
         }
@@ -1107,11 +1146,21 @@ impl Test {
         Ok(Some(test))
     }
 
+    /// Whether it says where to search beside other conditions: a path, and
+    /// `beside_name`, a whole name that a second one cannot fit too, a name.
+    pub(crate) fn is_place(&self, beside_name: bool) -> bool {
+        match self {
+            Self::Word(word) => (word.steps.len() > 1 || beside_name) && !word.text.contains('*'),
+            Self::All(tests) => {
+                beside_name && tests.iter().all(|test| matches!(test, Self::Word(_)))
+            }
+            _ => false,
+        }
+    }
+
     /// The instances named exactly `name`.
-    pub(crate) fn named(name: &str) -> Result<Self> {
-        let field = Field::new("Name", FieldScope::Property)?;
-        let wanted = Wanted::exact(name);
-        Comparison::new(field, "=", Operator::Equal, wanted).map(Self::Compare)
+    pub(crate) fn named(name: &str) -> Self {
+        Self::Word(Word::whole(name))
     }
 
     pub(crate) fn kind(class_name: &str) -> Self {
@@ -1189,7 +1238,7 @@ impl Test {
                 best
             }
             Self::Not(test) => Fit::from(test.fit(instance) != Fit::Yes),
-            Self::Word(word) => Fit::from(word.fits(instance)),
+            Self::Word(word) => word.fit(instance),
             Self::Kind(kind) => Fit::from(kind.fits(instance)),
             Self::Tag(tag) => {
                 let tags = instance.property("Tags");
@@ -1198,6 +1247,16 @@ impl Test {
                 tags.map(|text| tag.fit(text)).max().unwrap_or(Fit::No)
             }
             Self::Compare(comparison) => comparison.fit(instance),
+        }
+    }
+
+    /// The words that all have to match.
+    fn words(&self) -> Vec<&Word> {
+        match self {
+            Self::All(tests) => tests.iter().flat_map(Self::words).collect(),
+            Self::Any(tests) if tests.len() == 1 => tests[0].words(),
+            Self::Word(word) => vec![word],
+            _ => Vec::new(),
         }
     }
 
@@ -1456,6 +1515,25 @@ impl Search {
             field.reads(&classes, &mut names);
         }
         (!names.is_empty()).then_some(names)
+    }
+
+    /// Where nothing matched: the names nearest to a word that nothing goes by,
+    /// or that several words are looked for in one name.
+    pub(crate) fn hint(&self) -> Option<String> {
+        let words = self.test.words();
+        let first = words.first()?;
+        if !first.matched.get() {
+            let nearest = first.nearest();
+            return (!nearest.is_empty()).then(|| format!("nearest names: {}", nearest.join(", ")));
+        }
+        let words = words.iter().map(|word| word.text.as_str());
+        let words = words.collect::<Vec<_>>();
+        (words.len() > 1).then(|| {
+            format!(
+                "one name has to match every word; `{}` finds each",
+                words.join(" or ")
+            )
+        })
     }
 
     /// After the last instance: an error for what the query asked and no

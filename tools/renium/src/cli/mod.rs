@@ -104,6 +104,15 @@ pub(crate) fn commands_entering_a_project() -> clap::Command {
     entering(command())
 }
 
+/// The command a daemon operation serves, as it is typed.
+pub(crate) fn command_of(operation: &str) -> String {
+    let command = commands();
+    let served = command.find_subcommand(operation);
+    served
+        .map_or(operation, |command| command.get_name())
+        .to_owned()
+}
+
 pub(crate) fn command() -> clap::Command {
     let mut command = Cli::command().mut_subcommands(|cmd| {
         if cmd
@@ -504,7 +513,7 @@ pub(super) enum Commands {
     NativePackage(NativePackageArgs),
     #[command(
         name = "native-probe",
-        about = "Read-only compatibility probes for a selected Studio process"
+        about = "Read-only compatibility probes for a Studio process or executable"
     )]
     NativeProbe(NativeProbeArgs),
     #[command(
@@ -1060,7 +1069,7 @@ pub(crate) fn run_help(args: HelpArgs) -> anyhow::Result<()> {
 #[derive(Clone, clap::Args)]
 pub(super) struct BridgeConnectionArgs {
     #[arg(
-        help = "Seconds to wait for the open place to connect (a Studio that is starting gets 120 anyway, a place that is not open is an error at once). More than 8 also waits for a turn: while Studio is busy with another request, and before `play -s`, `test` and Edit changes until the Play running there has ended",
+        help = "Seconds to wait for the open place to connect (a Studio that is starting gets 120 anyway, a place that is not open is an error at once). More than 8 also waits for a turn: while Studio is busy with another request, for `status` until a Studio that hangs answers, and before `play -s`, `test` and Edit changes until the Play running there has ended",
         short,
         long,
         default_value_t = crate::automation::presence::DEFAULT_WAIT_SECONDS
@@ -1194,7 +1203,9 @@ pub(super) struct FindArgs {
         help = "Group matches by property or @attribute and count each value"
     )]
     pub(super) count_by: Option<String>,
-    #[arg(help = "Service to search (several as A,B), or what to find in every saved service")]
+    #[arg(
+        help = "Service or path to search below (several services as A,B), or what to find in every saved service"
+    )]
     pub(super) query_or_service: Option<String>,
     #[arg(
         help = "What to find, written as for --where; beside --where, or a path beside another filter, the subtree to search"
@@ -1283,7 +1294,9 @@ pub(super) struct FindArgs {
 
 #[derive(Default, Parser)]
 pub(super) struct HighLevelTargetArgs {
-    #[arg(help = "Service, or SERVICE.PATH; the target when the service is given with --service")]
+    #[arg(
+        help = "Service, SERVICE.PATH, a file, the end of a path or a name; the target when the service is given with --service"
+    )]
     pub(super) service_or_target: Option<String>,
     #[arg(help = "Service that owns the target", short, long)]
     pub(super) service: Option<String>,
@@ -1303,6 +1316,12 @@ pub(crate) const INSPECT_DEFAULT_FIELDS: &str = "brief,ords";
 pub(super) struct TreeArgs {
     #[command(flatten)]
     pub(super) target: HighLevelTargetArgs,
+    #[arg(
+        help = "More targets, each printed after the other",
+        value_name = "TARGET",
+        num_args = 0..
+    )]
+    pub(super) more_targets: Vec<String>,
     #[command(flatten)]
     pub(super) project: ProjectSourceArgs,
     #[arg(help = "Levels of children to include", long, default_value_t = 1)]
@@ -1333,7 +1352,7 @@ pub(crate) struct InspectArgs {
     #[command(flatten)]
     pub(super) target: HighLevelTargetArgs,
     #[arg(
-        help = "More targets in the same service (names or dotted paths); several print one array",
+        help = "More targets, each printed after the other",
         value_name = "TARGET",
         num_args = 0..
     )]
@@ -1517,7 +1536,7 @@ pub(super) struct ExecuteClientLuauArgs {
         allow_hyphen_values = true
     )]
     pub(super) code: Option<String>,
-    #[arg(help = "Play client by name, index or runtimeId")]
+    #[arg(help = "Play client by name, index or runtimeId [default: 1]")]
     pub(super) player: Option<String>,
     #[arg(hide = true)]
     pub(super) unexpected: Vec<String>,
@@ -1773,23 +1792,37 @@ pub(super) struct AssetSearchArgs {
     pub(super) query: String,
     #[arg(help = "Maximum results", short, long, default_value_t = 5)]
     pub(super) limit: u32,
-    #[arg(help = "Asset type to search", long = "type", default_value = "Model")]
-    pub(super) asset_type: String,
+    #[arg(
+        help = "Asset type to search",
+        long = "type",
+        default_value = "Model",
+        ignore_case = true
+    )]
+    pub(super) asset_type: crate::cloud::assets::named::StoreType,
     #[arg(help = "Continue from a previous result cursor", long)]
     pub(super) cursor: Option<String>,
-    #[arg(help = "Include creator, description and price", long)]
+    #[arg(
+        help = "Everything the store says of each result: description, votes, mesh and script counts, duration",
+        long
+    )]
     pub(super) details: bool,
 }
 
 #[derive(Parser)]
 pub(super) struct AssetInsertArgs {
-    #[arg(help = "Creator Store asset ID")]
+    #[arg(
+        help = "Asset to insert: its ID, rbxassetid://ID or its store link",
+        value_parser = crate::cloud::assets::named::given_id
+    )]
     pub(super) asset_id: NonZeroU64,
     #[arg(help = "Parent path in Studio", long, default_value = "Workspace")]
     pub(super) parent: String,
     #[arg(help = "Name for the inserted instance", long)]
     pub(super) name: Option<String>,
-    #[arg(help = "Asset type (Model, Decal, Audio, ...)", long = "type")]
+    #[arg(
+        help = "Refuse the asset unless it is of this type (Model, Decal, Audio, ...)",
+        long = "type"
+    )]
     pub(super) asset_type: Option<String>,
     #[arg(help = "Return the job result when ready (up to 120 seconds)", long, num_args=0..=1, default_missing_value="120", value_name="SECONDS")]
     pub(super) wait_job: Option<f64>,
@@ -1801,7 +1834,11 @@ pub(super) struct AssetInsertArgs {
 pub(super) struct GenerateModelArgs {
     #[arg(help = "Description of the model to generate")]
     pub(super) prompt: Option<String>,
-    #[arg(help = "Reference image asset ID", long)]
+    #[arg(
+        help = "Reference image asset ID",
+        long,
+        value_parser = crate::cloud::assets::named::given_id
+    )]
     pub(super) image_asset_id: Option<NonZeroU64>,
     #[arg(help = "Parent path in Studio", long, default_value = "Workspace")]
     pub(super) parent: String,
@@ -1890,7 +1927,10 @@ pub(super) struct ScriptSearchArgs {
         value_parser = SearchText
     )]
     pub(super) keyword: String,
-    #[arg(help = "More keywords", value_name = "KEYWORD")]
+    #[arg(
+        help = "More keywords; words in one argument are keywords each",
+        value_name = "KEYWORD"
+    )]
     pub(super) more_keywords: Vec<String>,
     #[arg(help = "Maximum scripts", short, long, default_value_t = 25)]
     pub(super) limit: usize,
@@ -1926,13 +1966,13 @@ pub(super) struct ScriptGrepArgs {
         help = "Print the lines that require this module, given by its name, file or instance path, however the script writes the path",
         long,
         value_name = "MODULE",
-        conflicts_with_all = ["query", "texts", "count", "functions", "body", "only_matching", "regex", "offset", "context", "before_context", "after_context"]
+        conflicts_with_all = ["query", "texts", "count", "functions", "body", "only_matching", "regex", "word", "offset", "context", "before_context", "after_context"]
     )]
     pub(super) requires: Option<String>,
     #[arg(
         help = "Find unused modules, those no script requires, and the scripts that require what a variable holds",
         long,
-        conflicts_with_all = ["query", "texts", "requires", "count", "functions", "body", "only_matching", "regex", "offset", "context", "before_context", "after_context"]
+        conflicts_with_all = ["query", "texts", "requires", "count", "functions", "body", "only_matching", "regex", "word", "offset", "context", "before_context", "after_context"]
     )]
     pub(super) unrequired: bool,
     #[arg(
@@ -1960,7 +2000,14 @@ pub(super) struct ScriptGrepArgs {
     )]
     pub(super) regex: bool,
     #[arg(
-        help = "Search only this script file or folder: a path under the project, the name of a script or folder (DataHandler, Ui), an instance path (ReplicatedStorage.Shared) or a file pattern ('*.server.luau'); repeat for several",
+        help = "Match whole words only: `-w spend` finds spend and not suspend",
+        short = 'w',
+        long = "word-regexp",
+        alias = "word"
+    )]
+    pub(super) word: bool,
+    #[arg(
+        help = "Search only this script file or folder: a path under the project, the name of a script or folder (DataHandler, Ui), an instance path (ReplicatedStorage.Shared), a part of a script (DataHandler:Save, DataHandler:20-90) or a file pattern ('*.server.luau'); several as A,B or repeated",
         long = "in",
         aliases = ["include", "path"],
         value_name = "PATH"
@@ -2040,7 +2087,7 @@ pub(super) struct ScriptGrepArgs {
 #[derive(Parser)]
 pub(super) struct ScriptReadArgs {
     #[arg(
-        help = "Script file, instance path (ServerScriptService.Main) or a script's unique name (Main), with lines as FILE:A-B, FILE:A- or FILE:A, or functions and table keys as FILE:NAME,NAME; several are read in one call. Without either a script of 120 lines or more prints as its outline",
+        help = "Script file, instance path (ServerScriptService.Main) or a script's name, alone or with its last folders (Main, Ui/Shop), with lines as FILE:A-B, FILE:A- or FILE:A, or functions, constants and table keys as FILE:NAME,NAME; several are read in one call. Without either a script of 120 lines or more prints as its outline, and a folder as the names of its scripts",
         value_name = "TARGET",
         required = true
     )]
@@ -2170,6 +2217,7 @@ pub(super) struct StartStopPlayArgs {
     #[arg(
         help = "Once the waits hold or one ends unmet, evaluate this Luau expression (or chunk) once on the server and return it as `result`, tables included",
         long,
+        alias = "server",
         value_name = "LUAU",
         allow_hyphen_values = true,
         conflicts_with = "stop"
@@ -2178,6 +2226,7 @@ pub(super) struct StartStopPlayArgs {
     #[arg(
         help = "Once the waits hold or one ends unmet, evaluate this Luau expression (or chunk) once on the first client and return it as `clientResult`",
         long,
+        alias = "client",
         value_name = "LUAU",
         allow_hyphen_values = true,
         conflicts_with = "stop"
@@ -2203,7 +2252,7 @@ pub(super) struct StartStopPlayArgs {
     )]
     pub(super) remember: bool,
     #[arg(
-        help = "Once the first player's character exists, stand it on this instance (a path such as Workspace.Lobby.SpawnPad) or at a position x,y,z, before --until; the result carries `at`",
+        help = "Once the first player's character exists, stand it on this instance (a path such as Workspace.Lobby.SpawnPad) or at a position x,y,z, before --until; the result carries `at`, and a place he cannot get to fails the start",
         long,
         value_name = "PATH|X,Y,Z",
         conflicts_with_all = ["stop", "kill_orphans", "add_players", "leave"]
@@ -2256,7 +2305,7 @@ pub(super) struct StartStopPlayArgs {
     )]
     pub(super) kill_orphans: bool,
     #[arg(
-        num_args = 0.., value_name = "PATH", help = "Push only these scripts or paths before Play (no paths pushes all changes)",
+        num_args = 0.., value_name = "PATH", help = "Push only these scripts or paths before Play (no paths pushes all changes); a wait ends as soon as one of these scripts dies",
         long,
         conflicts_with_all = ["stop", "add_players", "leave", "kill_orphans"]
     )]
@@ -2334,7 +2383,7 @@ pub(super) struct TestPlayArgs {
     pub(crate) fixture: FixtureArgs,
     #[command(flatten)]
     pub(super) bridge: BridgeConnectionArgs,
-    #[arg(num_args = 0.., value_name = "PATH", help = "Push only these scripts or paths before Play (no paths pushes all changes)", long)]
+    #[arg(num_args = 0.., value_name = "PATH", help = "Push only these scripts or paths before Play (no paths pushes all changes); a wait ends as soon as one of these scripts dies", long)]
     pub(super) push: Option<Vec<PathBuf>>,
     #[arg(
         help = "Restart if a session is already running (automatic with --push, unless -w waits for a turn)",
@@ -2456,7 +2505,7 @@ impl TestPlayArgs {
             owned_launch: None,
             fixture: self.fixture,
             bridge: self.bridge,
-            start: !restart,
+            start: true,
             stop: false,
             restart,
             players: self.players,
@@ -2576,7 +2625,7 @@ pub(super) struct CreateInstanceArgs {
 #[derive(Args)]
 pub(super) struct ProjectInstanceArgs {
     #[arg(
-        help = "Service that owns the target, SERVICE.PATH, a script's file, or a name only one instance has"
+        help = "Service that owns the target, SERVICE.PATH, a file, or a name or the end of a path only one instance has"
     )]
     pub(super) service: String,
     #[arg(help = "Target path in the service (Lobby.Door, Borders.Border[4])")]
@@ -2984,7 +3033,7 @@ pub(super) struct WaitUntilArgs {
     #[arg(help = "Evaluate on a play client", short, long)]
     pub(super) client: bool,
     #[arg(
-        help = "Evaluate on the play server only (fails when no server runs); a condition on PlayerGui or LocalPlayer still runs on its client",
+        help = "Evaluate on the play server only (fails when no server runs), as Luau and never as a path on a screen; a condition on PlayerGui or LocalPlayer still runs on its client",
         long,
         conflicts_with_all = ["client", "player"]
     )]
@@ -3023,6 +3072,9 @@ pub(super) struct WaitUntilArgs {
     /// Seconds this slice of a longer wait polls.
     #[arg(skip)]
     pub(super) slice: Option<f64>,
+    /// Scripts whose end ends the wait.
+    #[arg(skip)]
+    pub(super) pushed: crate::studio::automation::PushedScripts,
 }
 
 #[derive(Parser)]
@@ -3487,8 +3539,19 @@ impl From<LiveControlArgs> for StudioChangeStateArgs {
 
 #[derive(Parser)]
 pub(crate) struct NativeProbeArgs {
-    #[arg(long, required_unless_present = "launch", conflicts_with = "launch")]
+    #[arg(
+        long,
+        required_unless_present_any = ["launch", "studio"],
+        conflicts_with = "launch"
+    )]
     pub(crate) pid: Option<u32>,
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with_all = ["pid", "launch", "title"],
+        help = "Probe this Studio executable as a file, without starting it"
+    )]
+    pub(crate) studio: Option<PathBuf>,
     #[arg(
         long,
         requires = "file",
@@ -4034,7 +4097,7 @@ pub(super) struct EditorRevertArgs {
 #[derive(Args, Default, Clone)]
 pub(super) struct BytecodeFileArgs {
     #[arg(
-        help = "Service, SERVICE.PATH, a script's file, a name only one instance has, or a store file"
+        help = "Service, SERVICE.PATH, a file, a name or the end of a path only one instance has, or a store file"
     )]
     pub(super) service_or_file: Option<String>,
     #[arg(

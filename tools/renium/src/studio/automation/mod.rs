@@ -7,8 +7,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use full_moon::ast;
-use full_moon::node::Node;
-use full_moon::visitors::Visitor;
 use serde_json::{Map, Value, json};
 
 use crate::app::output::{
@@ -28,7 +26,7 @@ use crate::daemon::{daemon_control_request, try_daemon_control_request};
 use crate::snapshot::import::parse_services;
 use crate::studio::bridge::{
     BRIDGE_ROLE_EDIT, BRIDGE_ROLE_PLAY_CLIENT, BRIDGE_ROLE_PLAY_SERVER, BridgeServer, BridgeTarget,
-    request_edit_runtime,
+    is_response_timeout, request_edit_runtime,
 };
 use crate::studio::input as input_inject;
 use crate::system::captures;
@@ -42,8 +40,10 @@ mod looks;
 mod microprofiler;
 pub(crate) mod monitor;
 pub(crate) mod network;
+mod own_lines;
 mod play_names;
 pub(crate) mod property_access;
+mod pushed;
 mod recording;
 #[cfg(windows)]
 mod recording_audio;
@@ -60,9 +60,10 @@ pub(crate) mod test_processes;
 mod wait_parts;
 
 pub(crate) use console::{
-    attach_step_errors, get_console_output_command, get_console_output_result,
+    attach_step_errors, console_entry_line, get_console_output_command, get_console_output_result,
 };
 pub(crate) use input::input_result;
+pub(crate) use pushed::PushedScripts;
 pub(crate) use recording::{end as record_end_result, start as record_start_result};
 pub(crate) use recording_review::command as record_review_command;
 use start_memory::LastStart;
@@ -157,7 +158,8 @@ pub(crate) fn execute_luau_command(mut args: ExecuteLuauArgs) -> Result<()> {
     let mut result = match daemon_result(op::LUAU, None, parameters, false, Some(&args.bridge)) {
         Err(error) if text => {
             let error = format!("{error:#}");
-            crate::app::output::write_stderr(format_args!("error: {error}"));
+            let shown = shown_luau_text(&error, &[], save_luau_overflow);
+            crate::app::output::write_stderr(format_args!("error: {shown}"));
             // A child a script removed, or one not replicated, is still saved.
             if let Some(holds) = crate::bytecode::saved_children_line(&error) {
                 crate::app::output::write_stderr(format_args!("{holds}"));
@@ -272,10 +274,10 @@ fn luau_body(result: &Value) -> String {
     lines.join("\n")
 }
 
-/// The closing lines of a plain run: whatever else the result carries for
-/// the reader to act on (`syncReview`, `listeners`) as one `note:` line, and
-/// the daemon's advice on spending fewer tokens as a `hint:` line. They are
-/// printed after a cut, so a long result does not lose them.
+/// The closing lines of a plain run: its `note`, whatever else the result
+/// carries for the reader to act on (`syncReview`, `listeners`) as one more
+/// `note:` line, and the daemon's advice on spending fewer tokens as a `hint:`
+/// line. They are printed after a cut, so a long result does not lose them.
 fn luau_trailer(result: &Value) -> Vec<String> {
     let notes = result
         .as_object()
@@ -289,6 +291,7 @@ fn luau_trailer(result: &Value) -> Vec<String> {
                     | "results"
                     | "output"
                     | "timeoutSeconds"
+                    | "note"
                     | "hint"
                     | "nativeProfile"
                     | "watchdog"
@@ -297,10 +300,13 @@ fn luau_trailer(result: &Value) -> Vec<String> {
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect::<Map<String, Value>>();
     let mut lines = Vec::new();
+    if let Some(note) = result["note"].as_str() {
+        lines.push(format!("note: {note}"));
+    }
     if !notes.is_empty() {
         lines.push(format!("note: {}", Value::Object(notes)));
     }
-    if let Some(hint) = result.get("hint").and_then(Value::as_str) {
+    if let Some(hint) = result["hint"].as_str() {
         lines.push(format!("hint: {hint}"));
     }
     lines
@@ -344,21 +350,32 @@ fn collected_text(result: &Value) -> String {
 /// tokens each.
 const LUAU_TEXT_LIMIT: usize = 12_000;
 
-/// The text cut at the limit, on a line end when one is near, and how many
-/// characters it holds in all; None for text within the limit.
-fn cut_luau_text(text: &str) -> Option<(&str, usize)> {
-    let (limit, _) = text.char_indices().nth(LUAU_TEXT_LIMIT)?;
-    let shown = &text[..limit];
-    let shown = match shown.rfind('\n') {
-        Some(line_end) if line_end >= limit - limit / 4 => &shown[..line_end],
-        _ => shown,
+/// The start and the end of a text past the limit, two thirds and one third of
+/// what is shown, cut on line ends when they are near; None for text within
+/// the limit.
+fn cut_luau_text(text: &str) -> Option<(&str, &str)> {
+    let total = text.chars().count();
+    if total <= LUAU_TEXT_LIMIT {
+        return None;
+    }
+    let byte_at = |at: usize| text.char_indices().nth(at).map_or(0, |(byte, _)| byte);
+    let end = LUAU_TEXT_LIMIT / 3;
+    let first = &text[..byte_at(LUAU_TEXT_LIMIT - end)];
+    let last = &text[byte_at(total - end)..];
+    let first = match first.rfind('\n') {
+        Some(line_end) if line_end >= first.len() - first.len() / 4 => &first[..line_end],
+        _ => first,
     };
-    Some((shown, text.chars().count()))
+    let last = match last.find('\n') {
+        Some(line_end) if line_end <= last.len() / 4 => &last[line_end + 1..],
+        _ => last,
+    };
+    Some((first, last))
 }
 
-/// What a run's text prints as: the body, cut past the limit with a line
-/// that says how much was left out and where `saved` put all of it, then the
-/// closing lines.
+/// What a run's text prints as: the body, its middle left out past the limit
+/// for a line that says how much that is and where `saved` put all of it,
+/// then the closing lines.
 fn shown_luau_text(
     body: &str,
     trailer: &[String],
@@ -366,20 +383,23 @@ fn shown_luau_text(
 ) -> String {
     let mut lines = match cut_luau_text(body) {
         None => vec![body.to_string()],
-        Some((shown, total)) => {
+        Some((first, last)) => {
+            let from = first.chars().count();
+            let left = body[first.len()..body.len() - last.len()].trim_matches('\n');
             let rest = match saved(body) {
                 Some(file) => format!(
-                    "all of it is in {file}. Read with `rbx l --read-output \"{file}\" --offset {}`",
-                    shown.chars().count()
+                    "all of it is in {file}. Read with `rbx l --read-output \"{file}\" --offset {from}`"
                 ),
                 None => "return less, or write all of it with --out FILE".to_string(),
             };
             vec![
-                shown.to_string(),
+                first.to_string(),
                 format!(
-                    "... (cut: {} of {total} characters shown; {rest})",
-                    shown.chars().count()
+                    "... ({} lines, {} characters left out here; {rest})",
+                    left.lines().count(),
+                    left.chars().count()
                 ),
+                last.to_string(),
             ]
         }
     };
@@ -469,30 +489,6 @@ pub(crate) fn validate_luau_syntax(code: &str) -> Result<()> {
     Ok(())
 }
 
-#[derive(Default)]
-struct LuauLoopCheckpoints {
-    offsets: Vec<usize>,
-}
-
-impl Visitor for LuauLoopCheckpoints {
-    fn visit_generic_for(&mut self, node: &ast::GenericFor) {
-        self.offsets
-            .push(node.do_token().token().end_position().bytes());
-    }
-    fn visit_numeric_for(&mut self, node: &ast::NumericFor) {
-        self.offsets
-            .push(node.do_token().token().end_position().bytes());
-    }
-    fn visit_repeat(&mut self, node: &ast::Repeat) {
-        self.offsets
-            .push(node.repeat_token().token().end_position().bytes());
-    }
-    fn visit_while(&mut self, node: &ast::While) {
-        self.offsets
-            .push(node.do_token().token().end_position().bytes());
-    }
-}
-
 /// Parses code the Luau compiler has accepted. Luau takes a type suffix after
 /// a parenthesized return list that ends in a variadic, as in
 /// `(boolean, ...any)?`, and full_moon does not. Code it refuses is parsed
@@ -531,71 +527,6 @@ fn without_optional_marks_after_parentheses(code: &str) -> Option<String> {
     String::from_utf8(blanked).ok().filter(|text| text != code)
 }
 
-fn instrument_luau(code: &str) -> Result<String> {
-    let parsed = parse_compiled_luau(code);
-    if let Some(error) = parsed.errors().first() {
-        let (start, _) = error.range();
-        bail!(
-            "Invalid Luau syntax at {}:{}: {}",
-            start.line(),
-            start.character(),
-            error.error_message()
-        );
-    }
-    let parsed = parsed.into_ast();
-    let mut checkpoints = LuauLoopCheckpoints::default();
-    checkpoints.visit_ast(&parsed);
-    if checkpoints.offsets.is_empty() {
-        return Ok(code.to_string());
-    }
-    let mut name = "__reniumCooperate".to_string();
-    while code.contains(&name) {
-        name.push('_');
-    }
-    let count = format!("{name}Count");
-    let started = format!("{name}Started");
-    let preamble = format!(
-        "local {count}=64;local {started}=os.clock();local function {name}(){count}-=1;if {count}>0 then return end;{count}=64;local now=os.clock();if now-{started}>=0.004166666666666667 and coroutine.isyieldable() then task.wait();{started}=os.clock() end end;"
-    );
-    // Keep comments, directives and the user's formatting intact.
-    // Collect byte offsets instead of repeatedly cloning each nested loop AST.
-    let first = parsed
-        .tokens()
-        .next()
-        .context("Missing Luau statement")?
-        .token()
-        .start_position()
-        .bytes();
-    let mut output = String::with_capacity(
-        code.len() + preamble.len() + checkpoints.offsets.len() * (name.len() + 4),
-    );
-    output.push_str(&code[..first]);
-    output.push_str(&preamble);
-    let mut previous = first;
-    checkpoints.offsets.sort_unstable();
-    for offset in checkpoints.offsets {
-        output.push_str(&code[previous..offset]);
-        output.push(' ');
-        output.push_str(&name);
-        output.push_str("();");
-        previous = offset;
-    }
-    output.push_str(&code[previous..]);
-    validate_luau_syntax(&output)?;
-    Ok(output)
-}
-
-pub(crate) fn cooperative_luau(code: &str) -> Result<String> {
-    validate_luau_syntax(code)?;
-    if !["for", "while", "repeat"]
-        .iter()
-        .any(|word| code.contains(word))
-    {
-        return Ok(code.to_string());
-    }
-    on_luau_parser_stack(|| instrument_luau(code))?
-}
-
 /// Runs `work` on one joined worker with its own 64 MiB stack. full_moon's
 /// recursive parser can exhaust an ordinary daemon request thread even with a
 /// few nested loops in a debug build, so parsing, traversal and AST
@@ -613,7 +544,7 @@ pub(crate) fn on_luau_parser_stack<T: Send>(work: impl FnOnce() -> T + Send) -> 
 }
 
 fn luau_request(code: &str, chunk_name: &str, target: BridgeTarget, timeout: f64) -> Result<Value> {
-    let code = cooperative_luau(code)?;
+    validate_luau_syntax(code)?;
     Ok(json!({
         "code": code,
         "chunkName": chunk_name,
@@ -632,7 +563,7 @@ fn call_execute_luau(
     response_padding: f64,
 ) -> Result<Value> {
     let mut request = luau_request(code, chunk_name, target, timeout)?;
-    play_names::add_play_names(&mut request, target, bridge);
+    play_names::add_play_names(&mut request, bridge);
     bridge.call_for_selector_with_timeout(
         "executeLuau",
         request,
@@ -682,7 +613,7 @@ fn ensure_luau_ok_in_context(
         let label = luau_context_label(result, player);
         match error.downcast::<crate::app::output::LuauRunFailure>() {
             Ok(run) => run
-                .with_event_wait_hint(code)
+                .with_event_wait_hint()
                 .with_hint(code.and_then(|code| crate::app::output::luau_code_hint(code, result)))
                 .in_context(&label)
                 .into(),
@@ -719,17 +650,15 @@ fn user_luau_request(
 /// What a Play run says when its Studio's plugin predates kept runners.
 const LISTENERS_ENDED: &str = "ended with the chunk: this Studio runs an older Renium plugin; restart Studio to load the installed one";
 
-/// Drops what the plugin says about a kept runner (`background`, its
-/// `executionId`): the caller has nothing to do with either, and a text
-/// result would print them as a note on every Play run. A Play runner that
-/// was asked to stay and did not says so as `listeners`, since whatever the
-/// chunk connected is gone.
+/// Drops what the plugin says about a kept runner (`background`): the caller
+/// has nothing to do with it, and a text result would print it as a note on
+/// every Play run. A Play runner that was asked to stay and did not says so as
+/// `listeners`, since whatever the chunk connected is gone.
 fn strip_kept_runner_fields(result: &mut Value) {
     let Some(map) = result.as_object_mut() else {
         return;
     };
     let kept = map.remove("background") == Some(Value::Bool(true));
-    map.remove("executionId");
     let ran_in_play =
         map.get("runner") == Some(&Value::Bool(true)) && map.get("ok") == Some(&Value::Bool(true));
     if ran_in_play && !kept {
@@ -862,118 +791,19 @@ fn is_missing_detached_runner(result: &Value) -> bool {
             .is_some_and(|error| error.contains("No detached runner named "))
 }
 
-fn locate_luau_error(result: &mut Value, file: &Path, written: &str) {
+/// Shows the line of a file an error is on under the error that names it.
+fn quote_own_line(result: &mut Value, written: &str) {
     let Some(error) = result["error"].as_str() else {
         return;
     };
-    let Some(line) = error.lines().find_map(|line| {
-        if !line.contains("Renium") {
-            return None;
-        }
-        line.split(':')
-            .skip(1)
-            .find_map(|n| n.trim().parse::<usize>().ok())
-    }) else {
-        return;
-    };
-    let offset = result["runnerOffset"].as_u64().unwrap_or_default() as usize;
-    if result["runner"] == true && offset == 0 {
-        return;
+    let end = error.find('\n').unwrap_or(error.len());
+    let (first, rest) = error.split_at(end);
+    let source = own_lines::first_own_line(first)
+        .and_then(|line| Some((line, written.lines().nth(line.checked_sub(1)?)?)));
+    if let Some((line, source)) = source {
+        let source = source.trim().chars().take(200).collect::<String>();
+        result["error"] = json!(format!("{first}\n  {line} | {source}{rest}"));
     }
-    let Some(number) = line.checked_sub(offset).filter(|n| *n > 0) else {
-        return;
-    };
-    if let Some(source) = written.lines().nth(number - 1) {
-        let excerpt = source.trim().chars().take(200).collect::<String>();
-        result["error"] = json!(format!("{}:{number} | {excerpt}\n{error}", file.display()));
-    }
-}
-
-/// Names the lines of the caller's chunk in the errors of its run as `line N`,
-/// each once, in place of those of the script Renium wrapped it in.
-fn name_own_lines(result: &mut Value) {
-    let Some(offset) = result["runnerOffset"].as_u64() else {
-        return;
-    };
-    if let Some(error) = result["error"].as_str() {
-        result["error"] = json!(own_lines(error, offset));
-    }
-    for entry in result["consoleErrors"].as_array_mut().into_iter().flatten() {
-        let text = match entry {
-            Value::Object(fields) => fields.get_mut("message"),
-            text => Some(text),
-        };
-        if let Some(text) = text
-            && let Some(message) = text.as_str()
-        {
-            *text = json!(own_lines(message, offset));
-        }
-    }
-}
-
-fn own_lines(text: &str, offset: u64) -> String {
-    static PLACE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(
-            r"(?:[\w.]+\.)?__Renium(?:Client|Server)Runner_\d+:(\d+)(:)?( function \S+)?",
-        )
-        .expect("valid runner place pattern")
-    });
-    let mut lines = Vec::<String>::new();
-    for line in text.lines() {
-        let mut wrapper = false;
-        let named = PLACE.replace_all(line, |place: &regex::Captures| {
-            let number = place[1].parse::<u64>().unwrap_or_default();
-            wrapper |= number <= offset;
-            let colon = place.get(2).map_or("", |colon| colon.as_str());
-            let function = place.get(3).map_or("", |function| function.as_str());
-            format!("line {}{colon}{function}", number.saturating_sub(offset))
-        });
-        let told = lines
-            .last()
-            .is_some_and(|last| last.starts_with(&format!("{named}:")));
-        if !(wrapper && !lines.is_empty() || told) {
-            lines.push(named.into_owned());
-        }
-    }
-    lines.join("\n")
-}
-
-#[test]
-fn an_error_names_the_lines_the_caller_wrote() {
-    for (raw, told) in [
-        (
-            "ServerScriptService.__ReniumServerRunner_12:45: here\nServerScriptService.__ReniumServerRunner_12:45\nServerScriptService.__ReniumServerRunner_12:42",
-            "line 3: here",
-        ),
-        (
-            "Players.Ann.PlayerScripts.__ReniumClientRunner_3:44: bad\nPlayers.Ann.PlayerScripts.__ReniumClientRunner_3:44 function buy\nPlayers.Ann.PlayerScripts.__ReniumClientRunner_3:47\nPlayers.Ann.PlayerScripts.__ReniumClientRunner_3:42",
-            "line 2: bad\nline 2 function buy\nline 5",
-        ),
-        (
-            "ServerScriptService.Shop:9: no pet\nServerScriptService.Shop:9 function buy\nServerScriptService.__ReniumServerRunner_1:43\nServerScriptService.__ReniumServerRunner_1:42",
-            "ServerScriptService.Shop:9: no pet\nServerScriptService.Shop:9 function buy\nline 1",
-        ),
-    ] {
-        let mut result = json!({ "runner": true, "runnerOffset": 42, "error": raw });
-        name_own_lines(&mut result);
-        assert_eq!(result["error"], told);
-    }
-}
-
-#[test]
-fn runner_source_lines_account_for_the_wrapper() {
-    let mut result = json!({"runner":true,"runnerOffset":39,"error":"Player.__ReniumClientRunner_7:41: bad value"});
-    locate_luau_error(
-        &mut result,
-        Path::new("probe.luau"),
-        "local a=1\nreturn a.foo",
-    );
-    assert!(
-        result["error"]
-            .as_str()
-            .unwrap()
-            .starts_with("probe.luau:2 | return a.foo")
-    );
 }
 
 pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) -> Result<Value> {
@@ -1033,7 +863,11 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
         .unwrap_or(DEFAULT_LUAU_TIMEOUT_SECONDS)
         .max(0.1);
     let mut request = user_luau_request(&code, target, timeout, &args.runner)?;
-    play_names::add_play_names(&mut request, target, bridge);
+    if !sent_whole {
+        let file = args.file.as_deref().and_then(Path::file_name);
+        request["file"] = json!(file.map(|name| name.to_string_lossy()));
+    }
+    play_names::add_play_names(&mut request, bridge);
     let kept = request.get("keepAliveSeconds").is_some();
     let mut result = bridge.call_for_selector_with_timeout(
         "executeLuau",
@@ -1050,11 +884,11 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
             "{error} before its {timeout} s: this Studio runs an older Renium plugin; restart Studio to load the installed one"
         ));
     }
-    if let Some(file) = args.file.as_deref() {
-        locate_luau_error(&mut result, file, &written);
+    play_names::Explainer::new(bridge, target, player).explain_run(&written, &mut result);
+    if !sent_whole {
+        quote_own_line(&mut result, &written);
     }
-    name_own_lines(&mut result);
-    play_names::Explainer::new(bridge, target, player).explain_run(&mut result);
+    own_lines::name_own_lines(&mut result);
     ensure_luau_ok_in_context(&result, player, Some(&code))?;
     if args.runner.detach.is_some() && result.get("detached").is_none() {
         bail!("The Studio plugin predates detached runners; run rbx setup and restart Studio");
@@ -1294,54 +1128,37 @@ pub(crate) fn package_action_command(
     print_json_output(&result, false)
 }
 
+/// Waits for the client `player` names while one may still join. Without a Play
+/// session, or when every client there is known and none is it, says so at once.
 fn wait_for_player_bridge(bridge: &BridgeServer, player: &str, wait_seconds: f64) -> Result<()> {
-    // Without a Play session nothing can join, and a client index above the
-    // number of clients the running session has can never match; say so now
-    // instead of after the whole wait.
-    let runtimes = bridge.list_bridge_clients();
-    let servers = runtimes
-        .iter()
-        .filter(|entry| entry["role"] == BRIDGE_ROLE_PLAY_SERVER)
-        .count();
-    let clients = runtimes
-        .iter()
-        .filter(|entry| entry["role"] == BRIDGE_ROLE_PLAY_CLIENT)
-        .count();
-    if servers == 0 && clients == 0 {
-        bail!(
-            "No Play session is running, so no client matches player selector '{player}'; `rbx play -s` starts one"
-        );
-    }
-    if let Ok(index) = player.parse::<usize>()
-        && clients > 0
-        && index > clients
-    {
-        bail!(
-            "Player selector '{player}' asks for client {index}, but the session has {clients}; ordinary Play has one client, `rbx play --add-players N` adds more"
-        );
-    }
-    if bridge.wait_for_ready_player(player, Duration::from_secs_f64(wait_seconds.max(1.0))) {
+    let joins =
+        |seconds: f64| bridge.wait_for_ready_player(player, Duration::from_secs_f64(seconds));
+    if joins(0.0) {
         return Ok(());
     }
-    let connected = bridge
-        .list_bridge_clients()
-        .iter()
-        .map(|entry| {
-            format!(
-                "{} {} pid {}",
-                entry["role"].as_str().unwrap_or("?"),
-                entry
-                    .get("playerName")
-                    .or_else(|| entry.get("placeName"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("?"),
-                entry["pid"]
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("; ");
+    let clients = bridge.play_clients();
+    if clients.is_empty()
+        && bridge
+            .play_runtime_for_selector(BridgeTarget::Server, None)
+            .is_none()
+    {
+        bail!("No Play session is running; `rbx play -s` starts one");
+    }
+    let is_number = BridgeServer::client_number(Some(player)).is_some();
+    let known =
+        !clients.is_empty() && (is_number || clients.iter().all(|(name, _)| !name.is_empty()));
+    if !known && joins(wait_seconds.max(1.0)) {
+        return Ok(());
+    }
+    let clients = bridge.play_clients();
+    let named = clients.iter().zip(1..);
+    let named = named.map(|((name, _), number)| format!("{name} (-p {number})"));
+    let has = match clients.is_empty() {
+        true => "no client yet".to_string(),
+        false => named.collect::<Vec<_>>().join(", "),
+    };
     bail!(
-        "No connected play client matches player selector '{player}'. Connected: {connected}; `rbx play --add-players 1` adds a client, `rbx play -s` starts a session"
+        "No client of this Play is {player}; it has {has}. `rbx play --add-players 1` adds one more"
     )
 }
 
@@ -1400,22 +1217,17 @@ impl PlayFixture {
                 result["editRuntimeId"].is_string(),
                 "Cannot identify this Play session. Check `rbx cs` before using a fixture"
             );
-            anyhow::ensure!(
-                result["playersReady"] != false,
-                "Players did not join. Inspect `rbx co --server --level error` before starting a fixture"
-            );
         }
         if !after && let Some(condition) = &self.ready {
-            let ready = daemon_control_request(
-                op::WAIT,
-                None,
-                json!({"condition":condition,"server":true,"timeout":args.until_timeout,"editRuntimeId":result["editRuntimeId"],"bridgePorts":args.bridge.ports}),
-                false,
+            let ready = play_wait(
+                json!({ "condition": condition, "server": true }),
+                result,
+                args,
             )?;
             if ready["ok"] != true {
                 bail!(
-                    "Fixture readiness failed: {}. Check `rbx co --server --level error`",
-                    ready["error"]
+                    "Fixture ready: {}",
+                    ready["error"].as_str().unwrap_or("it did not hold")
                 );
             }
         }
@@ -1458,11 +1270,7 @@ impl PlayFixture {
                 Err(error) => errors.push(format!("Fixture {name} failed: {error:#}")),
             }
         }
-        anyhow::ensure!(
-            errors.is_empty(),
-            "{}. Inspect `rbx co --server --level error` with the session open",
-            errors.join(". ")
-        );
+        anyhow::ensure!(errors.is_empty(), "{}", errors.join(". "));
         Ok(())
     }
 }
@@ -1471,18 +1279,19 @@ fn finish_fixture(fixture: Option<&PlayFixture>, args: &StartStopPlayArgs, resul
     if let Some(fixture) = fixture
         && let Err(error) = fixture.run(args, result, true)
     {
-        result["ok"] = json!(false);
-        result["teardownError"] = json!(format!("{error:#}"));
+        fail(result, &format!("{error:#}"));
     }
 }
 
-fn start_fixture(args: &StartStopPlayArgs, result: &mut Value, fixture: Option<&PlayFixture>) {
-    if let Some(fixture) = fixture
-        && let Err(error) = fixture.run(args, result, false)
-    {
-        result["ok"] = json!(false);
-        result["setupError"] = json!(format!("{error:#}"));
-    }
+/// Notes a part of a start that did not come out: `ok` is false and `error`
+/// has a line for each.
+fn fail(result: &mut Value, error: &str) {
+    let error = match result["error"].as_str() {
+        Some(earlier) => format!("{earlier}\n{error}"),
+        None => error.to_string(),
+    };
+    result["error"] = json!(error);
+    result["ok"] = json!(false);
 }
 
 pub(crate) fn check_play(args: &StartStopPlayArgs) -> Result<Option<PlayFixture>> {
@@ -1498,11 +1307,16 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
     let last = place
         .as_deref()
         .filter(|_| {
-            args.restart && !args.stop_after && !args.plain && !args.no_ready && args.mode.is_none()
+            args.restart && !args.start && !args.plain && !args.no_ready && args.mode.is_none()
         })
         .map(LastStart::read);
     let repeated = last.as_ref().and_then(|last| last.repeat_in(&mut args));
     let fixture = check_play(&args)?;
+    if args.push.is_some() {
+        let mut named = push_arguments(&args);
+        crate::editor::sync::name_script_paths(&mut named, &std::env::current_dir()?)?;
+        args.push = Some(named.paths.into_iter().map(absolute_from_cwd).collect());
+    }
     if args.kill_orphans {
         return kill_orphans_command(&args);
     }
@@ -1556,7 +1370,10 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
             "Play did not start: the running Renium daemon is older than this rbx and would use the real saves. Run rbx dm stop, then repeat this"
         );
     }
-    let pre_stop_errors = args.stop.then(|| play_errors_to_report(&args)).flatten();
+    let pre_stop_errors = args
+        .stop
+        .then(|| play_errors_to_report(&args, false))
+        .flatten();
     let push_summary;
     let mut torn_down = json!({});
     if args.stop {
@@ -1574,6 +1391,9 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
             parameters["saves"] = json!(args.saves.unwrap_or(SavesMode::Real));
         } else if stopped {
             parameters["sessionDevice"] = answer["sessionDevice"].clone();
+        } else if args.start && args.players.is_none() && args.mode.is_none() {
+            // With nothing to restart it is a start like any other.
+            parameters["mode"] = json!("play");
         } else if args.device.is_none()
             && let Some(last) = &last
         {
@@ -1621,52 +1441,78 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
     if let Some(repeated) = repeated {
         result["repeated"] = json!(repeated);
     }
-    let started = result["ok"] != false;
-    if let Some(place) = place.as_deref()
-        && started
+    if result["alreadyRunning"] == true {
+        // The scripts it runs are older than this push.
+        args.push = None;
+    } else if let Some(place) = place.as_deref()
+        && !args.stop_after
     {
-        if !args.stop_after && result["alreadyRunning"] != true {
-            let _ = LastStart::of(&args).save(place);
-        }
-        if !args.plain
-            && !args.no_ready
-            && !args.remember
-            && let Some(condition) = start_condition(place)
-        {
-            await_start_condition(&condition, &mut result, &args);
-        }
-    }
-    if let Some(target) = args.at.as_deref()
-        && started
-        && !wait_is_unmet(&result["startCondition"])
-    {
-        result["at"] = stand_player_at(target, &result, &args);
+        let _ = LastStart::of(&args).save(place);
     }
     check_play_start(args, result, fixture, stop_parameters, place.as_deref())
 }
 
-/// Waits for the project's start condition before anything of the start
-/// itself. One that held leaves nothing behind; one that did not is the
-/// start's failure and says where the condition comes from.
-fn await_start_condition(condition: &str, result: &mut Value, args: &StartStopPlayArgs) {
-    if matches!(result["mode"].as_str(), Some("run" | "server"))
-        && condition_client(condition).is_some()
+/// What kept a start from its checks, and for a wait that ended unmet when the
+/// checks read the game all the same.
+struct Unmet {
+    error: String,
+    read_at: Option<&'static str>,
+}
+
+impl From<anyhow::Error> for Unmet {
+    fn from(error: anyhow::Error) -> Self {
+        Self {
+            error: format!("{error:#}"),
+            read_at: None,
+        }
+    }
+}
+
+/// Runs what comes before the checks of a start: the project's start
+/// condition, `--at`, the setup and the waits, up to the first that does not
+/// come out.
+fn await_play(
+    args: &StartStopPlayArgs,
+    result: &mut Value,
+    fixture: Option<&PlayFixture>,
+    place: Option<&Path>,
+    has_client: bool,
+) -> std::result::Result<(), Unmet> {
+    if let Some(error) = result
+        .as_object_mut()
+        .and_then(|result| result.remove("readyError"))
     {
-        return;
+        return Err(anyhow!("{}", error.as_str().unwrap_or_default()).into());
     }
-    let mut wait = play_wait(
-        json!({ "condition": condition, "server": true }),
-        result,
-        args,
-    )
-    .unwrap_or_else(|error| json!({ "ok": false, "error": format!("{error:#}") }));
-    if wait["ok"] != true {
-        wait["note"] = json!(format!(
-            "this is the project's start condition, `{}`; --plain starts without it, and deleting {START_CONDITION_FILE} drops it",
-            one_line(condition)
-        ));
-        attach_play_wait(result, "startCondition", wait);
+    let without_client = matches!(result["mode"].as_str(), Some("run" | "server"));
+    if let Some(condition) = place
+        .filter(|_| !args.plain && !args.no_ready && !args.remember)
+        .and_then(start_condition)
+        .filter(|condition| !without_client || condition_client(condition).is_none())
+    {
+        let request = json!({ "condition": condition, "server": true });
+        let mut wait = play_wait(request, result, args).context(START_CONDITION_FILE)?;
+        // One that held leaves nothing behind.
+        if wait["ok"] != true {
+            wait["note"] = json!(format!(
+                "this is the project's start condition, `{}`; --plain starts without it, and deleting {START_CONDITION_FILE} drops it",
+                one_line(&condition)
+            ));
+            attach_play_wait(result, "startCondition", START_CONDITION_FILE, wait)?;
+        }
     }
+    if let Some(target) = args.at.as_deref() {
+        result["at"] =
+            stand_player_at(target, result, args).with_context(|| format!("--at {target}"))?;
+    }
+    if let Some(fixture) = fixture {
+        fixture.run(args, result, false)?;
+    }
+    await_play_conditions(result, args)?;
+    if let Some(text) = args.until_console.as_deref() {
+        await_console_text(text, result, place, has_client, args)?;
+    }
+    Ok(())
 }
 
 /// One wait of a play start, in the session it started.
@@ -1676,6 +1522,7 @@ fn play_wait(mut parameters: Value, result: &Value, args: &StartStopPlayArgs) ->
     parameters["editRuntimeId"] = result["editRuntimeId"].clone();
     parameters["bridgeWaitSeconds"] = json!(args.bridge.wait_seconds);
     parameters["bridgePorts"] = json!(args.bridge.ports);
+    parameters["pushed"] = json!(args.push.as_deref().unwrap_or_default());
     daemon_control_request(op::WAIT, None, parameters, false)
 }
 
@@ -1717,27 +1564,7 @@ fn check_play_start(
     stop_parameters: Value,
     place: Option<&Path>,
 ) -> Result<()> {
-    let started = result.get("ok").and_then(Value::as_bool) != Some(false);
     let waits_began = Instant::now();
-    let mut held = Ok(true);
-    if started && wait_is_unmet(&result["startCondition"]) {
-        held = Ok(false);
-    } else if started {
-        start_fixture(&args, &mut result, fixture.as_ref());
-        held = if result.get("setupError").is_some() {
-            Ok(false)
-        } else {
-            await_play_conditions(&mut result, &args)
-        };
-    }
-    if started
-        && !args.no_ready
-        && result["device"].is_object()
-        && !matches!(result["mode"].as_str(), Some("run" | "server"))
-    {
-        let device = device::running(&args, &result["device"]);
-        result["device"] = device;
-    }
     // Ordinary Play has one client; its console answers the client-side
     // half of the same check without a second session.
     let has_client = result
@@ -1745,100 +1572,62 @@ fn check_play_start(
         .and_then(Value::as_array)
         .is_some_and(|clients| !clients.is_empty())
         && args.mode.as_deref().is_none_or(|mode| mode == "play");
-    if let Some(text) = args.until_console.as_deref()
-        && started
-        && matches!(held, Ok(true))
+    let fixture = fixture.as_ref();
+    let unmet = await_play(&args, &mut result, fixture, place, has_client).err();
+    if let Some(unmet) = &unmet {
+        fail(&mut result, &unmet.error);
+    }
+    if !args.no_ready
+        && result["device"].is_object()
+        && !matches!(result["mode"].as_str(), Some("run" | "server"))
     {
-        result["untilConsole"] = await_console_text(text, has_client, &args);
+        let device = device::running(&args, &result["device"]);
+        result["device"] = device;
     }
-    let unmet = ["startCondition", "until", "clientUntil", "untilConsole"]
-        .into_iter()
-        .find(|wait| wait_is_unmet(&result[*wait]));
-    let readable = started && held.is_ok();
-    if readable && result.get("setupError").is_none() {
-        let limit = || result_run_seconds(args.until_timeout, waits_began.elapsed().as_secs_f64());
-        // With --until alone the server result was read in the wait's own
-        // runner, as the wait ended; a client condition after it moves the
-        // reading behind that one.
-        if (args.until.is_none() || args.client_until.is_some() || until_runs_on_client(&args))
-            && let Some(code) = args.result.as_deref()
-        {
-            result["result"] = evaluate_after_wait(code, "server", limit(), &args);
-        }
-        if has_client && args.screen.asks(args.client_result.is_some()) {
-            let mut request = args.screen.request(json!(1));
-            request["bridgeWaitSeconds"] = json!(args.bridge.wait_seconds);
-            request["bridgePorts"] = json!(args.bridge.ports);
-            let screen = daemon_control_request(op::UI, None, request, false);
-            add_screen(&mut result, screen, &args.screen);
-        }
-        if let Some(code) = args.client_result.as_deref() {
-            result["clientResult"] = evaluate_after_wait(code, "client", limit(), &args);
-        }
-        if let Some(shot_path) = &args.shot {
-            result["shot"] = capture_play_shot(shot_path.clone(), has_client, &args);
+    let read_at = unmet.as_ref().map(|unmet| unmet.read_at);
+    if read_at != Some(None) {
+        let left = result_run_seconds(args.until_timeout, waits_began.elapsed().as_secs_f64());
+        run_checks(&args, &mut result, has_client, left);
+        if let Some(read_at) = read_at.flatten().filter(|_| reads_after_waits(&args)) {
+            result["readAt"] = json!(read_at);
         }
     }
-    if readable {
-        read_consoles(&args, has_client, &mut result);
-    }
-    if let Some(wait) = unmet
-        && reads_after_waits(&args)
-    {
-        result["readAt"] = json!(unmet_read_at(&result[wait]));
-    }
-    if readable
-        && has_client
-        && !args.stop
-        && !args.no_ready
-        && (unmet.is_some() || !args.stop_after)
-    {
+    read_consoles(&args, has_client, &mut result);
+    if has_client && !args.stop && !args.no_ready && (unmet.is_some() || !args.stop_after) {
         describe_players(&mut result, &args);
     }
     if args.remember
         && let Some(place) = place
     {
-        result["remembered"] = remember_condition(place, &args, matches!(held, Ok(true)));
+        result["remembered"] = remember_condition(place, &args, unmet.is_none());
     }
-    if !matches!(held, Ok(true)) {
+    if result["ok"] == false {
         if result["alreadyRunning"] != true && result["fixtureStarted"] == true {
-            finish_fixture(fixture.as_ref(), &args, &mut result);
+            finish_fixture(fixture, &args, &mut result);
         }
-        if args.stop_on_failure && (fixture.is_none() || result["alreadyRunning"] != true) {
+        if args.stop_on_failure {
             stop_play_with_errors(&mut result, &args, stop_parameters);
         } else if args.stop_after {
-            // A wait that failed leaves the session up for a look at it, so
+            // A check that failed leaves the session up for a look at it, so
             // a requested stop is reported as not done.
             result["stopped"] = json!(false);
         }
-        print_play_result(result, &args)?;
-        return Err(held.err().unwrap_or_else(|| ReportedFailure.into()));
-    }
-    if started && args.stop_after {
-        finish_fixture(fixture.as_ref(), &args, &mut result);
-    } else if started
-        && fixture
-            .as_ref()
-            .is_some_and(|fixture| fixture.teardown.is_some() || fixture.verify.is_some())
+    } else if args.stop_after {
+        finish_fixture(fixture, &args, &mut result);
+        stop_play_with_errors(&mut result, &args, stop_parameters);
+    } else if fixture.is_some_and(|fixture| fixture.teardown.is_some() || fixture.verify.is_some())
     {
         result["fixture"]["pending"] = json!(true);
         result["fixture"]["teardown"] = json!(
             "pending: the setup stays while the session runs; `rbx play -x --fixture FILE` (or `--teardown LUAU`) runs teardown and verify, then stops"
         );
     }
-    let teardown_failed = result.get("teardownError").is_some();
-    if args.stop_after && started {
-        stop_play_with_errors(&mut result, &args, stop_parameters);
-    }
+    let failed = result["ok"] == false;
     print_play_result(result, &args)?;
-    if teardown_failed {
+    if failed {
         return Err(ReportedFailure.into());
     }
     Ok(())
-}
-
-fn wait_is_unmet(wait: &Value) -> bool {
-    (wait["ok"] == false && wait["conditionMet"] != true) || wait["matched"] == false
 }
 
 /// When the readings of an unmet wait were taken.
@@ -1850,9 +1639,42 @@ fn unmet_read_at(wait: &Value) -> &'static str {
     }
 }
 
+/// Runs the checks a start was given and adds what they read; each chunk may
+/// run for `seconds`.
+fn run_checks(args: &StartStopPlayArgs, result: &mut Value, has_client: bool, seconds: f64) {
+    // With --until alone the server result was read in the wait's own
+    // runner, as the wait ended; a client condition after it moves the
+    // reading behind that one.
+    if (args.until.is_none() || args.client_until.is_some() || until_runs_on_client(args))
+        && let Some(code) = args.result.as_deref()
+    {
+        evaluate_after_wait(code, "server", seconds, result, args);
+    }
+    if has_client && args.screen.asks(args.client_result.is_some()) {
+        let mut request = args.screen.request(json!(1));
+        request["bridgeWaitSeconds"] = json!(args.bridge.wait_seconds);
+        request["bridgePorts"] = json!(args.bridge.ports);
+        match daemon_control_request(op::UI, None, request, false) {
+            Err(error) if !args.screen.read.is_empty() => {
+                fail(result, &format!("--read: {error:#}"));
+            }
+            screen => add_screen(result, screen, &args.screen),
+        }
+    }
+    if let Some(code) = args.client_result.as_deref() {
+        evaluate_after_wait(code, "client", seconds, result, args);
+    }
+    if let Some(path) = &args.shot {
+        match capture_play_shot(path.clone(), has_client, args) {
+            Ok(shot) => result["shot"] = shot,
+            Err(error) => fail(result, &format!("--shot: {error:#}")),
+        }
+    }
+}
+
 /// Adds a line per player of where he stands and what he has (`ready`), and
-/// for the first one `screen`: the menu or cover between him and the game, or
-/// a hidden HUD.
+/// `screen`: the menu or cover between the first one and the game, or a hidden
+/// HUD. Another player's line says so when his differs.
 fn describe_players(result: &mut Value, args: &StartStopPlayArgs) {
     let players = result["clients"]
         .as_array()
@@ -1878,8 +1700,14 @@ fn describe_players(result: &mut Value, args: &StartStopPlayArgs) {
         let mut listing = listing.unwrap_or_else(
             |error| json!({ "player": format!("client {player} does not answer: {error:#}") }),
         );
-        if player == 1 && result["screen"].is_null() && listing["screen"].is_string() {
-            result["screen"] = listing["screen"].take();
+        let screen = listing["screen"].take();
+        if player == 1 && result["screen"].is_null() && screen.is_string() {
+            result["screen"] = screen;
+        } else if player > 1
+            && screen != result["screen"]
+            && let (Some(line), Some(screen)) = (listing["player"].as_str(), screen.as_str())
+        {
+            listing["player"] = json!(format!("{line}; {screen}"));
         }
         if listing["player"].is_string() {
             lines.push(listing["player"].take());
@@ -1890,18 +1718,22 @@ fn describe_players(result: &mut Value, args: &StartStopPlayArgs) {
     }
 }
 
-fn push_before_play(args: &StartStopPlayArgs) -> Result<Option<Value>> {
-    let Some(paths) = &args.push else {
-        return Ok(None);
-    };
-    let mut push_args = crate::cli::PushEditorChangesArgs::new(
+fn push_arguments(args: &StartStopPlayArgs) -> crate::cli::PushEditorChangesArgs {
+    let mut push = crate::cli::PushEditorChangesArgs::new(
         crate::cli::ProjectSourceArgs::current(),
         args.bridge.clone(),
     );
-    push_args.paths.clone_from(paths);
-    push_args.yes = paths.is_empty() || crate::app::output::global_yes();
-    push_args.verify_sources = true;
-    let push = crate::editor::sync::push_checked_result(push_args)?;
+    push.paths = args.push.clone().unwrap_or_default();
+    push.yes = push.paths.is_empty() || crate::app::output::global_yes();
+    push.verify_sources = true;
+    push
+}
+
+fn push_before_play(args: &StartStopPlayArgs) -> Result<Option<Value>> {
+    if args.push.is_none() {
+        return Ok(None);
+    }
+    let push = crate::editor::sync::push_checked_result(push_arguments(args))?;
     if let Some(refusal) = play_push_refusal(&push) {
         print_json_result(&refusal, false)?;
     }
@@ -1919,8 +1751,12 @@ fn play_push_refusal(push: &Value) -> Option<Value> {
     Some(json!({ "ok": false, "error": error, "push": push }))
 }
 
-fn capture_play_shot(path: Option<PathBuf>, has_client: bool, args: &StartStopPlayArgs) -> Value {
-    match daemon_control_request(
+fn capture_play_shot(
+    path: Option<PathBuf>,
+    has_client: bool,
+    args: &StartStopPlayArgs,
+) -> Result<Value> {
+    daemon_control_request(
         op::SHOT,
         None,
         json!({
@@ -1931,14 +1767,13 @@ fn capture_play_shot(path: Option<PathBuf>, has_client: bool, args: &StartStopPl
             "bridgePorts": args.bridge.ports,
         }),
         false,
-    ) {
-        Ok(shot) => shot,
-        Err(error) => json!({ "error": format!("{error:#}") }),
-    }
+    )
 }
 
-fn play_errors_to_report(args: &StartStopPlayArgs) -> Option<Value> {
-    let errors = collect_play_console_errors(args);
+/// The console errors of a session; a start that `failed` also tells which
+/// scripts wait for a child that may never come.
+fn play_errors_to_report(args: &StartStopPlayArgs, failed: bool) -> Option<Value> {
+    let errors = collect_play_console_errors(args, failed);
     (args.errors || console_errors_has_entries(&errors)).then_some(errors)
 }
 
@@ -1948,7 +1783,7 @@ fn stop_play_with_errors(result: &mut Value, args: &StartStopPlayArgs, mut stop_
         return;
     }
     stop_parameters["ownedLaunch"] = result["launchNonce"].clone();
-    if let Some(errors) = play_errors_to_report(args) {
+    if let Some(errors) = play_errors_to_report(args, result["ok"] == false) {
         result["consoleErrors"] = errors;
     }
     result["stopped"] = match daemon_control_request(op::PLAY_STOP, None, stop_parameters, false) {
@@ -1979,7 +1814,12 @@ fn console_errors_has_entries(errors: &Value) -> bool {
         .is_some_and(|clients| clients.iter().any(side_has))
 }
 
-fn collect_play_console_errors(args: &StartStopPlayArgs) -> Value {
+fn collect_play_console_errors(args: &StartStopPlayArgs, stalls: bool) -> Value {
+    let levels = if stalls {
+        json!(["error", console::STALLS])
+    } else {
+        json!("error")
+    };
     match daemon_control_request(
         op::CONSOLE,
         None,
@@ -1992,7 +1832,7 @@ fn collect_play_console_errors(args: &StartStopPlayArgs) -> Value {
             "server": false,
             "all": true,
             "markStep": !args.stop,
-            "level": "error",
+            "level": levels,
             "bridgeWaitSeconds": args.bridge.wait_seconds,
             "bridgePorts": args.bridge.ports,
         }),
@@ -2045,8 +1885,11 @@ fn until_runs_on_client(args: &StartStopPlayArgs) -> bool {
 /// Runs the `--until` wait on the server, or on the client its condition
 /// belongs to, then the `--client-until` wait on the first client, each for
 /// up to `-t` seconds, and records them on the start result as `until` and
-/// `clientUntil`. `Ok(false)` means a wait did not hold; its record says why.
-fn await_play_conditions(result: &mut Value, args: &StartStopPlayArgs) -> Result<bool> {
+/// `clientUntil`.
+fn await_play_conditions(
+    result: &mut Value,
+    args: &StartStopPlayArgs,
+) -> std::result::Result<(), Unmet> {
     if let Some(condition) = args.until.as_deref() {
         // Without a client there is no screen a path could be on.
         let condition = match result["mode"].as_str().or(args.mode.as_deref()) {
@@ -2057,63 +1900,47 @@ fn await_play_conditions(result: &mut Value, args: &StartStopPlayArgs) -> Result
             .result
             .as_deref()
             .filter(|_| args.client_until.is_none() && !until_runs_on_client(args));
-        let mut wait = play_wait(
-            json!({
-                "condition": condition,
-                "result": result_in_wait,
-                "server": true,
-            }),
-            result,
-            args,
-        )
-        .map_err(|error| result_chunk_timeout(error, result_in_wait.is_some()))?;
-        name_failed_result_chunk(&mut wait);
-        if !attach_play_wait(result, "until", wait) {
-            return Ok(false);
+        let request = json!({
+            "condition": condition,
+            "result": result_in_wait,
+            "server": true,
+        });
+        let mut wait = play_wait(request, result, args).map_err(|error| {
+            // The chunk runs in the wait's runner, whose time it used up.
+            let error = format!("{error:#}");
+            let in_chunk =
+                result_in_wait.is_some() && error.contains("Luau runner timed out after");
+            anyhow!(if in_chunk {
+                format!("--result: {}", failed_chunk(&error, false, result, args))
+            } else {
+                format!("--until: {error}")
+            })
+        })?;
+        if wait["conditionMet"] == true {
+            let error = wait["error"].as_str().unwrap_or_default();
+            let error = failed_chunk(error, false, result, args);
+            fail(result, &format!("--result: {error}"));
+            wait["ok"] = json!(true);
         }
+        attach_play_wait(result, "until", "--until", wait)?;
     }
     if let Some(condition) = args.client_until.as_deref() {
-        let wait = play_wait(
-            json!({
-                "condition": condition,
-                "client": true,
-                "player": 1,
-            }),
-            result,
-            args,
-        )?;
-        return Ok(attach_play_wait(result, "clientUntil", wait));
+        let request = json!({
+            "condition": condition,
+            "client": true,
+            "player": 1,
+        });
+        let wait = play_wait(request, result, args).context("--client-until")?;
+        attach_play_wait(result, "clientUntil", "--client-until", wait)?;
     }
-    Ok(true)
+    Ok(())
 }
 
-/// A wait whose condition was met and whose `--result` chunk then failed
-/// says what to do about the chunk: the session it ran in is still up.
-fn name_failed_result_chunk(wait: &mut Value) {
-    if wait.get("conditionMet") != Some(&Value::Bool(true)) {
-        return;
-    }
-    if let Some(error) = wait.get("error").and_then(Value::as_str) {
-        wait["error"] = json!(crate::app::output::failed_play_result_error(error, false));
-    }
-}
-
-/// A wait with a `--result` chunk runs that chunk in the wait's runner, so a
-/// runner that ran out of time there is the chunk's failure and gets the
-/// chunk's hint. Any other error passes through.
-fn result_chunk_timeout(error: anyhow::Error, has_result: bool) -> anyhow::Error {
-    let text = format!("{error:#}");
-    if !has_result || !text.contains("Luau runner timed out after") {
-        return error;
-    }
-    let message = crate::app::output::failed_play_result_error(&text, false);
-    match error.downcast::<crate::automation::DaemonFailure>() {
-        Ok(mut failure) => {
-            failure.message = message;
-            failure.into()
-        }
-        Err(_) => anyhow::anyhow!(message),
-    }
+/// The error of a failed `--result` or `--client-result` chunk, with how to
+/// run it again: in the session it ran in, unless the command ends that.
+fn failed_chunk(error: &str, client: bool, result: &Value, args: &StartStopPlayArgs) -> String {
+    let ends = args.stop_on_failure && result["alreadyRunning"] != true;
+    crate::app::output::failed_play_result_error(error, client, ends)
 }
 
 /// Seconds a `--result` or `--client-result` chunk may run: what the waits
@@ -2158,41 +1985,64 @@ fn play_console_entries(side: &str, limit: u64, args: &StartStopPlayArgs) -> Val
 /// Polls the server console, and the client's when the session has one,
 /// until a line contains `text` or `-t` seconds pass; the `untilConsole`
 /// record of the start result.
-fn await_console_text(text: &str, has_client: bool, args: &StartStopPlayArgs) -> Value {
+fn await_console_text(
+    text: &str,
+    result: &mut Value,
+    place: Option<&Path>,
+    has_client: bool,
+    args: &StartStopPlayArgs,
+) -> std::result::Result<(), Unmet> {
     let started = Instant::now();
-    let deadline = started + Duration::from_secs_f64(args.until_timeout);
-    let sides: &[&str] = if has_client {
-        &["server", "client"]
+    let sides = if has_client {
+        &["server", "client"][..]
     } else {
         &["server"]
     };
+    let pushed = args.push.iter().flatten().cloned();
+    let pushed = PushedScripts::new(place.unwrap_or(Path::new("")), pushed);
+    let mut watch = pushed::Watch::default();
     let matched = loop {
-        let found = sides.iter().find_map(|side| {
+        let mut found = None;
+        for (index, side) in sides.iter().enumerate() {
             let entries = play_console_entries(side, 200, args);
-            let entry = entries.as_array()?.iter().find(|entry| {
-                entry
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .is_some_and(|message| message.contains(text))
-            })?;
-            Some((*side, entry.clone()))
-        });
-        if found.is_some() || Instant::now() >= deadline {
+            let entries = entries.as_array().map_or(&[][..], Vec::as_slice);
+            watch.read(&pushed, index, entries);
+            let has_text = |entry: &&Value| {
+                entry["message"]
+                    .as_str()
+                    .is_some_and(|line| line.contains(text))
+            };
+            let entry = entries.iter().find(has_text);
+            found = found.or_else(|| Some((*side, entry?.clone())));
+        }
+        if found.is_some() || watch.ended() || started.elapsed().as_secs_f64() >= args.until_timeout
+        {
             break found;
         }
         thread::sleep(Duration::from_millis(100));
     };
     let seconds = (started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
-    match matched {
-        Some((side, entry)) => json!({
+    if let Some((side, entry)) = matched {
+        result["untilConsole"] = json!({
             "text": text,
             "matched": true,
             "side": side,
             "seconds": seconds,
             "entry": entry,
-        }),
-        None => json!({ "text": text, "matched": false, "timedOut": true, "seconds": seconds }),
+        });
+        return Ok(());
     }
+    let ended = watch.ended();
+    result["untilConsole"] =
+        json!({ "text": text, "matched": false, "timedOut": !ended, "seconds": seconds });
+    let mut error = format!("--until-console: no console line contained {text:?} in {seconds} s");
+    if let Some(said) = watch.said() {
+        error = format!("{error}; {said}");
+    }
+    Err(Unmet {
+        error,
+        read_at: Some(if ended { "error" } else { "timeout" }),
+    })
 }
 
 /// Prints a Play result. Text mode keeps the decision fields on one JSON line
@@ -2202,7 +2052,7 @@ fn print_play_result(mut result: Value, args: &StartStopPlayArgs) -> Result<()> 
         && result["stopped"] != true
         && result.get("console").is_none()
         && (result["launchNonce"].is_string() || result["alreadyRunning"] == true)
-        && let Some(errors) = play_errors_to_report(args)
+        && let Some(errors) = play_errors_to_report(args, result["ok"] == false)
     {
         result["consoleErrors"] = errors;
     }
@@ -2268,22 +2118,31 @@ pub(crate) fn returned_value(run: &Value) -> Value {
 }
 
 /// Evaluates `--result` or `--client-result` once the waits hold, on the
-/// server or on the first client, for up to `timeout` seconds; the value, or
-/// `{ "error" }` with what to do about the failed chunk.
-fn evaluate_after_wait(code: &str, side: &str, timeout: f64, args: &StartStopPlayArgs) -> Value {
-    let code = match wait_result_body(code) {
-        Ok(code) => code,
-        Err(error) => return json!({ "error": format!("{error:#}") }),
+/// server or on the first client, for up to `timeout` seconds, and adds the
+/// value to the start result.
+fn evaluate_after_wait(
+    code: &str,
+    side: &str,
+    timeout: f64,
+    result: &mut Value,
+    args: &StartStopPlayArgs,
+) {
+    let client = side == "client";
+    let (key, option) = if client {
+        ("clientResult", "--client-result")
+    } else {
+        ("result", "--result")
     };
-    let parameters = result_chunk_parameters(&code, side, timeout, args);
-    match daemon_control_request(op::LUAU, None, parameters, false) {
-        Ok(run) => returned_value(&run),
-        Err(error) => json!({
-            "error": crate::app::output::failed_play_result_error(
-                &format!("{error:#}"),
-                side == "client",
-            )
-        }),
+    let run = wait_result_body(code).and_then(|code| {
+        let parameters = result_chunk_parameters(&code, side, timeout, args);
+        daemon_control_request(op::LUAU, None, parameters, false)
+    });
+    match run {
+        Ok(run) => result[key] = returned_value(&run),
+        Err(error) => {
+            let error = failed_chunk(&format!("{error:#}"), client, result, args);
+            fail(result, &format!("{option}: {error}"));
+        }
     }
 }
 
@@ -2310,78 +2169,74 @@ fn result_chunk_parameters(
     parameters
 }
 
-/// Runs `--at` on the play server: the first player's character is stood on
-/// the target once it exists, and the outcome (`moved`, `player`, `position`
-/// or `error`) is the `at` field of the start result.
-fn stand_player_at(target: &str, result: &Value, args: &StartStopPlayArgs) -> Value {
-    let code = stand_player_code(target);
-    let run = daemon_control_request(
-        op::LUAU,
-        None,
-        json!({
-            "code": code,
-            "server": true,
-            "timeout": 45.0,
-            "editRuntimeId": result.get("editRuntimeId"),
-            "bridgeWaitSeconds": args.bridge.wait_seconds,
-            "bridgePorts": args.bridge.ports,
-        }),
-        false,
-    );
-    match run {
-        Ok(run) if run.get("ok") == Some(&Value::Bool(true)) => run
-            .get("results")
-            .and_then(Value::as_array)
-            .and_then(|results| results.first())
-            .cloned()
-            .unwrap_or_else(|| json!({ "moved": false, "error": "the move returned nothing" })),
-        Ok(run) => json!({
-            "moved": false,
-            "error": run.get("error").cloned().unwrap_or_else(|| json!("the move failed"))
-        }),
-        Err(error) => json!({ "moved": false, "error": format!("{error:#}") }),
+/// Runs `--at` on the play server, once the first player's character exists;
+/// what `stand` tells of the place he got is the `at` field of the start result.
+fn stand_player_at(target: &str, result: &Value, args: &StartStopPlayArgs) -> Result<Value> {
+    let mut parameters = result_chunk_parameters(&stand_player_code(target)?, "server", 60.0, args);
+    parameters["editRuntimeId"] = result["editRuntimeId"].clone();
+    let run = daemon_control_request(op::LUAU, None, parameters, false)?;
+    let placed = returned_value(&run);
+    match placed
+        .as_str()
+        .and_then(|text| text.strip_prefix("error: "))
+    {
+        Some(error) => bail!("{error}"),
+        None => Ok(placed),
     }
 }
 
-/// Server Luau for `--at`: waits up to 30 s for the first player's character
-/// and HumanoidRootPart, pivots the character so its feet rest on the target
-/// (the top face of a part or model, or the given position), zeroes its
-/// velocity and gives the physics 1.5 s to register the contact.
-fn stand_player_code(target: &str) -> String {
+/// Server Luau for `--at`. A path that is not there names the places that have
+/// its last name, in the words of a failed read, which the daemon goes on to
+/// explain. A player the game took elsewhere before he touched the target was
+/// not placed.
+fn stand_player_code(target: &str) -> Result<String> {
     let position = target
         .split(',')
         .map(|part| part.trim().parse::<f64>())
         .collect::<std::result::Result<Vec<_>, _>>()
         .ok()
         .filter(|parts| parts.len() == 3);
-    let goal = match position {
-        Some(parts) => format!("CFrame.new({}, {}, {})", parts[0], parts[1], parts[2]),
+    let spot = match position {
+        Some(at) => format!("local spot = Vector3.new({}, {}, {})", at[0], at[1], at[2]),
         None => {
-            let mut segments = target
-                .split('.')
-                .map(str::trim)
-                .filter(|segment| !segment.is_empty())
-                .map(str::to_string)
-                .collect::<Vec<_>>();
-            if segments
-                .first()
-                .is_some_and(|first| first.eq_ignore_ascii_case("game"))
-            {
-                segments.remove(0);
-            }
-            if segments.first().is_some_and(|first| first == "workspace") {
-                segments[0] = "Workspace".to_string();
+            let mut segments = crate::bytecode::parse_path_segments(target)?;
+            if let Some(first) = segments.first_mut().filter(|first| *first == "workspace") {
+                *first = "Workspace".to_string();
             }
             format!(
-                "(function() local inst = game for _, name in {} do inst = inst:FindFirstChild(name) if not inst then error('no instance {}') end end local size = if inst:IsA('BasePart') then inst.Size elseif inst:IsA('Model') then inst:GetExtentsSize() else Vector3.zero return inst:GetPivot() * CFrame.new(0, size.Y / 2, 0) end)()",
+                "local names = {}
+local spot = if game:FindFirstChild(names[1]) then game else workspace
+for _, name in names do
+    local child = spot:FindFirstChild(name)
+    if child == nil then
+        local last, alike = string.lower(names[#names]), {{}}
+        for _, item in workspace:GetDescendants() do
+            if #alike < 5 and item:IsA('PVInstance') and string.find(string.lower(item.Name), last, 1, true) then
+                table.insert(alike, item:GetFullName())
+            end
+        end
+        local found = if #alike > 0 then `; there is {{table.concat(alike, ', ')}}` else ''
+        return `error: {{name}} is not a valid member of {{spot.ClassName}} \"{{spot:GetFullName()}}\"{{found}}`
+    end
+    spot = child
+end",
                 crate::bytecode::edit::luau_string_list(&segments),
-                target.replace(['\\', '\''], ""),
             )
         }
     };
-    format!(
-        "local deadline = os.clock() + 30 local player, character, root repeat task.wait(0.1) player = game.Players:GetPlayers()[1] character = player and player.Character root = character and character:FindFirstChild('HumanoidRootPart') until root or os.clock() > deadline if not root then return {{ moved = false, error = 'no player character within 30 s' }} end local goal = {goal} character:PivotTo(goal * CFrame.new(0, 3, 0)) root.AssemblyLinearVelocity = Vector3.zero task.wait(1.5) return {{ moved = true, player = player.Name, position = {{ root.Position.X, root.Position.Y, root.Position.Z }} }}"
-    )
+    Ok(format!(
+        "till(function() return me.Character and me.Character:FindFirstChild('HumanoidRootPart') end, 30)
+{spot}
+local stood, placed = pcall(stand, me, spot)
+if not stood then
+    return `error: {{placed}}`
+end
+local away = placed.died and `died {{placed.died}}` or placed.moved and `was moved {{placed.moved}}` or placed.gone
+if away and not placed.touched then
+    return `error: {{me.Name}} did not stay there: {{away}}`
+end
+return placed"
+    ))
 }
 
 /// Before a restart, gives Live Sync up to 30 s to apply the file edits it
@@ -2418,16 +2273,29 @@ fn settle_live_sync_before_restart(args: &StartStopPlayArgs) -> Option<Value> {
 
 /// Adds a wait's record to a Play start result under `key`, and what it read
 /// beside the launch fields: the typed `--result` observation, the `screen`
-/// note and where it ran. Returns whether the wait succeeded.
-fn attach_play_wait(result: &mut Value, key: &str, mut wait: Value) -> bool {
+/// note and where it ran. Why a wait ended unmet is the start's error, under
+/// the name of its `option`.
+fn attach_play_wait(
+    result: &mut Value,
+    key: &str,
+    option: &str,
+    mut wait: Value,
+) -> std::result::Result<(), Unmet> {
+    let mut take = |field: &str| wait.as_object_mut().and_then(|map| map.remove(field));
     for field in ["result", "screen", "ranOn"] {
-        if let Some(read) = wait.as_object_mut().and_then(|map| map.remove(field)) {
+        if let Some(read) = take(field) {
             result[field] = read;
         }
     }
-    let succeeded = wait.get("ok") == Some(&Value::Bool(true));
+    let error = take("error").unwrap_or_default();
+    let held = wait["ok"] == true;
+    let read_at = Some(unmet_read_at(&wait));
     result[key] = wait;
-    succeeded
+    if held {
+        return Ok(());
+    }
+    let error = format!("{option}: {}", error.as_str().unwrap_or("it did not hold"));
+    Err(Unmet { error, read_at })
 }
 
 /// Text mode answers a Play start with the decision fields: how many clients
@@ -2438,9 +2306,6 @@ fn compact_play_result(result: &mut Value, named_players: bool) {
     let Some(map) = result.as_object_mut() else {
         return;
     };
-    if map.get("ok") != Some(&Value::Bool(true)) {
-        return;
-    }
     if !crate::is_mcp_child() {
         map.remove("launchNonce");
     }
@@ -2515,20 +2380,18 @@ fn compact_play_result(result: &mut Value, named_players: bool) {
     ] {
         map.remove(key);
     }
-    // A start that found a session running answers with the Edit window's
-    // controller status; `alreadyRunning` and `startNote` say what it means.
-    if map.get("alreadyRunning") == Some(&Value::Bool(true)) {
-        for key in [
-            "starting",
-            "engineRunning",
-            "engineStarted",
-            "executing",
-            "runState",
-            "studioTest",
-            "lastResult",
-        ] {
-            map.remove(key);
-        }
+    // A start that found a session running, or a stop that found none, answers
+    // with the Edit window's controller status.
+    for key in [
+        "starting",
+        "engineRunning",
+        "engineStarted",
+        "executing",
+        "runState",
+        "studioTest",
+        "lastResult",
+    ] {
+        map.remove(key);
     }
     for (key, seconds_key) in [
         ("startCondition", "startConditionSeconds"),
@@ -2537,7 +2400,7 @@ fn compact_play_result(result: &mut Value, named_players: bool) {
     ] {
         compact_play_wait(map, key, seconds_key);
     }
-    for key in ["result", "clientResult"] {
+    for key in ["at", "result", "clientResult"] {
         if let Some(value) = map.get_mut(key) {
             *value = result_text::compact_value(value);
         }
@@ -3097,7 +2960,9 @@ fn validate_play_args(args: &StartStopPlayArgs) -> Result<()> {
         bail!("Use either --start or --stop, not both");
     }
     if args.players.is_some() && args.stop {
-        bail!("--players cannot be combined with --stop");
+        bail!(
+            "A stop ends the whole session: `rbx play -x`. `rbx play --leave -p N` takes out one client"
+        );
     }
     let mode = args.mode.as_deref().unwrap_or("play");
     if !matches!(mode, "play" | "run" | "server") {
@@ -3246,6 +3111,18 @@ fn runtime_ids(clients: &[Value]) -> HashSet<String> {
         .collect()
 }
 
+/// Whether a play runtime is part of the Edit window, as in ordinary Play; a
+/// session with several clients runs in windows of its own.
+fn in_edit_window(bridge: &BridgeServer, runtime_id: &str) -> bool {
+    bridge
+        .studio_pid_for_selector(BridgeTarget::Edit, None)
+        .is_ok_and(|edit| {
+            bridge
+                .studio_pid_for_runtime(BridgeTarget::Server, runtime_id)
+                .is_ok_and(|server| server == edit)
+        })
+}
+
 fn add_test_players_result(bridge: &BridgeServer, count: u32, wait: PollWait<'_>) -> Result<Value> {
     let server = bridge
         .runtime_pin_for_selector(BridgeTarget::Server, None)
@@ -3256,6 +3133,12 @@ fn add_test_players_result(bridge: &BridgeServer, count: u32, wait: PollWait<'_>
         })?
         .runtime_id;
     let edit = bridge.runtime_pin_for_selector(BridgeTarget::Edit, None)?;
+    if in_edit_window(bridge, &server) {
+        bail!(
+            "This session is ordinary Play, which has one player: `rbx play -r -p {0}` restarts it with {0}",
+            count + 1
+        );
+    }
     let mut watch = LaunchWatch::new(bridge, &edit.runtime_id);
     #[cfg(windows)]
     let _child_guard = watch.protect_children();
@@ -3337,6 +3220,13 @@ fn add_test_players_result(bridge: &BridgeServer, count: u32, wait: PollWait<'_>
 }
 
 fn leave_test_result(bridge: &BridgeServer, index: u32, wait_seconds: f64) -> Result<Value> {
+    if let Some(server) = bridge.play_runtime_for_selector(BridgeTarget::Server, None)
+        && in_edit_window(bridge, &server)
+    {
+        bail!(
+            "This session is ordinary Play, and its one player is the session: `rbx play -x` stops it"
+        );
+    }
     let selector = index.to_string();
     if !bridge.wait_for_ready_player(&selector, Duration::from_secs_f64(wait_seconds.max(1.0))) {
         bail!("No play client {index} is connected; rbx cs lists the clients of the running test");
@@ -4079,6 +3969,33 @@ fn already_running_result(mut status: Value) -> Value {
     status
 }
 
+/// Refuses a start with `-p N` while a session with other players runs.
+fn ensure_same_players(running: &Value, plan: PlayLaunchPlan) -> Result<()> {
+    let Some(players) = plan.players() else {
+        return Ok(());
+    };
+    let clients = running["clients"].as_array().into_iter().flatten();
+    let clients = clients
+        .filter(|client| client["role"] == BRIDGE_ROLE_PLAY_CLIENT)
+        .count() as u32;
+    let several = running["mode"] == "multi";
+    if several && clients == players {
+        return Ok(());
+    }
+    let more = if several && clients < players {
+        format!(
+            ", and `rbx play --add-players {}` adds to it",
+            players - clients
+        )
+    } else {
+        String::new()
+    };
+    bail!(
+        "A session with {clients} client{} is running: `rbx play -r -p {players}` restarts it with {players}{more}",
+        if clients == 1 { "" } else { "s" }
+    )
+}
+
 /// One start of `launch` in its Edit window, addressed by the launch's
 /// runtime id throughout.
 fn start_attempt(
@@ -4091,9 +4008,7 @@ fn start_attempt(
 ) -> Result<AttemptOutcome> {
     let waited = Instant::now();
     if let Some(mut running) = wait_for_studio_play_ready(bridge, &launch.edit_runtime_id, wait)? {
-        if plan.players().is_some() {
-            bail!("A Studio play session is already active in the selected window");
-        }
+        ensure_same_players(&running, plan)?;
         #[cfg(windows)]
         saves::ensure_running(bridge, &launch.edit_runtime_id, saves.mode)?;
         if let Some(device) = device {
@@ -4161,10 +4076,11 @@ fn start_attempt(
             if error_reports_previous_test_in_progress(&reason) {
                 let state = PlayState::read(bridge, &launch.edit_runtime_id)?;
                 if state.is_running() {
-                    if plan.players().is_some() || saves.mode != SavesMode::Real {
-                        bail!("A Studio play session is already active in the selected window");
-                    }
-                    return Ok(AttemptOutcome::AlreadyRunning(state.into_status(bridge)));
+                    let running = state.into_status(bridge);
+                    ensure_same_players(&running, plan)?;
+                    #[cfg(windows)]
+                    saves::ensure_running(bridge, &launch.edit_runtime_id, saves.mode)?;
+                    return Ok(AttemptOutcome::AlreadyRunning(running));
                 }
             }
             cancel_test_launch_best_effort(bridge, launch, wait);
@@ -4514,11 +4430,6 @@ fn restart_play_result(
     result["restarted"] = json!(restarted);
     if let Some(note) = note {
         result["restartNote"] = json!(note);
-    } else if let Some(players) = plan.players() {
-        result["restartNote"] = json!(format!(
-            "restarted the {players}-client session: {}",
-            multi_client_note(players)
-        ));
     }
     Ok(result)
 }
@@ -5406,6 +5317,15 @@ fn check_condition(condition: &str) -> Result<()> {
     wait_condition_body(condition).map(drop)
 }
 
+/// The condition of `rbx wait`. The server has no screen, so there one that
+/// could name a place on it is Luau.
+fn asked_condition(args: &WaitUntilArgs) -> String {
+    match args.server && screen_condition(&args.condition) {
+        true => format!("({})", args.condition),
+        false => args.condition.clone(),
+    }
+}
+
 /// The body of the probe function a wait runs each check: a single expression
 /// is returned from it, and a chunk (statements with their own `return`) runs
 /// as is.
@@ -5445,8 +5365,8 @@ fn returning_body(source: &str, label: &str) -> Result<String> {
 /// result body also whether that body ran cleanly plus its value or error, so
 /// the observation reaches the daemon through the runner's own serialization.
 /// An unmet one returns `false`, its value or error and whether the loaded
-/// game gave that same error for the whole slice; with `strict` the first
-/// error ends the slice.
+/// game (only a client tells when it is) gave that same error for the whole
+/// slice; with `strict` the first error ends the slice.
 fn wait_probe_code(
     body: &str,
     result_body: Option<&str>,
@@ -5454,17 +5374,19 @@ fn wait_probe_code(
     interval: f64,
     strict: bool,
 ) -> String {
+    let shown = play_names::shown_in_luau("value");
     let met = match result_body {
         Some(result_body) => format!(
-            "\t\t\treturn true, (type(value) == 'table' and game:GetService('HttpService'):JSONEncode(value) or tostring(value)), pcall(function()\n\
+            "\t\t\treturn true, {shown}, pcall(function()\n\
              {result_body}\n\
              \t\t\tend)"
         ),
-        None => "\t\t\treturn true, (type(value) == 'table' and game:GetService('HttpService'):JSONEncode(value) or tostring(value))".to_string(),
+        None => format!("\t\t\treturn true, {shown}"),
     };
     format!(
         "local deadline = os.clock() + {slice}\n\
          local lastError\n\
+         local function isLoaded() return game:GetService('RunService'):IsServer() or game:IsLoaded() end\n\
          \twhile true do\n\
          \t\tlocal returned, ok, value = false, false, 'the condition has not returned yet'\n\
          \t\tlocal check = task.spawn(function()\n\
@@ -5478,10 +5400,10 @@ fn wait_probe_code(
          {met}\n\
          \t\tend\n\
          \t\tif not returned then pcall(task.cancel, check) end\n\
-         \t\tvalue = tostring(value)\n\
+         \t\tvalue = {shown}\n\
          \t\tlocal failed = returned and not ok\n\
          \t\tif failed and {strict} then return false, value, true end\n\
-         \t\tlastError = failed and game:IsLoaded() and (lastError == nil or lastError == value) and value\n\
+         \t\tlastError = failed and isLoaded() and (lastError == nil or lastError == value) and value\n\
          \t\tif os.clock() >= deadline then return false, value, lastError ~= false end\n\
          \t\ttask.wait(math.min({interval}, deadline - os.clock()))\n\
          \tend",
@@ -5491,30 +5413,29 @@ fn wait_probe_code(
 /// The wait record for a met condition. With a result expression, a clean
 /// evaluation adds `result`; a failing one turns the record into a failure
 /// that still says the condition was met, so the caller does not wait again.
-fn met_condition_result(args: &WaitUntilArgs, outcome: &LuauTaskOutcome, elapsed: f64) -> Value {
+fn met_condition_result(
+    args: &WaitUntilArgs,
+    value: &Value,
+    observed: Option<Result<Value, String>>,
+    elapsed: f64,
+) -> Value {
     let mut record = json!({
         "ok": true,
         "action": "wait",
         "condition": args.condition,
-        "value": outcome.detail,
+        "value": value,
         "elapsedSeconds": elapsed,
     });
-    if args.result.is_none() {
-        return record;
-    }
-    let observed = returned_value(&json!({ "results": outcome.results.get(3..) }));
-    if outcome.results.get(2).and_then(Value::as_bool) == Some(true) {
-        record["result"] = observed;
-    } else {
-        record["ok"] = json!(false);
-        record["conditionMet"] = json!(true);
-        let error = match &observed {
-            Value::String(message) => message.clone(),
-            other => other.to_string(),
-        };
-        record["error"] = json!(format!(
-            "The condition was met, but the result expression failed: {error}"
-        ));
+    match observed {
+        None => {}
+        Some(Ok(result)) => record["result"] = result,
+        Some(Err(error)) => {
+            record["ok"] = json!(false);
+            record["conditionMet"] = json!(true);
+            record["error"] = json!(format!(
+                "The condition was met, but the result expression failed: {error}"
+            ));
+        }
     }
     record
 }
@@ -5579,7 +5500,8 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
         .transpose()?;
     let settles = target == BridgeTarget::Client && result_body.is_some() && !args.screen.no_settle;
     let in_probe = result_body.as_deref().filter(|_| !settles && !on_screen);
-    let mut explainer = play_names::Explainer::new(bridge, target, player);
+    let explains = || play_names::Explainer::new(bridge, target, player);
+    let mut explainer = explains();
     let timeout = args.timeout.max(0.1);
     let polled = args
         .slice
@@ -5593,31 +5515,63 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
         f64::INFINITY
     };
     let mut first = true;
+    let mut watch = pushed::Watch::default();
+    let slice_limit = if args.pushed.is_empty() {
+        WAIT_PROBE_SLICE_SECONDS
+    } else {
+        1.0
+    };
+    let mut near_module = None;
     let read_result = |body: &str| {
         let code = format!("return pcall(function()\n{body}\nend)");
         run_luau_task(bridge, target, player, &code, DEFAULT_LUAU_TIMEOUT_SECONDS)
     };
+    // What the result body returned, `true` and its values, or `false` and its
+    // error, with what a read that failed there could have meant.
+    let observed = |body: &str, unnamed: &[Value], returned: &[Value]| {
+        let mut explainer = explains();
+        explainer.unnamed = unnamed.to_vec();
+        let mut value = returned_value(&json!({ "results": returned.get(1..) }));
+        if returned.first() == Some(&json!(true)) {
+            explainer.explain_fields(body, &mut value);
+            return Ok(value);
+        }
+        let error = value
+            .as_str()
+            .map_or_else(|| value.to_string(), str::to_string);
+        let said = explainer.said(body, &error);
+        Err(said.map_or(error.clone(), |said| format!("{error}; {said}")))
+    };
     loop {
-        let slice = (polled - elapsed()).clamp(0.0, WAIT_PROBE_SLICE_SECONDS);
+        // What a script did before it ended gets one more check.
+        let ended = watch.ended();
+        let slice = if ended {
+            0.0
+        } else {
+            // What never comes shows in the first second.
+            let limit = if elapsed() < 1.0 { 1.0 } else { slice_limit };
+            (polled - elapsed()).clamp(0.0, limit)
+        };
         let mut seen = Value::Null;
         let mut outcome = if on_screen {
-            let slice = if elapsed() < 1.0 {
-                slice.min(1.0)
-            } else {
-                slice
-            };
             let request = json!({ "wait": args.condition, "seconds": slice, "first": first });
             seen = read_screen(bridge, player, request)?;
-            if std::mem::take(&mut first) && seen["unrooted"].is_object() {
-                match move_to_module(args, bridge, &seen["unrooted"], seen["module"] == true) {
-                    Some(run_with) => return Ok(json!({ "runWith": run_with })),
-                    None => continue,
+            if std::mem::take(&mut first)
+                && let Some(name) = seen["unrooted"]["name"].as_str()
+            {
+                let member = seen["unrooted"]["member"].as_str();
+                let place = play_names::find_modules(bridge, name, member).unwrap_or_default();
+                if let Some(run_with) = move_to_module(args, name, &place) {
+                    return Ok(json!({ "runWith": run_with }));
                 }
+                near_module = play_names::near_module(name, &place);
+                continue;
             }
             LuauTaskOutcome {
                 success: seen["met"] == true,
-                detail: seen["state"].clone(),
-                results: vec![seen["met"].clone(), seen["state"].clone()],
+                detail: seen["state"].take(),
+                results: Vec::new(),
+                unnamed: Vec::new(),
             }
         } else {
             let code = wait_probe_code(&body, in_probe, slice, interval, args.strict);
@@ -5627,16 +5581,18 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
         let waited = elapsed();
         if outcome.success {
             let screen = settles.then(|| read_screen(bridge, player, json!({ "settle": true })));
-            if in_probe.is_none()
-                && let Some(body) = &result_body
-            {
-                outcome.results.truncate(2);
-                outcome.results.extend(read_result(body)?.results);
-            }
-            let mut record = met_condition_result(args, &outcome, waited);
-            if let Some(result) = record.get_mut("result") {
-                explainer.explain_fields(result);
-            }
+            let observed = match result_body.as_deref() {
+                None => None,
+                Some(body) if in_probe.is_some() => {
+                    let returned = outcome.results.get(2..).unwrap_or_default();
+                    Some(observed(body, &outcome.unnamed, returned))
+                }
+                Some(body) => {
+                    let read = read_result(body)?;
+                    Some(observed(body, &read.unnamed, &read.results))
+                }
+            };
+            let mut record = met_condition_result(args, &outcome.detail, observed, waited);
             if let Some(screen) = screen {
                 add_screen(&mut record, screen, &args.screen);
             }
@@ -5645,6 +5601,7 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
             }
             return Ok(record);
         }
+        explainer.unnamed = std::mem::take(&mut outcome.unnamed);
         let detail = outcome.detail.as_str().unwrap_or_default();
         let failing = outcome.results.get(2) == Some(&Value::Bool(true));
         let timed_out = waited >= timeout;
@@ -5652,53 +5609,78 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
         let missing = seen["missing"]["parent"]
             .as_str()
             .zip(seen["missing"]["name"].as_str());
-        let explain = || match missing {
-            Some((parent, name)) => explain_missing(bridge, target, player, parent, name, waited)
-                .map_or((None, false), |(reason, lasting)| (Some(reason), lasting)),
-            None if on_screen => (None, false),
-            None => explain_error(bridge, target, player, &body, detail, waited),
+        let mut explain = || match missing {
+            Some((parent, name)) => {
+                let (reason, lasting) =
+                    explain_missing(bridge, target, player, parent, name, waited, false)
+                        .unwrap_or_default();
+                let reasons = [Some(reason), near_module.clone()];
+                let reasons = reasons
+                    .into_iter()
+                    .flatten()
+                    .filter(|said| !said.is_empty());
+                (reasons.collect::<Vec<_>>(), lasting)
+            }
+            None if on_screen => (Vec::new(), false),
+            None => match explainer.never_holds(&body) {
+                Some(said) => (vec![said], true),
+                None => explain_error(&mut explainer, bridge, &body, detail, waited),
+            },
         };
-        if !(timed_out || args.strict && failing) {
-            if (failing || missing.is_some()) && !args.tolerant && waited >= next_look {
+        if !(timed_out || ended || args.strict && failing) {
+            let may_last = failing || missing.is_some() || next_look == 0.0 && !on_screen;
+            if may_last && !args.tolerant && waited >= next_look {
                 next_look = waited * 2.0;
                 let (reason, lasts) = explain();
                 lasting = lasts.then_some(reason);
             }
             if lasting.is_none() {
                 if waited < polled {
+                    watch.look(&args.pushed, bridge, waited);
                     continue;
                 }
                 return Ok(json!({ "polling": true }));
             }
         }
-        let result = result_body.as_deref().map(|body| match read_result(body) {
-            Ok(read) if read.success => {
-                let mut value = returned_value(&json!({ "results": read.results.get(1..) }));
-                explainer.explain_fields(&mut value);
-                value
-            }
-            Ok(read) => json!({ "error": read.detail }),
-            Err(error) => json!({ "error": format!("{error:#}") }),
+        let result = result_body.as_deref().map(|body| {
+            let read = read_result(body).map_err(|error| format!("{error:#}"));
+            read.and_then(|read| observed(body, &read.unnamed, &read.results))
+                .unwrap_or_else(|error| json!({ "error": error }))
         });
         let look = if on_screen {
             wait_parts::Stopped::default()
         } else {
             look_at_condition(bridge, target, player, &body)
         };
-        let reason = lasting.unwrap_or_else(|| explain().0).or_else(|| {
-            let (parent, name) = look.missing.as_ref()?;
-            Some(explain_missing(bridge, target, player, parent, name, waited)?.0)
-        });
-        let mut why = look
-            .said
-            .filter(|_| !failing)
+        let mut reasons = lasting.unwrap_or_else(|| explain().0);
+        if reasons.is_empty()
+            && let Some((parent, name)) = &look.missing
+        {
+            let missing = explain_missing(bridge, target, player, parent, name, waited, false);
+            reasons.extend(missing.map(|(reason, _)| reason));
+        }
+        let mut why = watch
+            .said()
             .into_iter()
-            .chain(reason)
+            .chain(look.said.filter(|_| !failing))
+            .chain(reasons)
             .collect::<Vec<_>>();
         let screen = (target == BridgeTarget::Client)
             .then(|| look_at_screen(bridge, player, look.element.as_deref(), &mut why))
             .flatten();
-        let mut record = if timed_out && on_screen {
+        let mut record = if ended {
+            json!({
+                "ok": false,
+                "action": "wait",
+                "condition": args.condition,
+                "value": outcome.detail,
+                "elapsedSeconds": waited,
+                "error": format!(
+                    "Stopped waiting after {waited:.1} s (last value: {detail}): a pushed script cannot go on: {}",
+                    why[0]
+                ),
+            })
+        } else if timed_out && on_screen {
             why.insert(0, format!("Timed out after {timeout}s: {detail}"));
             json!({
                 "ok": false,
@@ -5711,7 +5693,13 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
         } else if timed_out {
             wait_timed_out_result(&args.condition, timeout, &outcome.detail, waited, &why)
         } else {
-            why.insert(0, format!("Wait expression failed: {detail}"));
+            why.insert(
+                0,
+                match failing || on_screen {
+                    true => format!("Wait expression failed: {detail}"),
+                    false => "This condition cannot come true".to_string(),
+                },
+            );
             why.push(if args.strict {
                 "Check it with `rbx l`".to_string()
             } else {
@@ -5734,30 +5722,30 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
     }
 }
 
-/// `Round.over` is a path and Luau alike. When nothing on the screen has the
-/// name `asked` but a module does, the request has to run again as Luau where
-/// that module is: on the server, unless the caller chose a client that has it
-/// too. Answers what changes in its parameters.
-fn move_to_module(
-    args: &WaitUntilArgs,
-    bridge: &BridgeServer,
-    asked: &Value,
-    on_client: bool,
-) -> Option<Value> {
+/// `Round.over` is a path and Luau alike. When nothing on the screen has its
+/// first `name` but a module of the `place` does, the request has to run again
+/// as Luau where that module is: on the server, unless the caller chose a
+/// client that has it too. Answers what changes in its parameters.
+fn move_to_module(args: &WaitUntilArgs, name: &str, place: &Value) -> Option<Value> {
+    let path = place["paths"][0].as_str()?;
+    if place["gui"] == true || place["spelled"] != true && place["anywhere"] != false {
+        return None;
+    }
     let condition = format!("({})", args.condition);
     validate_luau_syntax(&format!("return {condition}")).ok()?;
-    let on_server = (args.client_chosen || !on_client)
-        && ask_play_server(bridge, "namesModule", asked.clone())
-            .is_some_and(|answer| answer["found"] == true);
+    let on_server = match play_names::module_side(path) {
+        Some(side) => side == BridgeTarget::Server,
+        None => args.client_chosen,
+    };
     if !on_server {
-        return on_client.then(|| json!({ "condition": condition }));
+        return Some(json!({ "condition": condition }));
     }
     Some(json!({
         "condition": condition,
         "server": true,
         "client": false,
         "player": null,
-        "ranOn": format!("server: {} is a ModuleScript there", asked["name"].as_str()?),
+        "ranOn": format!("server: {name} is a ModuleScript there"),
     }))
 }
 
@@ -5890,55 +5878,33 @@ fn look_at_screen(
 /// What an error of a condition comes from, and whether it lasts whatever the
 /// game does.
 fn explain_error(
+    explainer: &mut play_names::Explainer,
     bridge: &BridgeServer,
-    target: BridgeTarget,
-    player: Option<&str>,
     body: &str,
     error: &str,
     waited: f64,
-) -> (Option<String>, bool) {
-    let checks = wait_parts::undeclared_names(body, error)
-        .iter()
-        .map(|name| format!("{name} == nil and '{name}' or "))
-        .collect::<String>();
-    if !checks.is_empty() {
-        let code = format!("return true, {checks}false");
-        let limit = WAIT_LOOK_LIMIT.as_secs_f64();
-        if let Ok(found) = run_luau_task(bridge, target, player, &code, limit)
-            && let Some(name) = found.detail.as_str()
-        {
-            return (
-                Some(format!(
-                    "`{name}` is not defined, and in Play no ModuleScript has that name; read a service with game:GetService"
-                )),
-                true,
-            );
-        }
-    }
+) -> (Vec<String>, bool) {
     if wait_parts::always_fails(error) {
-        return (
-            Some("The expression itself is wrong, whatever the game does".to_string()),
-            true,
-        );
+        let said = "The expression itself is wrong, whatever the game does";
+        return (vec![said.to_string()], true);
     }
     let Some((_, parent, name)) = wait_parts::missing_member(error) else {
-        return (None, false);
+        return (explainer.said(body, error).into_iter().collect(), false);
     };
     if name.ends_with(']') {
-        return (
-            Some(
-                "Ordinal paths like Name[2] belong to `rbx ui`; in Luau use GetChildren()"
-                    .to_string(),
-            ),
-            false,
-        );
+        let said = "Ordinal paths like Name[2] belong to `rbx ui`; in Luau use GetChildren()";
+        return (vec![said.to_string()], false);
     }
-    explain_missing(bridge, target, player, &parent, &name, waited)
-        .map_or((None, false), |(reason, lasting)| (Some(reason), lasting))
+    let (target, player) = (explainer.target, explainer.player);
+    explain_missing(bridge, target, player, &parent, &name, waited, false)
+        .map_or_else(Default::default, |(reason, lasting)| {
+            (vec![reason], lasting)
+        })
 }
 
 /// Why `parent` has no child `name` where a wait runs, and whether none can
-/// turn up any more. A client's wait also asks the server of the same session.
+/// turn up any more, which the scripts that wait for a child `awaited` are no
+/// sign of. A client's wait also asks the server of the same session.
 fn explain_missing(
     bridge: &BridgeServer,
     target: BridgeTarget,
@@ -5946,10 +5912,11 @@ fn explain_missing(
     parent: &str,
     name: &str,
     waited: f64,
+    awaited: bool,
 ) -> Option<(String, bool)> {
     let method = "explainMissing";
     let limit = Some(WAIT_LOOK_LIMIT);
-    let ask = |client: bool| json!({ "parent": parent, "name": name, "seconds": waited, "client": client });
+    let ask = |client: bool| json!({ "parent": parent, "name": name, "seconds": waited, "client": client, "awaited": awaited });
     let own = bridge
         .call_for_selector_with_timeout(method, ask(false), target, player, limit)
         .ok()?;
@@ -6033,10 +6000,13 @@ const WAIT_PROBE_OVERRUN_SECONDS: f64 = 4.0;
 /// How long a chunk that names `me` waits for the first player to join.
 const FIRST_PLAYER_SECONDS: f64 = 5.0;
 
+/// What a chunk of Renium's own returned: whether it held, what about, and
+/// the names in it that nothing has.
 struct LuauTaskOutcome {
     success: bool,
     detail: Value,
     results: Vec<Value>,
+    unnamed: Vec<Value>,
 }
 
 fn run_luau_task(
@@ -6046,28 +6016,25 @@ fn run_luau_task(
     code: &str,
     timeout: f64,
 ) -> Result<LuauTaskOutcome> {
-    let result = call_execute_luau(bridge, target, player, code, "ReniumTask", timeout, 2.0)?;
+    let mut result = call_execute_luau(bridge, target, player, code, "ReniumTask", timeout, 2.0)?;
     ensure_luau_api_ok(&result)?;
-    let results = result
-        .get("results")
-        .and_then(Value::as_array)
-        .context("Luau task returned no results")?;
+    let list = |value: &mut Value| match value.take() {
+        Value::Array(items) => Some(items),
+        _ => None,
+    };
+    let unnamed = list(&mut result["unnamed"]).unwrap_or_default();
+    // The places in Renium's own script around the code say nothing.
+    own_lines::drop_places(&mut result["results"]);
+    let results = list(&mut result["results"]).context("Luau task returned no results")?;
     let success = results
         .first()
         .and_then(Value::as_bool)
         .context("Luau task returned an invalid status")?;
-    let mut detail = results.get(1).cloned().unwrap_or(Value::Null);
-    if !success && let Some(error) = detail.as_str() {
-        // The place in Renium's own script around the condition says nothing.
-        let place = r"(?:[\w.]+\.)?__Renium(?:Client|Server)Runner_\d+:\d+: ";
-        static PLACE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-        let place = PLACE.get_or_init(|| regex::Regex::new(place).expect("valid runner place"));
-        detail = json!(place.replace_all(error, ""));
-    }
     Ok(LuauTaskOutcome {
         success,
-        detail,
-        results: results.clone(),
+        detail: results.get(1).cloned().unwrap_or(Value::Null),
+        results,
+        unnamed,
     })
 }
 
@@ -6322,7 +6289,7 @@ impl View {
         if let Err(error) = ensure_plugin_api_ok(&said) {
             let reason = missing_step(&error.to_string())
                 .and_then(|(parent, name)| {
-                    explain_missing(bridge, target, player, parent, name, 0.)
+                    explain_missing(bridge, target, player, parent, name, 0., false)
                 })
                 .map(|(reason, _)| reason);
             return Err(match reason {
@@ -6574,7 +6541,11 @@ pub(crate) fn check_wait(args: &WaitUntilArgs) -> Result<()> {
     if let Some(seconds) = fixed_wait_seconds(&args.condition) {
         run_limit(seconds)?;
     } else {
-        check_condition(&args.condition)?;
+        let checked = check_condition(&asked_condition(args));
+        match args.server && screen_condition(&args.condition) {
+            true => checked.context("--server reads no screen; leave it out for a path on one")?,
+            false => checked?,
+        }
     }
     if let Some(result) = &args.result {
         wait_result_body(result)?;
@@ -6590,10 +6561,9 @@ pub(crate) fn wait_until_command(args: WaitUntilArgs) -> Result<()> {
         .map(run_limit)
         .transpose()?
         .map(fixed_wait_result);
-    let condition = if fixed.is_some() {
-        "true"
-    } else {
-        &args.condition
+    let condition = match fixed.is_some() {
+        true => "true".to_string(),
+        false => asked_condition(&args),
     };
     let mut result = if let Some(mut fixed) = fixed
         && args.result.is_none()
@@ -6621,7 +6591,8 @@ pub(crate) fn wait_until_command(args: WaitUntilArgs) -> Result<()> {
         )?
     };
     let reads = !args.screen.read.is_empty();
-    if wait_is_unmet(&result) && (args.result.is_some() || args.shot.is_some() || reads) {
+    let unmet = result["ok"] == false && result["conditionMet"] != true;
+    if unmet && (args.result.is_some() || args.shot.is_some() || reads) {
         result["readAt"] = json!(unmet_read_at(&result));
     }
     let player = args
@@ -6937,9 +6908,19 @@ struct PlayState {
     closing: Vec<Value>,
 }
 
+/// Studio answers nothing while it takes the DataModels of a session apart,
+/// for seconds in a large place.
+const SESSION_END_LIMIT: Duration = Duration::from_secs(10);
+
 impl PlayState {
     fn read(bridge: &BridgeServer, edit_runtime_id: &str) -> Result<Self> {
-        let status = studio_play_status_for_runtime(bridge, edit_runtime_id)?;
+        let deadline = Instant::now() + SESSION_END_LIMIT;
+        let status = loop {
+            match studio_play_status_for_runtime(bridge, edit_runtime_id) {
+                Err(error) if is_response_timeout(&error) && Instant::now() < deadline => {}
+                status => break status?,
+            }
+        };
         let edit_pid = bridge
             .studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id)
             .ok()
@@ -7463,7 +7444,7 @@ mod play_state_tests {
             args.push.as_deref().unwrap(),
             [PathBuf::from("A"), PathBuf::from("B")]
         );
-        assert!(args.restart && args.stop_after);
+        assert!(args.start && args.restart && args.stop_after);
         use PlayLaunchPlan::{Multi, Play, Run};
         assert_eq!(restart_plan(&args, Some(Run), false).0, Play);
         assert_eq!(restart_plan(&args, Some(Multi(2)), false).0, Multi(2));
@@ -7473,6 +7454,36 @@ mod play_state_tests {
         assert_eq!(restart_plan(&off, Some(Run), false).0, Run);
         let all = crate::cli::TestPlayArgs::try_parse_from(["test", "--push"]).unwrap();
         assert_eq!(all.push, Some(Vec::new()));
+    }
+
+    #[test]
+    fn a_start_for_other_players_names_the_command_that_gets_them() {
+        let session = |mode: &str, players: usize| json!({ "mode": mode, "clients": vec![json!({ "role": BRIDGE_ROLE_PLAY_CLIENT }); players] });
+        let start = |running: Value, players| {
+            ensure_same_players(&running, PlayLaunchPlan::Multi(players))
+                .map_err(|error| error.to_string())
+        };
+        assert!(ensure_same_players(&session("multi", 2), PlayLaunchPlan::Play).is_ok());
+        assert!(start(session("multi", 2), 2).is_ok());
+        for (running, players, error) in [
+            (
+                session("play", 1),
+                2,
+                "A session with 1 client is running: `rbx play -r -p 2` restarts it with 2",
+            ),
+            (
+                session("multi", 3),
+                2,
+                "A session with 3 clients is running: `rbx play -r -p 2` restarts it with 2",
+            ),
+            (
+                session("multi", 2),
+                3,
+                "A session with 2 clients is running: `rbx play -r -p 3` restarts it with 3, and `rbx play --add-players 1` adds to it",
+            ),
+        ] {
+            assert_eq!(start(running, players).unwrap_err(), error);
+        }
     }
 
     #[test]
@@ -7937,13 +7948,13 @@ mod compact_result_tests {
         assert_eq!(
             started(
                 json!({
-                    "playersReady": false, "readyError": "no player", "restarted": true,
+                    "ok": false, "playersReady": false, "error": "no player", "restarted": true,
                     "appliedPending": {"pendingChanges": 3, "settled": false},
                 }),
                 false
             ),
             json!({
-                "clients": 1, "ok": true, "playersReady": false, "readyError": "no player",
+                "clients": 1, "ok": false, "playersReady": false, "error": "no player",
                 "restarted": true, "appliedPending": {"pendingChanges": 3, "settled": false},
             })
         );
@@ -7984,6 +7995,33 @@ mod compact_result_tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn a_long_run_shows_its_first_and_last_lines() {
+        let output = (1..=3000)
+            .map(|line| json!({ "type": "print", "message": format!("row {line}") }))
+            .chain([json!({ "type": "warn", "values": ["left", { "Coins": 3 }] })])
+            .collect::<Vec<_>>();
+        let body = luau_body(&json!({ "ok": true, "output": output, "results": ["done"] }));
+        assert!(body.ends_with("[warn] left\t{\"Coins\":3}\ndone"), "{body}");
+        let mut kept = String::new();
+        let shown = shown_luau_text(&body, &["hint: x".to_string()], |all| {
+            kept = all.to_string();
+            Some("a.txt".to_string())
+        });
+        assert_eq!(kept, body);
+        assert!(shown.chars().count() < LUAU_TEXT_LIMIT + 300);
+        assert!(shown.starts_with("[print] row 1\n") && shown.ends_with("\ndone\nhint: x"));
+        let lines = shown.lines().collect::<Vec<_>>();
+        let cut = lines
+            .iter()
+            .position(|line| line.starts_with("... ("))
+            .unwrap();
+        let left = lines[cut]["... (".len()..].split(' ').next().unwrap();
+        assert_eq!(lines.len() - 2 + left.parse::<usize>().unwrap(), 3002);
+        assert!(lines.iter().all(|line| !line.is_empty()));
+        assert_eq!(shown_luau_text("short", &[], |_| None), "short");
     }
 
     #[test]
@@ -8094,7 +8132,7 @@ mod wait_condition_tests {
     fn probed(setup: &str, body: &str, strict: bool) -> (bool, String, Option<bool>, f64) {
         let lua = mlua::Lua::new();
         lua.load(format!(
-            "now = 0 loaded = true
+            "now = 0 loaded = true server = false
             task = {{
                 wait = function(seconds) now += seconds or 0.5 end,
                 spawn = function(run)
@@ -8105,7 +8143,10 @@ mod wait_condition_tests {
                 cancel = coroutine.close,
             }}
             os = {{ clock = function() return now end }}
-            game = {{ IsLoaded = function() return loaded end }}
+            game = {{
+                IsLoaded = function() return loaded end,
+                GetService = function() return {{ IsServer = function() return server end }} end,
+            }}
             {setup}"
         ))
         .exec()
@@ -8122,6 +8163,8 @@ mod wait_condition_tests {
         assert_eq!(probed("", missing, true), error(true, 0.));
         assert_eq!(probed("", missing, false), error(true, 10.));
         assert_eq!(probed("loaded = false", missing, false), error(false, 10.));
+        let on_server = "loaded = false server = true";
+        assert_eq!(probed(on_server, missing, false), error(true, 10.));
         assert_eq!(
             probed("", "if now > 3 then error('missing', 0) end", false),
             error(false, 10.)
@@ -8148,11 +8191,22 @@ mod wait_condition_tests {
         );
     }
 
-    /// A Play session whose client and server answer as `play(client, request)`.
+    /// A Play session whose client and server answer as `play(client, request)`,
+    /// in a place with four modules.
     fn play_session(play: impl Fn(bool, &Value) -> Value + Clone + Send + 'static) -> BridgeServer {
         use crate::studio::bridge::routing_tests::{edit_info, fixture, play_info};
         let bridge = fixture();
-        play_state_tests::data_model(&bridge, edit_info("edit", 20), |_| json!({ "ok": true }));
+        play_state_tests::data_model(&bridge, edit_info("edit", 20), |request| {
+            let path = match request["name"].as_str() {
+                Some("Round") => "ServerScriptService.Round",
+                Some("Menu") => "StarterPlayer.StarterPlayerScripts.Menu",
+                Some("Shared") => "ReplicatedStorage.Shared",
+                Some("Wallet") => "ReplicatedStorage.Wallet",
+                _ => return json!({ "ok": true, "paths": [], "names": ["Wallet", "Round"] }),
+            };
+            let anywhere = request["member"] != "getCions";
+            json!({ "ok": true, "paths": [path], "spelled": anywhere, "anywhere": anywhere })
+        });
         let server = play.clone();
         play_state_tests::data_model(
             &bridge,
@@ -8180,6 +8234,39 @@ mod wait_condition_tests {
         .unwrap();
         args.client_chosen = options.ends_with("--chosen");
         wait_until_result(&args, bridge).unwrap()
+    }
+
+    #[test]
+    fn a_client_goes_by_its_name_or_number_and_an_unknown_one_fails_at_once() {
+        use crate::studio::bridge::routing_tests::play_info;
+        let bridge = play_session(|_, _| json!({ "ok": true }));
+        play_state_tests::data_model(
+            &bridge,
+            play_info("second", "edit", BRIDGE_ROLE_PLAY_CLIENT, "bob", 20),
+            |_| json!({ "ok": true }),
+        );
+        for (player, runtime) in [
+            (None, Some("client")),
+            (Some("1"), Some("client")),
+            (Some("p2"), Some("second")),
+            (Some("Bob"), Some("second")),
+            (Some("p3"), None),
+            (Some("eve"), None),
+        ] {
+            let found = bridge.play_runtime_for_request(BridgeTarget::Client, player, "edit");
+            assert_eq!(found.as_deref(), runtime, "{player:?}");
+            let started = Instant::now();
+            let ready = wait_for_player_bridge(&bridge, player.unwrap_or("p1"), 30.0);
+            assert_eq!(ready.is_ok(), runtime.is_some(), "{player:?}");
+            if let Err(error) = ready {
+                let has = format!(
+                    "No client of this Play is {}; it has Ann (-p 1), bob (-p 2).",
+                    player.unwrap()
+                );
+                assert!(error.to_string().starts_with(&has), "{error}");
+                assert!(started.elapsed() < Duration::from_secs(5));
+            }
+        }
     }
 
     #[test]
@@ -8248,22 +8335,26 @@ mod wait_condition_tests {
                 assert!(client);
                 if request["first"] == true && !condition.starts_with("Main") {
                     let name = condition.split('.').next().unwrap();
-                    return json!({ "ok": true, "met": false, "unrooted": { "name": name, "member": "x" }, "module": name != "Round" });
+                    return json!({ "ok": true, "met": false, "unrooted": { "name": name, "member": "x" } });
                 }
                 let (met, state) = match condition {
-                    "Main.Shop" | "Shared.a=b" => (true, "Main.Shop is there"),
+                    "Main.Shop" => (true, "Main.Shop is there"),
                     "Main.News" => (false, "Main.News is not visible: it has Visible=false"),
                     _ => (false, "Path segment 'Typo' matched nothing under Main"),
                 };
-                let missing = (condition == "Main.Typo")
-                    .then(|| json!({ "parent": "Players.Ann.PlayerGui.Main", "name": "Typo" }));
+                let missing = match condition {
+                    "Main.Typo" => {
+                        json!({ "parent": "Players.Ann.PlayerGui.Main", "name": "Typo" })
+                    }
+                    "Wallte.Limit==1" => {
+                        json!({ "parent": "Players.Ann.PlayerGui", "name": "Wallte" })
+                    }
+                    _ => Value::Null,
+                };
                 return json!({ "ok": true, "met": met, "state": state, "missing": missing });
             }
             if request["settle"] == true {
                 return json!({ "ok": true, "stillMoving": ["Main.Timer"] });
-            }
-            if !client && !request["name"].is_null() && request["parent"].is_null() {
-                return json!({ "ok": true, "found": request["name"] != "Shared" });
             }
             if request["code"].is_string() {
                 return json!({ "ok": true, "results": [true, 5] });
@@ -8283,13 +8374,18 @@ mod wait_condition_tests {
             unmet["error"],
             "Timed out after 0.1s: Main.News is not visible: it has Visible=false"
         );
-        let lost = client_wait(&bridge, "Main.Typo", "-t 60");
-        assert_eq!(lost["expressionError"], true, "{lost}");
-        let error = lost["error"].as_str().unwrap();
-        assert!(
-            error.contains("nothing in this place is called Typo"),
-            "{error}"
-        );
+        for (condition, said) in [
+            ("Main.Typo", "nothing in this place is called Typo"),
+            (
+                "Wallte.Limit==1",
+                "no script names it. nearest ModuleScript: Wallet. ",
+            ),
+        ] {
+            let lost = client_wait(&bridge, condition, "-t 60");
+            assert_eq!(lost["expressionError"], true, "{lost}");
+            let error = lost["error"].as_str().unwrap();
+            assert!(error.contains(said), "{error}");
+        }
         let on_server = json!({
             "condition": "(Round.over)", "server": true, "client": false, "player": null,
             "ranOn": "server: Round is a ModuleScript there",
@@ -8299,13 +8395,21 @@ mod wait_condition_tests {
             ("Round.over", true, on_server),
             (
                 "Menu.isOpen and Main.Shop",
-                false,
+                true,
                 json!({ "condition": "(Menu.isOpen and Main.Shop)" }),
             ),
             (
                 "Shared.state==1",
-                true,
+                false,
                 json!({ "condition": "(Shared.state==1)" }),
+            ),
+            (
+                "Shared.state==1",
+                true,
+                json!({
+                    "condition": "(Shared.state==1)", "server": true, "client": false, "player": null,
+                    "ranOn": "server: Shared is a ModuleScript there",
+                }),
             ),
         ] {
             let options = if chosen { "-t 5 --chosen" } else { "-t 5" };
@@ -8314,7 +8418,6 @@ mod wait_condition_tests {
                 json!({ "runWith": run_with })
             );
         }
-        assert_eq!(client_wait(&bridge, "Shared.a=b", "-t 5")["ok"], true);
         let luau = "game.Players.LocalPlayer:GetAttribute('Ready')";
         let settled = client_wait(&bridge, luau, "-t 5 --result coins()");
         assert_eq!(settled["stillMoving"], json!(["Main.Timer"]));
@@ -8355,39 +8458,80 @@ mod wait_condition_tests {
     fn a_failed_chunk_says_what_it_could_have_meant() {
         use crate::studio::bridge::{bind_request_edit_runtime, bind_request_play_runtime};
         let bridge = play_session(|_, request| {
-            assert!(
-                request["code"]
-                    .as_str()
-                    .unwrap()
-                    .contains("local at = game")
-            );
-            json!({ "ok": true, "results": [true, ["Map", "Spawns"]] })
+            let code = request["code"].as_str().unwrap();
+            let results = if code.contains("look(Wallet") {
+                json!([true, [true, [1, ["getCoins", "Limit"]]]])
+            } else if code.contains("GetChildren") {
+                json!([true, ["Map", "Shop"]])
+            } else {
+                json!([true, [false]])
+            };
+            json!({ "ok": true, "results": results })
         });
         let _edit = bind_request_edit_runtime("edit");
         let _play = bind_request_play_runtime(BridgeTarget::Server, None, "server");
+        let code = "local pet = Pets.of(me)\nlocal need = print(Wallet.getCions(5))\nreturn pet.Owner.Name, workspace:WaitForChild('Shopp')";
+        let at = |line: u32| format!("ServerScriptService.__ReniumServerRunner_4:{line}: ");
         let explained = |mut run: Value| {
-            play_names::Explainer::new(&bridge, BridgeTarget::Server, None).explain_run(&mut run);
-            assert!(run["unnamed"].is_null());
-            run["error"].as_str().unwrap().to_string()
+            let mut explainer = play_names::Explainer::new(&bridge, BridgeTarget::Server, None);
+            explainer.explain_run(code, &mut run);
+            own_lines::name_own_lines(&mut run);
+            assert!(run["unnamed"].is_null() && run["standing"].is_null());
+            run["error"].as_str().unwrap_or_default().to_string()
         };
-        let member = "Runner:3: Vault is not a valid member of Folder \"Workspace.Lobby\"";
-        assert_eq!(
-            explained(json!({ "ok": false, "error": format!("{member}\nstack") })),
-            format!("{member}; it has Map, Spawns\nstack")
-        );
-        let unnamed = "Coins is nil: no local, global or ModuleScript here has that name";
-        assert_eq!(
-            explained(json!({
-                "ok": false,
-                "error": "Runner:3: attempt to index nil with 'get'",
-                "unnamed": unnamed,
-            })),
-            format!("Runner:3: attempt to index nil with 'get'; {unnamed}")
-        );
-        assert_eq!(
-            explained(json!({ "ok": false, "error": "Runner:3: no coins", "unnamed": unnamed })),
-            "Runner:3: no coins"
-        );
+        let member = "Vault is not a valid member of Folder \"Workspace.Lobby\"";
+        let unnamed =
+            json!([{ "name": "Pets" }, { "name": "me", "why": "is nil: nobody is here" }]);
+        for (error, told) in [
+            (
+                format!("{}{member}\nstack", at(3)),
+                format!("line 3: {member}; it has Map, Shop\nstack"),
+            ),
+            (
+                format!("{}attempt to index nil with 'of'", at(1)),
+                "line 1: attempt to index nil with 'of'; `Pets` is nil: no local, global, service or ModuleScript has that name".to_string(),
+            ),
+            (
+                format!("{}attempt to call a nil value", at(2)),
+                "line 2: attempt to call a nil value; `Wallet` has no `getCions`; nearest: getCoins".to_string(),
+            ),
+            (
+                format!("{}attempt to index nil with 'Name'", at(3)),
+                "line 3: attempt to index nil with 'Name'; `pet.Owner` is nil".to_string(),
+            ),
+            (format!("{}no pets", at(1)), "line 1: no pets".to_string()),
+            (
+                "ServerScriptService.Shop:9: attempt to index nil with 'of'".to_string(),
+                "ServerScriptService.Shop:9: attempt to index nil with 'of'".to_string(),
+            ),
+        ] {
+            assert_eq!(
+                explained(json!({ "ok": false, "error": error, "unnamed": unnamed })),
+                told
+            );
+        }
+        for (frames, call, told) in [
+            (
+                json!([at(3).trim_end_matches(": ")]),
+                json!(""),
+                "stopped on line 3, still in `workspace:WaitForChild('Shopp')`; nearest: Shop",
+            ),
+            (
+                json!(["ServerScriptService.Shop:9 function buy", at(2)]),
+                Value::Null,
+                "stopped on line 2, in ServerScriptService.Shop:9 function buy: `local need = print(Wallet.getCions(5))`",
+            ),
+        ] {
+            let standing = json!({ "frames": frames, "call": call });
+            assert_eq!(
+                explained(json!({ "ok": false, "error": "stopped", "standing": standing })),
+                told
+            );
+        }
+        let mut good = json!({ "ok": true, "results": [1], "unnamed": [unnamed[1]] });
+        play_names::Explainer::new(&bridge, BridgeTarget::Server, None)
+            .explain_run(code, &mut good);
+        assert_eq!(good["note"], "`me` is nil: nobody is here");
     }
 
     #[test]
@@ -8410,16 +8554,18 @@ mod wait_condition_tests {
             let missing = |name: &str| {
                 format!("Runner:9: {name} is not a valid member of Folder \"Workspace.Lobby\"")
             };
-            let results = if code.contains("Players == nil") {
-                json!([true, "Players"])
+            if code.contains("Rund") && code.contains("local deadline") {
+                return json!({
+                    "ok": true, "unnamed": [{ "name": "Rund" }],
+                    "results": [false, "attempt to index nil with 'over'", true],
+                });
+            }
+            let results = if code.contains("look(Wallet") {
+                json!([true, [[1, ["getCoins"]]]])
             } else if !code.contains("local deadline") {
                 json!([true, 0])
-            } else if code.contains("Players") {
-                json!([
-                    false,
-                    "Runner:9: attempt to index nil with 'LocalPlayer'",
-                    true
-                ])
+            } else if code.contains("Wallet") {
+                json!([false, "attempt to call a nil value", true])
             } else if code.contains("Vault") {
                 json!([false, missing("Vault"), true])
             } else if code.contains("Typo") {
@@ -8433,8 +8579,12 @@ mod wait_condition_tests {
         });
         for (condition, reason) in [
             (
-                "Players.LocalPlayer:GetAttribute('Ready')",
-                "`Players` is not defined",
+                "(Rund.over)",
+                "ModuleScript has that name; nearest ModuleScript: Round",
+            ),
+            (
+                "Wallet.getCions(5) >= 0",
+                "`Wallet` has no `getCions`; nearest: getCoins",
             ),
             (
                 "game.ServerStorage.Vault.Open",
@@ -8500,10 +8650,15 @@ mod wait_condition_tests {
             match operation {
                 op::WAIT => {
                     assert!(params["tolerant"].is_null());
+                    if params["result"] == "Gone" {
+                        return json!({ "ok": false, "conditionMet": true, "error": "no Gone" });
+                    }
                     assert!(params["result"].is_null());
                     let condition = params["condition"].as_str().unwrap();
-                    json!({ "ok": !condition.starts_with("unmet"), "timedOut": true })
+                    let met = !condition.starts_with("unmet");
+                    json!({ "ok": met, "timedOut": true, "error": "it is 0" })
                 }
+                op::LUAU if params["code"].as_str().unwrap().contains("Gone") => Value::Null,
                 op::LUAU => json!({ "ok": true, "results": [1] }),
                 op::UI if params["read"].is_array() => {
                     json!({ "ok": true, "values": { "Coins": 5 }, "stillMoving": ["Main.Timer"] })
@@ -8536,6 +8691,7 @@ mod wait_condition_tests {
                 "play -s {waits} --result 1 --client-result 1 --read Coins --shot --console 5"
             ));
             assert!(!held, "{waits}");
+            assert_eq!(output["ok"], false);
             assert_eq!(output["readAt"], "timeout", "{output}");
             assert_eq!(output["screen"], "Main.Daily is open");
             assert_eq!(
@@ -8559,6 +8715,36 @@ mod wait_condition_tests {
         for quiet in ["--no-ready", "--client-until met --stop-after"] {
             let (held, _, asked) = check(&format!("play -s {quiet}"));
             assert!(held && !asked.contains(&op::UI), "{quiet}: {asked:?}");
+        }
+        for target in ["Workspace.Lobby.Old Pad", "0,5,0"] {
+            validate_luau_syntax(&stand_player_code(target).unwrap()).unwrap();
+        }
+        for (line, error, reads) in [
+            ("--until unmet", "--until: it is 0", 0),
+            ("--client-until unmet", "--client-until: it is 0", 0),
+            (
+                "--until-console never -t 0.1",
+                "--until-console: no console line contained \"never\" in 0.",
+                0,
+            ),
+            ("--at Gone --result 1", "--at Gone: ", 1),
+            (
+                "--until workspace.Met --result Gone",
+                "--result: no Gone\nHint: the session is still running; ",
+                0,
+            ),
+            (
+                "--result Gone --client-result 1",
+                "--result: Renium daemon did not accept the command\nHint: the session is still running; ",
+                2,
+            ),
+        ] {
+            let (held, output, asked) = check(&format!("play -s {line}"));
+            assert!(!held && output["ok"] == false, "{output}");
+            let said = output["error"].as_str().unwrap();
+            assert!(said.starts_with(error), "{said}");
+            let ran = asked.iter().filter(|asked| **asked == op::LUAU).count();
+            assert_eq!(ran, reads, "{line}");
         }
         crate::daemon::TEST_DAEMON.set(None);
     }
@@ -8608,9 +8794,12 @@ mod wait_condition_tests {
         crate::daemon::TEST_DAEMON.set(Some(|operation, params| {
             let asked = match operation {
                 op::WAIT => format!("wait {}", params["condition"].as_str().unwrap()),
-                op::LUAU if params["code"].as_str().unwrap().contains("PivotTo") => "at".into(),
+                op::LUAU if params["code"].as_str().unwrap().contains("stand, me") => "at".into(),
                 op::LUAU => params["code"].as_str().unwrap().to_string(),
-                op::PLAY_START => format!("start {}{}", params["device"], params["saves"]),
+                op::PLAY_START => format!(
+                    "start {} {} {}",
+                    params["device"], params["saves"], params["mode"]
+                ),
                 op::PLAY_STOP => "stop".into(),
                 _ => return json!({ "ok": true, "entries": [] }),
             };
@@ -8658,7 +8847,7 @@ mod wait_condition_tests {
             "--device",
             "iphone_7",
         ]);
-        let start = r#"start "iphone_7"null"#;
+        let start = r#"start "iphone_7" null null"#;
         let rest = [
             "wait workspace.Loaded",
             "at",
@@ -8677,8 +8866,26 @@ mod wait_condition_tests {
                 .contains("--until workspace.Go")
         );
         let (_, output, asked) = run(&["play", "-r", "--plain"]);
-        assert_eq!(asked, ["stop", r#"start null"real""#]);
+        assert_eq!(asked, ["stop", r#"start null "real" null"#]);
         assert!(output["repeated"].is_null());
+        let test = crate::cli::TestPlayArgs::try_parse_from(["test", "-r", "--result", "1"])
+            .unwrap()
+            .into_play_args();
+        ASKED.take();
+        let (outcome, ..) =
+            capture_output(CaptureMode::Structured, || start_stop_play_command(test));
+        outcome.unwrap();
+        assert_eq!(
+            ASKED.take(),
+            [
+                "stop",
+                r#"start null null "play""#,
+                "wait workspace.Loaded",
+                "return (1\n)",
+                "stop"
+            ],
+            "with nothing running, a test is ordinary Play without the last start's parts"
+        );
         let line = "play -s --plain --mode run --until RoundService.over";
         let (ok, _, asked) = run(&line.split(' ').collect::<Vec<_>>());
         assert!(ok);

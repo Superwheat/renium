@@ -406,7 +406,7 @@ fn batch_token(result: &Value) -> String {
 fn a_stopped_batch_goes_on_with_only_the_corrected_step() {
     for (index, failing) in [
         json!({"args": ["ck", "-"], "stdin": "local = 1\n"}),
-        json!(["rf", "missing.mp4"]),
+        json!(["rf", "missing.mp4", "-o", "sheet.png"]),
     ]
     .into_iter()
     .enumerate()
@@ -576,9 +576,10 @@ fn a_push_sent_with_a_write_that_failed_is_kept_until_that_is_put_right() {
         let failed = answered.iter().map(|answer| answer["isError"].clone());
         assert!(failed.eq([true, true, false, true]), "{answered:?}");
         let held = texts(&answered[1]);
+        let cause =
+            "in an earlier call `bim ServerStorage --model none.rbxl` failed; skipped step 1. ";
         assert!(
-            held.len() == 1
-                && held[0].starts_with("a change sent before this call failed; skipped step 1. "),
+            held.len() == 1 && held[0].starts_with(cause),
             "{answered:?}"
         );
         let resumed = answers(&[json!({"resume": batch_token(&answered[1])})]);
@@ -586,12 +587,14 @@ fn a_push_sent_with_a_write_that_failed_is_kept_until_that_is_put_right() {
 
         std::thread::sleep(Duration::from_secs(1));
         let answered = answers(&[
-            json!({"args": ["rf", "missing.mp4"]}),
+            json!({"args": ["ck", "none.luau"]}),
             json!({"steps": []}),
             json!({"args": publish}),
+            json!({"steps": [["rf", "missing.mp4"], publish]}),
         ]);
         assert_eq!(answered[0]["isError"], true, "{answered:?}");
         assert_eq!(answered[2]["isError"], false, "{answered:?}");
+        assert!(texts(&answered[3])[1].contains("dryRun"), "{answered:?}");
     }
 }
 
@@ -721,7 +724,9 @@ fn a_kept_check_runs_by_name_and_tells_only_what_changed() {
     assert!(said.contains("\nLeft out: steps 1, 2\n"), "{said}");
     let file = kept("coins");
     assert!(
-        file.contains("\n> q Shop.rbxlx -n {item} --props Value\n| {"),
+        file.contains(
+            "\n> q Shop.rbxlx -n {item} --props Value\n| ReplicatedStorage.Coins IntValue Value=40"
+        ),
         "{file}"
     );
     let map = fs::read_to_string(scratch.0.join("RENIUM/map.md")).unwrap();

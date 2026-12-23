@@ -16,7 +16,6 @@ use crate::bytecode::edit::{
 };
 use crate::bytecode::explorer::display_path;
 use crate::bytecode::store_index::{Located, StoreIndex};
-use crate::bytecode::target::text_of;
 use crate::editor::paths::build_editor_instance_paths_for_indices;
 use crate::editor::types::EditorInstancePath;
 use crate::rbx::decode::rbx_reflection_class_is_a;
@@ -404,22 +403,8 @@ fn refused_target(
             fitting.find(|row| *row != holder.row)
         });
     let example = fitting.map(|row| {
-        let path = own.index.path(own.document, row);
-        let from = match of_model {
-            true => own.index.path(own.document, holder.row).path_segments.len(),
-            false => 0,
-        };
-        let shared = own.index.named(
-            own.document,
-            (instances[row].parent_index, &instances[row].name),
-            None,
-            false,
-        );
-        let path = EditorInstancePath {
-            path_segments: path.path_segments[from..].to_vec(),
-            path_ordinals: path.path_ordinals[from..].to_vec(),
-        };
-        text_of(&path, shared.len() > 1)
+        let from = of_model.then_some(holder.row);
+        own.index.path_text(own.document, row, from)
     });
     let example = match example {
         Some(path) => format!("; for example `-p '{}={path}'`", holder.property),

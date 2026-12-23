@@ -18,7 +18,7 @@ use crate::bytecode::edit::has_direct_package_link_child;
 use crate::bytecode::search::{
     ClassProperty, FieldScope, Search, StoreInstance, Test, entry, folded, part_at,
 };
-use crate::bytecode::target::{Target, check_service, place_store_target, split_number};
+use crate::bytecode::target::{Shared, Target, check_service, place_store_target, split_number};
 use crate::bytecode::value_text::shown_payload;
 use crate::bytecode::{
     bytecode_input_looks_like_settings_file, fill_rows, read_store, resolve_bytecode_read_input,
@@ -30,10 +30,7 @@ use crate::cli::{
 };
 use crate::daemon::transport::{BoundedLineRead, MAX_DAEMON_LINE_BYTES, read_bounded_line};
 use crate::editor::document::is_protected_engine_container;
-use crate::editor::paths::{
-    build_editor_instance_path_parts, build_editor_instance_paths,
-    build_editor_source_paths_by_index,
-};
+use crate::editor::paths::{StorePaths, build_editor_source_paths_by_index};
 use crate::project::commands::load_structural_project;
 use crate::project::config;
 use crate::project::layout::apply_configured_project_layout;
@@ -345,13 +342,11 @@ struct BytecodeExplorerBatchContext<'a> {
     document: &'a mut SettingsBytecode,
     rows: Option<&'a mut RowReader>,
     children_by_parent: &'a [Vec<usize>],
-    service_path_segments_by_index: &'a [Option<Vec<String>>],
-    service_path_ordinals_by_index: &'a [Option<Vec<usize>>],
+    /// None where no operation asks for a path.
+    paths: Option<&'a StorePaths>,
     service_source_paths_by_index: &'a [Option<PathBuf>],
     service_settings_files_by_index: &'a [Option<PathBuf>],
     service_canonical_settings_ids_by_index: &'a [Option<String>],
-    global_path_segments_by_index: &'a [Option<Vec<String>>],
-    global_path_ordinals_by_index: &'a [Option<Vec<usize>>],
     global_source_paths_by_index: &'a [Option<PathBuf>],
     default_output: Option<&'a str>,
     default_fields: Option<&'a str>,
@@ -361,15 +356,11 @@ impl BytecodeExplorerBatchContext<'_> {
     /// Of the instances at `indices`, in rising order, those that match.
     fn search(&mut self, indices: &[usize], search: &Search) -> Result<HashSet<usize>> {
         let mut found = HashSet::new();
-        let paths = (
-            self.service_path_segments_by_index,
-            self.service_path_ordinals_by_index,
-        );
         let rows = self.rows.as_deref();
         search_rows(
             self.document,
             rows,
-            paths,
+            self.paths.unwrap_or(&StorePaths::default()),
             indices,
             (search, None),
             |instance| found.insert(instance.index),
@@ -400,8 +391,7 @@ impl BytecodeExplorerBatchContext<'_> {
         BytecodeNodeProjection {
             document: self.document,
             children_by_parent: self.children_by_parent,
-            path_segments_by_index: self.service_path_segments_by_index,
-            path_ordinals_by_index: self.service_path_ordinals_by_index,
+            paths: self.paths,
             canonical_settings_ids_by_index: self.service_canonical_settings_ids_by_index,
             source_paths_by_index: self.service_source_paths_by_index,
             mode,
@@ -417,8 +407,7 @@ impl BytecodeExplorerBatchContext<'_> {
         BytecodeNodeProjection {
             document: self.document,
             children_by_parent: self.children_by_parent,
-            path_segments_by_index: self.global_path_segments_by_index,
-            path_ordinals_by_index: self.global_path_ordinals_by_index,
+            paths: self.paths,
             canonical_settings_ids_by_index: self.service_canonical_settings_ids_by_index,
             source_paths_by_index: self.global_source_paths_by_index,
             mode,
@@ -576,13 +565,15 @@ fn bytecode_batch_instance_index(
     if !target.is_given() && !or_service {
         bail!("Select the instance: id, path, index, name or className")
     }
-    if target.is_given() && target.matches(document)?.is_empty() {
+    if target.is_given() && target.matches(document, Shared::Nearest)?.is_empty() {
         let missing = target.missing(document, Path::new("")).to_string();
         insert_top_field(response, mode, "found", Value::Bool(false));
         insert_top_field(response, mode, "error", Value::String(missing));
         return Ok(None);
     }
-    target.find_or_service(document, Path::new("")).map(Some)
+    target
+        .find_one_or_service(document, Path::new(""), Shared::Nearest)
+        .map(Some)
 }
 
 /// Saved fields a reader does not ask for: what the engine recomputes on
@@ -614,13 +605,31 @@ pub(crate) fn compact_path_string(
     }
     let numbered = segments.iter().enumerate().map(|(level, segment)| {
         let ordinal = ordinals.and_then(|ordinals| ordinals.get(level));
-        numbered_name(segment, ordinal.copied().filter(|ordinal| *ordinal > 1))
+        numbered_name((segment, ordinal.copied().filter(|ordinal| *ordinal > 1)))
     });
     Some(numbered.collect::<Vec<_>>().join("."))
 }
 
-fn numbered_name(name: &str, number: Option<usize>) -> String {
+pub(crate) fn numbered_name((name, number): (&str, Option<usize>)) -> String {
     number.map_or_else(|| name.to_string(), |number| format!("{name}[{number}]"))
+}
+
+/// The names of `StorePaths::names` as one dotted path; `None` where a name
+/// itself ends in `[n]`.
+fn dotted_path(names: &[(&str, Option<usize>)]) -> Option<String> {
+    let plain = names.iter().all(|(name, _)| split_number(name).is_none());
+    plain.then(|| {
+        let names = names.iter().copied().map(numbered_name);
+        names.collect::<Vec<_>>().join(".")
+    })
+}
+
+/// `dotted_path`, or the numbered names as a JSON array where it has no form.
+pub(crate) fn path_of_names(names: &[(&str, Option<usize>)]) -> String {
+    dotted_path(names).unwrap_or_else(|| {
+        let names = names.iter().copied().map(numbered_name);
+        json!(names.collect::<Vec<_>>()).to_string()
+    })
 }
 
 /// `compact_path_string`, or the names as a JSON array where it has no form.
@@ -972,12 +981,8 @@ pub(crate) fn bytecode_explorer_batch_result(mut args: BytecodeExplorerBatchArgs
         }
         Ok(false)
     };
-    let (service_path_segments_by_index, service_path_ordinals_by_index) =
-        if needs_field("pathSegments")? || needs_field("pathOrdinals")? {
-            build_editor_instance_path_parts(&document, &service)
-        } else {
-            (Vec::new(), Vec::new())
-        };
+    let needs_paths = needs_field("pathSegments")? || needs_field("pathOrdinals")?;
+    let paths = needs_paths.then(StorePaths::default);
     let staged_settings_file = projection.as_ref().map_or_else(
         || settings_file.clone(),
         |stage| service_settings_path(&stage.root().join(&service)),
@@ -1061,13 +1066,10 @@ pub(crate) fn bytecode_explorer_batch_result(mut args: BytecodeExplorerBatchArgs
         document: &mut document,
         rows: rows.as_mut(),
         children_by_parent: &children_by_parent,
-        service_path_segments_by_index: &service_path_segments_by_index,
-        service_path_ordinals_by_index: &service_path_ordinals_by_index,
+        paths: paths.as_ref(),
         service_source_paths_by_index: &service_source_paths_by_index,
         service_settings_files_by_index: &service_settings_files_by_index,
         service_canonical_settings_ids_by_index: &service_canonical_settings_ids_by_index,
-        global_path_segments_by_index: &service_path_segments_by_index,
-        global_path_ordinals_by_index: &service_path_ordinals_by_index,
         global_source_paths_by_index: &global_source_paths_by_index,
         default_output: args.output.as_deref(),
         default_fields: Some(&default_fields),
@@ -1313,7 +1315,7 @@ fn bytecode_explorer_batch_op_json(
         }
         "find" => {
             let mut tests = Vec::new();
-            tests.extend((op.name.as_deref()).map(Test::named).transpose()?);
+            tests.extend((op.name.as_deref()).map(Test::named));
             tests.extend(op.class_name.as_deref().map(Test::kind));
             tests.extend(op.tag.as_deref().map(Test::tagged));
             for property in &op.properties {
@@ -1371,8 +1373,7 @@ fn count_settings_descendants(children_by_parent: &[Vec<usize>], root_index: usi
 pub(crate) struct BytecodeNodeProjection<'a> {
     pub document: &'a SettingsBytecode,
     pub children_by_parent: &'a [Vec<usize>],
-    pub path_segments_by_index: &'a [Option<Vec<String>>],
-    pub path_ordinals_by_index: &'a [Option<Vec<usize>>],
+    pub paths: Option<&'a StorePaths>,
     pub canonical_settings_ids_by_index: &'a [Option<String>],
     pub source_paths_by_index: &'a [Option<PathBuf>],
     pub mode: OutputMode,
@@ -1471,13 +1472,12 @@ impl BytecodeNodeProjection<'_> {
         }
         let mut path_rendered_inline = false;
         if should_include_node_field(self.mode, self.fields, "pathSegments")
-            && let Some(Some(path_segments)) = self.path_segments_by_index.get(index)
+            && let Some(paths) = self.paths
         {
             // Machine consumers (--output-mode json) keep the two arrays.
             let inline = (self.mode.uses_short_keys() || !crate::app::output::global_json_output())
-                .then(|| self.path_names(index))
-                .flatten()
-                .map(|names| names.join("."));
+                .then(|| dotted_path(&paths.names(self.document, index)))
+                .flatten();
             match inline {
                 Some(path) => {
                     path_rendered_inline = true;
@@ -1486,28 +1486,18 @@ impl BytecodeNodeProjection<'_> {
                 None => {
                     node.insert(
                         node_output_key(self.mode, "pathSegments").to_string(),
-                        Value::Array(
-                            path_segments
-                                .iter()
-                                .map(|segment| Value::String(segment.clone()))
-                                .collect(),
-                        ),
+                        json!(paths.of(self.document, index).path_segments),
                     );
                 }
             }
         }
         if !path_rendered_inline
             && should_include_node_field(self.mode, self.fields, "pathOrdinals")
-            && let Some(Some(path_ordinals)) = self.path_ordinals_by_index.get(index)
+            && let Some(paths) = self.paths
         {
             node.insert(
                 node_output_key(self.mode, "pathOrdinals").to_string(),
-                Value::Array(
-                    path_ordinals
-                        .iter()
-                        .map(|ordinal| json!(*ordinal as u64))
-                        .collect(),
-                ),
+                json!(paths.of(self.document, index).path_ordinals),
             );
         }
         if should_include_node_field(self.mode, self.fields, "sourcePath")
@@ -1562,8 +1552,7 @@ impl BytecodeNodeProjection<'_> {
         if let Some(Value::Object(properties)) = properties.as_mut() {
             super::stabilize_reference_output(
                 self.document,
-                self.path_segments_by_index,
-                self.path_ordinals_by_index,
+                |index| self.paths.map(|paths| paths.of(self.document, index)),
                 self.canonical_settings_ids_by_index,
                 properties,
             );
@@ -1599,8 +1588,7 @@ impl BytecodeNodeProjection<'_> {
         if let Some(Value::Object(attributes)) = attributes.as_mut() {
             super::stabilize_reference_output(
                 self.document,
-                self.path_segments_by_index,
-                self.path_ordinals_by_index,
+                |index| self.paths.map(|paths| paths.of(self.document, index)),
                 self.canonical_settings_ids_by_index,
                 attributes,
             );
@@ -1609,40 +1597,15 @@ impl BytecodeNodeProjection<'_> {
     }
 }
 
-impl BytecodeNodeProjection<'_> {
-    /// The names of an instance's path, each with its number where siblings
-    /// share it, so that the path leads to this instance alone. `None` where a
-    /// name itself ends in `[n]`.
-    pub(super) fn path_names(&self, index: usize) -> Option<Vec<String>> {
-        let segments = self.path_segments_by_index.get(index)?.as_deref()?;
-        if segments.iter().any(|name| split_number(name).is_some()) {
-            return None;
-        }
-        let ordinals = self.path_ordinals_by_index.get(index);
-        let ordinals = ordinals.and_then(|ordinals| ordinals.as_deref());
-        let instances = &self.document.instances;
-        let shared = |child: usize, parent: usize| {
-            let siblings = self.children_by_parent.get(parent).into_iter().flatten();
-            let name = &instances[child].name;
-            siblings
-                .into_iter()
-                .any(|other| *other != child && instances[*other].name == *name)
-        };
-        let mut child = Some(index);
-        let mut names = Vec::with_capacity(segments.len());
-        for (level, name) in segments.iter().enumerate().rev() {
-            let ordinal = ordinals.and_then(|ordinals| ordinals.get(level));
-            let ordinal = ordinal.copied().unwrap_or(1);
-            let parent = child.and_then(|child| instances.get(child)?.parent_index);
-            let several = ordinal > 1
-                || child
-                    .zip(parent)
-                    .is_some_and(|(child, parent)| shared(child, parent));
-            names.push(numbered_name(name, several.then_some(ordinal)));
-            child = parent;
-        }
-        names.reverse();
-        Some(names)
+impl<'a> BytecodeNodeProjection<'a> {
+    pub(super) fn names(&self, index: usize) -> Vec<(&'a str, Option<usize>)> {
+        self.paths
+            .map(|paths| paths.names(self.document, index))
+            .unwrap_or_default()
+    }
+
+    pub(super) fn path(&self, index: usize) -> String {
+        path_of_names(&self.names(index))
     }
 
     pub fn search_node(&self, index: usize, visible_indices: &HashSet<usize>) -> Value {
@@ -1731,8 +1694,7 @@ struct ExplorerServiceState {
     service: String,
     document: Option<SettingsBytecode>,
     children_by_parent: Vec<Vec<usize>>,
-    path_segments_by_index: Vec<Option<Vec<String>>>,
-    path_ordinals_by_index: Vec<Option<Vec<usize>>>,
+    paths: StorePaths,
     source_paths_by_index: Vec<Option<PathBuf>>,
     settings_files_by_index: Vec<Option<PathBuf>>,
     canonical_settings_ids_by_index: Vec<Option<String>>,
@@ -2077,7 +2039,7 @@ impl ExplorerDaemonState {
                     let matches = search.matches(&StoreInstance {
                         document,
                         index,
-                        paths: (&state.path_segments_by_index, &state.path_ordinals_by_index),
+                        paths: &state.paths,
                         folded_names: Some(&state.name_search_text),
                     });
                     if !matches {
@@ -2153,16 +2115,7 @@ impl ExplorerDaemonState {
             return explorer_error(request_id, "not_found", "Instance not found");
         };
         let parent_id = explorer_parent_tree_id(&service, document, state.root_index, index);
-        let path_segments = state
-            .path_segments_by_index
-            .get(index)
-            .and_then(std::clone::Clone::clone)
-            .unwrap_or_else(|| vec![instance.name.clone()]);
-        let path_ordinals = state
-            .path_ordinals_by_index
-            .get(index)
-            .and_then(std::clone::Clone::clone)
-            .unwrap_or_default();
+        let path = state.paths.of(document, index);
         let source_path = state
             .source_paths_by_index
             .get(index)
@@ -2193,8 +2146,8 @@ impl ExplorerDaemonState {
                 "name": instance.name,
                 "className": instance.class_name,
                 "parentId": parent_id,
-                "pathSegments": path_segments,
-                "pathOrdinals": path_ordinals,
+                "pathSegments": path.path_segments,
+                "pathOrdinals": path.path_ordinals,
                 "sourcePath": source_path,
                 "properties": instance.properties,
                 "attributes": instance.attributes,
@@ -2513,12 +2466,9 @@ impl ExplorerDaemonState {
             has_direct_package_link_child(document, &state.children_by_parent, index);
         let is_package_link = instance.class_name == "PackageLink";
         let protected = is_protected_engine_container(document, index);
-        let link_path_key = state
-            .path_segments_by_index
-            .get(index)
-            .and_then(|path| path.as_ref())
-            .filter(|path| path.len() > 1)
-            .map(|path| format!("{}\u{1}{}", path[0], path[1..].join("/")));
+        let path = state.paths.of(document, index).path_segments;
+        let link_path_key =
+            (path.len() > 1).then(|| format!("{}\u{1}{}", path[0], path[1..].join("/")));
         let mut flags = 0;
         if child_count > 0 {
             flags |= EXPLORER_ROW_HAS_CHILDREN;
@@ -2616,15 +2566,6 @@ impl ExplorerServiceState {
                 .then_with(|| a.cmp(b))
             });
         }
-        let paths_by_index = build_editor_instance_paths(&document, service);
-        let path_segments_by_index = paths_by_index
-            .iter()
-            .map(|path| path.as_ref().map(|path| path.path_segments.clone()))
-            .collect::<Vec<_>>();
-        let path_ordinals_by_index = paths_by_index
-            .iter()
-            .map(|path| path.as_ref().map(|path| path.path_ordinals.clone()))
-            .collect::<Vec<_>>();
         let source_paths_by_index =
             build_editor_source_paths_by_index(&document, service, &service_dir);
         let settings_files_by_index = vec![Some(settings_file); document.instances.len()];
@@ -2649,8 +2590,7 @@ impl ExplorerServiceState {
             service: service.to_string(),
             document: Some(document),
             children_by_parent,
-            path_segments_by_index,
-            path_ordinals_by_index,
+            paths: StorePaths::default(),
             source_paths_by_index,
             settings_files_by_index,
             canonical_settings_ids_by_index,

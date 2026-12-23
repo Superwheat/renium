@@ -41,6 +41,7 @@ pub(crate) struct AudioArgs {
     #[arg(long, help = "Target an exact local Studio process")]
     pid: Option<u32>,
     #[arg(
+        short,
         long,
         conflicts_with = "pid",
         help = "Target a test client instead of the Edit window"

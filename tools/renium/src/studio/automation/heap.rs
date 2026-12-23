@@ -1,16 +1,14 @@
 use super::*;
 use anyhow::ensure;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
-const TOP_ENTRIES: usize = 10;
-const TOP_REFERENCES: usize = 15;
-const PATHS_PER_REFERENCE: usize = 3;
+const TOP_ENTRIES: usize = 5;
 
 /// Writes the Luau heap report a play runtime returned and summarises it:
 /// the largest memory categories, tags and scripts, and the Instances that
-/// left the DataModel but are still referenced from Luau, with the paths
-/// that keep them alive.
-pub(super) fn save_report(path: &Path, result: &Value) -> Result<Value> {
+/// left the DataModel but are still referenced from Luau, each kind with the
+/// path to the script that keeps it alive.
+pub(super) fn save_report(path: &Path, result: &Value, top: Option<usize>) -> Result<Value> {
     let encoded = result["data"]
         .as_str()
         .context("Heap response omitted the report")?;
@@ -26,12 +24,9 @@ pub(super) fn save_report(path: &Path, result: &Value) -> Result<Value> {
     Ok(json!({
         "ok": true,
         "path": path,
-        "bytes": bytes.len(),
         "target": result["target"],
-        "runtimeId": result["runtimeId"],
-        "pid": result["pid"],
-        "summary": summarize(report),
-        "hint": "unparentedInstanceReferences are Instances outside the DataModel that Luau still holds, with the paths keeping them alive; the file has the full per-script graph under Report.Graph and every root under Refs.Roots",
+        "summary": summarize(report, top.unwrap_or(TOP_ENTRIES)),
+        "hint": "unparentedInstanceReferences are Instances outside the DataModel that Luau still holds; heldBy leads from the table field to the script that keeps them. The file has every path (Refs) and the whole graph (Report.Graph); --top N lists more",
     }))
 }
 
@@ -47,7 +42,6 @@ struct Snapshot {
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 struct Report {
-    version: Value,
     memcat_breakdown: Value,
     tag_breakdown: Value,
     userdata_breakdown: Value,
@@ -61,13 +55,11 @@ struct Graph {
     children: Vec<Script>,
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all(deserialize = "PascalCase", serialize = "camelCase"))]
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
 struct Script {
     name: String,
     total_size: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    source: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -87,12 +79,30 @@ struct Reference {
     paths: Vec<Vec<String>>,
 }
 
-fn summarize(snapshot: Snapshot) -> Value {
+/// Unparented Instances of one name that the same script holds.
+struct Held {
+    name: String,
+    count: u64,
+    instances: u64,
+    path: Vec<String>,
+}
+
+fn summarize(snapshot: Snapshot, top: usize) -> Value {
     let Snapshot { report, refs } = snapshot;
-    let mut scripts = report.graph.children;
+    let (own, mut scripts): (Vec<_>, Vec<_>) = report
+        .graph
+        .children
+        .into_iter()
+        .partition(|script| of_renium(&script.name));
     scripts.sort_by_key(|s| std::cmp::Reverse(s.total_size));
-    scripts.truncate(TOP_ENTRIES);
-    let root_count = refs.roots.len();
+    let scripts: Vec<_> = scripts
+        .iter()
+        .take(top)
+        .map(|s| {
+            let name = script_label(&s.name).unwrap_or_else(|| s.name.clone());
+            json!({"name": name, "totalSize": s.total_size})
+        })
+        .collect();
     // Version 2 can list unparented Instances in Roots instead.
     let mut entries =
         if refs.unparented_references.is_empty() && refs.version.is_none_or(|v| v >= 2) {
@@ -101,37 +111,104 @@ fn summarize(snapshot: Snapshot) -> Value {
             refs.unparented_references
         };
     entries.sort_by_key(|r| std::cmp::Reverse(r.instances));
-    let references: Vec<_> = entries
-        .into_iter()
-        .take(TOP_REFERENCES)
-        .map(|r| {
-            let paths: Vec<_> = r
-                .paths
-                .iter()
-                .take(PATHS_PER_REFERENCE)
-                .map(|p| p.join(" > "))
-                .collect();
-            json!({"name": r.name, "count": r.count, "instances": r.instances, "paths": paths})
-        })
+    let mut held: Vec<Held> = Vec::new();
+    let mut held_by_chunks = 0;
+    for entry in entries {
+        let path = match entry.paths.iter().find_map(|path| held_by(path)) {
+            Some(path) => path,
+            None if entry.paths.is_empty() => Vec::new(),
+            None => {
+                held_by_chunks += entry.instances;
+                continue;
+            }
+        };
+        match held
+            .iter_mut()
+            .find(|group| group.name == entry.name && group.path.last() == path.last())
+        {
+            Some(group) => {
+                group.count += entry.count;
+                group.instances += entry.instances;
+            }
+            None => held.push(Held {
+                name: entry.name,
+                count: entry.count,
+                instances: entry.instances,
+                path,
+            }),
+        }
+    }
+    held.sort_by_key(|group| std::cmp::Reverse(group.instances));
+    let references: Vec<_> = held
+        .iter()
+        .take(top)
+        .map(|r| json!({"name": r.name, "count": r.count, "instances": r.instances, "heldBy": r.path.join(" > ")}))
         .collect();
-    json!({
-        "version": report.version,
-        "memoryCategories": top_stats(&report.memcat_breakdown),
-        "objectTags": top_stats(&report.tag_breakdown),
-        "userdata": top_stats(&report.userdata_breakdown),
-        "graphTotalSize": report.graph.total_size,
+    let mut summary = json!({
+        "luauBytes": report.graph.total_size,
+        "memoryCategories": top_stats(&report.memcat_breakdown, top),
+        "objectTags": top_stats(&report.tag_breakdown, top),
+        "userdata": top_stats(&report.userdata_breakdown, top),
         "largestScripts": scripts,
-        "rootReferences": root_count,
+        "unparentedInstances": held.iter().map(|group| group.instances).sum::<u64>(),
         "unparentedInstanceReferences": references,
+    });
+    if !own.is_empty() || held_by_chunks > 0 {
+        summary["leftOut"] = json!(format!(
+            "chunks rbx ran: {} bytes, {held_by_chunks} instances held",
+            own.iter().map(|script| script.total_size).sum::<u64>()
+        ));
+    }
+    summary
+}
+
+/// Whether a name in the report is of a script Renium put into the running game.
+fn of_renium(name: &str) -> bool {
+    name.contains(".__Renium")
+}
+
+/// `ServerScriptService.Core:21 step` for the report's `step:21 =ServerScriptService.Core`.
+fn script_label(name: &str) -> Option<String> {
+    let (function, script) = name.split_once(" =")?;
+    let (function, line) = function.rsplit_once(':')?;
+    let function = function.rsplit(' ').next().unwrap_or(function);
+    Some(match function {
+        "unnamed" => format!("{script}:{line}"),
+        _ => format!("{script}:{line} {function}"),
     })
 }
 
-fn top_stats(entries: &Value) -> Vec<Value> {
+/// A path from an Instance up to the first script in it. A chunk rbx ran is no
+/// holder: through one the path ends at the game's shared table, or is None.
+fn held_by(path: &[String]) -> Option<Vec<String>> {
+    let mut labels: Vec<String> = Vec::new();
+    for step in path {
+        if of_renium(step) {
+            let shared = |label: &String| label == "shared" || label == "_G";
+            return labels.iter().any(shared).then_some(labels);
+        }
+        let step = step.strip_prefix("from ").unwrap_or(step);
+        if let Some(script) = step.split('\'').nth(1).and_then(script_label) {
+            labels.push(script);
+            break;
+        }
+        if step.starts_with("upvalue field") {
+            continue;
+        }
+        let field = step
+            .strip_prefix("table field '")
+            .and_then(|field| field.strip_suffix('\''));
+        labels.push(field.unwrap_or(step).to_string());
+    }
+    Some(labels)
+}
+
+fn top_stats(entries: &Value, top: usize) -> Vec<Value> {
     let mut entries: Vec<_> = entries.as_array().into_iter().flatten().collect();
     entries.sort_by_key(|entry| std::cmp::Reverse(entry["Size"].as_u64().unwrap_or(0)));
     entries
         .into_iter()
-        .take(TOP_ENTRIES)
+        .take(top)
         .map(|entry| json!({"name": entry["Name"], "size": entry["Size"], "count": entry["Count"]}))
         .collect()
 }
@@ -145,12 +222,17 @@ mod tests {
         "MemcatBreakdown":[{"Name":"default","Size":10,"Count":1},{"Name":"Cars","Size":5000,"Count":40},{"Name":"UI","Size":200,"Count":9}],
         "UserdataBreakdown":[],
         "Graph":{"Name":"root","Size":1,"TotalSize":6000,"Children":[
-            {"Name":"Small","Source":"ServerScriptService.Small","Size":1,"TotalSize":2,"Children":[]},
-            {"Name":"RoundHandler","Source":"ServerScriptService.RoundHandler","Size":10,"TotalSize":4000,"Children":[]}]}},
+            {"Name":"_LOADED","Size":1,"TotalSize":2,"Children":[]},
+            {"Name":"unnamed:1 =ServerScriptService.__ReniumServerRunner_1","Size":1,"TotalSize":9000,"Children":[]},
+            {"Name":"unnamed:1 =ServerScriptService.RoundHandler","Size":10,"TotalSize":4000,"Children":[]}]}},
         "Refs":{"Version":1,"Roots":[{"Name":"_G","Count":1,"Instances":0,"Paths":[]}],
         "UnparentedReferences":[
             {"Name":"Model","Count":1,"Instances":2,"Paths":[["RoundHandler","cars","1"]]},
-            {"Name":"Player","Count":3,"Instances":3,"Paths":[["Telemetry","sessions","Player2"],["Telemetry","sessions","Player3"],["AC","tracked","Player2"],["extra"]]}]}}"#;
+            {"Name":"Player","Count":3,"Instances":3,"Paths":[["from table field 'Ann'","from table field 'sessions'","from upvalue field 'value'","from function 'track:12 =ServerScriptService.Telemetry' field 'upvalue'","from Engine Luau reference"],["extra"]]},
+            {"Name":"Event","Count":1,"Instances":1,"Paths":[["from table field 'Won'","from table field 'BattleAPI'","from table field 'shared'","from function 'unnamed:31 =ServerScriptService.__ReniumServerRunner_1' field 'env'"]]},
+            {"Name":"Event","Count":1,"Instances":1,"Paths":[["from function 'unnamed:31 =ServerScriptService.__ReniumServerRunner_1' field 'env'"],["from table field 'Won'","from function 'unnamed:9 =ServerScriptService.Core' field 'upvalue'"]]},
+            {"Name":"Event","Count":1,"Instances":1,"Paths":[["from table field 'Lost'","from function 'unnamed:9 =ServerScriptService.Core' field 'upvalue'"]]},
+            {"Name":"Part","Count":1,"Instances":4,"Paths":[["from table field 'mine'","from function 'unnamed:31 =ServerScriptService.__ReniumServerRunner_1' field 'upvalue'"]]}]}}"#;
 
     #[test]
     fn save_report_writes_the_decoded_json_and_refuses_short_data() {
@@ -166,25 +248,39 @@ mod tests {
             "runtimeId": "r1",
             "pid": 7,
         });
-        let saved = save_report(&path, &result).unwrap();
+        let saved = save_report(&path, &result, None).unwrap();
         assert_eq!(saved["target"], "server");
-        assert_eq!(saved["bytes"], report.len());
+        let summary = &saved["summary"];
         assert_eq!(
-            saved["summary"]["largestScripts"][0]["name"],
-            "RoundHandler"
+            summary["largestScripts"][0],
+            json!({"name": "ServerScriptService.RoundHandler:1", "totalSize": 4000})
         );
         assert_eq!(
-            saved["summary"]["unparentedInstanceReferences"][0]["name"],
-            "Player"
+            summary["unparentedInstanceReferences"],
+            json!([
+                {"name": "Player", "count": 3, "instances": 3, "heldBy": "Ann > sessions > ServerScriptService.Telemetry:12 track"},
+                {"name": "Model", "count": 1, "instances": 2, "heldBy": "RoundHandler > cars > 1"},
+                {"name": "Event", "count": 2, "instances": 2, "heldBy": "Won > ServerScriptService.Core:9"},
+                {"name": "Event", "count": 1, "instances": 1, "heldBy": "Won > BattleAPI > shared"},
+            ])
+        );
+        assert_eq!(
+            summary["leftOut"],
+            "chunks rbx ran: 9000 bytes, 4 instances held"
+        );
+        let one = save_report(&path, &result, Some(1)).unwrap();
+        assert_eq!(
+            one["summary"]["memoryCategories"].as_array().unwrap().len(),
+            1
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), report);
         let mut short = result.clone();
         short["bytes"] = json!(report.len() - 1);
-        assert!(save_report(&path, &short).is_err());
+        assert!(save_report(&path, &short, None).is_err());
         let mut text = result;
         text["data"] = json!(base64::encode(b"not json"));
         text["bytes"] = json!(8);
-        assert!(save_report(&path, &text).is_err());
+        assert!(save_report(&path, &text, None).is_err());
         let _ = std::fs::remove_dir_all(directory);
     }
 }

@@ -52,8 +52,7 @@ pub(super) fn settings_doc_to_text_slow(document: &SettingsBytecode) -> String {
         let mut property_record = instance.properties.clone();
         stabilize_reference_output(
             document,
-            &path_segments_by_index,
-            &path_ordinals_by_index,
+            path_of_parts(&path_segments_by_index, &path_ordinals_by_index),
             &canonical_settings_ids_by_index,
             &mut property_record,
         );
@@ -77,8 +76,7 @@ pub(super) fn settings_doc_to_text_slow(document: &SettingsBytecode) -> String {
         let mut attribute_record = instance.attributes.clone();
         stabilize_reference_output(
             document,
-            &path_segments_by_index,
-            &path_ordinals_by_index,
+            path_of_parts(&path_segments_by_index, &path_ordinals_by_index),
             &canonical_settings_ids_by_index,
             &mut attribute_record,
         );

@@ -1,11 +1,52 @@
 -- Snapshot-only analysis. Scopes are inclusive work per thread, never summed
 -- into a claimed frame/critical-path time. The original capture keeps all data.
-return function(lib, bytes, selectedFrame, top, scopeMask, threadMask, counterMask)
+return function(lib, bytes, selectedFrame, top, scopeMask, threadMask, counterMask, closest)
+	local function need(ok, message)
+		if not ok then error(message, 0) end
+	end
+	local function rounded(value)
+		return math.round(value * 1000) / 1000
+	end
 	local session = lib.Session.OpenFromBuffer(bytes)
-	assert(session and session:IsValid(), "Invalid or unsupported MicroProfiler capture")
+	need(session and session:IsValid(), "Invalid or unsupported MicroProfiler capture")
 	local first, last = session:GetFrameIdMin(), session:GetFrameIdMax()
-	assert(last >= first and first > 0, "LibMP found no usable frame range. The dump may contain timings without thread logs. Retry at a lighter moment or use perf start for frame timings.")
-	assert(not selectedFrame or (selectedFrame >= first and selectedFrame <= last), `Frame is outside capture range {first}–{last}`)
+	need(last >= first and first > 0, "LibMP found no usable frame range. The dump may contain timings without thread logs. Retry at a lighter moment or use perf start for frame timings.")
+	need(not selectedFrame or (selectedFrame >= first and selectedFrame <= last), `Frame {selectedFrame} is not in this capture; it holds frames {first} to {last}`)
+	local names = {}
+	local function counterPath(id)
+		if id == 0 then return "" end
+		if names[id] then return names[id] end
+		local desc = session:FetchCounterDesc(id)
+		local parent = counterPath(desc.Parent)
+		local name = if parent == "" then desc.CounterName else `{parent}/{desc.CounterName}`
+		names[id] = name
+		return name
+	end
+	-- LibMP matches masks with a wildcard; a plain word matches part of a name.
+	local function matching(kind, mask, fetchIds, nameOf, find)
+		if not mask then return nil end
+		local ids, found = fetchIds(session), {}
+		if string.find(mask, "*", 1, true) then
+			found = find(session, mask, false)
+		else
+			for _, id in ids do
+				local name = string.lower(nameOf(id))
+				for word in string.gmatch(string.lower(mask), "[^|]+") do
+					if string.find(name, word, 1, true) then
+						table.insert(found, id)
+						break
+					end
+				end
+			end
+		end
+		if #found == 0 then
+			local known = {}
+			for _, id in ids do table.insert(known, nameOf(id)) end
+			local near = closest(string.gsub(mask, "[*/|]+", ""), known)
+			need(false, `No {kind} in this capture matches '{mask}'` .. (if near == "" then "" else `; near it: {near}`) .. ". * stands for any text, | separates names")
+		end
+		return found
+	end
 	local scale = session:FetchGlobalDesc()
 	local descriptors, frames, ranked, durations, segments = {}, {}, {}, {}, {}
 	local previousAbsolute = nil
@@ -22,7 +63,7 @@ return function(lib, bytes, selectedFrame, top, scopeMask, threadMask, counterMa
 		segments[#segments].lastAbsoluteId = desc.FrameAbsoluteId
 		local row = {
 			frameId = id, absoluteId = desc.FrameAbsoluteId,
-			cpuMs = (desc.TickEndCpu - desc.TickStartCpu) * scale.TickToMsCpu,
+			cpuMs = rounded((desc.TickEndCpu - desc.TickStartCpu) * scale.TickToMsCpu),
 			incomplete = desc.IsIncomplete, paused = desc.IsPaused,
 		}
 		frames[#frames + 1] = row
@@ -35,10 +76,13 @@ return function(lib, bytes, selectedFrame, top, scopeMask, threadMask, counterMa
 	table.sort(durations)
 	local chosen = if selectedFrame then { frames[selectedFrame - first + 1] } else ranked
 	local details = {}
-	local timerIds = if scopeMask then session:FindTimerIds(scopeMask, false) else nil
-	local threadIds = if threadMask then session:FindThreadIds(threadMask, false) else nil
-	assert(not timerIds or #timerIds > 0, "No scopes match the requested filter")
-	assert(not threadIds or #threadIds > 0, "No threads match the requested filter")
+	local timerIds = matching("scope", scopeMask, session.FetchTimerIds, function(id)
+		return session:FetchTimerDesc(id).TimerName
+	end, session.FindTimerIds)
+	local threadIds = matching("thread", threadMask, session.FetchThreadIds, function(id)
+		return session:FetchThreadDesc(id).ThreadName
+	end, session.FindThreadIds)
+	local counterIds = matching("counter", counterMask, session.FetchCounterIds, counterPath, session.FindCounterIds)
 	for index = 1, math.min(if selectedFrame then 1 else 5, #chosen) do
 		local frame = chosen[index]
 		local desc = descriptors[frame.frameId]
@@ -65,8 +109,8 @@ return function(lib, bytes, selectedFrame, top, scopeMask, threadMask, counterMa
 			if not item then
 				local timer = session:FetchTimerDesc(timerId)
 				local group = session:FetchGroupDesc(timer.GroupId)
-				item = { timerId = timerId, name = timer.TimerName, group = group.GroupName,
-					threadId = threadId, thread = thread.ThreadName, gpu = thread.IsGpu, inclusiveMs = 0, spans = 0 }
+				item = { name = timer.TimerName, group = group.GroupName, thread = thread.ThreadName,
+					gpu = if thread.IsGpu then true else nil, inclusiveMs = 0, spans = 0 }
 				scopes[key] = item
 				intervals[key] = {}
 			end
@@ -107,7 +151,9 @@ return function(lib, bytes, selectedFrame, top, scopeMask, threadMask, counterMa
 				covered += math.max(0, range[2] - math.max(finish, range[1]))
 				finish = math.max(finish, range[2])
 			end
-			item.wallMs = covered * (if item.gpu then scale.TickToMsGpu else scale.TickToMsCpu)
+			item.wallMs = rounded(covered * (if item.gpu then scale.TickToMsGpu else scale.TickToMsCpu))
+			item.inclusiveMs = rounded(item.inclusiveMs)
+			if item.inclusiveMs == item.wallMs then item.inclusiveMs = nil end
 			local target = if item.name == "Sleep" and not scopeMask then idle else ordered
 			target[#target + 1] = item
 		end
@@ -117,24 +163,13 @@ return function(lib, bytes, selectedFrame, top, scopeMask, threadMask, counterMa
 		local count = #ordered
 		while #ordered > top do table.remove(ordered) end
 		details[#details + 1] = { frameId = frame.frameId, absoluteId = frame.absoluteId,
-			cpuMs = frame.cpuMs, scopeCount = count, scopes = ordered, sleepingThreads = #idle, stackOverflow = overflow }
+			cpuMs = frame.cpuMs, scopeCount = count, scopes = ordered, sleepingThreads = #idle, stackOverflow = if overflow then true else nil }
 	end
 	local counters = {}
-	local names = {}
-	local function counterPath(id)
-		if id == 0 then return "" end
-		if names[id] then return names[id] end
-		local desc = session:FetchCounterDesc(id)
-		local parent = counterPath(desc.Parent)
-		local name = if parent == "" then desc.CounterName else `{parent}/{desc.CounterName}`
-		names[id] = name
-		return name
-	end
-	local counterIds = if counterMask then session:FindCounterIds(counterMask, false) else session:FetchCounterIds()
-	for _, id in counterIds do
+	for _, id in counterIds or {} do
 		local sample = session:FetchLastCounterSample(id)
 		if sample and sample.Value ~= 0 then
-			counters[#counters + 1] = { id = id, path = counterPath(id), value = sample.Value, frameId = sample.FrameId }
+			counters[#counters + 1] = { path = counterPath(id), value = sample.Value, frameId = sample.FrameId }
 		end
 	end
 	table.sort(counters, function(a, b) return a.path < b.path end)
@@ -146,10 +181,9 @@ return function(lib, bytes, selectedFrame, top, scopeMask, threadMask, counterMa
 	return {
 		frameCount = #frames, firstFrame = first, lastFrame = last,
 		segments = segments, statisticsSegment = #segments, measuredFrameCount = #durations,
-		cpuMs = if #durations > 0 then { mean = total / #durations, p50 = durations[math.ceil(#durations * 0.5)],
+		cpuMs = if #durations > 0 then { mean = rounded(total / #durations), p50 = durations[math.ceil(#durations * 0.5)],
 			p95 = durations[math.ceil(#durations * 0.95)], max = durations[#durations] } else nil,
-		frames = details, counterCount = count, counters = counters,
-		units = { scopes = "wallMs: interval union per thread/timer; inclusiveMs: sum of calls including recursion; different scopes still overlap", counters = "engine-native units" },
-		limitations = "Scope instance labels and event metadata are not exposed by LibMP; frame GPU bounds alone do not establish GPU-bound work.",
+		frames = details, counterCount = if counterIds then count else nil, counters = if counterIds then counters else nil,
+		note = "wallMs is the time a scope occupied on its thread; scopes hold each other and threads overlap, so do not add them up",
 	}
 end

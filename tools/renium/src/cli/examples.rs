@@ -1,7 +1,7 @@
 pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     (
         "native-probe",
-        "Examples:\n  rbx native-probe --pid 1234\n  rbx native-probe --pid 1234 --require-native",
+        "Examples:\n  rbx native-probe --pid 1234\n  rbx native-probe --pid 1234 --require-native\n  rbx native-probe --studio PATH_TO_STUDIO_EXECUTABLE",
     ),
     (
         "native-patch",
@@ -13,7 +13,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "fps",
-        "Examples:\n  rbx fps unlock --global\n  rbx fps status --global\n  rbx fps default --global\n  rbx fps unlock\n  rbx fps unlock --player 1\n  rbx fps unlock --server\n  rbx fps default\n  rbx fps status",
+        "Examples:\n  rbx fps unlock --global\n  rbx fps status --global\n  rbx fps default --global\n  rbx fps unlock\n  rbx fps unlock -p 1\n  rbx fps unlock --server\n  rbx fps default\n  rbx fps status",
     ),
     (
         "publish",
@@ -25,7 +25,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "perf",
-        "Examples:\n  rbx perf snapshot --player 1\n  rbx perf start --player 1 --seconds 10\n  rbx perf stop --player 1 --capture ID\n  rbx perf export --player 1 --capture ID",
+        "Examples:\n  rbx perf --player 1 --seconds 5   frame rate, slowest frames and scripts, memory\n  rbx perf --server --seconds 5\n  rbx perf heap --server --top 10   what stays in memory, and which script holds it\n\nTo act meanwhile:\n  rbx perf start --player 1 --seconds 60\n  rbx perf stop --player 1   the same answer; export writes every frame to a file\n\nOne frame in detail:\n  rbx perf micro-start --player 1\n  rbx perf micro-stop --player 1\n  rbx perf analyze PATH.gprx --scope ShopGlow",
     ),
     (
         "gfx",
@@ -140,8 +140,14 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
         "pf",
         "Examples:\n  rbx pf ls\n  rbx pf use iphone-11\n  rbx pf show\n  rbx pf off\n  rbx pf adv cpu=25 cores=2 headroom=1g prio=low",
     ),
-    ("as", "Examples:\n  rbx as \"sports car\" --limit 10"),
-    ("ai", "Examples:\n  rbx ai 123456789"),
+    (
+        "as",
+        "Examples:\n  rbx as \"sports car\" --limit 10\n  rbx as \"coin icon\" --type Decal",
+    ),
+    (
+        "ai",
+        "Examples:\n  rbx ai 123456789 --parent Workspace.Trees --name Palm",
+    ),
     ("gm", "Examples:\n  rbx gm \"small wooden cabin\""),
     ("js", "Examples:\n  rbx js job-id --wait-seconds 30"),
     (
@@ -253,7 +259,10 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
         "f",
         "Examples:\n  rbx f Workspace -n Door --limit 5\n  rbx f ReplicatedStorage --path Vehicles.Cars -c Model",
     ),
-    ("tr", "Examples:\n  rbx tr Workspace Door --depth 2"),
+    (
+        "tr",
+        "Examples:\n  rbx tr Workspace Door --depth 2\n  rbx tr Lobby.Shop StarterGui.Shop",
+    ),
     (
         "in",
         "Examples:\n  rbx in Workspace Lobby.Door\n  rbx in Workspace.Lobby.Door -F props",

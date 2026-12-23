@@ -6,8 +6,9 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Result, bail};
 
 use crate::bytecode::edit::collect_settings_subtree_preorder;
+use crate::bytecode::explorer::path_of_names;
 use crate::bytecode::query::{document_root_service_name, prefer_shallowest};
-use crate::bytecode::target::{LISTED, Route, SEPARATORS, split_number, text_of};
+use crate::bytecode::target::{LISTED, Route, SEPARATORS, split_number};
 use crate::editor::types::EditorInstancePath;
 use crate::settings::bytecode::SettingsBytecode;
 use crate::settings::tree::settings_children_by_parent;
@@ -367,13 +368,7 @@ impl StoreIndex {
             [] => Ok(Located::Removed),
             _ => {
                 let shown = found.iter().take(LISTED);
-                let above = own.map_or(0, |own| self.path(document, own).path_segments.len());
-                let paths = shown.map(|row| {
-                    let mut path = self.path(document, *row);
-                    path.path_segments.drain(..above);
-                    path.path_ordinals.drain(..above);
-                    text_of(&path, true)
-                });
+                let paths = shown.map(|row| self.path_text(document, *row, own));
                 let paths = paths.collect::<Vec<_>>().join(", ");
                 let more = match found.len().saturating_sub(LISTED) {
                     0 => String::new(),
@@ -385,6 +380,32 @@ impl StoreIndex {
                 )
             }
         }
+    }
+
+    /// The path of the instance at `row` as every command takes it, from below
+    /// the one at `from` where that is given.
+    pub(crate) fn path_text(
+        &mut self,
+        document: &SettingsBytecode,
+        row: usize,
+        from: Option<usize>,
+    ) -> String {
+        let parent = |row: &usize| document.instances[*row].parent_index;
+        let line = std::iter::successors(Some(row), parent);
+        let mut names = line
+            .take_while(|row| Some(*row) != from)
+            .map(|row| {
+                let name = document.instances[row].name.as_str();
+                let siblings = parent(&row)
+                    .and_then(|parent| self.names(document, Some(parent)).get(name))
+                    .filter(|named| named.rows.len() > 1);
+                let before =
+                    siblings.and_then(|named| named.rows.iter().position(|held| *held == row));
+                (name, before.map(|before| before + 1))
+            })
+            .collect::<Vec<_>>();
+        names.reverse();
+        path_of_names(&names)
     }
 
     /// Where the instance at `row` stands. Its number and those above it

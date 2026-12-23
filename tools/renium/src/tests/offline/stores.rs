@@ -177,8 +177,17 @@ fn a_find_goes_on_with_what_is_left_out() {
             "Anchored=true",
         ],
         &["f", "ReplicatedStorage,Workspace", "-p", "Material=Wood"],
+        &["f", "Lobby", "-n", "Door"],
+        &["f", "lobby/door"],
+        &["f", "workspace", "-n", "Door"],
+        &["f", "workspace/lobby", "-c", "Part", "-a", "Owner"],
+        &["f", "src/Workspace/Lobby/Door"],
+        &["f", "src/Workspace/Lobby", "Anchored=true"],
+        &["f", "--parent", "src/Workspace/Lobby", "-n", "Door"],
         &["in", "Door", "-F", "lookup"],
         &["in", "Workspace.Lobby", "Door", "-F", "lookup"],
+        &["in", "workspace", "lobby/door", "-F", "lookup"],
+        &["in", "src/Workspace/Lobby/Door", "-F", "lookup"],
     ] {
         let run = [found, &["-r", &root]].concat();
         let door = match found[0] {
@@ -187,8 +196,34 @@ fn a_find_goes_on_with_what_is_left_out() {
         };
         assert_eq!(fx.both(&run), door, "{found:?}");
     }
-    let nowhere = fx.text(&["tr", "Doorway", "-r", &root]).err();
-    assert!(nowhere.starts_with("No service or instance is named Doorway"));
+    let tree = |targets: &[&str]| fx.text(&[&["tr"], targets, &["-r", &root]].concat());
+    let lobby = tree(&["Workspace.Lobby"]).ok();
+    for target in ["Lobby", "workspace/lobby", "src/Workspace/Lobby"] {
+        assert_eq!(tree(&[target]).ok(), lobby, "{target}");
+    }
+    let nowhere = json!({"path": "Loby", "error": "No service or instance is named Loby; nearest: Workspace.Lobby"});
+    let several = tree(&["Lobby", "Loby"]);
+    assert!(several.error.is_some());
+    let lobby = json!({"path": "Workspace.Lobby", "nodes": lobby});
+    assert_eq!(several.value, json!([lobby, nowhere]));
+    for (lost, error) in [
+        (
+            &["tr", "Worksapce"][..],
+            "No service or instance is named Worksapce; nearest: Workspace",
+        ),
+        (
+            &["f", "Workspace.Loby", "-n", "Door"],
+            "Workspace.Loby is not in Workspace; the closest is Workspace.Lobby.",
+        ),
+        (
+            &["f", "--parent", "Loby", "-n", "Door"],
+            "Nothing is at Loby; nearest: Workspace.Lobby",
+        ),
+        (&["f", "Workspace", "Color=Bogus"], "Color cannot be Bogus"),
+    ] {
+        let found = fx.text(&[lost, &["-r", &root]].concat()).err();
+        assert!(found.starts_with(error), "{lost:?}: {found}");
+    }
     let empty = fx.text(&["f", "Workspace", "-r", &root]).err();
     assert!(
         empty.starts_with("Say what to find: rbx f Workspace NAME"),
@@ -1146,18 +1181,14 @@ fn set_property_stores_a_value_in_the_property_type_or_refuses_it() {
     let printed = |name: &str, field: &str| {
         let document = fx.read_store("Workspace");
         let instance = document.instances.iter().find(|i| i.name == name).unwrap();
-        let (field, part) = match field.split_once('.') {
-            Some((field, part)) => (field, Some(part)),
-            None => (field, None),
-        };
+        let (field, parts) = field.split_once('.').unwrap_or((field, ""));
         let value = match field.strip_prefix('@') {
             Some(attribute) => &instance.attributes[attribute],
             None => &instance.properties[field],
         };
-        match part {
-            Some(part) => value_text(&part_of(value, part).unwrap(), Place::Line),
-            None => value_text(value, Place::Line),
-        }
+        let parts = parts.split_terminator('.');
+        let value = parts.fold(value.clone(), |value, part| part_of(&value, part).unwrap());
+        value_text(&value, Place::Line)
     };
     let assign = |target: &str, assignment: &str| set(target, &[assignment]);
     for (target, given, saved) in [
@@ -1197,6 +1228,7 @@ fn set_property_stores_a_value_in_the_property_type_or_refuses_it() {
             "CustomPhysicalProperties=[1,0.3,0.5]",
             "CustomPhysicalProperties=[1,.3,.5,1,1]",
         ),
+        ("Icon", "Image=901", "ImageContent=rbxassetid://911"),
         ("Icon", "Image=1818", "ImageContent=rbxassetid://1818"),
         ("Icon", "SliceCenter=[8,8,24,24]", "SliceCenter=[8,8,24,24]"),
         ("Icon", "Size={.5,0},{1,-8}", "Size={.5,0},{1,-8}"),
@@ -1360,6 +1392,17 @@ fn set_property_stores_a_value_in_the_property_type_or_refuses_it() {
         assign(target, example.trim_matches('\'')).ok();
         fs::write(fx.store("Workspace"), &before).unwrap();
     }
+    assert_eq!(
+        assign("Icon", "Image=903").err(),
+        "Image takes an asset of type Image, and 903 is of type Model (\"Trees\"); `rbx as \"TEXT\" --type Decal` finds pictures"
+    );
+    let audit = fx.text(&[
+        "iu",
+        "--audit",
+        "--project",
+        &fx.path("renium.project.jsonc"),
+    ]);
+    assert_eq!(audit.ok()["references"], json!([]));
     let several = set("Door", &["Size=big", "-p", "Material=Gras"]).err();
     assert!(
         several.contains("Size needs") && several.contains("Material needs"),
