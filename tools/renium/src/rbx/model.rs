@@ -1916,6 +1916,12 @@ pub(crate) fn prepare_rbx_place<'a>(
         .collect::<Vec<_>>();
 
     if export_inputs.is_empty() {
+        if requested.is_empty() {
+            bail!(
+                "{} is empty: it has no service folder and no saved instances",
+                src_root.display()
+            );
+        }
         bail!(
             "{} has no folder or saved instances for {requested}",
             src_root.display()

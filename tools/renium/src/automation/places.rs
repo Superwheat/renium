@@ -79,6 +79,11 @@ fn read(context: &BoundContext) -> Result<(PathBuf, Value)> {
     Ok((path, manifest))
 }
 
+/// The published id of a place in the manifest.
+fn id_of(place: &Value) -> Option<i64> {
+    published_id(place.get("placeId").and_then(Value::as_i64))
+}
+
 fn place_root(experience: &Path, relative_root: &str) -> Result<(String, PathBuf)> {
     let normalized = relative_root.replace('\\', "/");
     let relative = Path::new(&normalized);
@@ -284,7 +289,7 @@ fn convert_single_place(
     };
     if !same_place && current_alias == alias {
         bail!(
-            "Alias '{alias}' is already used by place {current_place_id}, the current project; choose another with --alias"
+            "Alias '{alias}' is what the game that is here now gets, from its folder; choose another with --alias"
         );
     }
     let requested_root = string(object, "root").unwrap_or_else(|| format!("places/{alias}"));
@@ -350,7 +355,7 @@ fn convert_single_place(
         .filter_map(|(source, _)| source.strip_prefix(experience).ok())
         .map(|path| path.to_string_lossy().replace('\\', "/"))
         .collect::<Vec<_>>();
-    Ok(json!({
+    let mut result = json!({
         "alias": alias,
         "placeId": place_id,
         "root": if same_place { &current_relative } else { &requested_relative },
@@ -361,7 +366,13 @@ fn convert_single_place(
             "files": moved,
         },
         "rebind": true,
-    }))
+    });
+    if current_place_id == 0 {
+        result["note"] = json!(format!(
+            "The game that was here is the place '{current_alias}', without an id: `rbx pn PLACE_ID {current_alias}` gives it its own"
+        ));
+    }
+    Ok(result)
 }
 
 pub(super) fn add(context: &BoundContext, parameters: &Value) -> Result<Value> {
@@ -396,10 +407,14 @@ pub(super) fn add(context: &BoundContext, parameters: &Value) -> Result<Value> {
         .and_then(Value::as_object_mut)
         .context("Experience places must be an object")?;
     if let Some(place) = places.get(&alias) {
-        bail!(
-            "Alias '{alias}' is already used by place {}; choose another with --alias",
-            place.get("placeId").and_then(Value::as_i64).unwrap_or(0)
-        );
+        match id_of(place) {
+            Some(id) => {
+                bail!("Alias '{alias}' is already used by place {id}; choose another with --alias")
+            }
+            None => bail!(
+                "The place '{alias}' is here already, without an id: `rbx pn {place_id} {alias}` gives it this one, and --alias OTHER adds a new place"
+            ),
+        }
     }
     if let Some((configured, _)) = places
         .iter()
@@ -468,18 +483,39 @@ pub(super) fn rename(context: &BoundContext, parameters: &Value) -> Result<Value
         .get_mut("places")
         .and_then(Value::as_object_mut)
         .context("Experience places must be an object")?;
-    let current = places
-        .iter()
-        .find_map(|(name, place)| {
-            (place.get("placeId").and_then(Value::as_i64) == Some(place_id)).then(|| name.clone())
-        })
-        .context("place-rename placeId is not configured")?;
-    if current == alias {
+    let current = places.iter().find_map(|(name, place)| {
+        (place.get("placeId").and_then(Value::as_i64) == Some(place_id)).then(|| name.clone())
+    });
+    if current.as_ref() == Some(&alias) {
         return Ok(json!({ "alias": alias, "placeId": place_id, "rebind": false }));
     }
-    if places.contains_key(&alias) {
-        bail!("Alias '{alias}' is already used by another place; choose another");
+    if let Some(named) = places.get_mut(&alias) {
+        if let Some(id) = id_of(named) {
+            bail!("Alias '{alias}' is already used by place {id}; choose another");
+        }
+        named["placeId"] = json!(place_id);
+        let mut result = json!({ "alias": alias, "placeId": place_id, "rebind": true });
+        if let Some(current) = current {
+            places[&current]["placeId"] = json!(0);
+            result["note"] = json!(format!(
+                "'{current}' had this id and has none now: `rbx pn PLACE_ID {current}` gives it another"
+            ));
+        } else if let Some(order) = manifest.get_mut("placeOrder").and_then(Value::as_array_mut) {
+            order.push(json!(place_id));
+        }
+        write(&path, &manifest)?;
+        return Ok(result);
     }
+    let Some(current) = current else {
+        let places = places.iter().map(|(name, place)| match id_of(place) {
+            Some(id) => format!("{name} ({id})"),
+            None => format!("{name} (no id)"),
+        });
+        bail!(
+            "No place here has the id {place_id}: {}. `rbx pn {place_id} ALIAS` with a place that has no id gives it this one, and `rbx pa {place_id} NAME` adds a place",
+            places.collect::<Vec<_>>().join(", ")
+        );
+    };
     let mut place = places
         .get(&current)
         .cloned()
@@ -553,7 +589,12 @@ pub(super) fn reorder(context: &BoundContext, parameters: &Value) -> Result<Valu
         .collect::<HashSet<_>>();
     let requested_set = order.iter().copied().collect::<HashSet<_>>();
     if order.len() != requested_set.len() || requested_set != configured {
-        bail!("p.order must contain every configured published place ID exactly once");
+        let mut ids = configured.iter().map(i64::to_string).collect::<Vec<_>>();
+        ids.sort();
+        bail!(
+            "The order takes each published place id once: {}",
+            ids.join(" ")
+        );
     }
     manifest["placeOrder"] = serde_json::to_value(&order)?;
     write(&path, &manifest)?;
@@ -620,6 +661,53 @@ mod tests {
                 .to_string()
                 .starts_with("Link logger reads ../Logger.luau")
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn renaming_gives_a_place_without_an_id_its_own() {
+        let root = crate::tests::support::temp_dir("place-ids");
+        let manifest = json!({"gameId": 5, "placeOrder": [1], "places": {
+            "lobby": {"placeId": 1, "root": "lobby"},
+            "main": {"placeId": 0, "root": "main"},
+        }});
+        let context = BoundContext {
+            id: 1,
+            initialized: true,
+            project: String::new(),
+            root: root.to_string_lossy().into_owned(),
+            experience: root.to_string_lossy().into_owned(),
+            source: String::new(),
+            resource_lease: None,
+            place_id: None,
+            game_id: None,
+            selector: String::new(),
+            runtime_id: None,
+            plugin_build: None,
+            fingerprint: String::new(),
+        };
+        let path = root.join("renium.experience.json");
+        write(&path, &manifest).unwrap();
+        for (id, alias, ids) in [
+            (3, "other", Err("lobby (1), main (no id)")),
+            (3, "lobby", Err("already used by place 1")),
+            (2, "main", Ok([1, 2])),
+            (1, "hub", Ok([1, 2])),
+        ] {
+            let renamed = rename(&context, &json!({"placeId": id, "alias": alias}));
+            match ids {
+                Ok(ids) => {
+                    renamed.unwrap();
+                    let (_, written) = read(&context).unwrap();
+                    assert_eq!(written["placeOrder"], json!(ids));
+                    assert_eq!(written["places"][alias]["placeId"], json!(id));
+                }
+                Err(says) => {
+                    let error = renamed.unwrap_err().to_string();
+                    assert!(error.contains(says), "{error}");
+                }
+            }
+        }
         fs::remove_dir_all(root).unwrap();
     }
 }

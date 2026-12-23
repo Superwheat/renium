@@ -7,7 +7,9 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::system::files::{canonical_path, read_json_file, write_utf8_file};
+use crate::system::files::{
+    canonical_path, exact_path_key, path_key, read_json_file, write_utf8_file,
+};
 
 pub(crate) const EXPERIENCE_FILE: &str = "renium.experience.json";
 
@@ -140,6 +142,61 @@ impl ExperienceLayout {
             .filter(|place| path.starts_with(&place.root))
             .max_by_key(|place| place.root.components().count())
     }
+}
+
+/// The alias of the one place around the paths a command names, for a command
+/// run outside the places: `places/lobby/src/Main.luau` names lobby. The
+/// folder of a place itself names none.
+pub(crate) fn place_around(start: &Path, paths: &[String]) -> Option<String> {
+    let paths = paths.iter().filter(|path| path.contains(['/', '\\']));
+    let mut paths = paths.peekable();
+    paths.peek()?;
+    let layout = load_experience(start).ok()??;
+    if layout.place_containing(start).is_some() {
+        return None;
+    }
+    let mut around = paths.filter_map(|path| {
+        let path = layout.root.join(path);
+        let folder = path.ancestors().find(|folder| folder.is_dir())?;
+        let place = layout.place_containing(folder)?;
+        (folder != path || canonical_path(folder).ok()? != place.root).then_some(&place.alias)
+    });
+    let place = around.next()?;
+    around
+        .all(|other| other == place)
+        .then(|| place.to_string())
+}
+
+/// `given` as a path below the project folder `root`, with forward slashes:
+/// written from there, from the folder above all places of its project
+/// (`places/lobby/src/Main.luau`), or absolute. A path elsewhere stays as it is.
+pub(crate) fn project_path(root: &Path, given: &str) -> String {
+    let below = || {
+        let root = canonical_path(root).ok()?;
+        let above = find_experience_root(&root).ok()?;
+        let path = above.as_deref().unwrap_or(&root).join(given);
+        let path = exact_path_key(&canonical_path(&path).unwrap_or(path));
+        let rest = path_key(Path::new(&path));
+        let rest = rest.strip_prefix(&path_key(&root))?;
+        let rest = &path[path.len() - rest.len()..];
+        if rest.is_empty() {
+            return Some(String::new());
+        }
+        rest.strip_prefix('/').map(str::to_string)
+    };
+    below().unwrap_or_else(|| exact_path_key(Path::new(given)))
+}
+
+/// `rbx` as a command for the project folder `root` starts from everywhere in
+/// its project: with the place, if that is one of several.
+pub(crate) fn rbx_for(root: &Path) -> String {
+    let layout = load_experience(root).ok().flatten();
+    let place = layout
+        .as_ref()
+        .and_then(|layout| layout.place_containing(root));
+    place.map_or("rbx".to_string(), |place| {
+        format!("rbx --place {}", place.alias)
+    })
 }
 
 /// Rewrites one top-level member in place: serde_json maps here sort their
@@ -299,6 +356,22 @@ impl ExperiencePlace {
     }
 }
 
+/// The command that sets up the place a selector names.
+pub(crate) fn how_to_add(selector: &str) -> String {
+    let selector = selector.trim();
+    let id = selector.rsplit(':').next().unwrap_or(selector);
+    if id.parse::<i64>().is_ok() {
+        format!("`rbx pa {id} NAME` adds it")
+    } else if selector
+        .chars()
+        .all(|character| character.is_ascii_alphanumeric() || character == '_')
+    {
+        format!("`rbx pa PLACE_ID NAME --alias {selector}` adds it")
+    } else {
+        format!("`rbx pa PLACE_ID \"{selector}\"` adds it")
+    }
+}
+
 fn choices(layout: &ExperienceLayout) -> String {
     layout
         .places
@@ -321,6 +394,11 @@ pub(crate) fn resolve_experience_place(
     let current =
         canonical_path(start).with_context(|| format!("Failed to resolve {}", start.display()))?;
     if let Some(selector) = selector.filter(|value| !value.trim().is_empty()) {
+        let by_alias = (layout.places.iter())
+            .position(|place| place.alias.eq_ignore_ascii_case(selector.trim()));
+        if let Some(index) = by_alias {
+            return Ok(Some(layout.places.swap_remove(index)));
+        }
         let matches = layout
             .places
             .iter()
@@ -330,9 +408,10 @@ pub(crate) fn resolve_experience_place(
         return match matches.len() {
             1 => Ok(Some(layout.places.swap_remove(matches[0]))),
             0 => bail!(
-                "Place '{selector}' is not configured in {}. Choose one of: {}",
+                "Place '{selector}' is not configured in {}. Choose one of: {}; {}",
                 layout.root.display(),
-                choices(&layout)
+                choices(&layout),
+                how_to_add(selector)
             ),
             _ => Err(AmbiguousExperiencePlace(format!(
                 "Place selector '{selector}' is ambiguous. Choose one of: {}",

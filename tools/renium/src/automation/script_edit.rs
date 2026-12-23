@@ -21,7 +21,8 @@ use crate::bytecode::edit::{PushedScope, ScriptFileEntry, register_script_file};
 use crate::cli::syntax::syntax_failure;
 use crate::cli::{BridgeConnectionArgs, ProjectSourceArgs, PushEditorChangesArgs};
 use crate::project::config::{self, LoadedProject};
-use crate::project::package_links::build_loaded_project_link_enforcement;
+use crate::project::experience::project_path;
+use crate::project::package_links::refuse_read_only_copy;
 use crate::system::files::write_utf8_file;
 
 /// Lines of the file printed with a refusal, across all of its places.
@@ -952,18 +953,10 @@ fn plan(loaded: &LoadedProject, request: &Request) -> Result<Result<Vec<Change>,
     let root = loaded.root.as_path();
     let source = root.join(&loaded.project.source_root);
     let mapping = ScriptMapping::new(root, &source);
-    // Links that cannot be resolved here are refused by the push.
-    let links = build_loaded_project_link_enforcement(loaded, false).unwrap_or_default();
     let mut files: Vec<(PathBuf, Vec<&Pair>)> = Vec::new();
     for target in &request.targets {
         let path = resolve_read_target(&mapping, &target.file).map_err(failed)?;
-        if let Some(source) = links.read_only_source_of(&path) {
-            bail!(
-                "{} is a read-only copy of {}, and `rbx lk` puts that text back; edit that file, then `rbx lk` updates its copies",
-                relative(root, &path),
-                relative(root, source)
-            );
-        }
+        refuse_read_only_copy(loaded, &path)?;
         match files.iter_mut().find(|(known, _)| *known == path) {
             Some((_, pairs)) => pairs.extend(&target.pairs),
             None => files.push((path, target.pairs.iter().collect())),
@@ -1153,11 +1146,7 @@ fn new_script_path(root: &Path, requested: &str) -> Result<PathBuf> {
     {
         bail!("{requested}: give the path without `..`");
     }
-    let path = if given.is_absolute() {
-        given
-    } else {
-        root.join(given)
-    };
+    let path = root.join(project_path(root, requested));
     if path.exists() {
         bail!("{requested} already exists; `rbx se FILE OLD NEW` edits it");
     }
@@ -1655,7 +1644,7 @@ mod tests {
             missing
                 .error
                 .as_deref()
-                .is_some_and(|error| error.starts_with("Failed to resolve")),
+                .is_some_and(|error| error.starts_with("src/C.luau does not exist")),
             "{:?}",
             missing.error
         );

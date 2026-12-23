@@ -17,8 +17,8 @@ use crate::bytecode::edit::{
 };
 use crate::bytecode::target::{Target, leading_service, place_parent_words, place_project_words};
 use crate::bytecode::{
-    apply_file_mutations, bytecode_set_property, missing_service_store_error,
-    parse_bracket_path_segments, read_store, take_in_script_files,
+    apply_file_mutations, bytecode_set_property, missing_service_store_error, parse_path_segments,
+    read_store, take_in_script_files,
 };
 use crate::cli::{
     BridgeConnectionArgs, BytecodeAddInstanceArgs, BytecodeDesyncPackageLinkArgs,
@@ -33,8 +33,9 @@ use crate::editor::paths::{build_editor_instance_paths_for_indices, infer_source
 use crate::editor::sync::push_editor_changes_result;
 use crate::editor::types::EditorInstancePath;
 use crate::project::config;
+use crate::project::experience::project_path;
 use crate::project::layout::configured_project_layout;
-use crate::project::package_links::build_loaded_project_link_enforcement;
+use crate::project::package_links::build_loaded_package_enforcement;
 use crate::project::sourcemap::path_to_sourcemap_relative;
 use crate::project::structural::move_instance_between_service_stores;
 use crate::rbx::model::{bytecode_export_model, bytecode_import_model};
@@ -209,7 +210,7 @@ fn projected_structural_store(
     let (target, target_ordinals, resolved_id) =
         projected_structural_target(stage, service, target, structures)?;
     let settings_id = resolved_id.as_deref();
-    let links = build_loaded_project_link_enforcement(loaded, override_packages)?;
+    let links = build_loaded_package_enforcement(loaded, override_packages)?;
     if target_use == TargetUse::Changed {
         links.reject_read_only_package_subtree(service, &target, &target_ordinals)?;
     } else {
@@ -328,7 +329,7 @@ fn projected_unlink_store(
             &required(target)?,
             &mut structures,
         )?;
-        let enforcement = build_loaded_project_link_enforcement(&loaded, false)?;
+        let enforcement = build_loaded_package_enforcement(&loaded, false)?;
         let refusal = enforcement.reject_read_only_package_path(&target.service, &path, &ordinals);
         if enforcement.unlink_matches_package(&target.service, &path, &ordinals) {
             deferred = refusal.err();
@@ -1266,7 +1267,8 @@ pub(crate) fn import_path_command(
             .destination
             .as_deref()
             .context("ip imports a script file with --path-json or a directory with --destination; import places with pi and models with mip")?;
-        config::validate_relative_portable_path(destination, "destination")?;
+        let destination = PathBuf::from(project_path(&root, &destination.to_string_lossy()));
+        config::validate_relative_portable_path(&destination, "destination")?;
         (root.join(destination), configured_src_dir)
     };
     let files = collect_import_path_files(&source, &destination)?;
@@ -1411,8 +1413,7 @@ fn import_path_json_destination(
     loaded: &config::LoadedProject,
     raw: &str,
 ) -> Result<PathBuf> {
-    let segments = parse_bracket_path_segments(raw)
-        .context("--path-json must be a JSON string array or bracketed comma list")?;
+    let segments = parse_path_segments(raw)?;
     if segments.len() < 2 {
         bail!("--path-json must include a service and target name");
     }

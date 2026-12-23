@@ -2764,6 +2764,19 @@ fn read_settings_doc_or_empty(path: &Path, label: &str) -> Result<SettingsByteco
         .with_context(|| format!("Failed to read {label} file {}", path.display()))
 }
 
+pub(super) fn is_revision(folder: &Path, name: &str) -> bool {
+    hidden_command("git")
+        .args([
+            "rev-parse",
+            "--quiet",
+            "--verify",
+            &format!("{name}^{{commit}}"),
+        ])
+        .current_dir(folder)
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
 /// Puts the project's files as the commit `revision` holds them in `folder`.
 pub(super) fn checkout_revision(
     project: Option<&Path>,
@@ -2789,7 +2802,9 @@ pub(super) fn checkout_revision(
     let commit = git(&root, &["rev-parse", "--verify", &commit])
         .ok()
         .with_context(|| {
-            format!("{revision} is no place file, project folder or Git revision of this project")
+            format!(
+                "{revision} is no place file, project folder, place of this project or Git revision"
+            )
         })?;
     let top = git(&root, &["rev-parse", "--show-toplevel"])?;
     let inside = git(&root, &["rev-parse", "--show-prefix"])?;

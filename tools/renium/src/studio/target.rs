@@ -5,7 +5,7 @@ use anyhow::{Result, bail};
 use crate::app::context;
 use crate::automation::StudioReopenTarget;
 use crate::project::config::try_resolve_project_path;
-use crate::project::experience::resolve_experience_place;
+use crate::project::experience::{how_to_add, resolve_experience_place};
 use crate::studio::bridge::BridgeInfoPayload;
 use crate::system::files::{path_extension_is, place_file_path};
 
@@ -46,6 +46,12 @@ pub(crate) fn choose_place(given: &str, project: Option<&Path>) -> Result<()> {
         if !named(&own) {
             let open = open_place_names();
             if !named(&open) {
+                let has_project =
+                    try_resolve_project_path(project, None).is_ok_and(|p| p.is_some());
+                let add = match has_project && !names_place_file(&selector) {
+                    true => format!(" here; {}", how_to_add(&selector)),
+                    false => String::new(),
+                };
                 let own = own.first().map_or_else(String::new, |own| {
                     format!(". This project's place is {own}; leave the place out to use it")
                 });
@@ -53,7 +59,7 @@ pub(crate) fn choose_place(given: &str, project: Option<&Path>) -> Result<()> {
                     true => ". No place is open in Studio".to_string(),
                     false => format!(". Open in Studio: {}", open.join(", ")),
                 };
-                bail!("No place is called '{}'{own}{open}", selector.trim());
+                bail!("No place is called '{}'{add}{own}{open}", selector.trim());
             }
         }
     }

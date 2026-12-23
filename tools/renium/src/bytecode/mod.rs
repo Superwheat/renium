@@ -59,7 +59,7 @@ use crate::editor::types::EditorInstancePath;
 use crate::project::commands::load_structural_project;
 use crate::project::config;
 use crate::project::layout::configured_project_layout;
-use crate::project::package_links::{LinkEnforcement, build_loaded_project_link_enforcement};
+use crate::project::package_links::{LinkEnforcement, build_loaded_package_enforcement};
 use crate::rbx::decode::rbx_variant_to_settings_json;
 use crate::rbx::encode::{
     rbx_logical_property_name, rbx_model_property_descriptor, rbx_property_descriptor,
@@ -703,7 +703,7 @@ pub(super) fn high_level_split_path(raw: &str) -> Vec<String> {
         .collect()
 }
 
-pub(super) fn parse_path_segments(raw: &str) -> Result<Vec<String>> {
+pub(crate) fn parse_path_segments(raw: &str) -> Result<Vec<String>> {
     let raw = raw.trim();
     if raw.is_empty() {
         bail!("Path target cannot be empty");
@@ -765,6 +765,24 @@ pub(crate) fn split_inline_ordinals(segments: Vec<String>) -> (Vec<String>, Vec<
         ordinals.clear();
     }
     (bare, ordinals)
+}
+
+/// The names and numbers of an instance path given beside its service: dotted
+/// with `Name[2]`, or a JSON array with the numbers in their own list. Empty
+/// arrays are what an option that was left out holds.
+pub(crate) fn parse_path_and_ordinals(
+    path: &str,
+    ordinals: &str,
+) -> Result<(Vec<String>, Vec<usize>)> {
+    let numbers = high_level_path_ordinals(Some(ordinals))?;
+    if path.trim() == "[]" {
+        return Ok((Vec::new(), numbers));
+    }
+    let names = parse_path_segments(path)?;
+    if numbers.is_empty() && !path.trim_start().starts_with('[') {
+        return Ok(split_inline_ordinals(names));
+    }
+    Ok((names, numbers))
 }
 
 pub(super) fn high_level_path_ordinals(raw: Option<&str>) -> Result<Vec<usize>> {
@@ -2063,7 +2081,7 @@ pub(crate) fn store_link_enforcement(
     }
     let _span = crate::app::profile::span("package links read");
     match config::try_load_project(None, settings_file.parent())? {
-        Some(loaded) => build_loaded_project_link_enforcement(&loaded, false),
+        Some(loaded) => build_loaded_package_enforcement(&loaded, false),
         None => Ok(LinkEnforcement::default()),
     }
 }
@@ -2160,6 +2178,7 @@ impl StoredPropertyForm {
 /// The successor Studio saves a content id under (an Animation's AnimationId
 /// as AnimationContent): the name a capture gives the store, with the same
 /// text as its value.
+#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn content_successor(class_name: &str, logical: &str) -> Option<String> {
     let database = rbx_reflection_database::get().ok()?;
     let (_, migration) = legacy_property_migration(database, class_name, logical)?;
@@ -3352,7 +3371,7 @@ impl StorePropertyEdit<'_> {
 
 pub(super) fn bytecode_apply_property_batch(args: BytecodeApplyPropertyBatchArgs) -> Result<()> {
     let loaded = load_structural_project(None, &args.project_root)?;
-    let link_enforcement = build_loaded_project_link_enforcement(&loaded, args.override_packages)?;
+    let link_enforcement = build_loaded_package_enforcement(&loaded, args.override_packages)?;
     let input = fs::read_to_string(&args.input)
         .with_context(|| format!("Failed to read {}", args.input.display()))?;
     let entries = serde_json::from_str::<Vec<BytecodePropertyBatchEntry>>(&input)

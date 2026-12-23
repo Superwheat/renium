@@ -12,6 +12,7 @@ use crate::editor::sync::is_lua_source_class;
 use crate::editor::types::{EditorInstancePath, EditorSourcePathSpec, EditorSourceTarget};
 use crate::project::config;
 use crate::project::package_links::LinkEnforcement;
+use crate::settings::EXTERNAL_SOURCE_MARKER;
 use crate::settings::bytecode::SettingsBytecode;
 use crate::settings::tree::{
     assign_editor_instance_paths, editor_child_stems, editor_service_root_index,
@@ -573,7 +574,7 @@ fn packed_link_enforcement(src_root: &Path) -> Result<Option<LinkEnforcement>> {
         return Ok(None);
     };
     let enforcement =
-        crate::project::package_links::build_link_enforcement(project_root, src_root, None)
+        crate::project::package_links::build_package_enforcement(project_root, src_root)
             .with_context(|| {
                 format!(
                     "Could not place the packed link scripts of {}",
@@ -645,7 +646,8 @@ fn scripts_match_source_files(
 
 /// Gives `document` the scripts that `files` hold, as a push does: a file it
 /// has no script for adds one, and a script whose file is gone goes with it,
-/// or stays as a Folder where the file was the `init` of a folder.
+/// or stays as a Folder where the file was the `init` of a folder. A script
+/// that holds its own text, as a sync rule makes it, never had a file.
 fn merge_source_files(
     document: &mut SettingsBytecode,
     service: &str,
@@ -691,7 +693,10 @@ fn merge_source_files(
     let missing = selected_editor_source_paths(document, service, service_dir, &fileless);
     let mut gone = Vec::new();
     for (index, path) in fileless.into_iter().zip(missing) {
-        if packed.contains(&index) {
+        let text = document.instances[index].properties.get("Source");
+        let text = text.and_then(Value::as_str);
+        let own_text = text.is_some_and(|text| !text.is_empty() && text != EXTERNAL_SOURCE_MARKER);
+        if own_text || packed.contains(&index) {
             continue;
         }
         let leaf = path

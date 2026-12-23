@@ -64,7 +64,7 @@ rbx me src/ServerScriptService/Main.server.luau oldText newText
 rbx inp -p 1 click "Shop.BuyButton" wait 100 key E
 ```
 
-`me FILE OLD NEW [OLD NEW ...]` applies exact replacements.
+`me FILE OLD NEW [OLD NEW ...]` applies exact replacements in the open Studio and the file; `se` edits a file without Studio.
 `--all` replaces every match; `--class` sets a new script's class.
 
 `inp` accepts action/value pairs: `click`, `right`, `move`, `down`, `up`, `right-down`, `right-up`, `scroll-up`, `scroll-down`, `key`, `kd`, `ku`, `stick`, `trigger`, `text`, `wait`.

@@ -141,13 +141,11 @@ pub(crate) fn execute_luau_command(mut args: ExecuteLuauArgs) -> Result<()> {
         );
     }
     take_inline_luau(&mut args)?;
+    // Read before any Studio is waited for, so a missing file is said at once.
+    let file = args.file.as_deref().map(read_luau_file).transpose()?;
     let timeout = args.timeout.unwrap_or_else(|| {
-        let code = args.code.clone().or_else(|| {
-            args.file
-                .as_deref()
-                .and_then(|path| fs::read_to_string(path).ok())
-        });
-        default_luau_run_timeout(code.as_deref().unwrap_or(""))
+        let code = args.code.as_deref().or(file.as_deref());
+        default_luau_run_timeout(code.unwrap_or(""))
     });
     let mut parameters = luau_command_parameters(&args, timeout);
     parameters[presence::OPENS_STUDIO] = json!(true);

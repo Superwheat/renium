@@ -8,6 +8,7 @@ use clap::Args;
 use serde_json::{Map, Value, json};
 
 use super::presence::STUDIO_CONNECT_WAIT;
+use super::tools::{ScriptMapping, has_script_extension, resolve_read_target};
 use super::{client, op};
 use crate::app;
 use crate::cli::{BridgeConnectionArgs, ScreenReadArgs};
@@ -228,25 +229,36 @@ pub(crate) struct InputArgs {
 
 #[derive(Args)]
 pub(crate) struct PlaceAddArgs {
+    #[arg(help = "Roblox place id; 0 for a place that is not published")]
     place_id: i64,
+    #[arg(help = "Place name")]
     name: String,
-    #[arg(long)]
+    #[arg(help = "Roblox game (universe) id", long)]
     game_id: Option<i64>,
-    #[arg(long)]
+    #[arg(
+        help = "What --place and the folder call it [default: from NAME]",
+        long
+    )]
     alias: Option<String>,
-    #[arg(id = "place_root", long = "root")]
+    #[arg(
+        help = "Folder of the place [default: places/ALIAS]",
+        id = "place_root",
+        long = "root"
+    )]
     root: Option<PathBuf>,
 }
 
 #[derive(Args)]
 pub(crate) struct PlaceRenameArgs {
+    #[arg(help = "Roblox place id")]
     place_id: i64,
+    #[arg(help = "New alias of the place with that id, or the alias of a place that gets the id")]
     alias: String,
 }
 
 #[derive(Args)]
 pub(crate) struct PlaceReorderArgs {
-    #[arg(required = true, num_args = 1..)]
+    #[arg(help = "Every published place id, in the new order", required = true, num_args = 1..)]
     place_ids: Vec<i64>,
 }
 
@@ -620,7 +632,8 @@ pub(crate) fn multi_edit(args: MultiEditArgs, project: Option<&Path>) -> Result<
     // The guide's form names the project file; Studio edits the instance it
     // maps to, and the file gets the same replacements so both sides agree
     // whether or not Live Sync is running.
-    let file = script_file_for_multi_edit(&args.file, project)?;
+    let creates = args.class.is_some();
+    let file = script_file_for_multi_edit(&args.file, project, creates)?;
     let target = match &file {
         Some((_, instance_path)) => instance_path.clone(),
         None => args.file.clone(),
@@ -664,18 +677,25 @@ pub(crate) fn multi_edit(args: MultiEditArgs, project: Option<&Path>) -> Result<
 }
 
 /// A project script file named on the command line, with the Studio instance
-/// path the sourcemap maps it to; `None` when the argument is not an existing
-/// file (an instance path, or a new script to create).
+/// path the sourcemap maps it to; `None` when the argument is an instance path,
+/// or a new script to create.
 fn script_file_for_multi_edit(
     argument: &str,
     project: Option<&Path>,
+    creates: bool,
 ) -> Result<Option<(PathBuf, String)>> {
-    let candidate = PathBuf::from(argument);
-    if !candidate.is_file() {
+    let mut candidate = PathBuf::from(argument);
+    let is_file = candidate.is_file();
+    if !is_file && (creates || !has_script_extension(&candidate)) {
         return Ok(None);
     }
     let loaded = config::load_project(project, None)?;
     let root = loaded.root.clone();
+    if !is_file {
+        let source = root.join(&loaded.project.source_root);
+        candidate = resolve_read_target(&ScriptMapping::new(&root, &source), argument)
+            .map_err(|failure| anyhow!(failure.0.m))?;
+    }
     let absolute = std::fs::canonicalize(&candidate).unwrap_or(candidate.clone());
     let relative =
         crate::project::sourcemap::path_to_sourcemap_relative(&root, &absolute).to_lowercase();

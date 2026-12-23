@@ -644,7 +644,7 @@ fn a_key_or_place_that_does_not_exist_is_named() {
         let answer = server.call(json!({"args": ["pv"], "place": place}));
         assert_eq!(answer["isError"], wrong, "{answer}");
         let named = texts(&answer)[0]
-            .contains("No place is called 'Nowhere'. This project's place is Shop.rbxlx");
+            .contains("--alias Nowhere` adds it. This project's place is Shop.rbxlx");
         assert_eq!(named, wrong, "{answer}");
     }
 }

@@ -34,7 +34,8 @@ Renium dismisses Auto-Recovery with **Ignore** (preserving recovery files) and L
 
 Launch or close Studio only when needed. Don't call `PluginManager:ExportPlace`: it opens a modal save panel on macOS. Use Renium's pull/export commands.
 
-The first `pa` of a project moves its files, with what they map and link, into `places/<alias>/` and lists them under `moved`; from then on name that place with `--place`.
+The first `pa` of a project moves its files, with what they map and link, into `places/<alias>/` and lists them under `moved`; from then on name that place with `--place`. A path that holds the place needs none: `rbx sr places/lobby/src/ServerScriptService/Main.server.luau`.
+That moved game has no id until `rbx pn PLACE_ID ALIAS` gives it one, unless its published place was open in Studio. `pn` also renames a place that has its id.
 Place order uses published IDs. `pa`, `pn`, and `po` invalidate old bindings automatically.
 Ambiguous targeting returns candidates. Transient reads retry automatically; after a lost mutation response, inspect the affected state before repeating it.
 

@@ -473,6 +473,27 @@ fn consumer_apply_args(place_root: &Path, id: &str) -> LinkApplyArgs {
 struct ConsumerUpdate {
     state: &'static str,
     replaced: usize,
+    warnings: Vec<String>,
+}
+
+/// What an update of the places did to copies someone changed, by place.
+#[derive(Default)]
+struct ConsumerNotes {
+    replaced: Map<String, Value>,
+    warnings: Map<String, Value>,
+}
+
+impl ConsumerNotes {
+    fn add(&mut self, place: &str, update: ConsumerUpdate) {
+        if update.replaced > 0 {
+            self.replaced
+                .insert(place.to_string(), json!(update.replaced));
+        }
+        if !update.warnings.is_empty() {
+            self.warnings
+                .insert(place.to_string(), json!(update.warnings));
+        }
+    }
 }
 
 fn apply_consumer(links: PlaceLinks, id: &str) -> Result<ConsumerUpdate> {
@@ -490,15 +511,15 @@ fn apply_consumer(links: PlaceLinks, id: &str) -> Result<ConsumerUpdate> {
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
+        .map(str::to_string)
         .collect::<Vec<_>>();
-    if !warnings.is_empty() {
+    let handled = result.get("links").and_then(Value::as_array);
+    let handled = handled.map_or(&[][..], Vec::as_slice);
+    if handled.is_empty() && !warnings.is_empty() {
         bail!("{}", warnings.join("; "));
     }
-    let detached = result
-        .get("links")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+    let detached = handled
+        .iter()
         .any(|link| link.get("deletedTarget") == Some(&Value::Bool(true)));
     Ok(ConsumerUpdate {
         state: if detached { "detached" } else { "updated" },
@@ -506,6 +527,7 @@ fn apply_consumer(links: PlaceLinks, id: &str) -> Result<ConsumerUpdate> {
             .get("replacedFiles")
             .and_then(Value::as_array)
             .map_or(0, Vec::len),
+        warnings,
     })
 }
 
@@ -524,6 +546,7 @@ fn update_consumer(
         return Ok(Some(ConsumerUpdate {
             state: state.name(),
             replaced: 0,
+            warnings: Vec::new(),
         }));
     }
     apply_consumer(links, id).map(Some)
@@ -576,7 +599,7 @@ fn propagate_link_into(
         return Ok(());
     }
     let mut places = Map::new();
-    let mut replaced = Map::new();
+    let mut notes = ConsumerNotes::default();
     let mut errors = Map::new();
     for place in &layout.places {
         if place.alias == link.source || propagation.skip == Some(place.alias.as_str()) {
@@ -585,9 +608,7 @@ fn propagate_link_into(
         match update_consumer(layout, place, &link.id, &packed) {
             Ok(Some(update)) => {
                 places.insert(place.alias.clone(), json!(update.state));
-                if update.replaced > 0 {
-                    replaced.insert(place.alias.clone(), json!(update.replaced));
-                }
+                notes.add(&place.alias, update);
             }
             Ok(None) => {}
             Err(error) => {
@@ -597,7 +618,8 @@ fn propagate_link_into(
     }
     for (key, map) in [
         ("places", places),
-        ("replaced", replaced),
+        ("replaced", notes.replaced),
+        ("warnings", notes.warnings),
         ("errors", errors),
     ] {
         if !map.is_empty() {
@@ -896,7 +918,7 @@ fn link_consumer_place(
     place: &ExperiencePlace,
     record: &SharedLinkRecord,
     create: bool,
-) -> Result<std::result::Result<usize, String>> {
+) -> Result<std::result::Result<ConsumerUpdate, String>> {
     let target = shared_target(record);
     let label = target_label(&target);
     let key = link_target_ref_key(&target);
@@ -949,7 +971,7 @@ fn link_consumer_place(
         .broken
         .retain(|broken| link_target_ref_key(broken) != key);
     write_link_manifest(&links.manifest_path, &links.manifest)?;
-    Ok(Ok(apply_consumer(links, &record.id)?.replaced))
+    apply_consumer(links, &record.id).map(Ok)
 }
 
 pub(super) fn share_link_pack(mut args: LinkPackArgs) -> Result<()> {
@@ -1015,16 +1037,14 @@ pub(super) fn share_link_pack(mut args: LinkPackArgs) -> Result<()> {
         )?;
     }
     let mut linked = Vec::new();
-    let mut replaced = Map::new();
+    let mut notes = ConsumerNotes::default();
     let mut skipped = Vec::new();
     let mut failed = Vec::new();
     for place in layout.places.iter().filter(|place| place.alias != source) {
         match link_consumer_place(&layout, place, &record, args.all_places) {
-            Ok(Ok(count)) => {
+            Ok(Ok(update)) => {
                 linked.push(place.alias.clone());
-                if count > 0 {
-                    replaced.insert(place.alias.clone(), json!(count));
-                }
+                notes.add(&place.alias, update);
             }
             Ok(Err(reason)) => skipped.push(json!({ "place": place.alias, "reason": reason })),
             Err(error) => {
@@ -1051,8 +1071,10 @@ pub(super) fn share_link_pack(mut args: LinkPackArgs) -> Result<()> {
             target.service
         ));
     }
-    if !replaced.is_empty() {
-        result["replaced"] = Value::Object(replaced);
+    for (key, places) in [("replaced", notes.replaced), ("warnings", notes.warnings)] {
+        if !places.is_empty() {
+            result[key] = Value::Object(places);
+        }
     }
     drop_empty(&mut result, &["skipped", "failed", "strippedPackageLinks"]);
     print_json_output(&result, args.pretty)

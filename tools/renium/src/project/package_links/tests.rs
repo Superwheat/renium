@@ -229,7 +229,7 @@ fn resolve_editor_instance_by_path(
 
 #[test]
 fn link_add_rejects_target_owned_by_another_link() {
-    let dir = temp_dir("link-add-target-collision");
+    let dir = project_dir("link-add-target-collision");
     let manifest_path = dir.join("renium-link.json");
     write_link_manifest(
         &manifest_path,
@@ -254,7 +254,10 @@ fn link_add_rejects_target_owned_by_another_link() {
     .unwrap();
 
     let error = link_add(LinkAddArgs {
-        project_root: dir.clone(),
+        project: ProjectSourceArgs {
+            project_root: dir.clone(),
+            src_root: PathBuf::from("src"),
+        },
         manifest: PathBuf::from("renium-link.json"),
         id: Some("country-b".into()),
         source_type: "local".into(),
@@ -1167,7 +1170,7 @@ fn link_manifest_rejects_duplicate_ids() {
 
 #[test]
 fn link_add_unbreaks_matching_target() {
-    let dir = temp_dir("link-add-unbreaks");
+    let dir = project_dir("link-add-unbreaks");
     let manifest_path = dir.join("renium-link.json");
     fs::write(
         &manifest_path,
@@ -1184,7 +1187,10 @@ fn link_add_unbreaks_matching_target() {
     .unwrap();
 
     link_add(LinkAddArgs {
-        project_root: dir.clone(),
+        project: ProjectSourceArgs {
+            project_root: dir.clone(),
+            src_root: PathBuf::from("src"),
+        },
         manifest: PathBuf::from("renium-link.json"),
         id: Some("pkg".into()),
         source_type: "local".into(),

@@ -5,13 +5,14 @@ See [projects](projects.md) for the main workflow.
 ## Reusable local/Git links
 
 ```powershell
-rbx lka --id logger --source links/Logger.luau --service ReplicatedStorage --path '["ReplicatedStorage","Shared","Logger"]'
+rbx lka --id logger --source links/Logger.luau --service ReplicatedStorage --path ReplicatedStorage.Shared.Logger
 rbx lk
 rbx lks
-rbx lkb --service ReplicatedStorage --path '["ReplicatedStorage","Shared","Logger"]' --remove
+rbx lkb --service ReplicatedStorage --path ReplicatedStorage.Shared.Logger --remove
 ```
 
-`lka` adds a target, `lk` applies it, `lks` reports status, `lkb` detaches it (`--remove` also drops its record). Sources are project-relative; links are read-only unless `--writable`. Live Sync sends changed paths; otherwise push only when Studio needs them.
+`lka` adds a target, `lk` applies it, `lks` reports status, `lkb` detaches it (`--remove` also drops its record). Paths are dotted, with `Name[2]` for the second of a name, or a JSON array where a name holds a dot. Sources are project-relative; links are read-only unless `--writable`. Live Sync sends changed paths; otherwise push only when Studio needs them.
+Never edit a read-only copy: `se` refuses it with the file to edit instead. `lk` puts the link's text back over a copy changed any other way and says so in `warnings`; `rbx rev --sync latest` brings the replaced text back. A copy that was deleted turns its link off, and the warning has the `lka` command that puts it back.
 `lk --check` compares without applying. Package checks, status and read-only push guards compare script files as well as stored data and allow a linked model's placement to differ. Edit the source and reapply a drifting read-only copy; `--override-packages` on a push deliberately bypasses that protection.
 Pulls keep read-only `.renium` mirrors at the saved package version, including ordinary local packages and missing targets. Only pulled services are restored; writable and broken links are left alone. Results list `readOnlyLinksRestored`. A difference does not tell which side is newer: shared source files may have changed since the package was saved.
 Run `lk` to repack from the source, or push the mirror path to apply the saved package in Studio. An override push keeps its own readback; a later pull restores the package again.
@@ -21,7 +22,7 @@ Git sources use `--source-type git --source REPOSITORY --ref REF --subpath PATH`
 ### Shared links across places
 
 ```powershell
-rbx --place lobby lkp --share --service ReplicatedStorage --path '["ReplicatedStorage","Public"]'
+rbx --place lobby lkp --share --service ReplicatedStorage --path ReplicatedStorage.Public
 rbx lk --experience
 rbx lks --experience
 ```
