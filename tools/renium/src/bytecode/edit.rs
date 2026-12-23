@@ -1676,7 +1676,7 @@ fn renamed_copy(
     let name = name_without_file_ending(class_name, name.to_string(), service_dir)?;
     let mut value = Value::String(name);
     let scope = instance_api::PropertyScope::Metadata;
-    let (stored, _) = super::stored_property_edit(document, root, "Name", &mut value, scope)?;
+    let (stored, ..) = super::stored_property_edit(document, root, "Name", &mut value, scope)?;
     if is_protected_engine_container(document, root) {
         bail!("{} metadata is read-only", document.instances[root].name);
     }

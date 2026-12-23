@@ -2743,15 +2743,23 @@ struct StoredPropertyForm {
 impl StoredPropertyForm {
     /// Drops what `instance` holds of the property under other names, which
     /// would outlive the edit, and gives it the values saved beside this one.
-    fn settle(&self, instance: &mut SettingsBytecodeInstance) {
+    /// Returns the names of all of these.
+    fn settle(&self, instance: &mut SettingsBytecodeInstance) -> Vec<String> {
         let spelled = |name: &String, other: &String| name.eq_ignore_ascii_case(other);
+        let mut others = Vec::new();
         instance.properties.retain(|name, _| {
-            !(self.logical && *name != self.name && spelled(name, &self.name)
+            let other = self.logical && *name != self.name && spelled(name, &self.name)
                 || self.replaces.iter().any(|old| spelled(name, old))
-                || self.also.iter().any(|(also, _)| spelled(name, also)))
+                || self.also.iter().any(|(also, _)| spelled(name, also));
+            if other {
+                others.push(name.clone());
+            }
+            !other
         });
         let kept = self.also.iter().filter(|(_, value)| !value.is_null());
         instance.properties.extend(kept.cloned());
+        others.extend(self.also.iter().map(|(name, _)| name.clone()));
+        others
     }
 }
 
@@ -2789,17 +2797,17 @@ pub(crate) fn decal_texture_mirror(class_name: &str, stored: &str) -> Option<&'s
 /// `value` turned into its stored form: a Roblox property takes its logical
 /// name and typed value, and a property or an attribute name a push cannot
 /// set is refused. The flag says the stored name differs from the requested
-/// one.
+/// one, and the names are those of the other properties it changed.
 fn stored_property_edit(
     document: &mut SettingsBytecode,
     index: usize,
     property: &str,
     value: &mut Value,
     scope: PropertyScope,
-) -> Result<(String, bool)> {
+) -> Result<(String, bool, Vec<String>)> {
     let form = stored_property_form(document, index, property, value, scope)?;
-    form.settle(&mut document.instances[index]);
-    Ok((form.name, form.requested_differs))
+    let others = form.settle(&mut document.instances[index]);
+    Ok((form.name, form.requested_differs, others))
 }
 
 /// The form `stored_property_edit` gives a property and its value, for an
@@ -3271,7 +3279,7 @@ pub(crate) fn bytecode_rename_where(
         scope: "metadata".to_string(),
         // Every rename is checked against the read-only links below.
         override_packages: true,
-        push: false,
+        push,
         pretty: false,
     };
     let stores = EditedStores::lock(&args, &[("Name".to_string(), Value::Null)])?;
@@ -3720,7 +3728,7 @@ fn set_store_properties(
         parent: None,
         sources: Vec::new(),
         store_edited: false,
-        edits: Edits::default(),
+        edits: Edits::new(args.push),
     };
     let assigning = crate::app::profile::span("property assignments");
     let mut applied = Vec::with_capacity(indices.len());
@@ -3873,30 +3881,38 @@ impl StorePropertyEdit<'_> {
             }
             false => vec![index],
         };
-        let was = self.document.instances[index].clone();
         let assigned = assign::assign(&mut self.document, &rows, property, value, self.scope)?;
-        let (property, stored, live, mut value, scope, requested_differs, guessed) = match assigned
-        {
-            Assigned::Moved {
-                place,
-                pivot,
-                parts,
-                rows,
-            } => {
-                (self.edits).note_place(&self.document, index, (place, &pivot), &rows);
-                self.store_edited = true;
-                return Ok(AppliedAssignment::moved(index, place.to_string(), parts));
-            }
-            Assigned::Value {
-                named,
-                stored,
-                live,
-                value,
-                scope,
-                renamed,
-                guessed,
-            } => (named, stored, live, value, scope, renamed, guessed),
-        };
+        let (property, (stored, live), mut value, scope, others, requested_differs, guessed) =
+            match assigned {
+                Assigned::Moved {
+                    place,
+                    pivot,
+                    parts,
+                    rows,
+                } => {
+                    (self.edits).note_place(&self.document, index, (place, &pivot), &rows);
+                    self.store_edited = true;
+                    return Ok(AppliedAssignment::moved(index, place.to_string(), parts));
+                }
+                Assigned::Value {
+                    named,
+                    stored,
+                    live,
+                    value,
+                    scope,
+                    others,
+                    renamed,
+                    guessed,
+                } => (
+                    named,
+                    (stored, live),
+                    value,
+                    scope,
+                    others,
+                    renamed,
+                    guessed,
+                ),
+            };
         let own = (self.settings_file, &self.document);
         let holder = references::Holder {
             row: index,
@@ -3921,7 +3937,8 @@ impl StorePropertyEdit<'_> {
                 bail!("{class_name} is not a Lua source container");
             }
             self.sources.push((index, source.to_string()));
-            self.edits.note(&was.settings_id, &property);
+            let id = &self.document.instances[index].settings_id;
+            self.edits.note(id, [property.clone()]);
             return Ok(AppliedAssignment {
                 index,
                 requested: property,
@@ -3959,8 +3976,8 @@ impl StorePropertyEdit<'_> {
         }
         let from = self.document.instances[index].parent_index;
         instance_api::set_instance_property(&mut self.document, index, &stored, value, scope)?;
-        let now = &self.document.instances[index];
-        (self.edits).note_value((&was, now), (&stored, &live), scope);
+        let id = &self.document.instances[index].settings_id;
+        (self.edits).note_value(id, (&stored, &live), others, scope);
         if structural {
             self.references.forget_own();
         }
@@ -6068,7 +6085,7 @@ mod content_successor_tests {
             instances: vec![animation],
         };
         let mut value = json!("rbxassetid://2");
-        let (name, differs) = stored_property_edit(
+        let (name, differs, _) = stored_property_edit(
             &mut document,
             0,
             "AnimationId",

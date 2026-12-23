@@ -2656,7 +2656,7 @@ fn a_store_edit_notes_the_values_its_push_sends_and_reads_back() {
     fx.write_store("Workspace", &document);
     let store = fx.store_arg("Workspace");
     let edit = |target: &str, assignments: &[&str]| {
-        let mut args = vec!["bs", "-f", &store, "-i", target];
+        let mut args = vec!["bs", "-f", &store, "--push", "-i", target];
         args.extend(assignments.iter().flat_map(|assignment| ["-p", assignment]));
         let args = BytecodeSetPropertyArgs::try_parse_from(args).unwrap();
         let edits = crate::bytecode::set_property_outcome(args).unwrap().2;

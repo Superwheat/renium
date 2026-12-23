@@ -4,12 +4,12 @@
 //! `/=` change the value it has.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, Result, anyhow, bail};
 use rbx_dom_weak::types::VariantType;
 use rbx_reflection::DataType;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use crate::bytecode::edit::{
     ReadBack, cframe_with_part, container_place, is_whole_place, move_container, part_of_property,
@@ -54,6 +54,8 @@ pub(crate) enum Assigned {
         live: String,
         value: Value,
         scope: PropertyScope,
+        /// The other properties it changed or removed along with it.
+        others: Vec<String>,
         /// The store has the property under another name than the one given.
         renamed: bool,
         /// The type a new attribute got where its text could mean another.
@@ -61,40 +63,53 @@ pub(crate) enum Assigned {
     },
 }
 
-/// What an edit gave the instances of a store, by their ids: the values its
-/// push sends, and what is read back of them.
+/// What an edit gave the instances of a store: the values its push sends, and
+/// what is read back of them. An edit without a push notes nothing.
 #[derive(Default)]
 pub(crate) struct Edits {
-    names: BTreeMap<String, BTreeSet<String>>,
+    pushed: bool,
+    /// The sets of names that instances share, and the one of each by its id.
+    sets: Vec<BTreeSet<String>>,
+    ids: HashMap<String, usize>,
     pub(crate) read: ReadBack,
 }
 
 impl Edits {
-    /// Notes that an edit changed the value `name` of the instance `id`.
-    pub(crate) fn note(&mut self, id: &str, name: &str) {
-        let names = self.names.entry(id.to_string()).or_default();
-        names.insert(name.to_string());
+    pub(crate) fn new(pushed: bool) -> Self {
+        Self {
+            pushed,
+            ..Self::default()
+        }
     }
 
-    /// Notes the value `stored` that `assign` gave an instance that was `was`
-    /// and is `now`, and whatever else changed with it.
+    /// Notes that an edit changed the values `names` of the instance `id`.
+    pub(crate) fn note(&mut self, id: &str, names: impl IntoIterator<Item = String>) {
+        if !self.pushed {
+            return;
+        }
+        let held = self.ids.get(id).map(|set| self.sets[*set].clone());
+        let mut set = held.unwrap_or_default();
+        set.extend(names);
+        let same = self.sets.iter().position(|held| *held == set);
+        let at = same.unwrap_or(self.sets.len());
+        if same.is_none() {
+            self.sets.push(set);
+        }
+        self.ids.insert(id.to_string(), at);
+    }
+
+    /// Notes the value `stored` that `assign` gave the instance `id` and the
+    /// `others` it changed with it.
     pub(crate) fn note_value(
         &mut self,
-        (was, now): (&SettingsBytecodeInstance, &SettingsBytecodeInstance),
+        id: &str,
         (stored, live): (&str, &str),
+        others: Vec<String>,
         scope: PropertyScope,
     ) {
-        let changed = |was: &Map<String, Value>, now: &Map<String, Value>| {
-            let names = was.keys().chain(now.keys());
-            let names = names.filter(|name| was.get(*name) != now.get(*name));
-            names.cloned().collect::<Vec<_>>()
-        };
         let attribute = scope == PropertyScope::Attribute;
-        let names = self.names.entry(now.settings_id.clone()).or_default();
-        names.insert(format!("{}{stored}", if attribute { "@" } else { "" }));
-        names.extend(changed(&was.properties, &now.properties));
-        let attributes = changed(&was.attributes, &now.attributes);
-        names.extend(attributes.iter().map(|name| format!("@{name}")));
+        let name = format!("{}{stored}", if attribute { "@" } else { "" });
+        self.note(id, others.into_iter().chain([name]));
         self.read.add(live, attribute);
     }
 
@@ -112,8 +127,7 @@ impl Edits {
         for instance in rows.iter().map(|row| &document.instances[*row]) {
             let held = ["CFrame", "WorldPivot"].into_iter();
             let held = held.filter(|name| instance.properties.contains_key(*name));
-            let names = self.names.entry(instance.settings_id.clone()).or_default();
-            names.extend(held.map(str::to_string));
+            self.note(&instance.settings_id, held.map(str::to_string));
         }
         self.read.add(place, false);
         let id = document.instances[container].settings_id.clone();
@@ -122,18 +136,24 @@ impl Edits {
 
     /// Forgets the instances whose ids are not among `left`.
     pub(crate) fn keep(&mut self, left: &HashSet<&str>) {
-        self.names.retain(|id, _| left.contains(id.as_str()));
+        self.ids.retain(|id, _| left.contains(id.as_str()));
     }
 
     /// The noted values, and what is read back of them.
     pub(crate) fn split(self) -> (Vec<EditedValues>, ReadBack) {
-        let mut alike = BTreeMap::<_, Vec<_>>::new();
-        for (id, names) in self.names {
-            alike.entry(names).or_default().push(id);
+        let mut ids = vec![Vec::new(); self.sets.len()];
+        for (id, set) in self.ids {
+            ids[set].push(id);
         }
-        let values = alike.into_iter();
-        let values = values.map(|(names, ids)| EditedValues { names, ids });
-        (values.collect(), self.read)
+        let alike = self.sets.into_iter().zip(ids);
+        let mut edited = (alike.filter(|(_, ids)| !ids.is_empty()))
+            .map(|(names, mut ids)| {
+                ids.sort_unstable();
+                EditedValues { names, ids }
+            })
+            .collect::<Vec<_>>();
+        edited.sort_by(|left, right| left.names.cmp(&right.names));
+        (edited, self.read)
     }
 }
 
@@ -319,7 +339,8 @@ pub(crate) fn assign(
         && !document.instances[index].attributes.contains_key(&named);
     let given = is_new.then(|| value.clone());
     fold_derived_property(document, index, &mut named, &mut value, scope)?;
-    let (stored, renamed) = stored_property_edit(document, index, &named, &mut value, scope)?;
+    let (stored, renamed, others) =
+        stored_property_edit(document, index, &named, &mut value, scope)?;
     if scope != PropertyScope::Attribute {
         check_kept(&document.instances[index].class_name, &stored, &value)?;
     }
@@ -336,6 +357,7 @@ pub(crate) fn assign(
         stored,
         value,
         scope,
+        others,
         renamed,
         guessed,
     })

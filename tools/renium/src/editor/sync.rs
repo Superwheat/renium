@@ -252,7 +252,10 @@ mod transaction_recovery_tests {
     use std::thread::{self, JoinHandle};
     use tungstenite::{Message, WebSocket, protocol::Role};
 
-    fn scripted_bridge(responses: Vec<(&'static str, Value)>) -> (BridgeServer, JoinHandle<()>) {
+    /// A Studio that answers in turn; the thread returns what it was asked.
+    fn scripted_bridge(
+        responses: Vec<(&'static str, Value)>,
+    ) -> (BridgeServer, JoinHandle<Vec<Value>>) {
         let bridge = fixture();
         let stream = connect(&bridge, 0, edit_info("transaction-recovery", 19));
         stream
@@ -260,17 +263,20 @@ mod transaction_recovery_tests {
             .unwrap();
         let peer = thread::spawn(move || {
             let mut socket = WebSocket::from_raw_socket(stream, Role::Client, None);
+            let mut asked = Vec::new();
             for (method, mut response) in responses {
                 let Message::Text(text) = socket.read().unwrap() else {
                     panic!("expected request")
                 };
-                let request: Value = serde_json::from_str(&text).unwrap();
+                let mut request: Value = serde_json::from_str(&text).unwrap();
                 assert_eq!(request["method"], method);
                 response["id"] = request["id"].clone();
                 socket
                     .send(Message::Text(response.to_string().into()))
                     .unwrap();
+                asked.push(request["params"].take());
             }
+            asked
         });
         (bridge, peer)
     }
@@ -374,6 +380,64 @@ mod transaction_recovery_tests {
         let error = EditorTransaction::finish(Some(&mut tx), snapshot).unwrap_err();
         assert!(!tx.active, "{error:#}");
         peer.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_edited_instance_that_studio_lacks_goes_with_what_it_holds() {
+        use crate::settings::bytecode::SettingsBytecodeInstance;
+
+        let (bridge, peer) = scripted_bridge(vec![
+            (
+                "getEditorMutationPackages",
+                json!({"ok": true, "result": {"packages": [], "missing": [1]}}),
+            ),
+            (
+                "getEditorMutationPackages",
+                json!({"ok": false, "error": "enough"}),
+            ),
+        ]);
+        let root = crate::tests::support::temp_dir("edited-and-missing");
+        let store = root.join("instances/Workspace.renium");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("renium.project.jsonc"), r#"{"schemaVersion":1}"#).unwrap();
+        let row = |id: &str, class: &str, parent| {
+            SettingsBytecodeInstance::new(id.into(), id.into(), class.into(), parent)
+        };
+        let mut crate_row = row("Crate", "Model", Some(0));
+        crate_row.attributes.insert("Tier".into(), json!(2));
+        SettingsBytecode {
+            version: crate::settings::bytecode::SETTINGS_BINARY_VERSION,
+            instances: vec![
+                row("Workspace", "Workspace", None),
+                crate_row,
+                row("Lid", "Part", Some(1)),
+            ],
+        }
+        .write_file(&store)
+        .unwrap();
+        let edited = EditedValues {
+            names: ["@Tier".to_string()].into(),
+            ids: vec!["Crate".to_string()],
+        };
+        let mut args =
+            crate::bytecode::edit::stored_instances_push(store, Vec::new(), vec![edited]);
+        args.project.project_root = root.clone();
+        let error = push_editor_changes_with_warm_bridge(args, &bridge).unwrap_err();
+        assert!(format!("{error:#}").contains("enough"), "{error:#}");
+        let asked = peer.join().unwrap();
+        let paths = asked.iter().map(|asked| {
+            let targets = asked["targets"].as_array().unwrap().iter();
+            targets
+                .map(|target| target["pathSegments"].to_string())
+                .collect()
+        });
+        let (alone, below) = (r#"["Workspace","Crate"]"#, r#"["Workspace","Crate","Lid"]"#);
+        assert_eq!(
+            paths.collect::<Vec<BTreeSet<_>>>(),
+            [vec![alone], vec![alone, below]]
+                .map(|paths| paths.into_iter().map(String::from).collect())
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

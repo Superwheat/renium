@@ -500,6 +500,7 @@ pub(crate) fn apply_store_batch(
     loop {
         let mut batch = BatchState {
             resolve_store,
+            push,
             override_packages,
             locks: BatchLocks::acquire(&ops, resolve_store)?,
             stores: Vec::new(),
@@ -517,7 +518,7 @@ pub(crate) fn apply_store_batch(
         let missing = batch.missing_parents.difference(&asked).cloned();
         let missing = missing.collect::<Vec<_>>();
         if missing.is_empty() {
-            let mut outcome = batch.finish(push)?;
+            let mut outcome = batch.finish()?;
             note_settled(&mut outcome.result, told);
             return Ok(outcome);
         }
@@ -724,6 +725,7 @@ struct PendingReference {
 
 struct BatchState<'a> {
     resolve_store: &'a StoreResolver<'a>,
+    push: bool,
     override_packages: bool,
     locks: BatchLocks,
     stores: Vec<StoreState>,
@@ -1418,7 +1420,7 @@ impl BatchState<'_> {
             copied_from: HashMap::new(),
             created_by: HashMap::new(),
             pushed: Vec::new(),
-            edits: Edits::default(),
+            edits: Edits::new(self.push),
             moved: HashSet::new(),
             restructured: false,
             short_lived: HashSet::new(),
@@ -1592,7 +1594,6 @@ impl BatchState<'_> {
             }
             false => vec![at.1],
         };
-        let was = state.document.instances[at.1].clone();
         let mut assigned = assign(&mut state.document, &rows, name, value, scope)?;
         match &mut assigned {
             Assigned::Moved {
@@ -1606,6 +1607,7 @@ impl BatchState<'_> {
                 live,
                 value,
                 scope,
+                others,
                 ..
             } => {
                 let value = value.take();
@@ -1613,8 +1615,9 @@ impl BatchState<'_> {
                 let document = &mut state.document;
                 instance_api::set_instance_property(document, at.1, stored, value, *scope)?;
                 if state.is_held(at.1) {
-                    let now = &state.document.instances[at.1];
-                    (state.edits).note_value((&was, now), (stored, live), *scope);
+                    let id = &state.document.instances[at.1].settings_id;
+                    let others = std::mem::take(others);
+                    (state.edits).note_value(id, (stored, live), others, *scope);
                 }
                 if is_reference {
                     let property = stored.clone();
@@ -1704,7 +1707,7 @@ impl BatchState<'_> {
         }
     }
 
-    fn finish(mut self, push: bool) -> Result<BatchOutcome> {
+    fn finish(mut self) -> Result<BatchOutcome> {
         self.complete_references(None);
         for receipt in &mut self.receipts {
             let state = &mut self.stores[receipt.at.0];
@@ -1744,7 +1747,7 @@ impl BatchState<'_> {
         if restructured {
             self.update_references();
         }
-        let mut studio = if push {
+        let mut studio = if self.push {
             self.studio_prep()
         } else {
             StudioPrep::default()
@@ -2070,7 +2073,8 @@ impl StoreState {
     /// Notes that an op changed the value `name` of the instance at `row`.
     fn note_edit(&mut self, row: usize, name: &str) {
         if self.is_held(row) {
-            (self.edits).note(&self.document.instances[row].settings_id, name);
+            let id = &self.document.instances[row].settings_id;
+            self.edits.note(id, [name.to_string()]);
         }
     }
 
