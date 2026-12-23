@@ -12,7 +12,7 @@ use crate::app::output::{ensure_plugin_api_ok, log_global};
 use crate::automation::context as bound_context;
 use crate::automation::local;
 use crate::automation::places;
-use crate::automation::presence::{DEFAULT_WAIT_SECONDS, waits_for_turn};
+use crate::automation::presence::{self, DEFAULT_WAIT_SECONDS, waits_for_turn};
 use crate::automation::reconcile::{
     BaselineSide, push_project_delta, push_project_replacement, selected_push_delta_services,
     sync_services,
@@ -1486,6 +1486,24 @@ fn check_open(
     )
 }
 
+/// The place `rbx ro` would open for this context, with nothing asked of
+/// Roblox.
+fn context_place(
+    context: &automation::BoundContext,
+    state: &automation::State,
+    clients: &[Value],
+) -> Option<automation::StudioReopenTarget> {
+    let selector = context.selector.as_str();
+    let pins = automation::published_place(selector).is_some()
+        || Path::new(selector).is_absolute() && Path::new(selector).is_file();
+    let parameters = json!({ "pin": pins.then_some(selector) });
+    let lookup = &mut |_| bail!("The universe is not known");
+    let check = check_open_with(context, &parameters, state, clients, lookup).ok()?;
+    serde_json::from_value(check["target"].clone())
+        .ok()
+        .filter(|target| crate::studio::target::selects(selector, target, Path::new(&context.root)))
+}
+
 fn check_open_with(
     context: &automation::BoundContext,
     parameters: &Value,
@@ -1981,6 +1999,7 @@ fn studio_status_result(
     let has_edit_client = |clients: &[Value]| clients.iter().any(|client| client["role"] == "edit");
     let mut clients = select_clients(&context);
     let mut diagnosis = None;
+    let mut note = presence::WaitNote::new();
     if !has_edit_client(&clients) {
         // A plugin reconnects within a second of the daemon starting; report it
         // rather than a transient gap.
@@ -2006,8 +2025,8 @@ fn studio_status_result(
             }
             let diagnosis_started = Instant::now();
             let connected = bridge.list_bridge_clients();
-            let current =
-                crate::studio::diagnosis::diagnose(&connected, Some(Path::new(&context.root)));
+            let place = state.and_then(|state| context_place(&context, state, &connected));
+            let current = crate::studio::diagnosis::diagnose(&connected, place.as_ref());
             slowest_diagnosis = slowest_diagnosis.max(diagnosis_started.elapsed());
             // An undecided match says nothing about the connected Studios, so
             // none of them counts as belonging elsewhere.
@@ -2018,6 +2037,7 @@ fn studio_status_result(
                 context.runtime_id.is_none(),
             );
             if waiting && Instant::now() < deadline {
+                note.tell(|| crate::studio::diagnosis::awaited(&current, bridge_wait_seconds));
                 std::thread::sleep(Duration::from_millis(500));
                 continue;
             }
@@ -4094,6 +4114,7 @@ fn resolve_connected_context(
     let started = Instant::now();
     let mut deadline = started + Duration::from_secs_f64(wait_seconds);
     let mut extended_for_starting = false;
+    let mut note = presence::WaitNote::new();
     let mut next_process_check = Instant::now();
     let mut empty_probes = 0;
     loop {
@@ -4119,11 +4140,11 @@ fn resolve_connected_context(
             }
         }
         if no_studio || Instant::now() >= deadline {
-            let root = state
+            let clients = bridge.list_bridge_clients();
+            let place = state
                 .context(context_id)
-                .map(|context| PathBuf::from(&context.root));
-            let diagnosis =
-                crate::studio::diagnosis::diagnose(&bridge.list_bridge_clients(), root.as_deref());
+                .and_then(|context| context_place(&context, state, &clients));
+            let diagnosis = crate::studio::diagnosis::diagnose(&clients, place.as_ref());
             if !no_studio
                 && should_extend_wait_for_starting(&diagnosis, wait_seconds, extended_for_starting)
             {
@@ -4133,17 +4154,17 @@ fn resolve_connected_context(
                 std::thread::sleep(Duration::from_millis(50));
                 continue;
             }
-            let verdict = diagnosis["verdict"].as_str().unwrap_or_default();
             return Err(automation::Failure::new(
                 "no_studio",
-                format!(
-                    "No Studio runtime connected to this project within {wait_seconds:.1}s. {verdict}"
-                ),
+                crate::studio::diagnosis::refusal(&diagnosis, started.elapsed()),
                 true,
                 "studios",
             )
             .detail(diagnosis));
         }
+        note.tell(|| {
+            format!("Waiting up to {wait_seconds:.0} s for the project's Studio to connect")
+        });
         std::thread::sleep(Duration::from_millis(50));
     }
 }

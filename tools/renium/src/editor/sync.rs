@@ -15,7 +15,7 @@ use crate::app::output::{
     global_log_enabled, global_pretty_output, global_yes, log_global, print_json_result,
 };
 use crate::app::timing::{current_millis, elapsed_ms, log_timing};
-use crate::automation::op;
+use crate::automation::{op, presence::OPENS_STUDIO};
 use crate::bytecode::{SettingsFileLock, acquire_settings_file_locks};
 use crate::cli::{
     ApplyEditorDeleteArgs, ApplyEditorPropertyArgs, EditorMutationArgs, PushEditorChangesArgs,
@@ -1792,7 +1792,10 @@ pub(crate) fn push_checked_result(mut args: PushEditorChangesArgs) -> Result<Val
     if !args.verify && !args.no_check {
         crate::cli::syntax::ensure_script_files_parse(&args.paths)?;
     }
-    push_editor_changes_result(args)
+    push_editor_changes_via(args, |operation, project, mut parameters, approved| {
+        parameters[OPENS_STUDIO] = json!(true);
+        daemon_control_request(operation, project, parameters, approved)
+    })
 }
 
 /// Script files named on the command line are the whole intent of the push,
@@ -1860,6 +1863,8 @@ fn name_script_paths(args: &mut PushEditorChangesArgs, invocation_root: &Path) -
     Ok(())
 }
 
+/// The push of what a command changed in the files, which a closed Studio
+/// leaves for later.
 pub(crate) fn push_editor_changes_result(args: PushEditorChangesArgs) -> Result<Value> {
     push_editor_changes_via(args, daemon_control_request)
 }

@@ -6,17 +6,56 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{commands, op};
+use super::{StudioReopenTarget, commands, op};
 use crate::daemon::{daemon_control_request, daemon_project_root};
 use crate::studio::diagnosis;
+use crate::studio::target::{place_filter, selects};
 
 /// What `-w` waits for a connection when it is not given.
 pub(crate) const DEFAULT_WAIT_SECONDS: f64 = 8.0;
 /// How long a Studio that is starting may take to connect.
 pub(crate) const STUDIO_CONNECT_WAIT: Duration = Duration::from_secs(120);
 const TURN_POLL: Duration = Duration::from_millis(500);
+/// The time between two looks at the running Studios.
+pub(crate) const LOOK_EVERY: Duration = Duration::from_millis(400);
+/// How long a command waits before it says what for.
+const SILENT_WAIT: Duration = Duration::from_secs(3);
+/// The parameter of a request that is all its command came for. A pull, a
+/// push or a look at Studio beside work in the files leaves a closed Studio
+/// closed.
+pub(crate) const OPENS_STUDIO: &str = "opensStudio";
+
+/// Says once what a command waits for, after its first few seconds: to its
+/// terminal, or from the daemon to the command it serves.
+pub(crate) struct WaitNote {
+    since: Instant,
+    told: bool,
+}
+
+impl WaitNote {
+    pub(crate) fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            told: false,
+        }
+    }
+
+    pub(crate) fn tell(&mut self, what: impl FnOnce() -> String) {
+        if self.told || self.since.elapsed() < SILENT_WAIT {
+            return;
+        }
+        self.told = true;
+        let what = what();
+        if crate::daemon::request_takes_notices() {
+            crate::daemon::emit_request_notice(&what);
+        } else {
+            eprintln!("{what}");
+        }
+    }
+}
 
 /// Whether a `-w` asks for more than the connection wait: a turn behind the
 /// request or the Play another session has going.
@@ -37,6 +76,7 @@ pub(crate) fn play_runs(status: &Value) -> bool {
 /// Waits until no Play runs in the project's Studio, for up to `seconds`.
 pub(crate) fn wait_for_play_to_end(project: Option<&Path>, seconds: f64) -> Result<()> {
     let started = Instant::now();
+    let mut note = WaitNote::new();
     loop {
         let status = daemon_control_request(
             op::STUDIO_STATUS,
@@ -45,12 +85,6 @@ pub(crate) fn wait_for_play_to_end(project: Option<&Path>, seconds: f64) -> Resu
             false,
         )?;
         if !play_runs(&status) {
-            if started.elapsed() >= TURN_POLL {
-                eprintln!(
-                    "Waited {:.0} s for the running Play to end",
-                    started.elapsed().as_secs_f64()
-                );
-            }
             return Ok(());
         }
         if started.elapsed().as_secs_f64() >= seconds {
@@ -58,6 +92,7 @@ pub(crate) fn wait_for_play_to_end(project: Option<&Path>, seconds: f64) -> Resu
                 "Studio is still in Play after a wait of {seconds:.0} s, so this did not run. `rbx play -x` ends that Play if it is yours"
             );
         }
+        note.tell(|| format!("Waiting up to {seconds:.0} s for the running Play to end"));
         thread::sleep(TURN_POLL);
     }
 }
@@ -68,10 +103,10 @@ pub(crate) fn edits_studio_directly(operation: u16, parameters: &Value) -> bool 
     matches!(operation, op::SET_PROPERTY | op::REMOVE) && parameters["editor"] == true
 }
 
-/// Whether a request has work in a Studio that was just opened. One that
-/// ends or reads what already runs, or names a Play client or server, does
-/// not: a fresh Studio has neither.
-fn starts_from_edit(operation: u16, parameters: &Value) -> bool {
+/// Whether a request has work in a Studio that was just opened, `opens` being
+/// its `OPENS_STUDIO`. One that ends or reads what already runs, or names a
+/// Play client or server, does not: a fresh Studio has neither.
+fn starts_from_edit(operation: u16, parameters: &Value, opens: bool) -> bool {
     let play_only = ["server", "client", "leave"]
         .iter()
         .any(|key| parameters[*key] == true)
@@ -81,21 +116,20 @@ fn starts_from_edit(operation: u16, parameters: &Value) -> bool {
     !play_only
         && (matches!(
             operation,
-            op::PULL
-                | op::PUSH
-                | op::LIVE_START
+            op::LIVE_START
                 | op::MULTI_EDIT
-                | op::LUAU
                 | op::WAIT
                 | op::PLAY_START
                 | op::SHOT
-                | op::DEVICE
                 | op::PACKAGE_DESYNC
                 | op::PACKAGE_UPDATE
                 | op::ASSET_INSERT
                 | op::GENERATE_MODEL
                 | op::PLACE_SNAPSHOT
-        ) || operation == op::PLAY_STOP && parameters["restart"] == true
+        ) || opens
+            || operation == op::DEVICE
+                && !matches!(parameters["action"].as_str(), Some("status" | "off"))
+            || operation == op::PLAY_STOP && parameters["restart"] == true
             || edits_studio_directly(operation, parameters))
 }
 
@@ -105,51 +139,71 @@ pub(crate) enum Presence {
     Starting,
     /// One runs that is not connected, so the project's place may be open.
     Unconnected,
-    /// None can have the project's place open; whether it was opened now.
-    Absent { opened: bool },
+    /// None can have the project's place open.
+    Absent,
 }
 
-pub(crate) fn find_studio(
-    operation: u16,
-    parameters: &Value,
-    project: Option<&Path>,
-    wait_seconds: f64,
-) -> Result<Presence> {
+/// What `rbx ro` answers it would open for the project; null where it names
+/// no place or `--place` asks for another.
+pub(crate) fn known_place(project: Option<&Path>) -> Value {
+    let place = commands::reopen_parameters(None, project, true)
+        .and_then(|parameters| commands::reopen_check(project, parameters))
+        .unwrap_or_default();
+    let project = project.unwrap_or(Path::new("."));
+    let asked = StudioReopenTarget::deserialize(&place["target"])
+        .ok()
+        .zip(place_filter());
+    match asked {
+        Some((target, selector)) if !selects(&selector, &target, project) => Value::Null,
+        _ => place,
+    }
+}
+
+/// How long no Studio must have the project's place before that holds. Where
+/// the project names no place, a Studio that only just connected may still
+/// turn out to be its own.
+pub(crate) fn sure_after(place: &Value) -> Duration {
+    match place["target"].is_null() {
+        true => Duration::from_secs(2),
+        false => LOOK_EVERY,
+    }
+}
+
+/// How the running Studios stand to the project's place, `place` being what
+/// `known_place` answered, with the diagnosis that says so.
+pub(crate) fn find_studio(project: Option<&Path>, place: &Value) -> Result<(Presence, Value)> {
     let root = daemon_project_root(project);
     let clients = daemon_control_request(op::STUDIOS, root, json!({}), false)?["clients"]
         .as_array()
         .cloned()
         .unwrap_or_default();
-    let found = diagnosis::diagnose(&clients, root);
-    Ok(if diagnosis::is_starting(&found) {
+    let target = StudioReopenTarget::deserialize(&place["target"]).ok();
+    let found = diagnosis::diagnose(&clients, target.as_ref());
+    let presence = if diagnosis::is_starting(&found) {
         Presence::Starting
     } else if diagnosis::may_still_connect(&found, &clients) {
         Presence::Unconnected
     } else {
-        Presence::Absent {
-            opened: open_known_place(operation, parameters, project, wait_seconds)?,
-        }
-    })
+        Presence::Absent
+    };
+    Ok((presence, found))
 }
 
 /// Opens the project's one known place in the background, as `ro` does, and
 /// waits until it is connected. `false` when the request has no use for a
 /// fresh Studio or the project names no place.
-fn open_known_place(
+pub(crate) fn open_known_place(
     operation: u16,
     parameters: &Value,
+    opens: bool,
     project: Option<&Path>,
+    check: &Value,
     wait_seconds: f64,
 ) -> Result<bool> {
-    if !starts_from_edit(operation, parameters) {
-        return Ok(false);
-    }
-    let Ok(check) = commands::reopen_parameters(None, project, true)
-        .and_then(|parameters| commands::reopen_check(project, parameters))
-    else {
-        return Ok(false);
-    };
-    if check["target"].is_null() || check["alreadyOpen"] == true {
+    if !starts_from_edit(operation, parameters, opens)
+        || check["target"].is_null()
+        || check["alreadyOpen"] == true
+    {
         return Ok(false);
     }
     let mut opened = daemon_control_request(
@@ -200,35 +254,43 @@ mod tests {
     #[test]
     fn a_command_opens_the_one_known_place_and_nothing_else() {
         crate::daemon::TEST_DAEMON.set(Some(answer));
-        let open = |operation, parameters: Value, target: Value| {
+        let open = |operation, parameters: Value, opens, target: Value| {
             ASKED.take();
             TARGET.set(target);
-            let opened = open_known_place(operation, &parameters, None, 8.0).unwrap();
-            (opened, ASKED.take().join(","))
+            let place = known_place(None);
+            let opened =
+                open_known_place(operation, &parameters, opens, None, &place, 8.0).unwrap();
+            assert_eq!(opened, ASKED.take().contains(&"open".to_string()));
+            opened
         };
         let place = json!({ "file": "Game.rbxl" });
-        let opened = (true, "check,open".to_string());
-        let left_alone = (false, String::new());
-        assert_eq!(open(op::LUAU, json!({}), place.clone()), opened);
-        assert_eq!(
-            open(op::PLAY_STOP, json!({ "restart": true }), place.clone()),
-            opened,
-            "a restart begins with a stop"
-        );
-        assert_eq!(
-            open(op::LUAU, json!({}), Value::Null),
-            (false, "check".to_string()),
-            "a project that names no place is refused as before"
-        );
-        for (operation, parameters) in [
-            (op::PLAY_STOP, json!({})),
-            (op::CONSOLE, json!({})),
-            (op::STUDIO_CLOSE, json!({})),
-            (op::LUAU, json!({ "server": true })),
-            (op::SHOT, json!({ "player": "1" })),
+        for (operation, parameters, opens, opened) in [
+            (op::LUAU, json!({}), true, true),
+            // A look or a push beside work in the files.
+            (op::LUAU, json!({ "edit": true }), false, false),
+            (op::PULL, json!({}), false, false),
+            (op::PUSH, json!({}), false, false),
+            // A restart begins with a stop.
+            (op::PLAY_STOP, json!({ "restart": true }), false, true),
+            (op::PLAY_STOP, json!({}), false, false),
+            (op::DEVICE, json!({ "action": "set" }), false, true),
+            (op::DEVICE, json!({ "action": "off" }), false, false),
+            (op::CONSOLE, json!({}), false, false),
+            (op::STUDIO_CLOSE, json!({}), false, false),
+            (op::LUAU, json!({ "server": true }), true, false),
+            (op::SHOT, json!({ "player": "1" }), false, false),
         ] {
-            assert_eq!(open(operation, parameters, place.clone()), left_alone);
+            let case = format!("{operation} {parameters} {opens}");
+            assert_eq!(
+                open(operation, parameters, opens, place.clone()),
+                opened,
+                "{case}"
+            );
         }
+        assert!(
+            !open(op::LUAU, json!({}), true, Value::Null),
+            "a project that names no place is refused"
+        );
         crate::daemon::TEST_DAEMON.set(None);
     }
 

@@ -1044,9 +1044,15 @@ fn live_sync_watches(root: &Path, target: &PushTarget) -> bool {
 
 pub(crate) fn no_studio(error: &anyhow::Error) -> bool {
     let text = format!("{error:#}").to_lowercase();
-    ["no studio runtime", "no connected", "no plugin bridge"]
-        .iter()
-        .any(|sign| text.contains(sign))
+    [
+        "no studio runtime",
+        "no connected",
+        "no plugin bridge",
+        "is not open in studio",
+        "studio is not running",
+    ]
+    .iter()
+    .any(|sign| text.contains(sign))
 }
 
 /// What became of the push, as the result's `push`: `pushed` with the push
@@ -1083,7 +1089,9 @@ fn push_text(push: &Value) -> String {
     if push["pushed"] != json!(true) {
         return match push["reason"].as_str() {
             Some("liveSync") => "not pushed: Live Sync delivers it",
-            Some("noStudio") => "not pushed: no Studio is connected",
+            Some("noStudio") => {
+                "not pushed: the place is not open in Studio; `rbx ps` opens it and pushes"
+            }
             Some("unchanged") => "not pushed: Studio already has this text",
             Some("noChange") => "nothing to push",
             _ => "not pushed (--no-push)",

@@ -367,6 +367,9 @@ pub(crate) fn push_stored_instance_reading(
         );
     }
     result["push"] = push_stored_instances(args, slow_import)?;
+    if result["push"]["pushed"] == false {
+        return Ok(());
+    }
     let Some((document, index)) = read_store_for_instance(&settings_file, &settings_id)? else {
         return Ok(());
     };
@@ -620,8 +623,20 @@ pub(crate) fn push_stored_instances(
     slow_import: bool,
 ) -> Result<Value> {
     args.slow_import = slow_import;
-    crate::editor::sync::push_editor_changes_result(args)
+    unless_closed(crate::editor::sync::push_editor_changes_result(args))
         .context("The store was written but the push failed; push it with `rbx ps`")
+}
+
+/// Studio's answer to the push of an edit the files have, or, where the place
+/// is not open, that nothing was pushed.
+pub(crate) fn unless_closed(answer: Result<Value>) -> Result<Value> {
+    match answer {
+        Err(error) if crate::automation::script_edit::no_studio(&error) => Ok(json!({
+            "pushed": false,
+            "reason": "the place is not open in Studio; `rbx ps` opens it and pushes",
+        })),
+        answer => answer,
+    }
 }
 
 /// The push `push_stored_instances` sends, for the project in the working
@@ -2270,6 +2285,7 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
         result["studio"] = studio;
     }
     crate::app::output::drop_empty(&mut result, &["removedSourcePaths"]);
+    crate::automation::requires::note_broken(&mut result);
     print_json_output(&result, args.pretty)
 }
 
@@ -2396,13 +2412,15 @@ fn destroy_in_studio(
 }
 
 pub(crate) fn change_in_studio(code: &str) -> Result<Value> {
-    let result = crate::daemon::daemon_control_request(
-        crate::automation::op::LUAU,
-        None,
-        json!({ "code": code, "edit": true, "changesPlace": true, "bridgeWaitSeconds": 8.0, "bridgePorts": "8781,8782" }),
-        false,
-    )?;
-    Ok(result["results"][0].clone())
+    unless_closed(
+        crate::daemon::daemon_control_request(
+            crate::automation::op::LUAU,
+            None,
+            json!({ "code": code, "edit": true, "changesPlace": true, "bridgeWaitSeconds": 8.0, "bridgePorts": "8781,8782" }),
+            false,
+        )
+        .map(|result| result["results"][0].clone()),
+    )
 }
 
 pub(crate) fn bytecode_desync_package_link(mut args: BytecodeDesyncPackageLinkArgs) -> Result<()> {

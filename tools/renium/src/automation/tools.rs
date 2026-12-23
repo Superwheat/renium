@@ -432,7 +432,7 @@ fn shown_line(value: &Value, scripts: usize, lines: u64) -> Option<String> {
 /// name` line and its source (its hit lines when they come in place of the
 /// source), in line order with the hits outside every function. A `note`
 /// comes first, alone when nothing matched.
-fn script_hits_text(value: &Value) -> String {
+pub(super) fn script_hits_text(value: &Value) -> String {
     let results = items(value, "results");
     let note = value.get("note").and_then(Value::as_str);
     let mut text = String::new();
@@ -443,6 +443,15 @@ fn script_hits_text(value: &Value) -> String {
     }
     if let Some(shown) = shown_line(value, results.len(), lines) {
         text.push_str(&shown);
+        text.push('\n');
+    }
+    let by_variable = items(value, "byVariable");
+    if !by_variable.is_empty() {
+        text.push_str("these scripts require what a variable holds, which may be one of them:\n");
+    }
+    for result in by_variable {
+        push_script_row(&mut text, result);
+        push_script_lines(&mut text, result);
     }
     text.truncate(text.trim_end().len());
     match (note, text.is_empty()) {
@@ -486,6 +495,9 @@ pub(crate) fn script_grep_command(
     project: Option<&Path>,
 ) -> anyhow::Result<()> {
     let (root, source) = script_roots(project)?;
+    if args.requires.is_some() || args.unrequired {
+        return print_script_hits(super::requires::search(&root, &source, &args));
+    }
     let scope = args.scope.iter().chain(&args.paths).collect::<Vec<_>>();
     let request = json!({
         "query": args.query.unwrap_or_default(),
@@ -755,7 +767,7 @@ pub(crate) fn script_read_command(
     Ok(())
 }
 
-fn failure(message: impl Into<String>, next: &str) -> Failure {
+pub(super) fn failure(message: impl Into<String>, next: &str) -> Failure {
     Failure::new("bad_req", message.into(), false, next)
 }
 
@@ -1157,7 +1169,7 @@ impl<'a> ScriptMapping<'a> {
         mapped_script(self.built()?, requested)
     }
 
-    fn built(&self) -> Result<&SourcemapNode, Failure> {
+    pub(super) fn built(&self) -> Result<&SourcemapNode, Failure> {
         loaded_once(&self.built, || {
             let loaded = config::try_load_project(None, Some(self.root))?
                 .filter(|loaded| loaded.root == self.root);
@@ -2017,7 +2029,11 @@ fn scope_prefix(scope: &str) -> String {
 /// below an instance path (`--in ReplicatedStorage.Core.Network`). What names
 /// none of these is an error, but a folder that may be absent beside others
 /// that are there only adds nothing.
-fn scope_prefixes(root: &Path, source: &Path, scopes: &[String]) -> Result<Vec<String>, Failure> {
+pub(super) fn scope_prefixes(
+    root: &Path,
+    source: &Path,
+    scopes: &[String],
+) -> Result<Vec<String>, Failure> {
     let mapping = ScriptMapping::new(root, source);
     let mut prefixes = Vec::new();
     for scope in scopes {
@@ -2071,7 +2087,7 @@ fn scope_prefixes(root: &Path, source: &Path, scopes: &[String]) -> Result<Vec<S
     Ok(prefixes)
 }
 
-fn in_scope(relative: &str, scope: &str) -> bool {
+pub(super) fn in_scope(relative: &str, scope: &str) -> bool {
     relative == scope
         || relative
             .strip_prefix(scope)

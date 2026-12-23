@@ -1306,6 +1306,7 @@ fn daemon_control_request_inner(
     let object = parameters
         .as_object_mut()
         .context("Daemon operation parameters must be a JSON object")?;
+    let opens = object.remove(presence::OPENS_STUDIO) == Some(json!(true));
     let direct_package = matches!(
         operation,
         automation::op::PACKAGE_DESYNC
@@ -1377,13 +1378,12 @@ fn daemon_control_request_inner(
         let mut deadline = started + wait;
         let mut bind_error = None;
         let mut delay = Duration::from_millis(50);
-        let mut next_process_check = Instant::now() + reconnect_grace;
-        // A Studio that was only reconnecting is back within two seconds.
-        let look_from = started + Duration::from_secs(2);
-        let mut looking = true;
-        let mut waits_for_start = false;
-        let mut empty_probes = 0;
-        let mut no_studio = false;
+        let mut next_look = started + presence::LOOK_EVERY;
+        let mut place = None;
+        let mut diagnosis = Value::Null;
+        let mut absent_since = None;
+        let mut opened = false;
+        let mut note = presence::WaitNote::new();
         while !ready(&context) && Instant::now() < deadline {
             match try_bind_daemon_context(project_root, &scope) {
                 Ok(bound) => context = bound,
@@ -1392,35 +1392,37 @@ fn daemon_control_request_inner(
             if ready(&context) {
                 break;
             }
-            // A Studio that is not running cannot connect within the wait; two
-            // empty probes in a row (not one failed listing) end it early, and
-            // a recent launch shows up as a process by the first check.
-            if Instant::now() >= next_process_check {
-                next_process_check = Instant::now() + Duration::from_millis(400);
-                let none_runs = crate::studio::diagnosis::studio_process_ids().is_empty();
-                empty_probes = if none_runs { empty_probes + 1 } else { 0 };
-                no_studio = empty_probes >= 2;
-                if looking && bind_error.is_none() && (no_studio || Instant::now() >= look_from) {
-                    match presence::find_studio(
-                        operation,
-                        &parameters,
-                        project_root,
-                        bridge_wait_seconds,
-                    )? {
-                        Presence::Starting => {
-                            waits_for_start = true;
-                            deadline = deadline.max(started + presence::STUDIO_CONNECT_WAIT);
+            // A place no Studio has open cannot connect within the wait: two
+            // looks in a row (not one failed listing) that find none end it.
+            if !opened && Instant::now() >= next_look {
+                let place = place.get_or_insert_with(|| presence::known_place(project_root));
+                let (found, seen) = presence::find_studio(project_root, place)?;
+                diagnosis = seen;
+                next_look = Instant::now() + presence::LOOK_EVERY;
+                if let Presence::Absent = found {
+                    let since = *absent_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= presence::sure_after(place) {
+                        opened = bind_error.is_none()
+                            && presence::open_known_place(
+                                operation,
+                                &parameters,
+                                opens,
+                                project_root,
+                                place,
+                                bridge_wait_seconds,
+                            )?;
+                        if !opened {
+                            break;
                         }
-                        Presence::Unconnected => {}
-                        Presence::Absent { opened } => {
-                            looking = false;
-                            deadline = if opened { Instant::now() } else { started } + wait;
-                            no_studio &= !opened;
-                        }
+                        deadline = Instant::now() + wait;
                     }
-                }
-                if no_studio {
-                    break;
+                } else {
+                    absent_since = None;
+                    if let Presence::Starting = found {
+                        deadline = deadline.max(started + presence::STUDIO_CONNECT_WAIT);
+                    }
+                    let limit = deadline.duration_since(started).as_secs_f64();
+                    note.tell(|| crate::studio::diagnosis::awaited(&diagnosis, limit));
                 }
             }
             thread::sleep(delay);
@@ -1430,25 +1432,10 @@ fn daemon_control_request_inner(
             if let Some(error) = bind_error {
                 return Err(error);
             }
-            let clients = try_daemon_control_request(automation::op::STUDIOS, json!({}))
-                .ok()
-                .flatten()
-                .and_then(|result| result.get("clients")?.as_array().cloned())
-                .unwrap_or_default();
-            let verdict = crate::studio::diagnosis::verdict(&clients, project_root);
-            if no_studio {
-                bail!("No Studio runtime connected to this project. {verdict}");
-            }
-            bail!(
-                "No Studio runtime connected to this project within {:.1}s. {verdict}",
-                started.elapsed().as_secs_f64()
-            );
-        }
-        if waits_for_start {
-            eprintln!(
-                "Waited {:.0} s for Studio to finish starting",
-                started.elapsed().as_secs_f64()
-            );
+            bail!(crate::studio::diagnosis::refusal(
+                &diagnosis,
+                started.elapsed()
+            ));
         }
     }
     let Some(context) = context else {

@@ -19,6 +19,15 @@ pub(crate) const DEFAULT_SYNC_SERVICES: [&str; 18] = [
     "VRService",
 ];
 
+/// A path from its service down, without the `game.` Luau begins it with.
+pub(crate) fn without_game(path: &str) -> &str {
+    let below = path.trim().strip_prefix("game.").filter(|below| {
+        let service = below.split(['.', '/', '[']).next().unwrap_or_default();
+        explorer_service_order(service).is_some()
+    });
+    below.unwrap_or(path)
+}
+
 pub(crate) fn explorer_service_order(class_name: &str) -> Option<usize> {
     DEFAULT_SYNC_SERVICES
         .iter()

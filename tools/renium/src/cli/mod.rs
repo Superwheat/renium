@@ -10,6 +10,7 @@ pub(crate) mod args;
 pub(crate) mod config;
 pub(crate) mod dispatch;
 mod examples;
+pub(crate) mod jobs;
 pub(crate) mod performance;
 pub(crate) mod queue;
 pub(crate) mod respell;
@@ -27,6 +28,7 @@ use crate::cli::args::{
 use crate::daemon::transport::DEFAULT_DAEMON_CONTROL_PORT;
 use crate::project::config as project_config;
 use crate::project::workflows;
+use crate::roblox::services::without_game;
 use crate::system::LockRecover;
 
 fn run_limit_argument(value: &str) -> anyhow::Result<f64> {
@@ -38,6 +40,16 @@ pub(crate) fn commands() -> MutexGuard<'static, clap::Command> {
     static COMMANDS: LazyLock<Mutex<clap::Command>> = LazyLock::new(|| Mutex::new(command()));
     COMMANDS.lock_recover()
 }
+
+/// The arguments that name a service, or a path that begins with one.
+const SERVICE_ARGUMENTS: &[&str] = &[
+    "service",
+    "services",
+    "service_or_target",
+    "service_or_file",
+    "query_or_service",
+    "target_service",
+];
 
 pub(crate) fn command() -> clap::Command {
     let mut command = Cli::command().mut_subcommands(|cmd| {
@@ -55,6 +67,16 @@ pub(crate) fn command() -> clap::Command {
         } else {
             cmd
         }
+    });
+    command = command.mut_subcommands(|cmd| {
+        cmd.mut_args(
+            |arg| match SERVICE_ARGUMENTS.contains(&arg.get_id().as_str()) {
+                true => arg.value_parser(|value: &str| {
+                    Ok::<_, std::convert::Infallible>(without_game(value).to_string())
+                }),
+                false => arg,
+            },
+        )
     });
     for (name, examples) in examples::COMMAND_EXAMPLES {
         let subcommand = command
@@ -978,127 +1000,14 @@ pub(crate) fn run_help(args: HelpArgs) -> anyhow::Result<()> {
             print!("{error}");
             Ok(())
         }
-        Ok(_) | Err(_) => Err(unknown_command_error(&args.command)),
+        Ok(_) | Err(_) => Err(jobs::unknown(&args.command)),
     }
-}
-
-/// Clap's own "did you mean" candidates for `name` among the subcommands of
-/// `rbx PARENTS...`, read from a copy of that command without the external
-/// subcommand catch-all, which otherwise swallows every unknown name. Only the
-/// candidates closest in edit distance are kept, nearest-first.
-fn closest_subcommands(parents: &[String], name: &str) -> Vec<String> {
-    let mut parent = command();
-    for segment in parents {
-        let Some(child) = parent.find_subcommand(segment) else {
-            return Vec::new();
-        };
-        parent = child.clone();
-    }
-    // The parent already carries the `help` subcommand; clap's own would
-    // duplicate its name.
-    let probe = clap::Command::new("rbx")
-        .disable_help_subcommand(true)
-        .subcommands(parent.get_subcommands().cloned());
-    let Err(error) = probe.try_get_matches_from(["rbx", name]) else {
-        return Vec::new();
-    };
-    let candidates = match error.get(clap::error::ContextKind::SuggestedSubcommand) {
-        Some(clap::error::ContextValue::Strings(names)) => names.clone(),
-        _ => return Vec::new(),
-    };
-    let mut ranked = candidates
-        .into_iter()
-        .map(|candidate| (edit_distance(name, &candidate), candidate))
-        .collect::<Vec<_>>();
-    ranked.sort();
-    let Some(&(closest, _)) = ranked.first() else {
-        return Vec::new();
-    };
-    ranked
-        .into_iter()
-        .take_while(|(distance, _)| *distance == closest)
-        .map(|(_, candidate)| candidate)
-        .collect()
-}
-
-fn edit_distance(a: &str, b: &str) -> usize {
-    let b = b.chars().collect::<Vec<_>>();
-    let mut previous = (0..=b.len()).collect::<Vec<_>>();
-    for (i, ca) in a.chars().enumerate() {
-        let mut current = vec![i + 1];
-        for (j, cb) in b.iter().enumerate() {
-            let substitution = previous[j] + usize::from(ca != *cb);
-            current.push(substitution.min(previous[j + 1] + 1).min(current[j] + 1));
-        }
-        previous = current;
-    }
-    previous[b.len()]
-}
-
-fn common_command_hints(name: &str) -> &'static [&'static str] {
-    match name {
-        "cap" | "ca" | "capture" | "snap" => &["sc"],
-        "ex" | "exec" | "eval" | "run" => &["l"],
-        "grep" | "rg" => &["sg"],
-        "cat" | "read" => &["sr"],
-        "ls" => &["tr"],
-        "logs" => &["co"],
-        "sync" => &["lon", "ps", "pl"],
-        "e" => &["se", "l"],
-        "x" => &["sx", "play"],
-        _ => &[],
-    }
-}
-
-/// The error for a command name Renium does not know, with clap's closest
-/// matches and where to look next.
-pub(crate) fn unknown_command_error(path: &[String]) -> anyhow::Error {
-    let (name, parents) = match path.split_last() {
-        Some((name, parents)) => (name.as_str(), parents),
-        None => return anyhow::anyhow!("Missing command. rbx --help lists commands"),
-    };
-    let listing = std::iter::once("rbx")
-        .chain(parents.iter().map(String::as_str))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let curated = if parents.is_empty() {
-        common_command_hints(name)
-            .iter()
-            .map(|hint| (*hint).to_string())
-            .collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
-    let suggestions = if curated.is_empty() {
-        closest_subcommands(parents, name)
-    } else {
-        curated
-    };
-    let did_you_mean = match suggestions.as_slice() {
-        [] => String::new(),
-        [one] => format!("; did you mean '{one}'?"),
-        many => format!(
-            "; did you mean one of {}?",
-            many.iter()
-                .map(|name| format!("'{name}'"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-    };
-    let plugins = if parents.is_empty() {
-        "; rbx plugin list shows plugin commands"
-    } else {
-        ""
-    };
-    anyhow::anyhow!(
-        "Unknown command '{name}'{did_you_mean}. {listing} --help lists commands; rbx docs <guide> prints a guide{plugins}"
-    )
 }
 
 #[derive(Clone, clap::Args)]
 pub(super) struct BridgeConnectionArgs {
     #[arg(
-        help = "Seconds to wait for a Studio connection (one that is starting gets 120 anyway). More than 8 also waits for a turn: while Studio is busy with another request, and before `play -s`, `test` and Edit changes until the Play running there has ended",
+        help = "Seconds to wait for the open place to connect (a Studio that is starting gets 120 anyway, a place that is not open is an error at once). More than 8 also waits for a turn: while Studio is busy with another request, and before `play -s`, `test` and Edit changes until the Play running there has ended",
         short,
         long,
         default_value_t = crate::automation::presence::DEFAULT_WAIT_SECONDS
@@ -1922,9 +1831,22 @@ pub(super) struct ScriptGrepArgs {
     #[arg(
         help = "Text to find; with -c alone every script is listed with its length",
         allow_hyphen_values = true,
-        required_unless_present = "count"
+        required_unless_present_any = ["count", "requires", "unrequired"]
     )]
     pub(super) query: Option<String>,
+    #[arg(
+        help = "Print the lines that require this module, given by its name, file or instance path, however the script writes the path",
+        long,
+        value_name = "MODULE",
+        conflicts_with_all = ["query", "count", "functions", "body", "only_matching", "regex", "offset", "context", "before_context", "after_context"]
+    )]
+    pub(super) requires: Option<String>,
+    #[arg(
+        help = "List the modules no script requires, and the scripts that require what a variable holds",
+        long,
+        conflicts_with_all = ["query", "requires", "count", "functions", "body", "only_matching", "regex", "offset", "context", "before_context", "after_context"]
+    )]
+    pub(super) unrequired: bool,
     #[arg(
         short = 'n',
         short_aliases = ['F', 'r', 'H'],

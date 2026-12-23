@@ -597,7 +597,7 @@ def order_within_shard(rows: list, seed: int) -> list:
     rest = [s for s in rows if s not in long]
     return long + [s for s in rest if s.exclusive is not True] + [s for s in rest if s.exclusive is True]
 ABORT_STREAK = 3
-ABORT_MARKERS = ("has not connected within", "No Studio runtime connected to this project")
+ABORT_MARKERS = ("has not connected within", "No Studio runtime connected to this project", "is not open in Studio; `rbx ro` opens it")
 # One row is enough for these: no later row can pass until the user acts.
 ABORT_AT_ONCE = (
     ("is signed out and shows the Roblox sign-in dialog", "Studio is signed out (seen in {row}); sign in to Studio, then start the run again"),

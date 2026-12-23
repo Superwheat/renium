@@ -149,7 +149,8 @@ pub(crate) fn execute_luau_command(mut args: ExecuteLuauArgs) -> Result<()> {
         });
         default_luau_run_timeout(code.as_deref().unwrap_or(""))
     });
-    let parameters = luau_command_parameters(&args, timeout);
+    let mut parameters = luau_command_parameters(&args, timeout);
+    parameters[presence::OPENS_STUDIO] = json!(true);
     let compact = crate::app::output::compact_text_output();
     if args.out.is_some() && !compact {
         bail!("--out writes the text form of a result and does not combine with --output-mode");

@@ -33,14 +33,14 @@ Use these instead of working them out or testing them; change them only where th
 - A failed step: `{"resume":"TOKEN","steps":[["lc","return 1"]]}` runs the corrected one and those skipped. A long reply: `{"more":"TOKEN"}`.
 - Beside `steps` that prove something add `"keep":"shop: buying takes the price"`. After a later change `{"steps":[["ps"],["do","shop"]]}` runs them again and tells only what changed; `RENIUM/map.md` lists the kept ones.
 - Pictures come inline at a readable size (`--crop PATH` or `images:"full"` for every pixel) and clean up after themselves; name a file only when the user should have it.
-- Skip `status`, `cs`, `lst`, `so`, `ro`, `--version` and `--help`: a command opens the project's place or waits for it, and errors name the choices. `-w 60` waits when another session has Studio. Use the shell only when MCP is unavailable.
+- Skip `status`, `cs`, `lst`, `so`, `ro`, `--version` and `--help`: a command that needs Studio opens the project's place or waits for it, and errors name the choices. `-w 60` waits when another session has Studio. Use the shell only when MCP is unavailable.
 
 ## Scripts
 
-- Names are in the prompt and in `RENIUM/map.md` (in context), with every script's path. `rbx sg TEXT` (`-E` regex, `-i`, `--in NAME`, `--not TEXT`, `-c` counts) prints matching lines under the function they are in; `--fn` prints those functions.
+- Names are in the prompt and in `RENIUM/map.md` (in context), with every script's path. `rbx sg TEXT` (`-E` regex, `-i`, `--in NAME`, `--not TEXT`, `-c` counts) prints matching lines under the function they are in; `--fn` prints those functions. `rbx sg --requires MODULE` prints who requires a module, `rbx sg --unrequired` the modules nobody requires.
 - `rbx sr A B:20-90 DataHandler:GetProfile,Save` reads several scripts, ranges and functions in one call; a script of 120 lines or more alone prints its outline (`--all`: whole). Not `cat`, `grep` or a file read: these print less.
 - `rbx se FILE OLD NEW [OLD NEW ...] [-f FILE OLD NEW ...]` replaces exact text, checks syntax and pushes, all or nothing. New script: its source as `stdin` to `rbx se src/ServerScriptService/Name.server.luau --new`. A file edited another way: `rbx ps FILE`. A clean push means Studio has it: do not read it back.
-- `rbx docs Humanoid.MoveTo` prints Roblox's current documentation; look a name up instead of guessing it.
+- `rbx docs Humanoid.MoveTo` prints Roblox's current documentation; look a name up instead of guessing it. `rbx docs undo a change` names the command for a job.
 
 ## Play
 
@@ -56,7 +56,7 @@ Use these instead of working them out or testing them; change them only where th
 
 - Look: `rbx tr Workspace Lobby --depth 2`, `rbx in Workspace Lobby.Door -F props,attrs`, `rbx ui StarterGui.Shop` (a whole UI with layout, text, colors).
 - Many edits: `rbx ba --batch - --push` with `stdin` `{"ops":[{"op":"upsert","parent":"Workspace.Props","name":"Pad","class":"Part","ref":"p","props":{"Anchored":true}},{"op":"clone","path":"#p","name":"Pad2"},{"op":"set","path":"Workspace.Door","props":{"Anchored":true}},{"op":"remove","path":"Workspace.Old"}]}` (also `rename` with `name`, `move` with `parent`; missing folders are created).
-- One: `rbx bs Workspace Lobby.Pad -p 'Transparency=0.5' --push`, the service itself `rbx bs Lighting -p 'ClockTime=18' --push`, attributes `-S attribute`, tags `-p 'Tags=["A"]'`, every match `rbx bs Workspace Lobby --where 'is:Part Transparency>0.5' -p CanCollide=false --push`. Likewise `ba` adds, `br` removes, `cp` copies, `mv` moves, `rn` renames.
+- One: `rbx bs Workspace Lobby.Pad -p 'Transparency=0.5' --push`, the service itself `rbx bs Lighting -p 'ClockTime=18' --push`, attributes `-S attribute`, tags `-p 'Tags=["A"]'`, every match `rbx bs Workspace Lobby --where 'is:Part Transparency>0.5' -p CanCollide=false --push`. Likewise `ba` adds, `br` removes, `cp` copies, `mv` moves, `rn` renames; `brokenRequires` in the answer names the `require` lines that no longer find their module.
 - Values are JSON by the property's type: `[x,y,z]`, `[r,g,b]` (0-255), `"Neon"`, `[scale,offset]`, `[xScale,xOffset,yScale,yOffset]`, `"GothamBold"`, `{"_type":"CFrame","position":[x,y,z],"orientation":[rx,ry,rz]}` (or `Position` and `Orientation`), `"Workspace.Lobby.Pad"` for a reference. `rbx bg SERVICE PATH` shows any stored form.
 - Computed builds: `rbx l --edit 'LUAU'` runs in Studio as one undo step; `rbx pl -s SERVICE` then brings the result into the files.
 

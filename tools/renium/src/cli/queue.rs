@@ -63,7 +63,7 @@ fn play_kind(play: &StartStopPlayArgs) -> StepKind {
 }
 
 /// What a command leaves behind when nothing on its line says otherwise.
-fn usual_kind(command: &str) -> StepKind {
+pub(super) fn usual_kind(command: &str) -> StepKind {
     use StepKind::{Change, Look, Read, Session};
 
     match command {
