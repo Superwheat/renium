@@ -62,6 +62,7 @@ pub(super) fn edits_over_studio(
     bridge: &BridgeServer,
     (project, studio): (&ProjectSnapshot, &ProjectSnapshot),
     differences: &HashSet<PathBuf>,
+    prepared: &HashMap<PathBuf, PreparedEditorSettingsChange>,
 ) -> Result<Option<FileEdits>> {
     let files = synced_files(context, bridge)?;
     let mut studio_may_hold_more = false;
@@ -98,13 +99,14 @@ pub(super) fn edits_over_studio(
             None => baseline.entries.remove(path),
         };
     }
-    let (mut merged, open, mut changes) = merge_snapshots_with_changes(
-        Some(&baseline),
-        project,
+    let sides = SnapshotSides {
+        baseline: Some(&baseline),
+        editor: project,
         studio,
-        ConflictPreference::Editor,
-        Some(differences),
-    )?;
+        left_to_studio: Some(prepared),
+    };
+    let (mut merged, open, mut changes) =
+        merge_snapshot_sides(&sides, ConflictPreference::Editor.into(), Some(differences))?;
     let unsettled = differences
         .iter()
         .filter(|path| {

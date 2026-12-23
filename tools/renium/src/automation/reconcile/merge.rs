@@ -29,21 +29,29 @@ pub(crate) fn merge_snapshots_with_changes(
         baseline,
         editor,
         studio,
+        left_to_studio: None,
     };
-    let decisions = decisions.into();
+    merge_snapshot_sides(&sides, decisions.into(), known_differences)
+}
+
+pub(crate) fn merge_snapshot_sides(
+    sides: &SnapshotSides<'_>,
+    decisions: ConflictDecisions,
+    known_differences: Option<&HashSet<PathBuf>>,
+) -> Result<(ProjectSnapshot, Vec<Conflict>, MergeChanges)> {
     let mut conflicts = ConflictLog::new(decisions.clone());
-    let (merged, mut changes) = merge_sides(&sides, &mut conflicts, known_differences)?;
+    let (merged, mut changes) = merge_sides(sides, &mut conflicts, known_differences)?;
     let unmatched = conflicts.unmatched_decisions();
     if !unmatched.is_empty() {
         let MetWhileDeciding { found, rounds } =
-            conflicts_met_while_deciding(&sides, &decisions, &conflicts, known_differences)?;
+            conflicts_met_while_deciding(sides, &decisions, &conflicts, known_differences)?;
         let moot = unmatched
             .iter()
             .map(|id| found.get(id).map(|round| (id, &rounds[*round])))
             .collect::<Option<Vec<_>>>();
         conflicts.found_before_decisions(found.keys().cloned().collect());
         let probe = MootProbe {
-            sides: &sides,
+            sides,
             decisions: &decisions,
             known_differences,
         };
@@ -183,6 +191,7 @@ fn merge_sides(
         baseline,
         editor,
         studio,
+        ..
     } = *sides;
     let mut paths = baseline
         .into_iter()
@@ -1441,7 +1450,7 @@ fn try_one_sided_settings_merge(
     sides: &SnapshotSides<'_>,
     sides_known_different: bool,
 ) -> Result<Option<MergedEntry>> {
-    use crate::settings::bytecode::blocks::is_block_store;
+    use crate::settings::bytecode::blocks::{BlockStore, is_block_store};
     let Some(baseline) = sides.baseline else {
         return Ok(None);
     };
@@ -1456,12 +1465,29 @@ fn try_one_sided_settings_merge(
     else {
         return Ok(None);
     };
-    if !is_block_store(base_bytes)
-        || !is_block_store(editor_bytes)
-        || !is_block_store(studio_bytes)
-        || editor_bytes == base_bytes
+    if !is_block_store(base_bytes) || !is_block_store(editor_bytes) || !is_block_store(studio_bytes)
     {
         return Ok(None);
+    }
+    if editor_bytes == base_bytes {
+        let Some(change) = sides.left_to_studio.and_then(|changes| changes.get(path)) else {
+            return Ok(None);
+        };
+        let ids = change
+            .previous
+            .instances
+            .iter()
+            .map(|row| row.settings_id.clone());
+        let store = BlockStore::open(studio_bytes.clone())?;
+        let rows = store.structure()?.instances;
+        let value = store.settle_ids_and_rows(rows, &ids.collect::<Vec<_>>(), &BTreeMap::new())?;
+        return Ok(Some(MergedEntry {
+            value: Some(SnapshotEntry::File(value)),
+            editor_changed: true,
+            studio_changed: false,
+            aligned_studio: None,
+            editor_script_paths: None,
+        }));
     }
     if holds_package_link(base)? || holds_package_link(editor)? || holds_package_link(studio)? {
         return Ok(None);

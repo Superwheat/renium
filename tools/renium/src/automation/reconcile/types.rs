@@ -2140,6 +2140,10 @@ pub(crate) struct SnapshotSides<'a> {
     pub(crate) baseline: Option<&'a ProjectSnapshot>,
     pub(crate) editor: &'a ProjectSnapshot,
     pub(crate) studio: &'a ProjectSnapshot,
+    /// For a merge that brings nothing into the files, the stores' changes:
+    /// a store the files left alone since the last sync is taken as Studio
+    /// holds it, under the ids of the change's `previous`.
+    pub(crate) left_to_studio: Option<&'a HashMap<PathBuf, PreparedEditorSettingsChange>>,
 }
 
 impl PairRecord {

@@ -3253,16 +3253,14 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
     let store = PathBuf::from("instances/ReplicatedStorage.renium");
     let mine = PathBuf::from("src/ReplicatedStorage/Mine.luau");
     let theirs = PathBuf::from("src/ReplicatedStorage/Theirs.luau");
-    let document = |instances: &[(&str, &str)]| {
+    let document = |instances: &[(&str, &str)], ids: &str| {
         let root = settings_instance("root", "ReplicatedStorage", "ReplicatedStorage", None);
         encode_settings_bytecode(&SettingsBytecode {
             version: SETTINGS_BINARY_VERSION,
             instances: std::iter::once(root)
-                .chain(
-                    instances
-                        .iter()
-                        .map(|(name, class)| settings_instance(*name, *name, *class, Some(0))),
-                )
+                .chain(instances.iter().map(|(name, class)| {
+                    settings_instance(format!("{ids}{name}"), *name, *class, Some(0))
+                }))
                 .collect(),
         })
     };
@@ -3316,16 +3314,18 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
             crate::system::files::atomic_write_file(&root.join(path), content)
         };
         if let Some(rows) = case.synced {
-            write(&store, &document(rows)?)?;
+            write(&store, &document(rows, "")?)?;
             remember_pushed(context, bridge, &scopes, &capture_snapshot(root, &scopes)?)?;
         }
         match case.files {
-            Some(rows) => write(&store, &document(rows)?)?,
+            Some(rows) => write(&store, &document(rows, "")?)?,
             None => remove_path(&root.join(&store))?,
         }
         let mut held = capture_snapshot(root, &scopes)?;
-        held.entries
-            .insert(store.clone(), SnapshotEntry::File(document(case.studio)?));
+        held.entries.insert(
+            store.clone(),
+            SnapshotEntry::File(document(case.studio, "live-")?),
+        );
         held.entries
             .insert(theirs.clone(), SnapshotEntry::File(b"return 1".to_vec()));
         replace_capture(held);

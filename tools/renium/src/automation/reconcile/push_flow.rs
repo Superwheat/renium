@@ -2647,6 +2647,7 @@ pub(crate) fn push_project(
             bridge,
             (&project, &studio),
             &differences,
+            &prepared_settings,
         )?
     {
         let push = super::file_edits::EditsPush {
