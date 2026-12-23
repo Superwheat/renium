@@ -777,7 +777,7 @@ return function(load, wanted, ...)
 	local function missing(name, why, lasting)
 		table.insert(unnamed, { name = name, why = why, lasting = lasting })
 	end
-	for index, name in wanted do
+	for index, name in ipairs(wanted) do
 		if values[index] ~= nil then
 			continue
 		end

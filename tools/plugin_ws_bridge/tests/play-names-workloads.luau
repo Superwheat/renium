@@ -391,7 +391,7 @@ assert(whyOf(notes, "Shop").why == nil and whyOf(notes, "MenuController").why ==
 local tenth = join("Player10", -10)
 second.Parent = nil
 notes, me, p2, third = get({ "me", "p2", "p10", me = "Player10" })
-assert(me == tenth and p2 == nil and third == tenth, "a player keeps his number when another one leaves")
+assert(me == tenth and p2 == nil and third == tenth and #notes == 1, "a player keeps his number when another one leaves")
 has(whyOf(notes, "p2").why, "Player1 (p1), Player10 (p10)", "a player who has left")
 equal(select(2, get({ "char", me = "Player10" }))(), tenth.Character, "the character of the chosen me")
 has(whyOf((get({ "me", me = "Player2" })), "me").why, "Player2 has left the game", "a chosen me who has left")
