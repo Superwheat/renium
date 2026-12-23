@@ -21,6 +21,7 @@ use crate::editor::paths::{
 };
 use crate::editor::sync::is_lua_source_class;
 use crate::project::config;
+use crate::project::experience::rbx_for;
 use crate::rbx::decode::rbx_reflection_class_is_a;
 use crate::rbx::encode::settings_root_indices;
 use crate::rbx::model::canonicalize_settings_reference_documents;
@@ -54,8 +55,7 @@ pub(crate) use commands::{
 };
 pub(crate) use pull::{PullLinkRestore, StudioOverrides};
 pub(crate) use shared::{propagate_shared_links_from, shared_link_sources_touched};
-pub(crate) use wally::sync_wally_packages;
-pub(crate) use wally::sync_wally_packages_result;
+pub(crate) use wally::{WallyMissing, sync_wally_packages, sync_wally_packages_result};
 
 const LINK_MANIFEST_VERSION: u32 = 1;
 const LINK_GIT_CACHE_REF: &str = "refs/renium/cache";
@@ -733,7 +733,7 @@ fn ensure_git_source(
     if !dir.join(".git").exists() {
         if offline || read_only {
             bail!(
-                "git source {url} is not cached yet. Run `renium link-apply` online once before using --offline or --check."
+                "git source {url} is not cached yet; run `rbx lk` online once before --offline or --check"
             );
         }
         fs::create_dir_all(cache_root)
@@ -3218,7 +3218,7 @@ fn multiply_rotation(left: [[f64; 3]; 3], right: [[f64; 3]; 3]) -> [[f64; 3]; 3]
     output
 }
 
-fn linked_model_property(class_name: &str) -> Result<Option<&'static str>> {
+pub(crate) fn linked_model_property(class_name: &str) -> Result<Option<&'static str>> {
     let database =
         rbx_reflection_database::get().context("Roblox reflection database is unavailable")?;
     Ok(
@@ -4211,12 +4211,6 @@ impl LinkEnforcement {
             .any(|(_, read_only)| *read_only)
     }
 
-    /// The file `rbx lk` copies to `path` as the read-only copy of a link.
-    pub(crate) fn read_only_source_of(&self, path: &Path) -> Option<&Path> {
-        let (source, read_only) = self.mirror_to_canonical.get(&link_path_key(path))?;
-        read_only.then_some(source)
-    }
-
     pub(crate) fn read_only_package_for_path(
         &self,
         service: &str,
@@ -4354,18 +4348,113 @@ pub(crate) fn link_cache_fingerprint(
     Ok(json!({ "manifest": manifest_hash, "readOnlyInputs": inputs }))
 }
 
-pub(crate) fn build_loaded_project_link_enforcement(
+/// The enforcement of the read-only packages alone, which are all that a store
+/// has to know of: their scripts have no files, and edits of them are refused.
+/// A link to script files whose source is missing stops nothing here.
+pub(crate) fn build_package_enforcement(
+    project_root: &Path,
+    src_root: &Path,
+) -> Result<LinkEnforcement> {
+    enforcement_of(project_root, src_root, None, |link| {
+        link.read_only
+            && match &link.source {
+                LinkSource::Local { path } => is_package_path(Path::new(path)),
+                _ => true,
+            }
+    })
+}
+
+pub(crate) fn build_loaded_package_enforcement(
     loaded: &config::LoadedProject,
     override_packages: bool,
 ) -> Result<LinkEnforcement> {
     if override_packages {
         return Ok(LinkEnforcement::default());
     }
-    build_link_enforcement(
-        &loaded.root,
-        &absolutize_under(&loaded.root, &loaded.project.source_root),
-        None,
-    )
+    build_package_enforcement(&loaded.root, &loaded.project.source_root)
+}
+
+/// Refuses an edit of a script file that the last `rbx lk` wrote as the
+/// read-only copy of a link. The lock names those files, so it holds whether
+/// or not the sources of the links can be read now.
+pub(crate) fn refuse_read_only_copy(loaded: &config::LoadedProject, file: &Path) -> Result<()> {
+    let project_root = loaded.root.as_path();
+    let manifest_path = link_manifest_path(project_root, Path::new("renium-link.json"));
+    if !manifest_path.exists() {
+        return Ok(());
+    }
+    let manifest = read_link_manifest(&manifest_path)?;
+    let lock = read_link_lock(project_root)?;
+    let broken: HashSet<String> = manifest.broken.iter().map(link_target_ref_key).collect();
+    let shown = link_mirror_lock_key(project_root, file);
+    let naming = config::project_script_naming(&loaded.project);
+    let instances = config::project_source_to_staged_relatives(loaded, file)?
+        .into_iter()
+        .map(|staged| {
+            let name = staged.file_name().and_then(OsStr::to_str);
+            match name.and_then(|name| infer_source_script(name, &naming)) {
+                Some((_, Some(stem), _)) => staged.with_file_name(stem),
+                _ => staged,
+            }
+        })
+        .collect::<Vec<_>>();
+    let within = |target: &LinkTargetRef| {
+        let mut path = PathBuf::from(&target.service);
+        path.extend(link_target_segments(target));
+        instances.iter().any(|instance| instance.starts_with(&path))
+    };
+    for link in manifest.links.iter().filter(|link| link.read_only) {
+        let Some(entry) = lock.entries.get(&link.id) else {
+            continue;
+        };
+        let copied = link.targets.iter().any(|target| {
+            let key = link_target_ref_key(target);
+            let written = |entry: &LinkTargetLockEntry| {
+                let mut files = entry.files.keys();
+                files.any(|file| path_key(Path::new(file)) == path_key(Path::new(&shown)))
+            };
+            let package = format!("package:{key}");
+            !broken.contains(&key)
+                && (entry.targets.get(&key).is_some_and(written)
+                    || entry.files.contains_key(&package) && within(target))
+        });
+        if !copied {
+            continue;
+        }
+        let rbx = rbx_for(project_root);
+        let own = format!(
+            "`{rbx} lkb --link {}` makes its copies yours to edit",
+            link.id
+        );
+        let LinkSource::Local { path } = &link.source else {
+            bail!(
+                "{shown} is a read-only copy from {}, and `rbx lk` puts that text back; {own}",
+                link.source.summary()
+            );
+        };
+        let source = resolve_local_link_path(project_root, path);
+        if is_package_path(&source) {
+            bail!(
+                "{shown} is part of a read-only copy of the package {path}, and `rbx lk` puts that text back; edit it where the package is packed from, or {own}"
+            );
+        }
+        let below = file
+            .ancestors()
+            .filter_map(|above| file.strip_prefix(above).ok())
+            .filter(|below| !below.as_os_str().is_empty() && source.join(below).is_file())
+            .last();
+        let source = below.map_or(source.clone(), |below| source.join(below));
+        let source = link_mirror_lock_key(project_root, &source);
+        if !project_root.join(&source).exists() {
+            bail!(
+                "{shown} is a read-only copy of {source}, which is missing; put that file back, or {own}"
+            );
+        }
+        bail!(
+            "{shown} is a read-only copy of {source}, and `rbx lk` puts that text back; edit that file, then `{rbx} lk` updates its copies"
+        );
+    }
+    Ok(())
 }
 
 fn link_path_key(path: &Path) -> String {
@@ -4377,11 +4466,21 @@ pub(crate) fn build_link_enforcement(
     src_root: &Path,
     cache_override: Option<&Path>,
 ) -> Result<LinkEnforcement> {
+    enforcement_of(project_root, src_root, cache_override, |_| true)
+}
+
+fn enforcement_of(
+    project_root: &Path,
+    src_root: &Path,
+    cache_override: Option<&Path>,
+    counts: impl Fn(&LinkEntry) -> bool,
+) -> Result<LinkEnforcement> {
     let manifest_path = link_manifest_path(project_root, Path::new("renium-link.json"));
     if !manifest_path.exists() {
         return Ok(LinkEnforcement::default());
     }
-    let manifest = read_link_manifest(&manifest_path)?;
+    let mut manifest = read_link_manifest(&manifest_path)?;
+    manifest.links.retain(counts);
     if manifest.links.is_empty() {
         return Ok(LinkEnforcement::default());
     }
@@ -4402,7 +4501,7 @@ pub(crate) fn build_link_enforcement(
         }
         if !target.resolved {
             bail!(
-                "Could not enforce active Renium link {} at {}: {}",
+                "Could not enforce active Renium link {0} at {1}: {2}. Put its source back, or `{3} lkb --link {0}` takes the link off",
                 target.link_id,
                 std::iter::once(target.service.as_str())
                     .chain(target.target_segments.iter().map(String::as_str))
@@ -4411,7 +4510,8 @@ pub(crate) fn build_link_enforcement(
                 target
                     .unresolved_reason
                     .as_deref()
-                    .unwrap_or("target resolution failed")
+                    .unwrap_or("target resolution failed"),
+                rbx_for(project_root)
             );
         }
         if target.read_only

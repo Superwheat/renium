@@ -25,23 +25,18 @@ fn stored_reference(fx: &Fixture, service: &str, holder: &str) -> Value {
 }
 
 #[test]
-fn a_partial_place_build_refuses_a_reference_into_a_service_it_leaves_out() {
+fn a_partial_place_build_names_a_reference_into_a_service_it_leaves_out() {
     let fx = outside_reference_fixture("partial-build");
     set_reference(&fx, "Workspace", "Target", &UTIL.join("."));
     // Workspace.Clash has Util's id and is the only instance with it in a
     // build of Workspace alone.
+    let place = fx.path("partial.rbxl");
+    let build = ["bep", "-r", &fx.path(""), "-s", "Workspace", "-o", &place];
     assert_eq!(
-        fx.text(&[
-            "bep",
-            "-r",
-            &fx.path(""),
-            "-s",
-            "Workspace",
-            "-o",
-            &fx.path("partial.rbxl"),
-        ])
-        .err(),
-        "Workspace.Target (ObjectValue) property Value refers to ServerScriptService.Tools.Util, which is not among the exported instances"
+        fx.text(&build).ok()["warning"],
+        json!(
+            "Left empty, as the file does not hold what they refer to: Workspace.Target.Value (to ServerScriptService.Tools.Util)"
+        )
     );
 }
 

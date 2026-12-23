@@ -4,7 +4,7 @@
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
-use super::checks;
+use super::{checks, step_subcommand};
 use crate::cli::queue::names_a_command;
 
 pub(super) type Command = (Vec<String>, Option<String>);
@@ -72,6 +72,32 @@ fn command(step: &Value) -> Result<Command, String> {
     Ok((words(args)?, step.get("stdin").and_then(text)))
 }
 
+/// What to send instead of a failed line that was written for a shell. The
+/// words of an edit or of typed keys are text, whatever they look like.
+pub(super) fn shell_line(args: &[String]) -> Option<String> {
+    let joins = |word: &String| matches!(word.as_str(), "&&" | "||" | ";" | "&");
+    let shell = |word: &String| matches!(word.as_str(), "|" | ">" | ">>" | "2>&1") || joins(word);
+    let at = args.iter().position(shell)?;
+    if matches!(step_subcommand(args), Some((_, "se" | "me" | "inp"))) {
+        return None;
+    }
+    let commands = args.split(joins).map(|line| match line {
+        [first, rest @ ..] if first == "rbx" => rest,
+        line => line,
+    });
+    let commands = commands.collect::<Vec<_>>();
+    if commands.len() > 1 && commands.iter().all(|line| names_a_command(line)) {
+        let steps = serde_json::json!({ "steps": commands });
+        return Some(format!(
+            "args is one command, not a shell line. Send {steps}"
+        ));
+    }
+    let extra = args[at..].join(" ");
+    Some(format!(
+        "args is one command, not a shell line. Leave out `{extra}`; --limit N shortens a list"
+    ))
+}
+
 pub(super) fn commands(
     args: Option<&Value>,
     steps: Option<&Value>,
@@ -133,6 +159,22 @@ fn clear_input_is_taken_and_unclear_input_answered_with_its_form() {
             Ok(expected),
             "{given}"
         );
+    }
+    for (line, told) in [
+        ("sg Cash | head -5", "Leave out `| head -5`; --limit N"),
+        ("sr A:1-2 2>&1", "Leave out `2>&1`"),
+        (
+            "sr A:1-2 && rbx sg A -c ; co",
+            r#"Send {"steps":[["sr","A:1-2"],["sg","A","-c"],["co"]]}"#,
+        ),
+        ("sr A && echo done", "Leave out `&& echo done`"),
+        ("se A && and", ""),
+        ("bs A -p B=1", ""),
+    ] {
+        let line = line.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        let answer = shell_line(&line).unwrap_or_default();
+        assert_eq!(answer.is_empty(), told.is_empty(), "{line:?}: {answer}");
+        assert!(answer.contains(told), "{line:?}: {answer}");
     }
     for (given, wrong) in [
         (

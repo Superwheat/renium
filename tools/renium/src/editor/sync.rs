@@ -16,7 +16,9 @@ use crate::app::output::{
 };
 use crate::app::timing::{current_millis, elapsed_ms, log_timing};
 use crate::automation::{op, presence::OPENS_STUDIO};
-use crate::bytecode::{SettingsFileLock, acquire_settings_file_locks, place_editor_target};
+use crate::bytecode::{
+    SettingsFileLock, acquire_settings_file_locks, parse_path_and_ordinals, place_editor_target,
+};
 use crate::cli::{
     ApplyEditorDeleteArgs, ApplyEditorPropertyArgs, EditorMutationArgs, PushEditorChangesArgs,
 };
@@ -56,7 +58,7 @@ use crate::project::layout::{apply_configured_project_layout, configured_project
 use crate::project::package_links::LinkEnforcement;
 use crate::project::package_links::{
     apply_link_enforcement_to_changed_paths, build_link_enforcement,
-    build_loaded_project_link_enforcement,
+    build_loaded_package_enforcement,
 };
 use crate::rbx::decode::rbx_reflection_class_is_a;
 use crate::rbx::encode::rbx_model_property_descriptor;
@@ -2559,10 +2561,12 @@ fn collect_project_editor_changes_with_documents(
         .map(|root| config::try_load_project(None, Some(root)))
         .transpose()?
         .flatten();
-    let link_enforcement = build_loaded_project_link_enforcement(
-        authored.as_ref().unwrap_or(&loaded),
-        args.override_packages,
-    )?;
+    let linked = authored.as_ref().unwrap_or(&loaded);
+    let link_enforcement = if args.override_packages {
+        LinkEnforcement::default()
+    } else {
+        build_link_enforcement(&linked.root, &linked.project.source_root, None)?
+    };
     log_editor_collection_timing("link enforcement", phase_started);
     let mut changed_paths = expand_editor_changed_paths(args)?;
     let full_selection = changed_paths.is_empty();
@@ -5555,14 +5559,10 @@ fn editor_mutation_parameters(target: &EditorMutationArgs) -> Result<Map<String,
         "className".to_string(),
         Value::String(target.class_name.clone()),
     );
-    parameters.insert(
-        "pathSegments".to_string(),
-        serde_json::from_str(&target.path_segments_json).context("Invalid --path-segments-json")?,
-    );
-    parameters.insert(
-        "pathOrdinals".to_string(),
-        serde_json::from_str(&target.path_ordinals_json).context("Invalid --path-ordinals-json")?,
-    );
+    let (segments, ordinals) =
+        parse_path_and_ordinals(&target.path_segments_json, &target.path_ordinals_json)?;
+    parameters.insert("pathSegments".to_string(), json!(segments));
+    parameters.insert("pathOrdinals".to_string(), json!(ordinals));
     parameters.insert(
         "overridePackages".to_string(),
         Value::Bool(target.override_packages),
@@ -5626,10 +5626,8 @@ fn parse_direct_editor_target(target: &EditorMutationArgs) -> Result<DirectEdito
     if service.is_empty() {
         bail!("--service is required");
     }
-    let mut path_segments: Vec<String> = serde_json::from_str(&target.path_segments_json)
-        .context("Failed to parse --path-segments-json")?;
-    let mut path_ordinals: Vec<usize> = serde_json::from_str(&target.path_ordinals_json)
-        .context("Failed to parse --path-ordinals-json")?;
+    let (mut path_segments, mut path_ordinals) =
+        parse_path_and_ordinals(&target.path_segments_json, &target.path_ordinals_json)?;
     if path_segments.first().map(String::as_str) != Some(service.as_str()) {
         path_segments.insert(0, service.clone());
         if !path_ordinals.is_empty() {
@@ -5670,7 +5668,7 @@ fn reject_direct_read_only_package_change(
     let Some(loaded) = config::try_load_project(None, Some(project_root))? else {
         return Ok(());
     };
-    build_loaded_project_link_enforcement(&loaded, false)?.reject_read_only_package_path(
+    build_loaded_package_enforcement(&loaded, false)?.reject_read_only_package_path(
         service,
         path_segments,
         path_ordinals,

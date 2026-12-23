@@ -9,7 +9,7 @@ use serde_json::json;
 
 use super::edit::{luau_string_list, store_index_at_segments};
 use super::query::document_root_service_name;
-use super::target::{Target, last_on_the_way};
+use super::target::{Shared, Target, last_on_the_way};
 use super::{FolderSpellings, SourcePathsBefore};
 use crate::editor::paths::{
     build_editor_instance_paths_for_indices, build_editor_source_paths_by_index,
@@ -68,12 +68,12 @@ return out";
 /// names, need and it lacks, as far as something else than the edit makes
 /// them: the containers Studio makes in every place, and what the open place
 /// has there, whole. Nothing the store or a script file holds changes. What
-/// Studio cannot give whole is refused.
+/// Studio cannot give whole is refused. Tells whether it added any.
 pub(crate) fn add_missing_parents(
     settings_file: &Path,
     parents: &[&str],
     pushes: bool,
-) -> Result<()> {
+) -> Result<bool> {
     let document = if settings_file.exists() {
         SettingsBytecode::read_structure_file(settings_file)?
     } else {
@@ -87,7 +87,7 @@ pub(crate) fn add_missing_parents(
         .into_iter()
         .collect::<Vec<_>>();
     let Some(service) = missing.first().map(|path| path[0].as_str()) else {
-        return Ok(());
+        return Ok(false);
     };
     let mut containers = Vec::with_capacity(missing.len());
     for path in &missing {
@@ -111,11 +111,10 @@ pub(crate) fn add_missing_parents(
     let models =
         models_in_studio(settings_file, &missing, &containers, pushes).with_context(unread)?;
     if containers.iter().all(Option::is_none) && models.iter().all(Option::is_none) {
-        return Ok(());
+        return Ok(false);
     }
 
-    super::ensure_service_store_exists(settings_file, service)?;
-    let _lock = super::acquire_settings_file_lock(settings_file)?;
+    let _lock = super::lock_or_create_service_store(settings_file, service)?;
     // What the script files alone name comes from Studio whole here.
     let read = crate::settings::bytecode::property_edit::read_for_structural_edit(settings_file)?;
     let (mut document, mut stored) = super::with_script_contexts(read)?;
@@ -192,7 +191,7 @@ pub(crate) fn add_missing_parents(
             brought.join(" and ")
         );
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The names from the service down to the first instance on the way to `raw`
@@ -200,7 +199,7 @@ pub(crate) fn add_missing_parents(
 /// is no plain path.
 fn first_missing(document: &SettingsBytecode, raw: &str) -> Option<Vec<String>> {
     let raw = raw.trim();
-    let named = Target::id(raw).matches(document).ok()?;
+    let named = Target::id(raw).matches(document, Shared::Refused).ok()?;
     if !named.is_empty() || !raw.starts_with('[') && raw.contains([':', '[']) {
         return None;
     }

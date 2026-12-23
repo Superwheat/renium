@@ -29,7 +29,7 @@ use crate::editor::types::{
     EditorChangeSet, EditorInstanceChange, EditorInstanceDescriptor, EditorInstancePath,
     EditorPropertyFilter,
 };
-use crate::project::structural::move_instance_between_service_stores;
+use crate::project::structural::move_instances_between_service_stores;
 use crate::project::version_control::merge_settings_documents;
 use crate::rbx::decode::rbx_variant_to_persisted_settings_json;
 use crate::rbx::encode::{
@@ -564,12 +564,10 @@ fn check_cross_service_move(separate_stores: bool) {
     .write_file(&target_file)
     .unwrap();
 
-    move_instance_between_service_stores(
-        &source_file,
-        "StarterGui",
-        "widget",
-        &target_file,
-        "ReplicatedStorage",
+    move_instances_between_service_stores(
+        (&source_file, "StarterGui"),
+        &["widget".to_string()],
+        (&target_file, "ReplicatedStorage"),
         "public",
     )
     .unwrap();
@@ -746,6 +744,7 @@ fn ordinary_remove_rejects_package_bearing_instances_and_links() {
     .unwrap();
 
     let error = bytecode_set_property(BytecodeSetPropertyArgs {
+        more_targets: Vec::new(),
         slow_import: false,
         where_query: None,
         input: BytecodeFileArgs::settings_file(settings_path.clone()),

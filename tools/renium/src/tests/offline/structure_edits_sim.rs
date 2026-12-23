@@ -938,9 +938,7 @@ fn structure_edits_of_stores_in_blocks_match_whole_documents() {
 
 /// A rename that changes only the letter case of a folder moves the script
 /// files in it to the new spelling and names each file it moved as changed.
-/// On a file system that ignores case the folder takes the new spelling, with
-/// the files a file browser keeps in it; on one that keeps case apart the
-/// files go to a folder of their own and the old one stays.
+/// The folder takes the new spelling with the files a file browser keeps in it.
 #[test]
 fn a_rename_in_another_case_moves_the_files_of_a_folder() {
     let document = settings_document(vec![
@@ -977,14 +975,8 @@ fn a_rename_in_another_case_moves_the_files_of_a_folder() {
         );
     }
     let mut moved = BTreeSet::from(["A.luau".to_string(), "B.luau".to_string()]);
-    if fixture.root.join("SRC").is_dir() {
-        assert_eq!(names_in(&workspace), BTreeSet::from(["model".to_string()]));
-        moved.extend(browsed);
-    } else {
-        let both = BTreeSet::from(["Model".to_string(), "model".to_string()]);
-        assert_eq!(names_in(&workspace), both);
-        assert_eq!(names_in(&workspace.join("Model")), BTreeSet::from(browsed));
-    }
+    moved.extend(browsed);
+    assert_eq!(names_in(&workspace), BTreeSet::from(["model".to_string()]));
     assert_eq!(names_in(&workspace.join("model")), moved);
 }
 
@@ -1000,19 +992,12 @@ fn a_folder_renamed_in_another_case_and_back_takes_each_spelling() {
     fs::write(workspace.join("Model/README.md"), "kept\n").unwrap();
     let rename = |name| ["rn", "Workspace", "-i", "folder", name, "-r", "<root>"];
     edited(&fixture, &rename("model"));
-    let folds = fixture.root.join("SRC").is_dir();
-    if folds {
-        assert_eq!(names_in(&workspace), BTreeSet::from(["model".to_string()]));
-        let held = BTreeSet::from(["A.luau".to_string(), "README.md".to_string()]);
-        assert_eq!(names_in(&workspace.join("model")), held);
-    }
-    fs::remove_file(workspace.join("Model/README.md")).unwrap();
+    assert_eq!(names_in(&workspace), BTreeSet::from(["model".to_string()]));
+    let held = BTreeSet::from(["A.luau".to_string(), "README.md".to_string()]);
+    assert_eq!(names_in(&workspace.join("model")), held);
+    fs::remove_file(workspace.join("model/README.md")).unwrap();
     edited(&fixture, &rename("Model"));
-    let names = names_in(&workspace);
-    assert!(
-        names.contains("Model") && !(folds && names.contains("model")),
-        "{names:?}"
-    );
+    assert_eq!(names_in(&workspace), BTreeSet::from(["Model".to_string()]));
     let held = BTreeSet::from(["A.luau".to_string()]);
     assert_eq!(names_in(&workspace.join("Model")), held);
     assert_eq!(

@@ -417,8 +417,16 @@ fn add_batch_rejects_bad_items_without_writing_any_store() {
             .contains("unknown field `bogus`")
     );
     assert!(
-        err(r#"[{"parent":"Workspace","name":"A","class":"Part","props":{"Nope":1}}]"#)
-            .ends_with("Property Nope does not exist on Part; use -a for an attribute")
+        err(r#"[{"parent":"Workspace","name":"A","class":"Part","props":{"Nope":1}}]"#).ends_with(
+            "Property \"Nope\" does not exist on Part, nearest: Name; an attribute is written @Nope"
+        )
+    );
+    assert!(
+        err(r#"[{"parent":"Workspace","name":"A","class":"textlabel"}]"#).contains("TextLabel")
+    );
+    assert!(
+        err(r#"[{"parent":"Workspace","name":"A","class":"Model","props":{"Scale":2}}]"#)
+            .contains(":ScaleTo(2)")
     );
     assert!(
         err(r#"[{"parent":"Workspace","name":"A","class":"PackageLink"}]"#)
@@ -458,13 +466,227 @@ fn add_batch_rejects_bad_items_without_writing_any_store() {
             {"op":"set","path":"Workspace.Lobby.Door","props":{"Transparency":1}}
         ]"##),
         "Batch op 0 (add #a): Workspace.Nope is not in Workspace. `rbx pl -s Workspace` pulls what only Studio has\n\
-         Batch op 3 (set) and 1 more: Property \"Nope\" does not exist on Part; use --scope property only for an unlisted Roblox property\n\
+         Batch op 3 (set) and 1 more: Property \"Nope\" does not exist on Part, nearest: Name; an attribute is written @Nope\n\
          Batch op 3 (set): Position needs a Vector3, got \"up\"; for example `-p 'Position=[1,2,3]'`\n\
          Batch op 4: unknown op \"paint\"; use add, upsert, set, clone, rename, move or remove\n\
          Batch op 6 (set): Workspace.Lobby.Border[3]: only 2 are named Border, Workspace.Lobby.Border[1], Workspace.Lobby.Border[2]\n\
          Batch op 8 (set): path Workspace.Lobby.Door was removed by an earlier op; the paths of a batch mean the place before it"
     );
     assert_eq!(fs::read(fx.store("Workspace")).unwrap(), before);
+}
+
+/// The bytes of every file a command may change.
+fn project_files(fx: &Fixture) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    ["src", "instances"]
+        .iter()
+        .flat_map(|folder| walkdir::WalkDir::new(fx.root.join(folder)))
+        .map(|entry| entry.unwrap().into_path())
+        .filter(|path| path.is_file())
+        .map(|path| (path.clone(), fs::read(path).unwrap()))
+        .collect()
+}
+
+fn undo(fx: &Fixture, args: &[&str]) -> Outcome {
+    fx.json(&[&["rev", "--project-root", &fx.path("")], args].concat())
+}
+
+fn newest_entry(fx: &Fixture) -> String {
+    let listed = undo(fx, &["--list", "--limit", "1"]).ok();
+    listed["entries"][0]["id"].as_str().unwrap().to_string()
+}
+
+fn edit_script(fx: &Fixture, script: &str, from: &str, to: &str) {
+    let _running = crate::app::context::run_as("se");
+    let project = fx.path("renium.project.jsonc");
+    let args = [script, "--project", &project, from, to];
+    let pushed = |_: &Path, _: &crate::automation::script_edit::PushTarget| Ok(json!({"ok": true}));
+    let edited = run_script_edit(&fx.root, CaptureMode::Text, &args, "", &pushed);
+    assert_eq!(edited.error, None);
+}
+
+fn set_property(fx: &Fixture, service: &str, instance: &str, value: &str) {
+    let store = fx.store_arg(service);
+    fx.text(&["bs", "-f", &store, instance, "-p", value]).ok();
+}
+
+#[test]
+fn every_command_goes_back_whole_and_alone() {
+    let fx = Fixture::new("undo");
+    let root = fx.path("");
+    let batch = |fx: &Fixture, ops: &str| {
+        let _running = crate::app::context::run_as("ba");
+        run_batch(fx, ops).unwrap();
+    };
+    let commands: [&dyn Fn(); 8] = [
+        &|| set_property(&fx, "Workspace", "Lobby.Door", "Transparency=0.9"),
+        &|| edit_script(&fx, "Helper", "local a = 1", "local a = 2"),
+        &|| {
+            batch(
+                &fx,
+                r#"[
+                    {"op":"set","path":"Workspace.Lobby.Door","props":{"Anchored":false}},
+                    {"parent":"ReplicatedStorage.Shared","name":"Added","class":"ModuleScript","source":"return 1"},
+                    {"op":"remove","path":"Workspace.Spawner"}
+                ]"#,
+            );
+        },
+        &|| {
+            drop(
+                fx.text(&["rn", "Workspace.Lobby", "lobby", "-r", &root])
+                    .ok(),
+            )
+        },
+        &|| {
+            drop(
+                fx.text(&["rn", "Workspace.lobby", "Hall", "-r", &root])
+                    .ok(),
+            )
+        },
+        &|| {
+            let shared = "ReplicatedStorage.Shared";
+            fx.text(&["mv", "Workspace.Hall.Helper", shared, "-r", &root])
+                .ok();
+        },
+        &|| {
+            let args = ["cp", "ReplicatedStorage.Shared", "-n", "Copy", "-r", &root];
+            fx.text(&args).ok();
+        },
+        &|| {
+            drop(
+                fx.text(&["br", "-f", &fx.store_arg("ReplicatedStorage"), "Shared"])
+                    .ok(),
+            )
+        },
+    ];
+    let mut states = Vec::new();
+    let mut first = String::new();
+    for command in commands {
+        states.push(project_files(&fx));
+        command();
+        assert_ne!(states.last(), Some(&project_files(&fx)));
+        if first.is_empty() {
+            first = newest_entry(&fx);
+        }
+    }
+    let (start, end) = (states[0].clone(), project_files(&fx));
+    for state in states.iter().rev() {
+        undo(&fx, &["--sync", "latest"]).ok();
+        assert!(*state == project_files(&fx));
+    }
+    assert!(undo(&fx, &["--sync", "latest"]).err().contains("nothing"));
+    // What an undo took back it gives again, and the commands then count again.
+    for _ in &states {
+        let listed = undo(&fx, &["--list", "--limit", "100"]).ok();
+        let undos = listed["entries"].as_array().unwrap().iter();
+        let undone = undos.filter(|row| row["undid"].is_array() && row["undone"].is_null());
+        let undone = undone.filter(|row| {
+            let id = &row["undid"][0];
+            (listed["entries"].as_array().unwrap().iter())
+                .any(|command| command["id"] == *id && command["command"] != "rev")
+        });
+        let id = undone
+            .map(|row| row["id"].as_str().unwrap())
+            .next()
+            .unwrap();
+        undo(&fx, &["--sync", id]).ok();
+    }
+    assert!(end == project_files(&fx));
+    assert_eq!(undo(&fx, &["--preview", &first]).ok()["ok"], true);
+    assert_eq!(undo(&fx, &["--through", &first]).ok()["applied"], true);
+    assert!(start == project_files(&fx));
+}
+
+#[test]
+fn an_older_command_goes_back_from_under_later_edits_or_not_at_all() {
+    let fx = Fixture::new("undo-older");
+    let root = fx.path("");
+    let set = |instance: &str, value: &str| set_property(&fx, "Workspace", instance, value);
+    let helper = |fx: &Fixture, folder: &str| {
+        let path = format!("src/Workspace/{folder}/Helper.client.luau");
+        (fx.path(&path), fs::read_to_string(fx.path(&path)).unwrap())
+    };
+    set("Lobby.Door", "Transparency=0.9");
+    let older = newest_entry(&fx);
+    set("Lobby.Door", "Anchored=false");
+    let taken = undo(&fx, &["--sync", &older]).ok();
+    assert_eq!(
+        taken["laterEditsKept"],
+        json!(["instances/Workspace.renium"])
+    );
+    let door = fx.read_store("Workspace").instances[2].properties.clone();
+    assert_eq!(
+        (&door["Transparency"], &door["Anchored"]),
+        (&json!(0.5), &json!(false))
+    );
+    set("Lobby.Door", "Transparency=0.7");
+    let older = newest_entry(&fx);
+    set("Lobby.Door", "Transparency=0.8");
+    let before = project_files(&fx);
+    let refused = undo(&fx, &["--sync", &older]).err();
+    assert!(
+        refused.contains("Workspace/Lobby/Door Transparency"),
+        "{refused}"
+    );
+    assert!(before == project_files(&fx));
+
+    edit_script(&fx, "Helper", "local a = 1", "local a = 2");
+    let older = newest_entry(&fx);
+    fx.text(&["rn", "Workspace.Lobby", "Hall", "-r", &root])
+        .ok();
+    let (path, text) = helper(&fx, "Hall");
+    fs::write(&path, format!("{text}-- mine\r\n")).unwrap();
+    let taken = undo(&fx, &["--sync", &older]).ok();
+    let renamed = json!(["src/Workspace/Hall/Helper.client.luau"]);
+    assert_eq!(taken["laterEditsKept"], renamed);
+    assert_eq!(taken["changedPathCount"], 1);
+    assert_eq!(helper(&fx, "Hall").1, format!("{HELPER_SOURCE}-- mine\r\n"));
+    fx.text(&["rn", "Workspace.Hall.Helper", "Aide", "-r", &root])
+        .ok();
+    let aide = path.replace("Helper", "Aide");
+    let text = fs::read_to_string(&aide).unwrap();
+    fs::write(&aide, format!("{text}-- too\r\n")).unwrap();
+    undo(&fx, &["--sync", "latest"]).ok();
+    assert!(!Path::new(&aide).exists());
+    assert_eq!(helper(&fx, "Hall").1, format!("{text}-- too\r\n"));
+    fs::write(&path, text).unwrap();
+    edit_script(&fx, "Helper", "local a = 1", "local a = 2");
+    fs::write(&path, "local a = 3\r\n").unwrap();
+    let refused = undo(&fx, &["--sync", "latest"]).err();
+    assert!(
+        refused.contains("--path src/Workspace/Hall/Helper.client.luau"),
+        "{refused}"
+    );
+    let back = undo(&fx, &["--path", "Workspace.Hall.Helper"]).ok();
+    assert!(
+        back["note"].as_str().unwrap().contains("later edits"),
+        "{back}"
+    );
+    assert_eq!(helper(&fx, "Hall").1, format!("{HELPER_SOURCE}-- mine\r\n"));
+}
+
+#[test]
+fn a_store_its_service_and_a_removed_script_name_the_command_to_undo() {
+    let fx = Fixture::new("undo-named");
+    let store = fx.store_arg("Workspace");
+    for named in [
+        ["--service", "Workspace"],
+        ["--path", "instances/Workspace.renium"],
+    ] {
+        let before = project_files(&fx);
+        set_property(&fx, "Workspace", "Target", "Name=Aim");
+        set_property(&fx, "ReplicatedStorage", "Link", "Name=Chain");
+        undo(&fx, &named).ok();
+        undo(&fx, &["--sync", "latest"]).ok();
+        assert!(before == project_files(&fx));
+    }
+    let before = project_files(&fx);
+    fx.text(&["br", "-f", &store, "Spawner"]).ok();
+    let removal = newest_entry(&fx);
+    let back = undo(&fx, &["--path", "Spawner"]).ok();
+    assert!(back["note"].as_str().unwrap().contains(&removal), "{back}");
+    assert!(fx.exists("src/Workspace/Spawner.server.luau"));
+    undo(&fx, &["--sync", &removal]).ok();
+    assert!(before == project_files(&fx));
 }
 
 #[test]
@@ -480,7 +702,7 @@ fn batch_sets_clones_renames_moves_and_removes_in_order() {
             {"op":"rename","path":"Workspace.Lobby.Door","name":"FrontDoor"},
             {"op":"move","path":"Workspace.Lobby.Border[2]","parent":"#props"},
             {"op":"remove","path":"Workspace.Lobby.Border[1]"},
-            {"op":"set","path":"#props.Gate","attrs":{"Kind":"gate"}},
+            {"op":"set","path":"#props.Gate","attrs":{"Kind":"7"}},
             {"op":"move","path":"Workspace.Lobby.Helper","parent":"#props"},
             {"op":"clone","path":"ReplicatedStorage.Shared","name":"Config/v1.2","parent":"ServerScriptService"},
             {"op":"set","path":"ServerScriptService.Config/v1.2","attrs":{"Kind":"copy"}}
@@ -549,8 +771,8 @@ fn batch_sets_clones_renames_moves_and_removes_in_order() {
     );
     assert_eq!(gate.properties["Anchored"], json!(false));
     assert_eq!(gate.properties["Tags"], json!(["Door"]));
-    assert_eq!(gate.attributes["Kind"], json!("gate"));
-    assert_eq!(gate.attributes["Owner"], json!("Grace"));
+    let attributes = ["Kind", "Owner"].map(|name| &gate.attributes[name]);
+    assert_eq!(attributes, ["7", "Grace"]);
     assert_eq!(workspace.instances[7].parent_index, Some(6));
     assert_eq!(
         workspace.instances[7].properties["Transparency"],
@@ -618,6 +840,14 @@ fn batch_sets_clones_renames_moves_and_removes_in_order() {
             {"op": "set", "path": "Workspace.Border", "props": ["Transparency"]},
             {"op": "set", "path": "Workspace.Lobby.Border", "props": ["Transparency"]},
         ])
+    );
+    let walls = (8..=10).map(|number| {
+        json!({"parent": "Workspace", "name": format!("Wall{number}"), "class": "Part", "ref": format!("w{number}")})
+    });
+    let walls = run_batch(&fx, &Value::from_iter(walls).to_string()).unwrap();
+    assert_eq!(
+        walls["ops"],
+        json!([{"op": "add", "path": "Workspace.Wall8-10", "count": 3}])
     );
     let store = fx.store_arg("Workspace");
     let read = ["Lobby.Rail", "Border", "Lobby.Border"]
@@ -712,7 +942,7 @@ fn an_older_property_name_sets_the_property_studio_saves() {
     for (props, refusal) in [
         (
             json!({"Font": "Nope"}),
-            "Font needs an Enum.Font item or a family with its weight, got \"Nope\"; for example `-p Font=GothamBold`",
+            "Font: Roblox has no font family Nope; for example `-p Font=Montserrat,Bold`",
         ),
         (
             json!({"Transparency": 1}),
@@ -1534,12 +1764,46 @@ fn move_command_reparents_within_and_across_services() {
     );
     assert!(!fx.exists("src/Workspace/Spawner.server.luau"));
     assert_eq!(fx.names("StarterGui"), ["StarterGui", "Menu", "Spawner"]);
+    let shared = "ReplicatedStorage.Shared";
+    for (words, now) in [
+        (
+            &["Workspace", "Lobby.Door", "Lobby.Border[2]", "Café ☕"][..],
+            ["Workspace.Café ☕.Door", "Workspace.Café ☕.Border"],
+        ),
+        (
+            &[
+                "Workspace.Café ☕.Door",
+                "Workspace.Café ☕.Border",
+                "-I",
+                shared,
+            ],
+            [
+                "ReplicatedStorage.Shared.Door",
+                "ReplicatedStorage.Shared.Border",
+            ],
+        ),
+        (
+            &[
+                "ReplicatedStorage",
+                "Shared.Door",
+                "Shared.Border",
+                "Workspace.Lobby",
+            ],
+            ["Workspace.Lobby.Door", "Workspace.Lobby.Border[2]"],
+        ),
+    ] {
+        let line = [&["mv"], words, &["-r", &root]].concat();
+        assert_eq!(fx.text(&line).ok()["instances"], json!(now));
+        let before = fs::read(fx.store("Workspace")).unwrap();
+        fx.text(&line).err();
+        assert_eq!(fs::read(fx.store("Workspace")).unwrap(), before);
+    }
     let itself = "Cannot set Parent to the instance itself or one of its descendants";
     let to_service = "--to-service";
     for (args, told) in [
         (
             &["Lobby.Door"][..],
-            "Say where it goes: rbx mv Workspace PATH -I PARENT",
+            "Say where it goes: rbx mv Workspace Lobby.Door -I PARENT",
         ),
         (
             &["Lobby.Dor", "Lobby"],
@@ -1770,7 +2034,6 @@ fn model_import_and_export_commands_use_project_targets() {
         imported,
         json!({
             "changedPaths": [STORE, "<root>/src/Workspace/Café ☕/Kit/Setup.luau"],
-            "format": "rbxm",
             "imported": ["Workspace.Café ☕.Kit"],
             "instances": 4,
             "model": "<root>/kit.rbxm",
@@ -1810,7 +2073,6 @@ fn model_import_and_export_commands_use_project_targets() {
             &root,
         ])
         .ok();
-    assert_eq!(xml["format"], json!("rbxmx"));
     assert_eq!(
         xml["sourceWrites"][0]["path"],
         json!("<root>/src/Workspace/Café ☕/Kit Copy/Setup.luau")
@@ -1999,79 +2261,29 @@ fn pushed_edits_reach_the_same_named_sibling_the_store_names() {
 }
 
 #[test]
-fn interrupted_move_recovery_reparents_before_pushing_the_destination() {
-    let source = store_path(&["ServerStorage", "Item"], &[1, 1]);
-    let target = store_path(&["Workspace", "Spare", "Item"], &[1, 1, 1]);
-    let message = crate::project::commands::move_verification(&source, &target, "editor:1");
-    let requests = message
-        .split("{\"args\":")
-        .skip(1)
-        .map(|s| {
-            serde_json::Deserializer::from_str(s)
-                .into_iter::<Value>()
-                .next()
-                .unwrap()
-                .unwrap()
-        })
-        .collect::<Vec<_>>();
-    let place = mock_place();
-    let check = requests[0][2].as_str().unwrap();
-    assert_eq!(
-        run_in(&place, check),
-        json!({"source":true,"destination":false})
-    );
-    assert_eq!(run_in(&place, requests[1][2].as_str().unwrap()), "moved");
-    assert_eq!(
-        run_in(&place, check),
-        json!({"source":false,"destination":true})
-    );
-    assert_eq!(
-        requests[2],
-        json!(["ps", "-s", "Workspace", "-i", "editor:1"])
-    );
-    assert_eq!(children_in(&place, "Vault"), "");
-}
-
-#[test]
 fn pushed_moves_take_the_same_named_sibling_the_store_names() {
     use crate::bytecode::add_batch::StudioPrep;
-    use crate::project::commands::reparent_luau;
 
     let spare = store_path(&["Workspace", "Spare"], &[1, 1]);
-    let place = mock_place();
-    assert_eq!(
-        run_in(&place, &reparent_luau(&border(2), &spare)),
-        json!("moved")
-    );
-    assert_eq!(
-        children_in(&place, "Workspace.Borders"),
-        "Border:first,Border:third"
-    );
-    assert_eq!(children_in(&place, "Workspace.Spare"), "Border:second");
-    let borders = store_path(&["Workspace", "Borders"], &[1, 1]);
-    assert_eq!(
-        run_in(&place, &reparent_luau(&border(1), &borders)),
-        json!("unchanged")
-    );
-    assert_eq!(
-        run_in(&place, &reparent_luau(&border(3), &spare)),
-        json!("missing")
-    );
-
+    let item = store_path(&["ServerStorage", "Item"], &[1, 1]);
     let place = mock_place();
     let prep = StudioPrep {
-        paths: vec![border(1), border(2), border(3), spare],
+        paths: vec![border(1), border(2), border(3), spare, item],
         renames: vec![(2, "Last".to_string())],
-        moves: vec![(0, 3)],
+        moves: vec![(0, 3), (4, 3)],
         destroys: vec![1],
         ..Default::default()
     };
     let outcome = run_in(&place, &prep.luau());
     assert_eq!(outcome["renamed"].as_f64(), Some(1.0), "{outcome}");
-    assert_eq!(outcome["moved"].as_f64(), Some(1.0), "{outcome}");
+    assert_eq!(outcome["moved"].as_f64(), Some(2.0), "{outcome}");
     assert_eq!(outcome["destroyed"].as_f64(), Some(1.0), "{outcome}");
     assert_eq!(children_in(&place, "Workspace.Borders"), "Last:third");
-    assert_eq!(children_in(&place, "Workspace.Spare"), "Border:first");
+    assert_eq!(
+        children_in(&place, "Workspace.Spare"),
+        "Border:first,Item:stored"
+    );
+    assert_eq!(children_in(&place, "Vault"), "");
 }
 
 fn borders_document() -> SettingsBytecode {
@@ -2882,6 +3094,151 @@ fn clone_command_refuses_roots_cycles_duplicates_and_missing_targets() {
             .err()
             .contains("StarterGui")
     );
+}
+
+/// A project whose ReplicatedStorage.Shared holds Config and Util, which the
+/// script ServerScriptService.Main requires in every way there is.
+fn required_modules(tag: &str) -> Fixture {
+    let fx = Fixture::new(tag);
+    let (service, name) = ("ServerScriptService", "Main");
+    fx.write_store(
+        service,
+        &settings_document(vec![
+            settings_instance("sss", service, service, None),
+            settings_instance("main", name, "Script", Some(0)),
+        ]),
+    );
+    let mut shared = replicated_document();
+    let util = settings_instance("util", "Util", "ModuleScript", Some(1));
+    shared.instances.push(util);
+    fx.write_store("ReplicatedStorage", &shared);
+    fx.write_source("ReplicatedStorage", 2, CONFIG_SOURCE);
+    fx.write_source("ReplicatedStorage", 4, "return {}\n");
+    let requires = "local Shared = game.ReplicatedStorage.Shared\nrequire(Shared.Config)\npcall(require, Shared.Config)\nrequire(Shared[name])\nrequire(Shared.Util)\n";
+    fx.write_source(service, 1, requires);
+    fx
+}
+
+#[test]
+fn an_edit_takes_a_script_by_its_file_or_name_and_tells_what_it_does_to_requires() {
+    let run = |line: &str| {
+        let fx = required_modules("edit-names");
+        let project = fx.path("renium.project.jsonc");
+        let words = line.split(' ').chain(["--project", &project]);
+        let words = words.collect::<Vec<_>>();
+        fx.text(&words)
+    };
+    let left: &[u64] = &[2, 3, 4];
+    for (line, path, broken, ambiguous) in [
+        ("rn Config Other", "ReplicatedStorage.Shared.Other", left, 0),
+        (
+            "rn src/ReplicatedStorage/Shared/Config.luau -n Other.luau",
+            "ReplicatedStorage.Shared.Other",
+            left,
+            0,
+        ),
+        (
+            "rn ReplicatedStorage/Shared/Config.luau Util",
+            "ReplicatedStorage.Shared.Util",
+            left,
+            5,
+        ),
+        (
+            "cp Shared/Config.luau Util",
+            "ReplicatedStorage.Shared.Util",
+            &[],
+            5,
+        ),
+        (
+            "mv Config ServerScriptService",
+            "ServerScriptService.Config",
+            left,
+            0,
+        ),
+        (
+            "mv ReplicatedStorage Config.luau -I Main",
+            "ServerScriptService.Main.Config",
+            left,
+            0,
+        ),
+        (
+            "mv shared.config serverscriptservice",
+            "ServerScriptService.Config",
+            left,
+            0,
+        ),
+        (
+            "mv replicatedstorage Shared/config -I main",
+            "ServerScriptService.Main.Config",
+            left,
+            0,
+        ),
+        ("br Config", "ReplicatedStorage.Shared.Config", left, 0),
+        (
+            "rm src/ReplicatedStorage/Shared",
+            "ReplicatedStorage.Shared",
+            &[2, 3, 4, 5],
+            0,
+        ),
+    ] {
+        let answer = run(line).ok();
+        let lines = |key: &str| {
+            let lines = answer[key].as_array().into_iter().flatten();
+            let number = |line: &Value| line.as_str()?.split(':').nth(1)?.parse::<u64>().ok();
+            lines.filter_map(number).collect::<Vec<_>>()
+        };
+        let placed = crate::automation::requires::placed_path(&answer);
+        let placed = placed.first().map(|names| json!(names.join(".")));
+        let placed = placed.as_ref().unwrap_or(&answer["removed"][0]);
+        assert_eq!(placed, path, "{line}: {answer}");
+        assert_eq!(lines("brokenRequires"), broken, "{line}: {answer}");
+        assert_eq!(
+            lines("ambiguousRequires"),
+            Vec::from_iter((ambiguous > 0).then_some(ambiguous)),
+            "{line}"
+        );
+        let same_name = "ReplicatedStorage.Shared has 2 children named Util now, and a path finds only the first";
+        let told = (ambiguous > 0).then(|| json!([same_name]));
+        assert_eq!(answer.get("sameName"), told.as_ref(), "{line}");
+    }
+    for (line, told) in [
+        (
+            "mv Border -I Cafe",
+            "Border names 2 instances: Workspace.Lobby.Border[1], Workspace.Lobby.Border[2]. Give one",
+        ),
+        (
+            "br Confg",
+            "No service or instance is named Confg; nearest: ReplicatedStorage.Shared.Config",
+        ),
+        (
+            "rn Workspce.Lobby Hall",
+            "No service or instance is named Workspce.Lobby; nearest: Workspace.Lobby, Workspace",
+        ),
+        (
+            "rm Shared/Confg.luau",
+            "No script file is at Shared/Confg.luau; nearest: src/ReplicatedStorage/Shared/Config.luau",
+        ),
+        (
+            "rn Config Config.client.luau",
+            "Config.client.luau is the file name of a LocalScript, and this is a ModuleScript; give the name alone, Config",
+        ),
+        (
+            "cp Config ServerScriptService.Main",
+            "ServerScriptService.Main is a path, and the new name is one name alone",
+        ),
+        (
+            "mv Config",
+            "rbx mv ReplicatedStorage Shared.Config -I PARENT",
+        ),
+        ("mv Config -I ServerStorage.Kits", "ServerStorage"),
+        (
+            "cp Config -I ReplicatedStorage.Kits",
+            "`rbx ba ReplicatedStorage -n Kits -c Folder` makes a folder of that name",
+        ),
+    ] {
+        let error = run(line).err();
+        assert!(error.contains(told), "{line}: {error}");
+    }
 }
 
 const NESTED_LINK_REFUSAL: &str = "Cannot edit read-only link \"shared\" at ReplicatedStorage.Outer.Shared. Use --override-packages to replace it intentionally.";

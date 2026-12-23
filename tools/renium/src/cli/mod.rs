@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::num::{NonZeroU64, NonZeroUsize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use clap::builder::{PathBufValueParser, TypedValueParser};
@@ -102,6 +102,15 @@ pub(crate) fn commands_entering_a_project() -> clap::Command {
             .mut_subcommands(entering)
     }
     entering(command())
+}
+
+/// The command a daemon operation serves, as it is typed.
+pub(crate) fn command_of(operation: &str) -> String {
+    let command = commands();
+    let served = command.find_subcommand(operation);
+    served
+        .map_or(operation, |command| command.get_name())
+        .to_owned()
 }
 
 pub(crate) fn command() -> clap::Command {
@@ -294,7 +303,7 @@ pub(super) struct ComparePlaceArgs {
     #[arg(
         long,
         value_name = "PATH",
-        help = "Compare this instance subtree (repeatable)"
+        help = "Compare this instance subtree: its path, a script's file, or a name only one instance has (repeatable)"
     )]
     pub(super) path: Vec<String>,
     #[arg(long,value_name="FILE",num_args=1..,conflicts_with="full",help="Compare selected relative script paths between two project folders")]
@@ -306,8 +315,8 @@ pub(super) struct ComparePlaceArgs {
     )]
     pub(super) copy: bool,
     #[arg(
-        help = "The before state: a place or model file, a project folder, a Git revision of this project such as HEAD, or `studio` for the open place as it is now",
-        value_name = "PLACE.rbxl|FOLDER|REVISION|studio"
+        help = "The before state: a place or model file, a project folder, the alias of one of the project's places, a Git revision of this project such as HEAD or two as main..feature, or `studio` for the open place as it is now",
+        value_name = "PLACE.rbxl|FOLDER|ALIAS|REVISION|studio"
     )]
     pub(super) input: PathBuf,
     #[arg(
@@ -318,7 +327,7 @@ pub(super) struct ComparePlaceArgs {
     pub(super) other: Option<PathBuf>,
     #[arg(
         long,
-        value_name = "PLACE.rbxl|FOLDER|REVISION|studio",
+        value_name = "PLACE.rbxl|FOLDER|ALIAS|REVISION|studio",
         help = "Compare against another place, folder or revision instead of the project files"
     )]
     pub(super) against: Option<PathBuf>,
@@ -335,7 +344,7 @@ pub(super) struct ComparePlaceArgs {
     #[arg(
         long,
         value_name = "CLASS",
-        help = "Compare only instances of this class"
+        help = "Compare only instances of this class and those derived from it"
     )]
     pub(super) class: Option<String>,
     #[arg(
@@ -347,7 +356,11 @@ pub(super) struct ComparePlaceArgs {
     pub(super) props: Vec<String>,
     #[arg(help = "Maximum differences to return", long, default_value = "50")]
     pub(super) limit: NonZeroUsize,
-    #[arg(help = "Return every difference", short, long)]
+    #[arg(
+        help = "Return every difference, with the text of scripts only one side has",
+        short,
+        long
+    )]
     pub(super) all: bool,
     #[arg(help = "Pretty-print the JSON result", long)]
     pub(super) pretty: bool,
@@ -726,7 +739,7 @@ pub(super) enum Commands {
         alias = "clients",
         alias = "studios",
         alias = "list-clients",
-        about = "List connected Studio instances"
+        about = "List the open Studio windows, and the players of a running Play"
     )]
     ListClients(ListClientsArgs),
     #[command(
@@ -1015,10 +1028,14 @@ pub(super) enum Commands {
     #[command(
         name = "pa",
         alias = "place-add",
-        about = "Add a place to the experience"
+        about = "Add a place to the project; the game already in a single-place project becomes a place beside it"
     )]
     PlaceAdd(PlaceAddArgs),
-    #[command(name = "pn", alias = "place-rename", about = "Set a place alias")]
+    #[command(
+        name = "pn",
+        alias = "place-rename",
+        about = "Set the alias of a place, or the id of one that has none (rbx pn PLACE_ID ALIAS)"
+    )]
     PlaceRename(PlaceRenameArgs),
     #[command(name = "po", alias = "place-reorder", about = "Reorder places")]
     PlaceReorder(PlaceReorderArgs),
@@ -1052,7 +1069,7 @@ pub(crate) fn run_help(args: HelpArgs) -> anyhow::Result<()> {
 #[derive(Clone, clap::Args)]
 pub(super) struct BridgeConnectionArgs {
     #[arg(
-        help = "Seconds to wait for the open place to connect (a Studio that is starting gets 120 anyway, a place that is not open is an error at once). More than 8 also waits for a turn: while Studio is busy with another request, and before `play -s`, `test` and Edit changes until the Play running there has ended",
+        help = "Seconds to wait for the open place to connect (a Studio that is starting gets 120 anyway, a place that is not open is an error at once). More than 8 also waits for a turn: while Studio is busy with another request, for `status` until a Studio that hangs answers, and before `play -s`, `test` and Edit changes until the Play running there has ended",
         short,
         long,
         default_value_t = crate::automation::presence::DEFAULT_WAIT_SECONDS
@@ -1146,8 +1163,12 @@ impl ProjectSourceArgs {
     /// The project in the working directory with the default source folder,
     /// as a command run without `-r`/`-d` sees it.
     pub(crate) fn current() -> Self {
+        Self::at(Path::new("."))
+    }
+
+    pub(crate) fn at(root: &Path) -> Self {
         Self {
-            project_root: PathBuf::from("."),
+            project_root: root.to_path_buf(),
             src_root: PathBuf::from("src"),
         }
     }
@@ -1274,7 +1295,7 @@ pub(super) struct FindArgs {
 #[derive(Default, Parser)]
 pub(super) struct HighLevelTargetArgs {
     #[arg(
-        help = "Service, SERVICE.PATH, the end of a path or a name; the target when the service is given with --service"
+        help = "Service, SERVICE.PATH, a file, the end of a path or a name; the target when the service is given with --service"
     )]
     pub(super) service_or_target: Option<String>,
     #[arg(help = "Service that owns the target", short, long)]
@@ -1931,7 +1952,7 @@ pub(super) struct ScriptGrepArgs {
     )]
     pub(super) requires: Option<String>,
     #[arg(
-        help = "List the modules no script requires, and the scripts that require what a variable holds",
+        help = "Find unused modules, those no script requires, and the scripts that require what a variable holds",
         long,
         conflicts_with_all = ["query", "texts", "requires", "count", "functions", "body", "only_matching", "regex", "word", "offset", "context", "before_context", "after_context"]
     )]
@@ -2511,9 +2532,9 @@ pub(super) struct ImportPathArgs {
     )]
     pub(super) destination: Option<PathBuf>,
     #[arg(
-        help = "Roblox path for a script import (JSON string array)",
+        help = "Roblox path for a script import: Service.Parent.Name, or a JSON array",
         long,
-        value_name = "[\"Service\",\"Parent\",\"Name\"]",
+        value_name = "PATH",
         conflicts_with = "destination"
     )]
     pub(super) path_json: Option<String>,
@@ -2565,7 +2586,11 @@ pub(super) struct CreateInstanceArgs {
     pub(super) project_root: PathBuf,
     #[arg(help = "Script source directory", short = 'd', long)]
     pub(super) src_root: Option<PathBuf>,
-    #[arg(help = "Property as NAME=VALUE (repeatable)", short, long = "property")]
+    #[arg(
+        help = "Property as NAME=VALUE, or attribute as @NAME=VALUE (repeatable)",
+        short,
+        long = "property"
+    )]
     pub(super) properties: Vec<String>,
     #[arg(
         help = "Attribute as NAME=VALUE (repeatable)",
@@ -2579,7 +2604,9 @@ pub(super) struct CreateInstanceArgs {
 
 #[derive(Args)]
 pub(super) struct ProjectInstanceArgs {
-    #[arg(help = "Service that owns the target, or SERVICE.PATH")]
+    #[arg(
+        help = "Service that owns the target, SERVICE.PATH, a file, or a name or the end of a path only one instance has"
+    )]
     pub(super) service: String,
     #[arg(help = "Target path in the service (Lobby.Door, Borders.Border[4])")]
     pub(super) target: Option<String>,
@@ -2625,18 +2652,32 @@ impl DestinationArgs {
     }
 }
 
+/// The name `rn` and `cp` give, as the last word or with `-n`.
+#[derive(Args)]
+pub(super) struct NewNameArgs {
+    #[arg(
+        help = "New name, the last word (a copy without one keeps its name, or is NAME Copy beside one of that name)",
+        value_name = "NEW"
+    )]
+    pub(super) new_name: Option<String>,
+    #[arg(
+        help = "The new name as an option",
+        short = 'n',
+        long = "name",
+        value_name = "NEW",
+        conflicts_with = "new_name"
+    )]
+    pub(super) name: Option<String>,
+}
+
 #[derive(Parser)]
 pub(super) struct CloneInstanceCommandArgs {
     #[command(flatten)]
     pub(super) target: ProjectInstanceArgs,
     #[command(flatten)]
+    pub(super) name: NewNameArgs,
+    #[command(flatten)]
     pub(super) destination: DestinationArgs,
-    #[arg(
-        help = "Name for the copy (default: the name it has, or NAME Copy beside one of that name)",
-        short = 'n',
-        long
-    )]
-    pub(super) name: Option<String>,
     #[arg(help = "Allow edits inside linked packages", long)]
     pub(super) override_packages: bool,
     #[arg(
@@ -2650,8 +2691,11 @@ pub(super) struct CloneInstanceCommandArgs {
 pub(super) struct MoveInstanceArgs {
     #[command(flatten)]
     pub(super) target: ProjectInstanceArgs,
-    #[arg(help = "New parent path, as with -I")]
-    pub(super) parent: Option<String>,
+    #[arg(
+        help = "More targets, then the new parent, which -I can name instead",
+        value_name = "TARGET"
+    )]
+    pub(super) more: Vec<String>,
     #[command(flatten)]
     pub(super) destination: DestinationArgs,
     #[arg(help = "Script source directory", short = 'd', long)]
@@ -2669,8 +2713,8 @@ pub(super) struct MoveInstanceArgs {
 pub(super) struct RenameInstanceArgs {
     #[command(flatten)]
     pub(super) target: ProjectInstanceArgs,
-    #[arg(help = "New name, the last word")]
-    pub(super) name: Option<String>,
+    #[command(flatten)]
+    pub(super) name: NewNameArgs,
     #[arg(
         help = "Rename every instance under the target that matches this query (written as for `rbx f --where`); needs --replace",
         long = "where",
@@ -3057,7 +3101,7 @@ pub(super) struct GotoArgs {
 
 #[derive(Parser)]
 pub(super) struct ShotArgs {
-    #[arg(long,conflicts_with_all=["client","player"],help="Clone a StarterGui screen for this Edit capture only")]
+    #[arg(long,conflicts_with_all=["client","player"],help="Show a closed StarterGui screen or window, on a clone, for this Edit capture only")]
     pub(super) preview: Option<String>,
     #[arg(
         long,
@@ -3868,7 +3912,7 @@ pub(super) struct EditorMutationArgs {
     )]
     pub(super) class_name: String,
     #[arg(
-        help = "Path as a JSON string array, for a target that only Studio has",
+        help = "Dotted path or JSON array, for a target that only Studio has",
         short,
         long,
         alias = "path",
@@ -3972,15 +4016,22 @@ pub(super) struct EditorRevertArgs {
     )]
     pub(super) src_dir: PathBuf,
     #[arg(
-        help = "Restore this file as it was before the last command that changed it",
-        long
+        help = "Restore this script, by its path or name, as it was before the last command that changed it",
+        long,
+        value_name = "FILE"
     )]
     pub(super) path: Option<PathBuf>,
-    #[arg(help = "Restore this instance", long)]
+    #[arg(
+        help = "Restore this instance as Studio held it before its last push",
+        long
+    )]
     pub(super) settings_id: Option<String>,
-    #[arg(help = "Restore this service's store", long)]
+    #[arg(
+        help = "Undo the newest command that changed this service's instances",
+        long
+    )]
     pub(super) service: Option<String>,
-    #[arg(help = "Undo a history entry (with --path, one file of it): latest or an ID from --list", long, value_name = "ID|latest", conflicts_with_all = ["settings_id", "service"])]
+    #[arg(help = "Undo a history entry with all it changed (with --path, one script of it): latest or an ID from --list", long, value_name = "ID|latest", conflicts_with_all = ["settings_id", "service"])]
     pub(super) sync: Option<String>,
     /// Include every restored path in sync undo output.
     #[arg(
@@ -4011,7 +4062,9 @@ pub(super) struct EditorRevertArgs {
 
 #[derive(Args, Default, Clone)]
 pub(super) struct BytecodeFileArgs {
-    #[arg(help = "Service, SERVICE.PATH or store file")]
+    #[arg(
+        help = "Service, SERVICE.PATH, a file, a name or the end of a path only one instance has, or a store file"
+    )]
     pub(super) service_or_file: Option<String>,
     #[arg(
         help = "Store file instead of a service name",
@@ -4130,13 +4183,18 @@ pub(super) struct BytecodeSetPropertyArgs {
     #[command(flatten)]
     pub(super) selector: BytecodeInstanceSelectorArgs,
     #[arg(
+        help = "More targets to set the same values on in this call",
+        value_name = "TARGET"
+    )]
+    pub(super) more_targets: Vec<String>,
+    #[arg(
         help = "Set the properties on every instance under the target (the whole service without one) that matches this query, written as for `rbx f --where` (Text=Buy is the whole text, Text=*Buy* a part of it)",
         long = "where",
         value_name = "QUERY"
     )]
     pub(super) where_query: Option<String>,
     #[arg(
-        help = "Property or attribute name, or NAME=VALUE to set several in one call (repeatable)",
+        help = "NAME=VALUE (repeatable), or one NAME with a value flag; @NAME is an attribute, NAME.PART one part of a value (Position.Y=9)",
         short,
         long,
         alias = "prop",
@@ -4395,7 +4453,7 @@ pub(super) struct BytecodeAddInstanceArgs {
     #[arg(help = "Settings ID to assign", short = 'i', long, alias = "id")]
     pub(super) settings_id: Option<String>,
     #[arg(
-        help = "Apply JSON ops (add, upsert, set, clone, rename, move, remove) in one write: a file, - for stdin, or inline JSON",
+        help = "Apply many edits at once, given as JSON ops (add, upsert, set, clone, rename, move, remove): a file, - for stdin, or inline JSON",
         short = 'J',
         long,
         value_name = "PATH",
@@ -4418,7 +4476,11 @@ pub(super) struct BytecodeAddInstanceArgs {
     pub(super) batch: Option<PathBuf>,
     #[command(flatten)]
     pub(super) parent: BytecodeParentArgs,
-    #[arg(help = "Property as NAME=VALUE (repeatable)", short, long = "property")]
+    #[arg(
+        help = "Property as NAME=VALUE, or attribute as @NAME=VALUE (repeatable)",
+        short,
+        long = "property"
+    )]
     pub(super) properties: Vec<String>,
     #[arg(
         help = "Push the new instance (with --batch, every touched instance, one push per store) to the open Studio place right away, no review",
@@ -4531,7 +4593,7 @@ pub(super) struct BytecodeExportPlaceArgs {
     #[command(flatten)]
     pub(super) project: ProjectSourceArgs,
     #[arg(
-        help = "Services to include (comma-separated or repeated)",
+        help = "Services to build from the project (comma-separated or repeated); the base keeps its others",
         short,
         long,
         value_delimiter = ','
@@ -4542,7 +4604,7 @@ pub(super) struct BytecodeExportPlaceArgs {
     #[arg(help = "Output format", long, value_name = "rbxl|rbxlx")]
     pub(super) format: Option<String>,
     #[arg(
-        help = "Place file whose unsynced services and root fields are kept",
+        help = "Place file whose unsynced services and root fields are kept (default: the one `rbx pi` imported)",
         long,
         value_name = "PATH"
     )]
@@ -4749,9 +4811,9 @@ pub(super) struct LinkBreakArgs {
     #[arg(help = "Break a single target: the owning service", long)]
     pub(super) service: Option<String>,
     #[arg(
-        help = "Break a single target: JSON array of path segments (includes the service root)",
+        help = "Break a single target: its path, Service.Folder.Name or a JSON array",
         long = "path",
-        value_name = "JSON"
+        value_name = "PATH"
     )]
     pub(super) path_segments_json: Option<String>,
     #[arg(
@@ -4805,15 +4867,8 @@ pub(super) struct LinkStatusArgs {
 
 #[derive(Parser)]
 pub(super) struct LinkAddArgs {
-    #[arg(
-        help = "Project root directory",
-        short = 'r',
-        long,
-        alias = "root",
-        value_name = "PATH",
-        default_value = "."
-    )]
-    pub(super) project_root: PathBuf,
+    #[command(flatten)]
+    pub(super) project: ProjectSourceArgs,
     #[arg(
         help = "Link manifest path",
         long,
@@ -4862,9 +4917,9 @@ pub(super) struct LinkTargetArgs {
     #[arg(help = "Target service", long)]
     pub(super) service: String,
     #[arg(
-        help = "Target path as a JSON array of segments (includes the service root)",
+        help = "Target path: Service.Folder.Name (Name[2] for the second of that name), or a JSON array where a name holds a dot",
         long = "path",
-        value_name = "JSON"
+        value_name = "PATH"
     )]
     pub(super) path_segments_json: String,
     #[arg(
@@ -4884,15 +4939,8 @@ pub(super) struct LinkTargetArgs {
 
 #[derive(Parser)]
 pub(super) struct LinkMoveTargetArgs {
-    #[arg(
-        help = "Project root directory",
-        short = 'r',
-        long,
-        alias = "root",
-        value_name = "PATH",
-        default_value = "."
-    )]
-    pub(super) project_root: PathBuf,
+    #[command(flatten)]
+    pub(super) project: ProjectSourceArgs,
     #[arg(
         help = "Link manifest path",
         long,
@@ -4903,9 +4951,9 @@ pub(super) struct LinkMoveTargetArgs {
     #[arg(help = "Current service", long, value_name = "SERVICE")]
     pub(super) old_service: String,
     #[arg(
-        help = "Current target path (JSON string array)",
+        help = "Current target path: Service.Folder.Name or a JSON array",
         long = "old-path",
-        value_name = "JSON"
+        value_name = "PATH"
     )]
     pub(super) old_path_segments_json: String,
     #[arg(
@@ -4918,9 +4966,9 @@ pub(super) struct LinkMoveTargetArgs {
     #[arg(help = "New service", long, value_name = "SERVICE")]
     pub(super) new_service: String,
     #[arg(
-        help = "New target path (JSON string array)",
+        help = "New target path: Service.Folder.Name or a JSON array",
         long = "new-path",
-        value_name = "JSON"
+        value_name = "PATH"
     )]
     pub(super) new_path_segments_json: String,
     #[arg(

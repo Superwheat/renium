@@ -333,6 +333,13 @@ pub(crate) fn align_new_instance_ids(
         .iter()
         .map(|instance| instance.settings_id.as_str())
         .collect::<HashSet<_>>();
+    let holds_new = |document: &SettingsBytecode| {
+        let mut ids = document.instances.iter().map(|row| &row.settings_id);
+        ids.any(|id| !baseline_ids.contains(id.as_str()))
+    };
+    if !holds_new(editor) || !holds_new(studio) {
+        return Ok(());
+    }
     let mut interner = PathInterner::new();
     let editor_keys = structural_path_ids(editor, &mut interner);
     let studio_keys = structural_path_ids(studio, &mut interner);

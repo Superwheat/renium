@@ -10,7 +10,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{StudioReopenTarget, commands, op};
-use crate::daemon::{daemon_control_request, daemon_project_root};
+use crate::daemon::{
+    daemon_control_request, daemon_project_root, try_scoped_daemon_control_request,
+};
 use crate::studio::diagnosis;
 use crate::studio::target::{place_filter, selects};
 
@@ -21,6 +23,8 @@ pub(crate) const STUDIO_CONNECT_WAIT: Duration = Duration::from_secs(120);
 const TURN_POLL: Duration = Duration::from_millis(500);
 /// The time between two looks at the running Studios.
 pub(crate) const LOOK_EVERY: Duration = Duration::from_millis(400);
+/// The time between the two looks that find a place closed.
+const SECOND_LOOK: Duration = Duration::from_millis(50);
 /// How long a command waits before it says what for.
 const SILENT_WAIT: Duration = Duration::from_secs(3);
 /// The parameter of a request that is all its command came for. A pull, a
@@ -159,6 +163,33 @@ pub(crate) fn known_place(project: Option<&Path>) -> Value {
     }
 }
 
+/// Whether a request opens the project's one known place where no Studio has
+/// it open, `place` being what `known_place` answered.
+pub(crate) fn opens_place(operation: u16, parameters: &Value, opens: bool, place: &Value) -> bool {
+    starts_from_edit(operation, parameters, opens)
+        && !place["target"].is_null()
+        && place["alreadyOpen"] != true
+}
+
+/// The diagnosis of a place that no Studio has open, found by two looks in a
+/// row that start no daemon; none where a Studio may have it or may still turn
+/// out to.
+pub(crate) fn closed(project: Option<&Path>, place: &Value) -> Result<Option<Value>> {
+    let mut found = Value::Null;
+    for look in 0..2 {
+        if look > 0 {
+            thread::sleep(SECOND_LOOK);
+        }
+        let (presence, seen) = find_studio(project, place)?;
+        let none_runs = (seen["studioProcesses"].as_array()).is_none_or(Vec::is_empty);
+        if !matches!(presence, Presence::Absent) || place["target"].is_null() && !none_runs {
+            return Ok(None);
+        }
+        found = seen;
+    }
+    Ok(Some(found))
+}
+
 /// How long no Studio must have the project's place before that holds. Where
 /// the project names no place, a Studio that only just connected may still
 /// turn out to be its own.
@@ -172,10 +203,10 @@ pub(crate) fn sure_after(place: &Value) -> Duration {
 /// How the running Studios stand to the project's place, `place` being what
 /// `known_place` answered, with the diagnosis that says so.
 pub(crate) fn find_studio(project: Option<&Path>, place: &Value) -> Result<(Presence, Value)> {
-    let root = daemon_project_root(project);
-    let clients = daemon_control_request(op::STUDIOS, root, json!({}), false)?["clients"]
-        .as_array()
-        .cloned()
+    let root = daemon_project_root(project).unwrap_or(Path::new("."));
+    let studios = try_scoped_daemon_control_request(op::STUDIOS, root, json!({}))?;
+    let clients = studios
+        .and_then(|studios| studios["clients"].as_array().cloned())
         .unwrap_or_default();
     let target = StudioReopenTarget::deserialize(&place["target"]).ok();
     let found = diagnosis::diagnose(&clients, target.as_ref());
@@ -190,8 +221,8 @@ pub(crate) fn find_studio(project: Option<&Path>, place: &Value) -> Result<(Pres
 }
 
 /// Opens the project's one known place in the background, as `ro` does, and
-/// waits until it is connected. `false` when the request has no use for a
-/// fresh Studio or the project names no place.
+/// waits until it is connected. `false` for a request that does not open it
+/// (`opens_place`).
 pub(crate) fn open_known_place(
     operation: u16,
     parameters: &Value,
@@ -200,10 +231,7 @@ pub(crate) fn open_known_place(
     check: &Value,
     wait_seconds: f64,
 ) -> Result<bool> {
-    if !starts_from_edit(operation, parameters, opens)
-        || check["target"].is_null()
-        || check["alreadyOpen"] == true
-    {
+    if !opens_place(operation, parameters, opens, check) {
         return Ok(false);
     }
     let mut opened = daemon_control_request(

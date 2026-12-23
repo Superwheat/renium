@@ -777,17 +777,32 @@ pub(super) fn prepare_hybrid_bulk_delta(
 /// and standing for its counterpart of the other copy. With `as_stored` each
 /// property keeps the name its file states, as `editor_settings_document`
 /// leaves it.
-fn sparse_document(
-    instances: Vec<SettingsBytecodeInstance>,
+pub(super) fn sparse_document(
+    mut instances: Vec<SettingsBytecodeInstance>,
     read: &[usize],
     rows: Vec<SettingsBytecodeInstance>,
     version: u8,
     as_stored: bool,
 ) -> Result<SettingsBytecode> {
-    let mut document = SettingsBytecode { version, instances };
-    for instance in &mut document.instances {
+    for instance in &mut instances {
         crate::settings::held::stand_unchanged(&mut instance.properties);
     }
+    rows_read(
+        SettingsBytecode { version, instances },
+        read,
+        rows,
+        as_stored,
+    )
+}
+
+/// `document` with the rows of its store at `read`, which `rows` are, each
+/// as a whole document holds it.
+pub(super) fn rows_read(
+    mut document: SettingsBytecode,
+    read: &[usize],
+    rows: Vec<SettingsBytecodeInstance>,
+    as_stored: bool,
+) -> Result<SettingsBytecode> {
     for (index, mut row) in read.iter().zip(rows) {
         for value in row.properties.values_mut() {
             *value = crate::settings::held::held(std::mem::take(value));
@@ -971,7 +986,7 @@ fn told_apart(
 /// holds, the roots and the cameras. `walk_ancestors` walks each read row to
 /// its root; `scripts_too` also reads every `Script` row because its
 /// `RunContext` is part of its file name.
-fn instances_read(
+pub(super) fn instances_read(
     instances: &[SettingsBytecodeInstance],
     (differs, named): (&[bool], &[bool]),
     (walk_ancestors, scripts_too): (bool, bool),

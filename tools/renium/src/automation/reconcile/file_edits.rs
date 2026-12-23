@@ -103,7 +103,7 @@ pub(super) fn edits_over_studio(
         baseline: Some(&baseline),
         editor: project,
         studio,
-        left_to_studio: Some(prepared),
+        paired: Some(prepared),
     };
     let (mut merged, open, mut changes) =
         merge_snapshot_sides(&sides, ConflictPreference::Editor.into(), Some(differences))?;

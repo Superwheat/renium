@@ -624,7 +624,7 @@ fn build_after_roblox_ts(loaded: &LoadedProject, args: &BuildArgs, output: &Path
     let mut projection_args = args.clone();
     projection_args.typescript = ToolPolicy::Never;
     match build_once(loaded, &projection_args, output, true, None) {
-        Ok(()) => true,
+        Ok(_) => true,
         Err(error) => {
             crate::log_global(
                 2,
@@ -1112,7 +1112,7 @@ pub(super) fn watch_build(
                 typescript.projection_pending = !build_after_roblox_ts(loaded, args, output);
             } else {
                 match build_once(loaded, args, output, true, None) {
-                    Ok(()) => typescript.projection_pending = false,
+                    Ok(_) => typescript.projection_pending = false,
                     Err(error) => crate::log_global(
                         2,
                         format_args!(

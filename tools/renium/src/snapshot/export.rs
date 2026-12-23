@@ -19,6 +19,7 @@ use crate::app::timing::{
     elapsed_ms, log_timing_ms, quiet_timings, set_quiet_timings, verbose_timing_logs,
 };
 use crate::automation::{op, presence::OPENS_STUDIO};
+use crate::bytecode::acquire_settings_file_locks;
 use crate::cli::PullArgs;
 use crate::daemon::daemon_control_request;
 use crate::editor::types::StoreWrite;
@@ -1129,6 +1130,13 @@ impl ExportProjectStage {
             .collect::<Vec<_>>();
         #[cfg(test)]
         publication_step(PublicationStep::BeforeConcurrencyCheck);
+        // An edit of one of these stores is written before the check, or it
+        // waits and reads the published store.
+        let stores = (write_paths.iter())
+            .filter(|path| is_store_path(path))
+            .map(|path| project_root.join(path))
+            .collect::<Vec<_>>();
+        let _locks = acquire_settings_file_locks(stores.iter().map(PathBuf::as_path))?;
         let (latest, stamps) =
             collect_publish_entries(project_root, &concurrency_paths, Some(SystemTime::now()))?;
         ensure_publish_entries_unchanged(&current, &latest, &concurrency_paths)?;
@@ -3058,7 +3066,10 @@ pub(crate) fn prepare_export_execution(
         project_stage.copy_gate(),
     );
     let workers = resolve_direct_import_workers();
-    println!("[renium] direct import workers during export: {workers}");
+    log_global(
+        4,
+        format_args!("[renium] direct import workers during export: {workers}"),
+    );
     let virtual_scripts = project_stage.virtual_scripts.clone();
     let direct_import_dispatcher = DirectImportDispatcher::start(
         DirectImportRoots {
@@ -3075,9 +3086,12 @@ pub(crate) fn prepare_export_execution(
     )?;
     let export_services = direct_import_export_order(services);
     if export_services != services {
-        println!(
-            "[renium] direct import export order: {}",
-            export_services.join(",")
+        log_global(
+            4,
+            format_args!(
+                "[renium] direct import export order: {}",
+                export_services.join(",")
+            ),
         );
     }
     Ok(ExportExecutionSetup {
@@ -3312,7 +3326,6 @@ fn record_pull_undo_history(
         project_root,
         source,
         published,
-        false,
     ) {
         Ok((id, snapshot)) => {
             published.history_id = id;

@@ -6,6 +6,7 @@ use serde_json::{Map, Number, Value};
 
 use crate::bytecode::edit::orientation_from_rotation_rows;
 use crate::bytecode::explorer::compact_path_string;
+use crate::rbx::given::names_constructor;
 use crate::settings::bytecode::canonical_attribute_value;
 
 /// Where a value prints: in a row of fields, where a space ends it, or alone
@@ -315,10 +316,14 @@ fn reference_text(object: &Map<String, Value>, place: Place) -> Option<String> {
 }
 
 fn tag_words(value: &Value) -> Option<String> {
+    let word = |tag: &str| match tag.contains(',') {
+        true => Value::from(tag).to_string(),
+        false => string_text(tag, Place::Row),
+    };
     let words = value
         .as_array()?
         .iter()
-        .map(|tag| Some(format!("#{}", string_text(tag.as_str()?, Place::Row))))
+        .map(|tag| Some(format!("#{}", word(tag.as_str()?))))
         .collect::<Option<Vec<_>>>()?;
     Some(words.join(" "))
 }
@@ -340,15 +345,19 @@ fn string_text(text: &str, place: Place) -> String {
 }
 
 /// Whether a string printed without quotes reads back as the same string:
-/// nothing in it ends the value early, and it is not the text of a value of
-/// another kind (`nil`, a boolean, numbers, a quoted or bracketed form).
+/// nothing in it ends the value early or reads as a line break, and it is not
+/// the text of a value of another kind (`nil`, a boolean, numbers, a quoted or
+/// bracketed form, an enum item, a Luau constructor).
 fn reads_as_itself(text: &str, place: Place) -> bool {
     let ends_value = |ch: char| ch.is_control() || (place == Place::Row && ch.is_whitespace());
     !text.is_empty()
         && text.trim() == text
         && !text.contains(ends_value)
         && !text.starts_with(['"', '#', '@', '{', '[', '<'])
-        && !matches!(text, "nil" | "true" | "false")
+        && !text.contains("\\n")
+        && !text.starts_with("Enum.")
+        && !names_constructor(text)
+        && !matches!(text, "nil" | "null" | "true" | "false")
         && !text
             .split([',', ';'])
             .all(|part| part.trim().parse::<f64>().is_ok())

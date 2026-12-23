@@ -13,7 +13,7 @@ use crate::bytecode::edit::{
 };
 use crate::bytecode::{
     acquire_settings_file_lock, acquire_settings_file_locks, apply_file_mutations,
-    apply_file_mutations_with_permissions,
+    apply_file_mutations_with_permissions, parse_path_and_ordinals,
 };
 use crate::cli::{
     LinkAddArgs, LinkApplyArgs, LinkBreakArgs, LinkDeletePackageArgs, LinkMoveTargetArgs,
@@ -25,7 +25,7 @@ use crate::editor::paths::{
     infer_editor_source_path_spec_in_service,
 };
 use crate::editor::sync::is_lua_source_class;
-use crate::project::experience::no_place_chosen;
+use crate::project::experience::{no_place_chosen, project_path, rbx_for};
 use crate::project::layout::apply_configured_project_layout;
 use crate::rbx::encode::{bytecode_export_script_source, settings_root_indices};
 use crate::settings::EXTERNAL_SOURCE_MARKER;
@@ -41,22 +41,23 @@ use crate::system::files::{
 };
 
 use super::{
-    GLOBAL_LINK_PREFIX, LinkEntry, LinkLockEntry, LinkManifest, LinkResolveOptions, LinkSource,
-    LinkSourceMeta, LinkTargetRef, LinkTargetStorage, PackageMaterialization, RENIUM_DIR_GITIGNORE,
-    RENIUM_STORE_EXTENSION, ResolvedLinkTarget, collect_project_settings_files,
-    describe_external_reference_refusal_in_project, ensure_settings_document,
-    inline_target_sources, is_global_link_path, is_package_path, link_lock_path,
-    link_manifest_path, link_mirror_lock_key, link_slug, link_target_document_selector,
-    link_target_document_selector_parts, link_target_from_settings_id, link_target_key,
-    link_target_ordinals, link_target_ref_key, link_target_segments, mark_manifest_target_broken,
-    materialize_package_target, package_document_fingerprint, package_lock_key,
-    package_target_difference, package_target_fingerprint, package_target_matches,
-    package_target_settings_ids, read_link_lock, read_link_manifest, read_link_source_meta,
+    GLOBAL_LINK_PREFIX, LinkEntry, LinkLock, LinkLockEntry, LinkManifest, LinkResolveOptions,
+    LinkSource, LinkSourceMeta, LinkTargetRef, LinkTargetStorage, PackageMaterialization,
+    RENIUM_DIR_GITIGNORE, RENIUM_STORE_EXTENSION, ResolvedLinkTarget,
+    collect_project_settings_files, describe_external_reference_refusal_in_project,
+    ensure_settings_document, inline_target_sources, is_global_link_path, is_package_path,
+    link_lock_path, link_manifest_path, link_mirror_lock_key, link_slug,
+    link_target_document_selector, link_target_document_selector_parts,
+    link_target_from_settings_id, link_target_key, link_target_ordinals, link_target_ref_key,
+    link_target_segments, mark_manifest_target_broken, materialize_package_target,
+    package_document_fingerprint, package_lock_key, package_target_difference,
+    package_target_fingerprint, package_target_matches, package_target_settings_ids,
+    read_link_lock, read_link_manifest, read_link_source_meta,
     referenced_settings_ids_outside_files, renium_global_packages_dir, resolve_link_cache_dir,
     resolve_link_target_storage, resolve_link_targets, resolve_local_link_path,
     selector_starts_with, serialize_link_lock, serialize_link_manifest,
     stage_settings_document_writes, stray_target_files, subtree_relative_indices,
-    validate_link_target_ref, write_link_manifest,
+    validate_link_target_ref,
 };
 use super::{pull, shared};
 
@@ -365,16 +366,123 @@ fn reconcile_package_target_names(
     Ok(changed)
 }
 
+/// The path of the instance that a target's path meets under another letter
+/// case. The files of both would share one folder.
+fn case_twin(
+    document: &SettingsBytecode,
+    (service, segments, ordinals): &(String, Vec<String>, Vec<usize>),
+) -> Option<String> {
+    let mut parent = editor_service_root_index(document, service)?;
+    for depth in 0..segments.len() {
+        let exact = resolve_editor_instance_by_path_ordinals(
+            document,
+            service,
+            &segments[..=depth],
+            ordinals,
+        );
+        let Some(exact) = exact else {
+            let twin = document.instances.iter().find(|instance| {
+                instance.parent_index == Some(parent)
+                    && instance.name != segments[depth]
+                    && instance.name.eq_ignore_ascii_case(&segments[depth])
+            })?;
+            let above = std::iter::once(service).chain(&segments[..depth]);
+            let path = above.chain([&twin.name]).map(String::as_str);
+            return Some(path.collect::<Vec<_>>().join("."));
+        };
+        parent = exact;
+    }
+    None
+}
+
+fn case_twin_refusal(target: &str, twin: &str) -> String {
+    format!(
+        "{target} differs from {twin} only in letter case, so their files would share one folder; write it as {twin} or take another name"
+    )
+}
+
+/// Refuses a target `rbx lk` could not put a copy at.
+fn check_new_target(project_root: &Path, src_root: &Path, target: &LinkTargetRef) -> Result<()> {
+    let storage = resolve_link_target_storage(project_root, src_root, target, false, true)?;
+    let Some(store) = storage.settings_file.as_ref().filter(|file| file.is_file()) else {
+        return Ok(());
+    };
+    let document = SettingsBytecode::read_structure_file(store)?;
+    let selector = link_target_document_selector_parts(
+        &target.service,
+        &link_target_segments(target),
+        &link_target_ordinals(target),
+        &storage,
+        &document,
+    )?;
+    match case_twin(&document, &selector) {
+        Some(twin) => bail!(case_twin_refusal(
+            &target_path(&target.service, &link_target_segments(target)),
+            &twin
+        )),
+        None => Ok(()),
+    }
+}
+
+fn target_path(service: &str, segments: &[String]) -> String {
+    let segments = segments.iter().map(String::as_str);
+    std::iter::once(service)
+        .chain(segments)
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// The command that puts a detached or deleted copy back under its link.
+fn relink_command(project_root: &Path, target: &ResolvedLinkTarget) -> String {
+    let names = std::iter::once(&target.service).chain(&target.target_segments);
+    let plain = |name: &String| {
+        name.chars()
+            .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-'))
+    };
+    let single = target.target_ordinals.iter().all(|ordinal| *ordinal == 1);
+    let path = if single && names.clone().all(plain) {
+        target_path(&target.service, &target.target_segments)
+    } else {
+        format!("'{}'", json!(names.collect::<Vec<_>>()))
+    };
+    let ordinals = if single {
+        String::new()
+    } else {
+        format!(" --ords '{}'", json!(target.target_ordinals))
+    };
+    format!(
+        "{} lka --id {} --service {} --path {path}{ordinals}",
+        rbx_for(project_root),
+        target.link_id,
+        target.service
+    )
+}
+
+/// Drops what the lock holds of a target, so that `rbx lk` puts its copy there
+/// as for a new one.
+fn forget_target(lock: &mut LinkLock, target: &LinkTargetRef) {
+    let (segments, ordinals) = (link_target_segments(target), link_target_ordinals(target));
+    for entry in lock.entries.values_mut() {
+        entry
+            .targets
+            .remove(&link_target_key(&target.service, &segments, &ordinals));
+        for kind in ["package", "package-target"] {
+            let key = package_lock_key(kind, &target.service, &segments, &ordinals);
+            entry.files.remove(&key);
+        }
+    }
+}
+
 pub(super) fn parse_link_target(
     service: &str,
     path: &str,
     ordinals: &str,
 ) -> Result<LinkTargetRef> {
+    let (path, ords) = parse_path_and_ordinals(path, ordinals)?;
     let target = LinkTargetRef {
         service: service.to_string(),
-        path: serde_json::from_str(path).context("Failed to parse link target path JSON")?,
-        ords: serde_json::from_str(ordinals)
-            .context("Failed to parse link target ordinals JSON")?,
+        path,
+        ords,
     };
     validate_link_target_ref(&target)?;
     Ok(target)
@@ -428,6 +536,13 @@ impl LinkApplyChanges {
         Ok(())
     }
 
+    fn warn_replaced_edits(&mut self, project_root: &Path, link: &str, copy: &str) {
+        self.warnings.push(format!(
+            "{link}: {copy} held changes that did not come from the link, and the link's text replaced them; `{} rev --sync latest` brings them back",
+            rbx_for(project_root)
+        ));
+    }
+
     fn mark_path(&mut self, path: &Path) {
         if self.changed_seen.insert(path_key(path)) {
             self.changed_paths.push(path.to_string_lossy().into_owned());
@@ -455,6 +570,7 @@ impl LinkApplyChanges {
 
     fn mark_deleted_target(
         &mut self,
+        project_root: &Path,
         manifest: &mut LinkManifest,
         target: &ResolvedLinkTarget,
         check: bool,
@@ -465,6 +581,13 @@ impl LinkApplyChanges {
         }
         self.differences += 1;
         self.processed_targets += 1;
+        self.warnings.push(format!(
+            "{}: {} was deleted, so its link is off; `{}`, then `{} lk` puts it back",
+            target.link_id,
+            target_path(&target.service, &target.target_segments),
+            relink_command(project_root, target),
+            rbx_for(project_root)
+        ));
         let mut result = json!({
             "id": target.link_id,
             "service": target.service,
@@ -764,7 +887,7 @@ impl PackageLinkApply<'_, '_> {
             target.read_only || shared_replaced_dir.is_some(),
         )?;
         if !target_exists && lock_entry.files.contains_key(&lock_key) && !target_forced {
-            changes.mark_deleted_target(manifest, target, args.check, true);
+            changes.mark_deleted_target(project_root, manifest, target, args.check, true);
             // The id named the deleted instance; one given out again later is another instance's.
             if !args.check
                 && let Some(locked) = lock_entry.targets.get_mut(&link_target_key(
@@ -818,6 +941,16 @@ impl PackageLinkApply<'_, '_> {
             }
         } else if !unchanged && (!preserved_target_edits || target_forced) {
             if !target_matches_package {
+                if restoring.is_none()
+                    && target_exists
+                    && (target_changed_from_baseline || !has_three_way_baseline)
+                {
+                    changes.warn_replaced_edits(
+                        project_root,
+                        &target.link_id,
+                        &target_path(&target.service, &target.target_segments),
+                    );
+                }
                 let (mut external_references, stale_ref_stores) =
                     referenced_settings_ids_outside_files(
                         state.src_root,
@@ -1065,7 +1198,7 @@ impl MirrorLinkApply<'_> {
             && (!target_exists || missing_locked_mirror)
             && !target_forced
         {
-            changes.mark_deleted_target(manifest, target, args.check, false);
+            changes.mark_deleted_target(project_root, manifest, target, args.check, false);
             return Ok(());
         }
         for (pair, lock_key) in target.files.iter().zip(&locked_mirror_keys) {
@@ -1083,6 +1216,11 @@ impl MirrorLinkApply<'_> {
                 });
             let mirror_changed = mirror_current.as_deref() != Some(content.as_str());
             if !args.check && !locally_edited && mirror_changed {
+                if mirror_current.as_ref().is_some_and(|current| {
+                    target_lock.files.get(lock_key) != Some(&fnv1a_hex(current.as_bytes()))
+                }) {
+                    changes.warn_replaced_edits(project_root, &target.link_id, lock_key);
+                }
                 changes
                     .transaction_writes
                     .insert(pair.mirror.clone(), content.as_bytes().to_vec());
@@ -1380,6 +1518,11 @@ pub(super) fn apply_project_links_inner(
         wally_path: args.wally_path.clone(),
         cache_dir: resolve_link_cache_dir(&project_root, &manifest, args.cache_dir.as_deref()),
     };
+    if let Some(id) = &args.link
+        && !manifest.links.iter().any(|link| link.id == *id)
+    {
+        return Err(no_such_link(&manifest, id));
+    }
     let mut targets = resolve_link_targets(&project_root, &src_root, &manifest, &options);
     let mut target_settings_files: Vec<PathBuf> = targets
         .iter()
@@ -1501,6 +1644,24 @@ pub(super) fn apply_project_links_inner(
         } else {
             None
         };
+        let selector = document_selector.as_ref().filter(|_| restoring.is_none());
+        let twin = selector.zip(document_key);
+        let twin = twin.and_then(|(selector, settings_file)| {
+            let document = documents
+                .get(settings_file)
+                .or_else(|| mirror_structures.get(settings_file).map(|(_, doc)| doc))?;
+            case_twin(document, selector)
+        });
+        if let Some(twin) = twin {
+            let path = target_path(&target.service, &target.target_segments);
+            changes.warnings.push(format!(
+                "{}: not applied: {}",
+                target.link_id,
+                case_twin_refusal(&path, &twin)
+            ));
+            changes.differences += 1;
+            continue;
+        }
         let lock_entry = lock.entries.entry(target.link_id.clone()).or_default();
         if restoring.is_none() {
             lock_entry.resolved_ref.clone_from(&target.resolved_ref);
@@ -1674,6 +1835,15 @@ pub(super) fn apply_project_links_inner(
     Ok((result, warning_count, studio_overrides))
 }
 
+fn no_such_link(manifest: &LinkManifest, id: &str) -> anyhow::Error {
+    let ids = manifest.links.iter().map(|link| link.id.as_str());
+    let ids = ids.collect::<Vec<_>>().join(", ");
+    if ids.is_empty() {
+        return anyhow::anyhow!("No link is called {id}; this project has no links");
+    }
+    anyhow::anyhow!("No link is called {id}; this project has {ids}")
+}
+
 pub(crate) fn link_break(mut args: LinkBreakArgs) -> Result<()> {
     let (project_root, src_root, manifest_path, mut manifest) =
         load_link_project(&mut args.project, &args.manifest)?;
@@ -1691,9 +1861,7 @@ pub(crate) fn link_break(mut args: LinkBreakArgs) -> Result<()> {
             .links
             .iter()
             .find(|link| &link.id == link_id)
-            .ok_or_else(|| {
-                anyhow::anyhow!("No link with id {link_id} in {}", manifest_path.display())
-            })?;
+            .ok_or_else(|| no_such_link(&manifest, link_id))?;
         to_break.extend(link.targets.iter().cloned());
     } else if let (Some(service), Some(path_json)) = (&args.service, &args.path_segments_json) {
         let target = parse_link_target(service, path_json, &args.path_ordinals_json)?;
@@ -1838,16 +2006,7 @@ pub(crate) fn link_break(mut args: LinkBreakArgs) -> Result<()> {
         lock.entries
             .retain(|link_id, _| active_links.contains(link_id.as_str()));
         for target in &to_break {
-            let (segments, ordinals) = (link_target_segments(target), link_target_ordinals(target));
-            for entry in lock.entries.values_mut() {
-                entry
-                    .targets
-                    .remove(&link_target_key(&target.service, &segments, &ordinals));
-                for kind in ["package", "package-target"] {
-                    let key = package_lock_key(kind, &target.service, &segments, &ordinals);
-                    entry.files.remove(&key);
-                }
-            }
+            forget_target(&mut lock, target);
         }
         let lock_path = link_lock_path(&project_root);
         let removed = lock.entries.is_empty();
@@ -2233,7 +2392,12 @@ fn project_link_status(
             "missing": missing,
             "files": target.files.len(),
             "mirrors": mirrors,
-            "reason": target.unresolved_reason,
+            "reason": match &target.unresolved_reason {
+                None if target.broken => {
+                    Some(format!("detached; `{}` links it again", relink_command(project_root, target)))
+                }
+                reason => reason.clone(),
+            },
             "isPackage": meta.is_some_and(|meta| meta.is_package),
             "rootClass": meta.and_then(|meta| meta.root_class.clone()),
             "rootName": meta.and_then(|meta| meta.root_name.clone()),
@@ -2285,10 +2449,9 @@ fn project_link_status(
     })
 }
 
-pub(crate) fn link_add(args: LinkAddArgs) -> Result<()> {
-    let project_root = resolve_link_project_root(&args.project_root)?;
-    let manifest_path = link_manifest_path(&project_root, &args.manifest);
-    let mut manifest = read_link_manifest(&manifest_path)?;
+pub(crate) fn link_add(mut args: LinkAddArgs) -> Result<()> {
+    let (project_root, src_root, manifest_path, mut manifest) =
+        load_link_project(&mut args.project, &args.manifest)?;
 
     let target = parse_link_target(
         &args.target.service,
@@ -2321,7 +2484,31 @@ pub(crate) fn link_add(args: LinkAddArgs) -> Result<()> {
         );
     }
 
+    check_new_target(&project_root, &src_root, &target)?;
+    let was_broken = manifest
+        .broken
+        .iter()
+        .any(|broken_target| link_target_ref_key(broken_target) == target_key);
+    let mut lock = read_link_lock(&project_root)?;
+    if was_broken {
+        forget_target(&mut lock, &target);
+    }
+    let source_value = args.source.map(|source| {
+        if args.source_type.eq_ignore_ascii_case("local") {
+            project_path(&project_root, &source)
+        } else {
+            source
+        }
+    });
     if let Some(link) = manifest.links.iter_mut().find(|link| link.id == id) {
+        let (LinkSource::Local { path: own }
+        | LinkSource::Git { url: own, .. }
+        | LinkSource::Wally { package: own, .. }) = &link.source;
+        if let Some(given) = source_value.filter(|given| given != own) {
+            bail!(
+                "Link {id} copies {own}, not {given}; leave --source out to add a target to it, or give --id another name"
+            );
+        }
         if !link
             .targets
             .iter()
@@ -2330,13 +2517,20 @@ pub(crate) fn link_add(args: LinkAddArgs) -> Result<()> {
             link.targets.push(target);
         }
     } else {
-        let source_value = args.source.ok_or_else(|| {
+        let source_value = source_value.ok_or_else(|| {
             anyhow::anyhow!(
                 "--source is required when creating a new link (id {id} does not exist yet)"
             )
         })?;
         let source = match args.source_type.to_ascii_lowercase().as_str() {
-            "local" => LinkSource::Local { path: source_value },
+            "local" => {
+                if !resolve_local_link_path(&project_root, &source_value).exists() {
+                    bail!(
+                        "{source_value} does not exist in the project; --source takes a script file, a folder or a .renium package there"
+                    );
+                }
+                LinkSource::Local { path: source_value }
+            }
             "git" => LinkSource::Git {
                 url: source_value,
                 git_ref: args.source_ref,
@@ -2364,7 +2558,14 @@ pub(crate) fn link_add(args: LinkAddArgs) -> Result<()> {
         .find(|link| link.id == id)
         .map_or(0, |link| link.targets.len());
 
-    write_link_manifest(&manifest_path, &manifest)?;
+    let mut writes = BTreeMap::from([(
+        manifest_path.clone(),
+        serialize_link_manifest(&manifest)?.into_bytes(),
+    )]);
+    if was_broken {
+        writes.insert(link_lock_path(&project_root), serialize_link_lock(&lock)?);
+    }
+    apply_file_mutations(&writes, &[])?;
     print_json_output(
         &json!({
             "ok": true,
@@ -2378,10 +2579,9 @@ pub(crate) fn link_add(args: LinkAddArgs) -> Result<()> {
     )
 }
 
-pub(crate) fn link_move_target(args: LinkMoveTargetArgs) -> Result<()> {
-    let project_root = resolve_link_project_root(&args.project_root)?;
-    let manifest_path = link_manifest_path(&project_root, &args.manifest);
-    let mut manifest = read_link_manifest(&manifest_path)?;
+pub(crate) fn link_move_target(mut args: LinkMoveTargetArgs) -> Result<()> {
+    let (project_root, src_root, manifest_path, mut manifest) =
+        load_link_project(&mut args.project, &args.manifest)?;
 
     let old_target = parse_link_target(
         &args.old_service,
@@ -2410,6 +2610,7 @@ pub(crate) fn link_move_target(args: LinkMoveTargetArgs) -> Result<()> {
         );
     }
 
+    check_new_target(&project_root, &src_root, &new_target)?;
     let mut moved_link_ids = Vec::new();
     for link in &mut manifest.links {
         for target in &mut link.targets {

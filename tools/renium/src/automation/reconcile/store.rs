@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -45,22 +45,6 @@ impl StoredSnapshot {
                 StoredEntry::Symlink { .. } => Some((p.clone(), "link".into())),
                 StoredEntry::Directory => None,
             })
-    }
-
-    pub(super) fn digest(&self, path: &Path) -> Option<[u8; 32]> {
-        match self.entries.get(path)? {
-            StoredEntry::File(file) => Some(file.digest),
-            _ => None,
-        }
-    }
-
-    /// The files `after` holds otherwise, or that only one of the two holds.
-    pub(super) fn changed_files<'a>(&'a self, after: &'a Self) -> BTreeSet<&'a PathBuf> {
-        self.entries
-            .keys()
-            .chain(after.entries.keys())
-            .filter(|path| self.digest(path) != after.digest(path))
-            .collect()
     }
 
     pub(super) fn migrate_store_paths(&mut self, root: &Path) -> Result<bool> {
@@ -813,8 +797,6 @@ mod tests {
         ];
         let stored = StoredSnapshot::write(&root, "pair", &snapshot(&held)).unwrap();
         assert!(stored.matches(&snapshot(&held)));
-        assert!(stored.digest(Path::new("src/A.luau")).is_some());
-        assert!(stored.digest(Path::new("src/B.luau")).is_none());
         let with = |index: usize, path: &'static str, entry: SnapshotEntry| {
             let mut other = held.clone();
             other[index] = (path, entry);

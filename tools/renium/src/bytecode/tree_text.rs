@@ -10,6 +10,7 @@ use crate::app::output::OutputMode;
 use crate::bytecode::explorer::{
     BytecodeNodeProjection, TextForm, numbered_name, path_of_names, text_form_prints_fields,
 };
+use crate::bytecode::target::{follows_in_run, run_name};
 use crate::bytecode::value_text::{Place, field_texts, value_text};
 use crate::rbx::decode::rbx_reflection_class_is_a;
 use crate::settings::bytecode::{
@@ -169,6 +170,8 @@ pub(crate) fn match_lines(lines: &[MatchLine<'_>]) -> String {
 /// of look-alike children folded into one.
 struct Row {
     index: usize,
+    /// The children named with the next numbers.
+    numbered: Vec<usize>,
     first_ordinal: usize,
     last_ordinal: usize,
     /// No sibling has its name.
@@ -189,9 +192,10 @@ struct Tree<'a> {
 /// The shown part of the subtree under `root`, one instance per line as
 /// `Name Class` and then its row fields, with one space of indent per level.
 /// Siblings that share a name carry their ordinal as `Name[2]`, the form path
-/// arguments take; a run of siblings alike in name, class, hidden
-/// child count, row fields and shown subtree folds into `Name[1-4]`, and
-/// ` +N` counts the children the depth or the node limit left out.
+/// arguments take; a run of siblings alike in name, class, hidden child count,
+/// row fields and shown subtree folds into `Name[1-4]`, one of three or more
+/// numbered names into `Name1-4`, and ` +N` counts the children the depth or
+/// the node limit left out.
 pub(super) fn text_tree(
     document: &SettingsBytecode,
     children_by_parent: &[Vec<usize>],
@@ -209,7 +213,8 @@ pub(super) fn text_tree(
     if root >= document.instances.len() {
         return text;
     }
-    tree.write_line(&mut text, 0, root, None, tree.hidden_children(root));
+    let name = &document.instances[root].name;
+    tree.write_line(&mut text, 0, (root, name), None, tree.hidden_children(root));
     tree.write_children(&mut text, root, 1);
     text.truncate(text.trim_end().len());
     text
@@ -299,15 +304,20 @@ impl Tree<'_> {
     }
 
     fn write_children(&self, text: &mut String, parent: usize, depth: usize) {
+        let name = |index: usize| self.document.instances[index].name.as_str();
         for row in self.rows(parent, depth) {
-            self.write_line(
-                text,
-                depth,
-                row.index,
-                (!row.alone).then_some((row.first_ordinal, row.last_ordinal)),
-                row.hidden_children,
-            );
-            text.push_str(&row.subtree);
+            let ordinals = (!row.alone).then_some((row.first_ordinal, row.last_ordinal));
+            let mut write = |index: usize, name: &str| {
+                self.write_line(text, depth, (index, name), ordinals, row.hidden_children);
+                text.push_str(&row.subtree);
+            };
+            if let [_, .., last] = row.numbered[..] {
+                write(row.index, &run_name(name(row.index), name(last)));
+                continue;
+            }
+            for index in std::iter::once(row.index).chain(row.numbered) {
+                write(index, name(index));
+            }
         }
     }
 
@@ -331,20 +341,26 @@ impl Tree<'_> {
             let mut subtree = String::new();
             self.write_children(&mut subtree, child, depth + 1);
             if let Some(previous) = rows.last_mut() {
-                let before = &self.document.instances[previous.index];
-                if previous.last_ordinal + 1 == ordinal
+                let last = *previous.numbered.last().unwrap_or(&previous.index);
+                let before = &self.document.instances[last];
+                if before.class_name == instance.class_name
                     && previous.hidden_children == hidden_children
-                    && before.name == instance.name
-                    && before.class_name == instance.class_name
                     && self.fields.get(&previous.index) == self.fields.get(&child)
                     && previous.subtree == subtree
                 {
-                    previous.last_ordinal = ordinal;
-                    continue;
+                    if previous.last_ordinal + 1 == ordinal && before.name == instance.name {
+                        previous.last_ordinal = ordinal;
+                        continue;
+                    }
+                    if previous.alone && alone && follows_in_run(&instance.name, &before.name) {
+                        previous.numbered.push(child);
+                        continue;
+                    }
                 }
             }
             rows.push(Row {
                 index: child,
+                numbered: Vec::new(),
                 first_ordinal: ordinal,
                 last_ordinal: ordinal,
                 alone,
@@ -359,17 +375,17 @@ impl Tree<'_> {
         &self,
         text: &mut String,
         depth: usize,
-        index: usize,
+        (index, name): (usize, &str),
         ordinals: Option<(usize, usize)>,
         hidden_children: usize,
     ) {
         let instance = &self.document.instances[index];
         let fields = self.fields.get(&index);
         text.extend(std::iter::repeat_n(' ', depth));
-        if plain_name(&instance.name, fields.is_some()) {
-            text.push_str(&instance.name);
+        if plain_name(name, fields.is_some()) {
+            text.push_str(name);
         } else {
-            text.push_str(&serde_json::Value::String(instance.name.clone()).to_string());
+            text.push_str(&serde_json::Value::from(name).to_string());
         }
         match ordinals {
             Some((first, last)) if first != last => {
@@ -493,6 +509,13 @@ mod tests {
         assert!(
             text.ends_with("\n6 shown, the limit; --limit N for more"),
             "{text}"
+        );
+        let row = |name: &str| json!({"n": name, "c": "Frame", "parent": 0, "props": []});
+        let rows = ["Row09", "Row10", "Row11", "Tab1", "Tab2"].map(row);
+        let list = [&[json!({"n": "List", "c": "Folder"})], &rows[..]].concat();
+        assert_eq!(
+            live_ui_text(&json!({ "items": list }), &[]).unwrap(),
+            "List Folder\n Row09-11 Frame\n Tab1 Frame\n Tab2 Frame"
         );
         let mut bent = shop();
         bent["looksWrong"] = json!(["Shop.Window.Title: text is 9 px wider than its box"]);

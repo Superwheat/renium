@@ -10,6 +10,7 @@ use clap::error::{ContextKind, ErrorKind};
 use clap::{Arg, ArgAction, ArgMatches, Command};
 
 use super::queue::{StepKind, usual_kind};
+use crate::bytecode::assign::is_assignment;
 use crate::cloud::command::{JOBS, no_option};
 use crate::roblox::services::{DEFAULT_SYNC_SERVICES, without_game};
 
@@ -37,8 +38,10 @@ const SAME: &[(&[&str], &[&str])] = &[
         &["timeout", "until-timeout", "max-seconds"],
         &["timeout", "seconds", "duration"],
     ),
-    (&["depth"], &["max-depth", "levels"]),
+    (&["depth"], &["max-depth", "maxdepth", "levels"]),
     (&["class-name"], &["type"]),
+    (&["property"], &["prop", "props", "properties"]),
+    (&["attribute"], &["attr", "attrs", "attributes"]),
     (&["target"], &["path"]),
     (&["list"], &["ls"]),
 ];
@@ -57,8 +60,9 @@ const ELSEWHERE: &[(&str, &str, &str)] = &[
 /// error.
 pub(crate) fn parse(
     root: &mut Command,
-    mut arguments: Vec<OsString>,
+    arguments: Vec<OsString>,
 ) -> Result<(ArgMatches, Vec<OsString>)> {
+    let mut arguments = Line::new(root, arguments).with_long_options(root);
     loop {
         let error = match root.try_get_matches_from_mut(&arguments) {
             Ok(matches) => {
@@ -90,10 +94,11 @@ fn other_name(root: &Command, matches: &ArgMatches) -> Option<(String, String)> 
     }
     let [line] = <[String; 1]>::try_from(super::jobs::asked(root, typed).0).ok()?;
     let kind = usual_kind(line.split(' ').next()?);
-    matches!(kind, StepKind::Read | StepKind::Look).then(|| (typed.to_owned(), line))
+    (kind.reads() || kind == StepKind::Look).then(|| (typed.to_owned(), line))
 }
 
 struct Line<'a> {
+    root: &'a Command,
     arguments: Vec<OsString>,
     command: &'a Command,
     /// The names of the command as typed, up to the last one.
@@ -116,7 +121,7 @@ fn is_called(arg: &Arg, name: &str) -> bool {
 }
 
 /// Whether a word of a line is this option, by its long, short or other name.
-fn is_typed(arg: &Arg, word: &str) -> bool {
+pub(crate) fn is_typed(arg: &Arg, word: &str) -> bool {
     let long = word.strip_prefix("--");
     arg.get_short()
         .is_some_and(|short| *word == *format!("-{short}"))
@@ -128,6 +133,12 @@ fn is_typed(arg: &Arg, word: &str) -> bool {
 
 fn takes_value(arg: &Arg) -> bool {
     arg.is_positional() || arg.get_action().takes_values()
+}
+
+/// Whether `word` is an option whose value is the next word.
+fn takes_next<'a>(mut arguments: impl Iterator<Item = &'a Arg>, word: &str) -> bool {
+    let option = arguments.find(|arg| is_typed(arg, word));
+    option.is_some_and(takes_value)
 }
 
 fn words_for(word: &str) -> impl Iterator<Item = &str> {
@@ -152,7 +163,8 @@ impl<'a> Line<'a> {
                 names = format!("{names} {word}");
             } else if word.starts_with('-') {
                 let mut arguments = root.get_arguments().chain(command.get_arguments());
-                let known = arguments.find(|arg| is_typed(arg, &word));
+                let long = format!("-{word}");
+                let known = arguments.find(|arg| is_typed(arg, &word) || is_typed(arg, &long));
                 at += usize::from(known.is_some_and(takes_value));
             } else {
                 break;
@@ -160,11 +172,53 @@ impl<'a> Line<'a> {
             at += 1;
         }
         Self {
+            root,
             arguments,
             command,
             names,
             command_at,
         }
+    }
+
+    /// The line with the second dash of a long option typed with one (`f -name
+    /// Shop`), which would be read as short ones (`-n ame`). A command that
+    /// takes several words of text keeps them as they are.
+    fn with_long_options(mut self, root: &Command) -> Vec<OsString> {
+        let takes = || self.command.get_arguments().chain(root.get_arguments());
+        let text = takes().filter(|arg| arg.is_positional() && arg.is_allow_hyphen_values_set());
+        let texts = text.map(|arg| arg.get_num_args().map_or(1, |words| words.max_values()));
+        if texts.fold(0, usize::saturating_add) > 1 {
+            return self.arguments;
+        }
+        let is_switch =
+            |letter: char| takes().any(|arg| arg.get_short() == Some(letter) && !takes_value(arg));
+        let mut long = Vec::new();
+        let mut at = 1;
+        while let Some(word) = self.arguments.get(at).and_then(|word| word.to_str()) {
+            let name = word.strip_prefix('-').unwrap_or_default();
+            let name = name.split('=').next().unwrap_or_default();
+            let called = |name| {
+                let typed = format!("--{name}");
+                takes().find(|arg| is_typed(arg, &typed) || is_called(arg, name))
+            };
+            let mut letters = name.chars().rev().skip(1).peekable();
+            let is_word = letters.peek().is_some() && !letters.all(is_switch);
+            if word == "--" || self.command_at == 0 && !word.starts_with('-') {
+                break;
+            } else if !is_word || name.starts_with('-') {
+                at += usize::from(takes_next(takes(), word));
+            } else if let Some(arg) = words_for(name).find_map(called) {
+                long.push(at);
+                at += usize::from(takes_value(arg) && !word.contains('='));
+            }
+            at += 1;
+        }
+        for at in long {
+            let mut word = OsString::from("-");
+            word.push(&self.arguments[at]);
+            self.arguments[at] = word;
+        }
+        self.arguments
     }
 
     fn respelled(&self, error: &clap::Error) -> Option<Vec<OsString>> {
@@ -209,6 +263,9 @@ impl<'a> Line<'a> {
             let rest = argument.strip_prefix(&unknown);
             rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
         })?;
+        if self.command_at == 0 || at < self.command_at {
+            return self.behind_its_command(again, at);
+        }
         let Some(word) = unknown.strip_prefix("--") else {
             return self.placed(again, at);
         };
@@ -231,6 +288,22 @@ impl<'a> Line<'a> {
         Some(again)
     }
 
+    /// An option typed before its command (`-w 30 l CODE`): the command, the
+    /// first word that names one with such an option, moves in front of it.
+    fn behind_its_command(&self, mut again: Vec<OsString>, at: usize) -> Option<Vec<OsString>> {
+        let option = again[at].to_str()?.split('=').next()?;
+        let words = again.iter().enumerate().skip(at + 1);
+        let mut commands =
+            words.filter_map(|(at, word)| Some((at, self.root.find_subcommand(word)?)));
+        let has_it = |(_, command): &(usize, &Command)| {
+            command.get_arguments().any(|arg| is_typed(arg, option))
+        };
+        let (command_at, _) = commands.clone().find(has_it).or_else(|| commands.next())?;
+        let command = again.remove(command_at);
+        again.insert(at, command);
+        Some(again)
+    }
+
     /// Where a `NAME=VALUE` stands without its option in the line of a
     /// command that sets properties (`bs Lighting Brightness=3`).
     fn value_alone(&self) -> Option<usize> {
@@ -238,18 +311,9 @@ impl<'a> Line<'a> {
         arguments.find(|arg| {
             arg.get_long() == Some("property") && matches!(arg.get_action(), ArgAction::Append)
         })?;
-        let names = |word: &OsString| {
-            let word = word.to_string_lossy();
-            word.split_once('=').is_some_and(|(name, _)| {
-                name.starts_with(|first: char| first.is_ascii_alphabetic())
-                    && name
-                        .chars()
-                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-            })
-        };
         (self.command_at + 1..self.arguments.len()).find(|&at| {
             let before = self.arguments[at - 1].to_string_lossy();
-            names(&self.arguments[at]) && !before.starts_with('-')
+            is_assignment(&self.arguments[at].to_string_lossy()) && !before.starts_with('-')
         })
     }
 
@@ -259,12 +323,10 @@ impl<'a> Line<'a> {
         let mut at = self.command_at + 1;
         while let Some(word) = self.arguments.get(at) {
             let word = word.to_string_lossy();
-            let mut arguments = self.command.get_arguments();
-            let option = arguments.find(|arg| is_typed(arg, &word));
             if !word.starts_with('-') || *word == *"-" {
                 bare.push(at);
             }
-            at += 1 + usize::from(option.is_some_and(takes_value));
+            at += 1 + usize::from(takes_next(self.command.get_arguments(), &word));
         }
         bare
     }
@@ -344,6 +406,10 @@ impl<'a> Line<'a> {
         let unknown = named(error, ContextKind::InvalidArg).replace(['<', '>'], "");
         let other = named(error, ContextKind::PriorArg).replace(['<', '>'], "");
         match error.kind() {
+            ErrorKind::UnknownArgument if self.command_at == 0 => format!(
+                "`{names}` has no {0}; options stand behind a command, as in `{names} COMMAND {0}`, and `{names} help` lists the commands",
+                short(&unknown)
+            ),
             ErrorKind::UnknownArgument => self.cloud_operation(&unknown).unwrap_or_else(|| {
                 format!(
                     "`{names}` has no {}; it takes {}",
@@ -477,6 +543,32 @@ mod tests {
                 &["sg", "-rnE", "-e", "--name", "src"],
             ),
             (&["sg", "--!strict", "-c"], &["sg", "--!strict", "-c"]),
+            (&["f", "-name", "Shop"], &["f", "--name", "Shop"]),
+            (
+                &["tr", "Workspace", "-depth", "2", "-limit=9"],
+                &["tr", "Workspace", "--depth", "2", "--limit=9"],
+            ),
+            (
+                &["bs", "Lobby", "-props", "A=1"],
+                &["bs", "Lobby", "--property", "A=1"],
+            ),
+            (
+                &["-place", "Shop", "f", "Door", "-yes"],
+                &["--place", "Shop", "f", "Door", "--yes"],
+            ),
+            (&["my-plugin", "-place", "x"], &["my-plugin", "-place", "x"]),
+            (
+                &["bs", "Lighting", "-push", "-p", "Name=-push"],
+                &["bs", "Lighting", "--push", "-p", "Name=-push"],
+            ),
+            (
+                &["sg", "-in", "-e", "-count"],
+                &["sg", "-in", "-e", "-count"],
+            ),
+            (
+                &["se", "A.luau", "-all", "-new"],
+                &["se", "A.luau", "-all", "-new"],
+            ),
             (&["ss", "-- TODO"], &["ss", "-- TODO"]),
             (
                 &["f", "Door", "--under", "Maps"],
@@ -497,6 +589,16 @@ mod tests {
             ),
             (&["rs", "stop"], &["re"]),
             (&["dm", "ls"], &["dm", "list"]),
+            (
+                &["-w", "30", "l", "return 3"],
+                &["l", "-w", "30", "return 3"],
+            ),
+            (
+                &["--place", "Shop", "-p", "1", "-n", "5", "co"],
+                &["--place", "Shop", "co", "-p", "1", "-n", "5"],
+            ),
+            (&["--limit=3", "co"], &["co", "--limit=3"]),
+            (&["-s", "play"], &["play", "-s"]),
             (&["oc", "bans"], &["oc", "restriction"]),
             (
                 &["oc", "--universe", "5", "ban", "1", "Cheating"],
@@ -577,6 +679,8 @@ mod tests {
                 "`rbx co` has no --detail; it takes --limit LIMIT, ",
             ),
             (&["pl", "Lobby"], "`rbx pl` has no Lobby; it takes "),
+            (&["--nope", "play"], "`rbx play` has no --nope; it takes "),
+            (&["-w", "30"], "`rbx` has no -w; options stand behind a "),
             (
                 &["sg", "--nope", "Door"],
                 "`rbx sg` has no --nope; it takes [QUERY], ",

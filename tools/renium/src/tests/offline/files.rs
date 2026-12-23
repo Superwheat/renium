@@ -137,9 +137,36 @@ fn export_model_writes_both_formats_and_views_read_them_back() {
     assert!(err(&["Border"]).starts_with("Border names 2 instances: "));
     fx.text(&["bem", "-f", &store, "Lobby.Border[2]", "-o", &out_text])
         .ok();
+    let alone = fx
+        .text(&["bem", "-f", &store, "Target", "-o", &out_text])
+        .ok();
     assert_eq!(
-        err(&["Target"]),
-        "Workspace.Target (ObjectValue) property Value refers to Workspace.Lobby.Door, which is not among the exported instances"
+        alone["warning"],
+        json!(
+            "Left empty, as the file does not hold what they refer to: Workspace.Target.Value (to Workspace.Lobby.Door)"
+        )
+    );
+    let project = fx.path("renium.project.jsonc");
+    let compared =
+        |path: &[&str]| fx.text(&[&["cmp", &out_text, "--project", &project], path].concat());
+    for (target, same) in [
+        ("Lobby", true),
+        ("Lobby.Border[2]", true),
+        ("Target", false),
+    ] {
+        let path = format!("Workspace.{target}");
+        fx.text(&["bem", "-f", &store, target, "-o", &out_text])
+            .ok();
+        let compared = compared(&["--path", &path]).ok();
+        assert_eq!(compared["matches"], json!(same), "{target}: {compared}");
+        assert_eq!(
+            compared["subtrees"]["before"],
+            compared["subtrees"]["after"]
+        );
+    }
+    assert_eq!(
+        compared(&[]).err(),
+        "A model says nothing of where its instance stands. Name the one instance to compare it with: `rbx cmp <root>/lobby.rbxm --path SERVICE.PATH`"
     );
     assert!(err(&["-i", "nope"]).starts_with("nope is not in Workspace"));
     assert!(err(&["Lobby", "-i", "lobby"]).starts_with("Give the target once"));
@@ -158,7 +185,9 @@ fn import_model_adds_the_tree_with_unique_names_sources_and_references() {
     let replicated = fx.store_arg("ReplicatedStorage");
     let lobby = fx.root.join("lobby.rbxm");
     let lobby_text = lobby.to_string_lossy().into_owned();
-    fx.text(&["bem", "-f", &store, "Lobby", "-o", &lobby_text])
+    // A model is read by its content, whatever its name says.
+    let export = ["bem", "-f", &store, "Lobby", "-o", &lobby_text];
+    fx.text(&[&export[..], &["--format", "rbxmx"]].concat())
         .ok();
     assert_eq!(
         fx.text(&["bim", "-f", &replicated, "Shared", "--model", &lobby_text])
@@ -167,7 +196,6 @@ fn import_model_adds_the_tree_with_unique_names_sources_and_references() {
             "imported": ["ReplicatedStorage.Shared.Lobby"],
             "instances": 5,
             "changedPaths": ["<root>/instances/ReplicatedStorage.renium", "<root>/src/ReplicatedStorage/Shared/Lobby/Helper.client.luau"],
-            "format": "rbxm",
             "model": "<root>/lobby.rbxm",
             "ok": true,
             "rootSettingsIds": ["editor:4"],
@@ -571,6 +599,16 @@ fn export_place_builds_the_project_and_queries_read_the_saved_values() {
         .err()
         .contains("bogus.rbxl")
     );
+    // Moved by hand: the folder that stood for it holds no script any more.
+    let shared = fx.path("src/ReplicatedStorage/Shared");
+    fs::rename(&shared, format!("{shared}2")).unwrap();
+    let moved = fx.text(&["bep", "-r", &root, "-o", &place_text]).ok();
+    assert_eq!(
+        moved["warning"],
+        json!(
+            "Still built as Folders though their script files are gone: ReplicatedStorage.Shared. `rbx br ReplicatedStorage.Shared` removes one"
+        )
+    );
 }
 
 #[test]
@@ -755,6 +793,85 @@ fn import_place_creates_a_project_and_records_the_build_base() {
     assert_eq!(
         fx.both(&["bg", "-f", &fresh_store, "Door", "Transparency"]),
         json!(0.5)
+    );
+}
+
+#[test]
+fn builds_of_a_partly_imported_place_take_the_rest_from_it_every_time() {
+    use rbx_dom_weak::InstanceBuilder;
+    let fx = Fixture::new("import-base");
+    let (place, part) = (fx.path("place.rbxl"), fx.path("part"));
+    let project = fx.path("part/renium.project.jsonc");
+    let write_place = |gravity: f32| {
+        let mut dom = sample_place_dom();
+        let (root, workspace) = (dom.root_ref(), dom.root().children()[0]);
+        let lobby = dom.get_by_ref(workspace).unwrap().children()[0];
+        let storage = dom.root().children()[1];
+        let workspace = dom.get_by_ref_mut(workspace).unwrap();
+        (workspace.properties).insert("Gravity".into(), gravity.into());
+        dom.insert(
+            root,
+            InstanceBuilder::new("HttpService").with_property("HttpEnabled", true),
+        );
+        dom.insert(
+            storage,
+            InstanceBuilder::new("ObjectValue")
+                .with_name("Far")
+                .with_property("Value", rbx_dom_weak::types::Variant::Ref(lobby)),
+        );
+        write_place_file(Path::new(&place), &dom);
+    };
+    let held = |file: &str| {
+        let dom = rbx_binary::from_reader(fs::File::open(file).unwrap()).unwrap();
+        let of = |class: &str, name: &str| {
+            let mut found = dom.descendants().filter(|row| row.class == class);
+            found.next()?.properties.get(&name.into()).cloned()
+        };
+        (
+            of("HttpService", "HttpEnabled") == Some(true.into()),
+            of("Workspace", "Gravity") == Some(90.0f32.into()),
+            place_reference_target(Path::new(file), "ReplicatedStorage.Far", "Value"),
+        )
+    };
+    let whole = |changed| (true, changed, Some("Workspace.Lobby".to_string()));
+    write_place(150.0);
+    fx.text(&["pi", &place, "-r", &part, "-s", "ReplicatedStorage"])
+        .ok();
+    let compared = fx.text(&["cmp", &place, "--full", "--project", &project]);
+    assert_eq!(compared.ok()["matches"], json!(true));
+    assert_eq!(
+        fx.text(&["cmp", &part, &place, "--full"]).err(),
+        "ReplicatedStorage.Far.Value refers to Workspace.Lobby, which the project does not hold. Compare the services it holds with `rbx cmp <root>/place.rbxl <root>/part`"
+    );
+    let export = |more: &[&str]| fx.text(&[&["bep", "-r", &part, "-o"], more].concat()).ok();
+    for _ in 0..2 {
+        assert_eq!(export(&[&place])["warning"], json!(null));
+        fx.text(&["build", "--project", &project, "-o", &place])
+            .ok();
+        assert_eq!(held(&place), whole(false));
+    }
+    write_place(90.0);
+    let other = fx.path("other.rbxl");
+    let changed = export(&[&other, "-s", "ReplicatedStorage"]);
+    let imported = "<root>/place.rbxl (the place this project was imported from)";
+    assert_eq!(
+        changed["warning"],
+        json!(format!(
+            "Only ReplicatedStorage was built from the project's files; every other service is as <root>/place.rbxl holds it, without changes made to the files since. Leave out -s to build them all\n{imported} changed since; what the project does not hold is taken from it as it is now"
+        ))
+    );
+    assert_eq!(held(&other), whole(true));
+    // An import of one service does not take the place of a base of all.
+    fx.text(&["pi", &place, "-r", &part]).ok();
+    fx.text(&["pi", &other, "-r", &part, "-s", "ReplicatedStorage"])
+        .ok();
+    assert_eq!(export(&[&other])["base"], json!("<root>/place.rbxl"));
+    fs::remove_file(&place).unwrap();
+    assert_eq!(
+        export(&[&other])["warning"],
+        json!(format!(
+            "Services and fields the project does not hold are missing, as {imported} is gone; import a place again, or name one with `rbx bep --base FILE`"
+        ))
     );
 }
 
@@ -1069,6 +1186,15 @@ fn export_place_writes_asset_ids_in_the_form_studio_reads() {
     assert_eq!(folder, compared);
     let unowned = fx.text(&["cmp", &fx.path("src")]).err();
     assert!(unowned.contains("No Renium or Rojo project exists in"));
+    let fresh = fx.path("fresh/renium.project.jsonc");
+    std::fs::create_dir(fx.path("fresh")).unwrap();
+    std::fs::write(&fresh, r#"{"schemaVersion": 1}"#).unwrap();
+    let empty = fx.text(&["cmp", &place, "--project", &fresh]).err();
+    assert!(
+        empty.contains("is still empty, so there is nothing to compare with; `rbx pi"),
+        "{empty}"
+    );
+    std::fs::remove_dir_all(fx.path("fresh")).unwrap();
 
     for args in [
         &["init", "-q"][..],
@@ -1089,4 +1215,22 @@ fn export_place_writes_asset_ids_in_the_form_studio_reads() {
     assert_eq!(revision("HEAD").ok()["added"], 1);
     assert_eq!(revision(&place).ok()["added"], 0);
     assert!(revision("HEAD~7").err().contains("Git revision"));
+    for args in [
+        &["checkout", "-q", "-b", "feature"][..],
+        &["commit", "-qam", "new"],
+        &["checkout", "-q", "HEAD~1"],
+        &["commit", "-q", "--allow-empty", "-m", "beside"],
+    ] {
+        assert!(git(&fx.root, args));
+    }
+    for (range, added, removed) in [
+        ("feature~1..feature", 1, 0),
+        ("feature..", 0, 1),
+        ("feature...", 0, 0),
+        ("HEAD...feature", 1, 0),
+    ] {
+        let ranged = revision(range).ok();
+        assert_eq!(ranged["added"], added, "{range}");
+        assert_eq!(ranged["removed"], removed, "{range}");
+    }
 }

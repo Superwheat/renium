@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail, ensure};
 use rbx_reflection::DataType;
 use serde_json::{Map, Value, json};
 
-use crate::bytecode::edit::{part_of_property, part_of_value};
+use crate::bytecode::edit::{cframe_with_part, part_of_property, part_of_value};
 use crate::bytecode::explorer::compact_path_string;
 use crate::bytecode::target::SEPARATORS;
 use crate::bytecode::value_text::{Place, same_number, value_text};
@@ -24,7 +24,7 @@ use crate::bytecode::{
 use crate::editor::paths::StorePaths;
 use crate::rbx::decode::rbx_reflection_class_is_a;
 use crate::rbx::encode::{
-    json_to_rbx_color3, rbx_logical_property_name, rbx_property_descriptor,
+    json_to_rbx_color3, other_content_uri_name, rbx_logical_property_name, rbx_property_descriptor,
     rbx_serialized_property_name_for_logical, saved_property, strip_enum_prefix,
 };
 use crate::settings::bytecode::{SettingsBytecode, settings_reference_index};
@@ -163,6 +163,7 @@ impl ClassProperty {
                 held.extend(names.iter().map(ToString::to_string));
             }
             held.extend(saved_property(class_name, name, Value::Null).map(|(saved, _)| saved));
+            held.extend(other_content_uri_name(class_name, name).map(str::to_string));
             held.extend(
                 rbx_serialized_property_name_for_logical(database, class_name, name)
                     .map(str::to_string),
@@ -263,7 +264,7 @@ impl Field {
     }
 
     /// The property it names, without the part of it.
-    fn base(&self) -> &str {
+    pub(crate) fn base(&self) -> &str {
         self.name.split('.').next().unwrap_or(&self.name)
     }
 
@@ -314,7 +315,8 @@ impl Field {
                 let mut value = of_property().or_else(|| of_attribute(base))?;
                 for name in parts.split('.') {
                     let Some(part) = part_of(&value, name) else {
-                        self.no_part.get_or_init(|| self.without_part(&value, name));
+                        self.no_part
+                            .get_or_init(|| without_part(base, &value, name));
                         return None;
                     };
                     value = Cow::Owned(part);
@@ -365,22 +367,6 @@ impl Field {
         name.and_then(|name| database.enums.get(name))
             .map(|found| found.items.keys().map(|item| &**item).collect())
             .unwrap_or_default()
-    }
-
-    fn without_part(&self, value: &Value, name: &str) -> String {
-        let base = self.base();
-        let text = value_text(value, Place::Line);
-        match part_names(value).as_slice() {
-            [] => format!("{base} is {text} and has no part {name}"),
-            parts => format!(
-                "{base} is {text} and has no part {name}; its parts are {}",
-                parts
-                    .iter()
-                    .map(|part| format!("{base}.{part}"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        }
     }
 
     /// What to say of a field none of the instances asked had: nothing where
@@ -447,6 +433,20 @@ fn known_property(name: &str) -> Option<&'static str> {
     found.map(|name| &**name)
 }
 
+/// Why the value of `base` has no part `name`.
+pub(crate) fn without_part(base: &str, value: &Value, name: &str) -> String {
+    let text = value_text(value, Place::Line);
+    let parts = part_names(value).into_iter();
+    let parts = parts.map(|part| format!("{base}.{part}"));
+    match parts.collect::<Vec<_>>().as_slice() {
+        [] => format!("{base} is {text} and has no part {name}"),
+        parts => format!(
+            "{base} is {text} and has no part {name}; its parts are {}",
+            parts.join(", ")
+        ),
+    }
+}
+
 /// The parts `part_of` takes of a value, as they are written after a dot.
 fn part_names(value: &Value) -> Vec<String> {
     let Some(object) = value.as_object() else {
@@ -455,6 +455,7 @@ fn part_names(value: &Value) -> Vec<String> {
     let named = match object.get("_type").and_then(Value::as_str) {
         Some("CFrame") => &["X", "Y", "Z", "Position", "Orientation"][..],
         Some("UDim2") => &["X", "Y"],
+        Some("Rect") => &["Min", "Max"],
         _ => {
             let keys = object.keys().filter(|key| *key != "_type");
             let capital = |key: &String| key[..1].to_ascii_uppercase() + &key[1..];
@@ -466,20 +467,74 @@ fn part_names(value: &Value) -> Vec<String> {
 
 /// A part of a value by the name Luau gives it: `Size.Y`, `CFrame.X`,
 /// `Position.X.Offset` of a UDim2.
-fn part_of(value: &Value, name: &str) -> Option<Value> {
+pub(crate) fn part_of(value: &Value, name: &str) -> Option<Value> {
     let object = value.as_object()?;
+    let kind = object.get("_type").and_then(Value::as_str);
     let lower = name.to_ascii_lowercase();
-    match (object.get("_type").and_then(Value::as_str), lower.as_str()) {
+    if let Some((half, fields)) = half_of(kind, &lower) {
+        let mut part = Map::from_iter([("_type".to_string(), json!(half))]);
+        part.extend(fields.map(|(field, key)| (key.to_string(), object[field].clone())));
+        return Some(Value::Object(part));
+    }
+    match (kind, lower.as_str()) {
         (Some("CFrame"), "x" | "y" | "z") => part_of(&part_of_value(value, "Position")?, name),
         (Some("CFrame"), _) => part_of_value(value, name),
-        (Some("UDim2"), "x" | "width") => {
-            Some(json!({ "_type": "UDim", "scale": object["xScale"], "offset": object["xOffset"] }))
-        }
-        (Some("UDim2"), "y" | "height") => {
-            Some(json!({ "_type": "UDim", "scale": object["yScale"], "offset": object["yOffset"] }))
-        }
+        (Some("Color3uint8"), "r" | "g" | "b") => Some(json!(object[&lower].as_f64()? / 255.0)),
         _ => entry(object, name).cloned(),
     }
+}
+
+/// `value` with the part `part_of` reads replaced; None for a value that is
+/// set whole.
+pub(crate) fn with_part(value: &Value, name: &str, part: Value) -> Option<Value> {
+    let mut object = value.as_object()?.clone();
+    let kind = object.get("_type").and_then(Value::as_str);
+    let lower = name.to_ascii_lowercase();
+    if let Some((_, fields)) = half_of(kind, &lower) {
+        for (field, key) in fields {
+            object.insert(field.to_string(), part.get(key)?.clone());
+        }
+        return Some(Value::Object(object));
+    }
+    match (kind, lower.as_str()) {
+        (Some("CFrame"), "x" | "y" | "z") => {
+            let place = with_part(&part_of_value(value, "Position")?, name, part)?;
+            return cframe_with_part(Some(value), "Position", &place).ok();
+        }
+        (Some("CFrame"), _) => return cframe_with_part(Some(value), name, &part).ok(),
+        (Some("Color3uint8"), _) => {
+            for channel in ["r", "g", "b"] {
+                object.insert(channel.to_string(), part_of(value, channel)?);
+            }
+            object.insert("_type".to_string(), json!("Color3"));
+            object.insert(lower, part);
+        }
+        (Some("EnumItem" | "BrickColor" | "NumberSequence" | "ColorSequence" | "Ref"), _) => {
+            return None;
+        }
+        _ => {
+            let mut fields = object.iter_mut().filter(|(field, _)| *field != "_type");
+            *fields
+                .find(|(field, _)| field.eq_ignore_ascii_case(name))?
+                .1 = part;
+        }
+    }
+    Some(Value::Object(object))
+}
+
+/// The X or Y of a UDim2 and the Min or Max of a Rect: its type, and the
+/// fields it is held in beside the names they have in it.
+fn half_of(
+    kind: Option<&str>,
+    lower: &str,
+) -> Option<(&'static str, [(&'static str, &'static str); 2])> {
+    Some(match (kind?, lower) {
+        ("UDim2", "x" | "width") => ("UDim", [("xScale", "scale"), ("xOffset", "offset")]),
+        ("UDim2", "y" | "height") => ("UDim", [("yScale", "scale"), ("yOffset", "offset")]),
+        ("Rect", "min") => ("Vector2", [("minX", "x"), ("minY", "y")]),
+        ("Rect", "max") => ("Vector2", [("maxX", "x"), ("maxY", "y")]),
+        _ => return None,
+    })
 }
 
 /// The numbers a value is made of, in the order they are written.
@@ -847,15 +902,33 @@ impl Kind {
                 alternatives("is:", wanted)
             );
         }
-        let classes = rbx_reflection_database::get()?.classes.keys();
-        let nearest = closest_property_names(wanted, classes.map(|name| &**name));
-        match nearest.as_slice() {
-            [] => bail!("Roblox has no class {wanted}"),
-            _ => bail!(
-                "Roblox has no class {wanted}; nearest: {}",
-                nearest.join(", ")
-            ),
-        }
+        bail!(unknown_class(wanted, |_| true))
+    }
+}
+
+/// What to say of a class Roblox does not have, with the nearest of the
+/// `fitting` ones.
+pub(crate) fn unknown_class(
+    wanted: &str,
+    fitting: impl Fn(&rbx_reflection::ClassDescriptor<'_>) -> bool,
+) -> String {
+    let classes = rbx_reflection_database::get().map(|database| &database.classes);
+    let classes = classes.into_iter().flat_map(|classes| classes.values());
+    let names = classes
+        .filter(|class| fitting(class))
+        .map(|class| class.name);
+    let mut nearest = closest_property_names(wanted, names);
+    if let [first, ..] = nearest.as_slice()
+        && first.eq_ignore_ascii_case(wanted)
+    {
+        nearest.truncate(1);
+    }
+    match nearest.as_slice() {
+        [] => format!("Roblox has no class {wanted}"),
+        _ => format!(
+            "Roblox has no class {wanted}; nearest: {}",
+            nearest.join(", ")
+        ),
     }
 }
 

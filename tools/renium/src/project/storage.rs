@@ -257,44 +257,6 @@ pub(crate) fn relocated_legacy_path(root: &Path, relative: &Path) -> Option<Path
         .map(Path::to_path_buf)
 }
 
-pub(crate) fn legacy_store_paths(root: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
-    let root = absolutize_for_daemon(root);
-    let layouts = LAYOUTS
-        .get()
-        .map(|layouts| {
-            layouts
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .values()
-                .filter(|layout| layout.project.starts_with(&root))
-                .cloned()
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let mut paths = BTreeMap::new();
-    for layout in layouts {
-        for source in service_directories(&layout.source)?
-            .into_iter()
-            .chain(layout.mapped.into_iter().map(|(source, _)| source))
-        {
-            let Some(store) = settings_path(&source) else {
-                continue;
-            };
-            if source_directory(&store) != absolutize_for_daemon(&source) {
-                continue;
-            }
-            paths.insert(
-                source
-                    .join(SERVICE_SETTINGS_FILE_NAME)
-                    .strip_prefix(&root)?
-                    .to_path_buf(),
-                store.strip_prefix(&root)?.to_path_buf(),
-            );
-        }
-    }
-    Ok(paths.into_iter().collect())
-}
-
 pub(crate) fn settings_path(service_dir: &Path) -> Option<PathBuf> {
     let absolute = absolutize_for_daemon(service_dir);
     if let Some(layouts) = LAYOUTS.get() {

@@ -113,7 +113,7 @@ rbx rev --through ID
 rbx rev --path src/ServerScriptService/Main.server.luau --print
 ```
 
-Commands keep the files they overwrite or delete under `.renium/editor-history`; `rbx rev --list` names them. `rbx rev --path FILE` brings one script back, and `rbx rev --sync latest` (or an ID) undoes a whole entry unless its files changed since. `--preview ID` and `--through ID` inspect and apply a multi-entry chain as one guarded local restore. Live Sync carries restored files to Studio automatically; without Live Sync, add `--apply-studio`.
+Commands keep what they change in scripts and instances under `.renium/editor-history`; `rbx rev --list` names it. `rbx rev --path FILE` brings one script back, and `rbx rev --sync latest` (or an ID) undoes a whole command and leaves later edits alone, or says which of them stand in its way. `--preview ID` and `--through ID` inspect and apply a multi-entry chain as one guarded local restore. Live Sync carries restored files to Studio automatically; without Live Sync, add `--apply-studio`.
 
 ## Scripts and saved data
 
@@ -149,14 +149,15 @@ rbx bs Workspace Lobby.Door -p 'Transparency=0.5' -p 'CanCollide=false' --push
 rbx bs Workspace Lobby --where 'is:Part Transparency>0.5' -p CanCollide=false --push
 rbx ba Workspace Lobby -n Pad -c Part -p 'Anchored=true' -p 'Size=[4,1,4]' --push
 rbx cp Workspace Lobby.Pad -I Props -n Pad2 --push
-rbx mv Workspace Lobby.Pad -I ReplicatedStorage.Props --push
+rbx mv Workspace Lobby.Pad Lobby.Sign -I ReplicatedStorage.Props --push
 rbx rn Workspace Lobby --where 'Glass' --replace Glass Window_ --push
 rbx br Workspace Lobby.OldPart Lobby.Sign --push
 ```
 
 - **Targets**: `Workspace Lobby.Door` or `Workspace.Lobby.Door` on every command, `-i ID|PATH`, `-x INDEX`, `-n NAME`, `-c CLASS`, and inline ordinals (`Border[2]`) for same-named siblings. Omit the target on `bg`/`bs` to address the service itself (`rbx bs Lighting -p 'ClockTime=18.25'`).
 - **UI**: `rbx ui TARGET` prints a UI and everything below it with its layout, text, and color values that are not the default, from the project files or, with `-p 1`, from a running client.
-- **Attributes, tags, and batches**: use `-S attribute` for attributes and `-p 'Tags=["Breakable"]'` for tags. Pipe JSON ops (`add`, `upsert`, `set`, `clone`, `rename`, `move`, `remove`) to `rbx ba [SERVICE] --batch - --push` for atomic multi-instance edits, or query stores in bulk with `rbx bb Workspace -j '{"ops":[{"type":"counts"}]}'`.
+- **Values**: JSON, plain text (`Material=Neon`), or a Luau constructor (`Size=UDim2.fromScale(.5,.1)`). `-p @Price=250` sets an attribute, `-p Position.Y=9` one part of a value, and `-p Tags=Breakable,Safe` the tags.
+- **Batches**: pipe JSON ops (`add`, `upsert`, `set`, `clone`, `rename`, `move`, `remove`) to `rbx ba [SERVICE] --batch - --push` for atomic multi-instance edits, or query stores in bulk with `rbx bb Workspace -j '{"ops":[{"type":"counts"}]}'`.
 
 ### Offline place and model files
 
@@ -223,7 +224,7 @@ rbx play -x
 
 - **`test`**: checks and pushes named scripts (bare `--push` pushes all changes), starts or restarts Play, stands the player at `--at`, waits on `--until` / `--client-until` / `--until-console`, evaluates `--server` / `--client` chunks, captures `--shot`, surfaces server and client console errors with local `.luau` source lines, and stops any session it started unless `--keep-open`. Supports `--setup`, `--teardown`, and reusable `--fixture FILE` JSON files.
 - **`play`**: `-s` starts solo Play; `--players N` starts a local server and `N` clients (`--add-players N` and `--leave -p N` test join/leave churn); `-r` restarts your session with `--push` or `--device NAME` in one step; `-x` stops Play and automatically surfaces any console errors (`--kill-orphans` closes orphaned test windows).
-- **`l` / `lc`**: `l` runs Luau in Edit when stopped or on the server during Play (`--edit` and `--server` pin the target; `-f FILE -a ARG` runs a script file with arguments). `lc CODE PLAYER` targets a play client (`--detach NAME` / `--collect NAME` for long-lived samplers). Edit-mode chunks run in Renium's sandbox with auto-yielding to stop runaway loops.
+- **`l` / `lc`**: `l` runs Luau in Edit when stopped or on the server during Play (`--edit` and `--server` pin the target; `-f FILE -a ARG` runs a script file with arguments). `lc CODE PLAYER` targets a play client (`--detach NAME` / `--collect NAME` for long-lived samplers). Edit-mode chunks run in Renium's sandbox with auto-yielding to stop runaway loops; a loop runs up to 0.2 s before it yields, in Play too.
 - **`co` / `wait`**: `co` reads server or client consoles (`--level`, `--grep`, `-F`, `--since-seq`); `wait` polls a Luau condition (`--result`, `--shot`, `-t SECONDS`) or waits a fixed duration (`rbx wait 30s`).
 
 ## Input, captures, audio, and performance
@@ -262,7 +263,7 @@ rbx dev set "iPhone 16 Pro" "iPad 10th Generation" --shot ui.png   # in Edit or 
 rbx audio auto --global        # mute unfocused Studio windows automatically (mute|unmute|auto|off|status)
 rbx fps unlock --global        # Windows: keep unfocused Studio at full FPS (unlock|default|status)
 rbx net set --player 1 --preset mid
-rbx perf start --player 1 --seconds 10
+rbx perf --player 1 --seconds 5   # frame rate, slowest frames and scripts, memory
 rbx perf heap --server
 rbx perf micro-start --player 1 --frames 256
 rbx perf micro-stop --player 1 --out reports/spike.gprx
@@ -270,9 +271,9 @@ rbx perf analyze reports/spike.gprx --frame 84 --scope '*Script*'
 rbx pf use iphone-11           # Windows: constrain Studio CPU/cores/memory (ls|cal|use|show|off|adv)
 ```
 
-- `audio` and `fps` accept `--player N`, `--pid PID`, or `--global` (synced with user settings `studioAudioMode` and `studioFpsMode`).
+- `audio` and `fps` accept `-p N`, `--pid PID`, or `--global` (synced with user settings `studioAudioMode` and `studioFpsMode`).
 - `net` applies per-client latency, jitter, and packet loss (`normal`, `mid`, `high`, `poor`, or custom `--in-delay`/`--out-loss`/etc.) without restarting Play (`rbx net restore --player 1` reverts).
-- `perf` records frame/CPU/GPU/memory/network counters (`snapshot`, `start`, `read`, `stop`, `export`), Luau heap snapshots with unparented instance references (`heap`), and `.gprx` MicroProfiler dumps (`micro-start`, `micro-stop`, `micro`, offline `analyze`).
+- `perf` reads the current counters, measures with `--seconds N` (or `start`, `read`, `stop` and `export` while you act), and takes Luau heap snapshots with unparented instance references (`heap`), and `.gprx` MicroProfiler dumps (`micro-start`, `micro-stop`, `micro`, offline `analyze`).
 
 ## Packages, publishing, Open Cloud, and Git
 

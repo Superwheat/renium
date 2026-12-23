@@ -14,7 +14,7 @@ rbx lof
 `ps` pushes files or directories; for store edits pass the store file with `-i ID` per instance (with its subtree), or `-u` to upsert without deleting; deletions need the store file without `-i`.
 New and edited scripts go straight in, however many. A push, `prop` or `del` with more than `liveSync.changesThreshold` other changes (default 5, 0 = scripts count too) applies nothing and fails with `heldForReview` and the change list in `review`; in a batch the pushes, saves, publishes and Play starts after it are held. Explain the effect in plain language, ask the user and rerun with `--yes` only after approval.
 Script files named on the `ps` command line apply without the hold if they pass syntax checks. Use `ps -s SERVICE` for a service's store file. Editor and Live Sync reviews also accept `rbx rv apply|skip`. `--no-review` also disables protected writes.
-Work in the place folder or add `--place <alias|placeId>`.
+Work in the place folder, add `--place <alias|placeId>`, or name files from the project root (`places/lobby/src/...`).
 If bulk reader discovery fails, keep the same `ps` arguments and add `--slow-import` to allow individual field writes.
 
 ## Live Sync
@@ -60,9 +60,9 @@ Place- and experience-level settings controlled by Roblox Game Settings / Creato
 
 ## File-backed undo
 
-Every command that overwrites or deletes script files (`se`, `br`, `ba`, `pi`, `pl`, Live Sync, `rev` itself) first keeps their text in `.renium/editor-history`. `rbx rev --list` names each entry's `time`, `command` and `files`; edits you make outside Renium are not kept.
-`rbx rev --path FILE` puts one script back as it was before the last command that changed it, wherever the script is now, and says which command that was; a second one takes it back again. Edits made outside Renium before that command stay. `--sync ID` picks another entry and `--print` only prints the text. A deleted script comes back as its file: attributes and children that were only in the store do not.
-`rbx rev --sync latest` undoes the newest entry whole (a returned `historyId` or an ID from the list selects another); it refuses newer edits and unconfirmed transactions, and `undo` in its answer takes it back. An entry of `ps` holds what Studio had. Entries without an `id` are small pushes; `--path FILE` reads those.
+Every command that changes scripts or instances in the files (`se`, `bs`, `ba`, `bb`, `br`, `mv`, `rn`, `cp`, `pi`, `pl`, Live Sync, `rev` itself) first keeps what it changes in `.renium/editor-history`, as one entry however much it does. `rbx rev --list` names each entry's `time`, `command` and `files`; edits you make outside Renium are not kept. The newest 200 entries stay, up to 256 MB.
+`rbx rev --sync latest` takes back the newest entry that is not `undone`, whole: a removed script with its children and attributes, a batch with every operation, a rename or move with all it touched. A returned `historyId` or an ID from the list selects another entry, `--service NAME` the newest that changed that service. Edits made since stay and `laterEditsKept` names their files; where they changed the same thing, nothing is written and the error names it and what to run instead. `undo` in the answer does the command again. An entry of `ps` holds what Studio had.
+`rbx rev --path SCRIPT` (its file, instance path or name) puts the whole text of one script back as it was before the last command that changed it, wherever the script is now, and says which command that was; a second one takes it back again. Edits made after that command go with the text: `note` says so and `undo` brings them back. `--sync ID` picks another entry and `--print` only prints the text. A removed script comes back as its file alone; take the entry back whole for its attributes and children. Entries without an `id` are small pushes; `--path` reads those.
 
 Live Sync transfers restored files; otherwise add `--apply-studio`. `--details` lists every restored path.
 

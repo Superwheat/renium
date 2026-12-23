@@ -1373,7 +1373,7 @@ def inp_parse_errors(ctx: Context):
         (("jump",), "Unknown input action"),
         (("wait", "abc"), "wait takes a duration"),
         (("hold", "W"), "hold needs a key and a duration"),
-        (("key",), "needs a value"),
+        (("key",), "needs a key such as W"),
     ]
     for actions, needle in cases:
         refused = ctx.rbx("inp", "-p", "1", "-w", "2", *actions, ok=False, timeout=60)

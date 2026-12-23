@@ -133,14 +133,19 @@ pub(super) fn binding(property: &NativeProperty) -> Result<Vec<u8>> {
         };
         count += 1;
         let sub = read_u32(&code, 0).unwrap();
-        let zero = read_u32(&code, 4).unwrap();
-        let branch = read_u32(&code, 8).unwrap();
+        // Some builds pass a constant zero as a further argument.
+        let at = if read_u32(&code, 4) == Some(0x52800003) {
+            8
+        } else {
+            4
+        };
+        let branch = read_u32(&code, at).unwrap();
         if sub & 0xffc003ff == 0xd1000000
             && u64::from((sub >> 10) & 4095) == offset
-            && zero == 0x52800003
             && branch & 0xfc000000 == 0x14000000
         {
-            let target = (method as i64 + 8 + ((branch << 6) as i32 >> 4) as i64) as u64;
+            let target =
+                (method + at as u64).wrapping_add_signed(((branch << 6) as i32 >> 4).into());
             let body = memory.code(target, 8)?;
             if read_u32(&body, 0).unwrap() & 0xff00001f == 0x34000002
                 && read_u32(&body, 4).unwrap() == 0xd65f03c0

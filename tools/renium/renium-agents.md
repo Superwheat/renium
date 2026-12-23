@@ -12,7 +12,7 @@ Do what was asked and nothing more. See each asked thing work once, then stop: o
 - Behavior: set up the state (money, place, timer, one hit from dying), do it as a player does (`inp`, `go`), read the value it changes. A range, price or cooldown: one value just inside, one just outside. If it must last: the one next moment that could break it (respawn, second round, other tab, rejoin with `--saves copy`).
 - Motion, handling, effects: real client and input, frames (`rs`, `inp`, `re`). Measure what has a number, then hand over: feel and taste are the user's.
 - A second player (`-p 2`) only when they must act or see. A clone of the character can be hit.
-- Lag, leaks: once reading shows the cause, fix it, then count for 15 s what should be gone. `rbx perf heap --server` names what stays in memory.
+- Lag, leaks: once reading shows the cause, fix it, then count for 15 s what should be gone. `rbx perf -p 1 --seconds 5` (or `--server`) names the frame rate and the slowest scripts, `rbx perf heap --server` what stays in memory.
 - Reported again: first do what the user did, with the same input.
 - A Play the user started: read in it, change nothing, leave it running.
 
@@ -28,9 +28,9 @@ Use these instead of working them out or testing them; change them only where th
 
 ## Calling rbx
 
-- `args` for one command, `steps` for several; `place`, `cwd` and `outputMode` once per call. After a failed step the rest still runs, except pushes, saves and publishes, and after a failed edit or push also a Play start.
+- `args` for one command, `steps` for several; `place`, `cwd` and `outputMode` once per call. After a failed step the rest still runs, except pushes, saves and publishes (a failed lookup holds nothing back), and after a failed edit or push also a Play start.
 - Edits, then `play -s` (or `play -r`, `test --push --keep-open`) and the checks as separate calls in the same message: calls for one place run in the order sent, and the last check ends with `play -x`.
-- A failed step: `{"resume":"TOKEN","steps":[["lc","return 1"]]}` runs the corrected one and those skipped. A long reply starts with what failed; `{"more":"TOKEN"}` reads on.
+- A failed step: `{"resume":"TOKEN","steps":[["lc","return 1"]]}` runs the corrected one, those skipped and again the file reads after a missing edit. A long reply starts with what failed; `{"more":"TOKEN"}` reads on.
 - Beside `steps` that prove something add `"keep":"shop: buying takes the price"`. After a later change `{"steps":[["ps"],["do","shop"]]}` runs them again and tells only what changed; `RENIUM/map.md` lists the kept ones.
 - Pictures come inline at a readable size (`--crop PATH` or `images:"full"` for every pixel) and clean up after themselves; name a file only when the user should have it.
 - Skip `status`, `cs`, `lst`, `so`, `ro`, `--version` and `--help`: a command that needs Studio opens the project's place or waits for it, and errors name the choices. `-w 60` waits when another session has Studio. Use the shell only when MCP is unavailable.
@@ -56,8 +56,8 @@ Use these instead of working them out or testing them; change them only where th
 
 - Look: `rbx tr Workspace Lobby --depth 2`, `rbx in Workspace Lobby.Door -F props,attrs`, `rbx ui StarterGui.Shop` (a whole UI with layout, text, colors).
 - Many edits: `rbx ba --batch - --push` with `stdin` `{"ops":[{"op":"upsert","parent":"Workspace.Props","name":"Pad","class":"Part","ref":"p","props":{"Anchored":true}},{"op":"clone","path":"#p","name":"Pad2"},{"op":"set","path":"Workspace.Door","props":{"Anchored":true}},{"op":"remove","path":"Workspace.Old"}]}` (also `rename` with `name`, `move` with `parent`; an upsert creates missing folders). Every path means the place before the batch, `#p.Child` is below an op's instance, and a reference property takes `"#p"` too.
-- One: `rbx bs Workspace Lobby.Pad -p 'Transparency=0.5' --push`, the service itself `rbx bs Lighting -p 'ClockTime=18' --push`, attributes `-S attribute`, tags `-p 'Tags=["A"]'`, every match `rbx bs Workspace Lobby --where 'is:Part Transparency>0.5' -p CanCollide=false --push`. Likewise `ba` adds, `br` removes, `cp` copies, `mv` moves, `rn` renames; `brokenRequires` in the answer names the `require` lines that no longer find their module.
-- Values are JSON or plain text by the property's type: `[x,y,z]`, `[r,g,b]` (0-255) or `#ff8800`, `Neon`, `Buy now`, `[scale,offset]`, `[xScale,xOffset,yScale,yOffset]`, `GothamBold` or `Montserrat,Bold`, `[#ff0000,#0000ff]` and `[0,1]` for gradients, `[8,8,24,24]` for a SliceCenter, an asset id, `x,y,z;rx,ry,rz` for a CFrame (or `Position` and `Orientation`; on a Model or a Folder they move its parts together), `Workspace.Lobby.Pad` for a reference; what `tr`, `in` and `ui` print is taken back. A new attribute takes its type from the text: `1,2,3` Vector3, `#ff8800` Color3.
+- One: `rbx bs Workspace Lobby.Pad -p 'Transparency=0.5' --push`, the service itself `rbx bs Lighting -p 'ClockTime=18' --push`, an attribute `-p @Price=250`, one part `-p Position.Y=9`, tags `-p Tags=A,B`, every match `rbx bs Workspace Lobby --where 'is:Part Transparency>0.5' -p CanCollide=false --push`. Likewise `ba` adds, `br` removes, `cp` copies, `mv` moves, `rn` renames; `bs`, `mv` and `br` take several targets (`rbx mv Workspace A B -I Props`); `brokenRequires` in the answer names the `require` lines that no longer find their module, `sameName` and `ambiguousRequires` a name that now exists twice. A script also goes by its file (`rbx rn src/ServerScriptService/Main.server.luau Rounds`) or by a name only it has.
+- Values are JSON, plain text by the property's type or a Luau constructor (`UDim2.fromScale(.5,.1)`): `[x,y,z]`, `[r,g,b]` (0-255) or `#ff8800`, `Neon`, `Buy now`, `[scale,offset]`, `[xScale,xOffset,yScale,yOffset]`, `GothamBold` or `Montserrat,Bold`, `[#ff0000,#0000ff]` and `[0,1]` for gradients, `[8,8,24,24]` for a SliceCenter, an asset id, `x,y,z;rx,ry,rz` for a CFrame (or `Position` and `Orientation`; on a Model or a Folder they move its parts together), `Workspace.Lobby.Pad` for a reference; what `tr`, `in` and `ui` print is taken back. A new attribute takes its type from the text: `1,2,3` Vector3, `#ff8800` Color3.
 - Computed builds: `rbx l --edit 'LUAU'` runs in Studio as one undo step; `rbx pl -s SERVICE` then brings the result into the files.
 
 ## Sync
@@ -69,7 +69,7 @@ Without Live Sync, Studio's changes come with `rbx pl` and file changes go with 
 
 ## Places, Git, other agents
 
-- Several places: `places/<alias>/src`, and `place` (or `--place`) names one. A place file: `rbx pi FILE` imports it without Studio. Open another place only with `rbx so FILE|PLACE_ID`, never by starting Studio yourself; never take focus or global input.
+- Several places: `places/<alias>/src`, and `place` (or `--place`) names one, as does a path that holds it (`places/lobby/src/Main.luau`). A place file: `rbx pi FILE` imports it without Studio. Open another place only with `rbx so FILE|PLACE_ID`, never by starting Studio yourself; never take focus or global input.
 - The project is plain files: commit `src`, `instances`, `RENIUM/checks` and `renium.project.jsonc`. `rbx vci` once per clone makes `git diff` and `git merge` understand the stores.
 - Another agent on the project: your own Git worktree and your own place in it (`rbx bep -o place.rbxl`, `rbx so place.rbxl`) before you write to Studio. Never stop or restart a Play you did not start.
 - Publishing, uploads and purchases need the user's authorization. Game settings are changed through `rbx oc`, not in place files.

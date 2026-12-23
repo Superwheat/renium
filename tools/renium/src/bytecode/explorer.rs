@@ -18,7 +18,7 @@ use crate::bytecode::edit::has_direct_package_link_child;
 use crate::bytecode::search::{
     ClassProperty, FieldScope, Search, StoreInstance, Test, entry, folded,
 };
-use crate::bytecode::target::{Target, check_service, place_store_target, split_number};
+use crate::bytecode::target::{Shared, Target, check_service, place_store_target, split_number};
 use crate::bytecode::{
     bytecode_input_looks_like_settings_file, fill_rows, read_store, resolve_bytecode_read_input,
     search_rows,
@@ -564,13 +564,15 @@ fn bytecode_batch_instance_index(
     if !target.is_given() && !or_service {
         bail!("Select the instance: id, path, index, name or className")
     }
-    if target.is_given() && target.matches(document)?.is_empty() {
+    if target.is_given() && target.matches(document, Shared::Nearest)?.is_empty() {
         let missing = target.missing(document, Path::new("")).to_string();
         insert_top_field(response, mode, "found", Value::Bool(false));
         insert_top_field(response, mode, "error", Value::String(missing));
         return Ok(None);
     }
-    target.find_or_service(document, Path::new("")).map(Some)
+    target
+        .find_one_or_service(document, Path::new(""), Shared::Nearest)
+        .map(Some)
 }
 
 /// Saved fields a reader does not ask for: what the engine recomputes on

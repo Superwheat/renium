@@ -306,7 +306,7 @@ fn note_session(open: &mut Open, args: &[String], text: &str) -> Started {
         } else if answer["launchNonce"].is_string() {
             open.insert(place_of(args), session());
         }
-    } else if step_kind(args) != StepKind::Read
+    } else if !step_kind(args).reads()
         && let Some(session) = open.get_mut(&place_of(args))
     {
         session.used = true;

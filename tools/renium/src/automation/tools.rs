@@ -15,6 +15,7 @@ use crate::cli::{
     ScriptGrepArgs, ScriptReadArgs, ScriptSearchArgs,
 };
 use crate::project::config;
+use crate::project::experience::{find_experience_root, project_path};
 use crate::project::sourcemap::{
     SourcemapNode, build_project_sourcemap_with_loaded, load_existing_sourcemap_root,
 };
@@ -975,17 +976,11 @@ impl ScriptMapping<'_> {
         self.naming.get_or_init(|| script_naming(self.root))
     }
 
-    /// Something typed as a path as the project path it stands for: forward
-    /// slashes, without the folder of the project, a leading `./` and a
-    /// trailing slash.
+    /// Something typed as a path as the project path it stands for, without a
+    /// leading `./` and a trailing slash.
     fn project_path(&self, typed: &str) -> String {
-        let typed = typed.replace('\\', "/");
-        let root = self.root.to_string_lossy().replace('\\', "/");
-        let below = typed.get(root.len()..).filter(|below| {
-            below.starts_with('/') && typed[..root.len()].eq_ignore_ascii_case(&root)
-        });
-        let path = below.map_or(typed.as_str(), |below| &below[1..]);
-        path.trim_start_matches("./")
+        project_path(self.root, typed)
+            .trim_start_matches("./")
             .trim_end_matches('/')
             .to_string()
     }
@@ -996,6 +991,11 @@ impl ScriptMapping<'_> {
     /// script that shares its name with one beside it has a number in its
     /// file's name (`Shop_2`) and goes by its own name as well.
     pub(super) fn scripts_named(&self, name: &str) -> Vec<PathBuf> {
+        self.named_in(&self.tree().0, name)
+    }
+
+    /// Those of `files` that go by `name`.
+    fn named_in(&self, files: &[PathBuf], name: &str) -> Vec<PathBuf> {
         let naming = self.naming();
         let asked = name.to_lowercase();
         let own_name = |path: &Path, file: &str| {
@@ -1006,7 +1006,7 @@ impl ScriptMapping<'_> {
             let mapped = mapped_name(self.built().ok()?, &relative(self.root, path)) == Some(own);
             mapped.then(|| own.to_string())
         };
-        let named = self.tree().0.iter().filter_map(|path| {
+        let named = files.iter().filter_map(|path| {
             let file = path.file_name()?.to_str()?;
             let script = crate::editor::paths::infer_source_script(file, naming);
             let of_folder = matches!(script, Some((_, None, _)));
@@ -1037,24 +1037,36 @@ impl ScriptMapping<'_> {
         })
     }
 
-    /// The names of scripts and folders nearest to one nothing goes by, as the
-    /// end of an error.
+    /// The scripts and folders whose names are nearest to one nothing goes by,
+    /// as the end of an error.
     pub(super) fn nearest(&self, name: &str) -> String {
         let (scripts, folders) = self.tree();
-        let scripts = (scripts.iter()).filter_map(|path| script_name(path, self.naming()));
-        let folders = folders.iter().filter_map(|path| path.file_name()?.to_str());
-        let names = scripts.chain(folders.map(str::to_string));
-        let names = names.collect::<Vec<_>>();
+        let scripts =
+            (scripts.iter()).filter_map(|path| Some((script_name(path, self.naming())?, path)));
+        let folders = (folders.iter())
+            .filter_map(|path| Some((path.file_name()?.to_str()?.to_string(), path)));
+        let named = scripts.chain(folders).collect::<Vec<_>>();
         let file = name.rsplit(['/', '\\']).next().unwrap_or(name);
         let script = crate::editor::paths::infer_source_script(file, self.naming());
         let wanted = match &script {
             Some((_, Some(name), _)) => name,
             _ => file.rsplit('.').next().unwrap_or(file),
         };
-        let names = names.iter().map(String::as_str);
-        match crate::bytecode::closest_property_names(wanted, names).as_slice() {
-            [] => String::new(),
-            nearest => format!("; nearest: {}", nearest.join(", ")),
+        let names = named.iter().map(|(name, _)| name.as_str());
+        let near = crate::bytecode::closest_property_names(wanted, names);
+        let near = near.iter().flat_map(|near| {
+            let alike = named.iter();
+            alike.filter(|(name, _)| name.eq_ignore_ascii_case(near))
+        });
+        let near = near.map(|(_, path)| path.as_path()).collect::<Vec<_>>();
+        // The script of a folder stands for it.
+        let stood_for = |path: &Path| near.iter().any(|other| other.parent() == Some(path));
+        let paths = near.iter().filter(|path| !stood_for(path));
+        let paths = paths.take(NAMED_SCRIPTS_LISTED);
+        let paths = paths.map(|path| relative(self.root, path));
+        match paths.collect::<Vec<_>>().join(", ").as_str() {
+            "" => String::new(),
+            nearest => format!("; nearest: {nearest}"),
         }
     }
 }
@@ -1127,6 +1139,9 @@ pub(crate) fn project_scripts_named(
     name: &str,
 ) -> anyhow::Result<Vec<PathBuf>> {
     let (root, source) = script_roots(project)?;
+    if has_script_extension(Path::new(name)) {
+        return Ok(vec![script_named(&root, &source, name)?]);
+    }
     let mapping = ScriptMapping::new(&root, &source);
     if let Some(path) = one_script(&mapping, name, "ck").map_err(anyhow::Error::msg)? {
         return Ok(vec![path]);
@@ -1268,26 +1283,17 @@ pub(crate) fn script_search(context: &BoundContext, parameters: &Value) -> Resul
     )
 }
 
-fn resolve_script(root: &Path, requested: &str, next: &str) -> Result<PathBuf, Failure> {
-    let path = PathBuf::from(requested);
-    let path = if path.is_absolute() {
-        path
-    } else {
-        root.join(path)
-    };
-    let path = canonical_path(&path).map_err(|error| {
-        failure(
-            format!("Failed to resolve {}: {error}", path.display()),
-            next,
-        )
-    })?;
+fn resolve_script(root: &Path, requested: &str) -> Result<PathBuf, Failure> {
+    let path = canonical_path(&root.join(requested))
+        .map_err(|_| failure(format!("{requested} does not exist"), "script-read"))?;
     let root = canonical_path(root)
         .map_err(|error| failure(format!("Failed to resolve project root: {error}"), "bind"))?;
-    if !path.starts_with(root) || !has_script_extension(&path) {
-        return Err(failure(
-            "Script path must be a .lua or .luau file inside the bound project",
-            next,
-        ));
+    if !path.starts_with(&root) || !has_script_extension(&path) {
+        let message = format!(
+            "{requested} is not a .lua or .luau file inside the project {}",
+            root.display()
+        );
+        return Err(failure(message, "script-read"));
     }
     Ok(path)
 }
@@ -1470,21 +1476,39 @@ pub(super) fn resolve_read_target(
     requested: &str,
 ) -> Result<PathBuf, Failure> {
     let root = mapping.root;
-    if root.join(requested).is_file() {
-        return resolve_script(root, requested, "script-read");
+    let path = mapping.project_path(requested);
+    if root.join(&path).is_file() {
+        return resolve_script(root, &path);
     }
     let named = || match one_script(mapping, requested, "sr") {
-        Ok(Some(path)) => resolve_script(root, &path.to_string_lossy(), "script-read").map(Some),
+        Ok(Some(path)) => resolve_script(root, &path.to_string_lossy()).map(Some),
         Ok(None) => Ok(None),
         Err(shared) => Err(failure(shared, "script-read")),
     };
-    let is_path = requested.contains(['/', '\\']) || has_script_extension(Path::new(requested));
+    let is_script = has_script_extension(Path::new(requested));
+    let is_path = is_script || requested.contains(['/', '\\']);
     let name_first = is_path || !requested.contains('.') && !mapping.maps_its_own_tree();
     if name_first && let Some(path) = named()? {
         return Ok(path);
     }
+    let above = is_path.then(|| find_experience_root(root).ok().flatten());
+    if let Some(above) = above.flatten()
+        && above.join(&path).exists()
+        && !root.join(&path).exists()
+    {
+        let message = format!(
+            "{requested} is not in the chosen place, {}; leave --place out to take the place from the path",
+            root.display()
+        );
+        return Err(failure(message, "script-read"));
+    }
+    if is_script {
+        let nearest = mapping.nearest(requested);
+        let message = format!("No script file is at {requested}{nearest}");
+        return Err(failure(message, "script-read"));
+    }
     let unmapped = match mapping.file(requested) {
-        Ok(file) => return resolve_script(root, file, "script-read"),
+        Ok(file) => return resolve_script(root, file),
         Err(unmapped) => unmapped,
     };
     if !name_first && let Some(path) = named()? {
@@ -1492,6 +1516,39 @@ pub(super) fn resolve_read_target(
     }
     let nearest = mapping.nearest(requested);
     Err(failure(format!("{}{nearest}", unmapped.0.m), "script-read"))
+}
+
+/// The script file that an edit or a check names, as a read does.
+pub(crate) fn script_named(root: &Path, source: &Path, requested: &str) -> anyhow::Result<PathBuf> {
+    resolve_read_target(&ScriptMapping::new(root, source), requested)
+        .map_err(|failure| anyhow::anyhow!(failure.0.m))
+}
+
+/// The script `requested` names, by any form a read takes, of those the
+/// project has, else of `removed`, which it had.
+pub(crate) fn script_there_or_removed(
+    root: &Path,
+    source: &Path,
+    requested: &str,
+    removed: &[PathBuf],
+) -> anyhow::Result<PathBuf> {
+    let mapping = ScriptMapping::new(root, source);
+    let missing = match resolve_read_target(&mapping, requested) {
+        Ok(path) => return Ok(path),
+        Err(missing) => missing,
+    };
+    match mapping.named_in(removed, requested).as_slice() {
+        [] => anyhow::bail!(missing.0.m),
+        [path] => Ok(path.clone()),
+        paths => {
+            let paths = paths.iter().map(|path| relative(root, path));
+            anyhow::bail!(
+                "{requested} names {} removed scripts: {}; pass one by its path",
+                paths.len(),
+                paths.collect::<Vec<_>>().join(", ")
+            )
+        }
+    }
 }
 
 fn script_read_at(root: &Path, source: &Path, parameters: &Value) -> Result<Value, Failure> {
@@ -1537,7 +1594,7 @@ fn read_folder(mapping: &ScriptMapping, requested: &str) -> Result<Option<Value>
     });
     let scripts = scripts.collect::<Vec<_>>();
     let path = match places.as_slice() {
-        [place] => place,
+        [place] if !place.is_empty() => place,
         _ => requested,
     };
     Ok((!scripts.is_empty()).then(|| json!({ "path": path, "folder": scripts })))
@@ -2515,12 +2572,14 @@ impl Query {
 /// The files and folders something names, as project paths: the one at that
 /// path, else the scripts and folders whose path ends with it (`Shop`, `Ui`,
 /// `Client/Ui`), else the scripts at and below an instance path
-/// (`ReplicatedStorage.Core.Network`).
+/// (`ReplicatedStorage.Core.Network`). The project folder itself is empty.
 pub(super) fn named_places(mapping: &ScriptMapping, name: &str) -> Result<Vec<String>, Failure> {
     let path = mapping.project_path(name);
     let (scripts, folders) = mapping.tree();
     let mut all = scripts.iter().chain(folders);
-    if all.any(|place| relative(mapping.root, place) == path) {
+    if in_scope(&relative(mapping.root, mapping.source), &path)
+        || all.any(|place| relative(mapping.root, place) == path)
+    {
         return Ok(vec![path]);
     }
     let mut places = mapping.folders_named(&path);
@@ -2668,7 +2727,8 @@ fn scopes_of_parts(
 }
 
 pub(super) fn in_scope(relative: &str, scope: &str) -> bool {
-    relative == scope
+    scope.is_empty()
+        || relative == scope
         || relative
             .strip_prefix(scope)
             .is_some_and(|rest| rest.starts_with('/'))
@@ -2761,7 +2821,10 @@ mod tests {
         for typed in ["Panle", "Panle.luau", "Ui/Panle", "ui.panle"] {
             let unknown = super::script_read_at(&root, &source, &json!({ "path": typed }));
             let unknown = unknown.map_err(|e| e.0.m).unwrap_err();
-            assert!(unknown.ends_with("; nearest: Panel"), "{unknown}");
+            assert!(
+                unknown.ends_with("; nearest: src/Client/Ui/Panel/init.client.luau"),
+                "{unknown}"
+            );
         }
         for typed in ["Client", "src/client/"] {
             let folder = super::script_read_at(&root, &source, &json!({ "path": typed }));
@@ -3009,34 +3072,40 @@ return Config
             hits(&one_file),
             vec![("src/ServerOther/Wheel.luau".to_string(), 1)]
         );
-        let parts = grep(json!({
-            "query": "grant\\w+", "regex": true, "caseInsensitive": true, "onlyMatching": true,
-            "scope": "src/Server",
-        }))
-        .unwrap();
-        assert_eq!(parts["totalMatches"], json!(2), "{parts}");
-        assert_eq!(
-            script_hits_text(&parts),
-            "src/Server/Shop.server.luau\n1: grantSpins\n3: GrantSpins\n3: grantSpins"
-        );
-        let literal_parts =
-            grep(json!({ "query": "SPINS", "caseInsensitive": true, "onlyMatching": true }))
-                .unwrap();
-        assert_eq!(
-            script_hits_text(&literal_parts),
-            "src/Server/Shop.server.luau\n1: Spins\n3: Spins\n3: Spins"
-        );
+        for (query, told) in [
+            (
+                json!({
+                    "query": "grant\\w+", "regex": true, "caseInsensitive": true,
+                    "onlyMatching": true, "scope": "src/Server",
+                }),
+                "src/Server/Shop.server.luau\n1: grantSpins\n3: GrantSpins\n3: grantSpins",
+            ),
+            (
+                json!({ "query": "SPINS", "caseInsensitive": true, "onlyMatching": true }),
+                "src/Server/Shop.server.luau\n1: Spins\n3: Spins\n3: Spins",
+            ),
+            (
+                json!({ "query": "grant", "caseInsensitive": true, "count": true }),
+                "src/Server/Shop.server.luau 2\nsrc/ServerOther/Wheel.luau 1",
+            ),
+            (
+                json!({ "query": "grant", "caseInsensitive": true, "count": true, "limit": 1 }),
+                "src/Server/Shop.server.luau 2\n1 of 2 scripts shown; -l N shows more",
+            ),
+            (
+                json!({ "query": "", "count": true }),
+                "src/Server/Shop.server.luau 3 lines\nsrc/ServerOther/Wheel.luau 1 lines",
+            ),
+        ] {
+            assert_eq!(script_hits_text(&grep(query).unwrap()), told);
+        }
         assert!(grep(json!({ "query": "Grant", "onlyMatching": true, "count": true })).is_err());
         let around =
             grep(json!({ "query": "Grant", "scope": "src/Server", "context": 1 })).unwrap();
-        let listed = around["results"][0]["hits"].as_array().unwrap();
-        assert!(listed.len() > 1, "{around}");
         assert_eq!(
-            listed.iter().filter(|hit| hit["context"] != true).count(),
-            1,
-            "{around}"
+            script_hits_text(&around),
+            "src/Server/Shop.server.luau\n2- end\n3: GrantSpins = grantSpins"
         );
-        assert!(script_hits_text(&around).contains("- "), "{around}");
         let cut = grep(json!({ "query": "rant", "scope": "src/Server", "context": 2, "limit": 1 }))
             .unwrap();
         let lines = cut["results"][0]["hits"]
@@ -3056,19 +3125,6 @@ return Config
         assert_eq!(hits(&code).len(), 2, "{code}");
         let ahead = grep(json!({ "query": "Grant(?!s)", "regex": true })).unwrap_err();
         assert!(ahead.contains("look-ahead"), "{ahead}");
-        let counted =
-            grep(json!({ "query": "grant", "caseInsensitive": true, "count": true })).unwrap();
-        assert_eq!(
-            script_hits_text(&counted),
-            "src/Server/Shop.server.luau 2\nsrc/ServerOther/Wheel.luau 1"
-        );
-        let first =
-            grep(json!({ "query": "grant", "caseInsensitive": true, "count": true, "limit": 1 }))
-                .unwrap();
-        assert_eq!(
-            script_hits_text(&first),
-            "src/Server/Shop.server.luau 2\n1 of 2 scripts shown; -l N shows more"
-        );
         let texts = |query: &str, more: serde_json::Value| {
             let mut request = json!({ "query": query });
             request
@@ -3176,7 +3232,7 @@ Grant(4)
             (
                 "Grant",
                 json!({ "word": true, "scope": ["Wheel,Buy:1-3", "Wheell"] }),
-                "--in Wheell: no script, folder or instance; nearest: Wheel\n\
+                "--in Wheell: no script, folder or instance; nearest: src/ServerOther/Wheel.luau\n\
                  src/ServerOther/Buy.client.luau\n1-3 buy\n2: Grant(1)"
                     .to_owned(),
             ),
