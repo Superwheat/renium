@@ -14,9 +14,8 @@ use crate::system::LockRecover;
 use copy::{NumberKey, Object, ObjectKey, Real, Reply, Stores, Version};
 use http::{Answer, Request};
 
-const CLOSING_TIME: Duration = STOP_TIMEOUT;
-const REQUEST_REST: Duration = Duration::from_secs(5);
-const WATCH_INTERVAL: Duration = Duration::from_secs(2);
+const REST: Duration = Duration::from_secs(2);
+const WATCH_INTERVAL: Duration = Duration::from_secs(1);
 const SHOWN_REFUSALS: usize = 20;
 const LOST_COPY: &str = "nothing: the copy ended with an earlier Renium daemon";
 const NOT_SEPARATE: &str = "Play did not start, because its saves cannot be kept separate";
@@ -88,6 +87,8 @@ struct Activity {
     open_requests: usize,
     last_request: Option<Instant>,
     last_play: Option<Instant>,
+    /// The plugin in the test answers, so its end shows when the game has saved.
+    followed: bool,
     watched: bool,
 }
 
@@ -239,6 +240,7 @@ pub(super) fn prepare(
             let mut activity = session.activity.lock_recover();
             activity.holds += 1;
             activity.starts += 1;
+            activity.followed = false;
             activity.unreadable = experience
                 .is_none()
                 .then(|| "the place is not published".to_string());
@@ -289,7 +291,7 @@ fn run_in_edit(bridge: &BridgeServer, pid: u32, code: &str) -> Result<Value> {
 }
 
 fn wait_for_real_saves(pid: u32, wait: PollWait<'_>) -> Result<()> {
-    let deadline = Instant::now() + CLOSING_TIME + Duration::from_secs(20);
+    let deadline = Instant::now() + STOP_TIMEOUT + Duration::from_secs(20);
     while is_redirected(pid) {
         adopt(pid)?;
         anyhow::ensure!(
@@ -382,11 +384,16 @@ impl Session {
             activity.last_play = Some(Instant::now());
         }
         let rests = |last: Option<Instant>, time| last.is_none_or(|last| last.elapsed() >= time);
+        let closing_time = if activity.followed {
+            REST
+        } else {
+            STOP_TIMEOUT
+        };
         if activity.holds > 0
             || activity.starts != starts
             || activity.open_requests > 0
-            || !rests(activity.last_play, CLOSING_TIME)
-            || !rests(activity.last_request, REQUEST_REST)
+            || !rests(activity.last_play, closing_time)
+            || !rests(activity.last_request, REST)
         {
             return true;
         }
@@ -414,9 +421,14 @@ impl Session {
         let Ok(edit) = bridge.runtime_id_for_studio_pid(BridgeTarget::Edit, self.pid) else {
             return true;
         };
-        !studio_play_clients(&bridge, &edit).is_empty()
-            || !studio_play_status_for_runtime(&bridge, &edit)
-                .is_ok_and(|status| play_status_is_stopped(&status))
+        let Ok(state) = PlayState::read(&bridge, &edit) else {
+            return true;
+        };
+        let is_connected = !state.running.is_empty() || !state.closing.is_empty();
+        if is_connected {
+            self.activity.lock_recover().followed = true;
+        }
+        is_connected || !play_status_is_stopped(&state.status)
     }
 
     fn separate(&self, process: u32) -> Result<()> {
