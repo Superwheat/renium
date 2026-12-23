@@ -234,6 +234,9 @@ end
 function Fake:QueryDescendants(selector)
 	local found = {}
 	for _, object in self:GetDescendants() do
+		if object.ClassName == selector then
+			table.insert(found, object)
+		end
 		for outer, inner in string.gmatch(selector, "(%w+) >> (%w+)") do
 			if object:IsA(inner) and object:FindFirstAncestorWhichIsA(outer) then
 				table.insert(found, object)
@@ -1132,6 +1135,17 @@ do
 	assert(waited < 0.4)
 	rawget(localPlayer, "props").Character = nil
 	body:Destroy()
+
+	stage()
+	local npc = new("Humanoid", new("Model", services.Workspace, { Name = "Dummy" }), { Health = 100 })
+	local fallen = new("Humanoid", new("Model", services.Workspace, { Name = "Dummy" }), { Health = 5 })
+	buy.MouseButton1Click:Connect(function()
+		npc.Health = 80
+		fallen.Parent:Destroy()
+	end)
+	result = input(click)
+	assert(lines(result) == "Workspace.Dummy[1] health 100 -> 80|Workspace.Dummy[2] health 5 -> 'gone'", lines(result))
+	npc.Parent:Destroy()
 
 	idle(40)
 	stage()

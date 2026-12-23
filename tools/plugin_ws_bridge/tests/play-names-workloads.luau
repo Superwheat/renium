@@ -377,6 +377,8 @@ equal(hum(second.Character).Health, 100, "the humanoid of a character")
 refused(function() char(nil) end, "not nil", "a player who is not there")
 
 hum(first).Health = 0
+assert(hum(first).Health == 0 and char(first) == first.Character, "a chunk sees the character it killed")
+local _, hum, char, root = get({ "hum", "char", "root" })
 local died = clock
 onFrame = function()
 	if clock - died > 6 and hum and first.Character:FindFirstChildOfClass("Humanoid").Health <= 0 then
@@ -387,6 +389,7 @@ local ok, living = during(function() return hum(first) end)
 assert(ok and living.Health == 100 and clock - died < 7, `a respawn is waited for: {living}`)
 onFrame = nil
 living.Health = 0
+_, char = get({ "char" })
 refused(function() char(first) end, "Player1 is dead and did not respawn within 7 s; RespawnTime is 5", "a dead player")
 world.Players.CharacterAutoLoads, first.Character = false, nil
 refused(function() root(first) end, "CharacterAutoLoads is off", "a player who never spawned")

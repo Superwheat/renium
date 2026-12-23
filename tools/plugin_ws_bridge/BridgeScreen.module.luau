@@ -20,6 +20,7 @@ local TICK_SECONDS = 1.15
 -- An input that was sent this long after `watch` waited for its target.
 local LATE_SECONDS = 0.25
 local MAX_STATS = 300
+local MAX_OTHERS = 40
 local MAX_LINES = 12
 local MAX_WEAK_LINES = 4
 local MAX_BUTTONS = 6
@@ -183,6 +184,20 @@ function BridgeScreen.create(gui)
 		return state
 	end
 
+	-- The other characters in the world, whose health an input may change.
+	local others = {}
+	local function meetOthers()
+		table.clear(others)
+		local own, count = game:GetService("Players").LocalPlayer.Character, 0
+		for _, humanoid in workspace:QueryDescendants("Humanoid") do
+			local model = humanoid.Parent
+			if model ~= own and count < MAX_OTHERS then
+				count += 1
+				others[`{gui.pathOf(model)} health`] = humanoid
+			end
+		end
+	end
+
 	local function stats()
 		local player = game:GetService("Players").LocalPlayer
 		local values, count = {}, 0
@@ -215,6 +230,9 @@ function BridgeScreen.create(gui)
 			values.Character = character:GetPivot().Position
 			values["Character.Humanoid.Health"] = humanoid and humanoid.Health
 			values["Character tool"] = tool and tool.Name
+		end
+		for name, humanoid in others do
+			values[name] = if humanoid:IsDescendantOf(workspace) then humanoid.Health else "gone"
 		end
 		return values
 	end
@@ -630,6 +648,7 @@ function BridgeScreen.create(gui)
 				layersInWorld[layer] = true
 			end
 		end
+		meetOthers()
 		local state = look()
 		if fresh then
 			local moves = {}

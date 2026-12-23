@@ -93,16 +93,24 @@ local function living(who)
 	return model, humanoid, root
 end
 
-function steps.char(...)
-	return (living(person(...)))
-end
-
-function steps.hum(...)
-	return (select(2, living(person(...))))
-end
-
-function steps.root(...)
-	return (select(3, living(person(...))))
+-- A chunk is handed a living character first. After that it gets what the
+-- player has, so one that kills the character sees it dead and the next one come.
+local BODY = { char = 1, hum = 2, root = 3 }
+local function bodyStep(part: number, met)
+	return function(...)
+		local who = person(...)
+		if met[who] then
+			local model = if who:IsA("Player") then who.Character else who
+			local humanoid = model and model:FindFirstChildOfClass("Humanoid")
+			local now = select(part, model, humanoid, humanoid and humanoid.RootPart)
+			if now then
+				return now
+			end
+		end
+		local found = select(part, living(who))
+		met[who] = true
+		return found
+	end
 end
 
 local function floorUnder(point, depth, filterType, instances)
@@ -717,7 +725,7 @@ local function whyUnnamed(name, modules)
 end
 
 return function(wanted, ...)
-	local values, unnamed = table.pack(...), {}
+	local values, unnamed, met = table.pack(...), {}, {}
 	local modules, inWorld = nil, nil
 	for index, name in wanted do
 		if values[index] ~= nil then
@@ -735,8 +743,8 @@ return function(wanted, ...)
 				table.insert(unnamed, `{name} is nil: this Play has {#present} players now`)
 			end
 			continue
-		elseif steps[name] then
-			values[index] = steps[name]
+		elseif BODY[name] or steps[name] then
+			values[index] = if BODY[name] then bodyStep(BODY[name], met) else steps[name]
 			continue
 		end
 		modules = modules or gameModules()

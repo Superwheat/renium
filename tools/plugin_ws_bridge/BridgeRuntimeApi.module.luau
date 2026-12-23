@@ -3642,12 +3642,12 @@ updateMouse()
 		end
 		local function missNote(press): string
 			local detector = press.detector
-			local note = "no ClickDetector"
+			local player = game:GetService("Players").LocalPlayer
+			local held = player.Character and player.Character:FindFirstChildOfClass("Tool")
+			local note = if held then `the click went to {held.Name} in the hand` else "no ClickDetector"
 			if detector ~= nil then
-				local player = game:GetService("Players").LocalPlayer
 				local studs = player:DistanceFromCharacter(press.under.point)
 				local reach = detector.MaxActivationDistance
-				local held = player.Character and player.Character:FindFirstChildOfClass("Tool")
 				note = if studs > reach
 					then `its ClickDetector reaches {reach} studs; the player is {math.round(studs)} away`
 					elseif held then `its ClickDetector takes no clicks while the player holds {held.Name}; the tool's hotbar key puts it away`
