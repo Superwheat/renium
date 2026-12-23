@@ -53,17 +53,18 @@ pub(super) fn capture(
     Ok((w, h, Some(info)))
 }
 
-pub(super) fn click_size(
+/// Whether a point read off the picture is a point on the client's screen,
+/// at one scale both ways.
+pub(super) fn shows_the_screen(
     bridge: &BridgeServer,
     player: Option<&str>,
     info: Option<&Value>,
-    width: u32,
-    height: u32,
-) -> Option<Value> {
+    size: (u32, u32),
+) -> bool {
     if let Some(info) = info {
-        return scaled_click_size(info, width, height);
+        return has_its_shape(info, size);
     }
-    let info = bridge
+    bridge
         .call_for_selector_with_timeout(
             "captureGui",
             json!({}),
@@ -71,17 +72,14 @@ pub(super) fn click_size(
             player,
             Some(Duration::from_secs(1)),
         )
-        .ok()?;
-    scaled_click_size(&info, width, height)
+        .is_ok_and(|info| has_its_shape(&info, size))
 }
 
-fn scaled_click_size(info: &Value, width: u32, height: u32) -> Option<Value> {
-    let screen_width = info["viewportWidth"].as_f64()?;
-    let screen_height = info["viewportHeight"].as_f64()?;
-    let across = f64::from(width) / screen_width;
-    let down = f64::from(height) / screen_height;
-    ((across / down - 1.).abs() < 0.02 && (across - 1.).abs() > 0.01)
-        .then(|| json!([screen_width.round() as u32, screen_height.round() as u32]))
+fn has_its_shape(screen: &Value, (width, height): (u32, u32)) -> bool {
+    let side = |name: &str| screen[name].as_f64().unwrap_or_default();
+    let across = f64::from(width) / side("viewportWidth");
+    let down = f64::from(height) / side("viewportHeight");
+    (across / down - 1.).abs() < 0.02
 }
 
 fn crop(info: &mut Value, width: u32, height: u32, rgba: &mut Vec<u8>) -> Result<(u32, u32)> {
@@ -130,18 +128,18 @@ fn crop(info: &mut Value, width: u32, height: u32, rgba: &mut Vec<u8>) -> Result
 }
 
 #[test]
-fn a_scaled_capture_gives_its_size_in_click_units() {
-    for (screen, captured, clicks) in [
-        ([1759.2, 708.8], (2199, 886), Some(json!([1759, 709]))),
-        ([874., 402.], (1654, 760), Some(json!([874, 402]))),
-        ([800., 600.], (800, 600), None),
-        ([800., 600.], (1200, 1000), None),
-        ([0., 0.], (800, 600), None),
+fn a_capture_of_the_whole_screen_gives_click_points() {
+    for (screen, captured, shows) in [
+        ([1759.2, 708.8], (2199, 886), true),
+        ([874., 402.], (1654, 760), true),
+        ([800., 600.], (800, 600), true),
+        ([800., 600.], (1200, 1000), false),
+        ([0., 0.], (800, 600), false),
     ] {
         let info = json!({"viewportWidth":screen[0],"viewportHeight":screen[1]});
-        assert_eq!(scaled_click_size(&info, captured.0, captured.1), clicks);
+        assert_eq!(has_its_shape(&info, captured), shows, "{screen:?}");
     }
-    assert_eq!(scaled_click_size(&json!({"ok":false}), 800, 600), None);
+    assert!(!has_its_shape(&json!({"ok":false}), (800, 600)));
 }
 
 #[test]

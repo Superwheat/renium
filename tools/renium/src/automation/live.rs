@@ -3552,6 +3552,10 @@ impl LiveLoop {
             status.error = None;
         }
         drop(status);
+        let runtime = self.bridge.edit_runtime(self.context.runtime_id.as_deref());
+        if let Some(runtime) = runtime.filter(|_| !unchanged) {
+            crate::studio::automation::outdate_launch(&runtime);
+        }
         if let Some((_, error)) = deferred {
             self.control.fail(error);
         }

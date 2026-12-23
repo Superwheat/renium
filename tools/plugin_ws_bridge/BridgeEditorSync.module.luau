@@ -9796,6 +9796,17 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			end
 			targets.containers[#targets.containers + 1] = describe(group.target)
 		end
+		-- A store may omit the containers the engine makes. Those stay in Studio
+		-- with what they hold, as in every other push.
+		for _, group in ipairs(groups) do
+			if group.additive or #group.targetPath ~= 1 then continue end
+			for _, instance in ipairs(group.target:GetChildren()) do
+				if isEngineManagedContainerInstance(group.serviceName, instance) and not containers[instance] then
+					containers[instance] = group.serviceName
+					additiveTargets[instance] = true
+				end
+			end
+		end
 		local ordinalsByClass, binaryIds = {}, {}
 		for _, binding in ipairs(raw.bindings) do
 			validateObjectTable(binding, "Native service binding")
@@ -9884,9 +9895,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		for container, serviceName in pairs(containers) do
 			if additiveTargets[container] then continue end
 			for _, instance in ipairs(container:GetChildren()) do
-				if isEngineManagedContainerInstance(serviceName, instance) and not containers[instance] then
-					error("Native service payload is missing an existing engine container")
-				end
 				if not containers[instance] and not bound[instance]
 					and instance ~= Workspace.CurrentCamera
 					and includeManagedInstance(ctx, serviceName, instance)

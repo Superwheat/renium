@@ -1,0 +1,153 @@
+//! Pictures at the size a reply shows them.
+use anyhow::{Context, Result};
+
+/// Claude pays one token for each square of this many pixels a side that a
+/// picture touches, and shrinks one with a longer side than `LONGEST`.
+const SQUARE: usize = 28;
+const LONGEST: usize = 1568;
+
+/// The tokens a picture in a reply may cost. A 2199 x 886 capture goes out at
+/// 1391 x 560, where random words in size 9 text were all read back; at 800
+/// tokens size 11 text was misread, and the full capture costs twice as much.
+const TOKENS: usize = 1000;
+
+fn tokens(width: usize, height: usize) -> usize {
+    width.div_ceil(SQUARE) * height.div_ceil(SQUARE)
+}
+
+/// The largest size within the budget that keeps the picture's shape, where
+/// the picture is larger than that.
+fn fitted(width: usize, height: usize) -> Option<(usize, usize)> {
+    let fits = |w: usize, h: usize| tokens(w, h) <= TOKENS && w.max(h) <= LONGEST;
+    if width == 0 || height == 0 || fits(width, height) {
+        return None;
+    }
+    let shape = height as f64 / width as f64;
+    let area = (TOKENS * SQUARE * SQUARE) as f64;
+    let widest = ((area / shape).sqrt() as usize + SQUARE).min(width);
+    (1..=widest)
+        .rev()
+        .map(|w| (w, ((w as f64 * shape).round() as usize).max(1)))
+        .find(|&(w, h)| fits(w, h))
+}
+
+/// A PNG made small enough for a reply, with its width before and after;
+/// `None` for one that is as it is.
+pub(crate) fn for_reply(png: &[u8]) -> Result<Option<(Vec<u8>, usize, usize)>> {
+    let mut decoder = png::Decoder::new(png);
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().context("Not a PNG")?;
+    let from = reader.info().size();
+    let from = (from.0 as usize, from.1 as usize);
+    let Some(to) = fitted(from.0, from.1) else {
+        return Ok(None);
+    };
+    let mut pixels = vec![0; reader.output_buffer_size()];
+    let frame = reader.next_frame(&mut pixels)?;
+    let small = area_average(&pixels, from, to, frame.color_type.samples());
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, to.0 as u32, to.1 as u32);
+    encoder.set_color(frame.color_type);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    encoder.set_filter(crate::studio::CAPTURE_PNG_FILTER);
+    encoder.write_header()?.write_image_data(&small)?;
+    Ok(Some((bytes, from.0, to.0)))
+}
+
+/// The pixels each output pixel covers, with how much of each it covers; the
+/// shares of one output pixel add up to `from`.
+fn covered(from: usize, to: usize) -> Vec<Vec<(usize, u64)>> {
+    (0..to)
+        .map(|index| {
+            let (start, end) = (index * from, (index + 1) * from);
+            (start / to..end.div_ceil(to))
+                .map(|at| {
+                    let share = end.min((at + 1) * to) - start.max(at * to);
+                    (at, share as u64)
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// `source` at another size, every output pixel the average of the area it
+/// covers, which keeps thin UI strokes when shrinking.
+pub(crate) fn area_average(
+    source: &[u8],
+    from: (usize, usize),
+    to: (usize, usize),
+    channels: usize,
+) -> Vec<u8> {
+    let across = covered(from.0, to.0);
+    let narrowed = |row: usize| {
+        let row = &source[row * from.0 * channels..][..from.0 * channels];
+        let mut line = Vec::with_capacity(to.0 * channels);
+        for pixels in &across {
+            for channel in 0..channels {
+                let shares = pixels.iter();
+                line.push(
+                    shares
+                        .map(|(at, share)| u64::from(row[at * channels + channel]) * share)
+                        .sum::<u64>(),
+                );
+            }
+        }
+        line
+    };
+    let whole = (from.0 * from.1) as u64;
+    let mut output = Vec::with_capacity(to.0 * to.1 * channels);
+    let mut last = (usize::MAX, Vec::new());
+    for rows in covered(from.1, to.1) {
+        let mut sums = vec![0; to.0 * channels];
+        for (row, share) in rows {
+            if last.0 != row {
+                last = (row, narrowed(row));
+            }
+            for (sum, value) in sums.iter_mut().zip(&last.1) {
+                *sum += value * share;
+            }
+        }
+        output.extend(sums.iter().map(|sum| ((sum + whole / 2) / whole) as u8));
+    }
+    output
+}
+
+#[test]
+fn a_picture_is_shrunk_to_the_budget_and_keeps_its_shape_and_colors() {
+    for (size, expected) in [
+        ((2199, 886), Some((1391, 560))),
+        ((1920, 1080), Some((1148, 646))),
+        ((3840, 2160), Some((1148, 646))),
+        ((402, 874), None),
+        ((896, 868), None),
+        ((6000, 300), Some((1568, 78))),
+    ] {
+        let fitted = fitted(size.0, size.1);
+        assert_eq!(fitted, expected, "{size:?}");
+        let (width, height) = fitted.unwrap_or(size);
+        assert!(tokens(width, height) <= TOKENS);
+    }
+    assert_eq!(
+        area_average(&[0, 90, 30, 60, 60, 0], (3, 2), (2, 1), 1),
+        [45, 35]
+    );
+    assert_eq!(area_average(&[9, 8, 7, 6], (1, 1), (1, 1), 4), [9, 8, 7, 6]);
+
+    let mut full = Vec::new();
+    let mut encoder = png::Encoder::new(&mut full, 2199, 886);
+    encoder.set_color(png::ColorType::Rgba);
+    let pixels = [200, 100, 50, 255].repeat(2199 * 886);
+    let mut writer = encoder.write_header().unwrap();
+    writer.write_image_data(&pixels).unwrap();
+    writer.finish().unwrap();
+    let (small, from, to) = for_reply(&full).unwrap().unwrap();
+    assert_eq!((from, to), (2199, 1391));
+    let mut reader = png::Decoder::new(&small[..]).read_info().unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut pixels).unwrap();
+    assert_eq!((info.width, info.height), (1391, 560));
+    assert!(pixels.chunks_exact(4).all(|p| p == [200, 100, 50, 255]));
+    assert!(for_reply(&small).unwrap().is_none());
+    assert!(for_reply(b"image").is_err());
+}

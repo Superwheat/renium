@@ -115,6 +115,11 @@ impl Replies {
                 && bytes.len().div_ceil(3) * 4 + 80 <= budget
             {
                 budget -= bytes.len().div_ceil(3) * 4 + 80;
+                if let Some((full, shown)) = image.widths
+                    && let Some(Value::String(text)) = content[image.beside].get_mut("text")
+                {
+                    *text = text.replacen(&format!("X,Y@{full}"), &format!("X,Y@{shown}"), 1);
+                }
                 inline.push(json!({"type":"image","data":base64::encode(bytes),"mimeType":mime}));
             } else {
                 content.push(image.notice);
@@ -146,21 +151,36 @@ fn encoded_len(value: &impl serde::Serialize) -> usize {
 pub(super) struct Image {
     notice: Value,
     data: Option<(Vec<u8>, &'static str)>,
+    /// The width of the file and of the picture sent, where they differ.
+    widths: Option<(usize, usize)>,
+    /// The text of the reply that tells of the picture, by its place.
+    pub(super) beside: usize,
 }
 
 // Read while the step's file still holds this frame. A later capture
 // can use the same path. Encode only the frames that will be sent.
-pub(super) fn capture(file: &Path, mime: &'static str, limit: usize) -> Image {
+pub(super) fn capture(file: &Path, mime: &'static str, limit: usize, full: bool) -> Image {
+    const LARGEST_READ: u64 = 64 * 1024 * 1024;
     let len = file.metadata().map_or(0, |m| m.len());
-    let data = (len > 0 && len <= limit as u64)
-        .then(|| std::fs::read(file).ok().map(|bytes| (bytes, mime)))
+    let read = (len > 0 && len <= if full { limit as u64 } else { LARGEST_READ })
+        .then(|| std::fs::read(file).ok())
         .flatten();
+    let shrunk = |bytes: Vec<u8>| match crate::system::picture::for_reply(&bytes) {
+        Ok(Some((small, from, to))) => (small, Some((from, to))),
+        _ => (bytes, None),
+    };
+    let (bytes, widths) = match read {
+        Some(bytes) if !full => shrunk(bytes),
+        read => (read.unwrap_or_default(), None),
+    };
     Image {
         notice: text_content(format!(
             "Open {} ({len} bytes, inline limit)",
             file.display()
         )),
-        data,
+        data: (!bytes.is_empty() && bytes.len() <= limit).then_some((bytes, mime)),
+        widths,
+        beside: 0,
     }
 }
 
@@ -181,6 +201,8 @@ fn text_survives_captures_and_continues_without_reexecution() {
     let image = Image {
         notice: text_content("Open one.png (inline limit)".into()),
         data: Some((vec![0; PAGE], "image/png")),
+        widths: None,
+        beside: 0,
     };
     let original = "one \u{1f608} \"\\\n".repeat(6000);
     let response = replies.finish(

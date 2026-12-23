@@ -768,10 +768,7 @@ Studio logged during the run:
             text.push_str(&console);
         }
         if let Some(hint) = luau_error_hint(&text) {
-            text.push_str(
-                "
-Hint: ",
-            );
+            text.push_str("\nHint: ");
             text.push_str(hint);
         } else if let Some((_, tail)) = message.split_once("is not a valid member of ")
             && let Some(class) = tail.split_whitespace().next()

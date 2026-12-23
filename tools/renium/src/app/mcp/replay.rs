@@ -1,0 +1,1458 @@
+//! Keeps the steps of a call as a check of the project, and runs it again.
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use regex::Regex;
+use serde_json::Value;
+
+use super::batch::{Queued, named};
+use super::checks::{self, Check, Line, compare, facts, varying};
+use super::{
+    Images, OwnedSteps, Server, Step, collect_image_paths_from_json, extract_step_images,
+    is_play_start_step, is_play_stop_step, option_value, project_step_output, replies, step_output,
+    step_projection, step_subcommand, with_step_place, without_launch_nonce, worker,
+};
+use crate::cli::queue::{self, StepKind, step_kind};
+use crate::cli::{Commands, DoArgs};
+use crate::project::experience::resolve_experience_place;
+use crate::project::workflows::project_scripts;
+use crate::system::LockRecover;
+use crate::system::captures::is_image_file_name;
+
+const PLAYERS: [&str; 4] = ["-p", "--players", "-n", "--clients"];
+
+/// The open Play sessions by their place.
+pub(super) type Open = HashMap<String, Session>;
+
+#[derive(Clone, Default)]
+pub(super) struct Session {
+    start: Vec<String>,
+    /// Something ran in it, or it went on from an earlier one.
+    used: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Memory {
+    open: Mutex<Open>,
+    /// What each check answered in a run that differed, for `--accept`.
+    seen: Mutex<HashMap<PathBuf, Vec<Line>>>,
+}
+
+/// A step of a call and what it answered.
+#[derive(Clone)]
+pub(super) struct Ran {
+    pub(super) number: usize,
+    pub(super) line: Line,
+}
+
+#[derive(Default)]
+pub(super) struct Replayed {
+    pub(super) text: String,
+    pub(super) failed: bool,
+    pub(super) images: Vec<replies::Image>,
+    /// The steps that ran, for a call that keeps them under another name.
+    pub(super) lines: Vec<Line>,
+}
+
+/// What a step has at hand while its call runs.
+pub(super) struct Running<'a> {
+    pub(super) worker: &'a mut Option<worker::Worker>,
+    pub(super) cancelled: &'a AtomicBool,
+    pub(super) owned: &'a mut OwnedSteps,
+    /// Which pictures the call asked for, where it said so.
+    pub(super) images: Option<Images>,
+}
+
+/// What a start did not say on its line.
+#[derive(Default)]
+pub(super) struct Started {
+    pub(super) taken: Vec<String>,
+    /// It went on with a session or with saves of an earlier start.
+    pub(super) joined: bool,
+}
+
+struct Asked {
+    check: Check,
+    /// The steps as this run has them, with the answers it is compared with.
+    steps: Vec<Line>,
+    /// Where the answers are kept, unless they are not the check's own.
+    root: Option<PathBuf>,
+    cwd: PathBuf,
+}
+
+struct Answer {
+    args: Vec<String>,
+    text: String,
+    facts: Option<String>,
+}
+
+#[derive(Default)]
+struct Round {
+    answers: Vec<Answer>,
+    joined: bool,
+    restarted: bool,
+    failed: Option<usize>,
+}
+
+struct Settled {
+    round: Round,
+    differences: Vec<(usize, String)>,
+    varied: Vec<String>,
+    /// The kept answers and the new ones, each open where the runs varied.
+    kept: Vec<Line>,
+    seen: Vec<Line>,
+}
+
+type Exec<'a> = dyn FnMut(&[String], Option<&str>, bool) -> Step + 'a;
+
+/// Luau in Edit that adds to the place, so a second run would add again.
+fn builds(code: &str) -> bool {
+    static BUILDS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"Instance\.new|\.Parent\s*=[^=]|\.Source\s*=[^=]|:(?:Destroy|Clone|ClearAllChildren|UpdateSourceAsync|SetAttribute|AddTag|RemoveTag|PivotTo|Fill\w+|WriteVoxels)\(|(?:workspace|game)\b[\w.:()\x22'\[\]]*\.\w+\s*=[^=]",
+        )
+        .unwrap()
+    });
+    BUILDS.is_match(code)
+}
+
+fn without_push(args: &mut Vec<String>) {
+    while let Some(at) = args
+        .iter()
+        .position(|arg| arg == "--push" || arg.starts_with("--push="))
+    {
+        let paths = args[at + 1..]
+            .iter()
+            .take_while(|arg| !arg.starts_with('-'));
+        let end = at + 1 + paths.count();
+        args.drain(at..end);
+    }
+}
+
+fn without_restart(args: &mut Vec<String>) {
+    let Some((at, command)) = step_subcommand(args) else {
+        return;
+    };
+    let start = (command == "play").then(|| "-s".to_string());
+    for at in (at + 1..args.len()).rev() {
+        if matches!(args[at].as_str(), "-r" | "--restart") {
+            args.splice(at..=at, start.clone());
+        }
+    }
+}
+
+/// The first start of a check has the real saves in its copy, not what an
+/// earlier test left there.
+fn without_earlier_saves(args: &mut [String]) {
+    for at in 1..args.len() {
+        if args[at] == "--saves=copy" || args[at] == "copy" && args[at - 1] == "--saves" {
+            args[at] = args[at].replace("copy", "fresh");
+        }
+    }
+}
+
+/// Captures get a file of their own again, not the one this call named.
+fn without_capture_names(args: &mut Vec<String>) {
+    let media = |name: &str| is_image_file_name(name) || name.ends_with(".mp4");
+    let captures = matches!(
+        step_subcommand(args),
+        Some((_, "sc" | "shot" | "screenshot" | "rs" | "record-start"))
+    );
+    let (mut at, mut shot) = (0, false);
+    while at < args.len() {
+        let (flag, value) = args[at].split_once('=').unwrap_or((&args[at], ""));
+        let takes = matches!(flag, "--shot" | "-o" | "--output");
+        let words = if takes && media(value) || captures && media(&args[at]) {
+            1
+        } else if takes && args.get(at + 1).is_some_and(|next| media(next)) {
+            2
+        } else {
+            at += 1;
+            continue;
+        };
+        shot |= flag == "--shot";
+        args.drain(at..at + words);
+    }
+    if shot {
+        args.push("--shot".into());
+    }
+}
+
+/// The step as a check runs it, or nothing for one that changes the place or
+/// reads source.
+fn repeatable(line: &Line, cwd: &Path, playing: bool) -> Option<Line> {
+    let mut args = line.args.clone();
+    match queue::read(&args).ok()? {
+        Commands::StartStopPlay(_) | Commands::Test(_) => {
+            without_push(&mut args);
+        }
+        Commands::ExecuteLuau(luau) => {
+            let in_play = luau.server || luau.client || luau.player.is_some();
+            if luau.edit || !playing && !in_play {
+                let code = match (luau.inline_code.or(luau.code), luau.file) {
+                    (Some(code), _) if code != "-" => code,
+                    (_, Some(file)) => std::fs::read_to_string(cwd.join(file)).ok()?,
+                    _ => line.stdin.clone()?,
+                };
+                if builds(&code) {
+                    return None;
+                }
+            }
+        }
+        Commands::Do(_)
+        | Commands::Help(_)
+        | Commands::CheckLuau(_)
+        | Commands::ScriptSearch(_)
+        | Commands::ScriptGrep(_)
+        | Commands::ScriptRead(_)
+        | Commands::View(_)
+        | Commands::ExplainPath(_)
+        | Commands::ProjectValidate(_)
+        | Commands::Docs(_)
+        | Commands::ListClients(_)
+        | Commands::AssetSearch(_)
+        | Commands::JobStatus(_)
+        | Commands::LiveStatus(_)
+        | Commands::StudioStatus(_)
+        | Commands::LinkStatus(_) => return None,
+        _ if step_kind(&args) == StepKind::Change => return None,
+        _ => {}
+    }
+    without_capture_names(&mut args);
+    Some(Line {
+        args,
+        ..line.clone()
+    })
+}
+
+/// Whether the step fails without a Play session.
+fn plays(args: &[String]) -> bool {
+    match queue::read(args) {
+        Ok(
+            Commands::ExecuteClientLuau(_)
+            | Commands::Input(_)
+            | Commands::Press(_)
+            | Commands::Type(_)
+            | Commands::Goto(_),
+        ) => true,
+        Ok(Commands::ExecuteLuau(luau)) => luau.server || luau.client || luau.player.is_some(),
+        Ok(Commands::WaitUntil(wait)) => wait.server || wait.client || wait.player.is_some(),
+        Ok(Commands::Shot(shot)) => shot.client || shot.player.is_some(),
+        Ok(Commands::RecordStart(record)) => record.client || record.player.is_some(),
+        Ok(Commands::GetConsoleOutput(console)) => {
+            console.client || console.server || console.player.is_some()
+        }
+        Ok(Commands::Ui(ui)) => ui.player.is_some() || ui.target.is_empty(),
+        _ => false,
+    }
+}
+
+/// What a `do` step asks for; nothing for another step or its help.
+fn names_checks(args: &[String]) -> Option<DoArgs> {
+    matches!(step_subcommand(args), Some((_, "do"))).then_some(())?;
+    match queue::read(args) {
+        Ok(Commands::Do(given)) => Some(given),
+        _ => None,
+    }
+}
+
+fn place_of(args: &[String]) -> String {
+    option_value(args, &["--place"])
+}
+
+impl Memory {
+    pub(super) fn open(&self) -> Open {
+        self.open.lock_recover().clone()
+    }
+
+    pub(super) fn note_session(&self, args: &[String], step: &Step) -> Started {
+        note_session(&mut self.open.lock_recover(), args, &step.text)
+    }
+}
+
+/// A restart goes on with the saves, players and device of the start before
+/// it: what the session of a start has and its line does not say.
+fn note_session(open: &mut Open, args: &[String], text: &str) -> Started {
+    let mut started = Started::default();
+    if is_play_stop_step(args) {
+        open.remove(&place_of(args));
+    } else if is_play_start_step(args) {
+        let answer = step_output(text).unwrap_or_default();
+        let mut take = |names: &[&str], value: Option<String>| {
+            if let Some(value) = value.filter(|_| option_value(args, names).is_empty()) {
+                started.taken.extend([names[0].to_owned(), value]);
+            }
+        };
+        let separate = answer["saves"]["separate"] == true;
+        take(&["--saves"], separate.then(|| "copy".into()));
+        let players = answer["players"].as_u64();
+        take(&PLAYERS, players.map(|players| players.to_string()));
+        let device = answer["device"]["device"]["name"].as_str();
+        take(&["--device"], device.map(str::to_owned));
+        let running = answer["alreadyRunning"] == true;
+        started.joined = running || separate && option_value(args, &["--saves"]) != "fresh";
+        let session = || Session {
+            start: [args, &started.taken].concat(),
+            used: started.joined,
+        };
+        if answer["stopped"] == true {
+            open.remove(&place_of(args));
+        } else if running {
+            open.entry(place_of(args)).or_insert_with(session);
+        } else if answer["launchNonce"].is_string() {
+            open.insert(place_of(args), session());
+        }
+    } else if step_kind(args) != StepKind::Read
+        && let Some(session) = open.get_mut(&place_of(args))
+    {
+        session.used = true;
+    }
+    started
+}
+
+/// The steps a check can run again, and the numbers of the others.
+fn repeatables(ran: &[Ran], mut open: Open, cwd: &Path) -> (Vec<Ran>, Vec<usize>) {
+    let (mut kept, mut left) = (Vec::new(), Vec::new());
+    let mut begun = HashSet::new();
+    for step in ran {
+        let place = place_of(&step.line.args);
+        match repeatable(&step.line, cwd, open.contains_key(&place)) {
+            Some(mut line) => {
+                if begun.insert(place.clone()) && is_play_start_step(&line.args) {
+                    without_restart(&mut line.args);
+                }
+                kept.push(Ran {
+                    number: step.number,
+                    line,
+                });
+            }
+            None => left.push(step.number),
+        }
+        if is_play_stop_step(&step.line.args) {
+            open.remove(&place);
+        } else if is_play_start_step(&step.line.args)
+            && (!matches!(step_subcommand(&step.line.args), Some((_, "test")))
+                || step.line.args.iter().any(|arg| arg == "--keep-open"))
+        {
+            open.insert(place, Session::default());
+        }
+    }
+    (kept, left)
+}
+
+/// `steps` with the Play start they relied on in front, where they have none.
+fn with_start(mut steps: Vec<Line>, open: &Open, cwd: &Path) -> Vec<Line> {
+    let mut places = steps.iter().map(|s| place_of(&s.args)).collect::<Vec<_>>();
+    places.sort();
+    places.dedup();
+    for place in places {
+        let started = open.get(&place);
+        let needs = |line: &Line| {
+            plays(&line.args)
+                || started.is_some()
+                    && (matches!(step_kind(&line.args), StepKind::Look | StepKind::Session)
+                        || matches!(step_subcommand(&line.args), Some((_, "ui" | "co"))))
+        };
+        let first = steps
+            .iter()
+            .filter(|line| place_of(&line.args) == place)
+            .find(|line| is_play_start_step(&line.args) || needs(line));
+        if first.is_some_and(|line| !is_play_start_step(&line.args)) {
+            let args = with_step_place(&["play".into(), "-s".into()], Some(&place));
+            let start = started.and_then(|session| {
+                let line = Line {
+                    args: session.start.clone(),
+                    ..Line::default()
+                };
+                repeatable(&line, cwd, true)
+            });
+            let start = start.unwrap_or(Line {
+                args,
+                ..Line::default()
+            });
+            steps.insert(0, start);
+        }
+    }
+    steps
+}
+
+/// How a check found its place, and whether it uses the session there as it is.
+struct Found {
+    running: bool,
+    joined: bool,
+    /// Its saves are a copy, and stay one.
+    separate: bool,
+}
+
+/// A start of a session that holds nothing of an earlier one: no state, and
+/// neither the players, the device nor the saves a restart goes on with.
+fn renew(args: &mut Vec<String>, running: bool) {
+    let Some((at, command)) = step_subcommand(args) else {
+        return;
+    };
+    let test = command == "test";
+    let given = |names: &[&str]| !option_value(args, names).is_empty();
+    let mut flags = Vec::new();
+    if !args.iter().any(|arg| arg == "-r" || arg == "--restart") {
+        flags.push("-r");
+    }
+    if !given(&PLAYERS) && !given(&["--mode"]) {
+        flags.extend(["--mode", "play"]);
+    }
+    if !given(&["--saves"]) {
+        flags.extend(["--saves", "real"]);
+    }
+    if running && !given(&["--device"]) {
+        flags.extend(["--device", "off"]);
+    }
+    if running && test {
+        flags.push("--keep-open");
+    }
+    args.splice(at + 1..at + 1, flags.into_iter().map(str::to_owned));
+}
+
+/// Whether a session that is already open can stand in for the one the check
+/// starts.
+fn joinable(steps: &[Line], place: &str) -> bool {
+    const OWN_SESSION: [&str; 10] = [
+        "--fixture",
+        "--setup",
+        "--teardown",
+        "--players",
+        "--clients",
+        "-p",
+        "--mode",
+        "--saves",
+        "--device",
+        "--at",
+    ];
+    let mut starts = steps
+        .iter()
+        .filter(|line| is_play_start_step(&line.args) && place_of(&line.args) == place);
+    let first = starts.next();
+    starts.next().is_none()
+        && first.is_some_and(|line| option_value(&line.args, &OWN_SESSION).is_empty())
+}
+
+fn answer(
+    exec: &mut Exec,
+    owned: &mut OwnedSteps,
+    mut args: Vec<String>,
+    input: Option<&str>,
+) -> Answer {
+    let projection = step_projection(&mut args);
+    let step = exec(&args, input, false);
+    owned.observe(&args, &step.text);
+    let facts = (!step.failed).then(|| facts(&args, &step.text));
+    let text = match projection {
+        None => without_launch_nonce(&args, step.text),
+        fields => project_step_output(step.text, fields),
+    };
+    Answer { args, text, facts }
+}
+
+/// Runs the steps up to the first that fails. A session that was running
+/// stays open; one that this started ends.
+fn play_round(
+    steps: &[Line],
+    fresh: bool,
+    exec: &mut Exec,
+    owned: &mut OwnedSteps,
+) -> Result<Round, String> {
+    let mut round = Round::default();
+    let mut mine = OwnedSteps::default();
+    let mut found: HashMap<String, Found> = HashMap::new();
+    for (index, step) in steps.iter().enumerate() {
+        let mut args = step.args.clone();
+        let place = place_of(&args);
+        if is_play_start_step(&args) {
+            let first = !found.contains_key(&place);
+            if first {
+                let probe = ["play".into(), "--probe".into()];
+                let session = exec(&with_step_place(&probe, Some(&place)), None, false);
+                if session.failed {
+                    return Err(session.text);
+                }
+                let session = step_output(&session.text).unwrap_or_default();
+                let running = session["running"] == true;
+                if running && !session["launchNonce"].is_string() {
+                    return Err("A Play session that Renium did not start is running. rbx play -x ends it, if nobody plays in it".into());
+                }
+                let joined =
+                    running && !fresh && session["outdated"] != true && joinable(steps, &place);
+                round.joined |= joined;
+                round.restarted |= running && !joined;
+                let session = Found {
+                    running,
+                    joined,
+                    separate: session["saves"]["separate"] == true,
+                };
+                found.insert(place.clone(), session);
+            }
+            let found = &found[&place];
+            let test = matches!(step_subcommand(&args), Some((_, "test")));
+            if found.joined {
+                without_restart(&mut args);
+            } else {
+                if found.separate && option_value(&args, &["--saves"]).is_empty() {
+                    args.extend(["--saves".into(), "copy".into()]);
+                }
+                if first {
+                    without_earlier_saves(&mut args);
+                }
+                if first || test && found.running {
+                    renew(&mut args, found.running);
+                }
+            }
+        } else if is_play_stop_step(&args)
+            && found.get(&place).is_some_and(|found| found.running)
+            && !steps[index + 1..]
+                .iter()
+                .any(|later| place_of(&later.args) == place && is_play_start_step(&later.args))
+        {
+            round.answers.push(Answer {
+                args,
+                text: String::new(),
+                facts: None,
+            });
+            continue;
+        }
+        let answered = answer(exec, &mut mine, args, step.stdin.as_deref());
+        let failed = answered.facts.is_none();
+        let sees = matches!(
+            step_kind(&answered.args),
+            StepKind::Session | StepKind::PlayEnd
+        ) || matches!(queue::read(&answered.args), Ok(Commands::WaitUntil(_)));
+        let player = option_value(&answered.args, &["-p", "--player"]);
+        round.answers.push(answered);
+        if failed {
+            round.failed = Some(index);
+            if sees && found.contains_key(&place) {
+                let player = if player.is_empty() || is_play_start_step(&step.args) {
+                    "1".into()
+                } else {
+                    player
+                };
+                let shot = with_step_place(&["sc".into(), "-p".into(), player], Some(&place));
+                let picture = answer(exec, &mut mine, shot, None);
+                round
+                    .answers
+                    .extend(picture.facts.is_some().then_some(picture));
+            }
+            break;
+        }
+    }
+    for (place, found) in found {
+        if found.running
+            && let Some(play) = mine.play.remove(&place)
+            && owned.play.contains_key(&place)
+        {
+            owned.play.insert(place, play);
+        }
+    }
+    for end in mine.endings() {
+        exec(&end, None, true);
+    }
+    Ok(round)
+}
+
+impl Round {
+    fn facts(&self, steps: usize) -> Vec<Option<String>> {
+        let facts = self.answers.iter().take(steps);
+        facts.map(|answer| answer.facts.clone()).collect()
+    }
+}
+
+fn differs(steps: &[Line], facts: &[Option<String>]) -> bool {
+    let pairs = steps.iter().zip(facts);
+    pairs
+        .filter_map(|(step, facts)| Some((step.answer.as_ref()?, facts.as_ref()?)))
+        .any(|(kept, seen)| !compare(kept, seen).differences.is_empty())
+}
+
+/// Runs the check and compares. A session that was open may answer
+/// otherwise for what went on in it, and two runs of one game differ in
+/// times, ids and positions: what counts as a difference is the same in two
+/// sessions of their own.
+fn settled(
+    steps: &[Line],
+    fresh: bool,
+    exec: &mut Exec,
+    owned: &mut OwnedSteps,
+) -> Result<Settled, String> {
+    let compared = steps.iter().any(|step| step.answer.is_some());
+    let mut round = play_round(steps, fresh, exec, owned)?;
+    if round.joined
+        && compared
+        && (round.failed.is_some() || differs(steps, &round.facts(steps.len())))
+    {
+        round = play_round(steps, true, exec, owned)?;
+    }
+    let mut facts = round.facts(steps.len());
+    if round.failed.is_none() && differs(steps, &facts) {
+        let first = facts;
+        round = play_round(steps, true, exec, owned)?;
+        facts = round.facts(steps.len());
+        if round.failed.is_none() {
+            for (fact, first) in facts.iter_mut().zip(first) {
+                if let (Some(fact), Some(first)) = (fact, first) {
+                    *fact = varying(&first, fact);
+                }
+            }
+        }
+    }
+    let mut settled = Settled {
+        round,
+        differences: Vec::new(),
+        varied: Vec::new(),
+        kept: steps.to_vec(),
+        seen: steps.to_vec(),
+    };
+    for (index, seen) in facts.into_iter().enumerate() {
+        let (Some(seen), kept) = (seen, &steps[index].answer) else {
+            continue;
+        };
+        let found = compare(kept.as_ref().unwrap_or(&seen), &seen);
+        let differences = found.differences.into_iter();
+        settled
+            .differences
+            .extend(differences.map(|text| (index, text)));
+        settled.varied.extend(found.varied);
+        settled.kept[index].answer = Some(found.kept);
+        settled.seen[index].answer = Some(found.seen);
+    }
+    settled.varied.dedup();
+    Ok(settled)
+}
+
+fn varying_note(varied: &[String], steps: &[Line]) -> String {
+    if varied.is_empty() {
+        return String::new();
+    }
+    let saves = steps.iter().any(|line| {
+        is_play_start_step(&line.args) && option_value(&line.args, &["--saves"]).is_empty()
+    });
+    let more = varied.len().saturating_sub(6);
+    format!(
+        "\nNot compared, these vary from run to run: {}{}{}",
+        varied[..varied.len() - more].join(", "),
+        if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        },
+        if saves {
+            ". If the check changes saved data, start it with play -s --saves fresh"
+        } else {
+            ""
+        }
+    )
+}
+
+/// What a check is made of: its steps as it runs them, and the numbers of
+/// those left out of it.
+struct Prepared {
+    check: Check,
+    root: PathBuf,
+    place: String,
+    left: Vec<usize>,
+}
+
+fn prepared(mut check: Check, ran: &[Ran], open: &Open, cwd: &Path) -> Result<Prepared> {
+    let root =
+        checks::root(cwd).with_context(|| format!("{} is in no Renium project", cwd.display()))?;
+    let (ran, left) = repeatables(ran, open.clone(), cwd);
+    anyhow::ensure!(
+        !ran.is_empty(),
+        "edits, pushes and source reads are left out of a check, and nothing else ran"
+    );
+    let count = ran.len();
+    check.steps = with_start(ran.into_iter().map(|ran| ran.line).collect(), open, cwd);
+    let (starts, ran) = check.steps.split_at(check.steps.len() - count);
+    let unused = |start: &Line| {
+        let session = open.get(&place_of(&start.args));
+        session.is_some_and(|session| !session.used)
+    };
+    if !starts.iter().all(unused) || ran.iter().any(|step| step.answer.is_none()) {
+        for step in &mut check.steps {
+            step.answer = None;
+        }
+    }
+    let place = portable(&mut check, &root, cwd)?;
+    Ok(Prepared {
+        check,
+        root,
+        place,
+        left,
+    })
+}
+
+fn has_answers(steps: &[Line]) -> bool {
+    steps.iter().any(|step| step.answer.is_some())
+}
+
+/// Keeps the steps of a call that worked, with what they answered where they
+/// had a session of their own.
+pub(super) fn keep(check: Check, mut ran: Vec<Ran>, open: &Open, cwd: &Path) -> Result<String> {
+    ran.sort_by_key(|ran| ran.number);
+    let Prepared {
+        check, root, left, ..
+    } = prepared(check, &ran, open, cwd)?;
+    check.save(&root)?;
+    let mut text = format!(
+        "{}: kept ({}). Next time: [\"ps\"],[\"do\",\"{}\"]",
+        check.name,
+        counted(check.steps.len(), "step"),
+        check.name
+    );
+    if !has_answers(&check.steps) {
+        text += ", which keeps its answers: other steps ran before these in the session";
+    }
+    if !left.is_empty() {
+        text += &format!("\nLeft out: {}", named(left.into_iter()));
+    }
+    Ok(text)
+}
+
+/// The checks a `do` names, each with the values given for it.
+fn asked(given: &DoArgs, place: &str, cwd: &Path) -> Result<Vec<Asked>, String> {
+    let root = checks::root(cwd);
+    let mut asked = Vec::new();
+    for (name, values) in checks::read_names(&given.names)? {
+        let check = checks::find(root.as_deref(), &name)?;
+        let mut own = check.values.clone();
+        for (value, given) in values {
+            let slot = own.iter_mut().find(|(name, _)| *name == value);
+            let Some((_, slot)) = slot else {
+                let known = check.values.iter().map(|(name, _)| name.as_str());
+                let known = known.collect::<Vec<_>>().join(", ");
+                let takes = if known.is_empty() {
+                    "no values"
+                } else {
+                    &known
+                };
+                return Err(format!("{name} takes {takes}, not {value}"));
+            };
+            *slot = given;
+        }
+        let place = if place.is_empty() {
+            let (alias, id) = check.place.split_once(' ').unwrap_or((&check.place, ""));
+            let known =
+                |name: &str| matches!(resolve_experience_place(cwd, Some(name)), Ok(Some(_)));
+            if !known(alias) && known(id) {
+                id
+            } else {
+                alias
+            }
+        } else {
+            place
+        }
+        .to_owned();
+        let root = root.clone().unwrap_or_default();
+        asked.push(Asked::of(check, &own, &place, root));
+    }
+    Ok(asked)
+}
+
+/// What makes a `do` step wrong before it runs.
+pub(super) fn asks_wrongly(step: &Queued) -> Option<String> {
+    let given = names_checks(&step.args)?;
+    asked(&given, &place_of(&step.args), &step.cwd).err()
+}
+
+impl Server {
+    /// Runs a `do` step, or nothing for any other.
+    pub(super) fn replay(&self, step: &Queued, running: &mut Running) -> Option<Replayed> {
+        let given = names_checks(&step.args)?;
+        let place = place_of(&step.args);
+        let asked = match &given.keep {
+            Some(text) => typed(text, step, &place).map(|asked| vec![asked]),
+            None => asked(&given, &place, &step.cwd),
+        };
+        let asked = match asked {
+            Ok(asked) => asked,
+            Err(error) => return Some(refused(error)),
+        };
+        if asked.is_empty() {
+            let kept = checks::root(&step.cwd).map(|root| checks::listing(&root));
+            let kept = kept.unwrap_or_default();
+            return Some(Replayed {
+                text: if kept.is_empty() {
+                    "No check is kept here yet".into()
+                } else {
+                    kept.join("\n")
+                },
+                ..Replayed::default()
+            });
+        }
+        let mut all = Replayed::default();
+        for asked in asked {
+            if running.cancelled.load(Ordering::Relaxed) {
+                all.failed = true;
+                break;
+            }
+            let one = self.run_asked(asked, given.accept, running);
+            if !all.text.is_empty() {
+                all.text.push('\n');
+            }
+            all.text.push_str(&one.text);
+            all.failed |= one.failed;
+            all.images.extend(one.images);
+            all.lines.extend(one.lines);
+        }
+        Some(all)
+    }
+
+    fn settle(
+        &self,
+        steps: &[Line],
+        fresh: bool,
+        cwd: &Path,
+        running: &mut Running,
+    ) -> Result<Settled, String> {
+        let ends = AtomicBool::new(false);
+        let Running {
+            worker,
+            cancelled,
+            owned,
+            ..
+        } = running;
+        let mut exec = |args: &[String], input: Option<&str>, ending: bool| {
+            let cancelled = if ending { &ends } else { *cancelled };
+            let step = self.run_step(worker, args, input, cwd, cancelled);
+            self.memory.note_session(args, &step);
+            step
+        };
+        settled(steps, fresh, &mut exec, owned)
+    }
+
+    /// The scripts written in the last day that Studio holds otherwise: the
+    /// session a check starts plays what was pushed.
+    fn unpushed(&self, steps: &[Line], cwd: &Path, running: &mut Running) -> String {
+        const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+        let Some(start) = steps.iter().find(|line| is_play_start_step(&line.args)) else {
+            return String::new();
+        };
+        let place = place_of(&start.args);
+        let root = match resolve_experience_place(cwd, Some(&place)) {
+            Ok(Some(place)) => Some(place.root),
+            _ => checks::root(cwd),
+        };
+        let Some(root) = root else {
+            return String::new();
+        };
+        let written = |file: &String| {
+            let modified = root.join(file).metadata().and_then(|file| file.modified());
+            modified.is_ok_and(|at| at.elapsed().is_ok_and(|age| age < DAY))
+        };
+        let mut args = vec!["ps".to_owned(), "--verify".to_owned()];
+        args.extend(project_scripts(&root).into_iter().filter(written));
+        if args.len() == 2 {
+            return String::new();
+        }
+        let args = with_step_place(&args, Some(&place));
+        let step = self.run_step(running.worker, &args, None, &root, running.cancelled);
+        let verified = step_output(&step.text).unwrap_or_default();
+        let Some(errors) = verified["sourceVerifyErrors"].as_array() else {
+            return String::new();
+        };
+        let shown = errors.iter().filter_map(Value::as_str).take(3);
+        format!(
+            "\nThis ran without {} that you edited but did not push: {}",
+            counted(errors.len(), "script"),
+            shown.collect::<Vec<_>>().join("; ")
+        )
+    }
+
+    fn images(&self, answers: &[Answer], cwd: &Path, running: &Running) -> Vec<replies::Image> {
+        let limit = self.replies.image_limit();
+        let full = running.images == Some(Images::Full);
+        let images =
+            |answer: &Answer| extract_step_images(&answer.args, &answer.text, cwd, limit, full);
+        answers.iter().flat_map(images).collect()
+    }
+
+    fn run_asked(&self, asked: Asked, accept: bool, running: &mut Running) -> Replayed {
+        let Asked {
+            mut check,
+            steps,
+            root,
+            cwd,
+        } = asked;
+        let name = check.name.clone();
+        let path = root.as_ref().map(|root| root.join(&name));
+        let mut keep_answers = |answers: &[Line]| match &root {
+            Some(root) => {
+                for (step, answered) in check.steps.iter_mut().zip(answers) {
+                    step.answer.clone_from(&answered.answer);
+                }
+                check.save(root)
+            }
+            None => Ok(()),
+        };
+        if accept
+            && let Some(path) = &path
+            && let Some(seen) = self.memory.seen.lock_recover().remove(path)
+            && seen.len() == steps.len()
+            && seen
+                .iter()
+                .zip(&steps)
+                .all(|(a, b)| (&a.args, &a.stdin) == (&b.args, &b.stdin))
+        {
+            return match keep_answers(&seen) {
+                Ok(()) => Replayed {
+                    text: format!("{name}: its last result is the right one now"),
+                    lines: seen,
+                    ..Replayed::default()
+                },
+                Err(error) => refused(format!("{name}: {error:#}")),
+            };
+        }
+        let began = Instant::now();
+        let unpushed = self.unpushed(&steps, &cwd, running);
+        let known = has_answers(&steps);
+        let settled = match self.settle(&steps, root.is_some() && !known, &cwd, running) {
+            Ok(settled) => settled,
+            Err(error) => return refused(format!("{name}: {error}")),
+        };
+        let took = format!(
+            "{:.0} s{}",
+            began.elapsed().as_secs_f64(),
+            if settled.round.restarted {
+                ", Play restarted"
+            } else {
+                ""
+            }
+        );
+        let answers = &settled.round.answers;
+        if let Some(index) = settled.round.failed {
+            let told = answers[index..].iter().map(|answer| answer.text.as_str());
+            let alone = if known || root.is_none() {
+                ""
+            } else {
+                "\nIt ran on its own for the first time and may need what an earlier call did: keep it again with those steps in front"
+            };
+            return Replayed {
+                text: format!(
+                    "{name}: step {} of {} failed ({took})\n> {}\n{}{alone}{unpushed}",
+                    index + 1,
+                    steps.len(),
+                    steps[index].shown(),
+                    told.collect::<Vec<_>>().join("\n")
+                ),
+                failed: true,
+                images: self.images(&answers[index..], &cwd, running),
+                lines: Vec::new(),
+            };
+        }
+        let mut replayed = Replayed::default();
+        if !known {
+            let texts = answers.iter().map(|answer| answer.text.as_str());
+            let texts = texts.filter(|text| !text.is_empty()).collect::<Vec<_>>();
+            replayed.text = texts.join("\n");
+        }
+        if !known || running.images.is_some() {
+            replayed.images = self.images(answers, &cwd, running);
+        }
+        let count = counted(steps.len(), "step");
+        if !settled.differences.is_empty() && !accept {
+            replayed.failed = true;
+            replayed.text = told_differences(&name, &steps, &settled.differences, &count, &took);
+            let mut pictures = Vec::new();
+            for answer in answers {
+                if let Some(value) = step_output(&answer.text) {
+                    collect_image_paths_from_json(&value, &mut pictures);
+                }
+            }
+            if !pictures.is_empty() {
+                replayed.text += &format!("\npictures: {}", pictures.join(", "));
+            }
+            let seen = path.map(|path| (path, settled.seen.clone()));
+            self.memory.seen.lock_recover().extend(seen);
+        } else if root.is_some() {
+            let verdict = if known && !accept {
+                "same as before"
+            } else {
+                "kept as it is now"
+            };
+            if !replayed.text.is_empty() {
+                replayed.text.push('\n');
+            }
+            replayed.text += &format!("{name}: {verdict} ({count}, {took})");
+        }
+        replayed.text += &unpushed;
+        replayed.text += &varying_note(&settled.varied, &steps);
+        let kept = if accept { &settled.seen } else { &settled.kept };
+        if *kept != steps
+            && let Err(error) = keep_answers(kept)
+        {
+            return refused(format!("{}\n{error:#}", replayed.text));
+        }
+        replayed.lines = settled.seen;
+        if settled.round.joined {
+            for line in &mut replayed.lines {
+                line.answer = None;
+            }
+        }
+        replayed
+    }
+}
+
+impl Asked {
+    fn of(check: Check, values: &checks::Values, place: &str, root: PathBuf) -> Self {
+        let own = check.values == *values;
+        let steps = check.steps.iter().map(|step| {
+            let step = step.filled(values);
+            Line {
+                args: with_step_place(&step.args, Some(place)),
+                answer: step.answer.filter(|_| own),
+                ..step
+            }
+        });
+        Self {
+            steps: steps.collect(),
+            cwd: root.join(&check.folder),
+            root: own.then_some(root),
+            check,
+        }
+    }
+}
+
+/// The check a shell gives on stdin, which is kept once it passed.
+fn typed(text: &str, step: &Queued, place: &str) -> Result<Asked, String> {
+    let check = checks::read_keep(text)?;
+    let steps = checks::read_steps(step.stdin.as_deref().unwrap_or_default())?.steps;
+    let ran = steps.into_iter().map(|line| Ran {
+        number: 0,
+        line: Line {
+            args: with_step_place(&line.args, Some(place)),
+            ..line
+        },
+    });
+    let made = prepared(check, &ran.collect::<Vec<_>>(), &Open::new(), &step.cwd)
+        .map_err(|error| format!("{error:#}"))?;
+    let values = made.check.values.clone();
+    Ok(Asked::of(made.check, &values, &made.place, made.root))
+}
+
+fn told_differences(
+    name: &str,
+    steps: &[Line],
+    differences: &[(usize, String)],
+    count: &str,
+    took: &str,
+) -> String {
+    let mut told = format!(
+        "{name}: {} changed, the same in two runs ({count}, {took})",
+        differences.len()
+    );
+    let mut last = None;
+    for (index, text) in differences.iter().take(8) {
+        if last.replace(index) == Some(index) {
+            told += &format!("; {text}");
+        } else {
+            told += &format!("\n{} {}: {text}", index + 1, steps[*index].shown());
+        }
+    }
+    if differences.len() > 8 {
+        told += &format!("\nand {} more", differences.len() - 8);
+    }
+    told + &format!("\nIf that is right now: [\"do\",\"{name}\",\"--accept\"]")
+}
+
+fn counted(count: usize, what: &str) -> String {
+    format!("{count} {what}{}", if count == 1 { "" } else { "s" })
+}
+
+fn refused(text: String) -> Replayed {
+    Replayed {
+        text,
+        failed: true,
+        ..Replayed::default()
+    }
+}
+
+/// Takes the text of a file outside the project into the step, which has to
+/// run without that file.
+fn carry_file(step: &mut Line, cwd: &Path) -> Result<()> {
+    let file = match queue::read(&step.args) {
+        Ok(Commands::ExecuteLuau(luau)) => luau.file,
+        Ok(Commands::ExecuteClientLuau(luau)) => luau.file,
+        _ => None,
+    };
+    let Some(file) = file.filter(|file| !cwd.join(file).starts_with(cwd)) else {
+        return Ok(());
+    };
+    let named = file.to_string_lossy();
+    let at = step.args.iter().position(|arg| arg.ends_with(&*named));
+    let at = at.context("The file of a step was not found in its arguments")?;
+    let text = std::fs::read_to_string(&file);
+    step.stdin = Some(text.with_context(|| format!("Could not read {}", file.display()))?);
+    let from = if step.args[at] == named { at - 1 } else { at };
+    step.args.drain(from..=at);
+    let after = step_subcommand(&step.args).map_or(0, |(command, _)| command + 1);
+    step.args.insert(after, "-".into());
+    Ok(())
+}
+
+/// Takes out of the steps what holds on this machine and in this call only,
+/// and returns the place they all ran in.
+fn portable(check: &mut Check, root: &Path, cwd: &Path) -> Result<String> {
+    let cwd = crate::system::files::canonical_path(cwd)?;
+    let folder = cwd.strip_prefix(root).unwrap_or(Path::new(""));
+    check.folder = folder.to_string_lossy().replace('\\', "/");
+    let steps = &mut check.steps;
+    let mut place = place_of(&steps[0].args);
+    if steps.iter().any(|step| place_of(&step.args) != place) {
+        place.clear();
+    }
+    if !place.is_empty() {
+        if let Ok(Some(known)) = resolve_experience_place(&cwd, Some(&place)) {
+            let id = known.place_id.map(|id| format!(" {id}"));
+            check.place = known.alias + &id.unwrap_or_default();
+        }
+        for step in steps.iter_mut() {
+            let at = step.args.iter().position(|arg| arg.starts_with("--place"));
+            let at = at.context("A step lost its place")?;
+            let words = if step.args[at] == "--place" { 2 } else { 1 };
+            step.args.drain(at..at + words);
+        }
+    }
+    for step in steps {
+        for arg in &mut step.args {
+            if let Ok(inside) = Path::new(arg).strip_prefix(&cwd)
+                && !inside.as_os_str().is_empty()
+            {
+                *arg = inside.to_string_lossy().replace('\\', "/");
+            }
+        }
+        carry_file(step, &cwd)?;
+    }
+    Ok(place)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(command: &str, answer: Option<&str>) -> Line {
+        Line {
+            args: command.split(' ').map(str::to_owned).collect(),
+            stdin: None,
+            answer: answer.map(str::to_owned),
+        }
+    }
+
+    /// A game with 100 coins at the start of each session, in which buying
+    /// costs `price`, and a clock that goes on between them.
+    #[derive(Default)]
+    struct Game {
+        price: i64,
+        coins: i64,
+        clock: i64,
+        running: bool,
+        by_hand: bool,
+        outdated: bool,
+        broken: bool,
+        separate: bool,
+        log: Vec<String>,
+    }
+
+    impl Game {
+        fn run(&mut self, args: &[String]) -> Step {
+            let command = args.join(" ");
+            self.clock += 1;
+            let text = match args[0].as_str() {
+                "play" if command == "play --probe" => format!(
+                    r#"{{"running":{},"launchNonce":{},"outdated":{},"saves":{{"separate":{}}}}}"#,
+                    self.running,
+                    if self.by_hand { "null" } else { r#""n""# },
+                    self.outdated,
+                    self.separate
+                ),
+                "play" if args.contains(&"-x".to_string()) => {
+                    self.running = false;
+                    r#"{"ok":true,"stopped":true}"#.into()
+                }
+                "play" | "test" if self.running && !args.contains(&"-r".to_string()) => {
+                    r#"{"ok":true,"alreadyRunning":true}"#.into()
+                }
+                "play" | "test" => {
+                    self.running = args[0] == "play" || args.contains(&"--keep-open".to_string());
+                    (self.coins, self.outdated) = (100, false);
+                    format!(r#"{{"ok":true,"launchNonce":"n{}"}}"#, self.clock)
+                }
+                "inp" if self.broken => "Shop.Buy is not visible".into(),
+                "inp" => {
+                    self.coins -= self.price;
+                    "{}".into()
+                }
+                "sc" => r#"{"path":"a.png"}"#.into(),
+                "l" => format!(r#"{{"Coins":{},"at":{}}}"#, self.coins, self.clock),
+                _ => String::new(),
+            };
+            let failed = args[0] == "inp" && self.broken;
+            self.log.push(command);
+            Step {
+                text,
+                failed,
+                cancelled: false,
+            }
+        }
+
+        fn settled(&mut self, steps: &[Line], fresh: bool) -> Result<Settled, String> {
+            self.log.clear();
+            let mut exec = |args: &[String], _: Option<&str>, _: bool| self.run(args);
+            settled(steps, fresh, &mut exec, &mut OwnedSteps::default())
+        }
+
+        fn starts(&self) -> usize {
+            self.log.iter().filter(|c| c.starts_with("play -r")).count()
+        }
+    }
+
+    fn differences(settled: &Settled) -> Vec<&str> {
+        settled
+            .differences
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn a_check_learns_what_varies_and_tells_what_changed() {
+        let mut game = Game {
+            price: 60,
+            ..Game::default()
+        };
+        let steps = [
+            line("play -s", Some("")),
+            line("inp -p 1 click Shop.Buy", Some("")),
+            line("l --server coins", Some(r#"{"Coins":999,"at":0}"#)),
+            line("play -x", None),
+        ];
+        let kept = game.settled(&steps, true).unwrap();
+        assert_eq!(differences(&kept), ["Coins 999 -> 40"]);
+        assert_eq!(kept.varied, ["at"]);
+        assert_eq!(
+            kept.seen[2].answer.as_deref(),
+            Some(r#"{"Coins":40,"at":<varies>}"#)
+        );
+        assert_eq!((game.starts(), game.running), (2, false));
+
+        let same = game.settled(&kept.seen, false).unwrap();
+        assert!(same.differences.is_empty() && same.varied.is_empty());
+        assert_eq!(same.kept, kept.seen);
+        assert_eq!(game.starts(), 1);
+
+        game.price = 100;
+        let changed = game.settled(&kept.seen, false).unwrap();
+        assert_eq!(differences(&changed), ["Coins 40 -> 0"]);
+        assert_eq!(changed.kept, kept.seen);
+        assert_eq!((game.starts(), game.running), (2, false));
+    }
+
+    #[test]
+    fn an_open_session_is_used_while_it_answers_the_same_and_stays_open() {
+        let mut game = Game {
+            price: 60,
+            coins: 100,
+            running: true,
+            ..Game::default()
+        };
+        let steps = [
+            line("play -s", Some("")),
+            line("inp -p 1 click Shop.Buy", Some("")),
+            line("l --server coins", Some(r#"{"Coins":40,"at":<varies>}"#)),
+            line("play -x", Some("")),
+        ];
+        for (outdated, starts) in [(false, 0), (false, 1), (true, 1)] {
+            game.outdated = outdated;
+            let settled = game.settled(&steps, false).unwrap();
+            assert!(settled.differences.is_empty(), "{:?}", settled.differences);
+            assert_eq!(
+                (game.starts(), game.running),
+                (starts, true),
+                "{:?}",
+                game.log
+            );
+        }
+        let restart = game.log.iter().find(|c| c.starts_with("play -r")).unwrap();
+        assert_eq!(restart, "play -r --mode play --saves real --device off -s");
+
+        game.coins = 100;
+        let two = [line("play -s --device iPad", Some("")), steps[2].clone()];
+        assert!(differences(&game.settled(&two, false).unwrap()) == ["Coins 40 -> 100"]);
+        assert_eq!(game.log.iter().filter(|c| c.contains("iPad")).count(), 2);
+
+        (game.separate, game.outdated) = (true, true);
+        let rejoins = ["play -s", "play -x", "play -r", "play -x"].map(|c| line(c, Some("")));
+        game.settled(&rejoins, false).unwrap();
+        assert_eq!(
+            game.log[1..],
+            [
+                "play -r --mode play --device off -s --saves fresh",
+                "play -x",
+                "play -r --saves copy",
+            ]
+        );
+
+        game.by_hand = true;
+        let refused = game.settled(&steps, false).err().unwrap();
+        assert!(refused.contains("did not start"), "{refused}");
+        assert!(game.running && game.log == ["play --probe"]);
+    }
+
+    #[test]
+    fn a_step_that_fails_brings_its_picture_and_ends_the_session() {
+        let mut game = Game {
+            broken: true,
+            ..Game::default()
+        };
+        let steps = [
+            line("play -s", Some("")),
+            line("inp -p 2 click Shop.Buy", Some("")),
+            line("l --server coins", Some("")),
+        ];
+        let settled = game.settled(&steps, false).unwrap();
+        assert_eq!(settled.round.failed, Some(1));
+        let answers = settled
+            .round
+            .answers
+            .iter()
+            .map(|answer| answer.args.join(" "));
+        assert_eq!(answers.last().unwrap(), "sc -p 2");
+        assert!(!game.running);
+        assert_eq!(game.log.len(), 5, "{:?}", game.log);
+        assert_eq!(game.log[4], format!("play -x --owned-launch n{}", 2));
+    }
+
+    #[test]
+    fn a_check_leaves_out_edits_pushes_and_the_names_of_captures() {
+        let ran = [
+            "se src/A.luau",
+            "sr A",
+            "l --edit Instance.new('Part',workspace)",
+            "l --edit return(#workspace:GetChildren())",
+            "test --push A.luau B.luau --until X --shot a.png -t 5",
+            "play -r --device iPad --saves copy",
+            "lc return(1)",
+            "sc -p 1 -o out/a.png",
+            "inp -p 1 --shot=b.png click Shop wait 1",
+            "ps",
+            "play -x",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(index, command)| Ran {
+            number: index + 1,
+            line: line(command, None),
+        })
+        .collect::<Vec<_>>();
+        let (kept, left) = repeatables(&ran, Open::new(), Path::new("."));
+        let kept = kept.iter().map(|ran| ran.line.args.join(" "));
+        assert_eq!(
+            kept.collect::<Vec<_>>(),
+            [
+                "l --edit return(#workspace:GetChildren())",
+                "test --until X -t 5 --shot",
+                "play -r --device iPad --saves copy",
+                "lc return(1)",
+                "sc -p 1",
+                "inp -p 1 click Shop wait 1 --shot",
+                "play -x",
+            ]
+        );
+        assert_eq!(left, [1, 2, 3, 10]);
+    }
+
+    #[test]
+    fn a_check_starts_the_session_its_steps_relied_on() {
+        let starts = |steps: &[&str], open: &Open| {
+            let steps = steps.iter().map(|command| line(command, None)).collect();
+            with_start(steps, open, Path::new("."))[0].args.join(" ")
+        };
+        let closed = Open::new();
+        assert_eq!(starts(&["lc return(1)"], &closed), "play -s");
+        assert_eq!(
+            starts(&["--place a lc return(1)"], &closed),
+            "--place a play -s"
+        );
+        assert_eq!(starts(&["l return(1)"], &closed), "l return(1)");
+        assert_eq!(starts(&["wait 1ms", "tr Workspace"], &closed), "wait 1ms");
+        assert_eq!(starts(&["test --until X", "co"], &closed), "test --until X");
+        let mut open = Open::new();
+        let start = line("play -r --push -p 2", None).args;
+        assert!(!note_session(&mut open, &start, r#"{"launchNonce":"a"}"#).joined);
+        let joined = line("play -s", None).args;
+        note_session(
+            &mut open,
+            &joined,
+            r#"{"alreadyRunning":true,"launchNonce":"a"}"#,
+        );
+        assert_eq!(starts(&["l return(1)"], &open), "play -r -p 2");
+        let again = line("play -r", None).args;
+        let answer = r#"{"launchNonce":"b","players":2,"saves":{"separate":true},"device":{"device":{"name":"iPad"}}}"#;
+        let started = note_session(&mut open, &again, answer);
+        assert_eq!(started.taken.join(" "), "--saves copy -p 2 --device iPad");
+        assert!(started.joined);
+        assert_eq!(
+            starts(&["l return(1)"], &open),
+            "play -r --saves copy -p 2 --device iPad"
+        );
+        note_session(&mut open, &line("play -x", None).args, "");
+        assert_eq!(starts(&["l return(1)"], &open), "l return(1)");
+    }
+
+    #[test]
+    fn a_check_is_compared_with_answers_of_a_session_of_its_own_only() {
+        let root = crate::tests::support::temp_dir("kept-answers");
+        std::fs::write(root.join("renium.project.jsonc"), "{}").unwrap();
+        let mut open = Open::new();
+        let start = line("play -s", None).args;
+        note_session(&mut open, &start, r#"{"launchNonce":"a"}"#);
+        let new = open.clone();
+        note_session(&mut open, &line("ui -p 1", None).args, "");
+        assert!(!open[""].used);
+        note_session(&mut open, &line("lc x()", None).args, "");
+        for (name, steps, open, answers) in [
+            (
+                "own",
+                vec![line("play -s", Some("")), line("lc return(1)", Some("1"))],
+                &open,
+                2,
+            ),
+            (
+                "joined",
+                vec![line("play -s", None), line("lc return(1)", Some("1"))],
+                &open,
+                0,
+            ),
+            ("late", vec![line("lc return(1)", Some("1"))], &open, 0),
+            ("next", vec![line("lc return(1)", Some("1"))], &new, 1),
+            (
+                "offline",
+                vec![line("q a.rbxl x", Some("1"))],
+                &Open::new(),
+                1,
+            ),
+        ] {
+            let ran = steps
+                .into_iter()
+                .enumerate()
+                .map(|(number, line)| Ran { number, line });
+            let check = checks::read_keep(name).unwrap();
+            let told = keep(check, ran.collect(), open, &root).unwrap();
+            assert_eq!(told.contains("ran before"), answers == 0, "{told}");
+            let kept = checks::find(Some(&checks::root(&root).unwrap()), name).unwrap();
+            let answered = kept.steps.iter().filter(|step| step.answer.is_some());
+            assert_eq!(answered.count(), answers, "{name}");
+            assert_eq!(kept.steps[0].args[0] == "play", name != "offline");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

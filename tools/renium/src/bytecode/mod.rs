@@ -1554,6 +1554,37 @@ fn high_level_response(ctx: HighLevelBytecodeContext, mode: OutputMode) -> Map<S
 }
 
 pub(super) fn find_command(mut args: FindArgs) -> Result<()> {
+    let known = |name: &str| {
+        project_knows_service(&args.project.project_root, &args.project.src_root, name)
+    };
+    let place = |word: &str| {
+        split_leading_service(word, known)
+            .or_else(|| known(word).then(|| (word.to_string(), String::new())))
+    };
+    let first = args.query_or_service.as_deref();
+    if args.service.is_empty() && first.is_none_or(|word| word != "*" && place(word).is_none()) {
+        if let Some((service, below)) = args.path.as_deref().and_then(place) {
+            args.service = vec![service];
+            args.path = Some(below).filter(|below| !below.is_empty());
+        } else if args.query.is_none() {
+            args.query = args.query_or_service.take();
+        }
+    }
+    if let Some(query) = args.matching.take() {
+        let text = args.query.take();
+        if args.path.is_some() {
+            args.query = Some(format!("{} {query}", text.unwrap_or_default()));
+        } else {
+            (args.path, args.query) = (text, Some(query));
+        }
+    }
+    let scoped = args.query.is_some() && args.path.is_none() && args.service.is_empty();
+    let first = args.query_or_service.as_deref().filter(|_| scoped);
+    if let Some((service, below)) = first.and_then(|word| split_leading_service(word, known)) {
+        args.service = vec![service];
+        args.path = Some(below);
+        args.query_or_service = None;
+    }
     let source = |field: &str| field.eq_ignore_ascii_case("Source");
     if let Some((field, text)) = args.contains.as_deref().and_then(|s| s.split_once('='))
         && source(field)
@@ -1699,7 +1730,9 @@ fn find_service(
         .map(explorer_search_groups)
         .unwrap_or_default();
     if groups.is_empty() && !has_structured_filters {
-        bail!("Provide a query or filter: find <SERVICE> <QUERY> or find <SERVICE> --class Script");
+        bail!(
+            "Say what to find: rbx f {service} NAME or rbx f {service} -c CLASS; rbx tr {service} shows its tree"
+        );
     }
 
     let scope_parent = args
@@ -1721,7 +1754,11 @@ fn find_service(
                 ordinals: args.ords.as_deref(),
                 positional: None,
             };
-            match high_level_target_resolution(&ctx, target)? {
+            let resolved = match high_level_target_resolution(&ctx, target) {
+                Err(_) if args.all_services => return Ok(()),
+                resolved => resolved?,
+            };
+            match resolved {
                 HighLevelTargetResolution::Found(root_index) => Some(high_level_visible_tree(
                     &ctx.children_by_parent,
                     root_index,
@@ -2069,9 +2106,27 @@ pub(crate) fn inspect_command(args: InspectArgs) -> Result<()> {
     print_json_output(&Value::Array(nodes), args.pretty)
 }
 
+/// `bg Lighting Ambient` names a property of the service where no instance of
+/// it goes by that word.
 pub(super) fn bytecode_get_property(mut args: BytecodeGetPropertyArgs) -> Result<()> {
+    let service = args.input.service_or_file.as_deref().unwrap_or_default();
+    let word = args.selector.target.as_deref().unwrap_or_default();
+    let Some((property, _)) = reflected_property_default(service, word) else {
+        return read_properties(args);
+    };
+    match read_properties(args.clone()) {
+        Err(error) if !error.is::<ReportedFailure>() => {
+            args.selector.target = None;
+            args.property.insert(0, property);
+            read_properties(args)
+        }
+        read => read,
+    }
+}
+
+fn read_properties(mut args: BytecodeGetPropertyArgs) -> Result<()> {
     if let Some(inspect) = stored_properties_request(&args) {
-        return print_stored_properties(inspect);
+        return inspect_command(inspect);
     }
     if let Some(property) = adopt_positional_target(&mut args.input, None, &mut args.selector) {
         // The store file took the first positional; the word that was parsed
@@ -2394,9 +2449,9 @@ fn selects_by_option(selector: &BytecodeInstanceSelectorArgs) -> bool {
         || selector.path_segments_json.is_some()
 }
 
-/// A `bg SERVICE TARGET` call that names an instance of a service and no
-/// property, as the `in SERVICE TARGET -F props` call that lists the stored
-/// ones. A store file (`-f`) and the service itself still need a property.
+/// A `bg SERVICE [TARGET]` call that names no property, as the
+/// `in SERVICE TARGET -F props` call that lists the stored ones. A store file
+/// (`-f`) still needs a property.
 pub(crate) fn stored_properties_request(args: &BytecodeGetPropertyArgs) -> Option<InspectArgs> {
     let selector = &args.selector;
     let names_property = !args.property.is_empty() || !args.property_after_target.is_empty();
@@ -2404,7 +2459,7 @@ pub(crate) fn stored_properties_request(args: &BytecodeGetPropertyArgs) -> Optio
     if names_property
         || args.input.settings_file.is_some()
         || bytecode_input_looks_like_settings_file(service)
-        || selects_by_option(selector) == selector.target.is_some()
+        || selects_by_option(selector) && selector.target.is_some()
     {
         return None;
     }
@@ -2427,22 +2482,6 @@ pub(crate) fn stored_properties_request(args: &BytecodeGetPropertyArgs) -> Optio
         fields: vec!["props".to_string()],
         depth: None,
         pretty: args.pretty,
-    })
-}
-
-/// Prints the stored properties of the instance a `bg` call names without a
-/// property. The word after the service may have been meant as a property of
-/// the service, so a target that is not found says how to read one.
-pub(crate) fn print_stored_properties(inspect: InspectArgs) -> Result<()> {
-    let service = inspect.target.service_or_target.clone().unwrap_or_default();
-    let positional = inspect.target.target.is_some();
-    inspect_command(inspect).map_err(|error| {
-        if !positional || error.is::<ReportedFailure>() {
-            return error;
-        }
-        anyhow::anyhow!(
-            "{error:#}; rbx bg {service} -p PROPERTY reads a property of the service itself"
-        )
     })
 }
 
@@ -2472,9 +2511,7 @@ pub(crate) fn get_property_names(args: &mut BytecodeGetPropertyArgs) -> Result<V
     if !properties.is_empty() {
         return Ok(properties);
     }
-    bail!(
-        "Name the property: rbx bg SERVICE TARGET PROPERTY [PROPERTY...], or -p PROPERTY for the service itself"
-    )
+    bail!("Name the property to read from the store file: -p PROPERTY")
 }
 
 fn reflected_property_default(class_name: &str, name: &str) -> Option<(String, Value)> {

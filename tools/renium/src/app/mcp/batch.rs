@@ -5,6 +5,7 @@ use std::sync::Mutex;
 
 use serde_json::{Map, Value};
 
+use super::replay::Ran;
 use crate::system::LockRecover;
 
 const MAX_STOPPED: usize = 8;
@@ -22,6 +23,7 @@ struct Stopped {
     options: Map<String, Value>,
     steps: Vec<Queued>,
     gaps: Vec<(usize, usize)>,
+    ran: Vec<Ran>,
 }
 
 #[derive(Default)]
@@ -39,11 +41,17 @@ impl StoppedBatches {
         options: Map<String, Value>,
         steps: Vec<Queued>,
         gaps: Vec<(usize, usize)>,
+        ran: Vec<Ran>,
         tokens: &mut Vec<String>,
     ) -> String {
         let token = crate::app::output::automation_token("batch");
         let kept_steps = named(steps.iter().map(|step| step.number));
-        let note = if gaps.is_empty() {
+        let note = if steps.is_empty() {
+            format!(
+                ". To keep the batch, send only the corrected {}: {{\"resume\":\"{token}\",\"steps\":[[...]]}}",
+                named(gaps.iter().map(|gap| gap.1)),
+            )
+        } else if gaps.is_empty() {
             format!(
                 ". Once that is put right, {{\"resume\":\"{token}\"}} runs {kept_steps} as first written"
             )
@@ -63,6 +71,7 @@ impl StoppedBatches {
             options,
             steps,
             gaps,
+            ran,
         });
         note
     }
@@ -73,7 +82,12 @@ impl StoppedBatches {
         batch.map(|batch| batch.options.clone()).unwrap_or_default()
     }
 
-    pub(super) fn resume(&self, token: &str, given: Vec<Queued>) -> Result<Vec<Queued>, String> {
+    /// The steps left to run, and those that ran before the batch stopped.
+    pub(super) fn resume(
+        &self,
+        token: &str,
+        given: Vec<Queued>,
+    ) -> Result<(Vec<Queued>, Vec<Ran>), String> {
         let mut kept = self.0.lock_recover();
         let index = kept
             .iter()
@@ -91,12 +105,15 @@ impl StoppedBatches {
             *gaps = vec![last; given.len()];
         }
         let Stopped {
-            mut steps, gaps, ..
+            mut steps,
+            gaps,
+            ran,
+            ..
         } = kept.remove(index).unwrap();
         for ((at, number), step) in gaps.into_iter().zip(given).rev() {
             steps.insert(at, Queued { number, ..step });
         }
-        Ok(steps)
+        Ok((steps, ran))
     }
 }
 
@@ -111,10 +128,10 @@ fn corrected_steps_take_the_place_of_the_failed_ones() {
     let resumed = |gaps: &[(usize, usize)], given: &[&str]| {
         let batches = StoppedBatches::default();
         let kept = vec![step(1, "a"), step(3, "b")];
-        let note = batches.keep(Map::new(), kept, gaps.to_vec(), &mut Vec::new());
+        let note = batches.keep(Map::new(), kept, gaps.to_vec(), Vec::new(), &mut Vec::new());
         let token = note.split('"').nth(3).unwrap();
         let given = given.iter().map(|name| step(1, name)).collect();
-        let steps = batches.resume(token, given)?;
+        let (steps, _) = batches.resume(token, given)?;
         assert!(batches.resume(token, Vec::new()).is_err());
         let shown = steps.iter().map(|s| format!("{}{}", s.args[0], s.number));
         Ok::<_, String>(shown.collect::<Vec<_>>().join(" "))

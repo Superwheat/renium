@@ -34,7 +34,7 @@ rbx upd check                  # check for signed updates
 
 - **Project initialization (`init`)**: creates `renium.project.jsonc`, `src/`, `instances/`, and the project agent guides (`RENIUM.md` and `RENIUM/`). Running `rbx init` in a Rojo folder converts `default.project.json` automatically. Pass `--with git,wally,selene,docs,roblox-ts` to scaffold extras, or `--preview` to inspect the plan first. No other command creates a project unasked.
 - **Machine setup (`setup`)**: run by the installer. Installs the Studio plugin (`Renium.rbxm`), installs the macOS Studio launcher patch on macOS, writes the short `rbx` note to installed agents' global instructions (`~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`, `~/.config/opencode/AGENTS.md`, `~/.codeium/windsurf/memories/global_rules.md`), and registers the `renium` MCP server. Use `--status` to inspect, `--repair` to reinstall, `--uninstall` to remove all of the above (restoring the original macOS Studio binary), and `--dry-run` to preview.
-- **MCP server (`mcp`)**: `rbx mcp` exposes `rbx` over stdio as one MCP tool supporting single `args` or batched `steps`, overlapping calls (in order for one place, side by side for different places), per-step `stdin`, inline capture images (`images: "all"|"last"|"none"`), pagination (`more`), going on with a stopped batch from its corrected step (`resume`), and per-step `timing`. Run `rbx mcp --install` or `rbx mcp --uninstall` to add or remove the server entry across detected agents (Claude Code, Codex, Cursor, Windsurf, Gemini CLI, OpenCode); existing config files are preserved with a `<file>.renium.bak` backup.
+- **MCP server (`mcp`)**: `rbx mcp` exposes `rbx` over stdio as one MCP tool supporting single `args` or batched `steps`, overlapping calls (in order for one place, side by side for different places), per-step `stdin`, inline capture images (`images: "all"|"full"|"last"|"none"`), pagination (`more`), going on with a stopped batch from its corrected step (`resume`), keeping a batch as a check of the project (`keep`), and per-step `timing`. Run `rbx mcp --install` or `rbx mcp --uninstall` to add or remove the server entry across detected agents (Claude Code, Codex, Cursor, Windsurf, Gemini CLI, OpenCode); existing config files are preserved with a `<file>.renium.bak` backup.
 - **Updates (`upd`)**: `rbx upd check`, `rbx upd apply`, and `rbx upd auto [on|off]`. Signed releases can also install automatically while no Studio is connected and nothing else of Renium is running (`rbx upd auto off` disables this). Project guides refresh automatically when Renium updates.
 
 ## Project layout and configuration
@@ -210,6 +210,7 @@ rbx sx --save                  # save and close a local place (--terminate disca
 
 ```powershell
 rbx test --push Main Shop --at Workspace.Lobby.Pad --until 'shared.Ready' --server 'return shared.State' --shot
+rbx do shop                        # run a kept check again: "same as before", or what changed
 rbx test --saves copy --server 'return shared.Buy("Sword")'   # real saves are read, never written
 rbx play -s --players 2
 rbx l --server "return #game.Players:GetPlayers()"

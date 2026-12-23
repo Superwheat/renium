@@ -435,7 +435,7 @@ fn a_stopped_batch_goes_on_with_only_the_corrected_step() {
 }
 
 #[test]
-fn a_batch_with_a_step_that_cannot_run_is_refused_before_it_starts() {
+fn a_step_that_cannot_run_stops_only_the_steps_that_wait_for_it() {
     let scratch = Scratch::new("refused");
     let guide = scratch.0.join("RENIUM.md");
     let mut server = Server::start(&scratch);
@@ -464,35 +464,42 @@ fn a_batch_with_a_step_that_cannot_run_is_refused_before_it_starts() {
     ];
     let mut steps = vec![json!(["init"])];
     steps.extend(refused.iter().map(|(step, _)| step.clone()));
-    steps.push(json!(["wait", "1ms"]));
+    steps.push(json!(["init"]));
     let result = server.call(json!({"steps": steps}));
     assert_eq!(result["isError"], true, "{result}");
     let shown = texts(&result);
-    assert_eq!(shown.len(), refused.len() + 1, "{result}");
+    assert_eq!(shown.len(), refused.len() + 2, "{result}");
     for (index, (_, reason)) in refused.iter().enumerate() {
         let number = format!("step {}: ", index + 2);
+        let shown = &shown[index + 1];
         assert!(
-            shown[index].starts_with(&number) && shown[index].contains(reason),
+            shown.starts_with(&number) && shown.contains(reason),
             "{reason}: {result}"
         );
     }
-    assert!(
-        shown.last().unwrap().starts_with("Nothing ran. "),
-        "{result}"
-    );
-    assert!(!guide.exists());
+    assert!(guide.exists(), "{result}");
+    fs::remove_file(&guide).unwrap();
 
+    std::thread::sleep(Duration::from_secs(1));
     let result = server.call(json!({
-        "steps": [["init"], ["ck", "--bogus"], ["--version"]],
+        "steps": [["ck", "--bogus"], ["init"]],
+    }));
+    assert_eq!(result["isError"], true, "{result}");
+    assert!(guide.exists(), "{result}");
+    fs::remove_file(&guide).unwrap();
+
+    std::thread::sleep(Duration::from_secs(1));
+    let result = server.call(json!({
+        "steps": [["init", "--bogus"], ["init"], ["--version"]],
         "stdin": "return 1\n",
     }));
     assert!(!guide.exists(), "{result}");
+    assert!(texts(&result)[1].contains(VERSION), "{result}");
     let resumed = server.call(json!({"resume": batch_token(&result), "args": ["ck", "-"]}));
     assert_eq!(resumed["isError"], false, "{resumed}");
     let shown = texts(&resumed);
-    assert_eq!(shown.len(), 3, "{resumed}");
-    assert!(shown[1].contains("\"checked\":1"), "{resumed}");
-    assert!(shown[2].contains(VERSION), "{resumed}");
+    assert_eq!(shown.len(), 2, "{resumed}");
+    assert!(shown[0].contains("\"checked\":1"), "{resumed}");
     assert!(guide.exists());
 }
 
@@ -577,4 +584,149 @@ fn a_cancelled_call_holds_the_calls_sent_with_it() {
         assert_eq!(answer["result"]["isError"], held, "{answer}");
     }
     assert!(!scratch.0.join("RENIUM.md").exists());
+}
+
+#[test]
+fn a_kept_check_runs_by_name_and_tells_only_what_changed() {
+    let scratch = Scratch::new("checks");
+    let coins = |value: u32| {
+        let place = format!(
+            r#"<roblox version="4"><Item class="ReplicatedStorage" referent="A"><Properties><string name="Name">ReplicatedStorage</string></Properties><Item class="IntValue" referent="B"><Properties><string name="Name">Coins</string><int64 name="Value">{value}</int64></Properties></Item></Item></roblox>"#
+        );
+        fs::write(scratch.0.join("Shop.rbxlx"), place).unwrap();
+    };
+    let kept = |name: &str| {
+        let path = scratch.0.join(format!("RENIUM/checks/{name}.txt"));
+        fs::read_to_string(path).unwrap_or_default()
+    };
+    let text = |result: &Value| texts(result).join("\n");
+    coins(40);
+    let mut server = Server::start(&scratch);
+
+    let result = server.call(json!({
+        "keep": "Coins item=Coins: the shop starts with 40",
+        "steps": [
+            ["init"],
+            ["--version"],
+            ["q", "Shop.rbxlx", "-n", "{item}", "--props", "Value"],
+            ["wait", "1ms"],
+        ],
+    }));
+    let said = text(&result);
+    assert_eq!(result["isError"], false, "{said}");
+    assert!(
+        said.contains(r#"coins: kept (2 steps). Next time: ["ps"],["do","coins"]"#),
+        "{said}"
+    );
+    assert!(said.contains("\nLeft out: steps 1, 2\n"), "{said}");
+    let file = kept("coins");
+    assert!(
+        file.contains("\n> q Shop.rbxlx -n {item} --props Value\n| {"),
+        "{file}"
+    );
+    let map = fs::read_to_string(scratch.0.join("RENIUM/map.md")).unwrap();
+    assert!(
+        map.contains("- `rbx do coins item=Coins`: the shop starts with 40\n"),
+        "{map}"
+    );
+
+    let same = server.call(json!({"steps": [["do", "coins"]]}));
+    let said = text(&same);
+    assert_eq!(same["isError"], false, "{said}");
+    assert!(
+        said.starts_with("coins: same as before (2 steps, ") && said.len() < 50,
+        "{said}"
+    );
+    assert_eq!(kept("coins"), file);
+
+    coins(0);
+    let changed = server.call(json!({"steps": [["do", "coins"]]}));
+    let said = text(&changed);
+    assert_eq!(changed["isError"], true, "{said}");
+    assert!(
+        said.contains("1 changed") && said.contains(" 40 -> 0\n"),
+        "{said}"
+    );
+    let shell = scratch.command(&["do", "coins"]).output().unwrap();
+    let said = String::from_utf8_lossy(&shell.stdout).into_owned();
+    assert!(
+        !shell.status.success() && said.contains(" 40 -> 0\n"),
+        "{said}"
+    );
+    assert_eq!(kept("coins"), file);
+    let accepted = server.call(json!({"args": ["do", "coins", "--accept"]}));
+    assert_eq!(accepted["isError"], false, "{}", text(&accepted));
+    let shell = scratch.command(&["do", "coins"]).output().unwrap();
+    let said = String::from_utf8_lossy(&shell.stdout).into_owned();
+    assert!(
+        shell.status.success() && said.contains("same as before"),
+        "{said}"
+    );
+
+    let other = server.call(json!({"args": ["do", "coins", "item=Nobody"]}));
+    let said = text(&other);
+    assert_eq!(other["isError"], false, "{said}");
+    assert!(
+        !said.contains("as before") && !said.contains("Coins"),
+        "{said}"
+    );
+    for (step, reason) in [
+        (json!(["do", "coin"]), "`rbx do coins item=Coins`: the shop"),
+        (
+            json!(["do", "coins", "price=1"]),
+            "coins takes item, not price",
+        ),
+    ] {
+        let wrong = server.call(json!({"steps": [["--version"], step]}));
+        let said = text(&wrong);
+        assert_eq!(wrong["isError"], true, "{said}");
+        assert!(
+            said.contains(reason) && said.contains(VERSION) && said.contains("step 2 failed"),
+            "{said}"
+        );
+    }
+    let unused = server.request(
+        "tools/call",
+        json!({"name": "rbx", "arguments": {"keep": "a x=1", "args": ["wait", "1ms"]}}),
+    );
+    assert_eq!(unused["error"]["code"], -32602, "{unused}");
+
+    let mut keeping = scratch.command(&["do", "--keep", "typed: from a shell"]);
+    let mut keeping = keeping
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut input = keeping.stdin.take().unwrap();
+    input
+        .write_all(b"rbx q Shop.rbxlx -n 'Coins'\nwait 1ms\n")
+        .unwrap();
+    drop(input);
+    assert!(keeping.wait().unwrap().success());
+    assert!(
+        kept("typed").contains("> q Shop.rbxlx -n Coins\n"),
+        "{}",
+        kept("typed")
+    );
+}
+
+#[test]
+fn a_batch_is_kept_whole_after_one_step_was_corrected() {
+    let scratch = Scratch::new("kept-whole");
+    let mut server = Server::start(&scratch);
+    server.call(json!({"steps": [["init"], ["wait", "1ms"]]}));
+    let stopped = server.call(json!({
+        "keep": "waits",
+        "steps": [["wait", "1ms"], ["rf", "missing.mp4"], ["wait", "3ms"]],
+    }));
+    assert_eq!(stopped["isError"], true, "{stopped}");
+    let resume = json!({"resume": batch_token(&stopped), "steps": [["wait", "2ms"]]});
+    let resumed = server.call(resume);
+    assert_eq!(resumed["isError"], false, "{resumed}");
+    let file = fs::read_to_string(scratch.0.join("RENIUM/checks/waits.txt")).unwrap();
+    let steps = file.lines().filter(|line| line.starts_with('>'));
+    assert_eq!(
+        steps.collect::<Vec<_>>(),
+        ["> wait 1ms", "> wait 2ms", "> wait 3ms"]
+    );
 }

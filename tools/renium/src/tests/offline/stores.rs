@@ -94,6 +94,45 @@ fn find_filters_by_name_class_tag_property_attribute_and_fields() {
 }
 
 #[test]
+fn a_find_goes_on_with_what_is_left_out() {
+    let fx = Fixture::new("left-out");
+    let root = fx.path("");
+    for found in [
+        &["f", "Door"][..],
+        &["f", "Door", "--path", "Workspace"],
+        &["f", "Door", "--path", "Workspace.Lobby"],
+        &["f", "Workspace.Lobby", "Door"],
+        &["f", "Workspace", "-a", "Owner=Ada"],
+        &["f", "--where", "Owner=Ada"],
+        &[
+            "f",
+            "Workspace",
+            "Lobby",
+            "--where",
+            "is:Part Anchored=true",
+        ],
+        &["f", "Workspace.Lobby", "--where", "Transparency=0.5"],
+    ] {
+        let run = [found, &["-r", &root]].concat();
+        assert_eq!(fx.both(&run), json!([door_lookup()]), "{found:?}");
+    }
+    let empty = fx.text(&["f", "Workspace", "-r", &root]).err();
+    assert!(
+        empty.starts_with("Say what to find: rbx f Workspace NAME"),
+        "{empty}"
+    );
+    let lists_all = |line: &[&str]| match Cli::try_parse_from(line).unwrap().command {
+        crate::cli::Commands::BytecodeGetProperty(args) => {
+            crate::bytecode::stored_properties_request(&args).is_some()
+        }
+        _ => false,
+    };
+    assert!(lists_all(&["rbx", "bg", "Workspace"]));
+    assert!(lists_all(&["rbx", "bg", "Workspace", "Lobby.Door"]));
+    assert!(!lists_all(&["rbx", "bg", "Workspace", "-p", "Gravity"]));
+}
+
+#[test]
 fn inspect_reads_properties_attributes_sources_and_references() {
     let fx = Fixture::new("inspect-fields");
     let root = fx.path("");

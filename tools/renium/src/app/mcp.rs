@@ -15,18 +15,23 @@ use clap::Args;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::cli::queue::{StepKind, step_kind};
+use crate::cli::DoArgs;
+use crate::cli::queue::{StepKind, meant, step_kind};
 use crate::studio::automation::{EDIT_WINDOW, MAX_RUN_SECONDS};
 use crate::system::LockRecover;
 use crate::system::captures::is_image_file_name;
 
 mod batch;
+pub(crate) mod checks;
 pub(crate) mod register;
+mod replay;
 mod replies;
 mod turns;
 mod worker;
 
 use batch::{Queued, named};
+use checks::{Check, Line};
+use replay::{Ran, Running};
 pub(crate) use worker::run_worker;
 
 const MAX_IDLE_WORKERS: usize = 4;
@@ -73,12 +78,52 @@ pub(crate) fn run(args: McpArgs) -> Result<()> {
     server.serve(io::stdin().lock())
 }
 
+/// `rbx do` from a shell: the same steps an MCP call runs.
+pub(crate) fn run_checks(args: DoArgs) -> Result<()> {
+    let server = Server::with_workers(
+        std::env::current_exe().context("Cannot locate the Renium executable")?,
+        std::env::current_dir().context("Cannot read the working directory")?,
+        true,
+    )?;
+    let stdin = match args.keep {
+        Some(_) => Some(crate::app::context::read_stdin_to_string()?),
+        None => None,
+    };
+    let step = Queued {
+        number: 1,
+        args: std::env::args().skip(1).collect(),
+        stdin,
+        cwd: server.base.clone(),
+    };
+    let mut worker = None;
+    let replayed = server.replay(
+        &step,
+        &mut Running {
+            worker: &mut worker,
+            cancelled: &AtomicBool::new(false),
+            owned: &mut OwnedSteps::default(),
+            images: None,
+        },
+    );
+    if let Some(worker) = worker {
+        server.return_worker(worker);
+    }
+    server.shutdown_workers();
+    let replayed = replayed.context("Name a kept check: rbx do NAME")?;
+    crate::app::output::write_stdout(format_args!("{}", replayed.text));
+    if replayed.failed {
+        return Err(crate::app::output::ReportedFailure.into());
+    }
+    Ok(())
+}
+
 const QUICK_START: &str = concat!(
     "Renium ",
     env!("CARGO_PKG_VERSION"),
     " for Roblox Studio. Start with the work. Target errors name the choices. Skip status/cs/lst and version checks. ",
     "Use steps, place and outputMode once. sr A B:20-45 or sg TEXT --fn reads local scripts. ",
     "To check behavior in Play use test --push FILE... --until EXPR --server LUAU --shot: one call, one session. ",
+    "RENIUM/map.md lists the checks kept so far: [\"do\",\"NAME\"] runs one again. ",
     "For interactive Play use play -s, lc CODE or l --server CODE, then play -x. ",
     "Send play -s, play -r or test --push (--keep-open if checks follow) as its own call and the checks as the next call in the same message: calls for one place run in order. ",
     "inp -p 1 click Shop.Buy says what changed; it, --read Shop.Title.Text me@Coins, --result and --shot wait for a still screen, so write no wait before them. ",
@@ -120,17 +165,21 @@ fn tool(base: &Path) -> Value {
                         "properties":{"args":arguments, "stdin":{"type":"string"}},
                         "additionalProperties":false
                     }]},
-                    "description": "Ordered commands, e.g. [[\"lc\",\"return game:IsLoaded()\"],[\"sc\",\"-p\",\"1\"],[\"play\",\"-x\"]]. Arguments and inline Luau are checked before step 1 runs. After a failed read, l, lc or wait the later steps run, except push, save, publish and play -x; after a failed change or input only reads run. Play stays open.",
+                    "description": "Ordered commands, e.g. [[\"lc\",\"return game:IsLoaded()\"],[\"sc\",\"-p\",\"1\"],[\"play\",\"-x\"]]. After a failed read, l, lc or wait the later steps run, except push, save, publish and play -x; after a failed change or input only reads run. Play stays open.",
                 },
                 "resume": {
                     "type": "string",
                     "description": "Go on with a stopped batch: its token, with steps holding only the corrected step. The skipped steps follow as first written",
                 },
+                "keep": {
+                    "type": "string",
+                    "description": "Keep these steps as a check of the project once they pass: a name and what it proves, e.g. \"shop: buying takes the price\". [\"do\",\"shop\"] runs them again and tells only what changed. \"buy item=Dog: ...\" fills {item} in the steps, and [\"do\",\"buy\",\"item=Cat\"] runs them with another",
+                },
                 "stdin": {
                     "type": "string",
                     "description": "Text fed to each command's stdin, for l -, lc -, se --new and --batch -",
                 },
-                "images":{"type":"string","enum":["all","last","none"],"description":"Inline captures that fit, or only their paths. Default all."},
+                "images":{"type":"string","enum":["all","full","last","none"],"description":"Inline captures at a size that keeps small text readable (all, the default), at every pixel (full), only the last, or only their paths"},
                 "outputMode":{"type":"string","enum":["text","json","pretty"],"description":"Default --output-mode across steps"},
                 "more":{"type":"string","description":"Read the next page using only the returned token"},
                 "timing":{"type":"boolean","description":"Per-step queue, startup and execution times"},
@@ -156,6 +205,7 @@ struct Server {
     calls: Mutex<HashMap<String, Arc<turns::Turn>>>,
     replies: replies::Replies,
     stopped: batch::StoppedBatches,
+    memory: replay::Memory,
     suggested_conditions: AtomicBool,
     single_step_streak: Mutex<(usize, Option<Instant>)>,
     turns: turns::Turns,
@@ -286,21 +336,21 @@ impl StepInput {
     }
 }
 
-#[derive(Default, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 enum Images {
-    #[default]
     All,
+    Full,
     Last,
     None,
 }
 
 #[derive(Deserialize)]
 struct CallArguments {
-    #[serde(default)]
-    images: Images,
+    images: Option<Images>,
     more: Option<String>,
     resume: Option<String>,
+    keep: Option<String>,
     #[serde(rename = "outputMode")]
     output_mode: Option<String>,
     #[serde(default)]
@@ -320,6 +370,8 @@ struct Call {
     arguments: CallArguments,
     cwd: PathBuf,
     steps: Vec<Queued>,
+    ran: Vec<Ran>,
+    keep: Option<Check>,
 }
 
 struct Step {
@@ -346,6 +398,7 @@ impl Server {
             calls: Mutex::new(HashMap::new()),
             replies: Default::default(),
             stopped: Default::default(),
+            memory: Default::default(),
             suggested_conditions: AtomicBool::new(false),
             single_step_streak: Mutex::default(),
             turns: Default::default(),
@@ -565,12 +618,8 @@ impl Server {
     /// Ends the recordings and Play sessions a cancelled batch started.
     fn end_owned(&self, owned: &mut OwnedSteps, worker: &mut Option<worker::Worker>, cwd: &Path) {
         let keep_going = AtomicBool::new(false);
-        for (id, _) in owned.recording.drain() {
-            let end = ["re".into(), id, "--no-review".into()];
+        for end in owned.endings() {
             self.run_step(worker, &end, None, cwd, &keep_going);
-        }
-        for (_, play) in owned.play.drain() {
-            self.run_step(worker, &play.stop, None, cwd, &keep_going);
         }
     }
 
@@ -637,19 +686,34 @@ impl Server {
             .enumerate()
             .map(|(index, (args, stdin))| {
                 let args = with_step_place(&args, arguments.place.as_deref());
+                let args = with_output_mode(args, arguments.output_mode.as_deref());
                 Queued {
                     number: index + 1,
-                    args: with_output_mode(args, arguments.output_mode.as_deref()),
+                    args: meant(args),
                     stdin: stdin.or_else(|| arguments.stdin.clone()),
                     cwd: cwd.clone(),
                 }
             })
             .collect::<Vec<_>>();
+        let mut ran = Vec::new();
         if let Some(token) = &arguments.resume {
-            steps = self.stopped.resume(token, steps).map_err(refuse)?;
+            (steps, ran) = self.stopped.resume(token, steps).map_err(refuse)?;
         }
         if steps.is_empty() {
             return Err(refuse(usage.into()));
+        }
+        let keep = arguments.keep.as_deref().map(checks::read_keep);
+        let keep = keep.transpose().map_err(refuse)?;
+        for (name, _) in keep.iter().flat_map(|check| &check.values) {
+            let slot = format!("{{{name}}}");
+            let has = |args: &[String], stdin: &Option<String>| {
+                args.iter().chain(stdin).any(|text| text.contains(&slot))
+            };
+            if !steps.iter().any(|step| has(&step.args, &step.stdin))
+                && !ran.iter().any(|ran| has(&ran.line.args, &ran.line.stdin))
+            {
+                return Err(refuse(format!("No step has {slot} for the value {name}")));
+            }
         }
         Ok(Call {
             batch,
@@ -657,6 +721,8 @@ impl Server {
             arguments,
             cwd,
             steps,
+            ran,
+            keep,
         })
     }
 
@@ -673,17 +739,23 @@ impl Server {
             arguments,
             cwd,
             steps,
+            mut ran,
+            keep,
         } = call;
+        let opened = self.memory.open();
+        let mut as_sent = steps;
+        let mut steps = as_sent.clone();
+        if let Some(check) = &keep {
+            for text in steps
+                .iter_mut()
+                .flat_map(|step| step.args.iter_mut().chain(&mut step.stdin))
+            {
+                *text = checks::filled(text, &check.values);
+            }
+        }
         let held = owned.hold != Hold::Nothing;
         let mut worker = None;
-        let refused = self.refused(&mut worker, &steps, cancelled);
-        if !refused.is_empty() {
-            if let Some(worker) = worker {
-                self.return_worker(worker);
-            }
-            owned.hold = Hold::AllButReads;
-            return self.refusal(options, steps, refused, &mut owned.tokens);
-        }
+        let mut refused = self.refused(&mut worker, &steps, cancelled);
         let mut content = Vec::new();
         let mut failed = false;
         let mut failures = Vec::new();
@@ -692,7 +764,14 @@ impl Server {
         let mut rest = Vec::new();
         let mut images = Vec::new();
         let cleanup_token = AtomicBool::new(false);
-        for step in &steps {
+        for (index, (step, sent)) in steps.iter().zip(&mut as_sent).enumerate() {
+            if let Some(reason) = refused.remove(&index) {
+                owned.refuse(&step.args);
+                failures.push(step.number);
+                gaps.push((rest.len(), step.number));
+                content.push(text_content(format!("step {}: {reason}", step.number)));
+                continue;
+            }
             let mut args = step.args.clone();
             let cancelled_now = cancelled.load(Ordering::Relaxed);
             let owned_cleanup = owned.cleanup(&args);
@@ -703,7 +782,7 @@ impl Server {
             };
             if !runs {
                 skipped.push(step.number);
-                rest.push(step.clone());
+                rest.push(sent.clone());
                 continue;
             }
             if owned_cleanup {
@@ -722,17 +801,50 @@ impl Server {
             }
             let startup = acquiring.elapsed();
             let executing = Instant::now();
-            let answer = self.run_step(
-                &mut worker,
-                &args,
-                step.stdin.as_deref(),
-                &step.cwd,
-                if owned_cleanup {
-                    &cleanup_token
-                } else {
-                    cancelled
+            let mut again = self.replay(
+                step,
+                &mut Running {
+                    worker: &mut worker,
+                    cancelled,
+                    owned: &mut *owned,
+                    images: arguments.images,
                 },
             );
+            let answer = match &mut again {
+                Some(again) => Step {
+                    text: std::mem::take(&mut again.text),
+                    failed: again.failed,
+                    cancelled: cancelled.load(Ordering::Relaxed),
+                },
+                None => self.run_step(
+                    &mut worker,
+                    &args,
+                    step.stdin.as_deref(),
+                    &step.cwd,
+                    if owned_cleanup {
+                        &cleanup_token
+                    } else {
+                        cancelled
+                    },
+                ),
+            };
+            let started = self.memory.note_session(&args, &answer);
+            if !answer.failed {
+                sent.args.extend(started.taken);
+                let lines = match &mut again {
+                    Some(again) => std::mem::take(&mut again.lines),
+                    None => vec![Line {
+                        args: sent.args.clone(),
+                        stdin: sent.stdin.clone(),
+                        answer: (keep.is_some() && !started.joined)
+                            .then(|| checks::facts(&args, &answer.text)),
+                    }],
+                };
+                ran.extend(lines.into_iter().map(|line| Ran {
+                    number: step.number,
+                    line,
+                }));
+            }
             failed |= answer.failed;
             owned.after(&args, &answer);
             if answer.failed && steps.len() > 1 {
@@ -740,13 +852,24 @@ impl Server {
                 if rest.is_empty() {
                     gaps.push((0, step.number));
                 } else {
-                    rest.push(step.clone());
+                    rest.push(sent.clone());
                 }
             }
-            if arguments.images != Images::None {
-                let captures =
-                    extract_step_images(&args, &answer.text, &step.cwd, self.replies.image_limit());
-                if arguments.images == Images::Last && !captures.is_empty() {
+            if arguments.images != Some(Images::None) {
+                let mut captures = match again {
+                    Some(again) => again.images,
+                    None => extract_step_images(
+                        &args,
+                        &answer.text,
+                        &step.cwd,
+                        self.replies.image_limit(),
+                        arguments.images == Some(Images::Full),
+                    ),
+                };
+                for image in &mut captures {
+                    image.beside = content.len();
+                }
+                if arguments.images == Some(Images::Last) && !captures.is_empty() {
                     images.clear();
                 }
                 images.extend(captures);
@@ -765,10 +888,25 @@ impl Server {
         if !failures.is_empty() || !skipped.is_empty() {
             failed = true;
             let mut message = failure_note(failures, skipped, held, !owned.play.is_empty());
-            if !rest.is_empty() {
-                message.push_str(&self.stopped.keep(options, rest, gaps, &mut owned.tokens));
+            if !rest.is_empty() || keep.is_some() && !gaps.is_empty() {
+                message.push_str(&self.stopped.keep(
+                    options,
+                    rest,
+                    gaps,
+                    ran.clone(),
+                    &mut owned.tokens,
+                ));
             }
             content.push(text_content(message));
+        }
+        if let Some(check) = keep.filter(|_| !failed) {
+            let name = check.name.clone();
+            let kept = replay::keep(check, ran, &opened, &cwd);
+            failed = kept.is_err();
+            content.push(text_content(match kept {
+                Ok(text) => text,
+                Err(error) => format!("{name} is not kept: {error:#}"),
+            }));
         }
         let worker_version = worker.as_ref().and_then(|w| w.version.clone());
         if let Some(worker) = worker {
@@ -813,36 +951,13 @@ impl Server {
         Some(text_content(reload.unwrap_or(notice)))
     }
 
-    fn refusal(
-        &self,
-        options: Map<String, Value>,
-        mut steps: Vec<Queued>,
-        refused: Vec<(usize, String)>,
-        tokens: &mut Vec<String>,
-    ) -> Value {
-        let mut content = Vec::new();
-        let mut gaps = Vec::new();
-        for (index, error) in refused {
-            let at = index - gaps.len();
-            let number = steps.remove(at).number;
-            content.push(text_content(format!("step {number}: {error}")));
-            gaps.push((at, number));
-        }
-        let mut verdict = "Nothing ran".to_string();
-        if !steps.is_empty() {
-            verdict.push_str(&self.stopped.keep(options, steps, gaps, tokens));
-        }
-        content.push(text_content(verdict));
-        self.replies.finish(content, Vec::new(), true)
-    }
-
     fn refused(
         &self,
         worker: &mut Option<worker::Worker>,
         steps: &[Queued],
         cancelled: &AtomicBool,
-    ) -> Vec<(usize, String)> {
-        let mut refused = Vec::new();
+    ) -> HashMap<usize, String> {
+        let mut refused = HashMap::new();
         if !self.use_workers || steps.len() < 2 || cancelled.load(Ordering::Relaxed) {
             return refused;
         }
@@ -858,7 +973,9 @@ impl Server {
                 break;
             };
             if answer.failed {
-                refused.push((index, answer.text));
+                refused.insert(index, answer.text);
+            } else if let Some(error) = replay::asks_wrongly(step) {
+                refused.insert(index, error);
             }
         }
         refused
@@ -1274,10 +1391,24 @@ fn extract_step_images(
     output: &str,
     cwd: &Path,
     limit: usize,
+    full: bool,
 ) -> Vec<replies::Image> {
     if !step_captures_screenshot(args) {
         return Vec::new();
     }
+    // A crop and a frame of a video were asked for to see detail, and a sheet
+    // of frames is shrunk as it is made.
+    let detail = full
+        || args
+            .iter()
+            .any(|arg| arg.split('=').next() == Some("--crop"))
+        || matches!(
+            step_subcommand(args),
+            Some((
+                _,
+                "re" | "rf" | "record-end" | "record-frames" | "record-review"
+            ))
+        );
     let mut raw_paths = Vec::new();
     if let Some(value) = step_output(output) {
         collect_image_paths_from_json(&value, &mut raw_paths);
@@ -1303,7 +1434,10 @@ fn extract_step_images(
         let Some(mime) = mime_type_for_image(&full) else {
             continue;
         };
-        blocks.push(replies::capture(&full, mime, limit));
+        let sheet = full
+            .parent()
+            .is_some_and(|folder| folder.extension().is_some_and(|name| name == "review"));
+        blocks.push(replies::capture(&full, mime, limit, detail || sheet));
     }
     blocks
 }
@@ -1439,6 +1573,16 @@ impl OwnedSteps {
         self.graphics.extend(earlier.graphics);
     }
 
+    /// The commands that end the recordings and Play sessions left open.
+    fn endings(&mut self) -> Vec<Vec<String>> {
+        let recordings = self.recording.drain();
+        let mut ends = recordings
+            .map(|(id, _)| vec!["re".into(), id, "--no-review".into()])
+            .collect::<Vec<_>>();
+        ends.extend(self.play.drain().map(|(_, play)| play.stop));
+        ends
+    }
+
     fn runs(&mut self, args: &[String]) -> bool {
         if self.hold == Hold::Nothing {
             return true;
@@ -1454,6 +1598,20 @@ impl OwnedSteps {
             self.hold = Hold::AllButReads;
         }
         runs
+    }
+
+    /// A step whose command line cannot run left nothing behind: what waits
+    /// for it is what builds on its change, and the Play session it was to read.
+    fn refuse(&mut self, args: &[String]) {
+        let hold = match step_kind(args) {
+            StepKind::Read => return,
+            StepKind::Look => {
+                self.failed_in.insert(option_value(args, &["--place"]));
+                Hold::Lasting
+            }
+            _ => Hold::AllButReads,
+        };
+        self.hold = self.hold.max(hold);
     }
 
     fn after(&mut self, args: &[String], step: &Step) {
@@ -1624,7 +1782,7 @@ fn record_single_step_streak(
             step_subcommand(args),
             None | Some((
                 _,
-                "help" | "init" | "docs" | "setup" | "update" | "upd" | "ck"
+                "help" | "init" | "docs" | "setup" | "update" | "upd" | "ck" | "do"
             ))
         )
     {
@@ -1641,7 +1799,7 @@ fn record_single_step_streak(
     }
 }
 
-fn step_subcommand(args: &[String]) -> Option<(usize, &str)> {
+pub(crate) fn step_subcommand(args: &[String]) -> Option<(usize, &str)> {
     let mut index = 0;
     while index < args.len() {
         let token = args[index].as_str();
@@ -1699,7 +1857,9 @@ fn step_output(text: &str) -> Option<Value> {
 }
 
 fn is_play_start_step(args: &[String]) -> bool {
-    matches!(step_subcommand(args), Some((_, "play" | "test"))) && !is_play_stop_step(args)
+    matches!(step_subcommand(args), Some((_, "play" | "test")))
+        && !is_play_stop_step(args)
+        && !args.iter().any(|arg| arg == "--probe")
 }
 
 fn is_record_start_step(args: &[String]) -> bool {
@@ -1797,6 +1957,7 @@ mod tests {
                 &serde_json::to_string_pretty(&value).unwrap(),
                 &root,
                 MAX_INLINE_IMAGE_BYTES,
+                false,
             );
             let result = replies::Replies::default().finish(
                 vec![text_content("after".into())],
@@ -1815,6 +1976,7 @@ mod tests {
             r#"{"path":"shot.png"}"#,
             &root,
             MAX_INLINE_IMAGE_BYTES,
+            false,
         );
         let result = replies::Replies::default().finish(Vec::new(), images, false);
         assert!(
@@ -1823,6 +1985,41 @@ mod tests {
                 .unwrap()
                 .contains("inline limit")
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_large_capture_goes_inline_smaller_with_its_width_in_click_points() {
+        let root = crate::tests::support::temp_dir("step-image-size");
+        let write = |name: &str| {
+            let file = std::fs::File::create(root.join(name)).unwrap();
+            let encoder = png::Encoder::new(file, 2199, 886);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&vec![0; 2199 * 886]).unwrap();
+        };
+        write("shot.png");
+        std::fs::create_dir(root.join("a.mp4.review")).unwrap();
+        write("a.mp4.review/selection.png");
+        let text = r#"{"path":"shot.png","clickAs":"X,Y@2199"}"#;
+        let sheet = r#"{"framesReview":"a.mp4.review/selection.png"}"#;
+        for (cmd, text, full, width) in [
+            ("sc", text, false, 1391),
+            ("sc", text, true, 2199),
+            ("sc --crop Hud", text, false, 2199),
+            ("inp click A --frames-ms 0,90", sheet, false, 2199),
+        ] {
+            let args = cmd.split(' ').map(str::to_string).collect::<Vec<_>>();
+            let mut images = extract_step_images(&args, text, &root, MAX_INLINE_IMAGE_BYTES, full);
+            assert_eq!(images.len(), 1, "{cmd}");
+            images[0].beside = 1;
+            let content = vec![text_content("before".into()), text_content(text.into())];
+            let result = replies::Replies::default().finish(content, images, false);
+            let shown = base64::decode(result["content"][2]["data"].as_str().unwrap()).unwrap();
+            let shown = png::Decoder::new(&shown[..]).read_info().unwrap();
+            assert_eq!(shown.info().width, width, "{cmd}");
+            let expected = text.replace("2199", &width.to_string());
+            assert_eq!(result["content"][1]["text"], expected);
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
