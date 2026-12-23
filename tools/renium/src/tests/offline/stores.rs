@@ -768,6 +768,14 @@ fn set_property_where_writes_every_match_or_none() {
             "where": "Border",
         })
     );
+    let several = ["Lobby.Border[1]", "Lobby.Border[2]", "-p", "Anchored=true"];
+    let several = fx
+        .text(&[&["bs", "-f", &store], &several[..]].concat())
+        .ok();
+    assert_eq!(several["instances"], json!(["Workspace.Lobby.Border[1-2]"]));
+    let absent = ["Lobby.Border[1]", "Lobby.Rail", "-p", "Anchored=false"];
+    fx.text(&[&["bs", "-f", &store], &absent[..]].concat())
+        .err();
     let instances = fx.read_store("Workspace").instances;
     for border in [&instances[3], &instances[4]] {
         assert_eq!(border.properties["Anchored"], json!(true));
@@ -1081,6 +1089,7 @@ fn set_property_stores_a_value_in_the_property_type_or_refuses_it() {
         ("Title", "TextLabel"),
         ("Corner", "UICorner"),
         ("Spark", "ParticleEmitter"),
+        ("Shade", "ImageLabel"),
     ] {
         fx.text(&["ba", "-f", &store, "-n", name, "-c", class]).ok();
     }
@@ -1110,10 +1119,7 @@ fn set_property_stores_a_value_in_the_property_type_or_refuses_it() {
         };
         value_text(value, Place::Line)
     };
-    let assign = |target: &str, assignment: &str| match assignment.strip_prefix('@') {
-        Some(assignment) => set(target, &[assignment, "-S", "attribute"]),
-        None => set(target, &[assignment]),
-    };
+    let assign = |target: &str, assignment: &str| set(target, &[assignment]);
     for (target, given, saved) in [
         ("Door", "Color=#ff8800", "Color=#ff8800"),
         ("Door", "BrickColor=Bright red", "Color=#c4281c"),
@@ -1121,6 +1127,22 @@ fn set_property_stores_a_value_in_the_property_type_or_refuses_it() {
         ("Door", "CFrame=[1,2,3]", "CFrame=1,2,3;0,0,0"),
         ("Door", "CFrame=1,2,3;0,90,0", "CFrame=1,2,3;0,90,0"),
         ("Door", "Material=Grass", "Material=Grass"),
+        ("Door", "Color=Color3.fromRGB(0, 0, 255)", "Color=#0000ff"),
+        ("Door", "Color=#f80", "Color=#ff8800"),
+        ("Door", "Color.B=1", "Color=#ff88ff"),
+        ("Door", "Size=Vector3.new(2, 4, 6)", "Size=2,4,6"),
+        ("Door", "size.X=3", "Size=3,4,6"),
+        ("Door", "Size.X=1", "Size=1,4,6"),
+        (
+            "Door",
+            "CFrame=CFrame.new(1, 2, 3) * CFrame.Angles(0, math.rad(90), 0)",
+            "CFrame=1,2,3;0,90,0",
+        ),
+        ("Door", "Position.Y=9", "CFrame=1,9,3;0,90,0"),
+        ("Door", "Orientation.Y=45", "CFrame=1,9,3;0,45,0"),
+        ("Door", "Material=Enum.Material.Neon", "Material=Neon"),
+        ("Door", "Tags=Spawn, Safe", r#"Tags=["Spawn","Safe"]"#),
+        ("Door", r##"Tags=#Spawn #"A,B""##, r#"Tags=["Spawn","A,B"]"#),
         (
             "Door",
             "CustomPhysicalProperties=[1,0.3,0.5]",
@@ -1130,6 +1152,12 @@ fn set_property_stores_a_value_in_the_property_type_or_refuses_it() {
         ("Icon", "SliceCenter=[8,8,24,24]", "SliceCenter=[8,8,24,24]"),
         ("Icon", "Size={.5,0},{1,-8}", "Size={.5,0},{1,-8}"),
         ("Icon", "Size=[[0.5,0],[0.5,0]]", "Size={.5,0},{.5,0}"),
+        (
+            "Icon",
+            "Size=UDim2.fromScale(1, 0.25)",
+            "Size={1,0},{.25,0}",
+        ),
+        ("Icon", "Size.X.Offset=-8", "Size={1,-8},{.25,0}"),
         ("Icon", "ScaleType=Fit", "ScaleType=Fit"),
         (
             "Fade",
@@ -1146,18 +1174,34 @@ fn set_property_stores_a_value_in_the_property_type_or_refuses_it() {
         ("Spark", "Size=[[0,1,0.5],[1,0]]", "Size=[[0,1,.5],[1,0]]"),
         ("Spark", "Lifetime=[1,2]", "Lifetime=[1,2]"),
         ("Spark", "Lifetime=1.50", "Lifetime=[1.5,1.5]"),
-        ("Title", "Text=1.50", "Text=\"1.50\""),
+        ("Title", "text=1.50", "Text=\"1.50\""),
         ("Title", "Text=Buy now", "Text=Buy now"),
+        ("Title", r"Text=One\nTwo", r#"Text="One\nTwo""#),
+        ("Title", r#"Text="C:\\new""#, r#"Text="C:\\new""#),
+        ("Title", r#"Text=["a\nb"]"#, r#"Text="[\"a\\nb\"]""#),
+        ("Title", "Text=UDim.new(0, 1)", r#"Text="UDim.new(0, 1)""#),
         ("Title", "Font=GothamBold", "FontFace=GothamSSm,Bold"),
+        (
+            "Title",
+            "FontFace=fredoka one",
+            "FontFace=FredokaOne,Regular",
+        ),
         (
             "Title",
             "FontFace=Montserrat,Bold",
             "FontFace=Montserrat,Bold",
         ),
         ("Corner", "CornerRadius=0,12", "TopLeftRadius=0,12"),
+        ("Corner", "CornerRadius=8", "TopLeftRadius=0,8"),
         ("Door", "@Mode=Hard", "@Mode=Hard"),
         ("Door", "@At=1,2,3", "@At=1,2,3"),
         ("Door", "@At=[4,5,6]", "@At=4,5,6"),
+        ("Door", "@At.Y=9", "@At=4,9,6"),
+        ("Door", "@Count=5", "@Count=5"),
+        ("Door", "@Count=6", "@Count=6"),
+        ("Door", r#"@Count={"String":"six"}"#, "@Count=six"),
+        ("Door", "@Count=7", r#"@Count="7""#),
+        ("Door", r#"@Zip="5""#, "@Zip=\"5\""),
         ("Door", "@Tint=#ff8800", "@Tint=#ff8800"),
         ("Door", "@Area={.5,0},{1,-8}", "@Area={.5,0},{1,-8}"),
         (
@@ -1171,27 +1215,42 @@ fn set_property_stores_a_value_in_the_property_type_or_refuses_it() {
             "@Glow=[#ff0000,#0000ff]",
         ),
         ("Door", r#"@Range={"NumberRange":[1,2]}"#, "@Range=[1,2]"),
+        ("Door", "@Limits=NumberRange.new(1, 2)", "@Limits=[1,2]"),
     ] {
+        let prior = fs::read(fx.store("Workspace")).unwrap();
         assign(target, given).ok();
         let (field, text) = saved.split_once('=').unwrap();
         assert_eq!(printed(target, field), text, "{given}");
         let once = fs::read(fx.store("Workspace")).unwrap();
         assign(target, saved).ok();
         assert_eq!(fs::read(fx.store("Workspace")).unwrap(), once, "{saved}");
+        if given.contains('\\') {
+            continue;
+        }
+        fs::write(fx.store("Workspace"), &prior).unwrap();
+        let (name, value) = given.split_once('=').unwrap();
+        let text_value = json!(value);
+        let value = match name.starts_with('@') {
+            true => serde_json::from_str(value).unwrap_or(text_value),
+            false => text_value,
+        };
+        let path = match target {
+            "Door" => "Workspace.Lobby.Door".to_string(),
+            target => format!("Workspace.{target}"),
+        };
+        let batch = json!([{"op": "set", "path": path, "props": {name: value}}]);
+        super::edits::run_batch(&fx, &batch.to_string()).unwrap();
+        assert_eq!(printed(target, field), text, "{batch}");
     }
     let root = fx.path("");
     for (flag, query, name) in [
-        ("--where", "Color=[196,40,28]", "Door"),
-        ("--where", "Size=1,2,3", "Door"),
+        ("--where", "Color=[255,136,255]", "Door"),
+        ("--where", "Size=1,4,6", "Door"),
         ("--where", "Image=rbxassetid*", "Icon"),
         ("-p", "Image=rbxassetid://1818", "Icon"),
-        ("-p", "Material=Grass", "Door"),
+        ("-p", "Material=Neon", "Door"),
         ("-p", "ScaleType=Stretch", "Shade"),
     ] {
-        if name == "Shade" {
-            let shade = ["ba", "-f", &store, "-n", name, "-c", "ImageLabel"];
-            fx.text(&shade).ok();
-        }
         let found = fx.both(&["f", "Workspace", flag, query, "-F", "n", "-r", &root]);
         assert_eq!(found, json!([{"n": name}]), "{query}");
     }
@@ -1210,21 +1269,16 @@ fn set_property_stores_a_value_in_the_property_type_or_refuses_it() {
         ("Door", "@New={\"_type\":"),
         ("Door", "@New={\"a\":1}"),
         ("Door", "@New=[1,2,3]"),
+        ("Door", "@At=near"),
+        ("Door", "@At.Y=high"),
+        ("Door", "Position.Y=high"),
+        ("Icon", "Size.X.Scale=wide"),
     ] {
         let refusal = assign(target, given).err();
         assert_eq!(fs::read(fx.store("Workspace")).unwrap(), before, "{given}");
         let example = refusal.split('`').nth(1).unwrap();
-        let name = given.split('=').next().unwrap();
-        let example = match example.strip_prefix("-p ") {
-            Some(quoted) => quoted.trim_matches('\'').to_string(),
-            None => format!("{name}={example}"),
-        };
-        let marked = if name.starts_with('@') && !example.starts_with('@') {
-            format!("@{example}")
-        } else {
-            example
-        };
-        assign(target, &marked).ok();
+        let example = example.strip_prefix("-p ").unwrap();
+        assign(target, example.trim_matches('\'')).ok();
         fs::write(fx.store("Workspace"), &before).unwrap();
     }
     let several = set("Door", &["Size=big", "-p", "Material=Gras"]).err();
@@ -1232,22 +1286,48 @@ fn set_property_stores_a_value_in_the_property_type_or_refuses_it() {
         several.contains("Size needs") && several.contains("Material needs"),
         "{several}"
     );
-    assert_eq!(
-        set("Door", &["Anchored", "--str", "yes"]).err(),
-        "Anchored needs true or false, got \"yes\"; for example `-p Anchored=true`"
-    );
-    assert_eq!(
-        set("Door", &["Transparency", "--str", "half"]).err(),
-        "Transparency needs a number, got \"half\"; for example `-p Transparency=0.5`"
-    );
-    assert_eq!(
-        set("Count", &["Value", "--num", "2.5"]).err(),
-        "Value needs a whole number, got 2.5; for example `-p Value=5`"
-    );
-    assert_eq!(
-        set("Sign", &["Value", "--bool", "true"]).err(),
-        "Value needs a string, got true; for example `-p 'Value=\"text\"'`"
-    );
+    for (target, args, refusal) in [
+        (
+            "Title",
+            &["TextColour3=#fff"][..],
+            "Property \"TextColour3\" does not exist on TextLabel, nearest: TextColor3",
+        ),
+        (
+            "Title",
+            &["FontFace=Comic Neue,Bold"],
+            "nearest: ComicNeueAngular",
+        ),
+        ("Door", &["Size.Q=1"], "Size is 1,4,6 and has no part Q"),
+        (
+            "Door",
+            &["Color=Color3.new(255, 0, 0)"],
+            "from 0 to 1, got 255; write Color3.fromRGB(255, 0, 0)",
+        ),
+        ("Door", &["Material=Enum.Axis.X"], "an Enum.Material item"),
+        (
+            "Door",
+            &["Anchored", "--str", "yes"],
+            "Anchored needs true or false, got \"yes\"; for example `-p Anchored=true`",
+        ),
+        (
+            "Door",
+            &["Transparency", "--str", "half"],
+            "Transparency needs a number, got \"half\"; for example `-p Transparency=0.5`",
+        ),
+        (
+            "Count",
+            &["Value", "--num", "2.5"],
+            "Value needs a whole number, got 2.5; for example `-p Value=5`",
+        ),
+        (
+            "Sign",
+            &["Value", "--bool", "true"],
+            "Value needs a string, got true; for example `-p 'Value=\"text\"'`",
+        ),
+    ] {
+        let refused = set(target, args).err();
+        assert!(refused.contains(refusal), "{refused}");
+    }
     assert_eq!(fs::read(fx.store("Workspace")).unwrap(), before);
 
     let place = fx.path("typed.rbxl");

@@ -9,9 +9,10 @@ use serde_json::{Map, Value, json};
 
 use crate::app::output::print_json_output;
 use crate::bytecode::answer::{LISTED, Refusals, listed, listed_paths};
+use crate::bytecode::assign::{Assigned, assign, places};
 use crate::bytecode::edit::{
     LUAU_AT, NewInstanceValues, bytecode_service_name, change_in_studio, clone_store_subtree,
-    luau_target, move_container, new_script_source, places_container, prepare_new_instance_values,
+    luau_target, new_script_source, prepare_new_instance_values,
     reject_package_link_subtree_mutation, taken_in_script,
 };
 use crate::bytecode::missing::add_missing_parents;
@@ -26,11 +27,10 @@ use crate::bytecode::target::{
 };
 use crate::bytecode::{
     FolderSpellings, SettingsFileLock, SourcePathsBefore, acquire_settings_file_locks,
-    check_link_path, check_new_source_file, collect_source_path_updates, fold_derived_property,
-    locked_store_key, missing_service_store_error, names_property, preserve_source_path_extension,
-    read_decoded_store, read_store_for_structure, reject_owned_instance,
-    release_settings_file_locks, resolve_bytecode_cli_settings_file, settings_lock_order_key,
-    store_link_enforcement, stored_property_edit,
+    check_link_path, check_new_source_file, collect_source_path_updates, locked_store_key,
+    missing_service_store_error, preserve_source_path_extension, read_decoded_store,
+    read_store_for_structure, reject_owned_instance, release_settings_file_locks,
+    resolve_bytecode_cli_settings_file, settings_lock_order_key, store_link_enforcement,
 };
 use crate::editor::document::is_protected_engine_container;
 use crate::editor::paths::{
@@ -79,7 +79,7 @@ pub(crate) struct BatchAddItem {
     #[serde(default, alias = "attributes")]
     attrs: Map<String, Value>,
     #[serde(default)]
-    tags: Option<Vec<String>>,
+    tags: Option<Value>,
     #[serde(default)]
     upsert: bool,
 }
@@ -95,7 +95,7 @@ pub(crate) struct BatchSetOp {
     #[serde(default, alias = "attributes")]
     attrs: Map<String, Value>,
     #[serde(default)]
-    tags: Option<Vec<String>>,
+    tags: Option<Value>,
     #[serde(default)]
     source: Option<String>,
     #[serde(default, rename = "sourceFile", alias = "source_file")]
@@ -118,7 +118,7 @@ pub(crate) struct BatchCloneOp {
     #[serde(default, alias = "attributes")]
     attrs: Map<String, Value>,
     #[serde(default)]
-    tags: Option<Vec<String>>,
+    tags: Option<Value>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -728,8 +728,9 @@ impl BatchState<'_> {
                     state.index.named(&state.document, child, None, true)
                 }
                 BatchOp::Set(op)
-                    if !(op.props.keys())
-                        .any(|name| places_container(&state.document.instances[row], name)) =>
+                    if !(op.props.keys()).any(|name| {
+                        places(&state.document.instances[row], name, PropertyScope::Auto)
+                    }) =>
                 {
                     vec![row]
                 }
@@ -1388,10 +1389,9 @@ impl BatchState<'_> {
         }
     }
 
-    /// Sets `props` as `rbx bs` does (Position and Orientation fold into the
-    /// CFrame or move the parts of a Model, names and values take their stored
-    /// form) and `attrs` as attributes; Name and Parent change only through
-    /// rename and move ops. Each value that is refused is noted.
+    /// Sets `props` as `rbx bs` does and `attrs` as attributes; Name and Parent
+    /// change only through rename and move ops. Each value that is refused is
+    /// noted.
     fn set_values(
         &mut self,
         at: Place,
@@ -1403,84 +1403,78 @@ impl BatchState<'_> {
         state.check_links(at.1, false)?;
         state.read_values(&[at.1])?;
         let mut fields = Map::new();
-        let mut properties = Vec::with_capacity(props.len());
-        for (name, value) in props {
-            match self.set_property(at, name, value) {
-                Ok((name, moved)) => {
-                    properties.push(name);
-                    if let Some(moved) = moved {
-                        fields.insert("moved".to_string(), json!(moved));
-                    }
+        let mut names = [Vec::new(), Vec::new()];
+        let given = (props.into_iter())
+            .map(|given| (given, PropertyScope::Auto))
+            .chain((attrs.into_iter()).map(|given| (given, PropertyScope::Attribute)));
+        for ((name, value), scope) in given {
+            match self.set_value(at, &name, value, scope) {
+                Ok(Assigned::Moved { place, parts }) => {
+                    names[0].push(place);
+                    fields.insert("moved".to_string(), json!(parts));
+                }
+                Ok(Assigned::Value { stored, scope, .. }) => {
+                    names[usize::from(scope == PropertyScope::Attribute)].push(stored);
                 }
                 Err(error) => self.refuse(&error),
             }
         }
-        let mut attributes = Vec::with_capacity(attrs.len());
-        for (name, mut value) in attrs {
-            let document = &mut self.stores[at.0].document;
-            let scope = PropertyScope::Attribute;
-            if let Err(error) = stored_property_edit(document, at.1, &name, &mut value, scope) {
-                self.refuse(&error);
-                continue;
+        for (key, names) in ["props", "attrs"].into_iter().zip(names) {
+            if !names.is_empty() {
+                fields.insert(key.to_string(), json!(names));
             }
-            instance_api::set_instance_property(document, at.1, &name, value, scope)?;
-            attributes.push(name);
-        }
-        if !properties.is_empty() {
-            fields.insert("props".to_string(), json!(properties));
-        }
-        if !attributes.is_empty() {
-            fields.insert("attrs".to_string(), json!(attributes));
         }
         Ok(fields)
     }
 
-    /// Sets one property and returns the name it is stored under, or the name
-    /// of the place a Model or a Folder got with the number of parts it moved.
-    fn set_property(
+    /// Sets one property or attribute, or the place of a Model or a Folder.
+    fn set_value(
         &mut self,
         at: Place,
-        mut name: String,
-        mut value: Value,
-    ) -> Result<(String, Option<usize>)> {
+        name: &str,
+        value: Value,
+        scope: PropertyScope,
+    ) -> Result<Assigned> {
         for (fixed, how) in [
             ("Name", "Name changes through a rename op"),
             ("Parent", "Parent changes through a move op"),
             ("ClassName", "ClassName is read-only"),
         ] {
-            if name.eq_ignore_ascii_case(fixed) {
+            if scope == PropertyScope::Auto && name.eq_ignore_ascii_case(fixed) {
                 bail!(how);
             }
         }
-        let scope = PropertyScope::Auto;
         let state = &mut self.stores[at.0];
-        let instance = &state.document.instances[at.1];
-        if places_container(instance, &name) && names_property(instance, &name, scope) {
-            let rows = state.index.subtree(at.1);
-            state.check_links(at.1, true)?;
-            state.read_values(&rows)?;
-            let moved = move_container(&mut state.document, &rows, &name, value)?;
-            return Ok((name, Some(moved)));
-        }
-        let document = &mut state.document;
-        fold_derived_property(document, at.1, &mut name, &mut value, scope)?;
-        let (property, _) = stored_property_edit(document, at.1, &name, &mut value, scope)?;
-        let unresolved = self.qualify(at.0, &mut value)?;
-        instance_api::set_instance_property(
-            &mut self.stores[at.0].document,
-            at.1,
-            &property,
+        let rows = match places(&state.document.instances[at.1], name, scope) {
+            true => {
+                state.check_links(at.1, true)?;
+                let rows = state.index.subtree(at.1);
+                state.read_values(&rows)?;
+                rows
+            }
+            false => vec![at.1],
+        };
+        let mut assigned = assign(&mut state.document, &rows, name, value, scope)?;
+        if let Assigned::Value {
+            stored,
             value,
             scope,
-        )?;
-        if unresolved.is_some() {
-            self.pending.push(PendingReference {
-                at,
-                property: property.clone(),
-                op: self.running(),
-            });
+            ..
+        } = &mut assigned
+        {
+            let mut value = value.take();
+            let unresolved = self.qualify(at.0, &mut value)?;
+            let document = &mut self.stores[at.0].document;
+            instance_api::set_instance_property(document, at.1, stored, value, *scope)?;
+            if unresolved.is_some() {
+                self.pending.push(PendingReference {
+                    at,
+                    property: stored.clone(),
+                    op: self.running(),
+                });
+            }
         }
-        Ok((property, None))
+        Ok(assigned)
     }
 
     /// References to a renamed, moved or removed instance carry its path,
@@ -1700,7 +1694,7 @@ impl BatchState<'_> {
             }
             object.insert("op".to_string(), json!(receipt.op));
             let mut alike = object.clone();
-            for own in ["id", "moved", "removed"] {
+            for own in ["id", "ref", "moved", "removed"] {
                 alike.remove(own);
             }
             let from = receipt.from.as_ref().map(|from| &from.path_segments);
@@ -1712,6 +1706,7 @@ impl BatchState<'_> {
                 let mut object = fields[line.items[0]].0.clone();
                 if line.items.len() > 1 {
                     object.remove("id");
+                    object.remove("ref");
                     object.insert("count".to_string(), json!(line.items.len()));
                     for summed in ["moved", "removed"] {
                         let counts = (line.items.iter())
@@ -2280,7 +2275,7 @@ impl StudioPrep {
 
     /// Writes the files of the edit and keeps what they held where Studio may
     /// refuse one of its moves.
-    pub(super) fn write_files(
+    pub(crate) fn write_files(
         &mut self,
         folders: &FolderSpellings,
         writes: BTreeMap<PathBuf, Vec<u8>>,
@@ -2306,7 +2301,7 @@ impl StudioPrep {
     /// paths it did not find.
     pub(crate) fn apply_in_studio(self) -> Result<Value> {
         let applied = change_in_studio(&self.luau())
-            .context("The store was written but Studio could not apply its renames, moves and removals; push the stores with `rbx ps`")?;
+            .context("The files are written, but Studio did not say whether it renamed, moved and removed the instances; `rbx ps` sends it what it still lacks")?;
         self.accept(applied)
     }
 
@@ -2377,12 +2372,12 @@ fn given_source(
 }
 
 /// Adds the `tags` of an op to the properties it writes.
-fn with_tags(props: &mut Map<String, Value>, tags: Option<Vec<String>>) -> Result<()> {
+fn with_tags(props: &mut Map<String, Value>, tags: Option<Value>) -> Result<()> {
     if let Some(tags) = tags {
         if props.keys().any(|name| name.eq_ignore_ascii_case("tags")) {
             bail!("give tags or props.Tags, not both");
         }
-        props.insert("Tags".to_string(), json!(tags));
+        props.insert("Tags".to_string(), tags);
     }
     Ok(())
 }
@@ -2454,24 +2449,24 @@ mod tests {
         .unwrap();
 
         for property in ["MaxPlayers", "PreferredPlayers", "MaxPlayersInternal"] {
-            let err = crate::bytecode::bytecode_set_property_result(
-                crate::cli::BytecodeSetPropertyArgs {
-                    slow_import: false,
-                    where_query: None,
-                    input: crate::cli::BytecodeFileArgs::settings_file(store.clone()),
-                    selector: crate::cli::BytecodeInstanceSelectorArgs::default(),
-                    property: vec![property.to_string()],
-                    value_json: None,
-                    value_str: None,
-                    value_num: Some(60.0),
-                    value_bool: None,
-                    value_null: false,
-                    scope: "auto".to_string(),
-                    override_packages: false,
-                    push: false,
-                    pretty: false,
-                },
-            )
+            let err = crate::bytecode::set_property_outcome(crate::cli::BytecodeSetPropertyArgs {
+                more_targets: Vec::new(),
+                slow_import: false,
+                where_query: None,
+                input: crate::cli::BytecodeFileArgs::settings_file(store.clone()),
+                selector: crate::cli::BytecodeInstanceSelectorArgs::default(),
+                property: vec![property.to_string()],
+                value_json: None,
+                value_str: None,
+                value_num: Some(60.0),
+                value_bool: None,
+                value_null: false,
+                scope: "auto".to_string(),
+                override_packages: false,
+                push: false,
+                pretty: false,
+            })
+            .map(|outcome| outcome.0)
             .unwrap_err()
             .to_string();
             assert!(
@@ -2495,25 +2490,25 @@ mod tests {
             "{batch_err}"
         );
 
-        let allowed =
-            crate::bytecode::bytecode_set_property_result(crate::cli::BytecodeSetPropertyArgs {
-                slow_import: false,
-                where_query: None,
-                input: crate::cli::BytecodeFileArgs::settings_file(store.clone()),
-                selector: crate::cli::BytecodeInstanceSelectorArgs::default(),
-                property: vec!["CharacterAutoLoads".to_string()],
-                value_json: None,
-                value_str: None,
-                value_num: None,
-                value_bool: Some(false),
-                value_null: false,
-                scope: "auto".to_string(),
-                override_packages: false,
-                push: false,
-                pretty: false,
-            })
-            .unwrap();
-        assert_eq!(allowed["property"], "CharacterAutoLoads");
+        let allowed = crate::bytecode::set_property_outcome(crate::cli::BytecodeSetPropertyArgs {
+            more_targets: Vec::new(),
+            slow_import: false,
+            where_query: None,
+            input: crate::cli::BytecodeFileArgs::settings_file(store.clone()),
+            selector: crate::cli::BytecodeInstanceSelectorArgs::default(),
+            property: vec!["CharacterAutoLoads".to_string()],
+            value_json: None,
+            value_str: None,
+            value_num: None,
+            value_bool: Some(false),
+            value_null: false,
+            scope: "auto".to_string(),
+            override_packages: false,
+            push: false,
+            pretty: false,
+        })
+        .unwrap();
+        assert_eq!(allowed.0["property"], "CharacterAutoLoads");
         let _ = fs::remove_dir_all(&root);
     }
 

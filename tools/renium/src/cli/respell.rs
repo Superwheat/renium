@@ -10,6 +10,7 @@ use clap::error::{ContextKind, ErrorKind};
 use clap::{Arg, ArgAction, ArgMatches, Command};
 
 use super::queue::{StepKind, usual_kind};
+use crate::bytecode::assign::is_assignment;
 use crate::cloud::command::{JOBS, no_option};
 use crate::roblox::services::{DEFAULT_SYNC_SERVICES, without_game};
 
@@ -238,18 +239,9 @@ impl<'a> Line<'a> {
         arguments.find(|arg| {
             arg.get_long() == Some("property") && matches!(arg.get_action(), ArgAction::Append)
         })?;
-        let names = |word: &OsString| {
-            let word = word.to_string_lossy();
-            word.split_once('=').is_some_and(|(name, _)| {
-                name.starts_with(|first: char| first.is_ascii_alphabetic())
-                    && name
-                        .chars()
-                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-            })
-        };
         (self.command_at + 1..self.arguments.len()).find(|&at| {
             let before = self.arguments[at - 1].to_string_lossy();
-            names(&self.arguments[at]) && !before.starts_with('-')
+            is_assignment(&self.arguments[at].to_string_lossy()) && !before.starts_with('-')
         })
     }
 

@@ -98,7 +98,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "mv",
-        "Examples:\n  rbx mv Workspace Lobby.Pad -I Props\n  rbx mv Workspace Lobby.Pad -I ReplicatedStorage.Props",
+        "Examples:\n  rbx mv Workspace Lobby.Pad Lobby.Sign -I Props\n  rbx mv Workspace Lobby.Pad -I ReplicatedStorage.Props",
     ),
     (
         "rn",
@@ -264,7 +264,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "bs",
-        "Examples:\n  rbx bs Workspace Lobby.Door -p Transparency=0.5\n  rbx bs Workspace Lobby.Door -p Title -S attribute --str Gate",
+        "Examples:\n  rbx bs Workspace Lobby.Door Lobby.Gate -p Transparency=0.5 -p @Title=Gate\n  rbx bs Workspace Lobby.Door -p Position.Y=9 -p 'Size=Vector3.new(4,8,1)'",
     ),
     (
         "bss",

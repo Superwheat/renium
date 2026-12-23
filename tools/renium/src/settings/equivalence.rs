@@ -23,8 +23,9 @@ use crate::app::output::log_global;
 use crate::app::timing::verbose_timing_logs;
 use crate::rbx::decode::{nonfinite_float_from_json, rbx_variant_to_settings_json};
 use crate::rbx::encode::{
-    json_to_rbx_color3, json_to_rbx_property_variant, rbx_logical_property_name,
-    rbx_model_property_descriptor, rbx_property_descriptor,
+    content_uri_conflict, document_instance_path, json_to_rbx_color3, json_to_rbx_property_variant,
+    modern_content_uri_alias, rbx_logical_property_name, rbx_model_property_descriptor,
+    rbx_property_descriptor,
 };
 use crate::rbx::model::{BytecodeModelExportRefs, BytecodeModelImportRefs};
 use crate::snapshot::refs::{
@@ -2485,7 +2486,7 @@ impl<'db> CanonicalizeCache<'db> {
                         "BaseScript",
                     )
                 }),
-                uri: content_uri_alias(class_name),
+                uri: modern_content_uri_alias(class_name),
                 rewritten: AHashMap::new(),
             };
             self.classes.insert(class_name.to_string(), entry);
@@ -7795,24 +7796,33 @@ pub(crate) fn serialized_only_logical_name(
     }
 }
 
-/// The property a class holds a content URI under today, and the one it
-/// held it under before.
-fn content_uri_alias(class_name: &str) -> Option<(&'static str, &'static str)> {
-    match class_name {
-        class if crate::roblox::schema::has_protected_texture_pack(class) => {
-            Some(("TexturePackContent", "TexturePack"))
-        }
-        "PartOperation" | "UnionOperation" | "NegateOperation" | "IntersectOperation" => {
-            Some(("Content", "AssetId"))
-        }
-        "Shirt" => Some(("ShirtTemplateContent", "ShirtTemplate")),
-        "Pants" => Some(("PantsTemplateContent", "PantsTemplate")),
-        _ => None,
-    }
+/// The refusal of an instance that holds two URIs under the two names of one
+/// property.
+fn uri_conflict(instance: &SettingsBytecodeInstance, path: &str) -> Option<anyhow::Error> {
+    let (modern, legacy) = modern_content_uri_alias(&instance.class_name)?;
+    let held = |name: &str| {
+        let value = instance.properties.get(name)?;
+        let uri = typed_scalar(value).as_str().filter(|uri| !uri.is_empty())?;
+        Some((value, uri))
+    };
+    let ((value, uri), (older, older_uri)) = (held(modern)?, held(legacy)?);
+    (!reconciliation_values_equal(older, value, false))
+        .then(|| content_uri_conflict(path, (legacy, older_uri), (modern, uri)))
+}
+
+/// `error`, or the conflict in `document` it stands for, with the path of the
+/// instance.
+fn naming_uri_conflict(document: &SettingsBytecode, error: anyhow::Error) -> anyhow::Error {
+    let mut rows = document.instances.iter().enumerate();
+    let named = rows.find_map(|(row, instance)| {
+        uri_conflict(instance, "")?;
+        uri_conflict(instance, &document_instance_path(document, row))
+    });
+    named.unwrap_or(error)
 }
 
 fn canonicalize_content_uri_alias(instance: &mut SettingsBytecodeInstance) -> Result<()> {
-    let Some((modern, legacy)) = content_uri_alias(&instance.class_name) else {
+    let Some((modern, legacy)) = modern_content_uri_alias(&instance.class_name) else {
         return Ok(());
     };
     let Some(value) = instance
@@ -7831,14 +7841,8 @@ fn canonicalize_content_uri_alias(instance: &mut SettingsBytecodeInstance) -> Re
         instance.properties.remove(modern);
         return Ok(());
     }
-    if let Some(existing) = instance.properties.get(legacy)
-        && typed_scalar(existing).as_str() != Some("")
-        && !reconciliation_values_equal(existing, value, false)
-    {
-        bail!(
-            "{} contains conflicting values for properties {legacy} and {modern}",
-            instance.name
-        );
+    if let Some(conflict) = uri_conflict(instance, &instance.name) {
+        return Err(conflict);
     }
     let value = value.clone();
     instance.properties.remove(modern);
@@ -7960,6 +7964,7 @@ pub(crate) fn canonicalize_settings_property_names(document: &mut SettingsByteco
         .instances
         .par_chunks_mut(4096)
         .try_for_each(canonicalize_instances)
+        .map_err(|error| naming_uri_conflict(document, error))
 }
 
 /// Canonicalizes property names in place and returns `(index, original_properties)`
@@ -7973,7 +7978,8 @@ pub(crate) fn canonicalize_settings_property_names_recording(
         .par_chunks_mut(4096)
         .enumerate()
         .map(|(chunk_idx, chunk)| canonicalize_instances_recording(chunk_idx * 4096, chunk))
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Result<Vec<_>>>()
+        .map_err(|error| naming_uri_conflict(document, error))?;
     Ok(chunks.into_iter().flatten().collect())
 }
 

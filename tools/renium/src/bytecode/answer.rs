@@ -8,7 +8,7 @@ use std::hash::Hash;
 use anyhow::{Error, Result, bail};
 use serde_json::{Value, json};
 
-use crate::bytecode::target::split_number;
+use crate::bytecode::target::{follows_in_run, run_name, split_number};
 use crate::editor::types::EditorInstancePath;
 
 /// The most lines an answer lists.
@@ -83,7 +83,8 @@ struct Alike<'p, K> {
 
 /// The listing of `items`, each a path beside what else its line says: those
 /// of one key whose paths differ in the number at one level alone are one
-/// line, as `rbx tr` prints alike siblings (`Map.Tree[1-40,52].Leaves`).
+/// line, as `rbx tr` prints alike siblings (`Map.Tree[1-40,52].Leaves`,
+/// `Map.Wall1-8`).
 pub(crate) fn listed<K: Clone + Eq + Hash>(items: &[(K, &EditorInstancePath)]) -> Vec<Listed> {
     let mut lines = (items.iter().enumerate())
         .map(|(item, (key, path))| Alike {
@@ -125,10 +126,34 @@ pub(crate) fn listed<K: Clone + Eq + Hash>(items: &[(K, &EditorInstancePath)]) -
         }
         lines = merged;
     }
-    (lines.into_iter())
-        .map(|line| Listed {
-            path: listed_path(line.names, &line.numbers),
-            items: line.items,
+    let run = |line: &Alike<K>, next: &Alike<K>| match (line.names, next.names) {
+        ([above @ .., name], [next_above @ .., next_name]) => {
+            above == next_above
+                && line.key == next.key
+                && line.numbers == next.numbers
+                && line.numbers.last().is_some_and(|numbers| *numbers == [1])
+                && follows_in_run(next_name, name)
+        }
+        _ => false,
+    };
+    (lines.chunk_by(run))
+        .flat_map(|run| match run {
+            [first, _, .., last] => {
+                let mut names = first.names.to_vec();
+                if let (Some(name), Some(last)) = (names.last_mut(), last.names.last()) {
+                    *name = run_name(name, last);
+                }
+                vec![Listed {
+                    path: listed_path(&names, &first.numbers),
+                    items: (run.iter()).flat_map(|line| line.items.clone()).collect(),
+                }]
+            }
+            _ => (run.iter())
+                .map(|line| Listed {
+                    path: listed_path(line.names, &line.numbers),
+                    items: line.items.clone(),
+                })
+                .collect(),
         })
         .collect()
 }

@@ -3218,7 +3218,7 @@ fn multiply_rotation(left: [[f64; 3]; 3], right: [[f64; 3]; 3]) -> [[f64; 3]; 3]
     output
 }
 
-fn linked_model_property(class_name: &str) -> Result<Option<&'static str>> {
+pub(crate) fn linked_model_property(class_name: &str) -> Result<Option<&'static str>> {
     let database =
         rbx_reflection_database::get().context("Roblox reflection database is unavailable")?;
     Ok(
