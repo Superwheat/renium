@@ -2232,7 +2232,7 @@ mod tests {
                     "sx --save",
                 ],
                 "xxx-",
-                "xxx-",
+                "xxxx",
                 0,
             ),
             (
