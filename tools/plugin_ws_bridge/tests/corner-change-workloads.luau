@@ -2174,6 +2174,9 @@ do
 					elseif mode == "document-aba" then changed:Fire() changed:Fire()
 					elseif mode == "unarm" then relay.Changed:Fire(nil)
 					elseif mode == "unavailable" then error("DataModel closed during serialization") end
+				elseif generation == 0 then
+					-- The last writes of a push are reported meanwhile.
+					generation += 1
 				end
 				return "native terrain digest"
 			end
