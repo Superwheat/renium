@@ -264,7 +264,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "bs",
-        "Examples:\n  rbx bs Workspace Lobby.Door Lobby.Gate -p Transparency=0.5 -p @Title=Gate\n  rbx bs Workspace Lobby.Door -p Position.Y=9 -p 'Size=Vector3.new(4,8,1)'",
+        "Examples:\n  rbx bs Workspace Lobby.Door Lobby.Gate -p Transparency=0.5 -p @Title=Gate\n  rbx bs Workspace Lobby.Door -p Position.Y=9 -p 'Size=Vector3.new(4,8,1)'\n  rbx bs Workspace Map --where 'is:BasePart Cone' -p Position.Y+=2 -p 'Size*=1.5'\n  rbx bs Workspace Map --where is:Model -p PrimaryPart=Body",
     ),
     (
         "bss",

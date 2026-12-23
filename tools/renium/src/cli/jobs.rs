@@ -50,6 +50,10 @@ const JOBS: &[(&str, &str)] = &[
         "bs --where",
         "many every each once bulk property attribute color",
     ),
+    (
+        "bs -p Position.Y+=2",
+        "shift offset raise lower nudge height",
+    ),
     ("bg", "property attribute"),
     ("ba", "new insert add"),
     ("ba --batch", "html css figma convert import ui"),

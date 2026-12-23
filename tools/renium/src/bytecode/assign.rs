@@ -1,14 +1,18 @@
 //! `NAME=VALUE` on one instance, as `rbx bs`, `rbx ba` and a batch read it: a
 //! property, `@NAME` for an attribute, or a part of the value of either
-//! (`Position.Y`, `@Home.X`, `Size.X.Scale`).
+//! (`Position.Y`, `@Home.X`, `Size.X.Scale`). `NAME+=VALUE`, `-=`, `*=` and
+//! `/=` change the value it has.
 
 use std::borrow::Cow;
 
 use anyhow::{Context, Result, anyhow, bail};
-use serde_json::Value;
+use rbx_dom_weak::types::VariantType;
+use rbx_reflection::DataType;
+use serde_json::{Value, json};
 
 use crate::bytecode::edit::{
-    cframe_with_part, container_place, move_container, part_of_value, places_container,
+    cframe_with_part, container_place, is_whole_place, move_container, names_place, part_of_value,
+    places_container,
 };
 use crate::bytecode::search::{ClassProperty, entry, part_of, with_part, without_part};
 use crate::bytecode::value_text::{Place, value_text};
@@ -17,8 +21,11 @@ use crate::bytecode::{
     reflected_property_names, stored_property_edit,
 };
 use crate::editor::review::is_engine_managed_editor_property;
-use crate::rbx::decode::rbx_reflection_class_is_a;
-use crate::rbx::encode::{typed_like, typed_store_property_value};
+use crate::project::package_links::LinkCFrame;
+use crate::rbx::decode::{json_number_f64, rbx_reflection_class_is_a};
+use crate::rbx::encode::{
+    json_numbers, rbx_property_descriptor, typed_like, typed_store_property_value,
+};
 use crate::rbx::given::{Reads, given_text};
 use crate::settings::bytecode::{SettingsBytecode, SettingsBytecodeInstance};
 use crate::settings::instance::PropertyScope;
@@ -40,10 +47,28 @@ pub(crate) enum Assigned {
     },
 }
 
+/// The name an assignment gives without its sign, and the sign: `Position.Y+`
+/// of `Position.Y+=2`, which a batch may also write as `Position.Y+=`.
+pub(crate) fn split_sign(name: &str) -> (&str, Option<char>) {
+    let signed = name.strip_suffix('=').unwrap_or(name);
+    let sign = signed.chars().last();
+    match signed.strip_suffix(['+', '-', '*', '/']) {
+        Some(bare) => (bare, sign),
+        None => (name, None),
+    }
+}
+
+/// Whether an assignment moves or turns an instance from where it is.
+pub(crate) fn shifts(name: &str) -> bool {
+    let (name, sign) = split_sign(name);
+    sign.is_some() && names_place(name.split('.').next().unwrap_or(name))
+}
+
 /// Whether a word of a command line is `NAME=VALUE`, `@NAME=VALUE` or
-/// `NAME.PART=VALUE`.
+/// `NAME.PART=VALUE`, or changes a value as `NAME+=VALUE` does.
 pub(crate) fn is_assignment(word: &str) -> bool {
     word.split_once('=').is_some_and(|(name, _)| {
+        let (name, _) = split_sign(name);
         let name = name.strip_prefix('@').unwrap_or(name);
         name.starts_with(|first: char| first.is_ascii_alphabetic())
             && name
@@ -52,17 +77,35 @@ pub(crate) fn is_assignment(word: &str) -> bool {
     })
 }
 
-/// The name an assignment gives, the part of its value, and whether it is a
-/// property or an attribute: a plain name is an attribute where the class has
-/// no such property and the instance has the attribute.
+/// What the name of an assignment says.
+struct Named<'a> {
+    base: &'a str,
+    /// The part of its value.
+    part: Option<&'a str>,
+    sign: Option<char>,
+    scope: PropertyScope,
+}
+
+/// Reads the name of an assignment: a plain one is an attribute where the
+/// class has no such property and the instance has the attribute.
 fn read_name<'a>(
     instance: &'a SettingsBytecodeInstance,
     name: &'a str,
     scope: PropertyScope,
-) -> (&'a str, Option<&'a str>, PropertyScope) {
+) -> Named<'a> {
     let (name, scope) = match name.strip_prefix('@') {
         Some(name) => (name, PropertyScope::Attribute),
         None => (name, scope),
+    };
+    let (name, sign) = match instance.attributes.contains_key(name) {
+        true => (name, None),
+        false => split_sign(name),
+    };
+    let named = |base, part, scope| Named {
+        base,
+        part,
+        sign,
+        scope,
     };
     let (base, part) = match name.split_once('.') {
         Some((base, part)) => (base, Some(part)),
@@ -75,18 +118,18 @@ fn read_name<'a>(
             .filter(|_| scope == PropertyScope::Auto && !names_property(instance, name, scope))
     };
     if let Some(held) = attribute(name) {
-        return (held, None, PropertyScope::Attribute);
+        return named(held, None, PropertyScope::Attribute);
     }
     match (attribute(base), scope) {
-        (Some(held), _) => (held, part, PropertyScope::Attribute),
+        (Some(held), _) => named(held, part, PropertyScope::Attribute),
         (None, PropertyScope::Attribute) => {
             let held = |name: &str| instance.attributes.get(name);
             match held(name).is_none() && held(base).is_some_and(Value::is_object) {
-                true => (base, part, scope),
-                false => (name, None, scope),
+                true => named(base, part, scope),
+                false => named(name, None, scope),
             }
         }
-        (None, _) => (base, part, scope),
+        (None, _) => named(base, part, scope),
     }
 }
 
@@ -97,7 +140,7 @@ pub(crate) fn places(
     name: &str,
     scope: PropertyScope,
 ) -> bool {
-    let (base, _, scope) = read_name(instance, name, scope);
+    let Named { base, scope, .. } = read_name(instance, name, scope);
     places_container(instance, base) && names_property(instance, base, scope)
 }
 
@@ -113,10 +156,15 @@ pub(crate) fn assign(
     let index = rows[0];
     let instance = &document.instances[index];
     let class_name = instance.class_name.as_str();
-    let (base, part, scope) = read_name(instance, name, scope);
+    let Named {
+        base,
+        part,
+        sign,
+        scope,
+    } = read_name(instance, name, scope);
     let of_property = || names_property(instance, base, scope);
     if is_model_scale(class_name, base) && of_property() {
-        return Err(scale_refusal(document, index, &value));
+        return Err(scale_refusal(document, &[index], sign, &value));
     }
     let place = match places_container(instance, base) && of_property() {
         true => Some(container_place(document, rows)?.with_context(|| {
@@ -128,12 +176,14 @@ pub(crate) fn assign(
         false => None,
     };
     let value = match part {
-        None if scope == PropertyScope::Attribute => value,
-        None => Reads::of_property(class_name, base).read(value)?,
-        Some(part) => {
+        None if sign.is_none() && scope == PropertyScope::Attribute => value,
+        None if sign.is_none() && base != "MaterialColors" => {
+            Reads::of_property(class_name, base).read(value)?
+        }
+        _ => {
             let held = |name: &str| entry(&instance.properties, name).map(Cow::Borrowed);
             let whole = match &place {
-                Some(place) if base.eq_ignore_ascii_case("CFrame") => Some(place.pivot.clone()),
+                Some(place) if is_whole_place(base) => Some(place.pivot.clone()),
                 Some(place) => part_of_value(&place.pivot, base),
                 None if of_property() => ClassProperty::of(class_name, base)
                     .read(held)
@@ -142,16 +192,19 @@ pub(crate) fn assign(
             };
             let whole = match whole {
                 Some(whole) => whole,
-                None if ClassProperty::of(class_name, base).name.is_some() => {
-                    bail!("{base} has no value here yet to change {part} of; set it whole")
+                None if scope == PropertyScope::Attribute
+                    || ClassProperty::of(class_name, base).name.is_some() =>
+                {
+                    bail!("{base} has no value here yet to change; set it whole")
                 }
                 None => return Err(unknown_property(class_name, base)),
             };
-            with_part_given(name, base, &whole, part, value)?
+            let name = name.trim_end_matches('=');
+            changed(name, base, whole, (part, sign), value)?
         }
     };
     if let Some(place) = place {
-        let to = match base.eq_ignore_ascii_case("CFrame") {
+        let to = match is_whole_place(base) {
             true => typed_store_property_value("Part", "CFrame", value)?,
             false => cframe_with_part(Some(&place.pivot), base, &value)?,
         };
@@ -169,6 +222,9 @@ pub(crate) fn assign(
     let mut value = value;
     fold_derived_property(document, index, &mut named, &mut value, scope)?;
     let (stored, renamed) = stored_property_edit(document, index, &named, &mut value, scope)?;
+    if scope != PropertyScope::Attribute {
+        check_kept(&document.instances[index].class_name, &stored, &value)?;
+    }
     let scope = match scope {
         PropertyScope::Auto if !matches!(stored.as_str(), "Name" | "Parent" | "ClassName") => {
             PropertyScope::Property
@@ -184,39 +240,165 @@ pub(crate) fn assign(
     })
 }
 
-/// `whole`, the value of `base`, with its part `part` (`Y`, `X.Scale`) as
-/// `value` gives it.
-fn with_part_given(
+/// `whole`, the value of `base`, or its part `part` (`Y`, `X.Scale`) alone, as
+/// `value` gives it or, with a sign, changes it.
+fn changed(
     name: &str,
     base: &str,
-    whole: &Value,
-    part: &str,
+    mut whole: Value,
+    (part, sign): (Option<&str>, Option<char>),
     value: Value,
 ) -> Result<Value> {
+    let Some(part) = part else {
+        let reads = match whole.is_string() {
+            true => Reads::Text,
+            false => Reads::Typed,
+        };
+        let given = reads.read(value)?;
+        return match (sign, &given) {
+            (Some(sign), _) => calculated(name, &whole, sign, &given),
+            (None, Value::Object(colors))
+                if whole["_type"] == "MaterialColors" && !colors.contains_key("_type") =>
+            {
+                for (material, color) in colors {
+                    let name = format!("{base}.{material}");
+                    whole = changed(&name, base, whole, (Some(material), None), color.clone())?;
+                }
+                Ok(whole)
+            }
+            (None, _) => typed_like(name, &whole, &given),
+        };
+    };
     let (part, rest) = match part.split_once('.') {
         Some((part, rest)) => (part, Some(rest)),
         None => (part, None),
     };
-    let held = part_of(whole, part).ok_or_else(|| anyhow!(without_part(base, whole, part)))?;
-    let given = match rest {
-        Some(rest) => with_part_given(name, &format!("{base}.{part}"), &held, rest, value)?,
-        None => {
-            let reads = match held.is_string() {
-                true => Reads::Text,
-                false => Reads::Typed,
-            };
-            typed_like(name, &held, &reads.read(value)?)?
-        }
-    };
+    let held = part_of(&whole, part).ok_or_else(|| anyhow!(without_part(base, &whole, part)))?;
+    let given = changed(name, &format!("{base}.{part}"), held, (rest, sign), value)?;
     if matches!(whole["_type"].as_str(), Some("Color3" | "Color3uint8"))
         && given.as_f64().is_some_and(|channel| channel > 1.0)
     {
         bail!("{name} goes from 0 to 1, got {given}; a whole color is `-p '{base}=[255,136,0]'`");
     }
-    with_part(whole, part, given).with_context(|| {
-        let text = value_text(whole, Place::Line);
+    with_part(&whole, part, given).with_context(|| {
+        let text = value_text(&whole, Place::Line);
         format!("{base} has no part to set; set it whole, as in `-p '{base}={text}'`")
     })
+}
+
+/// `held` with `given` added to it, taken from it, multiplied by it or
+/// divided by it: number by number, or by one number for all of them.
+fn calculated(name: &str, held: &Value, sign: char, given: &Value) -> Result<Value> {
+    let kind = held["_type"].as_str();
+    if kind == Some("CFrame") && matches!(sign, '+' | '-') {
+        let place = part_of_value(held, "Position").context("The place is no CFrame")?;
+        let place = calculated(name, &place, sign, given)?;
+        return cframe_with_part(Some(held), "Position", &place);
+    }
+    if kind == Some("CFrame") && sign == '*' {
+        let given = typed_like(name, held, given)?;
+        let turned = LinkCFrame::from_json(held).zip(LinkCFrame::from_json(&given));
+        let turned = turned.map(|(held, given)| held.then(given).to_json(false));
+        return turned.context("The place is no CFrame");
+    }
+    let base = name.trim_end_matches(sign);
+    let changes = each_number(held, &json!(1), &|held, _| held).is_some();
+    if kind == Some("BrickColor") || !changes {
+        bail!("{base} has no number for {sign}= to change; set it whole with `-p '{base}=VALUE'`");
+    }
+    let is_color = matches!(kind, Some("Color3" | "Color3uint8" | "ColorSequence"));
+    let color = match kind {
+        Some("Color3uint8") => part_of(held, "r").and_then(|red| with_part(held, "r", red)),
+        _ => None,
+    };
+    let held = color.as_ref().unwrap_or(held);
+    let given = match sign {
+        '*' | '/' if given.is_number() => given.clone(),
+        _ => typed_like(name, held, given)?,
+    };
+    let apply = |held: f64, given: f64| match sign {
+        '+' => held + given,
+        '-' => held - given,
+        '*' => held * given,
+        _ => held / given,
+    };
+    let kept = |number: f64| match is_color {
+        true => number.clamp(0.0, 1.0),
+        false => number,
+    };
+    let result = each_number(held, &given, &|held, given| kept(apply(held, given)));
+    result.with_context(|| {
+        let given = value_text(&given, Place::Line);
+        format!("{sign}={given} leaves no number in {base}")
+    })
+}
+
+/// `held` with `apply` on each of its numbers and the one of `given` in its
+/// place, or `given` itself where that is one number. None where that leaves
+/// something else than finite numbers.
+fn each_number(held: &Value, given: &Value, apply: &impl Fn(f64, f64) -> f64) -> Option<Value> {
+    Some(match held {
+        Value::Number(number) => {
+            let result = apply(number.as_f64()?, given.as_f64()?);
+            match number.is_i64() && result.fract() == 0.0 {
+                true => json!(result as i64),
+                false => json_number_f64(Some(result).filter(|result| result.is_finite())?),
+            }
+        }
+        Value::Array(items) => {
+            let items = items.iter().map(|item| each_number(item, given, apply));
+            items.collect::<Option<_>>()?
+        }
+        Value::Object(fields) => {
+            let field = |(name, held): (&String, &Value)| {
+                let result = match (name.as_str(), given) {
+                    ("_type" | "time", _) => held.clone(),
+                    (_, Value::Object(given)) => each_number(held, given.get(name)?, apply)?,
+                    _ => each_number(held, given, apply)?,
+                };
+                let pixels = matches!(name.as_str(), "offset" | "xOffset" | "yOffset");
+                let pixels = result.as_f64().filter(|_| pixels);
+                let result = pixels.map_or(result, |pixels| json!(pixels.round() as i64));
+                Some((name.clone(), result))
+            };
+            Value::Object(fields.iter().map(field).collect::<Option<_>>()?)
+        }
+        _ => return None,
+    })
+}
+
+/// Refuses a value of the property stored as `name` that Roblox would not keep
+/// as it is given.
+fn check_kept(class_name: &str, name: &str, value: &Value) -> Result<()> {
+    const SIZES: std::ops::RangeInclusive<f64> = 0.001..=2048.0;
+    let Ok(database) = rbx_reflection_database::get() else {
+        return Ok(());
+    };
+    if name == "Size"
+        && let Some(size) = json_numbers(value, "Vector3", ["x", "y", "z"])
+        && !size.iter().all(|side| SIZES.contains(side))
+        && rbx_reflection_class_is_a(database, class_name, "BasePart")
+    {
+        let [x, y, z] = size.map(|side| side.clamp(*SIZES.start(), *SIZES.end()));
+        let nearest = json!({ "_type": "Vector3", "x": x, "y": y, "z": z });
+        bail!(
+            "A part is 0.001 to 2048 studs long on each axis, and Size would be {}; the nearest is `-p 'Size={}'`",
+            value_text(value, Place::Line),
+            value_text(&nearest, Place::Line)
+        );
+    }
+    if value.is_string()
+        && let Some(descriptor) = rbx_property_descriptor(database, class_name, name)
+        && matches!(
+            descriptor.data_type,
+            DataType::Value(VariantType::BinaryString | VariantType::SharedString)
+        )
+    {
+        bail!(
+            "{name} is binary data that only Studio writes: change it there with `rbx l --edit`, then `rbx pl`"
+        );
+    }
+    Ok(())
 }
 
 /// What to say of a property the class does not have, with the nearest ones an
@@ -246,27 +428,83 @@ fn is_model_scale(class_name: &str, name: &str) -> bool {
             .is_ok_and(|database| rbx_reflection_class_is_a(database, class_name, "Model"))
 }
 
-/// A Model's Scale is only the number Studio last scaled it to: writing it
-/// would leave every part, joint and effect in the Model as it was.
-fn scale_refusal(document: &SettingsBytecode, index: usize, value: &Value) -> anyhow::Error {
+/// Whether the assignment gives a scale to a Model.
+pub(crate) fn scales(
+    instance: &SettingsBytecodeInstance,
+    name: &str,
+    scope: PropertyScope,
+) -> bool {
+    let Named { base, scope, .. } = read_name(instance, name, scope);
+    is_model_scale(&instance.class_name, base) && names_property(instance, base, scope)
+}
+
+/// The refusal of a scale for the Models at `rows`: it is only the number
+/// Studio last scaled a Model to, and writing it would leave every part, joint
+/// and effect in the Model as it was.
+pub(crate) fn scale_refusal(
+    document: &SettingsBytecode,
+    rows: &[usize],
+    sign: Option<char>,
+    value: &Value,
+) -> anyhow::Error {
+    const SHOWN: usize = 10;
+    const AT: &str = "local function at(parent, name, n) for _, child in parent:GetChildren() do if child.Name == name then n -= 1 if n == 0 then return child end end end end ";
+    let scale = given_text(value).map_or_else(|| value.to_string(), str::to_string);
+    let scaled = |model: &str| match sign {
+        Some(sign) => format!("{model}:ScaleTo({model}:GetScale() {sign} {scale})"),
+        None => format!("{model}:ScaleTo({scale})"),
+    };
     let service = crate::bytecode::query::document_root_service_name(document);
-    let path = &instance_paths(document, service, &[index])[0];
-    let is_word = |name: &String| {
+    let why = "The Scale of a Model resizes everything in it, which only Studio does";
+    if service.is_empty() {
+        let line = scaled("workspace.MODEL");
+        return anyhow!("{why}: add the Model without it, then `rbx l --edit '{line}'`");
+    }
+    let is_word = |name: &str| {
         !name.starts_with(|first: char| first.is_ascii_digit())
             && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
     };
-    let is_only = path.path_ordinals.iter().all(|ordinal| *ordinal <= 1);
-    let model = match is_only && !service.is_empty() {
-        true => {
-            (path.path_segments.iter()).fold("game".to_string(), |path, name| match is_word(name) {
-                true => format!("{path}.{name}"),
-                false => format!("{path}[{name:?}]"),
-            })
+    let mut groups = Vec::<(String, &str, Vec<usize>)>::new();
+    let paths = instance_paths(document, service, rows);
+    for path in &paths {
+        let mut names = path.path_segments.iter().zip(&path.path_ordinals);
+        let Some((name, ordinal)) = names.next_back() else {
+            continue;
+        };
+        let parent = names.fold("game".to_string(), |parent, (name, ordinal)| {
+            match (ordinal, is_word(name)) {
+                (1, true) => format!("{parent}.{name}"),
+                (1, false) => format!("{parent}[{name:?}]"),
+                _ => format!("at({parent}, {name:?}, {ordinal})"),
+            }
+        });
+        match groups.last_mut() {
+            Some((of, named, ordinals)) if *of == parent && *named == name.as_str() => {
+                ordinals.push(*ordinal);
+            }
+            _ => groups.push((parent, name, vec![*ordinal])),
         }
-        false => "MODEL".to_string(),
+    }
+    let mut lines = Vec::new();
+    for (parent, name, ordinals) in &mut groups {
+        ordinals.sort_unstable();
+        for run in ordinals.chunk_by(|left, right| left + 1 == *right) {
+            lines.push(match (run, is_word(name)) {
+                ([1], true) => scaled(&format!("{parent}.{name}")),
+                ([1], false) => scaled(&format!("{parent}[{name:?}]")),
+                _ => {
+                    let model = scaled(&format!("at({parent}, {name:?}, n)"));
+                    format!("for n = {}, {} do {model} end", run[0], run[run.len() - 1])
+                }
+            });
+        }
+    }
+    let more = match lines.len().saturating_sub(SHOWN) {
+        0 => String::new(),
+        more => format!(", and {more} more Models likewise"),
     };
-    let scale = given_text(value).map_or_else(|| value.to_string(), str::to_string);
-    anyhow!(
-        "The Scale of a Model resizes everything in it, which only Studio does: `rbx l --edit '{model}:ScaleTo({scale})'`, then `rbx pl`"
-    )
+    lines.truncate(SHOWN);
+    let lines = lines.join(" ");
+    let at = if lines.contains("at(") { AT } else { "" };
+    anyhow!("{why}: `rbx l --edit '{at}{lines}'`, then `rbx pl -s {service}`{more}")
 }

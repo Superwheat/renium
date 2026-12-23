@@ -1773,7 +1773,7 @@ pub(super) fn bytecode_get_property(mut args: BytecodeGetPropertyArgs) -> Result
     };
     place_store_target(&mut args.input, None, &mut args.selector.target)?;
     let service = args.input.service_or_file.as_deref().unwrap_or_default();
-    if args.selector.target.is_none() && reflected_property_default(service, &word).is_none() {
+    if args.selector.target.is_none() && search::ClassProperty::of(service, &word).name.is_none() {
         return read;
     }
     args.property_after_target.insert(0, word);
@@ -1840,6 +1840,7 @@ fn read_properties(mut args: BytecodeGetPropertyArgs) -> Result<()> {
         );
         match value {
             Ok(value) => {
+                let value = value_text::shown_payload(&value).unwrap_or(value);
                 values.insert(property.clone(), value);
             }
             Err(error) if args.partial && error.to_string().contains("not found:") => {
@@ -2541,9 +2542,8 @@ fn assignments_result(
     let names = assignments
         .iter()
         .map(|assignment| {
-            assignment
-                .split_once('=')
-                .map_or(assignment.as_str(), |(name, _)| name)
+            let named = assignment.split_once('=');
+            assign::split_sign(named.map_or(assignment, |(name, _)| name)).0
         })
         .collect::<Vec<_>>();
     let mut combined = json!({ "ok": true, "set": names });
@@ -3185,6 +3185,17 @@ fn set_store_properties(
             }
         })
         .collect::<Result<Vec<_>>>()?;
+    for (name, value) in edits
+        .first()
+        .map_or(&[][..], |(_, assignments)| *assignments)
+    {
+        let mut scaled = indices.clone();
+        scaled.retain(|index| assign::scales(&document.instances[*index], name, scope));
+        if !scaled.is_empty() {
+            let (_, sign) = assign::split_sign(name);
+            return Err(assign::scale_refusal(&document, &scaled, sign, value));
+        }
+    }
     let materialized = crate::app::profile::span("edited rows read");
     let placed = (indices.iter().zip(edits))
         .filter(|(index, (_, assignments))| {
@@ -3238,7 +3249,12 @@ fn set_store_properties(
         true => instance_paths(&edit.document, &service, &indices),
         false => Vec::new(),
     };
-    for (position, (index, (_, assignments))) in indices.into_iter().zip(edits).enumerate() {
+    // What a shifted Model or Folder holds goes along with it.
+    let shifted = match assigned().any(|(name, _)| assign::shifts(name)) {
+        true => indices.iter().copied().collect::<HashSet<_>>(),
+        false => HashSet::new(),
+    };
+    for (position, (&index, (_, assignments))) in indices.iter().zip(edits).enumerate() {
         let owned = reject_owned_instance(&edit.document, index).and_then(|()| {
             let path = linked.get(position);
             path.map_or(Ok(()), |path| {
@@ -3250,7 +3266,12 @@ fn set_store_properties(
             continue;
         }
         let mut outcomes = Vec::with_capacity(assignments.len());
+        let carried = !shifted.is_empty() && edit.is_carried(index, &shifted);
         for (property, value) in *assignments {
+            if carried && assign::shifts(property) {
+                outcomes.push(AppliedAssignment::moved(index, property.clone(), 0));
+                continue;
+            }
             match edit.apply(index, property, value.clone()) {
                 Ok(outcome) => outcomes.push(outcome),
                 Err(error) => refusals.add(position, "", &error),
@@ -3258,7 +3279,16 @@ fn set_store_properties(
         }
         applied.push(outcomes);
     }
-    refusals.check()?;
+    if edits.len() > 1 {
+        refusals.name(|refused| {
+            let rows = refused.into_iter().map(|position| indices[position]);
+            let paths = instance_paths(&edit.document, &service, &rows.collect::<Vec<_>>());
+            let text = |path: &EditorInstancePath| target::text_of(path, false);
+            paths.iter().map(text).collect()
+        });
+    }
+    // One assignment to many instances is refused for much the same reason.
+    refusals.check_first(10)?;
     drop(assigning);
     let finished = edit.finish(applied);
     release_settings_file_locks(locks);
@@ -3311,7 +3341,30 @@ struct AppliedAssignment {
     moved: Option<usize>,
 }
 
+impl AppliedAssignment {
+    fn moved(index: usize, place: String, parts: usize) -> Self {
+        Self {
+            index,
+            stored: Some(place.clone()),
+            requested: place,
+            attribute: false,
+            requested_differs: false,
+            structural: false,
+            moved: Some(parts),
+        }
+    }
+}
+
 impl StorePropertyEdit<'_> {
+    /// Whether a Model or a Folder of `shifted` holds the instance at `index`.
+    fn is_carried(&self, index: usize, shifted: &HashSet<usize>) -> bool {
+        let parent = |index: &usize| self.document.instances[*index].parent_index;
+        std::iter::successors(parent(&index), parent).any(|above| {
+            shifted.contains(&above)
+                && edit::places_container(&self.document.instances[above], "Position")
+        })
+    }
+
     /// The instance at `index` and those below it.
     fn subtree(&mut self, index: usize) -> Vec<usize> {
         let children =
@@ -3343,15 +3396,7 @@ impl StorePropertyEdit<'_> {
         let (property, stored, mut value, scope, requested_differs) = match assigned {
             Assigned::Moved { place, parts } => {
                 self.store_edited = true;
-                return Ok(AppliedAssignment {
-                    index,
-                    stored: Some(place.clone()),
-                    requested: place,
-                    attribute: false,
-                    requested_differs: false,
-                    structural: false,
-                    moved: Some(parts),
-                });
+                return Ok(AppliedAssignment::moved(index, place, parts));
             }
             Assigned::Value {
                 named,
@@ -3362,7 +3407,12 @@ impl StorePropertyEdit<'_> {
             } => (named, stored, value, scope, renamed),
         };
         let own = (self.settings_file, &self.document);
-        let unresolved = self.references.qualify(&mut value, own.0, own.1)?;
+        let holder = references::Holder {
+            row: index,
+            property: &stored,
+            early: false,
+        };
+        let unresolved = self.references.qualify(&mut value, own, holder)?;
         references::Unresolved::check(unresolved)?;
         if matches!(self.scope, PropertyScope::Auto | PropertyScope::Metadata)
             && matches!(property.as_str(), "Name" | "ClassName" | "Parent")
@@ -3407,6 +3457,9 @@ impl StorePropertyEdit<'_> {
             self.before = Some((self.document.clone(), source_paths));
         }
         instance_api::set_instance_property(&mut self.document, index, &stored, value, scope)?;
+        if structural {
+            self.references.forget_own();
+        }
         if structural && stored != "Name" {
             self.children = None;
         }

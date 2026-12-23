@@ -4165,7 +4165,7 @@ pub(super) struct BytecodeSetPropertyArgs {
     )]
     pub(super) where_query: Option<String>,
     #[arg(
-        help = "NAME=VALUE (repeatable), or one NAME with a value flag; @NAME is an attribute, NAME.PART one part of a value (Position.Y=9)",
+        help = "NAME=VALUE (repeatable), or one NAME with a value flag; @NAME is an attribute, NAME.PART one part of a value (Position.Y=9), and NAME+=VALUE, -=, *= or /= change what each instance has (Position.Y+=2)",
         short,
         long,
         alias = "prop",

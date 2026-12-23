@@ -16,9 +16,10 @@ use crate::app::timing::elapsed_ms;
 use crate::bytecode::answer::Refusals;
 use crate::bytecode::edit::has_direct_package_link_child;
 use crate::bytecode::search::{
-    ClassProperty, FieldScope, Search, StoreInstance, Test, entry, folded,
+    ClassProperty, FieldScope, Search, StoreInstance, Test, entry, folded, part_at,
 };
 use crate::bytecode::target::{Target, check_service, place_store_target, split_number};
+use crate::bytecode::value_text::shown_payload;
 use crate::bytecode::{
     bytecode_input_looks_like_settings_file, fill_rows, read_store, resolve_bytecode_read_input,
     search_rows,
@@ -591,9 +592,10 @@ fn bytecode_batch_instance_index(
 fn hidden_by_default(name: &str, value: &Value) -> bool {
     crate::settings::equivalence::reconciliation_property_is_derived(name)
         || matches!(name, "UniqueId" | "HistoryId" | "MeshSize")
-        || crate::settings::held::resolve(value)
-            .get("base64")
-            .is_some_and(Value::is_string)
+        || name != "MaterialColors"
+            && crate::settings::held::resolve(value)
+                .get("base64")
+                .is_some_and(Value::is_string)
 }
 
 /// Compact output prints a path as one dotted string with `[n]` after any
@@ -733,19 +735,6 @@ fn requested_property_field(fields: Option<&HashSet<String>>, key: &str) -> bool
     })
 }
 
-fn requested_attribute_field(fields: Option<&HashSet<String>>, key: &str) -> bool {
-    fields.is_some_and(|fields| {
-        fields.iter().any(|field| {
-            field.eq_ignore_ascii_case(key)
-                || ["a:", "attr:", "attribute:"].iter().any(|prefix| {
-                    field
-                        .strip_prefix(prefix)
-                        .is_some_and(|name| name.eq_ignore_ascii_case(key))
-                })
-        })
-    })
-}
-
 fn include_default_node_field(mode: OutputMode, key: &str) -> bool {
     match key {
         "index" | "parentId" | "parentIndex" | "pathSegments" | "pathOrdinals" | "sourcePath" => {
@@ -792,28 +781,48 @@ fn filtered_record(
         .filter(|(name, value)| {
             include_all
                 || include_all_key
-                || attribute_record && requested_attribute_field(Some(fields), name)
                 || class_name.is_some_and(|class_name| of_ui(class_name, name, value))
         })
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect::<Map<String, Value>>();
-    for (class_name, field) in class_name
-        .iter()
-        .flat_map(|class| fields.iter().map(move |f| (class, f)))
-    {
-        let asked = ["p:", "prop:", "property:"]
-            .iter()
+    let prefixes = match attribute_record {
+        true => ["a:", "attr:", "attribute:"],
+        false => ["p:", "prop:", "property:"],
+    };
+    let named = |name: &str| {
+        let mut held = record.iter();
+        held.find(|(held, _)| held.eq_ignore_ascii_case(name))
+    };
+    for field in fields {
+        let asked = (prefixes.iter())
             .find_map(|prefix| field.strip_prefix(prefix))
             .unwrap_or(field);
-        let property = ClassProperty::of(class_name, asked);
-        let held = property.held_in(record);
-        if held.is_empty() {
-            let value = property.read(|name| entry(record, name).map(Cow::Borrowed));
-            if let Some((name, value)) = property.name.zip(value) {
-                filtered.insert(name.to_string(), value.into_owned());
-            }
+        let (base, part) = match asked.split_once('.') {
+            Some((base, part)) if named(asked).is_none() => (base, Some(part)),
+            _ => (asked, None),
+        };
+        let property = class_name.map(|class_name| ClassProperty::of(class_name, base));
+        if part.is_none()
+            && let Some(property) = &property
+            && let held = property.held_in(record)
+            && !held.is_empty()
+        {
+            filtered.extend(held);
+            continue;
         }
-        filtered.extend(held);
+        let value = property.and_then(|property| {
+            let value = property.read(|name| entry(record, name).map(Cow::Borrowed));
+            property.name.zip(value)
+        });
+        let held = || named(base).map(|(name, value)| (name.as_str(), Cow::Borrowed(value)));
+        let Some((name, value)) = value.or_else(held) else {
+            continue;
+        };
+        let shown = match part {
+            Some(part) => part_at(&value, part),
+            None => Some((String::new(), value.into_owned())),
+        };
+        filtered.extend(shown.map(|(part, value)| (format!("{name}{part}"), value)));
     }
     (include_all || include_all_key || !filtered.is_empty()).then_some(Value::Object(filtered))
 }
@@ -1567,6 +1576,11 @@ impl BytecodeNodeProjection<'_> {
                 properties.retain(|name, value| {
                     !hidden_by_default(name, value) || requested_property_field(self.fields, name)
                 });
+            }
+            for value in properties.values_mut() {
+                if let Some(shown) = shown_payload(value) {
+                    *value = shown;
+                }
             }
         }
         properties

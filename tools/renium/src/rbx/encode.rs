@@ -2960,6 +2960,7 @@ pub(crate) fn refused_value(
         None if example.contains(['"', '[']) => format!("'{name}={example}'"),
         None => format!("{name}={example}"),
     };
+    let name = name.trim_end_matches(['+', '-', '*', '/']);
     anyhow!("{name} needs {needs}, got {value}; for example `-p {assignment}`")
 }
 
@@ -3057,10 +3058,11 @@ fn value_example(value_type: RbxVariantType) -> (&'static str, &'static str) {
         RbxVariantType::Faces => ("a list of faces", r#"["Top","Front"]"#),
         RbxVariantType::Ray => ("a Ray, origin and direction", "[[0,0,0],[0,-1,0]]"),
         RbxVariantType::EnumItem => ("an enum item", r#"{"enumType":"Material","name":"Neon"}"#),
-        _ => (
-            "the form `rbx bg` prints of such a value",
-            r#"{"_type":"SharedString","base64":"AAAA"}"#,
+        RbxVariantType::MaterialColors => (
+            "a color for each material to change",
+            r##"{"Grass":"#6a7f3f"}"##,
         ),
+        _ => ("binary data", r#"{"_type":"SharedString","base64":"AAAA"}"#),
     }
 }
 
