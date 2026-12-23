@@ -455,9 +455,9 @@ pub(crate) fn parse_batch_ops(raw: &str) -> Result<Vec<BatchOp>> {
     let items = match raw.trim_start().chars().next() {
         Some('{') => serde_json::from_str::<BatchRequest>(raw).map(|request| request.ops),
         Some('[') => serde_json::from_str::<Vec<Value>>(raw),
-        _ => bail!("Batch input must be {{\"ops\":[...]}} or a JSON array of ops"),
+        _ => bail!("Batch input is [OP, ...] or {{\"ops\":[OP, ...]}}"),
     }
-    .context("Invalid batch input")?;
+    .context("Invalid batch input, which is [OP, ...] or {\"ops\":[OP, ...]}")?;
     if items.is_empty() {
         bail!("Batch input has no ops");
     }

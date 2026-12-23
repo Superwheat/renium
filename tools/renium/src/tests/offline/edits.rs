@@ -464,6 +464,7 @@ fn add_batch_rejects_bad_items_without_writing_any_store() {
         (r#"{"ops":[]}"#, "Batch input has no ops"),
         ("[]", "Batch input has no ops"),
         ("{bad", "Invalid batch input"),
+        (r#"{"op":"remove","path":"Workspace"}"#, "is [OP, ...] or"),
         ("nope", "Failed to read nope"),
         (
             r#"[{"parent":"","name":"A","class":"Folder"}]"#,

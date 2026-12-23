@@ -126,7 +126,7 @@ pub(crate) fn place_words(
     (Some(service), targets)
 }
 
-fn known_here(name: &str) -> bool {
+pub(crate) fn known_here(name: &str) -> bool {
     project_knows_service(Path::new("."), Path::new("src"), name)
 }
 

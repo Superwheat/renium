@@ -2902,6 +2902,16 @@ pub(super) fn bytecode_set_property(mut args: BytecodeSetPropertyArgs) -> Result
     let (assigned, words): (Vec<_>, Vec<_>) = words.partition(|word| assign::is_assignment(word));
     args.property.extend(assigned);
     let mut targets = place_store_words(&mut args.input, None, words, true)?;
+    if args.input.service_or_file.is_none() && args.input.settings_file.is_none() {
+        let assigned = args.property.iter().find_map(|text| {
+            leading_service(text, target::known_here)?;
+            let dot = text.split('=').next()?.rfind('.')?;
+            Some((&text[..dot], &text[dot + 1..]))
+        });
+        if let Some((path, given)) = assigned {
+            bail!("{NO_TARGET}, then the property: `rbx bs {path} {given}`");
+        }
+    }
     let query = args.where_query.take();
     if targets.len() > 1 || query.is_some() {
         return set_property_of_several(args, &targets, query.as_deref());
