@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 use crate::app::output::print_json_output;
 use crate::bytecode::edit::{
     BytecodeCloneRefMap, CloneRefMapInput, build_clone_ref_map, collect_settings_subtree_preorder,
-    plan_editor_source_file_removals, prune_empty_source_dirs, prune_removed_source_dirs,
+    path_at, plan_editor_source_file_removals, prune_empty_source_dirs, prune_removed_source_dirs,
     strict_ref_old_index,
 };
 use crate::bytecode::{
@@ -2646,8 +2646,7 @@ pub(super) fn pack_subtree_to_bytecode(
         CloneRefMapInput {
             source_subtree: &subtree,
             old_to_new_index: &new_by_old,
-            path_segments_before: &source_path_segments,
-            path_ordinals_before: &source_path_ordinals,
+            path_before: &path_at(&source_path_segments, &source_path_ordinals),
         },
     );
     let all_indexes = (0..document.instances.len()).collect::<Vec<_>>();
@@ -2661,8 +2660,7 @@ pub(super) fn pack_subtree_to_bytecode(
         CloneRefMapInput {
             source_subtree: &all_indexes,
             old_to_new_index: &identity_indexes,
-            path_segments_before: &source_path_segments,
-            path_ordinals_before: &source_path_ordinals,
+            path_before: &path_at(&source_path_segments, &source_path_ordinals),
         },
     );
     for (index, instance) in package.instances.iter_mut().enumerate() {

@@ -130,7 +130,6 @@ export type CliImportModelResult = {
 
 export type CliRemoveInstanceResult = {
   ok?: boolean;
-  removedSettingsIds?: string[];
   removedSourcePaths?: string[];
   changedPaths?: string[];
 };

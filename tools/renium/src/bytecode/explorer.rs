@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 
 use crate::app::output::{OutputMode, print_json_output};
 use crate::app::timing::elapsed_ms;
+use crate::bytecode::answer::Refusals;
 use crate::bytecode::edit::has_direct_package_link_child;
 use crate::bytecode::query::{bytecode_selector, parse_property_predicates};
 use crate::bytecode::{
@@ -402,13 +403,26 @@ fn parse_bytecode_explorer_batch_ops(raw: &str) -> Result<Vec<BytecodeExplorerBa
     let raw = raw.trim_start_matches('\u{feff}');
     // Select the envelope before decoding. Retrying a malformed object as an
     // array discards the actual field error and reports a misleading type error.
-    match raw.trim_start().chars().next() {
+    let items = match raw.trim_start().chars().next() {
         Some('{') => {
             serde_json::from_str::<BytecodeExplorerBatchRequest>(raw).map(|request| request.ops)
         }
-        _ => serde_json::from_str::<Vec<BytecodeExplorerBatchOp>>(raw),
+        _ => serde_json::from_str::<Vec<Value>>(raw),
     }
-    .context("Invalid batch ops JSON; expected {\"ops\":[...]} or [...]")
+    .context("Invalid batch ops JSON; expected {\"ops\":[...]} or [...]")?;
+    let mut refusals = Refusals::default();
+    let mut ops = Vec::with_capacity(items.len());
+    for (position, item) in items.into_iter().enumerate() {
+        let op = serde_json::from_value::<BytecodeExplorerBatchOp>(item)
+            .map_err(anyhow::Error::from)
+            .and_then(|op| normalize_bytecode_batch_op(&op.op).map(|_| op));
+        match op {
+            Ok(op) => ops.push(op),
+            Err(error) => refusals.add(position, &format!("Batch op {position}"), &error),
+        }
+    }
+    refusals.check()?;
+    Ok(ops)
 }
 
 fn parse_batch_requested_fields(
@@ -524,6 +538,12 @@ pub(crate) fn compact_path_string(
         }
     }
     Some(path)
+}
+
+/// `compact_path_string`, or the names as a JSON array where it has no form.
+pub(crate) fn display_path(segments: &[String], ordinals: Option<&[usize]>) -> String {
+    compact_path_string(segments, ordinals)
+        .unwrap_or_else(|| serde_json::json!(segments).to_string())
 }
 
 fn node_field_aliases(key: &str) -> &'static [&'static str] {

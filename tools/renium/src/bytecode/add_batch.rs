@@ -8,26 +8,28 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::app::output::print_json_output;
+use crate::bytecode::answer::{LISTED, Refusals, listed, listed_paths};
 use crate::bytecode::edit::{
     LUAU_AT, NewInstanceValues, bytecode_service_name, change_in_studio, clone_store_subtree,
-    collect_settings_subtree_preorder, luau_target, new_script_source,
-    next_editor_settings_id_fast, prepare_new_instance_values, prune_removed_source_dirs,
-    reject_package_link_subtree_mutation,
+    luau_target, move_container, new_script_source, places_container, prepare_new_instance_values,
+    prune_removed_source_dirs, reject_package_link_subtree_mutation,
 };
-use crate::bytecode::explorer::compact_path_string;
+use crate::bytecode::explorer::display_path;
 use crate::bytecode::missing::add_missing_parents;
-use crate::bytecode::query::resolve_document_id_or_target;
+use crate::bytecode::query::target_path;
 use crate::bytecode::references::{
-    MissingTarget, WrittenReferences, follow_edited_references_with_short_lived,
-    qualify_reference_targets,
+    ReferenceStores, Start, StoreView, Unresolved, WrittenReferences,
+    follow_edited_references_with_short_lived, materialize_referrers, names_of_moved, qualify,
+    read_referring_stores,
 };
+use crate::bytecode::store_index::{Located, StoreIndex};
 use crate::bytecode::{
     FolderSpellings, SettingsFileLock, SourcePathsBefore, acquire_settings_file_locks,
-    apply_file_mutations, check_new_source_file, collect_source_path_updates,
+    apply_file_mutations, check_link_path, check_new_source_file, collect_source_path_updates,
     ensure_settable_attribute_name, fold_derived_property, high_level_split_path, locked_store_key,
-    missing_service_store_error, preserve_source_path_extension, read_store_for_structure,
-    reject_owned_instance_edit, reject_read_only_link_edit, reject_read_only_link_subtree_edit,
-    release_settings_file_locks, resolve_bytecode_cli_settings_file, settings_lock_order_key,
+    missing_service_store_error, names_property, preserve_source_path_extension,
+    read_store_for_structure, reject_owned_instance, release_settings_file_locks,
+    resolve_bytecode_cli_settings_file, settings_lock_order_key, split_inline_ordinals,
     store_link_enforcement, stored_property_edit,
 };
 use crate::editor::document::is_protected_engine_container;
@@ -40,10 +42,10 @@ use crate::project::package_links::LinkEnforcement;
 use crate::rbx::model::canonicalize_settings_references_for_moves;
 use crate::settings::bytecode::property_edit::RetainedPropertyColumns;
 use crate::settings::bytecode::{
-    SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance, encode_settings_bytecode,
+    SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance,
 };
 use crate::settings::instance::{self as instance_api, AddInstanceSpec, PropertyScope};
-use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
+use crate::settings::tree::editor_service_root_index;
 use crate::snapshot::export::is_store_path;
 use crate::system::files::{
     exact_path_key, path_key, read_file_if_present, service_settings_path,
@@ -75,6 +77,8 @@ pub(crate) struct BatchAddItem {
     props: Map<String, Value>,
     #[serde(default, alias = "attributes")]
     attrs: Map<String, Value>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
     #[serde(default)]
     upsert: bool,
 }
@@ -112,6 +116,8 @@ pub(crate) struct BatchCloneOp {
     props: Map<String, Value>,
     #[serde(default, alias = "attributes")]
     attrs: Map<String, Value>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -149,9 +155,17 @@ pub(crate) enum BatchOp {
     Rename(BatchRenameOp),
     Move(BatchMoveOp),
     Remove(BatchRemoveOp),
+    /// An item that is no op: why, and the `ref` it would have given.
+    Refused(String, Option<String>),
 }
 
 impl BatchOp {
+    /// The op `item` describes, or why it is none.
+    fn read(item: Value) -> Self {
+        let reference = item["ref"].as_str().map(str::to_string);
+        Self::parse(item).unwrap_or_else(|error| Self::Refused(format!("{error:#}"), reference))
+    }
+
     fn parse(item: Value) -> Result<Self> {
         let Value::Object(mut fields) = item else {
             bail!("an op must be a JSON object");
@@ -192,37 +206,17 @@ impl BatchOp {
             let first = high_level_split_path(raw).into_iter().next();
             first.is_none_or(|seg| crate::roblox::services::explorer_service_order(&seg).is_none())
         };
-        match self {
-            Self::Add(item) => {
-                if should_fill(&item.parent, &item.service) {
-                    item.service = Some(default_service.to_string());
-                }
-            }
-            Self::Set(op) => {
-                if should_fill(&op.path, &op.service) {
-                    op.service = Some(default_service.to_string());
-                }
-            }
-            Self::Clone(op) => {
-                if should_fill(&op.path, &op.service) {
-                    op.service = Some(default_service.to_string());
-                }
-            }
-            Self::Rename(op) => {
-                if should_fill(&op.path, &op.service) {
-                    op.service = Some(default_service.to_string());
-                }
-            }
-            Self::Move(op) => {
-                if should_fill(&op.path, &op.service) {
-                    op.service = Some(default_service.to_string());
-                }
-            }
-            Self::Remove(op) => {
-                if should_fill(&op.path, &op.service) {
-                    op.service = Some(default_service.to_string());
-                }
-            }
+        let (raw, service) = match self {
+            Self::Add(item) => (&item.parent, &mut item.service),
+            Self::Set(op) => (&op.path, &mut op.service),
+            Self::Clone(op) => (&op.path, &mut op.service),
+            Self::Rename(op) => (&op.path, &mut op.service),
+            Self::Move(op) => (&op.path, &mut op.service),
+            Self::Remove(op) => (&op.path, &mut op.service),
+            Self::Refused(..) => return,
+        };
+        if should_fill(raw, service) {
+            *service = Some(default_service.to_string());
         }
     }
 
@@ -241,6 +235,7 @@ impl BatchOp {
                 (op.parent.as_str(), op.service.as_deref()),
             ],
             Self::Remove(op) => vec![(op.path.as_str(), op.service.as_deref())],
+            Self::Refused(..) => Vec::new(),
         }
     }
 
@@ -250,7 +245,7 @@ impl BatchOp {
             Self::Add(item) => Box::new(item.props.values().chain(item.attrs.values())),
             Self::Set(op) => Box::new(op.props.values().chain(op.attrs.values())),
             Self::Clone(op) => Box::new(op.props.values().chain(op.attrs.values())),
-            Self::Rename(_) | Self::Move(_) | Self::Remove(_) => Box::new(std::iter::empty()),
+            _ => Box::new(std::iter::empty()),
         }
     }
 
@@ -260,18 +255,30 @@ impl BatchOp {
         matches!(self, Self::Rename(_) | Self::Move(_) | Self::Remove(_))
     }
 
-    fn label(&self) -> String {
-        let (kind, reference) = match self {
-            Self::Add(item) => ("add", item.reference.as_deref()),
-            Self::Set(_) => ("set", None),
-            Self::Clone(op) => ("clone", op.reference.as_deref()),
-            Self::Rename(_) => ("rename", None),
-            Self::Move(_) => ("move", None),
-            Self::Remove(_) => ("remove", None),
+    /// The `ref` that names the op's instance in the ops after it.
+    fn reference(&self) -> Option<&str> {
+        match self {
+            Self::Add(item) => item.reference.as_deref(),
+            Self::Clone(op) => op.reference.as_deref(),
+            Self::Refused(_, reference) => reference.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// The op at `position` as a refusal names it.
+    fn label(&self, position: usize) -> String {
+        let kind = match self {
+            Self::Add(_) => "add",
+            Self::Set(_) => "set",
+            Self::Clone(_) => "clone",
+            Self::Rename(_) => "rename",
+            Self::Move(_) => "move",
+            Self::Remove(_) => "remove",
+            Self::Refused(..) => return format!("Batch op {position}"),
         };
-        match reference {
-            Some(reference) => format!("{kind} #{reference}"),
-            None => kind.to_string(),
+        match self.reference() {
+            Some(reference) => format!("Batch op {position} ({kind} #{reference})"),
+            None => format!("Batch op {position} ({kind})"),
         }
     }
 }
@@ -394,18 +401,14 @@ pub(crate) fn parse_batch_ops(raw: &str) -> Result<Vec<BatchOp>> {
     if items.is_empty() {
         bail!("Batch input has no ops");
     }
-    items
-        .into_iter()
-        .enumerate()
-        .map(|(position, item)| {
-            BatchOp::parse(item).with_context(|| format!("Batch op {position}"))
-        })
-        .collect()
+    Ok(items.into_iter().map(BatchOp::read).collect())
 }
 
 /// Applies every op in memory first, in order, then writes each touched
-/// store and its script files in one step. A failing op leaves every store
-/// untouched; `push` also refuses what a push could not take in one pass,
+/// store and its script files in one step. Every path of an op means the
+/// place as it was before the batch, or what the ops put there. An op that
+/// is refused leaves every store untouched, and the refusal names all of
+/// them; `push` also refuses what a push could not take in one pass,
 /// and `override_packages` allows edits inside read-only links. For a parent
 /// the ops do not find, the store first gains what Studio has on the way to
 /// it, with no store locked, and the ops run again.
@@ -415,28 +418,27 @@ pub(crate) fn apply_store_batch(
     push: bool,
     override_packages: bool,
 ) -> Result<BatchOutcome> {
-    let by_instances = !ops.iter().any(BatchOp::restructures);
     let mut asked = BTreeSet::new();
     loop {
         let mut batch = BatchState {
             resolve_store,
             override_packages,
-            by_instances,
             locks: BatchLocks::acquire(&ops, resolve_store)?,
             stores: Vec::new(),
             positions: HashMap::new(),
+            services: HashMap::new(),
+            whole_project: false,
             refs: HashMap::new(),
             receipts: Vec::new(),
             labels: Vec::new(),
-            running: 0,
+            refusals: Refusals::default(),
             pending: Vec::new(),
             missing_parents: BTreeSet::new(),
         };
-        let applied = batch.apply_all(ops.clone());
+        batch.apply_all(ops.clone())?;
         let missing = batch.missing_parents.difference(&asked).cloned();
         let missing = missing.collect::<Vec<_>>();
         if missing.is_empty() {
-            applied?;
             return batch.finish(push);
         }
         drop(batch);
@@ -508,9 +510,11 @@ impl BatchLocks {
     fn acquire(ops: &[BatchOp], resolve_store: &StoreResolver<'_>) -> Result<Self> {
         let mut files = Vec::new();
         let mut seen = HashSet::new();
-        for (raw, service) in ops.iter().flat_map(BatchOp::store_targets) {
-            if let Some(service) = named_service(raw, service)
-                && let Ok((file, _)) = resolve_store(&service)
+        let named = (ops.iter().flat_map(BatchOp::store_targets))
+            .filter_map(|(raw, service)| named_service(raw, service))
+            .collect::<BTreeSet<_>>();
+        for service in named {
+            if let Ok((file, _)) = resolve_store(&service)
                 && seen.insert(settings_lock_order_key(&file))
             {
                 files.push(file);
@@ -569,25 +573,26 @@ struct StoreState {
     service: String,
     service_dir: PathBuf,
     override_packages: bool,
-    links: std::cell::OnceCell<LinkEnforcement>,
+    links: Option<LinkEnforcement>,
     before: SettingsBytecode,
-    before_ids: HashSet<String>,
-    reserved_ids: HashSet<String>,
-    next_id_seed: usize,
+    /// The store as the ops leave it. Each instance keeps its row until the
+    /// last op has run (`settle`): new ones come behind the others, and a
+    /// removed one is only noted in `index`.
     document: SettingsBytecode,
-    /// The store's file where the batch read it by its instances: the
-    /// document then holds the values of the instances an op read and of
-    /// the new ones, and the store keeps the others.
-    stored: Option<RetainedPropertyColumns>,
-    /// The instances of the store an op read the values of.
+    index: StoreIndex,
+    /// The store's file, read by its instances: the document holds the values
+    /// of the instances in `read` and of the new ones, and the file keeps the
+    /// others.
+    stored: RetainedPropertyColumns,
     read: HashSet<usize>,
     source_paths_before: Vec<Option<PathBuf>>,
     sources: HashMap<String, Vec<u8>>,
     copied_from: HashMap<String, Option<PathBuf>>,
     created_by: HashMap<String, usize>,
-    push_ids: Vec<String>,
-    /// The renamed and moved instances with their descendants.
-    moved: HashSet<String>,
+    pushed: Vec<usize>,
+    /// The renamed and moved instances, for `read_references` and from then on
+    /// with their descendants.
+    moved: HashSet<usize>,
     /// An op renamed, moved or removed an instance of the store.
     restructured: bool,
     /// The ids of the instances the batch added and removed again.
@@ -595,26 +600,36 @@ struct StoreState {
     touched: bool,
 }
 
+/// The store and the row of an instance.
+type Place = (usize, usize);
+
 struct Receipt {
     op: &'static str,
-    store: usize,
-    settings_id: Option<String>,
-    path: Option<Value>,
+    at: Place,
+    /// Where the instance stood, for one the batch removed.
+    path: Option<EditorInstancePath>,
+    from: Option<EditorInstancePath>,
     fields: Map<String, Value>,
     script_file: bool,
 }
 
-struct RefTarget {
-    store: usize,
-    settings_id: String,
-    index: usize,
+impl Receipt {
+    fn new(op: &'static str, at: Place) -> Self {
+        Self {
+            op,
+            at,
+            path: None,
+            from: None,
+            fields: Map::new(),
+            script_file: false,
+        }
+    }
 }
 
 /// A reference property an op wrote by a path that named nothing when the
 /// op ran. It is looked up again when the last op has run.
 struct PendingReference {
-    store: usize,
-    settings_id: String,
+    at: Place,
     property: String,
     op: usize,
 }
@@ -622,326 +637,362 @@ struct PendingReference {
 struct BatchState<'a> {
     resolve_store: &'a StoreResolver<'a>,
     override_packages: bool,
-    /// Whether the batch reads its stores by their instances: no op of it
-    /// renames, moves or removes one, so the stores keep their rows and only
-    /// gain new ones behind them.
-    by_instances: bool,
     locks: BatchLocks,
     stores: Vec<StoreState>,
     positions: HashMap<String, usize>,
-    refs: HashMap<String, RefTarget>,
+    /// The stores by the service names the ops give.
+    services: HashMap<String, usize>,
+    /// Every store of the project is loaded.
+    whole_project: bool,
+    /// The instances of the ops by their `ref`; None for an op that is
+    /// refused, so the ops that build on it are left out.
+    refs: HashMap<String, Option<Place>>,
     receipts: Vec<Receipt>,
+    /// The ops so far as a refusal names them, the running one last.
     labels: Vec<String>,
-    /// The position of the op that is being applied.
-    running: usize,
+    refusals: Refusals,
     pending: Vec<PendingReference>,
     missing_parents: BTreeSet<(PathBuf, String)>,
 }
 
 impl BatchState<'_> {
     fn apply_all(&mut self, ops: Vec<BatchOp>) -> Result<()> {
+        self.read_ahead(&ops)?;
         for (position, op) in ops.into_iter().enumerate() {
-            let label = op.label();
-            self.running = position;
-            self.apply(position, op)
-                .with_context(|| format!("Batch op {position} ({label})"))?;
-            self.labels.push(label);
+            self.labels.push(op.label(position));
+            let reference = op.reference().map(str::to_string);
+            if let Err(error) = self.apply(op) {
+                self.refuse(&error);
+            }
+            if let Some(reference) = reference {
+                self.refs.entry(reference).or_insert(None);
+            }
         }
         Ok(())
     }
 
-    fn apply(&mut self, position: usize, op: BatchOp) -> Result<()> {
+    fn apply(&mut self, op: BatchOp) -> Result<()> {
         match op {
-            BatchOp::Add(item) => self.add(position, item),
+            BatchOp::Add(item) => self.add(item),
             BatchOp::Set(op) => self.set(op),
-            BatchOp::Clone(op) => self.clone_instance(position, op),
+            BatchOp::Clone(op) => self.clone_instance(op),
             BatchOp::Rename(op) => self.rename(op),
             BatchOp::Move(op) => self.move_instance(op),
             BatchOp::Remove(op) => self.remove(op),
+            BatchOp::Refused(why, _) => bail!(why),
         }
     }
 
-    fn add(&mut self, position: usize, item: BatchAddItem) -> Result<()> {
+    fn running(&self) -> usize {
+        self.labels.len() - 1
+    }
+
+    /// Notes why the running op is refused. The other ops still run, for
+    /// what is wrong with them.
+    fn refuse(&mut self, error: &anyhow::Error) {
+        let op = self.running();
+        self.refusals.add(op, &self.labels[op], error);
+    }
+
+    /// Gives the instances the ops change or copy their stored values, in one
+    /// read of each store. What an op cannot find is refused when it runs.
+    fn read_ahead(&mut self, ops: &[BatchOp]) -> Result<()> {
+        let mut read = BTreeMap::<usize, Vec<usize>>::new();
+        for op in ops {
+            let (raw, service) = match op {
+                BatchOp::Set(op) => (&op.path, &op.service),
+                BatchOp::Clone(op) => (&op.path, &op.service),
+                BatchOp::Add(item) if item.upsert => (&item.parent, &item.service),
+                _ => continue,
+            };
+            let Ok(Some((store, row))) = self.resolve(raw, service.as_deref(), "path", false)
+            else {
+                continue;
+            };
+            let state = &mut self.stores[store];
+            let rows = match op {
+                BatchOp::Add(item) => {
+                    let child = (Some(row), item.name.as_str());
+                    state.index.named(&state.document, child, None, true)
+                }
+                BatchOp::Set(op)
+                    if !(op.props.keys())
+                        .any(|name| places_container(&state.document.instances[row], name)) =>
+                {
+                    vec![row]
+                }
+                _ => state.index.subtree(row),
+            };
+            read.entry(store).or_default().extend(rows);
+        }
+        for (store, rows) in read {
+            self.stores[store].read_values(&rows)?;
+        }
+        Ok(())
+    }
+
+    fn add(&mut self, item: BatchAddItem) -> Result<()> {
         self.check_new_ref(item.reference.as_deref())?;
-        let (store, parent_index) = if item.upsert {
-            self.resolve_or_create_parent_folders(&item.parent, item.service.as_deref())?
-        } else {
-            self.resolve(&item.parent, item.service.as_deref(), "parent", true)?
+        let service = item.service.as_deref();
+        let parent = match item.upsert {
+            true => self.resolve_or_create_parent(&item.parent, service)?,
+            false => self.resolve(&item.parent, service, "parent", true)?,
         };
-        if item.upsert
-            && let Some(existing_index) =
-                self.stores[store]
-                    .document
-                    .instances
-                    .iter()
-                    .position(|instance| {
-                        instance.parent_index == Some(parent_index)
-                            && instance.name == item.name
-                            && instance.class_name == item.class
-                    })
-        {
-            return self.upsert_existing(store, existing_index, item);
-        }
-        let mut properties = item.props;
-        if let Some(source) =
-            given_source(item.source, item.source_file.as_deref(), &mut properties)?
-        {
-            if !is_lua_source_class(&item.class) {
-                bail!("source is only accepted for Script, LocalScript and ModuleScript");
-            }
-            properties.insert("Source".to_string(), Value::String(source));
-        }
+        let Some((store, parent)) = parent else {
+            return Ok(());
+        };
+        let mut props = item.props;
+        with_tags(&mut props, item.tags)?;
+        let source = given_source(item.source, item.source_file.as_deref(), &mut props)?;
         let script = is_lua_source_class(&item.class);
-        self.stores[store].reject_read_only_link_edit(parent_index)?;
+        if source.is_some() && !script {
+            bail!("source is only accepted for Script, LocalScript and ModuleScript");
+        }
+        if item.upsert
+            && let Some(row) = self.stores[store].child(parent, &item.name, &item.class)
+        {
+            return self.upsert_existing((store, row), props, item.attrs, source, item.reference);
+        }
+        if let Some(source) = source {
+            props.insert("Source".to_string(), Value::String(source));
+        }
+        self.stores[store].check_links(parent, false)?;
+        let mut refused = Vec::new();
         let NewInstanceValues {
             mut properties,
             mut attributes,
             given_source,
-        } = prepare_new_instance_values(&item.class, properties, item.attrs)?;
-        let mut deferred = Vec::new();
-        for (name, value) in properties.iter_mut() {
-            if self.qualify(store, value, MissingTarget::Defer)? {
-                deferred.push(name.clone());
+        } = prepare_new_instance_values(&item.class, props, item.attrs, &mut refused)?;
+        refused.iter().for_each(|error| self.refuse(error));
+        let mut unresolved = Vec::new();
+        for (name, value) in &mut properties {
+            match self.qualify(store, value) {
+                Ok(None) => {}
+                Ok(Some(_)) => unresolved.push(name.clone()),
+                Err(error) => self.refuse(&error),
             }
         }
         for value in attributes.values_mut() {
-            self.qualify(store, value, MissingTarget::Refuse)?;
+            self.qualify_attribute(store, value);
         }
         let state = &mut self.stores[store];
-        let settings_id = match item.id.filter(|id| !id.is_empty()) {
-            Some(id) if state.reserved_ids.contains(&id) && state.index_of(&id).is_none() => {
-                bail!("settingsId {id} belonged to an instance this batch removed")
-            }
-            Some(id) => id,
-            None => {
-                state.next_id_seed = state.next_id_seed.max(state.document.instances.len());
-                next_editor_settings_id_fast(&mut state.reserved_ids, &mut state.next_id_seed)
-            }
-        };
-        let added = instance_api::add_instance(
-            &mut state.document,
-            AddInstanceSpec {
-                settings_id: Some(settings_id),
-                name: item.name,
-                class_name: item.class,
-                parent_index: Some(parent_index),
-                properties,
-                attributes,
-            },
-        )?;
-        state.reserved_ids.insert(added.settings_id.clone());
+        let row = state.add(AddInstanceSpec {
+            settings_id: item.id,
+            name: item.name,
+            class_name: item.class,
+            parent_index: Some(parent),
+            properties,
+            attributes,
+        })?;
+        let id = state.id(row);
         if let Some(source) = given_source {
-            state
-                .sources
-                .insert(added.settings_id.clone(), source.into_bytes());
+            state.sources.insert(id.clone(), source.into_bytes());
         }
+        let op = self.running();
         if script {
-            state.created_by.insert(added.settings_id.clone(), position);
+            self.stores[store].created_by.insert(id.clone(), op);
         }
-        state.touch(added.index);
-        for property in deferred {
-            self.defer_reference(store, added.index, property);
+        let at = (store, row);
+        (self.pending).extend(unresolved.into_iter().map(|property| PendingReference {
+            at,
+            property,
+            op,
+        }));
+        let mut receipt = Receipt::new(if item.upsert { "upsert" } else { "add" }, at);
+        receipt.fields.insert("id".to_string(), json!(id));
+        if item.upsert {
+            let created = json!("created");
+            receipt.fields.insert("action".to_string(), created);
         }
-        let mut fields = Map::from_iter([("id".to_string(), json!(added.settings_id))]);
-        let op_name = if item.upsert {
-            fields.insert("action".to_string(), json!("created"));
-            "upsert"
-        } else {
-            "add"
-        };
-        self.record(op_name, store, added.index, item.reference, fields, script);
+        receipt.script_file = script;
+        self.record(item.reference, receipt);
         Ok(())
     }
 
-    fn upsert_existing(&mut self, store: usize, index: usize, item: BatchAddItem) -> Result<()> {
-        let mut props = item.props;
-        let source = given_source(item.source, item.source_file.as_deref(), &mut props)?;
-        if source.is_some() && !is_lua_source_class(&item.class) {
-            bail!("source is only accepted for Script, LocalScript and ModuleScript");
+    fn upsert_existing(
+        &mut self,
+        at: Place,
+        props: Map<String, Value>,
+        attrs: Map<String, Value>,
+        source: Option<String>,
+        reference: Option<String>,
+    ) -> Result<()> {
+        let mut receipt = Receipt::new("upsert", at);
+        if !props.is_empty() || !attrs.is_empty() {
+            receipt.fields = self.set_values(at, props, attrs)?;
         }
-        let mut fields = if !props.is_empty() || !item.attrs.is_empty() {
-            self.stores[store].read_values(&[index])?;
-            self.set_values(store, index, props, item.attrs)?
-        } else {
-            Map::new()
-        };
-        let state = &mut self.stores[store];
-        let script = source.is_some();
+        let state = &mut self.stores[at.0];
+        receipt.script_file = source.is_some();
         if let Some(source) = source {
-            state.set_source(index, source)?;
+            state.set_source(at.1, source)?;
         }
-        if !fields.is_empty() || script {
-            state.touch(index);
+        if !receipt.fields.is_empty() || receipt.script_file {
+            state.touch(at.1);
         }
-        fields.insert("id".to_string(), json!(state.id(index)));
-        fields.insert("action".to_string(), json!("updated"));
-        self.record("upsert", store, index, item.reference, fields, script);
+        let id = json!(state.id(at.1));
+        receipt.fields.insert("id".to_string(), id);
+        let updated = json!("updated");
+        receipt.fields.insert("action".to_string(), updated);
+        self.record(reference, receipt);
         Ok(())
     }
 
-    fn resolve_or_create_parent_folders(
+    /// The parent of an upsert; the folders its path lacks are added.
+    fn resolve_or_create_parent(
         &mut self,
         raw: &str,
         service: Option<&str>,
-    ) -> Result<(usize, usize)> {
-        if let Ok(found) = self.resolve(raw, service, "parent", true) {
-            return Ok(found);
+    ) -> Result<Option<Place>> {
+        let Some((store, found)) = self.find(raw, service, "parent", true)? else {
+            return Ok(None);
+        };
+        if let Located::At(row) = found {
+            return Ok(Some((store, row)));
         }
-        let raw_trimmed = raw.trim();
-        if raw_trimmed.starts_with('#') || raw_trimmed.contains(':') {
-            return self.resolve(raw, service, "parent", true);
-        }
-        let service_name = named_service(raw_trimmed, service)
-            .with_context(|| format!("parent {raw_trimmed:?} names no service"))?;
-        let (settings_file, service_hint) = (self.resolve_store)(&service_name)?;
-        let store = self.load(settings_file, &service_hint, true)?;
-        let mut segments = high_level_split_path(raw_trimmed);
-        if segments.first().is_some_and(|first| first == &service_name) {
-            segments.remove(0);
-        }
-        let mut parent_index =
-            editor_service_root_index(&self.stores[store].document, &service_name)
-                .with_context(|| format!("The {service_name} store has no root"))?;
-        for segment in segments {
-            if let Some(child_index) =
-                self.stores[store]
-                    .document
-                    .instances
-                    .iter()
-                    .position(|instance| {
-                        instance.parent_index == Some(parent_index) && instance.name == segment
-                    })
-            {
-                parent_index = child_index;
+        self.note_missing_parent(store, raw);
+        let (names, ordinals) = path_names(raw);
+        let state = &self.stores[store];
+        let (used, mut row) = match self.op_target(&names) {
+            Some((used, Some((_, row)))) => (used, row),
+            _ => {
+                let named = names.first() == Some(&state.service);
+                (usize::from(named), state.root()?)
+            }
+        };
+        let state = &mut self.stores[store];
+        for at in used..names.len() {
+            let below = (&names[at..=at], ordinals.get(at..=at).unwrap_or_default());
+            let found = state.index.locate(&state.document, row, below, raw)?;
+            if let Located::At(child) = found {
+                row = child;
                 continue;
             }
-            self.stores[store].reject_read_only_link_edit(parent_index)?;
-            let state = &mut self.stores[store];
-            state.next_id_seed = state.next_id_seed.max(state.document.instances.len());
-            let settings_id =
-                next_editor_settings_id_fast(&mut state.reserved_ids, &mut state.next_id_seed);
-            let added = instance_api::add_instance(
-                &mut state.document,
-                AddInstanceSpec {
-                    settings_id: Some(settings_id),
-                    name: segment,
-                    class_name: "Folder".to_string(),
-                    parent_index: Some(parent_index),
-                    properties: Map::new(),
-                    attributes: Map::new(),
-                },
-            )?;
-            state.reserved_ids.insert(added.settings_id);
-            state.touch(added.index);
-            parent_index = added.index;
+            if ordinals.get(at).is_some_and(|number| *number > 1) {
+                bail!(
+                    "No matching instance path: {}; an upsert adds the folders its parent lacks, but none with a number",
+                    raw.trim()
+                );
+            }
+            state.check_links(row, false)?;
+            let folder =
+                AddInstanceSpec::new(None, names[at].clone(), "Folder".to_string(), Some(row));
+            row = state.add(folder)?;
         }
-        Ok((store, parent_index))
+        Ok(Some((store, row)))
     }
 
     fn set(&mut self, op: BatchSetOp) -> Result<()> {
-        let (store, index) = self.resolve(&op.path, op.service.as_deref(), "path", false)?;
+        let Some(at) = self.resolve(&op.path, op.service.as_deref(), "path", false)? else {
+            return Ok(());
+        };
         let mut props = op.props;
         let source = given_source(op.source, op.source_file.as_deref(), &mut props)?;
-        if let Some(tags) = op.tags {
-            if props.keys().any(|name| name.eq_ignore_ascii_case("tags")) {
-                bail!("give tags or props.Tags, not both");
-            }
-            props.insert("Tags".to_string(), json!(tags));
-        }
+        with_tags(&mut props, op.tags)?;
         if props.is_empty() && op.attrs.is_empty() && source.is_none() {
             bail!("set needs props, attrs, tags, source or sourceFile");
         }
-        self.stores[store].read_values(&[index])?;
-        let fields = self.set_values(store, index, props, op.attrs)?;
-        let state = &mut self.stores[store];
-        let script = source.is_some();
+        let mut receipt = Receipt::new("set", at);
+        receipt.fields = self.set_values(at, props, op.attrs)?;
+        receipt.script_file = source.is_some();
+        let state = &mut self.stores[at.0];
         if let Some(source) = source {
-            state.set_source(index, source)?;
+            state.set_source(at.1, source)?;
         }
-        state.touch(index);
-        self.record("set", store, index, None, fields, script);
+        state.touch(at.1);
+        self.record(None, receipt);
         Ok(())
     }
 
-    fn clone_instance(&mut self, position: usize, op: BatchCloneOp) -> Result<()> {
+    fn clone_instance(&mut self, op: BatchCloneOp) -> Result<()> {
         self.check_new_ref(op.reference.as_deref())?;
         if op.name.is_empty() {
             bail!("Instance name cannot be empty");
         }
-        let (store, source_index) = self.resolve(&op.path, op.service.as_deref(), "path", false)?;
-        let Some(source_parent) = self.stores[store].document.instances[source_index].parent_index
-        else {
+        let service = op.service.as_deref();
+        let Some((store, original)) = self.resolve(&op.path, service, "path", false)? else {
+            return Ok(());
+        };
+        let Some(beside) = self.stores[store].document.instances[original].parent_index else {
             bail!("Service roots cannot be copied");
         };
-        let parent_index = match op.parent.as_deref() {
-            Some(parent) => {
-                let (parent_store, parent_index) =
-                    self.resolve(parent, op.service.as_deref(), "parent", false)?;
+        let parent = match op.parent.as_deref() {
+            Some(raw) => {
+                let Some((parent_store, parent)) = self.resolve(raw, service, "parent", false)?
+                else {
+                    return Ok(());
+                };
                 if parent_store != store {
                     bail!(
-                        "parent {parent} is in {}, not {}; a copy stays in its store",
+                        "parent {raw} is in {}, not {}; a copy stays in its store",
                         self.stores[parent_store].service,
                         self.stores[store].service
                     );
                 }
-                parent_index
+                parent
             }
-            None => source_parent,
+            None => beside,
         };
         let mut props = op.props;
         let source = given_source(None, None, &mut props)?;
+        with_tags(&mut props, op.tags)?;
         let state = &mut self.stores[store];
-        state.reject_read_only_link_edit(parent_index)?;
-        if state.stored.is_some() {
-            let children = settings_children_by_parent(&state.document);
-            let mut subtree = Vec::new();
-            collect_settings_subtree_preorder(&children, source_index, &mut subtree);
-            state.read_values(&subtree)?;
-        }
-        let from = state.path_of(source_index);
+        state.check_links(parent, false)?;
+        let subtree = state.index.subtree(original);
+        state.read_values(&subtree)?;
+        // A copy takes the references inside its original along to the
+        // copies, so they are completed as far as they can be first.
+        self.complete_references(Some((store, &subtree.into_iter().collect())));
+        let op_position = self.running();
+        let state = &mut self.stores[store];
+        let from = state.index.path(&state.document, original);
         let cloned = clone_store_subtree(
-            &mut state.document,
+            (&mut state.document, &mut state.index),
             &state.service,
-            source_index,
-            parent_index,
+            (original, parent),
             Some(&op.name),
-            &state.reserved_ids,
         )?;
-        let mut copy_ids = HashMap::with_capacity(cloned.copies.len());
-        for &(old_index, new_index) in &cloned.copies {
-            let new_id = state.id(new_index);
-            let old_id = state.id(old_index);
-            state.reserved_ids.insert(new_id.clone());
-            state.touch(new_index);
-            copy_ids.insert(old_id.clone(), new_id.clone());
-            if script_file_names(&state.document.instances[old_index].class_name).is_none() {
+        for &(old, new) in &cloned.copies {
+            state.touch(new);
+            if script_file_names(&state.document.instances[old].class_name).is_none() {
                 continue;
             }
-            if let Some(source) = state.current_source(&old_id)? {
+            let new_id = state.id(new);
+            if let Some(source) = state.current_source(old)? {
                 state.sources.insert(new_id.clone(), source);
             }
-            let origin = match state.copied_from.get(&old_id) {
+            let origin = match state.copied_from.get(&state.id(old)) {
                 Some(origin) => origin.clone(),
-                None => state.before_file(&old_id).map(Path::to_path_buf),
+                None => state.before_file(old).map(Path::to_path_buf),
             };
             state.copied_from.insert(new_id.clone(), origin);
-            state.created_by.insert(new_id, position);
+            state.created_by.insert(new_id, op_position);
         }
-        self.defer_copied_references(store, &copy_ids);
-        let root_index = cloned.root_index;
-        let mut fields = if props.is_empty() && op.attrs.is_empty() {
-            Map::new()
-        } else {
-            self.set_values(store, root_index, props, op.attrs)?
-        };
+        let copies = cloned.copies.into_iter().collect::<HashMap<_, _>>();
+        let copied = (self.pending.iter())
+            .filter(|pending| pending.at.0 == store)
+            .filter_map(|pending| {
+                Some(PendingReference {
+                    at: (store, *copies.get(&pending.at.1)?),
+                    property: pending.property.clone(),
+                    op: op_position,
+                })
+            })
+            .collect::<Vec<_>>();
+        self.pending.extend(copied);
+        let at = (store, cloned.root_index);
+        let mut receipt = Receipt::new("clone", at);
+        if !props.is_empty() || !op.attrs.is_empty() {
+            receipt.fields = self.set_values(at, props, op.attrs)?;
+        }
         let state = &mut self.stores[store];
         if let Some(source) = source {
-            state.set_source(root_index, source)?;
+            state.set_source(at.1, source)?;
         }
-        let script = is_lua_source_class(&state.document.instances[root_index].class_name);
-        fields.insert("from".to_string(), from);
-        fields.insert("id".to_string(), json!(state.id(root_index)));
-        self.record("clone", store, root_index, op.reference, fields, script);
+        receipt.from = Some(from);
+        receipt.script_file = is_lua_source_class(&state.document.instances[at.1].class_name);
+        let id = json!(state.id(at.1));
+        receipt.fields.insert("id".to_string(), id);
+        self.record(op.reference, receipt);
         Ok(())
     }
 
@@ -949,102 +1000,62 @@ impl BatchState<'_> {
         if op.name.is_empty() {
             bail!("Instance name cannot be empty");
         }
-        let (store, index) = self.resolve(&op.path, op.service.as_deref(), "path", false)?;
-        let state = &mut self.stores[store];
-        let from = state.path_of(index);
-        state.change_metadata(index, "Name", Value::String(op.name))?;
-        let fields = Map::from_iter([("from".to_string(), from)]);
-        self.record("rename", store, index, None, fields, false);
+        let Some(at) = self.resolve(&op.path, op.service.as_deref(), "path", false)? else {
+            return Ok(());
+        };
+        let mut receipt = Receipt::new("rename", at);
+        let state = &mut self.stores[at.0];
+        receipt.from = Some(state.change_metadata(at.1, "Name", Value::String(op.name), None)?);
+        self.record(None, receipt);
         Ok(())
     }
 
     fn move_instance(&mut self, op: BatchMoveOp) -> Result<()> {
-        let (store, index) = self.resolve(&op.path, op.service.as_deref(), "path", false)?;
-        let (parent_store, parent_index) =
-            self.resolve(&op.parent, op.service.as_deref(), "parent", false)?;
-        if parent_store != store {
+        let service = op.service.as_deref();
+        let at = self.resolve(&op.path, service, "path", false)?;
+        let to = self.resolve(&op.parent, service, "parent", false)?;
+        let (Some(at), Some((parent_store, parent))) = (at, to) else {
+            return Ok(());
+        };
+        if parent_store != at.0 {
             bail!(
                 "parent {} is in {}, not {}; moves between services go through `rbx mv`",
                 op.parent,
                 self.stores[parent_store].service,
-                self.stores[store].service
+                self.stores[at.0].service
             );
         }
-        let state = &mut self.stores[store];
-        state.reject_read_only_link_edit(parent_index)?;
-        let from = state.path_of(index);
-        let parent_id = state.id(parent_index);
-        state.change_metadata(index, "Parent", Value::String(parent_id))?;
-        let index =
-            instance_api::order_reparented_instances_last(&mut state.document, &state.before)
-                .map_or(index, |moved| moved[index]);
-        let fields = Map::from_iter([("from".to_string(), from)]);
-        self.record("move", store, index, None, fields, false);
+        let state = &mut self.stores[at.0];
+        state.check_links(parent, false)?;
+        let mut receipt = Receipt::new("move", at);
+        receipt.from = Some(state.change_metadata(at.1, "Parent", json!(parent), Some(parent))?);
+        self.record(None, receipt);
         Ok(())
     }
 
     fn remove(&mut self, op: BatchRemoveOp) -> Result<()> {
-        let (store, index) = self.resolve(&op.path, op.service.as_deref(), "path", false)?;
-        let state = &self.stores[store];
-        if state.document.instances[index].parent_index.is_none() {
+        let Some(at) = self.resolve(&op.path, op.service.as_deref(), "path", false)? else {
+            return Ok(());
+        };
+        let state = &mut self.stores[at.0];
+        let instance = &state.document.instances[at.1];
+        if instance.parent_index.is_none() {
             bail!("Refusing to remove root instance");
         }
-        reject_read_only_link_subtree_edit(state.links()?, &state.document, &state.service, index)?;
-        let children = settings_children_by_parent(&state.document);
-        let mut subtree = Vec::new();
-        collect_settings_subtree_preorder(&children, index, &mut subtree);
+        if is_protected_engine_container(&state.document, at.1) {
+            bail!("{} cannot be removed", instance.name);
+        }
+        state.check_links(at.1, true)?;
+        let subtree = state.index.subtree(at.1);
         reject_package_link_subtree_mutation(&state.document, &subtree, "removed")?;
-        if is_protected_engine_container(&state.document, index) {
-            bail!("{} cannot be removed", state.document.instances[index].name);
-        }
-        let removed = subtree
-            .iter()
-            .map(|&index| (state.id(index), index))
-            .collect::<HashMap<_, _>>();
-        let short_lived = removed
-            .keys()
-            .filter(|settings_id| !state.before_ids.contains(*settings_id))
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut indices = vec![index];
-        indices.extend(self.receipts.iter().filter_map(|receipt| {
-            let settings_id = receipt.settings_id.as_ref()?;
-            (receipt.store == store && receipt.path.is_none())
-                .then(|| removed.get(settings_id).copied())
-                .flatten()
-        }));
-        let paths =
-            build_editor_instance_paths_for_indices(&state.document, &state.service, &indices);
-        let path_at = |index: usize| {
-            paths
-                .get(&index)
-                .map_or_else(|| json!(state.document.instances[index].name), compact_path)
-        };
-        for receipt in &mut self.receipts {
-            if receipt.store == store
-                && receipt.path.is_none()
-                && let Some(&index) = receipt
-                    .settings_id
-                    .as_ref()
-                    .and_then(|settings_id| removed.get(settings_id))
-            {
-                receipt.path = Some(path_at(index));
-            }
-        }
-        let path = path_at(index);
-        let state = &mut self.stores[store];
-        instance_api::remove_instances_at_indices(&mut state.document, &[index], true)?;
-        state.short_lived.extend(short_lived);
+        let mut receipt = Receipt::new("remove", at);
+        receipt.path = Some(state.index.path(&state.document, at.1));
+        let removed = json!(subtree.len());
+        receipt.fields.insert("removed".to_string(), removed);
+        state.index.remove(&subtree);
         state.restructured = true;
         state.touched = true;
-        self.receipts.push(Receipt {
-            op: "remove",
-            store,
-            settings_id: None,
-            path: Some(path),
-            fields: Map::from_iter([("removed".to_string(), json!(subtree.len()))]),
-            script_file: false,
-        });
+        self.record(None, receipt);
         Ok(())
     }
 
@@ -1061,74 +1072,95 @@ impl BatchState<'_> {
         Ok(())
     }
 
-    fn record(
-        &mut self,
-        op: &'static str,
-        store: usize,
-        index: usize,
-        reference: Option<String>,
-        mut fields: Map<String, Value>,
-        script_file: bool,
-    ) {
-        let settings_id = self.stores[store].id(index);
+    fn record(&mut self, reference: Option<String>, mut receipt: Receipt) {
         if let Some(reference) = reference {
-            fields.insert("ref".to_string(), json!(reference));
-            self.refs.insert(
-                reference,
-                RefTarget {
-                    store,
-                    settings_id: settings_id.clone(),
-                    index,
-                },
-            );
+            let named = json!(reference);
+            receipt.fields.insert("ref".to_string(), named);
+            self.refs.insert(reference, Some(receipt.at));
         }
-        self.receipts.push(Receipt {
-            op,
-            store,
-            settings_id: Some(settings_id),
-            path: None,
-            fields,
-            script_file,
-        });
+        self.receipts.push(receipt);
     }
 
-    /// The store and index `raw` names: `#ref` for the instance an earlier op
-    /// created, a bare service name for the store root, or a dotted path from
-    /// the service (a settings id or unique name with `service`).
+    /// The instance of the op whose `ref` the names of a path start with,
+    /// and how many of the names the ref takes: `#lamp.Bulb` is the Bulb in
+    /// the instance of `"ref":"lamp"`.
+    fn op_target(&self, names: &[String]) -> Option<(usize, Option<Place>)> {
+        names.first().filter(|name| name.starts_with('#'))?;
+        (1..=names.len()).rev().find_map(|used| {
+            let reference = names[..used].join(".");
+            Some((used, *self.refs.get(&reference[1..])?))
+        })
+    }
+
+    /// The instance `raw` names: `#ref` for that of an earlier op or
+    /// `#ref.Child` below it, a bare service name for the store root, or a
+    /// dotted path from the service (a settings id or unique name with
+    /// `service`). None where an op that is refused would have made it.
     fn resolve(
         &mut self,
         raw: &str,
         service: Option<&str>,
         role: &str,
         create: bool,
-    ) -> Result<(usize, usize)> {
+    ) -> Result<Option<Place>> {
+        let Some((store, found)) = self.find(raw, service, role, create)? else {
+            return Ok(None);
+        };
+        let raw = raw.trim();
+        match found {
+            Located::At(row) => return Ok(Some((store, row))),
+            Located::Removed => bail!(
+                "{role} {raw} was removed by an earlier op; the paths of a batch mean the place before it"
+            ),
+            Located::Missing => {}
+        }
+        if role == "parent" {
+            self.note_missing_parent(store, raw);
+        }
+        let service = &self.stores[store].service;
+        let path = match raw.starts_with('#') {
+            true => raw.to_string(),
+            false => target_path(raw, service)?.map_or_else(
+                || format!("{service}.{raw}"),
+                |(names, ordinals)| display_path(&names, Some(&ordinals)),
+            ),
+        };
+        bail!("No matching instance path: {path}")
+    }
+
+    fn note_missing_parent(&mut self, store: usize, raw: &str) {
+        let raw = raw.trim();
+        if !raw.starts_with('#') {
+            let settings_file = self.stores[store].settings_file.clone();
+            (self.missing_parents).insert((settings_file, raw.to_string()));
+        }
+    }
+
+    fn find(
+        &mut self,
+        raw: &str,
+        service: Option<&str>,
+        role: &str,
+        create: bool,
+    ) -> Result<Option<(usize, Located)>> {
         let raw = raw.trim();
         let service = service.map(str::trim).filter(|value| !value.is_empty());
-        if let Some(reference) = raw.strip_prefix('#') {
-            let target = self
-                .refs
-                .get_mut(reference)
-                .with_context(|| format!("{role} #{reference} does not name an earlier op"))?;
-            let state = &self.stores[target.store];
+        if raw.starts_with('#') {
+            let (names, ordinals) = path_names(raw);
+            let (used, place) = (self.op_target(&names))
+                .with_context(|| format!("{role} {raw} does not name an earlier op"))?;
+            let Some((store, row)) = place else {
+                return Ok(None);
+            };
+            let state = &mut self.stores[store];
             if let Some(service) = service
                 && service != state.service
             {
-                bail!(
-                    "{role} #{reference} lives in {}, not {service}",
-                    state.service
-                );
+                bail!("{role} {raw} lives in {}, not {service}", state.service);
             }
-            if state
-                .document
-                .instances
-                .get(target.index)
-                .is_none_or(|instance| instance.settings_id != target.settings_id)
-            {
-                target.index = state
-                    .index_of(&target.settings_id)
-                    .with_context(|| format!("{role} #{reference} was removed by an earlier op"))?;
-            }
-            return Ok((target.store, target.index));
+            let below = (&names[used..], ordinals.get(used..).unwrap_or_default());
+            let found = state.index.locate(&state.document, row, below, raw)?;
+            return Ok(Some((store, found)));
         }
         let service = match named_service(raw, service) {
             Some(service) => service,
@@ -1137,37 +1169,36 @@ impl BatchState<'_> {
             }
             None => bail!("{role} {raw:?} names no service"),
         };
-        let (settings_file, service_hint) = (self.resolve_store)(&service)?;
-        let store = self.load(settings_file, &service_hint, create)?;
-        let document = &self.stores[store].document;
+        let store = match self.services.get(&service) {
+            Some(store) => *store,
+            None => {
+                let (settings_file, service_hint) = (self.resolve_store)(&service)?;
+                let store = self.load(settings_file, &service_hint, create)?;
+                self.services.insert(service.clone(), store);
+                store
+            }
+        };
+        let state = &mut self.stores[store];
         // A bare service name is the store root, never a search for an
         // instance that happens to carry the service's name.
-        let index = if raw == service {
-            editor_service_root_index(document, &service)
-                .with_context(|| format!("The {service} store has no root"))?
-        } else {
-            resolve_document_id_or_target(document, raw).inspect_err(|_| {
-                if role == "parent" {
-                    let settings_file = self.stores[store].settings_file.clone();
-                    self.missing_parents
-                        .insert((settings_file, raw.to_string()));
-                }
-            })?
+        let found = match raw == service {
+            true => Located::At(state.root()?),
+            false => state.index.target(&state.document, raw)?,
         };
-        Ok((store, index))
+        Ok(Some((store, found)))
     }
 
     fn load(&mut self, settings_file: PathBuf, service_hint: &str, create: bool) -> Result<usize> {
-        self.load_decoded(settings_file, service_hint, create, None)
+        self.load_read(settings_file, service_hint, create, None)
     }
 
-    /// `load` for a store whose file the caller may have decoded already.
-    fn load_decoded(
+    /// `load` for a store whose file the caller may have read already.
+    fn load_read(
         &mut self,
         settings_file: PathBuf,
         service_hint: &str,
         create: bool,
-        decoded: Option<SettingsBytecode>,
+        read: Option<(SettingsBytecode, RetainedPropertyColumns)>,
     ) -> Result<usize> {
         let locked = self.locks.store_key(&settings_file);
         if let Some(position) = locked.and_then(|key| self.positions.get(key)) {
@@ -1183,36 +1214,27 @@ impl BatchState<'_> {
             );
         };
         let _span = crate::app::profile::span("batch store load");
-        let (document, stored) = match decoded {
-            Some(document) => (document, None),
-            None if !settings_file.exists() => (new_service_document(service_hint), None),
-            None if self.by_instances
-                && !crate::settings::bytecode::blocks::damaged(&settings_file) =>
-            {
-                let (document, stored) = read_store_for_structure(&settings_file)?;
-                (document, Some(stored))
+        let whole = |document| (document, RetainedPropertyColumns::default());
+        let (document, stored) = match read {
+            Some(read) => read,
+            None if !settings_file.exists() => whole(new_service_document(service_hint)),
+            None if crate::settings::bytecode::blocks::damaged(&settings_file) => {
+                whole(SettingsBytecode::read_file(&settings_file)?)
             }
-            None => (SettingsBytecode::read_file(&settings_file)?, None),
+            None => read_store_for_structure(&settings_file)?,
         };
         let service = bytecode_service_name(&document, &settings_file, service_hint);
         let service_dir = crate::project::storage::source_directory(&settings_file);
         let source_paths_before =
             build_editor_source_paths_by_index(&document, &service, &service_dir);
-        let before_ids = document
-            .instances
-            .iter()
-            .map(|instance| instance.settings_id.clone())
-            .collect::<HashSet<_>>();
         self.stores.push(StoreState {
             settings_file,
             service,
             service_dir,
             override_packages: self.override_packages,
-            links: std::cell::OnceCell::new(),
+            links: None,
             before: document.clone(),
-            reserved_ids: before_ids.clone(),
-            before_ids,
-            next_id_seed: document.instances.len(),
+            index: StoreIndex::new(&document),
             document,
             stored,
             read: HashSet::new(),
@@ -1220,7 +1242,7 @@ impl BatchState<'_> {
             sources: HashMap::new(),
             copied_from: HashMap::new(),
             created_by: HashMap::new(),
-            push_ids: Vec::new(),
+            pushed: Vec::new(),
             moved: HashSet::new(),
             restructured: false,
             short_lived: HashSet::new(),
@@ -1230,35 +1252,16 @@ impl BatchState<'_> {
         Ok(self.stores.len() - 1)
     }
 
-    /// Loads the stores of the project that keeps its script files under
-    /// `source_root`: every store, or with `holding` only those that hold
-    /// every name of one of these paths.
-    fn load_project_stores(
-        &mut self,
-        source_root: &Path,
-        holding: Option<&[Vec<String>]>,
-    ) -> Result<()> {
-        for service_dir in crate::project::storage::service_directories(source_root)? {
-            let path = service_settings_path(&service_dir);
-            if !path.is_file() {
-                continue;
-            }
-            let mut decoded = None;
-            let locked = self.locks.store_key(&path);
-            if let Some(paths) = holding
-                && !locked.is_some_and(|key| self.positions.contains_key(key))
-            {
-                if !paths.is_empty() {
-                    decoded = SettingsBytecode::read_file_if_contains_any_string_set(&path, paths)?;
-                }
-                if decoded.is_none() {
-                    continue;
-                }
-            }
-            let hint = crate::project::storage::store_service_name(&path).unwrap_or_default();
-            self.load_decoded(path, &hint, false, decoded)?;
-        }
-        Ok(())
+    /// The files of the stores the batch has not read yet, of the project that
+    /// keeps its script files under `source_root`.
+    fn unread_stores(&self, source_root: &Path) -> Result<Vec<PathBuf>> {
+        let unread = |path: &PathBuf| {
+            let locked = self.locks.store_key(path);
+            path.is_file() && !locked.is_some_and(|key| self.positions.contains_key(key))
+        };
+        let service_dirs = crate::project::storage::service_directories(source_root)?;
+        let files = service_dirs.iter().map(|dir| service_settings_path(dir));
+        Ok(files.filter(unread).collect())
     }
 
     /// The paths the removed instances had before the batch, one for each
@@ -1266,20 +1269,11 @@ impl BatchState<'_> {
     fn removed_paths(&self) -> Vec<Vec<String>> {
         let mut paths = Vec::new();
         for store in self.stores.iter().filter(|store| store.restructured) {
-            let kept = store
-                .document
-                .instances
-                .iter()
-                .map(|instance| instance.settings_id.as_str())
-                .collect::<HashSet<_>>();
             let before = &store.before.instances;
-            let gone = |index: usize| !kept.contains(before[index].settings_id.as_str());
+            let gone = |row: usize| store.index.is_removed(row);
             let roots = (0..before.len())
-                .filter(|&index| {
-                    gone(index)
-                        && before[index]
-                            .parent_index
-                            .is_none_or(|parent| !gone(parent))
+                .filter(|&row| {
+                    gone(row) && before[row].parent_index.is_none_or(|parent| !gone(parent))
                 })
                 .collect::<Vec<_>>();
             paths.extend(
@@ -1292,149 +1286,97 @@ impl BatchState<'_> {
     }
 
     /// Completes the references in a value an op writes to `store`, against
-    /// the stores as the batch has them so far: a path may name an instance
-    /// an earlier op created, and not one an earlier op removed. Returns
-    /// whether a path that names nothing yet was left for the end of the
-    /// batch, as `missing` allows.
-    fn qualify(&mut self, store: usize, value: &mut Value, missing: MissingTarget) -> Result<bool> {
-        let written = WrittenReferences::of(value);
-        if written.is_empty() {
-            return Ok(false);
+    /// the stores as the ops so far leave them.
+    fn qualify(&mut self, store: usize, value: &mut Value) -> Result<Option<Unresolved>> {
+        qualify(value, &mut BatchReferences { batch: self, store })
+    }
+
+    fn qualify_attribute(&mut self, store: usize, value: &mut Value) {
+        let qualified = self.qualify(store, value);
+        if let Err(error) = qualified.and_then(Unresolved::check) {
+            self.refuse(&error);
         }
-        if let Some(source_root) = self.stores[store]
-            .service_dir
-            .parent()
-            .map(Path::to_path_buf)
-        {
-            if written.needs_every_store() {
-                self.load_project_stores(&source_root, None)?;
-            }
-            for service in written.path_services() {
-                let path = service_settings_path(&source_root.join(service));
-                if validate_filesystem_instance_name(service, "service").is_ok() && path.is_file() {
-                    self.load(path, service, false)?;
-                }
-            }
-        }
-        let documents = self
-            .stores
-            .iter()
-            .map(|store| (store.service.as_str(), &store.document))
-            .collect::<BTreeMap<_, _>>();
-        qualify_reference_targets(value, &documents, &written, missing)
     }
 
-    /// Notes that the value the running op gave a property of the instance
-    /// holds a path that names nothing yet.
-    fn defer_reference(&mut self, store: usize, index: usize, property: String) {
-        self.pending.push(PendingReference {
-            store,
-            settings_id: self.stores[store].id(index),
-            property,
-            op: self.running,
-        });
-    }
-
-    /// A copy holds the values of its original, so a path that named nothing
-    /// when the original got it is looked up again for the copy too, under
-    /// the running op that made the copy. `copies` maps the settings ids of
-    /// the originals to those of their copies.
-    fn defer_copied_references(&mut self, store: usize, copies: &HashMap<String, String>) {
-        let copied = self
-            .pending
-            .iter()
-            .filter(|pending| pending.store == store)
-            .filter_map(|pending| {
-                Some(PendingReference {
-                    store,
-                    settings_id: copies.get(&pending.settings_id)?.clone(),
-                    property: pending.property.clone(),
-                    op: self.running,
-                })
-            })
-            .collect::<Vec<_>>();
-        self.pending.extend(copied);
-    }
-
-    /// Completes the references that named nothing when their op ran,
-    /// against the stores as the batch leaves them. One that still names
-    /// nothing fails the batch under the op that wrote it.
-    fn resolve_pending_references(&mut self) -> Result<()> {
+    /// Completes the references that named nothing when their op ran: those
+    /// of the instances `copied` of a store as far as they name something by
+    /// now, or without it all of them. One that names nothing when the last op
+    /// has run is refused under the op that wrote it.
+    fn complete_references(&mut self, copied: Option<(usize, &HashSet<usize>)>) {
         for pending in std::mem::take(&mut self.pending) {
-            let Some(index) = self.stores[pending.store].index_of(&pending.settings_id) else {
+            let (store, row) = pending.at;
+            if copied.is_some_and(|(of, rows)| of != store || !rows.contains(&row)) {
+                self.pending.push(pending);
                 continue;
-            };
-            let properties = &self.stores[pending.store].document.instances[index].properties;
+            }
+            let state = &self.stores[store];
+            let properties = &state.document.instances[row].properties;
             let Some(mut value) = properties.get(&pending.property).cloned() else {
                 continue;
             };
-            self.qualify(pending.store, &mut value, MissingTarget::RefuseAfterBatch)
-                .with_context(|| {
-                    format!("Batch op {} ({})", pending.op, self.labels[pending.op])
-                })?;
-            self.stores[pending.store].document.instances[index]
+            if state.index.is_removed(row) {
+                continue;
+            }
+            let refused = match self.qualify(store, &mut value) {
+                Ok(Some(_)) if copied.is_some() => {
+                    self.pending.push(pending);
+                    continue;
+                }
+                qualified => qualified.and_then(Unresolved::check),
+            };
+            if let Err(error) = refused {
+                (self.refusals).add(pending.op, &self.labels[pending.op], &error);
+            }
+            self.stores[store].document.instances[row]
                 .properties
                 .insert(pending.property, value);
         }
-        Ok(())
     }
 
     /// Sets `props` as `rbx bs` does (Position and Orientation fold into the
-    /// CFrame, names and values take their stored form) and `attrs` as
-    /// attributes; Name and Parent change only through rename and move ops.
+    /// CFrame or move the parts of a Model, names and values take their stored
+    /// form) and `attrs` as attributes; Name and Parent change only through
+    /// rename and move ops. Each value that is refused is noted.
     fn set_values(
         &mut self,
-        store: usize,
-        index: usize,
+        at: Place,
         props: Map<String, Value>,
         attrs: Map<String, Value>,
     ) -> Result<Map<String, Value>> {
-        let state = &self.stores[store];
-        reject_owned_instance_edit(&state.document, &state.service, index, state.links()?)?;
+        let state = &mut self.stores[at.0];
+        reject_owned_instance(&state.document, at.1)?;
+        state.check_links(at.1, false)?;
+        state.read_values(&[at.1])?;
+        let mut fields = Map::new();
         let mut properties = Vec::with_capacity(props.len());
-        for (mut name, mut value) in props {
-            if name.eq_ignore_ascii_case("name") {
-                bail!("Name changes through a rename op");
+        for (name, value) in props {
+            match self.set_property(at, name, value) {
+                Ok((name, moved)) => {
+                    properties.push(name);
+                    if let Some(moved) = moved {
+                        fields.insert("moved".to_string(), json!(moved));
+                    }
+                }
+                Err(error) => self.refuse(&error),
             }
-            if name.eq_ignore_ascii_case("parent") {
-                bail!("Parent changes through a move op");
-            }
-            if name.eq_ignore_ascii_case("classname") {
-                bail!("ClassName is read-only");
-            }
-            let document = &mut self.stores[store].document;
-            let scope = PropertyScope::Auto;
-            fold_derived_property(document, index, &mut name, &mut value, scope)?;
-            let (property, _) = stored_property_edit(document, index, &name, &mut value, scope)?;
-            let deferred = self.qualify(store, &mut value, MissingTarget::Defer)?;
-            instance_api::set_instance_property(
-                &mut self.stores[store].document,
-                index,
-                &property,
-                value,
-                PropertyScope::Auto,
-            )?;
-            if deferred {
-                self.defer_reference(store, index, property.clone());
-            }
-            properties.push(property);
         }
         let mut attributes = Vec::with_capacity(attrs.len());
         for (name, mut value) in attrs {
-            if !value.is_null() {
-                ensure_settable_attribute_name(&name)?;
+            if !value.is_null()
+                && let Err(error) = ensure_settable_attribute_name(&name)
+            {
+                self.refuse(&error);
             }
-            self.qualify(store, &mut value, MissingTarget::Refuse)?;
+            self.qualify_attribute(at.0, &mut value);
             instance_api::set_instance_property(
-                &mut self.stores[store].document,
-                index,
+                &mut self.stores[at.0].document,
+                at.1,
                 &name,
                 value,
                 PropertyScope::Attribute,
             )?;
             attributes.push(name);
         }
-        let mut fields = Map::new();
         if !properties.is_empty() {
             fields.insert("props".to_string(), json!(properties));
         }
@@ -1444,39 +1386,102 @@ impl BatchState<'_> {
         Ok(fields)
     }
 
-    /// References to a renamed, moved or removed instance carry its path,
-    /// wherever they are, so the stores of the project are brought up to
-    /// date with what the batch did. A rename or a move can change any path
-    /// below it, so every store is read; removals alone concern only the
-    /// stores that hold a removed path.
-    fn update_references(&mut self) -> Result<()> {
-        let source_roots = self
-            .stores
-            .iter()
-            .filter(|store| store.restructured)
-            .filter_map(|store| store.service_dir.parent().map(Path::to_path_buf))
-            .collect::<BTreeSet<_>>();
-        let removed_paths = self
-            .stores
-            .iter()
-            .all(|store| store.moved.is_empty())
-            .then(|| self.removed_paths());
-        for source_root in source_roots {
-            self.load_project_stores(&source_root, removed_paths.as_deref())?;
+    /// Sets one property and returns the name it is stored under, or the name
+    /// of the place a Model or a Folder got with the number of parts it moved.
+    fn set_property(
+        &mut self,
+        at: Place,
+        mut name: String,
+        mut value: Value,
+    ) -> Result<(String, Option<usize>)> {
+        for (fixed, how) in [
+            ("Name", "Name changes through a rename op"),
+            ("Parent", "Parent changes through a move op"),
+            ("ClassName", "ClassName is read-only"),
+        ] {
+            if name.eq_ignore_ascii_case(fixed) {
+                bail!(how);
+            }
         }
+        let scope = PropertyScope::Auto;
+        let state = &mut self.stores[at.0];
+        let instance = &state.document.instances[at.1];
+        if places_container(instance, &name) && names_property(instance, &name, scope) {
+            let rows = state.index.subtree(at.1);
+            state.check_links(at.1, true)?;
+            state.read_values(&rows)?;
+            let moved = move_container(&mut state.document, &rows, &name, value)?;
+            return Ok((name, Some(moved)));
+        }
+        let document = &mut state.document;
+        fold_derived_property(document, at.1, &mut name, &mut value, scope)?;
+        let (property, _) = stored_property_edit(document, at.1, &name, &mut value, scope)?;
+        let unresolved = self.qualify(at.0, &mut value)?;
+        instance_api::set_instance_property(
+            &mut self.stores[at.0].document,
+            at.1,
+            &property,
+            value,
+            scope,
+        )?;
+        if unresolved.is_some() {
+            self.pending.push(PendingReference {
+                at,
+                property: property.clone(),
+                op: self.running(),
+            });
+        }
+        Ok((property, None))
+    }
+
+    /// References to a renamed, moved or removed instance carry its path,
+    /// wherever they are, so the instances of the project that hold one take
+    /// their values, for `update_references`. A rename or a move can change
+    /// any path below it, so every store is read; removals alone concern only
+    /// the stores that hold a removed path.
+    fn read_references(&mut self) -> Result<()> {
+        let mut names = HashSet::new();
+        let mut source_roots = BTreeSet::new();
+        for store in self.stores.iter_mut().filter(|store| store.restructured) {
+            store.moved = (store.moved.iter())
+                .flat_map(|row| store.index.subtree(*row))
+                .collect();
+            let moved = store.moved.iter().copied().collect::<Vec<_>>();
+            store.read_values(&moved)?;
+            store.read_values(&[store.root()?])?;
+            let file = (store.settings_file.as_path(), store.service.as_str());
+            names.extend(names_of_moved(file, &store.document, &moved));
+            source_roots.extend(store.service_dir.parent().map(Path::to_path_buf));
+        }
+        let only_removed = self.stores.iter().all(|store| store.moved.is_empty());
+        let removed = match only_removed {
+            true => self.removed_paths(),
+            false => Vec::new(),
+        };
+        for store in &mut self.stores {
+            materialize_referrers(&mut store.document, &mut store.stored, &names)?;
+        }
+        if only_removed && removed.is_empty() {
+            return Ok(());
+        }
+        for source_root in source_roots {
+            let files = self.unread_stores(&source_root)?;
+            let referring = read_referring_stores(files.iter(), &names, &removed)?;
+            for (service, store) in referring {
+                let read = Some((store.document, store.stored));
+                self.load_read(store.file, &service, false, read)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Brings the references up to date with what the batch did.
+    fn update_references(&mut self) {
         let mut documents = BTreeMap::new();
         let mut moved = HashMap::new();
         for store in &mut self.stores {
-            let indices = store
-                .document
-                .instances
-                .iter()
-                .enumerate()
-                .filter(|(_, instance)| store.moved.contains(&instance.settings_id))
-                .map(|(index, _)| index)
-                .collect::<HashSet<_>>();
-            if !indices.is_empty() {
-                moved.insert(store.service.clone(), indices);
+            if !store.moved.is_empty() {
+                moved.insert(store.service.clone(), std::mem::take(&mut store.moved));
             }
             let document = std::mem::replace(&mut store.document, new_service_document(""));
             documents.insert(store.service.clone(), document);
@@ -1505,16 +1510,47 @@ impl BatchState<'_> {
             }
             store.touched |= changed.contains(&store.service);
         }
-        Ok(())
     }
 
     fn finish(mut self, push: bool) -> Result<BatchOutcome> {
-        self.resolve_pending_references()?;
-        for store in self.stores.iter_mut().filter(|store| store.restructured) {
-            instance_api::order_reparented_instances_last(&mut store.document, &store.before);
+        self.complete_references(None);
+        for receipt in &mut self.receipts {
+            let state = &mut self.stores[receipt.at.0];
+            if receipt.path.is_none() && state.index.is_removed(receipt.at.1) {
+                receipt.path = Some(state.index.path(&state.document, receipt.at.1));
+            }
         }
-        if self.stores.iter().any(|store| store.restructured) {
-            self.update_references()?;
+        let restructured = self.stores.iter().any(|store| store.restructured);
+        if restructured {
+            self.read_references()?;
+        }
+        for (position, store) in self.stores.iter_mut().enumerate() {
+            if !store.restructured {
+                continue;
+            }
+            let rows = store.settle()?;
+            for receipt in &mut self.receipts {
+                if receipt.at.0 == position
+                    && let Some(row) = rows[receipt.at.1]
+                {
+                    receipt.at.1 = row;
+                }
+            }
+        }
+        let mut script_files = vec![HashMap::new(); self.stores.len()];
+        let mut planned = BTreeMap::new();
+        for (position, store) in self.stores.iter().enumerate() {
+            if store.touched {
+                let _span = crate::app::profile::span("batch store plan");
+                let refuse = |op: usize, error: &anyhow::Error| {
+                    self.refusals.add(op, &self.labels[op], error);
+                };
+                planned.insert(position, store.plan(refuse, &mut script_files[position])?);
+            }
+        }
+        std::mem::take(&mut self.refusals).check()?;
+        if restructured {
+            self.update_references();
         }
         let mut studio = if push {
             self.studio_prep()
@@ -1524,20 +1560,14 @@ impl BatchState<'_> {
         let mut writes = BTreeMap::new();
         let mut removals = Vec::new();
         let mut changed_paths = Vec::new();
-        let mut script_files = vec![HashMap::new(); self.stores.len()];
-        let mut planned = Vec::new();
+        let mut folders = FolderSpellings::default();
         for (position, store) in self.stores.iter().enumerate() {
             if !store.touched {
                 continue;
             }
-            let _span = crate::app::profile::span("batch store plan");
-            planned.push((
-                position,
-                store.plan(&self.labels, &mut script_files[position])?,
-            ));
-        }
-        let mut folders = FolderSpellings::default();
-        for (position, (store_writes, store_removals)) in planned {
+            let (mut store_writes, store_removals) = planned.remove(&position).unwrap_or_default();
+            let encoded = store.stored.encode_restructured(&store.document)?;
+            store_writes.insert(store.settings_file.clone(), encoded);
             let adopted = (script_files[position].values())
                 .filter(|(_, adopted)| *adopted)
                 .map(|(path, _)| path.as_path())
@@ -1554,108 +1584,121 @@ impl BatchState<'_> {
         }
         release_settings_file_locks(std::mem::take(&mut self.locks._held));
         let _span = crate::app::profile::span("batch receipts");
-        let receipts = self.receipt_values(&script_files, &folders);
-        let pushes = self.pushes();
+        let mut receipts = self.receipt_values(&script_files, &folders);
         let touched = self.stores.iter().filter(|store| store.touched).count();
+        let mut result = json!({
+            "ok": true,
+            "ops": [],
+            "stores": touched,
+            "changedPaths": changed_paths,
+        });
+        if receipts.len() < self.receipts.len() {
+            result["applied"] = json!(self.receipts.len());
+        }
+        if receipts.len() > LISTED {
+            receipts.truncate(LISTED);
+            result["truncated"] = json!(true);
+        }
+        result["ops"] = Value::Array(receipts);
+        let pushes = self.pushes();
         let stores = std::mem::take(&mut self.stores);
         rayon::spawn(move || drop(stores));
         Ok(BatchOutcome {
-            result: json!({
-                "ok": true,
-                "ops": receipts,
-                "stores": touched,
-                "changedPaths": changed_paths,
-            }),
+            result,
             pushes,
             studio,
         })
     }
 
+    /// What each op did; the ops that did the same to alike siblings are one
+    /// receipt, whose `path` has the numbers of all and whose `count` says how
+    /// many they are.
     fn receipt_values(
         &self,
         script_files: &[HashMap<String, (PathBuf, bool)>],
         folders: &FolderSpellings,
     ) -> Vec<Value> {
-        let mut wanted = HashMap::<usize, HashSet<&str>>::new();
+        let mut standing = vec![Vec::new(); self.stores.len()];
         for receipt in self
             .receipts
             .iter()
             .filter(|receipt| receipt.path.is_none())
         {
-            let ids = wanted.entry(receipt.store).or_default();
-            ids.extend(receipt.settings_id.as_deref());
+            standing[receipt.at.0].push(receipt.at.1);
         }
-        let mut final_paths = HashMap::<usize, HashMap<String, Value>>::new();
-        for (position, ids) in wanted {
-            let store = &self.stores[position];
-            let instances = &store.document.instances;
-            let rows = (instances.iter().enumerate())
-                .filter(|(_, instance)| ids.contains(instance.settings_id.as_str()))
-                .map(|(row, _)| row)
-                .collect::<Vec<_>>();
-            let paths =
-                build_editor_instance_paths_for_indices(&store.document, &store.service, &rows);
-            let by_id = (rows.iter())
-                .filter_map(|row| {
-                    Some((
-                        instances[*row].settings_id.clone(),
-                        compact_path(paths.get(row)?),
-                    ))
-                })
-                .collect();
-            final_paths.insert(position, by_id);
+        let standing = (self.stores.iter().zip(&standing))
+            .map(|(store, rows)| {
+                build_editor_instance_paths_for_indices(&store.document, &store.service, rows)
+            })
+            .collect::<Vec<_>>();
+        let mut fields = Vec::with_capacity(self.receipts.len());
+        let mut items = Vec::with_capacity(self.receipts.len());
+        for receipt in &self.receipts {
+            let (store, row) = receipt.at;
+            let (Some(path), mut object) = (
+                receipt.path.as_ref().or_else(|| standing[store].get(&row)),
+                receipt.fields.clone(),
+            ) else {
+                continue;
+            };
+            if receipt.script_file
+                && receipt.path.is_none()
+                && let Some((source_path, adopted)) =
+                    script_files[store].get(&self.stores[store].id(row))
+            {
+                let source_path = folders.spelled(source_path, true);
+                object.insert("sourcePath".to_string(), json!(source_path));
+                if *adopted {
+                    object.insert("adoptedSource".to_string(), json!(true));
+                }
+            }
+            object.insert("op".to_string(), json!(receipt.op));
+            let mut alike = object.clone();
+            for own in ["id", "moved", "removed"] {
+                alike.remove(own);
+            }
+            let from = receipt.from.as_ref().map(|from| &from.path_segments);
+            items.push(((store, Value::Object(alike).to_string(), from), path));
+            fields.push((object, receipt.from.as_ref()));
         }
-        self.receipts
-            .iter()
-            .map(|receipt| {
-                let mut object = receipt.fields.clone();
-                object.insert("op".to_string(), json!(receipt.op));
-                let path = receipt.path.clone().or_else(|| {
-                    let settings_id = receipt.settings_id.as_ref()?;
-                    final_paths.get(&receipt.store)?.get(settings_id).cloned()
-                });
-                object.insert("path".to_string(), path.unwrap_or(Value::Null));
-                if receipt.script_file
-                    && let Some((source_path, adopted)) = receipt
-                        .settings_id
-                        .as_ref()
-                        .and_then(|settings_id| script_files[receipt.store].get(settings_id))
-                {
-                    let source_path = folders.spelled(source_path, true);
-                    object.insert("sourcePath".to_string(), json!(source_path));
-                    if *adopted {
-                        object.insert("adoptedSource".to_string(), json!(true));
+        (listed(&items).into_iter())
+            .map(|line| {
+                let mut object = fields[line.items[0]].0.clone();
+                if line.items.len() > 1 {
+                    object.remove("id");
+                    object.insert("count".to_string(), json!(line.items.len()));
+                    for summed in ["moved", "removed"] {
+                        let counts = (line.items.iter())
+                            .filter_map(|item| fields[*item].0.get(summed)?.as_u64());
+                        if let Some(sum) = counts.reduce(|sum, count| sum + count) {
+                            object.insert(summed.to_string(), json!(sum));
+                        }
                     }
                 }
+                let from = line.items.iter().filter_map(|item| fields[*item].1);
+                let (mut from, _) = listed_paths(from);
+                match from.len() {
+                    0 => {}
+                    1 => _ = object.insert("from".to_string(), from.remove(0)),
+                    _ => _ = object.insert("from".to_string(), json!(from)),
+                }
+                object.insert("path".to_string(), line.path);
                 Value::Object(object)
             })
             .collect()
     }
 
     fn pushes(&self) -> Vec<StorePush> {
-        let mut pushes = self
-            .stores
-            .iter()
-            .filter_map(|store| {
-                let pushed = (store.push_ids.iter())
-                    .map(String::as_str)
-                    .collect::<HashSet<_>>();
-                let present = (store.document.instances.iter())
-                    .map(|instance| instance.settings_id.as_str())
-                    .filter(|id| pushed.contains(id))
-                    .collect::<HashSet<_>>();
+        let mut pushes = (self.stores.iter())
+            .filter(|store| !store.pushed.is_empty())
+            .map(|store| {
                 let mut seen = HashSet::new();
-                let settings_ids = store
-                    .push_ids
-                    .iter()
-                    .filter(|id| present.contains(id.as_str()) && seen.insert(id.as_str()))
-                    .cloned()
-                    .collect::<Vec<_>>();
-                (!settings_ids.is_empty()).then(|| StorePush {
+                let pushed = store.pushed.iter().filter(|row| seen.insert(**row));
+                StorePush {
                     service: store.service.clone(),
                     settings_file: store.settings_file.clone(),
-                    settings_ids,
-                })
+                    settings_ids: pushed.map(|row| store.id(*row)).collect(),
+                }
             })
             .collect::<Vec<_>>();
         pushes.sort_by(|left, right| left.service.cmp(&right.service));
@@ -1671,123 +1714,194 @@ impl BatchState<'_> {
     }
 }
 
-impl StoreState {
-    fn index_of(&self, settings_id: &str) -> Option<usize> {
-        self.document
-            .instances
-            .iter()
-            .position(|instance| instance.settings_id == settings_id)
-    }
+/// The stores of a batch as the references of a value written to one of them
+/// are looked up in them.
+struct BatchReferences<'b, 'a> {
+    batch: &'b mut BatchState<'a>,
+    store: usize,
+}
 
-    fn id(&self, index: usize) -> String {
-        self.document.instances[index].settings_id.clone()
+impl BatchReferences<'_, '_> {
+    fn source_root(&self) -> Option<PathBuf> {
+        let service_dir = &self.batch.stores[self.store].service_dir;
+        service_dir.parent().map(Path::to_path_buf)
     }
+}
 
-    fn path_of(&self, index: usize) -> Value {
-        build_editor_instance_paths_for_indices(&self.document, &self.service, &[index])
-            .get(&index)
-            .map_or_else(|| json!(self.document.instances[index].name), compact_path)
-    }
-
-    /// The read-only links of the store's project, read at the first op
-    /// that needs them.
-    fn links(&self) -> Result<&LinkEnforcement> {
-        if let Some(links) = self.links.get() {
-            return Ok(links);
+impl ReferenceStores for BatchReferences<'_, '_> {
+    fn store(&mut self, service: &str) -> Result<Option<StoreView<'_>>> {
+        let held =
+            |batch: &BatchState| (batch.stores.iter()).position(|store| store.service == service);
+        if held(self.batch).is_none()
+            && let Some(source_root) = self.source_root()
+            && validate_filesystem_instance_name(service, "service").is_ok()
+        {
+            let path = service_settings_path(&source_root.join(service));
+            if path.is_file() {
+                self.batch.load(path, service, false)?;
+            }
         }
-        let links = store_link_enforcement(&self.settings_file, self.override_packages)?;
-        Ok(self.links.get_or_init(|| links))
+        Ok(held(self.batch).map(|store| self.batch.stores[store].view()))
     }
 
-    /// Refuses an op that puts an instance under the one at `index` inside
-    /// a read-only link.
-    fn reject_read_only_link_edit(&self, index: usize) -> Result<()> {
-        reject_read_only_link_edit(self.links()?, &self.document, &self.service, index)
+    fn own_store(&mut self) -> StoreView<'_> {
+        self.batch.stores[self.store].view()
     }
 
-    fn touch(&mut self, index: usize) {
-        self.push_ids.push(self.id(index));
+    fn every_store(&mut self) -> Result<Vec<StoreView<'_>>> {
+        if !self.batch.whole_project
+            && let Some(source_root) = self.source_root()
+        {
+            for path in self.batch.unread_stores(&source_root)? {
+                let service = crate::project::storage::store_service_name(&path);
+                self.batch.load(path, &service.unwrap_or_default(), false)?;
+            }
+            self.batch.whole_project = true;
+        }
+        Ok(self.batch.stores.iter_mut().map(StoreState::view).collect())
+    }
+
+    fn op_instance(&mut self, names: &[String]) -> Option<Start<'_>> {
+        let (used, place) = self.batch.op_target(names)?;
+        Some(match place {
+            Some((store, row)) => Start::At(self.batch.stores[store].view(), row, used),
+            None => Start::Refused,
+        })
+    }
+}
+
+impl StoreState {
+    fn id(&self, row: usize) -> String {
+        self.document.instances[row].settings_id.clone()
+    }
+
+    fn view(&mut self) -> StoreView<'_> {
+        StoreView {
+            service: &self.service,
+            document: &self.document,
+            index: &mut self.index,
+        }
+    }
+
+    fn root(&self) -> Result<usize> {
+        editor_service_root_index(&self.document, &self.service)
+            .with_context(|| format!("The {} store has no root", self.service))
+    }
+
+    /// The child `name` of this class that stands below `parent`.
+    fn child(&mut self, parent: usize, name: &str, class_name: &str) -> Option<usize> {
+        let named = (self.index).named(&self.document, (Some(parent), name), None, false);
+        named.into_iter().find(|row| {
+            let instance = &self.document.instances[*row];
+            instance.class_name == class_name
+                && instance.name == name
+                && instance.parent_index == Some(parent)
+                && !self.index.is_removed(*row)
+        })
+    }
+
+    fn add(&mut self, mut spec: AddInstanceSpec) -> Result<usize> {
+        let id = match spec.settings_id.take().filter(|id| !id.is_empty()) {
+            None => self.index.fresh_id(&self.document),
+            Some(id) => match self.index.id(&self.document, &id) {
+                None => id,
+                Some(row) if self.index.is_removed(row) => {
+                    bail!("settingsId {id} belonged to an instance this batch removed")
+                }
+                Some(_) => bail!("settingsId already exists: {id}"),
+            },
+        };
+        spec.settings_id = Some(id);
+        let added = instance_api::add_instance_where(&mut self.document, spec, |_, _| false)?;
+        self.index.added(&self.document);
+        self.touch(added.index);
+        Ok(added.index)
+    }
+
+    /// Refuses an edit of the instance at `row` inside a read-only link, or
+    /// with `subtree` also one of an instance that holds one.
+    fn check_links(&mut self, row: usize, subtree: bool) -> Result<()> {
+        if self.links.is_none() {
+            let links = store_link_enforcement(&self.settings_file, self.override_packages)?;
+            self.links = Some(links);
+        }
+        let Some(links) = self.links.as_ref().filter(|links| links.is_active()) else {
+            return Ok(());
+        };
+        let path = self.index.path(&self.document, row);
+        check_link_path(links, &self.service, &path, subtree)
+    }
+
+    fn touch(&mut self, row: usize) {
+        self.pushed.push(row);
         self.touched = true;
     }
 
-    /// Gives the instances at `indices` that the store held before the
-    /// batch their stored values, before an op changes or copies them; an
-    /// instance an op read already keeps what the ops gave it since.
-    fn read_values(&mut self, indices: &[usize]) -> Result<()> {
-        let Some(stored) = &mut self.stored else {
-            return Ok(());
-        };
+    /// Gives the instances at `rows` that the store held before the batch
+    /// their stored values, before an op changes or copies them; an instance
+    /// an op read already keeps what the ops gave it since.
+    fn read_values(&mut self, rows: &[usize]) -> Result<()> {
         let held = self.before.instances.len();
-        let mut rows = (indices.iter().copied())
-            .filter(|index| *index < held && !self.read.contains(index))
+        let mut rows = (rows.iter().copied())
+            .filter(|row| *row < held && !self.read.contains(row))
             .collect::<Vec<_>>();
         if rows.is_empty() {
             return Ok(());
         }
         rows.sort_unstable();
         rows.dedup();
-        stored.materialize(&mut self.document, &rows)?;
+        self.stored.materialize(&mut self.document, &rows)?;
         self.read.extend(rows);
         Ok(())
     }
 
-    fn set_source(&mut self, index: usize, source: String) -> Result<()> {
-        let class_name = &self.document.instances[index].class_name;
+    fn set_source(&mut self, row: usize, source: String) -> Result<()> {
+        let class_name = &self.document.instances[row].class_name;
         if script_file_names(class_name).is_none() {
             bail!("{class_name} is not a Lua source container");
         }
-        self.sources.insert(self.id(index), source.into_bytes());
+        self.sources.insert(self.id(row), source.into_bytes());
         Ok(())
     }
 
-    /// Renames or reparents the instance as `rbx bs -S metadata` does.
-    fn change_metadata(&mut self, index: usize, property: &str, value: Value) -> Result<()> {
-        let links = self.links()?;
-        reject_owned_instance_edit(&self.document, &self.service, index, links)?;
-        reject_read_only_link_subtree_edit(links, &self.document, &self.service, index)?;
-        if is_protected_engine_container(&self.document, index) {
-            bail!(
-                "{} metadata is read-only",
-                self.document.instances[index].name
-            );
+    /// Renames the instance or gives it the parent `parent`, as `rbx bs -S
+    /// metadata` does, and returns where it stood.
+    fn change_metadata(
+        &mut self,
+        row: usize,
+        property: &str,
+        value: Value,
+        parent: Option<usize>,
+    ) -> Result<EditorInstancePath> {
+        reject_owned_instance(&self.document, row)?;
+        self.check_links(row, true)?;
+        let instance = &self.document.instances[row];
+        if is_protected_engine_container(&self.document, row) {
+            bail!("{} metadata is read-only", instance.name);
         }
-        instance_api::set_instance_property(
-            &mut self.document,
-            index,
-            property,
-            value,
-            PropertyScope::Metadata,
-        )?;
-        let children = settings_children_by_parent(&self.document);
-        let mut subtree = Vec::new();
-        collect_settings_subtree_preorder(&children, index, &mut subtree);
-        for moved in subtree {
-            self.moved.insert(self.id(moved));
-        }
+        let parent = parent.or(instance.parent_index);
+        let from = self.index.path(&self.document, row);
+        let scope = PropertyScope::Metadata;
+        (self.index).relocate(&mut self.document, (row, parent), |document| {
+            instance_api::set_instance_property(document, row, property, value, scope)
+        })?;
+        self.moved.insert(row);
         self.restructured = true;
-        self.touch(index);
-        Ok(())
+        self.touch(row);
+        Ok(from)
     }
 
-    fn before_file(&self, settings_id: &str) -> Option<&Path> {
-        if !self.before_ids.contains(settings_id) {
-            return None;
-        }
-        let index = self
-            .before
-            .instances
-            .iter()
-            .position(|instance| instance.settings_id == settings_id)?;
-        self.source_paths_before.get(index)?.as_deref()
+    fn before_file(&self, row: usize) -> Option<&Path> {
+        self.source_paths_before.get(row)?.as_deref()
     }
 
     /// The script text an instance has at this point of the batch: what an
     /// earlier op gave it, or else its file from before the batch.
-    fn current_source(&self, settings_id: &str) -> Result<Option<Vec<u8>>> {
-        if let Some(source) = self.sources.get(settings_id) {
+    fn current_source(&self, row: usize) -> Result<Option<Vec<u8>>> {
+        if let Some(source) = self.sources.get(&self.id(row)) {
             return Ok(Some(source.clone()));
         }
-        match self.before_file(settings_id) {
+        match self.before_file(row) {
             Some(path) if path.is_file() => fs::read(path)
                 .map(Some)
                 .with_context(|| format!("Failed to read {}", path.display())),
@@ -1795,14 +1909,44 @@ impl StoreState {
         }
     }
 
-    /// The file writes and removals that bring the store and its script files
-    /// to the batch's result. Script files of removed instances go, created
-    /// scripts adopt a file already at their path unless the batch moves or
-    /// removes it, and `script_files` gains every script file written or
-    /// adopted for an op that created or sourced it.
+    /// Takes the removed instances out and puts the moved ones where Studio
+    /// has them, once the last op has run. Returns the row each instance has
+    /// from then on.
+    fn settle(&mut self) -> Result<Vec<Option<usize>>> {
+        let removed = self.index.removed();
+        let mut kept = 0..;
+        let mut rows = (0..self.document.instances.len())
+            .map(|row| match self.index.is_removed(row) {
+                true => None,
+                false => kept.next(),
+            })
+            .collect::<Vec<_>>();
+        let new = removed
+            .iter()
+            .filter(|row| **row >= self.before.instances.len());
+        self.short_lived = new.map(|row| self.id(*row)).collect();
+        if !removed.is_empty() {
+            instance_api::remove_instances_at_indices(&mut self.document, &removed, true)?;
+        }
+        if let Some(moved) =
+            instance_api::order_reparented_instances_last(&mut self.document, &self.before)
+        {
+            (rows.iter_mut().flatten()).for_each(|row| *row = moved[*row]);
+        }
+        self.moved = (self.moved.iter()).filter_map(|row| rows[*row]).collect();
+        self.pushed = (self.pushed.iter()).filter_map(|row| rows[*row]).collect();
+        Ok(rows)
+    }
+
+    /// The writes and removals that bring the store's script files to the
+    /// batch's result. Script files of removed instances go, created scripts
+    /// adopt a file already at their path unless the batch moves or removes
+    /// it, and `script_files` gains every script file written or adopted for
+    /// an op that created or sourced it. `refuse` takes each op whose script
+    /// meets another file.
     fn plan(
         &self,
-        labels: &[String],
+        mut refuse: impl FnMut(usize, &anyhow::Error),
         script_files: &mut HashMap<String, (PathBuf, bool)>,
     ) -> Result<FileMutations> {
         let mut writes = BTreeMap::new();
@@ -1815,15 +1959,9 @@ impl StoreState {
             &mut writes,
             &mut removals,
         )?;
-        let remaining = self
-            .document
-            .instances
-            .iter()
-            .map(|instance| instance.settings_id.as_str())
-            .collect::<HashSet<_>>();
-        for (instance, path) in self.before.instances.iter().zip(&self.source_paths_before) {
+        for (row, path) in self.source_paths_before.iter().enumerate() {
             if let Some(path) = path
-                && !remaining.contains(instance.settings_id.as_str())
+                && self.index.is_removed(row)
                 && path.is_file()
             {
                 removals.push(path.clone());
@@ -1842,13 +1980,13 @@ impl StoreState {
             }
             let settings_id = instance.settings_id.as_str();
             let given = self.sources.get(settings_id).map(Vec::as_slice);
-            if self.before_ids.contains(settings_id) {
+            let Some(&op) = self.created_by.get(settings_id) else {
                 if let Some(given) = given {
                     writes.insert(path.clone(), given.to_vec());
                     script_files.insert(settings_id.to_string(), (path.clone(), false));
                 }
                 continue;
-            }
+            };
             let mut path = path.clone();
             let copied_from = self.copied_from.get(settings_id);
             if let Some(Some(origin)) = copied_from {
@@ -1860,11 +1998,14 @@ impl StoreState {
                 check_new_source_file(&path, given).map(|()| Some(given.to_vec()))
             } else {
                 new_script_source(&path, given)
-            }
-            .with_context(|| match self.created_by.get(settings_id) {
-                Some(&op) => format!("Batch op {op} ({})", labels[op]),
-                None => format!("Batch script {}", path.display()),
-            })?;
+            };
+            let bytes = match bytes {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    refuse(op, &error);
+                    continue;
+                }
+            };
             let adopted = bytes.is_none();
             if let Some(bytes) = bytes {
                 writes.insert(path.clone(), bytes);
@@ -1876,13 +2017,13 @@ impl StoreState {
         removals.retain(|path| !written.contains(&exact_path_key(path)));
         removals.sort_by_key(|path| exact_path_key(path));
         removals.dedup_by(|left, right| exact_path_key(left) == exact_path_key(right));
-        let encoded = match &self.stored {
-            Some(stored) => stored.encode_restructured(&self.document)?,
-            None => encode_settings_bytecode(&self.document)?,
-        };
-        writes.insert(self.settings_file.clone(), encoded);
         Ok((writes, removals))
     }
+}
+
+/// The names of a path and their numbers.
+fn path_names(raw: &str) -> (Vec<String>, Vec<usize>) {
+    split_inline_ordinals(high_level_split_path(raw))
 }
 
 impl StudioPrep {
@@ -2182,9 +2323,15 @@ fn given_source(
     }
 }
 
-fn compact_path(path: &EditorInstancePath) -> Value {
-    compact_path_string(&path.path_segments, Some(&path.path_ordinals))
-        .map_or_else(|| json!(path.path_segments), Value::String)
+/// Adds the `tags` of an op to the properties it writes.
+fn with_tags(props: &mut Map<String, Value>, tags: Option<Vec<String>>) -> Result<()> {
+    if let Some(tags) = tags {
+        if props.keys().any(|name| name.eq_ignore_ascii_case("tags")) {
+            bail!("give tags or props.Tags, not both");
+        }
+        props.insert("Tags".to_string(), json!(tags));
+    }
+    Ok(())
 }
 
 pub(super) fn new_service_document(service: &str) -> SettingsBytecode {

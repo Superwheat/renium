@@ -4054,7 +4054,7 @@ pub(super) struct BytecodeSetPropertyArgs {
     #[command(flatten)]
     pub(super) selector: BytecodeInstanceSelectorArgs,
     #[arg(
-        help = "Set the properties on every instance under the target (the whole service without one) that matches this query: words match names, is:Class, tag:Name, Prop=value, Prop>0.5 (also != < > <= >=), `or` separates alternatives; 500 matches at most",
+        help = "Set the properties on every instance under the target (the whole service without one) that matches this query: words match names, is:Class, tag:Name, Prop=value, Prop>0.5 (also != < > <= >=), `or` separates alternatives",
         long = "where",
         value_name = "QUERY"
     )]
@@ -4222,7 +4222,7 @@ pub(super) struct BytecodeExplorerBatchArgs {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct BytecodeExplorerBatchRequest {
-    pub(super) ops: Vec<BytecodeExplorerBatchOp>,
+    pub(super) ops: Vec<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -4394,7 +4394,7 @@ pub(super) struct BytecodeRemoveInstanceArgs {
     )]
     pub(super) more_targets: Vec<String>,
     #[arg(
-        help = "Remove every instance under the target (the whole service without one) that matches this query: words match names, is:Class, tag:Name, Prop=value, Prop>0.5, `or` separates alternatives; 500 matches at most",
+        help = "Remove every instance under the target (the whole service without one) that matches this query: words match names, is:Class, tag:Name, Prop=value, Prop>0.5, `or` separates alternatives",
         long = "where",
         value_name = "QUERY"
     )]

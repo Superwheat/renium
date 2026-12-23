@@ -12,16 +12,19 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 pub(crate) mod add_batch;
+pub(crate) mod answer;
 pub(crate) mod edit;
 pub(crate) mod explorer;
 pub(crate) mod missing;
 pub(crate) mod query;
 pub(crate) mod references;
+pub(crate) mod store_index;
 pub(crate) mod tree_text;
 pub(crate) mod value_text;
 
 use crate::app::output::{OutputMode, ReportedFailure, print_json_output};
 use crate::app::timing::current_millis;
+use crate::bytecode::answer::{LISTED, Refusals, listed, listed_paths};
 use crate::bytecode::edit::{
     bytecode_service_name, collect_settings_subtree_preorder, reject_package_link_instance_mutation,
 };
@@ -47,6 +50,7 @@ use crate::editor::paths::{
     document_instance_index_by_path_unique, path_ordinals_match, script_file_names,
 };
 use crate::editor::sync::is_lua_source_class;
+use crate::editor::types::EditorInstancePath;
 use crate::project::commands::load_structural_project;
 use crate::project::config;
 use crate::project::layout::configured_project_layout;
@@ -2600,48 +2604,48 @@ pub(crate) fn reject_read_only_link_edit(
     if !links.is_active() {
         return Ok(());
     }
-    match build_editor_instance_paths_for_indices(document, service, &[index]).get(&index) {
-        Some(path) => {
-            links.reject_read_only_package_path(service, &path.path_segments, &path.path_ordinals)
-        }
-        None => Ok(()),
+    let path = &instance_paths(document, service, &[index])[0];
+    check_link_path(links, service, path, false)
+}
+
+/// Refuses an edit of the instance at `path` when it is at or inside a
+/// read-only link target; with `subtree`, for an edit that removes, renames
+/// or moves it, also when it holds one: each of them changes what the link's
+/// path leads to.
+pub(crate) fn check_link_path(
+    links: &LinkEnforcement,
+    service: &str,
+    path: &EditorInstancePath,
+    subtree: bool,
+) -> Result<()> {
+    let (names, ordinals) = (&path.path_segments, &path.path_ordinals);
+    match subtree {
+        true => links.reject_read_only_package_subtree(service, names, ordinals),
+        false => links.reject_read_only_package_path(service, names, ordinals),
     }
 }
 
-/// Refuses removing, renaming or moving the instance at `index` when it is
-/// at or inside a read-only link target or holds one: each of them changes
-/// what the link's path leads to.
-pub(crate) fn reject_read_only_link_subtree_edit(
-    links: &LinkEnforcement,
+/// Where the instances at `rows` stand, in the order of `rows`.
+pub(crate) fn instance_paths(
     document: &SettingsBytecode,
     service: &str,
-    index: usize,
-) -> Result<()> {
-    if !links.is_active() {
-        return Ok(());
-    }
-    match build_editor_instance_paths_for_indices(document, service, &[index]).get(&index) {
-        Some(path) => links.reject_read_only_package_subtree(
-            service,
-            &path.path_segments,
-            &path.path_ordinals,
-        ),
-        None => Ok(()),
-    }
+    rows: &[usize],
+) -> Vec<EditorInstancePath> {
+    let paths = build_editor_instance_paths_for_indices(document, service, rows);
+    let named = |row: &usize| EditorInstancePath {
+        path_segments: vec![document.instances[*row].name.clone()],
+        path_ordinals: vec![1],
+    };
+    (rows.iter())
+        .map(|row| paths.get(row).cloned().unwrap_or_else(|| named(row)))
+        .collect()
 }
 
 /// Refuses a store edit of an instance that Roblox or a package owns: a
-/// PackageLink, the Workspace viewport camera and anything inside a
-/// read-only link.
-fn reject_owned_instance_edit(
-    document: &SettingsBytecode,
-    service: &str,
-    index: usize,
-    links: &LinkEnforcement,
-) -> Result<()> {
+/// PackageLink and the Workspace viewport camera.
+pub(crate) fn reject_owned_instance(document: &SettingsBytecode, index: usize) -> Result<()> {
     reject_package_link_instance_mutation(document, index, "edited")?;
-    reject_viewport_camera_edit(document, index)?;
-    reject_read_only_link_edit(links, document, service, index)
+    reject_viewport_camera_edit(document, index)
 }
 
 /// How a store edit keeps one property of an instance.
@@ -2891,6 +2895,7 @@ fn assignments_result(
             "settingsId",
             "pathSegments",
             "pathOrdinals",
+            "moved",
         ] {
             if let Some(value) = outcome.get(key) {
                 combined[key] = value.clone();
@@ -2904,7 +2909,7 @@ fn assignments_result(
 fn finish_set_property(
     args: BytecodeSetPropertyArgs,
     mut result: Value,
-    previous_path: Option<crate::editor::types::EditorInstancePath>,
+    previous_path: Option<EditorInstancePath>,
 ) -> Result<()> {
     if args.push {
         if result.get("settingsId").is_none() {
@@ -2942,16 +2947,20 @@ fn finish_set_property(
             })
             .unwrap_or_default();
         let attribute_scope = args.scope.eq_ignore_ascii_case("attribute");
+        let moved = result.get("moved").is_some();
         let (properties, attributes) = if attribute_scope {
             (Vec::new(), names)
         } else {
-            (names, Vec::new())
+            (read_back_names(names, moved), Vec::new())
         };
         crate::bytecode::edit::push_stored_instance_reading(
             &mut result,
             &properties,
             &attributes,
-            crate::bytecode::edit::PushedScope::Instance,
+            match moved {
+                true => crate::bytecode::edit::PushedScope::Subtree,
+                false => crate::bytecode::edit::PushedScope::Instance,
+            },
             args.slow_import,
             previous_path,
         )?;
@@ -2959,7 +2968,17 @@ fn finish_set_property(
     print_json_output(&result, args.pretty)
 }
 
-const WHERE_LIMIT: usize = 500;
+/// The properties a read-back compares after an edit of `names`: the place
+/// a Model got (`moved`) is its WorldPivot.
+fn read_back_names(mut names: Vec<String>, moved: bool) -> Vec<String> {
+    for name in names.iter_mut().filter(|_| moved) {
+        if edit::names_place(name) {
+            *name = "WorldPivot".to_string();
+        }
+    }
+    names
+}
+
 const WHERE_READ_BACK_LIMIT: usize = 64;
 
 /// `bs --where`: the assignments apply to every instance under the selected
@@ -2981,46 +3000,20 @@ fn bytecode_set_property_where(mut args: BytecodeSetPropertyArgs, query: &str) -
         "No matching instance",
     )?;
     let matched = where_matches(&mut document, rows, &service, scope.index, query)?;
-    let store_paths = build_editor_instance_paths(&document, &service);
-    let path_of = |index: usize| {
-        store_paths
-            .get(index)
-            .and_then(Option::as_ref)
-            .map(|path| path.path_segments.join("."))
-            .unwrap_or_else(|| document.instances[index].name.clone())
-    };
-    if matched.is_empty() {
-        bail!(
-            "No instance under {} matches '{query}'",
-            path_of(scope.index)
-        );
-    }
-    if matched.len() > WHERE_LIMIT {
-        bail!(
-            "{} instances under {} match '{query}'; narrow the query ({WHERE_LIMIT} at most per call)",
-            matched.len(),
-            path_of(scope.index)
-        );
-    }
+    let (instances, truncated) = listed_paths(&instance_paths(&document, &service, &matched));
     let ids = matched
         .iter()
         .map(|&index| document.instances[index].settings_id.clone())
         .collect::<Vec<_>>();
     let push = args.push;
     let (assignments, inline_values) = parse_set_assignments(&args)?;
-    let edits = ids
-        .iter()
-        .map(|id| {
-            (
-                BytecodeInstanceSelectorArgs::by_settings_id(Some(id.clone())),
-                assignments.as_slice(),
-            )
-        })
+    let edits = (ids.iter())
+        .map(|id| (Edited::Id(id), assignments.as_slice()))
         .collect::<Vec<_>>();
-    let (mut outcomes, studio) = set_store_properties(&args, &edits)?;
+    let (outcomes, studio) = set_store_properties(&args, &edits)?;
     // One write covers every match, so the first match's outcome names the
     // properties set and every changed path.
-    let outcome = assignments_result(outcomes.swap_remove(0), &args.property, inline_values);
+    let outcome = assignments_result(outcomes[0].clone(), &args.property, inline_values);
     let set_names = outcome
         .get("set")
         .and_then(Value::as_array)
@@ -3042,13 +3035,25 @@ fn bytecode_set_property_where(mut args: BytecodeSetPropertyArgs, query: &str) -
     let mut result = json!({
         "ok": true,
         "where": query,
-        "scope": path_of(scope.index),
+        "scope": listed_paths(&instance_paths(&document, &service, &[scope.index])).0[0],
         "matched": ids.len(),
-        "instances": matched.iter().map(|&index| path_of(index)).collect::<Vec<_>>(),
+        "instances": instances,
         "set": set_names,
         "changedPaths": changed_paths,
         "settingsFile": settings_file,
     });
+    if truncated {
+        result["truncated"] = json!(true);
+    }
+    let moved = (outcomes.iter())
+        .filter_map(|set| {
+            set.iter()
+                .find_map(|outcome| outcome.get("moved")?.as_u64())
+        })
+        .reduce(|sum, count| sum + count);
+    if let Some(moved) = moved {
+        result["moved"] = json!(moved);
+    }
     if push {
         if !studio.is_empty() {
             result["studioApplied"] = studio.apply_in_studio()?;
@@ -3057,14 +3062,17 @@ fn bytecode_set_property_where(mut args: BytecodeSetPropertyArgs, query: &str) -
             crate::bytecode::edit::stored_instances_push(
                 settings_file.clone(),
                 ids.clone(),
-                crate::bytecode::edit::PushedScope::Instance,
+                match moved {
+                    Some(_) => crate::bytecode::edit::PushedScope::Subtree,
+                    None => crate::bytecode::edit::PushedScope::Instance,
+                },
             ),
             args.slow_import,
         )?;
         let (properties, attributes) = if args.scope.eq_ignore_ascii_case("attribute") {
             (Vec::new(), set_names)
         } else {
-            (set_names, Vec::new())
+            (read_back_names(set_names, moved.is_some()), Vec::new())
         };
         let (mut stored, mut stored_rows) = SettingsBytecode::read_by_rows(&settings_file)?;
         let stored_paths = build_editor_instance_paths(&stored, &service);
@@ -3147,50 +3155,36 @@ pub(crate) fn bytecode_rename_where(
         "No matching instance",
     )?;
     let matched = where_matches(&mut document, rows, &service, scope.index, query)?;
-    let store_paths = build_editor_instance_paths(&document, &service);
-    let path_of = |index: usize| {
-        store_paths
-            .get(index)
-            .and_then(Option::as_ref)
-            .map(|path| path.path_segments.join("."))
-            .unwrap_or_else(|| document.instances[index].name.clone())
+    let (scope, _) = listed_paths(&instance_paths(&document, &service, &[scope.index]));
+    let renamed = |index: &usize| {
+        let name = &document.instances[*index].name;
+        let to = name.replace(from, to);
+        (to != *name).then_some((*index, to))
     };
-    let links = store_link_enforcement(&settings_file, override_packages)?;
-    let mut renames = Vec::new();
-    for &index in &matched {
-        let instance = &document.instances[index];
-        let name = instance.name.replace(from, to);
-        if name != instance.name {
-            reject_read_only_link_subtree_edit(&links, &document, &service, index)?;
-            renames.push((instance.settings_id.clone(), path_of(index), name));
-        }
-    }
-    if renames.is_empty() {
+    let (rows, names): (Vec<_>, Vec<_>) = matched.iter().filter_map(renamed).unzip();
+    if rows.is_empty() {
         bail!(
             "No instance under {} matching '{query}' has '{from}' in its name",
-            path_of(scope.index)
+            scope[0].as_str().unwrap_or(&service)
         );
     }
-    if renames.len() > WHERE_LIMIT {
-        bail!(
-            "{} instances under {} match '{query}'; narrow the query ({WHERE_LIMIT} at most per call)",
-            renames.len(),
-            path_of(scope.index)
-        );
+    let paths = instance_paths(&document, &service, &rows);
+    let links = store_link_enforcement(&settings_file, override_packages)?;
+    let mut refusals = Refusals::default();
+    for (row, path) in rows.iter().zip(&paths) {
+        if let Err(error) = check_link_path(&links, &service, path, true) {
+            refusals.add(*row, "", &error);
+        }
     }
-    let names = renames
-        .iter()
-        .map(|(_, _, name)| [("Name".to_string(), json!(name))])
+    refusals.check()?;
+    let ids = (rows.iter())
+        .map(|&row| document.instances[row].settings_id.clone())
         .collect::<Vec<_>>();
-    let edits = renames
-        .iter()
-        .zip(&names)
-        .map(|((settings_id, _, _), name)| {
-            (
-                BytecodeInstanceSelectorArgs::by_settings_id(Some(settings_id.clone())),
-                name.as_slice(),
-            )
-        })
+    let named = (names.iter())
+        .map(|name| [("Name".to_string(), json!(name))])
+        .collect::<Vec<_>>();
+    let edits = (ids.iter().zip(&named))
+        .map(|(id, name)| (Edited::Id(id), name.as_slice()))
         .collect::<Vec<_>>();
     let (outcomes, studio) = set_store_properties(
         &BytecodeSetPropertyArgs {
@@ -3219,20 +3213,24 @@ pub(crate) fn bytecode_rename_where(
         .and_then(|outcome| outcome.get("changedPaths"))
         .cloned()
         .unwrap_or_default();
-    let ids = renames
-        .iter()
-        .map(|(id, _, _)| id.clone())
+    let lines = listed(&names.iter().zip(&paths).collect::<Vec<_>>());
+    let truncated = lines.len() > LISTED;
+    let renamed = (lines.into_iter().take(LISTED))
+        .map(|line| json!({ "from": line.path, "to": names[line.items[0]] }))
         .collect::<Vec<_>>();
     let mut result = json!({
         "ok": true,
         "where": query,
-        "scope": path_of(scope.index),
+        "scope": scope[0],
         "matched": matched.len(),
-        "renamed": renames.iter().map(|(_, path, name)| json!({ "from": path, "to": name })).collect::<Vec<_>>(),
+        "renamed": renamed,
         "set": ["Name"],
         "changedPaths": changed_paths,
         "settingsFile": settings_file,
     });
+    if truncated {
+        result["truncated"] = json!(true);
+    }
     if push {
         if !studio.is_empty() {
             result["studioApplied"] = studio.apply_in_studio()?;
@@ -3246,20 +3244,11 @@ pub(crate) fn bytecode_rename_where(
             false,
         )?;
         let (mut after, mut after_rows) = SettingsBytecode::read_by_rows(&settings_file)?;
-        let after_paths = build_editor_instance_paths(&after, &service);
-        let indices = ids
-            .iter()
-            .filter_map(|id| {
-                after
-                    .instances
-                    .iter()
-                    .position(|instance| instance.settings_id == *id)
-            })
+        let renamed = ids.iter().collect::<HashSet<_>>();
+        let indices = (0..after.instances.len())
+            .filter(|index| renamed.contains(&after.instances[*index].settings_id))
             .collect::<Vec<_>>();
-        let paths = indices
-            .iter()
-            .filter_map(|&index| after_paths.get(index).cloned().flatten())
-            .collect::<Vec<_>>();
+        let paths = instance_paths(&after, &service, &indices);
         let read = &paths[..paths.len().min(WHERE_READ_BACK_LIMIT)];
         if paths.len() > WHERE_READ_BACK_LIMIT {
             result["studioLimit"] = json!(WHERE_READ_BACK_LIMIT);
@@ -3342,7 +3331,8 @@ fn names_property(instance: &SettingsBytecodeInstance, name: &str, scope: Proper
 /// The store indices under `scope_index` (every instance when the scope is
 /// the service root) that match a bulk-read query. A store read by its rows
 /// gives each instance the values the query compares while it is matched
-/// (`visit_rows`), and `document` holds after what it held before.
+/// (`visit_rows`), and `document` holds after what it held before. A query
+/// that nothing matches is refused.
 pub(crate) fn where_matches(
     document: &mut SettingsBytecode,
     rows: Option<RowReader>,
@@ -3384,6 +3374,13 @@ pub(crate) fn where_matches(
             true
         },
     )?;
+    if matched.is_empty() {
+        let scope = segments[scope_index].as_ref().map(|names| names.join("."));
+        bail!(
+            "No instance under {} matches '{query}'",
+            scope.as_deref().unwrap_or(service)
+        );
+    }
     Ok(matched)
 }
 
@@ -3400,8 +3397,10 @@ pub(crate) fn set_property_outcome(
 ) -> Result<(Value, add_batch::StudioPrep)> {
     adopt_single_positional_target(&mut args.input, None, &mut args.selector)?;
     let (assignments, inline_values) = parse_set_assignments(&args)?;
-    let (mut outcomes, studio) =
-        set_store_properties(&args, &[(args.selector.clone(), assignments.as_slice())])?;
+    let (mut outcomes, studio) = set_store_properties(
+        &args,
+        &[(Edited::Selected(&args.selector), assignments.as_slice())],
+    )?;
     let result = assignments_result(outcomes.swap_remove(0), &args.property, inline_values);
     Ok((result, studio))
 }
@@ -3442,10 +3441,16 @@ pub(crate) fn first_of_each_file(paths: impl IntoIterator<Item = PathBuf>) -> Ve
     paths.into_iter().filter(first).collect()
 }
 
-/// Applies to each selected instance of one store its assignments and
-/// returns one result per instance and assignment. The instances are
-/// resolved before anything changes and the files are written once, after
-/// the last assignment was accepted, so a failing one leaves them untouched.
+/// The instance an edit of a store changes.
+enum Edited<'a> {
+    Selected(&'a BytecodeInstanceSelectorArgs),
+    Id(&'a str),
+}
+
+/// Applies to each edited instance of one store its assignments and returns
+/// one result per instance and assignment. The instances are resolved before
+/// anything changes and the files are written once, after every assignment
+/// was accepted; a refusal names all that is wrong and leaves them untouched.
 ///
 /// The second value is what the edit renamed and moved, taken from the store
 /// as it was under the edit's lock. A push pairs the store with Studio by
@@ -3453,7 +3458,7 @@ pub(crate) fn first_of_each_file(paths: impl IntoIterator<Item = PathBuf>) -> Ve
 /// create a copy at the new path and leave the original.
 fn set_store_properties(
     args: &BytecodeSetPropertyArgs,
-    edits: &[(BytecodeInstanceSelectorArgs, &[(String, Value)])],
+    edits: &[(Edited<'_>, &[(String, Value)])],
 ) -> Result<(Vec<Vec<Value>>, add_batch::StudioPrep)> {
     let assigned = || edits.iter().flat_map(|(_, assignments)| assignments.iter());
     if assigned().any(|(property, _)| property.eq_ignore_ascii_case("classname")) {
@@ -3487,20 +3492,42 @@ fn set_store_properties(
         read_for_property_edit(&settings_file)?
     };
     let service = bytecode_service_name(&document, &settings_file, &service_hint);
-    let indices = edits
+    let by_id = (edits
         .iter()
-        .map(|(selector, _)| {
-            resolve_bytecode_selector_or_service_root(
+        .any(|(edited, _)| matches!(edited, Edited::Id(_))))
+    .then(|| document.instances.iter().enumerate())
+    .into_iter()
+    .flatten()
+    .map(|(row, instance)| (instance.settings_id.as_str(), row))
+    .collect::<HashMap<_, _>>();
+    let indices = (edits.iter())
+        .map(|(edited, _)| match edited {
+            Edited::Id(id) => by_id.get(id).copied().context("No matching instance"),
+            Edited::Selected(selector) => resolve_bytecode_selector_or_service_root(
                 &document,
                 &service,
                 selector,
                 "No matching instance",
             )
-            .map(|resolved| resolved.index)
+            .map(|resolved| resolved.index),
         })
         .collect::<Result<Vec<_>>>()?;
     let materialized = crate::app::profile::span("edited rows read");
-    stored.materialize(&mut document, &indices)?;
+    let placed = (indices.iter().zip(edits))
+        .filter(|(index, (_, assignments))| {
+            let instance = &document.instances[**index];
+            (assignments.iter()).any(|(name, _)| edit::places_container(instance, name))
+        })
+        .map(|(index, _)| *index)
+        .collect::<Vec<_>>();
+    let mut rows = indices.clone();
+    if !placed.is_empty() {
+        let children = settings_children_by_parent(&document);
+        for index in placed {
+            collect_settings_subtree_preorder(&children, index, &mut rows);
+        }
+    }
+    stored.materialize(&mut document, &rows)?;
     drop(materialized);
     let referring = if structural {
         let _span = crate::app::profile::span("references read for moves");
@@ -3533,14 +3560,32 @@ fn set_store_properties(
     };
     let assigning = crate::app::profile::span("property assignments");
     let mut applied = Vec::with_capacity(indices.len());
-    for (index, (_, assignments)) in indices.into_iter().zip(edits) {
-        reject_owned_instance_edit(&edit.document, &service, index, &links)?;
-        let outcomes = assignments
-            .iter()
-            .map(|(property, value)| edit.apply(index, property.clone(), value.clone()))
-            .collect::<Result<Vec<_>>>()?;
+    let mut refusals = Refusals::default();
+    let linked = match links.is_active() {
+        true => instance_paths(&edit.document, &service, &indices),
+        false => Vec::new(),
+    };
+    for (position, (index, (_, assignments))) in indices.into_iter().zip(edits).enumerate() {
+        let owned = reject_owned_instance(&edit.document, index).and_then(|()| {
+            let path = linked.get(position);
+            path.map_or(Ok(()), |path| {
+                check_link_path(&links, &service, path, false)
+            })
+        });
+        if let Err(error) = owned {
+            refusals.add(position, "", &error);
+            continue;
+        }
+        let mut outcomes = Vec::with_capacity(assignments.len());
+        for (property, value) in *assignments {
+            match edit.apply(index, property.clone(), value.clone()) {
+                Ok(outcome) => outcomes.push(outcome),
+                Err(error) => refusals.add(position, "", &error),
+            }
+        }
         applied.push(outcomes);
     }
+    refusals.check()?;
     drop(assigning);
     let finished = edit.finish(applied);
     release_settings_file_locks(locks);
@@ -3588,9 +3633,28 @@ struct AppliedAssignment {
     stored: Option<String>,
     requested_differs: bool,
     structural: bool,
+    /// How many parts the place given to a Model or a Folder moved.
+    moved: Option<usize>,
 }
 
 impl StorePropertyEdit<'_> {
+    /// The instance at `index` and those below it.
+    fn subtree(&mut self, index: usize) -> Vec<usize> {
+        let children =
+            (self.children).get_or_insert_with(|| settings_children_by_parent(&self.document));
+        let mut subtree = Vec::new();
+        collect_settings_subtree_preorder(children, index, &mut subtree);
+        subtree
+    }
+
+    fn check_links(&self, index: usize, subtree: bool) -> Result<()> {
+        if !self.links.is_active() {
+            return Ok(());
+        }
+        let path = &instance_paths(&self.document, self.service, &[index])[0];
+        check_link_path(self.links, self.service, path, subtree)
+    }
+
     fn apply(
         &mut self,
         index: usize,
@@ -3598,16 +3662,30 @@ impl StorePropertyEdit<'_> {
         mut value: Value,
     ) -> Result<AppliedAssignment> {
         let structural = is_structural_property(&property, self.scope);
+        let instance = &self.document.instances[index];
+        if edit::places_container(instance, &property)
+            && names_property(instance, &property, self.scope)
+        {
+            self.check_links(index, true)?;
+            let rows = self.subtree(index);
+            let moved = edit::move_container(&mut self.document, &rows, &property, value)?;
+            self.store_edited = true;
+            return Ok(AppliedAssignment {
+                index,
+                stored: Some(property.clone()),
+                requested: property,
+                requested_differs: false,
+                structural: false,
+                moved: Some(moved),
+            });
+        }
         let (document, scope) = (&mut self.document, self.scope);
         fold_derived_property(document, index, &mut property, &mut value, scope)?;
         let (stored, requested_differs) =
             stored_property_edit(document, index, &property, &mut value, scope)?;
-        self.references.qualify(
-            &mut value,
-            self.settings_file,
-            &self.document,
-            references::MissingTarget::Refuse,
-        )?;
+        let own = (self.settings_file, &self.document);
+        let unresolved = self.references.qualify(&mut value, own.0, own.1)?;
+        references::Unresolved::check(unresolved)?;
         if matches!(self.scope, PropertyScope::Auto | PropertyScope::Metadata)
             && matches!(property.as_str(), "Name" | "ClassName" | "Parent")
             && is_protected_engine_container(&self.document, index)
@@ -3632,14 +3710,12 @@ impl StorePropertyEdit<'_> {
                 stored: None,
                 requested_differs: false,
                 structural: false,
+                moved: None,
             });
         }
         if structural {
-            reject_read_only_link_subtree_edit(self.links, &self.document, self.service, index)?;
-            let children =
-                (self.children).get_or_insert_with(|| settings_children_by_parent(&self.document));
-            let mut subtree = Vec::new();
-            collect_settings_subtree_preorder(children, index, &mut subtree);
+            self.check_links(index, true)?;
+            let subtree = self.subtree(index);
             self.moved.extend(subtree);
         }
         if self.before.is_none() && property_affects_source_path(self.scope, &stored) {
@@ -3656,7 +3732,7 @@ impl StorePropertyEdit<'_> {
             && stored == "Parent"
             && let Some(parent) = self.document.instances[index].parent_index
         {
-            reject_read_only_link_edit(self.links, &self.document, self.service, parent)?;
+            self.check_links(parent, false)?;
         }
         self.store_edited = true;
         Ok(AppliedAssignment {
@@ -3665,6 +3741,7 @@ impl StorePropertyEdit<'_> {
             stored: Some(stored),
             requested_differs,
             structural,
+            moved: None,
         })
     }
 
@@ -3804,6 +3881,9 @@ impl StorePropertyEdit<'_> {
                             let path = written_sources.get(&assignment.index);
                             result["sourcePath"] =
                                 json!(path.map(|path| folders.spelled(path, true)));
+                        }
+                        if let Some(moved) = assignment.moved {
+                            result["moved"] = json!(moved);
                         }
                         if assignment.requested_differs {
                             result["requestedProperty"] = json!(assignment.requested);

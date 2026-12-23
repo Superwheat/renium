@@ -1,0 +1,166 @@
+//! What a command that edits many instances answers: every refusal at once,
+//! and its instances in short.
+
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::hash::Hash;
+
+use anyhow::{Error, Result, bail};
+use serde_json::{Value, json};
+
+use crate::editor::types::EditorInstancePath;
+
+/// The most lines an answer lists.
+pub(crate) const LISTED: usize = 50;
+
+/// What a command refuses, gathered so that one answer names all of it.
+#[derive(Default)]
+pub(crate) struct Refusals(Vec<Refusal>);
+
+struct Refusal {
+    op: usize,
+    who: String,
+    why: String,
+    more: usize,
+}
+
+impl Refusals {
+    /// Notes why `who`, the op at `op`, is refused. The ops refused for one
+    /// reason share a line.
+    pub(crate) fn add(&mut self, op: usize, who: &str, error: &Error) {
+        let why = format!("{error:#}");
+        match self.0.iter_mut().find(|refusal| refusal.why == why) {
+            Some(refusal) => refusal.more += usize::from(refusal.op != op),
+            None => self.0.push(Refusal {
+                op,
+                who: who.to_string(),
+                why,
+                more: 0,
+            }),
+        }
+    }
+
+    pub(crate) fn check(mut self) -> Result<()> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        self.0.sort_by_key(|refusal| refusal.op);
+        let mut lines = (self.0.iter().take(LISTED))
+            .map(
+                |Refusal { who, why, more, .. }| match (who.as_str(), more) {
+                    ("", 0) => why.clone(),
+                    ("", more) => format!("{why} (and {more} more instances)"),
+                    (who, 0) => format!("{who}: {why}"),
+                    (who, more) => format!("{who} and {more} more: {why}"),
+                },
+            )
+            .collect::<Vec<_>>();
+        if self.0.len() > LISTED {
+            lines.push(format!("and {} more", self.0.len() - LISTED));
+        }
+        bail!("{}", lines.join("\n"))
+    }
+}
+
+/// One line of a listing and the positions of the items it stands for.
+pub(crate) struct Listed {
+    pub(crate) path: Value,
+    pub(crate) items: Vec<usize>,
+}
+
+struct Alike<'p, K> {
+    key: K,
+    names: &'p [String],
+    numbers: Vec<Vec<usize>>,
+    items: Vec<usize>,
+}
+
+/// The listing of `items`, each a path beside what else its line says: those
+/// of one key whose paths differ in the number at one level alone are one
+/// line, as `rbx tr` prints alike siblings (`Map.Tree[1-40,52].Leaves`).
+pub(crate) fn listed<K: Clone + Eq + Hash>(items: &[(K, &EditorInstancePath)]) -> Vec<Listed> {
+    let mut lines = (items.iter().enumerate())
+        .map(|(item, (key, path))| Alike {
+            key: key.clone(),
+            names: &path.path_segments,
+            numbers: path.path_ordinals.iter().map(|at| vec![*at]).collect(),
+            items: vec![item],
+        })
+        .collect::<Vec<_>>();
+    let depth = lines.iter().map(|line| line.names.len()).max().unwrap_or(0);
+    for level in (0..depth).rev() {
+        let mut merged = Vec::<Alike<K>>::with_capacity(lines.len());
+        let mut places = HashMap::new();
+        for mut line in lines {
+            let numbers = line.numbers.get_mut(level).map(std::mem::take);
+            let Some(numbers) = numbers else {
+                merged.push(line);
+                continue;
+            };
+            match places.entry((line.key.clone(), line.names, line.numbers.clone())) {
+                Entry::Occupied(place) => {
+                    let held: &mut Alike<K> = &mut merged[*place.get()];
+                    held.numbers[level].extend(numbers);
+                    held.items.extend(line.items);
+                }
+                Entry::Vacant(place) => {
+                    place.insert(merged.len());
+                    line.numbers[level] = numbers;
+                    merged.push(line);
+                }
+            }
+        }
+        for numbers in merged
+            .iter_mut()
+            .filter_map(|line| line.numbers.get_mut(level))
+        {
+            numbers.sort_unstable();
+            numbers.dedup();
+        }
+        lines = merged;
+    }
+    (lines.into_iter())
+        .map(|line| Listed {
+            path: listed_path(line.names, &line.numbers),
+            items: line.items,
+        })
+        .collect()
+}
+
+/// The listed paths of `paths` for a field of an answer, and whether there
+/// are more than it holds.
+pub(crate) fn listed_paths<'p>(
+    paths: impl IntoIterator<Item = &'p EditorInstancePath>,
+) -> (Vec<Value>, bool) {
+    let items = paths.into_iter().map(|path| ((), path)).collect::<Vec<_>>();
+    let lines = listed(&items);
+    let cut = lines.len() > LISTED;
+    let shown = lines.into_iter().take(LISTED).map(|line| line.path);
+    (shown.collect(), cut)
+}
+
+fn listed_path(names: &[String], numbers: &[Vec<usize>]) -> Value {
+    let numbered = (names.iter().zip(numbers))
+        .map(|(name, numbers)| match numbers[..] {
+            [1] => name.clone(),
+            _ => format!("{name}[{}]", ranges(numbers)),
+        })
+        .collect::<Vec<_>>();
+    match names
+        .iter()
+        .any(|name| name.contains(['.', '/', '\\', '[', ']']))
+    {
+        true => json!(numbered),
+        false => json!(numbered.join(".")),
+    }
+}
+
+fn ranges(numbers: &[usize]) -> String {
+    (numbers.chunk_by(|left, right| left + 1 == *right))
+        .map(|run| match run {
+            [only] => only.to_string(),
+            run => format!("{}-{}", run[0], run[run.len() - 1]),
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}

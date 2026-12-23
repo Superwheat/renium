@@ -2539,27 +2539,25 @@ pub(crate) fn typed_store_property_value(
     let RbxDataType::Value(value_type) = &descriptor.data_type else {
         return Ok(value);
     };
-    // An instance reference written as a path ("SoundService.SFX",
-    // "game.Workspace.Lobby.Pad", "Workspace.Lobby.Pad[2]" for the second
-    // of two pads) becomes a path reference, which the store command then
-    // completes with its target; a raw referent id stays as it is.
-    if *value_type == RbxVariantType::Ref
-        && property_name != "Parent"
-        && let Some(path) = value.as_str()
-        && path.contains('.')
-        && path.parse::<RbxRef>().is_err()
-    {
+    // An instance reference written as a target ("SoundService.SFX",
+    // "Lobby.Pad[2]" for the second of two pads of the same service, a name
+    // or an id) becomes a path reference, which the store command then
+    // completes with its target.
+    if *value_type == RbxVariantType::Ref && property_name != "Parent" && !value.is_null() {
         let (segments, ordinals) = crate::bytecode::split_inline_ordinals(
-            path.split('.')
+            (value.as_str().unwrap_or_default().split('.'))
                 .filter(|segment| !segment.is_empty())
                 .skip_while(|segment| *segment == "game")
                 .map(str::to_string)
                 .collect(),
         );
-        if segments.len() < 2 {
-            bail!(
-                "{property_name} needs an instance path with its service, such as Workspace.Lobby.Pad, got {value}"
+        if segments.is_empty() {
+            let is_reference = value["_type"] == "Ref" || value.get("Ref").is_some();
+            anyhow::ensure!(
+                is_reference,
+                "{property_name} needs an instance path, got {value}; for example `-p '{property_name}=\"Workspace.Lobby.Pad\"'`, or null for none"
             );
+            return Ok(value);
         }
         let mut reference = json!({ "_type": "Ref", "pathSegments": segments });
         if !ordinals.is_empty() {
