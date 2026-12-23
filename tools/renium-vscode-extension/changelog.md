@@ -30,6 +30,7 @@
 
 ### Improvements
 
+- `rbx mip` and `rbx bim` take `--push`, which puts the imported model into Studio too.
 - Starting, stopping and restarting Play no longer adds waits of its own. In an empty place Play starts in about 2 seconds and stops in half a second.
 - Starting Play returns when every player stands in the game with stats, tools and UI. `rbx play -r` repeats the last start's options, and `--remember` keeps a start condition for the project.
 - Commands open the project's place by themselves, or wait while Studio starts. `-w 60` waits for a turn when another session uses Studio.
@@ -111,9 +112,17 @@
 - `rbx inp hold W 1500 --read PATH` reads while the key is still down, and `down W` and `up W` hold and release a key.
 - Waiting for a stat the player does not have names the ones there are, and a click behind an open window names the button that closes it.
 - `rbx play -s`, `play -x` and `rbx test` in a running session show only new console errors and count the earlier ones. Folded errors name the asset ids or paths that failed.
+- Pushing a value to many instances takes about 1 second instead of 6 on a big game, and the answer shows only the instances that came out different.
+- Each `rbx l --edit` that changes something is an undo step of its own in Studio.
+- Pushing a moved or scaled model also brings what Studio moved along into the files, listed as `movedAlong`.
+- `rbx go 745,40,510` walks to a position, also between parts.
 
 ### Bug fixes
 
+- Copying a model into the open place keeps the data of its unions, curves and 2D paths and the text of its scripts.
+- A failed push no longer blocks the next pull or push.
+- Pulls keep service settings that plugins cannot read, such as `Workspace.SignalBehavior`, and `rbx bs --push` can set them.
+- An edit of the files no longer waits for a Studio that is still starting.
 - In a project that never pulled StarterPlayer, `rbx bep` and `rbx build` put `src/StarterPlayer/StarterPlayerScripts` into a plain Folder, so its scripts never ran.
 - Stopping Play lets the game finish its `BindToClose` work. `rbx play -x` used to destroy the game's scripts first, so data saved on leave was lost.
 - `rbx pl` keeps every local file you haven't pushed yet, also on the first pull. `rbx ps` leaves changes made in Studio alone.

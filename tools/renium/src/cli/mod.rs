@@ -2879,6 +2879,11 @@ pub(super) struct ImportModelCommandArgs {
         default_value = "."
     )]
     pub(super) project_root: PathBuf,
+    #[arg(
+        help = "Push the imported instances to the open Studio place right away, no review",
+        long
+    )]
+    pub(super) push: bool,
     #[arg(help = "Allow edits inside linked packages", long)]
     pub(super) override_packages: bool,
 }
@@ -3139,13 +3144,13 @@ pub(super) struct GotoArgs {
     #[command(flatten)]
     pub(super) bridge: BridgeConnectionArgs,
     #[arg(
-        help = "Parts or models to reach in this order",
+        help = "Parts, models or positions (X,Y,Z) to reach in this order",
         value_name = "PART_PATH",
         required_unless_present = "pos"
     )]
     pub(super) targets: Vec<String>,
     #[arg(
-        help = "World position to walk to after the paths (repeatable)",
+        help = "A position to walk to after the others, for one that starts with a minus",
         long,
         value_name = "X,Y,Z",
         allow_hyphen_values = true
@@ -3857,6 +3862,10 @@ pub(super) struct PushEditorChangesArgs {
         alias = "prop"
     )]
     pub(super) target_properties: Vec<String>,
+    /// What an edit of a store gave which instances: Studio's take these
+    /// values alone, and an instance Studio lacks comes whole.
+    #[arg(skip)]
+    pub(crate) edited_values: Vec<crate::editor::types::EditedValues>,
     #[arg(
         help = "Create or update instances without deleting",
         short,
@@ -3945,6 +3954,7 @@ impl PushEditorChangesArgs {
             link_project_root: None,
             defer_to_live_sync: false,
             target_properties: Vec::new(),
+            edited_values: Vec::new(),
             upsert_instances_only: false,
             verify_sources: false,
             verify: false,
@@ -4707,6 +4717,11 @@ pub(super) struct BytecodeImportModelArgs {
     pub(super) model: PathBuf,
     #[command(flatten)]
     pub(super) parent: BytecodeParentArgs,
+    #[arg(
+        help = "Push the imported instances to the open Studio place right away, no review",
+        long
+    )]
+    pub(super) push: bool,
     #[arg(help = "Pretty-print the JSON result", long)]
     pub(super) pretty: bool,
 }

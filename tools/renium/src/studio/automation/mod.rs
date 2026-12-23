@@ -6087,10 +6087,8 @@ pub(crate) fn goto_result(args: &GotoArgs, bridge: &BridgeServer) -> Result<Valu
     if !args.timeout.is_finite() || !args.near.is_finite() || !args.speed_multiplier.is_finite() {
         bail!("--timeout, --near and --speed-multiplier must be finite numbers");
     }
-    let mut targets = args
-        .targets
-        .iter()
-        .map(|path| json!(path))
+    let mut targets = (args.targets.iter())
+        .map(|target| parse_vector3(target, "").map_or_else(|_| json!(target), |at| json!(at)))
         .collect::<Vec<_>>();
     for position in &args.pos {
         targets.push(json!(parse_vector3(position, "--pos X,Y,Z")?));

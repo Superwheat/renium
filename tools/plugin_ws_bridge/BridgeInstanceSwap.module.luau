@@ -1,5 +1,15 @@
 local BridgeInstanceSwap = {}
 
+-- An instance that holds a saved value no setter takes, such as the mesh of a
+-- union, comes as a model that Studio loads.
+function BridgeInstanceSwap.create(className: string, model: string?): Instance
+	if model == nil then
+		return Instance.new(className)
+	end
+	local saved = game:GetService("EncodingService"):Base64Decode(buffer.fromstring(model))
+	return game:GetService("SerializationService"):DeserializeInstancesAsync(saved)[1]
+end
+
 function BridgeInstanceSwap.replace(
 	instance: Instance,
 	className: string,

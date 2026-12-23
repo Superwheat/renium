@@ -535,7 +535,7 @@ do
 		parentPathOrdinals = { 1, 1, 1, 2, 1 } }
 	local calls = 0
 	local available = false
-	local resolve = extract("function TransactionState.isJournalParentLive(", "function TransactionState.markJournalServices(", {
+	local resolve = extract("function TransactionState.isJournalInstanceLive(", "function TransactionState.markJournalServices(", {
 		TransactionState = state,
 		resolveReplacement = function(value, replacements) return replacements[value] or value end,
 		game = { GetService = function() return service end },
