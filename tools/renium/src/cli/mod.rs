@@ -1971,7 +1971,7 @@ pub(super) struct ScriptGrepArgs {
     )]
     pub(super) requires: Option<String>,
     #[arg(
-        help = "Find unused modules, those no script requires, and the scripts that require what a variable holds",
+        help = "Find unused modules, those no script requires, and the scripts that pass on a folder of modules or require what a variable holds",
         long,
         conflicts_with_all = ["query", "texts", "requires", "count", "functions", "body", "only_matching", "regex", "word", "offset", "context", "before_context", "after_context"]
     )]
@@ -1987,7 +1987,7 @@ pub(super) struct ScriptGrepArgs {
     )]
     pub(super) _usual: u8,
     #[arg(
-        help = "Script files or folders to search, the same as --in",
+        help = "Script file, folder or instance to search, the same as --in; a word none of them goes by is another text to find",
         value_name = "PATH"
     )]
     pub(super) paths: Vec<String>,
@@ -2077,7 +2077,7 @@ pub(super) struct ScriptGrepArgs {
     )]
     pub(super) body: bool,
     #[arg(
-        help = "Maximum matching lines (default 50, shared among the scripts), scripts with --count, or source lines with --fn/--body (default 200)",
+        help = "Maximum matching lines, the best first (default 50, shared among the scripts, or 20 where more than 50 scripts have some), scripts with --count, or source lines with --fn/--body (default 200)",
         short,
         long,
         alias = "max"
