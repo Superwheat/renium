@@ -904,11 +904,6 @@ pub(crate) fn fetch_command(
             "this key cannot read the place's version history, so the number of the current version it downloaded is unknown"
         );
     }
-    if let Some(root) = request.project_root {
-        import_into(&root, &output)?;
-        result["projectRoot"] = json!(root);
-        result["imported"] = json!(true);
-    }
     Ok(result)
 }
 
@@ -934,7 +929,7 @@ fn asset_delivery_is_unauthorized(status: u64, body: Option<&Value>) -> bool {
         })
 }
 
-fn import_into(root: &Path, place: &Path) -> Result<()> {
+pub(super) fn import_into(root: &Path, place: &Path) -> Result<()> {
     crate::snapshot::place_import::import_place_file(crate::cli::ImportPlaceArgs {
         input: place.to_path_buf(),
         project_root: root.to_path_buf(),

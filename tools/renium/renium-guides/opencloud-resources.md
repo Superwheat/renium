@@ -28,6 +28,9 @@ rbx oc ordered list Wins --limit 20
 rbx oc memory queue-add Matchmaking '{"userId":42}' --field ttl=60s
 rbx oc universe message updates refresh
 rbx oc restriction ban 42 "Exploit abuse" --field gameJoinRestriction.duration=86400s
+rbx oc restriction logs SomePlayer           # the bans of one user, by ID or username
+rbx oc badge list
+rbx oc place list                            # the places of the experience, with their IDs
 rbx oc user inventory 42 --limit 25
 rbx oc group role-assign GROUP MEMBERSHIP groups/GROUP/roles/ROLE
 rbx oc place publish build.rbxl
@@ -39,13 +42,14 @@ rbx oc ai speech "Welcome back" --field speechStyle.voiceId=VOICE
 Data/ordered stores default to `global`; override with `--scope`.
 `update` requires an entry; `upsert` may create one.
 `--field a.b=value` sets nested JSON. JSON-like values retain their types; others are strings.
-Other options: `--query`, `--filter`, `--cursor`, `--if-match`, `--form`, `--file`; repeated names keep every value.
+A USER is an ID or a username. An action refuses an option it has no use for and names its own; there is no dry run for writes.
 
-`rbx oc CATEGORY --help` lists that category's actions with their values, method and path, marks paged and destructive ones, and says which flag fills `{place}` (`--place-id`) or `{universe}`. An unknown action fails at once with the valid list. Actions that answer with an empty body (such as `universe restart`) return what ran. On paged actions `-l N` is a total fetched 100 per request, `--all` follows every page, `--pages N` stops after N, and `"more": true` says a page remains.
+`rbx oc CATEGORY --help` lists that category's actions with their values, method and path, marks paged and destructive ones, shows a filter for each list that takes `--filter`, and says which flag fills `{place}` (`--place-id`) or `{universe}`. An unknown action fails at once with the valid list. Actions that answer with an empty body (such as `universe restart`) return what ran. Every list takes `-l N` (a total, fetched 100 per request), `--all`, `--pages N` and `--cursor TOKEN`, and says `"more": true` when it goes on. `place history` narrows with `-q isPublished=true`.
+Words such as `ban`, `bans`, `datastore`, `gamepass`, `message`, `versions` and `players` lead to the category that has the job; a category without an action lists or reads what needs no value.
 
 ```powershell
 rbx oc universe                              # includes playing, visits, votes, updated (last save or publish)
-rbx oc server list                           # active servers of the newest versions, by version
+rbx oc server list                           # running servers of one place, by version
 rbx oc server find JOB_ID
 rbx oc server logs VERSION JOB -l 1000 --severity error --grep "Ranked"
 ```

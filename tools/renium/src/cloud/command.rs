@@ -198,6 +198,11 @@ enum OpenCloudCommand {
     )]
     Pass(super::routes::RouteArgs),
     #[command(
+        about = "Manage developer products",
+        before_help = super::routes::category_help("product")
+    )]
+    Product(super::products::ProductArgs),
+    #[command(
         about = "Manage experience configuration repositories",
         before_help = super::routes::category_help("config")
     )]
@@ -216,10 +221,67 @@ enum OpenCloudCommand {
     Request(Box<OpenCloudRequestArgs>),
     #[command(about = "Run a batch from JSON on stdin or disk")]
     Batch(OpenCloudBatchArgs),
-    #[command(subcommand, about = "Manage developer products")]
-    Product(super::products::DeveloperProductCommand),
     #[command(about = "Upload images through Open Cloud")]
     ImageUpload(ImageUploadArgs),
+}
+
+/// What developers call an Open Cloud job, and the words after `rbx oc` that
+/// do it.
+pub(crate) const JOBS: &[(&[&str], &[&str])] = &[
+    (&["ban"], &["restriction", "ban"]),
+    (&["unban"], &["restriction", "unban"]),
+    (&["bans", "restrictions"], &["restriction"]),
+    (
+        &["message", "messages", "messaging"],
+        &["universe", "message"],
+    ),
+    (&["version", "versions", "history"], &["place", "history"]),
+    (&["places"], &["place", "list"]),
+    (&["player", "players", "servers"], &["server"]),
+    (
+        &[
+            "datastore",
+            "datastores",
+            "data-store",
+            "data-stores",
+            "stores",
+        ],
+        &["data"],
+    ),
+    (
+        &[
+            "gamepass",
+            "gamepasses",
+            "game-pass",
+            "game-passes",
+            "passes",
+        ],
+        &["pass"],
+    ),
+    (
+        &[
+            "products",
+            "devproduct",
+            "devproducts",
+            "developer-products",
+        ],
+        &["product"],
+    ),
+    (&["badges"], &["badge"]),
+    (&["secrets"], &["secret"]),
+    (&["events"], &["event"]),
+    (&["experiments"], &["experiment"]),
+    (&["users"], &["user"]),
+    (&["groups"], &["group"]),
+    (&["assets"], &["asset"]),
+];
+
+/// The refusal of an option no category knows, in the words of the operation
+/// it was typed for.
+pub(crate) fn no_option(category: &str, action: Option<&str>, option: &str) -> Option<String> {
+    let action = super::routes::resolve_action(category, action).ok()?;
+    let (usage, options) = super::routes::operation(category, action)?;
+    Some(super::routes::no_option(&usage, option, &options))
 }
 
 #[derive(Args)]
@@ -412,12 +474,8 @@ impl OpenCloudArgs {
             Break(OpenCloudCommand::Request(args)) => {
                 args.output.is_none() && matches!(args.method, CloudMethod::Get | CloudMethod::Head)
             }
-            Break(OpenCloudCommand::Product(action)) => {
-                use super::products::DeveloperProductCommand;
-                matches!(
-                    action,
-                    DeveloperProductCommand::Get(_) | DeveloperProductCommand::List(_)
-                )
+            Break(OpenCloudCommand::Product(product)) => {
+                super::routes::reads_only("product", &product.route)
             }
             Break(OpenCloudCommand::Key(key)) => matches!(key.action, None | Some(KeyAction::List)),
             Break(command) => matches!(
@@ -500,15 +558,16 @@ pub(crate) fn run(args: OpenCloudArgs, project: Option<&Path>) -> Result<()> {
         )
     };
     let native = |category, mut route: RouteArgs| {
-        if category == "universe" && route.action.as_deref() == Some("migrate") {
+        let action = super::routes::resolve_action(category, route.action.as_deref())?;
+        route.action = Some(action.to_string());
+        super::routes::check_options(category, action, &route, &[])?;
+        if category == "universe" && action == "migrate" {
             let result = super::servers::migrate(&access(identity()?), &route)?;
             return match route.output {
                 Some(path) => super::routes::write_output(&path, &result, false),
                 None => Ok(result),
             };
         }
-        let action = super::routes::resolve_action(category, route.action.as_deref())?;
-        route.action = Some(action.to_string());
         let selected = identity()?;
         let result = super::routes::run(category, &access(selected), route, |_| {});
         if category == "place" && action == "history" {
@@ -546,7 +605,8 @@ pub(crate) fn run(args: OpenCloudArgs, project: Option<&Path>) -> Result<()> {
             }
             let identity =
                 fetch_identity(project, args.universe, args.place_id, fetch.name.as_deref())?;
-            super::discovery::fetch_command(
+            let root = fetch.project_root.clone();
+            let mut fetched = super::discovery::fetch_command(
                 identity,
                 &key_env,
                 oauth_env.as_deref(),
@@ -557,7 +617,16 @@ pub(crate) fn run(args: OpenCloudArgs, project: Option<&Path>) -> Result<()> {
                     version: fetch.version,
                 },
             )
-            .map_err(|error| anyhow::anyhow!("{error:#}. {}", context(identity, true)))?
+            .map_err(|error| anyhow::anyhow!("{error:#}. {}", context(identity, true)))?;
+            if let Some(root) = root {
+                let file = PathBuf::from(fetched["file"].as_str().unwrap_or_default());
+                super::discovery::import_into(&root, &file).with_context(|| {
+                    format!("{} is downloaded but not imported", file.display())
+                })?;
+                fetched["projectRoot"] = json!(root);
+                fetched["imported"] = json!(true);
+            }
+            fetched
         }
         Break(OpenCloudCommand::Routes(routes)) => super::routes::list(routes)?,
         Break(OpenCloudCommand::Server(server)) => {
@@ -578,23 +647,8 @@ pub(crate) fn run(args: OpenCloudArgs, project: Option<&Path>) -> Result<()> {
             args.anonymous,
             batch,
         )?,
-        Break(OpenCloudCommand::Product(command)) => {
-            if args.anonymous {
-                bail!("Developer product commands require API key or OAuth authentication");
-            }
-            let identity = identity()?;
-            let universe = identity.game_id.context(
-                "No universe ID is available. Run this in a Renium experience or pass --universe ID",
-            )?;
-            super::products::run(
-                CloudIdentity {
-                    game_id: Some(universe),
-                    place_id: identity.place_id,
-                },
-                &args.key_env,
-                args.oauth_env.as_deref(),
-                command,
-            )?
+        Break(OpenCloudCommand::Product(product)) => {
+            super::products::run(&access(identity()?), product)?
         }
         Break(OpenCloudCommand::ImageUpload(upload)) => {
             if args.anonymous {
@@ -715,18 +769,19 @@ fn bound_studio_target(root: &Path) -> (Option<i64>, Option<i64>) {
     (id("gameId"), id("placeId"))
 }
 
-/// The experience of the place this project has open in Studio, asked for
-/// when neither the project nor its remembered place names one; no daemon
-/// starts for the question.
+/// The experience of the place a connected Studio has open for this project,
+/// asked for when neither the project nor its remembered place names one. The
+/// question starts no daemon and opens no Studio.
 fn open_universe(project: Option<&Path>) -> Option<i64> {
     let loaded = config::try_load_project(project, None).ok()??;
-    let answer = crate::daemon::try_scoped_daemon_control_request(
-        op::LUAU,
+    let status = crate::daemon::try_scoped_daemon_control_request(
+        op::STUDIO_STATUS,
         &loaded.root,
-        json!({ "code": "return game.GameId", "edit": true, "timeout": 5, "bridgeWaitSeconds": 0 }),
+        json!({ "bridgeWaitSeconds": 0 }),
     );
-    let universe = crate::studio::automation::returned_value(&answer.ok()??);
-    universe.as_i64().filter(|id| *id > 0)
+    let status = status.ok()??;
+    let mut studios = status["clients"].as_array()?.iter();
+    studios.find_map(|studio| studio["gameId"].as_i64().filter(|id| *id > 0))
 }
 
 fn request_command(
@@ -854,9 +909,9 @@ mod tests {
         let bound = discover_identity(Some(&project), None, None).unwrap();
         assert_eq!(bound.place_id, Some(20));
         fs::write(root.join(".renium/studio-target.json"), "{}").unwrap();
-        crate::daemon::TEST_DAEMON.set(Some(|operation, asked| {
-            assert_eq!((operation, &asked["edit"]), (op::LUAU, &json!(true)));
-            json!({ "results": [77] })
+        crate::daemon::TEST_DAEMON.set(Some(|operation, _| {
+            assert_eq!(operation, op::STUDIO_STATUS);
+            json!({ "clients": [{ "role": "edit", "gameId": 77 }] })
         }));
         assert_eq!(open_universe(Some(&project)), Some(77));
         crate::daemon::TEST_DAEMON.set(None);
