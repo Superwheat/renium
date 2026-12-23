@@ -513,9 +513,9 @@ static const Need needs[] = {
     {"QtitanDocking.dll", "?saveStateToDevice@DockPanelManager@Qtitan@@QEAA_NPEAVQIODevice@@@Z", &qt.saveDocks},
 };
 
-static void** importSlot(const char* module, const char* name)
+static void** importSlot(HMODULE importer, const char* module, const char* name)
 {
-    auto* image = reinterpret_cast<BYTE*>(GetModuleHandleW(nullptr));
+    auto* image = reinterpret_cast<BYTE*>(importer);
     const auto* header = reinterpret_cast<const IMAGE_NT_HEADERS*>(image + reinterpret_cast<const IMAGE_DOS_HEADER*>(image)->e_lfanew);
     const auto imports = header->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
     if (!imports)
@@ -531,6 +531,16 @@ static void** importSlot(const char* module, const char* name)
                 return slot;
     }
     return nullptr;
+}
+
+static bool replaceImport(void** slot, void* hook)
+{
+    DWORD access = 0;
+    if (!slot || !VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &access))
+        return false;
+    InterlockedExchangePointer(slot, hook);
+    VirtualProtect(slot, sizeof(*slot), access, &access);
+    return true;
 }
 
 static void readCommandLine()
@@ -561,7 +571,7 @@ static int load()
         const Need& need = needs[at];
         const HMODULE module = GetModuleHandleA(need.module);
         void* address = module ? reinterpret_cast<void*>(GetProcAddress(module, need.name)) : nullptr;
-        void** slot = need.hook ? importSlot(need.module, need.name) : &address;
+        void** slot = need.hook ? importSlot(GetModuleHandleW(nullptr), need.module, need.name) : &address;
         if (!address || !slot)
             return status = kFirstNeed + at;
         *static_cast<void**>(need.address) = *slot;
@@ -583,16 +593,8 @@ static void install()
     uiThread = GetCurrentThreadId();
     SetWindowsHookExW(WH_GETMESSAGE, watchInput, nullptr, uiThread);
     for (const Need& need : needs)
-    {
-        if (!need.hook)
-            continue;
-        void** slot = importSlot(need.module, need.name);
-        DWORD access = 0;
-        if (!VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &access))
+        if (need.hook && !replaceImport(importSlot(GetModuleHandleW(nullptr), need.module, need.name), need.hook))
             return;
-        InterlockedExchangePointer(slot, need.hook);
-        VirtualProtect(slot, sizeof(*slot), access, &access);
-    }
 }
 
 static bool savedBeforeStart(Part part)

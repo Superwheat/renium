@@ -326,7 +326,7 @@ int main()
     lateConnection();
     settingsFilesOnDisk();
     input();
-    void** slot = importSlot("KERNEL32.dll", "MoveFileExW");
+    void** slot = importSlot(GetModuleHandleW(nullptr), "KERNEL32.dll", "MoveFileExW");
     check(slot && *slot == reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "MoveFileExW")), "imports are found by name");
     install();
     check(load() >= kFirstNeed && !uiThread && *slot != reinterpret_cast<void*>(onMoveFile), "a program without Studio's functions stays untouched");
