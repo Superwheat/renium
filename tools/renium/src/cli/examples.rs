@@ -1,7 +1,7 @@
 pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     (
         "native-probe",
-        "Examples:\n  rbx native-probe --pid 1234\n  rbx native-probe --pid 1234 --require-native",
+        "Examples:\n  rbx native-probe --pid 1234\n  rbx native-probe --pid 1234 --require-native\n  rbx native-probe --studio PATH_TO_STUDIO_EXECUTABLE",
     ),
     (
         "native-patch",
@@ -259,7 +259,10 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
         "f",
         "Examples:\n  rbx f Workspace -n Door --limit 5\n  rbx f ReplicatedStorage --path Vehicles.Cars -c Model",
     ),
-    ("tr", "Examples:\n  rbx tr Workspace Door --depth 2"),
+    (
+        "tr",
+        "Examples:\n  rbx tr Workspace Door --depth 2\n  rbx tr Lobby.Shop StarterGui.Shop",
+    ),
     (
         "in",
         "Examples:\n  rbx in Workspace Lobby.Door\n  rbx in Workspace.Lobby.Door -F props",

@@ -700,7 +700,7 @@ mod tests {
                 &["sg", "--nope", "Door"],
                 "`rbx sg` has no --nope; it takes [QUERY], ",
             ),
-            (&["sg", "-rnw", "Door"], "`rbx sg` has no -rnw; "),
+            (&["sg", "-rnz", "Door"], "`rbx sg` has no -rnz; "),
             (
                 &["ss", "--nope=1", "Door"],
                 "`rbx ss` has no --nope; it takes KEYWORD, ",

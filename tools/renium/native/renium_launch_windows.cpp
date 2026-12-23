@@ -315,17 +315,18 @@ static bool matchesWorkArea(RECT rect, RECT work)
         && rect.bottom - rect.top == work.bottom - work.top;
 }
 
-static void restoreMaximized(HWND window)
+// ShowWindow cannot maximize a window without activating it.
+static void maximize(HWND window)
 {
     MONITORINFO info{sizeof(info)};
-    RECT rect{};
-    if (IsZoomed(window) || IsIconic(window) || !GetWindowRect(window, &rect)
+    WINDOWPLACEMENT placement{sizeof(placement)};
+    if ((GetWindowLongPtrW(window, GWL_STYLE) & WS_CHILD) || IsZoomed(window)
         || !GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &info))
         return;
+    // Windows keeps the size to restore from here on.
+    GetWindowPlacement(window, &placement);
+    // Include the invisible resize border.
     RECT work = info.rcWork;
-    if (!matchesWorkArea(rect, work) && !savedMaximized())
-        return;
-    // Include the invisible resize border without activating the window.
     const UINT dpi = GetDpiForWindow(window);
     const int padding = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
     InflateRect(&work, GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + padding,
@@ -335,24 +336,44 @@ static void restoreMaximized(HWND window)
         SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOOWNERZORDER);
 }
 
+static void restoreMaximized(HWND window)
+{
+    MONITORINFO info{sizeof(info)};
+    RECT rect{};
+    if (!IsIconic(window) && GetWindowRect(window, &rect)
+        && GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &info)
+        && (matchesWorkArea(rect, info.rcWork) || savedMaximized()))
+        maximize(window);
+}
+
+static const char* allowedBecause(HWND window, const CBTACTIVATESTRUCT* activation)
+{
+    if (!belongsToLaunch())
+        return "not launched by Renium";
+    if (userSysCommandDepth)
+        return "window command";
+    if (hasPendingUserActivation())
+        return "just activated";
+    if (!shouldStayInBackground())
+        return "in the foreground";
+    if (userActivation(activation))
+        return "user input";
+    if (hasPendingForegroundRestore(window))
+        return "follows a window that had the foreground";
+    if (!canBeExternallySelected(window))
+        return nullptr;
+    if (isUserShellSelection())
+        return "taskbar";
+    if (externalActivationRequest())
+        return "asked by another process";
+    if (activation && isFrameHandoff(window))
+        return "handoff";
+    return nullptr;
+}
+
 static bool shouldBlockBackgroundAction(HWND window, const CBTACTIVATESTRUCT* activation)
 {
-    if (!belongsToLaunch()
-        || userSysCommandDepth
-        || hasPendingUserActivation()
-        || !shouldStayInBackground()
-        || userActivation(activation)
-        || hasPendingForegroundRestore(window))
-    {
-        return false;
-    }
-    if (canBeExternallySelected(window)
-        && (isUserShellSelection() || externalActivationRequest()
-            || (activation && isFrameHandoff(window))))
-    {
-        return false;
-    }
-    return true;
+    return !allowedBecause(window, activation);
 }
 
 static void constrainBackgroundOrder(HWND& after, UINT& flags, bool forceBottom)
@@ -372,22 +393,29 @@ static void constrainBackgroundOrder(HWND& after, UINT& flags, bool forceBottom)
         after = HWND_BOTTOM;
 }
 
-static void traceActivation(const char* api, bool blocked)
+static void traceActivation(const char* api, HWND window, const char* allowed)
 {
     if (!tracePath[0])
         return;
     DWORD foregroundPid = 0;
     GetWindowThreadProcessId(GetForegroundWindow(), &foregroundPid);
-    char line[256];
+    char title[64]{};
+    GetWindowTextA(window, title, ARRAYSIZE(title));
+    for (char& letter : title)
+        if (letter == '\\' || letter == '"')
+            letter = '/';
+    char line[512];
     const int length = std::snprintf(
         line,
         sizeof(line),
-        "{\"pid\":%lu,\"ms\":%llu,\"api\":\"%s\",\"foregroundPid\":%lu,\"blocked\":%s}\n",
+        "{\"pid\":%lu,\"ms\":%llu,\"api\":\"%s\",\"foregroundPid\":%lu,\"window\":\"%s\",\"style\":\"%llx\",\"allowed\":\"%s\"}\n",
         GetCurrentProcessId(),
         GetTickCount64(),
         api,
         foregroundPid,
-        blocked ? "true" : "false");
+        title,
+        static_cast<unsigned long long>(GetWindowLongPtrW(window, GWL_STYLE)),
+        allowed ? allowed : "");
     HANDLE file = CreateFileW(
         tracePath,
         FILE_APPEND_DATA,
@@ -539,6 +567,118 @@ static bool pinModule()
         &module);
 }
 
+static bool mayTakeFocus(const char* api, HWND window)
+{
+    const bool allowed = !belongsToLaunch() || !shouldStayInBackground()
+        || hasPendingUserActivation() || hasPendingForegroundRestore(window);
+    traceActivation(api, window, allowed ? "selected" : nullptr);
+    return allowed;
+}
+
+static UINT backgroundCommand(UINT command)
+{
+    switch (command)
+    {
+    case SW_SHOWNORMAL:
+    case SW_RESTORE:
+        return SW_SHOWNOACTIVATE;
+    case SW_SHOW:
+    case SW_SHOWDEFAULT:
+    case SW_SHOWMAXIMIZED:
+        return SW_SHOWNA;
+    case SW_SHOWMINIMIZED:
+    case SW_MINIMIZE:
+        return SW_SHOWMINNOACTIVE;
+    default:
+        return command;
+    }
+}
+
+// The calls by which a module of Studio takes the user's focus.
+// WH_CBT can refuse an activation only after Windows has taken the focus from
+// the user's window, and lets Studio's next one pass as an Explorer handoff,
+// so a Studio in the background must never ask. A user's click activates its
+// window without these calls.
+template <int importer>
+struct OwnCalls
+{
+    static inline decltype(&ShowWindow) show;
+    static inline decltype(&SetWindowPlacement) place;
+    static inline decltype(&SetWindowPos) move;
+    static inline decltype(&SetForegroundWindow) raise;
+    static inline decltype(&SetFocus) focus;
+
+    static BOOL WINAPI onShow(HWND window, int command)
+    {
+        if (mayTakeFocus("ShowWindow", window))
+            return show(window, command);
+        const BOOL shown = show(window, backgroundCommand(command));
+        if (command == SW_SHOWMAXIMIZED)
+            maximize(window);
+        return shown;
+    }
+
+    static BOOL WINAPI onPlace(HWND window, const WINDOWPLACEMENT* placement)
+    {
+        if (!placement || mayTakeFocus("SetWindowPlacement", window))
+            return place(window, placement);
+        WINDOWPLACEMENT quiet = *placement;
+        quiet.showCmd = backgroundCommand(placement->showCmd);
+        const BOOL placed = place(window, &quiet);
+        if (placed && placement->showCmd == SW_SHOWMAXIMIZED)
+            maximize(window);
+        return placed;
+    }
+
+    static BOOL WINAPI onMove(HWND window, HWND after, int x, int y, int width, int height, UINT flags)
+    {
+        if (!(flags & SWP_NOACTIVATE) && !mayTakeFocus("SetWindowPos", window))
+            flags |= SWP_NOACTIVATE;
+        return move(window, after, x, y, width, height, flags);
+    }
+
+    static BOOL WINAPI onRaise(HWND window)
+    {
+        return mayTakeFocus("SetForegroundWindow", window) && raise(window);
+    }
+
+    static HWND WINAPI onFocus(HWND window)
+    {
+        return mayTakeFocus("SetFocus", window) ? focus(window) : nullptr;
+    }
+
+    template <class Call>
+    static void guard(HMODULE module, const char* name, Call& original, Call guarded)
+    {
+        void** slot = renium_layout::importSlot(module, name);
+        if (!slot)
+            return;
+        original = reinterpret_cast<Call>(*slot);
+        renium_layout::replaceImport(slot, reinterpret_cast<void*>(guarded));
+    }
+
+    static void guard(const wchar_t* name)
+    {
+        static bool guarded = false;
+        const HMODULE module = guarded ? nullptr : GetModuleHandleW(name);
+        if (!module)
+            return;
+        guarded = true;
+        guard(module, "ShowWindow", show, onShow);
+        guard(module, "SetWindowPlacement", place, onPlace);
+        guard(module, "SetWindowPos", move, onMove);
+        guard(module, "SetForegroundWindow", raise, onRaise);
+        guard(module, "SetFocus", focus, onFocus);
+    }
+};
+
+static void guardOwnCalls()
+{
+    OwnCalls<0>::guard(nullptr);
+    OwnCalls<1>::guard(L"qwindows.dll");
+    OwnCalls<2>::guard(L"QtitanBase.dll");
+}
+
 static LRESULT handleCbtEvent(int code, WPARAM wparam, LPARAM lparam)
 {
     if (!belongsToLaunch())
@@ -550,33 +690,30 @@ static LRESULT handleCbtEvent(int code, WPARAM wparam, LPARAM lparam)
         const auto* activation = reinterpret_cast<const CBTACTIVATESTRUCT*>(lparam);
         if (consumeForegroundRestore(target))
         {
-            traceActivation("HCBT_ACTIVATE", false);
+            traceActivation("HCBT_ACTIVATE", target, "restores the foreground");
             return 0;
         }
-        const bool blocked = shouldBlockBackgroundAction(target, activation);
-        if (!blocked && shouldStayInBackground())
+        const char* allowed = allowedBecause(target, activation);
+        if (allowed && shouldStayInBackground())
         {
             InterlockedExchange(&userSelectedStudio, 1);
             noteUserActivation();
         }
-        traceActivation("HCBT_ACTIVATE", blocked);
-        if (blocked)
-            return 1;
-        return 0;
+        traceActivation("HCBT_ACTIVATE", target, allowed);
+        return allowed ? 0 : 1;
     }
 
     if (code == HCBT_SETFOCUS)
     {
         HWND target = reinterpret_cast<HWND>(wparam);
-        const bool blocked = shouldBlockBackgroundAction(target, nullptr);
-        traceActivation("HCBT_SETFOCUS", blocked);
-        if (blocked)
-            return 1;
-        return 0;
+        const char* allowed = allowedBecause(target, nullptr);
+        traceActivation("HCBT_SETFOCUS", target, allowed);
+        return allowed ? 0 : 1;
     }
 
     if (code == HCBT_CREATEWND)
     {
+        guardOwnCalls();
         auto* creation = reinterpret_cast<CBT_CREATEWND*>(lparam);
         if (creation && creation->lpcs && !(creation->lpcs->style & WS_CHILD))
         {

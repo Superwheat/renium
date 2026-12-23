@@ -150,7 +150,7 @@ pub(crate) fn rbx_dom_instance_path_parts(
     dom: &RbxWeakDom,
     referent: RbxRef,
 ) -> (Vec<String>, Vec<usize>) {
-    rbx_dom_path_parts_with(dom, referent, |current, parent, name| {
+    rbx_dom_path_parts_with(dom, referent, 1, |current, parent, name| {
         dom.get_by_ref(parent).map_or(1, |parent| {
             parent
                 .children()
@@ -175,7 +175,9 @@ pub(crate) fn rbx_dom_instance_path_parts(
 /// for instances the caller never asks about.
 pub(crate) struct RbxDomPaths<'a> {
     dom: &'a RbxWeakDom,
-    ordinals: AHashMap<RbxRef, usize>,
+    /// The number of an instance among its siblings of one name, and whether
+    /// it has any.
+    ordinals: AHashMap<RbxRef, (usize, bool)>,
 }
 
 impl<'a> RbxDomPaths<'a> {
@@ -186,37 +188,61 @@ impl<'a> RbxDomPaths<'a> {
         }
     }
 
-    pub(crate) fn parts(&mut self, referent: RbxRef) -> (Vec<String>, Vec<usize>) {
+    fn number(&mut self, current: RbxRef, parent: RbxRef) -> (usize, bool) {
+        if let Some(number) = self.ordinals.get(&current) {
+            return *number;
+        }
         let dom = self.dom;
-        rbx_dom_path_parts_with(dom, referent, |current, parent, name| {
-            if let Some(ordinal) = self.ordinals.get(&current) {
-                return *ordinal;
-            }
-            let mut counts = AHashMap::<&str, usize>::new();
-            if let Some(parent) = dom.get_by_ref(parent) {
-                for child in parent.children() {
-                    #[cfg(test)]
-                    PATH_SIBLING_VISITS.set(PATH_SIBLING_VISITS.get() + 1);
-                    if let Some(instance) = dom.get_by_ref(*child) {
-                        let count = counts.entry(&instance.name).or_default();
-                        *count += 1;
-                        self.ordinals.insert(*child, *count);
-                    }
-                }
-            }
-            self.ordinals
-                .get(&current)
-                .copied()
-                .unwrap_or_else(|| counts.get(name).copied().unwrap_or_default() + 1)
+        let siblings = dom
+            .get_by_ref(parent)
+            .map_or(&[][..], |parent| parent.children());
+        let siblings = siblings.iter().filter_map(|child| {
+            #[cfg(test)]
+            PATH_SIBLING_VISITS.set(PATH_SIBLING_VISITS.get() + 1);
+            Some((*child, dom.get_by_ref(*child)?.name.as_str()))
+        });
+        let mut counts = AHashMap::<&str, usize>::new();
+        let numbered = siblings.map(|(child, name)| {
+            let count = counts.entry(name).or_default();
+            *count += 1;
+            (child, name, *count)
+        });
+        for (child, name, ordinal) in numbered.collect::<Vec<_>>() {
+            self.ordinals.insert(child, (ordinal, counts[name] > 1));
+        }
+        self.ordinals.get(&current).copied().unwrap_or((1, false))
+    }
+
+    pub(crate) fn parts(&mut self, referent: RbxRef) -> (Vec<String>, Vec<usize>) {
+        rbx_dom_path_parts_with(self.dom, referent, 1, |current, parent, _| {
+            self.number(current, parent).0
         })
+    }
+
+    /// The names of a path, each with its number where siblings share it, so
+    /// that the path leads to this instance alone.
+    pub(crate) fn names(&mut self, referent: RbxRef) -> Vec<(String, Option<usize>)> {
+        let (names, numbers) =
+            rbx_dom_path_parts_with(self.dom, referent, (1, false), |current, parent, _| {
+                self.number(current, parent)
+            });
+        let numbers = numbers.into_iter();
+        let numbers = numbers.map(|(ordinal, shared)| shared.then_some(ordinal));
+        names.into_iter().zip(numbers).collect()
     }
 }
 
-fn rbx_dom_path_parts_with(
+/// The names of a path, each with what `number` gives of the instance, or
+/// `of_service` for a service.
+fn rbx_dom_path_parts_with<T>(
     dom: &RbxWeakDom,
     referent: RbxRef,
-    mut sibling_ordinal: impl FnMut(RbxRef, RbxRef, &str) -> usize,
-) -> (Vec<String>, Vec<usize>) {
+    of_service: T,
+    mut number: impl FnMut(RbxRef, RbxRef, &str) -> T,
+) -> (Vec<String>, Vec<T>)
+where
+    T: Copy,
+{
     let mut segments = Vec::new();
     let mut ordinals = Vec::new();
     let mut current = referent;
@@ -232,9 +258,9 @@ fn rbx_dom_path_parts_with(
                 instance.name.clone()
             });
             let ordinal = if service_root {
-                1
+                of_service
             } else {
-                sibling_ordinal(current, parent, &instance.name)
+                number(current, parent, &instance.name)
             };
             ordinals.push(ordinal);
         }

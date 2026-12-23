@@ -125,10 +125,7 @@ fn export_model_writes_both_formats_and_views_read_them_back() {
         assert_lobby_model_view(&fx, file);
         let file = file.to_string_lossy();
         let door = place_query(&fx, &file, &["Lobby.Door Size.Y>5"], CaptureMode::Text);
-        assert_eq!(
-            door.ok()["matches"],
-            json!([{"className": "Part", "path": "Lobby.Door"}])
-        );
+        assert_eq!(door.stdout, "Lobby.Door Part\n");
         let same = run_at(&fx.root, CaptureMode::Text, &["cmp", &file, &out_text]);
         assert_eq!(same.ok()["ok"], json!(true));
     }
@@ -334,43 +331,9 @@ fn place_query(fx: &Fixture, file: &str, args: &[&str], mode: CaptureMode) -> Ou
 }
 
 fn assert_place_query_values(fx: &Fixture, file: &str) {
-    let query = |args: &[&str], mode: CaptureMode| place_query(fx, file, args, mode);
-    let door = query(
-        &[
-            "-n",
-            "Door",
-            "--props",
-            "Anchored,Material,Size,Color,CFrame,Transparency,Parent",
-        ],
-        CaptureMode::Text,
-    )
-    .ok();
+    let records = |args: &[&str]| place_query(fx, file, args, CaptureMode::Json).ok();
     assert_eq!(
-        door,
-        json!({
-            "matches": [{
-                "className": "Part",
-                "path": "Workspace.Lobby.Door",
-                "props": {
-                    "Anchored": true,
-                    "CFrame": {"_type": "CFrame", "components": DOOR_CFRAME},
-                    "Color": {"_type": "Color3", "b": 0.0, "g": 0.5019608, "r": 1.0},
-                    "Material": "Enum.Material.Wood",
-                    "Parent": "Workspace.Lobby",
-                    "Size": {"_type": "Vector3", "x": 4.0, "y": 8.0, "z": 1.0},
-                    "Transparency": 0.5,
-                },
-            }],
-            "ok": true,
-        })
-    );
-    let door_json = query(
-        &["-n", "Door", "--props", "Anchored,Color"],
-        CaptureMode::Json,
-    )
-    .ok();
-    assert_eq!(
-        door_json,
+        records(&["-n", "Door", "--props", "Anchored,Color"]),
         json!({
             "input": format!("<root>/{}", Path::new(file).file_name().unwrap().to_str().unwrap()),
             "matches": [{"className": "Part", "name": "Door", "path": ["Workspace", "Lobby", "Door"], "props": {"Anchored": true, "Color": {"_type": "Color3", "b": 0.0, "g": 0.501960813999176, "r": 1.0}}}],
@@ -379,110 +342,99 @@ fn assert_place_query_values(fx: &Fixture, file: &str) {
         })
     );
     assert_eq!(
-        query(&["-n", "Border"], CaptureMode::Text).ok()["matches"],
-        json!([{"className": "Part", "path": "Workspace.Lobby.Border[2]"}, {"className": "Part", "path": "Workspace.Lobby.Border"}])
-    );
-    assert_eq!(
-        query(&["-n", "Border"], CaptureMode::Json).ok()["matches"],
+        records(&["-n", "Border"])["matches"],
         json!([
-            {"className": "Part", "name": "Border", "ordinals": [1, 1, 2], "path": ["Workspace", "Lobby", "Border"]},
             {"className": "Part", "name": "Border", "path": ["Workspace", "Lobby", "Border"]},
+            {"className": "Part", "name": "Border", "ordinals": [1, 1, 2], "path": ["Workspace", "Lobby", "Border"]},
         ])
     );
-    let limited = query(&["-n", "Border", "--limit", "1"], CaptureMode::Text).ok();
+    let limited = records(&["-n", "Border", "--limit", "1"]);
     assert_eq!(limited["matches"].as_array().unwrap().len(), 1);
-    assert_eq!(limited["truncated"], json!(true));
     assert_eq!(
-        query(&["-n", "Border", "--limit", "1", "-a"], CaptureMode::Text).ok()["matches"]
-            .as_array()
-            .unwrap()
-            .len(),
-        2
+        (&limited["truncated"], &limited["matched"]),
+        (&json!(true), &json!(2))
     );
-    assert_eq!(
-        query(
-            &["-n", "Workspace", "--props", "Gravity,Name,ClassName"],
-            CaptureMode::Text
-        )
-        .ok()["matches"][0]["props"],
-        json!({"ClassName": "Workspace", "Gravity": 120.0, "Name": "Workspace"})
-    );
-    assert_eq!(
-        query(&["-n", "Target", "--props", "Value"], CaptureMode::Text).ok()["matches"][0]["props"],
-        json!({"Value": "Workspace.Lobby.Door"})
-    );
-    let derived = query(
-        &["-n", "Door", "--props", "Position,Bogus,CanCollide"],
-        CaptureMode::Text,
-    )
-    .ok();
+    let derived = &records(&["-n", "Door", "--props", "Position,Bogus,CanCollide"])["matches"][0];
     let position = json!({"_type": "Vector3", "x": 0.0, "y": 4.0, "z": 0.0});
     assert_eq!(
-        derived["matches"][0]["props"],
+        derived["props"],
         json!({"CanCollide": true, "Position": position})
     );
-    assert_eq!(derived["matches"][0]["unknown"], json!(["Bogus"]));
-    assert_eq!(derived["matches"][0]["defaulted"], json!(["CanCollide"]));
+    assert_eq!(derived["unknown"], json!(["Bogus"]));
+    assert_eq!(derived["defaulted"], json!(["CanCollide"]));
+    assert_eq!(
+        records(&["-n", "Café ☕", "--props", "all"])["matches"][0]["props"],
+        json!({})
+    );
 }
 
-fn assert_place_query_filters(fx: &Fixture, file: &str) {
-    let query = |args: &[&str], mode: CaptureMode| place_query(fx, file, args, mode);
-    assert_eq!(
-        query(
-            &["ClassName=Script", "--props", "Source"],
-            CaptureMode::Text
-        )
-        .ok()["matches"],
-        json!([{"className": "Script", "path": "Workspace.Spawner", "props": {"Source": SPAWNER_SOURCE}}])
-    );
-    assert_eq!(
-        query(&["--source", "spawn"], CaptureMode::Text).ok()["matches"],
-        json!([{"className": "Script", "path": "Workspace.Spawner"}])
-    );
-    assert_eq!(
-        query(
-            &["-c", "LocalScript", "--props", "Source"],
-            CaptureMode::Text
-        )
-        .ok()["matches"][0]["props"]["Source"],
-        json!(HELPER_SOURCE)
-    );
-    assert_eq!(
-        query(&["--source", "nope"], CaptureMode::Text).ok(),
-        json!({"matches": [], "ok": true})
-    );
-    assert_eq!(
-        query(&["Nope"], CaptureMode::Text).ok(),
-        json!({"hint": "Script source is searched with -s TEXT", "matches": [], "ok": true})
-    );
-    assert_eq!(
-        query(&["is:Folder"], CaptureMode::Text).ok()["matches"],
-        json!([{"className": "Folder", "path": "ReplicatedStorage.Shared"}, {"className": "Folder", "path": "Workspace.Café ☕"}, {"className": "Folder", "path": "Workspace.Lobby"}])
-    );
-    assert_eq!(
-        query(&["-n", "Café ☕", "--props", "all"], CaptureMode::Text).ok()["matches"],
-        json!([{"className": "Folder", "path": "Workspace.Café ☕", "props": {}}])
-    );
-    for door in [
-        &["Workspace.Lobby.Door"][..],
-        &["is:Part Size.Y>5"],
-        &["Color=#ff8000 Material=Wood"],
-        &["-c", "BasePart", "@Owner"],
+fn assert_place_query_text(fx: &Fixture, file: &str) {
+    let spawner = format!("Workspace.Spawner Script Source={SPAWNER_SOURCE:?}");
+    let helper = format!("Workspace.Lobby.Helper LocalScript Source={HELPER_SOURCE:?}");
+    let borders = "Workspace.Lobby:\n Border[1] Part\n Border[2] Part";
+    let door = "Workspace.Lobby.Door Part";
+    for (args, lines) in [
+        (
+            &[
+                "-n",
+                "Door",
+                "--props",
+                "Anchored,Material,Size,CFrame,Parent",
+            ][..],
+            "Workspace.Lobby.Door Part Anchored=true CFrame=0,4,0;0,0,0 Material=Wood Parent=Workspace.Lobby Size=4,8,1",
+        ),
+        (
+            &["-n", "Door", "--props", "Bogus,CanCollide"],
+            "Workspace.Lobby.Door Part CanCollide=true (class default)\nBogus: no property of a class shown",
+        ),
+        (
+            &["-n", "Workspace", "--props", "Gravity,Name"],
+            "Workspace Workspace Gravity=120 Name=Workspace",
+        ),
+        (
+            &["-n", "Target", "--props", "Value"],
+            "Workspace.Target ObjectValue Value=Workspace.Lobby.Door",
+        ),
+        (&["-n", "Border"], borders),
+        (&["-n", "Border", "--limit", "1", "-a"], borders),
+        (
+            &["-n", "Border", "--limit", "1"],
+            "Workspace.Lobby.Border[1] Part\n1 of 2 shown; --all or --limit N shows more",
+        ),
+        (&["Lobby.Border[2]"], "Workspace.Lobby.Border[2] Part"),
+        (&["ClassName=Script", "--props", "Source"], &spawner),
+        (&["-c", "LocalScript", "--props", "Source"], &helper),
+        (&["--source", "spawn"], "Workspace.Spawner Script"),
+        (&["--source", "nope"], "no matches"),
+        (
+            &["Nope"],
+            "no matches; script source is searched with -s TEXT",
+        ),
+        (&["Doorr"], "no matches; nearest names: Door"),
+        (&["Workspace.Lobby.Door"], door),
+        (&["workspace.café ☕"], "Workspace.Café ☕ Folder"),
+        (&["lobby/door"], door),
+        (&["is:Part Size.Y>5"], door),
+        (&["Color=#ff8000 Material=Wood"], door),
+        (&["-c", "BasePart", "@Owner"], door),
+        (&["@Owner=Ada"], door),
+        (&["Workspace.Lobby", "-n", "Door"], door),
+        (&["lobby", "-n", "Door"], door),
+        (
+            &["is:Folder"],
+            "Workspace:\n Lobby Folder\n Café ☕ Folder\nReplicatedStorage.Shared Folder",
+        ),
     ] {
-        assert_eq!(
-            query(door, CaptureMode::Text).ok()["matches"],
-            json!([{"className": "Part", "path": "Workspace.Lobby.Door"}]),
-            "{door:?}"
-        );
+        let run = place_query(fx, file, args, CaptureMode::Text);
+        assert_eq!(run.error, None, "{args:?}");
+        assert_eq!(run.stdout.trim_end(), lines, "{args:?}");
     }
+    let err = |args: &[&str]| place_query(fx, file, args, CaptureMode::Text).err();
+    assert_eq!(err(&[]), "Provide a query, --name, --class, or --source");
+    assert!(err(&["-n", "Door", "--props", ","]).contains("--props needs property names or all"));
     assert_eq!(
-        query(&[], CaptureMode::Text).err(),
-        "Provide a query, --name, --class, or --source"
-    );
-    assert!(
-        query(&["-n", "Door", "--props", ","], CaptureMode::Text)
-            .err()
-            .contains("--props needs property names or all")
+        err(&["Workspace.Loby", "-n", "Door"]),
+        "Nothing is at Workspace.Loby; nearest names: Lobby"
     );
 }
 
@@ -607,7 +559,7 @@ fn export_place_builds_the_project_and_queries_read_the_saved_values() {
 
     for file in [&place_text, &xml_text] {
         assert_place_query_values(&fx, file);
-        assert_place_query_filters(&fx, file);
+        assert_place_query_text(&fx, file);
     }
     assert!(
         run_at(
