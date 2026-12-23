@@ -55,7 +55,16 @@ pub(crate) struct ViewArgs {
     #[arg(help = "The .renium, .rbxm, .rbxmx, .rbxl or .rbxlx file to inspect")]
     pub(crate) file: PathBuf,
     #[arg(
-        help = "Emit a nested JSON tree (name/class/id/properties/attributes/source) instead of the human-readable text rendering",
+        help = "Print only the instance at this path and what is inside it, such as Workspace.Map"
+    )]
+    pub(crate) path: Option<String>,
+    #[arg(
+        help = "Print every instance; without it a file of more than 200 gives an outline with counts",
+        long
+    )]
+    pub(crate) all: bool,
+    #[arg(
+        help = "Emit a nested JSON tree (name/class/id/properties/attributes/source) of the file or of the path instead of the human-readable text rendering",
         long
     )]
     pub(crate) json: bool,

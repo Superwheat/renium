@@ -228,7 +228,7 @@ pub(crate) struct PlaceAddArgs {
     game_id: Option<i64>,
     #[arg(long)]
     alias: Option<String>,
-    #[arg(long)]
+    #[arg(id = "place_root", long = "root")]
     root: Option<PathBuf>,
 }
 
@@ -1481,9 +1481,7 @@ pub(crate) fn image_upload(args: ImageUploadArgs, project: Option<&Path>) -> Res
     }
     let named_creator = args.user.is_some() || args.group.is_some() || args.batch.enabled();
     if named_creator && keyed {
-        let project = daemon_project_root(project);
-        let root = config::try_load_project(project, None)?
-            .map_or_else(std::env::current_dir, |loaded| Ok(loaded.root))?;
+        let root = config::project_or_current_folder(daemon_project_root(project))?;
         let result =
             cloud::assets::upload(&root, &parameters, None).map_err(cloud::command::cloud_error)?;
         return app::output::print_json_output(&result, false);

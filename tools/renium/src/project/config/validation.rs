@@ -12,7 +12,7 @@ use super::{
     AdapterDirection, LoadedProject, MountOwnership, PROJECT_SCHEMA_VERSION, ProjectNode,
     ProjectTarget, absolute_path, compile_glob, instance_target_overlaps,
     project_adapter_output_path, project_script_naming, project_tree_nodes,
-    projection_path_contains, projection_path_key, validate_direct_owner_source,
+    projection_path_contains, projection_path_key, target_is_within, validate_direct_owner_source,
     validate_filesystem_target, validate_instance_target, validate_relative_portable_path,
 };
 
@@ -27,6 +27,14 @@ fn invalid_portable_filename_character(character: char) -> bool {
 }
 
 pub(crate) fn validate_project(loaded: &LoadedProject) -> Result<()> {
+    let source_root = loaded.root.join(&loaded.project.source_root);
+    if source_root.exists() && !source_root.is_dir() {
+        bail!("sourceRoot must be a directory: {}", source_root.display());
+    }
+    validate_project_contents(loaded)
+}
+
+fn validate_project_contents(loaded: &LoadedProject) -> Result<()> {
     validate_project_header(loaded)?;
     let mount_targets = validate_mount_targets(loaded)?;
     let writable_tree_targets = validate_tree_targets(loaded)?;
@@ -48,10 +56,6 @@ fn validate_project_header(loaded: &LoadedProject) -> Result<()> {
         );
     }
     validate_relative_portable_path(&loaded.project.source_root, "sourceRoot")?;
-    let source_root = loaded.root.join(&loaded.project.source_root);
-    if source_root.exists() && !source_root.is_dir() {
-        bail!("sourceRoot must be a directory: {}", source_root.display());
-    }
     if let Some(target) = loaded.project.build_target.as_ref() {
         validate_instance_target(target, "buildTarget")?;
     }
@@ -188,18 +192,6 @@ fn validate_tree_targets(loaded: &LoadedProject) -> Result<Vec<ProjectTarget>> {
     for (index, target) in writable_tree_targets.iter().enumerate() {
         validate_filesystem_target(target, &format!("tree writable target {index}"))?;
     }
-    for left in 0..writable_tree_targets.len() {
-        for right in left + 1..writable_tree_targets.len() {
-            if instance_target_overlaps(&writable_tree_targets[left], &writable_tree_targets[right])
-            {
-                bail!(
-                    "Writable tree targets '{}' and '{}' overlap",
-                    writable_tree_targets[left],
-                    writable_tree_targets[right]
-                );
-            }
-        }
-    }
     Ok(writable_tree_targets)
 }
 
@@ -209,7 +201,7 @@ fn validate_owner_target_overlaps(
 ) -> Result<()> {
     for tree_target in writable_tree_targets {
         for (mount_target, mount_source, _) in mount_targets {
-            if instance_target_overlaps(tree_target, mount_target) {
+            if target_is_within(tree_target, mount_target) {
                 bail!(
                     "Writable tree target '{}' overlaps mount {} at '{}'",
                     tree_target,
@@ -247,7 +239,7 @@ fn validate_adapters(
         }
         if writable_tree_targets
             .iter()
-            .any(|target| instance_target_overlaps(target, &adapter.target))
+            .any(|target| target_is_within(target, &adapter.target))
             || mount_targets
                 .iter()
                 .any(|(target, _, _)| instance_target_overlaps(target, &adapter.target))
@@ -520,7 +512,7 @@ pub(super) fn validate_nested_project(loaded: &LoadedProject) -> Result<()> {
         project: loaded.project.clone(),
     };
     top_level.project.root = ProjectNode::default();
-    validate_project(&top_level)
+    validate_project_contents(&top_level)
 }
 
 fn validate_project_node_reserved_keys(node: &ProjectNode, path: &str) -> Result<()> {

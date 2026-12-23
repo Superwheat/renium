@@ -10304,7 +10304,7 @@ mod named_script_tests {
 
     #[test]
     fn a_script_pushed_by_name_is_syntax_checked_before_studio_is_asked() {
-        let root = crate::tests::support::temp_dir("push-name-syntax");
+        let root = crate::tests::support::project_dir("push-name-syntax");
         let script = root.join("src").join("Server").join("Honk.server.luau");
         fs::create_dir_all(script.parent().unwrap()).unwrap();
         fs::write(

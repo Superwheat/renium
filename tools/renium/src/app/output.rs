@@ -502,6 +502,19 @@ pub(crate) fn emit_global_output(value: &Value, text: &str) -> Result<()> {
     }
 }
 
+/// `emit_global_output` with a warning, where there is one.
+pub(crate) fn emit_with_warning(
+    mut value: Value,
+    mut text: String,
+    warning: Option<String>,
+) -> Result<()> {
+    if let Some(warning) = warning {
+        text = format!("{text}\n{warning}");
+        value["warning"] = Value::String(warning);
+    }
+    emit_global_output(&value, &text)
+}
+
 pub(crate) fn ensure_plugin_api_ok(result: &Value) -> Result<()> {
     if result.get("ok").and_then(Value::as_bool) == Some(false) {
         let message = result

@@ -27,7 +27,7 @@ fn typed(args: &[String]) -> Vec<OsString> {
 
 fn parse(args: &[String]) -> Result<(super::Cli, clap::ArgMatches)> {
     let (arguments, _) = crate::rewrite_leading_root_args(typed(args))?;
-    crate::read_arguments(arguments)
+    crate::read_arguments(&mut super::commands(), arguments)
 }
 
 /// A step under the names the queue knows it by: `play stop` is `play --stop`.

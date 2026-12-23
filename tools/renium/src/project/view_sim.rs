@@ -16,8 +16,8 @@ use serde_json::json;
 use super::place_diff;
 use super::place_file::{PlaceScripts, place_dom};
 use super::version_control::{
-    place_text, settings_doc_to_json_tree, settings_doc_to_text, store_json_by_rows, store_text_of,
-    text_by_rows,
+    ViewPart, place_text, settings_doc_to_json_tree, settings_doc_to_text, store_json_by_rows,
+    store_text_of, text_by_rows,
 };
 use crate::app::output::JsonParts;
 use crate::cli::ComparePlaceArgs;
@@ -123,9 +123,13 @@ fn store_views(rng: &mut SimRng, root: &Path, log: &mut Vec<String>) -> Result<(
     let reader = reader.ok_or("the store was read whole")?;
     let held = document.clone();
     let mut text = String::new();
-    told(text_by_rows(&mut document, &reader, at_once, |piece| {
-        text.push_str(&piece)
-    }))?;
+    told(text_by_rows(
+        &mut document,
+        &reader,
+        ViewPart::WHOLE,
+        at_once,
+        |piece| text.push_str(&piece),
+    ))?;
     if text != settings_doc_to_text(&whole) {
         return Err("the text by rows is not the text of the whole store".into());
     }
@@ -225,6 +229,7 @@ fn place_views(rng: &mut SimRng, root: &Path, log: &mut Vec<String>) -> Result<(
     told(text_by_rows(
         &mut rows.structure(),
         &rows,
+        ViewPart::WHOLE,
         at_once,
         |piece| text.push_str(&piece),
     ))?;
@@ -241,7 +246,9 @@ fn place_views(rng: &mut SimRng, root: &Path, log: &mut Vec<String>) -> Result<(
             .join("\n")
     };
     let mut sparse = String::new();
-    told(place_text(&file, at_once, |piece| sparse.push_str(&piece)))?;
+    told(place_text(&file, ViewPart::WHOLE, at_once, |piece| {
+        sparse.push_str(&piece)
+    }))?;
     let read = told(place_diff::document(
         &told(place_dom(&file))?,
         "place",

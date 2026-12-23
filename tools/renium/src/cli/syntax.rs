@@ -68,7 +68,7 @@ fn named_scripts(files: Vec<PathBuf>, project: Option<&Path>) -> Result<Vec<Path
         .collect()
 }
 
-fn is_luau_source(path: &Path) -> bool {
+pub(crate) fn is_luau_source(path: &Path) -> bool {
     path.extension()
         .and_then(OsStr::to_str)
         .is_some_and(|extension| {

@@ -2028,7 +2028,7 @@ fn a_model_imported_into_its_own_store_keeps_no_unique_id_of_it() {
     let mut own = SettingsBytecode::read_file(&settings_path).unwrap();
     crate::rbx::model::import_rbx_model_into_document(
         &mut own,
-        &settings_path,
+        Some(&settings_path),
         "Workspace",
         &model,
         Some(0),
@@ -2043,7 +2043,7 @@ fn a_model_imported_into_its_own_store_keeps_no_unique_id_of_it() {
     )]);
     crate::rbx::model::import_rbx_model_into_document(
         &mut other,
-        &settings_path,
+        Some(&settings_path),
         "Workspace",
         &model,
         Some(0),
@@ -2169,7 +2169,7 @@ fn write_mesh_export_fixture(
     model_scale: Option<f64>,
     mesh_properties: Map<String, Value>,
 ) -> (PathBuf, PathBuf) {
-    let project_root = temp_dir(tag);
+    let project_root = support::project_dir(tag);
     let service_dir = project_root.join("src").join("Workspace");
     fs::create_dir_all(&service_dir).unwrap();
     let settings_path = service_settings_path(&service_dir);

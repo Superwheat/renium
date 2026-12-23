@@ -12,7 +12,7 @@ use crate::app;
 use crate::automation::{Failure, op};
 use crate::project::config;
 use crate::project::experience::{
-    AmbiguousExperiencePlace, resolve_experience_game_id, resolve_experience_place,
+    no_place_chosen, resolve_experience_game_id, resolve_experience_place,
 };
 use crate::system::files::absolutize_for_daemon as absolute_path;
 
@@ -603,8 +603,7 @@ pub(crate) fn run(args: OpenCloudArgs, project: Option<&Path>) -> Result<()> {
             if upload.user.is_some() == upload.group.is_some() {
                 bail!("Image upload requires exactly one of --user ID or --group ID");
             }
-            let root = config::try_load_project(project, None)?
-                .map_or_else(std::env::current_dir, |loaded| Ok(loaded.root))?;
+            let root = config::project_or_current_folder(project)?;
             super::assets::upload(
                 &root,
                 &json!({
@@ -677,23 +676,17 @@ pub(crate) fn discover_identity(
     if identity.game_id.is_some() && identity.place_id.is_some() {
         return Ok(identity);
     }
-    let Some(loaded) = config::try_load_project(project, None)? else {
-        return Ok(identity);
-    };
+    let root = config::project_or_current_folder(project)?;
     if identity.game_id.is_none() {
-        identity.game_id = resolve_experience_game_id(&loaded.root)?;
+        identity.game_id = resolve_experience_game_id(&root)?;
     }
     if identity.place_id.is_none() {
         let selector = app::context::place_selector();
-        match resolve_experience_place(&loaded.root, selector.as_deref()) {
-            Ok(Some(place)) => identity.place_id = place.place_id,
-            Ok(None) => {}
-            Err(error) if error.downcast_ref::<AmbiguousExperiencePlace>().is_some() => {}
-            Err(error) => return Err(error),
-        }
+        identity.place_id = no_place_chosen(resolve_experience_place(&root, selector.as_deref()))?
+            .and_then(|place| place.place_id);
     }
     if identity.game_id.is_none() || identity.place_id.is_none() {
-        let bound = bound_studio_target(&loaded.root);
+        let bound = bound_studio_target(&root);
         identity.game_id = identity.game_id.or(bound.0);
         identity.place_id = identity.place_id.or(bound.1);
     }

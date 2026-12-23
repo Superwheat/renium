@@ -1028,7 +1028,7 @@ fn source_settings_document(
     excluded_sources: &[PathBuf],
     include_source: bool,
 ) -> Result<SettingsBytecode> {
-    let root_class = if DEFAULT_SYNC_SERVICES.contains(&service) {
+    let root_class = if DEFAULT_SYNC_SERVICES.contains(&service) || is_service_class(service) {
         service
     } else {
         "Folder"
@@ -1810,6 +1810,7 @@ pub(crate) fn prepare_rbx_place<'a>(
 ) -> Result<impl FnOnce(PlaceImportProperties) -> Result<RbxPlaceBuild> + Send + use<'a>> {
     let database = rbx_reflection_database::get().context("Failed to load Roblox reflection DB")?;
     let phase_started = Instant::now();
+    let requested = services.join(", ");
     let link_enforcement = if merge_source_files {
         crate::editor::paths::packed_link_enforcement(src_root)?
     } else {
@@ -1924,7 +1925,7 @@ pub(crate) fn prepare_rbx_place<'a>(
 
     if export_inputs.is_empty() {
         bail!(
-            "No service settings files were found under {}",
+            "{} has no folder or saved instances for {requested}",
             src_root.display()
         );
     }
@@ -2921,7 +2922,15 @@ pub(crate) fn bytecode_export_place(mut args: BytecodeExportPlaceArgs) -> Result
         Some(raw) => RbxPlaceFormat::parse(raw)?,
         None => RbxPlaceFormat::from_path(&args.output)?,
     };
+    let unbuilt = loaded
+        .as_ref()
+        .map(config::unbuilt_sources_note)
+        .transpose()?
+        .flatten();
     let services = if args.services.concat().trim().is_empty() {
+        if crate::project::storage::service_directories(active_root)?.is_empty() {
+            bail!(config::nothing_to_build(&src_root, unbuilt));
+        }
         explorer_daemon_services(active_root, &[])?
     } else {
         crate::snapshot::import::parse_services(&args.services)?
@@ -2960,11 +2969,13 @@ pub(crate) fn bytecode_export_place(mut args: BytecodeExportPlaceArgs) -> Result
         RbxWeakDom::new(RbxInstanceBuilder::new("DataModel")),
     );
     let mut base_source = args.base.is_some().then(|| "argument".to_string());
-    let mut warning = None;
+    let mut warning = unbuilt;
     let mut base = args.base.clone();
     if let Some(recorded) = recorded? {
         match recorded.warning {
-            Some(reason) => warning = Some(reason),
+            Some(reason) => {
+                warning = Some(warning.map_or(reason.clone(), |note| format!("{reason}\n{note}")));
+            }
             None => {
                 base = Some(recorded.path);
                 base_source = Some("import".to_string());
@@ -3106,7 +3117,7 @@ pub(crate) fn bytecode_import_model(args: BytecodeImportModelArgs) -> Result<()>
     )?;
     let mut outcome = import_rbx_model_into_document(
         &mut document,
-        &settings_file,
+        Some(&settings_file),
         &service,
         &args.model,
         target_parent_index,
@@ -3163,7 +3174,7 @@ pub(crate) fn bytecode_import_model(args: BytecodeImportModelArgs) -> Result<()>
 
 pub(crate) fn import_rbx_model_into_document(
     document: &mut SettingsBytecode,
-    settings_file: &Path,
+    settings_file: Option<&Path>,
     service: &str,
     model: &Path,
     target_parent_index: Option<usize>,
@@ -3180,9 +3191,11 @@ pub(crate) fn import_rbx_model_into_document(
     import_rbx_dom_into_document(document, settings_file, service, &dom, target_parent_index)
 }
 
+/// Adds the instances of a model to a document. The sources of its scripts
+/// get the files they have beside `settings_file`, where one is given.
 pub(crate) fn import_rbx_dom_into_document(
     document: &mut SettingsBytecode,
-    settings_file: &Path,
+    settings_file: Option<&Path>,
     service: &str,
     dom: &RbxWeakDom,
     target_parent_index: Option<usize>,
@@ -3321,12 +3334,21 @@ pub(crate) fn import_rbx_dom_into_document(
         }
     }
 
-    let service_dir = crate::project::storage::source_directory(settings_file);
-    let source_paths = build_editor_source_paths_by_index(document, service, &service_dir);
+    let source_paths = settings_file.map(|settings_file| {
+        let service_dir = crate::project::storage::source_directory(settings_file);
+        build_editor_source_paths_by_index(document, service, &service_dir)
+    });
     let mut source_writes = Vec::new();
     let mut source_files = BTreeMap::new();
     let mut source_by_settings_id = BTreeMap::new();
     for (index, source) in &source_by_index {
+        source_by_settings_id.insert(
+            document.instances[*index].settings_id.clone(),
+            source.as_bytes().to_vec(),
+        );
+        let Some(source_paths) = &source_paths else {
+            continue;
+        };
         let path = source_paths
             .get(*index)
             .and_then(|path| path.as_ref())
@@ -3337,10 +3359,6 @@ pub(crate) fn import_rbx_dom_into_document(
                 )
             })?;
         source_files.insert(path.clone(), source.as_bytes().to_vec());
-        source_by_settings_id.insert(
-            document.instances[*index].settings_id.clone(),
-            source.as_bytes().to_vec(),
-        );
         source_writes.push(json!({
             "settingsId": document.instances[*index].settings_id.clone(),
             "path": path,
@@ -3362,7 +3380,7 @@ pub(crate) fn read_settings_model_document(path: &Path) -> Result<SettingsByteco
         instances: Vec::new(),
     };
     let mut sources =
-        import_rbx_model_into_document(&mut document, path, "", path, None)?.source_by_settings_id;
+        import_rbx_model_into_document(&mut document, None, "", path, None)?.source_by_settings_id;
     for instance in &mut document.instances {
         let Some(source) = sources.remove(&instance.settings_id) else {
             continue;

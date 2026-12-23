@@ -255,6 +255,27 @@ pub(crate) fn vc_init(args: VcInitArgs) -> Result<()> {
     )
 }
 
+/// Which part of a file `rbx v` prints: the instance at a path with what is
+/// inside it or the whole file, as an outline where that is long and `all`
+/// does not ask for every instance.
+#[derive(Clone, Copy)]
+pub(crate) struct ViewPart<'a> {
+    pub(crate) path: Option<&'a str>,
+    pub(crate) all: bool,
+}
+
+impl ViewPart<'_> {
+    pub(crate) const WHOLE: Self = Self {
+        path: None,
+        all: true,
+    };
+}
+
+/// The instances printed without being asked for with `--all`, and the
+/// children an outline names.
+const VIEW_UNASKED: usize = 200;
+const OUTLINE_CHILDREN: usize = 60;
+
 /// What `settings_doc_to_text` gives of a document before the lines of its
 /// instances, and the instances in the order of their lines, each with its
 /// path. None of it reads a value, so a store read by its rows has it whole.
@@ -327,6 +348,103 @@ impl TextLayout {
         }
     }
 
+    /// Keeps the rows of `part`, or gives their outline where it is too long
+    /// to print unasked.
+    fn narrow(&mut self, document: &SettingsBytecode, part: ViewPart) -> Result<Option<String>> {
+        if let Some(path) = part.path {
+            let total = self.rows.len();
+            let wanted = path.replace('/', ".");
+            let mut inside: Option<String> = None;
+            self.rows.retain(|(_, path)| {
+                if inside
+                    .as_ref()
+                    .is_some_and(|parent| path.starts_with(parent))
+                {
+                    return true;
+                }
+                let found = path.replace('/', ".") == wanted;
+                inside = found.then(|| format!("{path}/"));
+                found
+            });
+            if self.rows.is_empty() {
+                bail!(
+                    "The file holds no {path}; run `rbx v` with the file alone to see what it holds"
+                );
+            }
+            self.head = format!("# {} of {total} instances\n", self.rows.len());
+        }
+        Ok((!part.all && self.rows.len() > VIEW_UNASKED).then(|| self.outline(document)))
+    }
+
+    /// The rows whose parent is not one of them.
+    fn tops(&self, document: &SettingsBytecode) -> Vec<usize> {
+        let held = self
+            .rows
+            .iter()
+            .map(|(index, _)| *index)
+            .collect::<HashSet<_>>();
+        self.rows
+            .iter()
+            .map(|(index, _)| *index)
+            .filter(|index| {
+                document.instances[*index]
+                    .parent_index
+                    .is_none_or(|parent| !held.contains(&parent))
+            })
+            .collect()
+    }
+
+    /// The top instances and, of a single one, its children, each with the
+    /// count of what is inside it.
+    fn outline(&self, document: &SettingsBytecode) -> String {
+        let mut inside = HashMap::<usize, usize>::new();
+        for (index, _) in self.rows.iter().rev() {
+            let count = inside.get(index).copied().unwrap_or(0) + 1;
+            if let Some(parent) = document.instances[*index].parent_index {
+                *inside.entry(parent).or_default() += count;
+            }
+        }
+        let tops = self.tops(document);
+        let children = match tops.as_slice() {
+            [top] => self
+                .rows
+                .iter()
+                .map(|(index, _)| *index)
+                .filter(|index| document.instances[*index].parent_index == Some(*top))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let shown = tops
+            .iter()
+            .take(OUTLINE_CHILDREN)
+            .chain(children.iter().take(OUTLINE_CHILDREN))
+            .copied()
+            .collect::<HashSet<_>>();
+        let mut out = self.head.clone();
+        let mut example = None;
+        for (index, path) in self.rows.iter().filter(|(index, _)| shown.contains(index)) {
+            let count = inside.get(index).copied().unwrap_or(0);
+            if count > 0 {
+                example = Some(path);
+            }
+            let _ = writeln!(
+                out,
+                "= {path} [{}] {count} inside",
+                visible(&document.instances[*index].class_name),
+            );
+        }
+        let left_out = tops.len() + children.len() - shown.len();
+        if left_out > 0 {
+            let _ = writeln!(out, "and {left_out} more beside them");
+        }
+        let _ = writeln!(
+            out,
+            "# Outline. Add a path{} to print one part, or --all for every instance",
+            example.map_or(String::new(), |path| format!(" such as `{path}`")),
+        );
+        out
+    }
+
     /// The lines of `rows`, some of the layout's, which hold their values in
     /// `document`.
     fn render(&self, document: &SettingsBytecode, rows: &[(usize, String)]) -> String {
@@ -388,17 +506,21 @@ impl TextLayout {
             vec![self.render(document, rows)]
         }
     }
+
+    fn whole(self, document: &SettingsBytecode) -> String {
+        let pieces = self.pieces(document, &self.rows);
+        let mut out = self.head;
+        out.reserve(pieces.iter().map(String::len).sum());
+        for piece in pieces {
+            out.push_str(&piece);
+        }
+        out
+    }
 }
 
+#[cfg(test)]
 pub(crate) fn settings_doc_to_text(document: &SettingsBytecode) -> String {
-    let layout = TextLayout::of(document);
-    let pieces = layout.pieces(document, &layout.rows);
-    let mut out = layout.head;
-    out.reserve(pieces.iter().map(String::len).sum());
-    for piece in pieces {
-        out.push_str(&piece);
-    }
-    out
+    TextLayout::of(document).whole(document)
 }
 
 /// The rows a view or a comparison reads at a time: those of one block of a
@@ -442,17 +564,22 @@ impl RowTurns for super::place_diff::DomRows<'_> {
     }
 }
 
-/// Gives `out`, piece after piece, `settings_doc_to_text` of the document
+/// Gives `out`, piece after piece, the text of `part` of the document
 /// `values` reads, whose instances `document` holds without their values:
 /// `at_once` rows at a time in the order of their lines, so that neither the
 /// document nor its text is ever whole in memory.
 pub(super) fn text_by_rows(
     document: &mut SettingsBytecode,
     values: &impl RowTurns,
+    part: ViewPart,
     at_once: usize,
     mut out: impl FnMut(String),
 ) -> Result<()> {
     let mut layout = TextLayout::of(document);
+    if let Some(outline) = layout.narrow(document, part)? {
+        out(outline);
+        return Ok(());
+    }
     out(std::mem::take(&mut layout.head));
     let order = (layout.rows.iter().map(|(index, _)| *index)).collect::<Vec<_>>();
     let mut given = 0;
@@ -464,28 +591,34 @@ pub(super) fn text_by_rows(
     })
 }
 
-/// Gives `out` `settings_doc_to_text` of a store: of the document whole, or
-/// of the one its reader gives the values of some rows at a time.
+/// Gives `out` the text of `part` of a store: of the document whole, or of
+/// the one its reader gives the values of some rows at a time.
 fn store_text(
     (mut document, reader): (SettingsBytecode, Option<RowReader>),
+    part: ViewPart,
     mut out: impl FnMut(String),
 ) -> Result<()> {
     let Some(reader) = reader else {
-        out(settings_doc_to_text(&document));
+        let mut layout = TextLayout::of(&document);
+        out(match layout.narrow(&document, part)? {
+            Some(outline) => outline,
+            None => layout.whole(&document),
+        });
         return Ok(());
     };
-    text_by_rows(&mut document, &reader, VIEW_ROWS_AT_ONCE, out)
+    text_by_rows(&mut document, &reader, part, VIEW_ROWS_AT_ONCE, out)
 }
 
-/// Prints `settings_doc_to_text` of a store file.
-fn print_store_text(path: &Path) -> Result<()> {
+/// Prints the text `write` gives in pieces.
+fn print_pieces(write: impl FnOnce(&mut dyn FnMut(String)) -> Result<()>) -> Result<()> {
     // A process that serves automation prints each `print!` as a line.
-    let read = if crate::app::context::automation_stdio() {
-        (SettingsBytecode::read_file(path)?, None)
-    } else {
-        SettingsBytecode::read_whole_by_rows(path)?
-    };
-    store_text(read, |piece| print!("{piece}"))
+    if crate::app::context::automation_stdio() {
+        let mut text = String::new();
+        write(&mut |piece| text.push_str(&piece))?;
+        print!("{text}");
+        return Ok(());
+    }
+    write(&mut |piece| print!("{piece}"))
 }
 
 /// Gives `out` `settings_doc_to_text` of the bytes of a store file, as
@@ -501,18 +634,23 @@ pub(crate) fn store_text_of(bytes: &[u8], out: impl FnMut(String)) -> Result<()>
         Some(read) => read,
         None => (decode_settings_bytecode(bytes)?, None),
     };
-    store_text(read, out)
+    store_text(read, ViewPart::WHOLE, out)
 }
 
-/// Gives `out` `settings_doc_to_text` of the document of a place file, which
+/// Gives `out` the text of `part` of the document of a place file, which
 /// is read from the file's DOM `at_once` rows at a time. The DOM holds no
 /// value of a binary file that is its reflection default: a row states those
 /// again while its turn is converted.
-pub(super) fn place_text(path: &Path, at_once: usize, out: impl FnMut(String)) -> Result<()> {
+pub(super) fn place_text(
+    path: &Path,
+    part: ViewPart,
+    at_once: usize,
+    out: impl FnMut(String),
+) -> Result<()> {
     let place = super::place_file::sparse_place_dom(path)?;
     let mut rows = super::place_diff::dom_rows(&place.dom, "place", None, false)?;
     rows.plan.left_out = place.elided_defaults;
-    text_by_rows(&mut rows.structure(), &rows, at_once, out)
+    text_by_rows(&mut rows.structure(), &rows, part, at_once, out)
 }
 
 fn text_record<'a>(
@@ -542,7 +680,13 @@ pub(crate) fn vc_textconv(args: VcTextconvArgs) -> Result<()> {
         println!("# renium store: empty file");
         return Ok(());
     }
-    print_store_text(&args.file)
+    print_pieces(|out| {
+        store_text(
+            SettingsBytecode::read_whole_by_rows(&args.file)?,
+            ViewPart::WHOLE,
+            out,
+        )
+    })
 }
 
 /// What `settings_doc_to_json_tree` reads of a document beside the values of
@@ -645,8 +789,16 @@ impl ViewTree {
 }
 
 pub(crate) fn settings_doc_to_json_tree(document: &SettingsBytecode, file: &Path) -> Value {
+    json_tree_of(document, file, ViewTree::roots(document))
+}
+
+fn json_tree_of(
+    document: &SettingsBytecode,
+    file: &Path,
+    roots: impl Iterator<Item = usize>,
+) -> Value {
     let tree = ViewTree::of(document, file);
-    let roots = ViewTree::roots(document)
+    let roots = roots
         .map(|root| tree.build(document, root))
         .collect::<Vec<_>>();
     json!({
@@ -821,21 +973,25 @@ pub(crate) fn view_command(args: ViewArgs) -> Result<()> {
         println!("# renium store: empty file");
         return Ok(());
     }
-    if extension.as_deref() == Some("renium") {
-        return if args.json {
-            print_store_json(&args.file, args.pretty)
-        } else {
-            print_store_text(&args.file)
-        };
-    }
-    // A process that serves automation prints each `print!` as a line.
-    if matches!(extension.as_deref(), Some("rbxl" | "rbxlx"))
-        && !args.json
-        && !crate::app::context::automation_stdio()
-    {
-        return place_text(&args.file, VIEW_ROWS_AT_ONCE, |piece| print!("{piece}"));
+    let part = ViewPart {
+        path: args.path.as_deref(),
+        all: args.all || args.json,
+    };
+    match extension.as_deref() {
+        Some("renium") if args.json && part.path.is_none() => {
+            return print_store_json(&args.file, args.pretty);
+        }
+        Some("renium") if !args.json => {
+            let read = SettingsBytecode::read_whole_by_rows(&args.file)?;
+            return print_pieces(|out| store_text(read, part, out));
+        }
+        Some("rbxl" | "rbxlx") if !args.json => {
+            return print_pieces(|out| place_text(&args.file, part, VIEW_ROWS_AT_ONCE, out));
+        }
+        _ => {}
     }
     let document = match extension.as_deref() {
+        Some("renium") => SettingsBytecode::read_file(&args.file)?,
         Some("rbxm" | "rbxmx") => read_settings_model_document(&args.file)?,
         Some("rbxl" | "rbxlx") => super::place_diff::document(
             &super::place_file::place_dom(&args.file)?,
@@ -848,14 +1004,16 @@ pub(crate) fn view_command(args: ViewArgs) -> Result<()> {
             args.file.display()
         ),
     };
-    if args.json {
-        return print_json_output(
-            &settings_doc_to_json_tree(&document, &args.file),
-            args.pretty,
-        );
+    if !args.json {
+        return print_pieces(|out| store_text((document, None), part, out));
     }
-    print!("{}", settings_doc_to_text(&document));
-    Ok(())
+    let mut layout = TextLayout::of(&document);
+    layout.narrow(&document, part)?;
+    let roots = layout.tops(&document);
+    print_json_output(
+        &json_tree_of(&document, &args.file, roots.into_iter()),
+        args.pretty,
+    )
 }
 
 /// What a conflict of a store merge is about.

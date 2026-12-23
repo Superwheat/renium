@@ -518,10 +518,11 @@ fn export_place_builds_the_project_and_queries_read_the_saved_values() {
         .err()
         .starts_with("Failed to read")
     );
-    assert!(
+    let nowhere = "No Renium project in <root>/nowhere; create one with `rbx init <root>/nowhere`";
+    assert_eq!(
         fx.text(&["bep", "-r", &fx.path("nowhere"), "-o", &place_text])
-            .err()
-            .starts_with("Failed to resolve project root")
+            .err(),
+        nowhere
     );
     let saved = fx.root.join("saved.rbxl");
     write_place_file(&saved, &sample_place_dom());
@@ -625,6 +626,59 @@ fn a_store_from_elsewhere_cannot_write_to_the_terminal_or_name_a_folder_outside_
             text.stdout
         );
     }
+
+    let mut instances = vec![
+        settings_instance("root", "StarterGui", "StarterGui", None),
+        settings_instance("big", "Big", "Folder", Some(0)),
+        settings_instance("small", "Small.v1", "Folder", Some(0)),
+        settings_instance("leaf", "Leaf", "Frame", Some(2)),
+    ];
+    instances.extend((0..250).map(|index| {
+        settings_instance(
+            format!("row{index}"),
+            format!("Row{index}"),
+            "Frame",
+            Some(1),
+        )
+    }));
+    fx.write_store("StarterGui", &settings_document(instances));
+    let store = fx.store_arg("StarterGui");
+    let view = |arguments: &[&str]| fx.text(&[&["v", store.as_str()], arguments].concat());
+    let version = crate::settings::bytecode::SETTINGS_BINARY_VERSION;
+    let head = format!("# renium store v{version}: 254 instances\n");
+    assert_eq!(
+        view(&[]).stdout,
+        format!(
+            "{head}{}",
+            concat!(
+                "= StarterGui [StarterGui] 253 inside\n",
+                "= StarterGui/Big [Folder] 250 inside\n",
+                "= StarterGui/Small.v1 [Folder] 1 inside\n",
+                "# Outline. Add a path such as `StarterGui/Small.v1` to print one part, or --all for every instance\n",
+            )
+        )
+    );
+    assert_eq!(
+        view(&["StarterGui.Small.v1"]).stdout,
+        concat!(
+            "# 2 of 254 instances\n",
+            "= StarterGui/Small.v1 [Folder] id=small\n",
+            "= StarterGui/Small.v1/Leaf [Frame] id=leaf\n",
+        )
+    );
+    let outline = view(&["StarterGui/Big"]).stdout;
+    assert_eq!(outline.lines().count(), 64, "{outline}");
+    assert!(outline.contains("\nand 190 more beside them\n"));
+    assert_eq!(view(&["--all"]).stdout.lines().count(), 255);
+    let part = fx
+        .json(&["v", &store, "StarterGui.Small.v1", "--json"])
+        .ok();
+    assert_eq!(part["roots"][0]["children"][0]["name"], json!("Leaf"));
+    assert!(
+        view(&["StarterGui.Nope"])
+            .err()
+            .starts_with("The file holds no StarterGui.Nope;")
+    );
 
     // `...renium` has the stem `..`, which as a service would be the folder
     // above the sources.

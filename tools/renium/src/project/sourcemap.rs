@@ -20,9 +20,8 @@ use crate::settings::bytecode::{SettingsBytecode, SettingsBytecodeInstance};
 use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
 use crate::snapshot::types::{ServiceState, SnapshotInstance};
 use crate::system::files::{
-    absolutize_for_daemon, path_key, read_json_file, resolve_existing_project_root,
-    service_settings_path, strip_extended_prefix, unique_child_stem, write_json_file,
-    write_staged_json_streaming, write_utf8_file,
+    absolutize_for_daemon, path_key, read_json_file, service_settings_path, strip_extended_prefix,
+    unique_child_stem, write_json_file, write_staged_json_streaming, write_utf8_file,
 };
 use crate::system::watch::FileWatcher;
 
@@ -730,11 +729,8 @@ fn rewrite_projected_sourcemap_paths(
         }
     } else {
         for file_path in &mut node.file_paths {
-            if let Some(source) =
-                config::staged_path_to_project_source(loaded, Path::new(file_path))?
-            {
-                *file_path = path_to_sourcemap_relative(&loaded.root, &source);
-            }
+            let source = config::staged_path_to_project_source(loaded, Path::new(file_path))?;
+            *file_path = path_to_sourcemap_relative(&loaded.root, &source);
         }
     }
     for child in &mut node.children {
@@ -757,11 +753,11 @@ pub(crate) fn generate_sourcemap_command(
         .as_deref()
         .or(global_project)
         .map(Path::to_path_buf);
-    let project_root = if let Some(project) = explicit_project.as_deref() {
-        config::load_project(Some(project), None)?.root
-    } else {
-        resolve_existing_project_root(&args.project_root)?
-    };
+    let config::LoadedProject {
+        path: project_file,
+        root: project_root,
+        ..
+    } = config::load_project(explicit_project.as_deref(), Some(&args.project_root))?;
     let matchers = args
         .filters
         .iter()
@@ -772,12 +768,7 @@ pub(crate) fn generate_sourcemap_command(
         })
         .collect::<Result<Vec<_>>>()?;
     loop {
-        let loaded = if let Some(project) = explicit_project.as_deref() {
-            Some(config::load_project(Some(project), None)?)
-        } else {
-            config::try_load_project(None, Some(&project_root))?
-                .filter(|loaded| loaded.root == project_root)
-        };
+        let loaded = config::load_project(Some(&project_file), None)?;
         let mut root = if args.cached {
             load_existing_sourcemap_root(&project_root)?.with_context(|| {
                 format!(
@@ -786,7 +777,7 @@ pub(crate) fn generate_sourcemap_command(
                 )
             })?
         } else {
-            build_project_sourcemap_with_loaded(&project_root, loaded.as_ref())?
+            build_project_sourcemap_with_loaded(&project_root, Some(&loaded))?
         };
         if !matchers.is_empty() {
             filter_sourcemap_nodes(&mut root, &matchers);
@@ -814,8 +805,7 @@ pub(crate) fn generate_sourcemap_command(
             return Ok(());
         }
         wait_for_sourcemap_change(
-            &project_root,
-            loaded.as_ref(),
+            &loaded,
             output.as_deref(),
             args.interval_ms.clamp(25, 1_000),
         )?;
@@ -848,32 +838,19 @@ fn make_sourcemap_paths_absolute(node: &mut SourcemapNode, project_root: &Path) 
     }
 }
 
-fn sourcemap_watch_inputs(
-    project_root: &Path,
-    loaded: Option<&config::LoadedProject>,
-) -> Result<(BTreeSet<PathBuf>, BTreeSet<PathBuf>)> {
-    let mut directories = BTreeSet::new();
-    let mut files = BTreeSet::new();
-    if let Some(loaded) = loaded {
-        for path in config::project_source_roots(loaded)? {
-            directories.insert(absolutize_for_daemon(&path));
-        }
-        for path in config::project_config_paths(loaded)? {
-            files.insert(absolutize_for_daemon(&path));
-        }
-    } else {
-        directories.insert(absolutize_for_daemon(&project_root.join("src")));
-    }
-    Ok((directories, files))
-}
-
 fn wait_for_sourcemap_change(
-    project_root: &Path,
-    loaded: Option<&config::LoadedProject>,
+    loaded: &config::LoadedProject,
     output: Option<&Path>,
     debounce_ms: u64,
 ) -> Result<()> {
-    let (directories, files) = sourcemap_watch_inputs(project_root, loaded)?;
+    let full = |paths: Vec<PathBuf>| -> BTreeSet<PathBuf> {
+        paths
+            .iter()
+            .map(|path| absolutize_for_daemon(path))
+            .collect()
+    };
+    let directories = full(config::project_source_roots(loaded)?);
+    let files = full(config::project_config_paths(loaded)?);
     let mut watcher = FileWatcher::new(4_096)?;
     watcher.set_inputs(&files, &directories)?;
     let output = output.map(absolutize_for_daemon);

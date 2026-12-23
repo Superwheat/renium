@@ -887,7 +887,7 @@ def rojo_conversion_preview_apply_force(ctx: Context):
     (rojo / "two" / "a.project.json").write_text(ROJO, encoding="utf-8")
     (rojo / "two" / "b.project.json").write_text(ROJO, encoding="utf-8")
     (rojo / "none").mkdir()
-    ctx.expect_in("Multiple Rojo projects exist in", ctx.rbx("ir", "two", cwd=rojo, ok=False, timeout=60).error, "two projects")
+    ctx.expect_in("holds several Rojo projects", ctx.rbx("ir", "two", cwd=rojo, ok=False, timeout=60).error, "two projects")
     ctx.expect_in("No *.project.json file exists in", ctx.rbx("ir", "none", cwd=rojo, ok=False, timeout=60).error, "no project")
 
 
@@ -974,7 +974,7 @@ def build_needs_stores(ctx: Context):
     fresh.mkdir()
     ctx.rbx("init", cwd=fresh, timeout=60)
     refused = ctx.rbx("build", "-o", "out.rbxl", ok=False, cwd=fresh, timeout=60)
-    ctx.expect_in("No service settings files", refused.error, "build without stores")
+    ctx.expect_in("Nothing to build", refused.error, "build without stores")
     built = ctx.rbx("build", "-o", "built.rbxl", timeout=120)
     ctx.expect(built.ok and (ctx.root / "built.rbxl").stat().st_size > 1000, f"build: {built.json}")
 
@@ -1320,7 +1320,7 @@ def place_rename(ctx: Context):
     ctx.expect(renamed.get("rebind") is True and (ctx.root / "places" / "arena").is_dir() and follows, f"pn: {renamed.json} {manifest}")
     env = _env(ctx, place="arena")
     ctx.expect(_run(ctx, "pn", "222", "Arena", env=env, timeout=60).get("rebind") is False, "repeat pn")
-    ctx.expect_in("already exists", _run(ctx, "pn", "222", "other", env=env, ok=False, timeout=60).error, "taken alias")
+    ctx.expect_in("is already used by", _run(ctx, "pn", "222", "other", env=env, ok=False, timeout=60).error, "taken alias")
 
 
 def place_order(ctx: Context):

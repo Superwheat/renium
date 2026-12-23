@@ -308,38 +308,25 @@ pub(super) fn validate_adapter_source(source: &Path, format: AdapterFormat) -> R
     Ok(())
 }
 
+/// The format a file name says its contents have.
+pub(super) fn format_of_file(path: &Path) -> Option<AdapterFormat> {
+    let name = path.file_name().and_then(OsStr::to_str)?;
+    let ends_with = |suffix| ends_with_ignore_ascii_case(name, suffix);
+    if ends_with(".project.json") || ends_with(".project.jsonc") {
+        return Some(AdapterFormat::NestedProject);
+    }
+    if ends_with(".model.json") || ends_with(".model.jsonc") || ends_with(".model.renium.jsonc") {
+        return Some(AdapterFormat::ModelJson);
+    }
+    AdapterFormat::parse(path.extension()?.to_str()?)
+}
+
 pub(super) fn adapter_format(adapter: &AdapterSpec) -> Result<AdapterFormat> {
-    let format = adapter
-        .format
-        .as_deref()
-        .map(str::to_ascii_lowercase)
-        .or_else(|| {
-            adapter
-                .source
-                .file_name()
-                .and_then(OsStr::to_str)
-                .map(|name| {
-                    if ends_with_ignore_ascii_case(name, ".project.json")
-                        || ends_with_ignore_ascii_case(name, ".project.jsonc")
-                    {
-                        "nested-project".to_string()
-                    } else if ends_with_ignore_ascii_case(name, ".model.json")
-                        || ends_with_ignore_ascii_case(name, ".model.jsonc")
-                        || ends_with_ignore_ascii_case(name, ".model.renium.jsonc")
-                    {
-                        "model-json".to_string()
-                    } else {
-                        adapter
-                            .source
-                            .extension()
-                            .and_then(OsStr::to_str)
-                            .unwrap_or("")
-                            .to_ascii_lowercase()
-                    }
-                })
-        })
-        .unwrap_or_default();
-    AdapterFormat::parse(&format).with_context(|| {
+    let format = match adapter.format.as_deref() {
+        Some(format) => AdapterFormat::parse(format),
+        None => format_of_file(&adapter.source),
+    };
+    format.with_context(|| {
         format!(
             "Could not infer a supported format for {}; set format explicitly",
             adapter.source.display()

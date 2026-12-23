@@ -13,16 +13,7 @@ pub(super) fn create(destination: &Path) -> Result<Value> {
         );
     }
     let project = crate::app::context::project_override();
-    let selected = if project.is_none() {
-        crate::project::experience::resolve_experience_place(
-            &std::env::current_dir()?,
-            crate::studio::target::place_filter().as_deref(),
-        )?
-        .map(|place| place.root)
-    } else {
-        None
-    };
-    let loaded = config::load_project(project.as_deref(), selected.as_deref())?;
+    let loaded = config::load_project(project.as_deref(), None)?;
     let stage = config::stage_project(&loaded)?;
     let canonical_source = if stage.root().try_exists()? {
         crate::system::files::canonical_path(stage.root())?

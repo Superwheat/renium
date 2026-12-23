@@ -8,7 +8,7 @@ use crate::editor::document::read_editor_service_settings;
 use crate::editor::paths::build_editor_source_paths_by_index;
 use crate::editor::sync::collect_editor_changes;
 use crate::settings::EXTERNAL_SOURCE_MARKER;
-use crate::tests::support::{settings_document, settings_instance, temp_dir};
+use crate::tests::support::{project_dir, settings_document, settings_instance, temp_dir};
 
 #[path = "pull_tests.rs"]
 mod pull_tests;
@@ -101,7 +101,7 @@ fn test_link_status(dir: &Path) -> Value {
 
 #[test]
 fn package_check_status_and_push_agree_on_external_sources_and_references() {
-    let dir = temp_dir("link-comparison");
+    let dir = project_dir("link-comparison");
     let src_root = dir.join("src");
     let service_dir = src_root.join("ReplicatedStorage");
     write_link_test_service(&service_dir);
@@ -274,7 +274,7 @@ fn link_add_rejects_target_owned_by_another_link() {
 
 #[test]
 fn link_apply_writable_package_target_preserves_local_edits() {
-    let dir = temp_dir("apply-writable-package");
+    let dir = project_dir("apply-writable-package");
     let src_root = dir.join("src");
     let service_dir = src_root.join("ReplicatedStorage");
     write_link_test_service(&service_dir);
@@ -670,6 +670,7 @@ fn shared_fixture(name: &str) -> SharedFixture {
     let place = |alias: &str| {
         let dir = root.join("places").join(alias);
         fs::create_dir_all(dir.join("src").join("ReplicatedStorage")).unwrap();
+        fs::write(dir.join("renium.project.jsonc"), r#"{"schemaVersion":1}"#).unwrap();
         dir
     };
     let (lobby, race, menu) = (place("lobby"), place("race"), place("menu"));
@@ -942,7 +943,7 @@ fn replacing_a_target_keeps_package_internal_references() {
 /// target, and writes nothing when it cannot tell which of two it is.
 #[test]
 fn link_apply_follows_a_locked_id_only_to_its_target() {
-    let dir = temp_dir("link-locked-id");
+    let dir = project_dir("link-locked-id");
     let service_dir = dir.join("src").join("ReplicatedStorage");
     fs::create_dir_all(&service_dir).unwrap();
     let settings_path = service_settings_path(&service_dir);
@@ -1077,7 +1078,7 @@ fn link_apply_follows_a_locked_id_only_to_its_target() {
 
 #[test]
 fn link_apply_package_refuses_removing_instance_referenced_by_unloaded_v12_store() {
-    let dir = temp_dir("link-apply-unloaded-ref");
+    let dir = project_dir("link-apply-unloaded-ref");
     let ws_dir = dir.join("src").join("Workspace");
     let rs_dir = dir.join("src").join("ReplicatedStorage");
     fs::create_dir_all(&ws_dir).unwrap();
@@ -1221,7 +1222,7 @@ fn shared_link_all_places_creates_missing_roots() {
 
 #[test]
 fn link_apply_strict_fails_on_warnings() {
-    let dir = temp_dir("apply-strict");
+    let dir = project_dir("apply-strict");
     let src_root = dir.join("src");
     write_link_test_service(&src_root.join("ReplicatedStorage"));
     write_link_manifest(
@@ -1303,7 +1304,7 @@ fn consumer_commands_leave_the_shared_package_alone() {
 #[test]
 fn link_apply_file_target_respects_write_policy() {
     for read_only in [false, true] {
-        let dir = temp_dir(if read_only {
+        let dir = project_dir(if read_only {
             "apply-readonly-file"
         } else {
             "apply-writable-file"

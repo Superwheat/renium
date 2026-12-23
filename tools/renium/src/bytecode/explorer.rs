@@ -912,9 +912,7 @@ pub(crate) fn bytecode_explorer_batch_result(mut args: BytecodeExplorerBatchArgs
                 *source = None;
                 continue;
             };
-            *source = config::staged_path_to_project_source(loaded, relative)
-                .ok()
-                .flatten();
+            *source = config::staged_path_to_project_source(loaded, relative).ok();
         }
     }
     let response_settings_file = editor_service_root_index(&document, &service)
@@ -928,7 +926,7 @@ pub(crate) fn bytecode_explorer_batch_result(mut args: BytecodeExplorerBatchArgs
             let loaded = loaded_project.as_ref()?;
             let stage = projection.as_ref()?;
             let relative = staged_settings_file.strip_prefix(stage.root()).ok()?;
-            config::project_staged_path_to_source(loaded, relative).ok()
+            config::staged_path_to_project_source(loaded, relative).ok()
         })
         .unwrap_or_else(|| settings_file.clone());
     let mut service_settings_files_by_index = if needs_field("settingsFile")? {
@@ -953,7 +951,7 @@ pub(crate) fn bytecode_explorer_batch_result(mut args: BytecodeExplorerBatchArgs
             let Ok(relative) = path.strip_prefix(stage.root()) else {
                 continue;
             };
-            *settings_file = config::project_staged_path_to_source(loaded, relative)
+            *settings_file = config::staged_path_to_project_source(loaded, relative)
                 .ok()
                 .map(|path| project_store_path(&path));
         }
@@ -2062,9 +2060,7 @@ impl ExplorerDaemonState {
                                 *source = None;
                                 continue;
                             };
-                            *source = config::staged_path_to_project_source(loaded, relative)
-                                .ok()
-                                .flatten();
+                            *source = config::staged_path_to_project_source(loaded, relative).ok();
                         }
                         for settings_file in &mut state.settings_files_by_index {
                             let Some(path) = settings_file.as_ref() else {
@@ -2075,7 +2071,7 @@ impl ExplorerDaemonState {
                                 continue;
                             };
                             *settings_file =
-                                config::project_staged_path_to_source(loaded, relative).ok();
+                                config::staged_path_to_project_source(loaded, relative).ok();
                         }
                         if let Some(document) = state.document.as_ref() {
                             for (index, instance) in document.instances.iter().enumerate() {

@@ -34,6 +34,7 @@ use crate::daemon::transport::{
     DAEMON_CONTROL_IDLE_TIMEOUT, DAEMON_DISCOVERY_MAX_FUTURE_SKEW_MS, DEFAULT_DAEMON_CONTROL_PORT,
     MAX_DAEMON_CONTROL_CONNECTIONS, host_port, is_loopback_endpoint, normalize_loopback_host,
 };
+use crate::project::config;
 use crate::snapshot::export::parse_bridge_ports;
 use crate::studio::bridge::{BridgeRequestLease, BridgeServer};
 use crate::studio::target::place_filter;
@@ -106,6 +107,7 @@ pub(super) fn bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
     // The command that started this daemon may carry a place pin; requests
     // bring their own, and threads outside a request must not inherit it.
     crate::studio::target::set_place_filter(None);
+    crate::app::context::set_named_root(None);
     let name = args
         .name
         .clone()
@@ -944,6 +946,12 @@ pub(crate) fn bind_scope(operation: u16, parameters: &Value) -> Value {
 pub(crate) fn bind_request(project_root: Option<&Path>, scope: &Value) -> Result<Value> {
     let resource_lease = crate::plugins::environment_claim()?;
     let project = crate::app::context::project_override().map(|path| absolutize_for_daemon(&path));
+    if project.is_none()
+        && let Some(named) = crate::app::context::named_root()
+        && !config::holds_project(&named)
+    {
+        return Err(config::no_project(None));
+    }
     let root = project_root
         .or_else(|| daemon_project_root(project.as_deref()))
         .map_or_else(

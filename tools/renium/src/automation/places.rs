@@ -7,6 +7,7 @@ use serde_json::{Map, Value, json};
 
 use super::BoundContext;
 use crate::project::config;
+use crate::project::package_links::{links_leaving_project, project_link_inputs};
 use crate::project::workflows;
 use crate::system::files::atomic_write_file;
 
@@ -20,6 +21,8 @@ const PLACE_PROJECT_PATHS: &[&str] = &[
     "wally.toml",
     "wally.lock",
     "Packages",
+    "ServerPackages",
+    "DevPackages",
 ];
 
 /// A published id of the bound context; an unpublished place reports 0 and
@@ -133,6 +136,8 @@ fn rollback_migration(moves: &[(PathBuf, PathBuf)], roots: &[PathBuf]) -> Result
     }
 }
 
+/// The project files of a single place and everything they name, which move
+/// into the folder of that place together.
 fn migration_paths(
     experience: &Path,
     root: &Path,
@@ -143,11 +148,38 @@ fn migration_paths(
             "A project with sourceRoot '.' cannot be converted to a multi-place layout automatically"
         );
     }
+    if let Some((id, path)) = links_leaving_project(experience)?.first() {
+        bail!(
+            "Link {id} reads {path}, which a place folder would no longer reach; name its source by an absolute path in renium-link.json, then repeat the command"
+        );
+    }
     let mut entries = PLACE_PROJECT_PATHS
         .iter()
         .map(PathBuf::from)
         .chain(std::iter::once(source_root.to_path_buf()))
         .collect::<Vec<_>>();
+    let mut named = project_link_inputs(experience);
+    if let Some(loaded) = config::try_load_project(None, Some(experience))? {
+        named.extend(config::projection_source_owner_paths(&loaded));
+        named.extend(
+            config::project_target_source_mappings(&loaded, false)?
+                .into_iter()
+                .map(|mapping| mapping.source),
+        );
+    }
+    for entry in fs::read_dir(experience)? {
+        let path = entry?.path();
+        if config::is_rojo_project(&path) {
+            named.push(path);
+        }
+    }
+    entries.extend(
+        named
+            .iter()
+            .filter_map(|path| path.strip_prefix(experience).ok())
+            .map(|path| path.components().collect::<PathBuf>())
+            .filter(|path| !path.as_os_str().is_empty()),
+    );
     entries.sort();
     entries.dedup();
     let all_entries = entries.clone();
@@ -251,7 +283,9 @@ fn convert_single_place(
         normalize_alias(&current_name, current_place_id)
     };
     if !same_place && current_alias == alias {
-        bail!("Place alias {alias} is already used by the current project");
+        bail!(
+            "Alias '{alias}' is already used by place {current_place_id}, the current project; choose another with --alias"
+        );
     }
     let requested_root = string(object, "root").unwrap_or_else(|| format!("places/{alias}"));
     let current_relative = if same_place {
@@ -311,10 +345,21 @@ fn convert_single_place(
         }
         write(&manifest_path, &manifest)
     })?;
+    let moved = moves
+        .iter()
+        .filter_map(|(source, _)| source.strip_prefix(experience).ok())
+        .map(|path| path.to_string_lossy().replace('\\', "/"))
+        .collect::<Vec<_>>();
     Ok(json!({
         "alias": alias,
         "placeId": place_id,
-        "root": if same_place { current_relative } else { requested_relative },
+        "root": if same_place { &current_relative } else { &requested_relative },
+        "moved": {
+            "alias": current_alias,
+            "placeId": current_place_id,
+            "root": current_relative,
+            "files": moved,
+        },
         "rebind": true,
     }))
 }
@@ -350,12 +395,17 @@ pub(super) fn add(context: &BoundContext, parameters: &Value) -> Result<Value> {
         .get_mut("places")
         .and_then(Value::as_object_mut)
         .context("Experience places must be an object")?;
-    if places.contains_key(&alias)
-        || places
-            .values()
-            .any(|place| place.get("placeId").and_then(Value::as_i64) == Some(place_id))
+    if let Some(place) = places.get(&alias) {
+        bail!(
+            "Alias '{alias}' is already used by place {}; choose another with --alias",
+            place.get("placeId").and_then(Value::as_i64).unwrap_or(0)
+        );
+    }
+    if let Some((configured, _)) = places
+        .iter()
+        .find(|(_, place)| place.get("placeId").and_then(Value::as_i64) == Some(place_id))
     {
-        bail!("Place {place_id} is already configured");
+        bail!("Place {place_id} is already configured as '{configured}'");
     }
     if places.values().any(|place| {
         place
@@ -428,7 +478,7 @@ pub(super) fn rename(context: &BoundContext, parameters: &Value) -> Result<Value
         return Ok(json!({ "alias": alias, "placeId": place_id, "rebind": false }));
     }
     if places.contains_key(&alias) {
-        bail!("Place alias {alias} already exists");
+        bail!("Alias '{alias}' is already used by another place; choose another");
     }
     let mut place = places
         .get(&current)
@@ -508,4 +558,68 @@ pub(super) fn reorder(context: &BoundContext, parameters: &Value) -> Result<Valu
     manifest["placeOrder"] = serde_json::to_value(&order)?;
     write(&path, &manifest)?;
     Ok(json!({ "order": order, "rebind": true }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_place_takes_everything_its_project_names_along() {
+        let root = crate::tests::support::temp_dir("place-migration");
+        for (path, text) in [
+            (
+                "renium.project.jsonc",
+                r#"{"schemaVersion":1,"tree":{"ReplicatedStorage":{"$path":"shared"}}}"#,
+            ),
+            ("default.project.json", "{}"),
+            ("src/ServerScriptService/Main.server.luau", ""),
+            ("shared/A.luau", ""),
+            ("links/Logger.luau", ""),
+            ("ServerPackages/B.lua", ""),
+            ("docs/notes.md", ""),
+        ] {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let link = |source: &str| {
+            let manifest = json!({"version": 1, "broken": [], "links": [{
+                "id": "logger",
+                "source": {"type": "local", "path": source},
+                "targets": [{"service": "ReplicatedStorage", "path": ["ReplicatedStorage", "Logger"]}],
+            }]});
+            fs::write(root.join("renium-link.json"), manifest.to_string()).unwrap();
+        };
+        let place = root.join("places/main");
+        link("links/Logger.luau");
+        let moved = migration_paths(&root, &place, Path::new("src"))
+            .unwrap()
+            .into_iter()
+            .map(|(from, _)| {
+                let relative = from.strip_prefix(&root).unwrap();
+                relative.to_string_lossy().replace('\\', "/")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            moved,
+            [
+                "ServerPackages",
+                "default.project.json",
+                "links/Logger.luau",
+                "renium-link.json",
+                "renium.project.jsonc",
+                "shared",
+                "src",
+            ]
+        );
+        link("../Logger.luau");
+        let refused = migration_paths(&root, &place, Path::new("src")).unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .starts_with("Link logger reads ../Logger.luau")
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
 }

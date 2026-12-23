@@ -475,10 +475,7 @@ fn high_level_context(
         )?;
         (document, None)
     } else if loaded.is_none() {
-        bail!(
-            "No Renium project in {} or its parents; run the command from the project folder, pass -r DIR, or create one with `rbx init`",
-            project_root.display()
-        );
+        return Err(config::no_project(Some(&project_root)));
     } else {
         return Err(missing_service_store_error(&settings_file));
     };
@@ -509,8 +506,8 @@ fn high_level_context(
                 *source = None;
                 continue;
             };
-            *source = config::staged_path_to_project_source(loaded, relative)?
-                .map(|path| canonical_path(&path).unwrap_or(path));
+            let path = config::staged_path_to_project_source(loaded, relative)?;
+            *source = Some(canonical_path(&path).unwrap_or(path));
         }
     }
 
@@ -3890,8 +3887,7 @@ pub(super) fn bytecode_apply_property_batch(args: BytecodeApplyPropertyBatchArgs
                             stage_projection.root().display()
                         )
                     })?;
-                let canonical = config::staged_path_to_project_source(stage_loaded, relative)?
-                    .context("Could not resolve the projected source owner")?;
+                let canonical = config::staged_path_to_project_source(stage_loaded, relative)?;
                 let canonical_relative = canonical.strip_prefix(&stage.project_root)?;
                 *source_path = loaded.root.join(canonical_relative);
             }
@@ -5383,23 +5379,18 @@ pub(crate) fn pull_missing_service_store(settings_file: &Path) {
     else {
         return;
     };
-    let mut project_root = PathBuf::from(".");
-    let mut src_dir = PathBuf::from("src");
-    if crate::project::layout::ensure_explicit_project_root(&project_root).is_err()
-        || crate::project::layout::apply_configured_project_layout(&mut project_root, &mut src_dir)
-            .is_err()
-    {
+    let Ok(Some(loaded)) = config::try_load_project(None, settings_file.parent()) else {
         return;
-    }
+    };
     let parameters = json!({
-        "srcDir": src_dir,
+        "srcDir": loaded.project.source_root,
         "services": service,
         "bridgeWaitSeconds": 1.0,
         "exportAllProperties": false,
     });
     match crate::daemon::daemon_control_request(
         crate::automation::op::PULL,
-        Some(&project_root),
+        Some(&loaded.root),
         parameters,
         false,
     ) {

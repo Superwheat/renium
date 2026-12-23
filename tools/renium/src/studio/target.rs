@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use crate::app::context;
 use crate::studio::bridge::BridgeInfoPayload;
-use crate::system::files::place_file_path;
+use crate::system::files::{path_extension_is, place_file_path};
 
 pub(crate) fn set_place_filter(value: Option<String>) {
     context::set_place_selector(value);
@@ -19,8 +19,7 @@ pub(crate) fn place_filter() -> Option<String> {
 /// ids stay as written.
 pub(crate) fn resolved_place_selector(selector: &str) -> String {
     let trimmed = selector.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if !(lower.ends_with(".rbxl") || lower.ends_with(".rbxlx")) || !trimmed.contains(['/', '\\']) {
+    if !names_place_file(trimmed) || !trimmed.contains(['/', '\\']) {
         return selector.to_string();
     }
     place_file_path(Path::new(trimmed))
@@ -28,14 +27,14 @@ pub(crate) fn resolved_place_selector(selector: &str) -> String {
         .into_owned()
 }
 
+pub(crate) fn names_place_file(selector: &str) -> bool {
+    path_extension_is(Path::new(selector.trim()), &["rbxl", "rbxlx"])
+}
+
 /// The place file the selector names, when it names one that exists: what
 /// `rbx so` opens when it is given no file.
 pub(crate) fn pinned_place_file() -> Option<PathBuf> {
-    let selector = place_filter()?;
-    let lower = selector.trim().to_ascii_lowercase();
-    if !(lower.ends_with(".rbxl") || lower.ends_with(".rbxlx")) {
-        return None;
-    }
+    let selector = place_filter().filter(|selector| names_place_file(selector))?;
     Some(place_file_path(Path::new(selector.trim()))).filter(|file| file.is_file())
 }
 
@@ -60,7 +59,7 @@ pub(crate) fn place_matches(info: &BridgeInfoPayload, selector: &str) -> bool {
         .replace('\\', "/")
         .to_ascii_lowercase();
     let wanted = trimmed.replace('\\', "/").to_ascii_lowercase();
-    if wanted.ends_with(".rbxl") || wanted.ends_with(".rbxlx") {
+    if names_place_file(&wanted) {
         return if wanted.contains('/') {
             name == wanted
         } else {

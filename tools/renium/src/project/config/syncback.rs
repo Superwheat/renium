@@ -35,9 +35,9 @@ use super::adapter_format::{
 use super::projection::{
     copy_directory_tree, filter_allows_candidate_pair, find_document_target,
     find_document_target_optional, find_document_target_optional_with_ordinals,
-    fresh_projection_stage, owned_filter_candidate, projection_field_owners_with_root,
-    refresh_stage_settings, stage_adapter, stage_mount, stage_project, target_segments,
-    validate_projection_field_ownership,
+    folder_projects_below, fresh_projection_stage, owned_filter_candidate,
+    projection_field_owners_with_root, refresh_stage_settings, stage_adapter, stage_mount,
+    stage_project, target_segments, validate_projection_field_ownership,
 };
 use super::projection_references::{
     canonicalize_projection_document_map, normalize_stage_references,
@@ -48,10 +48,10 @@ use super::{
     FilterRule, FilterScope, LoadedProject, MountOwnership, OwnedFilterCandidate,
     PROJECTION_IDENTITY_STACK, PROJECTION_TRANSFORM_STACK, ProjectScriptNaming, ProjectTarget,
     ProjectionStage, ReverseOwner, ReverseSource, absolute_path, active_target_ordinals,
-    cache_script_naming, filter_allows_scope, filter_path_segments, load_nested_project,
-    load_project, parse_jsonc_value, path_slash, project_script_naming, project_source_roots,
-    project_tree_nodes, remove_empty_stage_parents, target_is_within, targets_are_equal,
-    with_project_target, with_target_parts,
+    cache_script_naming, filter_allows_scope, filter_path_segments, folder_project,
+    load_nested_project, load_project, parse_jsonc_value, path_slash, project_script_naming,
+    project_source_roots, project_tree_nodes, remove_empty_stage_parents, target_is_within,
+    targets_are_equal, with_project_target, with_target_parts,
 };
 
 fn adapter_key(adapter: &AdapterSpec) -> String {
@@ -114,6 +114,7 @@ fn create_adapter_stage(loaded: &LoadedProject, name: &str) -> Result<Projection
     crate::project::storage::copy_stores_to_stage(
         &loaded.root.join(&loaded.project.source_root),
         &root,
+        false,
     )?;
     if let Some(source_root) = loaded
         .root
@@ -1340,6 +1341,30 @@ fn reverse_owners(loaded: &LoadedProject) -> Result<Vec<ReverseOwner>> {
             optional: mount.optional,
         });
     }
+    let source_root = loaded.root.join(&loaded.project.source_root);
+    let mut folder_projects = folder_projects_below(loaded, &source_root, false)?;
+    for owner in &mut owners {
+        if let Some(nested) = folder_project(loaded, &owner.source)? {
+            owner.source = nested.path;
+            continue;
+        }
+        for (below, nested) in folder_projects_below(loaded, &owner.source, true)? {
+            folder_projects.push(([&owner.target[..], &below].concat(), nested));
+        }
+    }
+    owners.extend(
+        folder_projects
+            .into_iter()
+            .map(|(target, nested)| ReverseOwner {
+                target,
+                ordinals: Vec::new(),
+                source: nested.path,
+                ownership: MountOwnership::Exclusive,
+                ignore_unknown_instances: (nested.project.root.ignore_unknown_instances)
+                    .unwrap_or(false),
+                optional: true,
+            }),
+    );
     owners.sort_by_key(|owner| owner.target.len());
     Ok(owners)
 }
