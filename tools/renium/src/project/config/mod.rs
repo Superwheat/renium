@@ -2607,7 +2607,7 @@ fn project_file_in_directory(directory: &Path) -> Result<PathBuf> {
         (false, false) => match rojo_project_files(directory)?.as_slice() {
             [only] => Ok(only.clone()),
             [] => bail!(
-                "No Renium or Rojo project exists in {}",
+                "No Renium or Rojo project exists in {}; name the folder that holds {PROJECT_FILE_NAME}",
                 directory.display()
             ),
             many => bail!(

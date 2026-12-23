@@ -935,7 +935,7 @@ fn kept_files_next(services: &[String], published: &PublishedProjectChanges) -> 
     next.join(" ")
 }
 
-fn pull_summary(services: &[String], published: &PublishedProjectChanges) -> Value {
+pub(crate) fn pull_summary(services: &[String], published: &PublishedProjectChanges) -> Value {
     let mut result = json!({"ok":true,"services":services.len()});
     let (removed, changed) = published
         .changed_roots
@@ -950,7 +950,9 @@ fn pull_summary(services: &[String], published: &PublishedProjectChanges) -> Val
         ("conflicts", "conflictCount", &published.conflicts),
     ] {
         if !paths.is_empty() {
-            result[key] = json!(&paths[..paths.len().min(20)]);
+            let shown =
+                (paths.iter().take(20)).map(|path| path.to_string_lossy().replace('\\', "/"));
+            result[key] = json!(shown.collect::<Vec<_>>());
             result[count] = json!(paths.len());
         }
     }
@@ -2922,6 +2924,12 @@ fn automation_dispatch_managed(
         None
     };
     let mut published = None;
+    let _running = match operation {
+        op::PULL => Some("pl"),
+        op::PUSH => Some("ps"),
+        _ => None,
+    }
+    .map(crate::app::context::run_as);
     let _pull_selection = (operation == op::PULL).then(|| select_bridge_context(context, bridge));
     let result = if operation == op::PULL {
         let first = automation_pull_operation(context, parameters, bridge, bridge_wait_seconds)

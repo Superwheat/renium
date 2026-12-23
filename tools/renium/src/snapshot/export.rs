@@ -187,6 +187,7 @@ pub(crate) struct ExportProjectStage {
     restored_links: Vec<Value>,
     studio_overrides: StudioOverrides,
     pull_guard: Option<PullGuard>,
+    stops_at_local_work: bool,
     holds_project_files: bool,
     /// Whether dropping the stage discards its container. A publication
     /// clears it before it moves a first project path aside: from then on
@@ -623,6 +624,7 @@ impl ExportProjectStage {
             restored_links: Vec::new(),
             studio_overrides: BTreeMap::new(),
             pull_guard: None,
+            stops_at_local_work: false,
             holds_project_files: clone_project_data && !use_selective_store_only,
             active: true,
         };
@@ -937,6 +939,13 @@ impl ExportProjectStage {
         Ok(updated.into_iter().collect())
     }
 
+    /// Makes the publication fail, with nothing written, where it would
+    /// overwrite or delete a file `guard` finds changed.
+    pub(crate) fn stop_at_local_work(&mut self, guard: PullGuard) {
+        self.pull_guard = Some(guard);
+        self.stops_at_local_work = true;
+    }
+
     pub(crate) fn publish(
         mut self,
         project_root: &Path,
@@ -1069,7 +1078,14 @@ impl ExportProjectStage {
             )?;
             staged.insert(relative.clone(), current[&relative].clone());
         }
-        let (kept, conflicts) = match self.pull_guard.take() {
+        let guard = self.pull_guard.take();
+        if self.stops_at_local_work
+            && let Some(guard) = &guard
+        {
+            let (changed, _) = guard.changes(&current, &staged);
+            ensure_no_local_work(&changed)?;
+        }
+        let (kept, conflicts) = match guard {
             Some(guard) => self.unsynced_paths(&guard, project_root, &current, &mut staged),
             None => Default::default(),
         };
@@ -1674,6 +1690,23 @@ pub(crate) enum PublishEntryState {
     Symlink(PathBuf),
 }
 
+fn ensure_no_local_work(changed: &[PathBuf]) -> Result<()> {
+    const NAMED: usize = 10;
+    if changed.is_empty() {
+        return Ok(());
+    }
+    let mut named = (changed.iter().take(NAMED))
+        .map(|path| path.to_string_lossy().replace('\\', "/"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if changed.len() > NAMED {
+        named += &format!(" and {} more", changed.len() - NAMED);
+    }
+    bail!(
+        "The import would overwrite or delete files that changed since the last import or sync: {named}. Nothing was written; `rbx pi PLACE --replace-local` goes on, and `rbx rev` brings the files back."
+    )
+}
+
 type SyncedCheck = dyn Fn(&Path, Option<&PublishEntryState>) -> bool + Send + Sync;
 
 #[derive(Clone)]
@@ -1688,7 +1721,7 @@ pub(crate) struct SyncedFiles {
     pub(crate) hashes: Arc<BTreeMap<PathBuf, String>>,
 }
 
-fn publish_digest(entry: Option<&PublishEntryState>) -> Option<&str> {
+pub(crate) fn publish_digest(entry: Option<&PublishEntryState>) -> Option<&str> {
     match entry {
         Some(PublishEntryState::File { sha256, .. }) => Some(sha256),
         Some(PublishEntryState::Symlink(_)) => Some("link"),
@@ -3279,6 +3312,7 @@ fn record_pull_undo_history(
         project_root,
         source,
         published,
+        false,
     ) {
         Ok((id, snapshot)) => {
             published.history_id = id;

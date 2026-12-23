@@ -60,7 +60,9 @@ Place- and experience-level settings controlled by Roblox Game Settings / Creato
 
 ## File-backed undo
 
-Syncs save their pre-sync files in `.renium/editor-history/sync`. `rbx rev --sync latest` restores the last sync's files (a returned `historyId` or an ID from `rbx rev --list` selects another); it refuses newer edits and unconfirmed transactions. `rbx rev --path FILE` puts one script back as it was before its last sync (`--sync ID` picks another, `--print` only prints it); the text it replaces gets a history entry of its own.
+Every command that overwrites or deletes script files (`se`, `br`, `ba`, `pi`, `pl`, Live Sync, `rev` itself) first keeps their text in `.renium/editor-history`. `rbx rev --list` names each entry's `time`, `command` and `files`; edits you make outside Renium are not kept.
+`rbx rev --path FILE` puts one script back as it was before the last command that changed it, wherever the script is now, and says which command that was; a second one takes it back again. Edits made outside Renium before that command stay. `--sync ID` picks another entry and `--print` only prints the text. A deleted script comes back as its file: attributes and children that were only in the store do not.
+`rbx rev --sync latest` undoes the newest entry whole (a returned `historyId` or an ID from the list selects another); it refuses newer edits and unconfirmed transactions, and `undo` in its answer takes it back. An entry of `ps` holds what Studio had. Entries without an `id` are small pushes; `--path FILE` reads those.
 
 Live Sync transfers restored files; otherwise add `--apply-studio`. `--details` lists every restored path.
 
@@ -71,12 +73,13 @@ Pushes into Roblox packages this account does not own are refused. Revert to the
 ## Protect local work
 
 `rbx pl -s StarterGui --wait 30` (several services: `-s StarterGui,Workspace` or `-s StarterGui -s Workspace`) checks each script, store and adapter source against its latest pull, push or Live Sync; a place file that `pi` read or `bep -o` wrote counts as a sync once Studio opens it.
+`rbx pi PLACE` over a project stops and lists the files that changed since the last import or sync; `rbx pi PLACE --replace-local` overwrites and deletes them, and `rbx rev` brings them back.
 Local additions, edits, deletions, restored files and files that were never synced stay, listed in `keptFiles`, and `next` gives the `rbx ps` that sends them. When Studio's copy differs too, `conflicts` lists the file and its service stays dirty. `removedPaths` lists synced files that went away because Studio no longer has them.
 The result shows the first 20 paths in each list and totals in `changedPathCount`, `removedPathCount`, `keptFileCount` and `conflictCount`.
 
 Inspect the differences before choosing a side. Use `rbx ps PATH` to send local edits. To take Studio's copy of the entire selected service, use `rbx pl -s StarterGui --replace-local`. A deleted store file is written again by a plain `rbx pl`. `--wait 30` means `--wait-seconds 30` wherever the command has no other `--wait` option.
 
-`rbx rev --list` shows the latest 20 entries and the total. Use `rbx rev --list --limit 50` for more. `rbx rev --preview ID` checks and records the chain from the newest entry through ID. `rbx rev --through ID` rechecks and applies that chain locally. If the chain changed, it shows the current entries and stops. Review them with a fresh preview. Inspect one file with `rbx rev --sync ID --path FILE --print`.
+`rbx rev --list` shows the newest 20 entries and the total. Use `rbx rev --list --limit 50` for more. `rbx rev --preview ID` checks and records the chain from the newest entry through ID. `rbx rev --through ID` rechecks and applies that chain locally. If the chain changed, it shows the current entries and stops. Review them with a fresh preview. Inspect one file with `rbx rev --sync ID --path FILE --print`.
 
 If `mv --push` loses its connection during the move or the following push, reconnect and run the returned MCP check. If only the source exists, run the returned reparent command, then check again. If only the destination exists, finish with the returned scoped `ps` command. Inspect both paths before proceeding in any other state.
 

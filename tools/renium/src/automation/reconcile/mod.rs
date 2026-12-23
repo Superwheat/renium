@@ -54,8 +54,8 @@ use crate::settings::equivalence::{
     settings_documents_positionally_equivalent, stabilize_settings_reference_ids,
 };
 use crate::snapshot::export::{
-    ExportProjectStage, PublishEntryState, SyncedFiles, capture_exported_services,
-    export_snapshots_with_warm_bridge,
+    ExportProjectStage, PublishEntryState, PullGuard, SyncedFiles, capture_exported_services,
+    export_snapshots_with_warm_bridge, publish_digest,
 };
 use crate::snapshot::refs::{remap_record_reference_ids, settings_instance_path, store_service};
 use crate::studio::bridge::{BridgeServer, BridgeTarget};

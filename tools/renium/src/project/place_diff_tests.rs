@@ -31,6 +31,15 @@ fn changed_field_scan_knows_class_defaults_and_asset_spellings() {
         2,
         "without a class nothing is a default"
     );
+    let icon = serde_json::from_value::<Map<String, Value>>(json!({"ExplorerIconContent": ""}));
+    let (icon, none) = (icon.unwrap(), Map::new());
+    assert!(changed_fields_of(Some("Folder"), &icon, &none, false).is_empty());
+    assert_eq!(changed_fields(&icon, &none, false).len(), 1);
+
+    let named = |wanted| known_name("class", wanted, ["Part", "MeshPart"].into_iter());
+    assert_eq!(named("part").unwrap(), "Part");
+    let unknown = named("Prat").unwrap_err().to_string();
+    assert_eq!(unknown, "No class is named Prat; nearest: Part");
 
     let mut place = WeakDom::new(InstanceBuilder::new("DataModel"));
     place.insert(
@@ -213,7 +222,7 @@ fn subtree_selectors_cover_moves_literal_names_ordinals_and_descendant_values() 
     assert_eq!(result["subtrees"]["before"]["count"], 4, "{result}");
     assert_eq!(result["subtrees"]["after"]["count"], 1);
     assert_eq!(result["matches"], false);
-    let door = &result["differences"][0];
+    let door = &result["differences"][1];
     assert_eq!(door["kind"], "moved", "{result}");
     assert_eq!(door["after"]["path"], json!(["Workspace", "Door"]));
     assert!(
@@ -530,6 +539,43 @@ fn differences_in_words_hold_the_changed_lines_and_values() {
         dom.insert(root, lighting);
         dom
     };
+    let edited = |live: bool| {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let block = |name: &str, seen: f32| {
+            let part = part(name, 1.0);
+            match seen == 0.0 || live {
+                true => part,
+                false => part.with_property("Transparency", seen),
+            }
+        };
+        let folder = |name: &str| InstanceBuilder::new("Folder").with_name(name);
+        let mut shop = InstanceBuilder::new("Model").with_name("Shop");
+        let counter = block("Counter", 0.0);
+        if !live {
+            shop = shop.with_property("PrimaryPart", counter.referent());
+        }
+        let mut workspace = InstanceBuilder::new("Workspace")
+            .with_child(folder("Walls").with_children([0.7, 0.0, 0.3].map(|to| block("Part", to))))
+            .with_child(
+                folder("Zombies")
+                    .with_children((1..=8).map(|number| block(&format!("Z{number}"), 0.25))),
+            )
+            .with_child(shop.with_child(counter));
+        if live {
+            workspace = workspace.with_child(folder("Gone"));
+        }
+        let logger = InstanceBuilder::new("ModuleScript")
+            .with_name(if live { "Logger" } else { "Log" })
+            .with_property("Source", Variant::String("local a = 1\nreturn a".into()));
+        dom.insert(root, workspace);
+        dom.insert(
+            root,
+            InstanceBuilder::new("ServerScriptService")
+                .with_child(folder("Core").with_child(logger)),
+        );
+        dom
+    };
     let services = ["Workspace", "ServerScriptService", "Lighting"]
         .map(str::to_string)
         .into();
@@ -546,6 +592,8 @@ fn differences_in_words_hold_the_changed_lines_and_values() {
     assert_eq!(
         words(place(true), place(false), Some(50)),
         "- Live.rbxl  + Mine.rbxl
+only in Live.rbxl: ServerScriptService.LiveOps (Script, 1 line)
+  return true
 ServerScriptService.Waves (Script)
 @@ -2,3 +2,3 @@
  local b = 2
@@ -555,12 +603,29 @@ ServerScriptService.Waves (Script)
 only in Mine.rbxl: Workspace.Boss.Brain (Script, 2 lines)
   print('hi')
   return nil
-only in Live.rbxl: ServerScriptService.LiveOps (Script, 1 line)
-  return true
+only in Mine.rbxl: Workspace.Boss (Model, 3 inside: 2 Part, 1 Script)
 Workspace.Tree.Trunk, Workspace.Tree.Top moved by 10,0,0
 Lighting: TimeOfDay 03:00:00 -> 14:00:00 (default)
-only in Mine.rbxl: Workspace.Boss (Model, 3 inside: 2 Part, 1 Script)
 Everything else is the same"
+    );
+    let first = "- Live.rbxl  + Mine.rbxl
+only in Live.rbxl: Workspace.Gone (Folder)
+ServerScriptService.Core.Log (ModuleScript): was ServerScriptService.Core.Logger
+";
+    let same = "Everything else is the same";
+    assert_eq!(
+        words(edited(true), edited(false), Some(2)),
+        format!("{first}… more instances: 11 changed; --all prints them\n{same}")
+    );
+    assert_eq!(
+        words(edited(true), edited(false), Some(50)),
+        format!(
+            "{first}Workspace.Walls.Part[1] (Part): Transparency 0 (default) -> .7
+Workspace.Walls.Part[3] (Part): Transparency 0 (default) -> .3
+8 under Workspace.Zombies (Part): Transparency 0 (default) -> .25: Z1, Z2, Z3, Z4, Z5, Z6 and 2 more
+Workspace.Shop (Model): PrimaryPart none -> Workspace.Shop.Counter
+{same}"
+        )
     );
     assert_eq!(
         words(place(true), place(true), None),

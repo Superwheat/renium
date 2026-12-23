@@ -658,8 +658,7 @@ pub(crate) fn multi_edit(args: MultiEditArgs, project: Option<&Path>) -> Result<
                 source.replacen(&pair[0], &pair[1], 1)
             };
         }
-        std::fs::write(&path, source)
-            .with_context(|| format!("Failed to write {}", path.display()))?;
+        crate::bytecode::apply_file_mutations(&[(path, source.into_bytes())].into(), &[])?;
     }
     Ok(())
 }

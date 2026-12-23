@@ -1,4 +1,5 @@
 use crate::system::LockRecover;
+use crate::system::files::OnDrop;
 use std::cell::RefCell;
 use std::io::{self, BufRead, Cursor, IsTerminal, Read};
 use std::path::PathBuf;
@@ -24,6 +25,22 @@ static AUTOMATION_STDIO: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static THREAD_SELECTED: RefCell<Option<SelectedContext>> = const { RefCell::new(None) };
+    static RUNNING_COMMAND: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Until the guard drops, the history names the command `name` for the files
+/// this thread changes.
+#[must_use]
+pub(crate) fn run_as(name: &str) -> OnDrop<impl FnOnce()> {
+    let previous = RUNNING_COMMAND.replace(Some(name.to_string()));
+    OnDrop::new(|| {
+        RUNNING_COMMAND.replace(previous);
+    })
+}
+
+/// The command this thread runs; Live Sync works on threads that run none.
+pub(crate) fn running_command() -> String {
+    RUNNING_COMMAND.with_borrow(|name| name.clone().unwrap_or_else(|| "lon".into()))
 }
 
 /// The selection the calling thread works under: the one a request bound to

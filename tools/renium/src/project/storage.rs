@@ -103,6 +103,24 @@ pub(crate) fn project_roots() -> Vec<PathBuf> {
     })
 }
 
+/// The root and source folder of the loaded project that holds `path`, with
+/// the path inside it. The copies under `.renium` belong to none.
+pub(crate) fn project_of(path: &Path) -> Option<(PathBuf, PathBuf, PathBuf)> {
+    let path = absolutize_for_daemon(path);
+    if path.iter().any(|part| part == ".renium") {
+        return None;
+    }
+    let key = path_key(&path);
+    let layouts = LAYOUTS.get()?.read().unwrap_or_else(|e| e.into_inner());
+    let depth = |layout: &&StoreLayout| layout.project.components().count();
+    let layout = layouts
+        .values()
+        .filter(|layout| key.starts_with(&format!("{}/", path_key(&layout.project))))
+        .max_by_key(depth)?;
+    let inside = path.components().skip(depth(&layout)).collect();
+    Some((layout.project.clone(), layout.source.clone(), inside))
+}
+
 pub(crate) fn source_folders(project: &Path) -> Vec<PathBuf> {
     let project = absolutize_for_daemon(project);
     LAYOUTS.get().map_or_else(Vec::new, |layouts| {

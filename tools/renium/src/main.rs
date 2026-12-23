@@ -906,7 +906,9 @@ fn run_cli_from_args(
     }
     let project = cli.project.clone();
     let dispatched = app::profile::span("command");
+    let running = context::run_as(matches.subcommand_name().unwrap_or_default());
     let result = cli::dispatch::dispatch(cli.command, project.as_deref());
+    drop(running);
     drop(dispatched);
     let _span = app::profile::span("project map refresh");
     if keeps_agent_files

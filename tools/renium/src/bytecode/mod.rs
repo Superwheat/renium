@@ -26,6 +26,7 @@ pub(crate) mod value_text;
 
 use crate::app::output::{OutputMode, ReportedFailure, print_json_output};
 use crate::app::timing::current_millis;
+use crate::automation::reconcile::history::{SyncHistory, keep_scripts, record_published_files};
 use crate::bytecode::answer::{LISTED, Refusals, listed, listed_paths};
 use crate::bytecode::edit::{
     bytecode_service_name, collect_settings_subtree_preorder, reject_package_link_instance_mutation,
@@ -82,7 +83,7 @@ use crate::snapshot::export::{ExportProjectStage, is_store_path};
 use crate::system::files::{
     absolutize_under, canonical_path, case_folded_path_key, exact_path_key, path_key,
     read_file_if_present, service_settings_path, set_path_readonly,
-    validate_filesystem_instance_name, write_bytes_if_changed, write_utf8_file,
+    validate_filesystem_instance_name, write_bytes_if_changed,
 };
 
 #[derive(Deserialize)]
@@ -825,7 +826,7 @@ pub(super) fn high_level_path_segments(raw: &str, service: &str) -> Result<Vec<S
 /// A dotted path may carry `[n]` after a segment, as compact output prints
 /// duplicates. Returns the bare segments and, when any ordinal was given,
 /// one ordinal per segment.
-pub(super) fn split_inline_ordinals(segments: Vec<String>) -> (Vec<String>, Vec<usize>) {
+pub(crate) fn split_inline_ordinals(segments: Vec<String>) -> (Vec<String>, Vec<usize>) {
     let mut bare = Vec::with_capacity(segments.len());
     let mut ordinals = Vec::with_capacity(segments.len());
     let mut any = false;
@@ -2545,7 +2546,8 @@ pub(crate) fn closest_property_names<'a>(
         if !seen.insert(lower.clone()) {
             continue;
         }
-        let substring = lower.contains(&wanted_lower) || wanted_lower.contains(&lower);
+        let substring = lower.contains(&wanted_lower)
+            || lower.len() >= prefix_limit && wanted_lower.contains(&lower);
         let distance = edit_distance(&wanted_lower, &lower);
         let shared_prefix = wanted_lower
             .bytes()
@@ -4110,7 +4112,9 @@ pub(super) fn bytecode_apply_property_batch(args: BytecodeApplyPropertyBatchArgs
             .filter_map(|operation| operation.get("path").and_then(Value::as_str))
             .map(|path| loaded.root.join(path))
             .collect();
-        stage.publish(&loaded.root, false)?;
+        let published = stage.publish(&loaded.root, false)?;
+        let source = &loaded.project.source_root;
+        record_published_files(&loaded.root, source, &published)?;
         result
     } else {
         let projection = config::stage_project(&loaded)?;
@@ -4790,9 +4794,7 @@ pub(super) fn bytecode_set_source(mut args: BytecodeSetSourceArgs) -> Result<()>
             .get(index)
             .and_then(Option::as_ref)
             .context("Could not resolve projected source file path")?;
-        let changed = file_contents_differ(source_path, source.as_bytes())?;
-        write_utf8_file(source_path, &source)?;
-        (source_path.clone(), changed)
+        (source_path.clone(), write_source(source_path, &source)?)
     } else {
         write_bytecode_source_file(&settings_file, &document, &service, index, &source)?
     };
@@ -4867,17 +4869,18 @@ fn write_bytecode_source_file(
         .ok_or_else(|| {
             anyhow::anyhow!("Could not resolve source file path for {}", instance.name)
         })?;
-    let changed = file_contents_differ(&source_path, source.as_bytes())?;
-    write_utf8_file(&source_path, source)?;
+    let changed = write_source(&source_path, source)?;
     Ok((source_path, changed))
 }
 
-fn file_contents_differ(path: &Path, expected: &[u8]) -> Result<bool> {
-    match fs::read(path) {
-        Ok(current) => Ok(current != expected),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
-        Err(error) => Err(error).with_context(|| format!("Failed to read {}", path.display())),
-    }
+/// Writes one script file and says whether it held another text.
+fn write_source(path: &Path, source: &str) -> Result<bool> {
+    let changed = read_file_if_present(path)
+        .with_context(|| format!("Failed to read {}", path.display()))?
+        .is_none_or(|current| current != source.as_bytes());
+    let writes = BTreeMap::from([(path.to_path_buf(), source.as_bytes().to_vec())]);
+    apply_file_mutations(&writes, &[])?;
+    Ok(changed)
 }
 
 pub(crate) fn check_new_source_file(path: &Path, expected: &[u8]) -> Result<()> {
@@ -5523,6 +5526,26 @@ fn write_file_mutations(
         .map(|path| read_file_if_present(path))
         .collect::<io::Result<Vec<_>>>()?;
     let kept = kept_removals(writes, &paths, &originals);
+    let removed = removals
+        .iter()
+        .map(|path| exact_path_key(path))
+        .filter(|key| !kept.contains(key))
+        .collect::<HashSet<_>>();
+    // A script another path receives as it is only moves.
+    let received = (paths.iter().zip(&originals))
+        .filter(|(_, original)| original.is_none())
+        .filter_map(|(path, _)| writes.get(path).map(Vec::as_slice))
+        .collect::<HashSet<_>>();
+    let replaced = paths.iter().zip(&originals).filter_map(|(path, original)| {
+        let (before, after) = (original.as_deref()?, writes.get(path).map(Vec::as_slice));
+        let changes = after.is_some()
+            || removed.contains(&exact_path_key(path)) && !received.contains(before);
+        changes.then_some((path.as_path(), before, after))
+    });
+    let recased = case_moves
+        .iter()
+        .map(|(_, to, original)| (to.as_path(), original.as_slice(), Some(&*writes[*to])));
+    let history = keep_scripts(replaced.chain(recased))?;
     let mut permission_paths = paths.clone();
     for (from, to, _) in &case_moves {
         permission_paths.push((*from).clone());
@@ -5595,6 +5618,7 @@ fn write_file_mutations(
     let Err(error) = apply else {
         return Ok(());
     };
+    history.into_iter().for_each(SyncHistory::withdraw);
     let mut rollback_errors = Vec::new();
     for (path, original) in paths.iter().zip(originals).rev() {
         let restore = if let Some(original) = original {

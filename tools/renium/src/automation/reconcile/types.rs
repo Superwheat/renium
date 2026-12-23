@@ -293,6 +293,47 @@ pub(crate) fn remember_place(
     first.remember(scopes, &changed, files)
 }
 
+/// Remembers what importing `place` left in the files, for `import_guard`
+/// and for a Studio that opens the place.
+pub(crate) fn remember_import(
+    root: &Path,
+    place: &Path,
+    scopes: &[PathBuf],
+    files: &BTreeMap<PathBuf, PublishEntryState>,
+) -> Result<()> {
+    remember_place(root, place, false, scopes, files)?;
+    let path = pull_state_path(root, "import");
+    let state = SyncedFiles::read(path.clone())?.unwrap_or(SyncedFiles {
+        path,
+        ..Default::default()
+    });
+    state.remember(scopes, &[], files)
+}
+
+/// Tells the files that hold what an import or a sync of the project left in
+/// them from those changed since.
+pub(crate) fn import_guard(root: &Path) -> Result<PullGuard> {
+    let mut states = Vec::new();
+    for entry in WalkDir::new(root.join(".renium").join(RECORD_DIR)).max_depth(1) {
+        let Ok(path) = entry.map(walkdir::DirEntry::into_path) else {
+            break;
+        };
+        if path.to_string_lossy().ends_with(".pull.rmp") {
+            states.extend(SyncedFiles::read(path)?.map(|files| files.hashes));
+        } else if path.extension().is_some_and(|extension| extension == "rmp")
+            && let Ok(record) = rmp_serde::from_slice::<PairRecord>(&fs::read(&path)?)
+            && let Some(baseline) = record.baseline
+        {
+            states.push(Arc::new(baseline.file_digests(|_| true).collect()));
+        }
+    }
+    Ok(PullGuard::new(move |path, state| {
+        let digest = publish_digest(state);
+        digest.is_none() && states.is_empty()
+            || (states.iter()).any(|files| files.get(path).map(String::as_str) == digest)
+    }))
+}
+
 pub(crate) fn synced_files(context: &BoundContext, bridge: &BridgeServer) -> Result<SyncedFiles> {
     let key = PairIdentity::from_context(context, bridge)?.pair_key();
     let root = Path::new(&context.root);

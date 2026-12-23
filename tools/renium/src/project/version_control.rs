@@ -31,7 +31,7 @@ use crate::snapshot::refs::{
 use crate::system::files::{
     fnv1a_hex, resolve_link_project_root, strip_extended_prefix, write_bytes_if_changed,
 };
-use crate::system::tools::{run_git_bytes, run_git_checked};
+use crate::system::tools::{hidden_command, run_git_bytes, run_git_checked};
 
 const VC_GITATTRIBUTES_TEMPLATE: &str = "\
 # Renium project version-control policy (written by `renium vc-init`).
@@ -2604,6 +2604,42 @@ fn read_settings_doc_or_empty(path: &Path, label: &str) -> Result<SettingsByteco
     }
     SettingsBytecode::read_file(path)
         .with_context(|| format!("Failed to read {label} file {}", path.display()))
+}
+
+/// Puts the project's files as the commit `revision` holds them in `folder`.
+pub(super) fn checkout_revision(
+    project: Option<&Path>,
+    revision: &str,
+    folder: &Path,
+) -> Result<()> {
+    let root = crate::project::config::load_project(project, None)?.root;
+    let index = folder.join(".renium").join("index");
+    fs::create_dir_all(index.with_file_name(""))?;
+    let git = |cwd: &Path, arguments: &[&str]| -> Result<String> {
+        let output = hidden_command("git")
+            .args(arguments)
+            .current_dir(cwd)
+            .env("GIT_INDEX_FILE", &index)
+            .output()
+            .context("Could not run git")?;
+        if !output.status.success() {
+            bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    };
+    let commit = format!("{revision}^{{commit}}");
+    let commit = git(&root, &["rev-parse", "--verify", &commit])
+        .ok()
+        .with_context(|| {
+            format!("{revision} is no place file, project folder or Git revision of this project")
+        })?;
+    let top = git(&root, &["rev-parse", "--show-toplevel"])?;
+    let inside = git(&root, &["rev-parse", "--show-prefix"])?;
+    git(&root, &["read-tree", &format!("{commit}:{inside}")])
+        .with_context(|| format!("{revision} does not hold this project"))?;
+    let to = format!("--prefix={}/", folder.to_string_lossy().replace('\\', "/"));
+    git(Path::new(&top), &["checkout-index", "--all", &to])?;
+    Ok(())
 }
 
 struct StagedVersions {

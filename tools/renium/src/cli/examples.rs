@@ -63,7 +63,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "cmp",
-        "Examples:\n  rbx cmp Place.rbxl\n  rbx cmp Before.rbxl --full --all\n  rbx cmp Before.rbxl After.rbxlx --full --all",
+        "Examples:\n  rbx cmp Place.rbxl\n  rbx cmp Before.rbxl After.rbxlx --all\n  rbx cmp HEAD\n  rbx cmp studio --path Workspace.Map",
     ),
     ("dr", "Examples:\n  rbx dr"),
     (
@@ -249,7 +249,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "rev",
-        "Examples:\n  rbx rev --service Workspace --settings-id editor:item",
+        "Examples:\n  rbx rev --list\n  rbx rev --path src/ServerScriptService/Main.server.luau\n  rbx rev --sync latest\n  rbx rev --service Workspace --settings-id editor:item",
     ),
     (
         "me",
@@ -293,7 +293,10 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
         "bep",
         "Examples:\n  rbx bep -o place.rbxl\n  rbx bep --base Original.rbxl -o place.rbxl",
     ),
-    ("pi", "Examples:\n  rbx pi Place.rbxl"),
+    (
+        "pi",
+        "Examples:\n  rbx pi Place.rbxl\n  rbx pi Place.rbxl --replace-local",
+    ),
     (
         "bim",
         "Examples:\n  rbx bim ReplicatedStorage --model model.rbxm -I editor:parent",

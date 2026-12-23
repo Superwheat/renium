@@ -1,7 +1,8 @@
 //! What two places differ in, in words: the changed lines of each script,
 //! and one line for each other instance.
 
-use std::collections::BTreeMap;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
 use serde_json::{Map, Value, json};
@@ -23,7 +24,7 @@ pub(super) struct Sides<'a> {
     pub(super) after: &'a str,
 }
 
-fn source(instance: &SettingsBytecodeInstance) -> String {
+pub(super) fn source(instance: &SettingsBytecodeInstance) -> String {
     let source = instance.properties.get("Source");
     let source = source.map(crate::settings::held::resolve);
     let source = source.as_deref().and_then(Value::as_str);
@@ -215,7 +216,7 @@ fn gather_move(moves: &mut Vec<Move>, (turn, by): ([f64; 9], [f64; 3]), path: St
 
 /// `Workspace.Map.Tree and 33 more moved by 10,0,5`: of what moved together
 /// the instances above the others are named.
-fn move_line(one: Move) -> String {
+fn move_line(one: &Move) -> String {
     let mut named: Vec<&String> = Vec::new();
     for path in &one.paths {
         if !(named.iter()).any(|above| {
@@ -264,10 +265,102 @@ fn counted(classes: &Map<String, Value>) -> String {
     format!("{total} inside: {}", shown.join(", "))
 }
 
+/// What an instance line tells, in the order the answer prints them: what is
+/// gone or has another name comes before the changes a limit may cut.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Told {
+    Gone,
+    Renamed,
+    New,
+    Changed,
+}
+
+/// The same thing told of one or more instances.
+struct Line {
+    told: Told,
+    /// The instance's class, and what only one place has inside it.
+    class: String,
+    change: String,
+    paths: Vec<String>,
+}
+
+/// So many instances with one change share a line.
+const FOLDED: usize = 3;
+const NAMED: usize = 6;
+
+impl Line {
+    fn text(&self, lead: &str, all: bool) -> String {
+        let change = match self.change.is_empty() {
+            true => String::new(),
+            false => format!(": {}", self.change),
+        };
+        if let [path] = &self.paths[..] {
+            return match *path == self.class {
+                true => format!("{lead}{path}{change}"),
+                false => format!("{lead}{path} ({}){change}", self.class),
+            };
+        }
+        let above = |path: &str| path.rfind('.').map_or(0, |dot| dot + 1);
+        let mut shared = self.paths[0][..above(&self.paths[0])].to_string();
+        while !self.paths.iter().all(|path| path.starts_with(&shared)) {
+            shared.truncate(above(shared.trim_end_matches('.')));
+        }
+        let named = if all { self.paths.len() } else { NAMED };
+        let mut names = (self.paths.iter().take(named))
+            .map(|path| &path[shared.len()..])
+            .collect::<Vec<_>>()
+            .join(", ");
+        if self.paths.len() > named {
+            let _ = write!(names, " and {} more", self.paths.len() - named);
+        }
+        let under = match shared.trim_end_matches('.') {
+            "" => " instances".to_string(),
+            shared => format!(" under {shared}"),
+        };
+        let count = self.paths.len();
+        format!("{lead}{count}{under} ({}){change}: {names}", self.class)
+    }
+}
+
+/// Gathers the instances of which the same is told, and tells it of few of
+/// them one by one.
+fn folded(lines: Vec<Line>) -> Vec<Line> {
+    let mut groups = Vec::<Line>::new();
+    let mut known = HashMap::new();
+    for line in lines {
+        let key = (line.told, line.class.clone(), line.change.clone());
+        match known.entry(key) {
+            Entry::Occupied(at) => {
+                let group: &mut Line = &mut groups[*at.get()];
+                group.paths.extend(line.paths);
+            }
+            Entry::Vacant(at) => {
+                at.insert(groups.len());
+                groups.push(line);
+            }
+        }
+    }
+    let mut lines = (groups.into_iter())
+        .flat_map(|group| match group.paths.len() >= FOLDED {
+            true => vec![group],
+            false => (group.paths.iter())
+                .map(|path| Line {
+                    told: group.told,
+                    class: group.class.clone(),
+                    change: group.change.clone(),
+                    paths: vec![path.clone()],
+                })
+                .collect(),
+        })
+        .collect::<Vec<_>>();
+    lines.sort_by_key(|line| line.told);
+    lines
+}
+
 #[derive(Default)]
 struct Parts {
     scripts: Vec<Script>,
-    instances: Vec<String>,
+    instances: Vec<Line>,
     moves: Vec<Move>,
 }
 
@@ -295,8 +388,16 @@ impl Parts {
         if !is_script || inside.is_some() {
             let (path, class) = at(entry, side).unwrap_or_default();
             let inside = inside.map_or_else(String::new, |inside| format!(", {}", counted(inside)));
-            self.instances
-                .push(format!("only in {only_in}: {path} ({class}{inside})"));
+            self.instances.push(Line {
+                told: if side == "after" {
+                    Told::New
+                } else {
+                    Told::Gone
+                },
+                class: format!("{class}{inside}"),
+                change: String::new(),
+                paths: vec![path],
+            });
         }
         for script in entry["scripts"].as_array().into_iter().flatten() {
             self.script_of(script, side, only_in);
@@ -310,8 +411,10 @@ impl Parts {
         }
         let (was, was_class) = at(entry, "before").unwrap_or_default();
         let mut words = Vec::new();
-        if was != path {
+        let mut told = Told::Changed;
+        if was != path && (entry["kind"] == "moved" || !same_names(entry)) {
             words.push(format!("was {was}"));
+            told = Told::Renamed;
         }
         if was_class != class {
             words.push(format!("was a {was_class}"));
@@ -325,22 +428,35 @@ impl Parts {
                 }
             }
         }
-        let mut title = match path == class {
-            true => path,
-            false => format!("{path} ({class})"),
+        let line = Line {
+            told,
+            class: class.to_string(),
+            change: words.join("; "),
+            paths: vec![path],
         };
-        if !words.is_empty() {
-            let _ = write!(title, ": {}", words.join("; "));
-        }
         match lines {
             Some(lines) => self.scripts.push(Script {
-                title,
+                title: line.text("", true),
                 lines,
                 indent: "",
             }),
-            None => self.instances.push(title),
+            None => self.instances.push(line),
         }
     }
+}
+
+/// Whether an instance has the names it had, whatever its numbers among
+/// siblings of one name.
+fn same_names(entry: &Value) -> bool {
+    let names = |side: &str| {
+        let names = strings(
+            entry[side]["path"]
+                .as_array()
+                .map_or(&[][..], Vec::as_slice),
+        );
+        crate::bytecode::split_inline_ordinals(names).0
+    };
+    names("before") == names("after")
 }
 
 fn strings(values: &[Value]) -> Vec<String> {
@@ -389,21 +505,55 @@ pub(super) fn text(result: &Value, sides: &Sides<'_>, limit: Option<usize>) -> S
         }
     }
     let mut text = format!("- {before}  + {after}\n");
-    let instances = (parts.moves.into_iter().map(move_line))
-        .chain(parts.instances)
-        .collect::<Vec<_>>();
     script_lines(
         parts.scripts,
         limit.map_or(usize::MAX, |_| SCRIPT_LINES),
         &mut text,
     );
-    let shown = limit.unwrap_or(usize::MAX);
-    for line in instances.iter().take(shown) {
-        let _ = writeln!(text, "{line}");
+    let mut shown = limit.unwrap_or(usize::MAX);
+    let mut hidden = BTreeMap::new();
+    let mut tell = |told: Told, count: usize, line: &dyn Fn() -> String| {
+        if shown > 0 {
+            shown -= 1;
+            let _ = writeln!(text, "{}", line());
+        } else {
+            *hidden.entry(told).or_insert(0) += count;
+        }
+    };
+    let instances = folded(parts.instances);
+    let changed = instances.partition_point(|line| line.told < Told::Changed);
+    let (first, changes) = instances.split_at(changed);
+    let print = |line: &Line| {
+        let lead = match line.told {
+            Told::Gone => format!("only in {before}: "),
+            Told::New => format!("only in {after}: "),
+            Told::Renamed | Told::Changed => String::new(),
+        };
+        line.text(&lead, limit.is_none())
+    };
+    for line in first {
+        tell(line.told, line.paths.len(), &|| print(line));
     }
-    if instances.len() > shown {
-        let more = instances.len() - shown;
-        let _ = writeln!(text, "… {more} more instances, --all prints them");
+    for one in &parts.moves {
+        tell(Told::Changed, one.paths.len(), &|| move_line(one));
+    }
+    for line in changes {
+        tell(line.told, line.paths.len(), &|| print(line));
+    }
+    if !hidden.is_empty() {
+        let kinds = (hidden.iter())
+            .map(|(told, count)| match told {
+                Told::Gone => format!("{count} only in {before}"),
+                Told::Renamed => format!("{count} renamed or moved"),
+                Told::New => format!("{count} only in {after}"),
+                Told::Changed => format!("{count} changed"),
+            })
+            .collect::<Vec<_>>();
+        let _ = writeln!(
+            text,
+            "… more instances: {}; --all prints them",
+            kinds.join(", ")
+        );
     }
     let unread = left_out(result);
     text.push_str("Everything else is the same");

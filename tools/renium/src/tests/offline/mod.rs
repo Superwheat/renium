@@ -360,6 +360,7 @@ pub(super) fn run_at(root: &Path, mode: CaptureMode, args: &[&str]) -> Outcome {
             };
         }
     };
+    let _running = crate::app::context::run_as(args[0]);
     captured(
         root,
         capture_output(mode, || {

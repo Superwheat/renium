@@ -1,19 +1,20 @@
 //! Offline comparison, using the same identity matcher as reconciliation but
 //! comparing every decoded value (not reconciliation's ignored-field policy).
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use rbx_dom_weak::{
     WeakDom,
-    types::{ContentType, Ref, Variant},
+    types::{ContentType, Ref, Variant, VariantType},
 };
 use serde_json::{Map, Value, json};
 
 use crate::app::output::log_global;
 use crate::cli::ComparePlaceArgs;
 use crate::daemon::memory::release_between_phases;
+use crate::editor::sync::is_lua_source_class;
 use crate::rbx::encode::{
     rbx_logical_property_name, rbx_model_property_descriptor, rbx_property_descriptor,
     rbx_serialized_property_name_for_logical,
@@ -207,14 +208,22 @@ fn omit_one_sided_members(
 }
 
 /// Whether the reflection gives a class no default for a property, under
-/// any of its names: elision cannot have removed it from an instance.
+/// any of its names: elision cannot have removed it from an instance. A
+/// reference left out is one to nothing.
 fn has_no_default(
     database: &rbx_reflection::ReflectionDatabase<'_>,
     class: &rbx_reflection::ClassDescriptor<'_>,
     class_name: &str,
     name: &str,
 ) -> bool {
-    database.find_default_property(class, name).is_none()
+    let reference = rbx_property_descriptor(database, class_name, name).is_some_and(|property| {
+        matches!(
+            property.data_type,
+            rbx_reflection::DataType::Value(VariantType::Ref)
+        )
+    });
+    !reference
+        && database.find_default_property(class, name).is_none()
         && rbx_logical_property_name(database, class_name, name)
             .is_none_or(|logical| database.find_default_property(class, logical).is_none())
         && rbx_serialized_property_name_for_logical(database, class_name, name)
@@ -282,9 +291,11 @@ mod tests;
 /// counted so the report names that boundary instead of calling them
 /// deletions. A property Roblox replaced moves to its successor as the
 /// writer moves it (a Sound's SoundId to AudioContent, BrickColor to Color);
-/// a successor the instance already carries wins.
+/// a successor the instance already carries wins. A part without a collision
+/// hull gets the placeholder.
 pub(super) fn project_properties_as_saved(dom: &mut WeakDom) -> Result<BTreeMap<String, usize>> {
     use rbx_reflection::{PropertyKind, PropertySerialization};
+    crate::rbx::encode::fill_box_hulls(dom, |_| true);
     let database = rbx_reflection_database::get()?;
     let mut omitted = HashMap::<rbx_dom_weak::Ustr, usize>::new();
     // How a class saves a name is looked up once: a place holds each many
@@ -940,16 +951,159 @@ fn location_text(value: &Value) -> Option<(String, String)> {
     Some((class, path))
 }
 
-fn location(document: &SettingsBytecode, index: usize) -> Value {
-    let mut path = Vec::new();
-    let mut current = Some(index);
-    while let Some(index) = current {
-        let instance = &document.instances[index];
-        path.push(instance.name.clone());
-        current = instance.parent_index;
+/// The number of each instance among its siblings of the same name, 0 where it
+/// has none.
+fn sibling_ordinals(document: &SettingsBytecode) -> Vec<usize> {
+    let mut counts = HashMap::new();
+    let mut ordinals = Vec::with_capacity(document.instances.len());
+    for row in &document.instances {
+        let count = counts.entry((row.parent_index, &row.name)).or_insert(0);
+        *count += 1;
+        ordinals.push(*count);
     }
-    path.reverse();
-    json!({"path":path, "className":document.instances[index].class_name, "index":index + 1})
+    for (row, ordinal) in document.instances.iter().zip(&mut ordinals) {
+        if counts[&(row.parent_index, &row.name)] == 1 {
+            *ordinal = 0;
+        }
+    }
+    ordinals
+}
+
+/// One place of a comparison, whose instances an answer names.
+struct Named<'a> {
+    document: &'a SettingsBytecode,
+    ordinals: std::cell::OnceCell<Vec<usize>>,
+    rows: std::cell::OnceCell<HashMap<&'a str, usize>>,
+}
+
+impl<'a> Named<'a> {
+    fn new(document: &'a SettingsBytecode) -> Self {
+        Self {
+            document,
+            ordinals: Default::default(),
+            rows: Default::default(),
+        }
+    }
+
+    /// The names down to an instance, each with its number among siblings of
+    /// the same name as `--path` takes it: `Part[2]`.
+    fn path(&self, index: usize) -> Vec<String> {
+        let ordinals = self
+            .ordinals
+            .get_or_init(|| sibling_ordinals(self.document));
+        let mut path = Vec::new();
+        let mut current = Some(index);
+        while let Some(index) = current {
+            let instance = &self.document.instances[index];
+            path.push(match ordinals[index] {
+                0 => instance.name.clone(),
+                ordinal => format!("{}[{ordinal}]", instance.name),
+            });
+            current = instance.parent_index;
+        }
+        path.reverse();
+        path
+    }
+
+    fn location(&self, index: usize) -> Value {
+        let class = &self.document.instances[index].class_name;
+        json!({"path":self.path(index), "className":class, "index":index + 1})
+    }
+
+    /// Puts the path of the instance a value refers to in its place.
+    fn name_reference(&self, value: &mut Value) {
+        if value["_type"] != "Ref" {
+            return;
+        }
+        let rows = self.rows.get_or_init(|| {
+            (self.document.instances.iter().enumerate())
+                .map(|(row, instance)| (instance.settings_id.as_str(), row))
+                .collect()
+        });
+        if let Some(row) = value["settingsId"].as_str().and_then(|id| rows.get(id)) {
+            *value = json!(self.path(*row).join("."));
+        }
+    }
+}
+
+/// A script renamed or moved as a file has a new identity. Each script only
+/// `before` holds takes the one of its class only `after` holds with the same
+/// text, or of the same name or parent with mostly the same text, as itself.
+fn pair_moved_scripts(before: &SettingsBytecode, after: &mut SettingsBytecode) {
+    const MOST_COMPARED: usize = 2_500;
+    let alone = |document: &SettingsBytecode, other: &SettingsBytecode| {
+        let other = (other.instances.iter())
+            .map(|instance| instance.settings_id.as_str())
+            .collect::<HashSet<_>>();
+        (document.instances.iter().enumerate())
+            .filter(|(_, instance)| {
+                is_lua_source_class(&instance.class_name)
+                    && !other.contains(instance.settings_id.as_str())
+            })
+            .map(|(row, instance)| (row, super::place_diff_words::source(instance)))
+            .filter(|(_, source)| !source.trim().is_empty())
+            .collect::<Vec<_>>()
+    };
+    let (gone, mut new) = (alone(before, after), alone(after, before));
+    if gone.is_empty() || new.is_empty() {
+        return;
+    }
+    let mut after_ids = (after.instances.iter())
+        .map(|instance| instance.settings_id.clone())
+        .collect::<Vec<_>>();
+    let compared = gone.len() * new.len() <= MOST_COMPARED;
+    let parent = |document: &SettingsBytecode, row: usize| {
+        (document.instances[row].parent_index)
+            .map(|parent| document.instances[parent].settings_id.clone())
+    };
+    for (row, source) in gone {
+        let old = &before.instances[row];
+        let likeness = |(at, text): &(usize, String)| {
+            let one = &after.instances[*at];
+            if one.class_name != old.class_name {
+                return 0.0;
+            }
+            let same_name = one.name == old.name;
+            if *text == source {
+                return 1.0 + f32::from(u8::from(same_name));
+            }
+            if !compared || !same_name && parent(after, *at) != parent(before, row) {
+                return 0.0;
+            }
+            similar::TextDiff::from_lines(&source, text).ratio()
+        };
+        let best = (new.iter().map(likeness).enumerate())
+            .max_by(|(_, one), (_, other)| one.total_cmp(other))
+            .filter(|(_, likeness)| *likeness >= 0.5);
+        if let Some((at, _)) = best {
+            after_ids[new.remove(at).0].clone_from(&old.settings_id);
+        }
+    }
+    take_settings_ids(after, after_ids);
+}
+
+/// `wanted` as `names` spell it, whatever its letter case.
+pub(super) fn known_name<'a>(
+    kind: &str,
+    wanted: &str,
+    names: impl Iterator<Item = &'a str> + Clone,
+) -> Result<String> {
+    let mut same = names
+        .clone()
+        .filter(|name| name.eq_ignore_ascii_case(wanted))
+        .collect::<Vec<_>>();
+    same.sort_by_key(|name| *name != wanted);
+    if let Some(name) = same.first() {
+        return Ok((*name).to_string());
+    }
+    let nearest = crate::bytecode::closest_property_names(wanted, names).join(", ");
+    bail!("No {kind} is named {wanted}; nearest: {nearest}")
+}
+
+pub(super) fn property_names<'a>(
+    database: &'a rbx_reflection::ReflectionDatabase<'a>,
+) -> impl Iterator<Item = &'a str> + Clone {
+    (database.classes.values()).flat_map(|class| class.properties.keys().map(|name| &**name))
 }
 
 /// Same-named siblings whose contents swapped places (a Boards folder of
@@ -1189,6 +1343,9 @@ fn changed_fields_of(
     let noise =
         |name: &str, before: Option<&Value>, after: Option<&Value>| {
             field_noise(before, after)
+                || class_name.is_some()
+                    && before.or(after).is_some_and(|value| value == "")
+                    && before.is_some() != after.is_some()
                 || class_name.is_some_and(|class_name| {
                     crate::settings::equivalence::is_asset_reference_property(class_name, name)
                         && asset_spelling_noise(before, after)
@@ -2574,15 +2731,11 @@ fn selected_rows(
     if paths.is_empty() {
         return vec![true; document.instances.len()];
     }
-    let mut ordinals = Vec::new();
-    if paths.iter().any(|(_, ords)| !ords.is_empty()) {
-        let mut counts = HashMap::new();
-        for row in &document.instances {
-            let count = counts.entry((row.parent_index, &row.name)).or_insert(0);
-            *count += 1;
-            ordinals.push(*count);
-        }
-    }
+    let ordinals = if paths.iter().any(|(_, ords)| !ords.is_empty()) {
+        sibling_ordinals(document)
+    } else {
+        Default::default()
+    };
     let mut selected = vec![false; document.instances.len()];
     for (index, row) in document.instances.iter().enumerate() {
         selected[index] = row.parent_index.is_some_and(|p| selected[p]);
@@ -2592,7 +2745,7 @@ fn selected_rows(
                 let Some(i) = here else { return false };
                 here = document.instances[i].parent_index;
                 document.instances[i].name == *name
-                    && (ords.is_empty() || ordinals[i] == ords[depth])
+                    && (ords.is_empty() || ordinals[i].max(1) == ords[depth])
             }) && here.is_none()
             {
                 *seen = true;
@@ -2623,7 +2776,7 @@ fn subtree_row(
 }
 
 fn subtree_difference(
-    document: &SettingsBytecode,
+    place: &Named<'_>,
     index: usize,
     kind: &str,
     roots: &mut [Option<usize>],
@@ -2631,7 +2784,7 @@ fn subtree_difference(
     limit: usize,
     args: &ComparePlaceArgs,
 ) {
-    let instance = &document.instances[index];
+    let instance = &place.document.instances[index];
     let show = subtree_row(instance.parent_index, roots, index, rows, limit, args.rows);
     let Some(root) = roots[index].filter(|&root| root < limit) else {
         return;
@@ -2654,9 +2807,12 @@ fn subtree_difference(
         {
             return;
         }
+        for value in properties.values_mut() {
+            place.name_reference(value);
+        }
         entry["properties"] = Value::Object(properties);
     }
-    entry[side] = location(document, index);
+    entry[side] = place.location(index);
     if show {
         entry["kind"] = json!(kind);
         if args.words {
@@ -2693,7 +2849,7 @@ fn collapse_only_uninterrupted_added_or_removed_branches() {
 /// places, whose identities are aligned.
 fn report(
     before: SettingsBytecode,
-    after: SettingsBytecode,
+    mut after: SettingsBytecode,
     (mut engine_managed, one_sided, reordered_siblings): SetAside,
     services: &BTreeSet<String>,
     args: &ComparePlaceArgs,
@@ -2701,13 +2857,29 @@ fn report(
     let database = rbx_reflection_database::get()?;
     let mut not_captured = BTreeMap::new();
     let started = Instant::now();
+    pair_moved_scripts(&before, &mut after);
+    let rows = || before.instances.iter().chain(&after.instances);
+    let class_filter = (args.class.as_deref())
+        .map(|class| {
+            let saved = rows().map(|instance| instance.class_name.as_str());
+            known_name(
+                "class",
+                class,
+                database.classes.keys().map(|name| &**name).chain(saved),
+            )
+        })
+        .transpose()?;
+    for name in &args.props {
+        let saved = rows().flat_map(|instance| instance.properties.keys().map(String::as_str));
+        known_name("property", name, property_names(database).chain(saved))?;
+    }
+    let (one, other) = (Named::new(&before), Named::new(&after));
     let before_ids = before
         .instances
         .iter()
         .enumerate()
         .map(|(i, instance)| (instance.settings_id.as_str(), i))
         .collect::<HashMap<_, _>>();
-    let mut matched = vec![false; before.instances.len()];
     let paths = args
         .path
         .iter()
@@ -2723,7 +2895,6 @@ fn report(
     if let Some((path, _)) = args.path.iter().zip(&found).find(|(_, seen)| !**seen) {
         bail!("Path {path:?} was not found on either side. Check it with `rbx v FILE --json`");
     }
-    let mut roots = vec![None; after.instances.len()];
     let mut differences = Vec::new();
     let (mut added, mut removed, mut changed, mut unchanged) = (0, 0, 0, 0);
     let limit = if args.all || args.words {
@@ -2734,6 +2905,7 @@ fn report(
     // Against a project, a saved field the project never captures says nothing
     // when the project lacks it.
     let project_target = args.against.is_none();
+    let projects = [args.input.is_dir(), project_target];
     let captured_by_class = if project_target {
         before
             .instances
@@ -2791,6 +2963,15 @@ fn report(
                         skipped.push((name.to_string(), Skipped::EngineManaged));
                         return false;
                     }
+                    // A project leaves out a hull its base place holds.
+                    if name == "PhysicalConfigData"
+                        && projects[0] != projects[1]
+                        && [old, instance].map(|side| side.properties.contains_key(name))
+                            == projects
+                    {
+                        skipped.push((name.to_string(), Skipped::EngineManaged));
+                        return false;
+                    }
                     if project_target
                         && name != "PhysicalConfigData"
                         && !instance.properties.contains_key(name)
@@ -2828,7 +3009,24 @@ fn report(
             .map(compare_record)
             .collect::<Vec<_>>()
     };
-    let class_filter = args.class.as_deref();
+    let class_filter = class_filter.as_deref();
+    let mut matched = vec![false; before.instances.len()];
+    for (previous, ..) in records.iter().flatten() {
+        matched[*previous] = true;
+    }
+    let mut roots = vec![None; before.instances.len()];
+    for (index, instance) in before.instances.iter().enumerate() {
+        if matched[index]
+            || !before_selected[index]
+            || class_filter.is_some_and(|class| instance.class_name != class)
+        {
+            continue;
+        }
+        removed += 1;
+        let (rows, kind) = (&mut differences, "removed");
+        subtree_difference(&one, index, kind, &mut roots, rows, limit, args);
+    }
+    let mut roots = vec![None; after.instances.len()];
     for (index, (instance, record)) in after.instances.iter().zip(records).enumerate() {
         let selected_before = record
             .as_ref()
@@ -2836,25 +3034,14 @@ fn report(
         if (!after_selected[index] && !selected_before)
             || class_filter.is_some_and(|class| instance.class_name != class)
         {
-            if let Some((previous, ..)) = &record {
-                matched[*previous] = true;
-            }
             continue;
         }
-        let Some((previous, properties, attributes, skipped)) = record else {
+        let Some((previous, mut properties, attributes, skipped)) = record else {
             added += 1;
-            subtree_difference(
-                &after,
-                index,
-                "added",
-                &mut roots,
-                &mut differences,
-                limit,
-                args,
-            );
+            let (rows, kind) = (&mut differences, "added");
+            subtree_difference(&other, index, kind, &mut roots, rows, limit, args);
             continue;
         };
-        matched[previous] = true;
         for (name, kind) in skipped {
             let bucket = match kind {
                 Skipped::EngineManaged => &mut engine_managed,
@@ -2874,27 +3061,17 @@ fn report(
         } else {
             changed += 1;
             if differences.len() < limit {
-                differences.push(json!({"kind":if moved {"moved"} else {"changed"},"before":location(&before, previous),"after":location(&after, index),"properties":properties,"attributes":attributes}));
+                if values {
+                    for field in properties.iter_mut().filter_map(Value::as_object_mut) {
+                        for (side, names) in [("before", &one), ("after", &other)] {
+                            if let Some(value) = field.get_mut(side) {
+                                names.name_reference(value);
+                            }
+                        }
+                    }
+                }
+                differences.push(json!({"kind":if moved {"moved"} else {"changed"},"before":one.location(previous),"after":other.location(index),"properties":properties,"attributes":attributes}));
             }
-        }
-    }
-    roots.clear();
-    roots.resize(before.instances.len(), None);
-    for (index, was_matched) in matched.into_iter().enumerate() {
-        if !was_matched && before_selected[index] {
-            if class_filter.is_some_and(|class| before.instances[index].class_name != class) {
-                continue;
-            }
-            removed += 1;
-            subtree_difference(
-                &before,
-                index,
-                "removed",
-                &mut roots,
-                &mut differences,
-                limit,
-                args,
-            );
         }
     }
     log_global(
