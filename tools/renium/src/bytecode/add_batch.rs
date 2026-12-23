@@ -1901,7 +1901,7 @@ impl BatchState<'_> {
                     1 => _ = object.insert("from".to_string(), from.remove(0)),
                     _ => _ = object.insert("from".to_string(), json!(from)),
                 }
-                object.insert("path".to_string(), line.path(&shared));
+                object.insert("path".to_string(), line.path(shared));
                 Value::Object(object)
             })
             .collect()

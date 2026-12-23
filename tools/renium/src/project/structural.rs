@@ -727,8 +727,7 @@ pub(crate) fn move_instances_between_service_stores(
         result["pathOrdinals"] = json!(path.path_ordinals);
     } else {
         let store_paths = StorePaths::default();
-        let shared =
-            |item: usize, level| store_paths.shares_name(&target_after, roots[item], level);
+        let shared = |item: usize, level| store_paths.shares_name(target_after, roots[item], level);
         let paths = roots.iter().map(|root| &target_paths[root]);
         let (instances, truncated) = listed_paths(paths, EXAMPLES, shared);
         result["instances"] = json!(instances);
