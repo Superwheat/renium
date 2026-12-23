@@ -753,6 +753,24 @@ do
 	consoleMessage("bad input", "MessageError")
 	local errors = api.getConsoleOutput({ stepErrors = true }).errors
 	assert(#errors == 1 and errors[1].message == "bad input")
+	for _, line in {
+		{ "Script timeout: exhausted allowed execution time", "MessageError" },
+		{ "Stack Begin", "MessageInfo" },
+		{ "Script 'Workspace.Spin', Line 3 - function turn", "MessageInfo" },
+		{ "Script 'Workspace.Spin', Line 9", "MessageInfo" },
+		{ "Stack End", "MessageInfo" },
+		{ "Workspace.Spin:4: attempt to index nil with 'X'", "MessageError" },
+		{ "Stack Begin", "MessageInfo" },
+		{ "Script 'Workspace.Spin', Line 4", "MessageInfo" },
+		{ "Stack End", "MessageInfo" },
+		{ "Script 'by the game'", "MessageInfo" },
+	} do
+		consoleMessage(table.unpack(line))
+	end
+	local logged = api.getConsoleOutput({ limit = 3 }).entries
+	assert(logged[1].where == "Script 'Workspace.Spin', Line 3 - function turn\nScript 'Workspace.Spin', Line 9")
+	assert(logged[2].where == nil and logged[3].message == "Script 'by the game'")
+	api.getConsoleOutput({ markStep = true })
 	assert(#api.getConsoleOutput({ stepErrors = true }).errors == 0)
 end
 
@@ -885,6 +903,18 @@ do
 	assert(screen() == "Loading.Cover covers the screen", screen())
 	gui("TextButton", cover, "Play", 600, 500, 80, 40, { Text = "Play" })
 	assert(screen() == "Loading.Cover is open; its buttons: Loading.Cover.Play", screen())
+	cover:Destroy()
+	local poster = gui("ImageLabel", loading, "Poster", 0, -58, 1280, 720, { Image = "poster" })
+	assert(screen() == "Loading.Poster covers the screen", screen())
+	assert(api.gui.read("Main") == "shown, behind Loading.Poster, which covers the screen", api.gui.read("Main"))
+	assert(api.gui.read("Loading") == "shown" and string.find(api.gui.read("Main.HUD.Shop"), "@50,378, behind Loading.Poster", 1, true))
+	loading.Name = "Effects"
+	assert(screen() == nil and api.gui.read("Main") == "shown", "a picture by itself may be a vignette")
+	local progress = gui("TextLabel", poster, "Progress", 600, 500, 80, 40, { Text = "30%" })
+	assert(screen() == "Effects.Poster covers the screen", screen())
+	poster.ImageTransparency = 0.8
+	assert(screen() == nil, "it is fading out")
+	progress:Destroy()
 end
 
 do

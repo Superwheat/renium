@@ -6,8 +6,9 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Result, bail};
 
 use crate::bytecode::edit::collect_settings_subtree_preorder;
+use crate::bytecode::explorer::display_path;
 use crate::bytecode::query::{document_root_service_name, prefer_shallowest};
-use crate::bytecode::target::{LISTED, Route, SEPARATORS, split_number, text_of};
+use crate::bytecode::target::{LISTED, Route, SEPARATORS, split_number};
 use crate::editor::types::EditorInstancePath;
 use crate::settings::bytecode::SettingsBytecode;
 use crate::settings::tree::settings_children_by_parent;
@@ -303,7 +304,7 @@ impl StoreIndex {
             [] => Ok(Located::Removed),
             _ => {
                 let shown = found.iter().take(LISTED);
-                let paths = shown.map(|row| text_of(&self.path(document, *row), true));
+                let paths = shown.map(|row| text_of(&self.path(document, *row)));
                 let paths = paths.collect::<Vec<_>>().join(", ");
                 let more = match found.len().saturating_sub(LISTED) {
                     0 => String::new(),
@@ -399,4 +400,11 @@ impl StoreIndex {
 
 fn is_root(instance: &crate::settings::bytecode::SettingsBytecodeInstance) -> bool {
     instance.parent_index.is_none()
+}
+
+/// The path of one of several instances with one name.
+fn text_of(path: &EditorInstancePath) -> String {
+    let first = path.path_ordinals.iter().all(|ordinal| *ordinal == 1);
+    let text = display_path(&path.path_segments, Some(&path.path_ordinals));
+    if first { format!("{text}[1]") } else { text }
 }

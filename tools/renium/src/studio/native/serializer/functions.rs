@@ -107,16 +107,10 @@ impl FunctionInput {
     }
 
     #[cfg(any(target_os = "macos", test))]
-    pub(super) fn validate_call_contract(
-        &self,
-        name: &str,
-        module: &str,
-        entry_rva: u64,
-        field: usize,
-    ) -> Result<()> {
+    pub(super) fn validate_call_contract(&self, name: &str) -> Result<()> {
         ensure!(
             !matches!(self.mode, 1 | 2 | 5 | 10),
-            "yield-call-contract: HttpRbxApiService.{name}; candidate={module}+0x{entry_rva:X}, descriptor-field=0x{field:X}; hidden success/error continuation ABI, ownership and execution context unverified; no call executed"
+            "yield-call-contract: HttpRbxApiService.{name} answers later; hidden success/error continuation ABI, ownership and execution context unverified; no call executed"
         );
         Ok(())
     }
@@ -629,11 +623,7 @@ mod tests {
         let declared = |items: Value| request.validate_enums(&json!({ "HttpRequestType": items }));
         declared(json!([0, 2])).unwrap();
         assert!(declared(json!([2])).is_err());
-        assert!(
-            request
-                .validate_call_contract("HttpPostAsync", "Studio", 1, 16)
-                .is_err()
-        );
+        assert!(request.validate_call_contract("HttpPostAsync").is_err());
     }
 
     #[cfg(windows)]
@@ -675,17 +665,10 @@ mod tests {
                 })]
             };
             let input = input("HttpRbxApiService", name, &args).unwrap();
-            for (entry, field) in [(0x1234, 16), (0x87654321, 768)] {
-                let error = input
-                    .validate_call_contract(name, "Studio", entry, field)
-                    .unwrap_err()
-                    .to_string();
-                assert!(error.contains("yield-call-contract"));
-                assert!(error.contains(name));
-                assert!(error.contains(&format!("Studio+0x{entry:X}")));
-                assert!(error.contains(&format!("descriptor-field=0x{field:X}")));
-                assert!(error.contains("no call executed"));
-            }
+            let error = input.validate_call_contract(name).unwrap_err().to_string();
+            assert!(error.contains("yield-call-contract"));
+            assert!(error.contains(name));
+            assert!(error.contains("no call executed"));
         }
         input(
             "HttpRbxApiService",
@@ -693,7 +676,7 @@ mod tests {
             &[json!("reference/engine")],
         )
         .unwrap()
-        .validate_call_contract("GetDocumentationUrl", "Studio", 1234, 16)
+        .validate_call_contract("GetDocumentationUrl")
         .unwrap();
     }
 }

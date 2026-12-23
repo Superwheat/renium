@@ -32,6 +32,7 @@ use crate::bytecode::{
     read_store_for_structure, reject_owned_instance, release_settings_file_locks,
     resolve_bytecode_cli_settings_file, settings_lock_order_key, store_link_enforcement,
 };
+use crate::cloud::assets::named::{Assets, note_settled};
 use crate::editor::document::is_protected_engine_container;
 use crate::editor::paths::{
     build_editor_instance_paths_for_indices, build_editor_source_paths_by_index,
@@ -241,6 +242,23 @@ impl BatchOp {
         }
     }
 
+    /// The values the op writes, each with its property or `@` attribute.
+    fn given_mut(&mut self) -> impl Iterator<Item = (String, &mut Value)> {
+        let given = match self {
+            Self::Add(item) => Some((&mut item.props, &mut item.attrs)),
+            Self::Set(op) => Some((&mut op.props, &mut op.attrs)),
+            Self::Clone(op) => Some((&mut op.props, &mut op.attrs)),
+            _ => None,
+        };
+        given.into_iter().flat_map(|(props, attrs)| {
+            (props.iter_mut().map(|(name, value)| (name.clone(), value))).chain(
+                attrs
+                    .iter_mut()
+                    .map(|(name, value)| (format!("@{name}"), value)),
+            )
+        })
+    }
+
     /// The property and attribute values the op writes.
     fn written_values(&self) -> Box<dyn Iterator<Item = &Value> + '_> {
         match self {
@@ -416,6 +434,25 @@ pub(crate) fn parse_batch_ops(raw: &str) -> Result<Vec<BatchOp>> {
     Ok(items.into_iter().map(BatchOp::read).collect())
 }
 
+/// Gives the ops the assets their values name in the form a property loads,
+/// refuses an op with an asset it cannot load, and says what it changed.
+fn settle_assets(ops: &mut [BatchOp]) -> Vec<String> {
+    let assets = Assets::given(ops.iter_mut().flat_map(BatchOp::given_mut));
+    let mut told = Vec::new();
+    for op in ops {
+        let settled = (op.given_mut())
+            .map(|(name, value)| assets.settle(&name, value))
+            .collect::<Result<Vec<_>>>();
+        match settled {
+            Ok(settled) => told.extend(settled.into_iter().flatten()),
+            Err(error) => {
+                *op = BatchOp::Refused(error.to_string(), op.reference().map(str::to_string));
+            }
+        }
+    }
+    told
+}
+
 /// Applies every op in memory first, in order, then writes each touched
 /// store and its script files in one step. Every path of an op means the
 /// place as it was before the batch, or what the ops put there. An op that
@@ -425,11 +462,12 @@ pub(crate) fn parse_batch_ops(raw: &str) -> Result<Vec<BatchOp>> {
 /// the ops do not find, the store first gains what Studio has on the way to
 /// it, with no store locked, and the ops run again.
 pub(crate) fn apply_store_batch(
-    ops: Vec<BatchOp>,
+    mut ops: Vec<BatchOp>,
     resolve_store: &StoreResolver<'_>,
     push: bool,
     override_packages: bool,
 ) -> Result<BatchOutcome> {
+    let told = settle_assets(&mut ops);
     let mut asked = BTreeSet::new();
     loop {
         let mut batch = BatchState {
@@ -451,7 +489,9 @@ pub(crate) fn apply_store_batch(
         let missing = batch.missing_parents.difference(&asked).cloned();
         let missing = missing.collect::<Vec<_>>();
         if missing.is_empty() {
-            return batch.finish(push);
+            let mut outcome = batch.finish(push)?;
+            note_settled(&mut outcome.result, told);
+            return Ok(outcome);
         }
         drop(batch);
         for store in missing.chunk_by(|left, right| left.0 == right.0) {
