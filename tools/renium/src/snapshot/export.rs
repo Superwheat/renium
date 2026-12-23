@@ -404,7 +404,9 @@ impl ExportProjectStage {
         let mut loaded = config::try_load_project(None, Some(project_root))?
             .filter(|loaded| loaded.root == project_root);
         if let Some(loaded) = loaded.as_mut() {
+            config::validate_project_header(loaded)?;
             scope_export_project(loaded, services);
+            config::validate_project_targets(loaded)?;
         }
         let mut publish_paths = Vec::new();
         let mut clone_paths = Vec::new();

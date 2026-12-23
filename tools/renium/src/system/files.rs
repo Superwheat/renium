@@ -98,6 +98,11 @@ pub(crate) fn exact_path_key(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
+/// A path as one word of a command that every shell takes.
+pub(crate) fn path_word(path: &Path) -> String {
+    crate::app::mcp::checks::quoted(&exact_path_key(path))
+}
+
 pub(crate) fn create_unique_directory(parent: &Path, prefix: &str) -> Result<PathBuf> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     fs::create_dir_all(parent).with_context(|| format!("Failed to create {}", parent.display()))?;

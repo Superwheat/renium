@@ -284,7 +284,7 @@ rbx pd ReplicatedStorage.SharedPackage   # mark Changed
 rbx pp ReplicatedStorage.SharedPackage   # publish without dialogs (needs authorization)
 rbx pu ReplicatedStorage.SharedPackage   # revert to published version
 rbx upl ReplicatedStorage.SharedPackage  # unlink PackageLink while keeping contents
-rbx lkp --share --service ReplicatedStorage --path '["ReplicatedStorage","Public"]'
+rbx lkp --share --path ReplicatedStorage.Public
 rbx lk --experience                      # sync local, Git, and cross-place shared links
 rbx wally                                # install Wally packages from wally.toml
 ```

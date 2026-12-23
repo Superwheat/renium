@@ -149,6 +149,19 @@ fn export_model_writes_both_formats_and_views_read_them_back() {
     let project = fx.path("renium.project.jsonc");
     let compared =
         |path: &[&str]| fx.text(&[&["cmp", &out_text, "--project", &project], path].concat());
+    for spelled in ["Lobby", r#"["Workspace","Lobby"]"#] {
+        let build = ["build", "--project", &project, "--target", spelled];
+        fx.text(&[&build[..], &["-o", &out_text]].concat()).ok();
+        assert_eq!(
+            compared(&["--path", spelled]).ok()["matches"],
+            json!(true),
+            "{spelled}"
+        );
+    }
+    assert_eq!(
+        compared(&["--path", "Workspace.Nope"]).err(),
+        "Workspace.Nope is not in the project files"
+    );
     for (target, same) in [
         ("Lobby", true),
         ("Lobby.Border[2]", true),
