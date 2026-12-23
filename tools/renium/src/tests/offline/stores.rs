@@ -418,7 +418,10 @@ fn set_property_writes_every_value_form() {
         set(&["Anchored", "--bool", "false"]),
         set_result("Anchored")
     );
-    assert_eq!(get("Anchored"), json!(false));
+    assert_eq!(
+        get("Anchored,Transparency"),
+        json!({"Anchored": false, "Transparency": 0.25})
+    );
     assert_eq!(set(&["Transparency", "--null"]), set_result("Transparency"));
     assert_eq!(get("Transparency"), json!(0.0));
     assert!(

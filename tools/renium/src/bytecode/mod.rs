@@ -1474,6 +1474,8 @@ struct Find {
     /// Beside other conditions a word that is a path is where to search: the
     /// word, and the search without it.
     word: Option<(String, Search)>,
+    /// A word beside other conditions, in however many services.
+    beside: Option<String>,
     /// Whether that word can be nothing but a path, and whether it led to
     /// where was searched.
     is_place: bool,
@@ -1602,6 +1604,7 @@ pub(super) fn find_command(mut args: FindArgs) -> Result<()> {
         search: Search::new(tests),
         scope,
         word,
+        beside,
         is_place,
         placed: false,
         count_by,
@@ -1642,9 +1645,9 @@ pub(super) fn find_command(mut args: FindArgs) -> Result<()> {
     }
     let search = find.asked();
     search.check(find.matched > 0)?;
-    let below = (beside.filter(|_| !find.placed)).map(|word| {
-        let word = quoted(&word);
-        format!("`--parent {word}` searches below what has that name")
+    let below = find.nearest.iter().min().map(|(_, path)| {
+        let path = quoted(path);
+        format!("`--parent {path}` searches below the nearest to that name")
     });
     let hints = Vec::from_iter(search.hint().into_iter().chain(below));
     let left_out = match (find.matched, find.printed) {
@@ -1891,8 +1894,6 @@ fn find_service(
             find.placed = true;
             search = without_it;
             roots = Some(found);
-        } else if find.is_place && !find.placed && find.matched == 0 {
-            find.nearest.extend(target::nearest(&ctx.document, word));
         }
     }
     let scoped = match roots {
@@ -1924,6 +1925,12 @@ fn find_service(
             true
         },
     )?;
+    if let Some(word) = &find.beside
+        && !find.placed
+        && find.matched == 0
+    {
+        find.nearest.extend(target::nearest(&ctx.document, word));
+    }
     if !several && !find.mode.uses_short_keys() {
         find.response = Some(high_level_response(&ctx, find.mode));
     }
@@ -2405,11 +2412,11 @@ fn opened<'a>(
     }
 }
 
-fn read_properties(mut args: BytecodeGetPropertyArgs, stores: &mut Stores<'_>) -> Result<()> {
+fn read_properties(args: BytecodeGetPropertyArgs, stores: &mut Stores<'_>) -> Result<()> {
     if let Some(inspect) = stored_properties_request(&args) {
         return inspect_in(stores, inspect);
     }
-    let properties = get_property_names(&mut args)?;
+    let properties = get_property_names(&args)?;
     let scope = parse_property_scope(&args.scope)?;
     let target = Target::of(&args.selector)?;
     let mut of_file = None;
@@ -2696,15 +2703,12 @@ pub(crate) fn stored_properties_request(args: &BytecodeGetPropertyArgs) -> Optio
 
 /// The property names a `bg` call asks for, from `-p` flags and the words
 /// after the target, in the order given and without repeats.
-pub(crate) fn get_property_names(args: &mut BytecodeGetPropertyArgs) -> Result<Vec<String>> {
+pub(crate) fn get_property_names(args: &BytecodeGetPropertyArgs) -> Result<Vec<String>> {
     let mut properties = Vec::new();
-    for property in args
-        .property
-        .drain(..)
-        .chain(args.property_after_target.drain(..))
-    {
-        if !properties.contains(&property) {
-            properties.push(property);
+    let given = (args.property.iter()).chain(&args.property_after_target);
+    for property in given.flat_map(|names| names.split(',')) {
+        if !properties.iter().any(|name| name == property) {
+            properties.push(property.to_string());
         }
     }
     if !properties.is_empty() {

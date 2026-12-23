@@ -4237,7 +4237,7 @@ pub(super) struct BytecodeGetPropertyArgs {
     #[command(flatten)]
     pub(super) selector: BytecodeInstanceSelectorArgs,
     #[arg(
-        help = "Property or attribute name (repeatable); also accepted after the target",
+        help = "Property or attribute name (repeatable, or A,B); also accepted after the target",
         short,
         long,
         alias = "prop"

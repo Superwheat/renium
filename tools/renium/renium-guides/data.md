@@ -13,7 +13,7 @@ rbx f ReplicatedStorage --path Vehicles.Cars -c Model
 rbx tr Workspace Door --depth 2 --limit 100
 rbx in StarterGui.Main.HUD.Timer
 rbx in ReplicatedStorage Cars.Deltor.Engine Cars.Deltor.Wheels
-rbx bg Workspace Lobby.Door Anchored Transparency CanCollide
+rbx bg Workspace Lobby.Door Anchored,Transparency,CanCollide
 rbx bg Workspace Lobby.Door -S attribute
 rbx bg Workspace Gravity
 rbx ss DataStoreService UpdateAsync --limit 20
