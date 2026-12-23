@@ -24,6 +24,9 @@
 - `rbx cmp main..feature` compares two Git revisions, `rbx cmp lobby arena` two places of a project, and `rbx cmp MODEL --path SERVICE.PATH` a model file with an instance.
 - `rbx oc place list`, `rbx oc badge list` and `rbx oc badge get` need no API key. Users can be named by username or ID, and `rbx oc restriction logs USER` shows one user's bans.
 - `rbx dev set NAME... --shot` switches the device of a running Play session, with the open screen kept, and captures each one.
+- **Studio on Linux.** `rbx so`, `rbx ro` and every command that opens the place start Studio through Vinegar, and `rbx setup` installs the plugin there once Studio has run. `rbx gfx` and `rbx net` work too.
+- `rbx sc` works on Linux, and on a Mac without the Screen Recording permission: Studio itself takes the picture of the 3D view with the game's interface.
+- Edits can change a value from what it is: `Position.Y+=2`, `Position+=0,2,0`, `Size*=1.5` or `@Price*=2`, for one instance or every `--where` match.
 
 ### Improvements
 
@@ -94,6 +97,14 @@
 - Replies are shorter and name the next step. The agent guide now says what to check, when to stop and how short to answer.
 - What Renium uses inside Studio is found by what the code does, on Windows and the Mac, so a Studio update breaks it far less often. `rbx native-probe --studio FILE` checks a Studio build without starting it.
 - Renium is now licensed under the plain AGPL-3.0. The Commons Clause, which banned selling it, is gone.
+- `rbx mv` and `rbx rm` take `--where QUERY` as `bs`, `br` and `rn` do, and moving many instances at once is several times faster.
+- `rbx bs Workspace Map --where is:Model -p PrimaryPart=Body` gives each Model its own Body.
+- A value Roblox would not keep is refused with an example that works: a part size outside 0.001 to 2048, a PrimaryPart outside its Model, a reference to the wrong class, `Lighting.Technology` in a place with LightingStyle.
+- Terrain colors are read and set by material, such as `MaterialColors.Grass=#6a7f3f`.
+- `rbx bg Workspace.Door.Size.Y` reads a property or a part of one at the end of a path, `-F Position.Y` shows it in lists, and a binary value shows its type and size instead of its data.
+- A new attribute such as `@Code=007` stays text, and the answer names the type where the text could be read two ways.
+- A batch lists the parents it had to make, and one missing right under StarterGui becomes a ScreenGui.
+- `rbx play -s` waits for a busy Studio instead of failing after a second.
 
 ### Bug fixes
 
