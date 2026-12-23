@@ -165,7 +165,7 @@ pub(super) fn bulk(access: &Access, mut args: RouteArgs) -> Result<Value> {
         let request = build_request("data", access.identity, one)?;
         access.send(request)
     };
-    for (key, response) in crate::cloud::read_many(&keys, get) {
+    for (key, response) in crate::cloud::read_many(4, &keys, get) {
         match response {
             Ok(mut response) => {
                 count += 1;
