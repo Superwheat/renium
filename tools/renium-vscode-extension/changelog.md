@@ -35,6 +35,12 @@
 - Common spellings such as `co --tail`, `play stop` and `sr FILE:NAME` work, and a refused call says in one line what to type.
 - The agent guide is half as long.
 - Luau runs, waits and walks last as long as their `-t`, up to an hour. A run that times out still prints what it had logged.
+- A Luau run returns everything it returned and printed. Long output shows its first and last lines and names the file with the rest, and `print` shows what is in a table.
+- Errors and timeouts of Luau runs name your own line, what was nil or still waited for, and the nearest name that exists. In Edit, an error in `task.spawn` now fails the run.
+- A wait that can never come true, such as one on a misspelled module, ends after about a second and names the nearest one.
+- `ok` of `rbx play` and `rbx test` is false whenever a wait, a placement, a check or the picture did not come out, and `error` says why.
+- `rbx test --push NAME` stops waiting as soon as the pushed script fails, hangs or waits for something that never comes, and shows that script's error with its line.
+- A start names a loading picture that still covers the screen.
 - Values can be written the way Renium prints them: `-p Color=#ff8800`, `Size={.5,0},{.5,0}`, `Material=Grass`, `Font=Montserrat,Bold`, a bare asset ID, or a plain list for gradients. A refused value comes with an example that works.
 - Values also take Luau constructors, such as `Size=UDim2.fromScale(.5,.1)`. `-p @Price=250` sets an attribute beside properties, `-p Position.Y=9` one part of a value, and `Tags=A,B` two tags.
 - `rbx bs` and `rbx mv` take several targets in one call.
@@ -80,6 +86,7 @@
 - New scripts can go into folders that don't exist yet or that only Studio has, and older property names such as `Font` and `TextColor` work.
 - Several existing instances can move into a new parent in the same batch.
 - Replies are shorter and name the next step. The agent guide now says what to check, when to stop and how short to answer.
+- What Renium uses inside Studio is found by what the code does, on Windows and the Mac, so a Studio update breaks it far less often. `rbx native-probe --studio FILE` checks a Studio build without starting it.
 - Renium is now licensed under the plain AGPL-3.0. The Commons Clause, which banned selling it, is gone.
 
 ### Bug fixes
@@ -91,6 +98,7 @@
 - Pulling and pushing a big place no longer takes gigabytes of memory. A place of 200,000 instances with changes on both sides needed 9 GB and a minute.
 - Studio never takes the focus while it opens in the background, and neither do the windows of players added to a running test.
 - Edits from several sessions at the same time are all kept.
+- `rbx test --push` no longer opens several clients because an earlier session had them, and Play started right after a stop no longer fails with a timeout in large games.
 - `rbx pi` over an existing project stops and lists the files changed since the last import or sync instead of overwriting them.
 - Building onto the place you imported keeps its other services and settings, however often you build.
 - `rbx build` includes scripts made by custom sync rules again, and a missing link source no longer stops builds and edits of other files.
