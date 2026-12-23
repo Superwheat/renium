@@ -171,9 +171,6 @@ fn unsupported(operation: NativeOperation) -> Unjudged {
         NativeOperation::LayoutSaving => {
             "Saving the window layout as it changes is only supported on Windows"
         }
-        NativeOperation::VoxelHistory => {
-            "Studio no longer has a voxel playback of its own to skip; cancellations restore Terrain explicitly"
-        }
         _ => "This operation has no macOS probe",
     })
 }

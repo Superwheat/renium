@@ -92,12 +92,6 @@ fn check_locators(
         NativeOperation::LayoutSaving => return layout::probe(memory, loaded, studio),
         NativeOperation::BackgroundLaunch => return layout::probe_launch(memory, loaded, studio),
         NativeOperation::InstanceLimit => return instance_limit_probe(studio),
-        NativeOperation::VoxelHistory => {
-            return Err(Unjudged::Unsupported(
-                "Renium restores Terrain itself when it cancels a recording",
-            )
-            .into());
-        }
         NativeOperation::Input | NativeOperation::ViewportCapture => {
             if from_file {
                 return Err(Unjudged::RunningOnly("its windows").into());

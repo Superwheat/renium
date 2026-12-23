@@ -25,7 +25,6 @@ pub(crate) enum NativeOperation {
     DescriptorBinding,
     FunctionCalls,
     History,
-    VoxelHistory,
     Terrain,
     TerrainObservation,
     AttributeObservation,
@@ -46,7 +45,7 @@ pub(crate) enum NativeOperation {
 }
 
 impl NativeOperation {
-    pub(crate) const ALL: [Self; 25] = [
+    pub(crate) const ALL: [Self; 24] = [
         Self::TaskQueue,
         Self::Snapshot,
         Self::Capture,
@@ -54,7 +53,6 @@ impl NativeOperation {
         Self::DescriptorBinding,
         Self::FunctionCalls,
         Self::History,
-        Self::VoxelHistory,
         Self::Terrain,
         Self::TerrainObservation,
         Self::AttributeObservation,
@@ -85,7 +83,7 @@ impl NativeOperation {
                 "plugin properties where accessible; protected properties report unavailable"
             }
             Self::FunctionCalls => "report unavailable; no call is made",
-            Self::History | Self::VoxelHistory => "explicit transaction rollback",
+            Self::History => "explicit transaction rollback",
             Self::Terrain => "plugin voxel API where lossless; otherwise retain pending changes",
             Self::TerrainObservation => "plugin Terrain observation",
             Self::AttributeObservation => "plugin attribute observation",
@@ -115,6 +113,7 @@ pub(crate) enum Unjudged {
     /// The name of what only a running Studio shows.
     RunningOnly(&'static str),
     /// Renium has no such operation on this platform.
+    #[cfg_attr(windows, allow(dead_code))]
     Unsupported(&'static str),
 }
 
