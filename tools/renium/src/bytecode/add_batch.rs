@@ -540,7 +540,8 @@ impl BatchLocks {
         let mut source_roots = BTreeSet::new();
         for file in &files {
             // A pull writes the store under its own lock, so it comes first.
-            crate::bytecode::pull_missing_service_store(file);
+            // The op on a service that stays without a store tells so.
+            let _ = crate::bytecode::find_service_store(file);
             if let Some(root) = crate::project::storage::source_directory(file).parent() {
                 source_roots.insert(root.to_path_buf());
             }

@@ -112,10 +112,10 @@ impl Structures {
     fn read(&mut self, settings_file: &Path) -> Result<&SettingsBytecode> {
         Ok(match self.0.entry(path_key(settings_file)) {
             Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(_) if !settings_file.is_file() => {
-                return Err(missing_service_store_error(settings_file));
+            Entry::Vacant(entry) => {
+                find_service_store(settings_file)?;
+                entry.insert(read_store(settings_file)?.0)
             }
-            Entry::Vacant(entry) => entry.insert(read_store(settings_file)?.0),
         })
     }
 }
