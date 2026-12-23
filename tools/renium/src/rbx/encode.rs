@@ -2508,9 +2508,19 @@ pub(crate) fn normalize_project_typed_value(
         .and_then(|(class_name, property_name)| {
             rbx_property_descriptor(database, class_name, property_name)
         });
+    if value.is_string()
+        && descriptor.is_some_and(|property| {
+            matches!(property.data_type, RbxDataType::Value(RbxVariantType::Ref))
+        })
+    {
+        return stored_reference(value).context("A reference needs the path of its instance");
+    }
     let variant = json_to_rbx_property_variant(value, descriptor, database, &export_refs)
         .or_else(|| serde_json::from_value::<RbxVariant>(value.clone()).ok());
     let Some(variant) = variant else {
+        if let (Some(class_name), Some(property_name)) = (class_name, property_name) {
+            return typed_store_property_value(class_name, property_name, value.clone());
+        }
         if value.is_null() || value.is_boolean() || value.is_number() || value.is_string() {
             return Ok(value.clone());
         }

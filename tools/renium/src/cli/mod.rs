@@ -326,13 +326,15 @@ pub(super) struct SearchArgs {
         help = "Property filter NAME=VALUE, also Size.Y>50 (repeatable: all of them)",
         short,
         long = "property",
+        value_name = "NAME=VALUE",
         alias = "prop"
     )]
     pub(super) properties: Vec<String>,
     #[arg(
         help = "Attribute filter NAME=VALUE (repeatable: all of them)",
         short,
-        long = "attribute"
+        long = "attribute",
+        value_name = "NAME=VALUE"
     )]
     pub(super) attributes: Vec<String>,
     #[arg(
@@ -425,7 +427,12 @@ pub(super) struct ComparePlaceArgs {
         help = "Compare only these properties, engine-managed ones such as PhysicalConfigData included"
     )]
     pub(super) props: Vec<String>,
-    #[arg(help = "Maximum differences to return", long, default_value = "50")]
+    #[arg(
+        help = "Maximum differences to return",
+        short,
+        long,
+        default_value = "50"
+    )]
     pub(super) limit: NonZeroUsize,
     #[arg(
         help = "Return every difference, with the text of scripts only one side has",
@@ -1998,7 +2005,7 @@ pub(super) struct ScriptGrepArgs {
     )]
     pub(super) texts: Vec<String>,
     #[arg(
-        help = "Print the lines that require this module, given by its name, file or instance path, however the script writes the path",
+        help = "Print the lines that require this module, or those of a folder, given by its name, file or instance path, however the script writes the path",
         long,
         value_name = "MODULE",
         conflicts_with_all = ["query", "texts", "count", "functions", "body", "only_matching", "regex", "word", "offset", "context", "before_context", "after_context"]
@@ -2648,15 +2655,17 @@ pub(super) struct CreateInstanceArgs {
     #[arg(help = "Script source directory", short = 'd', long)]
     pub(super) src_root: Option<PathBuf>,
     #[arg(
-        help = "Property as NAME=VALUE, or attribute as @NAME=VALUE (repeatable)",
+        help = "Property, or attribute as @NAME=VALUE (repeatable)",
         short,
-        long = "property"
+        long = "property",
+        value_name = "NAME=VALUE"
     )]
     pub(super) properties: Vec<String>,
     #[arg(
-        help = "Attribute as NAME=VALUE (repeatable)",
+        help = "Attribute (repeatable)",
         short,
-        long = "attribute"
+        long = "attribute",
+        value_name = "NAME=VALUE"
     )]
     pub(super) attributes: Vec<String>,
     #[arg(help = "Allow edits inside linked packages", long)]
@@ -2994,7 +3003,7 @@ pub(super) struct UiArgs {
         value_name = "NAME|N"
     )]
     pub(super) player: Option<String>,
-    #[arg(help = "Maximum elements", short = 'n', long, default_value_t = 200)]
+    #[arg(help = "Maximum elements", short, long, default_value_t = 200)]
     pub(super) limit: usize,
     #[arg(help = "Include off-screen elements", long, alias = "all")]
     pub(super) include_offscreen: bool,
@@ -4100,6 +4109,7 @@ pub(super) struct EditorRevertArgs {
     #[arg(long,conflicts_with_all=["sync","preview","through","path","settings_id","service","apply_studio"],help="List what the history holds, newest first: the time, command and files of each entry")]
     pub(super) list: bool,
     #[arg(
+        short,
         long,
         requires = "list",
         help = "Maximum history entries to list (default 20)"
@@ -4261,7 +4271,7 @@ pub(super) struct BytecodeGetPropertyArgs {
     #[command(flatten)]
     pub(super) selector: BytecodeInstanceSelectorArgs,
     #[arg(
-        help = "Property or attribute name (repeatable); also accepted after the target",
+        help = "Property or attribute name (repeatable, or A,B); also accepted after the target",
         short,
         long,
         alias = "prop"
@@ -4306,6 +4316,7 @@ pub(super) struct BytecodeSetPropertyArgs {
         short,
         long,
         alias = "prop",
+        value_name = "NAME=VALUE",
         required = true
     )]
     pub(super) property: Vec<String>,
@@ -4578,9 +4589,10 @@ pub(super) struct BytecodeAddInstanceArgs {
     #[command(flatten)]
     pub(super) parent: BytecodeParentArgs,
     #[arg(
-        help = "Property as NAME=VALUE, or attribute as @NAME=VALUE (repeatable)",
+        help = "Property, or attribute as @NAME=VALUE (repeatable)",
         short,
-        long = "property"
+        long = "property",
+        value_name = "NAME=VALUE"
     )]
     pub(super) properties: Vec<String>,
     #[arg(
@@ -4589,9 +4601,10 @@ pub(super) struct BytecodeAddInstanceArgs {
     )]
     pub(super) push: bool,
     #[arg(
-        help = "Attribute as NAME=VALUE (repeatable)",
+        help = "Attribute (repeatable)",
         short,
-        long = "attribute"
+        long = "attribute",
+        value_name = "NAME=VALUE"
     )]
     pub(super) attributes: Vec<String>,
     #[arg(help = "Allow edits inside linked packages", long)]

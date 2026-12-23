@@ -15,7 +15,7 @@ use crate::bytecode::edit::{
     path_ordinals_from_value, path_segments_from_value, reject_package_link_subtree_mutation,
 };
 use crate::bytecode::references::{
-    materialize_for_moves, names_of_moved, names_row_of, read_referring_stores,
+    PlacedStores, materialize_for_moves, names_of_moved, names_row_of, read_referring_stores,
 };
 use crate::bytecode::{
     FolderSpellings, SourcePathsBefore, collect_source_path_updates, first_of_each_file,
@@ -23,17 +23,15 @@ use crate::bytecode::{
     release_settings_file_locks, source_folders_by_index,
 };
 use crate::editor::document::is_protected_engine_container;
-use crate::editor::paths::{
-    build_editor_instance_paths_for_indices, build_editor_source_paths_by_index, script_file_names,
-};
-use crate::rbx::model::canonicalize_settings_references_for_move;
+use crate::editor::paths::{StorePaths, build_editor_source_paths_by_index, script_file_names};
+use crate::rbx::model::canonicalize_settings_references_for_moves;
 use crate::settings::bytecode::property_edit::RetainedPropertyColumns;
 use crate::settings::bytecode::{
     SETTINGS_REFERENCE_SELECTOR_KEYS, SettingsBytecode, visit_reference_objects_mut,
 };
 use crate::settings::instance;
 use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
-use crate::system::files::{exact_path_key, service_settings_path};
+use crate::system::files::exact_path_key;
 
 pub(crate) struct MovedReference {
     pub(crate) settings_id: String,
@@ -50,24 +48,15 @@ struct PackageLinkState {
     attributes: Map<String, Value>,
 }
 
-pub(crate) fn service_store_paths(src_root: &Path) -> Result<BTreeMap<String, PathBuf>> {
+/// Every store of the project with this source root by its `store_key`.
+pub(crate) fn store_paths(src_root: &Path) -> Result<BTreeMap<String, PathBuf>> {
     let source = super::storage::source_for_instances(src_root);
-    let src_root = source.as_deref().unwrap_or(src_root);
-    let mut files = BTreeMap::new();
-    for service_dir in super::storage::service_directories(src_root)? {
-        let settings_file = service_settings_path(&service_dir);
-        if settings_file.is_file() {
-            files.insert(
-                service_dir
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned(),
-                settings_file,
-            );
-        }
-    }
-    Ok(files)
+    let stores = super::storage::stores_beside(source.as_deref().unwrap_or(src_root))?;
+    let keyed = |file: PathBuf| {
+        let key = super::storage::store_key(&file);
+        Ok((key.context("Settings path has no service name")?, file))
+    };
+    stores.into_iter().map(keyed).collect()
 }
 
 fn package_link_states(document: &SettingsBytecode) -> Vec<PackageLinkState> {
@@ -199,8 +188,7 @@ fn index_document_locations<'a>(
             }
         }
         let mut visited = vec![false; count];
-        let root_name = document.instances[root_index].name.as_str();
-        let root_path_id = *intern.entry((0, root_name, 1)).or_insert_with(|| {
+        let root_path_id = *intern.entry((0, service, 1)).or_insert_with(|| {
             let id = *next_id;
             *next_id += 1;
             id
@@ -253,6 +241,7 @@ fn index_document_locations<'a>(
 pub(crate) fn moved_references_between_documents(
     before: &BTreeMap<String, SettingsBytecode>,
     after: &BTreeMap<String, SettingsBytecode>,
+    placed: &PlacedStores,
 ) -> HashMap<String, MovedReference> {
     let _span = crate::app::profile::span("moved references between documents");
     let before_docs: Vec<(&str, &SettingsBytecode)> = before
@@ -343,7 +332,7 @@ pub(crate) fn moved_references_between_documents(
             if indices.is_empty() {
                 HashMap::new()
             } else {
-                build_editor_instance_paths_for_indices(doc, service, &indices)
+                placed.paths(doc, service, &indices)
             }
         })
         .collect();
@@ -354,7 +343,7 @@ pub(crate) fn moved_references_between_documents(
             if indices.is_empty() {
                 HashMap::new()
             } else {
-                build_editor_instance_paths_for_indices(doc, service, &indices)
+                placed.paths(doc, service, &indices)
             }
         })
         .collect();
@@ -380,18 +369,14 @@ pub(crate) fn moved_references_between_documents(
 }
 
 fn source_root_for_stores(source_file: &Path, target_file: &Path) -> Result<PathBuf> {
-    let source_directory = super::storage::source_directory(source_file);
-    let target_directory = super::storage::source_directory(target_file);
-    let source_root = source_directory
-        .parent()
+    let source_root = super::storage::source_root_of(source_file)
         .context("Source settings file is not inside a service directory")?;
-    let target_root = target_directory
-        .parent()
+    let target_root = super::storage::source_root_of(target_file)
         .context("Target settings file is not inside a service directory")?;
-    if exact_path_key(source_root) != exact_path_key(target_root) {
+    if exact_path_key(&source_root) != exact_path_key(&target_root) {
         bail!("Cross-service moves require both services to use the same source root");
     }
-    Ok(source_root.to_path_buf())
+    Ok(source_root)
 }
 
 /// The documents of a move between services by service: `source` and
@@ -422,18 +407,23 @@ fn load_move_reference_documents(
     Ok((documents, stores))
 }
 
-/// Moves instances of the store `(file, service)` with all they hold under a
+/// Moves instances of the store at `source_file` with all they hold under a
 /// parent in another store, in one write. Beside the answer are the ids they
 /// have there and what a push moves in the open place first.
 pub(crate) fn move_instances_between_service_stores(
-    (source_file, source_service): (&Path, &str),
+    source_file: &Path,
     settings_ids: &[String],
-    (target_file, target_service): (&Path, &str),
+    target_file: &Path,
     target_parent_settings_id: &str,
 ) -> Result<(Value, Vec<String>, StudioPrep)> {
     let move_started = Instant::now();
     let src_root = source_root_for_stores(source_file, target_file)?;
-    let mut files = service_store_paths(&src_root)?;
+    let key = |file: &Path| {
+        super::storage::store_key(file).context("Service settings path has no service name")
+    };
+    let (source_service, target_service) = (&*key(source_file)?, &*key(target_file)?);
+    let placed = PlacedStores::beside(source_file);
+    let mut files = store_paths(&src_root)?;
     let named = [source_service, target_service].map(|service| files.get(service).cloned());
     let listed = named.iter().flatten().cloned();
     let kept = first_of_each_file(listed.chain(files.values().cloned()));
@@ -491,15 +481,13 @@ pub(crate) fn move_instances_between_service_stores(
     let mut moved_indices = HashSet::new();
     subtree.retain(|index| moved_indices.insert(*index));
     reject_package_link_subtree_mutation(&source_before, &subtree, "moved between services")?;
-    let old_paths =
-        build_editor_instance_paths_for_indices(&source_before, source_service, &subtree);
+    let old_paths = placed.paths(&source_before, source_service, &subtree);
     let mut studio = StudioPrep::default();
     let from = source_indices
         .iter()
         .filter_map(|index| old_paths.get(index));
     studio.paths.extend(from.cloned());
-    let to = [target_parent_index];
-    let to = build_editor_instance_paths_for_indices(&target_before, target_service, &to);
+    let to = placed.paths(&target_before, target_service, &[target_parent_index]);
     let slot = studio.paths.len();
     studio.moves.extend((0..slot).map(|moved| (moved, slot)));
     studio.paths.extend(to.into_values());
@@ -528,8 +516,10 @@ pub(crate) fn move_instances_between_service_stores(
         .map(|(service, document)| (service.clone(), package_link_states(document)))
         .collect::<BTreeMap<_, _>>();
     let canonicalize_started = Instant::now();
+    let moves = HashMap::from([(source_service.to_string(), moved_indices)]);
     let mut changed_services =
-        canonicalize_settings_references_for_move(&mut documents, source_service, &moved_indices);
+        canonicalize_settings_references_for_moves(&mut documents, &moves, &placed);
+    placed.respell(&mut documents, true);
     log_timing(
         "cross-service move reference canonicalization",
         canonicalize_started,
@@ -582,11 +572,7 @@ pub(crate) fn move_instances_between_service_stores(
     let new_indices = (subtree.iter())
         .map(|old_index| new_index_by_old[old_index])
         .collect::<Vec<_>>();
-    let target_paths = build_editor_instance_paths_for_indices(
-        &documents[target_service],
-        target_service,
-        &new_indices,
-    );
+    let target_paths = placed.paths(&documents[target_service], target_service, &new_indices);
     let moved_references = subtree
         .iter()
         .filter_map(|old_index| {
@@ -618,6 +604,7 @@ pub(crate) fn move_instances_between_service_stores(
             }
         }
     }
+    placed.respell(&mut documents, false);
     for (service, document) in &documents {
         if original_package_links.get(service) != Some(&package_link_states(document)) {
             bail!("Cross-service move would edit a PackageLink");
@@ -725,8 +712,10 @@ pub(crate) fn move_instances_between_service_stores(
         result["pathSegments"] = json!(path.path_segments);
         result["pathOrdinals"] = json!(path.path_ordinals);
     } else {
-        let (instances, truncated) =
-            listed_paths(roots.iter().map(|root| &target_paths[root]), EXAMPLES);
+        let store_paths = StorePaths::of_store(target_file);
+        let shared = |item: usize, level| store_paths.shares_name(target_after, roots[item], level);
+        let paths = roots.iter().map(|root| &target_paths[root]);
+        let (instances, truncated) = listed_paths(paths, EXAMPLES, shared);
         result["instances"] = json!(instances);
         if truncated {
             result["truncated"] = json!(true);
@@ -804,7 +793,7 @@ mod tests {
             ]),
         );
 
-        let moved = moved_references_between_documents(&before, &after);
+        let moved = moved_references_between_documents(&before, &after, &PlacedStores::default());
         assert_eq!(moved.len(), 3);
 
         let ord_key = instance_path_parts_key(

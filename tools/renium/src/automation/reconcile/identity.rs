@@ -213,7 +213,7 @@ pub(crate) struct PairRecord {
     #[serde(default)]
     pub(crate) head: Option<RecoveryHead>,
     #[serde(default, with = "stored")]
-    pub(crate) conflicts: Vec<Conflict>,
+    pub(crate) conflicts: Arc<Vec<Conflict>>,
     #[serde(default)]
     pub(crate) resolution_required: bool,
     #[serde(default)]
@@ -239,7 +239,7 @@ impl PairRecord {
     }
 
     pub(crate) fn clear_review(&mut self) {
-        self.conflicts.clear();
+        self.conflicts = Arc::default();
         self.differences.clear();
     }
 
@@ -251,16 +251,18 @@ impl PairRecord {
         if self.version != SENTENCE_CONFLICTS_RECORD_VERSION {
             return;
         }
-        let (differences, conflicts) = std::mem::take(&mut self.conflicts)
-            .into_iter()
-            .partition::<Vec<_>, _>(|conflict| {
-                conflict.path.is_empty() && is_difference_line(&conflict.detail)
-            });
+        let (differences, conflicts) =
+            self.conflicts
+                .iter()
+                .cloned()
+                .partition::<Vec<_>, _>(|conflict| {
+                    conflict.path.is_empty() && is_difference_line(&conflict.detail)
+                });
         self.differences = differences
             .into_iter()
             .map(|conflict| conflict.detail)
             .collect();
-        self.conflicts = conflicts;
+        self.conflicts = Arc::new(conflicts);
         self.version = RECORD_VERSION;
     }
 }

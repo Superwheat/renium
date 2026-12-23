@@ -17,6 +17,7 @@ use walkdir::WalkDir;
 
 use crate::automation::StudioReopenTarget;
 use crate::automation::tools::{relative, script_files};
+use crate::bytecode::add_batch::{apply_store_batch, parse_batch_ops};
 use crate::bytecode::target::{follows_in_run, run_name};
 use crate::cli::{ProjectSourceArgs, SyncWallyPackagesArgs};
 use crate::editor::sync::is_lua_source_class;
@@ -29,7 +30,7 @@ use crate::project::storage::service_directories;
 use crate::rbx::model::{ProjectPlace, RbxPlaceFormat};
 use crate::system::files::{
     absolutize_for_daemon as absolute_path, atomic_write_file, exact_path_key as path_text,
-    path_word, place_file_path, write_bytes_if_changed,
+    path_extension_is, path_word, place_file_path, write_bytes_if_changed,
 };
 
 mod build_watch;
@@ -73,6 +74,10 @@ pub struct InitArgs {
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum, PartialOrd, Ord)]
 pub enum InitFeature {
+    #[value(
+        help = "The floor, spawn, light and settings of a new place in Studio, for a game made from nothing"
+    )]
+    Baseplate,
     Git,
     Wally,
     Selene,
@@ -227,6 +232,9 @@ struct InitPlan {
     converted: Option<String>,
     #[serde(rename = "leftOut", skip_serializing_if = "Vec::is_empty")]
     left_out: Vec<String>,
+    /// The sources a new project file maps, each with its place in the game.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    mapped: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     warning: Option<String>,
 }
@@ -278,6 +286,13 @@ pub fn run_init(args: InitArgs) -> Result<()> {
         Some(path) => config::convert_rojo_project(path)?.source_root,
         None => detect_init_source_root(&root)?,
     };
+    let baseplate = args.with.contains(&InitFeature::Baseplate);
+    if baseplate && root.join("instances").exists() {
+        bail!(
+            "{} has instances of its own already, so it does not start as a new place",
+            root.display()
+        );
+    }
     let mut files = init_files(&root, &source_root, &args.with, rojo_project.as_deref())?;
     let source_directory = root.join(&source_root);
     validate_init_output_types(&files, &source_directory)?;
@@ -319,6 +334,7 @@ pub fn run_init(args: InitArgs) -> Result<()> {
             Some(path) => config::rojo_left_out(path)?,
             None => Vec::new(),
         },
+        mapped: BTreeMap::new(),
         warning: None,
     };
     if args.preview {
@@ -431,11 +447,34 @@ pub fn run_init(args: InitArgs) -> Result<()> {
         }
         return Err(error);
     }
+    if baseplate {
+        plan.create.push("instances/".to_string());
+        let resolve = |service: &str| {
+            crate::bytecode::resolve_bytecode_settings_file(
+                None,
+                Some(service),
+                None,
+                &root,
+                &source_root,
+            )
+        };
+        let ops = parse_batch_ops(include_str!("new_place.json"))?;
+        let mapped = crate::bytecode::target::MappedStores::default();
+        apply_store_batch(ops, &resolve, &mapped, false, false)?;
+    }
     if !holds_places {
-        plan.warning = match config::load_project(Some(&root), None)
-            .and_then(|loaded| config::stage_project(&loaded).map(|_| loaded))
-        {
-            Ok(loaded) => config::unbuilt_sources_note(&loaded)?,
+        let maps = plan.converted.is_none() && plan.create.iter().any(|p| p == PROJECT_FILE_NAME);
+        let loaded = config::load_project(Some(&root), None).and_then(|mut loaded| {
+            if maps {
+                plan.mapped = config::map_sources(&mut loaded)?;
+            }
+            config::stage_project(&loaded).map(|stage| (loaded, stage))
+        });
+        plan.warning = match loaded {
+            Ok((loaded, stage)) => match config::unbuilt_sources_note(&loaded, &stage)? {
+                None => files_to_import(&loaded)?,
+                note => note,
+            },
             Err(error) => Some(format!("The project does not build yet: {error:#}")),
         };
     }
@@ -443,6 +482,37 @@ pub fn run_init(args: InitArgs) -> Result<()> {
         &serde_json::to_value(&plan)?,
         &format_init_plan("Initialized", &plan, true),
     )
+}
+
+/// Says how a project that builds nothing yet gets its place: from the place
+/// and model files beside it, from Studio or as a new one.
+fn files_to_import(loaded: &config::LoadedProject) -> Result<Option<String>> {
+    let source_root = loaded.root.join(&loaded.project.source_root);
+    if !loaded.project.tree.is_empty() || !service_directories(&source_root)?.is_empty() {
+        return Ok(None);
+    }
+    let mut names = fs::read_dir(&loaded.root)?
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect::<Vec<_>>();
+    names.sort();
+    let of = |endings: &[&str]| {
+        let mut names = names.iter().map(Path::new);
+        let named = names.find(|name| path_extension_is(name, endings));
+        named.map(path_word)
+    };
+    let place = of(&["rbxl", "rbxlx"])
+        .map(|name| format!("`rbx pi {name}` makes project files of the place"));
+    let model = of(&["rbxm", "rbxmx"])
+        .map(|name| format!("`rbx bim Workspace --model {name}` puts the model into the project"));
+    let notes = place.into_iter().chain(model).collect::<Vec<_>>();
+    if notes.is_empty() {
+        return Ok(Some(
+            "Nothing in it yet: `rbx pl` takes the place that is open in Studio, `rbx init --with baseplate` starts a new one with floor, spawn and light"
+                .to_string(),
+        ));
+    }
+    Ok(Some(notes.join("\n")))
 }
 
 fn validate_init_output_types(files: &[(PathBuf, Vec<u8>)], source_directory: &Path) -> Result<()> {
@@ -486,12 +556,20 @@ fn format_init_plan(action: &str, plan: &InitPlan, completed: bool) -> String {
             config::left_out_note(&plan.left_out)
         )
     });
+    let mapped = match plan.mapped.is_empty() {
+        true => String::new(),
+        false => {
+            let placed = plan.mapped.iter();
+            let placed = placed.map(|(source, target)| format!("{source} as {target}"));
+            format!("\nBuilds {}", placed.collect::<Vec<_>>().join(", "))
+        }
+    };
     let warning = plan
         .warning
         .as_deref()
         .map_or(String::new(), |warning| format!("\n{warning}"));
     format!(
-        "{action} {}: {parts}{converted}{warning}",
+        "{action} {}: {parts}{converted}{mapped}{warning}",
         plan.root.display(),
     )
 }
@@ -2154,6 +2232,12 @@ fn init_files(
         (root.join(PROJECT_INSTRUCTIONS_FILE), renium_instructions),
         (root.join("CLAUDE.md"), claude_instructions),
         (root.join(PROJECT_FILE_NAME), project),
+        (
+            root.join(".renium/.gitignore"),
+            crate::project::package_links::RENIUM_DIR_GITIGNORE
+                .as_bytes()
+                .to_vec(),
+        ),
     ];
     files.extend(
         agent_guides()?
@@ -2163,12 +2247,6 @@ fn init_files(
     let features = features.iter().copied().collect::<BTreeSet<_>>();
     if features.contains(&InitFeature::Git) {
         files.push((root.join(".gitignore"), b"build/\nnode_modules/\n".to_vec()));
-        files.push((
-            root.join(".renium/.gitignore"),
-            crate::project::package_links::RENIUM_DIR_GITIGNORE
-                .as_bytes()
-                .to_vec(),
-        ));
     }
     if features.contains(&InitFeature::Wally) {
         files.push((
@@ -2229,10 +2307,21 @@ pub(crate) fn ensure_project_file(root: &Path, source_root: &Path) -> Result<Pat
     Ok(path)
 }
 
-pub(crate) fn initialize_place_root(root: &Path, source_root: &Path) -> Result<PathBuf> {
+/// Makes a project of a place's folder. Returns what of the sources that are
+/// there already its project file maps where, once it is new or came from a
+/// project that was `empty`.
+pub(crate) fn initialize_place_root(
+    root: &Path,
+    source_root: &Path,
+    empty: bool,
+) -> Result<BTreeMap<String, String>> {
     fs::create_dir_all(root.join(source_root))
         .with_context(|| format!("Failed to create {}", root.join(source_root).display()))?;
-    ensure_project_file(root, source_root)
+    if !empty && config::own_project_file(root)?.is_some() {
+        return Ok(BTreeMap::new());
+    }
+    let path = ensure_project_file(root, source_root)?;
+    config::map_sources(&mut config::load_project(Some(&path), None)?)
 }
 
 pub(crate) fn refresh_agent_instructions(root: &Path) -> Result<()> {
@@ -3083,7 +3172,7 @@ pub(super) fn build_once(
     }
     let unbuilt = match model_output {
         true => None,
-        false => config::unbuilt_sources_note(loaded)?,
+        false => config::unbuilt_sources_note(loaded, &projection)?,
     };
     if service_directories(&source_root)?.is_empty() {
         bail!(config::nothing_to_build(
@@ -3993,6 +4082,33 @@ mod tests {
         assert!(!root.join(PROJECT_FILE_NAME).exists());
         let _ = fs::remove_dir_all(&root);
         Ok(())
+    }
+
+    #[test]
+    fn a_game_made_from_nothing_starts_as_a_new_place() {
+        let root = crate::tests::support::temp_dir("new-place");
+        let init = || {
+            run_init(InitArgs {
+                path: root.clone(),
+                with: vec![InitFeature::Baseplate],
+                preview: false,
+            })
+        };
+        init().unwrap();
+        for (service, names) in [
+            ("Workspace", &["Baseplate", "SpawnLocation"][..]),
+            ("Lighting", &["Sky", "Atmosphere"]),
+            ("TextChatService", &[]),
+        ] {
+            let store = root.join(format!("instances/{service}.renium"));
+            let (document, _) = crate::bytecode::read_store(&store).unwrap();
+            for name in names {
+                let mut instances = document.instances.iter();
+                assert!(instances.any(|instance| instance.name == *name), "{name}");
+            }
+        }
+        assert!(init().unwrap_err().to_string().contains("already"));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -14,7 +14,7 @@ use crate::settings::tree::{
     editor_child_stems, editor_service_root_index, settings_children_by_parent,
 };
 use crate::system::files::{
-    normalized_child_stem_key, service_settings_path, validate_filesystem_instance_name,
+    fnv1a_hex, normalized_child_stem_key, service_settings_path, validate_filesystem_instance_name,
 };
 
 pub(crate) fn read_editor_service_settings(
@@ -40,29 +40,6 @@ pub(crate) fn read_editor_service_settings_cached(
         return Ok(None);
     }
     SettingsBytecode::read_file_cached(&settings_path).map(Some)
-}
-
-pub(crate) struct EditorServiceDocument {
-    pub service: String,
-    pub document: SettingsBytecode,
-}
-
-pub(crate) fn read_editor_service_documents(src_root: &Path) -> Result<Vec<EditorServiceDocument>> {
-    let mut documents = Vec::new();
-    for service_dir in crate::project::storage::service_directories(src_root)? {
-        let settings_file = service_settings_path(&service_dir);
-        if settings_file.is_file() {
-            documents.push(EditorServiceDocument {
-                service: service_dir
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned(),
-                document: SettingsBytecode::read_file(&settings_file)?,
-            });
-        }
-    }
-    Ok(documents)
 }
 
 pub(crate) fn ensure_editor_source_target_in_bytecode(
@@ -135,16 +112,22 @@ impl EditorDocumentIndex {
             .map_or(1, |position| position + 1)
     }
 
+    /// An id for a new instance, made from its parent and name: a push whose
+    /// store write was left out gives the file the same one the next time.
     fn next_settings_id(
         &mut self,
         document: &SettingsBytecode,
+        parent: usize,
+        name: &str,
         reserved: &HashSet<String>,
     ) -> String {
+        let parent = &document.instances[parent].settings_id;
         let ids = self.ids(document);
-        (document.instances.len()..usize::MAX)
-            .map(|index| format!("editor:{index:x}"))
+        (0_usize..)
+            .map(|twin| fnv1a_hex(format!("{parent}\0{name}\0{twin}").as_bytes()))
+            .map(|key| format!("editor:{key}"))
             .find(|candidate| !ids.contains(candidate) && !reserved.contains(candidate))
-            .unwrap_or_else(|| "editor:new".to_string())
+            .expect("a document holds fewer instances than there are ids")
     }
 
     fn add(
@@ -155,7 +138,7 @@ impl EditorDocumentIndex {
         parent: usize,
         reserved: &HashSet<String>,
     ) -> Result<usize> {
-        let settings_id = self.next_settings_id(document, reserved);
+        let settings_id = self.next_settings_id(document, parent, &name, reserved);
         let ids = self.ids(document);
         let added = instance_api::add_instance_where(
             document,

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -27,7 +27,8 @@ use crate::rbx::model::{BytecodeModelImportRefs, RbxPlaceFormat, is_service_clas
 use crate::settings::bytecode::SettingsBytecode;
 use crate::settings::tree::settings_children_by_parent;
 use crate::snapshot::export::{
-    ExportExecutionSetup, finish_export_import, finish_export_publication, prepare_export_execution,
+    ExportExecutionSetup, PublishedProjectChanges, PullGuard, finish_export_import,
+    finish_export_publication, prepare_export_execution,
 };
 use crate::snapshot::import::parse_services;
 use crate::snapshot::types::{
@@ -35,7 +36,8 @@ use crate::snapshot::types::{
 };
 use crate::studio::native::editor::rbx_variant_referent;
 use crate::system::files::{
-    canonical_path, path_word, resolve_existing_project_root, service_settings_path,
+    canonical_path, path_extension_is, path_word, resolve_existing_project_root,
+    service_settings_path,
 };
 
 /// Imports a saved place file into the project the same way a pull imports
@@ -52,7 +54,65 @@ pub(crate) fn import_place_file(mut args: ImportPlaceArgs) -> Result<()> {
     let project_root = resolve_existing_project_root(&args.project_root)?;
     config::validate_relative_portable_path(&args.src_dir, "srcDir")?;
     let services = parse_services(&args.services)?;
-    let mut flat = read_place(&args.input, &services)?;
+    let flat = read_place(&args.input, &services)?;
+    let project = (project_root.as_path(), args.src_dir.as_path());
+    let guard = match args.replace_local {
+        true => None,
+        false => Some((import_guard(&project_root)?, true)),
+    };
+    let (imported, services, published) =
+        import_services(project, flat, &services, guard, total_started)?;
+    let whole = args.services.concat().trim().is_empty();
+    let base = crate::rbx::model::record_import(&project_root, &args.input, whole)?;
+    remember_import(
+        &project_root,
+        &args.input,
+        &published.publish_paths,
+        &published.settled,
+    )?;
+    let mut result = pull_summary(&services, &published);
+    result["instances"] = json!(imported);
+    result["importBase"] = json!(base);
+    print_json_output(&result, false)
+}
+
+/// Brings a service the project does not hold in from the place the project
+/// was imported from, which is given back, where that is still there and has
+/// it. Script files that stand in the service stay as they are.
+pub(crate) fn import_from_base(
+    project: &config::LoadedProject,
+    service: &str,
+) -> Result<Option<PathBuf>> {
+    let base = crate::rbx::model::recorded_import_base(&project.root)?;
+    let Some((place, _)) = base.filter(|(place, _)| place.is_file()) else {
+        return Ok(None);
+    };
+    let services = [service.to_string()];
+    let flat = read_place(&place, &services)?;
+    let mut roots = flat.root_indices.iter().map(|root| &flat.instances[*root]);
+    if !roots.any(|root| root.class.as_str() == service) {
+        return Ok(None);
+    }
+    set_quiet_timings(true);
+    let root = resolve_existing_project_root(&project.root)?;
+    let within = (root.as_path(), project.project.source_root.as_path());
+    let guard = Some((import_guard(&root)?, false));
+    let (_, _, published) = import_services(within, flat, &services, guard, Instant::now())?;
+    remember_import(&root, &place, &published.publish_paths, &published.settled)?;
+    Ok(Some(place))
+}
+
+/// Converts `services` of a place into the stores and scripts of the project
+/// at `(root, source folder)`. Files that `guard` finds changed stay, or stop
+/// the import where it comes with true. Gives the number of instances and the
+/// services.
+fn import_services(
+    (project_root, src_dir): (&Path, &Path),
+    mut flat: FlatDom,
+    services: &[String],
+    guard: Option<(PullGuard, bool)>,
+    started: Instant,
+) -> Result<(usize, Vec<String>, PublishedProjectChanges)> {
     let database = rbx_reflection_database::get().context("Failed to load Roblox reflection DB")?;
     let paths = PlacePaths::referenced(&flat);
     let mut subtrees = service_subtrees(&flat);
@@ -61,9 +121,9 @@ pub(crate) fn import_place_file(mut args: ImportPlaceArgs) -> Result<()> {
         sourcemap_writer,
         direct_import_dispatcher,
         mut export_services,
-    } = prepare_export_execution(&args.src_dir, &project_root, None, &services, total_started)?;
-    if !args.replace_local {
-        project_stage.stop_at_local_work(import_guard(&project_root)?);
+    } = prepare_export_execution(src_dir, project_root, None, services, started)?;
+    if let Some((guard, stops)) = guard {
+        project_stage.guard_local_work(guard, stops);
     }
     export_services.sort_by_key(|service| subtrees.get(service).map_or(0, Vec::len));
     // The stores the import is aligned with: the stage's copy of the project's.
@@ -108,24 +168,13 @@ pub(crate) fn import_place_file(mut args: ImportPlaceArgs) -> Result<()> {
     finish_export_import(direct_import_dispatcher, sourcemap_writer)?;
     let (published, _) = finish_export_publication(
         Some(project_stage),
-        &project_root,
+        project_root,
         false,
-        Some(&args.src_dir),
+        Some(src_dir),
         || Ok(()),
         || Ok(()),
     )?;
-    let whole = args.services.concat().trim().is_empty();
-    let base = crate::rbx::model::record_import(&project_root, &args.input, whole)?;
-    remember_import(
-        &project_root,
-        &args.input,
-        &published.publish_paths,
-        &published.settled,
-    )?;
-    let mut result = pull_summary(&export_services, &published);
-    result["instances"] = json!(imported);
-    result["importBase"] = json!(base);
-    print_json_output(&result, false)
+    Ok((imported, export_services, published))
 }
 
 /// An import replaces a project's files, so one from a folder below a project
@@ -144,6 +193,12 @@ fn ensure_in_project_folder(project: &Path, place: &Path) -> Result<()> {
 }
 
 fn read_place(path: &Path, services: &[String]) -> Result<FlatDom> {
+    if path_extension_is(path, &["rbxm", "rbxmx"]) {
+        let file = path_word(path);
+        bail!(
+            "{file} is a model, not a place. `rbx bim Workspace --model {file}` puts it into the project"
+        );
+    }
     let raw = std::fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
     // The content decides the format, as it does for Studio: an XML place
     // saved under an .rbxl name imports like any other.

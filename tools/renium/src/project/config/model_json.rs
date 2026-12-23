@@ -6,15 +6,16 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 
 use crate::settings::bytecode::{
-    SettingsBytecode, SettingsBytecodeInstance, is_reference_object, reindex_reference_indices,
+    SettingsBytecodeInstance, is_reference_object, reindex_reference_indices,
 };
 use crate::snapshot::refs::remap_store_reference_ids;
 use crate::system::files::service_settings_path;
 
-use super::parse_jsonc_value;
 use super::projection::{
-    clear_stage_target_children, find_document_target, projection_settings_id,
+    clear_stage_target_children, find_document_target, normalize_property_map,
+    projection_settings_id, set_stage_properties, take_service_document,
 };
+use super::{keep_stage_document, parse_jsonc_value};
 
 fn validate_model_json_hierarchy(instances: &[Value]) -> Result<Vec<String>> {
     let mut ids = Vec::with_capacity(instances.len());
@@ -115,7 +116,7 @@ pub(super) fn stage_model_json(stage: &Path, target: &[String], source: &Path) -
         .first()
         .context("Model JSON target must include a service")?;
     let settings_path = service_settings_path(&stage.join(service));
-    let mut document = SettingsBytecode::read_file(&settings_path)?;
+    let mut document = take_service_document(stage, service)?;
     let target_index = find_document_target(&document, target)?;
     let mut used_ids = document
         .instances
@@ -193,10 +194,10 @@ pub(super) fn stage_model_json(stage: &Path, target: &[String], source: &Path) -
         };
         stabilize_model_json_reference_indices(&mut properties, &input_ids)?;
         stabilize_model_json_reference_indices(&mut attributes, &input_ids)?;
-        let mut properties = normalize_model_property_map(Some(class_name), &properties)
-            .with_context(|| format!("Invalid properties on model JSON instance '{id}'"))?;
-        let attributes = normalize_model_property_map(None, &attributes)
-            .with_context(|| format!("Invalid attributes on model JSON instance '{id}'"))?;
+        let mut properties = normalize_property_map(Some(class_name), &properties)
+            .with_context(|| format!("Invalid properties on {name} in {}", source.display()))?;
+        let attributes = normalize_property_map(None, &attributes)
+            .with_context(|| format!("Invalid attributes on {name} in {}", source.display()))?;
         let tags = match instance.get("tags") {
             Some(value) => value
                 .as_array()
@@ -227,17 +228,20 @@ pub(super) fn stage_model_json(stage: &Path, target: &[String], source: &Path) -
         if root_input_id.as_deref() == Some(id.as_str()) {
             let root = &mut document.instances[target_index];
             root.class_name = class_name.to_string();
-            root.properties = properties;
+            root.properties = Map::new();
             root.attributes = attributes;
+            set_stage_properties(&mut document, target_index, properties)?;
         } else {
+            let index = document.instances.len();
             document.instances.push(SettingsBytecodeInstance {
                 settings_id: id.clone(),
                 name: name.to_string(),
                 class_name: class_name.to_string(),
                 parent_index: Some(parent_index),
-                properties,
+                properties: Map::new(),
                 attributes,
             });
+            set_stage_properties(&mut document, index, properties)?;
         }
     }
     let indices_by_id = document
@@ -260,7 +264,7 @@ pub(super) fn stage_model_json(stage: &Path, target: &[String], source: &Path) -
         reindex_reference_indices(&mut instance.properties, &indices_by_id);
         reindex_reference_indices(&mut instance.attributes, &indices_by_id);
     }
-    document.write_file(&settings_path)
+    keep_stage_document(settings_path, document)
 }
 
 fn flatten_rojo_model_json(root: &Map<String, Value>, target: &[String]) -> Result<Vec<Value>> {
@@ -446,24 +450,6 @@ fn stabilize_model_json_reference_indices(
     Ok(())
 }
 
-fn normalize_model_property_map(
-    class_name: Option<&str>,
-    values: &Map<String, Value>,
-) -> Result<Map<String, Value>> {
-    values
-        .iter()
-        .map(|(name, value)| {
-            let normalized = if contains_reference_value(value) {
-                value.clone()
-            } else {
-                crate::rbx::encode::normalize_project_typed_value(class_name, Some(name), value)
-                    .with_context(|| format!("Invalid value for '{name}'"))?
-            };
-            Ok((name.clone(), normalized))
-        })
-        .collect()
-}
-
 pub(super) fn contains_reference_value(value: &Value) -> bool {
     match value {
         Value::Array(values) => values.iter().any(contains_reference_value),
@@ -476,6 +462,8 @@ pub(super) fn contains_reference_value(value: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use crate::settings::bytecode::SettingsBytecode;
+
     use super::*;
     use crate::settings::bytecode::SETTINGS_BINARY_VERSION;
 

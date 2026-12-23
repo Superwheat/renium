@@ -104,7 +104,7 @@ struct Status {
     #[serde(skip_serializing_if = "Option::is_none")]
     terrain_observation: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    conflicts: Option<Vec<Conflict>>,
+    conflicts: Option<Arc<Vec<Conflict>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     differences: Option<Vec<String>>,
 }
@@ -777,12 +777,17 @@ impl Control {
     }
 
     fn fail(&self, error: String) {
-        self.fail_with_review(error, Vec::new(), Vec::new());
+        self.fail_with_review(error, Arc::default(), Vec::new());
     }
 
     /// Fails with what waits for a decision: open conflicts, or verify
     /// mode's differences.
-    fn fail_with_review(&self, error: String, conflicts: Vec<Conflict>, differences: Vec<String>) {
+    fn fail_with_review(
+        &self,
+        error: String,
+        conflicts: Arc<Vec<Conflict>>,
+        differences: Vec<String>,
+    ) {
         log_global(3, format_args!("[renium] live sync error: {error}"));
         let mut status = self.status.lock_recover();
         status.last_error = Some(error.clone());

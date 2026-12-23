@@ -544,7 +544,7 @@ impl Field {
 }
 
 /// The property of this name, in any case, that some class has.
-fn known_property(name: &str) -> Option<&'static str> {
+pub(crate) fn known_property(name: &str) -> Option<&'static str> {
     let classes = rbx_reflection_database::get().ok()?.classes.values();
     let mut names = classes.flat_map(|class| class.properties.keys());
     let found = names.find(|known| known.eq_ignore_ascii_case(name));

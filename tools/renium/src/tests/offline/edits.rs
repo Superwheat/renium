@@ -287,6 +287,7 @@ fn batch_outcome(
         apply_store_batch(
             ops,
             &|service| Ok((fx.store(service), service.to_string())),
+            &crate::bytecode::target::MappedStores::default(),
             push,
             false,
         )
@@ -422,6 +423,14 @@ fn add_batch_rejects_bad_items_without_writing_any_store() {
             "Batch op 0 (add): Workspace.Nope is not in Workspace",
         ),
         (
+            r#"[{"op":"upsert","parent":"Workspace","name":"A","class":"Prat"}]"#,
+            "Batch op 0 (upsert): Roblox has no class Prat; nearest: Part",
+        ),
+        (
+            r#"[{"op":"move","path":"Workspace.Lobby.Border[1]","parent":"ReplicatedStorage"}]"#,
+            "is in ReplicatedStorage, not Workspace: `rbx mv 'Workspace.Lobby.Border[1]' -I ReplicatedStorage` moves it there",
+        ),
+        (
             r#"[{"parent":"Workspace.Lobby.Border","name":"A","class":"Folder"}]"#,
             "Workspace.Lobby.Border names 2 instances: Workspace.Lobby.Border[1], Workspace.Lobby.Border[2]",
         ),
@@ -456,6 +465,7 @@ fn add_batch_rejects_bad_items_without_writing_any_store() {
         (r#"{"ops":[]}"#, "Batch input has no ops"),
         ("[]", "Batch input has no ops"),
         ("{bad", "Invalid batch input"),
+        (r#"{"op":"remove","path":"Workspace"}"#, "is [OP, ...] or"),
         ("nope", "Failed to read nope"),
         (
             r#"[{"parent":"","name":"A","class":"Folder"}]"#,
@@ -1207,7 +1217,9 @@ fn studio_gives_an_instance_whole_or_says_why_not() {
         attributes = {}
         for _, inst in { vault, item, part } do
             inst.Archivable = true
-            inst.IsA = function(self, class) return self.ClassName == class end
+            inst.IsA = function(self, class)
+                return self.ClassName == class or class == 'StarterPlayerScripts'
+            end
             inst.GetDescendants = function(self) return self:GetChildren() end
             inst.GetAttributes = function() return attributes end
             inst.GetTags = function() return {} end
@@ -1242,7 +1254,7 @@ fn studio_gives_an_instance_whole_or_says_why_not() {
         (
             "part.Value = nil attributes.Size = 4",
             true,
-            "Vault.Item has attributes or tags",
+            "Vault.Item has values of its own",
         ),
         (
             "part.Archivable = false",
@@ -1809,9 +1821,9 @@ fn move_command_reparents_within_and_across_services() {
         fx.both(&["bg", "-f", &replicated, "Link", "Value"]),
         json!({"_type": "Ref", "pathOrdinals": [1, 1, 1], "pathSegments": ["Workspace", "Lobby", "Door"], "settingsId": "door"})
     );
-    let no_store = ["mv", "Workspace.Spawner", "--to-service", "StarterGui"];
+    let no_store = ["mv", "Workspace.Spawner", "-I", "StarterGui.Menu"];
     let no_store = fx.text(&[&no_store[..], &["-r", &root]].concat()).err();
-    assert!(no_store.starts_with("StarterGui has no instances in the project files"));
+    assert!(no_store.starts_with("StarterGui.Menu is not in StarterGui"));
     assert!(fx.exists("src/Workspace/Spawner.server.luau"));
     fx.text(&[
         "cr",
@@ -2119,6 +2131,7 @@ fn store_edits_refuse_changes_inside_a_read_only_link() {
     crate::bytecode::add_batch::apply_store_batch(
         ops,
         &|service| Ok((fx.store(service), service.to_string())),
+        &crate::bytecode::target::MappedStores::default(),
         false,
         true,
     )
@@ -2471,7 +2484,7 @@ fn pushed_edit(edit: impl Fn(&mut SettingsBytecode)) -> (Value, mlua::Lua, Setti
     edit(&mut after);
     crate::settings::instance::order_reparented_instances_last(&mut after, &before);
     let mut prep = crate::bytecode::add_batch::StudioPrep::default();
-    prep.add_store(&before, &after, "Workspace");
+    prep.add_store(&before, &after, Path::new("Workspace.renium"));
     let place = mock_place();
     (run_in(&place, &prep.luau()), place, after)
 }
@@ -3576,7 +3589,7 @@ fn removal_keeps(
         .iter()
         .map(|&index| paths[index].clone().unwrap())
         .collect::<Vec<_>>();
-    let kept = kept_instance_moves(&before, &after, "Workspace");
+    let kept = kept_instance_moves(&before, &after, Path::new("Workspace.renium"));
     let place = mock_place();
     place.load(setup).exec().unwrap();
     let outcome = run_in(&place, &destroy_luau(&removed, Some(&kept)));

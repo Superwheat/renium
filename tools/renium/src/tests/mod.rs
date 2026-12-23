@@ -64,7 +64,7 @@ use rbx_reflection::ReflectionDatabase;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-fn apply_editor_settings_writes(changes: &EditorChangeSet) -> Result<()> {
+fn apply_editor_settings_writes(changes: &mut EditorChangeSet) -> Result<()> {
     let transaction = EditorSettingsTransaction::apply(changes)?;
     transaction.commit();
     Ok(())
@@ -75,7 +75,7 @@ fn collect_and_apply_editor_changes(
     changed_paths: Vec<PathBuf>,
     bridge: BridgeConnectionArgs,
 ) -> EditorChangeSet {
-    let changes = collect_editor_changes(&PushEditorChangesArgs {
+    let mut changes = collect_editor_changes(&PushEditorChangesArgs {
         changed_paths,
         ..PushEditorChangesArgs::new(
             ProjectSourceArgs {
@@ -86,7 +86,7 @@ fn collect_and_apply_editor_changes(
         )
     })
     .unwrap();
-    apply_editor_settings_writes(&changes).unwrap();
+    apply_editor_settings_writes(&mut changes).unwrap();
     changes
 }
 
@@ -579,9 +579,9 @@ fn check_cross_service_move(separate_stores: bool) {
     .unwrap();
 
     move_instances_between_service_stores(
-        (&source_file, "StarterGui"),
+        &source_file,
         &["widget".to_string()],
-        (&target_file, "ReplicatedStorage"),
+        &target_file,
         "public",
     )
     .unwrap();

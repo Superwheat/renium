@@ -185,7 +185,7 @@ fn load_record_drops_a_baseline_whose_packs_are_missing() -> Result<()> {
         runtime_settings: Map::new(),
         baseline: Some(store::StoredSnapshot::write(&root, "pair", &snapshot)?),
         head: None,
-        conflicts: Vec::new(),
+        conflicts: Arc::default(),
         resolution_required: false,
         last_runtime_id: None,
         local_file_stamp: None,
@@ -266,7 +266,7 @@ fn pulled_baseline_records_studio_bytes_even_when_restoration_publishes_no_file_
         runtime_settings: Map::new(),
         baseline: Some(store::StoredSnapshot::write(&root, "pull-test", &initial)?),
         head: None,
-        conflicts: Vec::new(),
+        conflicts: Arc::default(),
         resolution_required: false,
         last_runtime_id: None,
         local_file_stamp: None,
@@ -398,7 +398,7 @@ fn native_bootstrap_preserves_retained_root_edits_and_source_paths() {
     )
     .unwrap();
     assert_eq!(full.changed_paths, vec![path.clone()]);
-    assert_eq!(full.target_settings_ids, vec!["root"]);
+    assert_eq!(full.target_settings_ids, ["Workspace/root"]);
     assert!(full.recreated_settings_ids.is_empty());
     assert_eq!(
         full.property_removals[0].deleted_attributes,
@@ -453,7 +453,7 @@ fn native_bootstrap_preserves_retained_root_edits_and_source_paths() {
         true,
     )
     .unwrap();
-    assert_eq!(replaced.target_settings_ids, vec!["root"]);
+    assert_eq!(replaced.target_settings_ids, ["Workspace/root"]);
     assert!(replaced.initial_native_services.contains("Workspace"));
     assert!(replaced.recreated_settings_ids.is_empty());
     assert!(replaced.instance_deletes.is_empty());
@@ -574,7 +574,7 @@ fn full_push_reuses_populated_instances_and_plans_only_the_delta() {
     .unwrap();
     assert!(plan.initial_native_services.is_empty());
     assert!(plan.recreated_settings_ids.is_empty());
-    assert_eq!(plan.target_settings_ids, vec!["part-42"]);
+    assert_eq!(plan.target_settings_ids, ["ServerStorage/part-42"]);
     assert!(
         plan.attribute_only_instances
             .contains(&("ServerStorage".into(), "part-42".into()))
@@ -621,6 +621,7 @@ fn full_push_reuses_populated_instances_and_plans_only_the_delta() {
     assert_eq!(changes.property_changes[0].deleted_attributes, ["Removed"]);
 }
 
+use crate::editor::sync::EditorSettingsTransaction;
 use crate::editor::types::EditorSettingsWrite;
 use crate::settings::bytecode::SettingsBytecodeInstance;
 
@@ -671,13 +672,12 @@ fn staged_settings_redirect_keeps_concurrent_write_protection() {
                     let kept = kept.iter().cloned().collect();
                     redirect_staged_settings_writes(changes, &stage, &root, expected, &kept)
                 };
-                let result = redirect(&mut changes, &[]);
+                redirect(&mut changes, &[]).unwrap();
+                EditorSettingsTransaction::apply(&mut changes).unwrap();
                 if concurrent_edit {
-                    let message = result.err().unwrap().to_string();
-                    assert!(message.contains("changed while its Studio update was being prepared"));
+                    assert!(changes.settings_writes.is_empty());
                     assert_eq!(fs::read(&destination).unwrap(), b"newer editor data");
                 } else {
-                    assert!(result.is_ok());
                     assert_eq!(changes.settings_writes[0].expected_hash, hash);
                     assert_eq!(changes.settings_writes[0].path, destination);
                     changes.settings_writes[0].path = stage.join(relative);
@@ -1067,7 +1067,7 @@ fn a_configuration_change_keeps_the_baseline_and_forces_a_full_capture() {
         runtime_settings: Map::new(),
         baseline: Some(StoredSnapshot::write(&root, "pair", &snapshot).unwrap()),
         head: None,
-        conflicts: vec![Conflict::legacy("stale".into())],
+        conflicts: Arc::new(vec![Conflict::legacy("stale".into())]),
         resolution_required: true,
         last_runtime_id: None,
         local_file_stamp: None,
@@ -1994,7 +1994,7 @@ fn a_script_the_merge_brings_back_keeps_its_source_file() {
     )
     .unwrap();
     assert!(conflicts.is_empty(), "{conflicts:?}");
-    assert_eq!(names(&merged), ["ReplicatedStorage", "Pointer", "Logic"]);
+    assert_eq!(names(&merged), ["ReplicatedStorage", "Logic", "Pointer"]);
     assert!(merged.entries.get(&source_path) == referred.entries.get(&source_path));
     assert!(changes.editor.contains(&source_path));
     assert!(!changes.studio.contains(&source_path));
@@ -2854,7 +2854,10 @@ fn reconciliation_pushes_only_semantically_changed_instances() {
     );
     assert_eq!(
         plan.target_settings_ids,
-        vec!["changed-folder", "replacement"]
+        [
+            "ReplicatedStorage/changed-folder",
+            "ServerStorage/replacement"
+        ]
     );
     assert_eq!(
         plan.previous_class_names
@@ -2866,7 +2869,7 @@ fn reconciliation_pushes_only_semantically_changed_instances() {
         !plan
             .target_settings_ids
             .iter()
-            .any(|id| id == "package-link")
+            .any(|id| id.ends_with("/package-link"))
     );
     assert!(plan.instance_deletes.is_empty());
 
@@ -2986,16 +2989,36 @@ fn incremental_cross_service_recreation_reapplies_target_service_referrers() {
     )
     .unwrap();
 
-    assert!(plan.target_settings_ids.iter().any(|id| id == "target"));
-    assert!(plan.target_settings_ids.iter().any(|id| id == "holder"));
+    assert!(
+        plan.target_settings_ids
+            .iter()
+            .any(|id| id.ends_with("/target"))
+    );
+    assert!(
+        plan.target_settings_ids
+            .iter()
+            .any(|id| id.ends_with("/holder"))
+    );
 }
 
 #[test]
 fn reconciliation_uses_targeted_deletes_and_blocks_direct_package_link_deletes() {
+    targeted_deletes(
+        "src/ServerStorage/__roblox_sync_settings.renium",
+        &["ServerStorage"],
+    );
+    targeted_deletes(
+        "instances/StarterPlayer/StarterPlayerScripts/Client.renium",
+        &["StarterPlayer", "StarterPlayerScripts", "Client"],
+    );
+}
+
+/// The deletes of a store whose tree stands at `place` in the game.
+fn targeted_deletes(store: &str, place: &[&str]) {
     let root = SettingsBytecodeInstance {
         settings_id: "root".to_string(),
-        name: "ServerStorage".to_string(),
-        class_name: "ServerStorage".to_string(),
+        name: place[place.len() - 1].to_string(),
+        class_name: place[place.len() - 1].to_string(),
         parent_index: None,
         properties: Map::new(),
         attributes: Map::new(),
@@ -3010,7 +3033,7 @@ fn reconciliation_uses_targeted_deletes_and_blocks_direct_package_link_deletes()
     };
     let snapshot = |instances| ProjectSnapshot {
         entries: [(
-            PathBuf::from("src/ServerStorage/__roblox_sync_settings.renium"),
+            PathBuf::from(store),
             SnapshotEntry::File(
                 encode_settings_bytecode(&SettingsBytecode {
                     version: SETTINGS_BINARY_VERSION,
@@ -3029,6 +3052,11 @@ fn reconciliation_uses_targeted_deletes_and_blocks_direct_package_link_deletes()
     assert!(plan.target_settings_ids.is_empty());
     assert_eq!(plan.instance_deletes.len(), 1);
     assert_eq!(plan.instance_deletes[0].instances.len(), 1);
+    assert_eq!(plan.instance_deletes[0].service, place[0]);
+    assert_eq!(
+        plan.instance_deletes[0].instances[0].path_segments,
+        [place, &["Removed"]].concat()
+    );
 
     let plan = reconciliation_push_plan(&studio, &ProjectSnapshot::default()).unwrap();
     assert!(plan.changed_paths.is_empty());
@@ -5546,7 +5574,7 @@ fn in_place_edits_preserve_observed_paths_through_reordered_duplicate_ancestors(
         &mut plan,
     )
     .unwrap();
-    assert_eq!(plan.target_settings_ids, ["we"]);
+    assert_eq!(plan.target_settings_ids, ["Workspace/we"]);
     assert!((plan.property_removals.iter()).all(|row| row.reset_properties.is_empty()));
     let key = |id: &str| ("Workspace".to_string(), id.to_string());
     assert!(plan.in_place_instances.contains(&key("we")));
@@ -5632,7 +5660,7 @@ fn incremental_editor_plan_uses_persisted_ids_for_duplicate_siblings() {
     assert_eq!(plan.changed_paths, vec![path]);
     assert_eq!(
         plan.target_settings_ids,
-        vec!["debug:1000".to_string(), "debug:new".to_string()]
+        ["Workspace/debug:1000", "Workspace/debug:new"]
     );
     assert_eq!(plan.instance_deletes.len(), 1);
     assert_eq!(plan.instance_deletes[0].instances.len(), 1);

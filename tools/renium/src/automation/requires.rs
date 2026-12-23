@@ -636,17 +636,11 @@ impl Requires {
         let modules = self.named(mapping, name)?;
         let instance = name.strip_prefix("game.").unwrap_or(name);
         let instance = instance.replace(['/', '\\'], ".");
-        let wanted = |target: &Target| match modules.is_empty() {
-            true => {
-                let named = target.names().join(".");
-                named == instance || named.ends_with(&format!(".{instance}"))
-            }
-            false => {
-                let meant = target.meant(&self.scripts);
-                meant
-                    .iter()
+        let wanted = |target: &Target| {
+            let named = format!(".{}.", target.names().join("."));
+            named.contains(&format!(".{instance}.")) && target.found(&self.scripts).is_empty()
+                || (target.meant(&self.scripts).iter())
                     .any(|script| modules.iter().any(|module| std::ptr::eq(*module, *script)))
-            }
         };
         let mut results = self.lines(|read| &read.requires, &searched, wanted);
         if modules.is_empty() && results.is_empty() {
@@ -660,7 +654,7 @@ impl Requires {
         }
         let note = if modules.is_empty() {
             Some(format!(
-                "no module goes by {name} now, these scripts still require it:"
+                "no module goes by {name} now, these scripts require it or what lies below it:"
             ))
         } else if results.is_empty() {
             let by_variable = self.by_variable().len();
@@ -760,6 +754,29 @@ pub(crate) fn note_requires(result: &mut Value, placed: &[Vec<String>]) {
             result[key] = json!(lines);
         }
     }
+}
+
+/// The first of `lines`, then how many follow and what lists them: the
+/// requires of the place that all the modules `left` were in.
+fn first_lines(mut lines: Vec<String>, left: &[Vec<String>]) -> Vec<String> {
+    const SHOWN: usize = 20;
+    let more = lines.len().saturating_sub(SHOWN);
+    if more == 0 {
+        return lines;
+    }
+    lines.truncate(SHOWN);
+    let place = left.iter().map(Vec::as_slice).reduce(|place, path| {
+        let shared = place.iter().zip(path).take_while(|(a, b)| a == b);
+        &place[..shared.count()]
+    });
+    lines.push(match place {
+        Some(place) if place.len() > 1 => {
+            let place = crate::app::mcp::checks::quoted(&place.join("."));
+            format!("{more} more: `rbx sg --requires {place}`")
+        }
+        _ => format!("{more} more"),
+    });
+    lines
 }
 
 /// Whether a name of an instance path is the name of a file or a folder,
@@ -877,9 +894,9 @@ fn changes_to_requires(
     same_name.sort();
     same_name.dedup();
     Some([
-        ("brokenRequires", broken),
+        ("brokenRequires", first_lines(broken, &left)),
         ("sameName", same_name),
-        ("ambiguousRequires", ambiguous),
+        ("ambiguousRequires", first_lines(ambiguous, &[])),
     ])
 }
 
@@ -1065,6 +1082,24 @@ CASE
             ])
         );
         assert!(search(&["--requires", "Shop"]).unwrap().ends_with(main));
+        std::fs::rename(server.join("Kits"), server.join("Sets")).unwrap();
+        let many = "require(game.ReplicatedStorage.Shop)\n".repeat(30)
+            + "require(game.ServerScriptService.Kits.Sword)";
+        std::fs::write(server.join("Many.server.luau"), many).unwrap();
+        note_requires(&mut result, &[]);
+        let told = result["brokenRequires"].as_array().unwrap();
+        assert_eq!(told.len(), 21);
+        assert_eq!(
+            told[20],
+            "11 more: `rbx sg --requires ReplicatedStorage.Shop`"
+        );
+        let listed = search(&["--requires", "ReplicatedStorage"]).unwrap();
+        assert_eq!(listed.matches("ReplicatedStorage.Shop").count(), 31);
+        assert!(
+            search(&["--requires", "ServerScriptService.Kits"])
+                .unwrap()
+                .ends_with("31: require(game.ServerScriptService.Kits.Sword)")
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

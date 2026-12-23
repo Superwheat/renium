@@ -2687,8 +2687,8 @@ local function syncDesiredEntry(
 		instance = resolveEntryInstance(entry, serviceName, ctx, resolvedEntries, claimedInstances)
 	end
 	if entry.anchorOnly and instance == nil then
-		local origin = if #entry.previousPathSegments > 0 then table.concat(entry.previousPathSegments, ".") else "no captured origin"
-		error(`Could not find ancestor {table.concat(entry.pathSegments, ".")} ({entry.className}, {entry.settingsId or "no identity"}, ordinals {table.concat(entry.pathOrdinals, ",")}; {origin})`)
+		local missing = table.concat(entry.pathSegments, ".")
+		error(`Studio does not have {missing}, which holds what this push sends; "rbx ps" sends both`, 0)
 	end
 	if entry.anchorOnly or isProtectedWorkspaceCameraInstance(instance) then
 		stats.noops += 1

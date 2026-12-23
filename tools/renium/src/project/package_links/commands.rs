@@ -817,7 +817,7 @@ fn canonicalize_stale_ref_stores(
         *document = updated_target;
     }
     for (path, updated) in subset {
-        if super::document_service_name(&updated).is_some_and(|svc| changed.contains(svc)) {
+        if changed.contains(&path) {
             state.dirty_settings.insert(exact_path_key(&path));
             changes.mark_path(&path);
         }
@@ -1464,13 +1464,9 @@ fn load_link_settings_documents(
     }
     let mut canonicalized_paths = Vec::new();
     if !package_settings_keys.is_empty() && !documents.is_empty() {
-        let changed_services = super::canonicalize_loaded_settings_documents(&mut documents)?;
-        for (path, doc) in &documents {
-            if super::document_service_name(doc).is_some_and(|svc| changed_services.contains(svc)) {
-                dirty_settings.insert(exact_path_key(path));
-                canonicalized_paths.push(path.clone());
-            }
-        }
+        let changed = super::canonicalize_loaded_settings_documents(&mut documents)?;
+        dirty_settings.extend(changed.iter().map(|path| exact_path_key(path)));
+        canonicalized_paths.extend(changed);
     }
     for target in targets
         .iter()

@@ -14,6 +14,7 @@ use crate::bytecode::edit::{
     instance_path_parts_key, next_editor_settings_id_fast, path_at,
     plan_editor_source_file_removals, ref_old_index, remap_internal_clone_refs_in_record,
 };
+use crate::bytecode::references::PlacedStores;
 use crate::editor::document::editor_child_by_stem;
 use crate::editor::paths::{
     EditorPathOrdinals, EditorPathSegments, build_editor_instance_path_parts,
@@ -1038,7 +1039,7 @@ fn resolve_link_target_storage(
                     staged_segments.join(".")
                 );
             }
-            if config::project_target_is_declarative(loaded, &staged_segments)? {
+            if config::staged_target_is_declarative(loaded, &stage, &staged_segments)? {
                 bail!(
                     "Link target {} is declared by project configuration and cannot be replaced by a package",
                     staged_segments.join(".")
@@ -2001,11 +2002,12 @@ fn loaded_store_service(
     documents: &HashMap<PathBuf, SettingsBytecode>,
     path: &str,
 ) -> Option<String> {
-    documents
-        .iter()
-        .find(|(candidate, _)| exact_path_key(candidate) == path)
-        .and_then(|(_, document)| document_service_name(document))
-        .map(str::to_string)
+    let mut stores = documents.iter();
+    let (file, document) = stores.find(|(candidate, _)| exact_path_key(candidate) == path)?;
+    let above = crate::project::storage::names_above(file)
+        .into_iter()
+        .next();
+    above.or_else(|| document_service_name(document).map(str::to_string))
 }
 
 /// Whether a reference that leaves its store can lead into the store of
@@ -2135,7 +2137,9 @@ fn referenced_settings_ids_outside_files(
     excluded_doc: &SettingsBytecode,
 ) -> Result<(HashSet<String>, BTreeSet<PathBuf>)> {
     let excluded_key = exact_path_key(excluded);
-    let excluded_service = document_service_name(excluded_doc);
+    let own_name = document_service_name(excluded_doc);
+    let above = crate::project::storage::names_above(excluded);
+    let excluded_service = above.first().map(String::as_str).or(own_name);
     let (mut output, mut stale_ref_stores) = (HashSet::new(), BTreeSet::new());
     let record_item = |path: &Path,
                        ids: &[String],
@@ -2144,7 +2148,9 @@ fn referenced_settings_ids_outside_files(
                        out: &mut HashSet<String>,
                        stale: &mut BTreeSet<PathBuf>| {
         out.extend(ids.iter().cloned());
-        if let (Some(svc), Some(segs)) = (excluded_service, segs) {
+        let segs = segs.and_then(|segs| segs.strip_prefix(&above[..]));
+        let ords = ords.map(|ords| ords.get(above.len()..).unwrap_or_default());
+        if let (Some(svc), Some(segs)) = (own_name, segs) {
             let indices = resolve_external_ref_indices(excluded_doc, svc, segs, ords);
             let mut matched_id = false;
             for &i in &indices {
@@ -2233,7 +2239,7 @@ fn collect_project_settings_files(
     extras: impl IntoIterator<Item = PathBuf>,
 ) -> Result<Vec<PathBuf>> {
     let mut files = extras.into_iter().collect::<Vec<_>>();
-    files.extend(crate::project::structural::service_store_paths(src_root)?.into_values());
+    files.extend(crate::project::structural::store_paths(src_root)?.into_values());
     if src_root.is_dir() {
         for entry in WalkDir::new(src_root).follow_links(false) {
             let entry = entry?;
@@ -2252,18 +2258,24 @@ fn collect_project_settings_files(
     Ok(files)
 }
 
+/// Gives the references between the loaded stores the ids and paths of their
+/// targets, and returns the stores that changed.
 pub(crate) fn canonicalize_loaded_settings_documents(
     documents: &mut HashMap<PathBuf, SettingsBytecode>,
-) -> Result<BTreeSet<String>> {
+) -> Result<BTreeSet<PathBuf>> {
     let mut paths_by_service = BTreeMap::new();
     let mut by_service = BTreeMap::new();
+    let mut placed = PlacedStores::default();
     for (path, document) in documents.drain() {
-        let service = document
-            .instances
-            .iter()
+        let root = (document.instances.iter())
             .find(|instance| instance.parent_index.is_none())
-            .map(|instance| instance.name.clone())
             .with_context(|| format!("Settings store has no root: {}", path.display()))?;
+        let mut names = crate::project::storage::names_above(&path);
+        if !names.is_empty() {
+            placed = PlacedStores::beside(&path);
+        }
+        names.push(root.name.clone());
+        let service = names.join("/");
         if let Some(previous) = paths_by_service.insert(service.clone(), path.clone()) {
             bail!(
                 "Multiple settings stores claim service {service}: {} and {}",
@@ -2273,14 +2285,18 @@ pub(crate) fn canonicalize_loaded_settings_documents(
         }
         by_service.insert(service, document);
     }
-    let changed = canonicalize_settings_reference_documents(&mut by_service);
+    let changed = canonicalize_settings_reference_documents(&mut by_service, &placed);
+    let mut changed_paths = BTreeSet::new();
     for (service, document) in by_service {
         let path = paths_by_service
-            .get(&service)
+            .remove(&service)
             .context("Canonical settings store path disappeared")?;
-        documents.insert(path.clone(), document);
+        if changed.contains(&service) {
+            changed_paths.insert(path.clone());
+        }
+        documents.insert(path, document);
     }
-    Ok(changed)
+    Ok(changed_paths)
 }
 
 fn load_settings_documents(
@@ -4139,6 +4155,7 @@ pub(crate) struct LinkEnforcement {
     mirror_to_canonical: HashMap<String, (PathBuf, bool)>,
     canonical_to_mirrors: HashMap<String, Vec<PathBuf>>,
     pub(crate) read_only_packages: Vec<ReadOnlyPackageEnforcement>,
+    pub(crate) file_values: crate::project::config::FileValues,
     active: bool,
 }
 

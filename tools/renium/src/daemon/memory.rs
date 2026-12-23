@@ -217,6 +217,7 @@ pub(crate) fn uptime() -> Duration {
 }
 
 fn release_now() {
+    serde_json::let_go_of_dropped();
     rayon::spawn_broadcast(|_| collect_thread_heap());
     collect_thread_heap();
 }
@@ -227,6 +228,7 @@ fn release_now() {
 /// where the next one allocates. Runs synchronously across all Rayon worker
 /// threads so pages are actually returned before the next phase begins.
 pub(crate) fn release_between_phases() {
+    serde_json::let_go_of_dropped();
     rayon::broadcast(|_| collect_thread_heap());
     collect_thread_heap();
 }

@@ -21,12 +21,13 @@
 - `rbx ui StarterGui.Shop` prints a whole UI with its layout, text and colors. Add `-p 1` for the running client, with sizes in pixels.
 - `rbx go A B C` walks and jumps through several targets in order and says where the character fell, died or got stuck.
 - `rbx perf -p 1 --seconds 5` (or `--server`) answers in one call: frame rate, slowest frames, slowest scripts and memory.
+- `rbx init --with baseplate` starts a new game in an empty folder with the floor, spawn, sky, light, chat and settings of a new place in Studio.
 - `rbx cmp main..feature` compares two Git revisions, `rbx cmp lobby arena` two places of a project, and `rbx cmp MODEL --path SERVICE.PATH` a model file with an instance.
 - `rbx oc place list`, `rbx oc badge list` and `rbx oc badge get` need no API key. Users can be named by username or ID, and `rbx oc restriction logs USER` shows one user's bans.
 - `rbx dev set NAME... --shot` switches the device of a running Play session, with the open screen kept, and captures each one.
 - **Studio on Linux.** `rbx so`, `rbx ro` and every command that opens the place start Studio through Vinegar, and `rbx setup` installs the plugin there once Studio has run. `rbx gfx` and `rbx net` work too.
 - `rbx sc` works on Linux, and on a Mac without the Screen Recording permission: Studio itself takes the picture of the 3D view with the game's interface.
-- Edits can change a value from what it is: `Position.Y+=2`, `Position+=0,2,0`, `Size*=1.5` or `@Price*=2`, for one instance or every `--where` match.
+- Edits can change a value from what it is: `Position.Y+=2`, `Position+=0,2,0`, `Size*=1.5`, `@Price*=2` or `Tags+=Lava`, for one instance or every `--where` match.
 
 ### Improvements
 
@@ -50,9 +51,9 @@
 - A start names a loading picture that still covers the screen.
 - Values can be written the way Renium prints them: `-p Color=#ff8800`, `Size={.5,0},{.5,0}`, `Material=Grass`, `Font=Montserrat,Bold`, a bare asset ID, or a plain list for gradients. A refused value comes with an example that works.
 - Values also take Luau constructors, such as `Size=UDim2.fromScale(.5,.1)`. `-p @Price=250` sets an attribute beside properties, `-p Position.Y=9` one part of a value, and `Tags=A,B` two tags.
-- `rbx bs` and `rbx mv` take several targets in one call.
-- Unknown classes, fonts, properties and settings are refused with the nearest names.
-- Setting a picture, sound, mesh or animation ID checks it with Roblox first. The ID of a decal becomes that of its image, and one that doesn't exist or is of the wrong type is refused with what it really is.
+- `rbx bs` and `rbx mv` take several targets in one call, and `rbx bg Workspace.Door Size,Color` reads several properties. Answers number an instance that shares its name with others, so the path works in the next command.
+- Unknown classes, fonts, properties and settings are refused with the nearest names, and `--fields` lists the fields an answer has when it has none of yours.
+- Setting a picture, sound, mesh or animation ID checks it with Roblox first. The ID of a decal becomes that of its image, as does a shirt's or pants' while the place is open, and one that doesn't exist or is of the wrong type is refused with what it really is.
 - `rbx ai` takes store links, finds the type itself and names the price of an asset you haven't bought. What `rbx ai` and `rbx gm` insert is in the project files at once.
 - `rbx as --type` takes everyday words such as `sound`, `image` and `mesh`, and `rbx as --details` shows prices.
 - Every command that edits instances takes `SERVICE PATH` or `SERVICE.PATH`, also with dots or slashes in names. `rbx mv` and `rbx cp` reach other services, and `rbx tr NAME` and `rbx in NAME` need no service at all.
@@ -74,6 +75,7 @@
 - `rbx docs undo a change` finds the Renium command for a job, and an unknown command names the one that does it.
 - `rbx docs` alone lists the guides, and `rbx docs readme` prints the full reference.
 - A Rojo project converted with `rbx init` builds the same instances as Rojo, packages with their own project file included.
+- In such a project, and in any that maps folders one by one, `rbx ba`, `bs`, `rn`, `mv`, `cp`, `br` and `mip` reach the scripts and instances in a mapped folder by their path in the place, such as `ServerScriptService.Server.Main`. Pushes and pulls there take a few seconds at most, however big the place is.
 - `-r DIR` means exactly that folder, never a project above it, and file arguments always start from the folder you type the command in.
 - At the root of a project with several places, commands that need one name them, and `rbx cfg --place` changes the settings of that place only.
 - In a project with several places, a path that holds the place, such as `places/lobby/src/Main.luau`, needs no `--place`, and `rbx pn PLACE_ID ALIAS` gives a place its ID.
@@ -110,6 +112,11 @@
 - Terrain colors are read and set by material, such as `MaterialColors.Grass=#6a7f3f`.
 - `rbx bg Workspace.Door.Size.Y` reads a property or a part of one at the end of a path, `-F Position.Y` shows it in lists, and a binary value shows its type and size instead of its data.
 - A new attribute such as `@Code=007` stays text, and the answer names the type where the text could be read two ways.
+- `rbx init` finds scripts in client, server and shared folders, service folders and loose files, maps them to where Roblox runs them, and says what each becomes. Builds name the sources they leave out, with the text to add.
+- Lighting, Terrain, chat settings and other services can be edited before anything was pulled, and `rbx cp` and `rbx mv` reach services that have nothing in the files yet.
+- Model and metadata files take the same values as `rbx bs`, and references by name or path. An edit of a value that such a file sets is refused and names the file.
+- Projects that map folders one by one, such as converted Rojo projects, push and pull as fast as others: one changed script takes under a second instead of up to two minutes. Every edit command works inside the mapped folders and between them. Their stores move to their place in the game, such as `instances/ServerScriptService/Server.renium`, the first time such a project is loaded, so commit that move.
+- `rbx pa 0 NAME` adds several places that are not published yet, and takes folders you already made.
 - A batch lists the parents it had to make, and one missing right under StarterGui becomes a ScreenGui.
 - `rbx play -s` waits for a busy Studio instead of failing after a second.
 - `rbx sg` with a remote's name shows who fires and who handles it, also through a constant, a variable or a name built from pieces. Text found in many scripts shows its best lines and counts the rest.
@@ -118,7 +125,8 @@
 - `rbx inp hold W 1500 --read PATH` reads while the key is still down, and `down W` and `up W` hold and release a key.
 - Waiting for a stat the player does not have names the ones there are, and a click behind an open window names the button that closes it.
 - `rbx play -s`, `play -x` and `rbx test` in a running session show only new console errors and count the earlier ones. Folded errors name the asset ids or paths that failed.
-- Pushing a value to many instances takes about 1 second instead of 6 on a big game, and the answer shows only the instances that came out different.
+- Pushing a value to many instances takes about 1 second instead of 6 on a big game, and to 100,000 parts seconds instead of minutes. The answer shows only the instances that came out different.
+- A small push into a big place takes about half a second, also after instances were added, and about 5 seconds instead of 15 when Studio has changes of its own.
 - Each `rbx l --edit` that changes something is an undo step of its own in Studio.
 - Pushing a moved or scaled model also brings what Studio moved along into the files, listed as `movedAlong`.
 - `rbx go 745,40,510` walks to a position, also between parts.
@@ -132,11 +140,15 @@
 - Pulls keep service settings that plugins cannot read, such as `Workspace.SignalBehavior`, and `rbx bs --push` can set them.
 - An edit of the files no longer waits for a Studio that is still starting.
 - In a project that never pulled StarterPlayer, `rbx bep` and `rbx build` put `src/StarterPlayer/StarterPlayerScripts` into a plain Folder, so its scripts never ran.
+- A push no longer fails because another program writes files in the project at the same moment. What it wrote is kept and goes out with this push or the next.
+- `rbx ps` sends every edited `.meta.json`, `"Disabled": false` in one enables its script, and an empty folder in the project no longer makes a push fail.
+- Editing a service that `rbx pi -s` had left out no longer loses the rest of that service in the built place.
+- `IgnoreGuiInset` of one ScreenGui in a model or metadata file no longer changes the insets of all others in the built place.
 - Stopping Play lets the game finish its `BindToClose` work. `rbx play -x` used to destroy the game's scripts first, so data saved on leave was lost.
 - `rbx pl` keeps every local file you haven't pushed yet, also on the first pull. `rbx ps` leaves changes made in Studio alone.
 - `rbx build`, `bep` and publishing from files include scripts you just added and leave out scripts you deleted. New files used to be missing without a word until a sync had seen them.
 - `rbx rev --path FILE` puts a single script back as it was before a sync. It used to print it only.
-- Pulling and pushing a big place no longer takes gigabytes of memory. A place of 200,000 instances with changes on both sides needed 9 GB and a minute.
+- Pulling and pushing a big place no longer takes gigabytes of memory. A place of 200,000 instances with changes on both sides needed 9 GB and a minute, and Live Sync 6 GB. Both now stay under 1.5 GB, and Studio no longer grows by gigabytes instead.
 - Studio never takes the focus while it opens in the background, and neither do the windows of players added to a running test.
 - Edits from several sessions at the same time are all kept.
 - `rbx test --push` no longer opens several clients because an earlier session had them, and Play started right after a stop no longer fails with a timeout in large games.

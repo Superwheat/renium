@@ -642,14 +642,26 @@ pub(crate) fn settle_script_paths(
     let mut settled_by_identity = HashSet::new();
     let mut identity_conflicts = Vec::new();
     for settings_path in settings_paths {
-        let baseline_paths = baseline
-            .map(|snapshot| script_paths_by_settings_id(&snapshot.entries, &settings_path))
-            .transpose()?
-            .unwrap_or_default();
-        let editor_paths = script_paths_by_settings_id(&editor.entries, &settings_path)?;
-        let studio_paths = script_paths_by_settings_id(&studio.entries, &settings_path)?;
-        let merged_store = scripts_document(merged.get(&settings_path))?;
-        let merged_paths = script_paths_of(&merged_store, &settings_path)?;
+        let stores = [
+            baseline.and_then(|snapshot| snapshot.entries.get(&settings_path)),
+            editor.entries.get(&settings_path),
+            studio.entries.get(&settings_path),
+            merged.get(&settings_path),
+        ];
+        let stores = (stores.into_par_iter())
+            .map(|store| store.map(|store| scripts_document(Some(store))).transpose())
+            .collect::<Result<Vec<_>>>()?;
+        let paths = (stores.iter())
+            .map(|store| match store {
+                Some(store) => script_paths_of(store, &settings_path),
+                None => Ok(HashMap::new()),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let [baseline_paths, editor_paths, studio_paths, merged_paths] = <[_; 4]>::try_from(paths)
+            .ok()
+            .context("Four copies of a store")?;
+        let merged_store = stores.into_iter().next_back().flatten();
+        let merged_store = merged_store.context("The merge holds each store it settles")?;
         // Each side by the identities the merged store uses. Where the merge
         // left a side's store as it was, that store is the merged one.
         let editor_by_merged_id = changes
@@ -949,6 +961,11 @@ pub(crate) fn decoded_settings_document(entry: Option<&SnapshotEntry>) -> Result
         Some(_) => bail!("A Renium settings store is not a regular file"),
     }?;
     stabilize_settings_reference_ids(&mut document);
+    // The references that took ids stand in objects of their own.
+    document.instances.par_iter_mut().for_each(|instance| {
+        instance.properties.share();
+        instance.attributes.share();
+    });
     Ok(document)
 }
 
@@ -1387,15 +1404,16 @@ pub(crate) fn merge_settings_entry(
     };
     let value = SnapshotEntry::File(
         pass("store merge: merged encoded", || match &rows {
-            Some(rows) if taken_from_files => rows.files.encoded(&merged),
-            Some(rows) => rows.studio.encoded(&merged),
-            None => encode_settings_bytecode(&merged),
+            Some(rows) if taken_from_files => rows.files.encoded(merged, None),
+            Some(rows) => rows.studio.encoded(merged, aligned_studio.as_ref()),
+            None => {
+                let encoded = encode_settings_bytecode(&merged);
+                drop_settings_document(merged);
+                encoded
+            }
         })
         .with_context(|| format!("Failed to merge {}", path.display()))?,
     );
-    pass("store merge: documents dropped", || {
-        drop_settings_document(merged);
-    });
     let studio_changed = studio.is_none() || !studio_equivalent;
     Ok(MergedEntry {
         value: Some(value),
@@ -1504,6 +1522,30 @@ pub(crate) fn merge_reconciliation_settings_documents(
     studio_source_changes: &HashSet<String>,
 ) -> SettingsBytecode {
     let [base, editor, studio] = documents;
+    let aligned_additions = aligned_additions(editor, studio);
+    let (merged, open) = merge_aligned_settings_documents(
+        base,
+        studio,
+        editor,
+        &mut StoreResolver {
+            store,
+            log: conflicts,
+        },
+        (studio_source_changes, editor_source_changes),
+        &aligned_additions,
+    );
+    // An orphan that is itself one side's removal is that removal's
+    // conflict, which is open on its own.
+    for conflict in open {
+        if !conflict.part_of_removal {
+            conflicts.record(store_conflict(store, &conflict));
+        }
+    }
+    merged
+}
+
+/// The ids of the instances both sides hold as one.
+fn aligned_additions(editor: &SettingsBytecode, studio: &SettingsBytecode) -> HashSet<String> {
     let mut interner = PathInterner::new();
     let editor_paths = structural_path_ids(editor, &mut interner);
     let studio_paths = structural_path_ids(studio, &mut interner);
@@ -1515,7 +1557,7 @@ pub(crate) fn merge_reconciliation_settings_documents(
         .collect::<HashMap<_, _>>();
     let editor_persistent = persistent_identity_index(editor);
     let studio_persistent = persistent_identity_index(studio);
-    let aligned_additions = studio
+    studio
         .instances
         .iter()
         .zip(studio_paths)
@@ -1534,24 +1576,7 @@ pub(crate) fn merge_reconciliation_settings_documents(
                 })
         })
         .map(|(_, (instance, _))| instance.settings_id.clone())
-        .collect();
-    let (merged, open) = merge_aligned_settings_documents(
-        base,
-        studio,
-        editor,
-        &mut StoreResolver {
-            store,
-            log: conflicts,
-        },
-        (studio_source_changes, editor_source_changes),
-        &aligned_additions,
-    );
-    // An orphan that is itself one side's removal is that removal's
-    // conflict, which is open on its own.
-    for conflict in open.iter().filter(|conflict| !conflict.part_of_removal) {
-        conflicts.record(store_conflict(store, conflict));
-    }
-    merged
+        .collect()
 }
 
 /// Settles a store merge's conflicts by the comparison's decisions. The

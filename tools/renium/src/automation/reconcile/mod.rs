@@ -27,7 +27,7 @@ use crate::editor::paths::{
 use crate::editor::review::{is_externally_managed_editor_property, local_place_path_for_runtime};
 use crate::editor::sync::{
     StudioChangeGuard, expand_editor_changed_paths, is_lua_source_class,
-    push_reconciled_editor_changes_with_warm_bridge, settings_file_hash,
+    push_reconciled_editor_changes_with_warm_bridge,
 };
 use crate::editor::types::{
     EditorChangeSet, EditorInstanceChange, EditorInstancePath, EditorPropertyChange,
@@ -61,7 +61,7 @@ use crate::snapshot::refs::{remap_record_reference_ids, settings_instance_path, 
 use crate::studio::bridge::{BridgeServer, BridgeTarget};
 use crate::system::files::{
     OnDrop, absolutize_under, atomic_write_file, canonical_path, create_unique_directory, fnv1a,
-    is_service_settings_file_name, service_settings_path,
+    is_service_settings_file_name, service_settings_path, unless_gone,
 };
 
 pub(crate) mod history;

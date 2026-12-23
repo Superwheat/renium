@@ -9,12 +9,13 @@ use serde_json::{Value, json};
 
 use super::edit::{luau_string_list, store_index_at_segments};
 use super::query::document_root_service_name;
-use super::target::{Shared, Target, last_on_the_way};
+use super::target::{Route, Shared, Target, last_on_the_way};
 use super::{FolderSpellings, SourcePathsBefore};
 use crate::editor::paths::{
     build_editor_instance_paths_for_indices, build_editor_source_paths_by_index,
 };
 use crate::project::config;
+use crate::roblox::services::container_class;
 use crate::settings::bytecode::SettingsBytecode;
 use crate::settings::instance::{self as instance_api, AddInstanceSpec};
 
@@ -37,8 +38,8 @@ for index, names in paths do
 	end
 	if not inst then continue end
 	local roots = if containers[index] then inst:GetChildren() else { inst }
-	if containers[index] and (next(inst:GetAttributes()) or inst:GetTags()[1]) then
-		error(`{inst:GetFullName()} has attributes or tags`, 0)
+	if containers[index] and (not inst:IsA('StarterPlayerScripts') or next(inst:GetAttributes()) or inst:GetTags()[1]) then
+		error(`{inst:GetFullName()} has values of its own`, 0)
 	end
 	if #roots == 0 then continue end
 	local inside = {}
@@ -76,11 +77,70 @@ pub(crate) fn add_missing_parents(
     Ok(())
 }
 
+/// Whether every place has what `raw` leads to in `service`: the service
+/// itself, or a container Roblox makes in it.
+pub(crate) fn stands_in_every_place(service: &str, raw: &str) -> bool {
+    let path = Route::of(raw.trim());
+    let below = path.below(service).unwrap_or(Some(path));
+    below.is_none_or(|path| {
+        let first = path.names().into_iter().next();
+        first.is_some_and(|name| container_class(service, &name) != "Folder")
+    })
+}
+
+/// Refuses a new instance under the name of a container that Roblox makes in
+/// the service `parent`: a second one of that name runs nothing.
+pub(crate) fn reject_second_container(
+    document: &SettingsBytecode,
+    parent: usize,
+    name: &str,
+    class_name: &str,
+) -> Result<()> {
+    let service = document.instances[parent].class_name.as_str();
+    let container = container_class(service, name);
+    if service != "Workspace"
+        && container != "Folder"
+        && ["Folder", container].contains(&class_name)
+    {
+        bail!(
+            "Every place has {service}.{name} already: `rbx ba {service}.{name} -n NAME -c CLASS` puts an instance into it"
+        );
+    }
+    Ok(())
+}
+
+/// Readies a store for an edit of `targets`, or of the service where there
+/// are none, as far as those stand in every place: a project that began as
+/// files lacks them until then.
+pub(crate) fn add_engine_instances(
+    settings_file: &Path,
+    targets: &[&str],
+    pushes: bool,
+) -> Result<()> {
+    let service = crate::project::storage::store_service_name(settings_file).unwrap_or_default();
+    let everywhere = |target: &&str| stands_in_every_place(&service, target);
+    let (inside, others) = (targets.iter().copied()).partition::<Vec<_>, _>(everywhere);
+    if !inside.is_empty() {
+        add_missing_parents(settings_file, &inside, pushes)?;
+    }
+    let Some(other) = others.first() else {
+        return super::lock_or_create_service_store(settings_file, &service).map(drop);
+    };
+    let of_service = crate::project::storage::service_of_store(settings_file);
+    if super::find_service_store(settings_file).is_err()
+        && of_service.is_some_and(|service| super::check_service(&service).is_ok())
+    {
+        let document = super::add_batch::new_store_document(settings_file, "")?;
+        return Err(Target::path(other).missing(&document, settings_file));
+    }
+    Ok(())
+}
+
 /// Adds to a store the instance a command just made at `path` in the open
 /// place.
 pub(crate) fn add_from_studio(settings_file: &Path, path: &str) -> Result<()> {
     if path.ends_with(']') {
-        let service = crate::project::storage::store_service_name(settings_file);
+        let service = crate::project::storage::service_of_store(settings_file);
         bail!(
             "{path} has a sibling of its name; `rbx pl -s {}` brings it into the project files",
             service.unwrap_or_default()
@@ -98,8 +158,7 @@ fn add_missing(settings_file: &Path, paths: &[&str], pushes: bool) -> Result<Opt
     let document = if settings_file.exists() {
         SettingsBytecode::read_structure_file(settings_file)?
     } else {
-        let service = crate::project::storage::store_service_name(settings_file);
-        super::add_batch::new_service_document(&service.unwrap_or_default())
+        super::add_batch::new_store_document(settings_file, "")?
     };
     let missing = paths
         .iter()
@@ -110,27 +169,41 @@ fn add_missing(settings_file: &Path, paths: &[&str], pushes: bool) -> Result<Opt
     let Some(service) = missing.first().map(|path| path[0].as_str()) else {
         return Ok(None);
     };
-    let mut containers = Vec::with_capacity(missing.len());
-    for path in &missing {
-        let label = path.join(".");
-        let container = config::engine_container_class(&label);
-        if container.is_none()
-            && path.len() == 2
-            && crate::roblox::services::is_engine_managed_container(service, &path[1])
-        {
-            bail!("{label} is not in the project files; `rbx pl -s {service}` pulls it");
+    let mapped = (crate::project::storage::project_of(settings_file))
+        .map_or_else(Vec::new, |(root, ..)| {
+            crate::project::storage::mapped_stores(&root)
+        });
+    let above = crate::project::storage::names_above(settings_file);
+    let in_studio = (missing.iter())
+        .map(|path| above.iter().chain(path).cloned().collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    for path in &in_studio {
+        let folder = (mapped.iter()).find(|(target, _)| {
+            target.starts_with(path) || path.starts_with(target) && target.len() > above.len() + 1
+        });
+        if let Some((target, _)) = folder {
+            bail!(
+                "{} is not in this store; the project file maps {} to a folder with a store of its own. `rbx cp` and `rbx mv` put an instance there, `rbx pl -s {}` pulls what only Studio has",
+                path.join("."),
+                target.join("."),
+                path[0]
+            );
         }
-        containers.push(container);
+    }
+    let mut containers = Vec::with_capacity(missing.len());
+    for path in &in_studio {
+        containers.push(config::engine_container_class(&path.join(".")));
     }
     let unread = || {
-        let labels = missing.iter().map(|path| path.join("."));
+        let labels = in_studio.iter().map(|path| path.join("."));
         format!(
-            "{} is not in the project files and could not be read from Studio alone; `rbx pl -s {service}` pulls the service",
-            labels.collect::<Vec<_>>().join(" or ")
+            "{} is not in the project files and could not be read from Studio alone; `rbx pl -s {}` pulls the service",
+            labels.collect::<Vec<_>>().join(" or "),
+            in_studio[0][0]
         )
     };
     let models =
-        models_in_studio(settings_file, &missing, &containers, pushes).with_context(unread)?;
+        models_in_studio(settings_file, &in_studio, &containers, pushes).with_context(unread)?;
     if containers.iter().all(Option::is_none) && models.iter().all(Option::is_none) {
         return Ok(None);
     }
@@ -149,10 +222,12 @@ fn add_missing(settings_file: &Path, paths: &[&str], pushes: bool) -> Result<Opt
     let links = super::store_link_enforcement(settings_file, false)?;
     let mut sources = BTreeMap::new();
     let mut brought = Vec::new();
-    for ((path, container), model) in missing.iter().zip(containers).zip(models) {
+    for (((path, container), model), place) in
+        missing.iter().zip(containers).zip(models).zip(&in_studio)
+    {
         let (mut parent, lacking) = store_index_at_segments(&document, &path[1..])?;
         if lacking.len() != 1
-            || super::reject_read_only_link_edit(&links, &document, service, parent).is_err()
+            || super::reject_read_only_link_edit(&links, &document, settings_file, parent).is_err()
         {
             continue;
         }
@@ -170,7 +245,7 @@ fn add_missing(settings_file: &Path, paths: &[&str], pushes: bool) -> Result<Opt
                 Some(parent),
             )?;
             sources.extend(imported.source_by_settings_id);
-            brought.push(path.join("."));
+            brought.push(place.join("."));
         }
     }
     let mut writes = BTreeMap::new();

@@ -200,6 +200,12 @@ pub(crate) struct EditorInstancePath {
 }
 
 impl EditorInstancePath {
+    /// Starts it with the names `above` its first one.
+    pub(crate) fn put_below(&mut self, above: &[String]) {
+        (self.path_segments).splice(0..0, above.iter().cloned());
+        (self.path_ordinals).splice(0..0, above.iter().map(|_| 1));
+    }
+
     pub(crate) fn is_descendant_of(&self, service: &str) -> bool {
         self.path_segments.len() > 1
             && self
@@ -480,6 +486,9 @@ pub(crate) struct PreparedEditorDocuments {
     /// Of those, the instances a file defines in full: what Studio holds
     /// below one and the file does not make is removed with the push.
     pub(crate) whole_instance_paths: HashSet<String>,
+    /// Instances only the project's folders and files stand for: a push makes
+    /// those above what it sends where Studio lacks them.
+    pub(crate) adopted: HashSet<String>,
     /// Script files and directories kept in memory instead of copied onto the
     /// temporary push stage on disk.
     pub(crate) virtual_files: Option<Arc<VirtualStageFiles>>,

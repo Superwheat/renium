@@ -5,6 +5,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
 use rbx_dom_weak::types::VariantType;
@@ -21,6 +22,7 @@ use crate::bytecode::{
     closest_property_names, fold_derived_property, instance_paths, names_property,
     reflected_property_names, stored_property_edit,
 };
+use crate::editor::paths::StorePaths;
 use crate::editor::review::is_engine_managed_editor_property;
 use crate::editor::types::EditedValues;
 use crate::project::package_links::LinkCFrame;
@@ -279,7 +281,7 @@ pub(crate) fn assign(
     } = read_name(instance, name, scope);
     let of_property = || names_property(instance, base, scope);
     if is_model_scale(class_name, base) && of_property() {
-        return Err(scale_refusal(document, &[index], sign, &value));
+        return Err(scale_refusal(document, None, &[index], sign, &value));
     }
     let named_place = place_name(base);
     let place = match places_container(instance, base) && of_property() {
@@ -384,6 +386,9 @@ fn changed(
         };
         let given = reads.read(value)?;
         return match (sign, &given) {
+            (Some(sign @ ('+' | '-')), _) if let Some(tags) = whole.as_array() => {
+                tags_with(tags, sign, given)
+            }
             (Some(sign), _) => calculated(name, &whole, sign, &given),
             (None, Value::Object(colors))
                 if whole["_type"] == "MaterialColors" && !colors.contains_key("_type") =>
@@ -412,6 +417,20 @@ fn changed(
         let text = value_text(&whole, Place::Line);
         format!("{base} has no part to set; set it whole, as in `-p '{base}={text}'`")
     })
+}
+
+/// The tags `held` with those of `given` added to them or taken from them.
+fn tags_with(held: &[Value], sign: char, given: Value) -> Result<Value> {
+    let given = typed_store_property_value("Part", "Tags", given)?;
+    let given = given.as_array().map_or(&[][..], Vec::as_slice);
+    let missing = |tags: &[Value], from: &[Value]| {
+        let tags = tags.iter().filter(|tag| !from.contains(tag));
+        tags.cloned().collect::<Vec<_>>()
+    };
+    Ok(Value::Array(match sign {
+        '+' => [held, &missing(given, held)].concat(),
+        _ => missing(held, given),
+    }))
 }
 
 /// `held` with `given` added to it, taken from it, multiplied by it or
@@ -571,6 +590,7 @@ pub(crate) fn scales(
 /// and effect in the Model as it was.
 pub(crate) fn scale_refusal(
     document: &SettingsBytecode,
+    settings_file: Option<&Path>,
     rows: &[usize],
     sign: Option<char>,
     value: &Value,
@@ -593,7 +613,13 @@ pub(crate) fn scale_refusal(
             && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
     };
     let mut groups = Vec::<(String, &str, Vec<usize>)>::new();
-    let paths = instance_paths(document, service, rows);
+    let paths = match settings_file {
+        Some(settings_file) => instance_paths(document, settings_file, rows),
+        None => {
+            let paths = StorePaths::default();
+            rows.iter().map(|row| paths.of(document, *row)).collect()
+        }
+    };
     for path in &paths {
         let mut names = path.path_segments.iter().zip(&path.path_ordinals);
         let Some((name, ordinal)) = names.next_back() else {

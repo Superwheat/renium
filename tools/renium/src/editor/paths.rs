@@ -20,7 +20,7 @@ use crate::settings::tree::{
     settings_children_by_parent,
 };
 use crate::system::files::{
-    normalized_child_stem_key, path_key, sanitize_name, strip_extended_prefix,
+    normalized_child_stem_key, path_key, sanitize_name, strip_extended_prefix, unless_gone,
 };
 
 pub(crate) const SOURCE_PATH_CONTEXT_PROPERTY: &str = "RunContext";
@@ -420,6 +420,8 @@ pub(crate) fn editor_source_index_with_cache(
 pub(crate) struct EditorDirectoryTarget {
     pub(crate) path_segments: Vec<String>,
     pub(crate) path_ordinals: Vec<usize>,
+    /// The instances between the service and the directory.
+    pub(crate) above: Vec<usize>,
     pub(crate) settings_ids: Vec<String>,
 }
 
@@ -436,6 +438,7 @@ pub(crate) fn editor_directory_target(
     let mut index = root_index;
     let mut path_segments = vec![document.instances[root_index].name.clone()];
     let mut path_ordinals = vec![1];
+    let mut above = Vec::new();
     for component in relative.components() {
         let std::path::Component::Normal(component) = component else {
             return None;
@@ -444,6 +447,7 @@ pub(crate) fn editor_directory_target(
             editor_child_stems(document, &children_by_parent[index])
                 .into_iter()
                 .find(|(_, stem, _)| std::ffi::OsStr::new(stem) == component)?;
+        above.push(index);
         index = child_index;
         path_segments.push(document.instances[index].name.clone());
         path_ordinals.push(child_ordinal);
@@ -457,6 +461,7 @@ pub(crate) fn editor_directory_target(
     Some(EditorDirectoryTarget {
         path_segments,
         path_ordinals,
+        above,
         settings_ids,
     })
 }
@@ -597,22 +602,23 @@ fn service_source_files(service: &str, service_dir: &Path) -> Result<Vec<SourceF
     }
     let mut files = WalkDir::new(service_dir)
         .into_iter()
-        .filter_map(|entry| match entry {
-            Ok(entry) if entry.file_type().is_file() => {
+        .filter_map(|entry| match unless_gone(entry.map_err(Into::into)) {
+            Ok(Some(entry)) if entry.file_type().is_file() => {
                 infer_editor_source_path_spec_in_service(service_dir, service, entry.path())
                     .map(|spec| Ok((entry.into_path(), spec)))
             }
             Ok(_) => None,
             Err(error) => Some(Err(error)),
         })
-        .collect::<std::result::Result<Vec<_>, _>>()
+        .collect::<std::io::Result<Vec<_>>>()
         .with_context(|| format!("Failed to walk {}", service_dir.display()))?;
     files.sort_by(|left, right| left.0.cmp(&right.0));
     Ok(files)
 }
 
 /// Whether the scripts of `document` are the ones that have `files`, but for
-/// packed link scripts, which need none.
+/// packed link scripts, which need none, and the root, whose file is the
+/// `init` of the folder itself.
 fn scripts_match_source_files(
     document: &SettingsBytecode,
     service: &str,
@@ -621,7 +627,9 @@ fn scripts_match_source_files(
     files: &[SourceFile],
 ) -> bool {
     let scripts = (document.instances.iter().enumerate())
-        .filter(|(_, instance)| is_lua_source_class(&instance.class_name))
+        .filter(|(_, instance)| {
+            instance.parent_index.is_some() && is_lua_source_class(&instance.class_name)
+        })
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
     let mut missing = (files.iter())
@@ -682,7 +690,8 @@ fn merge_source_files(
 
     let mut gone = (document.instances.iter().enumerate())
         .filter(|(_, instance)| {
-            is_lua_source_class(&instance.class_name)
+            instance.parent_index.is_some()
+                && is_lua_source_class(&instance.class_name)
                 && !actual_source_paths.contains_key(&instance.settings_id)
         })
         .map(|(index, _)| index)
@@ -1005,6 +1014,8 @@ pub(crate) type EditorPathOrdinals = Vec<Option<Vec<usize>>>;
 /// The paths of a store's instances, each worked out when it is asked for.
 #[derive(Default)]
 pub(crate) struct StorePaths {
+    /// How many names a path in the place has above the store's own.
+    above: usize,
     children: OnceCell<Vec<Vec<usize>>>,
     /// Which of its siblings with one name an instance is, and whether it has
     /// any, for all children of a parent once one of them was asked for.
@@ -1012,6 +1023,14 @@ pub(crate) struct StorePaths {
 }
 
 impl StorePaths {
+    /// Those of the store at `settings_file`.
+    pub(crate) fn of_store(settings_file: &Path) -> Self {
+        Self {
+            above: crate::project::storage::names_above(settings_file).len(),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn children(&self, document: &SettingsBytecode) -> &[Vec<usize>] {
         self.children
             .get_or_init(|| settings_children_by_parent(document))
@@ -1057,6 +1076,20 @@ impl StorePaths {
                 .map(|index| self.number(document, *index).0)
                 .collect(),
         }
+    }
+
+    /// Whether a sibling shares the name at `level` of the path in the place
+    /// of the instance at `index`.
+    pub(crate) fn shares_name(
+        &self,
+        document: &SettingsBytecode,
+        index: usize,
+        level: usize,
+    ) -> bool {
+        let line = Self::line(document, index);
+        (level.checked_sub(self.above))
+            .and_then(|level| line.get(level))
+            .is_some_and(|index| self.number(document, *index).1)
     }
 
     /// The names of a path, each with its number where siblings share it, so

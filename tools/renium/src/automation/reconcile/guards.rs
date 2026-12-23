@@ -609,15 +609,9 @@ pub(crate) fn selective_studio_services(
         return Ok(None);
     }
     let root = Path::new(&context.root);
-    if config::try_load_project(None, Some(root))?
-        .as_ref()
-        .map(config::project_requires_temporary_stage)
-        .transpose()?
-        .unwrap_or(false)
-    {
-        return Ok(None);
-    }
-    Ok(Some(services))
+    Ok(config::try_load_project(None, Some(root))?
+        .is_none_or(|loaded| loaded.project.adapters.is_empty())
+        .then_some(services))
 }
 
 pub(crate) fn capture_changed_studio_services(
@@ -629,21 +623,9 @@ pub(crate) fn capture_changed_studio_services(
     known_editor: Option<(ProjectSnapshot, Vec<PathBuf>)>,
 ) -> Result<Option<(ExportProjectStage, ProjectSnapshot, ProjectSnapshot)>> {
     let root = Path::new(&context.root);
-    let source = Path::new(&context.source)
-        .strip_prefix(root)
-        .context("Project source is outside its root")?;
-    let mut scopes = Vec::new();
-    for service in services {
-        scopes.push(source.join(service));
-        scopes.push(
-            service_settings_path(&Path::new(&context.source).join(service))
-                .strip_prefix(root)
-                .context("Selective capture store is outside its project root")?
-                .to_path_buf(),
-        );
-    }
     let all_services = sync_services();
     let src_dir = bound_context::source_dir(context)?;
+    let scopes = crate::snapshot::export::service_publish_paths(root, &src_dir, services)?;
     let (stage, editor) = match known_editor {
         Some((editor, covered_paths)) => {
             let covered = ScopeSet::new(&covered_paths);

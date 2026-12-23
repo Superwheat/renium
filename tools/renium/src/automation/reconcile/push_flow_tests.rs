@@ -516,8 +516,8 @@ fn a_store_only_a_script_push_wrote_stays_synced_and_one_edited_before_does_not(
         fs::write(&script, "return {}\n")?;
         let mut args = fixture.push_args();
         args.changed_paths = vec![script];
-        let changes = collect_editor_changes(&args)?;
-        EditorSettingsTransaction::apply(&changes)?.commit();
+        let mut changes = collect_editor_changes(&args)?;
+        EditorSettingsTransaction::apply(&mut changes)?.commit();
         let written = store_writes(&changes)?;
         assert_eq!(written.len(), 1);
         synced_files(context, bridge)?.wrote(root, &written)?;
@@ -549,6 +549,8 @@ fn committed_deferred_failures_survive_full_push_readback_without_masking_other_
             .find(|path| path.extension().is_some_and(|ext| ext == "renium"))
             .unwrap()
             .clone();
+        // An empty folder is nothing Studio could hold.
+        fs::create_dir_all(root.join("src/ReplicatedStorage/Empty"))?;
         let mut desired = decode_settings_bytecode(&fs::read(root.join(&store))?)?;
         let mut pending = Vec::new();
         for index in 0..33 {
@@ -870,7 +872,6 @@ fn push_coordinator_precommit_failures_never_create_a_journal() -> Result<()> {
         "client cancelled",
         "review timed out; nothing was applied",
         "skipped at the Studio review",
-        "changed while its Studio update was being prepared",
         "protected writes rolled back",
         "WebSocket closed",
     ] {

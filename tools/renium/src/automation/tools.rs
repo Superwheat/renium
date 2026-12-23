@@ -14,6 +14,7 @@ use crate::app::mcp::checks::quoted;
 use crate::app::output::print_json_output;
 use crate::automation::luau_outline::{LuauPart, Part, luau_functions, luau_parts};
 use crate::automation::{BoundContext, Failure, op};
+use crate::bytecode::references::PlacedStores;
 use crate::cli::{
     AssetInsertArgs, AssetSearchArgs, BridgeConnectionArgs, GenerateModelArgs, JobStatusArgs,
     ScriptGrepArgs, ScriptReadArgs, ScriptSearchArgs,
@@ -200,9 +201,15 @@ fn add_to_files(result: &mut Value, project: Option<&Path>) -> anyhow::Result<()
     let Some(loaded) = config::try_load_project(project, None)? else {
         return Ok(());
     };
-    let service = path.split('.').next().unwrap_or_default();
-    let folder = loaded.root.join(&loaded.project.source_root).join(service);
-    let added = crate::bytecode::missing::add_from_studio(&service_settings_path(&folder), &path);
+    let names = path.split('.').map(str::to_string).collect::<Vec<_>>();
+    let source_root = loaded.root.join(&loaded.project.source_root);
+    let placed = PlacedStores::beside(&service_settings_path(&source_root.join(&names[0])));
+    let (key, above) = placed.led_into(&names);
+    let Some(store) = placed.store_file(Some(&source_root), &key) else {
+        return Ok(());
+    };
+    let within = names[above - 1..].join(".");
+    let added = crate::bytecode::missing::add_from_studio(&store, &within);
     result["filesPulled"] = json!(added.is_ok());
     if let Err(error) = added {
         result["filesError"] = json!(format!("{error:#}"));
