@@ -737,9 +737,9 @@ function BridgeScreen.create(gui)
 				result.missing = if met or several then nil else missing
 				if polls == 1 and params.first and missing then
 					if met then
-						result.note = `it was not there before either: {state}`
+						result.note = `it was not there before either: {missing.problem}`
 					elseif missing.unrooted then
-						result.unrooted, result.module = missing.unrooted, gui.namesModule(missing.unrooted)
+						result.unrooted = missing.unrooted
 						return result
 					end
 				end

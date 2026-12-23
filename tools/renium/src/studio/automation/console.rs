@@ -323,7 +323,7 @@ fn console_text_header(result: &Value, since_seq: u64) -> Value {
 
 /// `[level] message`, with a repeat count when consecutive lines were folded
 /// and continuation lines indented so one entry stays one block.
-pub(super) fn console_entry_line(entry: &Value) -> String {
+pub(crate) fn console_entry_line(entry: &Value) -> String {
     let mut line = console_line_start(entry);
     if let Some(repeat) = entry.get("repeat").and_then(Value::as_u64)
         && repeat > 1
@@ -343,13 +343,18 @@ fn add_stack(line: &mut String, entry: &Value) {
 
 fn console_line_start(entry: &Value) -> String {
     let level = console_level(entry);
-    let message = entry
-        .get("message")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim_end()
-        .replace('\n', "\n  ");
-    format!("[{level}] {message}")
+    let message = match entry["values"].as_array() {
+        Some(values) => values
+            .iter()
+            .map(|value| match value.as_str() {
+                Some(text) => text.to_string(),
+                None => super::result_text::value_text(value, values.len() == 1),
+            })
+            .collect::<Vec<_>>()
+            .join("\t"),
+        None => entry["message"].as_str().unwrap_or_default().to_string(),
+    };
+    format!("[{level}] {}", message.trim_end().replace('\n', "\n  "))
 }
 
 /// The text a Play start prints for one console: a line per distinct message
@@ -417,7 +422,7 @@ pub(super) fn play_console_lines(entries: &[Value]) -> Vec<String> {
                 line.push_str(&format!(" (+{} similar)", group.similar));
             }
             add_stack(&mut line, group.entry);
-            line
+            super::own_lines::console_line(&line)
         })
         .collect()
 }
