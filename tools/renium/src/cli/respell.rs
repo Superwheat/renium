@@ -330,6 +330,33 @@ impl<'a> Line<'a> {
         words_for(word).any(is_place).then_some(option)
     }
 
+    /// An option the command does not have, which its place for a text took, so
+    /// that the word behind it had no place left (`l --play CODE`).
+    fn taken_for_a_text(&self) -> Option<String> {
+        let takes = || {
+            self.command
+                .get_arguments()
+                .chain(self.root.get_arguments())
+        };
+        let mut at = self.command_at + 1;
+        while let Some(word) = self.arguments.get(at) {
+            let word = word.to_string_lossy();
+            let is_name = |name: &str| {
+                name.starts_with(|first: char| first.is_ascii_alphabetic())
+                    && (name.chars()).all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+            };
+            let is_option = match word.strip_prefix("--") {
+                Some(name) => is_name(name),
+                None => word.len() == 2 && word.strip_prefix('-').is_some_and(is_name),
+            };
+            if is_option && !takes().any(|arg| is_typed(arg, &word)) {
+                return Some(word.into_owned());
+            }
+            at += 1 + usize::from(takes_next(takes(), &word));
+        }
+        None
+    }
+
     /// Where a `NAME=VALUE` stands without its option in the line of a
     /// command that sets properties (`bs Lighting Brightness=3`).
     fn value_alone(&self) -> Option<usize> {
@@ -449,9 +476,13 @@ impl<'a> Line<'a> {
                 short(&unknown)
             ),
             ErrorKind::UnknownArgument => self.cloud_operation(&unknown).unwrap_or_else(|| {
+                let option = match unknown.starts_with('-') {
+                    true => None,
+                    false => self.taken_for_a_text(),
+                };
                 format!(
                     "`{names}` has no {}; it takes {}",
-                    short(&unknown),
+                    short(&option.unwrap_or(unknown)),
                     self.takes()
                 )
             }),
@@ -730,6 +761,15 @@ mod tests {
                 "`rbx co` has no --detail; it takes --limit LIMIT, ",
             ),
             (&["pl", "Lobby"], "`rbx pl` has no Lobby; it takes "),
+            (
+                &["wait", "-t", "3", "--edit", "workspace.Door"],
+                "`rbx wait` has no --edit; it takes ",
+            ),
+            (&["l", "-- x", "Door"], "`rbx l` has no Door; it takes "),
+            (
+                &["bs", "Lobby", "Brightness", "3"],
+                "Add --property NAME=VALUE to `rbx bs Lobby Brightness 3`",
+            ),
             (&["--nope", "play"], "`rbx play` has no --nope; it takes "),
             (&["-w", "30"], "`rbx` has no -w; options stand behind a "),
             (

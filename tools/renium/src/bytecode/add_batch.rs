@@ -7,6 +7,7 @@ use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use crate::app::mcp::checks::quoted;
 use crate::app::output::print_json_output;
 use crate::bytecode::answer::{LISTED, Refusals, listed, listed_paths};
 use crate::bytecode::assign::{Assigned, assign, places, split_sign};
@@ -314,6 +315,7 @@ impl BatchOp {
     /// The op at `position` as a refusal names it.
     fn label(&self, position: usize) -> String {
         let kind = match self {
+            Self::Add(item) if item.upsert => "upsert",
             Self::Add(_) => "add",
             Self::Set(_) => "set",
             Self::Clone(_) => "clone",
@@ -1162,15 +1164,19 @@ impl BatchState<'_> {
         let (Some(at), Some((parent_store, parent))) = (at, to) else {
             return Ok(());
         };
-        if parent_store != at.0 {
+        let to = &self.stores[parent_store].service;
+        let to = (parent_store != at.0).then(|| to.clone());
+        let state = &mut self.stores[at.0];
+        if let Some(to) = to {
+            let path = state.index.path_text(&state.document, at.1, None);
             bail!(
-                "parent {} is in {}, not {}; moves between services go through `rbx mv`",
+                "parent {} is in {to}, not {}: `rbx mv {} -I {}` moves between services",
                 op.parent,
-                self.stores[parent_store].service,
-                self.stores[at.0].service
+                state.service,
+                quoted(&path),
+                quoted(&op.parent)
             );
         }
-        let state = &mut self.stores[at.0];
         state.check_links(parent, false)?;
         let mut receipt = Receipt::new("move", at);
         receipt.from = Some(state.change_metadata(at.1, "Parent", json!(parent), Some(parent))?);

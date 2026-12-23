@@ -422,6 +422,14 @@ fn add_batch_rejects_bad_items_without_writing_any_store() {
             "Batch op 0 (add): Workspace.Nope is not in Workspace",
         ),
         (
+            r#"[{"op":"upsert","parent":"Workspace","name":"A","class":"Prat"}]"#,
+            "Batch op 0 (upsert): Roblox has no class Prat; nearest: Part",
+        ),
+        (
+            r#"[{"op":"move","path":"Workspace.Lobby.Border[1]","parent":"ReplicatedStorage"}]"#,
+            "is in ReplicatedStorage, not Workspace: `rbx mv 'Workspace.Lobby.Border[1]' -I ReplicatedStorage` moves between services",
+        ),
+        (
             r#"[{"parent":"Workspace.Lobby.Border","name":"A","class":"Folder"}]"#,
             "Workspace.Lobby.Border names 2 instances: Workspace.Lobby.Border[1], Workspace.Lobby.Border[2]",
         ),

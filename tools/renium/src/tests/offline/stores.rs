@@ -665,7 +665,7 @@ fn set_property_reparents_and_rewrites_cross_service_references() {
     );
     assert_eq!(
         err(&["Lobby", "-p", "Parent", "--str", "nope"]),
-        "Parent takes a settings ID; `rbx mv SERVICE PATH -I PARENT` moves an instance by path"
+        "Parent takes a settings ID; `rbx mv SERVICE PATH -I nope` moves an instance by path"
     );
     assert_eq!(
         err(&["-p", "Parent", "--str", "lobby"]),
@@ -1285,6 +1285,8 @@ fn set_property_stores_a_value_in_the_property_type_or_refuses_it() {
         ("Door", "CFrame+=[0,1,0]", "CFrame=5,10,0;0,90,0"),
         ("Door", "Material=Enum.Material.Neon", "Material=Neon"),
         ("Door", "Tags=Spawn, Safe", r#"Tags=["Spawn","Safe"]"#),
+        ("Door", "Tags+=Safe,Red", r#"Tags=["Spawn","Safe","Red"]"#),
+        ("Door", "Tags-=Safe,Blue", r#"Tags=["Spawn","Red"]"#),
         ("Door", r##"Tags=#Spawn #"A,B""##, r#"Tags=["Spawn","A,B"]"#),
         (
             "Door",
@@ -1827,7 +1829,7 @@ fn ui_reads_a_saved_ui_with_its_layout_and_text_and_without_defaults() {
         "Window Position,Size",
         "Handler ",
     ];
-    assert_eq!(listed(&["StarterGui", "-n", "4"]), nearest);
+    assert_eq!(listed(&["StarterGui", "-l", "4"]), nearest);
     assert_eq!(listed(&["StarterGui", "--depth", "2"]), nearest);
     let missing = fx.text(&["ui", "Nope", "-r", &root]).err();
     assert!(missing.contains("with -p 1"), "{missing}");

@@ -522,7 +522,7 @@ pub(crate) fn resolve_parent_index(
             .iter()
             .position(|instance| instance.settings_id == *settings_id)
             .map(Some)
-            .ok_or_else(|| anyhow::anyhow!("Parent takes a settings ID; `rbx mv SERVICE PATH -I PARENT` moves an instance by path")),
+            .ok_or_else(|| anyhow::anyhow!("Parent takes a settings ID; `rbx mv SERVICE PATH -I {settings_id}` moves an instance by path")),
         _ => bail!("Parent must be null, an index, or a settings id"),
     }
 }
