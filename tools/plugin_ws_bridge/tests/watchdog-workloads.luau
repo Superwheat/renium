@@ -393,19 +393,47 @@ do
 		end
 		return luau.load(fs.readFile(`tools/plugin_ws_bridge/{file}.module.luau`), { environment = environment })()
 	end
+	local canRedo, steps, seen = false, 0, {}
+	local signal = {
+		Connect = function(_, callback)
+			seen[callback] = true
+			return { Disconnect = function() seen[callback] = nil end }
+		end,
+	}
 	local services = {
+		ChangeHistoryService = {
+			GetCanRedo = function() return canRedo end,
+			SetWaypoint = function() steps += 1 end,
+		},
 		HttpService = { GenerateGUID = function() return "watchdog-test" end },
 		LogService = { MessageOut = { Connect = function() end }, GetLogHistory = function() return {} end },
 		RunService = { IsRunning = function() return false end },
 		StudioTestService = {},
 		UserInputService = {},
 	}
+	local codec = { decodeNumber = tonumber }
+	local game = {
+		GetService = function(_, name) return assert(services[name], name) end,
+		ItemChanged = signal,
+		DescendantAdded = signal,
+		DescendantRemoving = signal,
+	}
 	local api = load("BridgeRuntimeApi", {
-		game = { GetService = function(_, name) return assert(services[name], name) end },
+		game = game,
 		loadstring = function(source, name) return luau.load(source, { debugName = name }) end,
-		script = { Parent = { BridgeValueCodec = { decodeNumber = tonumber }, BridgeWatchdog = load("BridgeWatchdog") } },
+		script = {
+			Parent = {
+				BridgeValueCodec = codec,
+				BridgeWatchdog = load("BridgeWatchdog"),
+				BridgeRun = require("./bridge-run")(codec, { game = game }),
+			},
+		},
 		require = function(module) return module end,
-	}).create({ fetch = sleep, hold = function(seconds) now += seconds end }, {
+	}).create({
+		fetch = sleep,
+		hold = function(seconds) now += seconds end,
+		change = function() for callback in seen do callback() end end,
+	}, {
 		runtimeId = "watchdog-test",
 		bridgeRole = "edit",
 		assertRequestLeaseActive = function() end,
@@ -438,6 +466,12 @@ do
 	} do
 		local warning = warningOf(code)
 		assert(warning and string.find(warning, expected, 1, true), `{code}: {warning}`)
+	end
+	-- Each run is an undo step; one that only reads keeps what the user can redo.
+	for _, case in { { false, "local read = 1", 1 }, { true, "local read = 1", 0 }, { true, "plugin.change()", 1 }, { true, "plugin.change() error('no')", 1 } } do
+		canRedo, steps = case[1], 0
+		api.executeLuau({ code = case[2] })
+		assert(steps == case[3] and next(seen) == nil, `{case[2]} with redo {case[1]} set {steps} undo steps`)
 	end
 end
 

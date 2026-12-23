@@ -66,7 +66,6 @@ pub(crate) fn capture_generated(
     src_root: &std::path::Path,
     transaction_id: Option<&str>,
 ) -> Result<()> {
-    use super::types::EditorSettingsWrite;
     if changes.geometry_readbacks.is_empty() {
         return Ok(());
     }
@@ -82,76 +81,49 @@ pub(crate) fn capture_generated(
     }
     for (service, targets) in services {
         let path = crate::system::files::service_settings_path(&src_root.join(&service));
-        // A store no other write of this push holds is edited by the rows of
-        // its meshes: the file is never whole in memory.
-        let mut rows = None;
-        let index = if let Some(index) = changes
-            .settings_writes
-            .iter()
-            .position(|write| write.path == path)
-        {
-            index
-        } else {
-            let expected_hash = super::sync::settings_file_hash(&path)?;
-            let (document, columns) =
-                crate::settings::bytecode::property_edit::read_for_property_edit(&path)
-                    .context("Mesh settings document disappeared during sync")?;
-            rows = Some(columns);
-            changes.settings_writes.push(EditorSettingsWrite {
-                expected_hash,
-                path,
-                document: document.into(),
-                encoded: None,
-            });
-            changes.settings_writes.len() - 1
-        };
-        let write = &mut changes.settings_writes[index];
-        let document = std::sync::Arc::make_mut(&mut write.document);
-        let by_id = document
-            .instances
-            .iter()
-            .enumerate()
-            .map(|(index, instance)| (instance.settings_id.as_str(), index))
-            .collect::<std::collections::HashMap<_, _>>();
-        let targets = targets
-            .into_iter()
-            .map(|target| {
-                let index = *by_id
-                    .get(target.settings_id.as_str())
-                    .context("Mesh identity disappeared during sync")?;
-                ensure!(
-                    document.instances[index].class_name == "MeshPart",
-                    "Mesh identity changed class"
-                );
-                Ok((index, target))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        drop(by_id);
-        if let Some(rows) = &mut rows {
-            let read = targets.iter().map(|(index, _)| *index).collect::<Vec<_>>();
-            rows.materialize(document, &read)?;
-        }
-        for (index, target) in targets {
-            let state = bridge.call_for_runtime_with_timeout(
-                "getEditorTransactionState",
-                serde_json::json!({"transactionId": transaction_id, "meshGeometry": target}),
-                crate::studio::bridge::BridgeTarget::Edit,
-                &runtime.runtime_id,
-                Some(std::time::Duration::from_secs(3)),
-            )?;
-            let encoded = state["meshGeometry"]
-                .as_str()
-                .context("Studio omitted mesh geometry readback")?;
-            let bytes = base64::decode(encoded).context("Invalid mesh geometry encoding")?;
-            merge_geometry_readback(
-                &mut document.instances[index].properties,
-                &target.properties,
-                &bytes,
-            )?;
-        }
-        if let Some(rows) = rows {
-            write.encoded = Some(rows.encode(document)?);
-        }
+        changes.edit_store_values(path, |document, read| {
+            let by_id = document
+                .instances
+                .iter()
+                .enumerate()
+                .map(|(index, instance)| (instance.settings_id.as_str(), index))
+                .collect::<std::collections::HashMap<_, _>>();
+            let targets = targets
+                .into_iter()
+                .map(|target| {
+                    let index = *by_id
+                        .get(target.settings_id.as_str())
+                        .context("Mesh identity disappeared during sync")?;
+                    ensure!(
+                        document.instances[index].class_name == "MeshPart",
+                        "Mesh identity changed class"
+                    );
+                    Ok((index, target))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            drop(by_id);
+            let rows = targets.iter().map(|(index, _)| *index).collect::<Vec<_>>();
+            read(document, &rows)?;
+            for (index, target) in targets {
+                let state = bridge.call_for_runtime_with_timeout(
+                    "getEditorTransactionState",
+                    serde_json::json!({"transactionId": transaction_id, "meshGeometry": target}),
+                    crate::studio::bridge::BridgeTarget::Edit,
+                    &runtime.runtime_id,
+                    Some(std::time::Duration::from_secs(3)),
+                )?;
+                let encoded = state["meshGeometry"]
+                    .as_str()
+                    .context("Studio omitted mesh geometry readback")?;
+                let bytes = base64::decode(encoded).context("Invalid mesh geometry encoding")?;
+                merge_geometry_readback(
+                    &mut document.instances[index].properties,
+                    &target.properties,
+                    &bytes,
+                )?;
+            }
+            Ok(true)
+        })?;
     }
     Ok(())
 }

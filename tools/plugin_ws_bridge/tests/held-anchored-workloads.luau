@@ -58,8 +58,8 @@ assert(apply(true, {}) == "Anchored=false (new part's value)")
 local created = {}
 local syncDesiredEntry = extract("local function syncDesiredEntry(", "local function removeUnknownInstances(", {
 	pcall = pcall, tostring = tostring, error = error,
-	Instance = { new = function(className)
-		local made = { ClassName = className, IsA = function(self, class)
+	BridgeInstanceSwap = { create = function(className, model)
+		local made = { ClassName = className, model = model, IsA = function(self, class)
 			return class == "BasePart" and self.ClassName == "Part"
 		end }
 		created[#created + 1] = made
@@ -74,11 +74,12 @@ local syncDesiredEntry = extract("local function syncDesiredEntry(", "local func
 }, "syncDesiredEntry")
 local transaction = { createdInstances = {}, heldAnchored = {} }
 for _, className in { "Part", "Folder" } do
-	local entry = { key = className, className = className, pathSegments = { "Workspace", className }, previousPathSegments = {} }
+	local entry = { key = className, className = className, model = className .. " saved", pathSegments = { "Workspace", className }, previousPathSegments = {} }
 	syncDesiredEntry(entry, "Workspace", { editorTransaction = transaction }, { instanceCreated = 0, noops = 0 }, {}, {}, true)
 end
 assert(created[1].anchoredWhenParented == true and transaction.heldAnchored[created[1]] == true,
 	"A new part enters Studio anchored and is remembered")
+assert(created[1].model == "Part saved" and created[1].Name == "Part", "An instance sent as a model is made from it")
 assert(created[2].Anchored == nil and transaction.heldAnchored[created[2]] == nil, "Only parts are held anchored")
 local outside = { createdInstances = {} }
 syncDesiredEntry({ key = "Part", className = "Part", pathSegments = { "Workspace", "Part" }, previousPathSegments = {} },

@@ -14,6 +14,12 @@ use crate::editor::types::EditorInstancePath;
 /// The most lines an answer lists.
 pub(crate) const LISTED: usize = 50;
 
+/// How many lines an answer shows of what it counts.
+pub(crate) const EXAMPLES: usize = 5;
+
+/// How many runs of numbers (`1-40,52`) one line names.
+const RUNS: usize = 10;
+
 /// What a command refuses, gathered so that one answer names all of it.
 #[derive(Default)]
 pub(crate) struct Refusals(Vec<Refusal>);
@@ -41,17 +47,33 @@ impl Refusals {
         }
     }
 
+    /// Tells for each reason whom it is the first of: `who` of its ops.
+    pub(crate) fn name(&mut self, who: impl FnOnce(Vec<usize>) -> Vec<String>) {
+        if self.0.is_empty() {
+            return;
+        }
+        let names = who(self.0.iter().map(|refusal| refusal.op).collect());
+        for (refusal, name) in self.0.iter_mut().zip(names) {
+            refusal.who = name;
+        }
+    }
+
     /// Whether `check` names no more reasons than are held.
     pub(crate) fn is_full(&self) -> bool {
         self.0.len() >= LISTED
     }
 
-    pub(crate) fn check(mut self) -> Result<()> {
+    pub(crate) fn check(self) -> Result<()> {
+        self.check_first(LISTED)
+    }
+
+    /// `check` that names no more reasons than `shown`.
+    pub(crate) fn check_first(mut self, shown: usize) -> Result<()> {
         if self.0.is_empty() {
             return Ok(());
         }
         self.0.sort_by_key(|refusal| refusal.op);
-        let mut lines = (self.0.iter().take(LISTED))
+        let mut lines = (self.0.iter().take(shown))
             .map(
                 |Refusal { who, why, more, .. }| match (who.as_str(), more) {
                     ("", 0) => why.clone(),
@@ -61,8 +83,9 @@ impl Refusals {
                 },
             )
             .collect::<Vec<_>>();
-        if self.0.len() > LISTED {
-            lines.push(format!("and {} more", self.0.len() - LISTED));
+        if self.0.len() > shown {
+            let more = self.0[shown..].iter().map(|refusal| refusal.more + 1);
+            lines.push(format!("and {} more", more.sum::<usize>()));
         }
         bail!("{}", lines.join("\n"))
     }
@@ -158,16 +181,23 @@ pub(crate) fn listed<K: Clone + Eq + Hash>(items: &[(K, &EditorInstancePath)]) -
         .collect()
 }
 
-/// The listed paths of `paths` for a field of an answer, and whether there
-/// are more than it holds.
+/// At most `most` lines of the listing of `paths` for a field of an answer,
+/// and whether there are more.
 pub(crate) fn listed_paths<'p>(
     paths: impl IntoIterator<Item = &'p EditorInstancePath>,
+    most: usize,
 ) -> (Vec<Value>, bool) {
     let items = paths.into_iter().map(|path| ((), path)).collect::<Vec<_>>();
     let lines = listed(&items);
-    let cut = lines.len() > LISTED;
-    let shown = lines.into_iter().take(LISTED).map(|line| line.path);
+    let cut = lines.len() > most;
+    let shown = lines.into_iter().take(most).map(|line| line.path);
     (shown.collect(), cut)
+}
+
+/// `paths` for a field of an answer: how many there are and the first few.
+pub(crate) fn counted_paths(paths: &[&EditorInstancePath]) -> Value {
+    let (shown, _) = listed_paths(paths.iter().copied(), EXAMPLES);
+    json!({ "count": paths.len(), "paths": shown })
 }
 
 fn listed_path(names: &[String], numbers: &[Vec<usize>]) -> Value {
@@ -183,12 +213,18 @@ fn listed_path(names: &[String], numbers: &[Vec<usize>]) -> Value {
     }
 }
 
+/// `1-40,52`; of many runs the first few and how many numbers follow them.
 fn ranges(numbers: &[usize]) -> String {
-    (numbers.chunk_by(|left, right| left + 1 == *right))
+    let runs = numbers.chunk_by(|left, right| left + 1 == *right);
+    let shown = (runs.clone().take(RUNS))
         .map(|run| match run {
             [only] => only.to_string(),
             run => format!("{}-{}", run[0], run[run.len() - 1]),
         })
         .collect::<Vec<_>>()
-        .join(",")
+        .join(",");
+    match runs.skip(RUNS).map(<[usize]>::len).sum::<usize>() {
+        0 => shown,
+        more => format!("{shown} and {more} more"),
+    }
 }

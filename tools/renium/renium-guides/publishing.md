@@ -43,35 +43,8 @@ is open in a Team Create session. The error lists session members and newer
 unpublished saves when the key can read them.
 `--open-cloud` builds the selected place project, or uploads `--file` unchanged.
 Use `ROBLOX_API_KEY` / `--key-env ENV` with Universe Places Write. IDs come from the
-experience or explicit flags. Verify that instances the API cannot update are
-unchanged before uploading (see below). `--dry-run` validates without uploading (cloud mode still builds).
+experience or explicit flags. Before any Open Cloud upload verify that the
+[instances the API cannot update](publishing-validation.md) are unchanged from the
+destination; if they are not, or you cannot tell, use `rbx publish`. `--dry-run` validates without uploading (cloud mode still builds).
 Neither mode creates places, publishes packages, or restarts servers. An unconfirmed
 response is not success: inspect Version History before retrying.
-
-### Open Cloud limitations and validation
-
-Before any Open Cloud upload (including `--as` with `--open-cloud`), agents must verify the
-[API-limited instance types](publishing-validation.md) are unchanged from the
-destination, including additions/removals and serialized data. If changed or
-unverified, use Studio's `rbx publish`. Renium checks size, parsing and binary float
-widths; it does not compare destinations or reject these types for being present.
-Local checks do not satisfy this verification or prove joins.
-
-## Source edits and ordered input
-
-```powershell
-rbx me src/ServerScriptService/Main.server.luau oldText newText
-rbx inp -p 1 click "Shop.BuyButton" wait 100 key E
-```
-
-`me FILE OLD NEW [OLD NEW ...]` applies exact replacements in the open Studio and the file; `se` edits a file without Studio.
-`--all` replaces every match; `--class` sets a new script's class.
-
-`inp` accepts action/value pairs: `click`, `right`, `move`, `down`, `up`, `right-down`, `right-up`, `scroll-up`, `scroll-down`, `key`, `kd`, `ku`, `stick`, `trigger`, `text`, `wait`.
-Mouse targets are UI paths or `x,y`; waits are milliseconds. Put `-p` first.
-
-## Report a Renium bug
-
-When Renium itself fails (an internal error, a crash, a sync that lost or mangled data), follow [Bug reports](bug-reports.md): `rbx report -m "what went wrong"`, review the folder, `rbx report --upload <ID>`. Tell the user the ID and any change you made to their place to get past the failure.
-
-See [Native compatibility](native-compatibility.md) for per-operation probes and the Studio update canary.

@@ -1,23 +1,30 @@
 //! Operation-scoped compatibility evidence. A version is diagnostic metadata,
 //! never permission to call into an engine. Only read-only probes grant access.
 use std::collections::HashMap;
+#[cfg(any(windows, target_os = "macos"))]
+use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::Result;
 use serde::Serialize;
 use serde_json::{Value, json};
 
+#[cfg(target_os = "macos")]
+use super::macos as platform;
+#[cfg(windows)]
+use super::windows as platform;
 use crate::system::LockRecover;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum NativeOperation {
+    TaskQueue,
     Snapshot,
     Capture,
     ServiceReader,
     DescriptorBinding,
+    FunctionCalls,
     History,
-    VoxelHistory,
     Terrain,
     TerrainObservation,
     AttributeObservation,
@@ -33,16 +40,19 @@ pub(crate) enum NativeOperation {
     Gamepad,
     ViewportCapture,
     LayoutSaving,
+    BackgroundLaunch,
+    InstanceLimit,
 }
 
 impl NativeOperation {
-    pub(crate) const ALL: [Self; 21] = [
+    pub(crate) const ALL: [Self; 24] = [
+        Self::TaskQueue,
         Self::Snapshot,
         Self::Capture,
         Self::ServiceReader,
         Self::DescriptorBinding,
+        Self::FunctionCalls,
         Self::History,
-        Self::VoxelHistory,
         Self::Terrain,
         Self::TerrainObservation,
         Self::AttributeObservation,
@@ -58,10 +68,13 @@ impl NativeOperation {
         Self::Gamepad,
         Self::ViewportCapture,
         Self::LayoutSaving,
+        Self::BackgroundLaunch,
+        Self::InstanceLimit,
     ];
 
     fn fallback(self) -> &'static str {
         match self {
+            Self::TaskQueue => "plugin operations; native property access is unavailable",
             Self::Snapshot | Self::Capture => {
                 "plugin serialization; preserve the saved base for unreadable fields"
             }
@@ -69,7 +82,8 @@ impl NativeOperation {
             Self::DescriptorBinding => {
                 "plugin properties where accessible; protected properties report unavailable"
             }
-            Self::History | Self::VoxelHistory => "explicit transaction rollback",
+            Self::FunctionCalls => "report unavailable; no call is made",
+            Self::History => "explicit transaction rollback",
             Self::Terrain => "plugin voxel API where lossless; otherwise retain pending changes",
             Self::TerrainObservation => "plugin Terrain observation",
             Self::AttributeObservation => "plugin attribute observation",
@@ -87,9 +101,32 @@ impl NativeOperation {
             }
             Self::ViewportCapture => "bridge capture",
             Self::LayoutSaving => "Studio saves its layout when a window closes normally",
+            Self::BackgroundLaunch => "Studio may take the focus when it starts",
+            Self::InstanceLimit => "Studio refuses another window once enough are open",
         }
     }
 }
+
+/// Why an operation has no verdict about this Studio build.
+#[derive(Debug)]
+pub(crate) enum Unjudged {
+    /// The name of what only a running Studio shows.
+    RunningOnly(&'static str),
+    /// Renium has no such operation on this platform.
+    #[cfg_attr(windows, allow(dead_code))]
+    Unsupported(&'static str),
+}
+
+impl std::fmt::Display for Unjudged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RunningOnly(what) => write!(f, "Only a running Studio shows {what}"),
+            Self::Unsupported(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl std::error::Error for Unjudged {}
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -106,10 +143,23 @@ impl ProbeVerdict {
         let (verdict, reason, readings) = match result {
             Ok(readings) => (
                 "native",
-                "Read-only structural probe passed".into(),
+                match readings["runningOnly"].as_str() {
+                    Some(rest) => format!(
+                        "Read-only structural probe passed; only a running Studio shows {rest}"
+                    ),
+                    None => "Read-only structural probe passed".into(),
+                },
                 readings.clone(),
             ),
-            Err(error) => ("degraded", format!("{error:#}"), Value::Null),
+            Err(error) => (
+                match error.downcast_ref() {
+                    Some(Unjudged::RunningOnly(_)) => "runningOnly",
+                    Some(Unjudged::Unsupported(_)) => "unsupported",
+                    None => "degraded",
+                },
+                format!("{error:#}"),
+                Value::Null,
+            ),
         };
         Self {
             operation,
@@ -187,16 +237,49 @@ pub(crate) fn cached(pid: u32) -> Value {
 
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn run(pid: u32, title: &str, operation: NativeOperation) -> Result<Value> {
-    #[cfg(windows)]
-    let result = super::windows::probe_operation(pid, title, operation);
-    #[cfg(target_os = "macos")]
-    let result = super::macos::probe_operation(pid, title, operation);
+    let result = platform::probe_operation(pid, title, operation);
     record(pid, operation, &result);
     result
 }
 
 #[cfg(any(windows, target_os = "macos"))]
+fn file_report(studio: &Path) -> Result<Value> {
+    anyhow::ensure!(
+        studio.is_file(),
+        "Studio executable does not exist: {}",
+        studio.display()
+    );
+    let operations = NativeOperation::ALL
+        .into_iter()
+        .map(|operation| {
+            ProbeVerdict::from_result(operation, &platform::probe_file(studio, operation))
+        })
+        .collect::<Vec<_>>();
+    Ok(
+        json!({ "studio": studio, "build": platform::file_build_number(studio).ok(), "readOnly": true, "operations": operations }),
+    )
+}
+
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn command(args: crate::cli::NativeProbeArgs) -> Result<()> {
+    let mut report = match &args.studio {
+        Some(studio) => file_report(studio)?,
+        None => process_report(&args)?,
+    };
+    report["ok"] = json!(report["operations"].as_array().is_some_and(|rows| {
+        rows.iter()
+            .all(|row| !matches!(row["verdict"].as_str(), Some("degraded" | "unprobed")))
+    }));
+    crate::app::output::print_json_output(&report, false)?;
+    anyhow::ensure!(
+        !args.require_native || report["ok"] == true,
+        "Native compatibility probes failed; see the per-operation report"
+    );
+    Ok(())
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn process_report(args: &crate::cli::NativeProbeArgs) -> Result<Value> {
     let pid = if let Some(executable) = &args.launch {
         let file = args
             .file
@@ -236,17 +319,7 @@ pub(crate) fn command(args: crate::cli::NativeProbeArgs) -> Result<()> {
         .ok()
         .map_or(Value::Null, |build| json!(build));
     report["target"] = json!(title);
-    report["ok"] = json!(
-        report["operations"]
-            .as_array()
-            .is_some_and(|rows| rows.iter().all(|row| row["verdict"] == "native"))
-    );
-    crate::app::output::print_json_output(&report, false)?;
-    anyhow::ensure!(
-        !args.require_native || report["ok"] == true,
-        "Native compatibility probes failed; see the per-operation report"
-    );
-    Ok(())
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -280,6 +353,38 @@ mod tests {
                 rows.iter()
                     .any(|row| row["operation"] == operation && row["verdict"] == "unprobed")
             );
+        }
+    }
+
+    #[test]
+    fn a_reading_no_file_holds_is_not_a_defect_of_that_build() {
+        let judge = |result| {
+            let row = ProbeVerdict::from_result(NativeOperation::Input, &result);
+            (row.verdict, row.reason)
+        };
+        for (result, verdict, reason) in [
+            (
+                Err(Unjudged::RunningOnly("its windows").into()),
+                "runningOnly",
+                "Only a running Studio shows its windows",
+            ),
+            (
+                Err(Unjudged::Unsupported("Windows only").into()),
+                "unsupported",
+                "Windows only",
+            ),
+            (
+                Err(anyhow::anyhow!("0 candidates")),
+                "degraded",
+                "0 candidates",
+            ),
+            (
+                Ok(json!({"slot": 8, "runningOnly": "its queue"})),
+                "native",
+                "Read-only structural probe passed; only a running Studio shows its queue",
+            ),
+        ] {
+            assert_eq!(judge(result), (verdict, reason.to_owned()));
         }
     }
 }

@@ -2,22 +2,23 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::app::output::print_json_output;
 use crate::bytecode::answer::{LISTED, Refusals, listed, listed_paths};
-use crate::bytecode::assign::{Assigned, assign, places};
+use crate::bytecode::assign::{Assigned, Edits, assign, places, split_sign};
 use crate::bytecode::edit::{
     LUAU_AT, NewInstanceValues, bytecode_service_name, change_in_studio, clone_store_subtree,
     luau_target, new_script_source, prepare_new_instance_values,
     reject_package_link_subtree_mutation, taken_in_script,
 };
+use crate::bytecode::explorer::compact_path_string;
 use crate::bytecode::missing::add_missing_parents;
 use crate::bytecode::references::{
-    ReferenceStores, Start, StoreView, Unresolved, WrittenReferences,
+    Holder, ReferenceStores, Start, StoreView, Unresolved, WrittenReferences,
     follow_edited_references_with_short_lived, materialize_referrers, names_of_moved, qualify,
     read_referring_stores,
 };
@@ -32,16 +33,18 @@ use crate::bytecode::{
     read_store_for_structure, reject_owned_instance, release_settings_file_locks,
     resolve_bytecode_cli_settings_file, settings_lock_order_key, store_link_enforcement,
 };
+use crate::cloud::assets::named::{Assets, note_settled};
 use crate::editor::document::is_protected_engine_container;
 use crate::editor::paths::{
     build_editor_instance_paths_for_indices, build_editor_source_paths_by_index,
     name_without_file_ending, script_file_names,
 };
 use crate::editor::sync::is_lua_source_class;
-use crate::editor::types::EditorInstancePath;
+use crate::editor::types::{EditedValues, EditorInstancePath};
 use crate::project::package_links::LinkEnforcement;
+use crate::rbx::decode::rbx_reflection_class_is_a;
 use crate::rbx::model::canonicalize_settings_references_for_moves;
-use crate::roblox::services::{explorer_service_order, without_game};
+use crate::roblox::services::{container_class, explorer_service_order, without_game};
 use crate::settings::bytecode::property_edit::RetainedPropertyColumns;
 use crate::settings::bytecode::{
     SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance,
@@ -181,22 +184,46 @@ impl BatchOp {
             *service = without_game(service).to_string();
         }
         let fields = Value::Object(fields);
-        Ok(match kind.as_str() {
-            "add" => Self::Add(serde_json::from_value(fields)?),
-            "upsert" => {
-                let mut item: BatchAddItem = serde_json::from_value(fields)?;
-                item.upsert = true;
-                Self::Add(item)
-            }
-            "set" => Self::Set(serde_json::from_value(fields)?),
-            "clone" => Self::Clone(serde_json::from_value(fields)?),
-            "rename" => Self::Rename(serde_json::from_value(fields)?),
-            "move" => Self::Move(serde_json::from_value(fields)?),
-            "remove" => Self::Remove(serde_json::from_value(fields)?),
+        let op = match kind.as_str() {
+            "add" => serde_json::from_value(fields).map(Self::Add),
+            "upsert" => serde_json::from_value(fields).map(|item: BatchAddItem| {
+                Self::Add(BatchAddItem {
+                    upsert: true,
+                    ..item
+                })
+            }),
+            "set" => serde_json::from_value(fields).map(Self::Set),
+            "clone" => serde_json::from_value(fields).map(Self::Clone),
+            "rename" => serde_json::from_value(fields).map(Self::Rename),
+            "move" => serde_json::from_value(fields).map(Self::Move),
+            "remove" => serde_json::from_value(fields).map(Self::Remove),
             other => {
                 bail!("unknown op {other:?}; use add, upsert, set, clone, rename, move or remove")
             }
+        };
+        op.map_err(|error| {
+            let error = error.to_string();
+            let wrong = error.split(", expected").next().unwrap_or_default();
+            anyhow!("{wrong}; for example {}", Self::form(&kind))
         })
+    }
+
+    /// An op of this kind with the fields it takes.
+    fn form(kind: &str) -> &'static str {
+        match kind {
+            "add" | "upsert" => {
+                r#"`{"op":"add","parent":"Workspace.Lobby","name":"Door","class":"Part","props":{"Anchored":true}}`, also with attrs, tags, ref, source or sourceFile"#
+            }
+            "set" => {
+                r#"`{"op":"set","path":"Workspace.Lobby.Door","props":{"Anchored":true}}`, also with attrs, tags, source or sourceFile"#
+            }
+            "clone" => {
+                r#"`{"op":"clone","path":"Workspace.Lobby.Door","name":"Door2"}`, also with parent, props, attrs, tags or ref"#
+            }
+            "rename" => r#"`{"op":"rename","path":"Workspace.Lobby.Door","name":"Gate"}`"#,
+            "move" => r#"`{"op":"move","path":"Workspace.Lobby.Door","parent":"Workspace.Props"}`"#,
+            _ => r#"`{"op":"remove","path":"Workspace.Lobby.Door"}`"#,
+        }
     }
 
     fn apply_default_service(&mut self, default_service: &str) {
@@ -239,6 +266,23 @@ impl BatchOp {
             Self::Remove(op) => vec![(op.path.as_str(), op.service.as_deref())],
             Self::Refused(..) => Vec::new(),
         }
+    }
+
+    /// The values the op writes, each with its property or `@` attribute.
+    fn given_mut(&mut self) -> impl Iterator<Item = (String, &mut Value)> {
+        let given = match self {
+            Self::Add(item) => Some((&mut item.props, &mut item.attrs)),
+            Self::Set(op) => Some((&mut op.props, &mut op.attrs)),
+            Self::Clone(op) => Some((&mut op.props, &mut op.attrs)),
+            _ => None,
+        };
+        given.into_iter().flat_map(|(props, attrs)| {
+            (props.iter_mut().map(|(name, value)| (name.clone(), value))).chain(
+                attrs
+                    .iter_mut()
+                    .map(|(name, value)| (format!("@{name}"), value)),
+            )
+        })
     }
 
     /// The property and attribute values the op writes.
@@ -308,7 +352,9 @@ pub(crate) struct BatchOutcome {
 pub(crate) struct StorePush {
     pub(crate) service: String,
     pub(crate) settings_file: PathBuf,
+    /// The instances that go with what stands below them.
     pub(crate) settings_ids: Vec<String>,
+    pub(crate) edited: Vec<EditedValues>,
 }
 
 /// A scoped push pairs instances with Studio by path, so the instances that
@@ -365,7 +411,7 @@ pub(crate) fn bytecode_add_batch(
                 crate::bytecode::edit::stored_instances_push(
                     store.settings_file,
                     store.settings_ids,
-                    crate::bytecode::edit::PushedScope::Subtree,
+                    store.edited,
                 ),
                 false,
             )?;
@@ -416,6 +462,25 @@ pub(crate) fn parse_batch_ops(raw: &str) -> Result<Vec<BatchOp>> {
     Ok(items.into_iter().map(BatchOp::read).collect())
 }
 
+/// Gives the ops the assets their values name in the form a property loads,
+/// refuses an op with an asset it cannot load, and says what it changed.
+fn settle_assets(ops: &mut [BatchOp]) -> Vec<String> {
+    let assets = Assets::given(ops.iter_mut().flat_map(BatchOp::given_mut));
+    let mut told = Vec::new();
+    for op in ops {
+        let settled = (op.given_mut())
+            .map(|(name, value)| assets.settle(&name, value))
+            .collect::<Result<Vec<_>>>();
+        match settled {
+            Ok(settled) => told.extend(settled.into_iter().flatten()),
+            Err(error) => {
+                *op = BatchOp::Refused(error.to_string(), op.reference().map(str::to_string));
+            }
+        }
+    }
+    told
+}
+
 /// Applies every op in memory first, in order, then writes each touched
 /// store and its script files in one step. Every path of an op means the
 /// place as it was before the batch, or what the ops put there. An op that
@@ -425,15 +490,17 @@ pub(crate) fn parse_batch_ops(raw: &str) -> Result<Vec<BatchOp>> {
 /// the ops do not find, the store first gains what Studio has on the way to
 /// it, with no store locked, and the ops run again.
 pub(crate) fn apply_store_batch(
-    ops: Vec<BatchOp>,
+    mut ops: Vec<BatchOp>,
     resolve_store: &StoreResolver<'_>,
     push: bool,
     override_packages: bool,
 ) -> Result<BatchOutcome> {
+    let told = settle_assets(&mut ops);
     let mut asked = BTreeSet::new();
     loop {
         let mut batch = BatchState {
             resolve_store,
+            push,
             override_packages,
             locks: BatchLocks::acquire(&ops, resolve_store)?,
             stores: Vec::new(),
@@ -451,7 +518,9 @@ pub(crate) fn apply_store_batch(
         let missing = batch.missing_parents.difference(&asked).cloned();
         let missing = missing.collect::<Vec<_>>();
         if missing.is_empty() {
-            return batch.finish(push);
+            let mut outcome = batch.finish()?;
+            note_settled(&mut outcome.result, told);
+            return Ok(outcome);
         }
         drop(batch);
         for store in missing.chunk_by(|left, right| left.0 == right.0) {
@@ -540,7 +609,8 @@ impl BatchLocks {
         let mut source_roots = BTreeSet::new();
         for file in &files {
             // A pull writes the store under its own lock, so it comes first.
-            crate::bytecode::pull_missing_service_store(file);
+            // The op on a service that stays without a store tells so.
+            let _ = crate::bytecode::find_service_store(file);
             if let Some(root) = crate::project::storage::source_directory(file).parent() {
                 source_roots.insert(root.to_path_buf());
             }
@@ -607,6 +677,8 @@ struct StoreState {
     copied_from: HashMap<String, Option<PathBuf>>,
     created_by: HashMap<String, usize>,
     pushed: Vec<usize>,
+    /// The values the ops gave instances the store held before.
+    edits: Edits,
     /// The renamed and moved instances, for `read_references` and from then on
     /// with their descendants.
     moved: HashSet<usize>,
@@ -653,6 +725,7 @@ struct PendingReference {
 
 struct BatchState<'a> {
     resolve_store: &'a StoreResolver<'a>,
+    push: bool,
     override_packages: bool,
     locks: BatchLocks,
     stores: Vec<StoreState>,
@@ -753,7 +826,7 @@ impl BatchState<'_> {
         self.check_new_ref(item.reference.as_deref())?;
         let service = item.service.as_deref();
         let parent = match item.upsert {
-            true => self.resolve_or_create_parent(&item.parent, service)?,
+            true => self.resolve_or_create_parent(&item.parent, service, &item.class)?,
             false => self.resolve(&item.parent, service, "parent", true)?,
         };
         let Some((store, parent)) = parent else {
@@ -803,19 +876,16 @@ impl BatchState<'_> {
         self.stores[store].check_links(parent, false)?;
         let mut refused = Vec::new();
         let NewInstanceValues {
-            mut properties,
+            properties,
             attributes,
+            attribute_types,
             given_source,
         } = prepare_new_instance_values(&item.class, props, item.attrs, &mut refused)?;
         refused.iter().for_each(|error| self.refuse(error));
-        let mut unresolved = Vec::new();
-        for (name, value) in &mut properties {
-            match self.qualify(store, value) {
-                Ok(None) => {}
-                Ok(Some(_)) => unresolved.push(name.clone()),
-                Err(error) => self.refuse(&error),
-            }
-        }
+        let references = (properties.iter())
+            .filter(|(_, value)| !WrittenReferences::of(value).is_empty())
+            .map(|(name, _)| name.clone())
+            .collect::<Vec<_>>();
         let state = &mut self.stores[store];
         let row = state.add(AddInstanceSpec {
             settings_id: item.id,
@@ -834,16 +904,18 @@ impl BatchState<'_> {
             self.stores[store].created_by.insert(id.clone(), op);
         }
         let at = (store, row);
-        (self.pending).extend(unresolved.into_iter().map(|property| PendingReference {
-            at,
-            property,
-            op,
-        }));
+        for property in references {
+            self.complete_reference(PendingReference { at, property, op }, false);
+        }
         let mut receipt = Receipt::new(if item.upsert { "upsert" } else { "add" }, at);
         receipt.fields.insert("id".to_string(), json!(id));
         if item.upsert {
             let created = json!("created");
             receipt.fields.insert("action".to_string(), created);
+        }
+        if !attribute_types.is_empty() {
+            let types = Value::Object(attribute_types);
+            receipt.fields.insert("attributeTypes".to_string(), types);
         }
         receipt.script_file = script;
         self.record(item.reference, receipt);
@@ -876,9 +948,10 @@ impl BatchState<'_> {
             ("adoptedSource", adopted.map(|_| json!(true))),
             ("action", (op == "upsert").then(|| json!("updated"))),
         ];
-        if !receipt.fields.is_empty() || receipt.script_file || op == "add" {
+        if op == "add" {
             state.touch(at.1);
         }
+        state.touched |= !receipt.fields.is_empty() || receipt.script_file;
         receipt
             .fields
             .insert("id".to_string(), json!(state.id(at.1)));
@@ -889,11 +962,14 @@ impl BatchState<'_> {
         Ok(())
     }
 
-    /// The parent of an upsert; the folders its path lacks are added.
+    /// The parent of an upsert of `class_name`. What its path lacks is added and
+    /// told: a ScreenGui in StarterGui, which shows nothing in a Folder, and
+    /// folders elsewhere.
     fn resolve_or_create_parent(
         &mut self,
         raw: &str,
         service: Option<&str>,
+        class_name: &str,
     ) -> Result<Option<Place>> {
         let Some((store, found)) = self.find(raw, service, "parent", true)? else {
             return Ok(None);
@@ -920,17 +996,33 @@ impl BatchState<'_> {
                 break;
             }
         }
+        let holds_gui = rbx_reflection_database::get().is_ok_and(|database| {
+            rbx_reflection_class_is_a(database, class_name, "LayerCollector")
+        });
         for name in lacking.unwrap_or(path).names() {
             let name = match split_number(&name) {
                 Some((_, 2..)) => bail!(
-                    "No matching instance path: {raw}; an upsert adds the folders its parent lacks, but none with a number"
+                    "No matching instance path: {raw}; an upsert adds the parents its path lacks, but none with a number"
                 ),
                 Some((name, _)) => name.to_string(),
                 None => name,
             };
             state.check_links(row, false)?;
-            let folder = AddInstanceSpec::new(None, name, "Folder".to_string(), Some(row));
-            row = state.add(folder)?;
+            let class = match state.document.instances[row].class_name.as_str() {
+                "StarterGui" if !holds_gui => "ScreenGui",
+                parent => container_class(parent, &name),
+            };
+            row = state.add(AddInstanceSpec::new(
+                None,
+                name,
+                class.to_string(),
+                Some(row),
+            ))?;
+            let mut receipt = Receipt::new("parent", (store, row));
+            let created = [("action", "created"), ("class", class)];
+            let created = created.map(|(key, value)| (key.to_string(), json!(value)));
+            receipt.fields.extend(created);
+            self.receipts.push(receipt);
         }
         Ok(Some((store, row)))
     }
@@ -952,7 +1044,7 @@ impl BatchState<'_> {
         if let Some(source) = source {
             state.set_source(at.1, source)?;
         }
-        state.touch(at.1);
+        state.touched = true;
         self.record(None, receipt);
         Ok(())
     }
@@ -1177,11 +1269,22 @@ impl BatchState<'_> {
         if role == "parent" {
             self.note_missing_parent(store, raw);
         }
-        if raw.starts_with('#') || self.refusals.is_full() {
+        if self.refusals.is_full() {
             bail!("No matching instance path: {raw}");
         }
-        let state = &self.stores[store];
-        Err(Target::path(raw).missing(&state.document, &state.settings_file))
+        let of_op = self.op_target(raw);
+        let state = &mut self.stores[store];
+        let place = of_op.and_then(|(place, below)| {
+            let of_op = state.index.path(&state.document, place?.1);
+            let of_op = compact_path_string(&of_op.path_segments, Some(&of_op.path_ordinals))?;
+            Some(format!("{of_op}.{}", below?))
+        });
+        let place = Target::path(place.as_deref().unwrap_or(raw));
+        let missing = place.missing(&state.document, &state.settings_file);
+        Err(match role {
+            "parent" => place.with_creation(&state.document, missing),
+            _ => missing,
+        })
     }
 
     /// `resolve` for the parent of a copy or a move, which may start with
@@ -1317,6 +1420,7 @@ impl BatchState<'_> {
             copied_from: HashMap::new(),
             created_by: HashMap::new(),
             pushed: Vec::new(),
+            edits: Edits::new(self.push),
             moved: HashSet::new(),
             restructured: false,
             short_lived: HashSet::new(),
@@ -1359,16 +1463,46 @@ impl BatchState<'_> {
         paths
     }
 
-    /// Completes the references in a value an op writes to `store`, against
-    /// the stores as the ops so far leave them.
-    fn qualify(&mut self, store: usize, value: &mut Value) -> Result<Option<Unresolved>> {
-        qualify(value, &mut BatchReferences { batch: self, store })
+    /// Completes a reference an op wrote, against the stores as the ops so far
+    /// leave them. One that names nothing yet waits for the `last` op, and is
+    /// then refused under the op that wrote it.
+    fn complete_reference(&mut self, pending: PendingReference, last: bool) {
+        let (store, row) = pending.at;
+        let state = &self.stores[store];
+        let properties = &state.document.instances[row].properties;
+        let Some(mut value) = properties.get(&pending.property).cloned() else {
+            return;
+        };
+        if state.index.is_removed(row) {
+            return;
+        }
+        let holder = Holder {
+            row,
+            property: &pending.property,
+            early: !last,
+        };
+        let refused = match qualify(
+            &mut value,
+            &mut BatchReferences { batch: self, store },
+            holder,
+        ) {
+            Ok(Some(_)) if !last => {
+                self.pending.push(pending);
+                return;
+            }
+            qualified => qualified.and_then(Unresolved::check),
+        };
+        if let Err(error) = refused {
+            (self.refusals).add(pending.op, &self.labels[pending.op], &error);
+        }
+        self.stores[store].document.instances[row]
+            .properties
+            .insert(pending.property, value);
     }
 
     /// Completes the references that named nothing when their op ran: those
     /// of the instances `copied` of a store as far as they name something by
-    /// now, or without it all of them. One that names nothing when the last op
-    /// has run is refused under the op that wrote it.
+    /// now, or without it all of them.
     fn complete_references(&mut self, copied: Option<(usize, &HashSet<usize>)>) {
         for pending in std::mem::take(&mut self.pending) {
             let (store, row) = pending.at;
@@ -1376,27 +1510,7 @@ impl BatchState<'_> {
                 self.pending.push(pending);
                 continue;
             }
-            let state = &self.stores[store];
-            let properties = &state.document.instances[row].properties;
-            let Some(mut value) = properties.get(&pending.property).cloned() else {
-                continue;
-            };
-            if state.index.is_removed(row) {
-                continue;
-            }
-            let refused = match self.qualify(store, &mut value) {
-                Ok(Some(_)) if copied.is_some() => {
-                    self.pending.push(pending);
-                    continue;
-                }
-                qualified => qualified.and_then(Unresolved::check),
-            };
-            if let Err(error) = refused {
-                (self.refusals).add(pending.op, &self.labels[pending.op], &error);
-            }
-            self.stores[store].document.instances[row]
-                .properties
-                .insert(pending.property, value);
+            self.complete_reference(pending, copied.is_none());
         }
     }
 
@@ -1414,26 +1528,41 @@ impl BatchState<'_> {
         state.check_links(at.1, false)?;
         state.read_values(&[at.1])?;
         let mut fields = Map::new();
+        let mut types = Map::new();
         let mut names = [Vec::new(), Vec::new()];
         let given = (props.into_iter())
             .map(|given| (given, PropertyScope::Auto))
             .chain((attrs.into_iter()).map(|given| (given, PropertyScope::Attribute)));
         for ((name, value), scope) in given {
-            match self.set_value(at, &name, value, scope) {
-                Ok(Assigned::Moved { place, parts }) => {
-                    names[0].push(place);
+            let scope = match self.set_value(at, &name, value, scope) {
+                Ok(Assigned::Moved { parts, .. }) => {
                     fields.insert("moved".to_string(), json!(parts));
+                    scope
                 }
-                Ok(Assigned::Value { stored, scope, .. }) => {
-                    names[usize::from(scope == PropertyScope::Attribute)].push(stored);
+                Ok(Assigned::Value {
+                    stored,
+                    scope,
+                    guessed,
+                    ..
+                }) => {
+                    types.extend(guessed.map(|kind| (stored, json!(kind))));
+                    scope
                 }
-                Err(error) => self.refuse(&error),
-            }
+                Err(error) => {
+                    self.refuse(&error);
+                    continue;
+                }
+            };
+            let (name, _) = split_sign(name.strip_prefix('@').unwrap_or(&name));
+            names[usize::from(scope == PropertyScope::Attribute)].push(name.to_string());
         }
         for (key, names) in ["props", "attrs"].into_iter().zip(names) {
             if !names.is_empty() {
                 fields.insert(key.to_string(), json!(names));
             }
+        }
+        if !types.is_empty() {
+            fields.insert("attributeTypes".to_string(), Value::Object(types));
         }
         Ok(fields)
     }
@@ -1466,23 +1595,35 @@ impl BatchState<'_> {
             false => vec![at.1],
         };
         let mut assigned = assign(&mut state.document, &rows, name, value, scope)?;
-        if let Assigned::Value {
-            stored,
-            value,
-            scope,
-            ..
-        } = &mut assigned
-        {
-            let mut value = value.take();
-            let unresolved = self.qualify(at.0, &mut value)?;
-            let document = &mut self.stores[at.0].document;
-            instance_api::set_instance_property(document, at.1, stored, value, *scope)?;
-            if unresolved.is_some() {
-                self.pending.push(PendingReference {
-                    at,
-                    property: stored.clone(),
-                    op: self.running(),
-                });
+        match &mut assigned {
+            Assigned::Moved {
+                place, pivot, rows, ..
+            } => {
+                rows.retain(|row| state.is_held(*row));
+                (state.edits).note_place(&state.document, at.1, (place, pivot), rows);
+            }
+            Assigned::Value {
+                stored,
+                live,
+                value,
+                scope,
+                others,
+                ..
+            } => {
+                let value = value.take();
+                let is_reference = !WrittenReferences::of(&value).is_empty();
+                let document = &mut state.document;
+                instance_api::set_instance_property(document, at.1, stored, value, *scope)?;
+                if state.is_held(at.1) {
+                    let id = &state.document.instances[at.1].settings_id;
+                    let others = std::mem::take(others);
+                    (state.edits).note_value(id, (stored, live), others, *scope);
+                }
+                if is_reference {
+                    let property = stored.clone();
+                    let op = self.running();
+                    self.complete_reference(PendingReference { at, property, op }, false);
+                }
             }
         }
         Ok(assigned)
@@ -1566,7 +1707,7 @@ impl BatchState<'_> {
         }
     }
 
-    fn finish(mut self, push: bool) -> Result<BatchOutcome> {
+    fn finish(mut self) -> Result<BatchOutcome> {
         self.complete_references(None);
         for receipt in &mut self.receipts {
             let state = &mut self.stores[receipt.at.0];
@@ -1606,7 +1747,7 @@ impl BatchState<'_> {
         if restructured {
             self.update_references();
         }
-        let mut studio = if push {
+        let mut studio = if self.push {
             self.studio_prep()
         } else {
             StudioPrep::default()
@@ -1739,7 +1880,7 @@ impl BatchState<'_> {
                     }
                 }
                 let from = line.items.iter().filter_map(|item| fields[*item].1);
-                let (mut from, _) = listed_paths(from);
+                let (mut from, _) = listed_paths(from, LISTED);
                 match from.len() {
                     0 => {}
                     1 => _ = object.insert("from".to_string(), from.remove(0)),
@@ -1751,18 +1892,25 @@ impl BatchState<'_> {
             .collect()
     }
 
-    fn pushes(&self) -> Vec<StorePush> {
-        let mut pushes = (self.stores.iter())
-            .filter(|store| !store.pushed.is_empty())
+    fn pushes(&mut self) -> Vec<StorePush> {
+        let mut pushes = (self.stores.iter_mut())
             .map(|store| {
                 let mut seen = HashSet::new();
                 let pushed = store.pushed.iter().filter(|row| seen.insert(**row));
+                let settings_ids = pushed.map(|row| store.id(*row)).collect();
+                let mut edits = std::mem::take(&mut store.edits);
+                if store.restructured {
+                    let left = store.document.instances.iter();
+                    edits.keep(&left.map(|instance| instance.settings_id.as_str()).collect());
+                }
                 StorePush {
                     service: store.service.clone(),
                     settings_file: store.settings_file.clone(),
-                    settings_ids: pushed.map(|row| store.id(*row)).collect(),
+                    settings_ids,
+                    edited: edits.split().0,
                 }
             })
+            .filter(|push| !push.settings_ids.is_empty() || !push.edited.is_empty())
             .collect::<Vec<_>>();
         pushes.sort_by(|left, right| left.service.cmp(&right.service));
         pushes
@@ -1916,6 +2064,20 @@ impl StoreState {
         self.touched = true;
     }
 
+    /// Whether the store held the instance at `row` before the batch; a push
+    /// sends a new one whole.
+    fn is_held(&self, row: usize) -> bool {
+        row < self.before.instances.len()
+    }
+
+    /// Notes that an op changed the value `name` of the instance at `row`.
+    fn note_edit(&mut self, row: usize, name: &str) {
+        if self.is_held(row) {
+            let id = &self.document.instances[row].settings_id;
+            self.edits.note(id, [name.to_string()]);
+        }
+    }
+
     /// Gives the instances at `rows` that the store held before the batch
     /// their stored values, before an op changes or copies them; an instance
     /// an op read already keeps what the ops gave it since.
@@ -1940,6 +2102,7 @@ impl StoreState {
             bail!("{class_name} is not a Lua source container");
         }
         self.sources.insert(self.id(row), source.into_bytes());
+        self.note_edit(row, "Source");
         Ok(())
     }
 
@@ -1966,7 +2129,8 @@ impl StoreState {
         })?;
         self.moved.insert(row);
         self.restructured = true;
-        self.touch(row);
+        self.touched = true;
+        self.note_edit(row, property);
         Ok(from)
     }
 

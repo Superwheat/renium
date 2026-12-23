@@ -84,13 +84,13 @@ pub(crate) fn read_service_payload(
     let layout = package_layout(&studio.path)?;
     verify_loaded_image(&memory, studio, layout.image_stamp)?;
     let model = active_data_model(pid, &memory, studio, layout.data, title)?;
-    let (loader, history) = loader::verify_loaded(&memory, studio)?;
+    let (loader, history) = verified_loader(&memory, studio)?;
     anyhow::ensure!(
         loader.instance_offset == model.layout.data_model_instance,
         "Native reader and DataModel discovery disagree"
     );
-    let (_, serializer, _) = studio_layout(&studio.path)?;
-    for rva in [layout.submit_task, serializer.deallocator] {
+    let serializer = serializer_trace(&studio.path)?;
+    for rva in [layout.tasks.submit, serializer.deallocator] {
         properties::verified_code(&memory, studio, &layout, studio.base + rva, 64)?;
     }
     let instance = model.outer + model.layout.data_model_instance;
@@ -304,7 +304,7 @@ pub(crate) fn read_service_payload(
             16,
             data_model_task_context(&memory, studio, &layout, &model)?,
         ),
-        (24, studio.base + layout.submit_task),
+        (24, studio.base + layout.tasks.submit),
         (32, studio.base + loader.loader),
         (40, studio.base + loader.factory.lookup),
         (48, studio.base + loader.factory.intern_name),
@@ -325,7 +325,7 @@ pub(crate) fn read_service_payload(
         (100, plan.classes.len()),
         (1432, replacement.batches.len()),
         (1448, history_index),
-        (1452, history.slots),
+        (1452, history.methods.len()),
         (1456, history.insertion),
         (1460, history.record),
         (1464, history.pending),

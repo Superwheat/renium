@@ -18,6 +18,7 @@ use crate::bytecode::explorer::display_path;
 use crate::bytecode::store_index::{Located, StoreIndex};
 use crate::editor::paths::build_editor_instance_paths_for_indices;
 use crate::editor::types::EditorInstancePath;
+use crate::rbx::decode::rbx_reflection_class_is_a;
 use crate::roblox::services::explorer_service_order;
 use crate::settings::bytecode::property_edit::{
     RetainedPropertyColumns, read_for_structural_edit_if_contains,
@@ -84,6 +85,10 @@ impl WrittenReferences {
         !self.settings_ids.is_empty()
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.settings_ids.is_empty() && self.path_services.is_empty()
+    }
+
     pub(crate) fn path_services(&self) -> impl Iterator<Item = &str> {
         self.path_services.iter().map(String::as_str)
     }
@@ -113,6 +118,17 @@ pub(crate) struct StoreView<'a> {
     pub(crate) service: &'a str,
     pub(crate) document: &'a SettingsBytecode,
     pub(crate) index: &'a mut StoreIndex,
+}
+
+/// Where a command writes a reference.
+#[derive(Clone, Copy)]
+pub(crate) struct Holder<'a> {
+    /// The instance of the own store that has the property.
+    pub(crate) row: usize,
+    pub(crate) property: &'a str,
+    /// Later ops of the batch may still put the target in place, so only what
+    /// the instance itself holds goes by a name yet.
+    pub(crate) early: bool,
 }
 
 /// Where the first names of a reference by path lead.
@@ -161,31 +177,35 @@ impl Unresolved {
 /// Completes the references in `value`. One by settings id gains its target's
 /// path, as a pull stores it, so both sides compare equal. One by path gains
 /// its target's id and ordinals, so it stays on the target through later
-/// renames and moves; the path starts at a service, or else in the store the
-/// value is written to, as a target of that store does. Returns the first
-/// one that stays as it is.
+/// renames and moves; the path starts at a service, or else in the instance
+/// that `holder` names or one of those above it (`StoreIndex::around`).
+/// Returns the first one that stays as it is, also since Roblox does not take
+/// its target.
 pub(crate) fn qualify(
     value: &mut Value,
     stores: &mut dyn ReferenceStores,
+    holder: Holder<'_>,
 ) -> Result<Option<Unresolved>> {
     let mut unresolved = None;
     match value {
         Value::Array(values) => {
             for value in values {
-                let nested = qualify(value, stores)?;
+                let nested = qualify(value, stores, holder)?;
                 unresolved = unresolved.or(nested);
             }
         }
         Value::Object(object) => {
             match written_reference(object) {
                 Some(WrittenReference::SettingsId(id)) => {
-                    qualify_settings_id(object, &id, stores)?;
+                    unresolved = qualify_settings_id(object, &id, stores, holder)?;
                 }
-                Some(WrittenReference::Path(_)) => unresolved = qualify_path(object, stores)?,
+                Some(WrittenReference::Path(_)) => {
+                    unresolved = qualify_path(object, stores, holder)?;
+                }
                 None => {}
             }
             for nested in object.values_mut() {
-                let nested = qualify(nested, stores)?;
+                let nested = qualify(nested, stores, holder)?;
                 unresolved = unresolved.or(nested);
             }
         }
@@ -194,63 +214,72 @@ pub(crate) fn qualify(
     Ok(unresolved)
 }
 
+/// The instance a reference leads to.
+struct Target {
+    service: String,
+    row: usize,
+    class_name: String,
+    path: EditorInstancePath,
+}
+
+impl Target {
+    fn at(view: StoreView<'_>, row: usize) -> Self {
+        Self {
+            service: view.service.to_string(),
+            row,
+            class_name: view.document.instances[row].class_name.clone(),
+            path: view.index.path(view.document, row),
+        }
+    }
+}
+
 fn qualify_settings_id(
     reference: &mut Map<String, Value>,
     settings_id: &str,
     stores: &mut dyn ReferenceStores,
-) -> Result<()> {
-    let mut services = BTreeSet::new();
-    let mut found = None;
-    for StoreView {
-        service,
-        document,
-        index,
-    } in stores.every_store()?
-    {
-        if let Some(row) = index.id(document, settings_id)
-            && !index.is_removed(row)
+    holder: Holder<'_>,
+) -> Result<Option<Unresolved>> {
+    let mut found = Vec::new();
+    for view in stores.every_store()? {
+        if let Some(row) = view.index.id(view.document, settings_id)
+            && !view.index.is_removed(row)
         {
-            services.insert(service);
-            found = Some(index.path(document, row));
+            found.push(Target::at(view, row));
         }
     }
-    let Some(path) = found else {
-        bail!("Reference target was not found: {settings_id}");
-    };
-    if services.len() > 1 {
+    if found.len() > 1 {
+        let services = found.iter().map(|target| target.service.as_str());
+        let services = services.collect::<BTreeSet<_>>();
         let services = services.into_iter().collect::<Vec<_>>().join(", ");
         bail!(
             "Reference target is ambiguous: {settings_id} exists in {services}; include pathSegments and pathOrdinals"
         );
     }
-    reference.insert("pathSegments".to_string(), json!(path.path_segments));
-    reference.insert("pathOrdinals".to_string(), json!(path.path_ordinals));
-    Ok(())
+    let Some(target) = found.pop() else {
+        bail!("Reference target was not found: {settings_id}");
+    };
+    let refused = refused_target(stores, holder, Ok(&target));
+    if refused.is_none() {
+        reference.insert("pathSegments".to_string(), json!(target.path.path_segments));
+        reference.insert("pathOrdinals".to_string(), json!(target.path.path_ordinals));
+    }
+    Ok(refused)
 }
 
 fn qualify_path(
     reference: &mut Map<String, Value>,
     stores: &mut dyn ReferenceStores,
+    holder: Holder<'_>,
 ) -> Result<Option<Unresolved>> {
     let (names, ordinals) =
         strict_reference_path(reference)?.context("Reference has no pathSegments")?;
     let label = display_path(&names, ordinals.as_deref());
-    let below = |used: usize| {
-        let ordinals = ordinals.as_deref().unwrap_or_default();
-        (&names[used..], ordinals.get(used..).unwrap_or_default())
-    };
-    let missing = |service: &str| {
-        Unresolved::Missing(if label.starts_with('#') {
-            format!(
-                "Reference target was not found: {label} is the ref of no op in this `rbx ba --batch`"
-            )
-        } else {
-            format!(
-                "Reference target was not found: {label} is not in the {service} store; add it first or in the same `rbx ba --batch` (`rbx f {service} NAME` finds a path, `rbx pl` refreshes the store from Studio)"
-            )
-        })
-    };
+    let ordinals = ordinals.as_deref().unwrap_or_default();
+    let below = |used: usize| (&names[used..], ordinals.get(used..).unwrap_or_default());
     let root = |view: &StoreView<'_>| editor_service_root_index(view.document, view.service);
+    // The PrimaryPart of a Model is one of its own parts.
+    let of_model = holder.property == "PrimaryPart";
+    let mut starts_here = false;
     let (view, found) = match stores.op_instance(&names) {
         Some(Start::Refused) => return Ok(Some(Unresolved::Unchecked)),
         Some(Start::At(view, row, used)) => {
@@ -261,36 +290,135 @@ fn qualify_path(
             let own = stores.own_store();
             let is_own = own.service == names[0]
                 || root(&own).is_some_and(|root| own.document.instances[root].name == names[0]);
-            let elsewhere = !is_own
-                && (stores.store(&names[0])?.is_some()
-                    || explorer_service_order(&names[0]).is_some());
-            let view = match elsewhere {
-                true => stores.store(&names[0])?,
-                false => Some(stores.own_store()),
-            };
-            let Some(view) = view else {
-                return Ok(Some(Unresolved::Unchecked));
-            };
-            let found = if !is_own && !elsewhere && names.len() == 1 && ordinals.is_none() {
-                view.index.target(view.document, &names[0])?
-            } else {
-                let from = usize::from(is_own || elsewhere);
-                match root(&view) {
-                    Some(root) => view
-                        .index
-                        .locate(view.document, root, below(from), &label)?,
+            if is_own || stores.store(&names[0])?.is_some() {
+                let view = match is_own {
+                    true => stores.own_store(),
+                    false => stores.store(&names[0])?.context("The store is gone")?,
+                };
+                let found = match root(&view) {
+                    Some(root) => view.index.locate(view.document, root, below(1), &label)?,
                     None => Located::Missing,
-                }
-            };
-            (view, found)
+                };
+                (view, found)
+            } else if explorer_service_order(&names[0]).is_some() {
+                return Ok(Some(Unresolved::Unchecked));
+            } else {
+                let view = stores.own_store();
+                let within = holder.early || of_model && names.len() == 1;
+                starts_here = true;
+                let found =
+                    (view.index).around(view.document, holder.row, below(0), &label, within)?;
+                (view, found)
+            }
         }
     };
     let Located::At(row) = found else {
-        return Ok(Some(missing(view.service)));
+        let service = view.service.to_string();
+        let refused = (of_model && starts_here)
+            .then(|| refused_target(stores, holder, Err(&label)))
+            .flatten();
+        return Ok(refused.or_else(|| {
+            Some(Unresolved::Missing(match label.starts_with('#') {
+                true => format!(
+                    "Reference target was not found: {label} is the ref of no op in this `rbx ba --batch`"
+                ),
+                false => format!(
+                    "Reference target was not found: {label} is not in the {service} store; add it first or in the same `rbx ba --batch` (`rbx f {service} NAME` finds a path, `rbx pl` refreshes the store from Studio)"
+                ),
+            }))
+        }));
     };
-    let path = view.index.path(view.document, row);
-    set_reference_target(reference, &view.document.instances[row].settings_id, &path);
-    Ok(None)
+    let settings_id = view.document.instances[row].settings_id.clone();
+    let target = Target::at(view, row);
+    let refused = refused_target(stores, holder, Ok(&target));
+    if refused.is_none() {
+        set_reference_target(reference, &settings_id, &target.path);
+    }
+    Ok(refused)
+}
+
+/// The class of the instances a reference property takes, where Roblox takes
+/// only those; the reflection database does not have it.
+fn target_class(property: &str) -> Option<&'static str> {
+    Some(match property {
+        "PrimaryPart" | "Part0" | "Part1" | "RootPart" => "BasePart",
+        "Attachment0" | "Attachment1" => "Attachment",
+        "SoundGroup" => "SoundGroup",
+        "CurrentCamera" => "Camera",
+        "NextSelectionDown"
+        | "NextSelectionLeft"
+        | "NextSelectionRight"
+        | "NextSelectionUp"
+        | "SelectedObject"
+        | "SelectionImageObject" => "GuiObject",
+        "RootLocalizationTable" => "LocalizationTable",
+        "HoverHapticEffect" | "PressHapticEffect" => "HapticEffect",
+        "StyleSheet" => "StyleSheet",
+        "TargetTextChannel" => "TextChannel",
+        _ => return None,
+    })
+}
+
+/// Why Roblox does not take a target, or a path that a Model has no part for:
+/// it is of another class than the property takes, or a PrimaryPart that the
+/// Model does not hold.
+fn refused_target(
+    stores: &mut dyn ReferenceStores,
+    holder: Holder<'_>,
+    target: Result<&Target, &str>,
+) -> Option<Unresolved> {
+    let wanted = target_class(holder.property)?;
+    let database = rbx_reflection_database::get().ok()?;
+    let is_wanted = |class_name: &str| rbx_reflection_class_is_a(database, class_name, wanted);
+    let own = stores.own_store();
+    let instances = &own.document.instances;
+    let parent = |row: &usize| instances[*row].parent_index;
+    let of_model = holder.property == "PrimaryPart";
+    let given = match target {
+        Err(label) => format!("it holds no {label}"),
+        Ok(target) => {
+            let known = database.classes.contains_key(target.class_name.as_str());
+            let is_held = || {
+                target.service == own.service
+                    && std::iter::successors(parent(&target.row), parent)
+                        .any(|above| above == holder.row)
+            };
+            let path = display_path(&target.path.path_segments, Some(&target.path.path_ordinals));
+            if known && !is_wanted(&target.class_name) {
+                format!("{path} is a {}", target.class_name)
+            } else if of_model && !is_held() {
+                format!("{path} is outside it")
+            } else {
+                return None;
+            }
+        }
+    };
+    // The nearest instance the property does take, as an example.
+    let places = std::iter::successors(Some(holder.row), parent);
+    let fitting = places
+        .take(if of_model { 1 } else { usize::MAX })
+        .find_map(|place| {
+            let below = own.index.subtree(place).into_iter().skip(1);
+            let mut fitting = below.filter(|row| is_wanted(&instances[*row].class_name));
+            fitting.find(|row| *row != holder.row)
+        });
+    let example = fitting.map(|row| {
+        let from = of_model.then_some(holder.row);
+        own.index.path_text(own.document, row, from)
+    });
+    let example = match example {
+        Some(path) => format!("; for example `-p '{}={path}'`", holder.property),
+        None if of_model => " and no other part".to_string(),
+        None => String::new(),
+    };
+    let takes = match of_model {
+        true => "a part inside the Model",
+        false => &format!("a {wanted}"),
+    };
+    Some(Unresolved::Missing(format!(
+        "{} takes {takes}, and {given}{example}",
+        holder.property
+    )))
 }
 
 fn set_reference_target(
@@ -306,48 +434,43 @@ fn set_reference_target(
     reference.insert("pathOrdinals".to_string(), json!(path.path_ordinals));
 }
 
-/// The project's other stores as a store command reads them to complete the
-/// references it writes. Each store is read once, when a reference first
-/// needs it, and a value written to many instances is completed once.
+/// The project's stores as a store command reads them to complete the
+/// references it writes. Each store is read or looked through once, when a
+/// reference first needs it.
 #[derive(Default)]
 pub(crate) struct ReferencedStores {
-    stores: BTreeMap<String, (SettingsBytecode, StoreIndex)>,
-    completed: HashMap<String, Value>,
+    others: BTreeMap<String, (SettingsBytecode, StoreIndex)>,
+    own: Option<StoreIndex>,
 }
 
 impl ReferencedStores {
+    /// The own store has instances with another name or parent now.
+    pub(crate) fn forget_own(&mut self) {
+        self.own = None;
+    }
+
     /// Completes the references in `value`, which is written to the store at
     /// `settings_file` whose content is `own_document` (`qualify`).
     pub(crate) fn qualify(
         &mut self,
         value: &mut Value,
-        settings_file: &Path,
-        own_document: &SettingsBytecode,
+        (settings_file, own_document): (&Path, &SettingsBytecode),
+        holder: Holder<'_>,
     ) -> Result<Option<Unresolved>> {
-        let written = WrittenReferences::of(value);
-        if !written.needs_every_store() && written.path_services().next().is_none() {
-            return Ok(None);
-        }
-        let as_written = value.to_string();
-        if let Some(completed) = self.completed.get(&as_written) {
-            *value = completed.clone();
+        if WrittenReferences::of(value).is_empty() {
             return Ok(None);
         }
         let own_service = crate::project::storage::store_service_name(settings_file)
             .context("Service settings path has no service name")?;
         let source_directory = crate::project::storage::source_directory(settings_file);
         let mut stores = CommandStores {
-            others: &mut self.stores,
+            others: &mut self.others,
             own_service: &own_service,
             own_document,
-            own_index: StoreIndex::new(own_document),
+            own_index: (self.own).get_or_insert_with(|| StoreIndex::new(own_document)),
             source_root: source_directory.parent(),
         };
-        let unresolved = qualify(value, &mut stores)?;
-        if unresolved.is_none() {
-            self.completed.insert(as_written, value.clone());
-        }
-        Ok(unresolved)
+        qualify(value, &mut stores, holder)
     }
 }
 
@@ -356,7 +479,7 @@ struct CommandStores<'a> {
     others: &'a mut BTreeMap<String, (SettingsBytecode, StoreIndex)>,
     own_service: &'a str,
     own_document: &'a SettingsBytecode,
-    own_index: StoreIndex,
+    own_index: &'a mut StoreIndex,
     source_root: Option<&'a Path>,
 }
 
@@ -394,7 +517,7 @@ impl ReferenceStores for CommandStores<'_> {
         StoreView {
             service: self.own_service,
             document: self.own_document,
-            index: &mut self.own_index,
+            index: self.own_index,
         }
     }
 
@@ -414,7 +537,7 @@ impl ReferenceStores for CommandStores<'_> {
         stores.push(StoreView {
             service: self.own_service,
             document: self.own_document,
-            index: &mut self.own_index,
+            index: self.own_index,
         });
         Ok(stores)
     }

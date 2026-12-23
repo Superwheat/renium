@@ -15,7 +15,7 @@ use crate::app::timing::quiet_timings;
 use crate::cli::args::GenerateSourcemapArgs;
 use crate::editor::paths::{infer_source_script, project_script_path};
 use crate::project::config;
-use crate::roblox::services::explorer_service_order;
+use crate::roblox::services::{container_class, explorer_service_order};
 use crate::settings::bytecode::{SettingsBytecode, SettingsBytecodeInstance};
 use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
 use crate::snapshot::types::{ServiceState, SnapshotInstance};
@@ -507,7 +507,8 @@ fn insert_script_path_into_service_tree(
         let node_name = components.pop().unwrap_or_default();
         let mut current = service_root;
         for component in &components {
-            current = current.child_mut(component, "Folder");
+            let class = container_class(&current.class_name, component);
+            current = current.child_mut(component, class);
         }
         let target = current.child_mut(&node_name, class_name);
         target.push_file_path(sourcemap_path);
@@ -521,7 +522,8 @@ fn insert_script_path_into_service_tree(
 
     let mut current = service_root;
     for component in &components {
-        current = current.child_mut(component, "Folder");
+        let class = container_class(&current.class_name, component);
+        current = current.child_mut(component, class);
     }
     let target = current.child_mut(&instance_name, class_name);
     target.push_file_path(sourcemap_path);
@@ -709,7 +711,7 @@ fn inject_projected_transform_sourcemap_nodes(
             let class = if index + 1 == descendants.len() {
                 class_name
             } else {
-                "Folder"
+                container_class(&current.class_name, segment)
             };
             current = sourcemap_child_mut(&mut current.children, segment, class);
         }

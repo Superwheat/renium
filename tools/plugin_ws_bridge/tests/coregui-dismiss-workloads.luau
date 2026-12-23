@@ -53,6 +53,7 @@ local INSET = Vector2.new(0, 58)
 local CENTER = Vector2.new(640, 360)
 
 local SUPERCLASS = {
+	ModuleScript = "LuaSourceContainer",
 	CoreGui = "BasePlayerGui",
 	PlayerGui = "BasePlayerGui",
 	ScreenGui = "LayerCollector",
@@ -172,6 +173,13 @@ function Fake:FindFirstChildWhichIsA(className, recursive)
 		end
 	end
 	return nil
+end
+function Fake:FindFirstAncestor(name)
+	local parent = self.Parent
+	while parent and parent.Name ~= name do
+		parent = parent.Parent
+	end
+	return parent
 end
 function Fake:FindFirstAncestorWhichIsA(className)
 	local current = self.Parent
@@ -587,11 +595,8 @@ local RuntimeApi = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeRuntimeAp
 		os = virtualOs,
 		task = virtualTask,
 		DateTime = { now = function() return { UnixTimestampMillis = math.round(virtualClock * 1000) } end },
-		script = { Parent = { BridgeValueCodec = codec } },
-		require = function(module)
-			assert(module == codec)
-			return module
-		end,
+		script = { Parent = { BridgeValueCodec = codec, BridgeRun = require("./bridge-run")(codec, { game = runtimeGame }) } },
+		require = function(module) return module end,
 	},
 })()
 local api = RuntimeApi.create({}, {
@@ -751,8 +756,28 @@ do
 	assert(startup.entries[#startup.entries].message == "during start")
 	consoleMessage("ignored", "MessageWarning")
 	consoleMessage("bad input", "MessageError")
+	local sinceStart = api.getConsoleOutput({ sinceStep = true })
+	assert(#sinceStart.entries == 2 and sinceStart.entries[1].message == "ignored" and sinceStart.earlierErrors >= 1)
 	local errors = api.getConsoleOutput({ stepErrors = true }).errors
 	assert(#errors == 1 and errors[1].message == "bad input")
+	for _, line in {
+		{ "Script timeout: exhausted allowed execution time", "MessageError" },
+		{ "Stack Begin", "MessageInfo" },
+		{ "Script 'Workspace.Spin', Line 3 - function turn", "MessageInfo" },
+		{ "Script 'Workspace.Spin', Line 9", "MessageInfo" },
+		{ "Stack End", "MessageInfo" },
+		{ "Workspace.Spin:4: attempt to index nil with 'X'", "MessageError" },
+		{ "Stack Begin", "MessageInfo" },
+		{ "Script 'Workspace.Spin', Line 4", "MessageInfo" },
+		{ "Stack End", "MessageInfo" },
+		{ "Script 'by the game'", "MessageInfo" },
+	} do
+		consoleMessage(table.unpack(line))
+	end
+	local logged = api.getConsoleOutput({ limit = 3 }).entries
+	assert(logged[1].where == "Script 'Workspace.Spin', Line 3 - function turn\nScript 'Workspace.Spin', Line 9")
+	assert(logged[2].where == nil and logged[3].message == "Script 'by the game'")
+	api.getConsoleOutput({ markStep = true })
 	assert(#api.getConsoleOutput({ stepErrors = true }).errors == 0)
 end
 
@@ -878,6 +903,13 @@ do
 	assert(screen() == open, screen())
 	exit.Visible = false
 	assert(screen() == "Main.DailyRewards.Body is open; its buttons: Main.DailyRewards.Body.Day4", screen())
+	local back = gui("TextButton", gui("Frame", body, "Leave", 350, 440, 80, 40), "Btn", 350, 440, 80, 40, { Text = "Back" })
+	assert(screen() == "Main.DailyRewards.Body is open; inp click Main.DailyRewards.Body.Leave.Btn closes it", screen())
+	exit.Visible = true
+	exit.Parent = body
+	assert(screen() == "Main.DailyRewards.Body is open; inp click Main.DailyRewards.Body.Exit closes it", screen())
+	back.Parent:Destroy()
+	exit:Destroy()
 	daily.Visible = false
 
 	local loading = new("ScreenGui", playerGui, { Name = "Loading", DisplayOrder = 9 })
@@ -885,6 +917,18 @@ do
 	assert(screen() == "Loading.Cover covers the screen", screen())
 	gui("TextButton", cover, "Play", 600, 500, 80, 40, { Text = "Play" })
 	assert(screen() == "Loading.Cover is open; its buttons: Loading.Cover.Play", screen())
+	cover:Destroy()
+	local poster = gui("ImageLabel", loading, "Poster", 0, -58, 1280, 720, { Image = "poster" })
+	assert(screen() == "Loading.Poster covers the screen", screen())
+	assert(api.gui.read("Main") == "shown, behind Loading.Poster, which covers the screen", api.gui.read("Main"))
+	assert(api.gui.read("Loading") == "shown" and string.find(api.gui.read("Main.HUD.Shop"), "@50,378, behind Loading.Poster", 1, true))
+	loading.Name = "Effects"
+	assert(screen() == nil and api.gui.read("Main") == "shown", "a picture by itself may be a vignette")
+	local progress = gui("TextLabel", poster, "Progress", 600, 500, 80, 40, { Text = "30%" })
+	assert(screen() == "Effects.Poster covers the screen", screen())
+	poster.ImageTransparency = 0.8
+	assert(screen() == nil, "it is fading out")
+	progress:Destroy()
 end
 
 do
@@ -1200,7 +1244,10 @@ do
 	assert(read("Main.Window.Buy") == "hidden: Main.Window has Visible=false; 'Buy' 100x40@450,378", read("Main.Window.Buy"))
 	assert(read("PlayerGui.Main.HUD.Shop.Text") == "Shop" and read("game.Players.LocalPlayer.PlayerGui.Main.HUD.Visible") == true)
 	assert(read("LocalPlayer@Gems") == 5 and read("LocalPlayer.leaderstats.Coins") == 100 and read("Main") == "shown")
-	assert(read("Main.HUD.Shop.Wrong") == "missing: Path segment 'Wrong' matched nothing under Main.HUD.Shop. Nearby: ", read("Main.HUD.Shop.Wrong"))
+	rawget(localPlayer, "props").Character = hud
+	assert(read("me.Character.Shop.Text") == "Shop" and read("Players.Player1.Character@Gems") ~= nil)
+	rawget(localPlayer, "props").Character = nil
+	assert(read("Main.HUD.Shop.Wrong") == "missing: Path segment 'Wrong' matched nothing under Main.HUD.Shop", read("Main.HUD.Shop.Wrong"))
 	assert(
 		read("Main.HUD.Close.Text")
 			== "missing: Path segment 'Close' matched nothing under Main.HUD. Nearby: Main.HUD.Shop, Main.HUD.Timer, Main.HUD.Coins. Elsewhere: Main.Window.Close",
@@ -1210,7 +1257,18 @@ do
 	gui("TextLabel", hud, "Row", 0, 0, 10, 10, { Text = "b" })
 	local rows = read("Main.HUD.Row.Text")
 	assert(rows["Main.HUD.Row[1].Text"] == "a" and rows["Main.HUD.Row[2].Text"] == "b")
-	assert(read("LocalPlayer@None") == "nil")
+	assert(read("Main.HUD.Shop@Text") == "missing: Main.HUD.Shop has no attribute Text; read Main.HUD.Shop.Text", read("Main.HUD.Shop@Text"))
+	coins.Name = "💰 Coins"
+	assert(
+		read("me@Coins") == "missing: LocalPlayer has no attribute Coins. Nearby: LocalPlayer.leaderstats.💰 Coins, LocalPlayer@Gems",
+		read("me@Coins")
+	)
+	local lacking = readScreen({ wait = "me@Coins>=1", seconds = 0 })
+	assert(string.find(lacking.state, "has no attribute Coins. Nearby: LocalPlayer.leaderstats.💰 Coins", 1, true), lacking.state)
+	assert(string.find(read("me.Coins"), "Nearby: LocalPlayer.leaderstats.💰 Coins, LocalPlayer@Gems", 1, true), read("me.Coins"))
+	local asked = api.explainMissing({ parent = "Players.Player1", name = "@gem", seconds = 5 })
+	assert(string.find(asked.reason, "LocalPlayer has no attribute gem. Nearby: LocalPlayer@Gems", 1, true) and not asked.lasting)
+	coins.Name = "Coins"
 
 	for condition, met in {
 		["Main.HUD.Shop"] = true,
@@ -1251,22 +1309,32 @@ do
 	assert(lost.parent == "Players.Player1.PlayerGui.Main.HUD" and lost.name == "Gone")
 	assert(readScreen({ wait = "Main.HUD.Gone|Main.Window", seconds = 0 }).missing == nil, "another one may still come")
 	assert(string.find(readScreen({ wait = "not Main.Gone", seconds = 1, first = true }).note, "'Gone' matched nothing", 1, true))
-	for _, home in { "StarterGui", "ReplicatedStorage", "ReplicatedFirst", "ServerScriptService", "ServerStorage" } do
+	for _, home in {
+		"StarterGui", "StarterPlayer", "StarterPack", "ReplicatedStorage", "ReplicatedFirst", "ServerScriptService",
+		"ServerStorage",
+	} do
 		services[home] = new(home, nil)
 	end
 	new("ModuleScript", new("Folder", services.ReplicatedStorage), { Name = "Round", Source = "return { over = false }" })
 	new("ModuleScript", services.ReplicatedStorage, { Name = "Trade", Source = "return { over = false }" })
 	new("ScreenGui", services.StarterGui, { Name = "Trade" })
 	for path, module in
-		{ ["Round.over"] = true, ["Round.Window"] = false, ["Round"] = false, ["Trade.over"] = false, ["Arena.over"] = false }
+		{ ["Round.over"] = "true", ["Round.Window"] = "false", Round = "false", ["Trade.over"] = "true", ["Arena.over"] = "none" }
 	do
 		started = virtualClock
 		local answer = readScreen({ wait = path, seconds = 5, first = true })
-		assert(answer.unrooted.name == string.split(path, ".")[1] and answer.module == module, path)
+		local name, member = answer.unrooted.name, answer.unrooted.member
+		assert(name == string.split(path, ".")[1] and member == string.split(path, ".")[2], path)
+		local found = api.findModules({ name = name, member = member })
+		assert((if #found.paths == 0 then "none" else tostring(found.spelled)) == module, path)
+		assert(found.gui == (name == "Trade") and #found.names == (if module == "none" then 2 else 0), path)
 		assert(virtualClock == started, "a name that is no GUI is told at once")
 		assert(readScreen({ wait = path, seconds = 0.1 }).unrooted == nil, "and waited for when asked again")
 	end
-	assert(api.namesModule({ name = "Round", member = "over" }).found)
+	local tally = new("ModuleScript", services.Workspace, { Name = "Tally", Source = "return { count = 0 }" })
+	assert(api.findModules({ name = "Tally", member = "count" }).anywhere)
+	assert(api.findModules({ name = "Tally", member = "cuont" }).anywhere == false, "nothing in the place has this member")
+	tally:Destroy()
 	gui("TextButton", hud, "Terms", 0, 0, 10, 10, { Text = "Terms and Conditions" })
 	assert(readScreen({ wait = "Main::Terms and Conditions", seconds = 0 }).met, "a label may hold the word and")
 	local gone = virtualClock + 0.2
@@ -1662,6 +1730,13 @@ do
 	result = daemon({ { type = "text", text = " team" }, press("Return") })
 	assert(result.ok and chat.Text == "hello team" and chat.Submitted and engine.focusedTextBox == nil, result.error)
 	assert(result.coreGui.submitted == "CoreGui.ExperienceChat.Box" and result.heldKeys == nil and delivered() == "" and played() == "")
+	local slash, slashUp = press("Slash")
+	send({ slash })
+	chat:CaptureFocus()
+	result = daemon({ slashUp, { type = "text", text = "!" } })
+	assert(result.ok and result.heldKeys == nil and engine.focusedTextBox == chat and chat.Text == "hello team!", result.error)
+	assert(delivered() == "Slash down,Slash up" and played() == "", "the key that opened the chat goes up")
+	chat:ReleaseFocus()
 end
 for _, unavailable in { false, true } do
 	reset()

@@ -142,6 +142,15 @@ function Fake:GetDescendants()
 	end
 	return found
 end
+function Fake:QueryDescendants(class)
+	local found = {}
+	for _, item in self:GetDescendants() do
+		if item:IsA(class) then
+			table.insert(found, item)
+		end
+	end
+	return found
+end
 function Fake:FindFirstChild(name)
 	for _, child in self:GetChildren() do
 		if child.Name == name then
@@ -205,18 +214,21 @@ local function part(parent, name, position, size, props)
 	return made
 end
 
+local function load(module)
+	return module.loaded()
+end
 local function studio(role)
 	clock, waiting, onFrame = 0, {}, nil
 	local game = new("DataModel")
 	world = { game = game, services = {}, stored = {} }
 	for _, name in {
 		"Workspace", "Players", "ReplicatedStorage", "ReplicatedFirst", "ServerScriptService", "ServerStorage",
-		"StarterPlayer", "StarterGui",
+		"StarterPlayer", "StarterGui", "StarterPack", "Lighting",
 	} do
 		world.services[name] = new(name, game)
 		world[name] = world.services[name]
 	end
-	world.Workspace.StreamingEnabled = false
+	world.Workspace.StreamingEnabled, world.Workspace.FallenPartsDestroyHeight = false, -500
 	world.Workspace.Raycast = function(_, from, direction, cast)
 		local best = nil
 		for _, item in world.Workspace:GetDescendants() do
@@ -251,7 +263,8 @@ local function studio(role)
 		return list
 	end
 	world.services.RunService = {
-		IsServer = function() return role == "server" end,
+		IsServer = function() return role ~= "client" end,
+		IsRunning = function() return role ~= "edit" end,
 		Heartbeat = { Wait = function() return task.wait() end },
 	}
 	world.services.HttpService = {
@@ -275,8 +288,10 @@ local function studio(role)
 		GetDataStore = function(_, name, scope) return store(name, scope) end,
 		GetOrderedDataStore = function(_, name, scope) return store("ordered", name, scope) end,
 	}
-	game.GetService = function(_, name) return world.services[name] end
-	world.script = new("ModuleScript", world.ServerScriptService, { Name = "__ReniumNames" })
+	game.GetService = function(_, name)
+		return world.services[name] or error(`'{name}' is not a valid Service name`)
+	end
+	world.script = new("ModuleScript", new("Folder", world.ServerScriptService, { Name = "__Renium" }), { Name = "BridgePlayNames" })
 	world.names = luau.load(SOURCE, {
 		environment = {
 			game = game,
@@ -292,7 +307,7 @@ local function studio(role)
 			typeof = function(value)
 				return if getmetatable(value) == Fake then "Instance" else typeof(value)
 			end,
-			require = function(module) return module.loaded() end,
+			require = load,
 		},
 	})()
 	return world
@@ -315,10 +330,18 @@ end
 local function get(wanted, ...)
 	local given = table.pack(...)
 	local values = table.pack(during(function()
-		return world.names(wanted, table.unpack(given, 1, given.n))
+		return world.names(load, wanted, table.unpack(given, 1, given.n))
 	end))
 	assert(values[1], values[2])
 	return table.unpack(values, 2, values.n)
+end
+local function whyOf(unnamed, name)
+	for _, entry in unnamed do
+		if entry.name == name then
+			return entry
+		end
+	end
+	return error(`{name} has a value`, 2)
 end
 local function equal(actual, expected, what)
 	if actual ~= expected then
@@ -356,18 +379,20 @@ new("ModuleScript", new("Model", world.Workspace, { Name = "Lamp" }), { Name = "
 local _, lampState = get({ "LampState" })
 equal(lampState, lamp, "a module in the map")
 local unnamed, me, p1, p2, found, builtin = get({ "me", "p1", "p2", "ShopService", "print" }, nil, nil, nil, nil, print)
-assert(unnamed == "" and me == first and p1 == first and p2 == second, "players are numbered like the clients")
+assert(#unnamed == 0 and me == first and p1 == first and p2 == second, "players are numbered like the clients")
 assert(found == shop and builtin == print, "a module comes by its name and a name the game has stays")
-local notes, third, shoop, menu = get({ "p3", "Shop", "MenuController" })
-assert(third == nil and shoop == nil and menu == nil, "a name that nothing has is nil, as before")
-has(notes, "p3 is nil: this Play has 2 players", "missing player")
-has(notes, "close to it: ShopService", "missing module")
-has(notes, "MenuController runs on the client", "client module")
+local notes, third, shoop, menu, lighting, gui, own = get({ "p3", "Shop", "MenuController", "Lighting", "PlayerGui", "LocalPlayer" })
+assert(third == nil and shoop == nil and menu == nil and gui == nil and own == nil, "a name that nothing has is nil")
+assert(lighting == world.Lighting and #notes == 5, "a service comes by its name")
+equal(whyOf(notes, "p3").why, "is nil: this Play has 2 players now", "a missing player")
+assert(whyOf(notes, "p3").lasting == nil and whyOf(notes, "PlayerGui").lasting, "a player may still come")
+has(whyOf(notes, "PlayerGui").why, "use me.PlayerGui", "what only a client has")
+assert(whyOf(notes, "Shop").why == nil and whyOf(notes, "MenuController").why == nil, "Renium looks these up in the place")
 local packages = new("Folder", world.ReplicatedStorage, { Name = "Packages" })
 new("ModuleScript", packages, { Name = "Signal", loaded = function() return "the linked one" end })
 new("ModuleScript", new("Folder", new("Folder", packages, { Name = "_Index" }), { Name = "signal@2.0.3" }), { Name = "Signal" })
 equal(select(2, get({ "Signal" })), "the linked one", "a package is one module")
-refused(function() world.names({ "Config" }) end, "ReplicatedStorage.Config, ServerStorage.Config", "two modules of one name")
+refused(function() world.names(load, { "Config" }) end, "ReplicatedStorage.Config, ServerStorage.Config", "two modules of one name")
 
 local _, char, root, hum, stand, rec, change, till, saved =
 	get({ "char", "root", "hum", "stand", "rec", "change", "till", "saved" })
@@ -412,7 +437,15 @@ assert(onPad.on == pad and onPad.at == Vector3.new(20, 5, 0), `stands on the top
 assert(body.AssemblyLinearVelocity == Vector3.zero and onPad.touched == false, "no speed is left")
 equal(stood(Vector3.new(5, 0, 5)).at, Vector3.new(5, 3, 5), "a position on the floor")
 equal(stood(Vector3.new(5, 3, 5)).at, Vector3.new(5, 3, 5), "a position of the root")
-equal(stood(Vector3.new(5, 80, 5)).on, "nothing", "a position in the air")
+local inAir = stood(Vector3.new(5, 80, 5))
+assert(inAir.on == "nothing" and inAir.falling == nil, "a character that rests in the air does not fall")
+onFrame = function()
+	body.Position -= Vector3.yAxis
+end
+floor.CanCollide = false
+has(stood(coin).falling, "Coin has CanCollide off", "a part nobody can stand on")
+has(stood(Vector3.new(5, 3, 5)).falling, "no floor under this place", "a place without a floor")
+floor.CanCollide, onFrame = true, nil
 onFrame = function()
 	if coin.Parent and (body.Position - coin.Position).Magnitude < 3 then
 		fire(humanoid, "Touched", coin)
@@ -545,9 +578,16 @@ for _, line in {
 	has(log, line, "a recorded line")
 end
 equal(#rec(), #lines, "a log can be read again")
-rec(box)
+refused(function() rec(player, "Health") end, 'rec takes "Health" only after the module', "a property of a player")
+refused(function() rec(box, 5) end, "its argument 2 is 5", "one bad thing among good ones")
+during(function()
+	rec(box)
+	rec(box)
+	humanoid.Health = 10
+	new("Part", box, { Name = "Gem" })
+end)
 equal(data.Add, original, "the next recording puts the functions back")
-has(rec()[1], "nothing happened in", "a new recording is empty")
+equal(table.concat(rec(), "\n"), "0 s Coins children 1 -> 2 (+Gem)", "only what the new recording names, each change once")
 refused(function() rec(new("RemoteFunction", nil)) end, "nothing can listen in on the RemoteFunction", "a remote function")
 refused(function() rec(nil) end, "its argument 1 is nil", "nothing to record")
 refused(function() rec(table.freeze({ Add = original }), "Add") end, "its table is frozen", "a frozen module")
@@ -584,4 +624,12 @@ world.Players.LocalPlayer = player
 _, me, p1, saved = get({ "me", "p1", "saved" })
 assert(me == player and p1.Name == "Aaron", "me is the player of this client")
 has(saved(player), "rbx l --server", "saves on a client")
+assert(select(2, get({ "PlayerGui" })) == nil and select(2, get({ "LocalPlayer" })) == player, "names only a client has")
+
+studio("edit")
+new("ModuleScript", world.StarterPlayer, { Name = "MenuController", loaded = function() return "menu" end })
+notes, me, menu, till, stand, lighting = get({ "me", "MenuController", "till", "stand", "Lighting" })
+assert(me == nil and stand == nil and menu == "menu" and till and lighting == world.Lighting, "Edit has the names that need no Play")
+has(whyOf(notes, "me").why, "works only in Play", "a player in Edit")
+assert(whyOf(notes, "stand").lasting and #notes == 2, "which does not change")
 print("Play chunks find players, modules and what happened by name")

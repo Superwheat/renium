@@ -23,7 +23,9 @@ use crate::bytecode::edit::{
     path_ordinals_from_value, path_segments_from_value, unique_editor_child_name,
 };
 use crate::bytecode::explorer::explorer_daemon_services;
-use crate::bytecode::target::{Route, Target, find_parent, path_texts, place_store_target};
+use crate::bytecode::target::{
+    Route, Target, find_parent, path_texts, place_store_parent, place_store_target,
+};
 use crate::bytecode::{
     FolderSpellings, SourcePathsBefore, bytecode_input_looks_like_settings_file,
     collect_source_path_updates, lock_or_create_service_store, resolve_bytecode_cli_settings_file,
@@ -43,9 +45,10 @@ use crate::project::package_links::local_project_package_paths;
 use crate::rbx::decode::rbx_instance_to_settings_records;
 use crate::rbx::encode::{
     BytecodeRbxBuildOptions, BytecodeRbxEncoder, OutsideReference, collect_rbx_subtree_preorder,
-    rbx_model_top_level_refs, rbx_property_descriptor, settings_root_indices,
+    name_outside_references, rbx_model_top_level_refs, rbx_property_descriptor,
+    settings_root_indices,
 };
-use crate::roblox::services::DEFAULT_SYNC_SERVICES;
+use crate::roblox::services::{DEFAULT_SYNC_SERVICES, container_class};
 use crate::settings::bytecode::{
     SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance, encode_settings_bytecode,
     settings_reference_index,
@@ -148,7 +151,7 @@ pub(crate) fn rbx_dom_instance_path_parts(
     dom: &RbxWeakDom,
     referent: RbxRef,
 ) -> (Vec<String>, Vec<usize>) {
-    rbx_dom_path_parts_with(dom, referent, |current, parent, name| {
+    rbx_dom_path_parts_with(dom, referent, 1, |current, parent, name| {
         dom.get_by_ref(parent).map_or(1, |parent| {
             parent
                 .children()
@@ -173,7 +176,9 @@ pub(crate) fn rbx_dom_instance_path_parts(
 /// for instances the caller never asks about.
 pub(crate) struct RbxDomPaths<'a> {
     dom: &'a RbxWeakDom,
-    ordinals: AHashMap<RbxRef, usize>,
+    /// The number of an instance among its siblings of one name, and whether
+    /// it has any.
+    ordinals: AHashMap<RbxRef, (usize, bool)>,
 }
 
 impl<'a> RbxDomPaths<'a> {
@@ -184,37 +189,61 @@ impl<'a> RbxDomPaths<'a> {
         }
     }
 
-    pub(crate) fn parts(&mut self, referent: RbxRef) -> (Vec<String>, Vec<usize>) {
+    fn number(&mut self, current: RbxRef, parent: RbxRef) -> (usize, bool) {
+        if let Some(number) = self.ordinals.get(&current) {
+            return *number;
+        }
         let dom = self.dom;
-        rbx_dom_path_parts_with(dom, referent, |current, parent, name| {
-            if let Some(ordinal) = self.ordinals.get(&current) {
-                return *ordinal;
-            }
-            let mut counts = AHashMap::<&str, usize>::new();
-            if let Some(parent) = dom.get_by_ref(parent) {
-                for child in parent.children() {
-                    #[cfg(test)]
-                    PATH_SIBLING_VISITS.set(PATH_SIBLING_VISITS.get() + 1);
-                    if let Some(instance) = dom.get_by_ref(*child) {
-                        let count = counts.entry(&instance.name).or_default();
-                        *count += 1;
-                        self.ordinals.insert(*child, *count);
-                    }
-                }
-            }
-            self.ordinals
-                .get(&current)
-                .copied()
-                .unwrap_or_else(|| counts.get(name).copied().unwrap_or_default() + 1)
+        let siblings = dom
+            .get_by_ref(parent)
+            .map_or(&[][..], |parent| parent.children());
+        let siblings = siblings.iter().filter_map(|child| {
+            #[cfg(test)]
+            PATH_SIBLING_VISITS.set(PATH_SIBLING_VISITS.get() + 1);
+            Some((*child, dom.get_by_ref(*child)?.name.as_str()))
+        });
+        let mut counts = AHashMap::<&str, usize>::new();
+        let numbered = siblings.map(|(child, name)| {
+            let count = counts.entry(name).or_default();
+            *count += 1;
+            (child, name, *count)
+        });
+        for (child, name, ordinal) in numbered.collect::<Vec<_>>() {
+            self.ordinals.insert(child, (ordinal, counts[name] > 1));
+        }
+        self.ordinals.get(&current).copied().unwrap_or((1, false))
+    }
+
+    pub(crate) fn parts(&mut self, referent: RbxRef) -> (Vec<String>, Vec<usize>) {
+        rbx_dom_path_parts_with(self.dom, referent, 1, |current, parent, _| {
+            self.number(current, parent).0
         })
+    }
+
+    /// The names of a path, each with its number where siblings share it, so
+    /// that the path leads to this instance alone.
+    pub(crate) fn names(&mut self, referent: RbxRef) -> Vec<(String, Option<usize>)> {
+        let (names, numbers) =
+            rbx_dom_path_parts_with(self.dom, referent, (1, false), |current, parent, _| {
+                self.number(current, parent)
+            });
+        let numbers = numbers.into_iter();
+        let numbers = numbers.map(|(ordinal, shared)| shared.then_some(ordinal));
+        names.into_iter().zip(numbers).collect()
     }
 }
 
-fn rbx_dom_path_parts_with(
+/// The names of a path, each with what `number` gives of the instance, or
+/// `of_service` for a service.
+fn rbx_dom_path_parts_with<T>(
     dom: &RbxWeakDom,
     referent: RbxRef,
-    mut sibling_ordinal: impl FnMut(RbxRef, RbxRef, &str) -> usize,
-) -> (Vec<String>, Vec<usize>) {
+    of_service: T,
+    mut number: impl FnMut(RbxRef, RbxRef, &str) -> T,
+) -> (Vec<String>, Vec<T>)
+where
+    T: Copy,
+{
     let mut segments = Vec::new();
     let mut ordinals = Vec::new();
     let mut current = referent;
@@ -230,9 +259,9 @@ fn rbx_dom_path_parts_with(
                 instance.name.clone()
             });
             let ordinal = if service_root {
-                1
+                of_service
             } else {
-                sibling_ordinal(current, parent, &instance.name)
+                number(current, parent, &instance.name)
             };
             ordinals.push(ordinal);
         }
@@ -1068,9 +1097,10 @@ struct SourceSettingsOptions<'a> {
 
 /// The class and properties a source directory has as an instance: those of
 /// the script in its init file (with the file's text when `include_source`),
-/// or a Folder's.
+/// or a container's below a `parent_class`.
 pub(crate) fn source_directory_instance(
     directory: &Path,
+    parent_class: &str,
     naming: &config::ProjectScriptNaming,
     include_source: bool,
 ) -> Result<(String, Map<String, Value>)> {
@@ -1094,7 +1124,8 @@ pub(crate) fn source_directory_instance(
     }
     let [(source_path, class_name, run_context)] = init_sources.as_slice() else {
         if init_sources.is_empty() {
-            return Ok(("Folder".to_string(), Map::new()));
+            let name = directory.file_name().unwrap_or_default().to_string_lossy();
+            return Ok((container_class(parent_class, &name).to_string(), Map::new()));
         }
         bail!(
             "{} contains more than one init source file",
@@ -1166,8 +1197,12 @@ fn append_source_only_children(
         }
         if file_type.is_dir() {
             let child_path_key = format!("{path_key}/{file_name}");
-            let (class_name, properties) =
-                source_directory_instance(&path, &resolved_naming, options.include_source)?;
+            let (class_name, properties) = source_directory_instance(
+                &path,
+                &document.instances[parent_index].class_name,
+                &resolved_naming,
+                options.include_source,
+            )?;
             let index = document.instances.len();
             document.instances.push(SettingsBytecodeInstance {
                 settings_id: source_projection_settings_id(service, &child_path_key, &class_name),
@@ -1398,6 +1433,7 @@ fn write_model(
         .by_index
         .get(&root_index)
         .ok_or_else(|| anyhow::anyhow!("Export root referent missing"))?;
+    name_outside_references(&document, outside.iter_mut());
     let left_empty = settle_outside_references(&mut dom, outside);
     format.write(output, &dom, &[root_ref])?;
     Ok((subtree.len(), left_empty))
@@ -2658,6 +2694,8 @@ pub(crate) fn prepare_rbx_place<'a>(
         for (rank, &index) in subtree.iter().enumerate() {
             order[index] = rank;
         }
+        let outside = service_chunks.iter_mut().flat_map(|chunk| &mut chunk.outside_references);
+        name_outside_references(&document, outside);
         // Encoders and their borrowed metadata have ended. Only the converted
         // rows and the owned reference index are needed for DOM assembly.
         document.release();
@@ -3249,7 +3287,7 @@ pub(crate) fn coerce_numeric_property_widths(dom: &mut RbxWeakDom) {
 
 pub(crate) fn bytecode_import_model(mut args: BytecodeImportModelArgs) -> Result<()> {
     let service = Some(args.service.as_str());
-    place_store_target(&mut args.input, service, &mut args.parent.parent)?;
+    place_store_parent(&mut args.input, service, &mut args.parent)?;
     let (settings_file, service_hint) = resolve_bytecode_cli_settings_file(
         args.input.settings_file.as_deref(),
         args.input.service_or_file.as_deref(),

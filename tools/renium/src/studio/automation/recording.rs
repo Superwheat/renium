@@ -20,11 +20,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    BridgeServer, BridgeTarget, View, drawn_viewport_size, studio_capture_status,
-    wait_for_player_bridge,
+    BridgeServer, BridgeTarget, View, client_viewport_size, drawn_viewport_size,
+    recover_client_viewport, studio_capture_status, wait_for_player_bridge,
 };
-#[cfg(any(windows, target_os = "macos"))]
-use super::{client_viewport_size, recover_client_viewport};
 use crate::app::output::automation_token;
 use crate::cli::CameraArgs;
 use crate::studio::input as input_inject;
@@ -247,7 +245,7 @@ fn edit_window(
     input_inject::studio_recording_window(pid)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(not(windows))]
 fn edit_window(
     bridge: &BridgeServer,
     _probe_target: BridgeTarget,
@@ -256,15 +254,6 @@ fn edit_window(
     input_inject::window_for_pid(pid, None)
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
-fn edit_window(
-    _bridge: &BridgeServer,
-    _probe_target: BridgeTarget,
-) -> Result<input_inject::StudioWindow> {
-    bail!("Studio recording is only supported on Windows and macOS")
-}
-
-#[cfg(any(windows, target_os = "macos"))]
 fn client_window(
     bridge: &BridgeServer,
     player: Option<&str>,
@@ -276,18 +265,10 @@ fn client_window(
     {
         input_inject::client_recording_window(pid, viewport)
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(not(windows))]
     {
         input_inject::window_for_pid(pid, viewport)
     }
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-fn client_window(
-    _bridge: &BridgeServer,
-    _player: Option<&str>,
-) -> Result<input_inject::StudioWindow> {
-    bail!("Studio recording is only supported on Windows and macOS")
 }
 
 fn even_rgba(pixels: &[u8], width: u32, height: u32) -> Result<(Cow<'_, [u8]>, usize, usize)> {
@@ -1397,6 +1378,11 @@ pub(crate) fn start(
     if !request.quality.is_finite() || !(0.0..=100.0).contains(&request.quality) {
         bail!("Invalid record-start quality; expected a number from 0 through 100");
     }
+    input_inject::preflight_capture_access().map_err(|refused| {
+        anyhow!(
+            "{refused}, so nothing was recorded. Take pictures instead: `rbx sc A.png`, or `rbx inp click PATH shot A.png` after an action"
+        )
+    })?;
     let mut active = ACTIVE.lock_recover();
     let player = request.player.as_deref();
     if let Some(player) = player {

@@ -17,13 +17,14 @@ use super::tools::{
 };
 use crate::app::output::{ReportedFailure, emit_global_output};
 use crate::bytecode::apply_file_mutations;
-use crate::bytecode::edit::{PushedScope, ScriptFileEntry, register_script_file};
+use crate::bytecode::edit::{ScriptFileEntry, register_script_file};
 use crate::cli::syntax::syntax_failure;
 use crate::cli::{BridgeConnectionArgs, ProjectSourceArgs, PushEditorChangesArgs};
+use crate::cloud::assets::named::{note_settled, script_faults};
 use crate::project::config::{self, LoadedProject};
 use crate::project::experience::project_path;
 use crate::project::package_links::refuse_read_only_copy;
-use crate::roblox::services::DEFAULT_SYNC_SERVICES;
+use crate::roblox::services::{DEFAULT_SYNC_SERVICES, without_game};
 use crate::system::files::write_utf8_file;
 
 /// Lines of the file printed with a refusal, across all of its places.
@@ -187,16 +188,10 @@ fn edit_request(mut args: ScriptEditArgs) -> Result<Request> {
                 target.file
             ),
             _ => {
-                let new = values.next();
-                if let Some(option) = new.as_deref().and_then(option_named) {
+                let Some(new) = values.next().filter(|new| option_named(new).is_none()) else {
                     bail!(
-                        "The OLD of {} before {option} has no NEW: values come in OLD NEW pairs, and an empty NEW (\"\") deletes OLD",
-                        target.file
-                    );
-                }
-                let Some(new) = new else {
-                    bail!(
-                        "The last OLD of {} has no NEW: values come in OLD NEW pairs{}",
+                        "Pair {} of {} has no NEW: values come in OLD NEW pairs, and an empty NEW (\"\") deletes OLD{}",
+                        target.pairs.len() + 1,
                         target.file,
                         option_hint(&value)
                     );
@@ -1053,7 +1048,7 @@ fn push_to_studio(root: &Path, target: &PushTarget) -> Result<Value> {
         } => crate::bytecode::edit::stored_instances_push(
             settings_file.to_path_buf(),
             settings_ids.to_vec(),
-            PushedScope::Subtree,
+            Vec::new(),
         ),
     };
     args.project.project_root = root.to_path_buf();
@@ -1149,13 +1144,14 @@ fn push_text(push: &Value) -> String {
     text
 }
 
-fn finish(files: Vec<(String, Value)>, push: Value) -> Result<()> {
-    let (lines, records): (Vec<String>, Vec<Value>) = files.into_iter().unzip();
-    let text = format!("{}\n{}", lines.join("\n"), push_text(&push));
-    emit_global_output(
-        &json!({ "ok": true, "files": records, "push": push }),
-        &text,
-    )
+/// `faults` is what is wrong with the assets the written text names.
+fn finish(files: Vec<(String, Value)>, push: Value, faults: Vec<String>) -> Result<()> {
+    let (mut lines, records): (Vec<String>, Vec<Value>) = files.into_iter().unzip();
+    lines.push(push_text(&push));
+    let mut record = json!({ "ok": true, "files": records, "push": push });
+    note_settled(&mut record, faults.clone());
+    lines.extend(faults);
+    emit_global_output(&record, &lines.join("\n"))
 }
 
 /// The path of a script that does not exist yet. One that starts with a
@@ -1165,8 +1161,14 @@ fn new_script_path(loaded: &LoadedProject, requested: &str) -> Result<PathBuf> {
     let root = loaded.root.as_path();
     let given = PathBuf::from(requested);
     if !has_script_extension(&given) {
+        let file = without_game(requested).replace('.', "/");
+        let service = file.split('/').next().unwrap_or_default();
+        let folder = match DEFAULT_SYNC_SERVICES.contains(&service) {
+            true => format!("{}/", loaded.project.source_root.display()),
+            false => String::new(),
+        };
         bail!(
-            "--new takes a script file path such as src/ServerScriptService/Name.server.luau, not {requested}"
+            "--new takes the path of a script file, whose ending says its class: {folder}{file}.luau for a ModuleScript, {folder}{file}.server.luau for a Script"
         );
     }
     if given
@@ -1308,6 +1310,19 @@ pub(crate) fn check(args: ScriptEditArgs) -> Result<()> {
     }
 }
 
+/// Runs `push` while Roblox is asked for the assets the written texts name,
+/// each given with the text before it, and gives what is wrong with them too.
+fn push_and_faults(
+    texts: &[(&str, &str)],
+    push: impl FnOnce() -> Result<Value>,
+) -> Result<(Value, Vec<String>)> {
+    std::thread::scope(|scope| {
+        let faults = scope.spawn(|| script_faults(texts));
+        let outcome = push()?;
+        Ok((outcome, faults.join().unwrap_or_default()))
+    })
+}
+
 fn create(
     loaded: &LoadedProject,
     request: &Request,
@@ -1320,9 +1335,10 @@ fn create(
         return refuse(&[refusal]);
     }
     let created = add_script(loaded, &path, &source, !request.no_push)?;
-    let outcome = if request.no_push {
-        json!({ "pushed": false, "reason": "noPush" })
-    } else {
+    let (outcome, faults) = push_and_faults(&[("", &source)], || {
+        if request.no_push {
+            return Ok(json!({ "pushed": false, "reason": "noPush" }));
+        }
         let files = [created.path.clone()];
         let target = match &created.stored {
             Some((settings_file, settings_ids)) => PushTarget::Stored {
@@ -1331,8 +1347,8 @@ fn create(
             },
             None => PushTarget::Files(&files),
         };
-        push_outcome(push(&loaded.root, &target))?
-    };
+        push_outcome(push(&loaded.root, &target))
+    })?;
     let file = relative(&loaded.root, &created.path);
     let lines = source.lines().count();
     let unit = if lines == 1 { "line" } else { "lines" };
@@ -1347,7 +1363,7 @@ fn create(
         text.push_str(&format!(", in the new folder {folder}"));
         record["newFolder"] = json!(folder);
     }
-    finish(vec![(text, record)], outcome)
+    finish(vec![(text, record)], outcome, faults)
 }
 
 pub(crate) fn script_edit_command(args: ScriptEditArgs, project: Option<&Path>) -> Result<()> {
@@ -1377,18 +1393,23 @@ pub(crate) fn run(
     };
     let written = write_changes(&changes)?;
     drop(editing);
-    let outcome = if written.is_empty() {
-        json!({ "pushed": false, "reason": "noChange" })
-    } else if request.no_push {
-        json!({ "pushed": false, "reason": "noPush" })
-    } else {
-        push_outcome(push(&loaded.root, &PushTarget::Files(&written)))?
-    };
+    let texts = (changes.iter())
+        .map(|change| (change.original.as_str(), change.edited.text.as_str()))
+        .collect::<Vec<_>>();
+    let (outcome, faults) = push_and_faults(&texts, || {
+        if written.is_empty() {
+            Ok(json!({ "pushed": false, "reason": "noChange" }))
+        } else if request.no_push {
+            Ok(json!({ "pushed": false, "reason": "noPush" }))
+        } else {
+            push_outcome(push(&loaded.root, &PushTarget::Files(&written)))
+        }
+    })?;
     let files = changes
         .iter()
         .map(|change| (change.text(), change.json()))
         .collect();
-    finish(files, outcome)
+    finish(files, outcome, faults)
 }
 
 #[cfg(test)]
@@ -1686,6 +1707,10 @@ mod tests {
         assert_eq!(project.read("A.luau"), A);
         assert_eq!(project.read("B.luau"), B);
 
+        let coin = "return 'rbxassetid://901'";
+        let coin = project.text(&["src/B.luau", "return b + c", coin]).stdout;
+        assert!(coin.ends_with("its image is rbxassetid://911\n"), "{coin}");
+
         let missing = project.text(&[
             "src/A.luau",
             "local a = 1",
@@ -1708,11 +1733,8 @@ mod tests {
         for option in ["--no-push", "--place=Other", "--output-mode", "-f"] {
             let ran = project.text(&["src/A.luau", "local a = 1", option, "return a", "return 1"]);
             let error = ran.error.unwrap_or_default();
-            let told = format!(
-                "The OLD of src/A.luau before {} has no NEW",
-                option.split('=').next().unwrap()
-            );
-            assert!(error.starts_with(&told), "{option}: {error}");
+            let told = "Pair 1 of src/A.luau has no NEW";
+            assert!(error.starts_with(told), "{option}: {error}");
             assert_eq!(project.read("A.luau"), A);
         }
     }

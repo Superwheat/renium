@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 use clap::Args;
 use serde_json::{Map, Value, json};
 
-use super::command::cloud_error;
+use super::command::{JOBS, cloud_error};
 use super::paging::{PAGE_SIZE, Pager, Plan};
 use super::parameters::{
     absolutize_files, assignment, assignments, merge_assignments, parse_value,
@@ -3205,11 +3205,15 @@ fn build_request(category: &str, identity: CloudIdentity, args: RouteArgs) -> Re
     }))
 }
 
-pub(super) fn list(args: RoutesArgs) -> Result<Value> {
-    if let Some(category) = args.category.as_deref()
-        && !ROUTES.iter().any(|route| route.category == category)
-    {
-        bail!("Unknown Open Cloud category '{category}'");
+pub(super) fn list(mut args: RoutesArgs) -> Result<Value> {
+    if let Some(category) = &mut args.category {
+        let job = (JOBS.iter()).find(|(words, _)| words.contains(&category.as_str()));
+        if let Some((_, meant)) = job {
+            *category = meant[0].to_string();
+        }
+        if !ROUTES.iter().any(|route| route.category == *category) {
+            bail!("Unknown Open Cloud category '{category}'; `rbx oc routes` lists them");
+        }
     }
     let mut result = Map::new();
     if args.category.is_none() && crate::app::output::compact_text_output() {
@@ -3239,9 +3243,11 @@ pub(super) fn list(args: RoutesArgs) -> Result<Value> {
 }
 
 fn available_error(category: &str, action: &str) -> String {
+    let mut seen = std::collections::HashSet::new();
+    let actions = category_actions(category).filter(|action| seen.insert(*action));
     format!(
         "Unknown {category} action '{action}'. Available: {}; `rbx oc {category} --help` shows each with its values, method and path",
-        category_actions(category).collect::<Vec<_>>().join(", ")
+        actions.collect::<Vec<_>>().join(", ")
     )
 }
 
@@ -3669,6 +3675,19 @@ mod tests {
         }
         let error = resolve_action("group", None).unwrap_err().to_string();
         assert!(error.contains("needs an ACTION: get, "), "{error}");
+        let error = available_error("product", "sell");
+        assert!(
+            error.contains("Available: list, get, create, update;"),
+            "{error}"
+        );
+        for (typed, category) in [("bans", "restriction"), ("badge", "badge")] {
+            let category_of = Some(typed.to_string());
+            let listed = list(RoutesArgs {
+                category: category_of,
+            })
+            .unwrap();
+            assert!(listed[category].is_array(), "{listed}");
+        }
     }
 
     #[test]

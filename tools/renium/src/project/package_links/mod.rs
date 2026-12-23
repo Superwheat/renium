@@ -25,6 +25,7 @@ use crate::project::experience::rbx_for;
 use crate::rbx::decode::rbx_reflection_class_is_a;
 use crate::rbx::encode::settings_root_indices;
 use crate::rbx::model::canonicalize_settings_reference_documents;
+use crate::roblox::services::container_class;
 use crate::settings::EXTERNAL_SOURCE_MARKER;
 use crate::settings::bytecode::{
     SETTINGS_BINARY_VERSION, SETTINGS_REFERENCE_SELECTOR_KEYS, SettingsBytecode,
@@ -1530,9 +1531,10 @@ fn ensure_editor_container_path(
             current = child;
             continue;
         }
+        let class = container_class(&document.instances[current].class_name, component);
         let added = instance_api::add_instance(
             document,
-            AddInstanceSpec::new(None, component.clone(), "Folder".to_string(), Some(current)),
+            AddInstanceSpec::new(None, component.clone(), class.to_string(), Some(current)),
         )?;
         current = added.index;
     }
@@ -3073,6 +3075,11 @@ pub(crate) struct LinkCFrame {
 }
 
 impl LinkCFrame {
+    pub(crate) const IDENTITY: Self = Self {
+        position: [0.0; 3],
+        rotation: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+    };
+
     pub(crate) fn from_json(value: &Value) -> Option<Self> {
         let components = value
             .as_array()
@@ -3133,7 +3140,10 @@ impl LinkCFrame {
 
     pub(crate) fn to_json(self, quantize: bool) -> Value {
         let normalize = |value: f64| {
-            let value = value as f32 as f64;
+            let value = match value.abs() < 1e-9 {
+                true => 0.0,
+                false => f64::from(value as f32),
+            };
             if quantize {
                 (value * 10_000.0).round() / 10_000.0
             } else {
@@ -3303,12 +3313,14 @@ fn placement_anchors(
     Ok(anchors)
 }
 
+/// Moves the parts and the pivots at `indexes`, and returns those moved.
 pub(crate) fn transform_linked_model(
     document: &mut SettingsBytecode,
     indexes: &[usize],
     transform: LinkCFrame,
     quantize: bool,
-) -> Result<()> {
+) -> Result<Vec<usize>> {
+    let mut moved = Vec::new();
     for index in indexes {
         let Some(instance) = document.instances.get_mut(*index) else {
             continue;
@@ -3316,19 +3328,21 @@ pub(crate) fn transform_linked_model(
         let Some(property) = linked_model_property(&instance.class_name)? else {
             continue;
         };
-        let Some(current) = instance
-            .properties
-            .get(property)
-            .and_then(LinkCFrame::from_json)
-        else {
+        // A part without a stored CFrame stands at the origin.
+        let current = match instance.properties.get(property) {
+            Some(stored) => LinkCFrame::from_json(stored),
+            None => (property == "CFrame").then_some(LinkCFrame::IDENTITY),
+        };
+        let Some(current) = current else {
             continue;
         };
         instance.properties.insert(
             property.to_string(),
             transform.then(current).to_json(quantize),
         );
+        moved.push(*index);
     }
-    Ok(())
+    Ok(moved)
 }
 
 fn package_target_matches(

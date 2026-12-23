@@ -181,14 +181,32 @@ for _, failure in { "failHistory", "failJournal", "failInvalidate", "failExpecta
 	assert(#h.expectations == 1)
 end
 
--- Prune and timer share the same >= deadline and attempt budget.
-do
-	local h = harness(); h.begin("prune")
-	h.r.state.rollbackSession = function() error("failed", 0) end
-	h.now = 119; assert(not pcall(h.begin, "next") and not h.r.sessions.prune.rollbackFailed)
-	h.now = 120; assert(not pcall(h.begin, "next") and h.r.sessions.prune.idleRollbackFailures == 1)
-	h.now = 240; h.begin("next")
-	assert(h.api.getTransactionState({transactionId = "prune"}).state == "abandoned")
+-- The next request settles a transaction that is due to expire or whose
+-- rollback failed: it is tried once more, then kept for recovery.
+for _, request in { "beginTransaction", "beginBinaryExport" } do
+	for _, recovers in { false, true } do
+		local h = harness(); h.begin("prune")
+		local attempts = 0
+		h.r.state.rollbackSession = function()
+			attempts += 1
+			if recovers and attempts == 2 then return {} end
+			error("failed", 0)
+		end
+		local function nextRequest()
+			return pcall(h.api.withRequestLease, "other", false, h.api[request],
+				{ transactionId = "next", services = { "Workspace" }, exportId = "" })
+		end
+		h.now = 119; assert(not nextRequest() and not h.r.sessions.prune.rollbackFailed)
+		if recovers then
+			assert(not pcall(h.api.withRequestLease, "owner", false, h.api.rollbackTransaction, { transactionId = "prune" }))
+		else
+			h.now = 120
+		end
+		local ok, detail = nextRequest()
+		assert(ok or tostring(detail):find("Invalid native export id", 1, true), detail)
+		assert(attempts == 2 and h.api.getTransactionState({ transactionId = "prune" }).state
+			== (if recovers then "rolledBack" else "abandoned"))
+	end
 end
 
 -- Healthy refusal does not diagnose rollback failure. Post-fence failure stays

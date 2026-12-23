@@ -16,12 +16,12 @@ use serde_json::{Value, json};
 #[cfg(windows)]
 use super::{
     MAX_KEY_HOLD_MS, call_execute_luau, ensure_luau_ok_in_context, ensure_plugin_api_ok,
-    input_delta, input_target, merge_virtual_input_results, os_input_preferred,
-    resolve_player_window,
+    input_delta, os_input_preferred, resolve_player_window,
 };
 use super::{
-    VirtualInputFailure, add_screen, client_viewport_size, note_system_ui, read_screen,
-    send_virtual_input, virtual_wait_actions, wait_for_player_bridge,
+    VirtualInputFailure, add_screen, client_viewport_size, input_target,
+    merge_virtual_input_results, note_system_ui, read_screen, returned_value, send_virtual_input,
+    virtual_wait_actions, wait_for_player_bridge,
 };
 use crate::cli::ScreenReadArgs;
 use crate::studio::bridge::BridgeServer;
@@ -36,7 +36,7 @@ use crate::studio::native::serializer::{
     send_native_input, set_gamepad_connected, set_gamepad_slot,
 };
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct InputRequest {
     player: Option<String>,
@@ -48,6 +48,8 @@ pub(super) struct InputRequest {
     no_settle: bool,
     #[serde(default)]
     read: Vec<String>,
+    /// The Luau run that a list which ends in a hold makes before it lets go.
+    result: Option<Value>,
     #[serde(rename = "bridgePorts")]
     _bridge_ports: Option<String>,
     #[serde(rename = "bridgeWaitSeconds")]
@@ -435,48 +437,6 @@ fn action_range(first: usize, last: usize) -> String {
     }
 }
 
-fn mouse_key_hint(action: &InputAction, message: &str) -> &'static str {
-    if !matches!(
-        action.action,
-        InputActionKind::MouseDown | InputActionKind::MouseUp
-    ) || !message.contains("matched nothing under")
-    {
-        return "";
-    }
-    let Some(path) = action.path.as_deref() else {
-        return "";
-    };
-    if path.contains('.') {
-        return "";
-    }
-    let lower = path.to_ascii_lowercase();
-    let looks_like_key = (lower.len() == 1 && lower.bytes().all(|b| b.is_ascii_alphanumeric()))
-        || matches!(
-            lower.as_str(),
-            "space"
-                | "shift"
-                | "lshift"
-                | "rshift"
-                | "ctrl"
-                | "control"
-                | "alt"
-                | "tab"
-                | "enter"
-                | "return"
-                | "esc"
-                | "escape"
-                | "up"
-                | "down"
-                | "left"
-                | "right"
-        );
-    if looks_like_key {
-        " (for keyboard keys use key-down / kd, key-up / ku, or hold — `down`/`up` are mouse buttons)"
-    } else {
-        ""
-    }
-}
-
 /// A refused click's message for a request of several actions: which action
 /// stopped the list, which ones ran before it and which did not run.
 fn stopped_chain_message(message: &str, step: usize, actions: &[InputAction]) -> String {
@@ -490,30 +450,21 @@ fn stopped_chain_message(message: &str, step: usize, actions: &[InputAction]) ->
             action_range(step + 1, total)
         ),
     };
-    let action = &actions[step - 1];
-    let hint = mouse_key_hint(action, message);
     format!(
-        "Action {step} of {total} ({}) failed; {progress}: {message}{hint}",
-        action_label(action)
+        "Action {step} of {total} ({}) failed; {progress}: {message}",
+        action_label(&actions[step - 1])
     )
 }
 
 /// Names the action a client refused in a list of several; any other error,
 /// and the refusal of a single action, passes through unchanged.
 fn stopped_chain_error(error: anyhow::Error, actions: &[InputAction]) -> anyhow::Error {
-    if let Some(failure) = error.downcast_ref::<VirtualInputFailure>() {
-        if actions.len() == 1 {
-            let hint = mouse_key_hint(&actions[0], &failure.message);
-            if !hint.is_empty() {
-                return anyhow!("{}{hint}", failure.message);
-            }
-        }
-        if let Some(step) = failure.step
-            && actions.len() > 1
-            && (1..=actions.len()).contains(&step)
-        {
-            return anyhow!(stopped_chain_message(&failure.message, step, actions));
-        }
+    if let Some(failure) = error.downcast_ref::<VirtualInputFailure>()
+        && let Some(step) = failure.step
+        && actions.len() > 1
+        && (1..=actions.len()).contains(&step)
+    {
+        return anyhow!(stopped_chain_message(&failure.message, step, actions));
     }
     error
 }
@@ -1329,6 +1280,7 @@ fn flush_non_gamepad_actions(
         time_action: measure && ctx.request.time_action,
         no_settle: true,
         read: Vec::new(),
+        result: None,
         _bridge_ports: None,
         _bridge_wait_seconds: None,
     };
@@ -1657,12 +1609,91 @@ fn gamepad_input_result(request: &InputRequest, _bridge: &BridgeServer) -> Resul
         }
     }
     bail!(
-        "Virtual gamepad input ({}) is only supported on Windows",
+        "Renium plays a gamepad ({}) in Studio on Windows only; here press the key or click the button that does the same",
         first.unwrap_or("gamepad")
     )
 }
 
-pub(crate) fn input_result(parameters: &Value, bridge: &BridgeServer) -> Result<Value> {
+pub(super) fn names_key(name: &str) -> bool {
+    input_inject::resolve_key(name).is_ok() || input_inject::resolve_gamepad_button(name).is_some()
+}
+
+/// `down W` and `up W` mean the key where the client shows nothing of that name.
+fn take_keys(actions: &mut [InputAction], bridge: &BridgeServer, player: Option<&str>) {
+    for action in actions {
+        let kind = match action.action {
+            InputActionKind::MouseDown => InputActionKind::KeyDown,
+            InputActionKind::MouseUp => InputActionKind::KeyUp,
+            _ => continue,
+        };
+        let named = action.path.as_deref().filter(|name| names_key(name));
+        let Some(name) = named.filter(|_| action.button.is_none()) else {
+            continue;
+        };
+        let found = input_target(bridge, player, json!({ "path": name }));
+        if found.is_err_and(|error| error.to_string().contains(" matched nothing under ")) {
+            action.key = action.path.take();
+            action.action = kind;
+        }
+    }
+}
+
+/// Where a list begins to let go of the keys it held, when it ends that way as
+/// `hold W 900` does.
+fn closing_release(actions: &[InputAction]) -> Option<usize> {
+    let is_release = |action: &InputAction| matches!(action.action, InputActionKind::KeyUp);
+    let at = actions.iter().rposition(|action| !is_release(action))? + 1;
+    let (before, releases) = actions.split_at(at);
+    let pressed = |release: &InputAction| {
+        before.iter().any(|action| {
+            matches!(action.action, InputActionKind::KeyDown) && action.key == release.key
+        })
+    };
+    let waited = matches!(before[at - 1].action, InputActionKind::Wait);
+    (waited && !releases.is_empty() && releases.iter().all(pressed)).then_some(at)
+}
+
+/// Sends a list whose last actions, from `at` on, let go of keys, and makes the
+/// readings asked for while these are still down.
+fn read_while_held(
+    request: &mut InputRequest,
+    at: usize,
+    bridge: &BridgeServer,
+    run: &dyn Fn(&Value) -> Result<Value>,
+) -> Result<Value> {
+    let mut release = request.clone();
+    release.actions = request.actions.split_off(at);
+    release.profile_seconds = None;
+    release.time_action = false;
+    let read = std::mem::take(&mut request.read);
+    let sent = sent_input_result(request, bridge)?;
+    let screen = (!read.is_empty()).then(|| {
+        let request = json!({ "settle": false, "read": read });
+        read_screen(bridge, release.player.as_deref(), request)
+    });
+    let observed = request.result.as_ref().map(run);
+    let mut result = merge_virtual_input_results(sent, sent_input_result(&release, bridge)?);
+    if let Some(screen) = screen {
+        let no_settle = true;
+        add_screen(&mut result, screen, &ScreenReadArgs { read, no_settle });
+    }
+    if let Some(observed) = observed {
+        let observed = observed
+            .context("Input completed. Retry just the observation with lc on the same player")?;
+        result["result"] = returned_value(&observed);
+    }
+    let keys = release.actions.iter().rev();
+    let keys = keys.filter_map(|action| action.key.as_deref());
+    result["readWhile"] = json!(format!("{} held", keys.collect::<Vec<_>>().join("+")));
+    Ok(result)
+}
+
+/// `run` evaluates the request's `result` on its client.
+pub(crate) fn input_result(
+    parameters: &Value,
+    bridge: &BridgeServer,
+    run: &dyn Fn(&Value) -> Result<Value>,
+) -> Result<Value> {
     let mut request: InputRequest = serde_json::from_value(parameters.clone())?;
     if request.actions.is_empty() || request.actions.len() > 256 {
         bail!("input requires 1 through 256 actions");
@@ -1685,6 +1716,7 @@ pub(crate) fn input_result(parameters: &Value, bridge: &BridgeServer) -> Result<
             action.put_on_screen(width);
         }
     }
+    take_keys(&mut request.actions, bridge, request.player.as_deref());
     let settles = !request.no_settle && !request.time_action && request.profile_seconds.is_none();
     let acts = settles
         && request.actions.iter().any(|action| {
@@ -1703,7 +1735,14 @@ pub(crate) fn input_result(parameters: &Value, bridge: &BridgeServer) -> Result<
             .collect::<Vec<_>>();
         watched = read_screen(bridge, player, json!({ "watch": paths })).is_ok();
     }
-    let mut result = sent_input_result(&request, bridge)?;
+    let actions = request.actions.clone();
+    let asks = request.result.is_some() || !request.read.is_empty();
+    let sent = match closing_release(&actions).filter(|_| asks) {
+        Some(at) => read_while_held(&mut request, at, bridge, run),
+        None => sent_input_result(&request, bridge),
+    };
+    let mut result = sent.map_err(|error| stopped_chain_error(error, &actions))?;
+    let player = request.player.as_deref();
     if watched || !request.read.is_empty() {
         let screen = read_screen(
             bridge,
@@ -1735,8 +1774,8 @@ pub(crate) fn input_result(parameters: &Value, bridge: &BridgeServer) -> Result<
 /// that changed something was read by the game in another way, so nothing is
 /// missing there.
 fn drop_answered_notes(result: &mut Value) {
-    let hits = result["hits"].as_array_mut().into_iter().flatten();
-    for hit in hits.filter_map(Value::as_object_mut) {
+    let hits = result.get_mut("hits").and_then(Value::as_array_mut);
+    for hit in hits.into_iter().flatten().filter_map(Value::as_object_mut) {
         if hit
             .get("note")
             .is_some_and(|note| note == "no ClickDetector" || note == "no button there")
@@ -1748,8 +1787,7 @@ fn drop_answered_notes(result: &mut Value) {
 
 fn sent_input_result(request: &InputRequest, bridge: &BridgeServer) -> Result<Value> {
     if request.actions.iter().any(is_gamepad_action) {
-        return gamepad_input_result(request, bridge)
-            .map_err(|error| stopped_chain_error(error, &request.actions));
+        return gamepad_input_result(request, bridge);
     }
     #[cfg(windows)]
     {
@@ -1767,11 +1805,10 @@ fn sent_input_result(request: &InputRequest, bridge: &BridgeServer) -> Result<Va
         if outcome.is_err() && sent {
             release_all_held_on_failure(bridge, request.player.as_deref(), use_os);
         }
-        outcome.map_err(|error| stopped_chain_error(error, &request.actions))
+        outcome
     }
     #[cfg(not(windows))]
     virtual_input_result(request, bridge)
-        .map_err(|error| stopped_chain_error(error, &request.actions))
 }
 
 /// Verified clicks and waits run in the client and need no Studio window.
@@ -2227,6 +2264,36 @@ mod tests {
         assert_eq!(combined_input_method(true, false), "gamepad+virtual");
         assert_eq!(combined_input_method(false, true), "gamepad+os");
         assert_eq!(combined_input_method(true, true), "gamepad+mixed");
+    }
+
+    #[test]
+    fn a_list_that_ends_in_a_hold_is_read_before_the_keys_go_up() {
+        let (down, up) = ("key-down", "key-up");
+        for (list, at) in [
+            (&[(down, "W"), ("wait", ""), (up, "W")][..], Some(2)),
+            (
+                &[
+                    (down, "LeftShift"),
+                    (down, "W"),
+                    ("wait", ""),
+                    (up, "W"),
+                    (up, "LeftShift"),
+                ],
+                Some(3),
+            ),
+            (&[(down, "W"), ("wait", ""), (up, "W"), ("wait", "")], None),
+            (&[(down, "W"), ("wait", "")], None),
+            (&[("wait", ""), (up, "W")], None),
+            (&[(down, "W"), ("click", ""), (up, "W")], None),
+            (&[(up, "W")], None),
+        ] {
+            let actions = list
+                .iter()
+                .map(|(action, key)| json!({ "action": action, "key": key }))
+                .collect::<Value>();
+            let actions: Vec<InputAction> = serde_json::from_value(actions).unwrap();
+            assert_eq!(closing_release(&actions), at, "{list:?}");
+        }
     }
 
     #[test]

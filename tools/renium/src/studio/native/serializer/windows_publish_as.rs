@@ -2,7 +2,8 @@
 use super::*;
 use crate::studio::native::serializer::functions as native_functions;
 
-pub(super) const PUBLISH_AS_RTTI: &str = ".?AV?$BoundFuncDesc@VStudioPublishService@RBX@@$$A6AX_J00_NVVariant@Reflection@2@11@Z$0A@$06@Reflection@RBX@@";
+pub(super) const PUBLISH_AS_RTTI: &str =
+    ".?AV?$BoundFuncDesc@VStudioPublishService@RBX@@$$A6AX_J00_NVVariant@Reflection@2@11@Z$0A@";
 pub(super) const IDENTITY_TIMEOUT_MS: u32 = properties::task_timeout_limit_ms(0);
 const PUBLISH_TIMEOUT_MS: u32 = 15_000;
 
@@ -50,13 +51,13 @@ fn verify_publish_as_binding(
     let signature = properties::complete_reflection_type(memory, studio, descriptor)
         .context("StudioPublishService.PublishAs has no complete reflection type")?;
     anyhow::ensure!(
-        matches_bound_func_rtti(&signature, PUBLISH_AS_RTTI),
+        signature.starts_with(PUBLISH_AS_RTTI),
         "StudioPublishService.PublishAs signature mismatch on this Studio version ({signature})"
     );
     let table = memory.read_u64(descriptor)? as usize;
     let (field, function) = properties::function_binding(memory, studio, layout, descriptor, table)
         .context("StudioPublishService.PublishAs dispatch binding could not be verified")?;
-    let fields = properties::object_pointer_fields(memory, studio, layout, descriptor)
+    let fields = properties::object_pointer_fields(memory, studio, descriptor)
         .context("StudioPublishService.PublishAs descriptor fields could not be verified")?;
     let (defaults, void_type) = publish_as_defaults(memory, descriptor, &fields)?;
 
@@ -74,7 +75,7 @@ fn verify_publish_as_binding(
 pub(super) fn publish_as_defaults(
     memory: &ProcessMemory,
     descriptor: usize,
-    fields: &HashSet<(usize, usize)>,
+    fields: &BTreeSet<(usize, usize)>,
 ) -> Result<(usize, u64)> {
     // The descriptor's verified methods reference the three optional arguments.
     // Locate their pointers independently of where the member function moved.
@@ -127,7 +128,8 @@ fn default_variant(memory: &ProcessMemory, slots: &[u8]) -> Result<u64> {
     let void_type = read_u64(&variant_header, 0)?;
     let variant_ops = read_u64(&variant_header, 8)?;
     anyhow::ensure!(
-        likely_pointer(void_type as usize) && memory.read_u64(void_type as usize).is_ok(),
+        memory.file.is_some()
+            || likely_pointer(void_type as usize) && memory.read_u64(void_type as usize).is_ok(),
         "StudioPublishService.PublishAs default Variant type pointer is unreadable"
     );
     anyhow::ensure!(
@@ -182,7 +184,7 @@ fn identity_request(
     let mut parameters = vec![0u8; properties::SIZE];
     for (offset, value) in [
         (0, task_context),
-        (8, studio.base + layout.submit_task),
+        (8, studio.base + layout.tasks.submit),
         (16, service.instance),
         (24, service.owner),
         (32, model.owner),
@@ -223,6 +225,14 @@ pub(super) fn probe(
     task_context: usize,
 ) -> Result<serde_json::Value> {
     let binding = verify_publish_as_binding(memory, studio, layout, model)?;
+    if memory.file.is_some() {
+        let service = binding.service.instance;
+        let (_, identity) = properties::identity_binding(memory, studio, layout, model, service)?;
+        return Ok(serde_json::json!({
+            "functionRva": binding.function - studio.base, "memberSlot": binding.field,
+            "defaultsOffset": binding.defaults, "identityGetter": identity,
+        }));
+    }
     let request = identity_request(memory, studio, layout, model, binding.service, task_context)?;
     let identity_timeout = read_u32(&request, 80)?;
     for (stage, operation, timeout) in [
@@ -267,10 +277,7 @@ pub(crate) fn prepare_publish_as(
     let memory = ProcessMemory::open(pid)?;
     memory.authorize(NativeOperation::PublishAs, studio_title)?;
     let loaded = modules(pid)?;
-    let studio = loaded
-        .iter()
-        .find(|module| module.name.eq_ignore_ascii_case("RobloxStudioBeta.exe"))
-        .context("Roblox Studio module was not found")?;
+    let studio = studio_module(&loaded)?;
     let layout = package_layout(&studio.path)?;
     verify_loaded_image(&memory, studio, layout.image_stamp)?;
     let model = active_data_model(pid, &memory, studio, layout.data, studio_title)?;

@@ -23,7 +23,7 @@ use crate::project::experience::{
 use crate::system::files::{
     absolutize_for_daemon as absolute_path, atomic_write_file, canonical_path,
     ends_with_ignore_ascii_case, exact_path_key as path_slash, is_windows_reserved_name,
-    path_extension_is, service_settings_path, write_utf8_file,
+    path_extension_is, path_word, service_settings_path, write_utf8_file,
 };
 
 mod adapter_format;
@@ -59,7 +59,7 @@ use syncback::{
 pub use syncback::{
     syncback_project_adapters, syncback_project_adapters_from_root, syncback_project_projection,
 };
-pub(crate) use validation::validate_project;
+pub(crate) use validation::{validate_project, validate_project_header, validate_project_targets};
 
 pub const PROJECT_FILE_NAME: &str = "renium.project.jsonc";
 pub const PROJECT_JSON_FILE_NAME: &str = "renium.project.json";
@@ -2643,11 +2643,8 @@ pub(crate) fn rojo_project_text(source: &Path) -> Result<String> {
 }
 
 pub(crate) fn engine_container_class(target: &str) -> Option<&'static str> {
-    match target {
-        "StarterPlayer.StarterPlayerScripts" => Some("StarterPlayerScripts"),
-        "StarterPlayer.StarterCharacterScripts" => Some("StarterCharacterScripts"),
-        _ => None,
-    }
+    let (parent, name) = target.split_once('.')?;
+    Some(crate::roblox::services::container_class(parent, name)).filter(|class| *class != "Folder")
 }
 
 pub fn load_project(explicit: Option<&Path>, start: Option<&Path>) -> Result<LoadedProject> {
@@ -2841,8 +2838,9 @@ pub(crate) fn project_or_current_folder(project: Option<&Path>) -> Result<PathBu
 pub(crate) fn no_project(start: Option<&Path>) -> anyhow::Error {
     if let Some(root) = crate::app::context::named_root() {
         return anyhow::anyhow!(
-            "No Renium project in {0}; create one with `rbx init {0}`",
-            root.display()
+            "No Renium project in {}; create one with `rbx init {}`",
+            root.display(),
+            path_word(&root)
         );
     }
     anyhow::anyhow!(
@@ -2924,7 +2922,8 @@ pub(crate) fn renium_project_file(directory: &Path) -> Result<Option<PathBuf>> {
 /// The Rojo project of a folder: its default.project.json, as in Rojo, or the
 /// only one there is.
 pub(crate) fn rojo_project_in(directory: &Path) -> Result<Option<PathBuf>> {
-    let mut projects = rojo_project_files(directory)?;
+    let directory = absolute_path(directory);
+    let mut projects = rojo_project_files(&directory)?;
     if let Some(default) = (projects.iter()).position(|path| path.ends_with("default.project.json"))
     {
         return Ok(Some(projects.swap_remove(default)));
@@ -2938,9 +2937,9 @@ pub(crate) fn rojo_project_in(directory: &Path) -> Result<Option<PathBuf>> {
         let here = env::current_dir().unwrap_or_default();
         let first = projects[0].strip_prefix(here).unwrap_or(&projects[0]);
         bail!(
-            "{} holds several Rojo projects: {names}. Convert the one to use, as in `rbx ir \"{}\" --apply`",
+            "{} holds several Rojo projects: {names}. Convert the one to use, as in `rbx ir {} --apply`",
             directory.display(),
-            first.display()
+            path_word(first)
         );
     }
     Ok(projects.pop())
@@ -4078,6 +4077,12 @@ fn validate_direct_owner_source(source: &Path, field: &str) -> Result<()> {
         || ends_with_ignore_ascii_case(name, ".project.jsonc")
     {
         return Ok(());
+    }
+    if !source.exists() {
+        bail!(
+            "{field}: {} does not exist; create it or correct the path",
+            path_word(source)
+        );
     }
     bail!("{field} is not a supported direct owner; use an adapter for this file type")
 }

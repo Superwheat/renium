@@ -9981,6 +9981,7 @@ fn studio_recomputed_value_is_absent_elsewhere(class_name: &str, name: &str) -> 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SavedFieldDifference {
     pub(crate) path_segments: Vec<String>,
+    pub(crate) path_ordinals: Vec<usize>,
     pub(crate) class_name: String,
     pub(crate) property: String,
     pub(crate) value: Value,
@@ -10062,6 +10063,7 @@ pub(crate) fn saved_field_differences(
                 .clone();
             differences.push(SavedFieldDifference {
                 path_segments: segments,
+                path_ordinals: Vec::new(),
                 class_name: class_name.clone(),
                 property: name.clone(),
                 value: value.clone(),

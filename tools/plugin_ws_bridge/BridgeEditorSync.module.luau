@@ -2,6 +2,7 @@ local BridgeEditorSync = {}
 
 local BridgeCandidateMatch = require(script.Parent.BridgeCandidateMatch)
 local BridgeConnection = require(script.Parent.BridgeConnection)
+local BridgeFollowers = require(script.Parent.BridgeFollowers)
 local BridgeIdentity = require(script.Parent.BridgeIdentity)
 local BridgeParallel = require(script.Parent.BridgeParallel)
 
@@ -463,10 +464,6 @@ local function finishHistoryRecording(recording: any?, operation: any?)
 	end
 	local finishOperation = operation or Enum.FinishRecordingOperation.Commit
 	ChangeHistoryService:FinishRecording(recording, finishOperation)
-end
-
-local function captureExplorerSelection(): { Instance }
-	return Selection:Get()
 end
 
 local function restoreExplorerSelection(selected: { Instance }, replacements: { [Instance]: Instance }?)
@@ -1673,6 +1670,17 @@ local function propertyValuesEqual(instance: Instance, name: string, current: an
 	then
 		return true
 	end
+	-- Box and Default are one value on a solid operation: its CSG data decides,
+	-- and it reports Box until its mesh is loaded.
+	if
+		name == "CollisionFidelity"
+		and instance:IsA("TriangleMeshPart")
+		and not instance:IsA("MeshPart")
+		and (current == Enum.CollisionFidelity.Box or current == Enum.CollisionFidelity.Default)
+		and (expected == Enum.CollisionFidelity.Box or expected == Enum.CollisionFidelity.Default)
+	then
+		return true
+	end
 	if type(current) == "string" and type(expected) == "string" then
 		local descriptor = RbxDomModule.findCanonicalPropertyDescriptor(instance.ClassName, name)
 		if descriptor ~= nil and (descriptor.dataType == "Content" or descriptor.dataType == "ContentId") then
@@ -2076,15 +2084,6 @@ local function writePropertyForSync(
 	value: any,
 	ctx: { [string]: any }?
 ): (boolean, any)
-	-- A solid operation reports Box while its mesh is a placeholder and Default
-	-- once cooked, and honours neither write; the CSG data decides.
-	local function solidFidelityAlias(current: any): boolean
-		return propertyName == "CollisionFidelity"
-			and instance:IsA("TriangleMeshPart")
-			and not instance:IsA("MeshPart")
-			and (current == Enum.CollisionFidelity.Box or current == Enum.CollisionFidelity.Default)
-			and (value == Enum.CollisionFidelity.Box or value == Enum.CollisionFidelity.Default)
-	end
 	if ctx and ctx.assertSessionOwnership then
 		ctx.assertSessionOwnership()
 	end
@@ -2108,11 +2107,23 @@ local function writePropertyForSync(
 	if propertyName == "CFrame" then
 		okBefore, before = readProperty(instance, propertyName)
 	end
+	local isScale = propertyName == "Scale" and instance:IsA("Model")
+	local followers = if ctx == nil then nil else ctx.followers or isScale and BridgeFollowers.new() or nil
+	local alone = followers ~= nil
+		and BridgeFollowers.beforeWrite(followers, instance, propertyName, value, readProperty, ctx.getPropertySchema)
 	local token = if ctx ~= nil then ctx.expectPropertyEvent(instance, propertyName, value) else nil
-	local ok, result = writeProperty(instance, propertyName, value)
+	local ok, result
+	if alone then
+		ok, result = pcall(BridgeFollowers.place, instance, value)
+	else
+		ok, result = writeProperty(instance, propertyName, value)
+	end
 	if not ok then
 		cancelExpectedEvent(ctx, token)
 		return false, result
+	end
+	if isScale and followers ~= nil then
+		BridgeFollowers.expectScaled(followers, instance, readProperty, ctx.expectPropertyEvent)
 	end
 	markLiveMutation(ctx, instance)
 	local okRead, current = readProperty(instance, propertyName)
@@ -2124,8 +2135,7 @@ local function writePropertyForSync(
 		local deadline = os.clock() + 10
 		while
 			okRead
-			and not valuesEqual(current, value)
-			and not solidFidelityAlias(current)
+			and not propertyValuesEqual(instance, propertyName, current, value)
 			and os.clock() < deadline
 		do
 			if ctx ~= nil then
@@ -2140,9 +2150,6 @@ local function writePropertyForSync(
 		return true, result
 	end
 	if not okRead or not propertyValuesEqual(instance, propertyName, current, value) then
-		if okRead and solidFidelityAlias(current) then
-			return true, result
-		end
 		cancelExpectedEvent(ctx, token)
 		if okBefore and okRead and propertyValuesEqual(instance, propertyName, current, before) then
 			local joint = jointHoldingPart(instance)
@@ -2310,7 +2317,8 @@ local function replaceInstanceClass(
 	className: string,
 	stats: { [string]: any },
 	selectionReplacements: { [Instance]: Instance }?,
-	ctx: { [string]: any }
+	ctx: { [string]: any },
+	model: string?
 ): Instance
 	if instance.ClassName == className then
 		stats.noops += 1
@@ -2327,7 +2335,9 @@ local function replaceInstanceClass(
 		function(target)
 			removeInstanceForUndo(target, ctx)
 		end,
-		nil,
+		function(name)
+			return BridgeInstanceSwap.create(name, model)
+		end,
 		function(target, parent)
 			setParentForSync(target, parent, ctx)
 		end
@@ -2381,7 +2391,9 @@ local ReferenceOverlay = BridgeReferenceOverlay.create({
 	BridgeReferenceRetarget = BridgeReferenceRetarget,
 	CollectionService = CollectionService,
 	RbxDomModule = RbxDomModule,
-	captureExplorerSelection = captureExplorerSelection,
+	captureExplorerSelection = function()
+		return Selection:Get()
+	end,
 	containsPackageLink = containsPackageLink,
 	pathCacheKey = pathCacheKey,
 	readProperty = readProperty,
@@ -2641,6 +2653,7 @@ local function sortedInstanceEntries(
 						exactPathIdentity = change.mode == "deleteInstances",
 						anchorOnly = raw.anchorOnly == true,
 						recreate = raw.recreate == true,
+						model = raw.model,
 						matchProperties = if type(raw.matchProperties) == "table" then raw.matchProperties else {},
 						matchAttributes = if type(raw.matchAttributes) == "table" then raw.matchAttributes else {},
 					}
@@ -2680,7 +2693,7 @@ local function syncDesiredEntry(
 		if parent == nil then
 			error("Cannot create instance; parent path was not found: " .. entry.key)
 		end
-		local okCreate, created = pcall(Instance.new, entry.className)
+		local okCreate, created = pcall(BridgeInstanceSwap.create, entry.className, entry.model)
 		if not okCreate or created == nil then
 			error(`Cannot create {entry.className} at {pathKey(entry.pathSegments)}: {created}`)
 		end
@@ -2708,7 +2721,7 @@ local function syncDesiredEntry(
 		syncEntryPlacement(entry, instance, stats, resolvedEntries, ctx)
 		if instance.ClassName ~= entry.className then
 			local oldInstance = instance
-			instance = replaceInstanceClass(instance, entry.className, stats, ctx.selectionReplacements, ctx)
+			instance = replaceInstanceClass(instance, entry.className, stats, ctx.selectionReplacements, ctx, entry.model)
 			if ctx.editorTransaction then
 				ctx.editorTransaction.createdInstances[instance] = true
 			end
@@ -3221,6 +3234,9 @@ local function writeDecodedProperty(instance, propertyName, decoded, ctx, stats,
 	local okWrite, err = writePropertyForSync(instance, propertyName, decoded, ctx)
 	if not okWrite then
 		return false, err
+	end
+	if propertyName == "CollisionGroup" then
+		BridgeCollisionGroups.noteWrite(stats, decoded)
 	end
 	stats.propertyUpdated += 1
 	return true, nil
@@ -4649,6 +4665,7 @@ function TransactionState.captureSnapshot(serviceNames: { string }, params: { [s
 		instanceCount = instanceCount,
 		currentCamera = Workspace.CurrentCamera,
 		currentCameraParent = if Workspace.CurrentCamera then Workspace.CurrentCamera.Parent else nil,
+		followers = BridgeFollowers.new(),
 		scriptDocuments = ScriptDocumentState.capture(
 			params.scriptDocumentServices or serviceNames,
 			if hasStructuralChanges or params.captureAllScriptDocuments == true then nil else sourceKeys
@@ -4656,6 +4673,67 @@ function TransactionState.captureSnapshot(serviceNames: { string }, params: { [s
 		referenceOverlay = ReferenceOverlay.capture(groups),
 		fingerprintsByService = fingerprintsByService,
 	}
+end
+
+function TransactionState.followerCount(session: any): number?
+	local followers = if session ~= nil then session.snapshot.followers else nil
+	return if followers ~= nil and #followers.instances > 0 then #followers.instances else nil
+end
+
+function TransactionState.followerRows(session: { [string]: any }, first: number, ctx: { [string]: any }): ({ any }, number?)
+	local changed, nextFollower =
+		BridgeFollowers.changed(session.snapshot.followers, first, 2000, readProperty, propertyValuesEqual)
+	local paths = BridgeIdentity.newPathSnapshot()
+	local rows = {}
+	for _, entry in ipairs(changed) do
+		local pathSegments, pathOrdinals = BridgeIdentity.getRefPathParts(entry.instance, paths)
+		if pathSegments == nil then
+			continue
+		end
+		local before, after = {}, {}
+		for name, value in pairs(entry.after) do
+			before[name], after[name] = ctx.serializeValue(entry.before[name]), ctx.serializeValue(value)
+		end
+		rows[#rows + 1] = {
+			className = entry.instance.ClassName, pathSegments = pathSegments, pathOrdinals = pathOrdinals,
+			before = before, after = after,
+		}
+	end
+	return rows, nextFollower
+end
+
+-- Runs after the written values are back, so that what followed them followed
+-- them back; only what still differs is written. Joints come last: Studio fits
+-- them to their parts.
+function TransactionState.restoreFollowers(followers: any, replacements: { [Instance]: Instance }, ctx)
+	if followers == nil then
+		return
+	end
+	local function restore(places: boolean)
+		for _, original in ipairs(followers.instances) do
+			local instance: any = replacements[original] or original
+			for name, value in pairs(followers.before[original]) do
+				if (name == "CFrame" and instance:IsA("BasePart")) ~= places or not instance:IsDescendantOf(game) then
+					continue
+				end
+				local okRead, current = readProperty(instance, name)
+				if okRead and not propertyValuesEqual(instance, name, current, value) then
+					local ok, err
+					if places then
+						ctx.expectPropertyEvent(instance, name, value)
+						ok, err = pcall(BridgeFollowers.place, instance, value)
+					else
+						ok, err = writePropertyForSync(instance, name, value, ctx)
+					end
+					if not ok then
+						error(`Could not restore {instance:GetFullName()}.{name}: {err}`)
+					end
+				end
+			end
+		end
+	end
+	restore(true)
+	restore(false)
 end
 
 function TransactionState.restoreMetadata(
@@ -4901,6 +4979,7 @@ function TransactionState.restoreMetadata(
 			error(bulkRestoreErr, 0)
 		end
 	end
+	TransactionState.restoreFollowers(snapshot.followers, replacements, ctx)
 	for _, entry in ipairs(snapshot.sources or {}) do
 		local instance = replacements[entry.instance] or entry.instance
 		local okRead, currentSource = readScriptSource(instance)
@@ -5138,6 +5217,25 @@ function TransactionState.drainJournal(session: { [string]: any }, ctx: { [strin
 	return records
 end
 
+-- The first of `records` that is an edit. A solid operation also reports a
+-- change of its CollisionFidelity once its mesh is loaded, which is none.
+function TransactionState.firstEdit(records: { any }): any
+	for _, record in ipairs(records) do
+		local instance = record.instance
+		local first = next(record.properties)
+		local loaded = instance:IsA("PartOperation")
+			and first == "CollisionFidelity"
+			and next(record.properties, first) == nil
+			and propertyValuesEqual(instance, "CollisionFidelity", instance.CollisionFidelity, Enum.CollisionFidelity.Default)
+			and next(record.attributes) == nil
+			and not (record.attributesSnapshot or record.tagsChanged or record.structural)
+		if not loaded then
+			return record
+		end
+	end
+	return nil
+end
+
 function TransactionState.finishJournal(session: { [string]: any }, ctx: { [string]: any }): { any }
 	if session.journalActive then
 		local records = ctx.finishStudioChangeJournal(session.transactionId)
@@ -5204,7 +5302,6 @@ function TransactionState.prepareJournalRollback(session: { [string]: any }, rec
 		end
 	end
 	local engineCreatedById = session.nativeEngineCreatedById
-	local nativeCreatedById = session.nativeCreatedById
 	local candidates = {}
 	for _, record in ipairs(records) do
 		local instance = record.currentInstance
@@ -5213,25 +5310,19 @@ function TransactionState.prepareJournalRollback(session: { [string]: any }, rec
 		end
 		if
 			instance ~= nil
-			and (engineCreatedById ~= nil or (nativeCreatedById ~= nil and not record.structural))
+			and engineCreatedById ~= nil
 			and record.parent ~= nil
 			and not baseline[record.parent]
 			and TransactionState.isCreatedByTransaction(record.parent, session)
 		then
 			local okId, dbgId = pcall(instance.GetDebugId, instance, 32)
-			if
-				okId
-				and type(dbgId) == "string"
-				and (
-					(engineCreatedById ~= nil and engineCreatedById[dbgId] == true)
-					or (nativeCreatedById ~= nil and not record.structural and nativeCreatedById[dbgId] ~= nil)
-				)
-			then
+			if okId and type(dbgId) == "string" and engineCreatedById[dbgId] == true then
 				record.engineCreatedUnderTransaction = true
 			end
 		end
 		if
 			instance ~= nil
+			and record.structural
 			and instance.Parent ~= nil
 			and not baseline[instance]
 			and not record.engineCreatedUnderTransaction
@@ -5262,12 +5353,12 @@ function TransactionState.prepareJournalRollback(session: { [string]: any }, rec
 	end
 end
 
-function TransactionState.isJournalParentLive(parent: Instance?, serviceName: string): boolean
-	if parent == nil then
+function TransactionState.isJournalInstanceLive(instance: Instance?, serviceName: string): boolean
+	if instance == nil then
 		return false
 	end
-	return parent == game:GetService(serviceName)
-		or (parent.Parent ~= nil and parent:IsDescendantOf(game))
+	return instance == game:GetService(serviceName)
+		or (instance.Parent ~= nil and instance:IsDescendantOf(game))
 end
 
 function TransactionState.resolveJournalParent(record: { [string]: any }, replacements: { [Instance]: Instance }): Instance?
@@ -5276,7 +5367,7 @@ function TransactionState.resolveJournalParent(record: { [string]: any }, replac
 		return nil
 	end
 	local parent = resolveReplacement(record.parent, replacements)
-	if TransactionState.isJournalParentLive(parent, record.service) then
+	if TransactionState.isJournalInstanceLive(parent, record.service) then
 		return parent
 	end
 	local pathSegments = record.parentPathSegments
@@ -5308,13 +5399,18 @@ function TransactionState.replayJournalPlacement(
 	if instance == nil then
 		return false
 	end
+	if not record.structural then
+		-- Only its values changed. One the push had brought in left with the
+		-- rollback and took them along.
+		return TransactionState.isJournalInstanceLive(instance, record.service)
+	end
 	if
 		record.parent ~= nil
 		and record.engineCreatedUnderTransaction == true
 		and record.instanceExistedBeforeTransaction ~= true
 	then
 		local resolvedParent = resolveReplacement(record.parent, replacements)
-		if not TransactionState.isJournalParentLive(resolvedParent, record.service) then
+		if not TransactionState.isJournalInstanceLive(resolvedParent, record.service) then
 			if instance.Parent ~= nil then
 				setParentForSync(instance, nil, ctx)
 			end
@@ -5327,7 +5423,7 @@ function TransactionState.replayJournalPlacement(
 		-- Detached roots may be the only surviving copy of an outside edit.
 		error(parent, 0)
 	end
-	if (record.structural or (instance.Parent == nil and parent ~= nil)) and instance.Parent ~= parent then
+	if instance.Parent ~= parent then
 		setParentForSync(instance, parent, ctx)
 	end
 	return true
@@ -5491,13 +5587,14 @@ function TransactionState.replayJournal(
 	replacements: { [Instance]: Instance },
 	ctx: { [string]: any }
 ): { [string]: boolean }
-	local changedServices = {}
+	local changedServices, placed = {}, {}
 	for _, record in ipairs(records) do
 		if TransactionState.replayJournalPlacement(record, replacements, ctx) then
 			TransactionState.markJournalServices(record, changedServices)
+			placed[#placed + 1] = record
 		end
 	end
-	for _, record in ipairs(records) do
+	for _, record in ipairs(placed) do
 		TransactionState.replayJournalValues(record, replacements, ctx)
 	end
 	return changedServices
@@ -7194,6 +7291,11 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				geometry = buffer.tostring(EncodingService:Base64Encode(TransactionState.captureMeshGeometry(instance :: MeshPart)))
 				assertTransactionLease(session)
 			end
+			local followers, nextFollower = nil, nil
+			if params.followers ~= nil then
+				assertTransactionLease(session)
+				followers, nextFollower = TransactionState.followerRows(session, params.followers, ctx)
+			end
 			local terrainPayload = nil
 			if params.captureTerrainPayload == true then
 				assertTransactionLease(session)
@@ -7226,6 +7328,8 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				pluginSessionId = ctx.runtimeId,
 				meshGeometry = geometry,
 				terrainPayload = terrainPayload,
+				followers = followers,
+				nextFollower = nextFollower,
 				nativeRootWrite = params.nativeRootWrite,
 				needsMeshCook = needsMeshCook,
 				historyRecording = session.historyRecording,
@@ -7421,7 +7525,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 	end
 
 	local function rollbackReconcileSnapshot(snapshot: { [string]: any }, serviceName: string)
-		local selected = captureExplorerSelection()
+		local selected = Selection:Get()
 		local okRestore, replacements = pcall(TransactionState.restoreSnapshot, snapshot, ctx, nil)
 		if not okRestore then
 			error("Could not roll back the editor reconcile: " .. tostring(replacements))
@@ -7761,7 +7865,9 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		return targets
 	end
 
-	local function mutationPackages(rawTargets: any, maxTargets: number): { any }
+	-- The packages the targets stand in, and the numbers of the targets that do
+	-- not stand in Studio.
+	local function mutationPackages(rawTargets: any, maxTargets: number): ({ any }, { number })
 		local targetsAreArray, targetCount = denseArrayLength(rawTargets)
 		if
 			not targetsAreArray
@@ -7769,7 +7875,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		then
 			error("Invalid editor mutation package request")
 		end
-		local packages = {}
+		local packages, missing = {}, {}
 		local packageKeys = {}
 		local childIndex = BridgeIdentity.newChildIndex()
 		for index, descriptor in ipairs(rawTargets) do
@@ -7794,6 +7900,9 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			end
 			if exact and instance ~= nil and instance:IsA("PackageLink") then
 				error("PackageLink instances are read-only")
+			end
+			if not exact or instance == nil or instance.ClassName ~= (descriptor.className or instance.ClassName) then
+				missing[#missing + 1] = index
 			end
 			if exact and descriptor.includeSelf ~= true and instance ~= nil then
 				instance = instance.Parent
@@ -7829,11 +7938,12 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		for _, package in ipairs(packages) do
 			package._key = nil
 		end
-		return packages
+		return packages, missing
 	end
 
 	function api.getMutationPackages(params: { [string]: any }): { [string]: any }
-		return { packages = mutationPackages(params.targets, 256) }
+		local packages, missing = mutationPackages(params.targets, 256)
+		return { packages = packages, missing = missing }
 	end
 
 	local function validatedTransactionServices(params: { [string]: any }): (string, { string }, { [string]: boolean })
@@ -8114,12 +8224,25 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		return filtered
 	end
 
-	function api.beginTransaction(params: { [string]: any }): { [string]: any }
-		local profileStarted = os.clock()
+	-- A failed rollback is tried once more when the next request needs Studio.
+	-- What it still cannot restore is kept for recovery, and the request goes on.
+	local function settleTransactions()
 		for _, session in pairs(editorTransactions) do
 			retireInvalidatedTransaction(session)
 		end
 		pruneExpiredSessions(editorTransactions)
+		for transactionId, session in pairs(editorTransactions) do
+			if session.rollbackFailed ~= nil then
+				session.idleRollbackFailures = 1
+				session.updatedAt = -math.huge
+				expireSession(editorTransactions, transactionId, session)
+			end
+		end
+	end
+
+	function api.beginTransaction(params: { [string]: any }): { [string]: any }
+		local profileStarted = os.clock()
+		settleTransactions()
 		local operationCancellation = captureOperationCancellation()
 		assertSessionOwnership(operationCancellation)
 		local transactionId, serviceNames, includedServices = validatedTransactionServices(params)
@@ -8135,7 +8258,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				error(`{NATIVE_UNKNOWN_REASON} (transaction {active.transactionId})`)
 			end
 			if active.rollbackFailed ~= nil then
-				error("An earlier editor transaction has a failed rollback retained for recovery; cleanup retries at two-minute idle intervals")
+				error(`An earlier editor transaction could not be rolled back: {active.rollbackFailed}`)
 			end
 			error("Another editor transaction is already active; wait for its current operation to finish")
 		end
@@ -8326,11 +8449,16 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		end
 		assertCommitActive()
 		local function assertStudioUnchanged()
+			local records
 			for serviceName, generation in pairs(session.studioGenerations or {}) do
 				local currentGeneration = ctx.studioChangeGeneration(serviceName)
 				if currentGeneration ~= generation then
-					local records = TransactionState.drainJournal(session, ctx)
-					local record = records[1]
+					records = records or TransactionState.drainJournal(session, ctx)
+					local record = TransactionState.firstEdit(records)
+					if record == nil and #records > 0 then
+						session.studioGenerations[serviceName] = currentGeneration
+						continue
+					end
 					local detail = "no tracked event"
 					if record ~= nil then
 						local kinds = {}
@@ -8654,28 +8782,21 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 
 	function api.beginBinaryExport(params: { [string]: any }): { [string]: any }
 		local profileStarted = os.clock()
-		if type(editorTransactions) == "table" then
-			for _, activeSession in pairs(editorTransactions) do
-				retireInvalidatedTransaction(activeSession)
-			end
-			pruneExpiredSessions(editorTransactions)
-		end
+		settleTransactions()
 		pruneExpiredSessions(binaryExports)
 		local operationCancellation = captureOperationCancellation()
 		assertSessionOwnership(operationCancellation)
-		if type(editorTransactions) == "table" then
-			local exportLeaseId = currentRequestLeaseId()
-			for _, active in pairs(editorTransactions) do
-				if active.pendingNativeRootWrite and active.invalidatedGeneration
-					or active.nativeServiceImport and active.nativeServiceImport.invocationAuthorized and not active.nativeServiceImport.readerFinished then
-					error(`{NATIVE_UNKNOWN_REASON} (transaction {active.transactionId})`)
-				end
-				if active.rollbackFailed ~= nil then
-					error("An earlier editor transaction has a failed rollback retained for recovery; cleanup retries at two-minute idle intervals")
-				end
-				if active.mutated == true or active.leaseId ~= exportLeaseId then
-					error("Another editor transaction is already active; wait for its current operation to finish")
-				end
+		local exportLeaseId = currentRequestLeaseId()
+		for _, active in pairs(editorTransactions) do
+			if active.pendingNativeRootWrite and active.invalidatedGeneration
+				or active.nativeServiceImport and active.nativeServiceImport.invocationAuthorized and not active.nativeServiceImport.readerFinished then
+				error(`{NATIVE_UNKNOWN_REASON} (transaction {active.transactionId})`)
+			end
+			if active.rollbackFailed ~= nil then
+				error(`An earlier editor transaction could not be rolled back: {active.rollbackFailed}`)
+			end
+			if active.mutated == true or active.leaseId ~= exportLeaseId then
+				error("Another editor transaction is already active; wait for its current operation to finish")
 			end
 		end
 		local exportId = tostring(params.exportId or "")
@@ -10282,7 +10403,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		local engineRemovedById = stringIdSet(params.nativeEngineRemoved)
 		local engineCreatedById = stringIdSet(params.nativeEngineCreated)
 		transaction.nativeEngineCreatedById = engineCreatedById
-		transaction.nativeCreatedById = native.createdById
 		local additions = ctx.finishNativeImportObservations(
 			transaction.transactionId,
 			native.createdById,
@@ -10915,11 +11035,12 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		local previousCapturedIdentityLookups = ctx.capturedIdentityLookups
 		local previousSelectionReplacements = ctx.selectionReplacements
 		local previousUnreadablePropertyNames = ctx.unreadablePropertyNames
+		local previousFollowers = ctx.followers
 		local previousResolveStagedPath = ctx.resolveStagedPath
 		local previousEditorTransaction = ctx.editorTransaction
 		local previousAssertEditorMutationActive = ctx.assertEditorMutationActive
 		local previousYieldForBudget = ctx.yieldForBudget
-		local explorerSelection = captureExplorerSelection()
+		local explorerSelection = Selection:Get()
 		local selectionReplacements = {}
 		ctx.resolveCache = {}
 		ctx.settingsIdLookupByService = {}
@@ -10952,6 +11073,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		end
 		local activeSnapshot = if outerTransaction ~= nil then outerTransaction.snapshot else transactionSnapshot
 		ctx.unreadablePropertyNames = if activeSnapshot ~= nil then activeSnapshot.unreadablePropertyNames else nil
+		ctx.followers = if activeSnapshot ~= nil then activeSnapshot.followers else nil
 		local historyRecording = if outerTransaction ~= nil
 			then outerTransaction.historyRecording
 			else beginHistoryRecording("Sync from filesystem", nativeHistorySuppress)
@@ -11126,6 +11248,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		ctx.capturedIdentityLookups = previousCapturedIdentityLookups
 		ctx.selectionReplacements = previousSelectionReplacements
 		ctx.unreadablePropertyNames = previousUnreadablePropertyNames
+		ctx.followers = previousFollowers
 		ctx.resolveStagedPath = previousResolveStagedPath
 		ctx.editorTransaction = previousEditorTransaction
 		ctx.assertEditorMutationActive = previousAssertEditorMutationActive
@@ -11147,6 +11270,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		if not aborted and outerTransaction ~= nil and outerTransaction.mutated then
 			outerTransaction.state = "prepared"
 		end
+		stats.followers = TransactionState.followerCount(outerTransaction)
 		ctx.updateStatus()
 		return stats
 	end
@@ -11851,6 +11975,24 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					)
 				end
 				local isCFrame = isProperty and encoding == "cframe"
+				local followers = if isProperty and BridgeFollowers.mayLead(propName) then session.snapshot.followers else nil
+				local function assign(instance: any, desired: any)
+					expectedFor[instance] = desired
+					local alone = followers ~= nil
+						and BridgeFollowers.beforeWrite(followers, instance, propName, desired, readProperty, ctx.getPropertySchema)
+					activeBulkWrite[1] = instance
+					activeBulkWrite[2] = propName
+					activeBulkWrite[3] = desired
+					if alone then
+						BridgeFollowers.place(instance, desired)
+					else
+						instance[propName] = desired
+					end
+					activeBulkWrite[1] = nil
+					if propName == "CollisionGroup" then
+						BridgeCollisionGroups.noteWrite(stats, desired)
+					end
+				end
 				local mayBeByteColor = isProperty and encoding == "color3" and propName == "Color"
 				local yields = last > first
 				local rollbackInstances = col.rollbackInstances
@@ -11911,12 +12053,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					updated += 1
 					local after
 					if isProperty then
-						expectedFor[instance] = desired
-						activeBulkWrite[1] = instance
-						activeBulkWrite[2] = propName
-						activeBulkWrite[3] = desired
-						instance[propName] = desired
-						activeBulkWrite[1] = nil
+						assign(instance, desired)
 						if isCFrame then
 							continue
 						end
@@ -11974,12 +12111,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 						if cframesClose(instance[propName], desired) then
 							verified += 1
 						else
-							expectedFor[instance] = desired
-							activeBulkWrite[1] = instance
-							activeBulkWrite[2] = propName
-							activeBulkWrite[3] = desired
-							instance[propName] = desired
-							activeBulkWrite[1] = nil
+							assign(instance, desired)
 							retried[#retried + 1] = idx
 						end
 					end
@@ -12279,6 +12411,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		if session.mutated then
 			session.state = "prepared"
 		end
+		stats.followers = TransactionState.followerCount(session)
 		ctx.updateStatus()
 		return stats
 	end

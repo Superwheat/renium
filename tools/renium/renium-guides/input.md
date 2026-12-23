@@ -13,7 +13,7 @@ rbx inp -p 1 hold W 700            # holds up to 60 s
 rbx inp -p 1 drag "Settings.Volume.Knob" 315,430
 rbx go "Workspace.Shop.Door" -p 1
 rbx go Obby.Stage1 Obby.Stage2 Obby.Finish -p 1   # a course, in order
-rbx go --pos "745,40,510" -p 1
+rbx go 745,40,510 -p 1             # a position; --pos=-745,40,510 when it starts with a minus
 rbx wait "workspace:GetAttribute('Ready') ~= nil" -c -t 20
 ```
 
@@ -47,6 +47,7 @@ The result's `coreGui` lists `pressed`, `hidden`, `focusReleased` and `pressErro
 A press that buys waits up to 15 s for the purchase to answer; `coreGui.buttonsNow` lists the buttons the prompt shows after any press (a purchase's success sheet closes with `press OK`). Outside Studio `press` only declines, closes or takes a lone OK. A mouse press where a prompt button stands fails and names the `press` that takes it, if one does.
 
 For several ordered actions, use `rbx inp -p 1 click Shop.Open click Shop.Buy --read Shop.Title.Text --shot`. `--read PATH...` reads what the paths below name, `--result LUAU` evaluates an expression on the same client and returns it as `result`; `--shot` screenshots that client (`shot`; `--shot FILE.png` also keeps the image there). They are options, not actions: they run once, after the last action.
+When that is a hold (`hold W 1500`, or `kd W wait 1500 ku W`), `--read` and `--result` read just before the key goes up, and `readWhile` says so (`W held`): a speed is the speed of the walk. For the value after the release add `wait 100` behind it. `--shot` comes after the release; for a picture of a held key leave it down with `kd` and let it go in the next call.
 
 Write no `wait` before a click, a reading or a picture. After the last action the call waits until the visible UI keeps its place, size, text and transparency and its images are loaded, up to 1.5 s; what moved by itself before the action (a shine, a timer) does not count. `stillMoving` names what never came to rest. `--no-settle` reads at once, and `--frames-ms` records the motion.
 
@@ -78,7 +79,8 @@ A `click` on a GUI path is verified wherever it stands in the list: when its tur
 The pointer moves onto the element before any press, so hover events fire, and `right`, `down` and `drag` refuse a hidden or covered element too. In a list that holds other actions too, a button that fires no event on the press (it opens a prompt or replaces itself) is counted in `unconfirmedClicks` and the list goes on; a list of clicks and waits alone fails on it.
 The first action that fails stops the list and nothing after it runs, `--result` and `--shot` included: `Action 3 of 5 (click Main.Shop.Redeem) failed; actions 1-2 ran, actions 4-5 did not: ...`. `textObserved: false` means text typed after a box click did not arrive in it. `down`, `up`, `su`, `sd`, `move` and `drag` on a path read its point at their turn.
 `drag FROM TO [MS]` presses at FROM, moves every frame for MS (default 300, up to 10 s) and releases at TO. `down` holds the button until `up`, across calls too (`heldButtons`); `up` alone lets go where the pointer is; each `move` is its own event. A failed action releases held keys, mouse buttons and gamepad input.
-Actions: `kd KEY`, `ku KEY`, `key KEY`, `hold KEY MS` or `key KEY 2s` (up to 60 s), `text STRING`, `click`/`right`/`down`/`up`/`su`/`sd`/`move`/`drag` with a GUI path, a `Workspace.` part path or `X,Y` (`up` also without), `wait MS` (`300ms`, `0.3s`; up to 60 s), `dismiss [X,Y]`, `press LABEL|X,Y`.
+Actions: `kd KEY`, `ku KEY`, `key KEY`, `hold KEY MS` or `key KEY 2s` (up to 60 s), `text STRING`, `click`/`right`/`down`/`up`/`right-down`/`right-up`/`su`/`sd` (wheel up, down)/`move`/`drag`/`right-drag` with a GUI path, a `Workspace.` part path or `X,Y` (`up` also without), `wait MS` (`300ms`, `0.3s`; up to 60 s), `dismiss [X,Y]`, `press LABEL|X,Y`.
+`down W` and `up W` hold and let go of the key when nothing on the screen is called W.
 A key held with `kd` stays held across later `inp` calls until `ku`; the result lists `heldKeys` and `keysObserved` (whether the client saw each key change).
 
 A gamepad works on a Windows Play client (`-p N`). Its buttons go through the key actions `key`/`kd`/`ku`/`hold` under their KeyCode names: `ButtonA`, `ButtonB`, `ButtonX`, `ButtonY`, `ButtonL1`, `ButtonR1`, `ButtonL2`, `ButtonR2`, `ButtonL3`, `ButtonR3`, `ButtonStart`, `ButtonSelect`, `DPadUp`, `DPadDown`, `DPadLeft`, `DPadRight`.

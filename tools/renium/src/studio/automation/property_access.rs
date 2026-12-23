@@ -20,6 +20,15 @@ pub(crate) struct PropertyAccessArgs {
     bridge: BridgeConnectionArgs,
 }
 
+impl PropertyAccessArgs {
+    pub(crate) fn reads_only(&self) -> bool {
+        matches!(
+            self.action,
+            Action::Read { .. } | Action::Mode { mode: None, .. }
+        )
+    }
+}
+
 #[derive(Subcommand, serde::Serialize, serde::Deserialize)]
 #[serde(
     tag = "action",
@@ -840,7 +849,8 @@ fn prepare_packages(
         &targets,
         Some(&scope.runtime),
         Some(timeout),
-    )?;
+    )?
+    .packages;
     for root in roots {
         let remaining = timeout
             .checked_sub(started.elapsed())
