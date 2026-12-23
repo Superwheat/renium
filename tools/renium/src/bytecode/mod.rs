@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io;
@@ -24,6 +25,7 @@ pub(crate) mod target;
 pub(crate) mod tree_text;
 pub(crate) mod value_text;
 
+use crate::app::mcp::checks::quoted;
 use crate::app::output::{OutputMode, ReportedFailure, print_json_output};
 use crate::automation::reconcile::history::{KeptFiles, keep_files, record_published_files};
 use crate::automation::tools::{has_script_extension, script_named};
@@ -38,7 +40,7 @@ use crate::bytecode::explorer::{
     text_form_prints_fields,
 };
 use crate::bytecode::query::parse_property_scope;
-use crate::bytecode::search::{Field, FieldScope, Search, StoreInstance, Test};
+use crate::bytecode::search::{Field, FieldScope, Search, Searched, StoreInstance, Test};
 use crate::bytecode::target::{
     Route, Shared, Start, Target, check_service, last_on_the_way, leading_service, path_text,
     place_store_target, place_store_words, place_words, split_number,
@@ -539,12 +541,7 @@ impl HighLevelBytecodeContext {
     }
 
     fn instance(&self, index: usize) -> StoreInstance<'_> {
-        StoreInstance {
-            document: &self.document,
-            index,
-            paths: &self.paths,
-            folded_names: None,
-        }
+        StoreInstance::new(&self.document, index, &self.paths, None)
     }
 
     fn fill(&mut self, indices: &[usize]) -> Result<()> {
@@ -558,8 +555,31 @@ impl HighLevelBytecodeContext {
 
     fn show_places(&mut self, indices: &[usize]) -> Result<()> {
         let children = self.paths.children(&self.document);
-        let (document, rows) = (&mut self.document, self.rows.as_mut());
+        let (document, rows) = (&mut self.document, self.rows.as_ref());
         edit::show_container_places(document, rows, children, indices)
+    }
+
+    /// Whether the instance at `index` has the property or attribute `name`,
+    /// or the one that `name` is a part of.
+    fn has_value(&mut self, index: usize, name: &str) -> Result<bool> {
+        self.fill(&[index])?;
+        let instance = &self.document.instances[index];
+        let base = name.split('.').next().unwrap_or(name);
+        let attribute = base.strip_prefix('@').unwrap_or(base);
+        Ok(is_property(instance, base) || search::entry(&instance.attributes, attribute).is_some())
+    }
+
+    /// The last instance on the way down `path`, which leads to none, and the
+    /// rest of the path where it names a property or an attribute of that
+    /// instance. With `is_name` the rest came as a word of its own, which
+    /// below a service is a property whether or not the class has it.
+    fn value_at(&mut self, path: &str, is_name: bool) -> Result<Option<(usize, String)>> {
+        let (owner, rest) = last_on_the_way(&self.document, path, false)?;
+        let names = rest.names();
+        let below_service = self.document.instances[owner].parent_index.is_some();
+        let is_value = is_name && below_service && names.len() == 1
+            || !names.is_empty() && self.has_value(owner, &names[0])?;
+        Ok(is_value.then(|| (owner, names.join("."))))
     }
 
     /// Gives the instances at `indices` the values that `fields` show, and
@@ -600,13 +620,16 @@ fn high_level_context(
     project_root: &Path,
     src_root: &Path,
     service: &str,
+    pulls: bool,
 ) -> Result<HighLevelBytecodeContext> {
     validate_filesystem_instance_name(service, "service")?;
     let (project_root, src_root) = configured_project_layout(project_root, src_root)?;
     let src_root = absolutize_under(&project_root, &src_root);
     let canonical_service_dir = src_root.join(service);
     let settings_file = service_settings_path(&canonical_service_dir);
-    pull_missing_service_store(&settings_file);
+    if pulls {
+        pull_missing_service_store(&settings_file);
+    }
     let loaded = config::try_load_project(None, Some(&project_root))?
         .filter(|loaded| absolutize_under(&loaded.root, &loaded.project.source_root) == src_root);
     let projection = loaded.as_ref().map(config::stage_project).transpose()?;
@@ -709,10 +732,19 @@ type Sought = (String, Result<Place>);
 pub(crate) struct UnknownName {
     typed: String,
     nearest: Vec<String>,
+    /// The path of the property or attribute that it names instead.
+    value: Option<String>,
 }
 
 impl std::fmt::Display for UnknownName {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(value) = &self.value {
+            let (typed, value) = (&self.typed, quoted(value));
+            return write!(
+                formatter,
+                "{typed} is no instance but a property: `rbx bg {value}` reads it"
+            );
+        }
         write!(
             formatter,
             "No service or instance is named {}; ",
@@ -726,6 +758,20 @@ impl std::fmt::Display for UnknownName {
 }
 
 impl std::error::Error for UnknownName {}
+
+impl UnknownName {
+    fn value_in(error: &anyhow::Error) -> Option<String> {
+        error.downcast_ref::<Self>()?.value.clone()
+    }
+}
+
+/// Whether an instance has the property `name`, stored or not.
+pub(crate) fn is_property(instance: &SettingsBytecodeInstance, name: &str) -> bool {
+    search::ClassProperty::of(&instance.class_name, name)
+        .name
+        .is_some()
+        || assign::places(instance, name, PropertyScope::Property)
+}
 
 /// The saved stores a command looks in for what its words name, each opened
 /// once.
@@ -819,13 +865,15 @@ impl<'a> Stores<'a> {
         Ok(places)
     }
 
-    fn load(&self, service: &str) -> Result<HighLevelBytecodeContext> {
-        high_level_context(&self.project.project_root, &self.project.src_root, service)
+    /// Reads a store; with `pulls`, one the project has not comes from Studio.
+    fn load(&self, service: &str, pulls: bool) -> Result<HighLevelBytecodeContext> {
+        let project = self.project;
+        high_level_context(&project.project_root, &project.src_root, service, pulls)
     }
 
     fn open(&mut self, service: &str) -> Result<&mut HighLevelBytecodeContext> {
         if !self.opened.contains_key(service) {
-            let ctx = self.load(service)?;
+            let ctx = self.load(service, true)?;
             self.opened.insert(service.to_string(), ctx);
         }
         let opened = self.opened.get_mut(service);
@@ -833,9 +881,9 @@ impl<'a> Stores<'a> {
     }
 
     /// The store of a service that no other word needs.
-    fn take(&mut self, service: &str) -> Result<HighLevelBytecodeContext> {
+    fn take(&mut self, service: &str, pulls: bool) -> Result<HighLevelBytecodeContext> {
         let opened = self.opened.remove(service);
-        opened.map_or_else(|| self.load(service), Ok)
+        opened.map_or_else(|| self.load(service, pulls), Ok)
     }
 
     /// The path of the instance that a word names by its place in the files: a
@@ -909,6 +957,50 @@ impl<'a> Stores<'a> {
         }
     }
 
+    /// What `in` shows of each word: the instance it leads to, whole or with
+    /// the properties and attributes asked for by name, at the end of its path
+    /// or as words behind it. `service` is the one that was given.
+    fn with_values(
+        &mut self,
+        service: Option<&str>,
+        sought: Vec<Sought>,
+    ) -> Result<Vec<(Sought, Vec<String>)>> {
+        let (root, src) = (&self.project.project_root, &self.project.src_root);
+        let known = |name: &str| project_knows_service(root, src, name);
+        let mut shown = Vec::<(Sought, Vec<String>)>::new();
+        for (typed, place) in sought {
+            let value = place.as_ref().err().and_then(UnknownName::value_in);
+            let typed = value.unwrap_or(typed);
+            if place.is_err()
+                && let Some(((_, Ok((service, rows))), names)) = shown.last_mut()
+                && self.open(service)?.has_value(rows[0], &typed)?
+            {
+                names.push(typed);
+                continue;
+            }
+            let service = leading_service(&typed, known).or(service);
+            let value = match (&place, service) {
+                (Err(_), Some(service)) => {
+                    let ctx = self.open(service);
+                    let value = ctx.and_then(|ctx| ctx.value_at(&typed, false));
+                    let value = value.ok().flatten();
+                    value.map(|(row, name)| ((service.to_string(), vec![row]), name))
+                }
+                _ => None,
+            };
+            match (value, shown.last_mut()) {
+                (Some((place, name)), Some(((_, Ok(last)), names)))
+                    if *last == place && !names.is_empty() =>
+                {
+                    names.push(name);
+                }
+                (Some((place, name)), _) => shown.push(((typed, Ok(place)), vec![name])),
+                (None, _) => shown.push(((typed, place), Vec::new())),
+            }
+        }
+        Ok(shown)
+    }
+
     /// Where `target` leads in a service, or in another one that it names.
     fn within(&mut self, service: &str, target: &Target<'_>) -> Result<Place> {
         let found = read_matches(self.open(service)?, target);
@@ -932,16 +1024,23 @@ impl<'a> Stores<'a> {
         for word in words {
             let services = target::nearest_service(word).into_iter();
             let nearest = services.map(|(nearness, service)| (nearness, service.to_string()));
-            sought.push((word, Vec::new(), nearest.collect::<Vec<_>>()));
+            sought.push((word, Vec::new(), nearest.collect::<Vec<_>>(), None));
         }
         for service in saved_services(self.project)? {
             let mut leads = self.opened.contains_key(&service);
-            let ctx = self.take(&service)?;
-            for (word, found, nearest) in &mut sought {
+            let mut ctx = self.take(&service, false)?;
+            for (word, found, nearest, value) in &mut sought {
                 let route = Route::of(word);
                 let (other_case, rows) = target::anywhere(&ctx.document, &route, &[], shared);
                 if rows.is_empty() && found.is_empty() {
                     nearest.extend(target::nearest(&ctx.document, word));
+                    if let Ok(Some((owner, name))) = ctx.value_at(word, false)
+                        && ctx.document.instances[owner].parent_index.is_some()
+                    {
+                        let path = format!("{}.{name}", ctx.path(owner));
+                        let found = (target::depth(&ctx.document, owner), path);
+                        *value = value.take().into_iter().chain([found]).min();
+                    }
                 }
                 leads |= !rows.is_empty();
                 found.extend(rows.into_iter().map(|row| {
@@ -953,13 +1052,15 @@ impl<'a> Stores<'a> {
                 self.opened.insert(service, ctx);
             }
         }
-        let places = sought.into_iter().map(|(word, mut found, mut nearest)| {
+        let sought = sought.into_iter();
+        let places = sought.map(|(word, mut found, mut nearest, value)| {
             found.sort_unstable();
             let Some((other_case, least, service, row)) = found.first().cloned() else {
                 nearest.sort_unstable();
                 bail!(UnknownName {
                     typed: word.clone(),
                     nearest: nearest.into_iter().map(|(_, path)| path).take(5).collect(),
+                    value: value.map(|(_, path)| path),
                 });
             };
             found.retain(|(case, ..)| *case == other_case);
@@ -997,7 +1098,10 @@ impl<'a> Stores<'a> {
                 0 => String::new(),
                 others => format!("; `rbx f {word}` finds {others} more"),
             };
-            eprintln!("{word} is {}{others}", self.opened[&service].path(row));
+            let path = self.opened[&service].path(row);
+            if path != word {
+                eprintln!("{word} is {path}{others}");
+            }
         }
         Ok((service, rows))
     }
@@ -1041,6 +1145,10 @@ pub(crate) fn place_names(
             }
             // A real service that the project has no store of may get one.
             Err(error) => {
+                if let Some(path) = UnknownName::value_in(&error) {
+                    *word = path;
+                    continue;
+                }
                 target::spell_service(word);
                 if leading_service(word, |name| check_service(name).is_ok()).is_none() {
                     return Err(error);
@@ -1306,7 +1414,7 @@ pub(crate) fn saved_children_line_in(root: &Path, src: &Path, error: &str) -> Op
     {
         return None;
     }
-    let ctx = high_level_context(root, src, service).ok()?;
+    let ctx = high_level_context(root, src, service, false).ok()?;
     let found = Target::path(path).matches(&ctx.document, Shared::Nearest);
     let [index] = found.ok()?[..] else {
         return None;
@@ -1387,6 +1495,8 @@ struct Find {
     response: Option<Map<String, Value>>,
     /// The paths nearest to a scope that leads nowhere.
     nearest: Vec<(target::Nearness, String)>,
+    /// Where the word that is a path led.
+    roots: Vec<String>,
 }
 
 /// The services `rbx f` was given, the subtree to search and the words left to
@@ -1448,7 +1558,7 @@ fn find_places(
         services.push(service);
         scope = below;
     }
-    if args.matching.is_some() && scope.is_none() && !words.is_empty() {
+    if args.search.matching.is_some() && scope.is_none() && !words.is_empty() {
         scope = Some(std::mem::take(&mut words).join(" "));
     }
     let text = (!words.is_empty()).then(|| words.join(" and "));
@@ -1459,39 +1569,9 @@ fn find_places(
     Ok((services, scope, text))
 }
 
-/// What the options of `rbx f` ask of an instance.
-fn find_conditions(args: &FindArgs) -> Result<Vec<Test>> {
-    let given = |value: &Option<String>| value.clone().filter(|value| !value.is_empty());
-    let mut tests = Vec::new();
-    if let Some(query) = &args.matching {
-        tests.push(where_test(query)?);
-    }
-    tests.extend(given(&args.name).map(|name| Test::named(&name)));
-    tests.extend(given(&args.class_name).map(|class| Test::kind(&class)));
-    tests.extend(given(&args.tag).map(|tag| Test::tagged(&tag)));
-    for property in &args.properties {
-        tests.push(Test::compared(property, FieldScope::Property)?);
-    }
-    for attribute in &args.attributes {
-        tests.push(Test::compared(attribute, FieldScope::Attribute)?);
-    }
-    let containing = args.contains.as_deref().map(Test::containing);
-    tests.extend(containing.transpose()?);
-    Ok(tests)
-}
-
 pub(super) fn find_command(mut args: FindArgs) -> Result<()> {
-    let filtered = [
-        &args.matching,
-        &args.name,
-        &args.class_name,
-        &args.tag,
-        &args.contains,
-        &args.count_by,
-    ]
-    .into_iter()
-    .any(Option::is_some)
-        || !(args.properties.is_empty() && args.attributes.is_empty());
+    let filters = Test::asked(&args.search)?;
+    let filtered = !filters.is_empty() || args.search.count_by.is_some();
     let project = args.project.clone();
     let mut stores = Stores::new(&project);
     let (services, scope, text) = find_places(&mut args, &mut stores, filtered)?;
@@ -1502,20 +1582,21 @@ pub(super) fn find_command(mut args: FindArgs) -> Result<()> {
             "Say what to find: rbx f {service} NAME or rbx f {service} -c CLASS; rbx tr {service} shows its tree"
         );
     }
-    let count_by = (args.count_by.as_deref())
+    let count_by = (args.search.count_by.as_deref())
         .map(|field| Field::new(field, FieldScope::Any))
         .transpose()?;
     let query = text.as_deref().map(Test::query).transpose()?.flatten();
-    let is_place = (query.as_ref()).is_some_and(|query| query.is_place(args.name.is_some()));
-    let is_word = is_place || matches!(query, Some(Test::Word(_)));
+    let named = !args.search.name.is_empty();
+    let is_place = (query.as_ref()).is_some_and(|query| query.is_place(named));
+    let is_word = query.as_ref().is_some_and(Test::is_words);
     let beside = text.filter(|_| filtered && is_word && scope.is_none());
     let word = match &beside {
         Some(word) if is_place || !several => {
-            Some((word.clone(), Search::new(find_conditions(&args)?)))
+            Some((word.clone(), Search::new(Test::asked(&args.search)?)))
         }
         _ => None,
     };
-    let mut tests = find_conditions(&args)?;
+    let mut tests = filters;
     tests.extend(query);
     let mut find = Find {
         search: Search::new(tests),
@@ -1526,7 +1607,10 @@ pub(super) fn find_command(mut args: FindArgs) -> Result<()> {
         count_by,
         shown: shown_fields(&args.fields)?,
         mode: OutputMode::parse(&args.output)?,
-        limit: if args.all { 0 } else { args.limit },
+        limit: match args.search.all {
+            true => 0,
+            false => args.search.limit,
+        },
         matched: 0,
         printed: 0,
         stopped: false,
@@ -1535,43 +1619,67 @@ pub(super) fn find_command(mut args: FindArgs) -> Result<()> {
         records: Vec::new(),
         response: None,
         nearest: Vec::new(),
+        roots: Vec::new(),
     };
-    let mut searched = false;
-    let mut unread = services.iter();
-    while !find.is_over()
-        && let Some(service) = unread.next()
-    {
-        let service = (service.trim(), several);
-        searched |= find_service(&args, &mut find, &mut stores, service)?;
-    }
-    find.stopped |= unread.len() > 0;
-    find.check_place(&args, searched)?;
-    let search = match &find.word {
-        Some((_, without_it)) if find.placed => without_it,
-        _ => &find.search,
-    };
-    search.check(find.matched > 0)?;
-    if let Some(field) = &find.count_by {
-        if let Some(missing) = field.missing().filter(|_| find.counts.is_empty()) {
-            bail!("{missing}");
+    loop {
+        let mut searched = false;
+        let mut unread = services.iter();
+        while !find.is_over()
+            && let Some(service) = unread.next()
+        {
+            let service = (service.trim(), several);
+            searched |= find_service(&args, &mut find, &mut stores, service)?;
         }
-        return print_json_output(&json!(find.counts), args.pretty);
+        find.stopped |= unread.len() > 0;
+        find.check_place(&args, searched)?;
+        if !find.asked().widens(find.matched > 0) {
+            break;
+        }
+        find.roots.clear();
     }
-    let below = (beside.filter(|_| !find.placed))
-        .map(|word| format!("`--parent {word}` searches below what has that name"));
+    for roots in &find.roots {
+        eprintln!("searched in {roots}");
+    }
+    let search = find.asked();
+    search.check(find.matched > 0)?;
+    let below = (beside.filter(|_| !find.placed)).map(|word| {
+        let word = quoted(&word);
+        format!("`--parent {word}` searches below what has that name")
+    });
     let hints = Vec::from_iter(search.hint().into_iter().chain(below));
-    let note = match (find.matched, find.printed) {
+    let left_out = match (find.matched, find.printed) {
         (0, _) => Some(hints.join("; ")).filter(|hints| !hints.is_empty()),
+        _ if find.count_by.is_some() => None,
         (_, printed) if find.stopped => Some(format!(
             "{printed} shown, more match; --all or -l N shows them"
         )),
         (matched, printed) => (matched > printed)
             .then(|| format!("{printed} of {matched} shown; --all or -l N shows more")),
     };
+    let notes = search.case_note().map(str::to_string).into_iter();
+    let notes = Vec::from_iter(notes.chain(left_out));
+    let note = (!notes.is_empty()).then(|| notes.join("\n"));
+    if let Some(field) = &find.count_by {
+        let uncounted = find.matched > 0 && find.counts.is_empty();
+        if let Some(missing) = field.missing().filter(|_| uncounted) {
+            bail!("{missing}");
+        }
+        print_json_output(&json!(find.counts), args.pretty)?;
+        note.into_iter().for_each(|note| eprintln!("{note}"));
+        return Ok(());
+    }
     find.print(&args, note)
 }
 
 impl Find {
+    /// The search that was run.
+    fn asked(&self) -> &Search {
+        match &self.word {
+            Some((_, without_it)) if self.placed => without_it,
+            _ => &self.search,
+        }
+    }
+
     /// Whether more match than the limit shows.
     fn is_over(&self) -> bool {
         self.count_by.is_none() && self.matched > self.printed
@@ -1638,21 +1746,29 @@ fn prints_match_lines(args: &FindArgs, mode: OutputMode) -> bool {
     )
 }
 
-/// The services the project has a store of.
+/// The services the project has a store or script files of, in the source
+/// folder or in one that its tree maps.
 fn saved_services(project: &ProjectSourceArgs) -> Result<Vec<String>> {
     let (root, src) = configured_project_layout(&project.project_root, &project.src_root)?;
-    let services = crate::project::storage::service_directories(&absolutize_under(&root, &src))?
-        .iter()
-        .filter(|dir| service_settings_path(dir).is_file())
-        .map(|dir| {
+    let loaded = config::try_load_project(None, Some(&root))?;
+    let holds_scripts = |dir: &Path| !crate::automation::tools::script_files(dir).is_empty();
+    let mut services = BTreeSet::new();
+    for dir in crate::project::storage::service_directories(&absolutize_under(&root, &src))? {
+        if service_settings_path(&dir).is_file() || loaded.is_some() && holds_scripts(&dir) {
             let name = dir.file_name().and_then(|name| name.to_str());
-            name.map(str::to_owned).context("Invalid service name")
-        })
-        .collect::<Result<Vec<_>>>()?;
-    if services.is_empty() && config::try_load_project(None, Some(&root))?.is_none() {
-        return Err(config::no_project(Some(&root)));
+            services.insert(name.context("Invalid service name")?.to_string());
+        }
     }
-    Ok(services)
+    match loaded {
+        Some(loaded) => {
+            let mapped = config::project_target_source_mappings(&loaded, false)?.into_iter();
+            let mapped = mapped.filter(|mapped| mapped.source.exists());
+            services.extend(mapped.filter_map(|mapped| mapped.target.into_iter().next()));
+        }
+        None if services.is_empty() => return Err(config::no_project(Some(&root))),
+        None => {}
+    }
+    Ok(services.into_iter().collect())
 }
 
 /// The properties and attributes `--fields` names, each to find out whether
@@ -1677,9 +1793,10 @@ fn note_missing_fields(fields: &[Field]) {
     }
 }
 
-/// The instances at `indices` that `search` matches, in rising order, each
-/// given to `found` while it holds the values the search and `counted` read;
-/// `found` ends the search with false.
+/// The instances at `indices` that `search` matches, in rising order but for
+/// the Models whose place it reads, which come last, each given to `found`
+/// while it holds the values the search and `counted` read; `found` ends the
+/// search with false.
 fn search_rows(
     document: &mut SettingsBytecode,
     rows: Option<&RowReader>,
@@ -1689,18 +1806,40 @@ fn search_rows(
     mut found: impl FnMut(&StoreInstance<'_>) -> bool,
 ) -> Result<()> {
     let names = search.reads(document, counted);
-    let reads = names
-        .as_ref()
-        .map(|names| |name: &str| names.contains(&name.to_ascii_lowercase()));
-    visit_rows(document, rows, indices, reads, |document, index| {
-        let instance = StoreInstance {
-            document,
-            index,
-            paths,
-            folded_names: None,
-        };
-        !search.matches(&instance) || found(&instance)
-    })
+    let reads = || {
+        let names = names.as_ref()?;
+        Some(|name: &str| names.contains(&name.to_ascii_lowercase()))
+    };
+    let counts_place = counted.is_some_and(|field| edit::place_name(field.base()).is_some());
+    // A Model is matched once the rows below it said where it is.
+    let mut unplaced = Vec::new();
+    let mut goes_on = true;
+    visit_rows(document, rows, indices, reads(), |document, index| {
+        let instance = StoreInstance::new(document, index, paths, None);
+        let matches = search.matches(&instance);
+        let counts = matches && counts_place && search::is_model(instance.class_name());
+        if instance.lacks_pivot.get() || counts {
+            unplaced.push(index);
+            return true;
+        }
+        goes_on = !matches || found(&instance);
+        goes_on
+    })?;
+    let children = paths.children(document);
+    // A few of them can reach the limit; placing them all reads more at once.
+    let (few, others) = unplaced.split_at(unplaced.len().min(1024));
+    for models in [few, others] {
+        if !goes_on || models.is_empty() {
+            break;
+        }
+        let pivots = edit::container_pivots(document, rows, children, models)?;
+        visit_rows(document, rows, models, reads(), |document, index| {
+            let instance = StoreInstance::new(document, index, paths, pivots.get(&index));
+            goes_on = !search.matches(&instance) || found(&instance);
+            goes_on
+        })?;
+    }
+    Ok(())
 }
 
 /// Searches one service; false where it has nothing at the scope asked for
@@ -1711,7 +1850,7 @@ fn find_service(
     stores: &mut Stores<'_>,
     (service, several): (&str, bool),
 ) -> Result<bool> {
-    let mut ctx = stores.take(service)?;
+    let mut ctx = stores.take(service, !several)?;
     let requested = args.fields.join(",");
     // A record of values alone does not say whose they are.
     let fields = match text_form_prints_fields(&requested, TextForm::Paths) {
@@ -1748,7 +1887,7 @@ fn find_service(
             let more = found.len().saturating_sub(target::LISTED);
             let more = (more > 0).then(|| format!("{more} more"));
             let paths = paths.chain(more).collect::<Vec<_>>();
-            eprintln!("searched in {}", paths.join(", "));
+            find.roots.push(paths.join(", "));
             find.placed = true;
             search = without_it;
             roots = Some(found);
@@ -1772,11 +1911,7 @@ fn find_service(
         |instance| {
             find.matched += 1;
             if let Some(field) = &find.count_by {
-                if let Some(value) = field.value(instance) {
-                    let text = match &*value {
-                        Value::String(text) => text.clone(),
-                        value => value_text::value_text(value, value_text::Place::Line),
-                    };
+                if let Some(text) = field.text(instance) {
                     *find.counts.entry(text).or_default() += 1;
                 }
             } else if find.limit == 0 || find.printed < find.limit {
@@ -2058,21 +2193,44 @@ fn inspect_in(stores: &mut Stores<'_>, mut args: InspectArgs) -> Result<()> {
         });
     }
     let more = std::mem::take(&mut args.more_targets);
+    let (root, src) = (&stores.project.project_root, &stores.project.src_root);
+    let known = |name: &str| project_knows_service(root, src, name);
+    let first = args.target.service_or_target.as_ref();
+    let first = first.filter(|word| leading_service(word, known) == Some(word.as_str()));
+    let service = args.target.service.as_ref().or(first).cloned();
     let places = stores.read(&mut args.target, more)?;
+    let places = stores.with_values(service.as_deref(), places)?;
     let mode = OutputMode::parse(&args.output)?;
-    let requested = args.fields.join(",");
-    let fields = parse_requested_fields(Some(&requested));
-    let shown = shown_fields(&args.fields)?;
-    let found = places.iter().filter_map(|(_, place)| place.as_ref().ok());
+    let found = (places.iter()).filter_map(|((_, place), _)| place.as_ref().ok());
     for (service, ctx) in &mut stores.opened {
         let of_service = found.clone().filter(|(of, _)| of == service);
-        let first = of_service.map(|(_, found)| found[0]).collect::<Vec<_>>();
-        ctx.fill_shown(&first, &shown)?;
+        ctx.fill(&of_service.map(|(_, found)| found[0]).collect::<Vec<_>>())?;
     }
-    let lines = tree_text::prints_inspected(mode, &requested);
+    let shown = shown_fields(&args.fields)?;
+    let mut noted = Vec::new();
+    let (places, names): (Vec<_>, Vec<_>) = places.into_iter().unzip();
+    let asked = (places.iter().zip(names)).filter(|((_, place), _)| place.is_ok());
+    let mut asked = asked
+        .map(|(_, names)| names)
+        .collect::<Vec<_>>()
+        .into_iter();
     let printed = print_targets(places, args.pretty, |typed, (service, found)| {
         let ctx = stores.open(&service)?;
         let first = found[0];
+        let requested = match asked.next().unwrap_or_default() {
+            names if names.is_empty() => args.fields.clone(),
+            names => std::iter::once("path".to_string()).chain(names).collect(),
+        };
+        if requested == args.fields {
+            ctx.fill_shown(&[first], &shown)?;
+        } else {
+            let named = shown_fields(&requested)?;
+            ctx.fill_shown(&[first], &named)?;
+            noted.extend(named);
+        }
+        let requested = requested.join(",");
+        let fields = parse_requested_fields(Some(&requested));
+        let lines = tree_text::prints_inspected(mode, &requested);
         // Siblings that share a name are shown by their first, with a line
         // saying how to pick another: asking for one of them is no failure.
         let shared = |index: &usize| {
@@ -2109,7 +2267,8 @@ fn inspect_in(stores: &mut Stores<'_>, mut args: InspectArgs) -> Result<()> {
         }
         Ok(Printed::Text(text))
     });
-    note_missing_fields(&shown);
+    noted.extend(shown);
+    note_missing_fields(&noted);
     printed
 }
 
@@ -2214,43 +2373,17 @@ pub(super) fn bytecode_get_property(mut args: BytecodeGetPropertyArgs) -> Result
         args.selector.target = word;
     }
     place_store_target(&mut args.input, None, &mut args.selector.target)?;
-    let read = read_properties(args.clone(), &mut stores);
-    if read.is_err()
-        && let Some(path) = args.selector.target.take()
-        && let Ok(Some((owner, property))) =
-            property_in_path(&mut stores, &args.input, &path, is_name)
-    {
-        args.selector.target = Some(owner);
-        args.property_after_target.insert(0, property);
-        return read_properties(args, &mut stores);
-    }
-    read
-}
-
-/// The last instance on the way down `path`, which leads to none, and the rest
-/// of the path where it names a property or an attribute of that instance.
-/// With `is_name` the rest came as a word of its own, which below a service
-/// is a property whether or not the class has it.
-fn property_in_path(
-    stores: &mut Stores<'_>,
-    input: &BytecodeFileArgs,
-    path: &str,
-    is_name: bool,
-) -> Result<Option<(String, String)>> {
     let mut of_file = None;
-    let ctx = opened(stores, input, &mut of_file)?;
-    let (owner, rest) = last_on_the_way(&ctx.document, path, false)?;
-    ctx.fill(&[owner])?;
-    let instance = &ctx.document.instances[owner];
-    let names = rest.names();
-    let is_known = names.first().is_some_and(|name| {
-        search::ClassProperty::of(&instance.class_name, name)
-            .name
-            .is_some()
-            || search::entry(&instance.attributes, name).is_some()
-    });
-    let is_word = is_name && instance.parent_index.is_some() && names.len() == 1;
-    Ok((is_known || is_word).then(|| (ctx.path(owner), names.join("."))))
+    if let Some(path) = &args.selector.target
+        && let Ok(ctx) = opened(&mut stores, &args.input, &mut of_file)
+        && (Target::path(path).matches(&ctx.document, Shared::Nearest))
+            .is_ok_and(|found| found.is_empty())
+        && let Ok(Some((owner, property))) = ctx.value_at(path, is_name)
+    {
+        args.selector.target = Some(ctx.path(owner));
+        args.property_after_target.insert(0, property);
+    }
+    read_properties(args, &mut stores)
 }
 
 /// The store that `input` names, a file of its own in `of_file`.
@@ -3461,10 +3594,6 @@ fn names_property(instance: &SettingsBytecodeInstance, name: &str, scope: Proper
     }
 }
 
-fn where_test(query: &str) -> Result<Test> {
-    Test::query(query)?.with_context(|| format!("--where needs a query: {}", search::FORMS))
-}
-
 /// The store indices under `scope_index` (every instance when the scope is
 /// the service root) that match a `--where` query. A store read by its rows
 /// gives each instance the values the query compares while it is matched
@@ -3477,7 +3606,9 @@ pub(crate) fn where_matches(
     scope_index: usize,
     query: &str,
 ) -> Result<Vec<usize>> {
-    let search = Search::new(vec![where_test(query)?]);
+    let test = Test::query(query)?;
+    let test = test.with_context(|| format!("--where needs a query: {}", search::FORMS))?;
+    let search = Search::new(vec![test]);
     let paths = StorePaths::default();
     let whole_service = editor_service_root_index(document, service) == Some(scope_index);
     let under_scope = |index: usize| {
@@ -3505,6 +3636,7 @@ pub(crate) fn where_matches(
             true
         },
     )?;
+    matched.sort_unstable();
     search.check(!matched.is_empty())?;
     if matched.is_empty() {
         let scope = path_of_names(&paths.names(document, scope_index));
@@ -4864,7 +4996,7 @@ pub(super) fn bytecode_set_source(mut args: BytecodeSetSourceArgs) -> Result<()>
             .is_none_or(|(document, _, _)| target.find(document, &settings_file).is_err());
     let (document, service, source_paths) = if use_project {
         let service = project_service.context("Project service is missing")?;
-        let context = high_level_context(Path::new("."), Path::new("src"), service)?;
+        let context = high_level_context(Path::new("."), Path::new("src"), service, true)?;
         (
             context.document,
             context.service,
@@ -5879,6 +6011,30 @@ fn write_store(path: &Path, document: &SettingsBytecode) -> Result<()> {
     apply_file_mutations(&BTreeMap::from([(path.to_path_buf(), bytes)]), &[])
 }
 
+thread_local! {
+    /// The stores this command made, as it wrote them.
+    static MADE_STORES: RefCell<Vec<(PathBuf, Vec<u8>)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Writes the store of a service that has none, with the service alone in it.
+fn make_store(settings_file: &Path, service: &str) -> Result<()> {
+    let bytes = encode_settings_bytecode(&add_batch::new_service_document(service))?;
+    let written = BTreeMap::from([(settings_file.to_path_buf(), bytes.clone())]);
+    apply_file_mutations(&written, &[])?;
+    MADE_STORES.with_borrow_mut(|made| made.push((settings_file.to_path_buf(), bytes)));
+    Ok(())
+}
+
+/// Removes the stores that a command made and then put nothing in: a service
+/// with a store is no longer pulled from Studio by itself.
+pub(crate) fn remove_unused_stores() {
+    for (store, bytes) in MADE_STORES.take() {
+        if fs::read(&store).is_ok_and(|held| held == bytes) {
+            let _ = fs::remove_file(&store);
+        }
+    }
+}
+
 /// Locks the store of a service, with an empty one made where the project has
 /// none.
 pub(super) fn lock_or_create_service_store(
@@ -5896,8 +6052,7 @@ pub(super) fn lock_or_create_service_store(
             "" => crate::project::storage::store_service_name(settings_file),
             hinted => Some(hinted.to_string()),
         };
-        let document = add_batch::new_service_document(&service.unwrap_or_default());
-        write_store(settings_file, &document)
+        make_store(settings_file, &service.unwrap_or_default())
             .with_context(|| format!("Failed to create {}", settings_file.display()))?;
     }
     Ok(lock)
@@ -5920,7 +6075,7 @@ pub(crate) fn find_service_store(settings_file: &Path) -> Result<()> {
     let folder = crate::project::storage::source_directory(settings_file);
     match service {
         Some(service) if !crate::automation::tools::script_files(&folder).is_empty() => {
-            write_store(settings_file, &add_batch::new_service_document(&service))
+            make_store(settings_file, &service)
         }
         _ => Err(missing_service_store_error(settings_file)),
     }

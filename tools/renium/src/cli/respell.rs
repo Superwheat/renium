@@ -202,7 +202,9 @@ impl<'a> Line<'a> {
         }
         let is_switch =
             |letter: char| takes().any(|arg| arg.get_short() == Some(letter) && !takes_value(arg));
+        let is_depth = |arg: &Arg| arg.get_long() == Some("depth");
         let mut long = Vec::new();
+        let mut levels = Vec::new();
         let mut at = 1;
         while let Some(word) = self.arguments.get(at).and_then(|word| word.to_str()) {
             let name = word.strip_prefix('-').unwrap_or_default();
@@ -215,6 +217,9 @@ impl<'a> Line<'a> {
             let is_word = letters.peek().is_some() && !letters.all(is_switch);
             if word == "--" || self.command_at == 0 && !word.starts_with('-') {
                 break;
+            } else if word == "-d" && self.is_number(at + 1) && takes().any(is_depth) {
+                levels.push(at);
+                at += 1;
             } else if !is_word || name.starts_with('-') {
                 at += usize::from(takes_next(takes(), word));
             } else if let Some(arg) = words_for(name).find_map(called) {
@@ -228,7 +233,16 @@ impl<'a> Line<'a> {
             word.push(&self.arguments[at]);
             self.arguments[at] = word;
         }
+        // `-d` is the source folder, and a number after it the depth.
+        for at in levels {
+            self.arguments[at] = "--depth".into();
+        }
         self.arguments
+    }
+
+    fn is_number(&self, at: usize) -> bool {
+        let word = self.arguments.get(at).and_then(|word| word.to_str());
+        word.is_some_and(|word| word.parse::<usize>().is_ok())
     }
 
     fn respelled(&self, error: &clap::Error) -> Option<Vec<OsString>> {
@@ -285,6 +299,14 @@ impl<'a> Line<'a> {
         };
         if word == "json" {
             again[at] = "--output-mode=json".into();
+            return Some(again);
+        }
+        let counts = |arg: &Arg| arg.get_long() == Some("count-by");
+        if again[at] == "--count"
+            && !self.is_number(at + 1)
+            && self.command.get_arguments().any(counts)
+        {
+            again[at] = "--count-by=className".into();
             return Some(again);
         }
         let arg = words_for(word).find_map(|name| {
@@ -590,6 +612,22 @@ mod tests {
             (
                 &["tr", "Workspace", "-depth", "2", "-limit=9"],
                 &["tr", "Workspace", "--depth", "2", "--limit=9"],
+            ),
+            (
+                &["tr", "Workspace", "-d", "1"],
+                &["tr", "Workspace", "--depth", "1"],
+            ),
+            (
+                &["tr", "Workspace", "-d", "src"],
+                &["tr", "Workspace", "-d", "src"],
+            ),
+            (
+                &["f", "is:Part", "--count"],
+                &["f", "is:Part", "--count-by=className"],
+            ),
+            (
+                &["q", "a.rbxl", "is:Part", "--count", "5"],
+                &["q", "a.rbxl", "is:Part", "--limit", "5"],
             ),
             (
                 &["bs", "Lobby", "-props", "A=1", "--set", "B=2"],

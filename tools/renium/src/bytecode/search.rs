@@ -12,9 +12,12 @@ use ahash::AHashSet;
 use anyhow::{Context, Result, bail, ensure};
 use rbx_dom_weak::types::{Color3uint8, TerrainMaterials};
 use rbx_reflection::DataType;
+use regex::{Regex, RegexBuilder};
 use serde_json::{Map, Value, json};
 
-use crate::bytecode::edit::{cframe_with_part, part_of_property, part_of_value};
+use crate::bytecode::edit::{
+    cframe_with_part, is_whole_place, part_of_property, part_of_value, place_name,
+};
 use crate::bytecode::explorer::compact_path_string;
 use crate::bytecode::target::SEPARATORS;
 use crate::bytecode::value_text::{Place, same_number, value_text};
@@ -22,13 +25,14 @@ use crate::bytecode::{
     closest_property_names, high_level_split_path, reflected_property_default,
     reflected_property_names, split_inline_ordinals,
 };
+use crate::cli::SearchArgs;
 use crate::editor::paths::StorePaths;
 use crate::project::place_diff_values::{ALL_TERRAIN_MATERIALS, decode_material_colors};
 use crate::rbx::decode::rbx_reflection_class_is_a;
 use crate::rbx::encode::{
-    json_to_rbx_brick_color, json_to_rbx_color3, other_content_uri_name, rbx_logical_property_name,
-    rbx_property_descriptor, rbx_serialized_property_name_for_logical, saved_property,
-    strip_enum_prefix,
+    FONT_FAMILIES, json_to_rbx_brick_color, json_to_rbx_color3, json_to_rbx_font,
+    other_content_uri_name, rbx_logical_property_name, rbx_property_descriptor,
+    rbx_serialized_property_name_for_logical, saved_property, strip_enum_prefix,
 };
 use crate::rbx::given::{Reads, given};
 use crate::settings::bytecode::{SettingsBytecode, settings_reference_index};
@@ -52,6 +56,26 @@ pub(crate) trait Searched {
     fn property(&self, name: &str) -> Option<Cow<'_, Value>>;
     fn attribute(&self, name: &str) -> Option<Cow<'_, Value>>;
     fn attribute_names(&self) -> Vec<String>;
+    /// Whether a property or an attribute holds the asset `id`.
+    fn uses(&self, id: &str) -> bool;
+    /// The text of a script, where a search reads it.
+    fn source(&self) -> Option<&str> {
+        None
+    }
+}
+
+/// Whether a value names the asset `id`: alone, in an address or in a list.
+pub(crate) fn names_asset(value: &Value, id: &str) -> bool {
+    match value {
+        Value::String(text) => {
+            text.contains(id) && text.split(|ch: char| !ch.is_ascii_digit()).any(|n| n == id)
+        }
+        Value::Number(number) => id.parse().ok() == number.as_f64(),
+        Value::Object(object) if !object.contains_key("base64") => {
+            object.values().any(|value| names_asset(value, id))
+        }
+        _ => false,
+    }
 }
 
 /// The entry of a map under `name`, or under a name that differs in case.
@@ -68,6 +92,19 @@ pub(crate) fn reference_to(segments: &[String], ordinals: &[usize]) -> Value {
     json!({ "_type": "Ref", "pathSegments": segments, "pathOrdinals": ordinals })
 }
 
+/// Whether an instance of a class has the place `rbx bs` gives it as a pivot.
+pub(crate) fn is_model(class_name: &str) -> bool {
+    matches!(class_name, "Model" | "Actor" | "WorldModel")
+}
+
+/// The place `name` of a Model with that pivot.
+pub(crate) fn place_of<'a>(pivot: &'a Value, name: &str) -> Option<Cow<'a, Value>> {
+    match is_whole_place(name) {
+        true => Some(Cow::Borrowed(pivot)),
+        false => part_of_value(pivot, name).map(Cow::Owned),
+    }
+}
+
 /// One instance of a store, whose document holds the values a search reads.
 pub(crate) struct StoreInstance<'a> {
     pub(crate) document: &'a SettingsBytecode,
@@ -75,9 +112,29 @@ pub(crate) struct StoreInstance<'a> {
     pub(crate) paths: &'a StorePaths,
     /// The `folded` names of the document's instances, where they are kept.
     pub(crate) folded_names: Option<&'a [String]>,
+    /// The pivot of a Model once `container_pivots` read it, and whether a
+    /// search asked for one that it has not.
+    pivot: Option<&'a Value>,
+    pub(crate) lacks_pivot: Cell<bool>,
 }
 
-impl StoreInstance<'_> {
+impl<'a> StoreInstance<'a> {
+    pub(crate) fn new(
+        document: &'a SettingsBytecode,
+        index: usize,
+        paths: &'a StorePaths,
+        pivot: Option<&'a Value>,
+    ) -> Self {
+        Self {
+            document,
+            index,
+            paths,
+            folded_names: None,
+            pivot,
+            lacks_pivot: Cell::new(false),
+        }
+    }
+
     fn reference(&self, object: &Map<String, Value>) -> Value {
         if object.contains_key("pathSegments") {
             return Value::Object(object.clone());
@@ -122,7 +179,13 @@ impl Searched for StoreInstance<'_> {
     }
 
     fn property(&self, name: &str) -> Option<Cow<'_, Value>> {
-        let value = entry(&self.document.instances[self.index].properties, name)?;
+        let instance = &self.document.instances[self.index];
+        let Some(value) = entry(&instance.properties, name) else {
+            let placed = place_name(name).is_some() && is_model(&instance.class_name);
+            let lacks = placed && self.pivot.is_none();
+            self.lacks_pivot.set(lacks || self.lacks_pivot.get());
+            return place_of(self.pivot.filter(|_| placed)?, name);
+        };
         Some(match value.as_object() {
             Some(object) if object.get("_type").and_then(Value::as_str) == Some("Ref") => {
                 Cow::Owned(self.reference(object))
@@ -139,6 +202,12 @@ impl Searched for StoreInstance<'_> {
         let attributes = &self.document.instances[self.index].attributes;
         attributes.keys().cloned().collect()
     }
+
+    fn uses(&self, id: &str) -> bool {
+        let instance = &self.document.instances[self.index];
+        let mut values = (instance.properties.values()).chain(instance.attributes.values());
+        values.any(|value| names_asset(value, id))
+    }
 }
 
 /// What a property of a class is read from.
@@ -150,8 +219,15 @@ pub(crate) struct ClassProperty {
     held: Vec<String>,
     /// The saved property it is a part of, as Position is of CFrame.
     whole: Option<&'static str>,
+    /// The property that says the contrary and is saved in its place, as
+    /// Disabled of a script for Enabled.
+    contrary: Option<&'static str>,
     /// The class default of it, or of that whole.
     default: Option<Value>,
+}
+
+fn negated(value: Cow<'_, Value>) -> Option<Cow<'static, Value>> {
+    Some(Cow::Owned(json!(!value.as_bool()?)))
 }
 
 impl ClassProperty {
@@ -174,12 +250,24 @@ impl ClassProperty {
             );
         }
         let whole = part_of_property(class_name, asked);
-        let default = reflected_property_default(class_name, whole.unwrap_or(asked));
+        let is_script =
+            || database.is_some_and(|db| rbx_reflection_class_is_a(db, class_name, "BaseScript"));
+        let contrary = match asked.to_ascii_lowercase().as_str() {
+            "enabled" if is_script() => Some("Disabled"),
+            "disabled" if is_script() => Some("Enabled"),
+            _ => None,
+        };
+        let default = |name| {
+            let (_, value) = reflected_property_default(class_name, name)?;
+            Some(value)
+        };
         Self {
             name,
             held,
             whole,
-            default: default.map(|(_, value)| value),
+            contrary,
+            default: default(whole.unwrap_or(asked))
+                .or_else(|| negated(Cow::Owned(default(contrary?)?)).map(Cow::into_owned)),
         }
     }
 
@@ -196,23 +284,35 @@ impl ClassProperty {
         &self,
         property: impl Fn(&str) -> Option<Cow<'a, Value>>,
     ) -> Option<Cow<'a, Value>> {
-        self.held.iter().find_map(|name| property(name))
+        let held = self.held.iter().find_map(|name| property(name));
+        held.or_else(|| negated(property(self.contrary?)?))
     }
 
-    /// The value an instance has for it: the one held, its part of a held
-    /// whole, or the class default.
+    /// The value an instance says it has: the one held or its part of a held
+    /// whole.
+    pub(crate) fn stated<'a>(
+        &self,
+        property: impl Fn(&str) -> Option<Cow<'a, Value>>,
+    ) -> Option<Cow<'a, Value>> {
+        self.held(&property).or_else(|| {
+            let whole = property(self.whole?)?;
+            part_of_value(&whole, &self.held[0]).map(Cow::Owned)
+        })
+    }
+
+    /// The value an instance has for it: the one stated or the class default.
     pub(crate) fn read<'a>(
         &self,
         property: impl Fn(&str) -> Option<Cow<'a, Value>>,
     ) -> Option<Cow<'a, Value>> {
-        if let Some(held) = self.held(&property) {
-            return Some(held);
-        }
-        let Some(whole) = self.whole else {
-            return self.default.clone().map(Cow::Owned);
-        };
-        let held = property(whole);
-        part_of_value(held.as_deref().or(self.default.as_ref())?, &self.held[0]).map(Cow::Owned)
+        self.stated(property).or_else(|| {
+            let default = self.default.as_ref()?;
+            let value = match self.whole {
+                Some(_) => part_of_value(default, &self.held[0])?,
+                None => default.clone(),
+            };
+            Some(Cow::Owned(value))
+        })
     }
 }
 
@@ -338,6 +438,15 @@ impl Field {
         value
     }
 
+    /// The value as `--count-by` names it.
+    pub(crate) fn text(&self, instance: &impl Searched) -> Option<String> {
+        let value = self.value(instance)?;
+        Some(match &*value {
+            Value::String(text) => text.clone(),
+            value => value_text(value, Place::Line),
+        })
+    }
+
     /// Whether an instance holds a value of its own for it.
     fn is_held(&self, instance: &impl Searched) -> bool {
         self.asked.set(true);
@@ -357,20 +466,25 @@ impl Field {
     }
 
     /// The items of the enum the property is of, or else of the one `value`,
-    /// read of an instance of a class, is of.
+    /// read of an instance of a class, is of; the families of a font.
     fn enum_items(&self, class_name: &str, value: &Value) -> Vec<&'static str> {
         let Ok(database) = rbx_reflection_database::get() else {
             return Vec::new();
         };
+        let items = |name| {
+            let found = database.enums.get(name).into_iter();
+            found.flat_map(|found| found.items.keys().map(|item| &**item))
+        };
+        if value.get("family").is_some() {
+            return FONT_FAMILIES.into_iter().chain(items("Font")).collect();
+        }
         let property = (self.of_class(class_name).name)
             .and_then(|name| rbx_property_descriptor(database, class_name, name));
         let name = match property.map(|property| &property.data_type) {
             Some(DataType::Enum(name)) => Some(&**name),
             _ => value["enumType"].as_str().map(strip_enum_prefix),
         };
-        name.and_then(|name| database.enums.get(name))
-            .map(|found| found.items.keys().map(|item| &**item).collect())
-            .unwrap_or_default()
+        name.into_iter().flat_map(items).collect()
     }
 
     /// What to say of a field none of the instances asked had: nothing where
@@ -422,9 +536,9 @@ impl Field {
         }
         for class_name in classes {
             let property = self.of_class(class_name);
-            let whole = property.whole.into_iter();
+            let others = property.whole.into_iter().chain(property.contrary);
             let held = property.held.iter().map(String::as_str);
-            names.extend(held.chain(whole).map(str::to_ascii_lowercase));
+            names.extend(held.chain(others).map(str::to_ascii_lowercase));
         }
     }
 }
@@ -695,6 +809,12 @@ impl Wanted {
             let is_asset = is_id && text.contains("://") && id == Some(self.text.as_str());
             return Some(if is_asset { Fit::Yes } else { self.fit(text) });
         }
+        if let Value::Array(items) = value
+            && let Some(items) = items.iter().map(Value::as_str).collect::<Option<Vec<_>>>()
+        {
+            let of_items = items.into_iter().map(|item| self.fit(item)).max();
+            return Some(of_items.unwrap_or(Fit::from(self.text == "[]")));
+        }
         let printed = value_text(value, Place::Line);
         if self.fit(&printed) != Fit::No {
             return Some(Fit::Yes);
@@ -724,8 +844,13 @@ impl Wanted {
             }
             Some("Color3") => Some(Fit::from(self.color()? == printed)),
             _ if value.get("family").is_some() => {
+                let family = printed.split(',').next()?;
+                if family.eq_ignore_ascii_case(&self.text) {
+                    return Some(Fit::Yes);
+                }
                 // An item of Enum.Font stands for the font it names.
                 let (_, named) = saved_property("TextLabel", "FontFace", json!(self.text)).ok()?;
+                json_to_rbx_font(&named)?;
                 Some(Fit::from(value_text(&named, Place::Line) == printed))
             }
             _ => {
@@ -986,15 +1111,21 @@ fn alternatives(prefix: &str, listed: &str) -> String {
     parts.collect::<Vec<_>>().join(" or ")
 }
 
+/// The digits a bare number has at least to be looked for as an asset too.
+const SHORTEST_ASSET_ID: usize = 6;
+
 /// A word of a name, or the end of a path (`Lobby.Door`, `*.Door`, `Map.**`).
 pub(crate) struct Word {
     text: String,
+    quoted: bool,
     /// It is the whole name.
     whole: bool,
     folded: String,
     /// The names of a path with the ordinal each asks for; none for a word
     /// that is no path.
     steps: Vec<(String, Option<usize>)>,
+    /// The asset ID it is, which what uses that asset goes by as well.
+    asset: Option<String>,
     /// What else the word may have meant, said where nothing matched.
     hint: Option<String>,
     matched: Cell<bool>,
@@ -1012,15 +1143,17 @@ impl Word {
 
     fn new(text: String, quoted: bool) -> Self {
         let mut word = Self {
+            quoted,
             whole: false,
             folded: folded(&text),
             steps: Vec::new(),
+            asset: None,
             hint: None,
             matched: Cell::new(false),
             names: RefCell::default(),
             text,
         };
-        if quoted {
+        if quoted && word.text.contains('*') {
             return word;
         }
         let path = word.text.strip_prefix("game.").unwrap_or(&word.text);
@@ -1034,7 +1167,13 @@ impl Word {
                 .zip(ordinals)
                 .collect();
         }
-        word.hint = word.other_meaning();
+        let id = word.text.strip_prefix("rbxassetid://");
+        let id = id.unwrap_or(&word.text);
+        if id.len() >= SHORTEST_ASSET_ID && id.bytes().all(|byte| byte.is_ascii_digit()) {
+            word.asset = Some(id.to_string());
+        } else if !quoted {
+            word.hint = word.other_meaning();
+        }
         word
     }
 
@@ -1071,7 +1210,8 @@ impl Word {
             Wanted::exact(&self.text).fit(instance.name())
         } else {
             let name = instance.folded_name();
-            Fit::from(name.contains(&self.folded) || self.ends_path(&name, instance))
+            let used = || self.asset.as_ref().is_some_and(|id| instance.uses(id));
+            Fit::from(name.contains(&self.folded) || self.ends_path(&name, instance) || used())
         };
         self.matched.set(self.matched.get() || fit != Fit::No);
         if !self.matched.get() {
@@ -1081,6 +1221,27 @@ impl Word {
             }
         }
         fit
+    }
+
+    /// The properties of `classes` that can hold an asset.
+    fn reads(&self, classes: &HashSet<&str>, names: &mut HashSet<String>) {
+        let database = rbx_reflection_database::get().ok();
+        let Some(database) = database.filter(|_| self.asset.is_some()) else {
+            return;
+        };
+        names.insert("attributes".to_string());
+        for class in classes.iter().filter_map(|name| database.classes.get(name)) {
+            let held = database.superclasses_iter(class);
+            let held = held.flat_map(|class| class.properties.values());
+            let held = held.filter(|property| {
+                use rbx_dom_weak::types::VariantType::{
+                    Content, ContentId, Float64, Font, Int64, String,
+                };
+                let holds = [Content, ContentId, Float64, Font, Int64, String];
+                matches!(property.data_type, DataType::Value(kind) if holds.contains(&kind))
+            });
+            names.extend(held.map(|property| property.name.to_ascii_lowercase()));
+        }
     }
 
     /// The names nearest to the word, or to the last name of a path.
@@ -1126,6 +1287,12 @@ fn is_spaced_path(text: &str) -> bool {
         && !text.split_whitespace().any(is_joint)
 }
 
+/// A text that scripts hold, and the same in any letter case.
+pub(crate) struct SourceText {
+    text: String,
+    any_case: Regex,
+}
+
 /// One condition on an instance.
 pub(crate) enum Test {
     All(Vec<Test>),
@@ -1133,7 +1300,7 @@ pub(crate) enum Test {
     Not(Box<Test>),
     Word(Word),
     Kind(Kind),
-    Tag(Wanted),
+    Source(SourceText),
     Compare(Comparison),
 }
 
@@ -1159,10 +1326,18 @@ impl Test {
     /// `beside_name`, a whole name that a second one cannot fit too, a name.
     pub(crate) fn is_place(&self, beside_name: bool) -> bool {
         match self {
-            Self::Word(word) => (word.steps.len() > 1 || beside_name) && !word.text.contains('*'),
-            Self::All(tests) => {
-                beside_name && tests.iter().all(|test| matches!(test, Self::Word(_)))
+            Self::Word(word) => {
+                (word.steps.len() > 1 && !word.quoted || beside_name) && !word.text.contains('*')
             }
+            _ => beside_name && self.is_words(),
+        }
+    }
+
+    /// Whether it is words alone, which one name with spaces is as well.
+    pub(crate) fn is_words(&self) -> bool {
+        match self {
+            Self::Word(_) => true,
+            Self::All(tests) => tests.iter().all(Self::is_words),
             _ => false,
         }
     }
@@ -1185,8 +1360,57 @@ impl Test {
         })
     }
 
-    pub(crate) fn tagged(tag: &str) -> Self {
-        Self::Tag(Wanted::exact(tag))
+    pub(crate) fn tagged(tag: &str) -> Result<Self> {
+        Self::with_tag(Wanted::exact(tag))
+    }
+
+    fn with_tag(tag: Wanted) -> Result<Self> {
+        let tags = Field::new("Tags", FieldScope::Property)?;
+        Comparison::new(tags, "=", Operator::Equal, tag).map(Self::Compare)
+    }
+
+    /// The scripts of a place file that hold `text`.
+    pub(crate) fn in_source(text: &str) -> Result<Self> {
+        let any_case = RegexBuilder::new(&regex::escape(text))
+            .case_insensitive(true)
+            .build()?;
+        let text = text.to_string();
+        Ok(Self::Source(SourceText { text, any_case }))
+    }
+
+    /// What the options of `rbx f` and `rbx q` ask; one given several times is
+    /// met by any of its values where an instance has one of them alone.
+    pub(crate) fn asked(args: &SearchArgs) -> Result<Vec<Self>> {
+        let mut tests = Vec::new();
+        if let Some(query) = &args.matching {
+            let query = Self::query(query)?;
+            tests.push(query.with_context(|| format!("--where needs a query: {FORMS}"))?);
+        }
+        let named = |name: &str| Ok(Self::named(name));
+        let kind = |class: &str| Ok(Self::kind(class));
+        tests.extend(Self::any_of(&args.name, named)?);
+        tests.extend(Self::any_of(&args.class_name, kind)?);
+        tests.extend(Self::any_of(&args.tag, Self::tagged)?);
+        for property in &args.properties {
+            tests.push(Self::compared(property, FieldScope::Property)?);
+        }
+        for attribute in &args.attributes {
+            tests.push(Self::compared(attribute, FieldScope::Attribute)?);
+        }
+        let containing = args.contains.as_deref().map(Self::containing);
+        tests.extend(containing.transpose()?);
+        Ok(tests)
+    }
+
+    pub(crate) fn any_of(
+        values: &[String],
+        test: impl Fn(&str) -> Result<Self>,
+    ) -> Result<Option<Self>> {
+        let values = values.iter().filter(|value| !value.trim().is_empty());
+        let tests = values
+            .map(|value| test(value))
+            .collect::<Result<Vec<_>>>()?;
+        Ok((!tests.is_empty()).then_some(Self::Any(tests)))
     }
 
     /// An option that compares, `NAME=VALUE` or with another operator, its
@@ -1246,12 +1470,11 @@ impl Test {
             Self::Not(test) => Fit::from(test.fit(instance) != Fit::Yes),
             Self::Word(word) => word.fit(instance),
             Self::Kind(kind) => Fit::from(kind.fits(instance)),
-            Self::Tag(tag) => {
-                let tags = instance.property("Tags");
-                let tags = tags.as_deref().and_then(Value::as_array).into_iter();
-                let tags = tags.flatten().filter_map(Value::as_str);
-                tags.map(|text| tag.fit(text)).max().unwrap_or(Fit::No)
-            }
+            Self::Source(wanted) => match instance.source() {
+                Some(text) if text.contains(&wanted.text) => Fit::Yes,
+                Some(text) if wanted.any_case.is_match(text) => Fit::Case,
+                _ => Fit::No,
+            },
             Self::Compare(comparison) => comparison.fit(instance),
         }
     }
@@ -1272,11 +1495,9 @@ impl Test {
                 tests.iter().for_each(|test| test.reads(classes, names));
             }
             Self::Not(test) => test.reads(classes, names),
-            Self::Tag(_) => {
-                names.insert("tags".to_string());
-            }
             Self::Compare(comparison) => comparison.field.reads(classes, names),
-            Self::Word(_) | Self::Kind(_) => {}
+            Self::Word(word) => word.reads(classes, names),
+            Self::Kind(_) | Self::Source(_) => {}
         }
     }
 
@@ -1309,7 +1530,16 @@ impl Test {
             },
             Self::Kind(kind) => kind.check(),
             Self::Compare(comparison) => comparison.check(),
-            Self::Tag(_) => Ok(()),
+            Self::Source(_) => Ok(()),
+        }
+    }
+
+    /// The property it compares that no instance asked for it has.
+    fn unheld(&self) -> Option<String> {
+        match self {
+            Self::All(tests) | Self::Any(tests) => tests.iter().find_map(Self::unheld),
+            Self::Compare(comparison) => comparison.field.missing(),
+            _ => None,
         }
     }
 }
@@ -1365,7 +1595,7 @@ impl Parser<'_> {
                 let wanted = self.value(|| format!("{prefix} needs {name}"))?;
                 return Ok(match prefix {
                     "is:" => Test::kind(&wanted.text),
-                    _ => Test::Tag(wanted),
+                    _ => Test::with_tag(wanted)?,
                 });
             }
         }
@@ -1476,6 +1706,8 @@ pub(crate) struct Search {
     /// first few.
     near: Cell<usize>,
     near_paths: RefCell<Vec<String>>,
+    /// Whether those match as well.
+    any_case: Cell<bool>,
 }
 
 impl Search {
@@ -1485,6 +1717,7 @@ impl Search {
             test: Test::All(tests),
             near: Cell::new(0),
             near_paths: RefCell::default(),
+            any_case: Cell::new(false),
         }
     }
 
@@ -1499,7 +1732,21 @@ impl Search {
                 paths.push(path.unwrap_or_else(|| instance.name().to_string()));
             }
         }
-        fit == Fit::Yes
+        fit == Fit::Yes || fit == Fit::Case && self.any_case.get()
+    }
+
+    /// Whether nothing was `found` but for what differs in letter case alone,
+    /// which matches too when the search is run again.
+    pub(crate) fn widens(&self, found: bool) -> bool {
+        let widens = !found && self.near.get() > 0;
+        self.any_case.set(widens || self.any_case.get());
+        widens
+    }
+
+    /// What to say of matches that differ in letter case.
+    pub(crate) fn case_note(&self) -> Option<&'static str> {
+        let note = "nothing matches in this letter case; shown is what does in another";
+        self.any_case.get().then_some(note)
     }
 
     /// The stored properties a match reads of the classes of `document`, in
@@ -1520,11 +1767,20 @@ impl Search {
         (!names.is_empty()).then_some(names)
     }
 
-    /// Where nothing matched: the names nearest to a word that nothing goes by,
-    /// or that several words are looked for in one name.
+    /// Where nothing matched: the property that nothing here has, the names
+    /// nearest to a word that nothing goes by, or that several words are looked
+    /// for in one name.
     pub(crate) fn hint(&self) -> Option<String> {
+        if let Some(unheld) = self.test.unheld() {
+            return Some(unheld);
+        }
         let words = self.test.words();
         let first = words.first()?;
+        if let Some(id) = first.asset.as_ref().filter(|_| !first.matched.get()) {
+            return Some(format!(
+                "no name, property or attribute holds {id}; `rbx sg {id}` searches the scripts, in a place file `rbx q PLACE -s {id}`"
+            ));
+        }
         if !first.matched.get() {
             let nearest = first.nearest();
             return (!nearest.is_empty()).then(|| format!("nearest names: {}", nearest.join(", ")));

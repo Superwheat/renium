@@ -529,7 +529,7 @@ impl<'a> Explainer<'a> {
                     path[0],
                     crate::bytecode::edit::luau_string_list(&path[1..])
                 );
-                self.near_child(&at, "", &name)
+                self.near_child(&at, Vec::new(), &name)
             })
             .map(|near| format!("; {near}"))
             .unwrap_or_default();
@@ -547,12 +547,19 @@ impl<'a> Explainer<'a> {
             crate::bytecode::edit::luau_string_list(&segments),
             luau_literal(&json!(class)),
         );
-        self.near_child(&at, class, name)
+        let properties = crate::bytecode::reflected_property_names(class);
+        if properties.contains(&name) {
+            let at = crate::app::mcp::checks::quoted(path);
+            return Some(format!(
+                "no script can read this property; `rbx bg {at} {name}` reads the saved value"
+            ));
+        }
+        self.near_child(&at, properties, name)
     }
 
     /// The children of what the Luau `at` finds that are close to `name`, with
     /// the properties of its class.
-    fn near_child(&self, at: &str, class: &str, name: &str) -> Option<String> {
+    fn near_child(&self, at: &str, properties: Vec<&str>, name: &str) -> Option<String> {
         let code = format!(
             "{at} local names = {{}} for _, child in at:GetChildren() do if #names == 500 then break end table.insert(names, child.Name) end return true, names"
         );
@@ -561,7 +568,6 @@ impl<'a> Explainer<'a> {
         if !found.success {
             return None;
         }
-        let properties = crate::bytecode::reflected_property_names(class);
         Some(nearest(name, &strings(&found.detail), properties))
     }
 }

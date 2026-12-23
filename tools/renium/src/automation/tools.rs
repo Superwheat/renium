@@ -1036,7 +1036,35 @@ fn ends_with(path: &str, wanted: &[String], any_case: bool) -> bool {
 
 impl ScriptMapping<'_> {
     fn tree(&self) -> &(Vec<PathBuf>, Vec<PathBuf>) {
-        self.tree.get_or_init(|| source_tree(self.source))
+        self.tree.get_or_init(|| {
+            let (mut scripts, mut folders) = source_tree(self.source);
+            for source in self.mapped_sources().unwrap_or_default() {
+                let (more_scripts, more_folders) = source_tree(&source);
+                scripts.extend(more_scripts);
+                folders.extend(more_folders);
+            }
+            scripts.sort();
+            (scripts, folders)
+        })
+    }
+
+    /// The files and folders outside the source folder that the project's tree
+    /// maps.
+    fn mapped_sources(&self) -> anyhow::Result<Vec<PathBuf>> {
+        let Some(loaded) = config::try_load_project(None, Some(self.root))? else {
+            return Ok(Vec::new());
+        };
+        let mappings = config::project_target_source_mappings(&loaded, false)?.into_iter();
+        let mut sources = mappings
+            .map(|mapping| match mapping.source.strip_prefix(&loaded.root) {
+                Ok(source) => self.root.join(source),
+                Err(_) => mapping.source,
+            })
+            .filter(|source| !source.starts_with(self.source) && !self.source.starts_with(source))
+            .collect::<Vec<_>>();
+        sources.sort();
+        sources.dedup();
+        Ok(sources)
     }
 
     fn naming(&self) -> &config::ProjectScriptNaming {
