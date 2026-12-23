@@ -922,12 +922,13 @@ impl JsonParts {
 }
 
 /// What the result of a store edit repeats, which its text form leaves out:
-/// the store file that `changedPaths` already names, the store index and the
+/// the store files that `changedPaths` already names, the store index and the
 /// split path (printed as one dotted `path`), the files of a folder that
 /// changed whole, what a copy holds below its root, the push summary's own
 /// `ok` and its `persistence`, the read-back's path and class once `verified`
-/// is true, and, unless `--fields` may name them, settings ids and the script
-/// files that `changedPaths` names. A result without `changedPaths` is not a
+/// is true, and, unless `--fields` may name them, settings ids, the services
+/// of a move, a store that was not removed and the script files that
+/// `changedPaths` names. A result without `changedPaths` is not a
 /// store edit and stays, and so does a captured result, which keeps every
 /// field for its reader.
 fn trim_store_edit_result(value: &mut Value, keep_ids: bool) {
@@ -940,11 +941,14 @@ fn trim_store_edit_result(value: &mut Value, keep_ids: bool) {
     let Some(changed) = result.get("changedPaths").and_then(Value::as_array) else {
         return;
     };
-    if result
-        .get("settingsFile")
-        .is_some_and(|file| changed.is_empty() || changed.contains(file))
-    {
-        result.remove("settingsFile");
+    let stores = ["settingsFile", "sourceSettingsFile", "targetSettingsFile"];
+    let told = stores.map(|key| {
+        (result.get(key)).is_some_and(|file| changed.is_empty() || changed.contains(file))
+    });
+    for (key, told) in stores.into_iter().zip(told) {
+        if told {
+            result.remove(key);
+        }
     }
     for key in ["changedPaths", "removedSourcePaths"] {
         if let Some(paths) = result.get_mut(key).and_then(Value::as_array_mut) {
@@ -996,6 +1000,7 @@ fn trim_store_edit_result(value: &mut Value, keep_ids: bool) {
             "removedSettingsIds",
             "sourceWrites",
             "sourceCopies",
+            "removedSourcePaths",
             "sourceService",
             "sourceSettingsFile",
             "targetService",

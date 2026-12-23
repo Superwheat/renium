@@ -1268,7 +1268,7 @@ fn a_new_script_that_is_refused_leaves_no_file_and_no_store_entry() {
     );
     assert_eq!(
         refused("ServerScriptService.Rounds", "return 1\n").err(),
-        "--new takes a script file path such as src/ServerScriptService/Name.server.luau, not ServerScriptService.Rounds"
+        "--new takes the path of a script file, whose ending says its class: src/ServerScriptService/Rounds.luau for a ModuleScript, src/ServerScriptService/Rounds.server.luau for a Script"
     );
     assert_eq!(
         refused("src/Loose.luau", "return 1\n").err(),

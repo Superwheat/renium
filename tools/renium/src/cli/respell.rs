@@ -469,6 +469,7 @@ impl<'a> Line<'a> {
                 let value = named(error, ContextKind::InvalidValue);
                 let valid = named(error, ContextKind::ValidValue);
                 match value.is_empty() {
+                    true if valid.is_empty() => format!("{unknown} needs a value"),
                     true => format!("{unknown} needs a value: {valid}"),
                     false => format!("{unknown} takes {valid}, not {value}"),
                 }

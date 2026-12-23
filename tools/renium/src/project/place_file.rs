@@ -12,9 +12,10 @@ use serde_json::{Map, Value, json};
 use crate::app::output::print_json_output;
 use crate::bytecode::edit::{part_of_property, part_of_value};
 use crate::bytecode::search::{self, Search, Searched, Test};
-use crate::bytecode::target::path_of_file;
+use crate::bytecode::target::{leading_service, path_of_file};
 use crate::bytecode::tree_text::{MatchLine, match_lines};
 use crate::bytecode::value_text::{Place, field_texts, value_text};
+use crate::cli::syntax::is_luau_source;
 use crate::cli::{ComparePlaceArgs, QueryPlaceArgs};
 use crate::editor::sync::is_lua_source_class;
 use crate::project::config;
@@ -25,6 +26,7 @@ use crate::rbx::model::{
     BytecodeModelImportRefs, RbxDomPaths, RbxPlaceFormat, build_rbx_place, is_service_class,
     rbx_dom_instance_path_parts,
 };
+use crate::roblox::services::DEFAULT_SYNC_SERVICES;
 use crate::system::text::normalized_source_bytes;
 
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
@@ -933,7 +935,11 @@ fn side(path: &Path) -> Value {
         .and_then(|n| n.to_str())
         .and_then(|n| n.rsplit_once("-v"))
         .and_then(|(_, v)| v.parse::<u64>().ok());
-    json!({"path":path,"placeId":identity.and_then(|i|i.place_id),"universeId":identity.and_then(|i|i.game_id),"version":version,"versionSource":version.map(|_|"filename")})
+    let mut side = json!({"path":path,"placeId":identity.and_then(|i|i.place_id),"universeId":identity.and_then(|i|i.game_id),"version":version,"versionSource":version.map(|_|"filename")});
+    if let Some(side) = side.as_object_mut() {
+        side.retain(|_, value| !value.is_null());
+    }
+    side
 }
 
 fn snapshot_side(path: &Path, label: Option<&str>) -> Result<Value> {
@@ -980,9 +986,15 @@ fn script_path(root: &Path, relative: &Path) -> Result<std::path::PathBuf> {
     Ok(path)
 }
 
+/// The name of a side of a comparison, for a copy that of what it is one of.
+fn told(path: &Path, copies: &[(PathBuf, String)]) -> String {
+    let copy = copies.iter().find(|(copy, _)| path.starts_with(copy));
+    copy.map_or_else(|| path.display().to_string(), |(_, name)| name.clone())
+}
+
 fn selected_scripts(
-    left: &Path,
-    right: &Path,
+    [left, right]: [&Path; 2],
+    copies: &[(PathBuf, String)],
     files: &[std::path::PathBuf],
     copy: bool,
 ) -> Result<Value> {
@@ -992,6 +1004,11 @@ fn selected_scripts(
         Ok((std::fs::canonicalize(dir)?, loaded.project.source_root))
     };
     let ((a, source_root), (b, target_root)) = (root(left)?, root(right)?);
+    let [before, after] = [left, right].map(|side| told(side, copies));
+    anyhow::ensure!(
+        !copy || !copies.iter().any(|(copy, _)| right.starts_with(copy)),
+        "--copy writes to the second side, and {after} is no folder it can write to"
+    );
     let mut entries = Vec::new();
     let mut writes = BTreeMap::new();
     for path in files.iter().collect::<BTreeSet<_>>() {
@@ -1013,22 +1030,25 @@ fn selected_scripts(
         let current = read(&target)?;
         let status = match (&source, &current) {
             (None, None) => "in neither".to_string(),
-            (None, _) => format!("only in {}", right.display()),
-            (_, None) => format!("only in {}", left.display()),
+            (None, _) => format!("only in {after}"),
+            (_, None) => format!("only in {before}"),
             (Some(one), Some(other)) if one == other => "same".to_string(),
             _ => "changed".to_string(),
         };
         entries.push(json!({"path":path,"status":status,"sourceHash":source.as_deref().map(sha256_hex),"targetHash":current.as_deref().map(sha256_hex)}));
         if copy && status != "same" {
-            let source = source
-                .with_context(|| format!("{} has no {} to copy", left.display(), path.display()))?;
+            let source =
+                source.with_context(|| format!("{before} has no {} to copy", path.display()))?;
             writes.insert(target, source);
         }
     }
     crate::bytecode::apply_file_mutations(&writes, &[])?;
-    Ok(
-        json!({"source":side(left),"target":side(right),"scripts":entries,"copiedAndVerified":writes.len()}),
-    )
+    let [source, target] = [(left, before), (right, after)].map(|(path, name)| {
+        let mut side = side(path);
+        side["path"] = json!(name);
+        side
+    });
+    Ok(json!({"source":source,"target":target,"scripts":entries,"copiedAndVerified":writes.len()}))
 }
 
 #[test]
@@ -1124,9 +1144,19 @@ fn copy_sides(
 }
 
 pub(crate) fn compare_place(mut args: ComparePlaceArgs, project: Option<&Path>) -> Result<()> {
-    if args.against.is_none() {
-        args.against = args.other.take();
+    if let Some(other) = args.other.take() {
+        let typed = other.to_string_lossy();
+        let service = leading_service(&typed, |name| DEFAULT_SYNC_SERVICES.contains(&name));
+        match is_luau_source(&other) || service.is_some() && !other.exists() {
+            true => args.path.push(typed.into_owned()),
+            false => args.against = Some(other),
+        }
     }
+    anyhow::ensure!(
+        !is_luau_source(&args.input),
+        "{0} is one script of a side; `rbx cmp HEAD {0}` compares it with the last commit",
+        args.input.display()
+    );
     split_range(&mut args, project)?;
     if args.scripts.is_empty() {
         args.words = !args.values && !args.pretty && crate::app::output::prints_words();
@@ -1149,11 +1179,12 @@ fn compare_places(
 ) -> Result<()> {
     let started = std::time::Instant::now();
     if !args.scripts.is_empty() {
-        let target = args
-            .against
-            .as_deref()
-            .context("Run `rbx cmp SOURCE_DIR TARGET_DIR --scripts FILE...`")?;
-        let result = selected_scripts(&args.input, target, &args.scripts, args.copy)?;
+        let target = match args.against.take() {
+            Some(target) => target,
+            None => config::load_project(project, None)?.root,
+        };
+        let sides = [args.input.as_path(), &target];
+        let result = selected_scripts(sides, copies, &args.scripts, args.copy)?;
         return print_json_output(&result, args.pretty);
     }
     let database = rbx_reflection_database::get()?;
@@ -1315,18 +1346,14 @@ fn compare_places(
         );
         return Ok(());
     }
-    let told = |path: &Path| match copies.iter().find(|(copy, _)| path.starts_with(copy)) {
-        Some((_, name)) => json!(name),
-        None => json!(path),
-    };
-    result["input"] = told(&args.input);
-    result["target"] = told(&project_path);
+    result["input"] = json!(told(&args.input, copies));
+    result["target"] = json!(told(&project_path, copies));
     if !args.path.is_empty() {
         let versions = [&args.source_version, &args.target_version];
         let sides = [&args.input, &project_path].into_iter().zip(versions);
         let sides = sides.map(|(path, version)| {
             let mut side = snapshot_side(path, version.as_deref())?;
-            side["path"] = told(path);
+            side["path"] = json!(told(path, copies));
             Ok(side)
         });
         result["sides"] = json!(sides.collect::<Result<Vec<_>>>()?);
@@ -1337,6 +1364,12 @@ fn compare_places(
         "project"
     });
     print_json_output(&result, args.pretty)
+}
+
+fn corner_text(corner: &Value) -> String {
+    let corner = corner.as_array().into_iter().flatten();
+    let corner = corner.map(|number| value_text(number, Place::Row));
+    corner.collect::<Vec<_>>().join(",")
 }
 
 fn compared_in_words(
@@ -1370,8 +1403,15 @@ fn compared_in_words(
     };
     let limit = (!args.all).then_some(args.limit.get());
     let mut text = super::place_diff_words::text(result, &sides, limit);
-    if let Some(subtrees) = result.get("subtrees") {
-        text.push_str(&format!("\n{subtrees}"));
+    if args.bounds {
+        for (key, name) in [("before", before), ("after", after)] {
+            let bounds = &result["subtrees"][key]["bounds"];
+            text.push_str(&format!("\n{name}: {} parts", bounds["parts"]));
+            if !bounds["min"].is_null() {
+                let [low, high] = ["min", "max"].map(|key| corner_text(&bounds[key]));
+                text.push_str(&format!(" from {low} to {high}"));
+            }
+        }
     }
     text
 }

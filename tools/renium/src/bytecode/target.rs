@@ -19,9 +19,7 @@ use crate::cli::{
     BytecodeFileArgs, BytecodeInstanceSelectorArgs, BytecodeParentArgs, ProjectInstanceArgs,
     ProjectSourceArgs,
 };
-use crate::editor::paths::{
-    StorePaths, build_editor_instance_paths_for_indices, infer_source_script, path_ordinals_match,
-};
+use crate::editor::paths::{StorePaths, infer_source_script, path_ordinals_match};
 use crate::project::commands::load_structural_project;
 use crate::project::config;
 use crate::project::experience::project_path;
@@ -49,17 +47,26 @@ pub(crate) fn path_of_file(project_root: &Path, typed: &str) -> Option<String> {
     if is_query || !is_script && !typed.contains(['/', '\\']) {
         return None;
     }
-    let loaded = load_structural_project(None, project_root).ok()?;
-    let file = loaded.root.join(project_path(&loaded.root, typed));
-    let staged = config::project_source_to_staged_relatives(&loaded, &file).ok()?;
-    let mut names = match staged.as_slice() {
-        [staged] => (staged.iter())
+    let loaded = load_structural_project(None, project_root).ok();
+    let staged = loaded.as_ref().and_then(|loaded| {
+        let file = loaded.root.join(project_path(&loaded.root, typed));
+        config::project_source_to_staged_relatives(loaded, &file).ok()
+    });
+    let mut names = match staged.as_deref() {
+        Some([staged]) => (staged.iter())
             .map(|name| name.to_string_lossy().into_owned())
             .collect::<Vec<_>>(),
-        _ if is_script => typed.split(['/', '\\']).map(str::to_string).collect(),
+        _ if is_script => {
+            let names = typed.split(['/', '\\']).collect::<Vec<_>>();
+            // The folders above its service are not part of its path.
+            let service = (names.iter()).position(|name| DEFAULT_SYNC_SERVICES.contains(name));
+            let names = names[service.unwrap_or_default()..].iter();
+            names.map(ToString::to_string).collect()
+        }
         _ => return None,
     };
-    let naming = config::project_script_naming(&loaded.project);
+    let naming = (loaded.as_ref()).map(|loaded| config::project_script_naming(&loaded.project));
+    let naming = naming.unwrap_or_default();
     if let Some((_, name, _)) = infer_source_script(names.last()?, &naming) {
         names.pop();
         names.extend(name);
@@ -375,8 +382,7 @@ impl<'a> Target<'a> {
         };
         let route = Route::of(path);
         self.id == Some(document.instances[found].settings_id.as_str())
-            || root(document)
-                .and_then(|root| route.leads_to(document, root, found, false))
+            || (route.leads_to(document, found, false))
                 .is_some_and(|(start, _)| start <= Start::Name)
     }
 
@@ -440,18 +446,26 @@ impl<'a> Target<'a> {
         }
     }
 
-    /// `find_or_service` for a parent. One the store lacks is told with the
-    /// command that makes it.
+    /// `find_or_service` for a parent.
     pub(crate) fn find_as_parent(
         &self,
         document: &SettingsBytecode,
         store: &Path,
     ) -> Result<usize> {
         self.find_or_service(document, store)
-            .map_err(|error| match self.creation(document) {
-                Some(creation) => anyhow!("{error}, and {creation}"),
-                None => error,
-            })
+            .map_err(|error| self.with_creation(document, error))
+    }
+
+    /// The error of a parent the store lacks, with the command that makes it.
+    pub(crate) fn with_creation(
+        &self,
+        document: &SettingsBytecode,
+        error: anyhow::Error,
+    ) -> anyhow::Error {
+        match self.creation(document) {
+            Some(creation) => anyhow!("{error}, and {creation}"),
+            None => error,
+        }
     }
 
     /// The command that makes the first instance on the way to a path that
@@ -721,23 +735,21 @@ impl<'a> Route<'a> {
     fn leads_to(
         &self,
         document: &SettingsBytecode,
-        root: usize,
         index: usize,
         any_case: bool,
     ) -> Option<(Start, Vec<Option<usize>>)> {
         let mut end = self.end();
         let mut at = index;
         let mut numbers = Vec::new();
-        while at != root {
-            let instance = &document.instances[at];
-            let (above, number) = self.above(end, &instance.name, any_case)?;
+        while let Some(parent) = document.instances[at].parent_index {
+            let (above, number) = self.above(end, &document.instances[at].name, any_case)?;
             numbers.push(number);
             end = above;
-            at = instance.parent_index?;
+            at = parent;
             if end == 0 {
                 numbers.reverse();
                 let start = match numbers.len() {
-                    _ if at == root => Start::BelowService,
+                    _ if document.instances[at].parent_index.is_none() => Start::BelowService,
                     1 => Start::Name,
                     _ => Start::Anywhere,
                 };
@@ -745,7 +757,7 @@ impl<'a> Route<'a> {
             }
         }
         numbers.reverse();
-        let (above, _) = self.above(end, &document.instances[root].name, any_case)?;
+        let (above, _) = self.above(end, &document.instances[at].name, any_case)?;
         let game = || self.above(above, "game", any_case);
         let whole = above == 0 || game().is_some_and(|(end, _)| end == 0);
         whole.then_some((Start::Service, numbers))
@@ -775,11 +787,8 @@ fn led_to(
 ) -> (Start, Vec<Numbered>) {
     let mut start = Start::Anywhere;
     let mut found = Vec::new();
-    let Some(root) = root(document) else {
-        return (start, found);
-    };
     for index in 0..document.instances.len() {
-        let Some((from, numbers)) = route.leads_to(document, root, index, any_case) else {
+        let Some((from, numbers)) = route.leads_to(document, index, any_case) else {
             continue;
         };
         let from = match shared {
@@ -870,12 +879,9 @@ fn numbered_as_said(
     if ordinals.is_empty() && found.iter().all(|(_, numbers)| plain(numbers)) {
         return indices;
     }
-    let service = super::query::document_root_service_name(document);
-    let paths = build_editor_instance_paths_for_indices(document, service, &indices);
+    let paths = StorePaths::default();
     let stands = |(index, numbers): &Numbered| {
-        let Some(path) = paths.get(index) else {
-            return false;
-        };
+        let path = paths.of(document, *index);
         let written = numbers.iter().map(|number| number.unwrap_or(1));
         path_ordinals_match(&path.path_ordinals, ordinals)
             && (plain(numbers)

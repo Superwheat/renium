@@ -1140,6 +1140,21 @@ fn staged_merge_settles_a_git_conflict_from_its_three_versions() {
 /// Studio reads `<url>` under a Content property such as MeshContent as an
 /// empty value and opens the place with every mesh, image and sound missing,
 /// so each asset id sits under the child tag that goes with its property name.
+fn one_script_or_path_against_a_revision(fx: &Fixture, place: &str, project: &str) {
+    let script = "src/ReplicatedStorage/Shared/Config.luau";
+    std::fs::write(fx.path(script), "return 4\n").unwrap();
+    let told = |args: &[&str]| fx.text(&[&["cmp", "HEAD"], args, &["--project", project]].concat());
+    let scripts = told(&["--scripts", script]).ok();
+    assert_eq!(scripts["scripts"][0]["status"], "changed", "{scripts}");
+    assert_eq!(scripts["source"]["path"], "HEAD");
+    let refused = told(&[place, "--scripts", script, "--copy"]);
+    assert!(refused.error.is_some());
+    assert_eq!(told(&[script]).ok()["changed"], 1);
+    assert_eq!(told(&["Workspace.New"]).ok()["added"], 1);
+    let one = fx.text(&["cmp", script, "--project", project]).err();
+    assert!(one.contains(&format!("`rbx cmp HEAD {script}`")), "{one}");
+}
+
 #[test]
 fn export_place_writes_asset_ids_in_the_form_studio_reads() {
     let fx = Fixture::new("export-place-assets");
@@ -1214,6 +1229,7 @@ fn export_place_writes_asset_ids_in_the_form_studio_reads() {
     .ok();
     assert_eq!(revision("HEAD").ok()["added"], 1);
     assert_eq!(revision(&place).ok()["added"], 0);
+    one_script_or_path_against_a_revision(&fx, &place, &project);
     assert!(revision("HEAD~7").err().contains("Git revision"));
     for args in [
         &["checkout", "-q", "-b", "feature"][..],

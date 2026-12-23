@@ -605,7 +605,8 @@ impl BatchLocks {
         let mut source_roots = BTreeSet::new();
         for file in &files {
             // A pull writes the store under its own lock, so it comes first.
-            crate::bytecode::pull_missing_service_store(file);
+            // The op on a service that stays without a store tells so.
+            let _ = crate::bytecode::find_service_store(file);
             if let Some(root) = crate::project::storage::source_directory(file).parent() {
                 source_roots.insert(root.to_path_buf());
             }
@@ -1253,7 +1254,11 @@ impl BatchState<'_> {
             Some(format!("{of_op}.{}", below?))
         });
         let place = Target::path(place.as_deref().unwrap_or(raw));
-        Err(place.missing(&state.document, &state.settings_file))
+        let missing = place.missing(&state.document, &state.settings_file);
+        Err(match role {
+            "parent" => place.with_creation(&state.document, missing),
+            _ => missing,
+        })
     }
 
     /// `resolve` for the parent of a copy or a move, which may start with
