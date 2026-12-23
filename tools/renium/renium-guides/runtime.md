@@ -27,7 +27,6 @@ A run that returns one value prints a list of records as a header and a row per 
 What a run costs is its code plus its result, so:
 
 - Return the values and tables themselves. Don't build text with `string.format`, `tostring` or `JSONEncode`: the code is longer, and text you build prints as it is, up to 17 digits per number.
-- Return everything you want to know in one table. A value that cannot be read (a missing child, a member reserved for Roblox) comes back as `error: ...` beside the others; the run still counts as failed.
 - Return the answer (a count, the three worst, the one that is wrong), not the data to find it in. A result past 12,000 characters is cut and kept whole in a file under `.renium/cache/` that the cut line names; `-o FILE` writes a result to a file and prints one line.
 - Code you will run again is sent once: keep it in a file and pass the values, `rbx l -f probe.luau -a "Car 2" -a 5`, read in the file as `local name, n = ...` (`-a` takes JSON, or any other text as a string).
   A function stored in `shared` (`shared.speed = function(name) ... end`, later `return shared.speed("Car 2")`) lasts for the Studio session in Edit and the Play session on the server and each client, but keeps the `require` cache and the `print` of the run that defined it: define it again after a module changes, and have it return what it finds.
@@ -35,7 +34,7 @@ What a run costs is its code plus its result, so:
 
 Wait for what cannot be set (loading, replication); a state the game reaches by its own flow, such as a round ending, is set directly instead (see [playtest](playtest.md)).
 To wait for runtime state, use `rbx wait EXPR -t SECONDS` (returns the value; 60 s unless `-t` says otherwise, up to an hour), never a shell loop of `l` calls with sleeps; use `--shot` for a capture when the wait ends. Reserve `rbx wait 30s` (also `500ms`, `2m`) for a fixed sampling window.
-`l` and `lc` stop a run after 10 s (`-t N` raises it, up to an hour); what it printed and the locals its last `return` names come back with the error under `Read before it stopped`, so a sampler needs no `print`: `local log = {} for i = 1, 600 do log[i] = root.Position task.wait(0.1) end return log`. The same goes for a run that fails halfway. The default grows to cover `task.wait(N)` sleeps written into the code, and to 30 s for code that waits inside a loop.
+`l` and `lc` stop a run after 10 s (`-t N` raises it, up to an hour); what it printed until then comes back with the error, so a long measurement prints each sample as it takes it. The default grows to cover `task.wait(N)` sleeps written into the code, and to 30 s for code that waits inside a loop.
 `EXPR` is an expression or a chunk with its own `return` (`'local p = workspace:FindFirstChild("P"); return p ~= nil'`); a timeout prints `{"ok":false,"timedOut":true,"value":...}` and exits 1, so no shell `timeout` is needed.
 Its `error` names the part that does not hold, a missing child with where one is, an object that is not streamed in and what hides a GUI element; `screen` names the menu that is open.
 `--result LUAU` (also on `play -s --until`) runs once after the condition holds, or when the wait ends without it (`readAt`), and returns `result` with tables intact, replacing a separate `l --server` read; it may run for what is left of `-t`.

@@ -51,21 +51,16 @@ fn line(token: &TokenReference) -> usize {
     token.token().start_position().line()
 }
 
-/// The bytes of a node from its first token through its last.
-pub(crate) fn span(node: &impl Node) -> (usize, usize) {
-    node.tokens().fold((usize::MAX, 0), |(start, end), token| {
-        (
-            start.min(token.token().start_position().bytes()),
-            end.max(token.token().end_position().bytes()),
-        )
-    })
-}
-
 impl Outline<'_> {
     /// A node as it is written in the source, from its first token through
     /// its last, each run of whitespace as one space.
     fn written(&self, node: &impl Node) -> String {
-        let (start, end) = span(node);
+        let (start, end) = node.tokens().fold((usize::MAX, 0), |(start, end), token| {
+            (
+                start.min(token.token().start_position().bytes()),
+                end.max(token.token().end_position().bytes()),
+            )
+        });
         self.source
             .get(start..end)
             .unwrap_or_default()

@@ -570,21 +570,17 @@ fn only_profiler_calls_are_sent_to_perf() {
 }
 
 #[test]
-fn a_failed_run_shows_what_it_had_read() {
-    let failed = |kept: Value| {
-        ensure_luau_api_ok(&serde_json::json!({
-            "ok": false, "context": "client", "kept": kept,
-            "output": [{"type": "print", "message": "began"}],
-            "error": "Runner_7:2: The current thread cannot read 'AvatarJointUpgrade' (lacking capability RobloxScript)",
-        }))
-        .unwrap_err()
-        .to_string()
-    };
-    let shown = failed(serde_json::json!({"spawn": 5, "joints": "error: no"}));
-    let read = "[print] began\nRead before it stopped:\n{\"joints\":\"error: no\",\"spawn\":5}\nHint: only Roblox's own scripts";
-    assert!(shown.contains(read), "{shown}");
-    assert!(!failed(serde_json::json!([])).contains("Read before"));
-    assert!(!failed(Value::Null).contains("Read before"));
+fn a_member_reserved_for_roblox_is_named_with_the_read_that_works() {
+    let shown = ensure_luau_api_ok(&serde_json::json!({
+        "ok": false, "context": "client",
+        "error": "Runner_7:2: The current thread cannot read 'AvatarJointUpgrade' (lacking capability RobloxScript)",
+    }))
+    .unwrap_err()
+    .to_string();
+    assert!(
+        shown.contains("\nHint: only Roblox's own scripts"),
+        "{shown}"
+    );
 }
 
 #[test]
@@ -715,14 +711,6 @@ impl fmt::Display for LuauRunFailure {
 
 impl std::error::Error for LuauRunFailure {}
 
-fn is_empty(value: &Value) -> bool {
-    match value {
-        Value::Array(items) => items.is_empty(),
-        Value::Object(fields) => fields.is_empty(),
-        value => value.is_null(),
-    }
-}
-
 pub(crate) fn ensure_luau_api_ok(result: &Value) -> Result<()> {
     if result.get("ok").and_then(Value::as_bool) == Some(false) {
         let message = result
@@ -764,10 +752,6 @@ Command output:
 ",
             );
             text.push_str(&captured);
-        }
-        if let Some(read) = result.get("kept").filter(|read| !is_empty(read)) {
-            let read = crate::studio::automation::read_so_far(read);
-            text.push_str(&format!("\nRead before it stopped:\n{read}"));
         }
         if !console.is_empty() {
             text.push_str(

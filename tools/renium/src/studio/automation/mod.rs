@@ -40,7 +40,6 @@ mod input;
 mod microprofiler;
 pub(crate) mod monitor;
 pub(crate) mod network;
-mod pieces;
 pub(crate) mod property_access;
 mod recording;
 #[cfg(windows)]
@@ -379,11 +378,6 @@ fn shown_luau_text(
     };
     lines.extend(trailer.iter().cloned());
     lines.join("\n")
-}
-
-/// What a run that failed had read, as its error shows it.
-pub(crate) fn read_so_far(kept: &Value) -> String {
-    shown_luau_text(&result_text::value_text(kept, true), &[], |_| None)
 }
 
 fn luau_cache() -> Option<PathBuf> {
@@ -937,12 +931,13 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
     } else {
         bail!("Missing Luau code. Use -e <code> or -f <file>.");
     };
-    let mut code = pieces::sent_in_pieces(&written);
-    if !args.arg.is_empty() {
+    let code = if args.arg.is_empty() {
+        written.clone()
+    } else {
         // Checked as written, so a syntax error names the caller's own lines.
         validate_luau_syntax(&written)?;
-        code = luau_with_arguments(&code, &args.arg)?;
-    }
+        luau_with_arguments(&written, &args.arg)?
+    };
     let timeout = args
         .timeout
         .unwrap_or(DEFAULT_LUAU_TIMEOUT_SECONDS)
@@ -967,7 +962,7 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
     if let Some(file) = args.file.as_deref() {
         locate_luau_error(&mut result, file, &written);
     }
-    ensure_luau_ok_in_context(&result, player, Some(&written))?;
+    ensure_luau_ok_in_context(&result, player, Some(&code))?;
     if args.runner.detach.is_some() && result.get("detached").is_none() {
         bail!("The Studio plugin predates detached runners; run rbx setup and restart Studio");
     }

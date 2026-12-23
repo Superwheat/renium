@@ -88,9 +88,9 @@ local methods = {
 	Fire = function(self, ...)
 		if self.handler then self.handler(...) end
 	end,
-	Invoke = function(self, ...)
+	Invoke = function(self)
 		while self.OnInvoke == nil do coroutine.yield(math.huge) end
-		return self.OnInvoke(...)
+		return self.OnInvoke()
 	end,
 }
 function newInstance(className)
@@ -217,14 +217,6 @@ for _, role in { "edit", "play-server", "play-client" } do
 
 	local late = run(role, "print('before') _G.busy(5) task.wait(60)", 3)
 	assert(late.timedOut and #late.output == 1, `{role}: a run that worked past its limit before it yielded keeps its output`)
-
-	local KEEPING = "local log = {} __reniumKeep(function() return {log = log} end) for i = 1, 9 do task.wait(10) table.insert(log, i) %s end return log"
-	local cut = run(role, string.format(KEEPING, ""), 35)
-	assert(cut.timedOut and #cut.kept.log == 3, `{role}: a run stopped at its limit gives what it had read`)
-	local broke = run(role, string.format(KEEPING, "if i == 2 then error('broke') end"), 60)
-	assert(not broke.ok and #broke.kept.log == 2, `{role}: a run that failed gives what it had read`)
-	local whole = run(role, string.format(KEEPING, ""), 200)
-	assert(whole.ok and whole.kept == nil and #whole.results[1] == 9, `{role}: {whole.error}`)
 end
 local failed = run("play-server", "print('before') _G.logError('broke') task.wait(60)", 200)
 assert(string.find(failed.error, "broke", 1, true) and #failed.output == 1, "a run ended by a logged error keeps its output")
