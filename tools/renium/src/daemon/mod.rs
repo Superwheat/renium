@@ -1370,6 +1370,18 @@ fn daemon_control_request_inner(
             !needs_runtime || context.get("runtimeId").and_then(Value::as_str).is_some()
         })
     };
+    let mut place = None;
+    if needs_runtime && !ready(&context) {
+        let place = place.insert(presence::known_place(project_root));
+        if !presence::opens_place(operation, &parameters, opens, place)
+            && let Some(diagnosis) = presence::closed(project_root, place)?
+        {
+            bail!(crate::studio::diagnosis::refusal(
+                &diagnosis,
+                Duration::ZERO
+            ));
+        }
+    }
     let daemon_started = context.is_none() && (required || needs_runtime);
     if daemon_started {
         ensure_shared_daemon(&bridge_ports, bridge_wait_seconds)?;
@@ -1387,7 +1399,6 @@ fn daemon_control_request_inner(
         let mut bind_error = None;
         let mut delay = Duration::from_millis(50);
         let mut next_look = started + presence::LOOK_EVERY;
-        let mut place = None;
         let mut diagnosis = Value::Null;
         let mut absent_since = None;
         let mut opened = false;

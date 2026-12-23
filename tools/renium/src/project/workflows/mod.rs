@@ -1814,8 +1814,9 @@ fn window_place((pid, line, started): &EditWindow) -> Option<StudioReopenTarget>
 
 /// The Studio Edit windows on the place `target` names, and those on another
 /// one. The server and clients of a running test count as neither, nor does a
-/// window that does not tell its place. A window `clients` shows connected
-/// with another published place has moved on from the one it started on.
+/// window that does not tell its place; one whose title names no place file is
+/// on another place than a file. A window `clients` shows connected with
+/// another published place has moved on from the one it started on.
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn place_windows(
     target: &StudioReopenTarget,
@@ -1839,7 +1840,11 @@ pub(crate) fn place_windows(
             })
     };
     let told = windows.iter().filter_map(|window| {
-        let place = window_place(window)?;
+        let Some(place) = window_place(window) else {
+            let title = crate::studio::input::studio_window_title(window.0);
+            let of_no_file = title.is_ok_and(|title| !title.contains(".rbxl"));
+            return (wanted.is_some() && of_no_file).then_some((window.0, false));
+        };
         let same = place.file.as_deref().map(canonical) == wanted
             && (place.game_id, place.place_id) == (target.game_id, target.place_id);
         Some((window.0, same && !moved_on(window.0)))

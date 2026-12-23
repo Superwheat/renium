@@ -50,7 +50,8 @@ use crate::cli::{
 use crate::editor::document::is_protected_engine_container;
 use crate::editor::paths::{
     FileMove, ServiceScripts, build_editor_instance_path_parts, build_editor_instance_paths,
-    build_editor_instance_paths_for_indices, build_editor_source_paths_by_index, script_file_names,
+    build_editor_instance_paths_for_indices, build_editor_source_paths_by_index,
+    name_without_file_ending, script_file_names,
 };
 use crate::editor::sync::is_lua_source_class;
 use crate::editor::types::EditorInstancePath;
@@ -661,12 +662,28 @@ pub(crate) fn stabilize_reference_output(
     });
 }
 
+/// Which instance a name means that several have.
+#[derive(Clone, Copy, PartialEq)]
+enum Shared {
+    /// The one nearest its service, when no other is as near.
+    Nearest,
+    /// None: an edit changes only what it was told.
+    Refused,
+}
+
 /// The service and the path of the one instance a name or the end of a path
-/// (`Models.Zombies`) means where no service is given; of several the one
-/// nearest its service, when no other is as near.
-fn instance_in_any_service(project: &ProjectSourceArgs, target: &str) -> Result<(String, String)> {
+/// (`Models.Zombies`) means where no service is given. None where nothing
+/// goes by it.
+fn instance_in_any_service(
+    project: &ProjectSourceArgs,
+    target: &str,
+    shared: Shared,
+) -> Result<Option<(String, String)>> {
     let (names, ordinals) = split_inline_ordinals(high_level_split_path(target));
     let mut found = Vec::new();
+    if names.is_empty() {
+        return Ok(None);
+    }
     for service in saved_services(project)? {
         let ctx = high_level_context(&project.project_root, &project.src_root, &service)?;
         let paths = ctx
@@ -686,12 +703,10 @@ fn instance_in_any_service(project: &ProjectSourceArgs, target: &str) -> Result<
     }
     found.sort_by_key(|(depth, ..)| *depth);
     match found.as_slice() {
-        [] => bail!(
-            "No service or instance is named {target}; `rbx f {target}` finds names that hold it"
-        ),
-        [(_, service, path)] => Ok((service.clone(), path.clone())),
-        [(depth, service, path), (next, ..), ..] if depth < next => {
-            Ok((service.clone(), path.clone()))
+        [] => Ok(None),
+        [(_, service, path)] => Ok(Some((service.clone(), path.clone()))),
+        [(depth, service, path), (next, ..), ..] if depth < next && shared == Shared::Nearest => {
+            Ok(Some((service.clone(), path.clone())))
         }
         _ => {
             let paths = found.iter().take(5).map(|(.., path)| path.as_str());
@@ -703,6 +718,104 @@ fn instance_in_any_service(project: &ProjectSourceArgs, target: &str) -> Result<
             )
         }
     }
+}
+
+/// The path of the instance that a word of a command names by its place in the
+/// files: a script by its file, with or without the source folder, or what a
+/// folder under the source folder holds.
+fn placed_by_file(project: &ProjectSourceArgs, word: &str) -> Result<Option<String>> {
+    let is_script = crate::cli::syntax::is_luau_source(Path::new(word));
+    if !is_script && !word.contains(['/', '\\']) {
+        return Ok(None);
+    }
+    let Ok((root, source)) = configured_project_layout(&project.project_root, &project.src_root)
+    else {
+        return Ok(None);
+    };
+    let source = absolutize_under(&root, &source);
+    if is_script {
+        match crate::automation::tools::script_named(&root, &source, word) {
+            Ok(file) => return instance_of_file(project, &file).map(Some),
+            Err(error) if !starts_with_service(project, word) => return Err(error),
+            Err(_) => {}
+        }
+    }
+    let path = absolutize_under(&root, Path::new(&word.replace('\\', "/")));
+    let below = path.strip_prefix(&source).ok();
+    let below = below.map(|below| below.to_string_lossy().replace('\\', "/"));
+    Ok(below.filter(|below| !below.is_empty()))
+}
+
+/// The path of the instance whose script file `file` is.
+fn instance_of_file(project: &ProjectSourceArgs, file: &Path) -> Result<String> {
+    let loaded = load_structural_project(None, &project.project_root)?;
+    for staged in config::project_source_to_staged_relatives(&loaded, file)? {
+        let Some(service) = staged.iter().next().and_then(|service| service.to_str()) else {
+            continue;
+        };
+        let ctx = high_level_context(&project.project_root, &project.src_root, service)?;
+        let is_file = |path: &Option<PathBuf>| {
+            path.as_ref().is_some_and(|path| {
+                path.file_name() == file.file_name()
+                    && canonical_path(path).is_ok_and(|path| path == file)
+            })
+        };
+        if let Some(index) = ctx.source_paths_by_index.iter().position(is_file) {
+            return Ok(path_text(&ctx.document, index));
+        }
+    }
+    bail!("{} is the script file of no instance", file.display())
+}
+
+fn starts_with_service(project: &ProjectSourceArgs, word: &str) -> bool {
+    let known = |name: &str| project_knows_service(&project.project_root, &project.src_root, name);
+    leading_service(word, known).is_some()
+}
+
+/// The path of the instance a word of an edit names without its service, by
+/// its file or as the only one of its name; none for a word that starts with
+/// a service and for one that names nothing.
+pub(crate) fn placed_by_name(project: &ProjectSourceArgs, word: &str) -> Result<Option<String>> {
+    if let Some(path) = placed_by_file(project, word)? {
+        return Ok(Some(path));
+    }
+    if starts_with_service(project, word) {
+        return Ok(None);
+    }
+    let found = instance_in_any_service(project, word, Shared::Refused)?;
+    Ok(found.map(|(_, path)| path))
+}
+
+/// Puts the path of its instance for each word of an edit that names one
+/// without its service. Behind a service a word lies in it, and only a file is
+/// looked up; else the first word names an instance of any service, and with
+/// `each` so does every other.
+pub(crate) fn place_names(
+    project: &ProjectSourceArgs,
+    words: &mut [String],
+    each: bool,
+) -> Result<()> {
+    let in_service = (words.first()).is_none_or(|word| starts_with_service(project, word));
+    for (at, word) in words.iter_mut().enumerate() {
+        let by_name = !in_service && (at == 0 || each);
+        let placed = match by_name {
+            true => placed_by_name(project, word)?,
+            false => placed_by_file(project, word)?,
+        };
+        // A real service that the project has no store of may get one.
+        let is_service = |name: &str| check_service(name).is_ok();
+        match placed {
+            Some(path) => *word = path,
+            None if by_name
+                && !starts_with_service(project, word)
+                && leading_service(word, is_service).is_none() =>
+            {
+                return Err(target::unknown_name(word));
+            }
+            None => {}
+        }
+    }
+    Ok(())
 }
 
 /// A sync service class, or any service whose store the project holds.
@@ -1545,13 +1658,19 @@ fn place_read_words(
 ) -> Result<(String, Vec<String>)> {
     let known = |name: &str| project_knows_service(&project.project_root, &project.src_root, name);
     let words = [args.service_or_target.take(), args.selector.target.take()];
-    let words = words.into_iter().flatten().chain(more).collect::<Vec<_>>();
+    let mut words = words.into_iter().flatten().chain(more).collect::<Vec<_>>();
+    for word in &mut words {
+        if let Some(path) = placed_by_file(project, word)? {
+            *word = path;
+        }
+    }
     let first = words.first().map(String::as_str);
     let (service, mut targets) = match args.service.take() {
         Some(service) => (Some(service), words),
         None if first.is_some_and(|word| leading_service(word, known).is_none()) => {
             let named = words.join(".");
-            let (service, path) = instance_in_any_service(project, &named)?;
+            let found = instance_in_any_service(project, &named, Shared::Nearest)?;
+            let (service, path) = found.ok_or_else(|| target::unknown_name(&named))?;
             eprintln!("{named} is {path}");
             (Some(service), vec![path])
         }
@@ -2340,7 +2459,7 @@ pub(super) fn bytecode_set_property(mut args: BytecodeSetPropertyArgs) -> Result
     let words = words.chain(std::mem::take(&mut args.more_targets));
     let (assigned, words): (Vec<_>, Vec<_>) = words.partition(|word| assign::is_assignment(word));
     args.property.extend(assigned);
-    let mut targets = place_store_words(&mut args.input, None, words);
+    let mut targets = place_store_words(&mut args.input, None, words, true)?;
     let query = args.where_query.take();
     if targets.len() > 1 || query.is_some() {
         return set_property_of_several(args, &targets, query.as_deref());
@@ -2466,7 +2585,8 @@ fn finish_set_property(
             previous_path,
         )?;
     }
-    crate::automation::requires::note_broken(&mut result);
+    let placed = crate::automation::requires::placed_path(&result);
+    crate::automation::requires::note_requires(&mut result, &placed);
     print_json_output(&result, args.pretty)
 }
 
@@ -2681,7 +2801,10 @@ fn set_property_of_several(
             &read_back.attributes,
         )?;
     }
-    crate::automation::requires::note_broken(&mut result);
+    let placed = (outcomes.iter().flatten())
+        .flat_map(crate::automation::requires::placed_path)
+        .collect::<Vec<_>>();
+    crate::automation::requires::note_requires(&mut result, &placed);
     print_json_output(&result, args.pretty)
 }
 
@@ -2760,6 +2883,9 @@ pub(crate) fn bytecode_rename_where(
         .map(|(id, name)| (Edited::Id(id), name.as_slice()))
         .collect::<Vec<_>>();
     let (outcomes, studio, _) = set_store_properties(&args, stores, &edits)?;
+    let placed = (outcomes.iter().flatten())
+        .flat_map(crate::automation::requires::placed_path)
+        .collect::<Vec<_>>();
     // One write covers every rename, so each outcome lists every changed path.
     let changed_paths = outcomes
         .first()
@@ -2795,7 +2921,7 @@ pub(crate) fn bytecode_rename_where(
         };
         matches.push(&mut result, studio, &["Name".to_string()], &[])?;
     }
-    crate::automation::requires::note_broken(&mut result);
+    crate::automation::requires::note_requires(&mut result, &placed);
     print_json_output(&result, false)
 }
 
@@ -3261,6 +3387,11 @@ impl StorePropertyEdit<'_> {
             self.check_links(index, true)?;
             let subtree = self.subtree(index);
             self.moved.extend(subtree);
+            if let ("Name", Value::String(name)) = (stored.as_str(), &mut value) {
+                let class_name = &self.document.instances[index].class_name;
+                let given = std::mem::take(name);
+                *name = name_without_file_ending(class_name, given, &self.service_dir)?;
+            }
         }
         if self.before.is_none() && property_affects_source_path(scope, &stored) {
             let _span = crate::app::profile::span("edit before kept");

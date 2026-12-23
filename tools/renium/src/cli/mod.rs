@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::num::{NonZeroU64, NonZeroUsize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use clap::builder::{PathBufValueParser, TypedValueParser};
@@ -1150,8 +1150,12 @@ impl ProjectSourceArgs {
     /// The project in the working directory with the default source folder,
     /// as a command run without `-r`/`-d` sees it.
     pub(crate) fn current() -> Self {
+        Self::at(Path::new("."))
+    }
+
+    pub(crate) fn at(root: &Path) -> Self {
         Self {
-            project_root: PathBuf::from("."),
+            project_root: root.to_path_buf(),
             src_root: PathBuf::from("src"),
         }
     }
@@ -2567,7 +2571,9 @@ pub(super) struct CreateInstanceArgs {
 
 #[derive(Args)]
 pub(super) struct ProjectInstanceArgs {
-    #[arg(help = "Service that owns the target, or SERVICE.PATH")]
+    #[arg(
+        help = "Service that owns the target, SERVICE.PATH, a script's file, or a name only one instance has"
+    )]
     pub(super) service: String,
     #[arg(help = "Target path in the service (Lobby.Door, Borders.Border[4])")]
     pub(super) target: Option<String>,
@@ -2613,18 +2619,32 @@ impl DestinationArgs {
     }
 }
 
+/// The name `rn` and `cp` give, as the last word or with `-n`.
+#[derive(Args)]
+pub(super) struct NewNameArgs {
+    #[arg(
+        help = "New name, the last word (a copy without one keeps its name, or is NAME Copy beside one of that name)",
+        value_name = "NEW"
+    )]
+    pub(super) new_name: Option<String>,
+    #[arg(
+        help = "The new name as an option",
+        short = 'n',
+        long = "name",
+        value_name = "NEW",
+        conflicts_with = "new_name"
+    )]
+    pub(super) name: Option<String>,
+}
+
 #[derive(Parser)]
 pub(super) struct CloneInstanceCommandArgs {
     #[command(flatten)]
     pub(super) target: ProjectInstanceArgs,
     #[command(flatten)]
+    pub(super) name: NewNameArgs,
+    #[command(flatten)]
     pub(super) destination: DestinationArgs,
-    #[arg(
-        help = "Name for the copy (default: the name it has, or NAME Copy beside one of that name)",
-        short = 'n',
-        long
-    )]
-    pub(super) name: Option<String>,
     #[arg(help = "Allow edits inside linked packages", long)]
     pub(super) override_packages: bool,
     #[arg(
@@ -2660,8 +2680,8 @@ pub(super) struct MoveInstanceArgs {
 pub(super) struct RenameInstanceArgs {
     #[command(flatten)]
     pub(super) target: ProjectInstanceArgs,
-    #[arg(help = "New name, the last word")]
-    pub(super) name: Option<String>,
+    #[command(flatten)]
+    pub(super) name: NewNameArgs,
     #[arg(
         help = "Rename every instance under the target that matches this query (written as for `rbx f --where`); needs --replace",
         long = "where",
@@ -4002,7 +4022,9 @@ pub(super) struct EditorRevertArgs {
 
 #[derive(Args, Default, Clone)]
 pub(super) struct BytecodeFileArgs {
-    #[arg(help = "Service, SERVICE.PATH or store file")]
+    #[arg(
+        help = "Service, SERVICE.PATH, a script's file, a name only one instance has, or a store file"
+    )]
     pub(super) service_or_file: Option<String>,
     #[arg(
         help = "Store file instead of a service name",

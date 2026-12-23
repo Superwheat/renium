@@ -68,12 +68,12 @@ return out";
 /// names, need and it lacks, as far as something else than the edit makes
 /// them: the containers Studio makes in every place, and what the open place
 /// has there, whole. Nothing the store or a script file holds changes. What
-/// Studio cannot give whole is refused.
+/// Studio cannot give whole is refused. Tells whether it added any.
 pub(crate) fn add_missing_parents(
     settings_file: &Path,
     parents: &[&str],
     pushes: bool,
-) -> Result<()> {
+) -> Result<bool> {
     let document = if settings_file.exists() {
         SettingsBytecode::read_structure_file(settings_file)?
     } else {
@@ -87,7 +87,7 @@ pub(crate) fn add_missing_parents(
         .into_iter()
         .collect::<Vec<_>>();
     let Some(service) = missing.first().map(|path| path[0].as_str()) else {
-        return Ok(());
+        return Ok(false);
     };
     let mut containers = Vec::with_capacity(missing.len());
     for path in &missing {
@@ -111,7 +111,7 @@ pub(crate) fn add_missing_parents(
     let models =
         models_in_studio(settings_file, &missing, &containers, pushes).with_context(unread)?;
     if containers.iter().all(Option::is_none) && models.iter().all(Option::is_none) {
-        return Ok(());
+        return Ok(false);
     }
 
     let _lock = super::lock_or_create_service_store(settings_file, service)?;
@@ -191,7 +191,7 @@ pub(crate) fn add_missing_parents(
             brought.join(" and ")
         );
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The names from the service down to the first instance on the way to `raw`

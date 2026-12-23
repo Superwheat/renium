@@ -29,7 +29,8 @@ use crate::cli::{
 use crate::editor::document::is_protected_engine_container;
 use crate::editor::paths::{
     build_editor_instance_path_parts, build_editor_instance_paths,
-    build_editor_instance_paths_for_indices, build_editor_source_paths_by_index, script_file_names,
+    build_editor_instance_paths_for_indices, build_editor_source_paths_by_index,
+    name_without_file_ending, script_file_names,
 };
 use crate::editor::sync::is_lua_source_class;
 use crate::editor::types::EditorInstancePath;
@@ -496,7 +497,19 @@ pub(crate) fn bytecode_add_instance(mut args: BytecodeAddInstanceArgs) -> Result
             None,
         )?;
     }
+    let beside = second_of_its_name(&result);
+    crate::automation::requires::note_requires(&mut result, &beside);
     print_json_output(&result, args.pretty)
+}
+
+/// The path of the instance an edit added or copied, which stands last in its
+/// parent, where a sibling had its name before.
+pub(crate) fn second_of_its_name(result: &Value) -> Vec<Vec<String>> {
+    let ordinals = result["pathOrdinals"].as_array();
+    match ordinals.and_then(|ordinals| ordinals.last()?.as_u64()) {
+        Some(2..) => crate::automation::requires::placed_path(result),
+        _ => Vec::new(),
+    }
 }
 
 /// What a scoped push of a stored instance carries: the instance with its
@@ -967,8 +980,12 @@ pub(crate) fn register_script_file(
             "{file_name} names its parent instance; register that instance with `rbx ba` and its class, then import the file"
         );
     }
-    let parents = &segments[..segments.len() - 1];
+    let mut parents = segments[..segments.len() - 1].to_vec();
     if source.is_some() {
+        if settings_file.is_file() {
+            let (document, _) = super::read_store(&settings_file)?;
+            spell_as_stored(&document, &mut parents[1..]);
+        }
         let path = json!(parents).to_string();
         add_missing_parents(&settings_file, &[path.as_str()], pushes)?;
     }
@@ -1036,6 +1053,25 @@ pub(crate) fn register_script_file(
         override_packages: source.is_none(),
     };
     add_store_instance(lock, request).map(Some)
+}
+
+/// Gives the names of a path below the service root the letter case the store
+/// has them in, where one sibling alone differs from a name in nothing else.
+fn spell_as_stored(document: &SettingsBytecode, names: &mut [String]) {
+    let mut parent = (document.instances.iter()).position(|one| one.parent_index.is_none());
+    for name in names {
+        let children = document.instances.iter().enumerate();
+        let alike = children
+            .filter(|(_, child)| child.parent_index.is_some() && child.parent_index == parent)
+            .filter(|(_, child)| child.name.to_lowercase() == name.to_lowercase())
+            .collect::<Vec<_>>();
+        let exact = alike.iter().find(|(_, child)| child.name == *name);
+        let Some((index, child)) = exact.or(alike.first().filter(|_| alike.len() == 1)) else {
+            return;
+        };
+        name.clone_from(&child.name);
+        parent = Some(*index);
+    }
 }
 
 /// The store instance a path below the service root names, by exact name at
@@ -1136,6 +1172,7 @@ fn add_store_instance(_lock: SettingsFileLock, request: StoreInstanceRequest) ->
     let service = bytecode_service_name(&document, &settings_file, &service_hint);
     let service_directory = crate::project::storage::source_directory(&settings_file);
     let service_dir = service_directory.as_path();
+    let name = name_without_file_ending(&class_name, name, service_dir)?;
     let sources_before = SourcePathsBefore::capture(
         &document,
         &build_editor_source_paths_by_index(&document, &service, service_dir),
@@ -1538,7 +1575,9 @@ fn renamed_copy(
     (name, writes, removals): (&str, &mut BTreeMap<PathBuf, Vec<u8>>, &mut Vec<PathBuf>),
 ) -> Result<(usize, Vec<(PathBuf, PathBuf)>)> {
     let _span = crate::app::profile::span("copy renamed");
-    let mut value = Value::String(name.to_string());
+    let class_name = &document.instances[root].class_name;
+    let name = name_without_file_ending(class_name, name.to_string(), service_dir)?;
+    let mut value = Value::String(name);
     let scope = instance_api::PropertyScope::Metadata;
     let (stored, _) = super::stored_property_edit(document, root, "Name", &mut value, scope)?;
     if is_protected_engine_container(document, root) {
@@ -2323,7 +2362,7 @@ pub(crate) fn plan_editor_source_file_removals(
 pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> Result<()> {
     let words = args.selector.target.take().into_iter();
     let words = words.chain(std::mem::take(&mut args.more_targets));
-    let more_targets = place_store_words(&mut args.input, None, words);
+    let more_targets = place_store_words(&mut args.input, None, words, true)?;
     let (settings_file, service_hint) = resolve_bytecode_cli_settings_file(
         args.input.settings_file.as_deref(),
         args.input.service_or_file.as_deref(),
@@ -2490,7 +2529,7 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
         result["studio"] = studio;
     }
     crate::app::output::drop_empty(&mut result, &["removedSourcePaths"]);
-    crate::automation::requires::note_broken(&mut result);
+    crate::automation::requires::note_requires(&mut result, &[]);
     print_json_output(&result, args.pretty)
 }
 

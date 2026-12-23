@@ -1019,20 +1019,31 @@ fn folders_by_name(root: &Path, source: &Path, name: &str) -> Vec<String> {
     })
 }
 
-/// The names nearest to one no script goes by, as the end of an error.
+/// The scripts whose names are nearest to one no script goes by, as the end
+/// of an error.
 fn nearest_scripts(root: &Path, source: &Path, name: &str) -> String {
     let naming = script_naming(root);
     let files = script_files(source);
-    let names = files.iter().filter_map(|path| script_name(path, &naming));
-    let names = names.collect::<Vec<_>>();
-    let file = Some(Path::new(name)).filter(|path| has_script_extension(path));
-    let file = file.and_then(|path| script_name(path, &naming));
-    let name = file.as_deref().unwrap_or(name);
-    let wanted = name.rsplit(['/', '\\', '.']).next().unwrap_or(name);
-    let nearest = crate::bytecode::closest_property_names(wanted, names.iter().map(String::as_str));
-    match nearest.as_slice() {
-        [] => String::new(),
-        nearest => format!("; nearest: {}", nearest.join(", ")),
+    let named = files
+        .iter()
+        .filter_map(|path| Some((script_name(path, &naming)?, path)));
+    let named = named.collect::<Vec<_>>();
+    let wanted = match has_script_extension(Path::new(name)) {
+        true => script_name(Path::new(name), &naming).unwrap_or_default(),
+        false => name.rsplit(['/', '\\', '.']).next().unwrap_or(name).into(),
+    };
+    let names = named.iter().map(|(name, _)| name.as_str());
+    let nearest = crate::bytecode::closest_property_names(&wanted, names);
+    let paths = nearest.iter().flat_map(|near| {
+        let alike = named
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(near));
+        alike.map(|(_, path)| relative(root, path))
+    });
+    let paths = paths.take(NAMED_SCRIPTS_LISTED).collect::<Vec<_>>();
+    match paths.is_empty() {
+        true => String::new(),
+        false => format!("; nearest: {}", paths.join(", ")),
     }
 }
 
@@ -1095,6 +1106,9 @@ pub(crate) fn project_scripts_named(
     name: &str,
 ) -> anyhow::Result<Vec<PathBuf>> {
     let (root, source) = script_roots(project)?;
+    if has_script_extension(Path::new(name)) {
+        return Ok(vec![script_named(&root, &source, name)?]);
+    }
     if let Some(path) = script_by_name(&root, &source, name, "ck").map_err(anyhow::Error::msg)? {
         return Ok(vec![path]);
     }
@@ -1460,19 +1474,18 @@ pub(super) fn resolve_read_target(
             if let Some(path) = named()? {
                 return resolve_script(root, &path.to_string_lossy());
             }
-            if !root.join(&path).exists() {
-                let above = find_experience_root(root).ok().flatten();
-                let message = if above.is_some_and(|above| above.join(&path).exists()) {
-                    format!(
-                        "{requested} is not in the chosen place, {}; leave --place out to take the place from the path",
-                        root.display()
-                    )
-                } else {
-                    let nearest = nearest_scripts(root, mapping.source, requested);
-                    format!("{requested} does not exist{nearest}")
-                };
-                return Err(failure(message, "script-read"));
-            }
+            let above = find_experience_root(root).ok().flatten();
+            let elsewhere = above.is_some_and(|above| above.join(&path).exists());
+            let message = if elsewhere && !root.join(&path).exists() {
+                format!(
+                    "{requested} is not in the chosen place, {}; leave --place out to take the place from the path",
+                    root.display()
+                )
+            } else {
+                let nearest = nearest_scripts(root, mapping.source, requested);
+                format!("No script file is at {requested}{nearest}")
+            };
+            return Err(failure(message, "script-read"));
         }
         return resolve_script(root, &path);
     }
@@ -1489,6 +1502,12 @@ pub(super) fn resolve_read_target(
     }
     let nearest = nearest_scripts(root, mapping.source, requested);
     Err(failure(format!("{}{nearest}", unmapped.0.m), "script-read"))
+}
+
+/// The script file that an edit or a check names, as a read does.
+pub(crate) fn script_named(root: &Path, source: &Path, requested: &str) -> anyhow::Result<PathBuf> {
+    resolve_read_target(&ScriptMapping::new(root, source), requested)
+        .map_err(|failure| anyhow::anyhow!(failure.0.m))
 }
 
 fn script_read_at(root: &Path, source: &Path, parameters: &Value) -> Result<Value, Failure> {
@@ -2613,7 +2632,10 @@ mod tests {
         assert!(far.unwrap_err().ends_with("has 1 lines, none at 7"));
         let unknown = super::script_read_at(&root, &source, &json!({ "path": "Panle" }));
         let unknown = unknown.map_err(|e| e.0.m).unwrap_err();
-        assert!(unknown.ends_with("nearest: Panel"), "{unknown}");
+        assert!(
+            unknown.ends_with("nearest: src/Client/Ui/Panel/init.client.luau"),
+            "{unknown}"
+        );
         let nowhere = json!({ "query": "print", "scope": "Client/Shop" });
         assert!(script_grep_at(&root, &source, &nowhere).is_err());
         let mapping = super::ScriptMapping::new(&root, &source);
@@ -2802,40 +2824,50 @@ return Config
         );
         let literal = grep(json!({ "query": "GrantSpins|GrantRevive" })).unwrap();
         assert_eq!(literal["totalMatches"], json!(0));
-        for (query, path) in [
+        let folded =
+            grep(json!({ "query": "^grant", "regex": true, "caseInsensitive": true })).unwrap();
+        assert_eq!(
+            hits(&folded),
+            vec![("src/Server/Shop.server.luau".to_string(), 1)]
+        );
+        let scoped = grep(json!({ "query": "Grant", "scope": "src\\Server/" })).unwrap();
+        assert_eq!(
+            hits(&scoped),
+            vec![("src/Server/Shop.server.luau".to_string(), 1)]
+        );
+        let one_file =
+            grep(json!({ "query": "Grant", "scope": "./src/ServerOther/Wheel.luau" })).unwrap();
+        assert_eq!(
+            hits(&one_file),
+            vec![("src/ServerOther/Wheel.luau".to_string(), 1)]
+        );
+        for (query, told) in [
             (
-                json!({ "query": "^grant", "regex": true, "caseInsensitive": true }),
-                "src/Server/Shop.server.luau",
+                json!({
+                    "query": "grant\\w+", "regex": true, "caseInsensitive": true,
+                    "onlyMatching": true, "scope": "src/Server",
+                }),
+                "src/Server/Shop.server.luau\n1: grantSpins\n3: GrantSpins\n3: grantSpins",
             ),
             (
-                json!({ "query": "Grant", "scope": "src\\Server/" }),
-                "src/Server/Shop.server.luau",
+                json!({ "query": "SPINS", "caseInsensitive": true, "onlyMatching": true }),
+                "src/Server/Shop.server.luau\n1: Spins\n3: Spins\n3: Spins",
             ),
             (
-                json!({ "query": "Grant", "scope": "./src/ServerOther/Wheel.luau" }),
-                "src/ServerOther/Wheel.luau",
+                json!({ "query": "grant", "caseInsensitive": true, "count": true }),
+                "src/Server/Shop.server.luau 2\nsrc/ServerOther/Wheel.luau 1",
+            ),
+            (
+                json!({ "query": "grant", "caseInsensitive": true, "count": true, "limit": 1 }),
+                "src/Server/Shop.server.luau 2\n1 of 2 scripts shown; -l N shows more",
+            ),
+            (
+                json!({ "query": "", "count": true }),
+                "src/Server/Shop.server.luau 3 lines\nsrc/ServerOther/Wheel.luau 1 lines",
             ),
         ] {
-            let found = grep(query).unwrap();
-            assert_eq!(hits(&found), vec![(path.to_string(), 1)], "{found}");
+            assert_eq!(script_hits_text(&grep(query).unwrap()), told);
         }
-        let parts = grep(json!({
-            "query": "grant\\w+", "regex": true, "caseInsensitive": true, "onlyMatching": true,
-            "scope": "src/Server",
-        }))
-        .unwrap();
-        assert_eq!(parts["totalMatches"], json!(2), "{parts}");
-        assert_eq!(
-            script_hits_text(&parts),
-            "src/Server/Shop.server.luau\n1: grantSpins\n3: GrantSpins\n3: grantSpins"
-        );
-        let literal_parts =
-            grep(json!({ "query": "SPINS", "caseInsensitive": true, "onlyMatching": true }))
-                .unwrap();
-        assert_eq!(
-            script_hits_text(&literal_parts),
-            "src/Server/Shop.server.luau\n1: Spins\n3: Spins\n3: Spins"
-        );
         assert!(grep(json!({ "query": "Grant", "onlyMatching": true, "count": true })).is_err());
         let around =
             grep(json!({ "query": "Grant", "scope": "src/Server", "context": 1 })).unwrap();
@@ -2862,24 +2894,6 @@ return Config
         assert_eq!(hits(&code).len(), 2, "{code}");
         let ahead = grep(json!({ "query": "Grant(?!s)", "regex": true })).unwrap_err();
         assert!(ahead.contains("look-ahead"), "{ahead}");
-        let counted =
-            grep(json!({ "query": "grant", "caseInsensitive": true, "count": true })).unwrap();
-        assert_eq!(
-            script_hits_text(&counted),
-            "src/Server/Shop.server.luau 2\nsrc/ServerOther/Wheel.luau 1"
-        );
-        let first =
-            grep(json!({ "query": "grant", "caseInsensitive": true, "count": true, "limit": 1 }))
-                .unwrap();
-        assert_eq!(
-            script_hits_text(&first),
-            "src/Server/Shop.server.luau 2\n1 of 2 scripts shown; -l N shows more"
-        );
-        let all = grep(json!({ "query": "", "count": true })).unwrap();
-        assert_eq!(
-            script_hits_text(&all),
-            "src/Server/Shop.server.luau 3 lines\nsrc/ServerOther/Wheel.luau 1 lines"
-        );
         let texts = |query: &str, more: serde_json::Value| {
             let mut request = json!({ "query": query });
             request

@@ -1249,6 +1249,25 @@ pub(crate) fn infer_source_script(
     })
 }
 
+/// The name an edit gives an instance: a script given its file name, as in
+/// `Shop.server.luau`, is named `Shop`.
+pub(crate) fn name_without_file_ending(
+    class_name: &str,
+    name: String,
+    service_dir: &Path,
+) -> Result<String> {
+    if !is_lua_source_class(class_name) || !name.ends_with(".luau") && !name.ends_with(".lua") {
+        return Ok(name);
+    }
+    match infer_source_script(&name, &config::cached_script_naming(service_dir)) {
+        Some((class, Some(stem), _)) if class == class_name || class == "ModuleScript" => Ok(stem),
+        Some((class, Some(stem), _)) => bail!(
+            "{name} is the file name of a {class}, and this is a {class_name}; give the name alone, {stem}"
+        ),
+        _ => Ok(name),
+    }
+}
+
 pub(crate) fn service_from_changed_path(src_root: &Path, changed_path: &Path) -> Option<String> {
     if let Some(service) = crate::project::storage::service_for_store(src_root, changed_path) {
         return Some(service);

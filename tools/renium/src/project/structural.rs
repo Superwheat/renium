@@ -562,6 +562,11 @@ pub(crate) fn move_instances_between_service_stores(
     let to_moved = |value: &Value| names_row_of(value, &moved_indices);
     source_stored.materialize_where(&mut source_before, None, to_moved)?;
     materialize_for_moves((&mut target_before, &mut target_stored), &[], &names)?;
+    let target_dir = super::storage::source_directory(target_file);
+    let target_sources_before = SourcePathsBefore::capture(
+        &target_before,
+        &build_editor_source_paths_by_index(&target_before, target_service, &target_dir),
+    );
     let (mut documents, other_stores) = load_move_reference_documents(
         &files,
         (source_service, source_before.clone()),
@@ -685,11 +690,14 @@ pub(crate) fn move_instances_between_service_stores(
         &mut writes,
         &mut removals,
     )?;
-    let mut target_source_paths = build_editor_source_paths_by_index(
+    let mut target_source_paths = collect_source_path_updates(
+        &target_sources_before,
         target_after,
         target_service,
-        &super::storage::source_directory(target_file),
-    );
+        &target_dir,
+        &mut writes,
+        &mut removals,
+    )?;
     for old_index in subtree.iter().copied() {
         if script_file_names(&source_before.instances[old_index].class_name).is_none() {
             continue;
@@ -776,6 +784,10 @@ pub(crate) fn move_instances_between_service_stores(
             result["truncated"] = json!(true);
         }
     }
+    let placed = (roots.iter())
+        .map(|root| target_paths[root].path_segments.clone())
+        .collect::<Vec<_>>();
+    crate::automation::requires::note_requires(&mut result, &placed);
     let read = (source_before, source_stored, target_stored, other_stores);
     rayon::spawn(move || drop((read, documents, source_paths_before)));
     log_timing("cross-service move total", move_started);

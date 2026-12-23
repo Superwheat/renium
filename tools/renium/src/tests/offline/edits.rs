@@ -1589,7 +1589,7 @@ fn move_command_reparents_within_and_across_services() {
     for (args, told) in [
         (
             &["Lobby.Door"][..],
-            "Say where it goes: rbx mv Workspace PATH -I PARENT",
+            "Say where it goes: rbx mv Workspace Lobby.Door -I PARENT",
         ),
         (
             &["Lobby.Dor", "Lobby"],
@@ -2880,6 +2880,139 @@ fn clone_command_refuses_roots_cycles_duplicates_and_missing_targets() {
             .err()
             .contains("StarterGui")
     );
+}
+
+/// A project whose ReplicatedStorage.Shared holds Config and Util, which the
+/// script ServerScriptService.Main requires in every way there is.
+fn required_modules(tag: &str) -> Fixture {
+    let fx = Fixture::new(tag);
+    let (service, name) = ("ServerScriptService", "Main");
+    fx.write_store(
+        service,
+        &settings_document(vec![
+            settings_instance("sss", service, service, None),
+            settings_instance("main", name, "Script", Some(0)),
+        ]),
+    );
+    let mut shared = replicated_document();
+    let util = settings_instance("util", "Util", "ModuleScript", Some(1));
+    shared.instances.push(util);
+    fx.write_store("ReplicatedStorage", &shared);
+    fx.write_source("ReplicatedStorage", 2, CONFIG_SOURCE);
+    fx.write_source("ReplicatedStorage", 4, "return {}\n");
+    let requires = "local Shared = game.ReplicatedStorage.Shared\nrequire(Shared.Config)\npcall(require, Shared.Config)\nrequire(Shared[name])\nrequire(Shared.Util)\n";
+    fx.write_source(service, 1, requires);
+    fx
+}
+
+#[test]
+fn an_edit_takes_a_script_by_its_file_or_name_and_tells_what_it_does_to_requires() {
+    let run = |line: &str| {
+        let fx = required_modules("edit-names");
+        let project = fx.path("renium.project.jsonc");
+        let words = line.split(' ').chain(["--project", &project]);
+        let words = words.collect::<Vec<_>>();
+        fx.text(&words)
+    };
+    let left: &[u64] = &[2, 3, 4];
+    for (line, path, broken, ambiguous) in [
+        ("rn Config Other", "ReplicatedStorage.Shared.Other", left, 0),
+        (
+            "rn src/ReplicatedStorage/Shared/Config.luau -n Other.luau",
+            "ReplicatedStorage.Shared.Other",
+            left,
+            0,
+        ),
+        (
+            "rn ReplicatedStorage/Shared/Config.luau Util",
+            "ReplicatedStorage.Shared.Util",
+            left,
+            5,
+        ),
+        (
+            "cp Shared/Config.luau Util",
+            "ReplicatedStorage.Shared.Util",
+            &[],
+            5,
+        ),
+        (
+            "mv Config ServerScriptService",
+            "ServerScriptService.Config",
+            left,
+            0,
+        ),
+        (
+            "mv ReplicatedStorage Config.luau -I Main",
+            "ServerScriptService.Main.Config",
+            left,
+            0,
+        ),
+        ("br Config", "ReplicatedStorage.Shared.Config", left, 0),
+        (
+            "rm src/ReplicatedStorage/Shared",
+            "ReplicatedStorage.Shared",
+            &[2, 3, 4, 5],
+            0,
+        ),
+    ] {
+        let answer = run(line).ok();
+        let lines = |key: &str| {
+            let lines = answer[key].as_array().into_iter().flatten();
+            let number = |line: &Value| line.as_str()?.split(':').nth(1)?.parse::<u64>().ok();
+            lines.filter_map(number).collect::<Vec<_>>()
+        };
+        let placed = crate::automation::requires::placed_path(&answer);
+        let placed = placed.first().map(|names| json!(names.join(".")));
+        let placed = placed.as_ref().unwrap_or(&answer["removed"][0]);
+        assert_eq!(placed, path, "{line}: {answer}");
+        assert_eq!(lines("brokenRequires"), broken, "{line}: {answer}");
+        assert_eq!(
+            lines("ambiguousRequires"),
+            Vec::from_iter((ambiguous > 0).then_some(ambiguous)),
+            "{line}"
+        );
+        let same_name = "ReplicatedStorage.Shared has 2 children named Util now, and a path finds only the first";
+        let told = (ambiguous > 0).then(|| json!([same_name]));
+        assert_eq!(answer.get("sameName"), told.as_ref(), "{line}");
+    }
+    for (line, told) in [
+        (
+            "mv Border -I Cafe",
+            "2 instances are named Border, give one by its path: ",
+        ),
+        (
+            "br Confg",
+            "No service or instance is named Confg; `rbx f Confg` finds",
+        ),
+        (
+            "rn Workspce.Lobby Hall",
+            "There is no service Workspce.Lobby; the closest is Workspace",
+        ),
+        (
+            "rm Shared/Confg.luau",
+            "No script file is at Shared/Confg.luau; nearest: src/ReplicatedStorage/Shared/Config.luau",
+        ),
+        (
+            "rn Config Config.client.luau",
+            "Config.client.luau is the file name of a LocalScript, and this is a ModuleScript; give the name alone, Config",
+        ),
+        (
+            "cp Config ServerScriptService.Main",
+            "ServerScriptService.Main is a path, and the new name is one name alone",
+        ),
+        (
+            "mv Config",
+            "rbx mv ReplicatedStorage Shared.Config -I PARENT",
+        ),
+        ("mv Config -I ServerStorage.Kits", "ServerStorage"),
+        (
+            "cp Config -I ReplicatedStorage.Kits",
+            "`rbx ba ReplicatedStorage -n Kits -c Folder` makes a folder of that name",
+        ),
+    ] {
+        let error = run(line).err();
+        assert!(error.contains(told), "{line}: {error}");
+    }
 }
 
 const NESTED_LINK_REFUSAL: &str = "Cannot edit read-only link \"shared\" at ReplicatedStorage.Outer.Shared. Use --override-packages to replace it intentionally.";

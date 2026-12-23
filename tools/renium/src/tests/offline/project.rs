@@ -98,8 +98,18 @@ fn check_luau_parses_files_folders_and_reports_failures_in_both_modes() {
             "{named}"
         );
     }
-    let unknown = fx.text(&["ck", "Shared.Confg", "--project", &project]);
-    assert!(unknown.err().ends_with("nearest: Config"));
+    let config = "src/ReplicatedStorage/Shared/Config.luau";
+    for file in [&config["src/".len()..], "Shared/Config.luau", "Config.luau"] {
+        let checked = fx.text(&["ck", file, "--project", &project]).ok();
+        assert_eq!(checked, json!({"checked": 1, "ok": true}), "{file}");
+    }
+    for unknown in ["Shared.Confg", "Shared/Confg.luau"] {
+        let refused = fx.text(&["ck", unknown, "--project", &project]).err();
+        assert!(
+            refused.ends_with(&format!("nearest: {config}")),
+            "{refused}"
+        );
+    }
     assert_eq!(
         fx.text(&["ck", "-", "-"]).err(),
         "Use - only once to read source from stdin"
@@ -1266,7 +1276,7 @@ fn a_new_script_that_is_refused_leaves_no_file_and_no_store_entry() {
     );
     assert_eq!(
         refused("notes/Loose.luau", "return 1\n").err(),
-        "notes/Loose.luau is not under a source folder of the project"
+        "notes/Loose.luau is not under a source folder of the project; give a path such as src/ServerScriptService/Loose.luau"
     );
     let (paired, _) = script_edit(
         &fx,
@@ -1352,6 +1362,15 @@ fn a_new_script_gets_the_parents_that_no_store_holds() {
         assert_eq!(classes(&fx, service), held);
         assert_eq!(fs::read_to_string(fx.path(&file)).unwrap(), "return 1\n");
     }
+    // A folder in another letter case is the one the project has, and a path
+    // that starts with its service needs no source folder.
+    let file = "ServerScriptService/systems/match/Late.luau";
+    let args = [file, "--new", "--project", &project, "--no-push"];
+    let (created, _) = script_edit(&fx, &args, "return 1\n");
+    assert_eq!(
+        created.stdout,
+        "src/ServerScriptService/Systems/Match/Late.luau: new ModuleScript, 1 line\nnot pushed (--no-push)\n"
+    );
 
     let draft = fx.path("draft.luau");
     fs::write(&draft, "\u{feff}return 'é'\n").unwrap();
@@ -1409,6 +1428,11 @@ fn an_edit_changes_the_one_script_its_target_names() {
             Err("Logger.luau is a read-only copy of links/Logger.luau"),
         ),
         ("Gone", Err("copy of links/Gone.luau, which is missing")),
+        ("Shared/Made.luau", Ok("Made.luau")),
+        (
+            "Mad",
+            Err("nearest: src/ReplicatedStorage/Shared/Made.luau"),
+        ),
     ] {
         let args = [target, "--project", &project, "return 1", "return 2"];
         let (edited, _) = script_edit(&fx, &args, "");

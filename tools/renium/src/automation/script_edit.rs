@@ -23,6 +23,7 @@ use crate::cli::{BridgeConnectionArgs, ProjectSourceArgs, PushEditorChangesArgs}
 use crate::project::config::{self, LoadedProject};
 use crate::project::experience::project_path;
 use crate::project::package_links::refuse_read_only_copy;
+use crate::roblox::services::DEFAULT_SYNC_SERVICES;
 use crate::system::files::write_utf8_file;
 
 /// Lines of the file printed with a refusal, across all of its places.
@@ -35,7 +36,7 @@ const CLOSE_ENOUGH: f64 = 0.6;
 #[derive(Args)]
 pub(crate) struct ScriptEditArgs {
     #[arg(
-        help = "Script file or instance path (ServerScriptService.Main)",
+        help = "Script file, instance path (ServerScriptService.Main) or a name only one script has",
         value_name = "FILE"
     )]
     file: String,
@@ -96,6 +97,16 @@ struct Request {
     no_push: bool,
     place: Option<String>,
     project: Option<PathBuf>,
+}
+
+/// The option a value is, as `--no-push` or `--place=NAME`.
+fn option_named(value: &str) -> Option<&str> {
+    let name = value.split_once('=').map_or(value, |(name, _)| name);
+    let commands = crate::cli::commands();
+    let own = commands.find_subcommand("se")?;
+    (own.get_arguments().chain(commands.get_arguments()))
+        .any(|option| crate::cli::respell::is_typed(option, name))
+        .then_some(name)
 }
 
 /// A value that reads like an option where an OLD was expected.
@@ -176,7 +187,14 @@ fn edit_request(mut args: ScriptEditArgs) -> Result<Request> {
                 target.file
             ),
             _ => {
-                let Some(new) = values.next() else {
+                let new = values.next();
+                if let Some(option) = new.as_deref().and_then(option_named) {
+                    bail!(
+                        "The OLD of {} before {option} has no NEW: values come in OLD NEW pairs, and an empty NEW (\"\") deletes OLD",
+                        target.file
+                    );
+                }
+                let Some(new) = new else {
                     bail!(
                         "The last OLD of {} has no NEW: values come in OLD NEW pairs{}",
                         target.file,
@@ -313,16 +331,24 @@ fn with_line_breaks(text: &str, range: &Range<usize>, new: &str) -> String {
 
 /// Replaces `old` in `text` by `new`, both given with LF line breaks: its one
 /// occurrence, or every one with `all`. The lines that stay and the text
-/// around a replacement are kept byte for byte (`with_line_breaks`).
+/// around a replacement are kept byte for byte (`with_line_breaks`). An OLD
+/// that ends in a line break also means the last line of a file that has none
+/// there.
 fn replace(text: &str, old: &str, new: &str, all: bool) -> Result<Replaced, Miss> {
     let view = LfView::new(text);
-    let starts = view
+    let mut starts = view
         .text
         .match_indices(old)
         .map(|(at, _)| at)
         .collect::<Vec<_>>();
+    let (mut old, mut new) = (old, new);
     if starts.is_empty() {
-        return Err(Miss::Absent);
+        let last = old.strip_suffix('\n').filter(|last| !last.is_empty());
+        let Some(last) = last.filter(|last| view.text.ends_with(last)) else {
+            return Err(Miss::Absent);
+        };
+        starts.push(view.text.len() - last.len());
+        (old, new) = (last, new.strip_suffix('\n').unwrap_or(new));
     }
     if starts.len() > 1 && !all {
         let lines = Lines::of(&view.text);
@@ -1132,8 +1158,11 @@ fn finish(files: Vec<(String, Value)>, push: Value) -> Result<()> {
     )
 }
 
-/// The path of a script that does not exist yet.
-fn new_script_path(root: &Path, requested: &str) -> Result<PathBuf> {
+/// The path of a script that does not exist yet. One that starts with a
+/// service lies under the source folder, unless the project reads it where it
+/// says.
+fn new_script_path(loaded: &LoadedProject, requested: &str) -> Result<PathBuf> {
+    let root = loaded.root.as_path();
     let given = PathBuf::from(requested);
     if !has_script_extension(&given) {
         bail!(
@@ -1146,7 +1175,14 @@ fn new_script_path(root: &Path, requested: &str) -> Result<PathBuf> {
     {
         bail!("{requested}: give the path without `..`");
     }
-    let path = root.join(project_path(root, requested));
+    let given = project_path(root, requested);
+    let mut path = root.join(&given);
+    let first = given.split('/').next().unwrap_or_default();
+    if DEFAULT_SYNC_SERVICES.contains(&first)
+        && config::project_source_to_staged_relatives(loaded, &path)?.is_empty()
+    {
+        path = root.join(&loaded.project.source_root).join(&given);
+    }
     if path.exists() {
         bail!("{requested} already exists; `rbx se FILE OLD NEW` edits it");
     }
@@ -1182,7 +1218,10 @@ fn add_script(loaded: &LoadedProject, path: &Path, source: &str, pushes: bool) -
     let source_root = loaded.root.join(&loaded.project.source_root);
     let staged = config::project_source_to_staged_relatives(loaded, path)?;
     if staged.is_empty() {
-        bail!("{file} is not under a source folder of the project");
+        bail!(
+            "{file} is not under a source folder of the project; give a path such as {}/ServerScriptService/{file_name}",
+            loaded.project.source_root.display()
+        );
     }
     let plain = path.strip_prefix(&source_root).ok();
     if plain.is_none_or(|plain| staged != [plain.to_path_buf()]) {
@@ -1225,8 +1264,8 @@ fn add_script(loaded: &LoadedProject, path: &Path, source: &str, pushes: bool) -
         .map(PathBuf::from)
         .find(|written| has_script_extension(written));
     let mut ids = texts("createdFolders").collect::<Vec<_>>();
-    let outermost = spec.path_segments.len() - ids.len();
-    let new_folder = (!ids.is_empty()).then(|| spec.path_segments[..outermost].join("."));
+    let stands = texts("pathSegments").collect::<Vec<_>>();
+    let new_folder = (!ids.is_empty()).then(|| stands[..stands.len() - ids.len()].join("."));
     ids.extend(text("settingsId").map(str::to_string));
     Ok(Created {
         path: written.unwrap_or_else(|| path.to_path_buf()),
@@ -1276,7 +1315,7 @@ fn create(
     push: Push,
 ) -> Result<()> {
     let source = new_source(request, stdin)?;
-    let path = new_script_path(&loaded.root, &request.targets[0].file)?;
+    let path = new_script_path(loaded, &request.targets[0].file)?;
     if let Some(refusal) = syntax_refusal(&relative(&loaded.root, &path), &source, None) {
         return refuse(&[refusal]);
     }
@@ -1457,6 +1496,22 @@ mod tests {
         ] {
             let (edited, _) = edited(mostly_crlf, &[(old, new)], false).unwrap();
             assert_eq!(edited, text);
+        }
+        for (old, new, text) in [
+            ("return a\n", "return b\n", "local a = 1\r\nreturn b"),
+            (
+                "return a\n",
+                "\n\nreturn b\n",
+                "local a = 1\r\n\r\n\r\nreturn b",
+            ),
+            ("return a\n", "", "local a = 1\r\n"),
+        ] {
+            let last = edited("local a = 1\r\nreturn a", &[(old, new)], false);
+            assert_eq!(
+                last.unwrap().0,
+                text,
+                "{new:?} for a last line without a break"
+            );
         }
         assert_eq!(
             edited(crlf, &[("    local b = 2\nreturn a + b", "x")], false),
@@ -1644,11 +1699,22 @@ mod tests {
             missing
                 .error
                 .as_deref()
-                .is_some_and(|error| error.starts_with("src/C.luau does not exist")),
+                .is_some_and(|error| error.starts_with("No script file is at src/C.luau")),
             "{:?}",
             missing.error
         );
         assert_eq!(project.read("A.luau"), A);
+
+        for option in ["--no-push", "--place=Other", "--output-mode", "-f"] {
+            let ran = project.text(&["src/A.luau", "local a = 1", option, "return a", "return 1"]);
+            let error = ran.error.unwrap_or_default();
+            let told = format!(
+                "The OLD of src/A.luau before {} has no NEW",
+                option.split('=').next().unwrap()
+            );
+            assert!(error.starts_with(&told), "{option}: {error}");
+            assert_eq!(project.read("A.luau"), A);
+        }
     }
 
     #[test]

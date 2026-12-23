@@ -34,7 +34,8 @@ use crate::bytecode::{
 };
 use crate::editor::document::is_protected_engine_container;
 use crate::editor::paths::{
-    build_editor_instance_paths_for_indices, build_editor_source_paths_by_index, script_file_names,
+    build_editor_instance_paths_for_indices, build_editor_source_paths_by_index,
+    name_without_file_ending, script_file_names,
 };
 use crate::editor::sync::is_lua_source_class;
 use crate::editor::types::EditorInstancePath;
@@ -299,6 +300,9 @@ pub(crate) struct BatchOutcome {
     pub(crate) result: Value,
     pub(crate) pushes: Vec<StorePush>,
     pub(crate) studio: StudioPrep,
+    /// The paths of the renamed and moved instances, and of the new ones that
+    /// share their name with a sibling.
+    pub(crate) placed: Vec<Vec<String>>,
 }
 
 pub(crate) struct StorePush {
@@ -340,6 +344,7 @@ pub(crate) fn bytecode_add_batch(
         mut result,
         pushes,
         studio,
+        placed,
     } = apply_store_batch(
         ops,
         &|service| resolve_bytecode_cli_settings_file(None, Some(service), None),
@@ -379,7 +384,7 @@ pub(crate) fn bytecode_add_batch(
         }
         result["verified"] = json!(verified);
     }
-    crate::automation::requires::note_broken(&mut result);
+    crate::automation::requires::note_requires(&mut result, &placed);
     print_json_output(&result, pretty)
 }
 
@@ -744,7 +749,7 @@ impl BatchState<'_> {
         Ok(())
     }
 
-    fn add(&mut self, item: BatchAddItem) -> Result<()> {
+    fn add(&mut self, mut item: BatchAddItem) -> Result<()> {
         self.check_new_ref(item.reference.as_deref())?;
         let service = item.service.as_deref();
         let parent = match item.upsert {
@@ -754,6 +759,8 @@ impl BatchState<'_> {
         let Some((store, parent)) = parent else {
             return Ok(());
         };
+        let service_dir = &self.stores[store].service_dir;
+        item.name = name_without_file_ending(&item.class, item.name, service_dir)?;
         let mut props = item.props;
         with_tags(&mut props, item.tags)?;
         let source = given_source(item.source, item.source_file.as_deref(), &mut props)?;
@@ -974,6 +981,8 @@ impl BatchState<'_> {
         with_tags(&mut props, op.tags)?;
         self.stores[copied_to].check_links(parent, false)?;
         let state = &mut self.stores[store];
+        let class_name = &state.document.instances[original].class_name;
+        let name = name_without_file_ending(class_name, op.name, &state.service_dir)?;
         let subtree = state.index.subtree(original);
         state.read_values(&subtree)?;
         // A copy takes the references inside its original along to the
@@ -997,7 +1006,7 @@ impl BatchState<'_> {
             (&mut state.document, &mut state.index),
             (&service, held),
             (original, parent),
-            Some(&op.name),
+            Some(&name),
         )?;
         for &(old, new) in &cloned.copies {
             self.stores[copied_to].touch(new);
@@ -1054,7 +1063,9 @@ impl BatchState<'_> {
         };
         let mut receipt = Receipt::new("rename", at);
         let state = &mut self.stores[at.0];
-        receipt.from = Some(state.change_metadata(at.1, "Name", Value::String(op.name), None)?);
+        let class_name = &state.document.instances[at.1].class_name;
+        let name = name_without_file_ending(class_name, op.name, &state.service_dir)?;
+        receipt.from = Some(state.change_metadata(at.1, "Name", Value::String(name), None)?);
         self.record(None, receipt);
         Ok(())
     }
@@ -1624,7 +1635,8 @@ impl BatchState<'_> {
         studio.write_files(&folders, writes, &removals)?;
         release_settings_file_locks(std::mem::take(&mut self.locks._held));
         let _span = crate::app::profile::span("batch receipts");
-        let mut receipts = self.receipt_values(&script_files, &folders);
+        let mut placed = Vec::new();
+        let mut receipts = self.receipt_values(&script_files, &folders, &mut placed);
         let touched = self.stores.iter().filter(|store| store.touched).count();
         let mut result = json!({
             "ok": true,
@@ -1647,6 +1659,7 @@ impl BatchState<'_> {
             result,
             pushes,
             studio,
+            placed,
         })
     }
 
@@ -1657,6 +1670,7 @@ impl BatchState<'_> {
         &self,
         script_files: &[HashMap<String, (PathBuf, bool)>],
         folders: &FolderSpellings,
+        placed: &mut Vec<Vec<String>>,
     ) -> Vec<Value> {
         let mut standing = vec![Vec::new(); self.stores.len()];
         for receipt in self
@@ -1691,6 +1705,14 @@ impl BatchState<'_> {
                 if *adopted {
                     object.insert("adoptedSource".to_string(), json!(true));
                 }
+            }
+            if receipt.path.is_none()
+                && match receipt.op {
+                    "rename" | "move" => true,
+                    op => op != "set" && path.path_ordinals.last() > Some(&1),
+                }
+            {
+                placed.push(path.path_segments.clone());
             }
             object.insert("op".to_string(), json!(receipt.op));
             let mut alike = object.clone();
