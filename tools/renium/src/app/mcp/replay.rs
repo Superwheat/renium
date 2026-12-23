@@ -25,8 +25,15 @@ use crate::system::captures::is_image_file_name;
 
 const PLAYERS: [&str; 4] = ["-p", "--players", "-n", "--clients"];
 
-/// The arguments each open Play session started with, by its place.
-pub(super) type Open = HashMap<String, Vec<String>>;
+/// The open Play sessions by their place.
+pub(super) type Open = HashMap<String, Session>;
+
+#[derive(Clone, Default)]
+pub(super) struct Session {
+    start: Vec<String>,
+    /// Something ran in it, or it went on from an earlier one.
+    used: bool,
+}
 
 #[derive(Default)]
 pub(super) struct Memory {
@@ -288,14 +295,21 @@ fn note_session(open: &mut Open, args: &[String], text: &str) -> Started {
         take(&["--device"], device.map(str::to_owned));
         let running = answer["alreadyRunning"] == true;
         started.joined = running || separate && option_value(args, &["--saves"]) != "fresh";
-        let line = || [args, &started.taken].concat();
+        let session = || Session {
+            start: [args, &started.taken].concat(),
+            used: started.joined,
+        };
         if answer["stopped"] == true {
             open.remove(&place_of(args));
         } else if running {
-            open.entry(place_of(args)).or_insert_with(line);
+            open.entry(place_of(args)).or_insert_with(session);
         } else if answer["launchNonce"].is_string() {
-            open.insert(place_of(args), line());
+            open.insert(place_of(args), session());
         }
+    } else if step_kind(args) != StepKind::Read
+        && let Some(session) = open.get_mut(&place_of(args))
+    {
+        session.used = true;
     }
     started
 }
@@ -324,7 +338,7 @@ fn repeatables(ran: &[Ran], mut open: Open, cwd: &Path) -> (Vec<Ran>, Vec<usize>
             && (!matches!(step_subcommand(&step.line.args), Some((_, "test")))
                 || step.line.args.iter().any(|arg| arg == "--keep-open"))
         {
-            open.insert(place, Vec::new());
+            open.insert(place, Session::default());
         }
     }
     (kept, left)
@@ -349,9 +363,9 @@ fn with_start(mut steps: Vec<Line>, open: &Open, cwd: &Path) -> Vec<Line> {
             .find(|line| is_play_start_step(&line.args) || needs(line));
         if first.is_some_and(|line| !is_play_start_step(&line.args)) {
             let args = with_step_place(&["play".into(), "-s".into()], Some(&place));
-            let start = started.and_then(|args| {
+            let start = started.and_then(|session| {
                 let line = Line {
-                    args: args.clone(),
+                    args: session.start.clone(),
                     ..Line::default()
                 };
                 repeatable(&line, cwd, true)
@@ -658,7 +672,12 @@ fn prepared(mut check: Check, ran: &[Ran], open: &Open, cwd: &Path) -> Result<Pr
     );
     let count = ran.len();
     check.steps = with_start(ran.into_iter().map(|ran| ran.line).collect(), open, cwd);
-    if check.steps.len() > count || check.steps.iter().any(|step| step.answer.is_none()) {
+    let (starts, ran) = check.steps.split_at(check.steps.len() - count);
+    let unused = |start: &Line| {
+        let session = open.get(&place_of(&start.args));
+        session.is_some_and(|session| !session.used)
+    };
+    if !starts.iter().all(unused) || ran.iter().any(|step| step.answer.is_none()) {
         for step in &mut check.steps {
             step.answer = None;
         }
@@ -691,7 +710,7 @@ pub(super) fn keep(check: Check, mut ran: Vec<Ran>, open: &Open, cwd: &Path) -> 
         check.name
     );
     if !has_answers(&check.steps) {
-        text += ", which keeps its answers: these steps went on in an open session";
+        text += ", which keeps its answers: other steps ran before these in the session";
     }
     if !left.is_empty() {
         text += &format!("\nLeft out: {}", named(left.into_iter()));
@@ -1394,7 +1413,12 @@ mod tests {
         let root = crate::tests::support::temp_dir("kept-answers");
         std::fs::write(root.join("renium.project.jsonc"), "{}").unwrap();
         let mut open = Open::new();
-        open.insert(String::new(), line("play -s", None).args);
+        let start = line("play -s", None).args;
+        note_session(&mut open, &start, r#"{"launchNonce":"a"}"#);
+        let new = open.clone();
+        note_session(&mut open, &line("ui -p 1", None).args, "");
+        assert!(!open[""].used);
+        note_session(&mut open, &line("lc x()", None).args, "");
         for (name, steps, open, answers) in [
             (
                 "own",
@@ -1409,6 +1433,7 @@ mod tests {
                 0,
             ),
             ("late", vec![line("lc return(1)", Some("1"))], &open, 0),
+            ("next", vec![line("lc return(1)", Some("1"))], &new, 1),
             (
                 "offline",
                 vec![line("q a.rbxl x", Some("1"))],
@@ -1422,7 +1447,7 @@ mod tests {
                 .map(|(number, line)| Ran { number, line });
             let check = checks::read_keep(name).unwrap();
             let told = keep(check, ran.collect(), open, &root).unwrap();
-            assert_eq!(told.contains("open session"), answers == 0, "{told}");
+            assert_eq!(told.contains("ran before"), answers == 0, "{told}");
             let kept = checks::find(Some(&checks::root(&root).unwrap()), name).unwrap();
             let answered = kept.steps.iter().filter(|step| step.answer.is_some());
             assert_eq!(answered.count(), answers, "{name}");

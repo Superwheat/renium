@@ -65,7 +65,7 @@ A standalone `play -s` leaves the session running on a failed wait, even with `-
 
 ## Kept checks
 
-Keep a batch that proves something and run it by name after every later change, instead of writing its steps again. Next to `steps`, `"keep":"shop: buying takes the price"` writes them with their answers to `RENIUM/checks/shop.txt` once all of them worked. A batch that went on in an open session is kept without answers: the first `do` runs it in a session of its own and keeps those. A shell gives the commands on stdin:
+Keep a batch that proves something and run it by name after every later change, instead of writing its steps again. Next to `steps`, `"keep":"shop: buying takes the price"` writes them with their answers to `RENIUM/checks/shop.txt` once all of them worked. Where other steps ran in the session before them, the first `do` runs them in a session of their own and keeps those answers. A shell gives the commands on stdin:
 
 ```powershell
 rbx do --keep 'buy item=Dog price=50: buying takes the price'   # stdin: one command per line, with {item} and {price} in it
