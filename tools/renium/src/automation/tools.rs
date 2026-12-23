@@ -3363,6 +3363,7 @@ return Config
                 r"(?<!task\.)wait\(",
                 r"use rbx sg -E 'wait\(' --not 'task.wait('",
             ),
+            ("(?<!a|b)c", "is not supported; --not TEXT leaves lines out"),
             (
                 r"(a)\1",
                 "is not a regular expression: backreferences are not supported",
