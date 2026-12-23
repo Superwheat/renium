@@ -3752,9 +3752,11 @@ pub(crate) struct TargetedPush {
     pub(crate) previous_ids: HashSet<String>,
     /// Whether what stands under the chosen instances went with them.
     pub(crate) exact: bool,
-    /// Whether each instance went whole: no property filter, no instance
-    /// list or path list file, no upsert of instances alone.
+    /// Whether each instance went whole, or with the values of `edited`: no
+    /// property filter, no instance list or path list file, no upsert of
+    /// instances alone.
     pub(crate) whole_rows: bool,
+    pub(crate) edited: Vec<crate::editor::types::EditedValues>,
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -3779,6 +3781,7 @@ impl TargetedPush {
                 && args.target_settings_id_files.is_empty()
                 && args.changed_paths_files.is_empty()
                 && !args.upsert_instances_only,
+            edited: args.edited_values.clone(),
         }
     }
 }
@@ -3866,6 +3869,7 @@ pub(crate) fn targeted_baseline(
                     &pushed.ids,
                     pushed.exact,
                     &pushed.previous_ids,
+                    &pushed.edited,
                 )
                 .unwrap_or(false)
                 {
@@ -3914,18 +3918,24 @@ pub(super) fn push_only_created_instances(summary: &Map<String, Value>) -> bool 
 /// at the same place, and a written instance must hold every value it held
 /// before, each one a push writes: a write sets values and resets none. A
 /// push sends no PackageLink and not the viewport's camera, and a script's
-/// file is named after its RunContext, so a change there keeps nothing.
+/// file is named after its RunContext, so a change there keeps nothing. Of an
+/// instance of `edited` only the edited values were written.
 pub(crate) fn store_rows_differ_only_at(
     held: &[u8],
     files: &[u8],
     ids: &HashSet<String>,
     exact: bool,
     previous_ids: &HashSet<String>,
+    edited: &[crate::editor::types::EditedValues],
 ) -> Result<bool> {
     use crate::settings::bytecode::property_edit::{decode_rows, whole_row_digests_of_both};
     let (was, now) = whole_row_digests_of_both(held, files, None);
     let (Some(was), Some(now)) = (was?, now?) else {
         return Ok(false);
+    };
+    let edited = crate::editor::types::EditedValues::names_by_id(edited);
+    let carries = |chosen: &[bool], row: usize| {
+        chosen[row] && !edited.contains_key(now.instances[row].settings_id.as_str())
     };
     let count = was.instances.len();
     if now.instances.len() > count
@@ -3959,7 +3969,7 @@ pub(crate) fn store_rows_differ_only_at(
                 if !chosen[index]
                     && now.instances[index]
                         .parent_index
-                        .is_some_and(|parent| parent < total && chosen[parent])
+                        .is_some_and(|parent| parent < total && carries(&chosen, parent))
                 {
                     chosen[index] = true;
                     joined = true;
@@ -4055,7 +4065,7 @@ pub(crate) fn store_rows_differ_only_at(
             if !chosen[index]
                 && now.instances[index]
                     .parent_index
-                    .is_some_and(|parent| parent < count && chosen[parent])
+                    .is_some_and(|parent| parent < count && carries(&chosen, parent))
             {
                 chosen[index] = true;
                 joined = true;
@@ -4079,6 +4089,15 @@ pub(crate) fn store_rows_differ_only_at(
     let (was_rows, _) = decode_rows(held, &was_indices)?;
     let (now_rows, _) = decode_rows(files, &differing)?;
     Ok(was_rows.iter().zip(&now_rows).all(|(was, now)| {
+        let written = edited.get(now.settings_id.as_str()).is_none_or(|names| {
+            let same =
+                |held: &Map<String, Value>, name: &String, value| held.get(name) == Some(value);
+            (now.properties.iter())
+                .all(|(name, value)| names.contains(name) || same(&was.properties, name, value))
+                && (now.attributes.iter()).all(|(name, value)| {
+                    names.contains(&format!("@{name}")) || same(&was.attributes, name, value)
+                })
+        });
         // Studio holds a Decal's ColorMapContent as its TextureContent.
         let mirror = "ColorMapContent";
         let mirrored = !crate::settings::equivalence::reconciliation_property_is_engine_mirror(
@@ -4090,6 +4109,7 @@ pub(crate) fn store_rows_differ_only_at(
             .get(mirror)
             .is_none_or(|map| now.properties.get("TextureContent") == Some(map));
         mirrored
+            && written
             && !matches!(now.class_name.as_str(), "PackageLink" | "Camera")
             && was
                 .properties

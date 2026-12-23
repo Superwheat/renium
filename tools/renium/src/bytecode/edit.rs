@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 use walkdir::WalkDir;
 
 use crate::app::output::print_json_output;
-use crate::bytecode::answer::{Refusals, listed_paths};
+use crate::bytecode::answer::{EXAMPLES, LISTED, Refusals, listed_paths};
 use crate::bytecode::assign::{Assigned, assign, is_assignment};
 use crate::bytecode::missing::add_missing_parents;
 use crate::bytecode::query::parse_property_assignments;
@@ -37,7 +37,7 @@ use crate::editor::paths::{
 };
 use crate::editor::review::plugin_cannot_write_property;
 use crate::editor::sync::is_lua_source_class;
-use crate::editor::types::EditorInstancePath;
+use crate::editor::types::{EditedValues, EditorInstancePath};
 use crate::project::package_links::{
     LinkCFrame, instance_link_cframe, linked_model_property, transform_linked_model,
 };
@@ -208,26 +208,23 @@ pub(crate) fn cframe_with_part(
     Ok(json!({ "_type": "CFrame", "components": components }))
 }
 
-/// Whether `name` is a place, as a BasePart or a Model has it.
-pub(crate) fn names_place(name: &str) -> bool {
-    is_whole_place(name)
-        || ["Position", "Orientation", "Rotation"]
-            .iter()
-            .any(|place| place.eq_ignore_ascii_case(name))
+/// The name Studio has for `name`, a place as a BasePart or a Model has it; it
+/// shows the pivot of a Model as its Origin.
+pub(crate) fn place_name(name: &str) -> Option<&'static str> {
+    ["CFrame", "Origin", "Position", "Orientation", "Rotation"]
+        .into_iter()
+        .find(|place| place.eq_ignore_ascii_case(name))
 }
 
-/// Whether `name` is the position and the orientation of a place in one:
-/// Studio shows the pivot of a Model as its Origin.
+/// Whether `name` is the position and the orientation of a place in one.
 pub(crate) fn is_whole_place(name: &str) -> bool {
-    ["CFrame", "Origin"]
-        .iter()
-        .any(|place| place.eq_ignore_ascii_case(name))
+    matches!(place_name(name), Some("CFrame" | "Origin"))
 }
 
 /// Whether `name` is a place that a Model or a Folder, which saves none, takes
 /// for the parts it holds.
 pub(crate) fn places_container(instance: &SettingsBytecodeInstance, name: &str) -> bool {
-    names_place(name)
+    place_name(name).is_some()
         && instance.parent_index.is_some()
         && (instance.class_name == "Folder"
             || rbx_reflection_database::get().is_ok_and(|database| {
@@ -291,13 +288,14 @@ pub(crate) fn container_place(
 
 /// Moves the parts of the Model or Folder at `rows[0]` together, so that its
 /// pivot goes from `place` to another stored CFrame. A Model keeps that pivot,
-/// as it does after `PivotTo`.
+/// as it does after `PivotTo`. Returns its row and
+/// every other that holds a new place.
 pub(crate) fn move_container(
     document: &mut SettingsBytecode,
     rows: &[usize],
     place: &ContainerPlace,
     to: &Value,
-) -> Result<()> {
+) -> Result<Vec<usize>> {
     let container = &mut document.instances[rows[0]];
     if place.is_middle
         && let Some(property) = linked_model_property(&container.class_name)?
@@ -306,7 +304,11 @@ pub(crate) fn move_container(
     }
     let from = LinkCFrame::from_json(&place.pivot).context("The pivot is no CFrame")?;
     let to = LinkCFrame::from_json(to).context("The place is no CFrame")?;
-    transform_linked_model(document, rows, to.then(from.inverse()), false)
+    let mut moved = transform_linked_model(document, rows, to.then(from.inverse()), false)?;
+    if moved.first() != rows.first() {
+        moved.insert(0, rows[0]);
+    }
+    Ok(moved)
 }
 
 /// Gives each Model or Folder at `indices`, which saves no place, the one
@@ -514,9 +516,12 @@ pub(crate) fn bytecode_add_instance(mut args: BytecodeAddInstanceArgs) -> Result
     if args.push {
         push_stored_instance_reading(
             &mut result,
-            &property_names,
-            &attribute_names,
-            PushedScope::Subtree,
+            &ReadBack {
+                properties: property_names,
+                attributes: attribute_names,
+                ..ReadBack::default()
+            },
+            Vec::new(),
             false,
             None,
         )?;
@@ -524,6 +529,31 @@ pub(crate) fn bytecode_add_instance(mut args: BytecodeAddInstanceArgs) -> Result
     let beside = second_of_its_name(&result);
     crate::automation::requires::note_requires(&mut result, &beside);
     print_json_output(&result, args.pretty)
+}
+
+/// What is read of pushed instances in the open place.
+#[derive(Default)]
+pub(crate) struct ReadBack {
+    pub(crate) properties: Vec<String>,
+    pub(crate) attributes: Vec<String>,
+    /// The pivots of placed Models and Folders, whose places a store holds in
+    /// their parts, by their ids.
+    pub(crate) places: HashMap<String, Value>,
+}
+
+impl ReadBack {
+    /// Adds the property or attribute `name`; the path read of an instance
+    /// tells its name and parent, and the push itself checks a script's text.
+    pub(crate) fn add(&mut self, name: &str, attribute: bool) {
+        let names = match attribute {
+            true => &mut self.attributes,
+            false if matches!(name, "Name" | "Parent" | "Source") => return,
+            false => &mut self.properties,
+        };
+        if !names.iter().any(|held| held == name) {
+            names.push(name.to_string());
+        }
+    }
 }
 
 /// The path of the instance an edit added or copied, which stands last in its
@@ -536,26 +566,17 @@ pub(crate) fn second_of_its_name(result: &Value) -> Vec<Vec<String>> {
     }
 }
 
-/// What a scoped push of a stored instance carries: the instance with its
-/// subtree, for one that was added, copied or moved, or the instance alone,
-/// for an edit of its own values.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum PushedScope {
-    Subtree,
-    #[default]
-    Instance,
-}
-
 /// Pushes the instance a store edit just wrote (its `settingsFile` and
-/// `settingsId`) to the open place without a review, records the push
-/// summary under `push`, and then reads the instance back from the open
-/// place: `studio` carries its live path, class and the named properties and
-/// attributes, so the caller needs no separate read to confirm the edit.
+/// `settingsId`) to the open place without a review: the `edited` values, or
+/// without any the instance with what stands below it, for one that was added
+/// or copied. Records the push summary under `push`, and then reads the
+/// instance back from the open place: `studio` carries its live path, class
+/// and what `read` names, so the caller needs no separate read to confirm the
+/// edit.
 pub(crate) fn push_stored_instance_reading(
     result: &mut Value,
-    properties: &[String],
-    attributes: &[String],
-    scope: PushedScope,
+    read: &ReadBack,
+    edited: Vec<EditedValues>,
     slow_import: bool,
     previous_path: Option<EditorInstancePath>,
 ) -> Result<()> {
@@ -569,7 +590,9 @@ pub(crate) fn push_stored_instance_reading(
         .and_then(Value::as_str)
         .map(str::to_string)
         .context("The store edit did not name its instance; push the store file with `rbx ps`")?;
-    let mut args = stored_instances_push(settings_file.clone(), vec![settings_id.clone()], scope);
+    let whole = edited.is_empty().then(|| settings_id.clone());
+    let whole = whole.into_iter().collect();
+    let mut args = stored_instances_push(settings_file.clone(), whole, edited);
     if previous_path.is_some() || result.get("studioApplied").is_some() {
         settles_changed_paths(&mut args, result);
     }
@@ -588,16 +611,16 @@ pub(crate) fn push_stored_instance_reading(
     };
     let service = bytecode_service_name(&document, &settings_file, "");
     if let Some(path) = stored_instance_path(&document, &service, &settings_id)
-        && let Ok(studio) = read_back_from_studio(&path, properties, attributes)
+        && let Ok(studio) = read_back_from_studio(&path, read)
     {
+        let refuted = result["push"]["verified"] == false;
         if let Some(verified) = read_back_verifies(
             &studio,
             &path.path_segments,
             &document.instances[index],
-            properties,
-            attributes,
+            read,
         ) {
-            result["verified"] = json!(verified);
+            result["verified"] = json!(verified && !refuted);
             // One verdict: the read-back supersedes the push's own flag.
             if let Some(push) = result.get_mut("push").and_then(Value::as_object_mut) {
                 push.remove("verified");
@@ -605,7 +628,11 @@ pub(crate) fn push_stored_instance_reading(
         }
         result["studio"] = studio;
     }
-    note_unread(result, &document.instances[index].class_name, properties);
+    note_unread(
+        result,
+        &document.instances[index].class_name,
+        &read.properties,
+    );
     Ok(())
 }
 
@@ -663,8 +690,7 @@ pub(crate) fn read_back_verifies(
     row: &Value,
     path: &[String],
     stored: &SettingsBytecodeInstance,
-    properties: &[String],
-    attributes: &[String],
+    read: &ReadBack,
 ) -> Option<bool> {
     if row.get("missing").and_then(Value::as_bool) == Some(true)
         || row.get("path").and_then(Value::as_str) != Some(path.join(".").as_str())
@@ -687,10 +713,30 @@ pub(crate) fn read_back_verifies(
             }
         }
     };
-    for name in properties {
-        compare(stored.properties.get(name), row.get(name));
+    for name in &read.properties {
+        let part = || {
+            let whole = match part_of_property(&stored.class_name, name) {
+                Some(whole) => stored.properties.get(whole)?,
+                None => read.places.get(&stored.settings_id)?,
+            };
+            match is_whole_place(name) {
+                true => Some(whole.clone()),
+                false => part_of_value(whole, name),
+            }
+        };
+        let expected = stored.properties.get(name).cloned().or_else(part);
+        // Two sets of angles can say one rotation.
+        let place = |value: &Value| match name.as_str() {
+            "Position" | "Orientation" | "Rotation" => cframe_with_part(None, name, value).ok(),
+            _ => None,
+        };
+        let form = |value: &Value| place(value).unwrap_or_else(|| value.clone());
+        compare(
+            expected.as_ref().map(form).as_ref(),
+            row.get(name).map(form).as_ref(),
+        );
     }
-    for name in attributes {
+    for name in &read.attributes {
         compare(
             stored.attributes.get(name),
             row.get(format!("@{name}").as_str()),
@@ -806,13 +852,9 @@ pub(crate) fn luau_string_list(items: &[String]) -> String {
 }
 
 /// One live read of the instance at `path` in the Edit window: its full
-/// name, class, the given properties and the given attributes.
-fn read_back_from_studio(
-    path: &EditorInstancePath,
-    properties: &[String],
-    attributes: &[String],
-) -> Result<Value> {
-    let rows = read_back_many_from_studio(std::slice::from_ref(path), properties, attributes)?;
+/// name, class and what `read` names.
+fn read_back_from_studio(path: &EditorInstancePath, read: &ReadBack) -> Result<Value> {
+    let rows = read_back_many_from_studio(std::slice::from_ref(path), read)?;
     Ok(rows
         .as_array()
         .and_then(|rows| rows.first())
@@ -820,29 +862,28 @@ fn read_back_from_studio(
         .unwrap_or(Value::Null))
 }
 
+/// Luau that defines `read(inst, name)`: a property, or of a Model, which has
+/// none as a property, the place of its pivot.
+const LUAU_READ: &str = "local function read(inst, name) if name == 'Tags' then return inst:GetTags() end if inst:IsA('Model') then local pivot = inst:GetPivot() if name == 'CFrame' or name == 'Origin' then return pivot elseif name == 'Position' then return pivot.Position elseif name == 'Orientation' or name == 'Rotation' then local x, y, z if name == 'Rotation' then x, y, z = pivot:ToEulerAnglesXYZ() else x, y, z = pivot:ToOrientation() end return Vector3.new(math.deg(x), math.deg(y), math.deg(z)) end end return inst[name] end ";
+
 /// The Edit window chunk behind `read_back_many_from_studio`.
-pub(crate) fn read_back_luau(
-    paths: &[EditorInstancePath],
-    properties: &[String],
-    attributes: &[String],
-) -> String {
+pub(crate) fn read_back_luau(paths: &[EditorInstancePath], read: &ReadBack) -> String {
     let targets = luau_targets(paths);
     format!(
-        "{LUAU_AT}local rows = {{}} for _, target in {{{targets}}} do local inst = at(target) if not inst then table.insert(rows, {{ missing = true, path = label(target) }}) else local full = inst:GetFullName() local ok, service = pcall(game.FindService, game, target[1][1]) if ok and service then full = target[1][1] .. string.sub(full, #service.Name + 1) end local row = {{ path = full, class = inst.ClassName }} for _, name in {} do if name == 'Tags' then row[name] = inst:GetTags() else local ok, value = pcall(function() return inst[name] end) if ok then row[name] = value end end end for _, name in {} do row['@' .. name] = inst:GetAttribute(name) end table.insert(rows, row) end end return rows",
-        luau_string_list(properties),
-        luau_string_list(attributes),
+        "{LUAU_AT}{LUAU_READ}local rows = {{}} for _, target in {{{targets}}} do local inst = at(target) if not inst then table.insert(rows, {{ missing = true, path = label(target) }}) else local full = inst:GetFullName() local ok, service = pcall(game.FindService, game, target[1][1]) if ok and service then full = target[1][1] .. string.sub(full, #service.Name + 1) end local row = {{ path = full, class = inst.ClassName }} for _, name in {} do local ok, value = pcall(read, inst, name) if ok then row[name] = value end end for _, name in {} do row['@' .. name] = inst:GetAttribute(name) end table.insert(rows, row) end end return rows",
+        luau_string_list(&read.properties),
+        luau_string_list(&read.attributes),
     )
 }
 
 /// One live read of several instances in the Edit window, as an array of rows
-/// in the order of `paths`: each row has the full name, class, the given
-/// properties and attributes, or `missing` with the path that was not found.
+/// in the order of `paths`: each row has the full name, class, the properties
+/// and attributes to read, or `missing` with the path that was not found.
 pub(crate) fn read_back_many_from_studio(
     paths: &[EditorInstancePath],
-    properties: &[String],
-    attributes: &[String],
+    read: &ReadBack,
 ) -> Result<Value> {
-    let code = read_back_luau(paths, properties, attributes);
+    let code = read_back_luau(paths, read);
     let result = crate::daemon::daemon_control_request(
         crate::automation::op::LUAU,
         None,
@@ -881,11 +922,12 @@ pub(crate) fn unless_closed(answer: Result<Value>) -> Result<Value> {
 }
 
 /// The push `push_stored_instances` sends, for the project in the working
-/// directory.
+/// directory: the instances `whole` with what stands below them, and the
+/// `edited` values of others.
 pub(crate) fn stored_instances_push(
     settings_file: PathBuf,
-    settings_ids: Vec<String>,
-    scope: PushedScope,
+    whole: Vec<String>,
+    edited: Vec<EditedValues>,
 ) -> crate::cli::PushEditorChangesArgs {
     let mut args = crate::cli::PushEditorChangesArgs::new(
         crate::cli::ProjectSourceArgs::current(),
@@ -893,27 +935,45 @@ pub(crate) fn stored_instances_push(
     );
     // A scoped push creates the instances from the store; a script's text
     // travels as its file, so the files of the pushed scripts go along.
+    let exact = whole.is_empty();
+    let edited_ids = (edited.iter().flat_map(|edit| edit.ids.iter().cloned())).collect::<Vec<_>>();
     let mut changed_paths = vec![settings_file.clone()];
-    changed_paths.extend(pushed_script_files(&settings_file, &settings_ids).unwrap_or_default());
+    changed_paths
+        .extend(pushed_script_files(&settings_file, &whole, &edited_ids).unwrap_or_default());
+    let mut settings_ids = whole;
+    settings_ids.extend(edited_ids);
     args.changed_paths = changed_paths;
     args.target_settings_ids = settings_ids;
-    args.exact_target_ids = scope == PushedScope::Instance;
+    args.exact_target_ids = exact;
+    args.edited_values = edited;
     args.yes = true;
     args.verify_sources = true;
     args
 }
 
-/// The files of the scripts among the instances `settings_ids` of a store.
+/// The files of the scripts of a store that are in the instances `whole` or
+/// among the instances `alone`.
 /// A script's file is named by its own values and by the names of the
 /// instances above it, so only the scripts and the instances above them are
 /// given their values (`SettingsBytecode::read_by_rows`).
-fn pushed_script_files(settings_file: &Path, settings_ids: &[String]) -> Result<Vec<PathBuf>> {
+pub(crate) fn pushed_script_files(
+    settings_file: &Path,
+    whole: &[String],
+    alone: &[String],
+) -> Result<Vec<PathBuf>> {
     let (mut document, mut reader) = SettingsBytecode::read_by_rows(settings_file)?;
-    let pushed = settings_ids.iter().collect::<HashSet<_>>();
+    let whole = whole.iter().collect::<HashSet<_>>();
+    let alone = alone.iter().collect::<HashSet<_>>();
+    let is_pushed = |index: usize| {
+        let at = |index: usize| &document.instances[index];
+        alone.contains(&at(index).settings_id)
+            || std::iter::successors(Some(index), |index| at(*index).parent_index)
+                .any(|index| whole.contains(&at(index).settings_id))
+    };
     let scripts = (0..document.instances.len())
         .filter(|index| {
             let instance = &document.instances[*index];
-            is_lua_source_class(&instance.class_name) && pushed.contains(&instance.settings_id)
+            is_lua_source_class(&instance.class_name) && is_pushed(*index)
         })
         .collect::<Vec<_>>();
     if scripts.is_empty() {
@@ -1619,7 +1679,7 @@ fn renamed_copy(
     let name = name_without_file_ending(class_name, name.to_string(), service_dir)?;
     let mut value = Value::String(name);
     let scope = instance_api::PropertyScope::Metadata;
-    let (stored, _) = super::stored_property_edit(document, root, "Name", &mut value, scope)?;
+    let (stored, ..) = super::stored_property_edit(document, root, "Name", &mut value, scope)?;
     if is_protected_engine_container(document, root) {
         bail!("{} metadata is read-only", document.instances[root].name);
     }
@@ -2541,7 +2601,8 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
     if removed_settings_file && let Some(source_root) = service_dir.parent() {
         prune_empty_source_dirs(source_root, service_dir)?;
     }
-    let (listed, truncated) = listed_paths(&removed_targets);
+    let most = args.where_query.as_ref().map_or(LISTED, |_| EXAMPLES);
+    let (listed, truncated) = listed_paths(&removed_targets, most);
     let mut result = json!({
         "ok": true,
         "settingsFile": settings_file,
@@ -2893,54 +2954,90 @@ mod read_back_tests {
     #[test]
     fn a_read_back_verifies_the_pushed_values_and_names_a_value_studio_did_not_take() {
         let path = ["Workspace", "Lobby", "Pad"].map(String::from);
-        let names = ["Anchored", "Transparency", "Color", "Material"].map(String::from);
-        let attributes = ["MaxSpeed".to_string()];
+        let read = |names: &[&str]| ReadBack {
+            properties: names.iter().map(|name| (*name).to_string()).collect(),
+            attributes: vec!["MaxSpeed".to_string()],
+            places: HashMap::new(),
+        };
+        let all = read(&["Anchored", "Transparency", "Color", "Material"]);
         let stored = stored();
+        let verifies = |row: &Value, read: &ReadBack| read_back_verifies(row, &path, &stored, read);
+        assert_eq!(verifies(&row("Neon", 0.5), &all), Some(true));
         assert_eq!(
-            read_back_verifies(&row("Neon", 0.5), &path, &stored, &names, &attributes),
-            Some(true)
-        );
-        assert_eq!(
-            read_back_verifies(&row("Plastic", 0.5), &path, &stored, &names, &attributes),
+            verifies(&row("Plastic", 0.5), &all),
             Some(false),
             "an enum Studio kept at its old value is a mismatch"
         );
+        assert_eq!(verifies(&row("Neon", 0.0), &all), Some(false));
         assert_eq!(
-            read_back_verifies(&row("Neon", 0.0), &path, &stored, &names, &attributes),
-            Some(false)
-        );
-        assert_eq!(
-            read_back_verifies(
-                &row("Neon", 0.5),
-                &path,
-                &stored,
-                &["CFrame".to_string()],
-                &[]
-            ),
+            verifies(&row("Neon", 0.5), &read(&["CFrame"])),
             None,
             "a live shape that does not line up with the stored one is not judged"
         );
         assert_eq!(
-            read_back_verifies(
-                &row("Neon", 0.5),
-                &path,
-                &stored,
-                &["Parent".to_string()],
-                &[]
-            ),
+            verifies(&row("Neon", 0.5), &read(&["Parent"])),
             Some(true),
             "a property the store does not hold is not compared"
         );
         let missing = json!({"missing": true, "path": "Workspace.Lobby.Pad"});
-        assert_eq!(
-            read_back_verifies(&missing, &path, &stored, &names, &attributes),
-            Some(false)
-        );
+        assert_eq!(verifies(&missing, &all), Some(false));
         let moved = json!({"path": "Workspace.Props.Pad", "class": "Part"});
-        assert_eq!(
-            read_back_verifies(&moved, &path, &stored, &[], &[]),
-            Some(false)
-        );
+        assert_eq!(verifies(&moved, &ReadBack::default()), Some(false));
+
+        // A place of a part, which its store holds as a CFrame, and one a
+        // Model was given.
+        let vector = |[x, y, z]: [f64; 3]| json!({"_type": "Vector3", "x": x, "y": y, "z": z});
+        for (class, name, given, live, agrees) in [
+            ("Part", "Position", None, [30.0, 0.5, 0.0], true),
+            ("Part", "Position", None, [31.0, 0.5, 0.0], false),
+            (
+                "Model",
+                "Position",
+                Some(json!([7, 8, 9])),
+                [7.0, 8.0, 9.0],
+                true,
+            ),
+            (
+                "Model",
+                "Position",
+                Some(json!([7, 8, 9])),
+                [7.0, 8.0, 0.0],
+                false,
+            ),
+            (
+                "Model",
+                "Orientation",
+                Some(json!([0, 180, 0])),
+                [0.0, -180.0, 0.0],
+                true,
+            ),
+            (
+                "Model",
+                "Orientation",
+                Some(json!([0, 90, 0])),
+                [0.0, -90.0, 0.0],
+                false,
+            ),
+        ] {
+            let mut held = stored.clone();
+            held.class_name = class.to_string();
+            if class == "Model" {
+                held.properties.clear();
+            }
+            let read = ReadBack {
+                properties: vec![name.to_string()],
+                places: given
+                    .map(|given| cframe_with_part(None, name, &given).unwrap())
+                    .map(|pivot| (held.settings_id.clone(), pivot))
+                    .into_iter()
+                    .collect(),
+                ..ReadBack::default()
+            };
+            let mut row = json!({"path": "Workspace.Lobby.Pad", "class": class});
+            row[name] = vector(live);
+            let verified = read_back_verifies(&row, &path, &held, &read);
+            assert_eq!(verified, Some(agrees), "{class}.{name} {live:?}");
+        }
     }
 }
 

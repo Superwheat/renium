@@ -27,10 +27,11 @@ pub(crate) mod value_text;
 use crate::app::output::{OutputMode, ReportedFailure, print_json_output};
 use crate::automation::reconcile::history::{KeptFiles, keep_files, record_published_files};
 use crate::automation::tools::{has_script_extension, script_named};
-use crate::bytecode::answer::{LISTED, Refusals, listed, listed_paths};
-use crate::bytecode::assign::Assigned;
+use crate::bytecode::answer::{EXAMPLES, Refusals, listed, listed_paths};
+use crate::bytecode::assign::{Assigned, Edits};
 use crate::bytecode::edit::{
-    bytecode_service_name, collect_settings_subtree_preorder, reject_package_link_instance_mutation,
+    ReadBack, bytecode_service_name, collect_settings_subtree_preorder,
+    reject_package_link_instance_mutation,
 };
 use crate::bytecode::explorer::{
     BytecodeNodeProjection, TextForm, insert_top_field, parse_requested_fields, path_of_names,
@@ -57,7 +58,7 @@ use crate::editor::paths::{
     build_editor_source_paths_by_index_with_children, name_without_file_ending, script_file_names,
 };
 use crate::editor::sync::is_lua_source_class;
-use crate::editor::types::EditorInstancePath;
+use crate::editor::types::{EditedValues, EditorInstancePath};
 use crate::project::commands::load_structural_project;
 use crate::project::config;
 use crate::project::layout::configured_project_layout;
@@ -565,7 +566,10 @@ impl HighLevelBytecodeContext {
     /// notes in each field whether one of them has it.
     fn fill_shown(&mut self, indices: &[usize], fields: &[Field]) -> Result<()> {
         self.fill(indices)?;
-        if fields.iter().any(|field| edit::names_place(field.base())) {
+        if fields
+            .iter()
+            .any(|field| edit::place_name(field.base()).is_some())
+        {
             self.show_places(indices)?;
         }
         for field in fields {
@@ -2739,15 +2743,23 @@ struct StoredPropertyForm {
 impl StoredPropertyForm {
     /// Drops what `instance` holds of the property under other names, which
     /// would outlive the edit, and gives it the values saved beside this one.
-    fn settle(&self, instance: &mut SettingsBytecodeInstance) {
+    /// Returns the names of all of these.
+    fn settle(&self, instance: &mut SettingsBytecodeInstance) -> Vec<String> {
         let spelled = |name: &String, other: &String| name.eq_ignore_ascii_case(other);
+        let mut others = Vec::new();
         instance.properties.retain(|name, _| {
-            !(self.logical && *name != self.name && spelled(name, &self.name)
+            let other = self.logical && *name != self.name && spelled(name, &self.name)
                 || self.replaces.iter().any(|old| spelled(name, old))
-                || self.also.iter().any(|(also, _)| spelled(name, also)))
+                || self.also.iter().any(|(also, _)| spelled(name, also));
+            if other {
+                others.push(name.clone());
+            }
+            !other
         });
         let kept = self.also.iter().filter(|(_, value)| !value.is_null());
         instance.properties.extend(kept.cloned());
+        others.extend(self.also.iter().map(|(name, _)| name.clone()));
+        others
     }
 }
 
@@ -2785,17 +2797,17 @@ pub(crate) fn decal_texture_mirror(class_name: &str, stored: &str) -> Option<&'s
 /// `value` turned into its stored form: a Roblox property takes its logical
 /// name and typed value, and a property or an attribute name a push cannot
 /// set is refused. The flag says the stored name differs from the requested
-/// one.
+/// one, and the names are those of the other properties it changed.
 fn stored_property_edit(
     document: &mut SettingsBytecode,
     index: usize,
     property: &str,
     value: &mut Value,
     scope: PropertyScope,
-) -> Result<(String, bool)> {
+) -> Result<(String, bool, Vec<String>)> {
     let form = stored_property_form(document, index, property, value, scope)?;
-    form.settle(&mut document.instances[index]);
-    Ok((form.name, form.requested_differs))
+    let others = form.settle(&mut document.instances[index]);
+    Ok((form.name, form.requested_differs, others))
 }
 
 /// The form `stored_property_edit` gives a property and its value, for an
@@ -2895,7 +2907,7 @@ pub(super) fn bytecode_set_property(mut args: BytecodeSetPropertyArgs) -> Result
         return set_property_of_several(args, &targets, query.as_deref());
     }
     args.selector.target = targets.pop();
-    let (mut result, studio, read_back) = set_property_outcome(args.clone())?;
+    let (mut result, studio, edits) = set_property_outcome(args.clone())?;
     let single_store_only = result
         .get("changedPaths")
         .and_then(Value::as_array)
@@ -2908,7 +2920,7 @@ pub(super) fn bytecode_set_property(mut args: BytecodeSetPropertyArgs) -> Result
     if args.push && previous_path.is_none() && !studio.is_empty() {
         result["studioApplied"] = studio.apply_in_studio()?;
     }
-    finish_set_property(args, result, &read_back, previous_path)
+    finish_set_property(args, result, edits, previous_path)
 }
 
 /// The assignments of a `bs` call, each a property name and its value: one
@@ -3013,7 +3025,7 @@ fn add_attribute_types<'a>(result: &mut Value, outcomes: impl IntoIterator<Item 
 fn finish_set_property(
     args: BytecodeSetPropertyArgs,
     mut result: Value,
-    read_back: &ReadBack,
+    edits: Edits,
     previous_path: Option<EditorInstancePath>,
 ) -> Result<()> {
     if args.push {
@@ -3028,11 +3040,11 @@ fn finish_set_property(
             let index = Target::of(&args.selector)?.find_or_service(&document, &settings_file)?;
             result["settingsId"] = json!(document.instances[index].settings_id);
         }
+        let (edited, read) = edits.split();
         crate::bytecode::edit::push_stored_instance_reading(
             &mut result,
-            &read_back.properties,
-            &read_back.attributes,
-            read_back.scope,
+            &read,
+            edited,
             args.slow_import,
             previous_path,
         )?;
@@ -3042,40 +3054,8 @@ fn finish_set_property(
     print_json_output(&result, args.pretty)
 }
 
-/// What a push of an edit carries and reads back, by the names the store has
-/// it under.
-#[derive(Default)]
-pub(crate) struct ReadBack {
-    properties: Vec<String>,
-    attributes: Vec<String>,
-    scope: edit::PushedScope,
-}
-
-impl ReadBack {
-    fn of(applied: &[Vec<AppliedAssignment>]) -> Self {
-        let mut read = Self::default();
-        for assignment in applied.iter().flatten() {
-            let reparented =
-                assignment.structural && assignment.requested.eq_ignore_ascii_case("parent");
-            if reparented || assignment.moved.is_some() {
-                read.scope = edit::PushedScope::Subtree;
-            }
-            let name = match assignment.moved {
-                Some(_) => "WorldPivot",
-                None => (assignment.stored.as_ref()).unwrap_or(&assignment.requested),
-            };
-            let names = match assignment.attribute {
-                true => &mut read.attributes,
-                false => &mut read.properties,
-            };
-            if !names.iter().any(|held| held == name) {
-                names.push(name.to_string());
-            }
-        }
-        read
-    }
-}
-
+/// How many matches of a `--where` edit are read back; the push itself checks
+/// every value it writes.
 const WHERE_READ_BACK_LIMIT: usize = 64;
 
 /// The instances of one store an edit changed, as its push sends them.
@@ -3083,25 +3063,21 @@ pub(crate) struct PushedMatches<'a> {
     pub(crate) settings_file: &'a Path,
     pub(crate) service: &'a str,
     pub(crate) ids: &'a [String],
-    pub(crate) scope: edit::PushedScope,
+    pub(crate) edited: Vec<EditedValues>,
     pub(crate) slow_import: bool,
 }
 
 impl PushedMatches<'_> {
     /// Pushes them together, after what `studio` renames and moves first, and
-    /// reads their named values back.
+    /// reads them back; the answer shows the ones that differ.
     pub(crate) fn push(
-        &self,
+        self,
         result: &mut Value,
         studio: add_batch::StudioPrep,
-        properties: &[String],
-        attributes: &[String],
+        read: &ReadBack,
     ) -> Result<()> {
-        let mut args = edit::stored_instances_push(
-            self.settings_file.to_path_buf(),
-            self.ids.to_vec(),
-            self.scope,
-        );
+        let mut args =
+            edit::stored_instances_push(self.settings_file.to_path_buf(), Vec::new(), self.edited);
         if !studio.is_empty() {
             result["studioApplied"] = studio.apply_in_studio()?;
             edit::settles_changed_paths(&mut args, result);
@@ -3114,46 +3090,39 @@ impl PushedMatches<'_> {
         let edited = self.ids.iter().collect::<HashSet<_>>();
         let indices = (0..stored.instances.len())
             .filter(|index| edited.contains(&stored.instances[*index].settings_id))
+            .take(WHERE_READ_BACK_LIMIT)
             .collect::<Vec<_>>();
         let paths = instance_paths(&stored, self.service, &indices);
-        if paths.len() > WHERE_READ_BACK_LIMIT {
-            result["studioLimit"] = json!(WHERE_READ_BACK_LIMIT);
-        }
-        let read = &paths[..paths.len().min(WHERE_READ_BACK_LIMIT)];
-        fill_rows(&mut stored, stored_rows.as_mut(), &indices[..read.len()])?;
-        let Ok(studio) =
-            crate::bytecode::edit::read_back_many_from_studio(read, properties, attributes)
-        else {
+        fill_rows(&mut stored, stored_rows.as_mut(), &indices)?;
+        let Ok(studio) = crate::bytecode::edit::read_back_many_from_studio(&paths, read) else {
             return Ok(());
         };
-        let rows = studio.as_array().cloned().unwrap_or_default();
-        let mut verified = Some(rows.len() == read.len());
-        for ((row, path), index) in rows.iter().zip(read).zip(indices.iter().copied()) {
-            match crate::bytecode::edit::read_back_verifies(
-                row,
-                &path.path_segments,
-                &stored.instances[index],
-                properties,
-                attributes,
-            ) {
-                Some(true) => {}
-                Some(false) => verified = Some(false),
-                None => {
-                    if verified == Some(true) {
-                        verified = None;
-                    }
-                }
-            }
-        }
-        if let Some(verified) = verified {
-            result["verified"] = json!(verified);
-            if let Some(push) = result.get_mut("push").and_then(Value::as_object_mut) {
+        let rows = studio.as_array().map_or(&[][..], Vec::as_slice);
+        let verdicts = (rows.iter().zip(&paths).zip(&indices))
+            .map(|((row, path), index)| {
+                let stored = &stored.instances[*index];
+                crate::bytecode::edit::read_back_verifies(row, &path.path_segments, stored, read)
+            })
+            .collect::<Vec<_>>();
+        let differs = (rows.iter().zip(&verdicts))
+            .filter(|(_, verdict)| **verdict == Some(false))
+            .map(|(row, _)| row)
+            .take(EXAMPLES)
+            .collect::<Vec<_>>();
+        let push = &mut result["push"];
+        let refuted = !differs.is_empty() || rows.len() < paths.len() || push["verified"] == false;
+        if refuted || !verdicts.contains(&None) {
+            if let Some(push) = push.as_object_mut() {
                 push.remove("verified");
             }
+            result["verified"] = json!(!refuted);
         }
-        result["studio"] = studio;
+        if !differs.is_empty() {
+            result["studio"] = json!(differs);
+        }
         if let Some(row) = indices.first() {
-            edit::note_unread(result, &stored.instances[*row].class_name, properties);
+            let class = &stored.instances[*row].class_name;
+            edit::note_unread(result, class, &read.properties);
         }
         Ok(())
     }
@@ -3161,7 +3130,7 @@ impl PushedMatches<'_> {
 
 /// `bs` with several targets, or with `--where` for every instance under the
 /// target (the whole service without one) that matches the query; `--push`
-/// sends them together and `studio` reads them back.
+/// sends them together, and `studio` holds those that differ there.
 fn set_property_of_several(
     mut args: BytecodeSetPropertyArgs,
     targets: &[String],
@@ -3225,7 +3194,7 @@ fn set_property_of_several(
     let edits = (ids.iter())
         .map(|id| (Edited::Id(id), assignments.as_slice()))
         .collect::<Vec<_>>();
-    let (outcomes, studio, read_back) = set_store_properties(&args, stores, &edits)?;
+    let (outcomes, studio, noted) = set_store_properties(&args, stores, &edits)?;
     for (path, set) in paths.iter_mut().zip(&outcomes) {
         let now = set.iter().find_map(|outcome| {
             Some(EditorInstancePath {
@@ -3235,7 +3204,7 @@ fn set_property_of_several(
         });
         *path = now.unwrap_or_else(|| path.clone());
     }
-    let (instances, truncated) = listed_paths(&paths);
+    let (instances, truncated) = listed_paths(&paths, EXAMPLES);
     // One write covers them all, so the outcome of the first names the
     // properties set and every changed path.
     let outcome = assignments_result(outcomes[0].clone(), &args.property, inline_values);
@@ -3261,19 +3230,15 @@ fn set_property_of_several(
         result["moved"] = json!(moved);
     }
     if args.push {
+        let (edited, read) = noted.split();
         let edited = PushedMatches {
             settings_file: &settings_file,
             service: &service,
             ids: &ids,
-            scope: read_back.scope,
+            edited,
             slow_import: args.slow_import,
         };
-        edited.push(
-            &mut result,
-            studio,
-            &read_back.properties,
-            &read_back.attributes,
-        )?;
+        edited.push(&mut result, studio, &read)?;
     }
     let placed = (outcomes.iter().flatten())
         .flat_map(crate::automation::requires::placed_path)
@@ -3314,7 +3279,7 @@ pub(crate) fn bytecode_rename_where(
         scope: "metadata".to_string(),
         // Every rename is checked against the read-only links below.
         override_packages: true,
-        push: false,
+        push,
         pretty: false,
     };
     let stores = EditedStores::lock(&args, &[("Name".to_string(), Value::Null)])?;
@@ -3349,7 +3314,7 @@ pub(crate) fn bytecode_rename_where(
     let edits = (ids.iter().zip(&named))
         .map(|(id, name)| (Edited::Id(id), name.as_slice()))
         .collect::<Vec<_>>();
-    let (outcomes, studio, _) = set_store_properties(&args, stores, &edits)?;
+    let (outcomes, studio, noted) = set_store_properties(&args, stores, &edits)?;
     let placed = (outcomes.iter().flatten())
         .flat_map(crate::automation::requires::placed_path)
         .collect::<Vec<_>>();
@@ -3361,8 +3326,8 @@ pub(crate) fn bytecode_rename_where(
         .cloned()
         .unwrap_or_default();
     let lines = listed(&names.iter().zip(&paths).collect::<Vec<_>>());
-    let truncated = lines.len() > LISTED;
-    let renamed = (lines.into_iter().take(LISTED))
+    let truncated = lines.len() > EXAMPLES;
+    let renamed = (lines.into_iter().take(EXAMPLES))
         .map(|line| json!({ "from": line.path, "to": names[line.items[0]] }))
         .collect::<Vec<_>>();
     let mut result = json!({
@@ -3379,14 +3344,15 @@ pub(crate) fn bytecode_rename_where(
         result["truncated"] = json!(true);
     }
     if push {
+        let (edited, read) = noted.split();
         let matches = PushedMatches {
             settings_file: &settings_file,
             service: &service,
             ids: &ids,
-            scope: crate::bytecode::edit::PushedScope::Subtree,
+            edited,
             slow_import: false,
         };
-        matches.push(&mut result, studio, &["Name".to_string()], &[])?;
+        matches.push(&mut result, studio, &read)?;
     }
     crate::automation::requires::note_requires(&mut result, &placed);
     print_json_output(&result, false)
@@ -3552,19 +3518,19 @@ pub(crate) fn where_matches(
 
 /// A `bs` edit as its result: one `-p NAME` with a value flag, or several
 /// `-p NAME=VALUE`, applied to the selected instance. Beside it are what a push
-/// renames and moves in the open place first and what it reads back.
+/// renames and moves in the open place first and what it then sends.
 pub(crate) fn set_property_outcome(
     mut args: BytecodeSetPropertyArgs,
-) -> Result<(Value, add_batch::StudioPrep, ReadBack)> {
+) -> Result<(Value, add_batch::StudioPrep, Edits)> {
     place_store_target(&mut args.input, None, &mut args.selector.target)?;
     let (mut assignments, inline_values) = parse_set_assignments(&args)?;
     let told = settle_assets(&args, &mut assignments)?;
     let stores = EditedStores::lock(&args, &assignments)?;
     let edits = [(Edited::Selected(&args.selector), assignments.as_slice())];
-    let (mut outcomes, studio, read_back) = set_store_properties(&args, stores, &edits)?;
+    let (mut outcomes, studio, noted) = set_store_properties(&args, stores, &edits)?;
     let mut result = assignments_result(outcomes.swap_remove(0), &args.property, inline_values);
     note_settled(&mut result, told);
-    Ok((result, studio, read_back))
+    Ok((result, studio, noted))
 }
 
 /// A rename or a move: references to the instance and its descendants carry
@@ -3658,12 +3624,13 @@ impl EditedStores {
 /// The second value is what the edit renamed and moved, taken from the store
 /// as it was under the edit's lock. A push pairs the store with Studio by
 /// path, so it applies that to the open place first; otherwise it would
-/// create a copy at the new path and leave the original.
+/// create a copy at the new path and leave the original. The third is what
+/// the push then sends.
 fn set_store_properties(
     args: &BytecodeSetPropertyArgs,
     stores: EditedStores,
     edits: &[(Edited<'_>, &[(String, Value)])],
-) -> Result<(Vec<Vec<Value>>, add_batch::StudioPrep, ReadBack)> {
+) -> Result<(Vec<Vec<Value>>, add_batch::StudioPrep, Edits)> {
     let EditedStores {
         edited: settings_file,
         service_hint,
@@ -3761,6 +3728,7 @@ fn set_store_properties(
         parent: None,
         sources: Vec::new(),
         store_edited: false,
+        edits: Edits::new(args.push),
     };
     let assigning = crate::app::profile::span("property assignments");
     let mut applied = Vec::with_capacity(indices.len());
@@ -3844,6 +3812,7 @@ struct StorePropertyEdit<'a> {
     /// The script sources to write, by instance index.
     sources: Vec<(usize, String)>,
     store_edited: bool,
+    edits: Edits,
 }
 
 /// One accepted assignment, kept for its result.
@@ -3854,7 +3823,6 @@ struct AppliedAssignment {
     /// The name the value is stored under; a script source goes to its file
     /// and has none.
     stored: Option<String>,
-    attribute: bool,
     requested_differs: bool,
     structural: bool,
     /// How many parts the place given to a Model or a Folder moved.
@@ -3868,7 +3836,6 @@ impl AppliedAssignment {
             index,
             stored: Some(place.clone()),
             requested: place,
-            attribute: false,
             requested_differs: false,
             structural: false,
             moved: Some(parts),
@@ -3915,20 +3882,37 @@ impl StorePropertyEdit<'_> {
             false => vec![index],
         };
         let assigned = assign::assign(&mut self.document, &rows, property, value, self.scope)?;
-        let (property, stored, mut value, scope, requested_differs, guessed) = match assigned {
-            Assigned::Moved { place, parts } => {
-                self.store_edited = true;
-                return Ok(AppliedAssignment::moved(index, place, parts));
-            }
-            Assigned::Value {
-                named,
-                stored,
-                value,
-                scope,
-                renamed,
-                guessed,
-            } => (named, stored, value, scope, renamed, guessed),
-        };
+        let (property, (stored, live), mut value, scope, others, requested_differs, guessed) =
+            match assigned {
+                Assigned::Moved {
+                    place,
+                    pivot,
+                    parts,
+                    rows,
+                } => {
+                    (self.edits).note_place(&self.document, index, (place, &pivot), &rows);
+                    self.store_edited = true;
+                    return Ok(AppliedAssignment::moved(index, place.to_string(), parts));
+                }
+                Assigned::Value {
+                    named,
+                    stored,
+                    live,
+                    value,
+                    scope,
+                    others,
+                    renamed,
+                    guessed,
+                } => (
+                    named,
+                    (stored, live),
+                    value,
+                    scope,
+                    others,
+                    renamed,
+                    guessed,
+                ),
+            };
         let own = (self.settings_file, &self.document);
         let holder = references::Holder {
             row: index,
@@ -3953,11 +3937,12 @@ impl StorePropertyEdit<'_> {
                 bail!("{class_name} is not a Lua source container");
             }
             self.sources.push((index, source.to_string()));
+            let id = &self.document.instances[index].settings_id;
+            self.edits.note(id, [property.clone()]);
             return Ok(AppliedAssignment {
                 index,
                 requested: property,
                 stored: None,
-                attribute: false,
                 requested_differs: false,
                 structural: false,
                 moved: None,
@@ -3991,6 +3976,8 @@ impl StorePropertyEdit<'_> {
         }
         let from = self.document.instances[index].parent_index;
         instance_api::set_instance_property(&mut self.document, index, &stored, value, scope)?;
+        let id = &self.document.instances[index].settings_id;
+        (self.edits).note_value(id, (&stored, &live), others, scope);
         if structural {
             self.references.forget_own();
         }
@@ -4007,7 +3994,6 @@ impl StorePropertyEdit<'_> {
             index,
             requested: property,
             stored: Some(stored),
-            attribute: scope == PropertyScope::Attribute,
             requested_differs,
             structural,
             moved: None,
@@ -4020,7 +4006,7 @@ impl StorePropertyEdit<'_> {
     fn finish(
         mut self,
         mut applied: Vec<Vec<AppliedAssignment>>,
-    ) -> Result<(Vec<Vec<Value>>, add_batch::StudioPrep, ReadBack)> {
+    ) -> Result<(Vec<Vec<Value>>, add_batch::StudioPrep, Edits)> {
         let ordering = crate::app::profile::span("edit order");
         if let Some((before_document, _)) = &self.before
             && let Some(moved_to) =
@@ -4180,10 +4166,11 @@ impl StorePropertyEdit<'_> {
             document,
             stored,
             before,
+            edits,
             ..
         } = self;
         rayon::spawn(move || drop((document, stored, before)));
-        Ok((results, studio, ReadBack::of(&applied)))
+        Ok((results, studio, edits))
     }
 }
 
@@ -6098,7 +6085,7 @@ mod content_successor_tests {
             instances: vec![animation],
         };
         let mut value = json!("rbxassetid://2");
-        let (name, differs) = stored_property_edit(
+        let (name, differs, _) = stored_property_edit(
             &mut document,
             0,
             "AnimationId",

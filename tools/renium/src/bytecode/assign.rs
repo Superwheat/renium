@@ -4,6 +4,7 @@
 //! `/=` change the value it has.
 
 use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, Result, anyhow, bail};
 use rbx_dom_weak::types::VariantType;
@@ -11,8 +12,8 @@ use rbx_reflection::DataType;
 use serde_json::{Value, json};
 
 use crate::bytecode::edit::{
-    cframe_with_part, container_place, is_whole_place, move_container, names_place, part_of_value,
-    places_container,
+    ReadBack, cframe_with_part, container_place, is_whole_place, move_container, part_of_property,
+    part_of_value, place_name, places_container,
 };
 use crate::bytecode::search::{ClassProperty, entry, part_of, with_part, without_part};
 use crate::bytecode::value_text::{Place, value_text};
@@ -21,6 +22,7 @@ use crate::bytecode::{
     reflected_property_names, stored_property_edit,
 };
 use crate::editor::review::is_engine_managed_editor_property;
+use crate::editor::types::EditedValues;
 use crate::project::package_links::LinkCFrame;
 use crate::rbx::decode::{json_number_f64, rbx_reflection_class_is_a};
 use crate::rbx::encode::{
@@ -33,20 +35,131 @@ use crate::settings::instance::PropertyScope;
 /// What an assignment changes. The caller stores the value, which may name
 /// another instance.
 pub(crate) enum Assigned {
-    /// The place given to a Model or a Folder, which moved this many parts.
-    Moved { place: String, parts: usize },
+    /// The place given to a Model or a Folder.
+    Moved {
+        place: &'static str,
+        /// Its pivot from then on.
+        pivot: Value,
+        /// How many parts moved.
+        parts: usize,
+        /// It and every instance that holds a new place.
+        rows: Vec<usize>,
+    },
     Value {
         /// The property or attribute named, without the part of its value.
         named: String,
         /// The name the value is stored under.
         stored: String,
+        /// The name an open place is asked for it by.
+        live: String,
         value: Value,
         scope: PropertyScope,
+        /// The other properties it changed or removed along with it.
+        others: Vec<String>,
         /// The store has the property under another name than the one given.
         renamed: bool,
         /// The type a new attribute got where its text could mean another.
         guessed: Option<String>,
     },
+}
+
+/// What an edit gave the instances of a store: the values its push sends, and
+/// what is read back of them. An edit without a push notes nothing.
+#[derive(Default)]
+pub(crate) struct Edits {
+    pushed: bool,
+    /// The sets of names that instances share, and the one of each by its id.
+    sets: Vec<BTreeSet<String>>,
+    ids: HashMap<String, usize>,
+    pub(crate) read: ReadBack,
+}
+
+impl Edits {
+    pub(crate) fn new(pushed: bool) -> Self {
+        Self {
+            pushed,
+            ..Self::default()
+        }
+    }
+
+    /// Notes that an edit changed the values `names` of the instance `id`.
+    pub(crate) fn note(&mut self, id: &str, names: impl IntoIterator<Item = String>) {
+        if !self.pushed {
+            return;
+        }
+        let held = self.ids.get(id).map(|set| self.sets[*set].clone());
+        let mut set = held.unwrap_or_default();
+        set.extend(names);
+        let same = self.sets.iter().position(|held| *held == set);
+        let at = same.unwrap_or(self.sets.len());
+        if same.is_none() {
+            self.sets.push(set);
+        }
+        self.ids.insert(id.to_string(), at);
+    }
+
+    /// Notes the value `stored` that `assign` gave the instance `id` and the
+    /// `others` it changed with it.
+    pub(crate) fn note_value(
+        &mut self,
+        id: &str,
+        (stored, live): (&str, &str),
+        others: Vec<String>,
+        scope: PropertyScope,
+    ) {
+        let attribute = scope == PropertyScope::Attribute;
+        let name = format!("{}{stored}", if attribute { "@" } else { "" });
+        self.note(id, others.into_iter().chain([name]));
+        self.read.add(live, attribute);
+    }
+
+    /// Notes that the Model or Folder at `container` got the place `place` and
+    /// so the pivot `pivot`, which gave the parts and models at `rows` new
+    /// places. One without a place of its own is noted too, for the push to
+    /// see whether Studio has it.
+    pub(crate) fn note_place(
+        &mut self,
+        document: &SettingsBytecode,
+        container: usize,
+        (place, pivot): (&str, &Value),
+        rows: &[usize],
+    ) {
+        if !self.pushed {
+            return;
+        }
+        for instance in rows.iter().map(|row| &document.instances[*row]) {
+            // One placed before has gone along with this one since.
+            self.read.places.remove(&instance.settings_id);
+            let held = ["CFrame", "WorldPivot"].into_iter();
+            let held = held.filter(|name| instance.properties.contains_key(*name));
+            self.note(&instance.settings_id, held.map(str::to_string));
+        }
+        self.read.add(place, false);
+        let id = document.instances[container].settings_id.clone();
+        self.read.places.insert(id, pivot.clone());
+    }
+
+    /// Forgets the instances whose ids are not among `left`.
+    pub(crate) fn keep(&mut self, left: &HashSet<&str>) {
+        self.ids.retain(|id, _| left.contains(id.as_str()));
+    }
+
+    /// The noted values, and what is read back of them.
+    pub(crate) fn split(self) -> (Vec<EditedValues>, ReadBack) {
+        let mut ids = vec![Vec::new(); self.sets.len()];
+        for (id, set) in self.ids {
+            ids[set].push(id);
+        }
+        let alike = self.sets.into_iter().zip(ids);
+        let mut edited = (alike.filter(|(_, ids)| !ids.is_empty()))
+            .map(|(names, mut ids)| {
+                ids.sort_unstable();
+                EditedValues { names, ids }
+            })
+            .collect::<Vec<_>>();
+        edited.sort_by(|left, right| left.names.cmp(&right.names));
+        (edited, self.read)
+    }
 }
 
 /// The name an assignment gives without its sign, and the sign: `Position.Y+`
@@ -63,7 +176,7 @@ pub(crate) fn split_sign(name: &str) -> (&str, Option<char>) {
 /// Whether an assignment moves or turns an instance from where it is.
 pub(crate) fn shifts(name: &str) -> bool {
     let (name, sign) = split_sign(name);
-    sign.is_some() && names_place(name.split('.').next().unwrap_or(name))
+    sign.is_some() && place_name(name.split('.').next().unwrap_or(name)).is_some()
 }
 
 /// Whether a word of a command line is `NAME=VALUE`, `@NAME=VALUE` or
@@ -168,6 +281,7 @@ pub(crate) fn assign(
     if is_model_scale(class_name, base) && of_property() {
         return Err(scale_refusal(document, &[index], sign, &value));
     }
+    let named_place = place_name(base);
     let place = match places_container(instance, base) && of_property() {
         true => Some(container_place(document, rows)?.with_context(|| {
             format!(
@@ -177,6 +291,9 @@ pub(crate) fn assign(
         })?),
         false => None,
     };
+    let part_of_saved = (part_of_property(class_name, base))
+        .filter(|_| of_property())
+        .map(|_| named_place.unwrap_or(base).to_string());
     let value = match part {
         None if sign.is_none() && scope == PropertyScope::Attribute => value,
         None if sign.is_none() && base != "MaterialColors" => {
@@ -205,16 +322,17 @@ pub(crate) fn assign(
             changed(name, base, whole, (part, sign), value)?
         }
     };
-    if let Some(place) = place {
-        let to = match is_whole_place(base) {
+    if let (Some(named), Some(place)) = (named_place, place) {
+        let pivot = match is_whole_place(base) {
             true => typed_store_property_value("Part", "CFrame", value)?,
             false => cframe_with_part(Some(&place.pivot), base, &value)?,
         };
-        let base = base.to_string();
-        move_container(document, rows, &place, &to)?;
+        let rows = move_container(document, rows, &place, &pivot)?;
         return Ok(Assigned::Moved {
-            place: base,
+            place: named,
+            pivot,
             parts: place.parts,
+            rows,
         });
     }
     let mut named = match base.eq_ignore_ascii_case("Source") && of_property() {
@@ -226,7 +344,8 @@ pub(crate) fn assign(
         && !document.instances[index].attributes.contains_key(&named);
     let given = is_new.then(|| value.clone());
     fold_derived_property(document, index, &mut named, &mut value, scope)?;
-    let (stored, renamed) = stored_property_edit(document, index, &named, &mut value, scope)?;
+    let (stored, renamed, others) =
+        stored_property_edit(document, index, &named, &mut value, scope)?;
     if scope != PropertyScope::Attribute {
         check_kept(&document.instances[index].class_name, &stored, &value)?;
     }
@@ -239,9 +358,11 @@ pub(crate) fn assign(
     let guessed = given.and_then(|given| guessed_type(&given, &value).map(str::to_string));
     Ok(Assigned::Value {
         named,
+        live: part_of_saved.unwrap_or_else(|| stored.clone()),
         stored,
         value,
         scope,
+        others,
         renamed,
         guessed,
     })

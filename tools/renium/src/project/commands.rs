@@ -14,7 +14,7 @@ use crate::app::mcp::checks::quoted;
 use crate::app::output::print_json_output;
 use crate::bytecode::answer::Refusals;
 use crate::bytecode::edit::{
-    LUAU_AT, PushedScope, bytecode_add_instance, bytecode_desync_package_link,
+    LUAU_AT, ReadBack, bytecode_add_instance, bytecode_desync_package_link,
     bytecode_remove_instance, luau_target, stored_instance_path,
 };
 use crate::bytecode::target::{
@@ -37,7 +37,7 @@ use crate::cli::{
 };
 use crate::editor::paths::{build_editor_instance_paths_for_indices, infer_source_script};
 use crate::editor::sync::push_editor_changes_result;
-use crate::editor::types::EditorInstancePath;
+use crate::editor::types::{EditedValues, EditorInstancePath};
 use crate::project::config;
 use crate::project::experience::project_path;
 use crate::project::layout::configured_project_layout;
@@ -700,9 +700,8 @@ pub(crate) fn clone_instance_command(
         result["settingsFile"] = json!(parent_file);
         crate::bytecode::edit::push_stored_instance_reading(
             &mut result,
-            &[],
-            &[],
-            PushedScope::Subtree,
+            &ReadBack::default(),
+            Vec::new(),
             false,
             None,
         )?;
@@ -776,14 +775,18 @@ pub(crate) fn move_instances_command(args: MoveInstanceArgs, project: Option<&Pa
         result["matched"] = json!(ids.len());
     }
     if args.push {
+        let edited = EditedValues {
+            names: ["Parent".to_string()].into(),
+            ids: ids.clone(),
+        };
         let moved = PushedMatches {
             settings_file: &target_file,
             service: target_service,
             ids: &ids,
-            scope: PushedScope::Subtree,
+            edited: vec![edited],
             slow_import: false,
         };
-        moved.push(&mut result, studio, &[], &[])?;
+        moved.push(&mut result, studio, &ReadBack::default())?;
     }
     crate::app::output::print_json_output(&result, false)
 }

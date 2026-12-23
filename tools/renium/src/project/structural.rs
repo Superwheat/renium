@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 
 use crate::app::timing::log_timing;
 use crate::bytecode::add_batch::StudioPrep;
-use crate::bytecode::answer::listed_paths;
+use crate::bytecode::answer::{EXAMPLES, listed_paths};
 use crate::bytecode::edit::{
     collect_settings_subtree_preorder, instance_path_parts_key, next_editor_settings_id_fast,
     path_ordinals_from_value, path_segments_from_value, reject_package_link_subtree_mutation,
@@ -725,7 +725,8 @@ pub(crate) fn move_instances_between_service_stores(
         result["pathSegments"] = json!(path.path_segments);
         result["pathOrdinals"] = json!(path.path_ordinals);
     } else {
-        let (instances, truncated) = listed_paths(roots.iter().map(|root| &target_paths[root]));
+        let (instances, truncated) =
+            listed_paths(roots.iter().map(|root| &target_paths[root]), EXAMPLES);
         result["instances"] = json!(instances);
         if truncated {
             result["truncated"] = json!(true);

@@ -3825,6 +3825,10 @@ pub(super) struct PushEditorChangesArgs {
         alias = "prop"
     )]
     pub(super) target_properties: Vec<String>,
+    /// What an edit of a store gave which instances: Studio's take these
+    /// values alone, and an instance Studio lacks comes whole.
+    #[arg(skip)]
+    pub(crate) edited_values: Vec<crate::editor::types::EditedValues>,
     #[arg(
         help = "Create or update instances without deleting",
         short,
@@ -3913,6 +3917,7 @@ impl PushEditorChangesArgs {
             link_project_root: None,
             defer_to_live_sync: false,
             target_properties: Vec::new(),
+            edited_values: Vec::new(),
             upsert_instances_only: false,
             verify_sources: false,
             verify: false,

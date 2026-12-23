@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
@@ -214,6 +215,67 @@ fn native_unscriptable_root_descriptor_supported(descriptor: &RbxPropertyDescrip
         return false;
     }
     native_property_data_type_supported(&descriptor.data_type)
+}
+
+/// The saved fields of a class that no setter takes and Studio does not work
+/// out by itself, such as the mesh of a union or the keys of a curve: an
+/// instance that holds one is loaded, not made.
+pub(crate) fn loaded_fields(class_name: &str) -> &'static [&'static str] {
+    static FIELDS: LazyLock<HashMap<&'static str, Vec<&'static str>>> = LazyLock::new(|| {
+        use crate::settings::equivalence::{
+            reconciliation_property_is_derived, reconciliation_property_is_unreadable,
+        };
+        let Ok(database) = rbx_reflection_database::get() else {
+            return HashMap::new();
+        };
+        let fields = |name: &str| {
+            (database.superclasses_iter(&database.classes[name]))
+                .flat_map(|class| class.properties.values())
+                .filter(|field| {
+                    let identity = matches!(
+                        field.data_type,
+                        RbxDataType::Value(
+                            RbxVariantType::UniqueId | RbxVariantType::SecurityCapabilities
+                        )
+                    );
+                    !identity
+                        && field.name != "ScriptGuid"
+                        && property_has_serialized_form(database, name, field.name)
+                        && reconciliation_property_is_unreadable(database, name, field.name)
+                        && !reconciliation_property_is_derived(field.name)
+                        && !crate::editor::native_roots::is_property(name, field.name)
+                })
+                .map(|field| field.name)
+                .collect::<Vec<_>>()
+        };
+        (database.classes.keys())
+            .map(|name| (*name, fields(name)))
+            .collect()
+    });
+    FIELDS.get(class_name).map_or(&[], Vec::as_slice)
+}
+
+/// The fields of a service that `native_unscriptable_root_fields` keeps and a
+/// native read gives as text.
+#[cfg(any(windows, target_os = "macos", test))]
+pub(crate) fn unscriptable_root_names(
+    database: &'static ReflectionDatabase<'static>,
+    class_name: &str,
+) -> std::collections::BTreeSet<&'static str> {
+    let class = database.classes.get(class_name).into_iter();
+    class
+        .flat_map(|class| database.superclasses_iter(class))
+        .flat_map(|class| class.properties.values())
+        .filter(|property| {
+            native_unscriptable_root_descriptor_supported(property)
+                && matches!(
+                    property.data_type,
+                    RbxDataType::Enum(_)
+                        | RbxDataType::Value(RbxVariantType::Bool | RbxVariantType::Int32)
+                )
+        })
+        .map(|property| property.name)
+        .collect()
 }
 
 // The service root's record comes from the plugin, which cannot read these

@@ -237,7 +237,28 @@ pub(crate) fn editor_instance_descriptor_from_path(
         recreate: false,
         match_properties,
         match_attributes,
+        loaded: loaded_row(instance),
+        model: None,
     })
+}
+
+/// The row of an instance that Studio has to load (`loaded_fields`), without
+/// its identity and what the push sets by itself: references and attributes.
+fn loaded_row(instance: &SettingsBytecodeInstance) -> Option<Box<SettingsBytecodeInstance>> {
+    let fields = crate::rbx::decode::loaded_fields(&instance.class_name);
+    if !(fields.iter()).any(|name| instance.properties.contains_key(*name)) {
+        return None;
+    }
+    let mut row = Box::new(SettingsBytecodeInstance {
+        parent_index: None,
+        attributes: Map::new(),
+        ..instance.clone()
+    });
+    row.properties.retain(|name, value| {
+        !matches!(name.as_str(), "UniqueId" | "HistoryId")
+            && !settings_value_contains_reference(value)
+    });
+    Some(row)
 }
 
 pub(crate) fn editor_instance_descriptor_for_known_path(

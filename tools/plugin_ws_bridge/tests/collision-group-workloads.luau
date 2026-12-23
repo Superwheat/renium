@@ -66,4 +66,11 @@ local maximum = module.read()
 assert(#module.decode(maximum) == 32)
 module.write(maximum)
 assert(module.read() == maximum)
-print("Collision groups: original RBXL bytes, exact rollback, no-op writes, malformed data and 32-group limit passed")
+module.write(default)
+physics:RegisterCollisionGroup("Cars")
+local stats = {}
+for _, name in { "Default", "Cars", "Car", "Car", "Boats" } do module.noteWrite(stats, name) end
+assert(stats.unregisteredCollisionGroups.Car == 2 and stats.unregisteredCollisionGroups.Boats == 1)
+assert(stats.unregisteredCollisionGroups.Cars == nil)
+assert(table.concat(stats.registeredCollisionGroups, " ") == "Default Cars")
+print("Collision groups: original RBXL bytes, exact rollback, no-op writes, malformed data, 32-group limit and unregistered names passed")
