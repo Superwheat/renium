@@ -4754,6 +4754,17 @@ function BridgePluginRuntime.start(context)
 	end
 	Config.bridgeMethodHandlers.getCreatorContext = Config.creatorApi.creatorContext
 	Config.bridgeMethodHandlers.cameraCapture = Config.view.cameraCapture
+	local picture = requireChildModule("BridgePicture").create(ChunkingModule, {
+		preview = RuntimeApi.previewOf,
+		move = function(screen, parent)
+			BridgePluginRuntime.withSuppression(Config.studioChanges, function()
+				Config.studioChanges.expectParentChange(screen, parent)
+				screen.Parent = parent
+			end)
+		end,
+	})
+	Config.bridgeMethodHandlers.takePicture = picture.takePicture
+	Config.bridgeMethodHandlers.readPicture = picture.readPicture
 	Config.bridgeMethodHandlers.looks = Config.looks.looks
 	Config.bridgeMethodHandlers.insertAsset = Config.creatorApi.insertAsset
 	Config.bridgeMethodHandlers.generateModel = Config.creatorApi.generateModel

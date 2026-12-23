@@ -254,7 +254,7 @@ fn changes_unsaved_setting(role: &str, method: &str, params: &Value) -> bool {
 }
 
 fn bridge_socket_attempt_timeout(method: &str, params: &Value, remaining: Duration) -> Duration {
-    let retry_quickly = matches!(method, "getStudioState" | "startStopPlay")
+    let retry_quickly = method == "getStudioState"
         || (method == "deviceSimulator"
             && matches!(
                 params.get("action").and_then(Value::as_str),
@@ -4718,9 +4718,9 @@ impl BridgeServer {
             if remaining.is_zero() {
                 let stop_note = studio_watchdog_stop_note().unwrap_or_default();
                 return Err(BridgeResponseTimeout(format!(
-                    "Bridge response timed out awaiting {method} on port {} after {:.1}s{stop_note}",
-                    bridge_socket.port,
-                    timeout.as_secs_f64()
+                    "{method} timed out after {:.1} s on port {}: Studio is busy or shows a dialog. See `rbx status`, then run the command again{stop_note}",
+                    timeout.as_secs_f64(),
+                    bridge_socket.port
                 ))
                 .into());
             }
@@ -5058,33 +5058,9 @@ fn studio_log_shows_plugin_stopped(log_tail: &str) -> bool {
     true
 }
 
-#[cfg(windows)]
-fn studio_logs_dir() -> Option<std::path::PathBuf> {
-    Some(
-        std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
-            .join("Roblox")
-            .join("logs"),
-    )
-}
-
-#[cfg(target_os = "macos")]
-fn studio_logs_dir() -> Option<std::path::PathBuf> {
-    Some(
-        std::path::PathBuf::from(std::env::var_os("HOME")?)
-            .join("Library")
-            .join("Logs")
-            .join("Roblox"),
-    )
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-fn studio_logs_dir() -> Option<std::path::PathBuf> {
-    None
-}
-
 fn latest_studio_log_stopped_by_watchdog() -> bool {
     use std::io::{Read, Seek, SeekFrom};
-    let Some(logs_dir) = studio_logs_dir() else {
+    let Some(logs_dir) = crate::studio::diagnosis::studio_log_directory() else {
         return false;
     };
     let Ok(entries) = std::fs::read_dir(&logs_dir) else {

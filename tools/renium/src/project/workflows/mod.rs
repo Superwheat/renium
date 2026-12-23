@@ -33,6 +33,8 @@ mod place_facts;
 mod recovery;
 pub(crate) use place_facts::{keep_place_facts, last_place_name};
 pub(crate) use recovery::set_aside_recovery_files;
+#[cfg(target_os = "linux")]
+pub(crate) mod vinegar;
 #[cfg(windows)]
 pub(crate) mod windows_launch;
 
@@ -1235,7 +1237,6 @@ fn running_published_studio(game_id: i64, place_id: i64) -> Option<Value> {
     if let Some(open) = connected_published_studio(clients, game_id, place_id) {
         return Some(open);
     }
-    #[cfg(any(windows, target_os = "macos"))]
     if let Some(starting) = starting_published_studio(game_id, place_id, clients) {
         return Some(starting);
     }
@@ -1310,42 +1311,39 @@ mod studio_place_tests {
             open_place(&place("123", None), None, true, true, &outside).unwrap(),
         ];
         let opened = open_place(&place("10:123", None), None, false, false, &outside).unwrap();
-        #[cfg(any(windows, target_os = "macos"))]
-        {
-            TEST_EDIT_WINDOWS.set(Some(|| {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs();
-                let line =
-                    |place: i64| format!("RobloxStudioBeta.exe --placeId {place} --universeId 10");
-                let file = std::env::temp_dir().join("My Place.rbxl");
-                let by_file = format!("RobloxStudioBeta.exe \"{}\"", file.display());
-                vec![
-                    (3, line(555), Some(now)),
-                    (77, line(556), Some(now)),
-                    (78, by_file, Some(now)),
-                ]
-            }));
-            let starting = [555, 556].map(|place| running_published_studio(10, place));
-            let on_file = StudioReopenTarget {
-                file: Some(std::env::temp_dir().join("My Place.rbxl")),
-                game_id: None,
-                place_id: None,
-            };
-            assert_eq!(place_windows(&on_file, &[]), (vec![78], vec![3, 77]));
-            TEST_EDIT_WINDOWS.set(None);
-            assert_eq!(
-                starting,
-                [
-                    None,
-                    Some(
-                        json!({ "ok": true, "alreadyOpen": true, "pid": 77, "gameId": 10, "placeId": 556 })
-                    ),
-                ],
-                "a window the daemon shows connected with another place has moved on"
-            );
-        }
+        TEST_EDIT_WINDOWS.set(Some(|| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let line =
+                |place: i64| format!("RobloxStudioBeta.exe --placeId {place} --universeId 10");
+            let file = std::env::temp_dir().join("My Place.rbxl");
+            let by_file = format!("RobloxStudioBeta.exe \"{}\"", file.display());
+            vec![
+                (3, line(555), Some(now)),
+                (77, line(556), Some(now)),
+                (78, by_file, Some(now)),
+            ]
+        }));
+        let starting = [555, 556].map(|place| running_published_studio(10, place));
+        let on_file = StudioReopenTarget {
+            file: Some(std::env::temp_dir().join("My Place.rbxl")),
+            game_id: None,
+            place_id: None,
+        };
+        assert_eq!(place_windows(&on_file, &[]), (vec![78], vec![3, 77]));
+        TEST_EDIT_WINDOWS.set(None);
+        assert_eq!(
+            starting,
+            [
+                None,
+                Some(
+                    json!({ "ok": true, "alreadyOpen": true, "pid": 77, "gameId": 10, "placeId": 556 })
+                ),
+            ],
+            "a window the daemon shows connected with another place has moved on"
+        );
         crate::daemon::TEST_DAEMON.set(Some(|_, _| Value::Null));
         let project = outside.join("main");
         std::fs::create_dir_all(project.join("src")).unwrap();
@@ -1464,7 +1462,6 @@ fn launch_studio_inner(
     let executable = studio_executable()?;
     let file = resolve_studio_file(file, project, true)?
         .context("No Studio file exists and one could not be built")?;
-    #[cfg(any(windows, target_os = "macos"))]
     if let Some(pid) = studio_pid_with_file_open(&file) {
         return Ok(json!({
             "ok": true,
@@ -1726,7 +1723,6 @@ fn remember_launched_place(project: Option<&Path>, result: &Value) {
 
 /// The Studio process that already has this place file open, so a repeated
 /// `so` reuses it instead of opening a second window on the same file.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn studio_pid_with_file_open(file: &Path) -> Option<u32> {
     let target = StudioReopenTarget {
         file: Some(file.to_path_buf()),
@@ -1763,14 +1759,13 @@ pub fn launch_published_studio(game_id: i64, place_id: i64) -> Result<Value> {
 
 /// A Studio Edit window: its pid, its command line and, when that names a
 /// place, its start in Unix seconds.
-#[cfg(any(windows, target_os = "macos"))]
 type EditWindow = (u32, String, Option<u64>);
 
 /// A test's stand-in for the Studio Edit windows.
-#[cfg(all(test, any(windows, target_os = "macos")))]
+#[cfg(test)]
 type EditWindows = fn() -> Vec<EditWindow>;
 
-#[cfg(all(test, any(windows, target_os = "macos")))]
+#[cfg(test)]
 thread_local! {
     /// The Edit-window stand-in of this test thread.
     pub(crate) static TEST_EDIT_WINDOWS: std::cell::Cell<Option<EditWindows>> =
@@ -1779,11 +1774,9 @@ thread_local! {
 
 /// How long after its start a Studio counts as opening the place its command
 /// line names: the time before its plugin connects.
-#[cfg(any(windows, target_os = "macos"))]
 const STARTING_STUDIO_SECONDS: u64 = 120;
 
 /// The place a Studio Edit window shows, or the one it is still starting on.
-#[cfg(any(windows, target_os = "macos"))]
 fn window_place((pid, line, started): &EditWindow) -> Option<StudioReopenTarget> {
     if let Some(file) = crate::editor::review::local_place_path_for_pid(*pid) {
         return Some(StudioReopenTarget {
@@ -1804,7 +1797,6 @@ fn window_place((pid, line, started): &EditWindow) -> Option<StudioReopenTarget>
 /// one. The server and clients of a running test count as neither, nor does a
 /// window that does not tell its place. A window `clients` shows connected
 /// with another published place has moved on from the one it started on.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn place_windows(
     target: &StudioReopenTarget,
     clients: &[Value],
@@ -1837,17 +1829,8 @@ pub(crate) fn place_windows(
     (pids(on), pids(elsewhere))
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
-pub(crate) fn place_windows(
-    _target: &StudioReopenTarget,
-    _clients: &[Value],
-) -> (Vec<u32>, Vec<u32>) {
-    (Vec::new(), Vec::new())
-}
-
 /// The Studio Edit window still starting on this published place, so a second
 /// open reuses it as a file open reuses a window by its file.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn starting_published_studio(
     game_id: i64,
     place_id: i64,
@@ -1868,7 +1851,6 @@ pub(crate) fn starting_published_studio(
     }))
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn edit_windows() -> Vec<EditWindow> {
     crate::studio::automation::test_processes::edit_window_command_lines()
         .into_iter()
@@ -1882,7 +1864,6 @@ fn edit_windows() -> Vec<EditWindow> {
 
 /// The place a Studio command line opens: a place file, or the published
 /// place of `--universeId` and `--placeId`.
-#[cfg(any(windows, target_os = "macos"))]
 fn launched_place(command_line: &str) -> Option<StudioReopenTarget> {
     let mut quoted = false;
     let mut tokens = command_line
@@ -2082,23 +2063,8 @@ pub(crate) fn spawn_studio(
             bundle.display()
         );
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        let mut command = Command::new(executable);
-        command.args(arguments);
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-        }
-        let child = command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .with_context(|| format!("Failed to launch {}", executable.display()))?;
-        Ok(child.id())
-    }
+    #[cfg(target_os = "linux")]
+    vinegar::spawn(executable, arguments)
 }
 
 fn detect_init_source_root(root: &Path) -> Result<PathBuf> {
@@ -3777,24 +3743,25 @@ pub(crate) fn resolve_studio_file(
 }
 
 pub(crate) fn studio_executable() -> Result<PathBuf> {
-    if cfg!(windows) {
-        return newest_studio_executable(
+    #[cfg(windows)]
+    {
+        newest_studio_executable(
             ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"]
                 .into_iter()
                 .filter_map(env::var_os)
                 .map(|root| PathBuf::from(root).join("Roblox/Versions")),
-        );
+        )
     }
-    if cfg!(target_os = "macos") {
-        #[cfg(target_os = "macos")]
-        {
-            let studio = crate::studio::native::serializer::setup_studio_patch(false)?;
-            return Ok(studio.join("Contents/MacOS/RobloxStudio"));
-        }
+    #[cfg(target_os = "macos")]
+    {
+        let studio = crate::studio::native::serializer::setup_studio_patch(false)?;
+        Ok(studio.join("Contents/MacOS/RobloxStudio"))
     }
-    bail!("Roblox Studio is only available on Windows and macOS")
+    #[cfg(target_os = "linux")]
+    vinegar::launcher(&env::var_os("PATH").unwrap_or_default())
 }
 
+#[cfg(windows)]
 fn newest_studio_executable(versions: impl IntoIterator<Item = PathBuf>) -> Result<PathBuf> {
     let mut newest = None;
     for root in versions {
@@ -3853,13 +3820,16 @@ fn run_checked(command: &mut Command, label: &str) -> Result<()> {
 }
 
 fn find_command(name: &str) -> Option<PathBuf> {
-    let path = env::var_os("PATH")?;
+    find_command_in(&env::var_os("PATH")?, name)
+}
+
+fn find_command_in(path: &OsStr, name: &str) -> Option<PathBuf> {
     let extensions: &[&str] = if cfg!(windows) {
         &[".exe", ".cmd", ".bat", ""]
     } else {
         &[""]
     };
-    for directory in env::split_paths(&path) {
+    for directory in env::split_paths(path) {
         for extension in extensions {
             let candidate = directory.join(format!("{name}{extension}"));
             if candidate.is_file() {

@@ -421,7 +421,7 @@ impl Session {
         let Ok(edit) = bridge.runtime_id_for_studio_pid(BridgeTarget::Edit, self.pid) else {
             return true;
         };
-        let Ok(state) = PlayState::read(&bridge, &edit) else {
+        let Ok(state) = PlayState::read(&bridge, &edit, PLAY_POLL_LIMIT) else {
             return true;
         };
         let is_connected = !state.running.is_empty() || !state.closing.is_empty();
