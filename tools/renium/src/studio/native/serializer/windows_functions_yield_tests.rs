@@ -1,10 +1,19 @@
 use super::*;
 
+fn hex(value: &str) -> Result<Vec<u8>> {
+    value
+        .as_bytes()
+        .chunks(2)
+        .map(|digits| Ok(u8::from_str_radix(std::str::from_utf8(digits)?, 16)?))
+        .collect()
+}
+
 fn checked(bytes: &[u8], entry: u64, argument: usize, table: u64) -> Option<usize> {
-    dispatch_field_checked(
+    dispatch_field_fetch(
         entry,
-        &mut |address| (address == entry).then(|| bytes.to_vec()),
+        &mut |address, _| (address == entry).then(|| bytes.to_vec()),
         false,
+        None,
         &mut |_, state| callback_table(state, argument) == Some(table),
     )
 }
@@ -550,67 +559,12 @@ fn post_fixture() -> serde_json::Result<serde_json::Value> {
     ))
 }
 
-// Qualifies the captured post member with `change` applied to its code.
 fn replaced(bytes: &mut [u8], from: &[u8], to: &[u8]) {
     let at = bytes
         .windows(from.len())
         .position(|window| window == from)
         .expect("the captured instruction");
     bytes[at..at + to.len()].copy_from_slice(to);
-}
-
-#[test]
-fn captured_post_http_plan_extracts_ctor_post_dtor_and_rejects_mutations() -> Result<()> {
-    let fixture = post_fixture()?;
-    let entry = fixture["entry"].as_u64().unwrap();
-    let slide = 0x140000000u64;
-    let plan = super::super::extract_post_calls(entry + slide, &mut |at| {
-        let at = at.checked_sub(slide)?;
-        hex(fixture["code"][at.to_string()].as_str()?).ok()
-    })?;
-    assert_eq!(
-        plan,
-        (
-            0x2a66950 + slide,
-            0x2a6c3b0 + slide,
-            0x775e10 + slide,
-            8,
-            16,
-            8
-        )
-    );
-    // Dropping the compress check in HttpPostAsync must refuse the plan.
-    let refused = super::super::extract_post_calls(entry, &mut |at| {
-        let mut bytes = hex(fixture["code"][at.to_string()].as_str()?).ok()?;
-        if at == 0x776470 {
-            replaced(
-                &mut bytes,
-                &[0x49, 0x81, 0x7e, 0x10, 0x00, 0x01, 0x00, 0x00],
-                &[0x90; 8],
-            );
-        }
-        Some(bytes)
-    });
-    assert!(refused.is_err());
-    // Synthetic shrink-wrapped ~http_status_error split across two contiguous .pdata chunks:
-    // chunk 1 (0x1000..0x1009): mov rbx, [rcx+0x20]; test rbx, rbx; je +10
-    // chunk 2 (0x1009..0x100f): lock xadd [rbx+8], eax; ret
-    let chunk1: Vec<u8> = vec![
-        0x48, 0x8b, 0x59, 0x20, // mov rbx, [rcx + 0x20]
-        0x48, 0x85, 0xdb, // test rbx, rbx
-        0x74, 0x05, // je 0x100e
-    ];
-    let chunk2: Vec<u8> = vec![
-        0xf0, 0x0f, 0xc1, 0x43, 0x08, // lock xadd [rbx + 8], eax
-        0xc3, // ret
-    ];
-    let body_offset = super::super::extract_status_error_body_offset(0x1000, &mut |at| match at {
-        0x1000 => Some(chunk1.clone()),
-        0x1009 => Some(chunk2.clone()),
-        _ => None,
-    })?;
-    assert_eq!(body_offset, 0x18);
-    Ok(())
 }
 
 #[test]

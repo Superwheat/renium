@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Write};
@@ -6,17 +5,15 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-use super::probes::NativeOperation;
+use super::probes::{NativeOperation, Unjudged};
 use crate::app::timing::current_millis;
 use crate::studio::native::snapshot::{
     NativeSnapshot, NativeSnapshotRoots, finalize_native_snapshot, temporary_output_path,
 };
-use crate::system::LockRecover;
 use crate::system::files::{atomic_write_file, sha256_hex};
 
 pub(super) fn window_title(pid: u32) -> Result<String> {
@@ -29,55 +26,22 @@ pub(super) fn probe_operation(
     operation: NativeOperation,
 ) -> Result<serde_json::Value> {
     use serde_json::json;
-    let resolved_title;
-    let title = if title.is_empty()
-        && matches!(
-            operation,
-            NativeOperation::DescriptorBinding
-                | NativeOperation::History
-                | NativeOperation::VoxelHistory
-                | NativeOperation::Terrain
-                | NativeOperation::TerrainObservation
-                | NativeOperation::Snapshot
-                | NativeOperation::Capture
-                | NativeOperation::PackageNotices
-                | NativeOperation::UndoSelection
-        ) {
-        resolved_title = super::target_name(pid, title).unwrap_or_default();
-        resolved_title.as_str()
-    } else {
-        title
-    };
     match operation {
-        NativeOperation::DescriptorBinding
+        NativeOperation::TaskQueue
+        | NativeOperation::Snapshot
+        | NativeOperation::Capture
+        | NativeOperation::DescriptorBinding
+        | NativeOperation::FunctionCalls
         | NativeOperation::History
-        | NativeOperation::VoxelHistory
         | NativeOperation::Terrain
-        | NativeOperation::TerrainObservation => {
-            properties::probe_operation(pid, title, operation, Duration::from_secs(10))
-        }
-        NativeOperation::Snapshot | NativeOperation::Capture => {
-            let trace = trace_studio(&process_executable_path(pid)?)?;
-            let result = properties::probe_image_code(
-                pid,
-                title,
-                &[(trace.factory_rva, 64), (trace.execute_rva, 64)],
-            )?;
-            if operation == NativeOperation::Capture {
-                properties::probe_operation(
-                    pid,
-                    title,
-                    NativeOperation::DescriptorBinding,
-                    Duration::from_secs(10),
-                )?;
-            }
-            Ok(result)
-        }
-        NativeOperation::PackageNotices => {
-            let (rva, uuid) = package_notice_flag(&process_executable_path(pid)?)?;
-            let value = properties::probe_image_value(pid, title, rva)?;
-            anyhow::ensure!(value <= 1, "Package notice flag is not boolean");
-            Ok(json!({"flagRva":rva,"imageUuid":uuid,"value":value}))
+        | NativeOperation::TerrainObservation
+        | NativeOperation::UndoSelection
+        | NativeOperation::PackageNotices => {
+            let resolved = match title {
+                "" => super::target_name(pid, title).unwrap_or_default(),
+                title => title.to_owned(),
+            };
+            properties::probe_operation(pid, &resolved, operation, Duration::from_secs(10))
         }
         NativeOperation::AudioGate => {
             let status = studio_audio(pid, crate::studio::audio::Action::Status)?;
@@ -85,18 +49,6 @@ pub(super) fn probe_operation(
                 bail!("{error}");
             }
             Ok(json!({"contract":"process-local Core Audio interface","sessions":status.sessions}))
-        }
-        NativeOperation::FpsUnlock => {
-            bail!("Studio FPS unlock is supported on Windows")
-        }
-        NativeOperation::SeparateSaves => {
-            bail!("Play with separate saves is supported on Windows")
-        }
-        NativeOperation::Input => {
-            bail!("Native PID-scoped input is not implemented on macOS; use Studio bridge input")
-        }
-        NativeOperation::Gamepad => {
-            bail!("Virtual gamepad input is only supported on Windows")
         }
         NativeOperation::ViewportCapture => {
             let executable = process_executable_path(pid)?;
@@ -113,25 +65,120 @@ pub(super) fn probe_operation(
         NativeOperation::StudioActions => {
             properties::studio_action::NativeMacStudioAction::probe(pid)
         }
-        NativeOperation::PublishAs => {
-            bail!("Studio native Publish As is only supported on Windows")
+        NativeOperation::BackgroundLaunch => {
+            launch_guard(pid, LaunchGuard::Check)?;
+            Ok(json!({"contract":"process-local AppKit activation methods"}))
         }
-        NativeOperation::UndoSelection => undo_selection::probe(pid, title),
-        NativeOperation::ServiceReader => bail!(
-            "Native service deserialization is not implemented on macOS; use plugin binary import"
-        ),
-        NativeOperation::AttributeObservation => bail!(
-            "Native attribute observation is not implemented on macOS; use plugin observation"
-        ),
-        NativeOperation::PackageActions => bail!(
-            "Native macOS package actions have no verified structural bindings; use the plugin package path"
-        ),
-        NativeOperation::LayoutSaving => {
-            bail!("Saving the window layout as it changes is only supported on Windows")
-        }
+        _ => Err(unsupported(operation).into()),
     }
 }
 
+/// The same lookups in an executable that is not running.
+pub(super) fn probe_file(path: &Path, operation: NativeOperation) -> Result<serde_json::Value> {
+    match operation {
+        NativeOperation::AudioGate => {
+            Err(Unjudged::RunningOnly("whether its sound can be muted").into())
+        }
+        NativeOperation::ViewportCapture => Err(Unjudged::RunningOnly("its windows").into()),
+        NativeOperation::BackgroundLaunch => {
+            Err(Unjudged::RunningOnly("whether it stays in the background").into())
+        }
+        NativeOperation::StudioActions => studio_symbols(path),
+        NativeOperation::TaskQueue
+        | NativeOperation::Snapshot
+        | NativeOperation::Capture
+        | NativeOperation::DescriptorBinding
+        | NativeOperation::FunctionCalls
+        | NativeOperation::History
+        | NativeOperation::Terrain
+        | NativeOperation::TerrainObservation
+        | NativeOperation::UndoSelection
+        | NativeOperation::PackageNotices => {
+            let build = lookup::Build::of(path)?;
+            let (mut readings, _) =
+                build.examine(operation, &mut |class, name| build.member(class, name))?;
+            if operation != NativeOperation::UndoSelection {
+                readings["runningOnly"] = "its open place".into();
+            }
+            Ok(readings)
+        }
+        _ => Err(unsupported(operation).into()),
+    }
+}
+
+/// The Qt functions the helper calls by name, in the libraries this Studio
+/// brings, and the action it finds with them.
+fn studio_symbols(path: &Path) -> Result<serde_json::Value> {
+    let libraries = path
+        .ancestors()
+        .nth(2)
+        .map(|contents| contents.join("Frameworks"))
+        .context("The Studio executable is outside its bundle")?;
+    let mut exports = std::collections::HashSet::new();
+    for library in ["QtCore", "QtWidgets"] {
+        let versions = libraries.join(format!("{library}.framework/Versions"));
+        let file = fs::read_dir(&versions)
+            .with_context(|| format!("Could not read {}", versions.display()))?
+            .filter_map(|version| Some(version.ok()?.path().join(library)))
+            .find(|file| file.is_file())
+            .with_context(|| format!("This Studio brings no {library}"))?;
+        exports.extend(image::exports(&file)?);
+    }
+    let called = [
+        include_str!("../../../../native/renium_studio_window_macos.mm"),
+        include_str!("../../../../native/renium_studio_helper_macos.cpp"),
+    ]
+    .into_iter()
+    .flat_map(|source| source.split("dlsym(RTLD_DEFAULT, \"").skip(1))
+    .filter_map(|rest| rest.split('"').next())
+    .collect::<std::collections::BTreeSet<_>>();
+    let missing = called
+        .iter()
+        .filter(|name| !exports.contains(**name))
+        .collect::<Vec<_>>();
+    anyhow::ensure!(
+        missing.is_empty(),
+        "Studio's Qt libraries do not export {missing:?}"
+    );
+    let action = properties::studio_action::PROBED_ACTION;
+    anyhow::ensure!(
+        !lookup::Build::of(path)?.image.strings(action).is_empty(),
+        "This Studio does not name an action {action}"
+    );
+    Ok(serde_json::json!({
+        "functions": called.len(), "action": action, "runningOnly": "the actions of its window",
+    }))
+}
+
+fn unsupported(operation: NativeOperation) -> Unjudged {
+    Unjudged::Unsupported(match operation {
+        NativeOperation::FpsUnlock => "Studio FPS unlock is supported on Windows",
+        NativeOperation::SeparateSaves => "Play with separate saves is supported on Windows",
+        NativeOperation::Input => {
+            "Native PID-scoped input is not implemented on macOS; use Studio bridge input"
+        }
+        NativeOperation::Gamepad => "Virtual gamepad input is only supported on Windows",
+        NativeOperation::PublishAs => "Studio native Publish As is only supported on Windows",
+        NativeOperation::ServiceReader => {
+            "Native service deserialization is not implemented on macOS; use plugin binary import"
+        }
+        NativeOperation::AttributeObservation => {
+            "Native attribute observation is not implemented on macOS; use plugin observation"
+        }
+        NativeOperation::PackageActions => {
+            "Native macOS package actions have no verified structural bindings; use the plugin package path"
+        }
+        NativeOperation::LayoutSaving => {
+            "Saving the window layout as it changes is only supported on Windows"
+        }
+        _ => "This operation has no macOS probe",
+    })
+}
+
+#[path = "macos_image.rs"]
+mod image;
+#[path = "macos_lookup.rs"]
+mod lookup;
 #[path = "macos_properties.rs"]
 mod properties;
 #[path = "macos_undo_selection.rs"]
@@ -150,7 +197,7 @@ const REQUEST_MAGIC: u32 = 0x4d4e4552;
 // Fence property-operation additions as well as the outer serializer header.
 // An already-open Studio can still have an older helper mapped after an update.
 const REQUEST_VERSION: u32 = 12;
-const PLAYTEST_REQUEST_VERSION: u32 = 21;
+const PLAYTEST_REQUEST_VERSION: u32 = 22;
 
 fn native_helper_error(error: &str) -> String {
     if error.contains("invalid serializer request")
@@ -163,87 +210,10 @@ fn native_helper_error(error: &str) -> String {
     }
 }
 const RESPONSE_SIZE: usize = 536;
-const MACH_HEADER_64_SIZE: usize = 32;
-const SEGMENT_COMMAND_64_SIZE: usize = 72;
-const SECTION_64_SIZE: usize = 80;
-const LC_SEGMENT_64: u32 = 0x19;
-const LC_UUID: u32 = 0x1b;
-const LC_FUNCTION_STARTS: u32 = 0x26;
-const CPU_TYPE_X86_64: u32 = 0x0100_0007;
-const CPU_TYPE_ARM64: u32 = 0x0100_000c;
-
-static TRACES: OnceLock<Mutex<HashMap<PathBuf, CachedTrace>>> = OnceLock::new();
-static PACKAGE_ACTION_TRACES: OnceLock<Mutex<HashMap<PathBuf, CachedPackageActionTrace>>> =
-    OnceLock::new();
-
-#[derive(Clone, Copy)]
-struct SerializerTrace {
-    factory_rva: u64,
-    execute_rva: u64,
-    image_uuid: [u8; 16],
-}
-struct CachedTrace {
-    len: u64,
-    modified: Option<SystemTime>,
-    trace: SerializerTrace,
-}
-
-#[derive(Clone)]
-struct PackageActionTrace {
-    submit_rva: u64,
-    image_uuid: [u8; 16],
-    image_base: u64,
-    text: MachSection,
-    function_starts: std::sync::Arc<[u64]>,
-    stubs: Vec<MachSection>,
-}
-
-struct CachedPackageActionTrace {
-    len: u64,
-    modified: Option<SystemTime>,
-    trace: PackageActionTrace,
-}
-
-#[derive(Clone, Copy)]
-struct MachSection {
-    address: u64,
-    size: u64,
-    offset: usize,
-    stub_size: usize,
-}
-
-struct MachImage<'a> {
-    bytes: &'a [u8],
-    cpu: u32,
-    image_base: u64,
-    image_uuid: [u8; 16],
-    text: MachSection,
-    sections: Vec<MachSection>,
-    writable_segments: Vec<(u64, u64)>,
-    function_starts: Vec<u64>,
-}
-
-const PACKAGE_NOTICE_FLAG: &[u8] = b"RemovePackageModificationPopupDialog\0";
 const PACKAGE_NOTICE_REQUEST: u32 = 5;
-
-struct CachedPackageNoticeFlag {
-    len: u64,
-    modified: Option<SystemTime>,
-    rva: u64,
-    image_uuid: [u8; 16],
-}
-
-static PACKAGE_NOTICE_FLAGS: OnceLock<Mutex<HashMap<PathBuf, CachedPackageNoticeFlag>>> =
-    OnceLock::new();
 
 fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_le_bytes(
-        bytes.get(offset..offset + 4)?.try_into().ok()?,
-    ))
-}
-
-fn read_i32(bytes: &[u8], offset: usize) -> Option<i32> {
-    Some(i32::from_le_bytes(
         bytes.get(offset..offset + 4)?.try_into().ok()?,
     ))
 }
@@ -254,646 +224,12 @@ fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
     ))
 }
 
-fn fixed_name(bytes: &[u8]) -> Result<&str> {
-    let end = bytes
-        .iter()
-        .position(|byte| *byte == 0)
-        .unwrap_or(bytes.len());
-    std::str::from_utf8(&bytes[..end]).context("Studio Mach-O contains a non-UTF-8 name")
-}
-
-impl<'a> MachImage<'a> {
-    fn parse(bytes: &'a [u8]) -> Result<Self> {
-        if read_u32(bytes, 0) != Some(0xfeed_facf) {
-            bail!("Studio executable is not a supported 64-bit Mach-O");
-        }
-        let cpu = read_u32(bytes, 4).context("Studio Mach-O header is truncated")?;
-        if !matches!(cpu, CPU_TYPE_ARM64 | CPU_TYPE_X86_64) {
-            bail!("Studio executable uses unsupported CPU type 0x{cpu:X}");
-        }
-        let command_count =
-            read_u32(bytes, 16).context("Studio Mach-O load commands are truncated")? as usize;
-        let mut cursor = MACH_HEADER_64_SIZE;
-        let mut sections = Vec::new();
-        let mut writable_segments = Vec::new();
-        let mut text = None;
-        let mut image_base = None;
-        let mut image_uuid = None;
-        let mut function_starts_command = None;
-        for _ in 0..command_count {
-            let command =
-                read_u32(bytes, cursor).context("Studio Mach-O load command is truncated")?;
-            let command_size = read_u32(bytes, cursor + 4)
-                .context("Studio Mach-O load command size is truncated")?
-                as usize;
-            let command_end = cursor
-                .checked_add(command_size)
-                .filter(|end| *end <= bytes.len());
-            if command_size < 8 || command_end.is_none() {
-                bail!("Studio Mach-O contains an invalid load command");
-            }
-            if command == LC_SEGMENT_64 {
-                if command_size < SEGMENT_COMMAND_64_SIZE {
-                    bail!("Studio Mach-O contains a truncated segment");
-                }
-                let segment_name = fixed_name(&bytes[cursor + 8..cursor + 24])?;
-                if segment_name == "__TEXT" {
-                    image_base = Some(
-                        read_u64(bytes, cursor + 24)
-                            .context("Studio __TEXT address is truncated")?,
-                    );
-                }
-                let segment_flags = read_u32(bytes, cursor + 68)
-                    .context("Studio Mach-O segment flags are truncated")?;
-                if read_u32(bytes, cursor + 60)
-                    .context("Studio Mach-O segment protection is truncated")?
-                    & 2
-                    != 0
-                    && segment_name != "__DATA_CONST"
-                    && segment_flags & 0x10 == 0
-                {
-                    writable_segments.push((
-                        read_u64(bytes, cursor + 24)
-                            .context("Studio Mach-O segment address is truncated")?,
-                        read_u64(bytes, cursor + 32)
-                            .context("Studio Mach-O segment size is truncated")?,
-                    ));
-                }
-                let section_count = read_u32(bytes, cursor + 64)
-                    .context("Studio Mach-O segment section count is truncated")?
-                    as usize;
-                let sections_end = SEGMENT_COMMAND_64_SIZE
-                    .checked_add(
-                        section_count
-                            .checked_mul(SECTION_64_SIZE)
-                            .context("Studio Mach-O section count overflowed")?,
-                    )
-                    .context("Studio Mach-O section count overflowed")?;
-                if sections_end > command_size {
-                    bail!("Studio Mach-O section table is truncated");
-                }
-                for index in 0..section_count {
-                    let section_offset = cursor + SEGMENT_COMMAND_64_SIZE + index * SECTION_64_SIZE;
-                    let section_name = fixed_name(&bytes[section_offset..section_offset + 16])?;
-                    let address = read_u64(bytes, section_offset + 32)
-                        .context("Studio Mach-O section address is truncated")?;
-                    let size = read_u64(bytes, section_offset + 40)
-                        .context("Studio Mach-O section size is truncated")?;
-                    let offset = read_u32(bytes, section_offset + 48)
-                        .context("Studio Mach-O section offset is truncated")?
-                        as usize;
-                    let section = MachSection {
-                        address,
-                        size,
-                        offset,
-                        stub_size: if read_u32(bytes, section_offset + 64).unwrap_or(0) & 0xff == 8
-                        {
-                            read_u32(bytes, section_offset + 72).unwrap_or(0) as usize
-                        } else {
-                            0
-                        },
-                    };
-                    if segment_name == "__TEXT" && section_name == "__text" {
-                        text = Some(section);
-                    }
-                    if offset > 0
-                        && size > 0
-                        && usize::try_from(size)
-                            .ok()
-                            .and_then(|size| offset.checked_add(size))
-                            .is_some_and(|end| end <= bytes.len())
-                    {
-                        sections.push(section);
-                    }
-                }
-            } else if command == LC_UUID {
-                if command_size < 24 {
-                    bail!("Studio Mach-O contains a truncated UUID command");
-                }
-                let uuid: [u8; 16] = bytes[cursor + 8..cursor + 24]
-                    .try_into()
-                    .expect("UUID command bounds were validated");
-                if image_uuid.replace(uuid).is_some() {
-                    bail!("Studio Mach-O contains multiple UUID commands");
-                }
-            } else if command == LC_FUNCTION_STARTS {
-                if command_size < 16 || function_starts_command.is_some() {
-                    bail!("Studio Mach-O contains an invalid function-starts command");
-                }
-                function_starts_command = Some((
-                    read_u32(bytes, cursor + 8)
-                        .context("Studio function starts offset is truncated")?
-                        as usize,
-                    read_u32(bytes, cursor + 12)
-                        .context("Studio function starts size is truncated")?
-                        as usize,
-                ));
-            }
-            cursor = command_end.expect("load command bounds were validated");
-        }
-        let text = text.context("Studio Mach-O is missing __TEXT,__text")?;
-        let image_base = image_base.context("Studio Mach-O is missing __TEXT")?;
-        let image_uuid = image_uuid.context("Studio Mach-O is missing LC_UUID")?;
-        let (function_starts_offset, function_starts_size) =
-            function_starts_command.context("Studio Mach-O is missing LC_FUNCTION_STARTS")?;
-        let function_starts_end = function_starts_offset
-            .checked_add(function_starts_size)
-            .filter(|end| *end <= bytes.len())
-            .context("Studio function starts are truncated")?;
-        let mut function_starts = Vec::new();
-        let mut function_address = image_base;
-        let mut function_cursor = function_starts_offset;
-        while function_cursor < function_starts_end {
-            let mut delta = 0u64;
-            let mut shift = 0;
-            loop {
-                let byte = *bytes
-                    .get(function_cursor)
-                    .context("Studio function start is truncated")?;
-                function_cursor += 1;
-                delta |= u64::from(byte & 0x7f) << shift;
-                if byte & 0x80 == 0 {
-                    break;
-                }
-                shift += 7;
-                if shift >= 64 {
-                    bail!("Studio function start overflowed");
-                }
-            }
-            if delta == 0 {
-                break;
-            }
-            function_address = function_address
-                .checked_add(delta)
-                .context("Studio function address overflowed")?;
-            function_starts.push(function_address);
-        }
-        if function_starts.is_empty() {
-            bail!("Studio Mach-O contains no function starts");
-        }
-        Ok(Self {
-            bytes,
-            cpu,
-            image_base,
-            image_uuid,
-            text,
-            sections,
-            writable_segments,
-            function_starts,
-        })
-    }
-
-    fn is_writable_address(&self, address: u64) -> bool {
-        self.writable_segments
-            .iter()
-            .any(|(start, size)| address >= *start && address < start.saturating_add(*size))
-    }
-
-    fn address_for_offset(&self, offset: usize) -> Option<u64> {
-        self.sections.iter().find_map(|section| {
-            let relative = offset.checked_sub(section.offset)?;
-            (relative < section.size as usize).then_some(section.address + relative as u64)
-        })
-    }
-
-    fn offset_for_address(&self, address: u64) -> Option<usize> {
-        self.sections.iter().find_map(|section| {
-            let relative = address.checked_sub(section.address)?;
-            (relative < section.size)
-                .then(|| section.offset.checked_add(relative as usize))
-                .flatten()
-        })
-    }
-
-    fn text_bytes(&self) -> Result<&[u8]> {
-        let end = self
-            .text
-            .offset
-            .checked_add(self.text.size as usize)
-            .context("Studio text section size overflowed")?;
-        self.bytes
-            .get(self.text.offset..end)
-            .context("Studio text section is truncated")
-    }
-
-    fn text_offset_for_address(&self, address: u64) -> Option<usize> {
-        let relative = address.checked_sub(self.text.address)?;
-        (relative < self.text.size)
-            .then(|| self.text.offset.checked_add(relative as usize))
-            .flatten()
-    }
-
-    fn text_address_for_offset(&self, offset: usize) -> Option<u64> {
-        let relative = offset.checked_sub(self.text.offset)?;
-        (relative < self.text.size as usize).then_some(self.text.address + relative as u64)
-    }
-}
-
-fn find_unique_bytes(haystack: &[u8], needle: &[u8], label: &str) -> Result<usize> {
-    let mut matches = memchr::memmem::find_iter(haystack, needle);
-    let first = matches
-        .next()
-        .with_context(|| format!("Studio serializer {label} was not found"))?;
-    if matches.next().is_some() {
-        bail!("Studio serializer {label} is ambiguous");
-    }
-    Ok(first)
-}
-
-fn arm64_address_xrefs(image: &MachImage<'_>, target_address: u64) -> Result<Vec<u64>> {
-    let text = image.text_bytes()?;
-    let mut hits = Vec::new();
-    for offset in (0..text.len().saturating_sub(28)).step_by(4) {
-        let instruction = read_u32(text, offset).expect("ARM64 instruction range was bounded");
-        if instruction & 0x9f00_0000 != 0x9000_0000 {
-            continue;
-        }
-        let register = instruction & 31;
-        let immediate_low = (instruction >> 29) & 3;
-        let immediate_high = (instruction >> 5) & 0x7ffff;
-        let mut immediate = ((immediate_high << 2) | immediate_low) as i64;
-        if immediate & 0x10_0000 != 0 {
-            immediate -= 0x20_0000;
-        }
-        let address = image.text.address + offset as u64;
-        let page = (address & !0xfff).wrapping_add_signed(immediate << 12);
-        for next in (offset + 4..=offset + 24).step_by(4) {
-            let add = read_u32(text, next).expect("ARM64 lookahead range was bounded");
-            if add & 0xff00_0000 != 0x9100_0000 || (add >> 5) & 31 != register {
-                continue;
-            }
-            let shift = if add & (1 << 22) == 0 { 0 } else { 12 };
-            let value = page + ((((add >> 10) & 0xfff) as u64) << shift);
-            if value == target_address {
-                hits.push(address);
-            }
-        }
-    }
-    hits.sort_unstable();
-    hits.dedup();
-    Ok(hits)
-}
-
-fn arm64_string_xref(image: &MachImage<'_>, string_address: u64) -> Result<u64> {
-    let hits = arm64_address_xrefs(image, string_address)?;
-    if hits.len() != 1 {
-        bail!(
-            "Studio serializer log reference count changed from one to {}",
-            hits.len()
-        );
-    }
-    Ok(hits[0])
-}
-
-fn x86_string_xref(image: &MachImage<'_>, string_address: u64) -> Result<u64> {
-    let text = image.text_bytes()?;
-    let mut hits = Vec::new();
-    for offset in 0..text.len().saturating_sub(7) {
-        let rex = text[offset];
-        let opcode = text[offset + 1];
-        let modrm = text[offset + 2];
-        if rex & 0xf0 != 0x40 || opcode != 0x8d || modrm & 0xc7 != 0x05 {
-            continue;
-        }
-        let displacement =
-            read_i32(text, offset + 3).expect("x86 instruction range was bounded") as i64;
-        let address = image.text.address + offset as u64;
-        if address.wrapping_add(7).wrapping_add_signed(displacement) == string_address {
-            hits.push(address);
-        }
-    }
-    if hits.len() != 1 {
-        bail!(
-            "Studio serializer log reference count changed from one to {}",
-            hits.len()
-        );
-    }
-    Ok(hits[0])
-}
-
-fn find_pattern_in_address_range(
-    image: &MachImage<'_>,
-    start: u64,
-    end: u64,
-    pattern: &[u8],
-    label: &str,
-) -> Result<u64> {
-    let start_offset = image
-        .text_offset_for_address(start.max(image.text.address))
-        .context("Studio serializer search begins outside __text")?;
-    let text_end = image.text.address + image.text.size;
-    let end_address = end.min(text_end);
-    let end_offset = image
-        .text_offset_for_address(end_address.saturating_sub(1))
-        .map(|offset| offset + 1)
-        .context("Studio serializer search ends outside __text")?;
-    let relative = find_unique_bytes(
-        image
-            .bytes
-            .get(start_offset..end_offset)
-            .context("Studio serializer search range is invalid")?,
-        pattern,
-        label,
-    )?;
-    image
-        .text_address_for_offset(start_offset + relative)
-        .context("Studio serializer pattern address is invalid")
-}
-
-#[path = "macos_serializer.rs"]
-mod serializer_trace;
-
-fn trace_x86(image: &MachImage<'_>, log_xref: u64) -> Result<SerializerTrace> {
-    let execute_pattern = [
-        0x55, 0x48, 0x89, 0xe5, 0x41, 0x56, 0x53, 0x49, 0x89, 0xfe, 0x48, 0x8d, 0x9f, 0x78, 0x01,
-        0x00, 0x00,
-    ];
-    let execute = find_pattern_in_address_range(
-        image,
-        log_xref.saturating_sub(0x3000),
-        log_xref,
-        &execute_pattern,
-        "execution entry",
-    )?;
-    let factory_pattern = [
-        0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x50,
-    ];
-    let start_offset = image
-        .text_offset_for_address(execute + 0x1000)
-        .context("Studio serializer factory search begins outside __text")?;
-    let end_offset = image
-        .text_offset_for_address(execute + 0x4000)
-        .context("Studio serializer factory search ends outside __text")?;
-    let area = image
-        .bytes
-        .get(start_offset..end_offset)
-        .context("Studio serializer factory search range is invalid")?;
-    let mut factories = Vec::new();
-    for relative in memchr::memmem::find_iter(area, &factory_pattern) {
-        let Some(body) = area.get(relative..relative + 128) else {
-            continue;
-        };
-        if body
-            .windows(5)
-            .any(|window| window == [0xbf, 0xd8, 0x01, 0x00, 0x00])
-            && body.windows(11).any(|window| {
-                window
-                    == [
-                        0x4c, 0x89, 0xf2, 0x48, 0x83, 0xc2, 0x18, 0x48, 0x89, 0x13, 0x4c,
-                    ]
-            })
-        {
-            factories.push(
-                image
-                    .text_address_for_offset(start_offset + relative)
-                    .context("Studio serializer factory address is invalid")?,
-            );
-        }
-    }
-    if factories.len() != 1 {
-        bail!(
-            "Studio serializer state factory count changed from one to {}",
-            factories.len()
-        );
-    }
-    let factory = factories[0];
-    Ok(SerializerTrace {
-        factory_rva: factory
-            .checked_sub(image.image_base)
-            .context("Studio serializer state factory precedes __TEXT")?,
-        execute_rva: execute
-            .checked_sub(image.image_base)
-            .context("Studio serializer execution entry precedes __TEXT")?,
-        image_uuid: image.image_uuid,
-    })
-}
-
-fn trace_studio(path: &Path) -> Result<SerializerTrace> {
-    let metadata =
-        fs::metadata(path).with_context(|| format!("Could not inspect {}", path.display()))?;
-    let modified = metadata.modified().ok();
-    let cache = TRACES.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(trace) = cache
-        .lock_recover()
-        .get(path)
-        .filter(|cached| cached.len == metadata.len() && cached.modified == modified)
-        .map(|cached| cached.trace)
-    {
-        return Ok(trace);
-    }
-    let bytes = fs::read(path).with_context(|| format!("Could not read {}", path.display()))?;
-    let image = MachImage::parse(&bytes)?;
-    let log_offset = memchr::memmem::find(&bytes, b"serializeDataModel() took %.2f s\0")
-        .context("Studio local serializer log marker was not found")?;
-    if memchr::memmem::find(
-        &bytes[log_offset + 1..],
-        b"serializeDataModel() took %.2f s\0",
-    )
-    .is_some()
-    {
-        bail!("Studio local serializer log marker is ambiguous");
-    }
-    let log_address = image
-        .address_for_offset(log_offset)
-        .context("Studio local serializer log marker has no virtual address")?;
-    let trace = match image.cpu {
-        CPU_TYPE_ARM64 => serializer_trace::trace(&image, arm64_string_xref(&image, log_address)?)?,
-        CPU_TYPE_X86_64 => trace_x86(&image, x86_string_xref(&image, log_address)?)?,
-        _ => unreachable!(),
-    };
-    cache.lock_recover().insert(
-        path.to_path_buf(),
-        CachedTrace {
-            len: metadata.len(),
-            modified,
-            trace,
-        },
-    );
-    Ok(trace)
-}
-
-fn trace_arm64_task_submitter(image: &MachImage<'_>) -> Result<u64> {
-    let mut matches = Vec::new();
-    for &start in &image.function_starts {
-        let Some(offset) = image.text_offset_for_address(start) else {
-            continue;
-        };
-        let Some(words) = image.bytes.get(offset..offset.saturating_add(28 * 4)) else {
-            continue;
-        };
-        let word = |index: usize| read_u32(words, index * 4);
-        let branch =
-            |index: usize| word(index).is_some_and(|value| value & 0xfc00_0000 == 0x9400_0000);
-        if word(0) == Some(0xd101_83ff)
-            && word(1) == Some(0xa903_57f6)
-            && word(2) == Some(0xa904_4ff4)
-            && word(3) == Some(0xa905_7bfd)
-            && word(4) == Some(0x9101_43fd)
-            && word(5) == Some(0xaa02_03f3)
-            && word(6) == Some(0xaa01_03f4)
-            && word(7) == Some(0xaa00_03f5)
-            && word(8) == Some(0x9100_03e8)
-            && branch(9)
-            && word(10) == Some(0x9100_43e8)
-            && word(11) == Some(0x9100_03e0)
-            && branch(12)
-            && word(13) == Some(0xf940_07e0)
-            && branch(15)
-            && word(16) == Some(0x3940_a3e8)
-            && word(17) == Some(0x7100_051f)
-            && word(18).is_some_and(|value| value & 0xff00_001f == 0x5400_0001)
-            && word(19).is_some_and(|value| value & 0xffc0_03ff == 0xf940_02a0)
-            && word(20) == Some(0xf100_001f)
-            && word(21) == Some(0x1a9f_07f5)
-            && word(22).is_some_and(|value| value & 0xff00_001f == 0xb400_0000)
-            && word(23) == Some(0xf940_0008)
-            && word(24).is_some_and(|value| value & 0xffc0_03ff == 0xf940_0108)
-            && word(25) == Some(0xaa14_03e1)
-            && word(26) == Some(0xaa13_03e2)
-            && word(27) == Some(0xd63f_0100)
-        {
-            matches.push(start);
-        }
-    }
-    if matches.len() != 1 {
-        bail!(
-            "Studio DataModel task submitter resolved {} candidates",
-            matches.len()
-        );
-    }
-    matches[0]
-        .checked_sub(image.image_base)
-        .context("Studio DataModel task submitter precedes __TEXT")
-}
-
-// Studio registers the popup flag as `adrp/add x0, name; adrp/add x1, storage;
-// mov w2, #1; b registrar`. The storage is the only writable address the
-// registration materializes next to the name.
-fn arm64_adrp_add_target(text: &[u8], text_address: u64, offset: usize) -> Option<(u32, u64)> {
-    let adrp = read_u32(text, offset)?;
-    let add = read_u32(text, offset + 4)?;
-    if adrp & 0x9f00_0000 != 0x9000_0000 {
-        return None;
-    }
-    let register = adrp & 31;
-    if add & 0xff00_0000 != 0x9100_0000 || (add >> 5) & 31 != register || add & 31 != register {
-        return None;
-    }
-    let immediate_low = (adrp >> 29) & 3;
-    let immediate_high = (adrp >> 5) & 0x7ffff;
-    let mut immediate = ((immediate_high << 2) | immediate_low) as i64;
-    if immediate & 0x10_0000 != 0 {
-        immediate -= 0x20_0000;
-    }
-    let page = ((text_address + offset as u64) & !0xfff).wrapping_add_signed(immediate << 12);
-    let shift = if add & (1 << 22) == 0 { 0 } else { 12 };
-    Some((register, page + ((((add >> 10) & 0xfff) as u64) << shift)))
-}
-
-// Studio registers each flag as `adrp/add x0, name; adrp/add x1, storage;
-// mov w2, default; b registrar`, one registration after another, so only the
-// storage materialized right after this flag's name belongs to it.
-fn package_notice_flag_rva(image: &MachImage<'_>) -> Result<u64> {
-    if image.cpu != CPU_TYPE_ARM64 {
-        bail!("Package notice suppression requires Apple Silicon Roblox Studio");
-    }
-    let positions = memchr::memmem::find_iter(image.bytes, PACKAGE_NOTICE_FLAG).collect::<Vec<_>>();
-    anyhow::ensure!(
-        positions.len() == 1,
-        "Studio package popup flag name is not unique"
-    );
-    let name_address = image
-        .address_for_offset(positions[0])
-        .context("Studio package popup flag name is outside every section")?;
-    let text = image.text_bytes()?;
-    let mut registrations = Vec::new();
-    for site in arm64_address_xrefs(image, name_address)? {
-        let offset = usize::try_from(site - image.text.address)?;
-        let Some((0, name)) = arm64_adrp_add_target(text, image.text.address, offset) else {
-            continue;
-        };
-        let Some((1, storage)) = arm64_adrp_add_target(text, image.text.address, offset + 8) else {
-            continue;
-        };
-        let default = read_u32(text, offset + 16).unwrap_or(0);
-        let branch = read_u32(text, offset + 20).unwrap_or(0);
-        if name == name_address
-            && default & 0xffff_ffe0 == 0x5280_0020
-            && branch & 0xfc00_0000 == 0x1400_0000
-            && image.is_writable_address(storage)
-        {
-            registrations.push(storage);
-        }
-    }
-    // Studio 0.750+ registers flags via static data descriptors:
-    // `{ name_ptr, name_len, storage_ptr, (value_type << 32) | scope }`.
-    let name_len = (PACKAGE_NOTICE_FLAG.len() - 1) as u64;
-    for offset in memchr::memmem::find_iter(image.bytes, &name_address.to_le_bytes()) {
-        if offset % 8 != 0
-            || image
-                .address_for_offset(offset)
-                .is_none_or(|address| image.text_offset_for_address(address).is_some())
-            || read_u64(image.bytes, offset + 8) != Some(name_len)
-        {
-            continue;
-        }
-        let Some(storage) = read_u64(image.bytes, offset + 16) else {
-            continue;
-        };
-        let Some(flags) = read_u64(image.bytes, offset + 24) else {
-            continue;
-        };
-        let initial_ok = image
-            .offset_for_address(storage)
-            .is_none_or(|at| image.bytes.get(at).is_some_and(|&byte| byte <= 1));
-        if image.is_writable_address(storage) && flags >> 32 == 0 && initial_ok {
-            registrations.push(storage);
-        }
-    }
-    registrations.sort_unstable();
-    registrations.dedup();
-    anyhow::ensure!(
-        registrations.len() == 1,
-        "Studio package popup flag storage resolved {} candidates",
-        registrations.len()
-    );
-    registrations[0]
-        .checked_sub(image.image_base)
-        .context("Studio package popup flag precedes __TEXT")
-}
-
-fn package_notice_flag(path: &Path) -> Result<(u64, [u8; 16])> {
-    let metadata =
-        fs::metadata(path).with_context(|| format!("Could not inspect {}", path.display()))?;
-    let modified = metadata.modified().ok();
-    let cache = PACKAGE_NOTICE_FLAGS.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(cached) = cache
-        .lock_recover()
-        .get(path)
-        .filter(|cached| cached.len == metadata.len() && cached.modified == modified)
-    {
-        return Ok((cached.rva, cached.image_uuid));
-    }
-    let bytes = fs::read(path).with_context(|| format!("Could not read {}", path.display()))?;
-    let image = MachImage::parse(&bytes)?;
-    let rva = package_notice_flag_rva(&image)?;
-    cache.lock_recover().insert(
-        path.to_path_buf(),
-        CachedPackageNoticeFlag {
-            len: metadata.len(),
-            modified,
-            rva,
-            image_uuid: image.image_uuid,
-        },
-    );
-    Ok((rva, image.image_uuid))
-}
-
 // Disable Studio's package-modification popup for the connected process
 // lifetime, like the Windows serializer does. Links and contents are untouched.
 pub(crate) fn suppress_package_notices(pid: u32) -> Result<()> {
     super::probes::run(pid, "", NativeOperation::PackageNotices)?;
-    let (rva, image_uuid) = package_notice_flag(&process_executable_path(pid)?)?;
+    let build = lookup::Build::of(&process_executable_path(pid)?)?;
+    let rva = build.package_flag()? - build.image.base;
     let socket_path = PathBuf::from(format!("/tmp/renium-studio-{pid}.sock"));
     let mut socket = UnixStream::connect(&socket_path).with_context(|| {
         format!(
@@ -911,7 +247,7 @@ pub(crate) fn suppress_package_notices(pid: u32) -> Result<()> {
     request.extend_from_slice(&0u32.to_le_bytes());
     request.extend_from_slice(&0u64.to_le_bytes());
     request.extend_from_slice(&rva.to_le_bytes());
-    request.extend_from_slice(&image_uuid);
+    request.extend_from_slice(&build.image.uuid);
     socket
         .write_all(&request)
         .context("Could not send the package notice request to Studio")?;
@@ -934,62 +270,6 @@ pub(crate) fn suppress_package_notices(pid: u32) -> Result<()> {
         );
     }
     Ok(())
-}
-
-fn trace_package_action(path: &Path) -> Result<PackageActionTrace> {
-    let metadata =
-        fs::metadata(path).with_context(|| format!("Could not inspect {}", path.display()))?;
-    let modified = metadata.modified().ok();
-    let cache = PACKAGE_ACTION_TRACES.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(trace) = cache
-        .lock_recover()
-        .get(path)
-        .filter(|cached| cached.len == metadata.len() && cached.modified == modified)
-        .map(|cached| cached.trace.clone())
-        .filter(|trace| trace.submit_rva != 0)
-    {
-        return Ok(trace);
-    }
-    let bytes = fs::read(path).with_context(|| format!("Could not read {}", path.display()))?;
-    let image = MachImage::parse(&bytes)?;
-    let mut trace = PackageActionTrace {
-        submit_rva: 0,
-        image_uuid: image.image_uuid,
-        image_base: image.image_base,
-        text: image.text,
-        function_starts: image.function_starts.clone().into(),
-        stubs: image
-            .sections
-            .iter()
-            .copied()
-            .filter(|section| section.stub_size > 0)
-            .collect(),
-    };
-    trace.submit_rva = match image.cpu {
-        CPU_TYPE_ARM64 => trace_arm64_task_submitter(&image)?,
-        CPU_TYPE_X86_64 => bail!("Package actions require Apple Silicon Roblox Studio"),
-        _ => unreachable!(),
-    };
-    let mut traces = cache.lock_recover();
-    if let Some(cached) = traces
-        .get_mut(path)
-        .filter(|cached| cached.len == metadata.len() && cached.modified == modified)
-    {
-        if trace.submit_rva != 0 {
-            cached.trace.submit_rva = trace.submit_rva;
-        }
-        cached.trace.image_uuid = trace.image_uuid;
-        return Ok(cached.trace.clone());
-    }
-    traces.insert(
-        path.to_path_buf(),
-        CachedPackageActionTrace {
-            len: metadata.len(),
-            modified,
-            trace: trace.clone(),
-        },
-    );
-    Ok(trace)
 }
 
 #[link(name = "proc")]
@@ -1066,17 +346,31 @@ pub(crate) fn studio_audio(
     })
 }
 
+enum LaunchGuard {
+    Arm = 0,
+    Check = 1,
+}
+
 /// Protect an existing Edit process before it starts or closes Play children.
 pub(crate) fn protect_studio_launch(pid: u32) -> Result<()> {
+    launch_guard(pid, LaunchGuard::Arm)
+}
+
+fn launch_guard(pid: u32, action: LaunchGuard) -> Result<()> {
     let mut socket = UnixStream::connect(format!("/tmp/renium-studio-{pid}.sock")).context(
         "Studio needs the current Renium native helper; update Renium and restart Studio",
     )?;
     socket.set_read_timeout(Some(Duration::from_secs(2)))?;
     socket.set_write_timeout(Some(Duration::from_secs(2)))?;
+    let version = match action {
+        LaunchGuard::Arm => REQUEST_VERSION,
+        LaunchGuard::Check => PLAYTEST_REQUEST_VERSION,
+    };
     let mut request = [0u8; 56];
     request[..4].copy_from_slice(&REQUEST_MAGIC.to_le_bytes());
-    request[4..8].copy_from_slice(&REQUEST_VERSION.to_le_bytes());
+    request[4..8].copy_from_slice(&version.to_le_bytes());
     request[8..12].copy_from_slice(&4u32.to_le_bytes());
+    request[20..24].copy_from_slice(&(action as u32).to_le_bytes());
     socket.write_all(&request)?;
     let mut response = [0u8; RESPONSE_SIZE];
     socket.read_exact(&mut response)?;
@@ -1088,7 +382,8 @@ pub(crate) fn protect_studio_launch(pid: u32) -> Result<()> {
 
 fn invoke_helper(
     pid: u32,
-    trace: SerializerTrace,
+    build: &lookup::Build,
+    serializer: lookup::Serializer,
     output: &Path,
     studio_title: &str,
 ) -> Result<(u64, f64)> {
@@ -1119,9 +414,10 @@ fn invoke_helper(
     request.extend_from_slice(&path_length.to_le_bytes());
     request.extend_from_slice(&title_length.to_le_bytes());
     request.extend_from_slice(&0u32.to_le_bytes());
-    request.extend_from_slice(&trace.factory_rva.to_le_bytes());
-    request.extend_from_slice(&trace.execute_rva.to_le_bytes());
-    request.extend_from_slice(&trace.image_uuid);
+    for function in [serializer.factory, serializer.execute] {
+        request.extend_from_slice(&(function - build.image.base).to_le_bytes());
+    }
+    request.extend_from_slice(&build.image.uuid);
     request.extend_from_slice(path_bytes);
     request.extend_from_slice(title_bytes);
     socket
@@ -1152,114 +448,6 @@ fn invoke_helper(
     Ok((output_size, elapsed_ms))
 }
 
-fn invoke_package_helper(
-    pid: u32,
-    target: &super::PackageTarget,
-    action: super::PackageAction,
-    timeout: Duration,
-    studio_title: &str,
-    action_trace: PackageActionTrace,
-) -> Result<(bool, i64, String)> {
-    if target.path_segments.len() < 2 || target.path_segments.len() > 64 {
-        bail!("Package target must contain 2-64 path segments");
-    }
-    if !target.path_ordinals.is_empty() && target.path_ordinals.len() != target.path_segments.len()
-    {
-        bail!("Package path ordinals must match the number of path segments");
-    }
-    if target.expected_version <= 0 {
-        bail!("Package target has an invalid expected version");
-    }
-    let mut payload = Vec::new();
-    payload.extend_from_slice(&9u32.to_le_bytes());
-    payload.extend_from_slice(&target.expected_version.to_le_bytes());
-    payload.extend_from_slice(
-        &u32::try_from(target.path_segments.len())
-            .context("Package path contains too many segments")?
-            .to_le_bytes(),
-    );
-    for (index, segment) in target.path_segments.iter().enumerate() {
-        if segment.is_empty() {
-            bail!("Package target contains an empty path segment");
-        }
-        payload.extend_from_slice(
-            &u32::try_from(segment.len())
-                .context("Package path segment is too long")?
-                .to_le_bytes(),
-        );
-        payload.extend_from_slice(
-            &u32::try_from(target.path_ordinals.get(index).copied().unwrap_or(0))
-                .context("Package path ordinal is out of range")?
-                .to_le_bytes(),
-        );
-        payload.extend_from_slice(segment.as_bytes());
-    }
-    let payload_length =
-        u32::try_from(payload.len()).context("Encoded package target is too long")?;
-    let title_bytes = studio_title.as_bytes();
-    let title_length =
-        u32::try_from(title_bytes.len()).context("Roblox Studio title is too long")?;
-    let socket_path = PathBuf::from(format!("/tmp/renium-studio-{pid}.sock"));
-    let mut socket = UnixStream::connect(&socket_path).with_context(|| {
-        format!(
-            "Studio process {pid} was not launched with Renium's native helper; restart Roblox Studio"
-        )
-    })?;
-    socket.set_read_timeout(Some(timeout.saturating_add(Duration::from_secs(1))))?;
-    socket.set_write_timeout(Some(timeout.min(Duration::from_secs(5))))?;
-    let mut request = Vec::with_capacity(56 + payload.len() + title_bytes.len());
-    request.extend_from_slice(&REQUEST_MAGIC.to_le_bytes());
-    request.extend_from_slice(&REQUEST_VERSION.to_le_bytes());
-    request.extend_from_slice(&2u32.to_le_bytes());
-    request.extend_from_slice(&payload_length.to_le_bytes());
-    request.extend_from_slice(&title_length.to_le_bytes());
-    request.extend_from_slice(
-        &(match action {
-            super::PackageAction::Desync => 1u32,
-            super::PackageAction::Restore => 4u32,
-            super::PackageAction::Publish => 2u32,
-            super::PackageAction::Update => 3u32,
-        })
-        .to_le_bytes(),
-    );
-    request.extend_from_slice(
-        &u64::try_from(timeout.as_millis())
-            .unwrap_or(u64::MAX)
-            .to_le_bytes(),
-    );
-    request.extend_from_slice(&action_trace.submit_rva.to_le_bytes());
-    request.extend_from_slice(&action_trace.image_uuid);
-    request.extend_from_slice(&payload);
-    request.extend_from_slice(title_bytes);
-    socket
-        .write_all(&request)
-        .context("Could not send the native package request to Studio")?;
-    let mut response = [0u8; RESPONSE_SIZE];
-    socket
-        .read_exact(&mut response)
-        .context("Studio native package helper closed without a complete response")?;
-    if read_u32(&response, 0) != Some(REQUEST_MAGIC) {
-        bail!("Studio native package helper returned an invalid response");
-    }
-    let status = read_u32(&response, 4).unwrap_or(u32::MAX);
-    let version = i64::try_from(read_u64(&response, 8).unwrap_or(0))
-        .context("Studio package version exceeds the supported range")?;
-    let changed = read_u64(&response, 16).unwrap_or(0) != 0;
-    let text_bytes = &response[24..];
-    let end = text_bytes
-        .iter()
-        .position(|byte| *byte == 0)
-        .unwrap_or(text_bytes.len());
-    let text = String::from_utf8_lossy(&text_bytes[..end]).into_owned();
-    if status != 0 {
-        bail!(
-            "Studio native package action failed with status {status}: {}",
-            native_helper_error(&text)
-        );
-    }
-    Ok((changed, version, text))
-}
-
 pub(super) fn platform_trigger_studio_action(
     pid: u32,
     _studio_title: &str,
@@ -1270,11 +458,14 @@ pub(super) fn platform_trigger_studio_action(
 
 /// Roblox Studio's build number (742 for 0.742.x) from the running bundle.
 pub(crate) fn studio_build_number(pid: u32) -> Result<u32> {
-    let executable = process_executable_path(pid)?;
+    file_build_number(&process_executable_path(pid)?)
+}
+
+pub(super) fn file_build_number(executable: &Path) -> Result<u32> {
     let bundle = executable
         .ancestors()
         .find(|path| path.extension().is_some_and(|extension| extension == "app"))
-        .context("Studio bundle was not found for the process")?;
+        .context("The Studio executable is outside its bundle")?;
     let version = studio_bundle_version(bundle)?;
     u32::try_from(version / 10_000).context("Studio bundle version is out of range")
 }
@@ -1292,32 +483,13 @@ pub(super) fn platform_package_status(
 }
 
 pub(super) fn platform_package_action(
-    pid: u32,
-    studio_title: &str,
-    target: &super::PackageTarget,
-    action: super::PackageAction,
-    timeout: Duration,
+    _pid: u32,
+    _studio_title: &str,
+    _target: &super::PackageTarget,
+    _action: super::PackageAction,
+    _timeout: Duration,
 ) -> Result<super::PackageActionResult> {
-    super::probes::run(pid, studio_title, NativeOperation::PackageActions)?;
-    let started = Instant::now();
-    let action_trace = trace_package_action(&process_executable_path(pid)?)?;
-    let remaining = timeout
-        .checked_sub(started.elapsed())
-        .context("Package action exceeded its deadline while tracing Studio")?;
-    let (changed, version, status) =
-        invoke_package_helper(pid, target, action, remaining, studio_title, action_trace)?;
-    Ok(super::PackageActionResult {
-        action: match action {
-            super::PackageAction::Desync => "desync",
-            super::PackageAction::Restore => "restore",
-            super::PackageAction::Publish => "publish",
-            super::PackageAction::Update => "update",
-        },
-        changed,
-        path: target.path_segments.join("."),
-        status,
-        version,
-    })
+    Err(unsupported(NativeOperation::PackageActions).into())
 }
 
 fn write_live_snapshot(
@@ -1336,12 +508,14 @@ fn write_live_snapshot(
     let started = Instant::now();
     let executable = process_executable_path(pid)?;
     let trace_started = Instant::now();
-    let trace = trace_studio(&executable)?;
+    let build = lookup::Build::of(&executable)?;
+    let serializer = build.serializer()?;
     let trace_ms = trace_started.elapsed().as_secs_f64() * 1000.0;
     let temporary = temporary_output_path(output, pid)?;
     let result = (|| -> Result<NativeSnapshot> {
         let invoke_started = Instant::now();
-        let (reported_size, serialize_ms) = invoke_helper(pid, trace, &temporary, studio_title)?;
+        let (reported_size, serialize_ms) =
+            invoke_helper(pid, &build, serializer, &temporary, studio_title)?;
         let invoke_ms = invoke_started.elapsed().as_secs_f64() * 1000.0;
         let expected_roots = NativeSnapshotRoots {
             exact_service: None,
@@ -2229,80 +1403,4 @@ pub fn setup_studio_patch(dry_run: bool) -> Result<PathBuf> {
     install_studio_patch(&studio, &state)?;
     remove_legacy_managed_studio()?;
     Ok(studio)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn package_notice_flag_resolves_static_descriptor_and_rejects_readonly_or_non_bool() {
-        let base = 0x1_0000_0000u64;
-        let text = MachSection {
-            address: base + 0x1000,
-            size: 0x100,
-            offset: 0x1000,
-            stub_size: 0,
-        };
-        let cstring = MachSection {
-            address: base + 0x2000,
-            size: 0x100,
-            offset: 0x2000,
-            stub_size: 0,
-        };
-        let data_const = MachSection {
-            address: base + 0x3000,
-            size: 0x100,
-            offset: 0x3000,
-            stub_size: 0,
-        };
-        let data = MachSection {
-            address: base + 0x4000,
-            size: 0x100,
-            offset: 0x4000,
-            stub_size: 0,
-        };
-        let mut bytes = vec![0u8; 0x4100];
-        bytes[0x2000..0x2000 + PACKAGE_NOTICE_FLAG.len()].copy_from_slice(PACKAGE_NOTICE_FLAG);
-        let name_addr = base + 0x2000;
-        let name_len = (PACKAGE_NOTICE_FLAG.len() - 1) as u64;
-        let storage_addr = base + 0x4020;
-        // Static descriptor in __DATA_CONST pointing to writable __DATA storage.
-        bytes[0x3010..0x3018].copy_from_slice(&name_addr.to_le_bytes());
-        bytes[0x3018..0x3020].copy_from_slice(&name_len.to_le_bytes());
-        bytes[0x3020..0x3028].copy_from_slice(&storage_addr.to_le_bytes());
-        bytes[0x3028..0x3030].copy_from_slice(&1u64.to_le_bytes());
-        // Flag object itself in __DATA (value byte = 0, followed by name ptr/len).
-        bytes[0x4028..0x4030].copy_from_slice(&name_addr.to_le_bytes());
-        bytes[0x4030..0x4038].copy_from_slice(&name_len.to_le_bytes());
-
-        let resolve = |buf: &[u8]| {
-            package_notice_flag_rva(&MachImage {
-                bytes: buf,
-                cpu: CPU_TYPE_ARM64,
-                image_base: base,
-                image_uuid: [0; 16],
-                text,
-                sections: vec![text, cstring, data_const, data],
-                writable_segments: vec![(base + 0x4000, 0x100)],
-                function_starts: vec![base + 0x1000],
-            })
-        };
-        assert_eq!(resolve(&bytes).unwrap(), 0x4020);
-
-        // Non-bool value type (high u32 != 0) must be rejected.
-        let mut non_bool = bytes.clone();
-        non_bool[0x3028..0x3030].copy_from_slice(&0x2_0000_0002u64.to_le_bytes());
-        assert!(resolve(&non_bool).is_err());
-
-        // Non-boolean initial byte (> 1) must be rejected.
-        let mut bad_init = bytes.clone();
-        bad_init[0x4020] = 2;
-        assert!(resolve(&bad_init).is_err());
-
-        // Storage pointing into read-only __DATA_CONST must be rejected.
-        let mut readonly = bytes;
-        readonly[0x3020..0x3028].copy_from_slice(&(base + 0x3040).to_le_bytes());
-        assert!(resolve(&readonly).is_err());
-    }
 }

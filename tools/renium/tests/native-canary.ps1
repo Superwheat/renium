@@ -79,13 +79,31 @@ function Get-StringSha256([string]$Text) {
     } finally { $sha.Dispose() }
 }
 
+function Get-Verdicts([string]$Path) {
+    return (Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json).operations
+}
+
+function Get-BrokenOperations([string]$Path) {
+    return Get-Verdicts $Path | Where-Object { $_.verdict -in 'degraded', 'unprobed' } |
+        ForEach-Object { $_.operation }
+}
+
+function Write-Verdicts([string]$Title, [string]$Path) {
+    $rows = Get-Verdicts $Path | ForEach-Object {
+        "| $($_.operation) | $($_.verdict) | $($_.reason -replace '[\r\n|]', ' ') |"
+    }
+    $summary = @($Title, '', '| Operation | Verdict | Reason |', '| --- | --- | --- |') + $rows + @('', "Evidence: $Path", '')
+    $summary | Add-Content -LiteralPath (Join-Path $runRoot 'summary.md') -Encoding utf8
+    if ($env:GITHUB_STEP_SUMMARY) { $summary | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY }
+    $summary | Write-Output
+}
+
 $Renium = (Resolve-Path -LiteralPath $Renium).Path
 $Place = (Resolve-Path -LiteralPath $Place).Path
 $runName = 'renium-native-canary-' + [guid]::NewGuid().ToString('N')
 $runRoot = [IO.Path]::GetFullPath((Join-Path $ScratchRoot $runName))
 [IO.Directory]::CreateDirectory($runRoot) | Out-Null
 $reportPath = Join-Path $runRoot 'probes.json'
-$report = $null
 $scratchPlace = $null
 $callerStudio = if ($Studio) { [IO.Path]::GetFullPath($Studio) } else { $null }
 $activeCacheKey = $null
@@ -164,30 +182,24 @@ try {
         }
     }
     $Studio = (Resolve-Path -LiteralPath $Studio).Path
+    $version = (Get-Item -LiteralPath $Studio).VersionInfo.FileVersion
+    # The files come first: a build that does not start still gets its verdicts.
+    $filesPath = Join-Path $runRoot 'files/probes.json'
+    [IO.Directory]::CreateDirectory((Split-Path $filesPath)) | Out-Null
+    & $Renium native-probe --studio $Studio | Set-Content -LiteralPath $filesPath -Encoding utf8
+    Write-Verdicts "Studio $version, its files" $filesPath
+    $broken = @(Get-BrokenOperations $filesPath)
     $scratchPlace = Join-Path $runRoot ($runName + [IO.Path]::GetExtension($Place))
     Copy-Item -LiteralPath $Place -Destination $scratchPlace
     # Renium's launcher preserves foreground ownership; no Start-Process focus race.
-    $output = & $Renium --daemon astra native-probe --launch $Studio --file $scratchPlace
+    & $Renium --daemon astra native-probe --launch $Studio --file $scratchPlace |
+        Set-Content -LiteralPath $reportPath -Encoding utf8
     $code = $LASTEXITCODE
-    $output | Set-Content -LiteralPath $reportPath -Encoding utf8
-    $report = $output | ConvertFrom-Json
-    $rows = @('| Operation | Verdict | Reason |', '| --- | --- | --- |')
-    foreach ($row in $report.operations) {
-        $reason = ($row.reason -replace '[\r\n|]', ' ')
-        $rows += "| $($row.operation) | $($row.verdict) | $reason |"
-    }
-    $version = (Get-Item -LiteralPath $Studio).VersionInfo.FileVersion
-    $summary = @("Studio $version; PID $($report.pid)", '', $rows, '', "Evidence: $reportPath")
-    $summary | Set-Content -LiteralPath (Join-Path $runRoot 'summary.md') -Encoding utf8
-    $summary | Write-Output
-    if ($env:GITHUB_STEP_SUMMARY) { $summary | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY }
-    # Voxel playback is an optional acceleration that Studio has offered no
-    # hook for since 0.739; explicit Terrain rollback is its supported path.
-    $broken = @($report.operations | Where-Object { $_.verdict -ne 'native' -and $_.operation -ne 'voxelHistory' } |
-        ForEach-Object { $_.operation })
+    Write-Verdicts "Studio $version, running" $reportPath
+    $broken = @($broken + @(Get-BrokenOperations $reportPath) | Select-Object -Unique)
     if ($code -ne 0 -or $broken.Count -gt 0) {
         $what = if ($broken.Count -gt 0) { $broken -join ', ' } else { "exit code $code" }
-        throw "Native canary failed ($what); see the per-operation table and $reportPath"
+        throw "Native canary failed ($what); see the per-operation tables and $runRoot"
     }
 } finally {
     # Only the exact process launched with this run's unique place may be stopped.

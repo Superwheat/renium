@@ -513,7 +513,7 @@ pub(super) enum Commands {
     NativePackage(NativePackageArgs),
     #[command(
         name = "native-probe",
-        about = "Read-only compatibility probes for a selected Studio process"
+        about = "Read-only compatibility probes for a Studio process or executable"
     )]
     NativeProbe(NativeProbeArgs),
     #[command(
@@ -3514,8 +3514,19 @@ impl From<LiveControlArgs> for StudioChangeStateArgs {
 
 #[derive(Parser)]
 pub(crate) struct NativeProbeArgs {
-    #[arg(long, required_unless_present = "launch", conflicts_with = "launch")]
+    #[arg(
+        long,
+        required_unless_present_any = ["launch", "studio"],
+        conflicts_with = "launch"
+    )]
     pub(crate) pid: Option<u32>,
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with_all = ["pid", "launch", "title"],
+        help = "Probe this Studio executable as a file, without starting it"
+    )]
+    pub(crate) studio: Option<PathBuf>,
     #[arg(
         long,
         requires = "file",
