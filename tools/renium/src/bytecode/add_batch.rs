@@ -24,11 +24,11 @@ use crate::bytecode::references::{
 use crate::bytecode::{
     FolderSpellings, SettingsFileLock, SourcePathsBefore, acquire_settings_file_locks,
     apply_file_mutations, check_new_source_file, collect_source_path_updates,
-    ensure_settable_attribute_name, fold_derived_property, high_level_split_path, locked_store_key,
-    missing_service_store_error, preserve_source_path_extension, read_store_for_structure,
-    reject_owned_instance_edit, reject_read_only_link_edit, reject_read_only_link_subtree_edit,
-    release_settings_file_locks, resolve_bytecode_cli_settings_file, settings_lock_order_key,
-    store_link_enforcement, stored_property_edit,
+    fold_derived_property, high_level_split_path, locked_store_key, missing_service_store_error,
+    preserve_source_path_extension, read_store_for_structure, reject_owned_instance_edit,
+    reject_read_only_link_edit, reject_read_only_link_subtree_edit, release_settings_file_locks,
+    resolve_bytecode_cli_settings_file, settings_lock_order_key, store_link_enforcement,
+    stored_property_edit,
 };
 use crate::editor::document::is_protected_engine_container;
 use crate::editor::paths::{
@@ -429,6 +429,7 @@ pub(crate) fn apply_store_batch(
             receipts: Vec::new(),
             labels: Vec::new(),
             running: 0,
+            refused: Vec::new(),
             pending: Vec::new(),
             missing_parents: BTreeSet::new(),
         };
@@ -634,20 +635,32 @@ struct BatchState<'a> {
     labels: Vec<String>,
     /// The position of the op that is being applied.
     running: usize,
+    /// What the running op could not store.
+    refused: Vec<anyhow::Error>,
     pending: Vec<PendingReference>,
     missing_parents: BTreeSet<(PathBuf, String)>,
 }
 
 impl BatchState<'_> {
+    /// A value an op cannot store is left out and the ops go on, so that one
+    /// error names every such value; any other failure ends the batch.
     fn apply_all(&mut self, ops: Vec<BatchOp>) -> Result<()> {
+        let mut refused = Vec::new();
         for (position, op) in ops.into_iter().enumerate() {
             let label = op.label();
             self.running = position;
-            self.apply(position, op)
-                .with_context(|| format!("Batch op {position} ({label})"))?;
+            let applied = self.apply(position, op);
+            let failed = applied.is_err();
+            self.refused.extend(applied.err());
+            let named =
+                |error: anyhow::Error| error.context(format!("Batch op {position} ({label})"));
+            refused.extend(self.refused.drain(..).map(named));
+            if failed {
+                break;
+            }
             self.labels.push(label);
         }
-        Ok(())
+        super::refuse_all(refused)
     }
 
     fn apply(&mut self, position: usize, op: BatchOp) -> Result<()> {
@@ -695,17 +708,14 @@ impl BatchState<'_> {
         self.stores[store].reject_read_only_link_edit(parent_index)?;
         let NewInstanceValues {
             mut properties,
-            mut attributes,
+            attributes,
             given_source,
-        } = prepare_new_instance_values(&item.class, properties, item.attrs)?;
+        } = prepare_new_instance_values(&item.class, properties, item.attrs, &mut self.refused)?;
         let mut deferred = Vec::new();
         for (name, value) in properties.iter_mut() {
             if self.qualify(store, value, MissingTarget::Defer)? {
                 deferred.push(name.clone());
             }
-        }
-        for value in attributes.values_mut() {
-            self.qualify(store, value, MissingTarget::Refuse)?;
         }
         let state = &mut self.stores[store];
         let settings_id = match item.id.filter(|id| !id.is_empty()) {
@@ -1404,8 +1414,15 @@ impl BatchState<'_> {
             }
             let document = &mut self.stores[store].document;
             let scope = PropertyScope::Auto;
-            fold_derived_property(document, index, &mut name, &mut value, scope)?;
-            let (property, _) = stored_property_edit(document, index, &name, &mut value, scope)?;
+            let stored = fold_derived_property(document, index, &mut name, &mut value, scope)
+                .and_then(|()| stored_property_edit(document, index, &name, &mut value, scope));
+            let property = match stored {
+                Ok((property, _)) => property,
+                Err(error) => {
+                    self.refused.push(error);
+                    continue;
+                }
+            };
             let deferred = self.qualify(store, &mut value, MissingTarget::Defer)?;
             instance_api::set_instance_property(
                 &mut self.stores[store].document,
@@ -1421,17 +1438,13 @@ impl BatchState<'_> {
         }
         let mut attributes = Vec::with_capacity(attrs.len());
         for (name, mut value) in attrs {
-            if !value.is_null() {
-                ensure_settable_attribute_name(&name)?;
+            let document = &mut self.stores[store].document;
+            let scope = PropertyScope::Attribute;
+            if let Err(error) = stored_property_edit(document, index, &name, &mut value, scope) {
+                self.refused.push(error);
+                continue;
             }
-            self.qualify(store, &mut value, MissingTarget::Refuse)?;
-            instance_api::set_instance_property(
-                &mut self.stores[store].document,
-                index,
-                &name,
-                value,
-                PropertyScope::Attribute,
-            )?;
+            instance_api::set_instance_property(document, index, &name, value, scope)?;
             attributes.push(name);
         }
         let mut fields = Map::new();

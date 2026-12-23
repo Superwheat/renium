@@ -1,9 +1,10 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
 use ahash::AHashMap;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use rayon::prelude::*;
 use rbx_dom_weak::types::{
     Attributes as RbxAttributes, Axes as RbxAxes, BinaryString as RbxBinaryString,
@@ -36,8 +37,8 @@ use crate::bytecode::edit::{
 };
 use crate::editor::sync::is_lua_source_class;
 use crate::rbx::decode::{
-    json_number_f64, nonfinite_float_from_json, rbx_reflection_class_is_a,
-    rbx_variant_to_persisted_settings_json,
+    json_number_f64, nonfinite_float_from_json, rbx_attributes_to_settings_map,
+    rbx_reflection_class_is_a, rbx_variant_to_persisted_settings_json,
 };
 use crate::rbx::model::{
     BytecodeExportClassMetadata, BytecodeExportMetadata, BytecodeExportPropertyMetadata,
@@ -51,7 +52,7 @@ use crate::settings::bytecode::{
     RawBlockValue, SettingsBytecode, SettingsBytecodeInstance, settings_reference_index,
     strict_reference_path,
 };
-use crate::settings::equivalence::migrate_legacy_property;
+use crate::settings::equivalence::{legacy_property_migration, migrate_legacy_property};
 
 #[cfg(test)]
 #[path = "geometry_tests.rs"]
@@ -283,8 +284,8 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
                 }
                 if !unsupported && options.omitted_properties_by_class.is_none() {
                     bail!(
-                        "{} ({}) property {name} cannot be represented in a Roblox model",
-                        instance.name,
+                        "{} ({}) property {name} holds a value a Roblox place cannot store; set it again with `rbx bs` or remove it with `--null`",
+                        document_instance_path(self.document, index),
                         instance.class_name
                     );
                 }
@@ -353,7 +354,8 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
             .with_context(|| {
                 format!(
                     "{} ({}) attributes cannot be represented in a Roblox model",
-                    instance.name, instance.class_name
+                    document_instance_path(self.document, index),
+                    instance.class_name
                 )
             })?;
         // Service snapshots omit engine-owned migration attributes and may
@@ -570,8 +572,8 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
                 }
                 if !unsupported && options.omitted_properties_by_class.is_none() {
                     bail!(
-                        "{} ({}) property {name} cannot be represented in a Roblox model",
-                        instance.name,
+                        "{} ({}) property {name} holds a value a Roblox place cannot store; set it again with `rbx bs` or remove it with `--null`",
+                        document_instance_path(self.document, index),
                         instance.class_name
                     );
                 }
@@ -639,7 +641,8 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
             json_attributes_to_rbx(raw_attrs, self.database, self.refs).with_context(|| {
                 format!(
                     "{} ({}) attributes cannot be represented in a Roblox model",
-                    instance.name, instance.class_name
+                    document_instance_path(self.document, index),
+                    instance.class_name
                 )
             })?
         } else {
@@ -2136,9 +2139,13 @@ fn json_to_rbx_variant_for_type(
             json_string_or_wrapped(value, "String").map(|text| RbxVariant::String(text.to_string()))
         }
         RbxVariantType::BinaryString => json_binary_string(value).map(RbxVariant::BinaryString),
-        RbxVariantType::ContentId => json_string_or_wrapped(value, "ContentId")
+        RbxVariantType::ContentId => json_asset_uri(value)
+            .or_else(|| json_string_or_wrapped(value, "ContentId").map(str::to_string))
             .map(|text| RbxVariant::ContentId(RbxContentId::from(text))),
-        RbxVariantType::Content => json_to_rbx_content(value, refs).map(RbxVariant::Content),
+        RbxVariantType::Content => match json_asset_uri(value) {
+            Some(uri) => Some(RbxVariant::Content(RbxContent::from_uri(uri))),
+            None => json_to_rbx_content(value, refs).map(RbxVariant::Content),
+        },
         RbxVariantType::Tags => json_to_rbx_tags(value).map(RbxVariant::Tags),
         RbxVariantType::Attributes => value
             .as_object()
@@ -2207,10 +2214,18 @@ fn json_to_rbx_variant_for_type(
     }
 }
 
+/// The address of an asset given by its bare number.
+fn json_asset_uri(value: &Value) -> Option<String> {
+    let id = match value {
+        Value::String(text) if text.bytes().all(|byte| byte.is_ascii_digit()) => text.parse().ok(),
+        value => value.as_u64(),
+    }?;
+    Some(format!("rbxassetid://{id}"))
+}
+
 fn json_name_list_bits(value: &Value, key: &str, names: &[(u8, &str)]) -> Option<u8> {
-    let items = value.as_object()?.get(key)?.as_array()?;
     let mut bits = 0u8;
-    for item in items {
+    for item in json_list(value.get(key).unwrap_or(value))?.iter() {
         let name = item.as_str()?;
         let (bit, _) = names.iter().find(|(_, candidate)| *candidate == name)?;
         bits |= bit;
@@ -2227,7 +2242,10 @@ pub(crate) fn json_to_rbx_faces(value: &Value) -> Option<RbxFaces> {
 }
 
 pub(crate) fn json_to_rbx_ray(value: &Value) -> Option<RbxRay> {
-    let object = value.as_object()?;
+    let Some(object) = value.as_object() else {
+        let [x, y, z, dx, dy, dz] = json_number_list(value)?.try_into().ok()?;
+        return Some(RbxRay::new(vector3([x, y, z]), vector3([dx, dy, dz])));
+    };
     Some(RbxRay::new(
         json_to_rbx_vector3(object.get("origin")?)?,
         json_to_rbx_vector3(object.get("direction")?)?,
@@ -2347,33 +2365,28 @@ fn json_to_rbx_inferred_variant(
             }
             Some("Enum" | "EnumItem") => json_to_rbx_enum_variant(value, None, database),
             Some("Ref") => Some(RbxVariant::Ref(json_to_rbx_ref(value, refs))),
-            _ => object
-                .get("NumberRange")
-                .and_then(|_| json_to_rbx_number_range(value).map(RbxVariant::NumberRange))
-                .or_else(|| {
-                    object.get("NumberSequence").and_then(|_| {
-                        json_to_rbx_number_sequence(value).map(RbxVariant::NumberSequence)
-                    })
-                })
-                .or_else(|| {
-                    object.get("ColorSequence").and_then(|_| {
-                        json_to_rbx_color_sequence(value).map(RbxVariant::ColorSequence)
-                    })
-                })
-                .or_else(|| {
-                    object.get("PhysicalProperties").and_then(|_| {
-                        json_to_rbx_physical_properties(value).map(RbxVariant::PhysicalProperties)
-                    })
-                })
-                .or_else(|| {
-                    object
-                        .get("ContentId")
-                        .and_then(|_| json_string_or_wrapped(value, "ContentId"))
-                        .map(|text| RbxVariant::ContentId(RbxContentId::from(text)))
-                }),
+            // A store decodes a font without its type, and other values under
+            // the name of theirs (`{"BrickColor":21}`).
+            None if object.contains_key("family") => json_to_rbx_font(value).map(RbxVariant::Font),
+            None if object.len() == 1 => {
+                let (kind, value) = object.iter().next()?;
+                let value_type = value_type_named(kind).filter(|value_type| {
+                    is_composite_value_type(*value_type)
+                        || matches!(
+                            value_type,
+                            RbxVariantType::ContentId | RbxVariantType::EnumItem
+                        )
+                })?;
+                json_to_rbx_variant_for_type(value, value_type, database, refs)
+            }
+            _ => None,
         },
         _ => None,
     }
+}
+
+fn value_type_named(name: &str) -> Option<RbxVariantType> {
+    serde_json::from_value(name.into()).ok()
 }
 
 pub(crate) fn normalize_project_typed_value(
@@ -2402,37 +2415,59 @@ pub(crate) fn normalize_project_typed_value(
         .context("Roblox property literal isn't supported by Renium")
 }
 
-/// The stored form of a value an edit gives an existing instance. A null
-/// removes the value the store holds, also for a property a push cannot set,
-/// which no other value is taken for.
-pub(crate) fn typed_store_property_edit(
-    class_name: &str,
-    property_name: &str,
-    value: Value,
-) -> Result<Value> {
-    if value.is_null() {
-        let database =
-            rbx_reflection_database::get().context("Roblox reflection database is unavailable")?;
-        if crate::editor::review::is_engine_managed_editor_property(
-            class_name,
-            property_name,
-            database,
-        ) {
-            return Ok(value);
+/// The value of a `NAME=TEXT` argument: JSON, `nil`, or text in a spelling the
+/// type of the property reads, such as the one `value_text` prints. The text
+/// of an attribute stays marked as such, since it may state the type.
+pub(crate) fn given_value(text: &str, attribute: bool) -> Result<Value> {
+    let prints_same = |number: f64| number.to_string() == text;
+    Ok(match serde_json::from_str::<Value>(text) {
+        // `1.50` may be the text of a label.
+        Ok(value) if !value.is_number() || value.as_f64().is_some_and(prints_same) => value,
+        _ if text.starts_with('"') => {
+            bail!("{text} is no whole JSON string; write the text without quotes, or \"text\"")
         }
+        _ if text == "nil" => Value::Null,
+        _ if attribute => json!({ "_type": "Text", "value": text }),
+        _ => text.into(),
+    })
+}
+
+/// What a store keeps of an edit that sets `name`, the edited property first:
+/// each property Studio saves the value under (a UICorner's CornerRadius as
+/// four radii, a part's BrickColor as its Color), with its stored form. A null
+/// removes them.
+pub(crate) fn stored_property_values(
+    class_name: &str,
+    name: &str,
+    value: Value,
+) -> Result<Vec<(String, Value)>> {
+    let database =
+        rbx_reflection_database::get().context("Roblox reflection database is unavailable")?;
+    let (saved, value) = saved_property(class_name, name, value)?;
+    let value = typed_store_property_value(class_name, &saved, value)?;
+    let mut stored = match legacy_property_migration(database, class_name, &saved) {
+        Some((_, migration)) if value.is_null() => (migration.new_property_names().iter())
+            .map(|name| (name.to_string(), Value::Null))
+            .collect(),
+        _ => {
+            let mut values = Map::from_iter([(saved.clone(), value)]);
+            migrate_legacy_property(database, class_name, &saved, &mut values);
+            values.into_iter().collect::<Vec<_>>()
+        }
+    };
+    if let [(name, value)] = stored.as_slice()
+        && let Some(mirror) = crate::bytecode::decal_texture_mirror(class_name, name)
+    {
+        stored.push((mirror.to_string(), value.clone()));
     }
-    typed_store_property_value(class_name, property_name, value)
+    Ok(stored)
 }
 
 /// The property Studio saves an edit of `name` under, and the value for it.
 /// An older property that Studio still takes and never saves gives its value
 /// to the one that replaced it (a TextLabel's Font to FontFace), and an
 /// Enum.Font item stands for its font.
-pub(crate) fn saved_property(
-    class_name: &str,
-    name: &str,
-    value: Value,
-) -> Result<(String, Value)> {
+fn saved_property(class_name: &str, name: &str, value: Value) -> Result<(String, Value)> {
     let database =
         rbx_reflection_database::get().context("Roblox reflection database is unavailable")?;
     let has = |name: &str| rbx_property_descriptor(database, class_name, name).is_some();
@@ -2460,15 +2495,20 @@ pub(crate) fn saved_property(
     if value.is_null() {
         return Ok((saved, value));
     }
+    let is_font =
+        value.get("family").is_some() || value.is_string() && json_to_rbx_font(&value).is_some();
     let names_font = saved == "FontFace"
-        && value.get("family").is_none()
+        && !is_font
         && (replaced || !value.is_object() || value.get("enumType").is_some());
     let value = if names_font {
         let mut font = Map::from_iter([("Font".to_string(), value.clone())]);
         migrate_legacy_property(database, "TextLabel", "Font", &mut font);
-        font.remove("FontFace").with_context(|| {
-            format!(
-                "{name} needs an Enum.Font item such as GothamBold or a font with its family, got {value}"
+        font.remove("FontFace").ok_or_else(|| {
+            refused_value(
+                name,
+                &value,
+                "an Enum.Font item or a family with its weight",
+                r#""GothamBold""#,
             )
         })?
     } else if name == "FontSize" {
@@ -2490,20 +2530,36 @@ pub(crate) fn saved_property(
 /// Store writes keep property values in the form of the property's type. A
 /// bare `{x,y,z}` for a Vector3 would reach Studio as a table and fail every
 /// push, and a string in a number property would fail the place build.
-pub(crate) fn typed_store_property_value(
+fn typed_store_property_value(
     class_name: &str,
     property_name: &str,
     value: Value,
 ) -> Result<Value> {
+    if value.is_null() {
+        return Ok(value);
+    }
     let database =
         rbx_reflection_database::get().context("Roblox reflection database is unavailable")?;
     let Some(descriptor) = rbx_property_descriptor(database, class_name, property_name) else {
+        if json_to_rbx_property_variant(&value, None, database, &Default::default()).is_none() {
+            return Err(refused_value(
+                property_name,
+                &value,
+                "its type stated, since Renium does not know this property",
+                r#"{"Vector3":[1,2,3]}"#,
+            ));
+        }
         return Ok(value);
     };
     // A property the push skips (hidden, deprecated, read-only or engine
     // managed) would sit in the store and never reach Studio.
     if crate::editor::review::is_engine_managed_editor_property(class_name, property_name, database)
     {
+        if property_name == "CanvasPosition" {
+            bail!(
+                "{class_name}.{property_name} is where the view happens to be scrolled in Studio, so Renium does not sync it; set it in a script: `list.CanvasPosition = Vector2.new(0, 20)`"
+            );
+        }
         let hint = match property_name {
             "Transparency" => "; set BackgroundTransparency, TextTransparency or ImageTransparency",
             "Position" | "Orientation" | "Rotation" => "; set CFrame",
@@ -2513,93 +2569,329 @@ pub(crate) fn typed_store_property_value(
             "{class_name}.{property_name} is hidden or engine-managed in Studio's API, so a push cannot set it{hint}"
         );
     }
-    if let RbxDataType::Enum(enum_name) = &descriptor.data_type {
-        // A plain item name, a number or a partial EnumItem object is stored
-        // in the canonical EnumItem form, so the stores and Studio compare equal.
-        // A number that is no item of the enum, or an item of another enum,
-        // would be written to the place as it is, so both are refused like
-        // an unknown name.
-        if !value.is_null() {
-            return json_to_rbx_enum_variant(&value, Some(*enum_name), database)
-                .filter(|variant| is_item_of_enum(variant, enum_name, database))
-                .and_then(|variant| {
-                    rbx_variant_to_persisted_settings_json(
-                        &variant,
-                        Some(descriptor),
-                        database,
-                        &Default::default(),
-                    )
-                })
-                .with_context(|| {
-                    format!("{property_name} needs an Enum.{enum_name} item, got {value}")
-                });
+    let value_type = match &descriptor.data_type {
+        RbxDataType::Enum(enum_name) => {
+            let stored = stored_enum_item(&value, enum_name, Some(descriptor), database);
+            return stored.ok_or_else(|| {
+                let given = value.as_str().map(enum_tail).unwrap_or_default();
+                let items = database.enums.get(enum_name).map(|item| &item.items);
+                let example = (items.into_iter().flatten())
+                    .min_by_key(|(name, number)| (!name.eq_ignore_ascii_case(given), **number))
+                    .map_or_else(String::new, |(name, _)| format!("{name:?}"));
+                let needs = format!("an Enum.{enum_name} item");
+                refused_value(property_name, &value, &needs, &example)
+            });
         }
-        return Ok(value);
-    }
-    let RbxDataType::Value(value_type) = &descriptor.data_type else {
-        return Ok(value);
+        RbxDataType::Value(value_type) => *value_type,
+        _ => return Ok(value),
     };
-    // An instance reference written as a path ("SoundService.SFX",
-    // "game.Workspace.Lobby.Pad", "Workspace.Lobby.Pad[2]" for the second
-    // of two pads) becomes a path reference, which the store command then
-    // completes with its target; a raw referent id stays as it is.
-    if *value_type == RbxVariantType::Ref
-        && property_name != "Parent"
-        && let Some(path) = value.as_str()
-        && path.contains('.')
-        && path.parse::<RbxRef>().is_err()
-    {
-        let (segments, ordinals) = crate::bytecode::split_inline_ordinals(
-            path.split('.')
-                .filter(|segment| !segment.is_empty())
-                .skip_while(|segment| *segment == "game")
-                .map(str::to_string)
-                .collect(),
-        );
-        if segments.len() < 2 {
-            bail!(
-                "{property_name} needs an instance path with its service, such as Workspace.Lobby.Pad, got {value}"
-            );
-        }
-        let mut reference = json!({ "_type": "Ref", "pathSegments": segments });
-        if !ordinals.is_empty() {
-            reference["pathOrdinals"] = json!(ordinals);
-        }
-        return Ok(reference);
+    // Name and Parent are the record's own fields, which a rename and a move
+    // check.
+    if matches!(property_name, "Name" | "Parent") {
+        return Ok(value);
     }
-    let value_type = *value_type;
+    let stored = if value_type == RbxVariantType::Ref {
+        stored_reference(&value)
+    } else {
+        stored_value(&value, value_type, Some(descriptor), database)
+    };
+    stored.ok_or_else(|| {
+        let (needs, example) = value_example(value_type);
+        refused_value(property_name, &value, needs, example)
+    })
+}
+
+/// An attribute as the store keeps it. An attribute has no declared type: one
+/// the instance holds as `current` keeps its type where the value reads as
+/// one of it, and a new one takes the type the value states.
+pub(crate) fn typed_store_attribute_value(
+    name: &str,
+    current: Option<&Value>,
+    value: Value,
+) -> Result<Value> {
     if value.is_null() {
         return Ok(value);
     }
-    // Name is the record's own field, which a rename checks.
-    if property_name != "Name"
-        && let Some(scalar) = ScalarType::of(value_type)
+    let database =
+        rbx_reflection_database::get().context("Roblox reflection database is unavailable")?;
+    let is_text = value.get("_type").and_then(Value::as_str) == Some("Text");
+    let given = value.get("value").filter(|_| is_text).unwrap_or(&value);
+    if (given.is_string() || given.is_array())
+        && let Some(stored) = current.and_then(|current| value_like(current, given))
     {
-        return scalar.stored(&value).with_context(|| {
-            format!(
-                "{property_name} needs {}, got {value}; for example `-p {}`",
-                scalar.needs(),
-                scalar.example(property_name)
-            )
+        return Ok(stored);
+    }
+    let typed = match given.as_str().filter(|_| is_text) {
+        Some(text) => attribute_from_text(text),
+        None => Some(given.clone()),
+    };
+    if let Some(Value::Bool(_) | Value::Number(_) | Value::String(_)) = typed {
+        return Ok(typed.unwrap_or_default());
+    }
+    let stored = typed.and_then(|typed| {
+        let variant = json_to_rbx_attribute_variant(&typed, database, &Default::default())?;
+        if let RbxVariant::EnumItem(item) = &variant
+            && !is_item_of_enum(&variant, &item.ty, database)
+        {
+            return None;
+        }
+        let attributes = RbxAttributes::new().with(name, variant);
+        attributes.to_writer(&mut std::io::sink()).ok()?;
+        rbx_attributes_to_settings_map(&attributes, database, &Default::default(), false)
+            .remove(name)
+    });
+    stored.ok_or_else(|| {
+        let stated = given.as_object().and_then(|object| {
+            let only = object.keys().next().filter(|_| object.len() == 1);
+            (object.get("_type").and_then(Value::as_str)).or(only.map(String::as_str))
         });
+        let types = [
+            "Vector3",
+            "Color3",
+            "Vector2",
+            "UDim",
+            "UDim2",
+            "Rect",
+            "NumberRange",
+            "CFrame",
+            "NumberSequence",
+            "ColorSequence",
+            "BrickColor",
+            "Font",
+            "EnumItem",
+        ];
+        let example = |kind: &str| {
+            let (_, example) = value_example(value_type_named(kind)?);
+            Some(format!("{{{kind:?}:{example}}}"))
+        };
+        if let Some(kind) = types.iter().find(|kind| stated == Some(**kind)) {
+            let needs = format!("a whole {kind}");
+            return refused_value(name, given, &needs, &example(kind).unwrap_or_default());
+        }
+        let fitting = types[..7].iter().filter(|kind| {
+            let typed = json!({ **kind: given });
+            json_to_rbx_attribute_variant(&typed, database, &Default::default()).is_some()
+        });
+        let forms = fitting
+            .map(|kind| format!("`{}`", json!({ *kind: given })))
+            .collect::<Vec<_>>();
+        if forms.is_empty() {
+            let needs = "a number, a string, true, false or a value with its type";
+            return refused_value(name, given, needs, r#"{"Vector3":[1,2,3]}"#);
+        }
+        anyhow!(
+            "Attribute {name} cannot tell the type of {given}; write {}",
+            forms.join(" or ")
+        )
+    })
+}
+
+/// The value the bare text of a new attribute stands for, as `value_text`
+/// prints values: a number, `1,2` a Vector2, `1,2,3` a Vector3, `#ff8800` a
+/// Color3, `{.5,0},{.5,0}` a UDim2, `1,2,3;0,90,0` a CFrame, and other text a
+/// string. None for a list that says no type and for broken JSON.
+fn attribute_from_text(text: &str) -> Option<Value> {
+    if let Some(number) = number_from_text(text) {
+        return Some(number);
     }
-    if !is_composite_value_type(value_type) {
-        return Ok(value);
+    if let Ok(number) = text.parse::<f64>() {
+        return Some(json_number_f64(number));
     }
-    json_to_rbx_variant_for_type(&value, value_type, database, &Default::default())
-        .and_then(|variant| {
-            rbx_variant_to_persisted_settings_json(
-                &variant,
-                Some(descriptor),
-                database,
-                &Default::default(),
-            )
-        })
-        .with_context(|| {
-            format!(
-                "{property_name} needs a {value_type:?} value, got {value}; `rbx bg` shows the stored form"
-            )
-        })
+    let given = Value::from(text);
+    let numbers = json_number_list(&given).map_or(0, |numbers| numbers.len());
+    let kind = match numbers {
+        0 if json_to_rbx_color3(&given).is_some() => "Color3",
+        0 if text.starts_with(['[', '{']) && text.contains('"') => return None,
+        0 => return Some(given),
+        4 if text.starts_with('{') => "UDim2",
+        _ if text.starts_with(['[', '{']) => return None,
+        2 => "Vector2",
+        3 => "Vector3",
+        6 if text.contains(';') => "CFrame",
+        _ => return None,
+    };
+    Some(json!({ kind: given }))
+}
+
+/// `given` in the stored form of the type that the stored value `current` has.
+pub(crate) fn value_like(current: &Value, given: &Value) -> Option<Value> {
+    let database = rbx_reflection_database::get().ok()?;
+    match json_to_rbx_inferred_variant(current, database, &Default::default())? {
+        RbxVariant::EnumItem(item) => {
+            let mut stored = stored_enum_item(given, &item.ty, None, database)?;
+            stored["enumType"] = current.get("enumType")?.clone();
+            Some(stored)
+        }
+        variant => stored_value(given, variant.ty(), None, database),
+    }
+}
+
+/// An instance reference written as a path ("SoundService.SFX",
+/// "game.Workspace.Lobby.Pad", "Workspace.Lobby.Pad[2]" for the second of two
+/// pads) becomes a path reference, which the store command then completes with
+/// its target; a raw referent id stays as it is.
+fn stored_reference(value: &Value) -> Option<Value> {
+    let Some(path) = value.as_str() else {
+        return value.is_object().then(|| value.clone());
+    };
+    if path.parse::<RbxRef>().is_ok() {
+        return Some(value.clone());
+    }
+    let (segments, ordinals) = crate::bytecode::split_inline_ordinals(
+        path.split('.')
+            .filter(|segment| !segment.is_empty())
+            .skip_while(|segment| *segment == "game")
+            .map(str::to_string)
+            .collect(),
+    );
+    if segments.len() < 2 {
+        return None;
+    }
+    let mut reference = json!({ "_type": "Ref", "pathSegments": segments });
+    if !ordinals.is_empty() {
+        reference["pathOrdinals"] = json!(ordinals);
+    }
+    Some(reference)
+}
+
+/// An enum item in its canonical form, so the stores and Studio compare equal,
+/// of a plain item name, a number or a partial EnumItem object. A number that
+/// is no item of the enum, or an item of another enum, would be written to the
+/// place as it is, so both give None like an unknown name.
+fn stored_enum_item(
+    value: &Value,
+    enum_name: &str,
+    descriptor: Option<&RbxPropertyDescriptor<'_>>,
+    database: &ReflectionDatabase<'_>,
+) -> Option<Value> {
+    let variant = json_to_rbx_enum_variant(value, Some(enum_name), database)
+        .filter(|variant| is_item_of_enum(variant, enum_name, database))?;
+    rbx_variant_to_persisted_settings_json(&variant, descriptor, database, &Default::default())
+}
+
+/// `value` as the store keeps it for a type, or None where the type cannot
+/// take it.
+fn stored_value(
+    value: &Value,
+    value_type: RbxVariantType,
+    descriptor: Option<&RbxPropertyDescriptor<'_>>,
+    database: &ReflectionDatabase<'_>,
+) -> Option<Value> {
+    if let Some(scalar) = ScalarType::of(value_type) {
+        return scalar.stored(value);
+    }
+    let variant = json_to_rbx_variant_for_type(value, value_type, database, &Default::default())?;
+    let whole = |mut times: Vec<f32>| {
+        times.is_sorted() && times.first() == Some(&0.0) && times.pop() == Some(1.0)
+    };
+    let takes = match &variant {
+        RbxVariant::NumberSequence(sequence) => whole(
+            sequence
+                .keypoints
+                .iter()
+                .map(|keypoint| keypoint.time)
+                .collect(),
+        ),
+        RbxVariant::ColorSequence(sequence) => whole(
+            sequence
+                .keypoints
+                .iter()
+                .map(|keypoint| keypoint.time)
+                .collect(),
+        ),
+        // What is no asset id reads as a reference that leads nowhere.
+        RbxVariant::Content(content) => {
+            !matches!(content.value(), rbx_dom_weak::types::ContentType::Object(_))
+        }
+        _ => true,
+    };
+    if !takes {
+        return None;
+    }
+    let converted = is_composite_value_type(value_type)
+        || matches!(
+            value_type,
+            RbxVariantType::Content | RbxVariantType::ContentId | RbxVariantType::Tags
+        );
+    if !converted {
+        return Some(value.clone());
+    }
+    rbx_variant_to_persisted_settings_json(&variant, descriptor, database, &Default::default())
+}
+
+/// The refusal of a value, with one assignment the property takes.
+pub(crate) fn refused_value(
+    name: &str,
+    value: &Value,
+    needs: &str,
+    example: &str,
+) -> anyhow::Error {
+    let word = serde_json::from_str::<String>(example)
+        .ok()
+        .filter(|word| word.chars().all(char::is_alphanumeric) && word != "text");
+    let assignment = match word {
+        Some(word) => format!("{name}={word}"),
+        None if example.contains(['"', '[']) => format!("'{name}={example}'"),
+        None => format!("{name}={example}"),
+    };
+    anyhow!("{name} needs {needs}, got {value}; for example `-p {assignment}`")
+}
+
+/// What a value of a type is, in words, and one in JSON.
+fn value_example(value_type: RbxVariantType) -> (&'static str, &'static str) {
+    match value_type {
+        RbxVariantType::Bool => ("true or false", "true"),
+        RbxVariantType::Int32 => ("a whole number that fits 32 bits", "5"),
+        RbxVariantType::Int64 => ("a whole number", "5"),
+        RbxVariantType::Float32 | RbxVariantType::Float64 => ("a number", "0.5"),
+        RbxVariantType::String | RbxVariantType::BinaryString => ("a string", r#""text""#),
+        RbxVariantType::Content | RbxVariantType::ContentId => {
+            ("an asset id", r#""rbxassetid://1818""#)
+        }
+        RbxVariantType::Tags => ("a list of tags", r#"["Enemy"]"#),
+        RbxVariantType::Ref => (
+            "the path of an instance from its service",
+            r#""Workspace.Lobby.Pad""#,
+        ),
+        RbxVariantType::Vector2 | RbxVariantType::Vector2int16 => ("a Vector2", "[10,20]"),
+        RbxVariantType::Vector3 | RbxVariantType::Vector3int16 => ("a Vector3", "[1,2,3]"),
+        RbxVariantType::UDim => ("a UDim, scale and whole offset", "[0,12]"),
+        RbxVariantType::UDim2 => (
+            "a UDim2, scale and whole offset for x and y",
+            "[0.5,0,0.5,-20]",
+        ),
+        RbxVariantType::Color3 | RbxVariantType::Color3uint8 => {
+            ("a Color3, #ff8800 or r, g and b", "[255,136,0]")
+        }
+        RbxVariantType::BrickColor => ("the name or number of a BrickColor", r#""Bright red""#),
+        RbxVariantType::CFrame | RbxVariantType::OptionalCFrame => (
+            "a CFrame, a position and an orientation in degrees",
+            "[[1,2,3],[0,90,0]]",
+        ),
+        RbxVariantType::Rect => ("a Rect, min x and y and max x and y", "[8,8,24,24]"),
+        RbxVariantType::NumberRange => ("a NumberRange, min and max", "[1,2]"),
+        RbxVariantType::NumberSequence => (
+            "a NumberSequence, values or [time,value] from time 0 to 1",
+            "[[0,1],[0.3,0],[1,1]]",
+        ),
+        RbxVariantType::ColorSequence => (
+            "a ColorSequence, colors or [time,color] from time 0 to 1",
+            "[[0,[255,0,0]],[1,[0,0,255]]]",
+        ),
+        RbxVariantType::PhysicalProperties => (
+            "\"Default\" or density, friction, elasticity and the weights of the last two",
+            "[0.7,0.3,0.5,1,1]",
+        ),
+        RbxVariantType::Font => ("a font family with its weight", r#""Montserrat,Bold""#),
+        RbxVariantType::Axes => ("a list of axes", r#"["X","Y"]"#),
+        RbxVariantType::Faces => ("a list of faces", r#"["Top","Front"]"#),
+        RbxVariantType::Ray => ("a Ray, origin and direction", "[[0,0,0],[0,-1,0]]"),
+        RbxVariantType::EnumItem => ("an enum item", r#"{"enumType":"Material","name":"Neon"}"#),
+        _ => (
+            "the form `rbx bg` prints of such a value",
+            r#"{"_type":"SharedString","base64":"AAAA"}"#,
+        ),
+    }
 }
 
 /// The property types a plain JSON bool, number or string is stored as.
@@ -2654,26 +2946,6 @@ impl ScalarType {
                 })),
                 _ => json_string_or_wrapped(value, "String").map(Value::from),
             },
-        }
-    }
-
-    fn needs(self) -> &'static str {
-        match self {
-            Self::Bool => "true or false",
-            Self::Int32 => "a whole number that fits 32 bits",
-            Self::Int64 => "a whole number",
-            Self::Float => "a number",
-            Self::String => "a string",
-        }
-    }
-
-    /// A `-p` assignment that sets the property to a value of this type.
-    fn example(self, property_name: &str) -> String {
-        match self {
-            Self::Bool => format!("{property_name}=true"),
-            Self::Int32 | Self::Int64 => format!("{property_name}=5"),
-            Self::Float => format!("{property_name}=0.5"),
-            Self::String => format!("'{property_name}=\"text\"'"),
         }
     }
 }
@@ -2740,8 +3012,6 @@ pub(crate) fn json_to_rbx_attribute_variant(
     database: &ReflectionDatabase<'_>,
     refs: &BytecodeModelExportRefs,
 ) -> Option<RbxVariant> {
-    let canonical = crate::settings::bytecode::canonical_attribute_value(value);
-    let value = canonical.as_ref().unwrap_or(value);
     let variant = json_to_rbx_inferred_variant(value, database, refs)?;
     if matches!(
         variant,
@@ -2820,10 +3090,6 @@ fn json_i32(value: &Value) -> Option<i32> {
     json_i64(value).and_then(|value| i32::try_from(value).ok())
 }
 
-fn json_i16(value: &Value) -> Option<i16> {
-    json_i64(value).and_then(|value| i16::try_from(value).ok())
-}
-
 fn json_u8(value: &Value) -> Option<u8> {
     json_i64(value).and_then(|value| u8::try_from(value).ok())
 }
@@ -2843,121 +3109,138 @@ fn json_binary_string(value: &Value) -> Option<RbxBinaryString> {
     Some(RbxBinaryString::from(bytes))
 }
 
-fn json_to_rbx_vector2(value: &Value) -> Option<RbxVector2> {
-    let value = json_wrapped_value(value, "Vector2");
-    if let Some(items) = value.as_array()
-        && items.len() == 2
-    {
-        return Some(RbxVector2::new(json_f32(&items[0])?, json_f32(&items[1])?));
+/// The items of a list, also of one written as text, as `value_text` prints
+/// the parts of a value: `1,2,3`, `{.5,0},{.5,0}`, `1,2,3;0,90,0` or
+/// `[#ff0000,#0000ff]`. One number is a list of it.
+fn json_list(value: &Value) -> Option<Cow<'_, [Value]>> {
+    if let Some(items) = value.as_array() {
+        return Some(Cow::Borrowed(items));
     }
-    let obj = json_object(value)?;
-    Some(RbxVector2::new(
-        json_f32(obj.get("x")?)?,
-        json_f32(obj.get("y")?)?,
-    ))
+    if value.is_number() {
+        return Some(Cow::Borrowed(std::slice::from_ref(value)));
+    }
+    let marks = ['[', ']', '{', '}', ',', ';'];
+    let mut json = String::from("[");
+    for piece in value.as_str()?.split_inclusive(marks) {
+        let item = piece.trim_end_matches(marks);
+        let mark = &piece[item.len()..];
+        let item = item.trim().trim_matches('"');
+        if !item.is_empty() {
+            let item = (item.parse()).map_or_else(|_| Value::from(item), json_number_f64);
+            json.push_str(&item.to_string());
+        }
+        json.push_str(match mark {
+            "{" => "[",
+            "}" => "]",
+            ";" => ",",
+            mark => mark,
+        });
+    }
+    json.push(']');
+    let mut items = serde_json::from_str::<Vec<Value>>(&json).ok()?;
+    // Brackets around the whole text are those of the list itself.
+    if let [Value::Array(inner)] = items.as_mut_slice() {
+        items = std::mem::take(inner);
+    }
+    Some(Cow::Owned(items))
+}
+
+/// The numbers of a list and of the lists in it.
+fn json_number_list(value: &Value) -> Option<Vec<f64>> {
+    fn add(value: &Value, numbers: &mut Vec<f64>) -> Option<()> {
+        match value {
+            Value::Array(items) => items.iter().try_for_each(|item| add(item, numbers)),
+            _ => {
+                numbers.push(json_f64(value)?);
+                Some(())
+            }
+        }
+    }
+    let mut numbers = Vec::new();
+    (json_list(value)?.iter()).try_for_each(|item| add(item, &mut numbers))?;
+    Some(numbers)
+}
+
+/// The numbers of a composite value: an object with the fields `names`, or a
+/// list of as many numbers.
+pub(crate) fn json_numbers<const N: usize>(
+    value: &Value,
+    kind: &str,
+    names: [&str; N],
+) -> Option<[f64; N]> {
+    let value = json_wrapped_value(value, kind);
+    let Some(object) = value.as_object() else {
+        return json_number_list(value)?.try_into().ok();
+    };
+    let mut numbers = [0.0; N];
+    for (number, name) in numbers.iter_mut().zip(names) {
+        let field = object.get(name);
+        *number = json_f64(field.or_else(|| object.get(&name.to_uppercase()))?)?;
+    }
+    Some(numbers)
+}
+
+fn whole_number<T: TryFrom<i64>>(number: f64) -> Option<T> {
+    T::try_from(json_i64(&number.into())?).ok()
+}
+
+fn vector3([x, y, z]: [f64; 3]) -> RbxVector3 {
+    RbxVector3::new(x as f32, y as f32, z as f32)
+}
+
+fn json_to_rbx_vector2(value: &Value) -> Option<RbxVector2> {
+    let [x, y] = json_numbers(value, "Vector2", ["x", "y"])?;
+    Some(RbxVector2::new(x as f32, y as f32))
 }
 
 fn json_to_rbx_vector3(value: &Value) -> Option<RbxVector3> {
-    let value = json_wrapped_value(value, "Vector3");
-    if let Some(items) = value.as_array()
-        && items.len() == 3
-    {
-        return Some(RbxVector3::new(
-            json_f32(&items[0])?,
-            json_f32(&items[1])?,
-            json_f32(&items[2])?,
-        ));
-    }
-    let obj = json_object(value)?;
-    Some(RbxVector3::new(
-        json_f32(obj.get("x")?)?,
-        json_f32(obj.get("y")?)?,
-        json_f32(obj.get("z")?)?,
-    ))
+    json_numbers(value, "Vector3", ["x", "y", "z"]).map(vector3)
 }
 
 fn json_to_rbx_vector2int16(value: &Value) -> Option<RbxVector2int16> {
-    let obj = json_object(value)?;
-    Some(RbxVector2int16::new(
-        json_i16(obj.get("x")?)?,
-        json_i16(obj.get("y")?)?,
-    ))
+    let [x, y] = json_numbers(value, "Vector2int16", ["x", "y"])?;
+    Some(RbxVector2int16::new(whole_number(x)?, whole_number(y)?))
 }
 
 fn json_to_rbx_vector3int16(value: &Value) -> Option<RbxVector3int16> {
-    let obj = json_object(value)?;
+    let [x, y, z] = json_numbers(value, "Vector3int16", ["x", "y", "z"])?;
     Some(RbxVector3int16::new(
-        json_i16(obj.get("x")?)?,
-        json_i16(obj.get("y")?)?,
-        json_i16(obj.get("z")?)?,
+        whole_number(x)?,
+        whole_number(y)?,
+        whole_number(z)?,
     ))
 }
 
-/// `{"scale", "offset"}` or the compact `[scale, offset]`.
 fn json_to_rbx_udim(value: &Value) -> Option<RbxUDim> {
-    let value = json_wrapped_value(value, "UDim");
-    if let Some(items) = value.as_array()
-        && items.len() == 2
-    {
-        return Some(RbxUDim::new(json_f32(&items[0])?, json_i32(&items[1])?));
-    }
-    let obj = json_object(value)?;
-    Some(RbxUDim::new(
-        json_f32(obj.get("scale")?)?,
-        json_i32(obj.get("offset")?)?,
-    ))
+    let [scale, offset] = json_numbers(value, "UDim", ["scale", "offset"])?;
+    Some(RbxUDim::new(scale as f32, whole_number(offset)?))
 }
 
-/// `{"xScale", "xOffset", "yScale", "yOffset"}` or the compact
-/// `[xScale, xOffset, yScale, yOffset]`.
 fn json_to_rbx_udim2(value: &Value) -> Option<RbxUDim2> {
-    let value = json_wrapped_value(value, "UDim2");
-    if let Some(items) = value.as_array()
-        && items.len() == 4
-    {
-        return Some(RbxUDim2::new(
-            RbxUDim::new(json_f32(&items[0])?, json_i32(&items[1])?),
-            RbxUDim::new(json_f32(&items[2])?, json_i32(&items[3])?),
-        ));
-    }
-    let obj = json_object(value)?;
+    let names = ["xScale", "xOffset", "yScale", "yOffset"];
+    let [xs, xo, ys, yo] = json_numbers(value, "UDim2", names)?;
     Some(RbxUDim2::new(
-        RbxUDim::new(
-            json_f32(obj.get("xScale")?)?,
-            json_i32(obj.get("xOffset")?)?,
-        ),
-        RbxUDim::new(
-            json_f32(obj.get("yScale")?)?,
-            json_i32(obj.get("yOffset")?)?,
-        ),
+        RbxUDim::new(xs as f32, whole_number(xo)?),
+        RbxUDim::new(ys as f32, whole_number(yo)?),
     ))
 }
 
-/// `[r, g, b]` arrays are 0-1 floats, or 0-255 bytes when any channel is
-/// above 1, so `[255, 170, 0]` and `[1, 0.667, 0]` name the same color.
+/// `#rrggbb`, or `[r, g, b]` as 0-1 floats, or as 0-255 bytes when any channel
+/// is above 1, so `[255, 170, 0]` and `[1, 0.667, 0]` name the same color.
 pub(crate) fn json_to_rbx_color3(value: &Value) -> Option<RbxColor3> {
     let value = json_wrapped_value(value, "Color3");
-    if let Some(items) = value.as_array() {
-        if items.len() < 3 {
-            return None;
-        }
-        let channels = [
-            json_f32(&items[0])?,
-            json_f32(&items[1])?,
-            json_f32(&items[2])?,
-        ];
-        let scale = if channels.iter().any(|channel| *channel > 1.0) {
-            255.0
-        } else {
-            1.0
-        };
-        return Some(RbxColor3::new(
-            channels[0] / scale,
-            channels[1] / scale,
-            channels[2] / scale,
-        ));
+    if let Some(digits) = value.as_str().and_then(|text| text.strip_prefix('#')) {
+        let color = u32::from_str_radix(digits, 16).ok();
+        let [_, r, g, b] = color.filter(|_| digits.len() == 6)?.to_be_bytes();
+        return Some(RbxColor3uint8::new(r, g, b).into());
     }
-    let obj = json_object(value)?;
+    let Some(obj) = json_object(value) else {
+        let channels: [f64; 3] = json_number_list(value)?.try_into().ok()?;
+        let bytes = channels.iter().any(|channel| *channel > 1.0);
+        let scale = if bytes { 255.0 } else { 1.0 };
+        let [r, g, b] = channels.map(|channel| channel as f32 / scale);
+        return Some(RbxColor3::new(r, g, b));
+    };
     if obj.get("r").is_none()
         && obj.get("g").is_none()
         && obj.get("b").is_none()
@@ -2972,11 +3255,8 @@ pub(crate) fn json_to_rbx_color3(value: &Value) -> Option<RbxColor3> {
             json_u8(obj.get("b")?)?,
         )));
     }
-    Some(RbxColor3::new(
-        json_f32(obj.get("r")?)?,
-        json_f32(obj.get("g")?)?,
-        json_f32(obj.get("b")?)?,
-    ))
+    let [r, g, b] = json_numbers(value, "Color3", ["r", "g", "b"])?;
+    Some(RbxColor3::new(r as f32, g as f32, b as f32))
 }
 
 /// `{"number": 21}`, a bare number, or a palette name such as "Bright red".
@@ -2997,185 +3277,183 @@ fn json_to_rbx_brick_color(value: &Value) -> Option<RbxBrickColor> {
     RbxBrickColor::from_number(number)
 }
 
+/// The 12 components, or a position with an optional rotation: Studio's
+/// Orientation in degrees or the rows of the matrix.
 fn json_to_rbx_cframe(value: &Value) -> Option<RbxCFrame> {
     let value = json_wrapped_value(value, "CFrame");
-    if let Some(object) = json_object(value)
-        && object.get("components").is_none()
-        && let Some(position) = object.get("position").or_else(|| object.get("Position"))
-    {
-        // A CFrame given as a position with an optional 3x3 orientation (rows),
-        // the way agents and the Roblox API describe one.
-        let position = json_to_rbx_vector3(position)?;
-        let rows = object
-            .get("orientation")
-            .or_else(|| object.get("rotation"))
-            .map(|rows| {
-                let rows = rows.as_array()?;
-                if rows.len() != 3 {
-                    return None;
-                }
-                // Three numbers are Studio's Orientation in degrees; three
-                // rows of three are the rotation matrix itself.
-                if rows.iter().all(Value::is_number) {
-                    let degrees = [
-                        json_f32(&rows[0])?,
-                        json_f32(&rows[1])?,
-                        json_f32(&rows[2])?,
-                    ];
-                    let rotation = crate::bytecode::edit::rotation_rows(
-                        degrees.map(f64::from),
-                        crate::bytecode::edit::ORIENTATION_ORDER,
-                    );
-                    let mut out = [[0.0f32; 3]; 3];
-                    for (row_out, row) in out.iter_mut().zip(rotation) {
-                        for (slot, item) in row_out.iter_mut().zip(row) {
-                            *slot = item as f32;
-                        }
-                    }
-                    return Some(out);
-                }
-                let mut out = [[0.0f32; 3]; 3];
-                for (row_out, row) in out.iter_mut().zip(rows) {
-                    let row = row.as_array()?;
-                    if row.len() != 3 {
-                        return None;
-                    }
-                    for (slot, item) in row_out.iter_mut().zip(row) {
-                        *slot = json_f32(item)?;
-                    }
-                }
-                Some(out)
-            })
-            .unwrap_or(Some([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]))?;
-        return Some(RbxCFrame::new(
-            position,
-            RbxMatrix3::new(
-                RbxVector3::new(rows[0][0], rows[0][1], rows[0][2]),
-                RbxVector3::new(rows[1][0], rows[1][1], rows[1][2]),
-                RbxVector3::new(rows[2][0], rows[2][1], rows[2][2]),
-            ),
+    let field = |names: [&str; 2]| names.into_iter().find_map(|name| value.get(name));
+    let numbers = if let Some(components) = value.get("components") {
+        json_number_list(components)?
+    } else if let Some(position) = field(["position", "Position"]) {
+        let mut numbers = json_numbers(position, "Vector3", ["x", "y", "z"])?.to_vec();
+        if let Some(rotation) = field(["orientation", "rotation"]) {
+            numbers.extend(json_number_list(rotation)?);
+        }
+        numbers
+    } else {
+        json_number_list(value)?
+    };
+    let (position, rotation) = numbers.split_first_chunk::<3>()?;
+    let rows = match *rotation {
+        [] => [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        [x, y, z] => crate::bytecode::edit::rotation_rows(
+            [x, y, z],
+            crate::bytecode::edit::ORIENTATION_ORDER,
+        ),
+        [a, b, c, d, e, f, g, h, i] => [[a, b, c], [d, e, f], [g, h, i]],
+        _ => return None,
+    };
+    let [x, y, z] = rows.map(vector3);
+    Some(RbxCFrame::new(vector3(*position), RbxMatrix3::new(x, y, z)))
+}
+
+/// `[minX, minY, maxX, maxY]`, or an object with those fields or with `min`
+/// and `max`.
+fn json_to_rbx_rect(value: &Value) -> Option<RbxRect> {
+    let value = json_wrapped_value(value, "Rect");
+    if let Some((min, max)) = value.get("min").zip(value.get("max")) {
+        return Some(RbxRect::new(
+            json_to_rbx_vector2(min)?,
+            json_to_rbx_vector2(max)?,
         ));
     }
-    let components = value
-        .as_array()
-        .or_else(|| json_object(value)?.get("components")?.as_array())?;
-    if components.len() != 12 {
-        return None;
-    }
-    let mut numbers = [0.0; 12];
-    for (number, value) in numbers.iter_mut().zip(components) {
-        *number = json_f32(value)?;
-    }
-    Some(RbxCFrame::new(
-        RbxVector3::new(numbers[0], numbers[1], numbers[2]),
-        RbxMatrix3::new(
-            RbxVector3::new(numbers[3], numbers[4], numbers[5]),
-            RbxVector3::new(numbers[6], numbers[7], numbers[8]),
-            RbxVector3::new(numbers[9], numbers[10], numbers[11]),
-        ),
-    ))
-}
-
-fn json_to_rbx_rect(value: &Value) -> Option<RbxRect> {
-    let obj = json_object(value)?;
+    let numbers = json_numbers(value, "Rect", ["minX", "minY", "maxX", "maxY"])?;
+    let [left, top, right, bottom] = numbers.map(|number| number as f32);
     Some(RbxRect::new(
-        RbxVector2::new(json_f32(obj.get("minX")?)?, json_f32(obj.get("minY")?)?),
-        RbxVector2::new(json_f32(obj.get("maxX")?)?, json_f32(obj.get("maxY")?)?),
+        RbxVector2::new(left, top),
+        RbxVector2::new(right, bottom),
     ))
 }
 
-/// `{"min", "max"}` or the compact `[min, max]`; one number is a fixed range.
+/// `{"min", "max"}` or `[min, max]`; one number is a fixed range.
 fn json_to_rbx_number_range(value: &Value) -> Option<RbxNumberRange> {
     let value = json_wrapped_value(value, "NumberRange");
-    if let Some(items) = value.as_array()
-        && items.len() == 2
-    {
-        return Some(RbxNumberRange::new(
-            json_f32(&items[0])?,
-            json_f32(&items[1])?,
-        ));
+    if let Some([number]) = json_number_list(value).as_deref() {
+        return Some(RbxNumberRange::new(*number as f32, *number as f32));
     }
-    if let Some(number) = json_f32(value) {
-        return Some(RbxNumberRange::new(number, number));
+    let [min, max] = json_numbers(value, "NumberRange", ["min", "max"])?;
+    Some(RbxNumberRange::new(min as f32, max as f32))
+}
+
+/// The keypoints of a sequence as time, value and envelope, given as objects
+/// under `keypoints`, as lists of those three, or as values alone, which stand
+/// at even times; one value holds from time 0 to 1.
+fn json_keypoints<T: Copy>(
+    value: &Value,
+    kind: &str,
+    read: impl Fn(&Value) -> Option<T>,
+) -> Option<Vec<(f32, T, f32)>> {
+    let value = json_wrapped_value(value, kind);
+    let items = json_list(value.get("keypoints").unwrap_or(value));
+    let only = items.as_deref().filter(|items| items.len() == 1);
+    if let Some(held) = read(value).or_else(|| read(&only?[0])) {
+        return Some(vec![(0.0, held, 0.0), (1.0, held, 0.0)]);
     }
-    let obj = json_object(value)?;
-    Some(RbxNumberRange::new(
-        json_f32(obj.get("min")?)?,
-        json_f32(obj.get("max")?)?,
-    ))
+    let items = items?;
+    let last = items.len().checked_sub(1)?.max(1) as f32;
+    let keypoint = |(index, item): (usize, &Value)| {
+        let envelope = |envelope: Option<&Value>| envelope.map_or(Some(0.0), json_f32);
+        if let Some(time) = item.get("time") {
+            let value = item.get("value").or_else(|| item.get("color"))?;
+            let envelope = envelope(item.get("envelope").filter(|held| !held.is_null()))?;
+            return Some((json_f32(time)?, read(value)?, envelope));
+        }
+        if let Some(value) = read(item) {
+            return Some((index as f32 / last, value, 0.0));
+        }
+        match item.as_array()?.as_slice() {
+            [time, value] => Some((json_f32(time)?, read(value)?, 0.0)),
+            [time, value, height] => Some((json_f32(time)?, read(value)?, json_f32(height)?)),
+            _ => None,
+        }
+    };
+    items.iter().enumerate().map(keypoint).collect()
 }
 
 fn json_to_rbx_number_sequence(value: &Value) -> Option<RbxNumberSequence> {
-    let keypoints = json_object(json_wrapped_value(value, "NumberSequence"))?
-        .get("keypoints")?
-        .as_array()?;
-    let keypoints = keypoints
-        .iter()
-        .filter_map(|keypoint| {
-            let obj = keypoint.as_object()?;
-            Some(RbxNumberSequenceKeypoint::new(
-                json_f32(obj.get("time")?)?,
-                json_f32(obj.get("value")?)?,
-                obj.get("envelope").and_then(json_f32).unwrap_or(0.0),
-            ))
-        })
-        .collect::<Vec<_>>();
-    (!keypoints.is_empty()).then_some(RbxNumberSequence { keypoints })
+    let keypoints = json_keypoints(value, "NumberSequence", json_f32)?
+        .into_iter()
+        .map(|(time, value, envelope)| RbxNumberSequenceKeypoint::new(time, value, envelope))
+        .collect();
+    Some(RbxNumberSequence { keypoints })
 }
 
 pub(crate) fn json_to_rbx_color_sequence(value: &Value) -> Option<RbxColorSequence> {
-    let keypoints = json_object(json_wrapped_value(value, "ColorSequence"))?
-        .get("keypoints")?
-        .as_array()?;
-    let keypoints = keypoints
-        .iter()
-        .filter_map(|keypoint| {
-            let obj = keypoint.as_object()?;
-            let color = obj.get("value").or_else(|| obj.get("color"))?;
-            Some(RbxColorSequenceKeypoint::new(
-                json_f32(obj.get("time")?)?,
-                json_to_rbx_color3(color)?,
-            ))
-        })
-        .collect::<Vec<_>>();
-    (!keypoints.is_empty()).then_some(RbxColorSequence { keypoints })
+    let keypoints = json_keypoints(value, "ColorSequence", json_to_rbx_color3)?
+        .into_iter()
+        .map(|(time, color, _)| RbxColorSequenceKeypoint::new(time, color))
+        .collect();
+    Some(RbxColorSequence { keypoints })
 }
 
+/// `[density, friction, elasticity]`, also with the two weights and the
+/// acoustic absorption after them, or an object with those fields; what is
+/// left out is 1.
 fn json_to_rbx_physical_properties(value: &Value) -> Option<RbxPhysicalProperties> {
     let value = json_wrapped_value(value, "PhysicalProperties");
-    if value.as_bool() == Some(false) {
+    if value.as_bool() == Some(false)
+        || value.get("customPhysics").and_then(Value::as_bool) == Some(false)
+        || (value.as_str()).is_some_and(|text| text.eq_ignore_ascii_case("Default"))
+    {
         return Some(RbxPhysicalProperties::Default);
     }
-    if let Some(text) = value.as_str() {
-        return text
-            .eq_ignore_ascii_case("Default")
-            .then_some(RbxPhysicalProperties::Default);
+    let names = [
+        "density",
+        "friction",
+        "elasticity",
+        "frictionWeight",
+        "elasticityWeight",
+        "acousticAbsorption",
+    ];
+    let given = match value.as_object() {
+        Some(object) => (names.iter().map_while(|name| object.get(*name)))
+            .map(json_f64)
+            .collect::<Option<Vec<_>>>()?,
+        None => json_number_list(value)?,
+    };
+    if !matches!(given.len(), 3 | 5 | 6) {
+        return None;
     }
-
-    let obj = json_object(value)?;
-    if obj.get("customPhysics").and_then(Value::as_bool) == Some(false) {
-        return Some(RbxPhysicalProperties::Default);
+    let mut numbers = [1.0; 6];
+    for (number, given) in numbers.iter_mut().zip(given) {
+        *number = given as f32;
     }
-
+    let [
+        density,
+        friction,
+        elasticity,
+        friction_weight,
+        elasticity_weight,
+        absorption,
+    ] = numbers;
     Some(RbxPhysicalProperties::Custom(
         RbxCustomPhysicalProperties::new(
-            json_f32(obj.get("density")?)?,
-            json_f32(obj.get("friction")?)?,
-            json_f32(obj.get("elasticity")?)?,
-            json_f32(obj.get("frictionWeight")?)?,
-            json_f32(obj.get("elasticityWeight")?)?,
-            obj.get("acousticAbsorption")
-                .and_then(json_f32)
-                .unwrap_or(1.0),
+            density,
+            friction,
+            elasticity,
+            friction_weight,
+            elasticity_weight,
+            absorption,
         ),
     ))
 }
 
+/// A font object, or `Family,Weight` or `Family,Weight,Style` as text. A family
+/// without an address is one of Roblox's own.
 pub(crate) fn json_to_rbx_font(value: &Value) -> Option<RbxFont> {
+    if let Some(text) = value.as_str() {
+        let mut parts = text.split(',').map(str::trim);
+        let (family, weight, style) = (parts.next()?, parts.next()?, parts.next());
+        let font =
+            json!({ "family": family, "weight": weight, "style": style.unwrap_or("Normal") });
+        return json_to_rbx_font(&font).filter(|_| parts.next().is_none());
+    }
     let obj = json_object(value)?;
-    let family = match obj.get("family") {
-        Some(value) => value.as_str()?,
-        None => "rbxasset://fonts/families/SourceSansPro.json",
+    let family = obj.get("family")?.as_str()?;
+    let family = if family.is_empty() || family.contains(':') {
+        family.to_string()
+    } else {
+        format!("rbxasset://fonts/families/{family}.json")
     };
     let weight = match obj.get("weight") {
         Some(value) => font_weight_from_json(value)?,
@@ -3185,7 +3463,7 @@ pub(crate) fn json_to_rbx_font(value: &Value) -> Option<RbxFont> {
         Some(value) => font_style_from_json(value)?,
         None => RbxFontStyle::default(),
     };
-    let mut font = RbxFont::new(family, weight, style);
+    let mut font = RbxFont::new(&family, weight, style);
     font.cached_face_id = obj
         .get("cachedFaceId")
         .or_else(|| obj.get("cached_face_id"))
@@ -3226,13 +3504,8 @@ fn font_style_from_json(value: &Value) -> Option<RbxFontStyle> {
 
 fn json_to_rbx_tags(value: &Value) -> Option<RbxTags> {
     if let Some(items) = value.as_array() {
-        return Some(RbxTags::from(
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(ToString::to_string)
-                .collect::<Vec<_>>(),
-        ));
+        let tags = items.iter().map(|tag| tag.as_str().map(str::to_string));
+        return tags.collect::<Option<Vec<_>>>().map(RbxTags::from);
     }
     value.as_str().map(|text| {
         RbxTags::from(

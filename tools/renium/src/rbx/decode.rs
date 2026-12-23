@@ -1313,7 +1313,7 @@ pub(crate) fn rbx_variant_to_source_string(value: &RbxVariant) -> Option<String>
     }
 }
 
-fn rbx_attributes_to_settings_map(
+pub(crate) fn rbx_attributes_to_settings_map(
     attributes: &RbxAttributes,
     database: &ReflectionDatabase<'_>,
     refs: &BytecodeModelImportRefs,

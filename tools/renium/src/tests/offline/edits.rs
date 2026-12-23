@@ -1,4 +1,5 @@
 use super::*;
+use crate::bytecode::value_text::{Place, value_text};
 
 const STORE: &str = "<root>/instances/Workspace.renium";
 
@@ -515,7 +516,7 @@ fn an_older_property_name_sets_the_property_studio_saves() {
     for (props, refusal) in [
         (
             json!({"Font": "Nope"}),
-            "Font needs an Enum.Font item such as GothamBold or a font with its family, got \"Nope\"",
+            "Font needs an Enum.Font item or a family with its weight, got \"Nope\"; for example `-p Font=GothamBold`",
         ),
         (
             json!({"Transparency": 1}),
@@ -540,24 +541,33 @@ fn an_older_property_name_sets_the_property_studio_saves() {
 #[test]
 fn an_older_property_name_replaces_the_values_studio_saved_for_it() {
     let fx = Fixture::new("older-names-saved");
-    for (class, older, value, saved) in [
+    let radius = json!({"_type": "UDim", "scale": 0.0, "offset": 8.0});
+    for (class, older, value, saved, expected) in [
         (
             "UICorner",
             "CornerRadius",
             json!([0, 8]),
             json!({"TopLeftRadius": [0, 4], "BottomRightRadius": [0, 4]}),
+            json!({
+                "BottomLeftRadius": radius,
+                "BottomRightRadius": radius,
+                "TopLeftRadius": radius,
+                "TopRightRadius": radius,
+            }),
         ),
         (
             "Part",
             "BrickColor",
-            json!("Bright red"),
-            json!({"Color": [0, 0, 0]}),
+            json!("Really black"),
+            json!({"Color": [255, 0, 0]}),
+            json!({"Color": {"_type": "Color3", "r": 17.0 / 255.0, "g": 17.0 / 255.0, "b": 17.0 / 255.0}}),
         ),
         (
             "ScreenGui",
             "IgnoreGuiInset",
             json!(true),
             json!({"ScreenInsets": "CoreUISafeInsets"}),
+            json!({"ScreenInsets": {"_type": "EnumItem", "name": "DeviceSafeInsets"}}),
         ),
     ] {
         let ops = json!([
@@ -567,8 +577,13 @@ fn an_older_property_name_replaces_the_values_studio_saved_for_it() {
         run_batch(&fx, &ops.to_string()).unwrap();
         let store = fx.read_store("Workspace");
         let edited = store.instances.iter().find(|item| item.name == class);
-        let names = edited.unwrap().properties.keys().collect::<Vec<_>>();
-        assert_eq!(names, [older]);
+        let texts = |properties: &Map<String, Value>| {
+            (properties.iter())
+                .map(|(name, value)| format!("{name}={}", value_text(value, Place::Line)))
+                .collect::<Vec<_>>()
+        };
+        let edited = texts(&edited.unwrap().properties);
+        assert_eq!(edited, texts(expected.as_object().unwrap()));
     }
 }
 
@@ -576,7 +591,7 @@ fn an_older_property_name_replaces_the_values_studio_saved_for_it() {
 fn every_font_item_names_a_font() {
     let database = rbx_reflection_database::get().unwrap();
     for name in database.enums["Font"].items.keys() {
-        let saved = crate::rbx::encode::saved_property("TextLabel", "Font", json!(name));
+        let saved = crate::rbx::encode::stored_property_values("TextLabel", "Font", json!(name));
         assert_eq!(saved.is_ok(), *name != "Unknown", "{name}");
     }
 }

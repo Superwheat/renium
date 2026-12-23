@@ -5,6 +5,7 @@ mod workload_tests;
 use std::fs;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
@@ -14,6 +15,7 @@ use crate::app::output::{OutputMode, print_json_output};
 use crate::app::timing::elapsed_ms;
 use crate::bytecode::edit::has_direct_package_link_child;
 use crate::bytecode::query::{bytecode_selector, parse_property_predicates};
+use crate::bytecode::value_text::is_stored_value;
 use crate::bytecode::{
     bytecode_input_looks_like_settings_file, ensure_bytecode_service_path_segments, fill_rows,
     read_store, resolve_bytecode_read_input, visit_rows,
@@ -31,13 +33,15 @@ use crate::editor::paths::{
 use crate::project::commands::load_structural_project;
 use crate::project::config;
 use crate::project::layout::apply_configured_project_layout;
-use crate::rbx::encode::rbx_serialized_property_name_for_logical;
+use crate::rbx::encode::{rbx_logical_property_name, rbx_serialized_property_name_for_logical};
 use crate::roblox::services::{DEFAULT_SYNC_SERVICES, explorer_service_order};
 use crate::settings::bytecode::blocks::RowReader;
 use crate::settings::bytecode::{
     SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance,
 };
-use crate::settings::equivalence::reconciliation_property_value_is_default;
+use crate::settings::equivalence::{
+    legacy_property_migration, reconciliation_property_value_is_default,
+};
 use crate::settings::instance::{self as instance_api, InstanceQuery};
 use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
 use crate::snapshot::import::{is_import_stage_name, parse_services};
@@ -84,14 +88,24 @@ pub(crate) fn parse_requested_fields(raw: Option<&str>) -> Option<HashSet<String
 }
 
 pub(crate) const UI_PROPERTIES: &[&str] = &[
+    "ActivatedCursorIconContent",
     "AlwaysOnTop",
+    "Ambient",
     "AnchorPoint",
+    "ApplyStrokeMode",
     "AspectRatio",
     "AspectType",
     "AutomaticCanvasSize",
     "AutomaticSize",
     "BackgroundColor3",
     "BackgroundTransparency",
+    "BlurRadius",
+    "BorderColor3",
+    "BorderMode",
+    "BorderOffset",
+    "BorderSizePixel",
+    "BorderStrokePosition",
+    "BottomImageContent",
     "BottomLeftRadius",
     "BottomRightRadius",
     "CanvasSize",
@@ -99,72 +113,119 @@ pub(crate) const UI_PROPERTIES: &[&str] = &[
     "CellSize",
     "ClipsDescendants",
     "Color",
+    "CursorIconContent",
     "DisplayOrder",
     "DominantAxis",
     "Enabled",
+    "ExtentsOffset",
+    "ExtentsOffsetWorldSpace",
     "Face",
+    "FallbackImageContent",
     "FillDirection",
     "FillDirectionMaxCells",
+    "FillEmptySpaceColumns",
+    "FillEmptySpaceRows",
     "FlexMode",
     "FontFace",
+    "GroupColor3",
     "GroupTransparency",
     "GrowRatio",
     "HorizontalAlignment",
     "HorizontalFlex",
+    "HorizontalScrollBarInset",
+    "HoverImageContent",
     "ImageColor3",
     "ImageContent",
+    "ImageRectOffset",
+    "ImageRectSize",
     "ImageTransparency",
+    "Inset",
     "ItemLineAlignment",
     "LayoutOrder",
+    "LightColor",
+    "LightDirection",
     "LineHeight",
+    "LineJoinMode",
+    "MajorAxis",
     "MaxDistance",
     "MaxSize",
     "MaxTextSize",
+    "MidImageContent",
     "MinSize",
     "MinTextSize",
+    "Mode",
+    "Offset",
     "Padding",
     "PaddingBottom",
     "PaddingLeft",
     "PaddingRight",
     "PaddingTop",
     "PixelsPerStud",
+    "PlaceholderColor3",
     "PlaceholderText",
     "Position",
+    "PressedImageContent",
+    "ResampleMode",
     "ResetOnSpawn",
     "RichText",
     "Rotation",
     "Scale",
     "ScaleType",
     "ScreenInsets",
+    "ScrollBarImageColor3",
+    "ScrollBarImageTransparency",
     "ScrollBarThickness",
     "ScrollingDirection",
+    "ShowBehindParent",
     "ShrinkRatio",
     "Size",
     "SizeConstraint",
+    "SizeOffset",
     "SizingMode",
     "SliceCenter",
+    "SliceScale",
     "SortOrder",
+    "Spread",
     "StartCorner",
+    "Strength",
+    "StrokeSizingMode",
     "StudsOffset",
+    "StudsOffsetWorldSpace",
+    "Style",
     "Text",
     "TextColor3",
+    "TextDirection",
     "TextScaled",
     "TextSize",
+    "TextStrokeColor3",
+    "TextStrokeTransparency",
     "TextTransparency",
     "TextTruncate",
     "TextWrapped",
     "TextXAlignment",
     "TextYAlignment",
     "Thickness",
+    "TileMode",
     "TileSize",
+    "TopImageContent",
     "TopLeftRadius",
     "TopRightRadius",
     "Transparency",
+    "Type",
     "VerticalAlignment",
     "VerticalFlex",
+    "VerticalScrollBarInset",
+    "VerticalScrollBarPosition",
+    "VideoColor3",
+    "VideoContent",
+    "VideoRectOffset",
+    "VideoRectSize",
+    "VideoTransparency",
     "Visible",
     "Wraps",
     "ZIndex",
+    "ZIndexBehavior",
+    "ZOffset",
 ];
 
 /// A text form of instance records and what its lines state by themselves.
@@ -632,28 +693,21 @@ fn requested_property_field(fields: Option<&HashSet<String>>, key: &str) -> bool
     })
 }
 
-fn requested_property_field_for_class(
-    fields: Option<&HashSet<String>>,
-    class_name: &str,
-    key: &str,
-) -> bool {
-    if requested_property_field(fields, key) {
-        return true;
-    }
-    let Some(fields) = fields else {
-        return false;
-    };
+/// The names a store keeps the property `requested` of a class under, where
+/// they are not its own: Studio saves an ImageLabel's Image as ImageContent
+/// and a UICorner's CornerRadius as four radii.
+fn saved_property_names(class_name: &str, requested: &str) -> Vec<&'static str> {
     let Ok(database) = rbx_reflection_database::get() else {
-        return false;
+        return Vec::new();
     };
-    fields.iter().any(|field| {
-        let requested = ["p:", "prop:", "property:"]
-            .iter()
-            .find_map(|prefix| field.strip_prefix(prefix))
-            .unwrap_or(field);
-        rbx_serialized_property_name_for_logical(database, class_name, requested)
-            .is_some_and(|name| name.eq_ignore_ascii_case(key))
-    })
+    let migration = rbx_logical_property_name(database, class_name, requested)
+        .and_then(|logical| legacy_property_migration(database, class_name, logical));
+    match migration {
+        Some((_, migration)) => migration.new_property_names().to_vec(),
+        None => rbx_serialized_property_name_for_logical(database, class_name, requested)
+            .into_iter()
+            .collect(),
+    }
 }
 
 fn requested_attribute_field(fields: Option<&HashSet<String>>, key: &str) -> bool {
@@ -705,6 +759,23 @@ fn filtered_record(
     } else {
         requested_field(Some(fields), "properties", node_field_aliases("properties"))
     };
+    let properties_of = class_name.filter(|_| !attribute_record);
+    let requested = properties_of.map_or_else(Vec::new, |class_name| {
+        let named = fields.iter().map(|field| {
+            let prefixes = ["p:", "prop:", "property:"];
+            let mut stripped = prefixes
+                .iter()
+                .filter_map(|prefix| field.strip_prefix(prefix));
+            stripped.next().unwrap_or(field)
+        });
+        named
+            .map(|field| (field, saved_property_names(class_name, field)))
+            .collect::<Vec<_>>()
+    });
+    let stands_for = |(field, saved): &(&str, Vec<&str>), name: &str| {
+        field.eq_ignore_ascii_case(name)
+            || saved.iter().any(|saved| saved.eq_ignore_ascii_case(name))
+    };
     let mut filtered = record
         .iter()
         .filter(|(name, value)| {
@@ -713,8 +784,8 @@ fn filtered_record(
             } else if attribute_record {
                 requested_attribute_field(Some(fields), name)
             } else {
-                class_name.is_some_and(|class_name| {
-                    requested_property_field_for_class(Some(fields), class_name, name)
+                properties_of.is_some_and(|class_name| {
+                    requested.iter().any(|field| stands_for(field, name))
                         || fields.contains("ui")
                             && UI_PROPERTIES.contains(&name.as_str())
                             && !reconciliation_property_value_is_default(class_name, name, value)
@@ -723,21 +794,10 @@ fn filtered_record(
         })
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect::<Map<String, Value>>();
-    if !attribute_record && let Some(class_name) = class_name {
-        for field in fields {
-            let requested = ["p:", "prop:", "property:"]
-                .iter()
-                .find_map(|prefix| field.strip_prefix(prefix))
-                .unwrap_or(field);
-            let serialized_name = rbx_reflection_database::get().ok().and_then(|database| {
-                rbx_serialized_property_name_for_logical(database, class_name, requested)
-            });
-            if !record.keys().any(|name| {
-                name.eq_ignore_ascii_case(requested)
-                    || serialized_name
-                        .is_some_and(|serialized| name.eq_ignore_ascii_case(serialized))
-            }) && let Some((name, value)) =
-                super::reflected_property_default(class_name, requested)
+    if let Some(class_name) = properties_of {
+        for field in &requested {
+            if !record.keys().any(|name| stands_for(field, name))
+                && let Some((name, value)) = super::reflected_property_default(class_name, field.0)
             {
                 filtered.entry(name).or_insert(value);
             }
@@ -1175,7 +1235,7 @@ fn bytecode_explorer_batch_op_json(
                 // A search of values reads them in the order of the store,
                 // and the matches are taken in the order of the tree.
                 let paths = ctx.service_path_segments_by_index;
-                let compared = explorer_search_value_names(&groups);
+                let compared = explorer_search_value_names(&groups, []);
                 let mut matched = None;
                 if !query.trim().is_empty() && !compared.is_empty() {
                     let mut rows = candidates.clone();
@@ -1287,13 +1347,13 @@ fn bytecode_explorer_batch_op_json(
             let limit = op.limit.unwrap_or(20);
             let all = (0..ctx.document.instances.len()).collect::<Vec<_>>();
             let mut match_indices = Vec::new();
+            let compared = explorer_search_value_names(&[], query.value_names());
             visit_rows(
                 ctx.document,
                 ctx.rows.as_deref(),
                 &all,
-                query
-                    .reads_values()
-                    .then_some(|name: &str| query.reads(name)),
+                (!compared.is_empty())
+                    .then_some(|name: &str| explorer_search_reads(&compared, name)),
                 |document, index| {
                     if instance_api::matches_query(document, &document.instances[index], &query) {
                         match_indices.push(index);
@@ -1661,10 +1721,36 @@ pub(crate) fn explorer_search_instance_matches(
 /// split at them.
 const SEARCH_OPERATORS: [&str; 8] = ["==", "!=", "~=", "<=", ">=", "=", "<", ">"];
 
-/// The compacted names of the properties and attributes a search compares,
-/// with `tags` for a tag: none where it reads no stored values.
-pub(crate) fn explorer_search_value_names(groups: &[Vec<String>]) -> HashSet<String> {
-    let mut names = HashSet::new();
+/// The compacted names Studio saves the property `name` of a class under
+/// instead of its own.
+fn explorer_saved_names(name: &str) -> &'static [String] {
+    static SAVED: LazyLock<HashMap<String, Vec<String>>> = LazyLock::new(|| {
+        let mut saved = HashMap::<_, Vec<_>>::new();
+        let classes = rbx_reflection_database::get().map(|database| database.classes.values());
+        for property in (classes.into_iter().flatten()).flat_map(|class| class.properties.values())
+        {
+            if let rbx_reflection::PropertyKind::Canonical {
+                serialization: rbx_reflection::PropertySerialization::Migrate(migration),
+            } = &property.kind
+            {
+                let names = migration.new_property_names().iter();
+                let held = saved.entry(explorer_search_compact(property.name));
+                (held.or_default()).extend(names.map(|name| explorer_search_compact(name)));
+            }
+        }
+        saved
+    });
+    SAVED.get(name).map_or(&[], Vec::as_slice)
+}
+
+/// The compacted names a search reads stored values of: the properties and
+/// attributes its groups compare, with `tags` for a tag, and those in `named`,
+/// each also as Studio saves it.
+pub(crate) fn explorer_search_value_names<'a>(
+    groups: &[Vec<String>],
+    named: impl IntoIterator<Item = &'a str>,
+) -> HashSet<String> {
+    let mut names = (named.into_iter().map(explorer_search_compact)).collect::<HashSet<_>>();
     for group in groups {
         let mut index = 0;
         while index < group.len() {
@@ -1689,6 +1775,9 @@ pub(crate) fn explorer_search_value_names(groups: &[Vec<String>]) -> HashSet<Str
             }
         }
     }
+    let saved = names.iter().flat_map(|name| explorer_saved_names(name));
+    let saved = saved.cloned().collect::<Vec<_>>();
+    names.extend(saved);
     names
 }
 
@@ -1795,13 +1884,33 @@ fn explorer_search_property_matches(
             _ => actual_number >= expected_number,
         };
     }
-    let actual_compact = explorer_search_compact(&actual_text);
-    let expected_compact = explorer_search_compact(expected);
-    if operator == "!=" || operator == "~=" {
-        !actual_compact.contains(&expected_compact)
-    } else {
-        actual_compact.contains(&expected_compact)
-    }
+    // Text matches by what it holds; a number or a flag is the one given.
+    let holds = !actual.is_number()
+        && !actual.is_boolean()
+        && explorer_search_compact(&actual_text).contains(&explorer_search_compact(expected));
+    let is = holds
+        || crate::rbx::encode::given_value(expected, false)
+            .is_ok_and(|given| is_stored_value(&actual, &given));
+    is != matches!(operator, "!=" | "~=")
+}
+
+/// What an instance stores of a property named in any case, also where Studio
+/// saves it under another name.
+pub(crate) fn stored_property<'a>(
+    instance: &'a SettingsBytecodeInstance,
+    name: &str,
+) -> Option<&'a Value> {
+    let wanted = explorer_search_compact(name);
+    let held = |wanted: &str| {
+        let mut properties = instance.properties.iter();
+        properties
+            .find_map(|(name, value)| (explorer_search_compact(name) == wanted).then_some(value))
+    };
+    held(&wanted).or_else(|| {
+        explorer_saved_names(&wanted)
+            .iter()
+            .find_map(|name| held(name))
+    })
 }
 
 fn explorer_search_property_value(
@@ -1824,11 +1933,14 @@ fn explorer_search_property_value(
         }
         _ => {}
     }
-    instance
-        .properties
-        .iter()
-        .chain(instance.attributes.iter())
-        .find_map(|(name, value)| (explorer_search_compact(name) == wanted).then(|| value.clone()))
+    let mut attributes = instance.attributes.iter();
+    stored_property(instance, property_name)
+        .or_else(|| {
+            attributes.find_map(|(name, value)| {
+                (explorer_search_compact(name) == wanted).then_some(value)
+            })
+        })
+        .cloned()
         .or_else(|| {
             super::reflected_property_default(&instance.class_name, property_name)
                 .map(|(_, value)| value)

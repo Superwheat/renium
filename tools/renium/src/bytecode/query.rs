@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use serde_json::{Map, Value};
 
 use crate::editor::paths::document_instance_index_by_path_unique;
@@ -267,7 +267,7 @@ pub(crate) fn parse_property_predicates(raw: &[String]) -> Result<Vec<PropertyPr
     raw.iter()
         .map(|item| {
             if let Some((name, value)) = item.split_once('=') {
-                let value = serde_json::from_str(value).unwrap_or_else(|_| value.into());
+                let value = crate::rbx::encode::given_value(value, false)?;
                 Ok(PropertyPredicate::equals(name.trim(), value))
             } else {
                 Ok(PropertyPredicate::exists(item.trim()))
@@ -276,18 +276,20 @@ pub(crate) fn parse_property_predicates(raw: &[String]) -> Result<Vec<PropertyPr
         .collect()
 }
 
-pub(crate) fn parse_property_assignments(raw: &[String]) -> Result<Map<String, Value>> {
+pub(crate) fn parse_property_assignments(
+    raw: &[String],
+    attributes: bool,
+) -> Result<Map<String, Value>> {
     let mut out = Map::new();
     for item in raw {
         let Some((name, value)) = item.split_once('=') else {
-            bail!("Expected NAME=JSON assignment: {item}");
+            bail!("Expected NAME=VALUE assignment: {item}");
         };
         let name = name.trim();
         if name.is_empty() {
             bail!("Property assignment name cannot be empty: {item}");
         }
-        let value: Value = serde_json::from_str(value)
-            .with_context(|| format!("Invalid assignment JSON value in {item}"))?;
+        let value = crate::rbx::encode::given_value(value, attributes)?;
         out.insert(name.to_string(), value);
     }
     Ok(out)

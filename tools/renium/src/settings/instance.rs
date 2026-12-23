@@ -3,6 +3,9 @@ use std::collections::HashSet;
 
 use serde_json::{Map, Value, json};
 
+use crate::bytecode::explorer::stored_property;
+use crate::bytecode::reflected_property_default;
+use crate::bytecode::value_text::is_stored_value;
 use crate::settings::bytecode::{
     SETTINGS_REFERENCE_SELECTOR_KEYS, SettingsBytecode, SettingsBytecodeInstance,
     settings_reference_index,
@@ -73,20 +76,11 @@ pub(crate) struct AddedInstance {
 }
 
 impl InstanceQuery {
-    /// Whether matching an instance reads its stored values.
-    pub(crate) fn reads_values(&self) -> bool {
-        self.tag.is_some() || !self.properties.is_empty() || !self.attributes.is_empty()
-    }
-
-    /// Whether matching an instance reads its stored property `name`; its
-    /// attributes are the property "Attributes".
-    pub(crate) fn reads(&self, name: &str) -> bool {
-        name == "Tags" && self.tag.is_some()
-            || name == "Attributes" && !self.attributes.is_empty()
-            || self
-                .properties
-                .iter()
-                .any(|predicate| predicate.name == name)
+    /// The names of the stored values matching an instance reads.
+    pub(crate) fn value_names(&self) -> impl Iterator<Item = &str> {
+        let predicates = self.properties.iter().chain(&self.attributes);
+        let tags = self.tag.iter().map(|_| "Tags");
+        tags.chain(predicates.map(|predicate| predicate.name.as_str()))
     }
 }
 
@@ -600,24 +594,23 @@ pub(crate) fn matches_query(
     {
         return false;
     }
-    query
-        .properties
-        .iter()
-        .all(|predicate| matches_property(&instance.properties, predicate))
-        && query
-            .attributes
-            .iter()
-            .all(|predicate| matches_property(&instance.attributes, predicate))
-}
-
-fn matches_property(map: &serde_json::Map<String, Value>, predicate: &PropertyPredicate) -> bool {
-    let Some(actual) = map.get(&predicate.name) else {
-        return false;
-    };
-    predicate
-        .value
-        .as_ref()
-        .is_none_or(|expected| actual == expected)
+    query.properties.iter().all(|predicate| {
+        let stored = stored_property(instance, &predicate.name);
+        let default = || {
+            let default = reflected_property_default(&instance.class_name, &predicate.name)?;
+            Some(default.1)
+        };
+        match &predicate.value {
+            Some(expected) => (stored.cloned().or_else(default))
+                .is_some_and(|actual| is_stored_value(&actual, expected)),
+            None => stored.is_some(),
+        }
+    }) && query.attributes.iter().all(|predicate| {
+        let stored = instance.attributes.get(&predicate.name);
+        stored.is_some_and(|actual| {
+            (predicate.value.as_ref()).is_none_or(|expected| is_stored_value(actual, expected))
+        })
+    })
 }
 
 fn metadata_value(
