@@ -2130,7 +2130,7 @@ pub(crate) fn finish_place_dom(dom: &mut RbxWeakDom) {
         crate::app::output::log_global(
             3,
             format_args!(
-                "[renium] {} of {parts} {class} parts have no collision hull in the files or the base: Studio loads those as Box parts, which collide as their bounding box until their CollisionFidelity is set in Studio; rbx q lists such values under `defaulted`",
+                "[renium] {} of {parts} {class} parts have no collision hull in the files or the base: Studio loads those as Box parts, which collide as their bounding box until their CollisionFidelity is set in Studio; `rbx q` marks such values `(class default)`",
                 parts - with_hull
             ),
         );

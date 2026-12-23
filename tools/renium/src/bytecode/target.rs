@@ -1062,8 +1062,8 @@ mod tests {
             ("8", "Rim", Some(6)),
             ("9", "Part[2]", Some(4)),
             ("10", "Rim", Some(7)),
-            ("11", "Depot", Some(0)),
-            ("12", "Rim", Some(11)),
+            ("11", "Nut", Some(4)),
+            ("12", "Nut", Some(8)),
         ]);
         let store = Path::new("ServerStorage.renium");
         let find = |target: Target<'_>| target.find(&document, store);
@@ -1112,8 +1112,8 @@ mod tests {
                 "ServerStorage.Cars has no Tyers.Rim; the closest is ServerStorage.Cars.Tyres",
             ),
             (
-                "Rim",
-                "Rim names 3 instances: ServerStorage.Cars.Tyres.Meshes/Tyre[2].Rim, ",
+                "Nut",
+                "Nut names 2 instances: ServerStorage.Cars.Tyres.Nut, ",
             ),
             (
                 "Workspace.Cars",
@@ -1123,8 +1123,8 @@ mod tests {
             let error = find(Target::path(path)).unwrap_err().to_string();
             assert!(error.contains(told), "{path}: {error}");
         }
-        let read = Target::path("Rim").matches(&document, Shared::Nearest);
-        assert_eq!(read.unwrap(), [12]);
+        let read = Target::path("Nut").matches(&document, Shared::Nearest);
+        assert_eq!(read.unwrap(), [11]);
         for index in 1..document.instances.len() {
             let path = path_text(&document, index);
             assert_eq!(find(Target::path(&path)).unwrap(), index, "{path}");
