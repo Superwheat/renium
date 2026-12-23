@@ -5990,7 +5990,8 @@ pub(super) fn release_settings_file_locks(locks: Vec<SettingsFileLock>) {
 /// Brings in a missing service store before a command reads or edits it, so
 /// the first `bs`, `tr`, `in` or batch op on a service goes on instead of
 /// stopping at "pull from Studio" or losing what the service holds: from
-/// Studio, where a daemon runs already, else from the place the project was
+/// Studio, where a running daemon is connected to the place already, since
+/// work in the files waits for no Studio, else from the place the project was
 /// imported from. Where neither has it the store stays missing.
 fn pull_missing_service_store(settings_file: &Path) -> Result<()> {
     if settings_file.exists() {
