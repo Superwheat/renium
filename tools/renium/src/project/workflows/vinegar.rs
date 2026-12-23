@@ -1,0 +1,352 @@
+//! Roblox Studio on Linux: Vinegar runs it in Wine, as a command of its own or
+//! as the Flatpak.
+
+use std::env;
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io::ErrorKind;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+
+const FLATPAK_APP: &str = "org.vinegarhq.Vinegar";
+const STUDIO_START_LIMIT: Duration = Duration::from_secs(120);
+
+/// The program that starts Studio: `vinegar`, or `flatpak` where that has it.
+pub(super) fn launcher(path: &OsStr) -> Result<PathBuf> {
+    if let Some(vinegar) = super::find_command_in(path, "vinegar") {
+        return Ok(vinegar);
+    }
+    let has_app = |flatpak: &PathBuf| {
+        let info = Command::new(flatpak)
+            .args(["info", FLATPAK_APP])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        info.is_ok_and(|status| status.success())
+    };
+    super::find_command_in(path, "flatpak")
+        .filter(has_app)
+        .context(format!(
+            "Roblox Studio runs on Linux through Vinegar, which is not installed. Install it with `flatpak install flathub {FLATPAK_APP}`, run it once to set Studio up, then retry"
+        ))
+}
+
+/// Starts Studio through Vinegar and tells the pid of Studio itself.
+pub(super) fn spawn(launcher: &Path, arguments: &[&OsStr]) -> Result<u32> {
+    let running = studios()
+        .into_iter()
+        .map(|(pid, _)| pid)
+        .collect::<Vec<_>>();
+    let line = std::iter::once("RobloxStudioBeta.exe".into())
+        .chain(arguments.iter().map(|argument| argument.to_string_lossy()))
+        .collect::<Vec<_>>();
+    let line = studio_command_line(&line.join("\0"));
+    let place = line.and_then(|line| super::launched_place(&line));
+    let file = arguments
+        .iter()
+        .map(Path::new)
+        .find(|argument| argument.is_absolute());
+    let folder = file.and_then(Path::parent);
+    let mut command = Command::new(launcher);
+    if launcher.file_name() == Some(OsStr::new("flatpak")) {
+        command.arg("run");
+        if let Some(folder) = folder {
+            let mut access = OsString::from("--filesystem=");
+            access.push(folder);
+            command.arg(access);
+        }
+        command.arg(FLATPAK_APP);
+    }
+    let mut vinegar = command
+        .arg("run")
+        .args(arguments.iter().map(|argument| wine_path(argument)))
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("Failed to launch {}", launcher.display()))?;
+    let (sender, ended) = mpsc::channel();
+    thread::spawn(move || sender.send(vinegar.wait()));
+    let started = Instant::now();
+    let pid = loop {
+        if let Some((pid, _)) = studios()
+            .into_iter()
+            .find(|(pid, line)| !running.contains(pid) && super::launched_place(line) == place)
+        {
+            break pid;
+        }
+        if let Ok(Ok(status)) = ended.try_recv()
+            && !status.success()
+        {
+            bail!(
+                "Vinegar ended with {status} before Studio started. Run `{}` in a terminal to see why",
+                command_line(launcher)
+            );
+        }
+        if started.elapsed() > STUDIO_START_LIMIT {
+            bail!(
+                "Vinegar has not started Studio within {} s. Its first run downloads Wine and Studio: wait until its window has gone, then retry",
+                STUDIO_START_LIMIT.as_secs()
+            );
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    if let Some((file, folder)) = file.zip(folder)
+        && let Err(error) = fs::metadata(format!("/proc/{pid}/root{}", file.display()))
+        && error.kind() == ErrorKind::NotFound
+    {
+        crate::studio::input::terminate_studio_process(pid)?;
+        bail!(
+            "The Vinegar that already runs cannot read {folder}. Run `flatpak override --user --filesystem={folder} {FLATPAK_APP}`, close the Studios it has open, then retry",
+            folder = folder.display()
+        );
+    }
+    Ok(pid)
+}
+
+fn command_line(launcher: &Path) -> String {
+    if launcher.file_name() == Some(OsStr::new("flatpak")) {
+        format!("flatpak run {FLATPAK_APP}")
+    } else {
+        "vinegar".to_string()
+    }
+}
+
+/// Every running Studio with its command line, whose files on Wine's `Z:`
+/// drive are named as Linux names them.
+pub(crate) fn studios() -> Vec<(u32, String)> {
+    let Ok(processes) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    processes
+        .flatten()
+        .filter_map(|process| {
+            let pid = process.file_name().to_str()?.parse().ok()?;
+            Some((pid, studio_line(pid)?))
+        })
+        .collect()
+}
+
+fn studio_line(pid: u32) -> Option<String> {
+    let line = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    studio_command_line(&String::from_utf8_lossy(&line))
+}
+
+fn studio_command_line(line: &str) -> Option<String> {
+    let mut arguments = line
+        .trim_end_matches('\0')
+        .split('\0')
+        .skip_while(|argument| program(argument).starts_with("wine"));
+    let studio = arguments.next()?;
+    program(studio)
+        .eq_ignore_ascii_case("RobloxStudioBeta.exe")
+        .then(|| {
+            std::iter::once(studio)
+                .chain(arguments)
+                .map(|argument| match linux_path(argument) {
+                    Some(file) => format!("\"{}\"", file.display()),
+                    None => format!("\"{argument}\""),
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+}
+
+fn program(argument: &str) -> &str {
+    argument.rsplit(['/', '\\']).next().unwrap_or(argument)
+}
+
+fn wine_path(argument: &OsStr) -> OsString {
+    if !Path::new(argument).is_absolute() {
+        return argument.to_os_string();
+    }
+    format!("Z:{}", argument.to_string_lossy().replace('/', "\\")).into()
+}
+
+/// The place file a Studio has open: the one it was started with, else the one
+/// its log says it opened last.
+pub(crate) fn place_file(pid: u32) -> Option<PathBuf> {
+    match super::launched_place(&studio_line(pid)?) {
+        Some(started_with) => started_with.file,
+        None => linux_path(&crate::studio::diagnosis::opened_place(pid)?),
+    }
+}
+
+/// The file a path on Wine's `Z:` drive, its name for `/`, leads to.
+fn linux_path(path: &str) -> Option<PathBuf> {
+    let path = path.strip_prefix(['Z', 'z'])?.strip_prefix(':')?;
+    path.starts_with(['/', '\\'])
+        .then(|| PathBuf::from(path.replace('\\', "/")))
+}
+
+/// When a process started, in clock ticks after the boot.
+pub(crate) fn start_ticks(pid: u32) -> Option<u64> {
+    crate::app::update::process_start_identity(pid)?
+        .parse()
+        .ok()
+}
+
+pub(crate) fn started_unix(pid: u32) -> Option<u64> {
+    let stat = fs::read_to_string("/proc/stat").ok()?;
+    let boot = stat.lines().find_map(|line| line.strip_prefix("btime "))?;
+    // SAFETY: sysconf only reads a system constant.
+    let ticks = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok()?;
+    Some(boot.trim().parse::<u64>().ok()? + start_ticks(pid)?.checked_div(ticks)?)
+}
+
+/// What is `%LOCALAPPDATA%\Roblox` to the Studio that ran last.
+pub(crate) fn roblox_directory() -> Option<PathBuf> {
+    let home = PathBuf::from(env::var_os("HOME")?);
+    let data =
+        env::var_os("XDG_DATA_HOME").map_or_else(|| home.join(".local/share"), PathBuf::from);
+    roblox_directory_in(&[
+        data.join("vinegar"),
+        home.join(".var/app").join(FLATPAK_APP).join("data/vinegar"),
+    ])
+}
+
+/// Vinegar keeps the folder in its own; a prefix from before it did so holds
+/// it for its Windows user.
+fn roblox_directory_in(vinegars: &[PathBuf]) -> Option<PathBuf> {
+    vinegars
+        .iter()
+        .flat_map(|vinegar| {
+            let users = fs::read_dir(vinegar.join("prefixes/studio/drive_c/users"));
+            let users = users.into_iter().flatten().flatten();
+            users
+                .map(|user| user.path().join("AppData/Local"))
+                .chain([vinegar.join("appdata")])
+        })
+        .map(|local| local.join("Roblox"))
+        .filter(|roblox| roblox.is_dir())
+        .max_by_key(|roblox| {
+            fs::metadata(roblox.join("logs"))
+                .and_then(|logs| logs.modified())
+                .unwrap_or(UNIX_EPOCH)
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    struct StandIn(PathBuf);
+
+    impl StandIn {
+        fn new(name: &str, program: &str, script: &str) -> Self {
+            let folder = env::temp_dir().join(format!("renium-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&folder);
+            fs::create_dir_all(&folder).unwrap();
+            let path = folder.join(program);
+            fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            symlink("/bin/sh", folder.join("RobloxStudioBeta.exe")).unwrap();
+            fs::write(folder.join("My Game.rbxl"), "").unwrap();
+            Self(folder)
+        }
+    }
+
+    impl Drop for StandIn {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const STUDIO: &str =
+        r#""${0%/*}/RobloxStudioBeta.exe" -c 'while :; do sleep 0.2; done' "$@" &"#;
+
+    #[test]
+    fn vinegar_opens_a_place_and_its_studio_is_found_and_closed() {
+        for (name, program, script) in [
+            ("vinegar", "vinegar", format!("shift; {STUDIO}")),
+            (
+                "flatpak",
+                "flatpak",
+                format!(
+                    r#"[ "$1" = info ] && exit 0; [ "$2" = "--filesystem=${{0%/*}}" ] || exit 3; shift 4; {STUDIO}"#
+                ),
+            ),
+        ] {
+            let home = StandIn::new(name, program, &script);
+            let file = home.0.join("My Game.rbxl");
+            let launcher = launcher(home.0.as_os_str()).unwrap();
+            assert_eq!(launcher, home.0.join(program));
+            let pid = spawn(&launcher, &[file.as_os_str()]).unwrap();
+            let line = studios().into_iter().find(|(found, _)| *found == pid);
+            let target = super::super::launched_place(&line.unwrap().1).unwrap();
+            assert_eq!(target.file, Some(file));
+            let now = std::time::SystemTime::now().duration_since(UNIX_EPOCH);
+            assert!(now.unwrap().as_secs().abs_diff(started_unix(pid).unwrap()) < 5);
+            crate::studio::input::terminate_studio_process(pid).unwrap();
+            let closed = Instant::now();
+            while studios().iter().any(|(found, _)| *found == pid) {
+                assert!(closed.elapsed() < Duration::from_secs(5));
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_missing_is_named() {
+        let home = StandIn::new("no-app", "flatpak", "exit 1");
+        let error = launcher(home.0.as_os_str()).unwrap_err().to_string();
+        assert!(
+            error.contains("flatpak install flathub org.vinegarhq.Vinegar"),
+            "{error}"
+        );
+        let error = spawn(&home.0.join("flatpak"), &[]).unwrap_err().to_string();
+        assert!(
+            error.contains("flatpak run org.vinegarhq.Vinegar"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn studio_is_told_from_what_starts_it() {
+        for (line, expected) in [
+            (
+                "Z:\\home\\u\\RobloxStudioBeta.exe\0Z:\\home\\u\\My Game.rbxl\0",
+                Some("\"/home/u/RobloxStudioBeta.exe\" \"/home/u/My Game.rbxl\""),
+            ),
+            (
+                "/opt/wine64-preloader\0/opt/wine\0/d/RobloxStudioBeta.exe\0--task\0EditPlace\0",
+                Some("\"/d/RobloxStudioBeta.exe\" \"--task\" \"EditPlace\""),
+            ),
+            ("vinegar\0run\0Z:\\home\\u\\RobloxStudioBeta.exe\0", None),
+            ("", None),
+        ] {
+            assert_eq!(studio_command_line(line).as_deref(), expected, "{line}");
+        }
+        assert_eq!(
+            linux_path("Z:/home/u/a.rbxl"),
+            Some("/home/u/a.rbxl".into())
+        );
+        assert_eq!(linux_path("C:/a.rbxl"), None);
+    }
+
+    #[test]
+    fn the_folder_of_the_studio_that_ran_last_counts() {
+        let home = StandIn::new("folders", "vinegar", "");
+        let [own, flatpak] = ["own", "flatpak"].map(|name| home.0.join(name));
+        assert_eq!(roblox_directory_in(&[own.clone(), flatpak.clone()]), None);
+        let old = own.join("prefixes/studio/drive_c/users/u/AppData/Local/Roblox");
+        fs::create_dir_all(old.join("logs")).unwrap();
+        assert_eq!(
+            roblox_directory_in(&[own.clone(), flatpak.clone()]),
+            Some(old)
+        );
+        thread::sleep(Duration::from_millis(20));
+        let new = flatpak.join("appdata/Roblox");
+        fs::create_dir_all(new.join("logs")).unwrap();
+        assert_eq!(roblox_directory_in(&[own, flatpak]), Some(new));
+    }
+}

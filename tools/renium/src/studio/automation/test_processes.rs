@@ -130,11 +130,45 @@ pub(crate) fn studio_process_table() -> Vec<StudioProcess> {
     processes
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(target_os = "linux")]
 pub(crate) fn studio_process_table() -> Vec<StudioProcess> {
-    Vec::new()
+    use crate::project::workflows::vinegar::{start_ticks, studios};
+
+    let studios = studios().into_iter().filter_map(|(pid, line)| {
+        Some((pid, start_ticks(pid)?, test_role_from_command_line(&line)))
+    });
+    with_launching_windows(&studios.collect::<Vec<_>>())
 }
 
+/// Studio processes by pid, start and test role. Wine detaches each of them
+/// from the one that started it, so a test belongs to the only Edit window
+/// older than it, and to none without one. A test that several windows may
+/// have started is left out: nothing may close it for one of them.
+#[cfg(any(target_os = "linux", test))]
+fn with_launching_windows(studios: &[(u32, u64, Option<&'static str>)]) -> Vec<StudioProcess> {
+    studios
+        .iter()
+        .filter_map(|&(pid, started, test_role)| {
+            let mut windows = studios
+                .iter()
+                .filter(|(_, window, role)| role.is_none() && *window <= started);
+            let parent = match (test_role, windows.next(), windows.next()) {
+                (Some(_), Some(_), Some(_)) => return None,
+                (Some(_), Some((window, ..)), None) => *window,
+                _ => 0,
+            };
+            Some(StudioProcess {
+                pid,
+                parent,
+                studio: true,
+                test_role,
+                parent_reused: false,
+            })
+        })
+        .collect()
+}
+
+#[cfg(any(target_os = "macos", test))]
 fn split_pid(line: &str) -> Option<(u32, &str)> {
     let (pid, rest) = line.trim_start().split_once(char::is_whitespace)?;
     Some((pid.parse().ok()?, rest.trim_start()))
@@ -142,7 +176,7 @@ fn split_pid(line: &str) -> Option<(u32, &str)> {
 
 /// `ps -o pid=,ppid=,comm=` lines; comm is the executable path, as in
 /// `studio::diagnosis`.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(any(target_os = "macos", test))]
 fn parse_ps_processes(text: &str) -> Vec<StudioProcess> {
     text.lines()
         .filter_map(|line| {
@@ -166,7 +200,7 @@ fn parse_ps_processes(text: &str) -> Vec<StudioProcess> {
 }
 
 /// `ps -o pid=,args=` lines for the Studio processes.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(any(target_os = "macos", test))]
 fn apply_ps_command_lines(processes: &mut [StudioProcess], text: &str) {
     let roles = text
         .lines()
@@ -189,7 +223,6 @@ pub(crate) fn test_descendants(processes: &[StudioProcess], root: u32) -> Vec<u3
 
 /// The Edit windows among the Studio processes: the server and clients of a
 /// test show the same place but never count as having it open.
-#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn edit_window_pids(processes: &[StudioProcess]) -> Vec<u32> {
     processes
         .iter()
@@ -228,6 +261,14 @@ pub(crate) fn edit_window_command_lines() -> Vec<(u32, String)> {
         .filter_map(split_pid)
         .map(|(pid, args)| (pid, args.to_string()))
         .collect()
+}
+
+/// The command lines of the Studio Edit windows.
+#[cfg(target_os = "linux")]
+pub(crate) fn edit_window_command_lines() -> Vec<(u32, String)> {
+    let mut studios = crate::project::workflows::vinegar::studios();
+    studios.retain(|(_, line)| test_role_from_command_line(line).is_none());
+    studios
 }
 
 pub(crate) fn studio_descendants(processes: &[StudioProcess], root: u32) -> Vec<&StudioProcess> {
@@ -433,6 +474,23 @@ mod tests {
             orphans[1].summary(),
             json!({"pid": 12, "role": "play-client", "playerName": "Player1", "placeName": "DTE", "placeId": 7, "connected": true})
         );
+    }
+
+    #[test]
+    fn a_test_in_wine_belongs_to_the_only_window_that_may_have_started_it() {
+        let server = Some(BRIDGE_ROLE_PLAY_SERVER);
+        for (studios, tests_of_10, orphans) in [
+            (&[(10, 5, None), (11, 8, server)][..], &[11][..], &[][..]),
+            (&[(10, 5, None), (11, 8, server), (20, 9, None)], &[11], &[]),
+            (&[(10, 5, None), (20, 6, None), (11, 8, server)], &[], &[]),
+            (&[(11, 3, server), (10, 5, None)], &[], &[11]),
+        ] {
+            let table = with_launching_windows(studios);
+            assert_eq!(test_descendants(&table, 10), tests_of_10, "{studios:?}");
+            let orphaned = orphan_test_processes(&table, &[]);
+            let orphaned = orphaned.iter().map(|orphan| orphan.pid);
+            assert_eq!(orphaned.collect::<Vec<_>>(), orphans, "{studios:?}");
+        }
     }
 
     #[test]

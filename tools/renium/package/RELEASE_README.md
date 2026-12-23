@@ -6,6 +6,7 @@
 
 Choose an editor when asked; without one, the editor extension is left out.
 Installation adds Renium to PATH and installs the
-Studio plugin on Windows/macOS. Restart the editor and Studio.
+Studio plugin on Windows/macOS. On Linux, start Studio through Vinegar once and
+run `rbx setup` for the plugin. Restart the editor and Studio.
 
 [Documentation](https://github.com/Superwheat/renium/tree/v{{VERSION}}/tools/renium)
