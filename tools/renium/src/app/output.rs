@@ -706,11 +706,10 @@ pub(crate) struct LuauRunFailure {
 const EVENT_WAIT_HINT: &str = "the chunk was still waiting in `:Wait()` on an event; one fired before the chunk ran is missed, so connect in one `rbx l`/`rbx lc` (its connections live 120 s), fire it, then read; pass -t SECONDS only for an event still to come";
 
 impl LuauRunFailure {
-    /// A timeout of code that waits on an event with `:Wait()` says so.
-    pub(crate) fn with_event_wait_hint(mut self, code: Option<&str>) -> Self {
-        if code.is_some_and(|code| code.contains(":Wait()"))
-            && self.message.contains(RUNNER_TIMEOUT_HINT)
-        {
+    /// A timeout in a line that waits on an event with `:Wait()` says so.
+    pub(crate) fn with_event_wait_hint(mut self) -> Self {
+        let first = self.message.lines().next().unwrap_or_default();
+        if first.contains(":Wait()") {
             self.message = self
                 .message
                 .replacen(RUNNER_TIMEOUT_HINT, EVENT_WAIT_HINT, 1);
@@ -756,14 +755,7 @@ pub(crate) fn ensure_luau_api_ok(result: &Value) -> Result<()> {
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .filter_map(|entry| {
-                let message = entry.get("message").and_then(Value::as_str)?;
-                let kind = entry
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("output");
-                Some(format!("[{kind}] {message}"))
-            })
+            .map(crate::studio::automation::console_entry_line)
             .collect::<Vec<_>>()
             .join("\n");
         let console_errors = result
@@ -786,6 +778,17 @@ Command output:
 ",
             );
             text.push_str(&captured);
+        }
+        // An error of another thread comes with what the chunk returned.
+        if let Some(values) = result["results"].as_array().filter(|v| !v.is_empty()) {
+            text.push_str("\nReturned:");
+            for value in values {
+                text.push('\n');
+                text.push_str(&crate::studio::automation::result_text::value_text(
+                    value,
+                    values.len() == 1,
+                ));
+            }
         }
         if !console.is_empty() {
             text.push_str(

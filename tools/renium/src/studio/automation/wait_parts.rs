@@ -386,30 +386,14 @@ pub(super) fn missing_member(error: &str) -> Option<(String, String, String)> {
     ))
 }
 
-/// The names a body indexes with the key of an "attempt to index nil" error
-/// and never declares or assigns. `p2` is no such name: he may still join.
-pub(super) fn undeclared_names(body: &str, error: &str) -> Vec<String> {
-    let Some((_, key)) = error.split_once("attempt to index nil with '") else {
-        return Vec::new();
-    };
-    let key = regex::escape(key.split('\'').next().unwrap_or_default());
-    let mut names = Regex::new(&format!(
-        r"(?:^|[^\w.:])([A-Za-z_]\w*)\s*[.:]\s*{key}(?:\W|$)"
-    ))
-    .map(|read| {
-        read.captures_iter(body)
-            .map(|found| found[1].to_string())
-            .collect::<Vec<_>>()
-    })
-    .unwrap_or_default();
-    names.retain(|name| {
-        !matches!(name.as_bytes(), b"me" | [b'p', b'1'..=b'8'])
-            && Regex::new(&format!(
-                r"\b(?:local|for|function)\b[^=]*\b{name}\b|\b{name}\b\s*(?:=[^=]|,)"
-            ))
-            .is_ok_and(|declared| !declared.is_match(body))
+/// The child a `:WaitForChild("Name")` waits for.
+pub(super) fn child_waited_for(call: &str) -> Option<String> {
+    static CHILD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#":WaitForChild\(\s*(?:"([^"]*)"|'([^']*)')"#).expect("valid child pattern")
     });
-    names
+    let found = CHILD.captures(call)?;
+    let name = found.get(1).or_else(|| found.get(2))?;
+    Some(name.as_str().to_string())
 }
 
 /// Whether an error comes from the expression itself, whatever the game does.
@@ -598,22 +582,6 @@ mod tests {
                 "Buy Button".to_string()
             )
         );
-        let names = |body: &str| {
-            undeclared_names(body, "Runner:3: attempt to index nil with 'LocalPlayer'")
-        };
-        assert_eq!(names("return (Players.LocalPlayer.Name\n)"), ["Players"]);
-        assert_eq!(names("return (not Players:LocalPlayer())"), ["Players"]);
-        for body in [
-            "local Players = shared.Players return Players.LocalPlayer",
-            "local Players: any = shared.Players return Players.LocalPlayer",
-            "local function first(Players) return Players.LocalPlayer end return first(nil)",
-            "Players = shared.Players return Players.LocalPlayer",
-            "return shared.Players.LocalPlayer",
-            "return Players.LocalPlayers",
-            "return p2.LocalPlayer",
-        ] {
-            assert!(names(body).is_empty(), "{body}");
-        }
         for error in [
             "Leg is not a valid member of \"Enum.Material\"",
             "'Player' is not a valid Service name",
