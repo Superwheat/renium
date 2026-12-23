@@ -270,14 +270,16 @@ function BridgeLooks.create(context)
 		end
 	end
 
-	-- What Roblox itself draws over a player's screen.
-	local function takenAreas(playerGui, inset, screen)
-		local free = game:GetService("GuiService").TopbarInset
-		local bar = "Roblox's top bar buttons"
-		local taken = {
-			{ x = 0, y = 0, w = free.Min.X, h = free.Height, name = bar },
-			{ x = free.Max.X, y = 0, w = screen.X - free.Max.X, h = free.Height, name = bar },
-		}
+	-- What Roblox itself draws over a player's screen. TopbarInset counts from
+	-- behind the device's cutouts, as AbsolutePosition does.
+	local function takenAreas(playerGui, inset)
+		local guiService = game:GetService("GuiService")
+		local free = guiService.TopbarInset
+		local safe = guiService:GetInsetArea(Enum.ScreenInsets.DeviceSafeInsets)
+		local function buttons(from, to)
+			return { x = inset.X + from, y = inset.Y - free.Height, w = to - from, h = free.Height, name = "Roblox's top bar buttons" }
+		end
+		local taken = { buttons(safe.Min.X, free.Min.X), buttons(free.Max.X, safe.Max.X) }
 		local touch = playerGui:FindFirstChild("TouchGui")
 		local jump = touch and touch:IsA("ScreenGui") and touch.Enabled and touch:FindFirstChild("JumpButton", true)
 		if jump and jump.Visible then
@@ -326,7 +328,7 @@ function BridgeLooks.create(context)
 		local screen = {
 			x = 0, y = 0, w = area.X, h = area.Y,
 			touch = game:GetService("UserInputService").TouchEnabled,
-			taken = if root then takenAreas(root, inset, area) else nil,
+			taken = if root then takenAreas(root, inset) else nil,
 		}
 		recallRests(elements, screen)
 		askNeeds(elements, jobs)

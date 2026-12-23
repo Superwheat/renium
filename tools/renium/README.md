@@ -185,11 +185,11 @@ rbx access mode read-only
 rbx native-probe --pid PID
 ```
 
-`access` reads and writes engine properties blocked by Studio's scripting API and calls supported `HttpRbxApiService` functions (`GetAsync`, `GetAsyncFullUrl`, `PostAsync`, `PostAsyncFullUrl`, `GetDocumentationUrl`) in Edit mode via the native helper on Windows and macOS.
+`access` reads and writes engine properties blocked by Studio's scripting API in Edit mode via the native helper on Windows and macOS, and on Windows calls supported `HttpRbxApiService` functions (`GetAsync`, `GetAsyncFullUrl`, `PostAsync`, `PostAsyncFullUrl`, `GetDocumentationUrl`).
 
 - `access read` accepts up to 64 targets for the same property under one approval; `access batch` groups up to 32 ordered function calls under one approval.
 - Default mode (`ask`) returns an `approval-required` request for unlisted operations; approvals expire and are single-use (`access approve ID` / `access reject ID`). `rbx access mode read-only` refuses protected writes and calls; `read-write` requires `--accept-risk`.
-- `rbx native-probe --pid PID [--require-native]` runs read-only structural checks per native operation, and `rbx native-patch status|list|update|clear` manages signed per-Studio-version native hotfix patches.
+- `rbx native-probe --pid PID [--require-native]` runs read-only structural checks per native operation (`--studio PATH_TO_STUDIO_EXECUTABLE` does so without starting that Studio), and `rbx native-patch status|list|update|clear` manages signed per-Studio-version native hotfix patches.
 
 See [data-properties.md](renium-guides/data-properties.md) and [native-compatibility.md](renium-guides/native-compatibility.md) for details.
 

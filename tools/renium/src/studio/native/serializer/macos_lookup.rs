@@ -1,0 +1,1633 @@
+//! What Renium calls or changes in Studio, found in its executable by what
+//! cannot change without the feature itself: types, strings, reflection names,
+//! and what a function does with what it receives. Every lookup finds exactly
+//! one candidate or says what it found instead.
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
+
+use anyhow::{Context, Result, bail, ensure};
+use rayon::prelude::*;
+
+use super::super::arm64_flow::{Call, Flow, Outcome, Root, Source, State, Value};
+use super::super::probes::{NativeOperation, Unjudged};
+use super::image::{Image, Member, View, one, template};
+use crate::system::LockRecover;
+
+type Found<T> = OnceLock<Result<T, String>>;
+
+/// One Studio executable and what was already found in it.
+pub(super) struct Build {
+    pub image: Image,
+    serializer: Found<Serializer>,
+    queue: Found<Queue>,
+    package_flag: Found<u64>,
+    undo_selection: Found<Vec<u64>>,
+    playback: Found<u64>,
+    terrain_listener: Found<Listener>,
+    text: Found<Text>,
+    members: OnceLock<Vec<Result<Arc<Member>, String>>>,
+    properties: Mutex<HashMap<u64, Result<Property, String>>>,
+}
+
+/// The reflected members Renium uses whatever place is open.
+const MEMBERS: [(&str, &str); 12] = [
+    ("RBX::Instance", "Name"),
+    ("RBX::Instance", "UniqueId"),
+    ("RBX::Instance", "GetDebugId"),
+    ("RBX::Selection", "Set"),
+    ("RBX::ChangeHistoryService", "Undo"),
+    ("RBX::ChangeHistoryService", "Redo"),
+    ("RBX::ChangeHistoryService", "FinishRecording"),
+    ("RBX::MegaClusterInstance", "SmoothGrid"),
+    ("RBX::MegaClusterInstance", "PhysicsGrid"),
+    ("RBX::MegaClusterInstance", "AcquisitionMethod"),
+    ("RBX::MegaClusterInstance", "Clear"),
+    ("RBX::HttpRbxApiService", "GetDocumentationUrl"),
+];
+
+/// The C++ types of the reflected functions Renium calls itself.
+const FUNCTIONS: [(&str, &str); 4] = [
+    (
+        "Clear",
+        "RBX::Reflection::BoundFuncDesc<RBX::MegaClusterInstance, void (), false, 0>",
+    ),
+    (
+        "FinishRecording",
+        "RBX::Reflection::BoundFuncDesc<RBX::ChangeHistoryService, void (std::string, RBX::Enums::FinishRecordingOperation, std::optional<std::shared_ptr<RBX::Reflection::ValueTable const>>), false, 3>",
+    ),
+    (
+        "GetDebugId",
+        "RBX::Reflection::BoundFuncDesc<RBX::Instance, std::string (int), false, 1>",
+    ),
+    (
+        "GetDocumentationUrl",
+        "RBX::Reflection::BoundFuncDesc<RBX::HttpRbxApiService, std::string (std::string), false, 1>",
+    ),
+];
+
+fn kept<T: Clone>(found: &Found<T>, find: impl FnOnce() -> Result<T>) -> Result<T> {
+    found
+        .get_or_init(|| find().map_err(|error| format!("{error:#}")))
+        .clone()
+        .map_err(anyhow::Error::msg)
+}
+
+impl Build {
+    /// The executable at this path, opened once until it changes.
+    pub fn of(path: &Path) -> Result<Arc<Self>> {
+        type Opened = (u64, Option<SystemTime>, Arc<Build>);
+        static BUILDS: Mutex<Option<HashMap<PathBuf, Opened>>> = Mutex::new(None);
+        let metadata = std::fs::metadata(path)
+            .with_context(|| format!("Could not inspect {}", path.display()))?;
+        let state = (metadata.len(), metadata.modified().ok());
+        let mut builds = BUILDS.lock_recover();
+        let builds = builds.get_or_insert_default();
+        if let Some((length, modified, build)) = builds.get(path)
+            && (*length, *modified) == state
+        {
+            return Ok(build.clone());
+        }
+        let build = Arc::new(Self::new(Image::open(path)?));
+        builds.insert(path.to_path_buf(), (state.0, state.1, build.clone()));
+        Ok(build)
+    }
+
+    fn new(image: Image) -> Self {
+        Self {
+            image,
+            serializer: OnceLock::new(),
+            queue: OnceLock::new(),
+            package_flag: OnceLock::new(),
+            undo_selection: OnceLock::new(),
+            playback: OnceLock::new(),
+            terrain_listener: OnceLock::new(),
+            text: OnceLock::new(),
+            members: OnceLock::new(),
+            properties: Mutex::default(),
+        }
+    }
+
+    pub fn member(&self, class: &str, name: &str) -> Result<Arc<Member>> {
+        let index = MEMBERS
+            .iter()
+            .position(|member| *member == (class, name))
+            .with_context(|| format!("{class}.{name} is not looked up"))?;
+        let members = self.members.get_or_init(|| {
+            self.image
+                .members(&MEMBERS)
+                .into_iter()
+                .map(|member| member.map(Arc::new).map_err(|error| format!("{error:#}")))
+                .collect()
+        });
+        members[index].clone().map_err(anyhow::Error::msg)
+    }
+
+    /// The member function a reflected function calls.
+    fn function(&self, class: &str, name: &str) -> Result<u64> {
+        Ok(bound(&self.image, &*self.member(class, name)?)?.function)
+    }
+
+    pub fn serializer(&self) -> Result<Serializer> {
+        kept(&self.serializer, || serializer(&self.image))
+    }
+    pub fn queue(&self) -> Result<Queue> {
+        kept(&self.queue, || queue(&self.image))
+    }
+    pub fn package_flag(&self) -> Result<u64> {
+        kept(&self.package_flag, || package_flag(&self.image))
+    }
+    pub fn undo_selection(&self) -> Result<Vec<u64>> {
+        kept(&self.undo_selection, || undo_selection(self))
+    }
+    pub fn playback(&self) -> Result<u64> {
+        kept(&self.playback, || playback(self))
+    }
+    pub fn terrain_listener(&self) -> Result<Listener> {
+        kept(&self.terrain_listener, || terrain_listener(&self.image))
+    }
+
+    /// What an operation finds in this build, and the functions among it that a
+    /// running Studio must still have as they are in its executable. `member`
+    /// gives reflected members, of the executable or of that Studio.
+    pub fn examine(
+        &self,
+        operation: NativeOperation,
+        member: &mut dyn FnMut(&str, &str) -> Result<Arc<Member>>,
+    ) -> Result<(serde_json::Value, Vec<u64>)> {
+        use serde_json::json;
+        let rva = |address: u64| address.wrapping_sub(self.image.base);
+        Ok(match operation {
+            NativeOperation::TaskQueue => {
+                let queue = self.queue()?;
+                (
+                    json!({"submitter": rva(queue.submit), "managerOffset": queue.manager, "method": rva(queue.method), "slot": queue.slot, "modelOffset": queue.model}),
+                    vec![queue.submit, queue.method],
+                )
+            }
+            NativeOperation::Snapshot => {
+                let serializer = self.serializer()?;
+                (
+                    json!({"factory": rva(serializer.factory), "execute": rva(serializer.execute)}),
+                    vec![serializer.factory, serializer.execute],
+                )
+            }
+            NativeOperation::DescriptorBinding => {
+                let (get, set) = self.text(&*member("RBX::Instance", "Name")?)?;
+                let set = set.context("Studio does not set a name from text")?;
+                let (_, identity) = self.identity(&*member("RBX::Instance", "UniqueId")?)?;
+                (
+                    json!({"getterSlot": get.slot, "setterSlot": set.slot, "identityGetter": rva(identity.function)}),
+                    vec![get.function, set.function, identity.function],
+                )
+            }
+            NativeOperation::Capture => {
+                let (_, identity) = self.identity(&*member("RBX::Instance", "UniqueId")?)?;
+                let debug = self.call("GetDebugId", &*member("RBX::Instance", "GetDebugId")?)?;
+                (
+                    json!({"identityGetter": rva(identity.function), "debugIdGetter": rva(debug.function)}),
+                    vec![identity.function, debug.function],
+                )
+            }
+            NativeOperation::FunctionCalls => {
+                let name = "GetDocumentationUrl";
+                if self.image.strings(name).is_empty() {
+                    return Err(Unjudged::Unsupported(
+                        "This Studio has only functions that answer later, which Renium does not call on macOS",
+                    )
+                    .into());
+                }
+                let call = self.call(name, &*member("RBX::HttpRbxApiService", name)?)?;
+                (
+                    json!({"function": name, "address": rva(call.function), "descriptorField": call.field}),
+                    vec![call.function],
+                )
+            }
+            NativeOperation::History => {
+                let finish = member("RBX::ChangeHistoryService", "FinishRecording")?;
+                let finish = self.call("FinishRecording", &finish)?;
+                (
+                    json!({"finish": rva(finish.function), "playbackOffset": self.playback()?}),
+                    vec![finish.function],
+                )
+            }
+            NativeOperation::Terrain => {
+                let class = "RBX::MegaClusterInstance";
+                let mut functions = Vec::new();
+                for name in ["SmoothGrid", "PhysicsGrid"] {
+                    let grid = self.grid(&*member(class, name)?)?;
+                    functions.extend([grid.get.function, grid.set.function]);
+                }
+                functions.push(self.call("Clear", &*member(class, "Clear")?)?.function);
+                let (_, acquisition) = self.text(&*member(class, "AcquisitionMethod")?)?;
+                functions.push(
+                    acquisition
+                        .context("Studio does not set Terrain.AcquisitionMethod from text")?
+                        .function,
+                );
+                (
+                    json!({"functions": functions.iter().copied().map(rva).collect::<Vec<_>>()}),
+                    functions,
+                )
+            }
+            NativeOperation::TerrainObservation => {
+                let listener = self.terrain_listener()?;
+                let method = self.method(listener.table, listener.slot)?;
+                (
+                    json!({"table": rva(listener.table), "listenerOffset": listener.offset, "slot": listener.slot, "methods": listener.count}),
+                    vec![method.function],
+                )
+            }
+            NativeOperation::UndoSelection => {
+                let sites = self.undo_selection()?;
+                (
+                    json!({"calls": sites.into_iter().map(rva).collect::<Vec<_>>()}),
+                    Vec::new(),
+                )
+            }
+            NativeOperation::PackageNotices => {
+                (json!({"flag": rva(self.package_flag()?)}), Vec::new())
+            }
+            _ => bail!("This operation looks nothing up in Studio"),
+        })
+    }
+
+    /// How the descriptors with this method table reach their property.
+    fn property(&self, table: u64) -> Result<Property> {
+        self.properties
+            .lock_recover()
+            .entry(table)
+            .or_insert_with(|| property(&self.image, table).map_err(|error| format!("{error:#}")))
+            .clone()
+            .map_err(anyhow::Error::msg)
+    }
+}
+
+const THIS: Value = Value {
+    root: Root::Argument(0),
+    offset: 0,
+};
+const FIRST: Value = Value {
+    root: Root::Argument(1),
+    offset: 0,
+};
+const SECOND: Value = Value {
+    root: Root::Argument(2),
+    offset: 0,
+};
+const RESULT: Value = Value {
+    root: Root::Argument(8),
+    offset: 0,
+};
+
+fn containing(image: &Image, addresses: &BTreeSet<u64>) -> BTreeSet<u64> {
+    image
+        .references(addresses)
+        .into_iter()
+        .filter_map(|(at, _)| image.containing(at))
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Serializer {
+    pub factory: u64,
+    pub execute: u64,
+}
+
+/// Saving a place to a local file: `factory` makes the shared state,
+/// `execute` writes the file and logs how long that took.
+fn serializer(image: &Image) -> Result<Serializer> {
+    let logged = one(
+        containing(image, &image.strings("serializeDataModel() took %.2f s")),
+        "The function that logs serializeDataModel()",
+    )?;
+    // Every caller that only hands its own state on belongs to it.
+    let (mut level, mut outermost) = (BTreeSet::from([logged]), BTreeSet::new());
+    let mut seen = level.clone();
+    while !level.is_empty() {
+        let handed = image
+            .callers(&level)
+            .into_iter()
+            .map(|(caller, _, target)| (caller, target))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter(|(caller, target)| {
+                calls(image, *caller).iter().any(|call| {
+                    call.target == Some(Value::constant(*target)) && call.arguments[0] == Some(THIS)
+                })
+            })
+            .collect::<Vec<_>>();
+        outermost.extend(
+            level
+                .iter()
+                .filter(|inner| !handed.iter().any(|(_, target)| target == *inner)),
+        );
+        level = handed
+            .into_iter()
+            .map(|(caller, _)| caller)
+            .filter(|caller| seen.insert(*caller))
+            .collect();
+    }
+    let execute = one(outermost, "The function that runs serializeDataModel()")?;
+    let types = image.types("StudioLocalSaveHelper", |name| {
+        name == "std::__shared_ptr_emplace<StudioLocalSaveHelper, std::allocator<StudioLocalSaveHelper>>"
+    });
+    let table = one(
+        image
+            .tables(&types.keys().copied().collect())
+            .into_iter()
+            .map(|(table, _, _)| table),
+        "The shared StudioLocalSaveHelper",
+    )?;
+    let mut makers = containing(image, &[table].into());
+    makers.extend(image.callers(&makers).into_iter().map(|call| call.0));
+    let factory = one(
+        makers
+            .into_iter()
+            .filter(|maker| shares_save_helper(image, *maker, table) == Some(true)),
+        "The function that shares a new StudioLocalSaveHelper",
+    )?;
+    Ok(Serializer { factory, execute })
+}
+
+/// Whether a function returns a new shared helper through x8, made of the
+/// file name, the place pointer and the flag its arguments point to.
+fn shares_save_helper(image: &Image, function: u64, table: u64) -> Option<bool> {
+    let mut flow = Flow::new(image);
+    let outcome = flow.run(function, &[], &mut |_, call, _| {
+        call.depth < 4
+            && (call.arguments[8] == Some(RESULT)
+                || call.arguments[0]
+                    .is_some_and(|value| matches!(value.root, Root::Heap(_)) && value.offset == 0))
+    })?;
+    let exit = outcome.exit.as_ref()?;
+    let word = |at: Value| flow.load(exit, at, 8);
+    let (object, block) = (word(RESULT)?, word(RESULT.add(8))?);
+    let made = outcome.calls.iter().any(|call| {
+        call.arguments[0] == Some(object)
+            && call.arguments[1] == Some(FIRST)
+            && call.arguments[2].and_then(|value| flow.source_of(value)) == Some((SECOND, 8))
+            && call.arguments[3].and_then(|value| flow.source_of(value))
+                == Some((Value::argument(3), 1))
+    });
+    Some(
+        made && matches!(block.root, Root::Heap(_))
+            && block.offset == 0
+            && object.root == block.root
+            && word(block) == Some(Value::constant(table))
+            && word(block.add(8)) == Some(Value::constant(0))
+            && word(block.add(16)) == Some(Value::constant(0)),
+    )
+}
+
+fn calls(image: &Image, function: u64) -> Vec<Call> {
+    Flow::new(image)
+        .run(function, &[], &mut |_, _, _| false)
+        .unwrap_or_default()
+        .calls
+}
+
+/// How work reaches a place's own task queue.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Queue {
+    /// `bool submit(EngineContext*, callback*, mode)`.
+    pub submit: u64,
+    /// Where the context holds its `DataModelManager`.
+    pub manager: u64,
+    /// The manager's method the submitter calls, and its place in the table.
+    pub method: u64,
+    pub slot: u64,
+    /// Where the manager holds the place the work runs in.
+    pub model: u64,
+}
+
+/// A method table for a callback only the lookup itself passes.
+const OPERATIONS: u64 = 0x7d00_0000_0000;
+const TAG: u64 = OPERATIONS | 6;
+
+fn carries(flow: &Flow<'_>, state: &State, callback: Value) -> bool {
+    flow.load(state, callback.add(24), 8)
+        .and_then(|tag| flow.known(tag))
+        == Some(TAG)
+}
+
+/// Which field of the manager a method hands a callback to, if it only moves
+/// it there: a 32-byte callback whose last word is its method table and the
+/// tag 6, with the operations invoke, copy, move and destroy.
+fn hands_on(image: &Image, method: u64) -> Option<u64> {
+    let mut flow = Flow::new(image).assume(FIRST.add(24), TAG);
+    for operation in 0..4 {
+        flow = flow.assume(
+            Value::constant(OPERATIONS + operation * 8),
+            OPERATIONS + 0x100 + operation * 8,
+        );
+    }
+    let mut fields = BTreeSet::new();
+    let outcome = flow.run(method, &[], &mut |flow, call, state| {
+        let carried = call
+            .arguments
+            .iter()
+            .flatten()
+            .any(|value| carries(flow, state, *value));
+        if call.depth == 0
+            && call.arguments[2] == Some(SECOND)
+            && call.arguments[1].is_some_and(|callback| carries(flow, state, callback))
+            && let Some(field) = call.arguments[0].and_then(|model| flow.origin(model))
+            && field.root == THIS.root
+        {
+            fields.insert(field.offset as u64);
+        }
+        carried
+    })?;
+    let used = outcome
+        .calls
+        .iter()
+        .filter_map(|call| flow.known(call.target?)?.checked_sub(OPERATIONS + 0x100))
+        .filter(|operation| *operation < 32)
+        .collect::<BTreeSet<_>>();
+    let emptied = flow
+        .load(outcome.exit.as_ref()?, FIRST.add(24), 8)
+        .is_some_and(|tag| flow.known(tag) == Some(0));
+    (used == BTreeSet::from([16, 24]) && emptied && fields.len() == 1)
+        .then(|| *fields.first().unwrap())
+}
+
+fn queue(image: &Image) -> Result<Queue> {
+    let types = image.types("DataModelManager", |name| name == "RBX::DataModelManager");
+    let table = one(
+        image
+            .tables(&types.keys().copied().collect())
+            .into_iter()
+            .filter(|(_, offset, _)| *offset == 0)
+            .map(|(table, _, _)| table),
+        "RBX::DataModelManager",
+    )?;
+    let methods = (0..)
+        .step_by(8)
+        .zip(image.methods(table))
+        .filter_map(|(slot, method)| Some((slot, method, hands_on(image, method)?)))
+        .collect::<Vec<_>>();
+    let slot = one(
+        methods.iter().map(|(slot, _, _)| *slot),
+        "The DataModelManager method that queues a callback",
+    )?;
+    let (_, method, model) = methods[0];
+    // The context's own entry calls that method with its own arguments, and is
+    // the only such function that others pass a callback of theirs to.
+    let load = 0xf940_0000 | (slot as u32 / 8) << 10;
+    let candidates = image
+        .functions
+        .par_iter()
+        .copied()
+        .filter(|function| {
+            let code = image.function(*function).unwrap_or_default();
+            let mut held = 0u32;
+            code.as_chunks::<4>().0.iter().any(|word| {
+                let word = u32::from_le_bytes(*word);
+                if word & 0xffff_fc00 == load {
+                    held |= 1 << (word & 31);
+                }
+                word & 0xffdf_fc1f == 0xd61f_0000 && held >> (word >> 5 & 31) & 1 != 0
+            })
+        })
+        .collect::<BTreeSet<_>>();
+    let mut callers = BTreeMap::<u64, BTreeSet<u64>>::new();
+    for (caller, _, target) in image.callers(&candidates) {
+        callers.entry(target).or_default().insert(caller);
+    }
+    let found = callers
+        .into_par_iter()
+        .filter_map(|(function, callers)| {
+            let mut flow = Flow::new(image).within(1000);
+            let outcome = flow.run(function, &[], &mut |_, _, _| false)?;
+            let manager = outcome.calls.iter().find_map(|call| {
+                let (object, at) = flow.slot(call.target?)?;
+                let field = flow.origin(object)?;
+                (at == slot
+                    && call.arguments[..3] == [Some(object), Some(FIRST), Some(SECOND)]
+                    && field.root == THIS.root)
+                    .then_some(field.offset as u64)
+            })?;
+            let passes = |caller: &u64| passes_callback(image, *caller, function);
+            (callers.iter().find_map(passes) == Some(true)).then_some((function, manager))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let submit = one(
+        found.keys().copied(),
+        "The function that queues a callback on a DataModelManager",
+    )?;
+    Ok(Queue {
+        submit,
+        manager: found[&submit],
+        method,
+        slot: slot as u64,
+        model,
+    })
+}
+
+/// Whether a function gives this one a callback it made, which has a method
+/// table and a tag in its last word, or rather a constant.
+fn passes_callback(image: &Image, function: u64, target: u64) -> Option<bool> {
+    let mut passes = None;
+    Flow::new(image).run(function, &[], &mut |flow, call, state| {
+        if call.target == Some(Value::constant(target))
+            && let Some(given) = call.arguments[1]
+        {
+            let tag = flow
+                .load(state, given.add(24), 8)
+                .and_then(|tag| flow.known(tag));
+            if given.root == Root::Constant {
+                passes = passes.or(Some(false));
+            } else if let Some(tag) = tag
+                && tag & 7 != 0
+                && !image.writable(tag & !7)
+                && image
+                    .pointer(tag & !7)
+                    .is_some_and(|invoke| image.is_code(invoke))
+            {
+                passes = Some(true);
+            }
+        }
+        false
+    });
+    passes
+}
+
+/// A member function pointer a descriptor holds and calls on its instance.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Bound {
+    pub field: u64,
+    pub function: u64,
+}
+
+fn bound(image: &Image, member: &Member) -> Result<Bound> {
+    let table = member
+        .word(image, member.descriptor)
+        .context("A reflected function has no type")?;
+    let view = View { image, member };
+    let mut found = BTreeSet::new();
+    for method in image.methods(table) {
+        let mut flow = Flow::new(&view);
+        let outcome = flow.run(
+            method,
+            &[(0, Value::constant(member.descriptor))],
+            &mut |_, call, state| {
+                call.depth < 3
+                    && call.arguments[..8].iter().flatten().any(|value| {
+                        *value == FIRST
+                            || value.root == Root::Stack
+                                && state.written().iter().any(|(at, _, held)| {
+                                    at.root == Root::Stack
+                                        && (0..64).contains(&(at.offset - value.offset))
+                                        && *held == Some(FIRST)
+                                })
+                    })
+            },
+        );
+        for call in outcome.unwrap_or_default().calls {
+            if call.arguments[0] == Some(FIRST)
+                && let Some(target) = call.target
+                && let Some(from) = flow.origin(target)
+                && from.root == Root::Constant
+                && let Some(field) = (from.offset as u64).checked_sub(member.descriptor)
+                && field < 0x400
+                && let Some(function) = flow.known(target)
+            {
+                found.insert((field, function));
+            }
+        }
+    }
+    ensure!(
+        found.len() == 1,
+        "A reflected function calls {} of its member pointers on the instance",
+        found.len()
+    );
+    let (field, function) = *found.first().unwrap();
+    ensure!(
+        member.word(image, member.descriptor + field + 8) == Some(0),
+        "A reflected function adjusts its instance before the call"
+    );
+    Ok(Bound { field, function })
+}
+
+/// Whether a reflected function's C++ type is this one. Newer descriptors also
+/// name the error type a function may raise, before the argument count.
+fn same_function(kind: &str, expected: &str) -> bool {
+    let (Some((name, mut types)), Some((wanted, expected))) = (template(kind), template(expected))
+    else {
+        return false;
+    };
+    if types.len() == expected.len() + 1 {
+        let raised = types.remove(expected.len() - 1);
+        if raised != "std::string" && !raised.ends_with("Error") {
+            return false;
+        }
+    }
+    name == wanted && types == expected
+}
+
+/// How a property descriptor reads and writes its value: through the object
+/// at `field`, whose methods get the instance.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Accessor {
+    field: u64,
+    get: u64,
+    set: u64,
+    value: Returned,
+}
+
+/// Where the reading method leaves the value.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Returned {
+    /// An object where x8 pointed.
+    Object,
+    /// Two words in x0 and x1.
+    Pair,
+    Other,
+}
+
+/// The method that copies a property from one instance to another shows both.
+fn accessor(image: &Image, table: u64) -> Result<Accessor> {
+    let mut found = BTreeSet::new();
+    for method in image.methods(table) {
+        let mut flow = Flow::new(image);
+        let mut reads = BTreeMap::new();
+        let mut copies = BTreeSet::new();
+        flow.run(method, &[], &mut |flow, call, state| {
+            if let Some((field, slot)) = through(flow, call) {
+                let value = call.arguments[2];
+                if call.arguments[1] == Some(FIRST) {
+                    reads.insert(field, (slot, call.site, call.arguments[8]));
+                } else if call.arguments[1] == Some(SECOND)
+                    && let Some((get, site, place)) = reads.get(&field)
+                    && let Some(value) = value.filter(|value| value.root == Root::Stack)
+                {
+                    let word = |index: u8| {
+                        flow.load(state, value.add(i64::from(index) * 8), 8)
+                            == Some(Value::result(*site, index))
+                    };
+                    let returned = if *place == Some(value) {
+                        Returned::Object
+                    } else if word(0) && word(1) {
+                        Returned::Pair
+                    } else {
+                        Returned::Other
+                    };
+                    copies.insert((field, *get, slot, returned));
+                }
+            }
+            call.depth == 0 && call.arguments[0] == Some(THIS)
+        });
+        found.extend(copies);
+    }
+    ensure!(
+        found.len() == 1,
+        "The method that copies a property between instances has {} candidates",
+        found.len()
+    );
+    let (field, get, set, value) = *found.first().unwrap();
+    Ok(Accessor {
+        field,
+        get,
+        set,
+        value,
+    })
+}
+
+/// The field and slot of a call through an object this one holds.
+fn through(flow: &Flow<'_>, call: &Call) -> Option<(u64, u64)> {
+    let (object, slot) = flow.slot(call.target?)?;
+    let field = flow.origin(object)?;
+    (call.arguments[0] == Some(object) && field.root == THIS.root)
+        .then_some((field.offset as u64, slot as u64))
+}
+
+/// What a descriptor's methods do for its property, by their slots.
+#[derive(Clone)]
+struct Property {
+    accessor: Accessor,
+    /// Methods that only say yes, as the one does for a value with text.
+    yes: BTreeSet<u64>,
+    /// Methods that return the value as text and that parse it from text.
+    gets: BTreeSet<u64>,
+    sets: BTreeSet<u64>,
+}
+
+fn property(image: &Image, table: u64) -> Result<Property> {
+    let mut property = Property {
+        accessor: accessor(image, table)?,
+        yes: BTreeSet::new(),
+        gets: BTreeSet::new(),
+        sets: BTreeSet::new(),
+    };
+    for (slot, method) in (0..).step_by(8).zip(image.methods(table)) {
+        // The last byte of a string says where its text is, here inside it.
+        let mut flow = Flow::new(image).assume(SECOND.add(23), 1);
+        let Some(outcome) = flow.run(method, &[], &mut |_, call, _| {
+            call.depth == 0 && call.arguments[0] == Some(THIS)
+        }) else {
+            continue;
+        };
+        let returned = outcome.exit.as_ref().and_then(|exit| exit.register(0));
+        if outcome.calls.is_empty() && returned == Some(Value::constant(1)) {
+            property.yes.insert(slot);
+        }
+        let uses = |wanted: u64| {
+            outcome.calls.iter().any(|call| {
+                through(&flow, call) == Some((property.accessor.field, wanted))
+                    && call.arguments[1] == Some(FIRST)
+            })
+        };
+        // A string is returned where x8 pointed, by a later call or by copying.
+        let handed = outcome.calls.iter().any(|call| {
+            call.arguments[0] == Some(RESULT)
+                || call.after != 0 && call.arguments[8] == Some(RESULT)
+        });
+        let written = outcome.exit.as_ref().is_some_and(|exit| {
+            (0..24).step_by(8).all(|offset| {
+                exit.written().iter().any(|(at, size, value)| {
+                    at.root == RESULT.root
+                        && at.offset <= offset
+                        && at.offset + i64::from(*size) >= offset + 8
+                        && value.is_some()
+                })
+            })
+        });
+        if uses(property.accessor.get) && (handed || written) {
+            property.gets.insert(slot);
+        }
+        let parses = outcome.calls.iter().any(|call| {
+            returned == Some(Value::result(call.site, 0))
+                && through(&flow, call).is_none()
+                && call.arguments[..8].iter().flatten().any(|value| {
+                    *value == SECOND
+                        || flow
+                            .origin(*value)
+                            .is_some_and(|text| text.root == SECOND.root)
+                })
+        });
+        if uses(property.accessor.set) && parses {
+            property.sets.insert(slot);
+        }
+    }
+    Ok(property)
+}
+
+/// The slots every descriptor has for a value as text: one that says it can,
+/// one that returns it and one that parses it. All descriptors share them, so
+/// the name of an instance, which is text, shows them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Text {
+    able: u64,
+    get: u64,
+    set: u64,
+}
+
+fn text(build: &Build) -> Result<Text> {
+    let name = build.member("RBX::Instance", "Name")?;
+    let table = name.word(&build.image, name.descriptor).unwrap_or(0);
+    let property = build.property(table)?;
+    Ok(Text {
+        able: one(property.yes, "The method that says a property has text")?,
+        get: one(property.gets, "The method that returns a property as text")?,
+        set: one(property.sets, "The method that sets a property from text")?,
+    })
+}
+
+/// The object through which a Terrain grid is read and written whole.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Grid {
+    pub binding: u64,
+    pub table: u64,
+    pub get: Method,
+    pub set: Method,
+}
+
+/// A method found through a method table.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Method {
+    pub slot: u64,
+    pub function: u64,
+}
+
+impl Build {
+    fn method(&self, table: u64, slot: u64) -> Result<Method> {
+        Ok(Method {
+            slot,
+            function: self
+                .image
+                .pointer(table + slot)
+                .context("A method table is truncated")?,
+        })
+    }
+
+    /// How a reflected property is read and, unless it is read-only, written
+    /// as text through its descriptor.
+    pub fn text(&self, member: &Member) -> Result<(Method, Option<Method>)> {
+        // An enum's descriptor derives from the plain one.
+        let (property, _, _) = self.reflected(member, |kind| kind.contains("PropDescriptor<"))?;
+        let table = member.word(&self.image, member.descriptor).unwrap_or(0);
+        let text = kept(&self.text, || text(self))?;
+        ensure!(
+            property.yes.contains(&text.able) && property.gets.contains(&text.get),
+            "Studio does not give this property as text"
+        );
+        let set = property.sets.contains(&text.set);
+        Ok((
+            self.method(table, text.get)?,
+            set.then(|| self.method(table, text.set)).transpose()?,
+        ))
+    }
+
+    /// The object a descriptor reads its property through, and that object's
+    /// C++ type and method table.
+    fn reflected(
+        &self,
+        member: &Member,
+        expected: impl FnOnce(&str) -> bool,
+    ) -> Result<(Property, u64, String)> {
+        let kind = member.kind(&self.image, member.descriptor);
+        let kind = kind.context("A reflected member has no C++ type")?;
+        ensure!(expected(&kind), "Unsupported reflected property {kind}");
+        let property = self.property(member.word(&self.image, member.descriptor).unwrap_or(0))?;
+        let binding = member
+            .word(&self.image, member.descriptor + property.accessor.field)
+            .unwrap_or(0);
+        let through = member.kind(&self.image, binding).unwrap_or_default();
+        ensure!(
+            through.contains("PropDescriptor<")
+                && [">::GetSetImpl<", ">::GetImpl<"]
+                    .iter()
+                    .any(|part| through.contains(part)),
+            "{kind} is not read through its getter and setter but {through:?}"
+        );
+        Ok((property, binding, through))
+    }
+
+    /// The object through which `Instance.UniqueId` is read, and the method
+    /// that returns it in x0 and x1.
+    pub fn identity(&self, member: &Member) -> Result<(u64, Method)> {
+        let (property, binding, _) = self.reflected(member, |kind| {
+            kind == "RBX::Reflection::PropDescriptor<RBX::Instance, RBX::UniqueId>"
+        })?;
+        ensure!(
+            property.accessor.value == Returned::Pair,
+            "Studio does not return an identity in two registers"
+        );
+        let table = member.word(&self.image, binding).unwrap_or(0);
+        Ok((binding, self.method(table, property.accessor.get)?))
+    }
+
+    pub fn grid(&self, member: &Member) -> Result<Grid> {
+        const GRID: &str =
+            "RBX::Reflection::PropDescriptor<RBX::MegaClusterInstance, RBX::BinaryString>";
+        let (property, binding, through) = self.reflected(member, |kind| kind == GRID)?;
+        ensure!(
+            property.accessor.value == Returned::Object
+                && through.strip_prefix(GRID)
+                    == Some(
+                        "::GetSetImpl<RBX::BinaryString (RBX::TerrainProp::*)() const, void (RBX::TerrainProp::*)(RBX::BinaryString)>"
+                    ),
+            "Unsupported Terrain property {through}"
+        );
+        let table = member.word(&self.image, binding).unwrap_or(0);
+        Ok(Grid {
+            binding,
+            table,
+            get: self.method(table, property.accessor.get)?,
+            set: self.method(table, property.accessor.set)?,
+        })
+    }
+
+    /// The member function one of the reflected `FUNCTIONS` calls.
+    pub fn call(&self, name: &str, member: &Member) -> Result<Bound> {
+        let expected = FUNCTIONS
+            .iter()
+            .find(|function| function.0 == name)
+            .with_context(|| format!("{name} is not called natively"))?;
+        let kind = member
+            .kind(&self.image, member.descriptor)
+            .context("A reflected function has no C++ type")?;
+        ensure!(
+            same_function(&kind, expected.1),
+            "Unsupported native function signature: {kind}"
+        );
+        bound(&self.image, member)
+    }
+}
+
+/// Whether Studio may show its package popup, a flag of one byte.
+fn package_flag(image: &Image) -> Result<u64> {
+    const NAME: &str = "RemovePackageModificationPopupDialog";
+    let names = image.strings(NAME);
+    let mut flags = BTreeSet::new();
+    // Registered by a call with its name, place and default, or listed in data
+    // as name, length and place.
+    for function in containing(image, &names) {
+        for call in calls(image, function) {
+            if let [Some(name), Some(flag), Some(default), ..] = call.arguments
+                && [name, flag, default]
+                    .iter()
+                    .all(|value| value.root == Root::Constant)
+                && names.contains(&(name.offset as u64))
+                && default.offset & !1 == 0
+            {
+                flags.insert(flag.offset as u64);
+            }
+        }
+    }
+    for (at, _) in image.pointers_to(&names) {
+        if image.pointer(at + 8) == Some(NAME.len() as u64) {
+            flags.extend(image.pointer(at + 16));
+        }
+    }
+    one(
+        flags.into_iter().filter(|flag| {
+            let place = Value::constant(*flag);
+            let sizes = containing(image, &[*flag].into())
+                .into_iter()
+                .filter_map(|function| Flow::new(image).run(function, &[], &mut |_, _, _| false))
+                .flat_map(|outcome| outcome.tested)
+                .filter_map(|(at, size)| (at == place).then_some(size))
+                .collect::<BTreeSet<_>>();
+            image.writable(*flag)
+                && image.read(*flag, 1).is_some_and(|value| value[0] <= 1)
+                && sizes == BTreeSet::from([1])
+        }),
+        format!("The place of the flag {NAME}"),
+    )
+}
+
+/// The calls that select what an undone or redone waypoint moved.
+fn undo_selection(build: &Build) -> Result<Vec<u64>> {
+    let image = &build.image;
+    let select = build.function("RBX::Selection", "Set")?;
+    let mut sites = BTreeMap::<u64, Vec<u64>>::new();
+    for (caller, site, _) in image.callers(&[select].into()) {
+        sites.entry(caller).or_default().push(site);
+    }
+    let mut reached = Vec::new();
+    for name in ["Undo", "Redo"] {
+        reached.push(BTreeSet::from([
+            build.function("RBX::ChangeHistoryService", name)?
+        ]));
+    }
+    for _ in 0..5 {
+        let restore = sites
+            .keys()
+            .filter(|caller| reached.iter().all(|reached| reached.contains(caller)))
+            .copied()
+            .collect::<Vec<_>>();
+        if !restore.is_empty() {
+            let restore = one(
+                restore,
+                "The function that restores a waypoint and selects it",
+            )?;
+            return Ok(sites.remove(&restore).unwrap());
+        }
+        for reached in &mut reached {
+            let next = reached
+                .iter()
+                .flat_map(|function| image.callees(*function))
+                .collect::<Vec<_>>();
+            reached.extend(next);
+        }
+    }
+    bail!("Nothing that Undo and Redo both reach selects instances")
+}
+
+/// The field of `ChangeHistoryService` that is set while it plays changes
+/// back, when nothing it sees is recorded.
+fn playback(build: &Build) -> Result<u64> {
+    let run = |name: &str| -> Result<Outcome> {
+        let entry = build.function("RBX::ChangeHistoryService", name)?;
+        Flow::new(&build.image)
+            .run(entry, &[], &mut |_, call, _| {
+                call.depth < 2 && call.arguments[0] == Some(THIS)
+            })
+            .with_context(|| format!("ChangeHistoryService.{name} cannot be followed"))
+    };
+    let set = |name: &str| -> Result<BTreeSet<i64>> {
+        Ok(run(name)?
+            .stores
+            .into_iter()
+            .filter(|(at, size, value)| {
+                at.root == THIS.root && *size == 1 && *value == Some(Value::constant(1))
+            })
+            .map(|(at, _, _)| at.offset)
+            .collect())
+    };
+    let (undo, redo) = (set("Undo")?, set("Redo")?);
+    let finish = run("FinishRecording")?.tested;
+    one(
+        undo.intersection(&redo)
+            .filter(|field| finish.contains(&(THIS.add(**field), 1)))
+            .map(|field| *field as u64),
+        "The playback field of ChangeHistoryService",
+    )
+}
+
+/// The interface through which a Terrain hears that voxels changed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Listener {
+    pub table: u64,
+    pub offset: u64,
+    pub count: u64,
+    pub slot: u64,
+}
+
+fn terrain_listener(image: &Image) -> Result<Listener> {
+    let terrain = one(
+        image
+            .types("MegaClusterInstance", |name| {
+                name == "RBX::MegaClusterInstance"
+            })
+            .into_keys(),
+        "RBX::MegaClusterInstance",
+    )?;
+    let offset = one(
+        image
+            .bases(terrain)
+            .into_iter()
+            .filter(|(_, name)| name == "RBX::Voxel2::GridListener")
+            .map(|(offset, _)| offset),
+        "The GridListener in RBX::MegaClusterInstance",
+    )?;
+    let table = one(
+        image
+            .tables(&[terrain].into())
+            .into_iter()
+            .filter(|(_, top, _)| *top as u64 == offset)
+            .map(|(table, _, _)| table),
+        "The method table of Terrain's GridListener",
+    )?;
+    let methods = image.methods(table);
+    // The only notification with a flag that makes it do nothing.
+    let acts = |method: u64, flag: u64| {
+        let outcome =
+            Flow::new(image).run(method, &[(2, Value::constant(flag))], &mut |_, call, _| {
+                call.arguments[0] == Some(THIS.add(-(offset as i64)))
+            })?;
+        let inner = |call: &Call| call.arguments[0] != Some(THIS.add(-(offset as i64)));
+        Some(!outcome.stores.is_empty() || outcome.calls.iter().any(inner))
+    };
+    let slot = one(
+        (0..)
+            .step_by(8)
+            .zip(&methods)
+            .filter(|(_, method)| {
+                acts(**method, 1) == Some(false) && acts(**method, 0) == Some(true)
+            })
+            .map(|(slot, _)| slot),
+        "Terrain's notification of changed voxels",
+    )?;
+    Ok(Listener {
+        table,
+        offset,
+        count: methods.len() as u64,
+        slot,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::arm64_flow::assembly::{set as set_word, *};
+    use super::super::image::sample::{DATA, Sample};
+    use super::super::image::type_name;
+    use super::*;
+
+    const FIELD: u32 = 0x90;
+
+    /// Calls a method of the object a descriptor holds.
+    fn through_binding(descriptor: u32, slot: u32) -> [u32; 4] {
+        [
+            load(0, descriptor, FIELD),
+            load(9, 0, 0),
+            load(9, 9, slot),
+            call_register(9),
+        ]
+    }
+
+    #[test]
+    fn a_property_is_text_only_through_the_object_that_copies_it() {
+        let outside = DATA;
+        let get = |finish: &[u32]| {
+            let mut code = vec![sub(SP, SP, 64), mov(19, 8), add(8, SP, 8)];
+            code.extend(through_binding(0, 32));
+            code.extend(finish);
+            code.extend([add(SP, SP, 64), RET]);
+            code
+        };
+        let set = |parse: &[u32], instance: u32, returned: u32| {
+            let mut code = vec![sub(SP, SP, 64), mov(19, 1), mov(20, 0), mov(22, 2)];
+            code.extend(parse);
+            code.extend([
+                mov(21, 0),
+                skip_zero(21, 6),
+                add(2, SP, 8),
+                mov(1, instance),
+            ]);
+            code.extend(through_binding(20, 40));
+            code.extend([mov(0, returned), add(SP, SP, 64), RET]);
+            code
+        };
+        let copied = |last: u32| {
+            [
+                load(9, SP, 8),
+                store(9, 19, 0),
+                load(9, SP, 16),
+                store(9, 19, 8),
+                load(9, SP, 24),
+                store(9, 19, last),
+            ]
+        };
+        let converted = |at: u64| get(&[add(0, SP, 8), mov(8, 19), call(at + 36, outside)]);
+        let parsed = |at: u64| [add(1, SP, 8), mov(0, 2), call(at + 24, outside)];
+        let chosen = |at: u64| {
+            let text = [load(1, 2, 0), load(0, 0, 0x40), add(2, SP, 8)];
+            [&text[..], &[call(at + 28, outside)]].concat()
+        };
+        type Code<'a> = &'a dyn Fn(u64) -> Vec<u32>;
+        let rows: [(&str, Code, Code, bool, bool); 7] = [
+            (
+                "converted",
+                &converted,
+                &|at| set(&parsed(at), 19, 21),
+                true,
+                true,
+            ),
+            (
+                "copied",
+                &|_| get(&copied(16)),
+                &|at| set(&chosen(at), 19, 21),
+                true,
+                true,
+            ),
+            (
+                "incomplete copy",
+                &|_| get(&copied(24)),
+                &|_| vec![RET],
+                false,
+                false,
+            ),
+            (
+                "read-only",
+                &converted,
+                &|_| vec![set_word(0, 0), RET],
+                true,
+                false,
+            ),
+            (
+                "another instance",
+                &converted,
+                &|at| set(&parsed(at), 22, 21),
+                true,
+                false,
+            ),
+            (
+                "another answer",
+                &converted,
+                &|at| set(&parsed(at), 19, 19),
+                true,
+                false,
+            ),
+            (
+                "nothing parsed",
+                &converted,
+                &|_| set(&[mov(0, 2)], 19, 21),
+                true,
+                false,
+            ),
+        ];
+        for (form, getter, setter, gets, sets) in rows {
+            let mut sample = Sample::new();
+            let methods = [
+                sample.function(|_| vec![set_word(0, 1), RET]),
+                sample.function(getter),
+                sample.function(setter),
+                sample.function(|_| {
+                    let mut code = vec![sub(SP, SP, 64), mov(19, 2), mov(20, 0), add(8, SP, 0)];
+                    code.extend(through_binding(0, 32));
+                    code.extend([add(2, SP, 0), mov(1, 19)]);
+                    code.extend(through_binding(20, 40));
+                    code.extend([add(SP, SP, 64), RET]);
+                    code
+                }),
+            ];
+            let table = sample.table(0, 0, &methods);
+            let found = property(&sample.image(), table).unwrap();
+            let accessor = Accessor {
+                field: u64::from(FIELD),
+                get: 32,
+                set: 40,
+                value: Returned::Object,
+            };
+            assert_eq!(found.accessor, accessor, "{form}");
+            assert!(found.yes.contains(&0), "{form}");
+            assert_eq!(found.gets.contains(&8), gets, "{form}: read");
+            assert_eq!(found.sets.contains(&16), sets, "{form}: written");
+        }
+    }
+
+    /// The method of a descriptor that calls the function it holds at 0xa8.
+    fn invoke(_: u64) -> Vec<u32> {
+        vec![load(9, 0, 0xa8), mov(0, 1), jump_register(9)]
+    }
+
+    #[test]
+    fn a_reflected_function_is_what_its_descriptor_calls_on_the_instance() {
+        // The instance on the stack, the pointer to the member in x0; both
+        // words of that pointer are read and the second moves the instance.
+        let wrapper = |at: u64| {
+            vec![
+                sub(SP, SP, 64),
+                store(1, SP, 16),
+                add(0, 0, 0x78),
+                add(1, SP, 16),
+                call(at + 16, at + 0x100),
+                add(SP, SP, 64),
+                RET,
+            ]
+        };
+        let member_call = |receiver: u32| {
+            vec![
+                load(8, 1, 0),
+                0xa940_2415, // ldp x21, x9, [x0]
+                0x8b89_0514, // add x20, x8, x9, asr #1
+                0x3600_0069, // tbz w9, #0, +3
+                load(8, 20, 0),
+                0xb875_4915, // ldr w21, [x8, w21, uxtw]
+                mov(0, receiver),
+                call_register(21),
+                RET,
+            ]
+        };
+        for (form, code, helper, field, adjustment, works) in [
+            ("in place", invoke(0), vec![RET], 0xa8, 0, true),
+            (
+                "in another function",
+                wrapper(DATA),
+                member_call(20),
+                0x78,
+                0,
+                true,
+            ),
+            (
+                "on another object",
+                wrapper(DATA),
+                member_call(0),
+                0x78,
+                0,
+                false,
+            ),
+            (
+                "on a part of it",
+                wrapper(DATA),
+                member_call(20),
+                0x78,
+                32,
+                false,
+            ),
+        ] {
+            let mut sample = Sample::new();
+            let method = sample.function(|_| code);
+            sample.function(|_| helper);
+            let function = sample.function(|_| vec![RET]);
+            let table = sample.table(0, 0, &[method]);
+            let member = Member {
+                descriptor: DATA,
+                words: [
+                    (DATA, table),
+                    (DATA + field, function),
+                    (DATA + field + 8, adjustment),
+                ]
+                .into(),
+            };
+            let found = bound(&sample.image(), &member).ok();
+            assert_eq!(found, works.then_some(Bound { field, function }), "{form}");
+        }
+    }
+
+    #[test]
+    fn work_is_queued_only_where_the_callback_is_moved() {
+        const TAG: u32 = 24;
+        for (form, slot, apart, works) in [
+            ("in place", 16, false, true),
+            ("in functions of its own", 16, true, true),
+            ("copied", 8, false, false),
+        ] {
+            let mut sample = Sample::new();
+            let nothing = sample.function(|_| vec![RET]);
+            let destroy = sample.function(|_| {
+                vec![
+                    load(8, 0, TAG),
+                    store(ZERO, 0, TAG),
+                    skip_zero(8, 3),
+                    untag(8, 8),
+                    load(8, 8, 24),
+                    jump_register(8),
+                    RET,
+                ]
+            });
+            // move(to x0, from x1), which keeps its caller's registers.
+            let transfer = vec![
+                mov(22, 1),
+                load(8, 1, TAG),
+                store(8, 0, TAG),
+                untag(8, 8),
+                load(8, 8, slot),
+                call_register(8),
+                load(8, 22, TAG),
+                untag(8, 8),
+                load(8, 8, 24),
+                mov(0, 22),
+                call_register(8),
+                store(ZERO, 22, TAG),
+            ];
+            let function = sample.function(|_| [&transfer[..], &[RET]].concat());
+            let queue_method = sample.function(|at| {
+                let mut code = vec![sub(SP, SP, 64), mov(19, 0), mov(20, 2), add(0, SP, 0)];
+                if apart {
+                    code.push(call(at + 16, function));
+                } else {
+                    code.extend(&transfer);
+                }
+                code.extend([load(0, 19, 0x20), add(1, SP, 0), mov(2, 20)]);
+                code.push(call(at + code.len() as u64 * 4, nothing));
+                code.push(add(0, SP, 0));
+                code.push(call(at + code.len() as u64 * 4, destroy));
+                code.extend([add(SP, SP, 64), RET]);
+                code
+            });
+            let class = sample.class("N3RBX16DataModelManagerE", &[]);
+            sample.table(class, 0, &[nothing, queue_method]);
+            let submit = sample.function(|_| {
+                vec![
+                    load(0, 0, 0x30),
+                    load(8, 0, 0),
+                    load(8, 8, 8),
+                    jump_register(8),
+                ]
+            });
+            let operations = sample.constants(&[nothing; 4]);
+            sample.function(|at| {
+                let mut code = vec![sub(SP, SP, 64)];
+                code.extend(address(9, at + 4, operations + 6));
+                code.extend([store(9, SP, TAG), add(1, SP, 0), set_word(2, 1)]);
+                code.extend([call(at + 24, submit), add(SP, SP, 64), RET]);
+                code
+            });
+            let expected = Queue {
+                submit,
+                manager: 0x30,
+                method: queue_method,
+                slot: 8,
+                model: 0x20,
+            };
+            assert_eq!(
+                queue(&sample.image()).ok(),
+                works.then_some(expected),
+                "{form}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_registration_shows_its_member_and_what_undo_and_redo_share() {
+        let mut sample = Sample::new();
+        let method = sample.function(invoke);
+        let nothing = sample.function(|_| vec![RET]);
+        let select = sample.function(|_| vec![RET]);
+        let restore = sample.function(|at| vec![call(at, select), call(at + 4, select), RET]);
+        // Both set 0x160 while they restore; only one also sets another field.
+        let play = |at: u64, also: u32| {
+            vec![
+                mov(19, 0),
+                set_word(8, 1),
+                store_byte(8, 0, 0x160),
+                store_byte(8, 0, also),
+                call(at + 16, restore),
+                store_byte(ZERO, 19, 0x160),
+                RET,
+            ]
+        };
+        let undo = sample.function(|at| play(at, 0x162));
+        let redo = sample.function(|at| play(at, 0x163));
+        let finish = sample.function(|at| {
+            vec![
+                load_byte(8, 0, 0x161),
+                skip_zero(8, 3),
+                load_byte(8, 0, 0x160),
+                skip_nonzero(8, 1),
+                call(at + 16, nothing),
+                RET,
+            ]
+        });
+        let mut constructor = |class: &str| {
+            let class = format!("N3RBX10Reflection13BoundFuncDescINS_{class}EFvvELb0ELi0EEE");
+            let class = sample.class(&class, &[]);
+            let table = sample.table(class, 0, &[method]);
+            sample.function(|at| {
+                let mut code = address(8, at, table).to_vec();
+                code.extend([store(8, 0, 0), store(2, 0, 0xa8), store(ZERO, 0, 0xb0), RET]);
+                code
+            })
+        };
+        let history = constructor("20ChangeHistoryService");
+        let selection = constructor("9Selection");
+        let members = [
+            ("Undo", undo, history),
+            ("Redo", redo, history),
+            ("FinishRecording", finish, history),
+            ("Set", select, selection),
+        ]
+        .map(|(name, function, constructor)| (sample.text(name), function, constructor));
+        sample.initializer(|at| {
+            let mut code = Vec::new();
+            for (index, (name, function, constructor)) in (0..).zip(members) {
+                for (register, of) in [(0, DATA + index * 0x100), (1, name), (2, function)] {
+                    code.extend(address(register, at + code.len() as u64 * 4, of));
+                }
+                code.push(call(at + code.len() as u64 * 4, constructor));
+            }
+            code.push(RET);
+            code
+        });
+        let build = Build::new(sample.image());
+        let member = build.member("RBX::ChangeHistoryService", "Redo").unwrap();
+        assert_eq!(member.descriptor, DATA + 0x100);
+        assert_eq!(build.function("RBX::Selection", "Set").unwrap(), select);
+        assert_eq!(build.undo_selection().unwrap(), [restore, restore + 4]);
+        assert_eq!(build.playback().unwrap(), 0x160);
+    }
+
+    #[test]
+    fn a_flag_is_the_one_byte_place_registered_with_its_name() {
+        const NAME: &str = "RemovePackageModificationPopupDialog";
+        for (form, listed, value, works) in [
+            ("registered by a call", false, 0, true),
+            ("listed in data", true, 1, true),
+            ("not a flag", false, 7, false),
+        ] {
+            let mut sample = Sample::new();
+            let register = sample.function(|_| vec![RET]);
+            let name = sample.text(NAME);
+            let flag = DATA + 0x40;
+            sample.data(flag, value);
+            if listed {
+                sample.constants(&[name, NAME.len() as u64, flag]);
+            } else {
+                sample.function(|at| {
+                    let mut code = address(0, at, name).to_vec();
+                    code.extend(address(1, at + 8, flag));
+                    code.extend([set_word(2, 0), jump(at + 20, register)]);
+                    code
+                });
+            }
+            sample.function(|at| {
+                let mut code = address(8, at, flag).to_vec();
+                code.extend([load_byte(8, 8, 0), skip_zero(8, 1), mov(0, 1), RET]);
+                code
+            });
+            assert_eq!(
+                package_flag(&sample.image()).ok(),
+                works.then_some(flag),
+                "{form}"
+            );
+        }
+    }
+
+    #[test]
+    fn terrain_hears_of_changes_through_the_notification_that_can_be_silenced() {
+        let offset = 0x248;
+        let own = sub(0, 0, offset);
+        let acts = [store_byte(1, 0, 0x50), RET];
+        for (form, thunk) in [
+            ("jump", Some(vec![own])),
+            (
+                "jump with another argument",
+                Some(vec![own, set_word(3, 0)]),
+            ),
+            ("in place", None),
+        ] {
+            let mut sample = Sample::new();
+            let body = sample.function(|_| [&[skip_zero(2, 1), RET][..], &acts].concat());
+            let notified = sample.function(|at| match thunk {
+                Some(mut code) => {
+                    code.push(jump(at + code.len() as u64 * 4, body));
+                    code
+                }
+                None => [&[skip_zero(2, 1), RET, own][..], &acts].concat(),
+            });
+            let always = sample.function(|_| acts.to_vec());
+            let never = sample.function(|_| vec![RET]);
+            let base = sample.class("N3RBX8InstanceE", &[]);
+            let listener = sample.class("N3RBX6Voxel212GridListenerE", &[]);
+            let class = sample.class(
+                "N3RBX19MegaClusterInstanceE",
+                &[(base, 0), (listener, u64::from(offset))],
+            );
+            sample.table(class, 0, &[always]);
+            let table = sample.table(class, u64::from(offset), &[never, always, notified]);
+            let expected = Listener {
+                table,
+                offset: u64::from(offset),
+                count: 3,
+                slot: 16,
+            };
+            assert_eq!(
+                terrain_listener(&sample.image()).unwrap(),
+                expected,
+                "{form}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_place_is_saved_by_the_outermost_function_that_hands_its_state_on() {
+        for (form, first, works) in [
+            ("arguments in order", 20, true),
+            ("another file", 21, false),
+        ] {
+            let mut sample = Sample::new();
+            let new = sample.function(|_| vec![RET]) - 0x100;
+            let construct = new + 0x100;
+            let class = sample.class(
+                "NSt3__120__shared_ptr_emplaceI21StudioLocalSaveHelperNS_9allocatorIS1_EEEE",
+                &[],
+            );
+            let table = sample.table(class, 0, &[construct]);
+            let factory = sample.function(|at| {
+                let mut code = vec![mov(19, 8), mov(20, 1), mov(21, 2), mov(22, 3)];
+                code.extend([set_word(0, 0x60), call(at + 20, new), mov(23, 0)]);
+                code.extend(address(9, at + 28, table));
+                code.extend([store(9, 0, 0), store(ZERO, 0, 8), store(ZERO, 0, 16)]);
+                code.extend([
+                    add(0, 0, 24),
+                    mov(1, first),
+                    load(2, 21, 0),
+                    load_byte(3, 22, 0),
+                ]);
+                code.push(call(at + 64, construct));
+                code.extend([add(9, 23, 24), store(9, 19, 0), store(23, 19, 8), RET]);
+                code
+            });
+            let message = sample.text("serializeDataModel() took %.2f s");
+            let logged = sample.function(|at| {
+                let mut code = address(0, at, message).to_vec();
+                code.extend([call(at + 8, construct), RET]);
+                code
+            });
+            let execute = sample.function(|at| vec![mov(19, 0), call(at + 4, logged), RET]);
+            sample.function(|at| vec![load(0, 1, 0), call(at + 4, execute), RET]);
+            assert_eq!(
+                serializer(&sample.image()).ok(),
+                works.then_some(Serializer { factory, execute }),
+                "{form}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_function_type_may_only_gain_the_error_it_raises() {
+        let plain = "N3RBX10Reflection13BoundFuncDescINS_19MegaClusterInstanceEFvvELb0ELi0EEE";
+        let finish = "N3RBX10Reflection13BoundFuncDescINS_20ChangeHistoryServiceEFvNSt3__112basic_stringIcNS3_11char_traitsIcEENS3_9allocatorIcEEEENS_5Enums24FinishRecordingOperationENS3_8optionalINS3_10shared_ptrIKNS0_10ValueTableEEEEEELb0";
+        let get = "N3RBX10Reflection13BoundFuncDescINS_17HttpRbxApiServiceEFNSt3__112basic_stringIcNS3_11char_traitsIcEENS3_9allocatorIcEEEES9_ELb0E";
+        for (name, kind, same) in [
+            ("Clear", plain.to_owned(), true),
+            (
+                "Clear",
+                plain.replace(
+                    "Li0",
+                    "NSt3__112basic_stringIcNS4_11char_traitsIcEENS4_9allocatorIcEEEELi0",
+                ),
+                true,
+            ),
+            (
+                "Clear",
+                plain.replace("Li0", "NS_3Lua15StructuredErrorELi0"),
+                true,
+            ),
+            ("Clear", plain.replace("Li0", "iLi0"), false),
+            ("Clear", plain.replace("Li0", "Li1"), false),
+            ("Clear", plain.replace("FvvE", "FvbE"), false),
+            ("FinishRecording", format!("{finish}ELi3EEE"), true),
+            ("FinishRecording", format!("{finish}ES9_Li3EEE"), true),
+            ("GetDocumentationUrl", format!("{get}Li1EEE"), true),
+            (
+                "GetDocumentationUrl",
+                get.replace("ES9_E", "ES9_iE") + "Li1EEE",
+                false,
+            ),
+        ] {
+            let expected = FUNCTIONS
+                .iter()
+                .find(|function| function.0 == name)
+                .unwrap()
+                .1;
+            let kind = type_name(&kind).unwrap();
+            assert_eq!(same_function(&kind, expected), same, "{kind}");
+        }
+    }
+}

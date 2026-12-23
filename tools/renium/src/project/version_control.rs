@@ -19,6 +19,7 @@ use crate::project::package_links::RENIUM_DIR_GITIGNORE;
 use crate::rbx::model::read_settings_model_document;
 use crate::settings::EXTERNAL_SOURCE_MARKER;
 use crate::settings::bytecode::blocks::RowReader;
+use crate::settings::bytecode::property_edit::StoreRows;
 use crate::settings::bytecode::{
     SETTINGS_BINARY_VERSION, SETTINGS_REFERENCE_SELECTOR_KEYS, SettingsBytecode,
     SettingsBytecodeInstance, decode_settings_bytecode, for_each_reference, for_each_reference_mut,
@@ -2975,9 +2976,33 @@ enum MergedStore {
 /// conflicts.
 type RowMerge = (Vec<u8>, usize, Vec<VcMergeConflict>);
 
-/// The rows of the base, ours and theirs that a merge reads, and the ids all
-/// three hold.
-type MergeReads = ([Vec<usize>; 3], Vec<String>);
+/// The rows of a base, ours and theirs, beside one another.
+pub(crate) struct RowsBeside {
+    pub(crate) sides: [StoreRows; 3],
+    /// The row of the base each of the three holds an instance of, by its id.
+    pub(crate) in_base: [Vec<Option<usize>>; 3],
+    /// Where ours and theirs hold the instance of each row of the base.
+    pub(crate) of_base: [Vec<Option<usize>>; 2],
+    /// The rows of the base whose instance all three hold with one digest of
+    /// its whole row and of its UniqueId, each side digested as its instances
+    /// stand in the base, so that a parent and a reference by place say the
+    /// same of one instance in all three. A root, a script, which a merge
+    /// gives a Source, and an instance that names another by an id, which a
+    /// merge may settle, are none of them.
+    pub(crate) same: Vec<bool>,
+}
+
+impl RowsBeside {
+    /// The rows of each that hold no instance of `same`.
+    pub(crate) fn read(&self) -> [Vec<usize>; 3] {
+        self.in_base.each_ref().map(|in_base| {
+            (in_base.iter().enumerate())
+                .filter(|(_, row)| row.is_none_or(|row| !self.same[row]))
+                .map(|(row, _)| row)
+                .collect()
+        })
+    }
+}
 
 /// The merge of three stores in blocks, read by the instances that differ:
 /// its file, the number of its instances and its conflicts, as
@@ -2986,22 +3011,30 @@ type MergeReads = ([Vec<usize>; 3], Vec<String>);
 /// parent with the same values comes out of that merge as it stands, so the
 /// merge runs on the documents without the values of those instances, and
 /// its file is ours with the instances the merge read (`EditedStore`).
-/// `None` where the whole documents have to be merged: `rows_a_merge_reads`
-/// says so, or the merge left out an instance all three hold, which an
-/// instance that was not read may name.
+/// `None` where the whole documents have to be merged: `rows_beside` says
+/// so, a store is none of this writer, or the merge left out an instance all
+/// three hold, which an instance that was not read may name.
 pub(crate) fn merge_stores_by_rows(
     base: &[u8],
     ours: &[u8],
     theirs: &[u8],
     prefer: Option<bool>,
 ) -> Result<Option<RowMerge>> {
-    use crate::settings::bytecode::blocks::{EditedStore, RowReader};
+    use crate::settings::bytecode::blocks::{BlockStore, EditedStore, RowReader};
 
-    let Some(([base_read, ours_read, theirs_read], in_all)) =
-        rows_a_merge_reads(base, ours, theirs)?
-    else {
+    for file in [base, ours, theirs] {
+        if !BlockStore::open(file)?.of_this_writer() {
+            return Ok(None);
+        }
+    }
+    let Some(rows) = rows_beside(base, ours, theirs)? else {
         return Ok(None);
     };
+    let [base_read, ours_read, theirs_read] = rows.read();
+    let ([base_rows, ..], [in_ours, in_theirs]) = (rows.sides, rows.of_base);
+    let in_all = (base_rows.instances.into_iter().zip(in_ours).zip(in_theirs))
+        .filter_map(|((instance, ours), theirs)| ours.and(theirs).map(|_| instance.settings_id))
+        .collect::<Vec<_>>();
     let (mut ours_document, edited) = EditedStore::decode(ours)?;
     let mut edited = edited.rewriting_moved_blocks();
     edited.materialize_in_passes(&mut ours_document, &ours_read)?;
@@ -3027,28 +3060,20 @@ pub(crate) fn merge_stores_by_rows(
     Ok(Some((file, merged.instances.len(), conflicts)))
 }
 
-/// The rows of the base, ours and theirs that their merge reads, and the
-/// ids all three hold. Every other row is an instance all three hold with
-/// one digest of its whole row and of its UniqueId, each side digested as
-/// its instances stand in the base, so that a parent and a reference by
-/// place say the same of one instance in all three.
-///
-/// Read beside the instances that differ: the root, a script, which a merge
-/// gives a Source, and an instance that names another by an id, which a
-/// merge may settle. `None` where the whole documents have to be merged: a
-/// store is no store in blocks of this writer, has a frame that is not as its
-/// head says, which a whole decode refuses, or holds one id twice, or ours
-/// holds the name of a reference by place outside a reference, where a merge
-/// writes the id of that place beside it and `Moved` places nothing.
-fn rows_a_merge_reads(base: &[u8], ours: &[u8], theirs: &[u8]) -> Result<Option<MergeReads>> {
+/// The rows of the base, ours and theirs, and the ones a merge reads (see
+/// `RowsBeside`). `None` where the whole documents have to be merged: a store
+/// has a frame that is not as its head says, which a whole decode refuses, or
+/// holds one id twice, or ours holds the name of a reference by place outside
+/// a reference, where a merge writes the id of that place beside it and
+/// `Moved` places nothing.
+pub(crate) fn rows_beside(base: &[u8], ours: &[u8], theirs: &[u8]) -> Result<Option<RowsBeside>> {
     use crate::settings::bytecode::blocks::BlockStore;
-    use crate::settings::bytecode::property_edit::{Moved, StoreRows};
+    use crate::settings::bytecode::property_edit::Moved;
 
     let open = |file| BlockStore::open(file).map(BlockStore::holding);
     let stores = [open(base)?, open(ours)?, open(theirs)?];
     let by_place = [vec!["instanceIndex".to_string()]];
-    let whole = |store: &BlockStore<'_>| !store.of_this_writer() || !store.intact();
-    if stores.iter().any(whole) || stores[1].holds_any(&by_place)? {
+    if !stores.iter().all(BlockStore::intact) || stores[1].holds_any(&by_place)? {
         return Ok(None);
     }
     // A block all three hold byte for byte under one structure is not read.
@@ -3056,61 +3081,75 @@ fn rows_a_merge_reads(base: &[u8], ours: &[u8], theirs: &[u8]) -> Result<Option<
         .zip(stores[2].blocks_held_by(&stores[0]))
         .map(|(ours, theirs)| ours && theirs)
         .collect::<Vec<_>>();
-    let rows_by_id = |rows: &StoreRows| {
-        let by_id = (rows.instances.iter().enumerate())
-            .map(|(row, instance)| (instance.settings_id.clone(), row))
-            .collect::<HashMap<_, _>>();
-        (by_id.len() == rows.instances.len()).then_some(by_id)
+    // An instance is told by the digest of its UniqueId; the ids of every
+    // instance of three stores together would hold hundreds of megabytes.
+    let bare = |mut rows: StoreRows| {
+        (rows.instances.par_iter_mut()).for_each(|instance| instance.properties.clear());
+        rows
     };
-    let Some(base_rows) = stores[0].row_digests(true, &shared, None, |_| Some((None, None)))?
+    let Some(base_rows) =
+        (stores[0].row_digests(true, &shared, None, |_| Some((None, None)))?).map(bare)
     else {
         return Ok(None);
     };
-    let Some(in_base) = rows_by_id(&base_rows) else {
+    let Some(base_by_id) = rows_by_id(&base_rows.instances) else {
         return Ok(None);
     };
     let beside = |store: &BlockStore<'_>| {
-        store.row_digests(true, &shared, None, |instances| {
-            let ids = |rows: &[SettingsBytecodeInstance]| {
-                rows.iter()
-                    .map(|row| row.settings_id.clone())
-                    .collect::<Vec<_>>()
-            };
-            let placed = ids(instances) != ids(&base_rows.instances);
-            let in_state = (instances.iter())
-                .map(|row| in_base.get(&row.settings_id).copied())
-                .collect();
-            let moved = placed.then(|| Moved::paired(in_state, base_rows.instances.len()));
+        let (mut in_base, mut parents) = (Vec::new(), Vec::new());
+        let rows = store.row_digests(true, &shared, None, |instances| {
+            parents.extend(instances.iter().map(|row| row.parent_index));
+            in_base = (instances.iter())
+                .map(|row| base_by_id.get(row.settings_id.as_str()).copied())
+                .collect::<Vec<_>>();
+            let count = base_rows.instances.len();
+            let placed = !in_base.iter().copied().eq((0..count).map(Some));
+            let moved = placed.then(|| Moved::paired(in_base.clone(), count));
             Some((None, moved))
-        })
+        })?;
+        let Some(mut rows) = rows.map(bare) else {
+            return Ok(None);
+        };
+        // The digests gave each the place of its parent in the base.
+        for (row, parent) in rows.instances.iter_mut().zip(parents) {
+            row.parent_index = parent;
+        }
+        let of_base = rows_by_id(&rows.instances).map(|by_id| {
+            (base_rows.instances.iter())
+                .map(|row| by_id.get(row.settings_id.as_str()).copied())
+                .collect::<Vec<_>>()
+        });
+        anyhow::Ok(of_base.map(|of_base| (rows, in_base, of_base)))
     };
-    let (Some(ours_rows), Some(theirs_rows)) = (beside(&stores[1])?, beside(&stores[2])?) else {
-        return Ok(None);
-    };
-    let (Some(in_ours), Some(in_theirs)) = (rows_by_id(&ours_rows), rows_by_id(&theirs_rows))
+    let (Some((ours_rows, ours_in_base, in_ours)), Some((theirs_rows, theirs_in_base, in_theirs))) =
+        (beside(&stores[1])?, beside(&stores[2])?)
     else {
         return Ok(None);
     };
-    let sides = [&base_rows, &ours_rows, &theirs_rows];
-    let same_as_base = |row: usize, side: &StoreRows, at: Option<&usize>| {
+    let same_as_base = |row: usize, side: &StoreRows, at: Option<usize>| {
         at.is_some_and(|at| {
-            side.digests[*at] == base_rows.digests[row]
-                && side.unique_ids[*at] == base_rows.unique_ids[row]
+            side.digests[at] == base_rows.digests[row]
+                && side.unique_ids[at] == base_rows.unique_ids[row]
         })
     };
     let mut same = (base_rows.instances.iter().enumerate())
         .map(|(row, instance)| {
             instance.parent_index.is_some()
                 && !is_lua_source_class(&instance.class_name)
-                && same_as_base(row, &ours_rows, in_ours.get(&instance.settings_id))
-                && same_as_base(row, &theirs_rows, in_theirs.get(&instance.settings_id))
+                && same_as_base(row, &ours_rows, in_ours[row])
+                && same_as_base(row, &theirs_rows, in_theirs[row])
         })
         .collect::<Vec<_>>();
-    for side in sides {
-        for row in &side.named {
-            if let Some(row) = in_base.get(&side.instances[*row].settings_id) {
-                same[*row] = false;
-            }
+    drop(base_by_id);
+    let in_base = [
+        (0..base_rows.instances.len()).map(Some).collect(),
+        ours_in_base,
+        theirs_in_base,
+    ];
+    let sides = [base_rows, ours_rows, theirs_rows];
+    for (side, in_base) in sides.iter().zip(&in_base) {
+        for row in side.named.iter().filter_map(|row| in_base[*row]) {
+            same[row] = false;
         }
     }
     #[cfg(test)]
@@ -3118,19 +3157,20 @@ fn rows_a_merge_reads(base: &[u8], ours: &[u8], theirs: &[u8]) -> Result<Option<
         same.iter().filter(|same| **same).count(),
         std::sync::atomic::Ordering::Relaxed,
     );
-    let read = sides.map(|side| {
-        (0..side.instances.len())
-            .filter(|row| {
-                in_base
-                    .get(&side.instances[*row].settings_id)
-                    .is_none_or(|row| !same[*row])
-            })
-            .collect::<Vec<_>>()
-    });
-    let in_all = (in_base.into_keys())
-        .filter(|id| in_ours.contains_key(id) && in_theirs.contains_key(id))
-        .collect();
-    Ok(Some((read, in_all)))
+    Ok(Some(RowsBeside {
+        sides,
+        in_base,
+        of_base: [in_ours, in_theirs],
+        same,
+    }))
+}
+
+/// Where each instance stands, by its id; `None` where two have one id.
+fn rows_by_id(instances: &[SettingsBytecodeInstance]) -> Option<HashMap<&str, usize>> {
+    let by_id = (instances.iter().enumerate())
+        .map(|(row, instance)| (instance.settings_id.as_str(), row))
+        .collect::<HashMap<_, _>>();
+    (by_id.len() == instances.len()).then_some(by_id)
 }
 
 #[cfg(test)]

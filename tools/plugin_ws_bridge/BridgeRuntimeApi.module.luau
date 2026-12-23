@@ -1517,12 +1517,76 @@ end
 		)
 	end
 
+	local function isControl(object): boolean
+		return object:IsA("GuiButton") or object:IsA("TextBox")
+	end
+
 	local function takesPress(object): boolean
 		local layer = layerOf(object)
 		if layer and layer:IsA("BillboardGui") then
 			return object:IsA("GuiObject") and object.Active and layer.Active
 		end
-		return object:IsA("GuiButton") or object:IsA("TextBox") or (object:IsA("GuiObject") and object.Active)
+		return isControl(object) or (object:IsA("GuiObject") and object.Active)
+	end
+
+	local function holdsCenter(object, inner): boolean
+		local off = inner.AbsolutePosition + inner.AbsoluteSize / 2 - object.AbsolutePosition
+		return off.X >= 0 and off.Y >= 0 and off.X <= object.AbsoluteSize.X and off.Y <= object.AbsoluteSize.Y
+	end
+
+	local function fits(object, panel): boolean
+		local room = panel.AbsoluteSize * 1.2
+		return object.AbsoluteSize.X <= room.X and object.AbsoluteSize.Y <= room.Y
+	end
+
+	local function draws(object): boolean
+		if object:IsA("ImageLabel") or object:IsA("ImageButton") then
+			if object.Image ~= "" and object.ImageTransparency < 1 then
+				return true
+			end
+		elseif object:IsA("TextLabel") or object:IsA("TextButton") or object:IsA("TextBox") then
+			if object.Text ~= "" and object.TextTransparency < 1 then
+				return true
+			end
+		end
+		return object.BackgroundTransparency < 1
+	end
+
+	-- What a player sees of a button that draws nothing: the siblings it lies
+	-- over, but for those that hold a button of their own.
+	local function faceOf(button): { any }
+		local face = {}
+		if not isControl(button) or draws(button) or not button.Parent:IsA("GuiObject") then
+			return face
+		end
+		local before = true
+		for _, sibling in button.Parent:GetChildren() do
+			if sibling == button then
+				before = false
+			elseif
+				sibling:IsA("GuiObject")
+				and sibling.Visible
+				and (sibling.ZIndex < button.ZIndex or before and sibling.ZIndex == button.ZIndex)
+				and not isControl(sibling)
+				and sibling:FindFirstChildWhichIsA("GuiButton", true) == nil
+				and sibling:FindFirstChildWhichIsA("TextBox", true) == nil
+			then
+				table.insert(face, sibling)
+			end
+		end
+		return face
+	end
+
+	local function covers(hit, target): boolean
+		if not takesPress(hit) or target:IsDescendantOf(hit) then
+			return false
+		end
+		for _, part in faceOf(hit) do
+			if within(target, part) then
+				return false
+			end
+		end
+		return true
 	end
 
 	local function coverOf(target, canvas, position: Vector2, depth: number): string?
@@ -1536,7 +1600,7 @@ end
 					return nil
 				end
 				listed = true
-			elseif takesPress(hit) and not target:IsDescendantOf(hit) then
+			elseif covers(hit, target) then
 				if not standsInWorld(layerOf(hit)) then
 					return pathOf(hit)
 				elseif not listed then
@@ -1594,6 +1658,51 @@ end
 		return aim
 	end
 
+	-- The texts a player reads on `instance`, its own first. A button that draws
+	-- nothing has those of its face that stand in its area.
+	local function guiTexts(instance): { string }
+		local texts = {}
+		local function read(label)
+			if label.Text ~= "" then
+				table.insert(texts, string.sub(label.Text, 1, 80))
+			end
+		end
+		if instance:IsA("TextButton") or instance:IsA("TextBox") or instance:IsA("TextLabel") then
+			read(instance)
+		end
+		for _, label in instance:GetDescendants() do
+			if label:IsA("TextLabel") and isEffectivelyVisible(label) then
+				read(label)
+			end
+		end
+		for _, part in faceOf(instance) do
+			for _, label in { part, table.unpack(part:GetDescendants()) } do
+				if label:IsA("TextLabel") and holdsCenter(instance, label) and isEffectivelyVisible(label) then
+					read(label)
+				end
+			end
+		end
+		return texts
+	end
+
+	local function guiLabel(instance): string?
+		return guiTexts(instance)[1]
+	end
+
+	-- Whether a button only catches the presses beside other buttons, as one
+	-- behind a window does.
+	local function isCatcher(button, buttons): boolean
+		if guiLabel(button) then
+			return false
+		end
+		for _, other in buttons do
+			if other ~= button and fits(other, button) and not fits(button, other) and holdsCenter(button, other) then
+				return true
+			end
+		end
+		return false
+	end
+
 	local guiInventory
 
 	-- What a click can reach while `target` cannot take one: the paths of the
@@ -1627,7 +1736,8 @@ end
 		end)
 		local paths = {}
 		for _, candidate in ipairs(candidates) do
-			if aimAtGui(instances[candidate.index]).position then
+			local instance = instances[candidate.index]
+			if aimAtGui(instance).position and not isCatcher(instance, instances) then
 				paths[#paths + 1] = inventory.items[candidate.index].p
 				if #paths >= CLICKABLE_PATH_LIMIT then
 					break
@@ -1654,16 +1764,6 @@ end
 		until still == 3 or os.clock() >= deadline
 	end
 
-	local function guiLabel(instance)
-		local text = if instance:IsA("TextButton") or instance:IsA("TextBox") or instance:IsA("TextLabel")
-			then instance.Text else ""
-		if text == "" then
-			local label = instance:FindFirstChildWhichIsA("TextLabel", true)
-			text = if label and isEffectivelyVisible(label) then label.Text else ""
-		end
-		return if text ~= "" then string.sub(text, 1, 80) else nil
-	end
-
 	local function bareName(instance, words): string
 		local name = string.gsub(string.lower(instance.Name), "%A", "")
 		for _, word in words do
@@ -1672,15 +1772,18 @@ end
 		return name
 	end
 
+	-- A button that draws nothing goes by the name of what it lies in as well.
 	local function closesMenu(button): boolean
-		local name = bareName(button, BUTTON_WORDS)
 		local label = string.match(string.lower(guiLabel(button) or ""), "^%s*(.-)%s*$")
-		if string.find(name, "close", 1, true) then
-			return true
-		end
-		for _, labels in { CORE_GUI_DISMISS_LABELS, MENU_CLOSE_LABELS } do
-			if table.find(labels, name) or table.find(labels, label) then
+		for _, named in if draws(button) then { button } else { button, button.Parent } do
+			local name = bareName(named, BUTTON_WORDS)
+			if string.find(name, "close", 1, true) then
 				return true
+			end
+			for _, labels in { CORE_GUI_DISMISS_LABELS, MENU_CLOSE_LABELS } do
+				if table.find(labels, name) or table.find(labels, label) then
+					return true
+				end
 			end
 		end
 		return false
@@ -1698,7 +1801,7 @@ end
 	local function guiScreenNote(playerGui): (string?, any)
 		local canvas = canvasOf(nil)
 		local inset, screen = canvas.inset, canvas.screen
-		local buttons, closers, hud, hudShown = {}, {}, nil, false
+		local shown, buttons, closers, hud, hudShown = {}, {}, {}, nil, false
 		for _, object in playerGui:GetDescendants() do
 			if not object:IsA("GuiObject") and not object:IsA("ScreenGui") then
 				continue
@@ -1713,7 +1816,12 @@ end
 				and not standsInWorld(layerOf(object))
 				and guiCenterOnScreen(object, canvas)
 			then
-				table.insert(if closesMenu(object) then closers else buttons, object)
+				table.insert(shown, object)
+			end
+		end
+		for _, button in shown do
+			if not isCatcher(button, shown) then
+				table.insert(if closesMenu(button) then closers else buttons, button)
 			end
 		end
 		local function reachable(candidates, scope, limit, panel): { string }
@@ -1743,7 +1851,11 @@ end
 				if share < 0.05 or not isEffectivelyVisible(hit) or standsInWorld(layerOf(hit)) then
 					continue
 				end
-				local inside = reachable(buttons, hit, 4)
+				local window = hit
+				while share < 0.9 and window.Parent:IsA("GuiObject") and fits(window.Parent, hit) do
+					window = window.Parent
+				end
+				local inside = reachable(buttons, window, 4)
 				local drawn = hit.BackgroundTransparency < 1 or pictured and (share < 0.9 or #inside > 0)
 				if not drawn then
 					continue
@@ -1756,8 +1868,8 @@ end
 					end
 					scope = scope.Parent
 				end
-				if covered == nil and #inside > 0 then
-					covered, cover = `{guiOrdinalPath(playerGui, hit)} is open; its buttons: {table.concat(inside, ", ")}`, hit
+				if #inside > 0 and (covered == nil or share < 0.9 and cover:IsDescendantOf(window)) then
+					covered, cover = `{guiOrdinalPath(playerGui, window)} is open; its buttons: {table.concat(inside, ", ")}`, window
 				elseif covered == nil and share > 0.9 and hit.BackgroundTransparency < 0.5 then
 					covered, cover = `{guiOrdinalPath(playerGui, hit)} covers the screen`, hit
 				end
@@ -1847,16 +1959,21 @@ end
 		local pathText = tostring(params.path or "")
 		local scope, label = string.match(pathText, "^(.-)::(.+)$")
 		if label then
-			local inventory, instances = guiInventory({ path = scope, label = label, limit = 2 })
+			local inventory, instances = guiInventory({ path = scope, label = label })
 			if not inventory.ok then
 				return nil, inventory
 			end
 			if #instances == 0 then
-				local _, unseen = guiInventory({ path = scope, label = label, limit = 2, includeOffscreen = true })
+				local _, unseen = guiInventory({ path = scope, label = label, includeOffscreen = true })
 				instances = if #unseen == 1 then unseen else instances
 			end
+			local named = {}
+			for _, instance in instances do
+				table.insert(named, if guiLabel(instance) == label then instance else nil)
+			end
+			instances = if #named == 1 then named else instances
 			if #instances ~= 1 then
-				return nil, { ok = false, absent = #instances == 0, error = `Expected one visible control labeled '{label}' under {scope}, found {if inventory.truncated then "more than 2" else #instances}. Run rbx ui "{if string.find(scope, "^PlayerGui") or string.find(scope, "^[Ww]orkspace") then scope else `PlayerGui.{scope}`}"` }
+				return nil, { ok = false, absent = #instances == 0, error = `Expected one visible control labeled '{label}' under {scope}, found {#instances}. Run rbx ui "{if string.find(scope, "^PlayerGui") or string.find(scope, "^[Ww]orkspace") then scope else `PlayerGui.{scope}`}"` }
 			end
 			return instances[1], 1
 		end
@@ -2418,8 +2535,7 @@ end
 			if not hierarchy and not includeOffscreen and not onScreen then
 				continue
 			end
-			local text = if isGuiObject then guiLabel(descendant) else nil
-			if params.label and params.label ~= text then continue end
+			if params.label and not table.find(guiTexts(descendant), params.label) then continue end
 			if #items >= limit then
 				truncated = true
 				break
@@ -2427,7 +2543,7 @@ end
 			local item: any = {
 				p = inventoryPath(descendant),
 				c = descendant.ClassName,
-				t = text,
+				t = if isGuiObject then guiLabel(descendant) else nil,
 				id = getInstanceDebugId(descendant),
 			}
 			if hierarchy then
@@ -3051,6 +3167,9 @@ end
 		meets = meets,
 		namesModule = namesModule,
 		lastPress = lastPress,
+		menuOpen = function(): boolean
+			return game:GetService("GuiService").MenuIsOpen
+		end,
 	}
 
 	local function watchDetector(detector)
@@ -3438,12 +3557,20 @@ updateMouse()
 			end
 			return false
 		end
-		local function keyboardRefusal(message)
-			local text = tostring(message)
-			if string.find(text, "CoreGUI has keyboard focus", 1, true) then
-				return text .. " A Roblox prompt or menu holds the keyboard; `inp dismiss` answers or hides it."
+		local function robloxTextBox()
+			local focused = UserInputService:GetFocusedTextBox()
+			return if focused and focused:IsDescendantOf(CoreGui) then focused else nil
+		end
+		local function keyboardRefusal(message): string
+			if not string.find(tostring(message), "CoreGUI has keyboard focus", 1, true) then
+				return tostring(message)
 			end
-			return text
+			local box = robloxTextBox()
+			return if box
+				then `Roblox's text box {box:GetFullName()} has the keyboard focus: \`text\` types into it, \`key Return\` sends it and \`inp dismiss\` leaves it`
+				elseif game:GetService("GuiService").MenuIsOpen
+				then "A Roblox menu is open and has the keyboard focus; `inp dismiss` closes it"
+				else "A Roblox prompt has the keyboard focus; `inp dismiss` answers or hides it"
 		end
 		-- A repeated key that is not a text-editing key fails after the
 		-- engine's CoreGui keyboard-focus check, so the probe never reaches the game.
@@ -3548,7 +3675,8 @@ updateMouse()
 		end
 		local function pointerTarget(action, press: boolean?): (Vector2?, any, any, string?)
 			if action.path == nil then
-				return Vector2.new(tonumber(action.x) or 0, tonumber(action.y) or 0)
+				local position = if action.x then Vector2.new(action.x, action.y) else sharedPointerPosition
+				return position, if position then nil else refuse(action, "The pointer has no place yet; name a PATH or X,Y")
 			end
 			local target, found = findTarget(action)
 			if target == nil then
@@ -3745,19 +3873,30 @@ updateMouse()
 			if aim.position == nil then
 				return refuse(action, aim.problem, target)
 			end
-			local pressed = target:IsA("GuiButton")
-			if pressed and target.Interactable == false then
-				return refuse(action, `GUI element {pathOf(target)} is disabled (Interactable is false); nothing was pressed`)
+			local taker = target
+			if target:IsA("GuiObject") and not isControl(target) then
+				local under = underPointer(aim.position).gui
+				taker = if under and isControl(under) then under else nil
+				table.insert(hits, {
+					x = aim.position.X,
+					y = aim.position.Y,
+					path = pathOf(under or target),
+					note = if taker then nil else "no button there",
+				})
+			end
+			local pressed = taker ~= nil and taker:IsA("GuiButton")
+			if pressed and taker.Interactable == false then
+				return refuse(action, `GUI element {pathOf(taker)} is disabled (Interactable is false); nothing was pressed`)
 			end
 			local button = mouseButtonOf(action.button)
 			local left = button == Enum.UserInputType.MouseButton1
 			local activated, clicked = 0, 0
 			local connections = {}
 			if left and pressed then
-				connections[1] = target.Activated:Connect(function()
+				connections[1] = taker.Activated:Connect(function()
 					activated += 1
 				end)
-				connections[2] = target.MouseButton1Click:Connect(function()
+				connections[2] = taker.MouseButton1Click:Connect(function()
 					clicked += 1
 				end)
 			end
@@ -3781,16 +3920,16 @@ updateMouse()
 			end
 			if not okClick then
 				error(refused, 0)
-			elseif refused or not left then
+			elseif refused or not left or taker == nil then
 				return refused
-			elseif target:IsA("TextBox") then
-				awaitTextBoxFocus(target, `TextBox {pathOf(target)} did not take focus after the click`)
+			elseif taker:IsA("TextBox") then
+				awaitTextBoxFocus(taker, `TextBox {pathOf(taker)} did not take focus after the click`)
 			elseif not pressed then
 				return nil
 			elseif activated > 1 or clicked > 1 then
 				error(`Expected one Activated and MouseButton1Click event, got {activated} and {clicked}`, 0)
 			elseif activated == 0 and clicked == 0 then
-				local reason, certain = missedPress(target)
+				local reason, certain = missedPress(taker)
 				if action.lenient and not certain then
 					unconfirmedClicks += 1
 					return nil
@@ -4184,8 +4323,8 @@ updateMouse()
 			table.insert(report[key], value)
 		end
 		local function finishCoreGui(report)
-			local focused = UserInputService:GetFocusedTextBox()
-			if focused ~= nil and focused:IsDescendantOf(CoreGui) then
+			local focused = robloxTextBox()
+			if focused then
 				local path = focused:GetFullName()
 				local okRelease, releaseError = pcall(focused.ReleaseFocus, focused)
 				if not okRelease then
@@ -4328,8 +4467,9 @@ updateMouse()
 			finishCoreGui(report)
 		end
 		local matches, skipped = {}, {}
+		local step
 		local ok, result = xpcall(function()
-			local actionUnixMs, hotbarSlot, native
+			local actionUnixMs, hotbarSlot, native, submittedBy
 			local resumed = actions[1].sent ~= nil
 			local finishProfile = if resumed then pausedProfile else nil
 			pausedProfile = nil
@@ -4349,6 +4489,7 @@ updateMouse()
 			for index, action in actions do
 				assertOperationOwnership(operationGeneration)
 				local actionType = tostring(action.type or "")
+				step = action.step
 				if action.optional then
 					local target, found = findTarget(action)
 					local hidden = if target then aimAt(target).hidden else found.absent
@@ -4420,9 +4561,21 @@ updateMouse()
 					if keyCode == nil then
 						error("Unknown key " .. tostring(action.key), 0)
 					end
-					if not sendKey(action.down == true, keyCode, action.sent) then
+					local box = if keyCode == Enum.KeyCode.Return or keyCode == Enum.KeyCode.KeypadEnter then robloxTextBox() else nil
+					if box and action.down then
+						box:ReleaseFocus(true)
+						coreGuiResult().submitted = box:GetFullName()
+						submittedBy = keyCode
+					elseif submittedBy == keyCode then
+						submittedBy = nil
+					elseif not sendKey(action.down == true, keyCode, action.sent) then
 						native = { code = keyCode.Value }
 					end
+				elseif actionType == "text" and robloxTextBox() then
+					local box = robloxTextBox()
+					box.Text ..= action.text
+					box.CursorPosition = #box.Text + 1
+					coreGuiResult().typedInto = box:GetFullName()
 				elseif actionType == "text" then
 					local text = tostring(action.text or "")
 					-- A box that lost focus since (a click elsewhere, Return)
@@ -4628,7 +4781,8 @@ updateMouse()
 		restoreCoreGui()
 		restoreSystemUi()
 		if not ok then
-			error(result, 0)
+			assertOperationOwnership(operationGeneration)
+			return { ok = false, error = tostring(result), failedStep = step }
 		end
 		if type(result) == "table" then
 			local held = {}
@@ -4927,11 +5081,23 @@ updateMouse()
 		end
 
 		local function listDevices()
+			local deviceIds = service:GetDeviceListAsync()
+			local infos, waiting = table.create(#deviceIds, false), #deviceIds
+			for index, deviceId in deviceIds do
+				task.spawn(function()
+					local readable, info = pcall(deviceInfo, deviceId)
+					infos[index] = readable and info
+					waiting -= 1
+				end)
+			end
+			while waiting > 0 do
+				RunService.Heartbeat:Wait()
+				assertDeviceActive()
+			end
 			local devices = {}
-			for _, deviceId in service:GetDeviceListAsync() do
-				local readable, info = pcall(deviceInfo, deviceId)
-				if readable then
-					devices[#devices + 1] = info
+			for _, info in infos do
+				if info then
+					table.insert(devices, info)
 				end
 			end
 			return devices

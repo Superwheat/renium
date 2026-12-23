@@ -1994,7 +1994,7 @@ mod platform {
         Ok(None)
     }
 
-    fn device_emulator_toolbar(pid: u32, close: bool) -> Result<bool> {
+    pub fn close_device_emulator_toolbar(pid: u32) -> Result<bool> {
         let (top, _, _) = main_studio_window(pid)?;
         let _com = ComGuard::initialize()?;
         // SAFETY: COM is initialized for this thread and CUIAutomation is an in-process COM class.
@@ -2004,34 +2004,20 @@ mod platform {
         let Some(button) = device_emulator_close_button(&automation, top)? else {
             return Ok(false);
         };
-        if !close {
-            return Ok(true);
-        }
         // SAFETY: the queried element advertises the Invoke pattern for its close action.
         let invoke: IUIAutomationInvokePattern =
             unsafe { button.GetCurrentPatternAs(UIA_InvokePatternId) }
                 .context("The device emulator close button is not invokable")?;
         // SAFETY: invoking the accessibility action is equivalent to pressing the visible button.
         unsafe { invoke.Invoke() }.context("Could not close the device emulator toolbar")?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        while std::time::Instant::now() < deadline {
-            if device_emulator_close_button(&automation, top)?.is_none() {
-                return Ok(true);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        bail!("Studio did not close the device emulator toolbar");
-    }
-
-    pub fn close_device_emulator_toolbar(pid: u32) -> Result<bool> {
-        device_emulator_toolbar(pid, true)
+        Ok(true)
     }
 
     pub fn close_device_emulator_toolbar_when_visible(pid: u32) -> Result<bool> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
         while std::time::Instant::now() < deadline {
-            if device_emulator_toolbar(pid, false)? {
-                return close_device_emulator_toolbar(pid);
+            if close_device_emulator_toolbar(pid)? {
+                return Ok(true);
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
@@ -3221,18 +3207,6 @@ mod platform {
         Ok((application, device_list))
     }
 
-    fn device_emulator_toolbar_open(pid: u32) -> Result<bool> {
-        let pid = i32::try_from(pid).map_err(|_| anyhow::anyhow!("Studio PID is out of range"))?;
-        let (application, device_list) = device_emulator_elements(pid)?;
-        if let Some(element) = device_list {
-            // SAFETY: find_ax_identifier returned a retained accessibility element.
-            unsafe { CFRelease(element) };
-        }
-        // SAFETY: AXUIElementCreateApplication returned an owned accessibility element.
-        unsafe { CFRelease(application) };
-        Ok(device_list.is_some())
-    }
-
     pub fn close_device_emulator_toolbar(pid: u32) -> Result<bool> {
         let pid = i32::try_from(pid).map_err(|_| anyhow::anyhow!("Studio PID is out of range"))?;
         let (application, device_list) = device_emulator_elements(pid)?;
@@ -3280,21 +3254,14 @@ mod platform {
         if result != 0 {
             bail!("Could not close the device emulator toolbar (AXError {result})");
         }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        while std::time::Instant::now() < deadline {
-            if !device_emulator_toolbar_open(pid as u32)? {
-                return Ok(true);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        bail!("Studio did not close the device emulator toolbar");
+        Ok(true)
     }
 
     pub fn close_device_emulator_toolbar_when_visible(pid: u32) -> Result<bool> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
         while std::time::Instant::now() < deadline {
-            if device_emulator_toolbar_open(pid)? {
-                return close_device_emulator_toolbar(pid);
+            if close_device_emulator_toolbar(pid)? {
+                return Ok(true);
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }

@@ -244,7 +244,12 @@ local services = {
 	StarterGui = StarterGui,
 	CoreGui = CoreGui,
 	UserInputService = { TouchEnabled = false },
-	GuiService = { TopbarInset = { Height = 0, Min = Vector2.new(), Max = Vector2.new() } },
+	GuiService = {
+		TopbarInset = { Height = 0, Min = Vector2.new(), Max = Vector2.new() },
+		GetInsetArea = function()
+			return { Min = Vector2.new(0, -58), Max = Vector2.new(1874, 1022) }
+		end,
+	},
 	ContentProvider = {
 		GetAssetFetchStatus = function(_, content)
 			return { Name = if content == "rbxassetid://404" then "Failure" else "Success" }
@@ -305,10 +310,11 @@ local function pathOf(instance)
 	return table.concat(names, ".")
 end
 local Looks, View = load("BridgeLooks"), load("BridgeView")
+local cutout = 0
 local looks = Looks.create({
 	rules = load("BridgeUiFaults"),
 	screenArea = function()
-		return 0, 58, Vector2.new(1920, 1080)
+		return cutout, 58, Vector2.new(1920, 1080)
 	end,
 	pathOf = pathOf,
 	element = function(root, path)
@@ -601,5 +607,12 @@ end)
 lines = screenTold("Hud.Panel.Long")
 assert(lines == "", "What still moves is on its way: " .. lines)
 sliding:Disconnect()
+
+cutout = 46
+services.GuiService.TopbarInset = { Height = 58, Min = Vector2.new(164, 0), Max = Vector2.new(1874, 58) }
+object("TextButton", hud, "Pause", 1834, 10, 36, 36)
+object("TextButton", hud, "Menu", 100, 10, 36, 36)
+lines = screenTold("Hud.Pause") .. screenTold("Hud.Menu")
+assert(lines == "Hud.Menu: under Roblox's top bar buttons", "On a phone with a cutout: " .. lines)
 
 print("looks workloads passed")

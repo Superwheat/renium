@@ -16,12 +16,12 @@ use serde_json::{Value, json};
 #[cfg(windows)]
 use super::{
     MAX_KEY_HOLD_MS, call_execute_luau, ensure_luau_ok_in_context, ensure_plugin_api_ok,
-    input_delta, merge_virtual_input_results, os_input_preferred, resolve_player_window,
+    input_delta, input_target, merge_virtual_input_results, os_input_preferred,
+    resolve_player_window,
 };
 use super::{
-    VirtualInputFailure, add_screen, client_viewport_size, input_target, note_system_ui,
-    read_screen, send_virtual_input, virtual_click_actions, virtual_wait_actions,
-    wait_for_player_bridge,
+    VirtualInputFailure, add_screen, client_viewport_size, note_system_ui, read_screen,
+    send_virtual_input, virtual_wait_actions, wait_for_player_bridge,
 };
 use crate::cli::ScreenReadArgs;
 use crate::studio::bridge::BridgeServer;
@@ -173,44 +173,31 @@ pub(super) fn is_world_path(path: &str) -> bool {
 
 /// The plugin's verified click on a path: when its turn in the batch comes,
 /// the client resolves the path, refuses a target a player could not see or
-/// reach, clicks it and checks that the click arrived. `step` is the action's
-/// place in the request, counted from one, which a refusal names.
-pub(super) fn click_command(path: &str, right: bool, hold_ms: u64, step: usize) -> Value {
+/// reach, clicks it and checks that the click arrived.
+pub(super) fn click_command(path: &str, right: bool, hold_ms: u64) -> Value {
     json!({
         "type": if right { "right-click" } else { "click" },
         "path": path,
         "button": if right { "right" } else { "left" },
         "holdMs": hold_ms.min(10_000),
-        "step": step,
     })
 }
 
 /// The verified click for a `click` on a path; one at coordinates stays pointer
 /// input at a point.
-fn verified_click_command(action: &InputAction, step: usize) -> Option<Value> {
+fn verified_click_command(action: &InputAction) -> Option<Value> {
     let path = action.path.as_deref()?;
     let right = matches!(action.button, Some(MouseButton::Right));
     let verified =
         matches!(action.action, InputActionKind::Click) && action.x.is_none() && action.y.is_none();
     verified.then(|| {
-        let mut command = click_command(path, right, action.ms.unwrap_or(30), step);
+        let mut command = click_command(path, right, action.ms.unwrap_or(30));
         if action.optional {
             command["optional"] = json!(true);
         }
         command
     })
 }
-
-/// Where the pointer was left for an action that names no target of its own.
-enum Pointer<'a> {
-    Unset,
-    At(i32, i32),
-    /// The element a verified click went to; its point is read only when a
-    /// later action asks for it.
-    Element(&'a InputAction),
-}
-
-type Locate<'a> = dyn FnMut(&InputAction, Option<(i32, i32)>) -> Result<(i32, i32)> + 'a;
 
 fn key_commands(action: &InputAction) -> Result<Vec<Value>> {
     let key = input_inject::resolve_key(
@@ -232,222 +219,156 @@ fn key_commands(action: &InputAction) -> Result<Vec<Value>> {
     })
 }
 
-fn pointer_commands(action: &InputAction, x: i32, y: i32) -> Vec<Value> {
+/// Where a pointer action goes, as the client reads it when the action's turn
+/// comes: a path, a point or, with neither, where the pointer is.
+fn pointer_target(path: Option<&str>, x: Option<i32>, y: Option<i32>) -> Result<Value> {
+    Ok(match (path, x, y) {
+        (Some(path), _, _) => json!({ "path": path }),
+        (None, Some(x), Some(y)) => json!({ "x": x, "y": y }),
+        (None, None, None) => json!({}),
+        _ => bail!("x and y must be supplied together"),
+    })
+}
+
+fn pointer_commands(action: &InputAction) -> Result<Vec<Value>> {
+    let target = pointer_target(action.path.as_deref(), action.x, action.y)?;
     let right = matches!(action.button, Some(MouseButton::Right));
-    let button = if right { "right" } else { "left" };
-    let moved = json!({ "type": "move", "x": x, "y": y });
-    let pressed =
-        |down: bool| json!({ "type": "button", "x": x, "y": y, "button": button, "down": down });
-    let scrolled = |delta: i32| json!({ "type": "scroll", "x": x, "y": y, "delta": delta });
-    match action.action {
+    let command = |kind: &str| {
+        let mut command = target.clone();
+        command["type"] = json!(kind);
+        command
+    };
+    let mut moved = command("move");
+    let pressed = |down: bool| {
+        let mut command = command("button");
+        command["button"] = json!(if right { "right" } else { "left" });
+        command["down"] = json!(down);
+        command
+    };
+    let scrolled = |delta: i32| {
+        let mut command = command("scroll");
+        command["delta"] = json!(delta);
+        command
+    };
+    let wait = |ms: u64| json!({ "type": "wait", "ms": ms.min(10_000) });
+    let presses = matches!(
+        action.action,
+        InputActionKind::MouseDown | InputActionKind::Click
+    );
+    if presses && !right {
+        moved["hotbar"] = json!(true);
+    }
+    Ok(match action.action {
+        InputActionKind::MouseDown if action.path.is_some() => vec![pressed(true)],
         InputActionKind::MouseDown => vec![moved, pressed(true)],
         InputActionKind::MouseUp => vec![moved, pressed(false)],
-        InputActionKind::Click => virtual_click_actions(x, y, right, action.ms.unwrap_or(30)),
+        InputActionKind::Click => vec![
+            moved,
+            wait(0),
+            pressed(true),
+            wait(action.ms.unwrap_or(30)),
+            pressed(false),
+            wait(0),
+        ],
         InputActionKind::ScrollUp => vec![moved, scrolled(1)],
         InputActionKind::ScrollDown => vec![moved, scrolled(-1)],
         _ => vec![moved],
-    }
-}
-
-/// The path of a move, press, release or scroll that names one. The
-/// client reads its point when the action's turn comes, so a target that an
-/// earlier action of the list opens is found.
-fn deferred_pointer_path(action: &InputAction) -> Option<&str> {
-    let path = action.path.as_deref()?;
-    let deferred = !matches!(action.action, InputActionKind::Click)
-        && action.x.is_none()
-        && action.y.is_none();
-    deferred.then_some(path)
-}
-
-fn path_pointer_commands(action: &InputAction, path: &str, step: usize) -> Vec<Value> {
-    let right = matches!(action.button, Some(MouseButton::Right));
-    let button = if right { "right" } else { "left" };
-    let moved = json!({ "type": "move", "path": path, "step": step });
-    let pressed = |down: bool| json!({ "type": "button", "path": path, "step": step, "button": button, "down": down });
-    let scrolled =
-        |delta: i32| json!({ "type": "scroll", "path": path, "step": step, "delta": delta });
-    match action.action {
-        InputActionKind::MouseDown => vec![pressed(true)],
-        InputActionKind::MouseUp => vec![moved, pressed(false)],
-        InputActionKind::ScrollUp => vec![moved, scrolled(1)],
-        InputActionKind::ScrollDown => vec![moved, scrolled(-1)],
-        _ => vec![moved],
-    }
-}
-
-/// The end of a drag as an action of its own, so both ends are located the
-/// same way.
-fn drag_end(action: &InputAction) -> InputAction {
-    InputAction {
-        action: InputActionKind::Move,
-        key: None,
-        text: None,
-        path: action.to_path.clone(),
-        x: action.to_x,
-        y: action.to_y,
-        to_path: None,
-        to_x: None,
-        to_y: None,
-        of_width: None,
-        to_of_width: None,
-        button: action.button,
-        ms: None,
-        stick: None,
-        trigger: None,
-        optional: false,
-        actionable: false,
-        axis_x: None,
-        axis_y: None,
-        value: None,
-    }
+    })
 }
 
 const DEFAULT_DRAG_MS: u64 = 300;
 const MAX_DRAG_MS: u64 = 10_000;
 
 /// The plugin's drag: press at the start, a move every frame for `ms`, and
-/// the release at the end. The client reads a path when the drag's turn comes.
-fn drag_command(action: &InputAction, step: usize, locate: &mut Locate) -> Result<Value> {
+/// the release at the end.
+fn drag_command(action: &InputAction) -> Result<Value> {
     let right = matches!(action.button, Some(MouseButton::Right));
     let ms = action.ms.unwrap_or(DEFAULT_DRAG_MS);
     if ms > MAX_DRAG_MS {
         bail!("drag takes up to 10 s; hold the button with down, wait and up for longer");
     }
-    let mut command = json!({
-        "type": "drag",
-        "step": step,
-        "ms": ms,
-        "button": if right { "right" } else { "left" },
-    });
-    let end = drag_end(action);
-    for (target, path_key, x_key, y_key) in
-        [(action, "path", "x", "y"), (&end, "toPath", "toX", "toY")]
-    {
-        match target.path.as_deref() {
-            Some(path) if target.x.is_none() && target.y.is_none() => {
-                command[path_key] = json!(path);
-            }
-            _ => {
-                let (x, y) = locate(target, None)?;
-                command[x_key] = json!(x);
-                command[y_key] = json!(y);
-            }
+    let mut command = pointer_target(action.path.as_deref(), action.x, action.y)?;
+    let end = pointer_target(action.to_path.as_deref(), action.to_x, action.to_y)?;
+    for (key, end_key) in [("path", "toPath"), ("x", "toX"), ("y", "toY")] {
+        if let Some(value) = end.get(key) {
+            command[end_key] = value.clone();
         }
     }
+    command["type"] = json!("drag");
+    command["ms"] = json!(ms);
+    command["button"] = json!(if right { "right" } else { "left" });
     Ok(command)
 }
 
-/// The point of a pointer action: its own target, else where the pointer
-/// was left.
-fn pointer_target(
-    action: &InputAction,
-    pointer: &Pointer,
-    locate: &mut Locate,
-) -> Result<(i32, i32)> {
-    let targeted = action.path.is_some() || action.x.is_some() || action.y.is_some();
-    let previous = match pointer {
-        Pointer::At(x, y) => Some((*x, *y)),
-        Pointer::Element(clicked) if !targeted => Some(locate(clicked, None)?),
-        _ => None,
-    };
-    locate(action, previous)
+/// The plugin commands of one action. A click on a path, and the click that
+/// focuses a key or text action's path, is the plugin's verified click.
+fn action_commands(action: &InputAction) -> Result<Vec<Value>> {
+    if let Some(click) = verified_click_command(action) {
+        return Ok(vec![click]);
+    }
+    Ok(match action.action {
+        InputActionKind::KeyDown
+        | InputActionKind::KeyUp
+        | InputActionKind::KeyPress
+        | InputActionKind::Text => {
+            let mut commands = Vec::new();
+            if let Some(path) = action.path.as_deref() {
+                commands.push(click_command(path, false, 30));
+            }
+            if matches!(action.action, InputActionKind::Text) {
+                commands.push(json!({
+                    "type": "text",
+                    "text": action.text.as_deref().context("text action requires text")?,
+                }));
+                commands.push(json!({ "type": "wait", "ms": 0 }));
+            } else {
+                commands.extend(key_commands(action)?);
+            }
+            commands
+        }
+        InputActionKind::Move
+        | InputActionKind::MouseDown
+        | InputActionKind::MouseUp
+        | InputActionKind::Click
+        | InputActionKind::ScrollUp
+        | InputActionKind::ScrollDown => pointer_commands(action)?,
+        InputActionKind::Drag => vec![drag_command(action)?],
+        InputActionKind::Wait => match action.ms.unwrap_or(0) {
+            0 => vec![json!({ "type": "wait", "ms": 0 })],
+            ms => virtual_wait_actions(ms),
+        },
+        InputActionKind::WaitFor => {
+            let path = action
+                .path
+                .as_deref()
+                .filter(|path| !path.is_empty())
+                .context("wait-for action requires a GUI path")?;
+            vec![json!({
+                "type": "wait-for",
+                "path": path,
+                "actionable": action.actionable,
+                "ms": action.ms.unwrap_or(5_000).min(60_000),
+            })]
+        }
+        InputActionKind::Dismiss | InputActionKind::Press => vec![core_gui_command(action)?],
+        InputActionKind::Stick | InputActionKind::Trigger => {
+            bail!("Gamepad axis actions must run on the virtual gamepad path");
+        }
+    })
 }
 
-/// The plugin commands for a request, in the order of its actions. A click on
-/// a path, and the click that focuses a key or text action's path, is the
-/// plugin's verified click wherever it stands in the list; `locate` reads the
-/// viewport point of a target the client is not given by path.
+/// The plugin commands for a request, in the order of its actions. Each
+/// carries its action's `step`, counted from one, which a failure names.
 fn virtual_input_commands(
     actions: &[InputAction],
     step_offset: usize,
     allow_strict: bool,
-    locate: &mut Locate,
 ) -> Result<Vec<Value>> {
-    let mut pointer = Pointer::Unset;
     let mut commands = Vec::new();
     for (index, action) in actions.iter().enumerate() {
-        let step = step_offset + index + 1;
-        if let Some(click) = verified_click_command(action, step) {
-            commands.push(click);
-            pointer = Pointer::Element(action);
-            continue;
-        }
-        match action.action {
-            InputActionKind::KeyDown
-            | InputActionKind::KeyUp
-            | InputActionKind::KeyPress
-            | InputActionKind::Text => {
-                if let Some(path) = action.path.as_deref() {
-                    commands.push(click_command(path, false, 30, step));
-                    pointer = Pointer::Element(action);
-                }
-                if matches!(action.action, InputActionKind::Text) {
-                    commands.push(json!({
-                        "type": "text",
-                        "text": action.text.as_deref().context("text action requires text")?,
-                    }));
-                    commands.push(json!({ "type": "wait", "ms": 0 }));
-                } else {
-                    commands.extend(key_commands(action)?);
-                }
-            }
-            InputActionKind::Move
-            | InputActionKind::MouseDown
-            | InputActionKind::MouseUp
-            | InputActionKind::Click
-            | InputActionKind::ScrollUp
-            | InputActionKind::ScrollDown => {
-                if let Some(path) = deferred_pointer_path(action) {
-                    commands.extend(path_pointer_commands(action, path, step));
-                    pointer = Pointer::Element(action);
-                } else {
-                    let (x, y) = pointer_target(action, &pointer, locate)?;
-                    let mut pointed = pointer_commands(action, x, y);
-                    if matches!(
-                        action.action,
-                        InputActionKind::MouseDown | InputActionKind::Click
-                    ) && !matches!(action.button, Some(MouseButton::Right))
-                        && action.path.is_none()
-                    {
-                        pointed[0]["hotbar"] = json!(true);
-                    }
-                    commands.extend(pointed);
-                    pointer = Pointer::At(x, y);
-                }
-            }
-            InputActionKind::Drag => {
-                let command = drag_command(action, step, locate)?;
-                pointer = match (command["toX"].as_i64(), command["toY"].as_i64()) {
-                    (Some(x), Some(y)) => Pointer::At(x as i32, y as i32),
-                    _ => Pointer::Unset,
-                };
-                commands.push(command);
-            }
-            InputActionKind::Wait => match action.ms.unwrap_or(0) {
-                0 => commands.push(json!({ "type": "wait", "ms": 0 })),
-                ms => commands.extend(virtual_wait_actions(ms)),
-            },
-            InputActionKind::WaitFor => {
-                let path = action
-                    .path
-                    .as_deref()
-                    .filter(|path| !path.is_empty())
-                    .context("wait-for action requires a GUI path")?;
-                commands.push(json!({
-                    "type": "wait-for",
-                    "path": path,
-                    "actionable": action.actionable,
-                    "ms": action.ms.unwrap_or(5_000).min(60_000),
-                    "step": step,
-                }));
-            }
-            InputActionKind::Dismiss | InputActionKind::Press => {
-                commands.push(core_gui_command(action)?);
-            }
-            InputActionKind::Stick | InputActionKind::Trigger => {
-                bail!("Gamepad axis actions must run on the virtual gamepad path");
-            }
+        for mut command in action_commands(action)? {
+            command["step"] = json!(step_offset + index + 1);
+            commands.push(command);
         }
     }
     // Clicks and waits alone keep the strict check of each button's events.
@@ -597,6 +518,7 @@ fn stopped_chain_error(error: anyhow::Error, actions: &[InputAction]) -> anyhow:
     error
 }
 
+#[cfg(windows)]
 fn action_position(
     action: &InputAction,
     bridge: &BridgeServer,
@@ -1809,14 +1731,15 @@ pub(crate) fn input_result(parameters: &Value, bridge: &BridgeServer) -> Result<
     Ok(result)
 }
 
-/// A click on a part without a ClickDetector that changed something was read
-/// by the game in another way, so nothing is missing there.
+/// A click on a part without a ClickDetector or on an element without a button
+/// that changed something was read by the game in another way, so nothing is
+/// missing there.
 fn drop_answered_notes(result: &mut Value) {
     let hits = result["hits"].as_array_mut().into_iter().flatten();
     for hit in hits.filter_map(Value::as_object_mut) {
         if hit
             .get("note")
-            .is_some_and(|note| note == "no ClickDetector")
+            .is_some_and(|note| note == "no ClickDetector" || note == "no button there")
         {
             hit.remove("note");
         }
@@ -1857,7 +1780,7 @@ fn needs_window(action: &InputAction) -> bool {
     !matches!(
         action.action,
         InputActionKind::Wait | InputActionKind::WaitFor
-    ) && verified_click_command(action, 0).is_none()
+    ) && verified_click_command(action).is_none()
 }
 
 #[cfg(windows)]
@@ -1940,7 +1863,8 @@ fn os_input_result_at(
             | InputActionKind::Click
             | InputActionKind::ScrollUp
             | InputActionKind::ScrollDown => {
-                if let Some(click) = verified_click_command(action, step_offset + index + 1) {
+                if let Some(mut click) = verified_click_command(action) {
+                    click["step"] = json!(step_offset + index + 1);
                     let (x, y) = action_position(action, bridge, player, position)?;
                     *sent = true;
                     send_virtual_input(bridge, player, vec![click])?;
@@ -1986,7 +1910,13 @@ fn os_input_result_at(
             InputActionKind::Drag => {
                 used_os = true;
                 let (from_x, from_y) = action_position(action, bridge, player, position)?;
-                let (to_x, to_y) = action_position(&drag_end(action), bridge, player, None)?;
+                let end = InputAction {
+                    path: action.to_path.clone(),
+                    x: action.to_x,
+                    y: action.to_y,
+                    ..action.clone()
+                };
+                let (to_x, to_y) = action_position(&end, bridge, player, None)?;
                 let (dx, dy) = *calibration
                     .get_or_insert_with(|| input_delta(bridge, player, &window, from_x, from_y));
                 let right = matches!(action.button, Some(MouseButton::Right));
@@ -2125,12 +2055,7 @@ fn virtual_input_result_at(
         );
     }
     let player = request.player.as_deref();
-    let mut commands = virtual_input_commands(
-        &request.actions,
-        step_offset,
-        allow_strict,
-        &mut |action, previous| action_position(action, bridge, player, previous),
-    )?;
+    let mut commands = virtual_input_commands(&request.actions, step_offset, allow_strict)?;
     if request.time_action
         && let Some(first) = commands.first_mut()
     {
@@ -2329,14 +2254,12 @@ mod tests {
             { "action": "mouse-up", "x": 640, "y": 668 },
         ]))
         .unwrap();
-        let marked: Vec<bool> = virtual_input_commands(&actions, 0, true, &mut |action, _| {
-            Ok((action.x.unwrap_or(640), action.y.unwrap_or(668)))
-        })
-        .unwrap()
-        .iter()
-        .filter(|command| command["type"] == "move")
-        .map(|command| command["hotbar"] == true)
-        .collect();
+        let marked: Vec<bool> = virtual_input_commands(&actions, 0, true)
+            .unwrap()
+            .iter()
+            .filter(|command| command["type"] == "move")
+            .map(|command| command["hotbar"] == true)
+            .collect();
         assert_eq!(marked, [true, true, false, false, false]);
     }
 
@@ -2352,12 +2275,10 @@ mod tests {
             { "action": "click", "path": "Shop.Buy" },
             { "action": "click", "path": "Shop.Buy", "button": "right" },
             { "action": "mouse-down", "path": "#0_42" },
+            { "action": "mouse-up" },
         ]))
         .unwrap();
-        let commands = virtual_input_commands(&actions, 0, true, &mut |_, _| {
-            bail!("a path was read before its turn")
-        })
-        .unwrap();
+        let commands = virtual_input_commands(&actions, 2, true).unwrap();
         let shape: Vec<_> = commands
             .iter()
             .map(|command| {
@@ -2382,7 +2303,13 @@ mod tests {
                 ("click", "Shop.Buy", "left"),
                 ("right-click", "Shop.Buy", "right"),
                 ("button", "#0_42", "left"),
+                ("move", "", ""),
+                ("button", "", "left"),
             ]
+        );
+        assert_eq!(
+            commands[12],
+            json!({ "type": "button", "button": "left", "down": false, "step": 12 })
         );
         assert_eq!(commands[0]["holdMs"], 80);
         assert_eq!(commands[5]["toPath"], "Workspace.Crate");
