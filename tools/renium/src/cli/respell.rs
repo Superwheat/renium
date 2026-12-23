@@ -1,0 +1,401 @@
+//! Command lines read as they were meant. A word a command does not know may
+//! name one of its options, a place in its line or another command by a
+//! common name; it is taken for that one. What is still refused is refused in
+//! one line that says what the command takes.
+use std::ffi::OsString;
+use std::path::Path;
+
+use anyhow::Result;
+use clap::error::{ContextKind, ErrorKind};
+use clap::{Arg, ArgMatches, Command};
+
+use crate::roblox::services::DEFAULT_SYNC_SERVICES;
+
+/// Names Renium's commands use for one thing, the first a command has being
+/// the one it means, and the words that stand for it elsewhere.
+const SAME: &[(&[&str], &[&str])] = &[
+    (
+        &["limit"],
+        &["tail", "last", "lines", "head", "max", "num", "count"],
+    ),
+    (
+        &["grep", "query", "query-or-service"],
+        &[
+            "search", "filter", "query", "text", "pattern", "match", "contains",
+        ],
+    ),
+    (&["output"], &["out", "save", "shot"]),
+    (
+        &["in", "path"],
+        &[
+            "in", "under", "inside", "within", "folder", "dir", "file", "path",
+        ],
+    ),
+    (
+        &["timeout", "until-timeout", "max-seconds"],
+        &["timeout", "seconds", "duration"],
+    ),
+    (&["depth"], &["max-depth", "levels"]),
+    (&["class-name"], &["type"]),
+    (&["target"], &["path"]),
+    (&["list"], &["ls"]),
+];
+
+/// A word that makes one command's line another command's.
+const ELSEWHERE: &[(&str, &str, &str)] = &[
+    ("play", "status", "status"),
+    ("lon", "status", "lst"),
+    ("lof", "status", "lst"),
+    ("rs", "stop", "re"),
+    ("re", "start", "rs"),
+];
+
+/// Parses a command line for `root` and gives it as it was meant, or refuses
+/// it in one line. A call for help or the version comes back as clap's own
+/// error.
+pub(crate) fn parse(
+    root: &mut Command,
+    mut arguments: Vec<OsString>,
+) -> Result<(ArgMatches, Vec<OsString>)> {
+    loop {
+        let error = match root.try_get_matches_from_mut(&arguments) {
+            Ok(matches) => {
+                let Some((typed, name)) = other_name(root, &matches) else {
+                    return Ok((matches, arguments));
+                };
+                let mut words = arguments.iter_mut();
+                if let Some(word) = words.find(|word| **word == *typed) {
+                    *word = name.into();
+                }
+                continue;
+            }
+            Err(error) if error.use_stderr() => error,
+            Err(help) => return Err(help.into()),
+        };
+        let line = Line::new(root, arguments);
+        match line.respelled(&error) {
+            Some(again) => arguments = again,
+            None => anyhow::bail!(line.refusal(&error)),
+        }
+    }
+}
+
+/// The command an unknown name stands for, where it stands for one alone and
+/// no plugin goes by it.
+fn other_name(root: &Command, matches: &ArgMatches) -> Option<(String, &'static str)> {
+    let typed = matches.subcommand_name()?;
+    if root.find_subcommand(typed).is_some() || crate::plugins::is_installed(typed) {
+        return None;
+    }
+    match super::common_command_hints(typed) {
+        [name] => Some((typed.to_owned(), *name)),
+        _ => None,
+    }
+}
+
+struct Line<'a> {
+    arguments: Vec<OsString>,
+    command: &'a Command,
+    /// The names of the command as typed, up to the last one.
+    names: String,
+    command_at: usize,
+}
+
+fn named(error: &clap::Error, kind: ContextKind) -> String {
+    error.get(kind).map(ToString::to_string).unwrap_or_default()
+}
+
+fn is_called(arg: &Arg, name: &str) -> bool {
+    match arg.get_long() {
+        Some(long) => long == name,
+        None => {
+            let id = arg.get_id().as_str().replace('_', "-");
+            arg.is_positional() && (id == name || id.strip_suffix('s') == Some(name))
+        }
+    }
+}
+
+fn takes_value(arg: &Arg) -> bool {
+    arg.is_positional() || arg.get_action().takes_values()
+}
+
+fn words_for(word: &str) -> impl Iterator<Item = &str> {
+    let same = SAME.iter().filter(move |(_, words)| words.contains(&word));
+    std::iter::once(word).chain(same.flat_map(|(names, _)| names.iter().copied()))
+}
+
+impl<'a> Line<'a> {
+    fn new(root: &'a Command, arguments: Vec<OsString>) -> Self {
+        let mut command = root;
+        let program = arguments.first().map(Path::new).and_then(Path::file_stem);
+        let mut names = match program.map(|name| name.to_string_lossy()) {
+            Some(name) if name != "renium" => name.into_owned(),
+            _ => "rbx".into(),
+        };
+        let mut command_at = 0;
+        let mut at = 1;
+        while let Some(word) = arguments.get(at).map(|word| word.to_string_lossy()) {
+            if let Some(child) = command.find_subcommand(&*word) {
+                command = child;
+                command_at = at;
+                names = format!("{names} {word}");
+            } else if let Some(option) = word.strip_prefix("--") {
+                let known = root.get_arguments().find(|arg| is_called(arg, option));
+                at += usize::from(known.is_some_and(takes_value));
+            } else if !word.starts_with('-') {
+                break;
+            }
+            at += 1;
+        }
+        Self {
+            arguments,
+            command,
+            names,
+            command_at,
+        }
+    }
+
+    fn respelled(&self, error: &clap::Error) -> Option<Vec<OsString>> {
+        let mut again = self.arguments.clone();
+        if error.kind() == ErrorKind::InvalidSubcommand {
+            let word = named(error, ContextKind::InvalidSubcommand);
+            let name = words_for(&word).find(|n| self.command.find_subcommand(n).is_some())?;
+            let at = again.iter().position(|argument| *argument == *word)?;
+            again[at] = name.into();
+            return Some(again);
+        }
+        if error.kind() != ErrorKind::UnknownArgument {
+            return None;
+        }
+        let elsewhere = ELSEWHERE.iter().find_map(|(command, word, other)| {
+            let mut words = again.iter().skip(self.command_at + 1);
+            let at = words.position(|argument| {
+                argument.to_str().map(|a| a.trim_start_matches('-')) == Some(*word)
+            })?;
+            (self.command.get_name() == *command).then_some((self.command_at + 1 + at, other))
+        });
+        if let Some((at, other)) = elsewhere {
+            again.remove(at);
+            again[self.command_at] = other.into();
+            return Some(again);
+        }
+        let unknown = named(error, ContextKind::InvalidArg);
+        let at = again.iter().position(|argument| {
+            let argument = argument.to_string_lossy();
+            let rest = argument.strip_prefix(&unknown);
+            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+        })?;
+        let Some(word) = unknown.strip_prefix("--") else {
+            return self.placed(again, at);
+        };
+        if word == "json" {
+            again[at] = "--output-mode=json".into();
+            return Some(again);
+        }
+        let arg = words_for(word).find_map(|name| {
+            let mut arguments = self.command.get_arguments();
+            arguments.find(|arg| is_called(arg, name) && takes_value(arg))
+        })?;
+        let typed = again[at].to_string_lossy().into_owned();
+        let value = typed.split_once('=').map(|(_, value)| value);
+        match (arg.get_long(), value) {
+            (Some(long), Some(value)) => again[at] = format!("--{long}={value}").into(),
+            (Some(long), None) => again[at] = format!("--{long}").into(),
+            (None, Some(value)) => again[at] = value.into(),
+            (None, None) => drop(again.remove(at)),
+        }
+        Some(again)
+    }
+
+    /// A word on its own that is one of the command's switches (`play stop`)
+    /// or a service it takes by option (`pl Workspace`).
+    fn placed(&self, mut again: Vec<OsString>, at: usize) -> Option<Vec<OsString>> {
+        let word = again[at].to_str()?.to_owned();
+        if DEFAULT_SYNC_SERVICES.contains(&word.as_str()) {
+            let mut arguments = self.command.get_arguments();
+            arguments.find(|arg| arg.get_long() == Some("services"))?;
+            again.insert(at, "--services".into());
+            return Some(again);
+        }
+        let mut switches = self.command.get_arguments();
+        switches.find(|arg| arg.get_long() == Some(word.as_str()) && !takes_value(arg))?;
+        again[at] = format!("--{word}").into();
+        Some(again)
+    }
+
+    fn refusal(&self, error: &clap::Error) -> String {
+        let names = &self.names;
+        let unknown = named(error, ContextKind::InvalidArg).replace(['<', '>'], "");
+        let other = named(error, ContextKind::PriorArg).replace(['<', '>'], "");
+        match error.kind() {
+            ErrorKind::UnknownArgument => {
+                format!(
+                    "`{names}` has no {}; it takes {}",
+                    short(&unknown),
+                    self.takes()
+                )
+            }
+            ErrorKind::InvalidSubcommand => {
+                let word = named(error, ContextKind::InvalidSubcommand);
+                format!("`{names}` has no {word}; it takes {}", self.takes())
+            }
+            ErrorKind::MissingSubcommand | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
+                format!("`{names}` also needs one of {}", self.takes())
+            }
+            ErrorKind::MissingRequiredArgument => format!(
+                "Add {unknown} to `{names}{}`",
+                self.arguments[self.command_at + 1..]
+                    .iter()
+                    .map(|argument| format!(" {}", short(&argument.to_string_lossy())))
+                    .collect::<String>()
+            ),
+            ErrorKind::ArgumentConflict if unknown == other || other.is_empty() => {
+                format!("{unknown} is given twice; give it once")
+            }
+            ErrorKind::ArgumentConflict => {
+                format!("{unknown} and {other} exclude each other; leave one out")
+            }
+            ErrorKind::InvalidValue if error.get(ContextKind::ValidValue).is_some() => {
+                let value = named(error, ContextKind::InvalidValue);
+                let valid = named(error, ContextKind::ValidValue);
+                match value.is_empty() {
+                    true => format!("{unknown} needs a value: {valid}"),
+                    false => format!("{unknown} takes {valid}, not {value}"),
+                }
+            }
+            _ => {
+                let text = error.to_string();
+                let first = text.lines().next().unwrap_or_default();
+                first.trim_start_matches("error: ").to_owned()
+            }
+        }
+    }
+
+    fn takes(&self) -> String {
+        let commands = self.command.get_subcommands();
+        let commands = commands.filter(|command| !command.is_hide_set());
+        let words = commands.map(|command| command.get_name().to_owned());
+        let words = words.collect::<Vec<_>>();
+        if !words.is_empty() {
+            return words.join(", ");
+        }
+        let arguments = self.command.get_arguments();
+        let arguments = arguments.filter(|arg| {
+            let shared = matches!(arg.get_id().as_str(), "help" | "wait_seconds" | "ports");
+            !arg.is_hide_set() && !shared
+        });
+        let arguments = arguments.map(|arg| arg.to_string().replace(['<', '>'], ""));
+        let arguments = arguments.collect::<Vec<_>>();
+        match arguments.is_empty() {
+            true => "no arguments".into(),
+            false => arguments.join(", "),
+        }
+    }
+}
+
+/// An argument as a refusal repeats it: quoted where the shell needs it, and
+/// only the start of a long one.
+fn short(argument: &str) -> String {
+    const SHOWN: usize = 60;
+    let line = argument.lines().next().unwrap_or_default();
+    let cut = line
+        .char_indices()
+        .nth(SHOWN)
+        .map_or(line.len(), |(at, _)| at);
+    let more = if cut < argument.len() { "…" } else { "" };
+    match line.contains(' ') || line.is_empty() {
+        true => format!("'{}{more}'", &line[..cut]),
+        false => format!("{}{more}", &line[..cut]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(line: &[&str]) -> Result<Vec<String>> {
+        let arguments = std::iter::once(&"rbx").chain(line).map(OsString::from);
+        let (_, meant) = parse(&mut crate::cli::command(), arguments.collect())?;
+        let meant = meant[1..].iter();
+        Ok(meant
+            .map(|word| word.to_string_lossy().into_owned())
+            .collect())
+    }
+
+    #[test]
+    fn a_word_with_one_meaning_is_taken_for_it() {
+        for (typed, meant) in [
+            (
+                &["co", "--search", "shopw"][..],
+                &["co", "--grep", "shopw"][..],
+            ),
+            (&["co", "--tail", "20"], &["co", "--limit", "20"]),
+            (
+                &["co", "--last=30", "-p", "1"],
+                &["co", "--limit=30", "-p", "1"],
+            ),
+            (&["sc", "--shot", "a.png"], &["sc", "--output", "a.png"]),
+            (
+                &["ui", "-p", "1", "--path", "Shop", "--depth", "2"],
+                &["ui", "-p", "1", "Shop", "--depth", "2"],
+            ),
+            (
+                &["sg", "Door", "--path", "src"],
+                &["sg", "Door", "--in", "src"],
+            ),
+            (
+                &["f", "Door", "--under", "Maps"],
+                &["f", "Door", "--path", "Maps"],
+            ),
+            (&["f", "--query=Door"], &["f", "Door"]),
+            (&["sr", "--target", "Shop"], &["sr", "Shop"]),
+            (
+                &["rf", "--file", "a.mp4", "--frames", "1"],
+                &["rf", "a.mp4", "--frames", "1"],
+            ),
+            (&["play", "start"], &["play", "--start"]),
+            (&["play", "stop"], &["play", "--stop"]),
+            (&["play", "--status"], &["status"]),
+            (
+                &["--place", "play", "play", "status"],
+                &["--place", "play", "status"],
+            ),
+            (&["rs", "stop"], &["re"]),
+            (&["dm", "ls"], &["dm", "list"]),
+            (&["grep", "Door", "-n"], &["sg", "Door", "-n"]),
+            (&["pl", "Workspace"], &["pl", "--services", "Workspace"]),
+            (&["lst", "--json"], &["lst", "--output-mode=json"]),
+        ] {
+            match read(typed) {
+                Ok(read) => assert_eq!(read, meant, "{typed:?}"),
+                Err(error) => panic!("{typed:?}: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_refusal_is_one_line_with_what_the_command_takes() {
+        for (typed, told) in [
+            (
+                &["co", "--detail"][..],
+                "`rbx co` has no --detail; it takes --limit LIMIT, ",
+            ),
+            (&["pl", "Lobby"], "`rbx pl` has no Lobby; it takes "),
+            (&["sc", "--path", "Main.Shop"], "`rbx sc` has no --path; "),
+            (
+                &["dm", "begin"],
+                "`rbx dm` has no begin; it takes list, status, ",
+            ),
+            (&["sr", "--outline"], "Add TARGET... to `rbx sr --outline`"),
+            (&["sg", "a", "-o", "-c"], "exclude each other"),
+            (&["co", "--level", "loud"], "--level LEVEL takes "),
+        ] {
+            let error = read(typed).unwrap_err().to_string();
+            assert!(error.contains(told), "{typed:?}: {error}");
+            assert!(
+                !error.contains('\n') && error.len() < 700,
+                "{typed:?}: {error}"
+            );
+        }
+    }
+}

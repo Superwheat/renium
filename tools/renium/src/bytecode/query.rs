@@ -267,8 +267,7 @@ pub(crate) fn parse_property_predicates(raw: &[String]) -> Result<Vec<PropertyPr
     raw.iter()
         .map(|item| {
             if let Some((name, value)) = item.split_once('=') {
-                let value: Value = serde_json::from_str(value)
-                    .with_context(|| format!("Invalid predicate JSON value in {item}"))?;
+                let value = serde_json::from_str(value).unwrap_or_else(|_| value.into());
                 Ok(PropertyPredicate::equals(name.trim(), value))
             } else {
                 Ok(PropertyPredicate::exists(item.trim()))

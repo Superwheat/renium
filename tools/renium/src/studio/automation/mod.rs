@@ -40,6 +40,7 @@ mod input;
 mod microprofiler;
 pub(crate) mod monitor;
 pub(crate) mod network;
+mod pieces;
 pub(crate) mod property_access;
 mod recording;
 #[cfg(windows)]
@@ -378,6 +379,11 @@ fn shown_luau_text(
     };
     lines.extend(trailer.iter().cloned());
     lines.join("\n")
+}
+
+/// What a run that failed had read, as its error shows it.
+pub(crate) fn read_so_far(kept: &Value) -> String {
+    shown_luau_text(&result_text::value_text(kept, true), &[], |_| None)
 }
 
 fn luau_cache() -> Option<PathBuf> {
@@ -931,13 +937,12 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
     } else {
         bail!("Missing Luau code. Use -e <code> or -f <file>.");
     };
-    let code = if args.arg.is_empty() {
-        written.clone()
-    } else {
+    let mut code = pieces::sent_in_pieces(&written);
+    if !args.arg.is_empty() {
         // Checked as written, so a syntax error names the caller's own lines.
         validate_luau_syntax(&written)?;
-        luau_with_arguments(&written, &args.arg)?
-    };
+        code = luau_with_arguments(&code, &args.arg)?;
+    }
     let timeout = args
         .timeout
         .unwrap_or(DEFAULT_LUAU_TIMEOUT_SECONDS)
@@ -962,7 +967,7 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
     if let Some(file) = args.file.as_deref() {
         locate_luau_error(&mut result, file, &written);
     }
-    ensure_luau_ok_in_context(&result, player, Some(&code))?;
+    ensure_luau_ok_in_context(&result, player, Some(&written))?;
     if args.runner.detach.is_some() && result.get("detached").is_none() {
         bail!("The Studio plugin predates detached runners; run rbx setup and restart Studio");
     }
@@ -5770,9 +5775,9 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     if cfg!(windows)
         && gui_target == BridgeTarget::Client
         && args.crop.is_none()
-        && let Some(size) = gui_capture::click_size(bridge, player, info.as_ref(), width, height)
+        && gui_capture::shows_the_screen(bridge, player, info.as_ref(), (width, height))
     {
-        result["clickSize"] = size;
+        result["clickAs"] = json!(format!("X,Y@{width}"));
     }
     if let Some(info) = info {
         result["gui"] = info;
@@ -7339,7 +7344,7 @@ mod compact_result_tests {
                     "shot": {
                         "ok": true, "action": "shot", "path": "a.png", "width": 1654, "height": 760,
                         "window": "Studio", "target": "studio", "deviceSimulation": true,
-                        "clickSize": [874, 402],
+                        "clickAs": "X,Y@1654",
                     },
                 }),
                 false
@@ -7348,7 +7353,7 @@ mod compact_result_tests {
                 "clients": 1, "ok": true,
                 "shot": {
                     "ok": true, "path": "a.png", "width": 1654, "height": 760, "target": "studio",
-                    "clickSize": [874, 402],
+                    "clickAs": "X,Y@1654",
                 },
             })
         );
@@ -7392,14 +7397,14 @@ mod compact_result_tests {
         let mut shot = json!({
             "ok": true, "action": "shot", "path": "a.png", "width": 2199, "height": 886,
             "window": "Studio", "target": "play-client", "deviceSimulation": false,
-            "clickSize": [1759, 709],
+            "clickAs": "X,Y@2199",
         });
         compact_input_result(op::SHOT, &mut shot, None);
         assert_eq!(
             shot,
             json!({
                 "ok": true, "path": "a.png", "width": 2199, "height": 886,
-                "target": "play-client", "clickSize": [1759, 709],
+                "target": "play-client", "clickAs": "X,Y@2199",
             })
         );
 

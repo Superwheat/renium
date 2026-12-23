@@ -30,8 +30,9 @@ Render quality decides what a capture shows. `rbx gfx` reports Studio's edit and
 These are Studio-wide settings that persist after Studio closes (on Windows, not when set for one `--player`), so run `rbx gfx restore` (with the same `--player`) once the capture is done; never leave an override behind. Leave quality alone when measuring performance unless the task asks for a specific level.
 
 `sc --camera-position -10,5,0 --look-at -20,0,0` accepts negative coordinates. `moved: false` means the view was not held (`--output-mode json` adds the requested and actual camera).
-Inspect the image itself — through `rbx mcp`, screenshot steps (`sc`, `inp --shot`, `play --shot`, `test --shot`, `wait --shot`) return the captured image inline as an MCP image block after the text, so no separate file read is needed; a capture too large to inline is named with its path, open that file.
-For a sequence, use `images:"last"` to see only the final capture or `images:"none"` to get only the paths. `--studio` captures the Studio window, including its play view during ordinary Play. `clickSize` appears when picture pixels are not click units, as on a scaled display (see the input guide).
+Inspect the image itself — through `rbx mcp`, screenshot steps (`sc`, `inp --shot`, `play --shot`, `test --shot`, `wait --shot`) return the captured image inline as an MCP image block after the text, so no separate file read is needed.
+A capture larger than about 1,000 tokens (1391x560, 1148x646) is shown at that size, in which text of size 9 is still read; the file keeps every pixel. `--crop PATH` shows one element at full size, `images:"full"` the whole picture.
+For a sequence, use `images:"last"` to see only the final capture or `images:"none"` to get only the paths. `--studio` captures the Studio window, including its play view during ordinary Play. `clickAs` shows how to write a point read off the picture (see the input guide).
 
 Captures target one window, not the desktop.
 A viewport resized mid-recording is fitted into the original canvas; `resizedFrames` reports it.

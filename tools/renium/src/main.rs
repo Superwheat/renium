@@ -660,14 +660,18 @@ fn optional_value_in_the_way(arguments: &[std::ffi::OsString]) -> Option<usize> 
     })
 }
 
-fn read_arguments(mut arguments: Vec<std::ffi::OsString>) -> Result<(Cli, clap::ArgMatches)> {
+fn read_arguments(arguments: Vec<std::ffi::OsString>) -> Result<(Cli, clap::ArgMatches)> {
+    let (matches, _) = cli::respell::parse(&mut cli::command(), in_order(arguments))?;
+    Ok((Cli::from_arg_matches(&matches)?, matches))
+}
+
+fn in_order(mut arguments: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
     while let Some(i) = optional_value_in_the_way(&arguments) {
         let flag = arguments.remove(i);
         arguments.push(flag);
     }
     name_the_numbered_client(&mut arguments);
-    let matches = cli::command().try_get_matches_from(arguments)?;
-    Ok((Cli::from_arg_matches(&matches)?, matches))
+    arguments
 }
 
 fn parse_cli_args(
@@ -739,8 +743,7 @@ fn handle_worker_clap_error(error: clap::Error) -> Result<Option<(Cli, clap::Arg
         print!("{error}");
         return Ok(None);
     }
-    eprint!("{error}");
-    Err(app::output::ReportedFailure.into())
+    Err(error.into())
 }
 
 fn run_startup_hooks(cli: &Cli, keeps_agent_files: bool, mut session: Option<&mut WorkerSession>) {

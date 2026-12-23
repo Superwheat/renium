@@ -66,9 +66,12 @@ struct InputAction {
     path: Option<String>,
     x: Option<i32>,
     y: Option<i32>,
+    /// The width of the picture x and y were read off.
+    of_width: Option<u32>,
     to_path: Option<String>,
     to_x: Option<i32>,
     to_y: Option<i32>,
+    to_of_width: Option<u32>,
     #[serde(alias = "mouse_button")]
     button: Option<MouseButton>,
     #[serde(alias = "wait_time_ms", alias = "hold_ms")]
@@ -78,6 +81,21 @@ struct InputAction {
     axis_x: Option<f32>,
     axis_y: Option<f32>,
     value: Option<f32>,
+}
+
+impl InputAction {
+    fn put_on_screen(&mut self, screen_width: i32) {
+        for (width, point) in [
+            (self.of_width.take(), [&mut self.x, &mut self.y]),
+            (self.to_of_width.take(), [&mut self.to_x, &mut self.to_y]),
+        ] {
+            let Some(width) = width else { continue };
+            let scale = f64::from(screen_width) / f64::from(width);
+            for side in point.into_iter().flatten() {
+                *side = (f64::from(*side) * scale).round() as i32;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -267,6 +285,8 @@ fn drag_end(action: &InputAction) -> InputAction {
         to_path: None,
         to_x: None,
         to_y: None,
+        of_width: None,
+        to_of_width: None,
         button: action.button,
         ms: None,
         stick: None,
@@ -1715,7 +1735,7 @@ fn gamepad_input_result(request: &InputRequest, _bridge: &BridgeServer) -> Resul
 }
 
 pub(crate) fn input_result(parameters: &Value, bridge: &BridgeServer) -> Result<Value> {
-    let request: InputRequest = serde_json::from_value(parameters.clone())?;
+    let mut request: InputRequest = serde_json::from_value(parameters.clone())?;
     if request.actions.is_empty() || request.actions.len() > 256 {
         bail!("input requires 1 through 256 actions");
     }
@@ -1727,6 +1747,14 @@ pub(crate) fn input_result(parameters: &Value, bridge: &BridgeServer) -> Result<
     }
     if let Some(player) = request.player.as_deref() {
         wait_for_player_bridge(bridge, player, 8.0)?;
+    }
+    let off_a_picture = |action: &InputAction| action.of_width.or(action.to_of_width).is_some();
+    if request.actions.iter().any(off_a_picture) {
+        let (width, _) = client_viewport_size(bridge, request.player.as_deref())
+            .context("The client did not say how wide its screen is, so X,Y@WIDTH has no place on it. Click the GUI path instead")?;
+        for action in &mut request.actions {
+            action.put_on_screen(width);
+        }
     }
     if request.actions.iter().any(is_gamepad_action) {
         return gamepad_input_result(&request, bridge)
@@ -2211,6 +2239,21 @@ mod tests {
     }
 
     #[test]
+    fn a_point_read_off_a_picture_lands_on_the_screen_it_shows() {
+        let mut actions: Vec<InputAction> = serde_json::from_value(json!([
+            { "action": "click", "x": 640, "y": 280, "ofWidth": 1391 },
+            { "action": "drag", "x": 10, "y": 20, "toX": 100, "toY": 50, "toOfWidth": 1391 },
+        ]))
+        .unwrap();
+        for action in &mut actions {
+            action.put_on_screen(1759);
+        }
+        assert_eq!((actions[0].x, actions[0].y), (Some(809), Some(354)));
+        assert_eq!((actions[1].x, actions[1].y), (Some(10), Some(20)));
+        assert_eq!((actions[1].to_x, actions[1].to_y), (Some(126), Some(63)));
+    }
+
+    #[test]
     fn only_a_left_press_at_a_point_takes_a_hotbar_slot() {
         let actions: Vec<InputAction> = serde_json::from_value(json!([
             { "action": "click", "x": 640, "y": 668 },
@@ -2291,6 +2334,8 @@ mod tests {
             to_path: None,
             to_x: None,
             to_y: None,
+            of_width: None,
+            to_of_width: None,
             button: None,
             ms: None,
             stick: Some("L".to_string()),
@@ -2312,6 +2357,8 @@ mod tests {
             to_path: None,
             to_x: None,
             to_y: None,
+            of_width: None,
+            to_of_width: None,
             button: None,
             ms: None,
             stick: None,

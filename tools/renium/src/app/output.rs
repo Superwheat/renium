@@ -513,7 +513,7 @@ const RUNNER_TIMEOUT_HINT: &str =
 
 const PROFILER_HINT: &str = "profiling inside runners is blocked; use `rbx perf start --player N` or `rbx perf micro-start`";
 
-const LUAU_ERROR_HINTS: [(&str, &str); 9] = [
+const LUAU_ERROR_HINTS: [(&str, &str); 10] = [
     (
         "cannot read 'Source'",
         "a runner cannot read Script.Source; `rbx sr PATH` reads a script and `rbx sg TEXT` searches them",
@@ -528,14 +528,18 @@ const LUAU_ERROR_HINTS: [(&str, &str); 9] = [
         "lacking capability LocalUser",
         "`rbx access write HttpService HttpEnabled true` sets a property that Studio protects from scripts, and `rbx access read` reads one",
     ),
+    (
+        "lacking capability RobloxScript",
+        "only Roblox's own scripts read this member; `rbx bg SERVICE PATH PROPERTY` reads the value the project has saved",
+    ),
+    (
+        "GetBoundingBox is not a valid member of Folder",
+        "a Folder has no bounds; those of what it holds are `local m = Instance.new(\"Model\") for _, d in FOLDER:GetChildren() do d:Clone().Parent = m end return m:GetBoundingBox()`",
+    ),
     ("Luau runner timed out after", RUNNER_TIMEOUT_HINT),
     (
         "Luau execution timed out after",
         "raise the limit with `rbx l -t SECONDS`",
-    ),
-    (
-        "is not a valid member of",
-        "`rbx tr SERVICE.PATH` lists an instance's children and `rbx l \"return X.ClassName\"` its class",
     ),
     (
         "missing argument #",
@@ -563,6 +567,24 @@ fn only_profiler_calls_are_sent_to_perf() {
     assert!(hint("ClientRequestDataAsync").contains("rbx perf"));
     assert!(!hint("GetDebugId").contains("perf"));
     assert!(hint("GetDebugId").contains("rbx l --edit"));
+}
+
+#[test]
+fn a_failed_run_shows_what_it_had_read() {
+    let failed = |kept: Value| {
+        ensure_luau_api_ok(&serde_json::json!({
+            "ok": false, "context": "client", "kept": kept,
+            "output": [{"type": "print", "message": "began"}],
+            "error": "Runner_7:2: The current thread cannot read 'AvatarJointUpgrade' (lacking capability RobloxScript)",
+        }))
+        .unwrap_err()
+        .to_string()
+    };
+    let shown = failed(serde_json::json!({"spawn": 5, "joints": "error: no"}));
+    let read = "[print] began\nRead before it stopped:\n{\"joints\":\"error: no\",\"spawn\":5}\nHint: only Roblox's own scripts";
+    assert!(shown.contains(read), "{shown}");
+    assert!(!failed(serde_json::json!([])).contains("Read before"));
+    assert!(!failed(Value::Null).contains("Read before"));
 }
 
 #[test]
@@ -693,6 +715,14 @@ impl fmt::Display for LuauRunFailure {
 
 impl std::error::Error for LuauRunFailure {}
 
+fn is_empty(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items.is_empty(),
+        Value::Object(fields) => fields.is_empty(),
+        value => value.is_null(),
+    }
+}
+
 pub(crate) fn ensure_luau_api_ok(result: &Value) -> Result<()> {
     if result.get("ok").and_then(Value::as_bool) == Some(false) {
         let message = result
@@ -735,6 +765,10 @@ Command output:
             );
             text.push_str(&captured);
         }
+        if let Some(read) = result.get("kept").filter(|read| !is_empty(read)) {
+            let read = crate::studio::automation::read_so_far(read);
+            text.push_str(&format!("\nRead before it stopped:\n{read}"));
+        }
         if !console.is_empty() {
             text.push_str(
                 "
@@ -743,7 +777,10 @@ Studio logged during the run:
             );
             text.push_str(&console);
         }
-        if let Some((_, tail)) = message.split_once("is not a valid member of ")
+        if let Some(hint) = luau_error_hint(&text) {
+            text.push_str("\nHint: ");
+            text.push_str(hint);
+        } else if let Some((_, tail)) = message.split_once("is not a valid member of ")
             && let Some(class) = tail.split_whitespace().next()
         {
             let command = match result["context"].as_str() {
@@ -752,12 +789,6 @@ Studio logged during the run:
                 _ => "rbx l --edit",
             };
             text.push_str(&format!("\nHint: Inspect the {class} in this runtime with `{command} 'return instance.ClassName, instance:GetChildren()'`. For optional children use FindFirstChild."));
-        } else if let Some(hint) = luau_error_hint(&text) {
-            text.push_str(
-                "
-Hint: ",
-            );
-            text.push_str(hint);
         }
         return Err(LuauRunFailure {
             message: text,

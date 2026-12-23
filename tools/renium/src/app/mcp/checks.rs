@@ -277,22 +277,6 @@ impl Check {
             .join(" ")
     }
 
-    /// The step that runs the check, as an MCP call takes it.
-    pub(super) fn again(&self) -> Value {
-        let values = self
-            .values
-            .iter()
-            .map(|(name, value)| format!("{name}={value}"));
-        ["do".to_owned(), self.name.clone()]
-            .into_iter()
-            .chain(values)
-            .collect()
-    }
-
-    fn path(&self, root: &Path) -> PathBuf {
-        root.join(FOLDER).join(format!("{}.txt", self.name))
-    }
-
     pub(super) fn text(&self) -> String {
         let mut out = format!("# Run it with: rbx do {}\n", self.call());
         let values = self.values.iter().map(value_word).collect::<Vec<_>>();
@@ -321,11 +305,10 @@ impl Check {
         out
     }
 
-    pub(super) fn save(&self, root: &Path) -> Result<PathBuf> {
-        let path = self.path(root);
+    pub(super) fn save(&self, root: &Path) -> Result<()> {
+        let path = root.join(FOLDER).join(format!("{}.txt", self.name));
         crate::system::files::write_utf8_file(&path, &self.text())?;
-        crate::project::workflows::refresh_project_map(root)?;
-        Ok(path)
+        crate::project::workflows::refresh_project_map(root)
     }
 }
 

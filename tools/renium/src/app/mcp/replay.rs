@@ -13,7 +13,7 @@ use serde_json::Value;
 use super::batch::{Queued, named};
 use super::checks::{self, Check, Line, compare, facts, varying};
 use super::{
-    OwnedSteps, Server, Step, collect_image_paths_from_json, extract_step_images,
+    Images, OwnedSteps, Server, Step, collect_image_paths_from_json, extract_step_images,
     is_play_start_step, is_play_stop_step, option_value, project_step_output, replies, step_output,
     step_projection, step_subcommand, with_step_place, without_launch_nonce, worker,
 };
@@ -37,8 +37,8 @@ pub(super) type Open = HashMap<String, Vec<String>>;
 pub(super) struct Memory {
     past: Mutex<BTreeMap<usize, Past>>,
     open: Mutex<Open>,
-    /// Checks as their last run left them, for `--accept`.
-    seen: Mutex<HashMap<PathBuf, Check>>,
+    /// What each check answered in a run that differed, for `--accept`.
+    seen: Mutex<HashMap<PathBuf, Vec<Line>>>,
 }
 
 #[derive(Clone)]
@@ -63,11 +63,30 @@ pub(super) struct Replayed {
     pub(super) lines: Vec<Line>,
 }
 
+/// What a step has at hand while its call runs.
+pub(super) struct Running<'a> {
+    pub(super) worker: &'a mut Option<worker::Worker>,
+    pub(super) cancelled: &'a AtomicBool,
+    pub(super) owned: &'a mut OwnedSteps,
+    /// Which pictures the call asked for, where it said so.
+    pub(super) images: Option<Images>,
+}
+
+/// What a start did not say on its line.
+#[derive(Default)]
+pub(super) struct Started {
+    pub(super) taken: Vec<String>,
+    /// It went on with a session or with saves of an earlier start.
+    pub(super) joined: bool,
+}
+
 struct Asked {
     check: Check,
+    /// The steps as this run has them, with the answers it is compared with.
+    steps: Vec<Line>,
+    /// Where the answers are kept, unless they are not the check's own.
     root: Option<PathBuf>,
     cwd: PathBuf,
-    compared: bool,
 }
 
 struct Answer {
@@ -80,6 +99,7 @@ struct Answer {
 struct Round {
     answers: Vec<Answer>,
     joined: bool,
+    restarted: bool,
     failed: Option<usize>,
 }
 
@@ -254,7 +274,7 @@ impl Memory {
         self.open.lock_recover().clone()
     }
 
-    pub(super) fn note_session(&self, args: &[String], step: &Step) -> Vec<String> {
+    pub(super) fn note_session(&self, args: &[String], step: &Step) -> Started {
         note_session(&mut self.open.lock_recover(), args, &step.text)
     }
 
@@ -329,17 +349,17 @@ impl Memory {
     }
 }
 
-/// Returns what the session of a start has and its line does not say: a
-/// restart goes on with the saves, players and device of the one before it.
-fn note_session(open: &mut Open, args: &[String], text: &str) -> Vec<String> {
-    let mut taken = Vec::new();
+/// A restart goes on with the saves, players and device of the start before
+/// it: what the session of a start has and its line does not say.
+fn note_session(open: &mut Open, args: &[String], text: &str) -> Started {
+    let mut started = Started::default();
     if is_play_stop_step(args) {
         open.remove(&place_of(args));
     } else if is_play_start_step(args) {
         let answer = step_output(text).unwrap_or_default();
         let mut take = |names: &[&str], value: Option<String>| {
             if let Some(value) = value.filter(|_| option_value(args, names).is_empty()) {
-                taken.extend([names[0].to_owned(), value]);
+                started.taken.extend([names[0].to_owned(), value]);
             }
         };
         let separate = answer["saves"]["separate"] == true;
@@ -348,16 +368,18 @@ fn note_session(open: &mut Open, args: &[String], text: &str) -> Vec<String> {
         take(&PLAYERS, players.map(|players| players.to_string()));
         let device = answer["device"]["device"]["name"].as_str();
         take(&["--device"], device.map(str::to_owned));
-        let started = || [args, &taken].concat();
+        let running = answer["alreadyRunning"] == true;
+        started.joined = running || separate && option_value(args, &["--saves"]) != "fresh";
+        let line = || [args, &started.taken].concat();
         if answer["stopped"] == true {
             open.remove(&place_of(args));
-        } else if answer["alreadyRunning"] == true {
-            open.entry(place_of(args)).or_insert_with(started);
+        } else if running {
+            open.entry(place_of(args)).or_insert_with(line);
         } else if answer["launchNonce"].is_string() {
-            open.insert(place_of(args), started());
+            open.insert(place_of(args), line());
         }
     }
-    taken
+    started
 }
 
 /// The steps a check can run again, and the numbers of the others.
@@ -531,6 +553,7 @@ fn play_round(
                 let joined =
                     running && !fresh && session["outdated"] != true && joinable(steps, &place);
                 round.joined |= joined;
+                round.restarted |= running && !joined;
                 let session = Found {
                     running,
                     joined,
@@ -569,12 +592,9 @@ fn play_round(
         let answered = answer(exec, &mut mine, args, step.stdin.as_deref());
         let failed = answered.facts.is_none();
         let sees = matches!(
-            step_subcommand(&answered.args),
-            Some((
-                _,
-                "inp" | "input" | "wait" | "press" | "type" | "go" | "goto" | "play"
-            ))
-        );
+            step_kind(&answered.args),
+            StepKind::Session | StepKind::PlayEnd
+        ) || matches!(queue::read(&answered.args), Ok(Commands::WaitUntil(_)));
         let player = option_value(&answered.args, &["-p", "--player"]);
         round.answers.push(answered);
         if failed {
@@ -701,6 +721,66 @@ fn varying_note(varied: &[String], steps: &[Line]) -> String {
     )
 }
 
+/// What a check is made of: its steps as it runs them, and the numbers of
+/// those left out of it.
+struct Prepared {
+    check: Check,
+    root: PathBuf,
+    place: String,
+    left: Vec<usize>,
+}
+
+fn prepared(mut check: Check, ran: &[Ran], open: &Open, cwd: &Path) -> Result<Prepared> {
+    let root =
+        checks::root(cwd).with_context(|| format!("{} is in no Renium project", cwd.display()))?;
+    let (ran, left) = repeatables(ran, open.clone(), cwd);
+    anyhow::ensure!(
+        !ran.is_empty(),
+        "edits, pushes and source reads are left out of a check, and nothing else ran"
+    );
+    let count = ran.len();
+    check.steps = with_start(ran.into_iter().map(|ran| ran.line).collect(), open, cwd);
+    if check.steps.len() > count || check.steps.iter().any(|step| step.answer.is_none()) {
+        for step in &mut check.steps {
+            step.answer = None;
+        }
+    }
+    let place = portable(&mut check, &root, cwd)?;
+    Ok(Prepared {
+        check,
+        root,
+        place,
+        left,
+    })
+}
+
+fn has_answers(steps: &[Line]) -> bool {
+    steps.iter().any(|step| step.answer.is_some())
+}
+
+/// Keeps the steps of a call that worked, with what they answered where they
+/// had a session of their own.
+pub(super) fn keep(check: Check, mut ran: Vec<Ran>, open: &Open, cwd: &Path) -> Result<String> {
+    ran.sort_by_key(|ran| ran.number);
+    let Prepared {
+        check, root, left, ..
+    } = prepared(check, &ran, open, cwd)?;
+    check.save(&root)?;
+    let mut text = format!(
+        "{}: kept ({}). Next time: [\"ps\"],[\"do\",\"{}\"]",
+        check.name,
+        counted(check.steps.len(), "step"),
+        check.name
+    );
+    if !has_answers(&check.steps) {
+        text += ", which keeps its answers: these steps went on in an open session";
+    }
+    if !left.is_empty() {
+        text += &format!("\nLeft out: {}", named(left.into_iter()));
+    }
+    Ok(text)
+}
+
 impl Server {
     fn asked(&self, given: &DoArgs, place: &str, cwd: &Path) -> Result<Vec<Asked>, String> {
         let root = checks::root(cwd);
@@ -717,23 +797,22 @@ impl Server {
                     return Err(format!("Steps {number} take no values"));
                 }
                 asked.push(Asked {
+                    steps: with_start(past.steps, &self.memory.open(), &past.cwd),
                     check: Check {
                         name,
-                        steps: with_start(past.steps, &self.memory.open(), &past.cwd),
                         ..Check::default()
                     },
                     root: None,
                     cwd: past.cwd,
-                    compared: false,
                 });
                 continue;
             }
-            let mut check = checks::find(root.as_deref(), &name)?;
-            let own = check.values.clone();
+            let check = checks::find(root.as_deref(), &name)?;
+            let mut own = check.values.clone();
             for (value, given) in values {
-                let slot = check.values.iter_mut().find(|(name, _)| *name == value);
+                let slot = own.iter_mut().find(|(name, _)| *name == value);
                 let Some((_, slot)) = slot else {
-                    let known = own.iter().map(|(name, _)| name.as_str());
+                    let known = check.values.iter().map(|(name, _)| name.as_str());
                     let known = known.collect::<Vec<_>>().join(", ");
                     let takes = if known.is_empty() {
                         "no values"
@@ -753,24 +832,12 @@ impl Server {
                 } else {
                     alias
                 }
-                .to_owned()
             } else {
-                place.to_owned()
-            };
-            let compared = own == check.values;
-            for step in &mut check.steps {
-                *step = step.filled(&check.values);
-                step.args = with_step_place(&step.args, Some(&place));
-                if !compared {
-                    step.answer = None;
-                }
+                place
             }
-            asked.push(Asked {
-                cwd: root.as_deref().unwrap_or(cwd).join(&check.folder),
-                root: root.clone(),
-                check,
-                compared,
-            });
+            .to_owned();
+            let root = root.clone().unwrap_or_default();
+            asked.push(Asked::of(check, &own, &place, root));
         }
         Ok(asked)
     }
@@ -783,40 +850,14 @@ impl Server {
     }
 
     /// Runs a `do` step, or nothing for any other.
-    pub(super) fn replay(
-        &self,
-        worker: &mut Option<worker::Worker>,
-        step: &Queued,
-        shows_images: bool,
-        cancelled: &AtomicBool,
-        owned: &mut OwnedSteps,
-    ) -> Option<Replayed> {
+    pub(super) fn replay(&self, step: &Queued, running: &mut Running) -> Option<Replayed> {
         let given = names_checks(&step.args)?;
         let place = place_of(&step.args);
-        if let Some(text) = &given.keep {
-            let kept = checks::read_keep(text).and_then(|check| {
-                let steps = checks::read_steps(step.stdin.as_deref().unwrap_or_default())?.steps;
-                let ran = steps.into_iter().map(|line| Ran {
-                    number: 0,
-                    line: Line {
-                        args: with_step_place(&line.args, Some(&place)),
-                        ..line
-                    },
-                });
-                let ran = ran.collect::<Vec<_>>();
-                Ok(self.keep(
-                    worker,
-                    check,
-                    ran,
-                    &Open::new(),
-                    &step.cwd,
-                    cancelled,
-                    owned,
-                ))
-            });
-            return Some(kept.unwrap_or_else(refused));
-        }
-        let asked = match self.asked(&given, &place, &step.cwd) {
+        let asked = match &given.keep {
+            Some(text) => typed(text, step, &place).map(|asked| vec![asked]),
+            None => self.asked(&given, &place, &step.cwd),
+        };
+        let asked = match asked {
             Ok(asked) => asked,
             Err(error) => return Some(refused(error)),
         };
@@ -834,11 +875,11 @@ impl Server {
         }
         let mut all = Replayed::default();
         for asked in asked {
-            if cancelled.load(Ordering::Relaxed) {
+            if running.cancelled.load(Ordering::Relaxed) {
                 all.failed = true;
                 break;
             }
-            let one = self.run_asked(worker, asked, given.accept, shows_images, cancelled, owned);
+            let one = self.run_asked(asked, given.accept, running);
             if !all.text.is_empty() {
                 all.text.push('\n');
             }
@@ -852,30 +893,30 @@ impl Server {
 
     fn settle(
         &self,
-        worker: &mut Option<worker::Worker>,
         steps: &[Line],
         fresh: bool,
         cwd: &Path,
-        cancelled: &AtomicBool,
-        owned: &mut OwnedSteps,
+        running: &mut Running,
     ) -> Result<Settled, String> {
         let ends = AtomicBool::new(false);
+        let Running {
+            worker,
+            cancelled,
+            owned,
+            ..
+        } = running;
         let mut exec = |args: &[String], input: Option<&str>, ending: bool| {
-            let cancelled = if ending { &ends } else { cancelled };
-            self.run_step(worker, args, input, cwd, cancelled)
+            let cancelled = if ending { &ends } else { *cancelled };
+            let step = self.run_step(worker, args, input, cwd, cancelled);
+            self.memory.note_session(args, &step);
+            step
         };
         settled(steps, fresh, &mut exec, owned)
     }
 
     /// The scripts written in the last day that Studio holds otherwise: the
     /// session a check starts plays what was pushed.
-    fn unpushed(
-        &self,
-        worker: &mut Option<worker::Worker>,
-        steps: &[Line],
-        cwd: &Path,
-        cancelled: &AtomicBool,
-    ) -> String {
+    fn unpushed(&self, steps: &[Line], cwd: &Path, running: &mut Running) -> String {
         const DAY: Duration = Duration::from_secs(24 * 60 * 60);
         let Some(start) = steps.iter().find(|line| is_play_start_step(&line.args)) else {
             return String::new();
@@ -898,7 +939,7 @@ impl Server {
             return String::new();
         }
         let args = with_step_place(&args, Some(&place));
-        let step = self.run_step(worker, &args, None, &root, cancelled);
+        let step = self.run_step(running.worker, &args, None, &root, running.cancelled);
         let verified = step_output(&step.text).unwrap_or_default();
         let Some(errors) = verified["sourceVerifyErrors"].as_array() else {
             return String::new();
@@ -911,261 +952,200 @@ impl Server {
         )
     }
 
-    fn images(&self, answers: &[Answer], cwd: &Path) -> Vec<replies::Image> {
+    fn images(&self, answers: &[Answer], cwd: &Path, running: &Running) -> Vec<replies::Image> {
         let limit = self.replies.image_limit();
-        let images = |answer: &Answer| extract_step_images(&answer.args, &answer.text, cwd, limit);
+        let full = running.images == Some(Images::Full);
+        let images =
+            |answer: &Answer| extract_step_images(&answer.args, &answer.text, cwd, limit, full);
         answers.iter().flat_map(images).collect()
     }
 
-    fn run_asked(
-        &self,
-        worker: &mut Option<worker::Worker>,
-        asked: Asked,
-        accept: bool,
-        shows_images: bool,
-        cancelled: &AtomicBool,
-        owned: &mut OwnedSteps,
-    ) -> Replayed {
+    fn run_asked(&self, asked: Asked, accept: bool, running: &mut Running) -> Replayed {
         let Asked {
-            check,
+            mut check,
+            steps,
             root,
             cwd,
-            compared,
         } = asked;
         let name = check.name.clone();
         let path = root.as_ref().map(|root| root.join(&name));
-        let kept_as = |answers: &[Line], root: &Path| {
-            let mut kept = checks::find(Some(root), &name).map_err(anyhow::Error::msg)?;
-            for (step, answered) in kept.steps.iter_mut().zip(answers) {
-                step.answer.clone_from(&answered.answer);
+        let mut keep_answers = |answers: &[Line]| match &root {
+            Some(root) => {
+                for (step, answered) in check.steps.iter_mut().zip(answers) {
+                    step.answer.clone_from(&answered.answer);
+                }
+                check.save(root)
             }
-            kept.save(root)
+            None => Ok(()),
         };
         if accept
-            && let (Some(path), Some(root)) = (&path, &root)
+            && let Some(path) = &path
             && let Some(seen) = self.memory.seen.lock_recover().remove(path)
-            && seen.steps.len() == check.steps.len()
+            && seen.len() == steps.len()
             && seen
-                .steps
                 .iter()
-                .zip(&check.steps)
+                .zip(&steps)
                 .all(|(a, b)| (&a.args, &a.stdin) == (&b.args, &b.stdin))
         {
-            return match kept_as(&seen.steps, root) {
-                Ok(_) => Replayed {
+            return match keep_answers(&seen) {
+                Ok(()) => Replayed {
                     text: format!("{name}: its last result is the right one now"),
-                    lines: seen.steps,
+                    lines: seen,
                     ..Replayed::default()
                 },
                 Err(error) => refused(format!("{name}: {error:#}")),
             };
         }
         let began = Instant::now();
-        let unpushed = self.unpushed(worker, &check.steps, &cwd, cancelled);
-        let settled = match self.settle(worker, &check.steps, false, &cwd, cancelled, owned) {
+        let unpushed = self.unpushed(&steps, &cwd, running);
+        let known = has_answers(&steps);
+        let settled = match self.settle(&steps, root.is_some() && !known, &cwd, running) {
             Ok(settled) => settled,
             Err(error) => return refused(format!("{name}: {error}")),
         };
-        let took = format!("{:.0} s", began.elapsed().as_secs_f64());
+        let took = format!(
+            "{:.0} s{}",
+            began.elapsed().as_secs_f64(),
+            if settled.round.restarted {
+                ", Play restarted"
+            } else {
+                ""
+            }
+        );
         let answers = &settled.round.answers;
         if let Some(index) = settled.round.failed {
-            let mut failure = self.failure(&name, &check.steps, index, answers, &took, &cwd);
-            failure.text += &unpushed;
-            return failure;
+            let told = answers[index..].iter().map(|answer| answer.text.as_str());
+            let alone = if known || root.is_none() {
+                ""
+            } else {
+                "\nIt ran on its own for the first time and may need what an earlier call did: keep it again with those steps in front"
+            };
+            return Replayed {
+                text: format!(
+                    "{name}: step {} of {} failed ({took})\n> {}\n{}{alone}{unpushed}",
+                    index + 1,
+                    steps.len(),
+                    steps[index].shown(),
+                    told.collect::<Vec<_>>().join("\n")
+                ),
+                failed: true,
+                images: self.images(&answers[index..], &cwd, running),
+                lines: Vec::new(),
+            };
         }
-        let mut replayed = Replayed {
-            lines: settled.seen.clone(),
-            ..Replayed::default()
-        };
-        let unknown = check.steps.iter().all(|step| step.answer.is_none());
-        if unknown {
+        let mut replayed = Replayed::default();
+        if !known {
             let texts = answers.iter().map(|answer| answer.text.as_str());
             let texts = texts.filter(|text| !text.is_empty()).collect::<Vec<_>>();
             replayed.text = texts.join("\n");
-            replayed.images = self.images(answers, &cwd);
         }
-        let Some(root) = root.filter(|_| compared) else {
-            replayed.text += &unpushed;
-            return replayed;
-        };
-        let steps = counted(check.steps.len(), "step");
-        let differs = !settled.differences.is_empty() && !accept;
-        if differs {
-            let mut shown = String::new();
-            let mut last = None;
-            for (index, text) in settled.differences.iter().take(8) {
-                if last.replace(index) == Some(index) {
-                    shown += &format!("; {text}");
-                } else {
-                    let step = check.steps[*index].shown();
-                    shown += &format!("\n{} {step}: {text}", index + 1);
+        if !known || running.images.is_some() {
+            replayed.images = self.images(answers, &cwd, running);
+        }
+        let count = counted(steps.len(), "step");
+        if !settled.differences.is_empty() && !accept {
+            replayed.failed = true;
+            replayed.text = told_differences(&name, &steps, &settled.differences, &count, &took);
+            let mut pictures = Vec::new();
+            for answer in answers {
+                if let Some(value) = step_output(&answer.text) {
+                    collect_image_paths_from_json(&value, &mut pictures);
                 }
             }
-            let more = settled.differences.len().saturating_sub(8);
-            replayed.text = format!(
-                "{name}: {} changed, the same in two runs ({steps}, {took}){shown}{}\nIf that is right now: [\"do\",\"{name}\",\"--accept\"]",
-                settled.differences.len(),
-                if more > 0 {
-                    format!("\nand {more} more")
-                } else {
-                    String::new()
-                },
-            );
-            replayed.failed = true;
-            let seen = Check {
-                steps: settled.seen.clone(),
-                ..check.clone()
-            };
-            self.memory
-                .seen
-                .lock_recover()
-                .extend(path.map(|path| (path, seen)));
-        } else {
-            let verdict = if unknown || accept {
-                "kept as it is now"
-            } else {
+            if !pictures.is_empty() {
+                replayed.text += &format!("\npictures: {}", pictures.join(", "));
+            }
+            let seen = path.map(|path| (path, settled.seen.clone()));
+            self.memory.seen.lock_recover().extend(seen);
+        } else if root.is_some() {
+            let verdict = if known && !accept {
                 "same as before"
+            } else {
+                "kept as it is now"
             };
-            replayed.text += &format!("{name}: {verdict} ({steps}, {took})");
+            if !replayed.text.is_empty() {
+                replayed.text.push('\n');
+            }
+            replayed.text += &format!("{name}: {verdict} ({count}, {took})");
         }
         replayed.text += &unpushed;
-        replayed.text += &varying_note(&settled.varied, &check.steps);
-        let mut pictures = Vec::new();
-        for answer in answers {
-            if let Some(value) = step_output(&answer.text) {
-                collect_image_paths_from_json(&value, &mut pictures);
-            }
-        }
-        if !pictures.is_empty() && !unknown {
-            replayed.text += &format!("\npictures: {}", pictures.join(", "));
-        }
-        if shows_images && !unknown {
-            replayed.images = self.images(answers, &cwd);
-        }
-        let answers = if accept { &settled.seen } else { &settled.kept };
-        if *answers != check.steps
-            && let Err(error) = kept_as(answers, &root)
+        replayed.text += &varying_note(&settled.varied, &steps);
+        let kept = if accept { &settled.seen } else { &settled.kept };
+        if *kept != steps
+            && let Err(error) = keep_answers(kept)
         {
             return refused(format!("{}\n{error:#}", replayed.text));
         }
+        replayed.lines = settled.seen;
+        if settled.round.joined {
+            for line in &mut replayed.lines {
+                line.answer = None;
+            }
+        }
         replayed
     }
+}
 
-    fn failure(
-        &self,
-        name: &str,
-        steps: &[Line],
-        index: usize,
-        answers: &[Answer],
-        took: &str,
-        cwd: &Path,
-    ) -> Replayed {
-        Replayed {
-            text: format!(
-                "{name}: step {} of {} failed ({took})\n> {}\n{}",
-                index + 1,
-                steps.len(),
-                steps[index].shown(),
-                answers[index].text
-            ),
-            failed: true,
-            images: self.images(&answers[index..], cwd),
-            lines: Vec::new(),
+impl Asked {
+    fn of(check: Check, values: &checks::Values, place: &str, root: PathBuf) -> Self {
+        let own = check.values == *values;
+        let steps = check.steps.iter().map(|step| {
+            let step = step.filled(values);
+            Line {
+                args: with_step_place(&step.args, Some(place)),
+                answer: step.answer.filter(|_| own),
+                ..step
+            }
+        });
+        Self {
+            steps: steps.collect(),
+            cwd: root.join(&check.folder),
+            root: own.then_some(root),
+            check,
         }
     }
+}
 
-    /// Keeps the steps of a call that worked, once they work on their own.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn keep(
-        &self,
-        worker: &mut Option<worker::Worker>,
-        mut check: Check,
-        ran: Vec<Ran>,
-        open: &Open,
-        cwd: &Path,
-        cancelled: &AtomicBool,
-        owned: &mut OwnedSteps,
-    ) -> Replayed {
-        let name = check.name.clone();
-        let Some(root) = checks::root(cwd) else {
-            return refused(format!(
-                "{name} is not kept: {} is in no Renium project",
-                cwd.display()
-            ));
-        };
-        let (ran, left) = repeatables(&ran, open.clone(), cwd);
-        if ran.is_empty() {
-            return refused(format!(
-                "{name} is not kept: edits, pushes and source reads are left out of a check, and nothing else ran"
-            ));
-        }
-        let steps = ran.into_iter().map(|ran| ran.line).collect::<Vec<_>>();
-        let mut steps = with_start(steps, open, cwd);
-        let place = match portable(&mut check, &mut steps, &root, cwd) {
-            Ok(place) => place,
-            Err(error) => return refused(format!("{name} is not kept: {error:#}")),
-        };
-        let run = steps
-            .iter()
-            .map(|step| {
-                let step = step.filled(&check.values);
-                Line {
-                    args: with_step_place(&step.args, Some(&place)),
-                    ..step
-                }
-            })
-            .collect::<Vec<_>>();
-        let began = Instant::now();
-        let settled = match self.settle(worker, &run, true, cwd, cancelled, owned) {
-            Ok(settled) => settled,
-            Err(error) => return refused(format!("{name} is not kept: {error}")),
-        };
-        let took = format!("{:.0} s", began.elapsed().as_secs_f64());
-        if let Some(index) = settled.round.failed {
-            let answers = &settled.round.answers;
-            let mut failure = self.failure(&name, &run, index, answers, &took, cwd);
-            failure.text = format!(
-                "Not kept, because on its own {}\nIt needs what an earlier call did. Send it again with those steps in front",
-                failure.text
-            );
-            return failure;
-        }
-        for (step, seen) in steps.iter_mut().zip(&settled.seen) {
-            step.answer.clone_from(&seen.answer);
-        }
-        let known = checks::find(Some(&root), &name).is_ok();
-        check.steps = steps;
-        if let Err(error) = check.save(&root) {
-            return refused(format!("{name} is not kept: {error:#}"));
-        }
-        let mut text = format!(
-            "{name}: kept{} ({}, {took}). {} runs it again, after [\"ps\"] when you edited",
-            if known {
-                " in place of the one before"
-            } else {
-                ""
-            },
-            counted(check.steps.len(), "step"),
-            check.again(),
-        );
-        if !left.is_empty() {
-            text += &format!("\nLeft out: {}", named(left.into_iter()));
-        }
-        if !settled.differences.is_empty() {
-            let shown = settled.differences.iter().take(5);
-            let shown =
-                shown.map(|(index, text)| format!("{}: {text}", check.steps[*index].shown()));
-            text += &format!(
-                "\nOn its own it answers otherwise than in this call, and that is kept: {}",
-                shown.collect::<Vec<_>>().join("; ")
-            );
-        }
-        text += &varying_note(&settled.varied, &check.steps);
-        Replayed {
-            text,
-            ..Replayed::default()
+/// The check a shell gives on stdin, which is kept once it passed.
+fn typed(text: &str, step: &Queued, place: &str) -> Result<Asked, String> {
+    let check = checks::read_keep(text)?;
+    let steps = checks::read_steps(step.stdin.as_deref().unwrap_or_default())?.steps;
+    let ran = steps.into_iter().map(|line| Ran {
+        number: 0,
+        line: Line {
+            args: with_step_place(&line.args, Some(place)),
+            ..line
+        },
+    });
+    let made = prepared(check, &ran.collect::<Vec<_>>(), &Open::new(), &step.cwd)
+        .map_err(|error| format!("{error:#}"))?;
+    let values = made.check.values.clone();
+    Ok(Asked::of(made.check, &values, &made.place, made.root))
+}
+
+fn told_differences(
+    name: &str,
+    steps: &[Line],
+    differences: &[(usize, String)],
+    count: &str,
+    took: &str,
+) -> String {
+    let mut told = format!(
+        "{name}: {} changed, the same in two runs ({count}, {took})",
+        differences.len()
+    );
+    let mut last = None;
+    for (index, text) in differences.iter().take(8) {
+        if last.replace(index) == Some(index) {
+            told += &format!("; {text}");
+        } else {
+            told += &format!("\n{} {}: {text}", index + 1, steps[*index].shown());
         }
     }
+    if differences.len() > 8 {
+        told += &format!("\nand {} more", differences.len() - 8);
+    }
+    told + &format!("\nIf that is right now: [\"do\",\"{name}\",\"--accept\"]")
 }
 
 fn counted(count: usize, what: &str) -> String {
@@ -1205,10 +1185,11 @@ fn carry_file(step: &mut Line, cwd: &Path) -> Result<()> {
 
 /// Takes out of the steps what holds on this machine and in this call only,
 /// and returns the place they all ran in.
-fn portable(check: &mut Check, steps: &mut [Line], root: &Path, cwd: &Path) -> Result<String> {
+fn portable(check: &mut Check, root: &Path, cwd: &Path) -> Result<String> {
     let cwd = crate::system::files::canonical_path(cwd)?;
     let folder = cwd.strip_prefix(root).unwrap_or(Path::new(""));
     check.folder = folder.to_string_lossy().replace('\\', "/");
+    let steps = &mut check.steps;
     let mut place = place_of(&steps[0].args);
     if steps.iter().any(|step| place_of(&step.args) != place) {
         place.clear();
@@ -1490,7 +1471,7 @@ mod tests {
         assert_eq!(starts(&["test --until X", "co"], &closed), "test --until X");
         let mut open = Open::new();
         let start = line("play -r --push -p 2", None).args;
-        note_session(&mut open, &start, r#"{"launchNonce":"a"}"#);
+        assert!(!note_session(&mut open, &start, r#"{"launchNonce":"a"}"#).joined);
         let joined = line("play -s", None).args;
         note_session(
             &mut open,
@@ -1500,14 +1481,57 @@ mod tests {
         assert_eq!(starts(&["l return(1)"], &open), "play -r -p 2");
         let again = line("play -r", None).args;
         let answer = r#"{"launchNonce":"b","players":2,"saves":{"separate":true},"device":{"device":{"name":"iPad"}}}"#;
-        let taken = note_session(&mut open, &again, answer);
-        assert_eq!(taken.join(" "), "--saves copy -p 2 --device iPad");
+        let started = note_session(&mut open, &again, answer);
+        assert_eq!(started.taken.join(" "), "--saves copy -p 2 --device iPad");
+        assert!(started.joined);
         assert_eq!(
             starts(&["l return(1)"], &open),
             "play -r --saves copy -p 2 --device iPad"
         );
         note_session(&mut open, &line("play -x", None).args, "");
         assert_eq!(starts(&["l return(1)"], &open), "l return(1)");
+    }
+
+    #[test]
+    fn a_check_is_compared_with_answers_of_a_session_of_its_own_only() {
+        let root = crate::tests::support::temp_dir("kept-answers");
+        std::fs::write(root.join("renium.project.jsonc"), "{}").unwrap();
+        let mut open = Open::new();
+        open.insert(String::new(), line("play -s", None).args);
+        for (name, steps, open, answers) in [
+            (
+                "own",
+                vec![line("play -s", Some("")), line("lc return(1)", Some("1"))],
+                &open,
+                2,
+            ),
+            (
+                "joined",
+                vec![line("play -s", None), line("lc return(1)", Some("1"))],
+                &open,
+                0,
+            ),
+            ("late", vec![line("lc return(1)", Some("1"))], &open, 0),
+            (
+                "offline",
+                vec![line("q a.rbxl x", Some("1"))],
+                &Open::new(),
+                1,
+            ),
+        ] {
+            let ran = steps
+                .into_iter()
+                .enumerate()
+                .map(|(number, line)| Ran { number, line });
+            let check = checks::read_keep(name).unwrap();
+            let told = keep(check, ran.collect(), open, &root).unwrap();
+            assert_eq!(told.contains("open session"), answers == 0, "{told}");
+            let kept = checks::find(Some(&checks::root(&root).unwrap()), name).unwrap();
+            let answered = kept.steps.iter().filter(|step| step.answer.is_some());
+            assert_eq!(answered.count(), answers, "{name}");
+            assert_eq!(kept.steps[0].args[0] == "play", name != "offline");
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

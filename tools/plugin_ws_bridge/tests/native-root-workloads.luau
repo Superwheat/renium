@@ -52,6 +52,58 @@ do
 		assert(not pcall(generations, { services = { "TestService" }, rootNames = roots }))
 	end
 end
+-- A store that says nothing of an engine container leaves it in Studio and
+-- replaces what stood in it.
+do
+	local function node(name, className, parent)
+		local item = { Name = name, ClassName = className, Parent = parent, children = {} }
+		item.GetChildren = function() return item.children end
+		if parent then table.insert(parent.children, item) end
+		return item
+	end
+	local starterPlayer = node("StarterPlayer", "StarterPlayer")
+	local playerScripts = node("StarterPlayerScripts", "StarterPlayerScripts", starterPlayer)
+	local characterScripts = node("StarterCharacterScripts", "StarterCharacterScripts", starterPlayer)
+	local old, health = node("Old", "Folder", playerScripts), node("Health", "Script", characterScripts)
+	local function path(instance)
+		local segments, ordinals = {}, {}
+		while instance do
+			table.insert(segments, 1, instance.Name)
+			table.insert(ordinals, 1, 1)
+			instance = instance.Parent
+		end
+		return segments, ordinals
+	end
+	local key = function(segments) return table.concat(segments, "/") end
+	local isContainer = extract("local ENGINE_MANAGED_CONTAINERS = {", "local function isEngineManagedContainerEntry(", {
+		game = { GetService = function() return starterPlayer end },
+	}, "isEngineManagedContainerInstance")
+	local plan = extract("\tlocal function prepareNativeServiceTargets(", "\tlocal function validatedContainerSettings(", {
+		validateObjectTable = function() end, validateMutationPath = function() end,
+		denseArrayLength = extract("local function denseArrayLength(", "local PATH_SEPARATOR", {}, "denseArrayLength"),
+		BridgeIdentity = { newPathSnapshot = function() end, getRefPathParts = path, getDebugId = function(item) return item.Name end },
+		ctx = { studioChangeGeneration = function() return 4 end }, Workspace = {}, pathCacheKey = key,
+		resolvePathSegments = function(segments) return if #segments == 1 then starterPlayer else playerScripts end,
+		isEngineManagedContainerInstance = isContainer, includeManagedInstance = function() return true end,
+		ReferenceOverlay = { capture = function() end },
+	}, "prepareNativeServiceTargets")
+	local function group(target)
+		return { serviceName = "StarterPlayer", target = target, targetPath = path(target), changeGeneration = 4,
+			rootPaths = {}, retainedRoots = {}, packageRoots = {} }
+	end
+	local function binding(target, ordinal)
+		return { pathSegments = path(target), className = target.ClassName, ordinal = 0, classCount = 1,
+			binaryReferent = ordinal, referenceOnly = false }
+	end
+	local groups = { group(starterPlayer), group(playerScripts) }
+	local targets, held = plan({ classes = { { name = "StarterPlayer", count = 1 }, { name = "StarterPlayerScripts", count = 1 } },
+		bindings = { binding(starterPlayer, 0), binding(playerScripts, 1) } }, groups,
+		{ serviceNames = { "StarterPlayer" }, nativeImportServices = { StarterPlayer = true } }, 2)
+	assert(#targets.containers == 2 and #targets.bindings == 2, "The payload binds only what the store holds")
+	assert(held.outgoing[old] == playerScripts and held.outgoing[health] == characterScripts)
+	assert(held.outgoing[characterScripts] == nil and held.containers[characterScripts] == "StarterPlayer")
+	assert(#groups == 3 and groups[3].target == characterScripts and key(groups[3].targetPath) == "StarterPlayer/StarterCharacterScripts")
+end
 -- A renamed root is present under its old name when an id it held finds a live
 -- instance. The answer for the asked ids alone must equal the whole lookup's.
 do

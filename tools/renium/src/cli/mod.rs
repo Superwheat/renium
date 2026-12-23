@@ -11,6 +11,7 @@ pub(crate) mod dispatch;
 mod examples;
 pub(crate) mod performance;
 pub(crate) mod queue;
+pub(crate) mod respell;
 pub(crate) mod syntax;
 
 use crate::app::update;
@@ -1022,8 +1023,13 @@ fn edit_distance(a: &str, b: &str) -> usize {
 
 fn common_command_hints(name: &str) -> &'static [&'static str] {
     match name {
-        "cap" | "ca" | "shot" | "screenshot" | "snap" => &["sc"],
-        "ex" | "exec" | "eval" | "run" | "luau" => &["l", "lc"],
+        "cap" | "ca" | "capture" | "snap" => &["sc"],
+        "ex" | "exec" | "eval" | "run" => &["l"],
+        "grep" | "rg" => &["sg"],
+        "cat" | "read" => &["sr"],
+        "ls" => &["tr"],
+        "logs" => &["co"],
+        "sync" => &["lon", "ps", "pl"],
         "e" => &["se", "l"],
         "x" => &["sx", "play"],
         _ => &[],
@@ -1204,7 +1210,7 @@ pub(super) struct FindArgs {
         help = "Group matches by property or @attribute and count each value"
     )]
     pub(super) count_by: Option<String>,
-    #[arg(help = "Service to search, or text when --service is given")]
+    #[arg(help = "Service to search, or the text to find in every saved service")]
     pub(super) query_or_service: Option<String>,
     #[arg(help = "Text to search for")]
     pub(super) query: Option<String>,
@@ -1242,13 +1248,20 @@ pub(super) struct FindArgs {
     #[arg(help = "Match instances with this tag", short, long)]
     pub(super) tag: Option<String>,
     #[arg(
-        help = "Property filter NAME=JSON (repeatable)",
+        help = "Property filter NAME=VALUE (repeatable)",
         short,
-        long = "property"
+        long = "property",
+        alias = "prop"
     )]
     pub(super) properties: Vec<String>,
     #[arg(
-        help = "Attribute filter NAME=JSON (repeatable)",
+        help = "Find what matches this query under TARGET, the word after the service: words match names, is:Class, tag:Name, Prop=value, Prop>0.5, `or`",
+        long = "where",
+        value_name = "QUERY"
+    )]
+    pub(super) matching: Option<String>,
+    #[arg(
+        help = "Attribute filter NAME=VALUE (repeatable)",
         short,
         long = "attribute"
     )]
@@ -1886,8 +1899,21 @@ impl ScriptSearchArgs {
 
 #[derive(Parser)]
 pub(super) struct ScriptGrepArgs {
-    #[arg(help = "Text to find", allow_hyphen_values = true)]
-    pub(super) query: String,
+    #[arg(
+        help = "Text to find; with -c alone every script is listed with its length",
+        allow_hyphen_values = true,
+        required_unless_present = "count"
+    )]
+    pub(super) query: Option<String>,
+    #[arg(
+        short = 'n',
+        short_aliases = ['F', 'r', 'H'],
+        long = "line-number",
+        aliases = ["fixed-strings", "fixed", "recursive"],
+        hide = true,
+        help = "Lines carry their numbers and the text is taken literally anyway"
+    )]
+    pub(super) _usual: bool,
     #[arg(
         help = "Script files or folders to search, the same as --in",
         value_name = "PATH"
@@ -1960,14 +1986,12 @@ pub(super) struct ScriptGrepArgs {
     pub(super) only_matching: bool,
     #[arg(
         help = "Print each function that holds a match once, whole, instead of its matching lines; one longer than 60 lines prints its matching lines with 3 lines around each unless its first line matches",
-        long = "fn",
-        conflicts_with = "count"
+        long = "fn"
     )]
     pub(super) functions: bool,
     #[arg(
         help = "Print each enclosing function whole without the 60-line excerpt cutoff, up to --limit lines (default 200)",
-        long = "body",
-        conflicts_with = "count"
+        long = "body"
     )]
     pub(super) body: bool,
     #[arg(
@@ -2948,6 +2972,7 @@ pub(super) struct ShotArgs {
     )]
     pub(super) output: Option<PathBuf>,
     #[arg(
+        id = "png",
         help = "PNG path to write (positional alternative to -o)",
         value_name = "PATH",
         conflicts_with = "output"
@@ -3020,6 +3045,13 @@ pub(super) struct RecordStartArgs {
 pub(super) struct RecordEndArgs {
     #[arg(help = "Recording to stop")]
     pub(super) recording_id: Option<String>,
+    #[arg(
+        short = 'p',
+        long = "player",
+        hide = true,
+        help = "Names no recording: the one that runs ends, and several are told apart by ID"
+    )]
+    pub(super) _player: Option<String>,
     /// Finish the video without generating its overview image.
     #[arg(
         help = "Skip the review image",
@@ -3892,7 +3924,7 @@ impl BytecodeInstanceSelectorArgs {
     }
 }
 
-#[derive(Parser)]
+#[derive(Parser, Clone)]
 pub(super) struct BytecodeGetPropertyArgs {
     #[arg(long, help = "Return available fields and list missing names")]
     pub(super) partial: bool,

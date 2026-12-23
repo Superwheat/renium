@@ -872,9 +872,12 @@ local warn = function(...) capture("warn", ...) end
 local finished = false
 local finalStatus = nil
 local finalValues = nil
+local kept = nil
+local __reniumKeep = function(read) kept = read end
 local collectFunction = Instance.new("BindableFunction")
 collectFunction.Name = "__ReniumCollect"
-collectFunction.OnInvoke = function()
+collectFunction.OnInvoke = function(part)
+	if part == "kept" then return if kept then kept() else nil end
 	return { done = finished, status = finalStatus, results = finalValues, output = output, state = state }
 end
 collectFunction.Parent = script
@@ -936,6 +939,11 @@ end
 			local collected, snapshot = pcall(collect.Invoke, collect)
 			output = if collected then snapshot.output else {}
 		end
+		local kept = nil
+		if status ~= "ok" and status ~= "detached" and collect ~= nil and scriptInstance.Enabled then
+			local read, value = pcall(collect.Invoke, collect, "kept")
+			kept = if read and value ~= nil then serializeApiValue(value) else nil
+		end
 		local ownsOperation, ownershipError = pcall(assertOperationOwnership, operationGeneration)
 		if not ownsOperation then
 			logError = tostring(ownershipError)
@@ -984,6 +992,7 @@ end
 				ok = false,
 				error = logError,
 				output = output,
+				kept = kept,
 				consoleErrors = consoleErrors,
 				runnerOffset = runnerOffset,
 				runner = true,
@@ -996,6 +1005,7 @@ end
 				ok = false,
 				error = values[2],
 				output = output,
+				kept = kept,
 				consoleErrors = consoleErrors,
 				runnerOffset = runnerOffset,
 				runner = true,
@@ -1021,6 +1031,7 @@ end
 				timedOut = true,
 				stopped = true,
 				output = output,
+				kept = kept,
 				runner = true,
 				path = path,
 				context = context,
@@ -5098,6 +5109,14 @@ updateMouse()
 		env.warn = function(...)
 			capture("warn", ...)
 		end
+		local kept = nil
+		env.__reniumKeep = function(read)
+			kept = read
+		end
+		local function readSoFar()
+			local read, value = pcall(kept)
+			return if read and value ~= nil then serializeApiValue(value) else nil
+		end
 		env._G = editGlobals
 		env.getfenv = function(target)
 			local resolved = baseGetfenv(target)
@@ -5209,6 +5228,7 @@ updateMouse()
 					sandboxAborted = true,
 					stopped = true,
 					output = output,
+					kept = readSoFar(),
 					context = "edit",
 					watchdog = watchdogPayload(sandboxSummary),
 				}
@@ -5243,6 +5263,7 @@ updateMouse()
 				timedOut = operationGeneration == cancellationGeneration and cancellationError == nil,
 				stopped = true,
 				output = output,
+				kept = readSoFar(),
 				context = "edit",
 			}
 			if sandboxSummary and (sandboxSummary.warning ~= nil or sandboxSummary.autoYields > 0) then
@@ -5272,6 +5293,7 @@ updateMouse()
 				ok = false,
 				error = tostring(packed[2]),
 				output = output,
+				kept = readSoFar(),
 				context = "edit",
 			}
 			if sandboxSummary and sandboxSummary.warning ~= nil then

@@ -435,7 +435,7 @@ fn a_stopped_batch_goes_on_with_only_the_corrected_step() {
 }
 
 #[test]
-fn a_batch_with_a_step_that_cannot_run_is_refused_before_it_starts() {
+fn a_step_that_cannot_run_stops_only_the_steps_that_wait_for_it() {
     let scratch = Scratch::new("refused");
     let guide = scratch.0.join("RENIUM.md");
     let mut server = Server::start(&scratch);
@@ -464,35 +464,42 @@ fn a_batch_with_a_step_that_cannot_run_is_refused_before_it_starts() {
     ];
     let mut steps = vec![json!(["init"])];
     steps.extend(refused.iter().map(|(step, _)| step.clone()));
-    steps.push(json!(["wait", "1ms"]));
+    steps.push(json!(["init"]));
     let result = server.call(json!({"steps": steps}));
     assert_eq!(result["isError"], true, "{result}");
     let shown = texts(&result);
-    assert_eq!(shown.len(), refused.len() + 1, "{result}");
+    assert_eq!(shown.len(), refused.len() + 2, "{result}");
     for (index, (_, reason)) in refused.iter().enumerate() {
         let number = format!("step {}: ", index + 2);
+        let shown = &shown[index + 1];
         assert!(
-            shown[index].starts_with(&number) && shown[index].contains(reason),
+            shown.starts_with(&number) && shown.contains(reason),
             "{reason}: {result}"
         );
     }
-    assert!(
-        shown.last().unwrap().starts_with("Nothing ran. "),
-        "{result}"
-    );
-    assert!(!guide.exists());
+    assert!(guide.exists(), "{result}");
+    fs::remove_file(&guide).unwrap();
 
+    std::thread::sleep(Duration::from_secs(1));
     let result = server.call(json!({
-        "steps": [["init"], ["ck", "--bogus"], ["--version"]],
+        "steps": [["ck", "--bogus"], ["init"]],
+    }));
+    assert_eq!(result["isError"], true, "{result}");
+    assert!(guide.exists(), "{result}");
+    fs::remove_file(&guide).unwrap();
+
+    std::thread::sleep(Duration::from_secs(1));
+    let result = server.call(json!({
+        "steps": [["init", "--bogus"], ["init"], ["--version"]],
         "stdin": "return 1\n",
     }));
     assert!(!guide.exists(), "{result}");
+    assert!(texts(&result)[1].contains(VERSION), "{result}");
     let resumed = server.call(json!({"resume": batch_token(&result), "args": ["ck", "-"]}));
     assert_eq!(resumed["isError"], false, "{resumed}");
     let shown = texts(&resumed);
-    assert_eq!(shown.len(), 3, "{resumed}");
-    assert!(shown[1].contains("\"checked\":1"), "{resumed}");
-    assert!(shown[2].contains(VERSION), "{resumed}");
+    assert_eq!(shown.len(), 2, "{resumed}");
+    assert!(shown[0].contains("\"checked\":1"), "{resumed}");
     assert!(guide.exists());
 }
 
@@ -607,8 +614,10 @@ fn a_kept_check_runs_by_name_and_tells_only_what_changed() {
     }));
     let said = text(&result);
     assert_eq!(result["isError"], false, "{said}");
-    assert!(said.contains("coins: kept (2 steps, "), "{said}");
-    assert!(said.contains(r#"["do","coins","item=Coins"]"#), "{said}");
+    assert!(
+        said.contains(r#"coins: kept (2 steps). Next time: ["ps"],["do","coins"]"#),
+        "{said}"
+    );
     assert!(said.contains("\nLeft out: steps 1, 2\n"), "{said}");
     let file = kept("coins");
     assert!(
@@ -673,7 +682,7 @@ fn a_kept_check_runs_by_name_and_tells_only_what_changed() {
         let said = text(&wrong);
         assert_eq!(wrong["isError"], true, "{said}");
         assert!(
-            said.contains(reason) && said.contains("Nothing ran"),
+            said.contains(reason) && said.contains(VERSION) && said.contains("step 2 failed"),
             "{said}"
         );
     }
