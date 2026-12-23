@@ -7,7 +7,7 @@ use std::path::Path;
 
 use anyhow::Result;
 use clap::error::{ContextKind, ErrorKind};
-use clap::{Arg, ArgMatches, Command};
+use clap::{Arg, ArgAction, ArgMatches, Command};
 
 use crate::roblox::services::DEFAULT_SYNC_SERVICES;
 
@@ -164,6 +164,10 @@ impl<'a> Line<'a> {
             again[at] = name.into();
             return Some(again);
         }
+        if let Some(at) = self.value_alone() {
+            again.insert(at, "--property".into());
+            return Some(again);
+        }
         if error.kind() != ErrorKind::UnknownArgument {
             return None;
         }
@@ -207,14 +211,48 @@ impl<'a> Line<'a> {
         Some(again)
     }
 
-    /// A word on its own that is one of the command's switches (`play stop`)
-    /// or a service it takes by option (`pl Workspace`).
+    /// Where a `NAME=VALUE` stands without its option in the line of a
+    /// command that sets properties (`bs Lighting Brightness=3`).
+    fn value_alone(&self) -> Option<usize> {
+        let mut arguments = self.command.get_arguments();
+        arguments.find(|arg| {
+            arg.get_long() == Some("property") && matches!(arg.get_action(), ArgAction::Append)
+        })?;
+        let names = |word: &OsString| {
+            let word = word.to_string_lossy();
+            word.split_once('=').is_some_and(|(name, _)| {
+                name.starts_with(|first: char| first.is_ascii_alphabetic())
+                    && name
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            })
+        };
+        (self.command_at + 1..self.arguments.len()).find(|&at| {
+            let before = self.arguments[at - 1].to_string_lossy();
+            names(&self.arguments[at]) && !before.starts_with('-')
+        })
+    }
+
+    /// A word on its own that is one of the command's switches (`play stop`),
+    /// a service it takes by option (`pl Workspace`) or the file it writes
+    /// (`build Game.rbxl`).
     fn placed(&self, mut again: Vec<OsString>, at: usize) -> Option<Vec<OsString>> {
         let word = again[at].to_str()?.to_owned();
         if DEFAULT_SYNC_SERVICES.contains(&word.as_str()) {
             let mut arguments = self.command.get_arguments();
             arguments.find(|arg| arg.get_long() == Some("services"))?;
             again.insert(at, "--services".into());
+            return Some(again);
+        }
+        let mut arguments = self.command.get_arguments();
+        if Path::new(&word).extension().is_some()
+            && !word.starts_with('-')
+            && arguments.any(|arg| arg.get_long() == Some("output"))
+            && !again
+                .iter()
+                .any(|argument| argument == "--output" || argument == "-o")
+        {
+            again.insert(at, "--output".into());
             return Some(again);
         }
         let mut switches = self.command.get_arguments();
@@ -366,6 +404,11 @@ mod tests {
             (&["grep", "Door", "-n"], &["sg", "Door", "-n"]),
             (&["pl", "Workspace"], &["pl", "--services", "Workspace"]),
             (&["lst", "--json"], &["lst", "--output-mode=json"]),
+            (
+                &["bs", "Lighting", "Brightness=3"],
+                &["bs", "Lighting", "--property", "Brightness=3"],
+            ),
+            (&["build", "Game.rbxl"], &["build", "--output", "Game.rbxl"]),
         ] {
             match read(typed) {
                 Ok(read) => assert_eq!(read, meant, "{typed:?}"),

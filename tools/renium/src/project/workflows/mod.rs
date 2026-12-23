@@ -3113,16 +3113,7 @@ fn build_project_file(
     };
     let (ahead, build) = rayon::join(
         || crate::rbx::model::read_base_ahead(None, &recorded, src_root, &services),
-        || {
-            crate::rbx::model::build_rbx_place(
-                src_root,
-                services.clone(),
-                None,
-                false,
-                false,
-                false,
-            )
-        },
+        || crate::rbx::model::build_rbx_place(src_root, services.clone(), None, false, false, true),
     );
     let mut build = build?;
     let mut dom = std::mem::replace(

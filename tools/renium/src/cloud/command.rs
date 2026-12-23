@@ -9,7 +9,7 @@ use super::parameters::{absolutize_files, assignments};
 use super::routes::{Access, RouteArgs};
 use super::{CloudIdentity, execute_one, execute_with_identity};
 use crate::app;
-use crate::automation::Failure;
+use crate::automation::{Failure, op};
 use crate::project::config;
 use crate::project::experience::{
     AmbiguousExperiencePlace, resolve_experience_game_id, resolve_experience_place,
@@ -434,7 +434,11 @@ pub(crate) fn run(args: OpenCloudArgs, project: Option<&Path>) -> Result<()> {
         selector_ids(app::context::place_selector().as_deref());
     let universe = args.universe.or(selected_universe);
     let place_id = args.place_id.or(selected_place);
-    let identity = || discover_identity(project, universe, place_id);
+    let identity = || {
+        let mut found = discover_identity(project, universe, place_id)?;
+        found.game_id = found.game_id.or_else(|| open_universe(project));
+        anyhow::Ok(found)
+    };
     let key_env = args.key_env.clone();
     let oauth_env = args.oauth_env.clone();
     let anonymous = args.anonymous;
@@ -711,6 +715,20 @@ fn bound_studio_target(root: &Path) -> (Option<i64>, Option<i64>) {
     (id("gameId"), id("placeId"))
 }
 
+/// The experience of the place this project has open in Studio, asked for
+/// when neither the project nor its remembered place names one; no daemon
+/// starts for the question.
+fn open_universe(project: Option<&Path>) -> Option<i64> {
+    let loaded = config::try_load_project(project, None).ok()??;
+    let answer = crate::daemon::try_scoped_daemon_control_request(
+        op::LUAU,
+        &loaded.root,
+        json!({ "code": "return game.GameId", "edit": true, "timeout": 5, "bridgeWaitSeconds": 0 }),
+    );
+    let universe = crate::studio::automation::returned_value(&answer.ok()??);
+    universe.as_i64().filter(|id| *id > 0)
+}
+
 fn request_command(
     identity: CloudIdentity,
     key_env: &str,
@@ -835,6 +853,13 @@ mod tests {
         assert_eq!(named.place_id, None);
         let bound = discover_identity(Some(&project), None, None).unwrap();
         assert_eq!(bound.place_id, Some(20));
+        fs::write(root.join(".renium/studio-target.json"), "{}").unwrap();
+        crate::daemon::TEST_DAEMON.set(Some(|operation, asked| {
+            assert_eq!((operation, &asked["edit"]), (op::LUAU, &json!(true)));
+            json!({ "results": [77] })
+        }));
+        assert_eq!(open_universe(Some(&project)), Some(77));
+        crate::daemon::TEST_DAEMON.set(None);
         fs::remove_dir_all(root).unwrap();
     }
 }

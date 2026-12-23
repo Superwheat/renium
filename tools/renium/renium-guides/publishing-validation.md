@@ -12,7 +12,7 @@ Before uploading, the agent must verify that these instances are unchanged from
 the destination place, including their serialized data, properties and hierarchy.
 Check the exact upload file against a current destination version; account for
 additions and removals too. Use `oc place history` and `oc fetch --version N` for
-the intended destination, then `cmp BEFORE AFTER --full --all` to inspect changes.
+the intended destination, then `cmp BEFORE AFTER` to inspect changes.
 A script-only diff is insufficient, and the full comparison's ignored or
 normalized fields do not establish that opaque instance data is unchanged (see
 [file comparisons](data-inspect.md)). If anything changed or cannot be verified,

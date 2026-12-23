@@ -479,3 +479,91 @@ fn modern_content_uri_aliases_match_legacy_and_dual_serialized_properties() {
         "object-backed Content must remain distinct from AssetId: {obj_diff}"
     );
 }
+
+/// The answer in words names every difference on a line and prints the
+/// changed lines of scripts, so that nothing has to be asked again.
+#[test]
+fn differences_in_words_hold_the_changed_lines_and_values() {
+    let script = |name: &str, source: &str| {
+        InstanceBuilder::new("Script")
+            .with_name(name)
+            .with_property("Source", Variant::String(source.into()))
+    };
+    let part = |name: &str, x: f32| {
+        InstanceBuilder::new("Part").with_name(name).with_property(
+            "CFrame",
+            CFrame::new(Vector3::new(x, 2.0, 5.0), Matrix3::identity()),
+        )
+    };
+    let place = |live: bool| {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let by = if live { 0.0 } else { 10.0 };
+        let mut workspace = InstanceBuilder::new("Workspace").with_child(
+            InstanceBuilder::new("Folder")
+                .with_name("Tree")
+                .with_child(part("Trunk", by))
+                .with_child(part("Top", 1.0 + by)),
+        );
+        let seconds = if live { 6.0 } else { 7.5 };
+        let mut server = InstanceBuilder::new("ServerScriptService").with_child(script(
+            "Waves",
+            &format!("local a = 1\nlocal b = 2\nlocal HORDE = {seconds}\nreturn a\n"),
+        ));
+        if live {
+            server = server.with_child(script("LiveOps", "return true"));
+        } else {
+            workspace = workspace.with_child(
+                InstanceBuilder::new("Model")
+                    .with_name("Boss")
+                    .with_child(part("Arm", 1.0))
+                    .with_child(part("Leg", 2.0))
+                    .with_child(script("Brain", "print('hi')\nreturn nil")),
+            );
+        }
+        let mut lighting = InstanceBuilder::new("Lighting");
+        if live {
+            lighting = lighting.with_property("TimeOfDay", Variant::String("03:00:00".into()));
+        }
+        dom.insert(root, workspace);
+        dom.insert(root, server);
+        dom.insert(root, lighting);
+        dom
+    };
+    let services = ["Workspace", "ServerScriptService", "Lighting"]
+        .map(str::to_string)
+        .into();
+    let mut args = args(&["--against", "Mine.rbxl"]);
+    args.words = true;
+    let sides = crate::project::place_diff_words::Sides {
+        before: "Live.rbxl",
+        after: "Mine.rbxl",
+    };
+    let words = |before, after, limit| {
+        let result = compare(before, after, &services, &args).unwrap();
+        crate::project::place_diff_words::text(&result, &sides, limit)
+    };
+    assert_eq!(
+        words(place(true), place(false), Some(50)),
+        "- Live.rbxl  + Mine.rbxl
+ServerScriptService.Waves (Script)
+@@ -2,3 +2,3 @@
+ local b = 2
+-local HORDE = 6
++local HORDE = 7.5
+ return a
+only in Mine.rbxl: Workspace.Boss.Brain (Script, 2 lines)
+  print('hi')
+  return nil
+only in Live.rbxl: ServerScriptService.LiveOps (Script, 1 line)
+  return true
+Workspace.Tree.Trunk, Workspace.Tree.Top moved by 10,0,0
+Lighting: TimeOfDay 03:00:00 -> 14:00:00 (default)
+only in Mine.rbxl: Workspace.Boss (Model, 3 inside: 2 Part, 1 Script)
+Everything else is the same"
+    );
+    assert_eq!(
+        words(place(true), place(true), None),
+        "Live.rbxl and Mine.rbxl hold the same"
+    );
+}

@@ -8,6 +8,7 @@
 - **Studio remembers your layout and settings right away.** Moving or resizing a window, panel or toolbar is saved within a second, also in the server and player windows of a test. Closing, crashing or updating Studio no longer loses it, and another open Studio no longer puts old values back. Windows only for now.
 - **Tests you can run again by name.** An agent adds `"keep":"shop: buying takes the price"` to steps that worked. `rbx do shop` runs them again after a later change and answers `same as before` or only what changed.
 - **Pictures say what looks wrong.** Captures of a running game, `dev set` and `ui PATH -p 1` name cut-off or overlapping text, controls that are off the screen or too small to tap, stretched images, and parts that float or are sunk into the ground.
+- **See what changed.** `rbx cmp studio` says what differs between the open place and your files, `rbx cmp Old.rbxl` what differs from an older version: the changed lines of each script, changed values, and what was moved, added or removed.
 - `rbx sc --look-at Workspace.Dummy` fills the picture with one thing from a free side, without moving the player's camera. `--from`, `--fov` and `--no-ui` adjust it, and it works for recordings too.
 - `rbx inp` waits for a still screen and answers with what the input changed: opened and closed windows, texts, stats, attributes, health and position. `--read PATH` reads values without Luau.
 - Luau in Play knows the players and your modules by name: `DataService.get(me).Coins` needs no `require` or `GetPlayers`. `stand`, `change`, `till`, `rec` and `saved` cover the usual test steps.
@@ -42,6 +43,8 @@
 
 - Stopping Play lets the game finish its `BindToClose` work. `rbx play -x` used to destroy the game's scripts first, so data saved on leave was lost.
 - `rbx pl` keeps every local file you haven't pushed yet, also on the first pull. `rbx ps` leaves changes made in Studio alone.
+- `rbx build`, `bep` and publishing from files include scripts you just added and leave out scripts you deleted. New files used to be missing without a word until a sync had seen them.
+- `rbx rev --path FILE` puts a single script back as it was before a sync. It used to print it only.
 - A push that waits for approval no longer reports success.
 - A push no longer fails when the files hold no StarterCharacterScripts, Terrain or chat configuration.
 - `rbx inp dismiss` closes the Roblox menu. It used to hide it only, so the menu kept the keyboard.

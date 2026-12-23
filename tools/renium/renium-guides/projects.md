@@ -9,7 +9,7 @@ rbx bep -o place.rbxl
 rbx pi Place.rbxl
 rbx q Place.rbxl -n RewardHandler
 rbx q Place.rbxl -c Workspace --props PlayerCharacterDestroyBehavior,Gravity
-rbx cmp Before.rbxl After.rbxlx --full --all
+rbx cmp Before.rbxl After.rbxlx
 ```
 
 `bem`/`bim` copy model trees; use `mv --to-service` for an existing subtree. `bim` and script cloning refuse to overwrite a different source file already at the destination; identical source is reused. One import while Live Sync runs is pushed as a native replacement when it is heavy; for a batch of imports run `rbx lof`, the imports, `rbx ps SERVICE`, then `rbx lon`.
@@ -18,7 +18,7 @@ Model exports and native insertions also avoid mixed collision-hull columns. The
 Stores imported before 2026-10-11 lack this data; re-import their places with `pi` before `bem` moves parts elsewhere. `pi` imports a saved `.rbxl`/`.rbxlx` into the files, saved service fields the plugin cannot read included; once Studio opens that place, run `pl` once before Live Sync or pushes so files adopt Studio's ids.
 `q` searches a place file by name, class, or source without Studio. `--props A,B` (or `all`) adds saved values, NotScriptable ones included; enums print as `Enum.Type.Item`, references as paths. `defaulted` names were not in the file (class default shown), `notSaved` ones are derived (Position), `unknown` ones are not properties.
 To pull or import into another folder, pass `-r DIR` (`rbx -r DIR pi FILE`); an empty folder gets a project file. Create projects with `rbx init DIR`, never by writing `renium.project.jsonc` by hand.
-`cmp` compares scripts; `--full --all` adds instance/property/attribute changes, `--values` values and source. The input is before, the project (or a second file) after. See [comparison scope and output](data-inspect.md#inspect-files-without-importing).
+`cmp` says what two places differ in: changed lines of scripts, instances and values. The input is before, the project (or a second file) after; `studio` is the open place. See [comparison scope and output](data-inspect.md#inspect-files-without-importing).
 `sm` writes the sourcemap and `sm --cached --stdout --filter GLOB` queries it; `bpack` upgrades old stores.
 
 ## Roblox packages
@@ -55,6 +55,6 @@ See [Links, version control, and collaboration](links.md).
 ## Compare two projects
 
 `rbx cmp Testing Live --scripts src/ServerScriptService/Round.server.luau src/ReplicatedStorage/Shared.luau` reports matching and differing hashes and missing files. Add `--copy` to copy and verify exactly those relative scripts from Testing to Live. Publication is separate.
-`rbx cmp A B --full --path Workspace.Map --bounds` accepts project directories or saved places and includes class counts, unmatched descendants, changed fields and available identity data. For snapshots without version metadata, label them with `--source-version PLACE_ID:VERSION --target-version PLACE_ID:VERSION`. A target folder uses the same comparison as the bound project.
+`rbx cmp A B --path Workspace.Map --bounds` accepts project directories or saved places and includes class counts, unmatched descendants, changed fields and available identity data. For snapshots without version metadata, label them with `--source-version PLACE_ID:VERSION --target-version PLACE_ID:VERSION`. A target folder uses the same comparison as the bound project.
 `--path` includes moves into and out of the selected subtree and fails if a requested path is missing on both sides. Use `Workspace.Map.Pad[2]` for a duplicate or `--path '["Workspace","Map.v1","Pad[2]"]'` for a literal dot. `--all` retains one row per added or removed subtree with a descendant count. `--values` keeps child properties and attributes in `descendantValues`.
 Add `--rows` for individual descendants.

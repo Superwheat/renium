@@ -64,7 +64,7 @@ An Open Cloud upload to a place that another collaborator has open in Team Creat
 
 ```powershell
 rbx oc fetch --version N -r ./live             # the live place as a project
-rbx cmp ./live/place.rbxl --against dev.rbxl --full   # confirm their saves changed nothing you need
+rbx cmp ./live/place.rbxl dev.rbxl   # confirm their saves changed nothing you need
 rbx so ./live/place.rbxl                       # open the live place
 rbx cfg set liveSync.initialSyncPriority verify   # in ./live: first contact must not overwrite anything
 rbx --place LIVE_PLACE_ID ps src/Path/Changed.luau    # copy only the changed files in, then push them

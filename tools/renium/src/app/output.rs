@@ -488,6 +488,11 @@ pub(crate) fn set_global_stream_output(enabled: bool) {
     STREAM.store(enabled, Ordering::Relaxed);
 }
 
+/// Whether a command answers in words: text mode, with no fields picked.
+pub(crate) fn prints_words() -> bool {
+    prints_text() && FIELDS.lock_recover().is_none()
+}
+
 pub(crate) fn emit_global_output(value: &Value, text: &str) -> Result<()> {
     if compact_text_output() {
         println!("{text}");

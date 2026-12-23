@@ -64,6 +64,7 @@ Use these instead of working them out or testing them; change them only where th
 
 "Sync" means Live Sync: `rbx lon --wait 120`, both ways, the whole place. With it on, file edits go by themselves: no pushes. When the folder may hold files you cannot account for add `--initial-sync-priority verify`, which writes nothing while the sides differ. `lon --take-over` in a Team Create place only on the user's word.
 On `heldForReview` or a conflict read the `review`, say in plain words what would change in the game, recommend the merge that keeps both sides' intent and ask before applying it; `--yes` only after approval.
+"What changed?": `rbx cmp studio` (the open place against the files), `rbx cmp Old.rbxl`, `rbx cmp A.rbxl B.rbxl`: changed lines and values in one call, nothing written.
 Without Live Sync, Studio's changes come with `rbx pl` and file changes go with `rbx ps`. `rbx rev` restores files; Renium's pushes are not in Studio's undo.
 
 ## Places, Git, other agents

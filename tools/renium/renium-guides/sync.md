@@ -60,7 +60,7 @@ Place- and experience-level settings controlled by Roblox Game Settings / Creato
 
 ## File-backed undo
 
-Syncs save their pre-sync files in `.renium/editor-history/sync`. `rbx rev --sync latest` restores the last sync's files (a returned `historyId` or an ID from `rbx rev --list` selects another); it refuses newer edits and unconfirmed transactions. `rbx rev --path FILE --print` prints a saved copy (editor history or the newest sync entry; `--sync ID` picks one).
+Syncs save their pre-sync files in `.renium/editor-history/sync`. `rbx rev --sync latest` restores the last sync's files (a returned `historyId` or an ID from `rbx rev --list` selects another); it refuses newer edits and unconfirmed transactions. `rbx rev --path FILE` puts one script back as it was before its last sync (`--sync ID` picks another, `--print` only prints it); the text it replaces gets a history entry of its own.
 
 Live Sync transfers restored files; otherwise add `--apply-studio`. `--details` lists every restored path.
 

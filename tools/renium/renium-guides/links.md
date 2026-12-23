@@ -90,4 +90,4 @@ Without `--relay` the room runs on the host through a Cloudflare quick tunnel an
 
 ## Short forms
 
-- `cmp A B --scripts FILE...` compares projects. `--copy` transfers those scripts only. `cmp A B --full --path Workspace.Map --bounds` includes moves and checks each path. Use `Pad[2]` for duplicates or a JSON segment array for literal dots. A target folder uses project rules. `--values` keeps collapsed descendant values. Use `--source-version PLACE_ID:VERSION --target-version PLACE_ID:VERSION` to label snapshots. `--rows` expands every change.
+- `cmp A B --scripts FILE...` compares projects. `--copy` transfers those scripts only. `cmp A B --path Workspace.Map --bounds` includes moves and checks each path. Use `Pad[2]` for duplicates or a JSON segment array for literal dots. A target folder uses project rules. `--values` keeps collapsed descendant values. Use `--source-version PLACE_ID:VERSION --target-version PLACE_ID:VERSION` to label snapshots. `--rows` expands every change.

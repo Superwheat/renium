@@ -233,14 +233,14 @@ pub(super) struct ComparePlaceArgs {
     )]
     pub(super) copy: bool,
     #[arg(
-        help = "Place file holding the before state",
-        value_name = "PLACE.rbxl|PLACE.rbxlx"
+        help = "Place file holding the before state, or `studio` for the open place as it is now",
+        value_name = "PLACE.rbxl|PLACE.rbxlx|studio"
     )]
     pub(super) input: PathBuf,
     #[arg(
         value_name = "AGAINST",
         conflicts_with = "against",
-        help = "Place file holding the after state; same as --against"
+        help = "Place file or `studio` holding the after state; same as --against"
     )]
     pub(super) other: Option<PathBuf>,
     #[arg(
@@ -281,6 +281,12 @@ pub(super) struct ComparePlaceArgs {
     pub(super) all: bool,
     #[arg(help = "Pretty-print the JSON result", long)]
     pub(super) pretty: bool,
+    /// The answer is printed as words, the changed lines of scripts included.
+    #[arg(skip)]
+    pub(super) words: bool,
+    /// The copy of the open place that stands where `studio` was given.
+    #[arg(skip)]
+    pub(super) open_place: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]

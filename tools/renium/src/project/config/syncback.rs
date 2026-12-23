@@ -2141,8 +2141,7 @@ fn projection_sources(
         .context("Projected settings have no root")?;
     let service_dir = root.join(service);
     let mut reconciled = document.clone();
-    let (_, paths) =
-        merge_editor_source_files_into_document(&mut reconciled, service, &service_dir)?;
+    let paths = merge_editor_source_files_into_document(&mut reconciled, service, &service_dir)?;
     let mut output = HashMap::new();
     for (settings_id, path) in paths {
         let text = fs::read_to_string(&path)

@@ -671,7 +671,7 @@ fn project_dom(root: &Path) -> Result<RbxWeakDom> {
         None,
         false,
         false,
-        false,
+        true,
     )?
     .dom)
 }
@@ -827,11 +827,40 @@ fn transfer_only_accepts_project_relative_scripts() {
     }
 }
 
+/// `studio` where a place file is expected stands for the open place: a copy
+/// of it, saved without touching the place or the project.
+fn copy_open_place(args: &mut ComparePlaceArgs, project: Option<&Path>) -> Result<()> {
+    for side in std::iter::once(&mut args.input).chain(&mut args.against) {
+        if side.as_os_str() != "studio" || side.exists() {
+            continue;
+        }
+        let copy = std::env::temp_dir().join(format!(
+            "renium-compare-{}-{}.rbxl",
+            std::process::id(),
+            crate::app::timing::current_millis()
+        ));
+        super::publish::copy_open_place(&copy, project)?;
+        side.clone_from(&copy);
+        args.open_place = Some(copy);
+    }
+    Ok(())
+}
+
 pub(crate) fn compare_place(mut args: ComparePlaceArgs, project: Option<&Path>) -> Result<()> {
-    let started = std::time::Instant::now();
     if args.against.is_none() {
         args.against = args.other.take();
     }
+    copy_open_place(&mut args, project)?;
+    let copy = args.open_place.clone();
+    let compared = compare_places(args, project);
+    if let Some(copy) = copy {
+        let _ = std::fs::remove_file(copy);
+    }
+    compared
+}
+
+fn compare_places(mut args: ComparePlaceArgs, project: Option<&Path>) -> Result<()> {
+    let started = std::time::Instant::now();
     if !args.scripts.is_empty() {
         let target = args
             .against
@@ -840,6 +869,8 @@ pub(crate) fn compare_place(mut args: ComparePlaceArgs, project: Option<&Path>) 
         let result = selected_scripts(&args.input, target, &args.scripts, args.copy)?;
         return print_json_output(&result, args.pretty);
     }
+    args.words = !args.values && !args.pretty && crate::app::output::prints_words();
+    args.full |= args.words;
     let folder = args.against.take_if(|path| path.is_dir());
     let project = folder.as_deref().or(project);
     if !args.full {
@@ -909,7 +940,7 @@ pub(crate) fn compare_place(mut args: ComparePlaceArgs, project: Option<&Path>) 
                 let services = services.clone();
                 let built = std::time::Instant::now();
                 let mut dom =
-                    build_rbx_place(projection.root(), services, None, false, false, false)?.dom;
+                    build_rbx_place(projection.root(), services, None, false, false, true)?.dom;
                 let saved = std::time::Instant::now();
                 *not_serialized.borrow_mut() =
                     super::place_diff::project_properties_as_saved(&mut dom)?;
@@ -954,6 +985,10 @@ pub(crate) fn compare_place(mut args: ComparePlaceArgs, project: Option<&Path>) 
     if !internal.is_empty() {
         result["engineManagedServices"] = json!(internal);
     }
+    if args.words {
+        println!("{}", compared_in_words(&result, &args, &project_path));
+        return Ok(());
+    }
     result["input"] = json!(args.input);
     result["target"] = json!(project_path);
     if !args.path.is_empty() {
@@ -968,6 +1003,35 @@ pub(crate) fn compare_place(mut args: ComparePlaceArgs, project: Option<&Path>) 
         "project"
     });
     print_json_output(&result, args.pretty)
+}
+
+fn compared_in_words(result: &Value, args: &ComparePlaceArgs, target: &Path) -> String {
+    let name = |path: &Path| {
+        if args.open_place.as_deref() == Some(path) {
+            return "Studio".to_string();
+        }
+        let named = path.file_name().unwrap_or(path.as_os_str());
+        named.to_string_lossy().into_owned()
+    };
+    let before = name(&args.input);
+    let after = match &args.against {
+        Some(against) if name(against) == before => against.display().to_string(),
+        Some(against) => name(against),
+        None => {
+            let folder = target.parent().map(name).unwrap_or_default();
+            format!("the project files ({folder})")
+        }
+    };
+    let sides = super::place_diff_words::Sides {
+        before: &before,
+        after: &after,
+    };
+    let limit = (!args.all).then_some(args.limit.get());
+    let mut text = super::place_diff_words::text(result, &sides, limit);
+    if let Some(subtrees) = result.get("subtrees") {
+        text.push_str(&format!("\n{subtrees}"));
+    }
+    text
 }
 
 /// `compare_place` of the scripts alone, which reads of each place nothing
@@ -994,7 +1058,7 @@ fn compare_scripts(
         let projection = config::stage_project(&loaded)?;
         let services = projected_services(projection.root())?;
         let service_set = services.iter().cloned().collect::<BTreeSet<_>>();
-        let dom = build_rbx_place(projection.root(), services, None, false, false, false)?.dom;
+        let dom = build_rbx_place(projection.root(), services, None, false, false, true)?.dom;
         (before, PlaceScripts::of_dom(&dom), loaded.path, service_set)
     };
     crate::app::output::log_global(

@@ -5,6 +5,7 @@ pub(crate) mod layout;
 pub(crate) mod package_links;
 mod place_diff;
 mod place_diff_values;
+mod place_diff_words;
 pub(crate) mod place_file;
 pub(crate) mod publish;
 pub(crate) mod sourcemap;

@@ -463,17 +463,19 @@ pub(crate) fn merge_editor_source_files_into_document(
     document: &mut SettingsBytecode,
     service: &str,
     service_dir: &Path,
-) -> Result<(bool, HashMap<String, PathBuf>)> {
+) -> Result<HashMap<String, PathBuf>> {
     let link_enforcement = service_dir
         .parent()
         .map(packed_link_enforcement)
         .transpose()?
         .flatten();
-    merge_editor_source_files_into_document_with(
+    let files = service_source_files(service, service_dir)?;
+    merge_source_files(
         document,
         service,
         service_dir,
         link_enforcement.as_ref(),
+        files,
     )
 }
 
@@ -502,13 +504,13 @@ pub(crate) fn packed_link_enforcement(src_root: &Path) -> Result<Option<LinkEnfo
     Ok(enforcement.is_active().then_some(enforcement))
 }
 
-pub(crate) fn merge_editor_source_files_into_document_with(
-    document: &mut SettingsBytecode,
-    service: &str,
-    service_dir: &Path,
-    link_enforcement: Option<&LinkEnforcement>,
-) -> Result<(bool, HashMap<String, PathBuf>)> {
-    let source_paths = build_editor_source_path_map(document, service, service_dir);
+type SourceFile = (PathBuf, EditorSourcePathSpec);
+
+/// The script files of a service with the instance each one's path names.
+pub(crate) fn service_source_files(service: &str, service_dir: &Path) -> Result<Vec<SourceFile>> {
+    if !service_dir.is_dir() {
+        return Ok(Vec::new());
+    }
     let mut files = WalkDir::new(service_dir)
         .into_iter()
         .filter_map(|entry| match entry {
@@ -522,8 +524,43 @@ pub(crate) fn merge_editor_source_files_into_document_with(
         .collect::<std::result::Result<Vec<_>, _>>()
         .with_context(|| format!("Failed to walk {}", service_dir.display()))?;
     files.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(files)
+}
 
-    let mut changed = false;
+/// Whether the scripts of `document` are the ones that have `files`.
+pub(crate) fn scripts_match_source_files(
+    document: &SettingsBytecode,
+    service: &str,
+    service_dir: &Path,
+    files: &[SourceFile],
+) -> bool {
+    let scripts = (document.instances.iter().enumerate())
+        .filter(|(_, instance)| is_lua_source_class(&instance.class_name))
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    let paths = selected_editor_source_paths(document, service, service_dir, &scripts)
+        .into_iter()
+        .flatten()
+        .map(|path| path_key(&path))
+        .collect::<HashSet<_>>();
+    scripts.len() == files.len()
+        && paths.len() == files.len()
+        && files
+            .iter()
+            .all(|(path, _)| paths.contains(&path_key(path)))
+}
+
+/// Gives `document` the scripts that `files` hold, as a push does: a file it
+/// has no script for adds one, and a script whose file is gone goes with it,
+/// or stays as a Folder where the file was the `init` of a folder.
+pub(crate) fn merge_source_files(
+    document: &mut SettingsBytecode,
+    service: &str,
+    service_dir: &Path,
+    link_enforcement: Option<&LinkEnforcement>,
+    files: Vec<SourceFile>,
+) -> Result<HashMap<String, PathBuf>> {
+    let source_paths = build_editor_source_path_map(document, service, service_dir);
     let mut actual_source_paths = HashMap::new();
     let mut index = None;
     for (path, spec) in files {
@@ -531,10 +568,7 @@ pub(crate) fn merge_editor_source_files_into_document_with(
             target.clone()
         } else {
             let index = index.get_or_insert_with(|| EditorDocumentIndex::new(document));
-            let ensured =
-                ensure_editor_source_target_with_index(document, &spec, &HashSet::new(), index)?;
-            changed |= ensured.changed;
-            ensured.target
+            ensure_editor_source_target_with_index(document, &spec, &HashSet::new(), index)?.target
         };
         let settings_id = target
             .settings_id
@@ -561,17 +595,28 @@ pub(crate) fn merge_editor_source_files_into_document_with(
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
     let packed = packed_link_scripts(document, service, link_enforcement, &fileless);
-    for index in fileless {
+    let missing = selected_editor_source_paths(document, service, service_dir, &fileless);
+    let mut gone = Vec::new();
+    for (index, path) in fileless.into_iter().zip(missing) {
         if packed.contains(&index) {
+            continue;
+        }
+        let leaf = path
+            .and_then(|path| infer_editor_source_path_spec_in_service(service_dir, service, &path))
+            .is_some_and(|spec| !spec.is_init);
+        if leaf {
+            gone.push(index);
             continue;
         }
         let instance = &mut document.instances[index];
         instance.class_name = "Folder".to_string();
         instance.properties.remove("Source");
         instance.properties.remove("RunContext");
-        changed = true;
     }
-    Ok((changed, actual_source_paths))
+    if !gone.is_empty() {
+        crate::settings::instance::remove_instances_at_indices(document, &gone, true)?;
+    }
+    Ok(actual_source_paths)
 }
 
 /// Scripts inside a read-only link package keep their text in the store

@@ -416,6 +416,18 @@ pub(crate) fn snapshot_result(
     }))
 }
 
+/// Saves the open Edit place as it is now to `output`.
+pub(super) fn copy_open_place(output: &Path, project: Option<&Path>) -> Result<()> {
+    daemon_result(
+        op::PLACE_SNAPSHOT,
+        project,
+        json!({ "output": output }),
+        false,
+        None,
+    )?;
+    Ok(())
+}
+
 fn publish_as_open_cloud(args: &PublishArgs, project: Option<&Path>) -> Result<Value> {
     cloud::keys::select(args.key.clone());
     let target = args.publish_as.context("--as needs a place id")?;

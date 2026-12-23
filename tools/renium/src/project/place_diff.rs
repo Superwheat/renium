@@ -2636,7 +2636,7 @@ fn subtree_difference(
     let Some(root) = roots[index].filter(|&root| root < limit) else {
         return;
     };
-    if !show && !args.values {
+    if !show && !args.values && !args.words {
         return;
     }
     let side = if kind == "added" { "after" } else { "before" };
@@ -2659,7 +2659,12 @@ fn subtree_difference(
     entry[side] = location(document, index);
     if show {
         entry["kind"] = json!(kind);
+        if args.words {
+            super::place_diff_words::describe_one_sided(&mut entry, instance);
+        }
         rows.push(entry);
+    } else if args.words {
+        super::place_diff_words::describe_inside(&mut rows[root], entry, instance);
     } else {
         rows[root]
             .as_object_mut()
@@ -2721,7 +2726,7 @@ fn report(
     let mut roots = vec![None; after.instances.len()];
     let mut differences = Vec::new();
     let (mut added, mut removed, mut changed, mut unchanged) = (0, 0, 0, 0);
-    let limit = if args.all {
+    let limit = if args.all || args.words {
         usize::MAX
     } else {
         args.limit.get()
@@ -2746,6 +2751,7 @@ fn report(
     } else {
         HashMap::new()
     };
+    let values = args.values || args.words;
     // Compare records independently; emit in file order so limits and reports
     // remain deterministic, including duplicate sibling identities.
     let compare_record = |instance: &SettingsBytecodeInstance| {
@@ -2758,10 +2764,15 @@ fn report(
                     Some(&instance.class_name),
                     &old.properties,
                     &instance.properties,
-                    args.values,
+                    values,
                 );
-                let mut attributes =
-                    changed_fields(&old.attributes, &instance.attributes, args.values);
+                if args.words
+                    && let Some(source) =
+                        (properties.iter_mut()).find(|field| field["name"] == "Source")
+                {
+                    *source = super::place_diff_words::source_change(old, instance);
+                }
+                let mut attributes = changed_fields(&old.attributes, &instance.attributes, values);
                 if !args.props.is_empty() {
                     properties.retain(|entry| {
                         entry["name"]
@@ -2906,7 +2917,7 @@ fn report(
         });
     }
     crate::app::output::drop_false(&mut result, &["truncated"]);
-    if !args.values && crate::app::output::compact_text_output() {
+    if !values && crate::app::output::compact_text_output() {
         difference_lines(&mut result);
     }
     if !engine_managed.is_empty() {

@@ -36,7 +36,8 @@ use crate::editor::paths::{
     build_editor_instance_paths, build_editor_instance_paths_for_indices,
     build_editor_instance_paths_with_children, build_editor_source_paths_by_index,
     build_editor_source_paths_by_index_with_children, editor_run_context_value,
-    infer_source_script, merge_editor_source_files_into_document_with,
+    infer_source_script, merge_source_files as merge_service_source_files,
+    scripts_match_source_files, service_source_files,
 };
 use crate::project::config;
 use crate::project::layout::apply_configured_project_layout;
@@ -1861,20 +1862,20 @@ pub(crate) fn prepare_rbx_place<'a>(
             } else {
                 None
             };
-            if merge_source_files {
-                document = document.load()?;
-            }
-            let (source_structure_changed, actual_source_paths) =
-                if merge_source_files && settings_file.exists() {
-                    merge_editor_source_files_into_document_with(
+            let mut actual_source_paths = HashMap::new();
+            if merge_source_files && settings_file.exists() {
+                let files = service_source_files(&service, &service_dir)?;
+                if !scripts_match_source_files(&document, &service, &service_dir, &files) {
+                    document = document.load()?;
+                    actual_source_paths = merge_service_source_files(
                         document.to_mut(),
                         &service,
                         &service_dir,
                         link_enforcement.as_ref(),
-                    )?
-                } else {
-                    (false, HashMap::new())
-                };
+                        files,
+                    )?;
+                }
+            }
             let service_name = bytecode_service_name(&document, &settings_file, &service);
             let root_index = editor_service_root_index(&document, &service_name)
                 .or_else(|| settings_root_indices(&document).into_iter().next())
@@ -1912,7 +1913,6 @@ pub(crate) fn prepare_rbx_place<'a>(
                 children_by_parent,
                 root_index,
                 subtree,
-                source_structure_changed,
             )))
         })
         .collect::<Vec<_>>()
@@ -1933,13 +1933,13 @@ pub(crate) fn prepare_rbx_place<'a>(
     let phase_started = Instant::now();
     let total_instances = export_inputs
         .iter()
-        .map(|(_, _, _, _, _, _, _, subtree, _)| subtree.len())
+        .map(|(_, _, _, _, _, _, _, subtree)| subtree.len())
         .sum();
     // Only the cross-service identity index outlives a converted document.
     // Its owned strings allow the service's property maps to be released.
     let per_service_refs = export_inputs
         .par_iter()
-        .map(|(_, _, _, document, _, _, _, subtree, _)| {
+        .map(|(_, _, _, document, _, _, _, subtree)| {
             let referents = subtree
                 .par_iter()
                 .with_min_len(4096)
@@ -1972,7 +1972,7 @@ pub(crate) fn prepare_rbx_place<'a>(
         .any(|(_, _, _, document, ..)| matches!(document, RbxPlaceDocument::File { .. }));
     let build_global = || {
         let mut global_settings_refs = AHashMap::with_capacity(total_instances);
-        for ((_, _, _, document, _, _, _, subtree, _), by_index) in
+        for ((_, _, _, document, _, _, _, subtree), by_index) in
             export_inputs.iter().zip(&per_service_refs)
         {
             for &index in subtree {
@@ -1989,7 +1989,7 @@ pub(crate) fn prepare_rbx_place<'a>(
     };
     let build_compact = || {
         let mut compact_paths = crate::rbx::place_paths::PlaceReferencePaths::default();
-        for ((service, _, _, document, _, _, root, subtree, _), refs) in
+        for ((service, _, _, document, _, _, root, subtree), refs) in
             export_inputs.iter().zip(&per_service_refs)
         {
             if editor_service_root_index(document, service) == Some(*root) {
@@ -2009,7 +2009,7 @@ pub(crate) fn prepare_rbx_place<'a>(
     let needs_paths = any_file_doc
         || export_inputs
             .par_iter()
-            .any(|(service, _, _, document, _, _, _, subtree, _)| {
+            .any(|(service, _, _, document, _, _, _, subtree)| {
                 subtree.par_chunks(4096).any(|chunk| {
                     chunk.iter().any(|&index| {
                         document.instances[index].properties.values().any(|value| {
@@ -2031,7 +2031,7 @@ pub(crate) fn prepare_rbx_place<'a>(
     if needs_paths && legacy_path_keys {
         global_path_refs.reserve(total_instances);
         global_path_segment_refs.reserve(total_instances);
-        for (service_index, (service, _, _, document, _, children, _, subtree, _)) in
+        for (service_index, (service, _, _, document, _, children, _, subtree)) in
             export_inputs.iter().enumerate()
         {
             let paths = build_editor_instance_paths_with_children(document, service, children);
@@ -2102,7 +2102,7 @@ pub(crate) fn prepare_rbx_place<'a>(
                 break;
             }
             let completed = batch.into_par_iter().filter_map(|(rank, (
-            (service, _, service_dir, document, mut source_paths, children, root_index, subtree, _),
+            (service, _, service_dir, document, mut source_paths, children, root_index, subtree),
             by_index,
         ))| {
         if rank > first_failure.load(std::sync::atomic::Ordering::Relaxed) {
@@ -2947,7 +2947,7 @@ pub(crate) fn bytecode_export_place(mut args: BytecodeExportPlaceArgs) -> Result
     };
     let (ahead, build) = rayon::join(
         || read_base_ahead(args.base.as_deref(), &recorded, active_root, &services),
-        || build_rbx_place(active_root, services.clone(), None, false, false, false),
+        || build_rbx_place(active_root, services.clone(), None, false, false, true),
     );
     let mut build = build?;
     let mut top_level_refs = build

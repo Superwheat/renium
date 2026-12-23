@@ -491,6 +491,24 @@ pub(crate) fn newest_sync_entry_holding(
     Ok(None)
 }
 
+/// Writes one file back as its sync entry saved it, and gives the entry that
+/// holds what stood there: `rbx rev --sync` of that undoes this.
+pub(crate) fn restore_file(root: &Path, source: &Path, file: &SyncEntryFile) -> Result<String> {
+    let scopes = vec![file.path.clone()];
+    let before = capture_snapshot(root, &scopes)?;
+    let mut history = SyncHistory::begin(root, source, &before, &scopes.iter().cloned().collect())?;
+    history.record.operation = "restore".into();
+    let target = root.join(&file.path);
+    if let Some(folder) = target.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    atomic_write_file(&target, &file.bytes)?;
+    history.commit(
+        &capture_snapshot(root, &scopes)?,
+        &ProjectSnapshot::default(),
+    )
+}
+
 pub(crate) fn revert_sync(root: &Path, source: &Path, id: &str) -> Result<RevertedSync> {
     let directory = sync_entry_directory(root, source, id)?;
     let record_path = directory.join("sync.rmp");
@@ -925,6 +943,38 @@ mod tests {
         history_command(&root, &source, Some(&first), false, 20)?;
         history_command(&root, &source, Some(&first), true, 20)?;
         assert_eq!(fs::read(root.join(file))?, b"1");
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn one_file_comes_back_and_that_can_be_undone() -> Result<()> {
+        let root = temp_dir("sync-one-file");
+        let (path, other) = (
+            PathBuf::from("src/Workspace/A.luau"),
+            PathBuf::from("src/Workspace/B.luau"),
+        );
+        fs::create_dir_all(root.join("src/Workspace"))?;
+        let write = |a: &str, b: &str| {
+            fs::write(root.join(&path), a)?;
+            fs::write(root.join(&other), b)
+        };
+        let read =
+            || [&path, &other].map(|path| fs::read_to_string(root.join(path)).unwrap_or_default());
+        write("mine", "mine")?;
+        let scopes = vec![PathBuf::from("src/Workspace")];
+        let before = capture_snapshot(&root, &scopes)?;
+        let paths = scopes.iter().cloned().collect();
+        let mut pull = SyncHistory::begin(&root, Path::new("src"), &before, &paths)?;
+        write("Studio's", "Studio's")?;
+        let after = capture_snapshot(&root, &scopes)?;
+        let id = pull.commit(&after, &ProjectSnapshot::default())?;
+
+        let file = sync_entry_file(&root, Path::new("src"), &id, &path)?;
+        let undo = restore_file(&root, Path::new("src"), &file)?;
+        assert_eq!(read(), ["mine", "Studio's"]);
+        revert_sync(&root, Path::new("src"), &undo)?;
+        assert_eq!(read(), ["Studio's", "Studio's"]);
         fs::remove_dir_all(root)?;
         Ok(())
     }

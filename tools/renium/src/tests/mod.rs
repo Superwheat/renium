@@ -1210,6 +1210,69 @@ fn place_export_prevents_legacy_pivot_migration_without_dropping_primary_part_pi
     fs::remove_dir_all(root).unwrap();
 }
 
+/// A place is built from the script files as they stand: a push would add
+/// the ones the store has no script for, and take out the ones whose file is
+/// gone.
+#[test]
+fn a_built_place_has_the_script_files_as_they_stand() {
+    let root = temp_dir("build-loose-scripts");
+    let service_dir = root.join("ServerScriptService");
+    settings_document(vec![
+        settings_instance("root", "ServerScriptService", "ServerScriptService", None),
+        settings_instance("kept", "Kept", "Script", Some(0)),
+        settings_instance("gone", "Gone", "Script", Some(0)),
+        settings_instance("held", "Held", "Script", Some(0)),
+        settings_instance("part", "Handle", "Part", Some(3)),
+        settings_instance("turned", "Turned", "Script", Some(0)),
+    ])
+    .write_file(&service_settings_path(&service_dir))
+    .unwrap();
+    for (file, source) in [
+        ("Kept.server.luau", "return 'kept'"),
+        ("Turned.client.luau", "return 'turned'"),
+        ("New.server.luau", "return 'new'"),
+        ("Systems/Queue.luau", "return 'queue'"),
+    ] {
+        let file = service_dir.join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, source).unwrap();
+    }
+    let build = crate::rbx::model::build_rbx_place(
+        &root,
+        vec!["ServerScriptService".into()],
+        None,
+        false,
+        false,
+        true,
+    )
+    .unwrap();
+    let dom = &build.dom;
+    let mut built = (dom.descendants_of(build.service_roots[0].1))
+        .skip(1)
+        .map(|instance| {
+            let source = match instance.properties.get(&"Source".into()) {
+                Some(RbxVariant::String(source)) => source.as_str(),
+                _ => "",
+            };
+            format!("{} {} {source}", instance.name, instance.class)
+        })
+        .collect::<Vec<_>>();
+    built.sort();
+    assert_eq!(
+        built,
+        [
+            "Handle Part ",
+            "Held Folder ",
+            "Kept Script return 'kept'",
+            "New Script return 'new'",
+            "Queue ModuleScript return 'queue'",
+            "Systems Folder ",
+            "Turned LocalScript return 'turned'",
+        ]
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn deleted_source_file_removes_leaf_but_demotes_init_script() {
     let project_root = temp_dir("deleted-source");
