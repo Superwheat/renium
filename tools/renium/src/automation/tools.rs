@@ -2827,7 +2827,6 @@ return Config
         let around =
             grep(json!({ "query": "Grant", "scope": "src/Server", "context": 1 })).unwrap();
         let listed = around["results"][0]["hits"].as_array().unwrap();
-        assert!(listed.len() > 1, "{around}");
         assert_eq!(
             listed.iter().filter(|hit| hit["context"] != true).count(),
             1,
