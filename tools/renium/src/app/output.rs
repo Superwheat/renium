@@ -659,30 +659,37 @@ pub(crate) fn luau_code_hint(code: &str, result: &Value) -> Option<&'static str>
 }
 
 /// The error of a failed `rbx play --result` or `--client-result` chunk with
-/// its next step: the session it ran in is still up, so the chunk is rerun
-/// there instead of in a new session. A chunk that ran out of time is told
-/// what raises the limit on `play`.
-pub(crate) fn failed_play_result_error(error: &str, client: bool) -> String {
+/// its next step: rerun there when the session it ran in stays up, or in a new
+/// one when the command `ends` it. A chunk that ran out of time is told what
+/// raises the limit on `play`.
+pub(crate) fn failed_play_result_error(error: &str, client: bool, ends: bool) -> String {
     let rerun = if client {
         "`rbx lc 'LUAU'`"
     } else {
         "`rbx l --server 'LUAU'`"
     };
     if error.contains(RUNNER_TIMEOUT_HINT) {
-        return error.replacen(
-            RUNNER_TIMEOUT_HINT,
-            &format!(
+        let raise = if ends {
+            "raise this command's -t SECONDS".to_string()
+        } else {
+            format!(
                 "raise this command's -t SECONDS, or rerun the chunk with {rerun} -t SECONDS; the session is still running"
-            ),
-            1,
-        );
+            )
+        };
+        return error.replacen(RUNNER_TIMEOUT_HINT, &raise, 1);
     }
     let separator = if error.contains("\nHint: ") {
         "; "
     } else {
         "\nHint: "
     };
-    format!("{error}{separator}the session is still running; {rerun} reruns the chunk")
+    let next = if ends {
+        "correct the chunk and run this again; with --keep-open the session stays for `rbx l`"
+            .to_string()
+    } else {
+        format!("the session is still running; {rerun} reruns the chunk")
+    };
+    format!("{error}{separator}{next}")
 }
 
 /// A failed Luau run as the plugin reported it: the folded message, plus the
