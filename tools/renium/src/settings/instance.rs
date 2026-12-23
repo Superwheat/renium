@@ -505,7 +505,10 @@ fn ensure_parent_is_not_descendant(
     Ok(())
 }
 
-fn resolve_parent_index(document: &SettingsBytecode, value: &Value) -> Result<Option<usize>> {
+pub(crate) fn resolve_parent_index(
+    document: &SettingsBytecode,
+    value: &Value,
+) -> Result<Option<usize>> {
     match value {
         Value::Null => Ok(None),
         Value::Number(number) => number

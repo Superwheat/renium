@@ -14,7 +14,7 @@ use crate::bytecode::edit::{bytecode_add_instance, bytecode_remove_instance};
 use crate::bytecode::explorer::{bytecode_explorer_batch, explorer_daemon};
 use crate::bytecode::{
     bytecode_apply_property_batch, bytecode_get_property, bytecode_set_property,
-    bytecode_set_source, find_command, inspect_command, tree_command,
+    bytecode_set_source, find_command, inspect_command, remove_unused_stores, tree_command,
 };
 use crate::cli::Commands;
 use crate::daemon::{bridge_daemon, cursor_poll};
@@ -45,6 +45,12 @@ use crate::studio::automation::{
 };
 
 pub(crate) fn dispatch(command: Commands, project: Option<&Path>) -> Result<()> {
+    let result = run(command, project);
+    remove_unused_stores();
+    result
+}
+
+fn run(command: Commands, project: Option<&Path>) -> Result<()> {
     match command {
         Commands::Plugin(args) => crate::plugins::manage(args),
         Commands::External(args) => crate::plugins::run(args, project),

@@ -409,15 +409,23 @@ fn assert_place_query_text(fx: &Fixture, file: &str) {
             "Workspace.Target ObjectValue Value=Workspace.Lobby.Door",
         ),
         (&["-n", "Border"], borders),
-        (&["-n", "Border", "--limit", "1", "-a"], borders),
+        (&["-n", "Border", "--limit", "1", "--all"], borders),
         (
-            &["-n", "Border", "--limit", "1"],
-            "Workspace.Lobby.Border[1] Part\n1 of 2 shown; --all or --limit N shows more",
+            &["-n", "Border", "-l", "1"],
+            "Workspace.Lobby.Border[1] Part\n1 of 2 shown; --all or -l N shows more",
+        ),
+        (
+            &["-n", "Door", "-F", "size.y,@Owner"],
+            "Workspace.Lobby.Door Part Size.Y=8 @Owner=Ada",
         ),
         (&["Lobby.Border[2]"], "Workspace.Lobby.Border[2] Part"),
         (&["ClassName=Script", "--props", "Source"], &spawner),
         (&["-c", "LocalScript", "--props", "Source"], &helper),
         (&["--source", "spawn"], "Workspace.Spawner Script"),
+        (
+            &["--source", "SPAWN"],
+            "Workspace.Spawner Script\nnothing matches in this letter case; shown is what does in another",
+        ),
         (&["--source", "nope"], "no matches"),
         (
             &["Nope"],
@@ -449,6 +457,63 @@ fn assert_place_query_text(fx: &Fixture, file: &str) {
         err(&["Workspace.Loby", "-n", "Door"]),
         "Nothing is at Workspace.Loby; nearest names: Lobby"
     );
+}
+
+/// `rbx f` in the project and `rbx q` in the place built from it read a
+/// condition alike.
+fn assert_f_and_q_agree(fx: &Fixture, place: &str) {
+    let root = fx.path("");
+    for line in [
+        "ba StarterGui -n Main -c ScreenGui",
+        "ba StarterGui.Main -n Icon -c ImageLabel -p Image=rbxassetid://98579817733785",
+        "ba StarterGui.Main -n Title -c TextLabel -p Font=FredokaOne -p Text=Shop",
+        "ba ServerScriptService -n Off -c Script -p Disabled=true",
+        "ba Workspace -n Rig -c Model",
+        "ba Workspace.Rig -n Base -c Part -p Position=0,30,0 -p Transparency=0.10004",
+    ] {
+        let project = fx.path("renium.project.jsonc");
+        let words = line.split(' ').chain(["--project", &project]);
+        fx.text(&words.collect::<Vec<_>>()).ok();
+    }
+    fx.both(&["bep", "-r", &root, "-o", place]);
+    let door = "Workspace.Lobby.Door";
+    for (asked, found) in [
+        (&["Disabled=true"][..], "ServerScriptService.Off"),
+        (&["is:BaseScript Enabled=false"], "ServerScriptService.Off"),
+        (&["Enabled=true is:LocalScript"], "Workspace.Lobby.Helper"),
+        (&["98579817733785"], "StarterGui.Main.Icon"),
+        (&["rbxassetid://98579817733785"], "StarterGui.Main.Icon"),
+        (&["Font=FredokaOne"], "StarterGui.Main.Title"),
+        (&["is:Model Position.Y>29"], "Workspace.Rig"),
+        (&["is:Model Position.Y<29"], ""),
+        (&["Transparency=.10004"], "Workspace.Rig.Base"),
+        (&["--where", "Tags=Interactive"], door),
+        (&["-t", "Interactive", "-t", "Other"], door),
+        (&["-a", "Owner=Ada"], door),
+        (&["-p", "Size.Y>5", "-p", "Anchored=true"], door),
+        (&["-n", "Door", "-n", "Nope"], door),
+        (
+            &["-c", "Model", "-c", "ScreenGui"],
+            "StarterGui.Main Workspace.Rig",
+        ),
+        (&["-c", "Model,ScreenGui"], "StarterGui.Main Workspace.Rig"),
+        (&["\"Workspace.Lobby.Door\""], door),
+        (&["-n", "door"], door),
+        (&["@Owner=ada"], door),
+    ] {
+        let found = found.split_terminator(' ').collect::<Vec<_>>();
+        let of_files = fx.both(&[&["f", "-r", &root], asked].concat());
+        let paths = of_files.as_array().unwrap().iter();
+        let paths = paths.map(|found| found["path"].as_str().unwrap());
+        assert_eq!(paths.collect::<Vec<_>>(), found, "f {asked:?}");
+        let of_place = fx.json(&[&["q", place], asked].concat()).ok();
+        let paths = of_place["matches"].as_array().unwrap().iter();
+        let paths = paths.map(|found| found["path"].as_array().unwrap());
+        let paths = paths.map(|names| Vec::from_iter(names.iter().filter_map(Value::as_str)));
+        let mut paths = Vec::from_iter(paths.map(|names| names.join(".")));
+        paths.sort_unstable();
+        assert_eq!(paths, found, "q {asked:?}");
+    }
 }
 
 #[test]
@@ -574,6 +639,7 @@ fn export_place_builds_the_project_and_queries_read_the_saved_values() {
         assert_place_query_values(&fx, file);
         assert_place_query_text(&fx, file);
     }
+    assert_f_and_q_agree(&fx, &place_text);
     assert!(
         run_at(
             &fx.root,

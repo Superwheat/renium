@@ -1,4 +1,80 @@
 use super::*;
+use crate::snapshot::export::fetch_text_chunks;
+
+const PICTURE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+/// What a picture is taken from: Studio's window, or the 3D view the plugin
+/// reads where the system lets no process copy a window.
+pub(super) enum Source {
+    Window(input_inject::StudioWindow),
+    View,
+}
+
+impl Source {
+    pub(super) fn label(&self) -> &str {
+        match self {
+            Self::Window(window) => &window.label,
+            Self::View => "3D view",
+        }
+    }
+
+    fn is_the_view_alone(&self) -> bool {
+        cfg!(windows) || matches!(self, Self::View)
+    }
+
+    fn pixels(
+        &self,
+        bridge: &BridgeServer,
+        target: BridgeTarget,
+        player: Option<&str>,
+        preview: &Value,
+    ) -> Result<(u32, u32, Vec<u8>)> {
+        match self {
+            Self::Window(window) => input_inject::capture_window_rgba(window, &|| {
+                drawn_viewport_size(bridge, target, player)
+            }),
+            Self::View => drawn_view(bridge, target, player, preview),
+        }
+    }
+}
+
+fn drawn_view(
+    bridge: &BridgeServer,
+    target: BridgeTarget,
+    player: Option<&str>,
+    preview: &Value,
+) -> Result<(u32, u32, Vec<u8>)> {
+    let taken =
+        bridge.call_for_selector("takePicture", json!({"preview":preview}), target, player)?;
+    ensure_plugin_api_ok(&taken)?;
+    let edit = bridge
+        .runtime_pin_for_selector(BridgeTarget::Edit, None)?
+        .runtime_id;
+    let (text, _) = fetch_text_chunks(PICTURE_CHUNK_BYTES, |start, max_len| {
+        bridge.call_chunk_for_runtime(
+            "readPicture",
+            json!({"content":taken["content"],"chunkStart":start,"maxLen":max_len}),
+            BridgeTarget::Edit,
+            &edit,
+        )
+    })?;
+    unpack_view(&text)
+}
+
+/// The picture in the plugin's text: its size, then its compressed pixels.
+fn unpack_view(text: &str) -> Result<(u32, u32, Vec<u8>)> {
+    let (size, packed) = text.split_once('\n').context("The picture has no size")?;
+    let (width, height) = size.split_once(' ').context("The picture has no size")?;
+    let (width, height) = (width.parse::<u32>()?, height.parse::<u32>()?);
+    let bytes = width as usize * height as usize * 4;
+    let pixels = zstd::bulk::decompress(&base64::decode(packed)?, bytes)?;
+    anyhow::ensure!(
+        pixels.len() == bytes && bytes > 0,
+        "The {width}x{height} picture has {} bytes",
+        pixels.len()
+    );
+    Ok((width, height, pixels))
+}
 
 pub(super) struct Picture {
     pub(super) width: u32,
@@ -15,25 +91,40 @@ pub(super) fn capture(
     args: &ShotArgs,
     bridge: &BridgeServer,
     target: BridgeTarget,
-    window: &input_inject::StudioWindow,
+    source: &Source,
     output: &Path,
     see: impl Fn(Option<&Value>) -> Value,
 ) -> Result<Picture> {
     let player = args.player.as_deref();
-    let drawn_size = || drawn_viewport_size(bridge, target, player);
     if args.preview.is_none()
         && args.crop.is_none()
         && args.annotate.is_none()
         && args.wait_assets.is_none()
     {
-        let (width, height, pixels, seen) =
-            input_inject::capture_window_png(window, output, &drawn_size, || see(None))?;
+        #[cfg(target_os = "macos")]
+        if let Source::Window(window) = source {
+            let (width, height) = input_inject::capture_window_png(window, output)?;
+            return Ok(Picture {
+                width,
+                height,
+                gui: None,
+                shows_the_screen: false,
+                wrong: looks::lines(&see(None), None),
+            });
+        }
+        let (width, height, pixels) = source.pixels(bridge, target, player, &Value::Null)?;
+        let (written, seen) = thread::scope(|scope| {
+            let writing = scope.spawn(|| input_inject::write_png(output, width, height, &pixels));
+            let seen = see(None);
+            (writing.join(), seen)
+        });
+        written.map_err(|_| anyhow!("Writing the picture panicked"))??;
         return Ok(Picture {
             width,
             height,
             gui: None,
             shows_the_screen: has_its_shape(&seen, (width, height)),
-            wrong: looks::lines(&seen, pixels.as_deref().map(|rgba| (width, height, rgba))),
+            wrong: looks::lines(&seen, Some((width, height, &pixels))),
         });
     }
     let wait = args.wait_assets.unwrap_or_default();
@@ -58,7 +149,7 @@ pub(super) fn capture(
     )?;
     ensure_plugin_api_ok(&info)?;
     let prepared = Instant::now();
-    let pixels = input_inject::capture_window_rgba(window, &drawn_size);
+    let pixels = source.pixels(bridge, target, player, &info["token"]);
     let captured = Instant::now();
     let token = info.as_object_mut().and_then(|o| o.remove("token"));
     let seen = see(token.as_ref());
@@ -68,14 +159,15 @@ pub(super) fn capture(
         info["removed"] = json!(true);
     }
     let (width, height, mut pixels) = pixels?;
-    let wrong = looks::lines(&seen, cfg!(windows).then_some((width, height, &pixels[..])));
+    let alone = source.is_the_view_alone();
+    let wrong = looks::lines(&seen, alone.then_some((width, height, &pixels[..])));
     let (w, h) = crop(&mut info, width, height, &mut pixels)?;
     input_inject::write_png(output, w, h, &pixels)?;
     info["phasesMs"] = json!({"prepare":prepared.duration_since(started).as_millis(),"capture":captured.duration_since(prepared).as_millis(),"finish":captured.elapsed().as_millis()});
     Ok(Picture {
         width: w,
         height: h,
-        shows_the_screen: args.crop.is_none() && has_its_shape(&info, (width, height)),
+        shows_the_screen: alone && args.crop.is_none() && has_its_shape(&info, (width, height)),
         gui: Some(info),
         wrong,
     })
@@ -146,6 +238,14 @@ fn a_capture_of_the_whole_screen_gives_click_points() {
         assert_eq!(has_its_shape(&info, captured), shows, "{screen:?}");
     }
     assert!(!has_its_shape(&json!({"ok":false}), (800, 600)));
+}
+
+#[test]
+fn a_picture_of_the_view_is_unpacked_at_its_size() {
+    let packed = base64::encode(zstd::bulk::compress(&[9; 8], 1).unwrap());
+    let picture = unpack_view(&format!("2 1\n{packed}")).unwrap();
+    assert_eq!(picture, (2, 1, vec![9; 8]));
+    assert!(unpack_view(&format!("2 2\n{packed}")).is_err());
 }
 
 #[test]

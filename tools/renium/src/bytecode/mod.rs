@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io;
@@ -40,8 +41,8 @@ use crate::bytecode::explorer::{
 use crate::bytecode::query::parse_property_scope;
 use crate::bytecode::search::{Field, FieldScope, Search, Searched, StoreInstance, Test};
 use crate::bytecode::target::{
-    Route, Shared, Start, Target, check_service, leading_service, path_text, place_store_target,
-    place_store_words, place_words, split_number,
+    Route, Shared, Start, Target, check_service, last_on_the_way, leading_service, path_text,
+    place_store_target, place_store_words, place_words, split_number,
 };
 use crate::bytecode::tree_text::MatchLine;
 use crate::cli::{
@@ -67,7 +68,7 @@ use crate::rbx::decode::rbx_variant_to_settings_json;
 use crate::rbx::encode::{
     rbx_logical_property_name, rbx_model_property_descriptor, rbx_property_descriptor,
 };
-use crate::rbx::given::{given, with_line_breaks};
+use crate::rbx::given::{Reads, given, with_line_breaks};
 use crate::rbx::model::{
     BytecodeModelImportRefs, canonicalize_settings_references_for_move,
     canonicalize_settings_references_for_moves, source_structure_settings_document,
@@ -557,6 +558,29 @@ impl HighLevelBytecodeContext {
         edit::show_container_places(document, rows, children, indices)
     }
 
+    /// Whether the instance at `index` has the property or attribute `name`,
+    /// or the one that `name` is a part of.
+    fn has_value(&mut self, index: usize, name: &str) -> Result<bool> {
+        self.fill(&[index])?;
+        let instance = &self.document.instances[index];
+        let base = name.split('.').next().unwrap_or(name);
+        let attribute = base.strip_prefix('@').unwrap_or(base);
+        Ok(is_property(instance, base) || search::entry(&instance.attributes, attribute).is_some())
+    }
+
+    /// The last instance on the way down `path`, which leads to none, and the
+    /// rest of the path where it names a property or an attribute of that
+    /// instance. With `is_name` the rest came as a word of its own, which
+    /// below a service is a property whether or not the class has it.
+    fn value_at(&mut self, path: &str, is_name: bool) -> Result<Option<(usize, String)>> {
+        let (owner, rest) = last_on_the_way(&self.document, path, false)?;
+        let names = rest.names();
+        let below_service = self.document.instances[owner].parent_index.is_some();
+        let is_value = is_name && below_service && names.len() == 1
+            || !names.is_empty() && self.has_value(owner, &names[0])?;
+        Ok(is_value.then(|| (owner, names.join("."))))
+    }
+
     /// Gives the instances at `indices` the values that `fields` show, and
     /// notes in each field whether one of them has it.
     fn fill_shown(&mut self, indices: &[usize], fields: &[Field]) -> Result<()> {
@@ -592,13 +616,16 @@ fn high_level_context(
     project_root: &Path,
     src_root: &Path,
     service: &str,
+    pulls: bool,
 ) -> Result<HighLevelBytecodeContext> {
     validate_filesystem_instance_name(service, "service")?;
     let (project_root, src_root) = configured_project_layout(project_root, src_root)?;
     let src_root = absolutize_under(&project_root, &src_root);
     let canonical_service_dir = src_root.join(service);
     let settings_file = service_settings_path(&canonical_service_dir);
-    pull_missing_service_store(&settings_file);
+    if pulls {
+        pull_missing_service_store(&settings_file);
+    }
     let loaded = config::try_load_project(None, Some(&project_root))?
         .filter(|loaded| absolutize_under(&loaded.root, &loaded.project.source_root) == src_root);
     let projection = loaded.as_ref().map(config::stage_project).transpose()?;
@@ -701,10 +728,19 @@ type Sought = (String, Result<Place>);
 pub(crate) struct UnknownName {
     typed: String,
     nearest: Vec<String>,
+    /// The path of the property or attribute that it names instead.
+    value: Option<String>,
 }
 
 impl std::fmt::Display for UnknownName {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(value) = &self.value {
+            let (typed, value) = (&self.typed, quoted(value));
+            return write!(
+                formatter,
+                "{typed} is no instance but a property: `rbx bg {value}` reads it"
+            );
+        }
         write!(
             formatter,
             "No service or instance is named {}; ",
@@ -718,6 +754,20 @@ impl std::fmt::Display for UnknownName {
 }
 
 impl std::error::Error for UnknownName {}
+
+impl UnknownName {
+    fn value_in(error: &anyhow::Error) -> Option<String> {
+        error.downcast_ref::<Self>()?.value.clone()
+    }
+}
+
+/// Whether an instance has the property `name`, stored or not.
+pub(crate) fn is_property(instance: &SettingsBytecodeInstance, name: &str) -> bool {
+    search::ClassProperty::of(&instance.class_name, name)
+        .name
+        .is_some()
+        || assign::places(instance, name, PropertyScope::Property)
+}
 
 /// The saved stores a command looks in for what its words name, each opened
 /// once.
@@ -811,13 +861,15 @@ impl<'a> Stores<'a> {
         Ok(places)
     }
 
-    fn load(&self, service: &str) -> Result<HighLevelBytecodeContext> {
-        high_level_context(&self.project.project_root, &self.project.src_root, service)
+    /// Reads a store; with `pulls`, one the project has not comes from Studio.
+    fn load(&self, service: &str, pulls: bool) -> Result<HighLevelBytecodeContext> {
+        let project = self.project;
+        high_level_context(&project.project_root, &project.src_root, service, pulls)
     }
 
     fn open(&mut self, service: &str) -> Result<&mut HighLevelBytecodeContext> {
         if !self.opened.contains_key(service) {
-            let ctx = self.load(service)?;
+            let ctx = self.load(service, true)?;
             self.opened.insert(service.to_string(), ctx);
         }
         let opened = self.opened.get_mut(service);
@@ -825,9 +877,9 @@ impl<'a> Stores<'a> {
     }
 
     /// The store of a service that no other word needs.
-    fn take(&mut self, service: &str) -> Result<HighLevelBytecodeContext> {
+    fn take(&mut self, service: &str, pulls: bool) -> Result<HighLevelBytecodeContext> {
         let opened = self.opened.remove(service);
-        opened.map_or_else(|| self.load(service), Ok)
+        opened.map_or_else(|| self.load(service, pulls), Ok)
     }
 
     /// The path of the instance that a word names by its place in the files: a
@@ -901,6 +953,50 @@ impl<'a> Stores<'a> {
         }
     }
 
+    /// What `in` shows of each word: the instance it leads to, whole or with
+    /// the properties and attributes asked for by name, at the end of its path
+    /// or as words behind it. `service` is the one that was given.
+    fn with_values(
+        &mut self,
+        service: Option<&str>,
+        sought: Vec<Sought>,
+    ) -> Result<Vec<(Sought, Vec<String>)>> {
+        let (root, src) = (&self.project.project_root, &self.project.src_root);
+        let known = |name: &str| project_knows_service(root, src, name);
+        let mut shown = Vec::<(Sought, Vec<String>)>::new();
+        for (typed, place) in sought {
+            let value = place.as_ref().err().and_then(UnknownName::value_in);
+            let typed = value.unwrap_or(typed);
+            if place.is_err()
+                && let Some(((_, Ok((service, rows))), names)) = shown.last_mut()
+                && self.open(service)?.has_value(rows[0], &typed)?
+            {
+                names.push(typed);
+                continue;
+            }
+            let service = leading_service(&typed, known).or(service);
+            let value = match (&place, service) {
+                (Err(_), Some(service)) => {
+                    let ctx = self.open(service);
+                    let value = ctx.and_then(|ctx| ctx.value_at(&typed, false));
+                    let value = value.ok().flatten();
+                    value.map(|(row, name)| ((service.to_string(), vec![row]), name))
+                }
+                _ => None,
+            };
+            match (value, shown.last_mut()) {
+                (Some((place, name)), Some(((_, Ok(last)), names)))
+                    if *last == place && !names.is_empty() =>
+                {
+                    names.push(name);
+                }
+                (Some((place, name)), _) => shown.push(((typed, Ok(place)), vec![name])),
+                (None, _) => shown.push(((typed, place), Vec::new())),
+            }
+        }
+        Ok(shown)
+    }
+
     /// Where `target` leads in a service, or in another one that it names.
     fn within(&mut self, service: &str, target: &Target<'_>) -> Result<Place> {
         let found = read_matches(self.open(service)?, target);
@@ -924,16 +1020,23 @@ impl<'a> Stores<'a> {
         for word in words {
             let services = target::nearest_service(word).into_iter();
             let nearest = services.map(|(nearness, service)| (nearness, service.to_string()));
-            sought.push((word, Vec::new(), nearest.collect::<Vec<_>>()));
+            sought.push((word, Vec::new(), nearest.collect::<Vec<_>>(), None));
         }
         for service in saved_services(self.project)? {
             let mut leads = self.opened.contains_key(&service);
-            let ctx = self.take(&service)?;
-            for (word, found, nearest) in &mut sought {
+            let mut ctx = self.take(&service, false)?;
+            for (word, found, nearest, value) in &mut sought {
                 let route = Route::of(word);
                 let (other_case, rows) = target::anywhere(&ctx.document, &route, &[], shared);
                 if rows.is_empty() && found.is_empty() {
                     nearest.extend(target::nearest(&ctx.document, word));
+                    if let Ok(Some((owner, name))) = ctx.value_at(word, false)
+                        && ctx.document.instances[owner].parent_index.is_some()
+                    {
+                        let path = format!("{}.{name}", ctx.path(owner));
+                        let found = (target::depth(&ctx.document, owner), path);
+                        *value = value.take().into_iter().chain([found]).min();
+                    }
                 }
                 leads |= !rows.is_empty();
                 found.extend(rows.into_iter().map(|row| {
@@ -945,39 +1048,42 @@ impl<'a> Stores<'a> {
                 self.opened.insert(service, ctx);
             }
         }
-        let places = sought.into_iter().map(|(word, mut found, mut nearest)| {
-            found.sort_unstable();
-            let Some((other_case, least, service, row)) = found.first().cloned() else {
-                nearest.sort_unstable();
-                bail!(UnknownName {
-                    typed: word.clone(),
-                    nearest: nearest.into_iter().map(|(_, path)| path).take(5).collect(),
-                });
-            };
-            found.retain(|(case, ..)| *case == other_case);
-            let is_alone =
-                |(_, depth, ..): &(_, usize, _, _)| shared == Shared::Nearest && *depth > least;
-            if found.get(1).is_none_or(is_alone) {
-                return Ok(((service, vec![row]), found.len() - 1));
-            }
-            if found.iter().all(|(_, _, other, _)| *other == service) {
-                let rows = found.into_iter().map(|(.., row)| row).collect::<Vec<_>>();
-                return match shared {
-                    Shared::Nearest => Ok(((service, rows), 0)),
-                    Shared::Refused => {
-                        let document = &self.opened[&service].document;
-                        Err(Target::path(word).ambiguous(document, &rows))
-                    }
+        let places = sought
+            .into_iter()
+            .map(|(word, mut found, mut nearest, value)| {
+                found.sort_unstable();
+                let Some((other_case, least, service, row)) = found.first().cloned() else {
+                    nearest.sort_unstable();
+                    bail!(UnknownName {
+                        typed: word.clone(),
+                        nearest: nearest.into_iter().map(|(_, path)| path).take(5).collect(),
+                        value: value.map(|(_, path)| path),
+                    });
                 };
-            }
-            let shown = found.iter().take(target::LISTED);
-            let shown = shown.map(|(_, _, service, row)| self.opened[service].path(*row));
-            let mut listed = shown.collect::<Vec<_>>().join(", ");
-            if found.len() > target::LISTED {
-                listed += &format!(" and {} more", found.len() - target::LISTED);
-            }
-            Err(target::shared_name(word, found.len(), &listed))
-        });
+                found.retain(|(case, ..)| *case == other_case);
+                let is_alone =
+                    |(_, depth, ..): &(_, usize, _, _)| shared == Shared::Nearest && *depth > least;
+                if found.get(1).is_none_or(is_alone) {
+                    return Ok(((service, vec![row]), found.len() - 1));
+                }
+                if found.iter().all(|(_, _, other, _)| *other == service) {
+                    let rows = found.into_iter().map(|(.., row)| row).collect::<Vec<_>>();
+                    return match shared {
+                        Shared::Nearest => Ok(((service, rows), 0)),
+                        Shared::Refused => {
+                            let document = &self.opened[&service].document;
+                            Err(Target::path(word).ambiguous(document, &rows))
+                        }
+                    };
+                }
+                let shown = found.iter().take(target::LISTED);
+                let shown = shown.map(|(_, _, service, row)| self.opened[service].path(*row));
+                let mut listed = shown.collect::<Vec<_>>().join(", ");
+                if found.len() > target::LISTED {
+                    listed += &format!(" and {} more", found.len() - target::LISTED);
+                }
+                Err(target::shared_name(word, found.len(), &listed))
+            });
         Ok(places.collect())
     }
 
@@ -989,7 +1095,10 @@ impl<'a> Stores<'a> {
                 0 => String::new(),
                 others => format!("; `rbx f {word}` finds {others} more"),
             };
-            eprintln!("{word} is {}{others}", self.opened[&service].path(row));
+            let path = self.opened[&service].path(row);
+            if path != word {
+                eprintln!("{word} is {path}{others}");
+            }
         }
         Ok((service, rows))
     }
@@ -1033,6 +1142,10 @@ pub(crate) fn place_names(
             }
             // A real service that the project has no store of may get one.
             Err(error) => {
+                if let Some(path) = UnknownName::value_in(&error) {
+                    *word = path;
+                    continue;
+                }
                 target::spell_service(word);
                 if leading_service(word, |name| check_service(name).is_ok()).is_none() {
                     return Err(error);
@@ -1298,7 +1411,7 @@ pub(crate) fn saved_children_line_in(root: &Path, src: &Path, error: &str) -> Op
     {
         return None;
     }
-    let ctx = high_level_context(root, src, service).ok()?;
+    let ctx = high_level_context(root, src, service, false).ok()?;
     let found = Target::path(path).matches(&ctx.document, Shared::Nearest);
     let [index] = found.ok()?[..] else {
         return None;
@@ -1630,21 +1743,29 @@ fn prints_match_lines(args: &FindArgs, mode: OutputMode) -> bool {
     )
 }
 
-/// The services the project has a store of.
+/// The services the project has a store or script files of, in the source
+/// folder or in one that its tree maps.
 fn saved_services(project: &ProjectSourceArgs) -> Result<Vec<String>> {
     let (root, src) = configured_project_layout(&project.project_root, &project.src_root)?;
-    let services = crate::project::storage::service_directories(&absolutize_under(&root, &src))?
-        .iter()
-        .filter(|dir| service_settings_path(dir).is_file())
-        .map(|dir| {
+    let loaded = config::try_load_project(None, Some(&root))?;
+    let holds_scripts = |dir: &Path| !crate::automation::tools::script_files(dir).is_empty();
+    let mut services = BTreeSet::new();
+    for dir in crate::project::storage::service_directories(&absolutize_under(&root, &src))? {
+        if service_settings_path(&dir).is_file() || loaded.is_some() && holds_scripts(&dir) {
             let name = dir.file_name().and_then(|name| name.to_str());
-            name.map(str::to_owned).context("Invalid service name")
-        })
-        .collect::<Result<Vec<_>>>()?;
-    if services.is_empty() && config::try_load_project(None, Some(&root))?.is_none() {
-        return Err(config::no_project(Some(&root)));
+            services.insert(name.context("Invalid service name")?.to_string());
+        }
     }
-    Ok(services)
+    match loaded {
+        Some(loaded) => {
+            let mapped = config::project_target_source_mappings(&loaded, false)?.into_iter();
+            let mapped = mapped.filter(|mapped| mapped.source.exists());
+            services.extend(mapped.filter_map(|mapped| mapped.target.into_iter().next()));
+        }
+        None if services.is_empty() => return Err(config::no_project(Some(&root))),
+        None => {}
+    }
+    Ok(services.into_iter().collect())
 }
 
 /// The properties and attributes `--fields` names, each to find out whether
@@ -1700,15 +1821,21 @@ fn search_rows(
         goes_on = !matches || found(&instance);
         goes_on
     })?;
-    if !goes_on || unplaced.is_empty() {
-        return Ok(());
-    }
     let children = paths.children(document);
-    let pivots = edit::container_pivots(document, rows, children, &unplaced)?;
-    visit_rows(document, rows, &unplaced, reads(), |document, index| {
-        let instance = StoreInstance::new(document, index, paths, pivots.get(&index));
-        !search.matches(&instance) || found(&instance)
-    })
+    // A few of them can reach the limit; placing them all reads more at once.
+    let (few, others) = unplaced.split_at(unplaced.len().min(1024));
+    for models in [few, others] {
+        if !goes_on || models.is_empty() {
+            break;
+        }
+        let pivots = edit::container_pivots(document, rows, children, models)?;
+        visit_rows(document, rows, models, reads(), |document, index| {
+            let instance = StoreInstance::new(document, index, paths, pivots.get(&index));
+            goes_on = !search.matches(&instance) || found(&instance);
+            goes_on
+        })?;
+    }
+    Ok(())
 }
 
 /// Searches one service; false where it has nothing at the scope asked for
@@ -1719,7 +1846,7 @@ fn find_service(
     stores: &mut Stores<'_>,
     (service, several): (&str, bool),
 ) -> Result<bool> {
-    let mut ctx = stores.take(service)?;
+    let mut ctx = stores.take(service, !several)?;
     let requested = args.fields.join(",");
     // A record of values alone does not say whose they are.
     let fields = match text_form_prints_fields(&requested, TextForm::Paths) {
@@ -2062,21 +2189,39 @@ fn inspect_in(stores: &mut Stores<'_>, mut args: InspectArgs) -> Result<()> {
         });
     }
     let more = std::mem::take(&mut args.more_targets);
+    let (root, src) = (&stores.project.project_root, &stores.project.src_root);
+    let known = |name: &str| project_knows_service(root, src, name);
+    let first = args.target.service_or_target.as_ref();
+    let first = first.filter(|word| leading_service(word, known) == Some(word.as_str()));
+    let service = args.target.service.as_ref().or(first).cloned();
     let places = stores.read(&mut args.target, more)?;
+    let places = stores.with_values(service.as_deref(), places)?;
     let mode = OutputMode::parse(&args.output)?;
-    let requested = args.fields.join(",");
-    let fields = parse_requested_fields(Some(&requested));
-    let shown = shown_fields(&args.fields)?;
-    let found = places.iter().filter_map(|(_, place)| place.as_ref().ok());
+    let found = (places.iter()).filter_map(|((_, place), _)| place.as_ref().ok());
     for (service, ctx) in &mut stores.opened {
         let of_service = found.clone().filter(|(of, _)| of == service);
-        let first = of_service.map(|(_, found)| found[0]).collect::<Vec<_>>();
-        ctx.fill_shown(&first, &shown)?;
+        ctx.fill(&of_service.map(|(_, found)| found[0]).collect::<Vec<_>>())?;
     }
-    let lines = tree_text::prints_inspected(mode, &requested);
+    let mut noted = Vec::new();
+    let (places, names): (Vec<_>, Vec<_>) = places.into_iter().unzip();
+    let asked = (places.iter().zip(names)).filter(|((_, place), _)| place.is_ok());
+    let mut asked = asked
+        .map(|(_, names)| names)
+        .collect::<Vec<_>>()
+        .into_iter();
     let printed = print_targets(places, args.pretty, |typed, (service, found)| {
         let ctx = stores.open(&service)?;
         let first = found[0];
+        let requested = match asked.next().unwrap_or_default() {
+            names if names.is_empty() => args.fields.clone(),
+            names => std::iter::once("path".to_string()).chain(names).collect(),
+        };
+        let shown = shown_fields(&requested)?;
+        ctx.fill_shown(&[first], &shown)?;
+        noted.extend(shown);
+        let requested = requested.join(",");
+        let fields = parse_requested_fields(Some(&requested));
+        let lines = tree_text::prints_inspected(mode, &requested);
         // Siblings that share a name are shown by their first, with a line
         // saying how to pick another: asking for one of them is no failure.
         let shared = |index: &usize| {
@@ -2113,7 +2258,7 @@ fn inspect_in(stores: &mut Stores<'_>, mut args: InspectArgs) -> Result<()> {
         }
         Ok(Printed::Text(text))
     });
-    note_missing_fields(&shown);
+    note_missing_fields(&noted);
     printed
 }
 
@@ -2189,9 +2334,9 @@ fn read_matches(ctx: &HighLevelBytecodeContext, target: &Target<'_>) -> Result<V
     }
 }
 
-/// Reads properties of the instance the words name. The word after a service
-/// or after `SERVICE.PATH` is a property where no instance goes by it: `bg
-/// Lighting Ambient`, `bg Workspace.Door Size`.
+/// Reads properties of the instance the words name. The end of a path that no
+/// instance goes by is a property of the last one on the way: `bg Lighting
+/// Ambient`, `bg Workspace.Door Size`, `bg Workspace.Door.Size`.
 pub(super) fn bytecode_get_property(mut args: BytecodeGetPropertyArgs) -> Result<()> {
     let project = ProjectSourceArgs::current();
     let mut stores = Stores::new(&project);
@@ -2210,24 +2355,44 @@ pub(super) fn bytecode_get_property(mut args: BytecodeGetPropertyArgs) -> Result
         args.property_after_target.splice(0..0, words);
         return read_properties(args, &mut stores);
     }
-    place_store_target(&mut args.input, None, &mut args.selector.target)?;
-    let mut below = args.clone();
+    let is_name = (word.as_deref()).is_some_and(|word| !word.contains(['.', '/', '\\']));
     if word.is_some() {
-        let above = below.selector.target.take();
-        below.input.service_or_file = above.or(below.input.service_or_file);
-        below.selector.target.clone_from(&word);
-        place_store_target(&mut below.input, None, &mut below.selector.target)?;
+        place_store_target(&mut args.input, None, &mut args.selector.target)?;
+        let above = args.selector.target.take();
+        args.input.service_or_file = above.or(args.input.service_or_file);
+        args.selector.target = word;
     }
-    let read = read_properties(below, &mut stores);
-    let Some(word) = word.filter(|word| read.is_err() && !word.contains(['.', '/', '\\'])) else {
-        return read;
-    };
-    let service = args.input.service_or_file.as_deref().unwrap_or_default();
-    if args.selector.target.is_none() && reflected_property_default(service, &word).is_none() {
-        return read;
+    place_store_target(&mut args.input, None, &mut args.selector.target)?;
+    let mut of_file = None;
+    if let Some(path) = &args.selector.target
+        && let Ok(ctx) = opened(&mut stores, &args.input, &mut of_file)
+        && (Target::path(path).matches(&ctx.document, Shared::Nearest))
+            .is_ok_and(|found| found.is_empty())
+        && let Ok(Some((owner, property))) = ctx.value_at(path, is_name)
+    {
+        args.selector.target = Some(ctx.path(owner));
+        args.property_after_target.insert(0, property);
     }
-    args.property_after_target.insert(0, word);
     read_properties(args, &mut stores)
+}
+
+/// The store that `input` names, a file of its own in `of_file`.
+fn opened<'a>(
+    stores: &'a mut Stores<'_>,
+    input: &BytecodeFileArgs,
+    of_file: &'a mut Option<HighLevelBytecodeContext>,
+) -> Result<&'a mut HighLevelBytecodeContext> {
+    let (file, service) = (
+        input.settings_file.as_deref(),
+        input.service_or_file.as_deref(),
+    );
+    match project_service_input(file, service, None) {
+        Some(service) => stores.open(service),
+        None => {
+            let read = resolve_bytecode_read_input(file, service, None)?;
+            Ok(of_file.insert(HighLevelBytecodeContext::of_file(read)))
+        }
+    }
 }
 
 fn read_properties(mut args: BytecodeGetPropertyArgs, stores: &mut Stores<'_>) -> Result<()> {
@@ -2237,16 +2402,8 @@ fn read_properties(mut args: BytecodeGetPropertyArgs, stores: &mut Stores<'_>) -
     let properties = get_property_names(&mut args)?;
     let scope = parse_property_scope(&args.scope)?;
     let target = Target::of(&args.selector)?;
-    let (file, service) = (&args.input.settings_file, &args.input.service_or_file);
-    let mut of_file;
-    let ctx = match project_service_input(file.as_deref(), service.as_deref(), None) {
-        Some(service) => stores.open(service)?,
-        None => {
-            let read = resolve_bytecode_read_input(file.as_deref(), service.as_deref(), None)?;
-            of_file = HighLevelBytecodeContext::of_file(read);
-            &mut of_file
-        }
-    };
+    let mut of_file = None;
+    let ctx = opened(stores, &args.input, &mut of_file)?;
     let index = target.find_one_or_service(&ctx.document, &ctx.settings_file, Shared::Nearest)?;
     ctx.fill(&[index])?;
     let instance = &ctx.document.instances[index];
@@ -2259,6 +2416,7 @@ fn read_properties(mut args: BytecodeGetPropertyArgs, stores: &mut Stores<'_>) -
         let value = stored_property_value(ctx, index, property, scope);
         match value {
             Ok(value) => {
+                let value = value_text::shown_payload(&value).unwrap_or(value);
                 values.insert(property.clone(), value);
             }
             Err(error) if args.partial && error.to_string().contains("not found:") => {
@@ -2791,6 +2949,16 @@ fn stored_property_form(
             crate::editor::review::externally_managed_property_error(&instance.name, property)
         );
     }
+    if instance.class_name == "Lighting"
+        && names_property(instance, property, scope)
+        && property.eq_ignore_ascii_case("Technology")
+        && instance.properties.contains_key("LightingStyle")
+        && !value.is_null()
+    {
+        bail!(
+            "Studio does not take Lighting.Technology in this place, which has LightingStyle in its stead; set that: `rbx bs Lighting LightingStyle=Realistic` (or Soft)"
+        );
+    }
     validate_auto_property_name(document, index, property, scope)?;
     let canonical_property = canonical_stored_property_name(document, index, property, scope)?;
     let logical_property =
@@ -2936,9 +3104,8 @@ fn assignments_result(
     let names = assignments
         .iter()
         .map(|assignment| {
-            assignment
-                .split_once('=')
-                .map_or(assignment.as_str(), |(name, _)| name)
+            let named = assignment.split_once('=');
+            assign::split_sign(named.map_or(assignment, |(name, _)| name)).0
         })
         .collect::<Vec<_>>();
     let mut combined = json!({ "ok": true, "set": names });
@@ -2956,7 +3123,17 @@ fn assignments_result(
             }
         }
     }
+    add_attribute_types(&mut combined, &outcomes);
     combined
+}
+
+/// Adds the types the new attributes of `outcomes` got.
+fn add_attribute_types<'a>(result: &mut Value, outcomes: impl IntoIterator<Item = &'a Value>) {
+    let types = outcomes.into_iter();
+    let types = types.filter_map(|outcome| outcome.get("attributeTypes")?.as_object());
+    for (name, kind) in types.flatten() {
+        result["attributeTypes"][name] = kind.clone();
+    }
 }
 
 /// Pushes the edited instance when asked, with its read-back, and prints.
@@ -3078,7 +3255,7 @@ impl PushedMatches<'_> {
         };
         let rows = studio.as_array().cloned().unwrap_or_default();
         let mut verified = Some(rows.len() == read.len());
-        for ((row, path), index) in rows.iter().zip(read).zip(indices) {
+        for ((row, path), index) in rows.iter().zip(read).zip(indices.iter().copied()) {
             match crate::bytecode::edit::read_back_verifies(
                 row,
                 &path.path_segments,
@@ -3102,6 +3279,9 @@ impl PushedMatches<'_> {
             }
         }
         result["studio"] = studio;
+        if let Some(row) = indices.first() {
+            edit::note_unread(result, &stored.instances[*row].class_name, properties);
+        }
         Ok(())
     }
 }
@@ -3127,7 +3307,23 @@ fn set_property_of_several(
         };
         args.selector.target = targets.first().cloned();
         let scope = Target::of(&args.selector)?.find_or_service(&document, &settings_file)?;
-        let matched = where_matches(&mut document, rows, &service, scope, query)?;
+        let mut matched = where_matches(&mut document, rows, &service, scope, query)?;
+        let property_scope = parse_property_scope(&args.scope)?;
+        let parent = assignments.iter().find(|(name, _)| {
+            is_structural_property(name, property_scope) && name.eq_ignore_ascii_case("parent")
+        });
+        if let Some((_, parent)) = parent {
+            let parent = Reads::Open.read(parent.clone())?;
+            let parent = instance_api::resolve_parent_index(&document, &parent)?;
+            retain_moving(&document, &mut matched, parent);
+            if let (Some(parent), true) = (parent, matched.is_empty()) {
+                bail!(
+                    "Everything under {} that matches '{query}' is in {} already",
+                    path_text(&document, scope),
+                    path_text(&document, parent)
+                );
+            }
+        }
         result["where"] = json!(query);
         result["scope"] = json!(path_text(&document, scope));
         result["matched"] = json!(matched.len());
@@ -3177,6 +3373,7 @@ fn set_property_of_several(
     };
     result["changedPaths"] = outcome["changedPaths"].clone();
     result["settingsFile"] = json!(settings_file);
+    add_attribute_types(&mut result, outcomes.iter().flatten());
     note_settled(&mut result, told);
     if truncated {
         result["truncated"] = json!(true);
@@ -3269,14 +3466,7 @@ pub(crate) fn bytecode_rename_where(
         );
     }
     let paths = instance_paths(&document, &service, &rows);
-    let links = store_link_enforcement(&settings_file, override_packages)?;
-    let mut refusals = Refusals::default();
-    for (row, path) in rows.iter().zip(&paths) {
-        if let Err(error) = check_link_path(&links, &service, path, true) {
-            refusals.add(*row, "", &error);
-        }
-    }
-    refusals.check()?;
+    check_link_paths(&settings_file, &service, &paths, override_packages)?;
     let ids = (rows.iter())
         .map(|&row| document.instances[row].settings_id.clone())
         .collect::<Vec<_>>();
@@ -3327,6 +3517,63 @@ pub(crate) fn bytecode_rename_where(
     }
     crate::automation::requires::note_requires(&mut result, &placed);
     print_json_output(&result, false)
+}
+
+/// The ids of the instances under the one with the id `scope` that match
+/// `query`, for a move into another store. One that would change a read-only
+/// link refuses the call, unless packages are overridden.
+pub(crate) fn matched_to_move(
+    settings_file: &Path,
+    scope: &str,
+    query: &str,
+    override_packages: bool,
+) -> Result<Vec<String>> {
+    let (mut document, rows) = read_whole_store(settings_file)?;
+    let service = bytecode_service_name(&document, settings_file, "");
+    let scope = Target::id(scope).find(&document, settings_file)?;
+    let mut matched = where_matches(&mut document, rows, &service, scope, query)?;
+    retain_moving(&document, &mut matched, None);
+    let paths = instance_paths(&document, &service, &matched);
+    check_link_paths(settings_file, &service, &paths, override_packages)?;
+    let ids = matched.iter().map(|&row| &document.instances[row]);
+    Ok(ids.map(|instance| instance.settings_id.clone()).collect())
+}
+
+/// Leaves of `matched` what a move under `parent` takes: no match below
+/// another, which goes with that one, and none that is, holds or is in the
+/// parent.
+fn retain_moving(document: &SettingsBytecode, matched: &mut Vec<usize>, parent: Option<usize>) {
+    let above = |index: usize| {
+        let parent_of = |index: &usize| document.instances[*index].parent_index;
+        std::iter::successors(parent_of(&index), parent_of)
+    };
+    let stays = (parent.into_iter())
+        .flat_map(|parent| std::iter::once(parent).chain(above(parent)))
+        .collect::<HashSet<_>>();
+    let moves = (matched.iter().copied())
+        .filter(|index| !stays.contains(index))
+        .collect::<HashSet<_>>();
+    matched.retain(|index| {
+        let goes_along = |above: usize| moves.contains(&above) || Some(above) == parent;
+        moves.contains(index) && !above(*index).any(goes_along)
+    });
+}
+
+/// `check_link_path` with what is below them, for each of `paths`.
+fn check_link_paths(
+    settings_file: &Path,
+    service: &str,
+    paths: &[EditorInstancePath],
+    override_packages: bool,
+) -> Result<()> {
+    let links = store_link_enforcement(settings_file, override_packages)?;
+    let mut refusals = Refusals::default();
+    for (position, path) in paths.iter().enumerate() {
+        if let Err(error) = check_link_path(&links, service, path, true) {
+            refusals.add(position, "", &error);
+        }
+    }
+    refusals.check()
 }
 
 /// Properties Studio derives rather than saves become the saved property:
@@ -3583,6 +3830,17 @@ fn set_store_properties(
             }
         })
         .collect::<Result<Vec<_>>>()?;
+    for (name, value) in edits
+        .first()
+        .map_or(&[][..], |(_, assignments)| *assignments)
+    {
+        let mut scaled = indices.clone();
+        scaled.retain(|index| assign::scales(&document.instances[*index], name, scope));
+        if !scaled.is_empty() {
+            let (_, sign) = assign::split_sign(name);
+            return Err(assign::scale_refusal(&document, &scaled, sign, value));
+        }
+    }
     let materialized = crate::app::profile::span("edited rows read");
     let placed = (indices.iter().zip(edits))
         .filter(|(index, (_, assignments))| {
@@ -3626,6 +3884,7 @@ fn set_store_properties(
         before: None,
         moved: HashSet::new(),
         children: None,
+        parent: None,
         sources: Vec::new(),
         store_edited: false,
     };
@@ -3636,7 +3895,12 @@ fn set_store_properties(
         true => instance_paths(&edit.document, &service, &indices),
         false => Vec::new(),
     };
-    for (position, (index, (_, assignments))) in indices.into_iter().zip(edits).enumerate() {
+    // What a shifted Model or Folder holds goes along with it.
+    let shifted = match assigned().any(|(name, _)| assign::shifts(name)) {
+        true => indices.iter().copied().collect::<HashSet<_>>(),
+        false => HashSet::new(),
+    };
+    for (position, (&index, (_, assignments))) in indices.iter().zip(edits).enumerate() {
         let owned = reject_owned_instance(&edit.document, index).and_then(|()| {
             let path = linked.get(position);
             path.map_or(Ok(()), |path| {
@@ -3648,7 +3912,12 @@ fn set_store_properties(
             continue;
         }
         let mut outcomes = Vec::with_capacity(assignments.len());
+        let carried = !shifted.is_empty() && edit.is_carried(index, &shifted);
         for (property, value) in *assignments {
+            if carried && assign::shifts(property) {
+                outcomes.push(AppliedAssignment::moved(index, property.clone(), 0));
+                continue;
+            }
             match edit.apply(index, property, value.clone()) {
                 Ok(outcome) => outcomes.push(outcome),
                 Err(error) => refusals.add(position, "", &error),
@@ -3656,7 +3925,14 @@ fn set_store_properties(
         }
         applied.push(outcomes);
     }
-    refusals.check()?;
+    if edits.len() > 1 {
+        refusals.name(|refused| {
+            let rows = refused.into_iter().map(|position| indices[position]);
+            target::path_texts(&edit.document, &rows.collect::<Vec<_>>())
+        });
+    }
+    // One assignment to many instances is refused for much the same reason.
+    refusals.check_first(10)?;
     drop(assigning);
     let finished = edit.finish(applied);
     release_settings_file_locks(locks);
@@ -3687,8 +3963,10 @@ struct StorePropertyEdit<'a> {
     before: Option<(SettingsBytecode, Vec<Option<PathBuf>>)>,
     /// The renamed and moved instances with their descendants.
     moved: HashSet<usize>,
-    /// The children of each instance, kept until an assignment moves one.
+    /// The children of each instance, as the assignments so far leave them.
     children: Option<Vec<Vec<usize>>>,
+    /// The last parent given, and its row.
+    parent: Option<(Value, usize)>,
     /// The script sources to write, by instance index.
     sources: Vec<(usize, String)>,
     store_edited: bool,
@@ -3707,9 +3985,34 @@ struct AppliedAssignment {
     structural: bool,
     /// How many parts the place given to a Model or a Folder moved.
     moved: Option<usize>,
+    guessed: Option<String>,
+}
+
+impl AppliedAssignment {
+    fn moved(index: usize, place: String, parts: usize) -> Self {
+        Self {
+            index,
+            stored: Some(place.clone()),
+            requested: place,
+            attribute: false,
+            requested_differs: false,
+            structural: false,
+            moved: Some(parts),
+            guessed: None,
+        }
+    }
 }
 
 impl StorePropertyEdit<'_> {
+    /// Whether a Model or a Folder of `shifted` holds the instance at `index`.
+    fn is_carried(&self, index: usize, shifted: &HashSet<usize>) -> bool {
+        let parent = |index: &usize| self.document.instances[*index].parent_index;
+        std::iter::successors(parent(&index), parent).any(|above| {
+            shifted.contains(&above)
+                && edit::places_container(&self.document.instances[above], "Position")
+        })
+    }
+
     /// The instance at `index` and those below it.
     fn subtree(&mut self, index: usize) -> Vec<usize> {
         let children =
@@ -3738,18 +4041,10 @@ impl StorePropertyEdit<'_> {
             false => vec![index],
         };
         let assigned = assign::assign(&mut self.document, &rows, property, value, self.scope)?;
-        let (property, stored, mut value, scope, requested_differs) = match assigned {
+        let (property, stored, mut value, scope, requested_differs, guessed) = match assigned {
             Assigned::Moved { place, parts } => {
                 self.store_edited = true;
-                return Ok(AppliedAssignment {
-                    index,
-                    stored: Some(place.clone()),
-                    requested: place,
-                    attribute: false,
-                    requested_differs: false,
-                    structural: false,
-                    moved: Some(parts),
-                });
+                return Ok(AppliedAssignment::moved(index, place, parts));
             }
             Assigned::Value {
                 named,
@@ -3757,10 +4052,16 @@ impl StorePropertyEdit<'_> {
                 value,
                 scope,
                 renamed,
-            } => (named, stored, value, scope, renamed),
+                guessed,
+            } => (named, stored, value, scope, renamed, guessed),
         };
         let own = (self.settings_file, &self.document);
-        let unresolved = self.references.qualify(&mut value, own.0, own.1)?;
+        let holder = references::Holder {
+            row: index,
+            property: &stored,
+            early: false,
+        };
+        let unresolved = self.references.qualify(&mut value, own, holder)?;
         references::Unresolved::check(unresolved)?;
         if matches!(self.scope, PropertyScope::Auto | PropertyScope::Metadata)
             && matches!(property.as_str(), "Name" | "ClassName" | "Parent")
@@ -3786,6 +4087,7 @@ impl StorePropertyEdit<'_> {
                 requested_differs: false,
                 structural: false,
                 moved: None,
+                guessed: None,
             });
         }
         if structural {
@@ -3804,14 +4106,26 @@ impl StorePropertyEdit<'_> {
                 build_editor_source_paths_by_index(&self.document, self.service, &self.service_dir);
             self.before = Some((self.document.clone(), source_paths));
         }
-        instance_api::set_instance_property(&mut self.document, index, &stored, value, scope)?;
-        if structural && stored != "Name" {
-            self.children = None;
+        let reparents = structural && stored == "Parent";
+        if reparents {
+            let parent = match self.parent.take() {
+                Some((given, row)) if given == value => Some(row),
+                _ => instance_api::resolve_parent_index(&self.document, &value)?,
+            };
+            let given = std::mem::replace(&mut value, json!(parent));
+            self.parent = parent.map(|row| (given, row));
         }
-        if structural
-            && stored == "Parent"
-            && let Some(parent) = self.document.instances[index].parent_index
-        {
+        let from = self.document.instances[index].parent_index;
+        instance_api::set_instance_property(&mut self.document, index, &stored, value, scope)?;
+        if structural {
+            self.references.forget_own();
+        }
+        if reparents && let Some(parent) = self.document.instances[index].parent_index {
+            if let (Some(children), Some(from)) = (&mut self.children, from) {
+                children[from].retain(|child| *child != index);
+                let place = children[parent].partition_point(|child| *child < index);
+                children[parent].insert(place, index);
+            }
             self.check_links(parent, false)?;
         }
         self.store_edited = true;
@@ -3823,6 +4137,7 @@ impl StorePropertyEdit<'_> {
             requested_differs,
             structural,
             moved: None,
+            guessed,
         })
     }
 
@@ -3965,6 +4280,9 @@ impl StorePropertyEdit<'_> {
                         }
                         if let Some(moved) = assignment.moved {
                             result["moved"] = json!(moved);
+                        }
+                        if let Some(guessed) = &assignment.guessed {
+                            result["attributeTypes"] = json!({ &assignment.requested: guessed });
                         }
                         if assignment.requested_differs {
                             result["requestedProperty"] = json!(assignment.requested);
@@ -4685,7 +5003,7 @@ pub(super) fn bytecode_set_source(mut args: BytecodeSetSourceArgs) -> Result<()>
             .is_none_or(|(document, _, _)| target.find(document, &settings_file).is_err());
     let (document, service, source_paths) = if use_project {
         let service = project_service.context("Project service is missing")?;
-        let context = high_level_context(Path::new("."), Path::new("src"), service)?;
+        let context = high_level_context(Path::new("."), Path::new("src"), service, true)?;
         (
             context.document,
             context.service,
@@ -5699,6 +6017,30 @@ fn write_store(path: &Path, document: &SettingsBytecode) -> Result<()> {
     apply_file_mutations(&BTreeMap::from([(path.to_path_buf(), bytes)]), &[])
 }
 
+thread_local! {
+    /// The stores this command made, as it wrote them.
+    static MADE_STORES: RefCell<Vec<(PathBuf, Vec<u8>)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Writes the store of a service that has none, with the service alone in it.
+fn make_store(settings_file: &Path, service: &str) -> Result<()> {
+    let bytes = encode_settings_bytecode(&add_batch::new_service_document(service))?;
+    let written = BTreeMap::from([(settings_file.to_path_buf(), bytes.clone())]);
+    apply_file_mutations(&written, &[])?;
+    MADE_STORES.with_borrow_mut(|made| made.push((settings_file.to_path_buf(), bytes)));
+    Ok(())
+}
+
+/// Removes the stores that a command made and then put nothing in: a service
+/// with a store is no longer pulled from Studio by itself.
+pub(crate) fn remove_unused_stores() {
+    for (store, bytes) in MADE_STORES.take() {
+        if fs::read(&store).is_ok_and(|held| held == bytes) {
+            let _ = fs::remove_file(&store);
+        }
+    }
+}
+
 /// Locks the store of a service, with an empty one made where the project has
 /// none.
 pub(super) fn lock_or_create_service_store(
@@ -5716,8 +6058,7 @@ pub(super) fn lock_or_create_service_store(
             "" => crate::project::storage::store_service_name(settings_file),
             hinted => Some(hinted.to_string()),
         };
-        let document = add_batch::new_service_document(&service.unwrap_or_default());
-        write_store(settings_file, &document)
+        make_store(settings_file, &service.unwrap_or_default())
             .with_context(|| format!("Failed to create {}", settings_file.display()))?;
     }
     Ok(lock)
@@ -5740,7 +6081,7 @@ pub(crate) fn find_service_store(settings_file: &Path) -> Result<()> {
     let folder = crate::project::storage::source_directory(settings_file);
     match service {
         Some(service) if !crate::automation::tools::script_files(&folder).is_empty() => {
-            write_store(settings_file, &add_batch::new_service_document(&service))
+            make_store(settings_file, &service)
         }
         _ => Err(missing_service_store_error(settings_file)),
     }

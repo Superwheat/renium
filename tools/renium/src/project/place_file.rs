@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 use crate::app::output::print_json_output;
 use crate::bytecode::edit::{PLACED_BY, container_place, names_place};
 use crate::bytecode::search::{
-    self, ClassProperty, Field, FieldScope, Search, Searched, Test, names_asset,
+    self, ClassProperty, Field, FieldScope, Search, Searched, Test, names_asset, part_at,
 };
 use crate::bytecode::target::{leading_service, path_of_file};
 use crate::bytecode::tree_text::{MatchLine, match_lines};
@@ -434,10 +434,10 @@ impl Searched for PlaceInstance<'_> {
 /// (`defaulted`, e.g. a place saved before the property existed). Properties
 /// Roblox derives from others instead of saving (BrickColor) are `notSaved`;
 /// names the class does not have are `unknown`.
-fn insert_property_values(
+fn insert_property_values<'a>(
     result: &mut Value,
     of: &PlaceInstance<'_>,
-    request: &PropertyRequest<'_>,
+    request: &PropertyRequest<'a>,
 ) {
     let instance = of.instance;
     let class_name = of.class_name();
@@ -469,17 +469,30 @@ fn insert_property_values(
                     values.insert(name.to_string(), value);
                     continue;
                 }
-                let attribute = requested.strip_prefix('@').unwrap_or(requested);
-                let property = ClassProperty::of(class_name, requested);
-                let name = property.name.unwrap_or(requested);
+                let without_at = |name: &'a str| name.strip_prefix('@').unwrap_or(name);
+                let (asked, part) = match requested.split_once('.') {
+                    Some((asked, part)) if of.attribute(without_at(requested)).is_none() => {
+                        (asked, Some(part))
+                    }
+                    _ => (*requested, None),
+                };
+                let attribute = without_at(asked);
+                let property = ClassProperty::of(class_name, asked);
+                let name = property.name.unwrap_or(asked);
+                let named = |name: &str, value: Cow<'_, Value>| match part {
+                    None => Some((name.to_string(), value.into_owned())),
+                    Some(part) => {
+                        part_at(&value, part).map(|(path, value)| (format!("{name}{path}"), value))
+                    }
+                };
                 if let Some(value) = property.stated(|name| of.property(name)) {
-                    values.insert(name.to_string(), value.into_owned());
+                    values.extend(named(name, value));
                 } else if let Some(value) = of.attribute(attribute) {
-                    attributes.insert(attribute.to_string(), value.into_owned());
+                    attributes.extend(named(attribute, value));
                 } else if property.name.is_none() {
                     unknown.push(requested.to_string());
                 } else if let Some(value) = property.read(|_| None) {
-                    values.insert(name.to_string(), value.into_owned());
+                    values.extend(named(name, value));
                     defaulted.push(name.to_string());
                 } else {
                     not_saved.push(name.to_string());
@@ -515,6 +528,7 @@ pub(crate) fn query_place(args: QueryPlaceArgs) -> Result<()> {
         .map(Test::query)
         .transpose()?
         .flatten();
+    let is_words = !filtered && query.as_ref().is_some_and(Test::is_words);
     let count_by = (args.search.count_by.as_deref())
         .map(|field| Field::new(field, FieldScope::Any))
         .transpose()?;
@@ -599,9 +613,7 @@ pub(crate) fn query_place(args: QueryPlaceArgs) -> Result<()> {
     search.check(matched > 0)?;
     let hint = (matched == 0).then(|| {
         let of_source = || "script source is searched with -s TEXT".to_string();
-        search
-            .hint()
-            .or_else(|| args.source.is_empty().then(of_source))
+        search.hint().or_else(|| is_words.then(of_source))
     });
     let hint = hint.flatten();
     let hint = hint.or_else(|| search.case_note().map(str::to_string));

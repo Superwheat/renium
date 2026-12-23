@@ -253,7 +253,6 @@ pub fn process_executable_path(pid: u32) -> Result<std::path::PathBuf> {
     platform::process_executable_path(pid)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub fn studio_window_title(pid: u32) -> Result<String> {
     platform::studio_window_title(pid)
 }
@@ -434,7 +433,7 @@ pub fn terminate_studio_process(pid: u32) -> Result<()> {
     platform::terminate_studio_process(pid)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 pub fn terminate_studio_process(pid: u32) -> Result<()> {
     let pid = i32::try_from(pid).map_err(|_| anyhow::anyhow!("Studio PID is out of range"))?;
     if unsafe { libc::kill(pid, libc::SIGKILL) } != 0 {
@@ -493,31 +492,9 @@ pub fn post_text(window: &StudioWindow, text: &str) -> Result<()> {
 /// all had, or None while the size changes.
 pub type DrawnSize<'a> = &'a dyn Fn() -> Option<(i32, i32)>;
 
-/// Writes the picture, with `meanwhile` run once it is taken, and gives its
-/// pixels where it is the viewport alone.
-pub fn capture_window_png<T>(
-    window: &StudioWindow,
-    path: &std::path::Path,
-    drawn_size: DrawnSize<'_>,
-    meanwhile: impl FnOnce() -> T,
-) -> Result<(u32, u32, Option<Vec<u8>>, T)> {
-    #[cfg(windows)]
-    {
-        let (width, height, pixels) = capture_window_rgba(window, drawn_size)?;
-        let (written, done) = std::thread::scope(|scope| {
-            let writing = scope.spawn(|| write_png(path, width, height, &pixels));
-            let done = meanwhile();
-            (writing.join(), done)
-        });
-        written.map_err(|_| anyhow::anyhow!("Writing the picture panicked"))??;
-        Ok((width, height, Some(pixels), done))
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = drawn_size;
-        let (width, height) = platform::capture_window_png(&window.handle, path)?;
-        Ok((width, height, None, meanwhile()))
-    }
+#[cfg(target_os = "macos")]
+pub fn capture_window_png(window: &StudioWindow, path: &std::path::Path) -> Result<(u32, u32)> {
+    platform::capture_window_png(&window.handle, path)
 }
 
 pub fn capture_window_rgba(
@@ -535,9 +512,14 @@ pub fn capture_window_rgba(
     }
 }
 
-#[cfg(target_os = "macos")]
+/// Refuses where the system lets this process copy no window.
 pub(crate) fn preflight_capture_access() -> Result<()> {
-    platform::preflight_capture_access()
+    #[cfg(target_os = "macos")]
+    platform::preflight_capture_access()?;
+    #[cfg(not(any(windows, target_os = "macos")))]
+    anyhow::bail!("Renium cannot copy Studio's window on Linux");
+    #[cfg(any(windows, target_os = "macos"))]
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -3954,13 +3936,6 @@ mod platform {
     use anyhow::{Result, bail};
 
     pub struct WindowHandle;
-
-    pub fn capture_window_png(
-        _handle: &WindowHandle,
-        _path: &std::path::Path,
-    ) -> Result<(u32, u32)> {
-        bail!("Window capture is only supported on Windows and macOS")
-    }
 
     pub fn capture_window_rgba(_handle: &WindowHandle) -> Result<(u32, u32, Vec<u8>)> {
         bail!("Window capture is only supported on Windows and macOS")

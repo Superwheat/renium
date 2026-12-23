@@ -10,11 +10,14 @@ use std::rc::Rc;
 
 use ahash::AHashSet;
 use anyhow::{Context, Result, bail, ensure};
+use rbx_dom_weak::types::{Color3uint8, TerrainMaterials};
 use rbx_reflection::DataType;
 use regex::{Regex, RegexBuilder};
 use serde_json::{Map, Value, json};
 
-use crate::bytecode::edit::{cframe_with_part, names_place, part_of_property, part_of_value};
+use crate::bytecode::edit::{
+    cframe_with_part, is_whole_place, names_place, part_of_property, part_of_value,
+};
 use crate::bytecode::explorer::compact_path_string;
 use crate::bytecode::target::SEPARATORS;
 use crate::bytecode::value_text::{Place, same_number, value_text};
@@ -24,6 +27,7 @@ use crate::bytecode::{
 };
 use crate::cli::SearchArgs;
 use crate::editor::paths::StorePaths;
+use crate::project::place_diff_values::{ALL_TERRAIN_MATERIALS, decode_material_colors};
 use crate::rbx::decode::rbx_reflection_class_is_a;
 use crate::rbx::encode::{
     FONT_FAMILIES, json_to_rbx_brick_color, json_to_rbx_color3, json_to_rbx_font,
@@ -95,7 +99,7 @@ pub(crate) fn is_model(class_name: &str) -> bool {
 
 /// The place `name` of a Model with that pivot.
 pub(crate) fn place_of<'a>(pivot: &'a Value, name: &str) -> Option<Cow<'a, Value>> {
-    match name.eq_ignore_ascii_case("CFrame") {
+    match is_whole_place(name) {
         true => Some(Cow::Borrowed(pivot)),
         false => part_of_value(pivot, name).map(Cow::Owned),
     }
@@ -570,6 +574,10 @@ fn part_names(value: &Value) -> Vec<String> {
         Some("CFrame") => &["X", "Y", "Z", "Position", "Orientation"][..],
         Some("UDim2") => &["X", "Y"],
         Some("Rect") => &["Min", "Max"],
+        Some("MaterialColors") => {
+            let materials = ALL_TERRAIN_MATERIALS.iter();
+            return materials.map(|material| format!("{material:?}")).collect();
+        }
         _ => {
             let keys = object.keys().filter(|key| *key != "_type");
             let capital = |key: &String| key[..1].to_ascii_uppercase() + &key[1..];
@@ -594,8 +602,24 @@ pub(crate) fn part_of(value: &Value, name: &str) -> Option<Value> {
         (Some("CFrame"), "x" | "y" | "z") => part_of(&part_of_value(value, "Position")?, name),
         (Some("CFrame"), _) => part_of_value(value, name),
         (Some("Color3uint8"), "r" | "g" | "b") => Some(json!(object[&lower].as_f64()? / 255.0)),
+        (Some("MaterialColors"), _) => {
+            let color = decode_material_colors(value)?.get_color(terrain_material(name)?);
+            let [r, g, b] = [color.r, color.g, color.b].map(|channel| f64::from(channel) / 255.0);
+            Some(json!({ "_type": "Color3", "r": r, "g": g, "b": b }))
+        }
         _ => entry(object, name).cloned(),
     }
+}
+
+/// The part of a value that names with dots between them (`x.offset`) lead to,
+/// and those names as Luau writes them.
+pub(crate) fn part_at(value: &Value, names: &str) -> Option<(String, Value)> {
+    let whole = (String::new(), value.clone());
+    names.split('.').try_fold(whole, |(path, value), name| {
+        let known = part_names(&value).into_iter();
+        let known = { known }.find(|known| known.eq_ignore_ascii_case(name))?;
+        Some((format!("{path}.{known}"), part_of(&value, &known)?))
+    })
 }
 
 /// `value` with the part `part_of` reads replaced; None for a value that is
@@ -616,6 +640,14 @@ pub(crate) fn with_part(value: &Value, name: &str, part: Value) -> Option<Value>
             return cframe_with_part(Some(value), "Position", &place).ok();
         }
         (Some("CFrame"), _) => return cframe_with_part(Some(value), name, &part).ok(),
+        (Some("MaterialColors"), _) => {
+            let channel = |name| Some((part_of(&part, name)?.as_f64()? * 255.0).round() as u8);
+            let color = Color3uint8::new(channel("r")?, channel("g")?, channel("b")?);
+            let mut colors = decode_material_colors(value)?;
+            colors.set_color(terrain_material(name)?, color);
+            let bytes = base64::encode(colors.encode());
+            object.insert("base64".to_string(), json!(bytes));
+        }
         (Some("Color3uint8"), _) => {
             for channel in ["r", "g", "b"] {
                 object.insert(channel.to_string(), part_of(value, channel)?);
@@ -634,6 +666,11 @@ pub(crate) fn with_part(value: &Value, name: &str, part: Value) -> Option<Value>
         }
     }
     Some(Value::Object(object))
+}
+
+fn terrain_material(name: &str) -> Option<TerrainMaterials> {
+    let mut materials = ALL_TERRAIN_MATERIALS.into_iter();
+    materials.find(|material| format!("{material:?}").eq_ignore_ascii_case(name))
 }
 
 /// The X or Y of a UDim2 and the Min or Max of a Rect: its type, and the

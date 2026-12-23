@@ -546,18 +546,28 @@ impl<'a> Target<'a> {
                 listed(document, &found)
             );
         }
-        let (parent, rest) = last_on_the_way(document, path, false)
-            .map_or((root, path.to_string()), |(index, rest)| {
-                (index, rest.text())
-            });
-        let mut answer = match parent == root {
+        let (parents, front, rest) = way_down(document, path, false);
+        let rest = rest.text();
+        let parent = parents[0];
+        let first = rest.split('.').next().unwrap_or_default();
+        if super::is_property(&document.instances[parent], first) {
+            if parents.len() > 1 {
+                return Target::path(&front).ambiguous(document, &parents);
+            }
+            let owner = quoted(&path_text(document, parent));
+            return anyhow!(
+                "{typed} is no instance but a property of the {}: `rbx bg {owner} {rest}` reads it, `rbx bs {owner} {rest}=VALUE` sets it",
+                document.instances[parent].class_name
+            );
+        }
+        let mut answer = match parent == root || parents.len() > 1 {
             true => format!("{typed} is not in {service}"),
             false => format!(
                 "{typed} is not in {service}: {} has no {rest}",
                 path_text(document, parent)
             ),
         };
-        if let Some((_, closest)) = closest(document, parent, path, &rest) {
+        if let Some((_, closest)) = closest(document, &parents, path, &rest) {
             answer += &format!("; the closest is {}", path_text(document, closest));
         }
         anyhow!("{answer}. `rbx pl -s {service}` pulls what only Studio has")
@@ -849,26 +859,41 @@ pub(crate) fn anywhere(
     }
 }
 
-/// The last instance the store has on the way down a path that leads
-/// nowhere, and the rest of the path.
+/// The last instances the store has on the way down a path that leads
+/// nowhere, its service where it has none, the part of the path that leads to
+/// them and the rest of it.
+fn way_down<'a>(
+    document: &SettingsBytecode,
+    path: &'a str,
+    from_service: bool,
+) -> (Vec<usize>, String, Route<'a>) {
+    let ways = Route::of(path).shortened().into_iter();
+    let mut ways = ways.map(|(front, rest)| {
+        let found = match from_service {
+            true => at_path(document, &front, &[], (Start::BelowService, false)),
+            false => anywhere(document, &front, &[], Shared::Nearest).1,
+        };
+        (found, front.text(), rest)
+    });
+    let way = ways.find(|(found, ..)| !found.is_empty());
+    way.unwrap_or_else(|| {
+        let service = root(document).into_iter().collect();
+        (service, String::new(), Route::of(path))
+    })
+}
+
+/// The one instance `way_down` ends at.
 pub(crate) fn last_on_the_way<'a>(
     document: &SettingsBytecode,
     path: &'a str,
     from_service: bool,
 ) -> Result<(usize, Route<'a>)> {
-    for (kept, rest) in Route::of(path).shortened() {
-        let found = match from_service {
-            true => at_path(document, &kept, &[], (Start::BelowService, false)),
-            false => anywhere(document, &kept, &[], Shared::Nearest).1,
-        };
-        match found[..] {
-            [] => {}
-            [index] => return Ok((index, rest)),
-            _ => return Err(Target::path(&kept.text()).ambiguous(document, &found)),
-        }
+    let (found, front, rest) = way_down(document, path, from_service);
+    match found[..] {
+        [] => bail!("The store has no service"),
+        [index] => Ok((index, rest)),
+        _ => Err(Target::path(&front).ambiguous(document, &found)),
     }
-    let service = root(document).context("The store has no service")?;
-    Ok((service, Route::of(path)))
 }
 
 /// Those of `found` that stand where the numbers say. With a number behind
@@ -956,40 +981,58 @@ pub(crate) fn depth(document: &SettingsBytecode, index: usize) -> usize {
 
 /// The instance that a path naming none most likely means: the one it leads
 /// to when it may start anywhere, one with the last name of it, `Spawn[3]` for
-/// `Spawn3`, or the closest name, first among the children of `parent`, the
-/// last instance on the way, then below it. Elsewhere in the store a name is
-/// only close when no place was given for it.
-fn closest(
+/// `Spawn3`, what the rest of it leads to below a child of `parents`, the last
+/// instances on the way, whose name is misspelled in it, or the closest name,
+/// first among their children, then below them. Elsewhere in the store a name
+/// is only close when no place was given for it.
+fn closest<'a>(
     document: &SettingsBytecode,
-    parent: usize,
-    path: &str,
-    rest: &str,
+    parents: &[usize],
+    path: &'a str,
+    rest: &'a str,
 ) -> Option<(Nearness, usize)> {
     let anywhere = || anywhere(document, &Route::of(path), &[], Shared::Nearest).1;
     let meant = numbered_sibling(document, path).or_else(|| anywhere().first().copied());
     if let Some(index) = meant {
         return Some(((0, 0, depth(document, index)), index));
     }
-    let last = path.rsplit(SEPARATORS).next().unwrap_or(path);
-    let wanted = [rest, last].map(|name| split_number(name).map_or(name, |(name, _)| name));
-    let distance = |name: &str| {
-        let near = |wanted: &str| {
-            if name == wanted {
-                return Some(0);
-            }
-            let (name, wanted) = (name.to_lowercase(), wanted.to_lowercase());
-            if name == wanted {
-                return Some(1);
-            }
-            let within = |long: &str, short: &str| short.len() > 2 && long.contains(short);
-            match super::edit_distance(&wanted, &name) {
-                distance @ 0..=2 if wanted.chars().count() > 2 * distance => Some(1 + distance),
-                _ if within(&name, &wanted) || within(&wanted, &name) => Some(4),
-                _ => None,
-            }
-        };
-        wanted.iter().filter_map(|wanted| near(wanted)).min()
+    let near = |wanted: &str, name: &str| {
+        if name == wanted {
+            return Some(0);
+        }
+        let (name, wanted) = (name.to_lowercase(), wanted.to_lowercase());
+        if name == wanted {
+            return Some(1);
+        }
+        let within = |long: &str, short: &str| short.len() > 2 && long.contains(short);
+        match super::edit_distance(&wanted, &name) {
+            distance @ 0..=2 if wanted.chars().count() > 2 * distance => Some(1 + distance),
+            _ if within(&name, &wanted) || within(&wanted, &name) => Some(4),
+            _ => None,
+        }
     };
+    let unnumbered = |name: &'a str| split_number(name).map_or(name, |(name, _)| name);
+    // A name may hold a separator, so each can end the misspelled one.
+    let misspelled = rest.match_indices(SEPARATORS).find_map(|(at, _)| {
+        let (misspelled, below) = (unnumbered(&rest[..at]), &rest[at..]);
+        let children = document.instances.iter().enumerate();
+        let mut children = children
+            .filter(|(_, child)| child.parent_index.is_some_and(|at| parents.contains(&at)))
+            .filter_map(|(index, child)| Some((near(misspelled, &child.name)?, index)))
+            .collect::<Vec<_>>();
+        children.sort_unstable();
+        children.into_iter().find_map(|(_, child)| {
+            let path = format!("{}{below}", path_text(document, child));
+            let found = at_path(document, &Route::of(&path), &[], (Start::Service, false));
+            found.first().copied()
+        })
+    });
+    if let Some(index) = misspelled {
+        return Some(((0, 0, depth(document, index)), index));
+    }
+    let last = path.rsplit(SEPARATORS).next().unwrap_or(path);
+    let wanted = [rest, last].map(unnumbered);
+    let distance = |name: &str| wanted.iter().filter_map(|wanted| near(wanted, name)).min();
     let mut distances = HashMap::new();
     let all = document.instances.iter().enumerate();
     all.filter(|(_, instance)| instance.parent_index.is_some())
@@ -997,8 +1040,8 @@ fn closest(
             let name = instance.name.as_str();
             let distance = (*distances.entry(name).or_insert_with(|| distance(name)))?;
             let above = |index: &usize| document.instances[*index].parent_index;
-            let levels =
-                std::iter::successors(instance.parent_index, above).position(|at| at == parent);
+            let mut levels = std::iter::successors(instance.parent_index, above);
+            let levels = levels.position(|at| parents.contains(&at));
             let place = levels.map_or(2, |levels| levels.min(1));
             (distance < 2 || place == 0 || !path.contains(SEPARATORS))
                 .then(|| ((distance, place, depth(document, index)), index))
@@ -1009,8 +1052,8 @@ fn closest(
 /// The path of the instance nearest to `path` in a store that has nothing at
 /// it.
 pub(crate) fn nearest(document: &SettingsBytecode, path: &str) -> Option<(Nearness, String)> {
-    let (parent, rest) = last_on_the_way(document, path, false).ok()?;
-    let (nearness, index) = closest(document, parent, path, &rest.text())?;
+    let (parents, _, rest) = way_down(document, path, false);
+    let (nearness, index) = closest(document, &parents, path, &rest.text())?;
     Some((nearness, path_text(document, index)))
 }
 
@@ -1141,6 +1184,10 @@ mod tests {
             (
                 "Cars.Tyers.Rim",
                 "ServerStorage.Cars has no Tyers.Rim; the closest is ServerStorage.Cars.Tyres.Meshes/Tyre[2].Rim",
+            ),
+            (
+                "Tyres.Meshes/Tyr.001.Rim",
+                "the closest is ServerStorage.Cars.Tyres.Meshes/Tyre.001.Rim",
             ),
             (
                 "Nut",

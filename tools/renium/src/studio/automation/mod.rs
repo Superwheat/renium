@@ -26,7 +26,7 @@ use crate::daemon::{daemon_control_request, try_daemon_control_request};
 use crate::snapshot::import::parse_services;
 use crate::studio::bridge::{
     BRIDGE_ROLE_EDIT, BRIDGE_ROLE_PLAY_CLIENT, BRIDGE_ROLE_PLAY_SERVER, BridgeServer, BridgeTarget,
-    is_response_timeout, request_edit_runtime,
+    request_edit_runtime,
 };
 use crate::studio::input as input_inject;
 use crate::system::captures;
@@ -3073,7 +3073,7 @@ fn play_result(
     let edit_runtime_id = bridge
         .runtime_pin_for_selector(BridgeTarget::Edit, None)?
         .runtime_id;
-    let state = PlayState::read(bridge, &edit_runtime_id)?;
+    let state = PlayState::read(bridge, &edit_runtime_id, None)?;
     let running = state.is_running();
     let mut status = state.into_status(bridge);
     status["running"] = json!(running);
@@ -3188,7 +3188,7 @@ fn add_test_players_result(bridge: &BridgeServer, count: u32, wait: PollWait<'_>
                 "clients": server_player_names(bridge, &server).map_or(clients.len(), |names| names.len()),
             });
             let opened =
-                studio_play_status_for_runtime(bridge, &edit.runtime_id).and_then(|status| {
+                studio_play_status_for_runtime(bridge, &edit.runtime_id, None).and_then(|status| {
                     let device = Some(&status["sessionDevice"]).filter(|device| device.is_object());
                     device::open_clients(bridge, &edit.runtime_id, &added, device, wait)
                 });
@@ -3557,14 +3557,8 @@ fn leftover_test_processes(edit_pid: u32) -> Vec<u32> {
     test_processes::test_descendants(&test_processes::studio_process_table(), edit_pid)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn terminate_test_process(pid: u32) -> Result<()> {
     crate::studio::input::terminate_studio_process(pid)
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-fn terminate_test_process(_pid: u32) -> Result<()> {
-    Ok(())
 }
 
 /// Gives this Edit window's test processes `grace` to exit and terminates the
@@ -4081,7 +4075,7 @@ fn start_attempt(
         }
         Ok(LaunchOutcome::Ignored(reason)) => {
             if error_reports_previous_test_in_progress(&reason) {
-                let state = PlayState::read(bridge, &launch.edit_runtime_id)?;
+                let state = PlayState::read(bridge, &launch.edit_runtime_id, None)?;
                 if state.is_running() {
                     let running = state.into_status(bridge);
                     ensure_same_players(&running, plan)?;
@@ -4293,7 +4287,8 @@ fn launch_play_session(
                 bridge, launch, plan, clients,
             )));
         }
-        let status = studio_play_status_for_runtime(bridge, &launch.edit_runtime_id);
+        let status =
+            studio_play_status_for_runtime(bridge, &launch.edit_runtime_id, PLAY_POLL_LIMIT);
         let last_status = match &status {
             Ok(status) => {
                 if let Some(outcome) = launch_status_outcome(status, launch, plan, watch.begun)? {
@@ -4395,7 +4390,7 @@ fn restart_play_result(
     let edit_runtime_id = bridge
         .runtime_pin_for_selector(BridgeTarget::Edit, None)?
         .runtime_id;
-    let state = PlayState::read(bridge, &edit_runtime_id)?;
+    let state = PlayState::read(bridge, &edit_runtime_id, None)?;
     let running = state.is_running();
     let remembered = remembered_launch(&edit_runtime_id);
     let remembered_plan = remembered.map(|(plan, _)| plan);
@@ -4484,7 +4479,6 @@ fn drawn_viewport_size(
     ))
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn result_viewport_size(result: &Value) -> Option<(i32, i32)> {
     let width = result.get("viewportWidth").and_then(Value::as_f64)?;
     let height = result.get("viewportHeight").and_then(Value::as_f64)?;
@@ -4524,7 +4518,7 @@ fn input_delta(
     (0, 0)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(not(windows))]
 fn recover_client_viewport(
     _bridge: &BridgeServer,
     _player: Option<&str>,
@@ -4534,7 +4528,6 @@ fn recover_client_viewport(
     Ok(viewport)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn resolve_client_capture_window(
     bridge: &BridgeServer,
     player: Option<&str>,
@@ -4544,7 +4537,7 @@ fn resolve_client_capture_window(
     {
         verified_window(bridge, pid, BridgeTarget::Client, player)
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(not(windows))]
     {
         let edit_pid = bridge.studio_pid_for_selector(BridgeTarget::Edit, None)?;
         if pid == edit_pid {
@@ -4554,14 +4547,6 @@ fn resolve_client_capture_window(
         let viewport = recover_client_viewport(bridge, player, pid, viewport)?;
         input_inject::window_for_pid(pid, viewport)
     }
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-fn resolve_client_capture_window(
-    _bridge: &BridgeServer,
-    _player: Option<&str>,
-) -> Result<input_inject::StudioWindow> {
-    bail!("Studio screenshots are only supported on Windows and macOS")
 }
 
 /// Pointer input goes through the game's own virtual input: it moves the
@@ -5034,21 +5019,13 @@ fn verified_window(
     })
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(not(windows))]
 fn resolve_edit_window(
     bridge: &BridgeServer,
     _probe_target: BridgeTarget,
 ) -> Result<input_inject::StudioWindow> {
     let pid = bridge.studio_pid_for_selector(BridgeTarget::Edit, None)?;
     input_inject::window_for_pid(pid, None)
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-fn resolve_edit_window(
-    _bridge: &BridgeServer,
-    _probe_target: BridgeTarget,
-) -> Result<input_inject::StudioWindow> {
-    bail!("Studio screenshots are only supported on Windows and macOS")
 }
 
 fn input_target(bridge: &BridgeServer, player: Option<&str>, params: Value) -> Result<Value> {
@@ -5071,7 +5048,6 @@ fn gui_input_bounds(
         input_target(bridge, player, params)
     };
     let bounds = read()?;
-    #[cfg(any(windows, target_os = "macos"))]
     let bounds =
         if result_viewport_size(&bounds).is_some_and(|(width, height)| width <= 1 || height <= 1) {
             let pid = bridge.studio_pid_for_selector(BridgeTarget::Client, player)?;
@@ -5199,7 +5175,6 @@ pub(crate) fn ui_result(args: &UiArgs, bridge: &BridgeServer) -> Result<Value> {
     };
     let result = read()?;
     ensure_plugin_api_ok(&result)?;
-    #[cfg(any(windows, target_os = "macos"))]
     let result =
         if !args.include_offscreen && result.get("count").and_then(Value::as_u64) == Some(0) {
             let pid = bridge.studio_pid_for_selector(BridgeTarget::Client, player)?;
@@ -6112,17 +6087,15 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
         .and_then(|status| status.get("playRunning"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    #[cfg(any(windows, target_os = "macos"))]
-    let selected_client_is_studio = !play_running
-        || bridge
+    let client_is_in_studio = || {
+        bridge
             .studio_pid_for_selector(BridgeTarget::Client, player)
             .ok()
             == bridge
                 .studio_pid_for_selector(BridgeTarget::Edit, None)
-                .ok();
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let selected_client_is_studio = false;
-    let use_simulator = simulated && !args.client && selected_client_is_studio;
+                .ok()
+    };
+    let use_simulator = simulated && !args.client && (!play_running || client_is_in_studio());
     if args.preview.is_some() && play_running {
         bail!(
             "Preview requires Edit mode. Stop your own session with `rbx play -x`. If someone else owns Play, wait or inspect with `rbx l --edit`"
@@ -6150,18 +6123,16 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     } else {
         BridgeTarget::Edit
     };
-    let (window, target, bridge_target) = if use_studio {
-        (
-            resolve_edit_window(bridge, probe_target)?,
-            "studio",
-            BridgeTarget::Edit,
-        )
+    let source = if let Err(refused) = input_inject::preflight_capture_access() {
+        anyhow::ensure!(
+            use_studio || client_is_in_studio(),
+            "{refused}. A test client in a window of its own needs that; in `rbx play -s`, which has one player in Studio's window, `rbx sc` works without it"
+        );
+        gui_capture::Source::View
+    } else if use_studio {
+        gui_capture::Source::Window(resolve_edit_window(bridge, probe_target)?)
     } else {
-        (
-            resolve_client_capture_window(bridge, player)?,
-            "play-client",
-            BridgeTarget::Client,
-        )
+        gui_capture::Source::Window(resolve_client_capture_window(bridge, player)?)
     };
     let shows_client = play_running || args.client || player.is_some();
     let screen = (shows_client && !args.no_settle && args.preview.is_none())
@@ -6174,7 +6145,7 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     let gui_target = if use_studio {
         probe_target
     } else {
-        bridge_target
+        BridgeTarget::Client
     };
     let view = View::take(bridge, gui_target, player, &args.view, None)?;
     // A picture of one thing is about that thing; another one also says what
@@ -6197,7 +6168,7 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
         }
         seen
     };
-    let picture = gui_capture::capture(args, bridge, gui_target, &window, &output, see);
+    let picture = gui_capture::capture(args, bridge, gui_target, &source, &output, see);
     let said = view.map(|view| view.give_back(bridge)).transpose();
     let picture = picture?;
     let named = args.view.look_at.is_some() || args.crop.is_some() || args.preview.is_some();
@@ -6207,8 +6178,8 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
         "path": output.display().to_string(),
         "width": picture.width,
         "height": picture.height,
-        "window": window.label,
-        "target": target,
+        "window": source.label(),
+        "target": if use_studio { "studio" } else { "play-client" },
         "deviceSimulation": use_simulator,
     });
     if let Some(moving) =
@@ -6216,7 +6187,7 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     {
         result["stillMoving"] = moving;
     }
-    if cfg!(windows) && gui_target == BridgeTarget::Client && picture.shows_the_screen {
+    if gui_target == BridgeTarget::Client && picture.shows_the_screen {
         result["clickAs"] = json!(format!("X,Y@{}", picture.width));
     }
     if let Some(info) = picture.gui {
@@ -6846,7 +6817,6 @@ fn single_play_launch_nonce(clients: &[Value]) -> Option<String> {
 
 fn studio_play_clients(bridge: &BridgeServer, edit_runtime_id: &str) -> Vec<Value> {
     let clients = bridge.list_bridge_clients();
-    #[cfg(any(windows, target_os = "macos"))]
     let same_process_runtime_ids = bridge
         .studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id)
         .map(|edit_pid| {
@@ -6866,8 +6836,6 @@ fn studio_play_clients(bridge: &BridgeServer, edit_runtime_id: &str) -> Vec<Valu
                 .collect::<HashSet<_>>()
         })
         .unwrap_or_default();
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let same_process_runtime_ids = HashSet::<String>::new();
 
     clients
         .into_iter()
@@ -6915,19 +6883,9 @@ struct PlayState {
     closing: Vec<Value>,
 }
 
-/// Studio answers nothing while it takes the DataModels of a session apart,
-/// for seconds in a large place.
-const SESSION_END_LIMIT: Duration = Duration::from_secs(10);
-
 impl PlayState {
-    fn read(bridge: &BridgeServer, edit_runtime_id: &str) -> Result<Self> {
-        let deadline = Instant::now() + SESSION_END_LIMIT;
-        let status = loop {
-            match studio_play_status_for_runtime(bridge, edit_runtime_id) {
-                Err(error) if is_response_timeout(&error) && Instant::now() < deadline => {}
-                status => break status?,
-            }
-        };
+    fn read(bridge: &BridgeServer, edit_runtime_id: &str, limit: Option<Duration>) -> Result<Self> {
+        let status = studio_play_status_for_runtime(bridge, edit_runtime_id, limit)?;
         let edit_pid = bridge
             .studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id)
             .ok()
@@ -7125,7 +7083,7 @@ pub(crate) fn stop_play_session(
     wait: PollWait<'_>,
 ) -> Result<Value> {
     let deadline = Instant::now() + STOP_TIMEOUT;
-    let mut state = PlayState::read(bridge, edit_runtime_id)?;
+    let mut state = PlayState::read(bridge, edit_runtime_id, None)?;
     let session_device = state.status["sessionDevice"].clone();
     let own_processes = state.status["mode"] == "multi";
     let mut ask_runtimes = state.is_running();
@@ -7177,7 +7135,7 @@ pub(crate) fn stop_play_session(
                     Err(error) => last_error = Some(error),
                 }
             }
-            match PlayState::read(bridge, edit_runtime_id) {
+            match PlayState::read(bridge, edit_runtime_id, PLAY_POLL_LIMIT) {
                 Ok(current) => state = current,
                 Err(error) => last_error = Some(error),
             }
@@ -7224,13 +7182,20 @@ pub(crate) fn stop_play_session(
     Ok(result)
 }
 
-fn studio_play_status_for_runtime(bridge: &BridgeServer, runtime_id: &str) -> Result<Value> {
+/// How long one status read of a loop that polls Studio waits.
+const PLAY_POLL_LIMIT: Option<Duration> = Some(Duration::from_millis(1_100));
+
+fn studio_play_status_for_runtime(
+    bridge: &BridgeServer,
+    runtime_id: &str,
+    limit: Option<Duration>,
+) -> Result<Value> {
     let status = bridge.call_for_runtime_with_timeout(
         "startStopPlay",
         json!({}),
         BridgeTarget::Edit,
         runtime_id,
-        Some(Duration::from_millis(1_100)),
+        limit,
     )?;
     ensure_plugin_api_ok(&status)?;
     Ok(status)
@@ -7246,7 +7211,7 @@ fn wait_for_studio_play_ready(
     let deadline = Instant::now() + STOP_TIMEOUT;
     let mut restored = false;
     loop {
-        let state = PlayState::read(bridge, runtime_id)?;
+        let state = PlayState::read(bridge, runtime_id, None)?;
         if state.is_running() {
             return Ok(Some(state.into_status(bridge)));
         }
@@ -7736,6 +7701,24 @@ mod play_state_tests {
         assert_eq!(result["action"], "stop");
         assert!(studio_play_clients(&bridge, "edit").is_empty());
         assert!(asked.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_start_waits_for_a_busy_studio_and_a_poll_says_what_to_do() {
+        let bridge = fixture();
+        data_model(&bridge, edit_info("edit", 20), |_| {
+            thread::sleep(Duration::from_millis(2_200));
+            json!({ "ok": true, "running": false, "starting": false })
+        });
+        let running = wait_for_studio_play_ready(&bridge, "edit", &thread::sleep).unwrap();
+        assert!(running.is_none());
+        let polled = studio_play_status_for_runtime(&bridge, "edit", PLAY_POLL_LIMIT);
+        let error = polled.unwrap_err().to_string();
+        assert!(
+            error.contains("has not answered for 1 s. It is busy")
+                && error.contains("`rbx status`"),
+            "{error}"
+        );
     }
 
     #[test]

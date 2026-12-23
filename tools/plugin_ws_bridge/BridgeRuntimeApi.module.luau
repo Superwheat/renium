@@ -1598,6 +1598,26 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		return table.move(standing, 1, #standing, #elements + 1, elements)
 	end
 
+	local SHOWN_ALIKE = 8
+
+	local function hasContent(object): boolean
+		local function tells(instance): boolean
+			return instance:IsA("GuiButton")
+				or instance:IsA("TextBox")
+				or instance:IsA("ScrollingFrame")
+				or instance:IsA("TextLabel") and instance.Text ~= ""
+		end
+		if tells(object) then
+			return true
+		end
+		for _, below in object:GetDescendants() do
+			if tells(below) then
+				return true
+			end
+		end
+		return false
+	end
+
 	-- What `pathText` names, from PlayerGui unless it starts at another root:
 	-- the instances its segments lead to, and the index of the first segment
 	-- that named nothing under them, past the last when all did.
@@ -2025,6 +2045,35 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		return nil, state, missing, #alternatives > 1
 	end
 
+	-- What a listing opens of `parent`: its children, but of more than
+	-- `SHOWN_ALIKE` that share a name and a class and hold nothing to read or to
+	-- press only the first, with how many they are.
+	local function childrenToList(parent): ({ any }, { [any]: number })
+		local named = {}
+		for _, child in parent:GetChildren() do
+			local alike = named[child.Name] or {}
+			named[child.Name] = alike
+			table.insert(alike, child)
+		end
+		local counts = {}
+		for _, alike in named do
+			local first = alike[1]
+			local folds = #alike > SHOWN_ALIKE
+			for _, child in if folds then alike else {} do
+				folds = folds and child.ClassName == first.ClassName and not hasContent(child)
+			end
+			counts[first] = if folds then #alike else nil
+		end
+		local listed = {}
+		for _, child in parent:GetChildren() do
+			local first = named[child.Name][1]
+			if child == first or counts[first] == nil then
+				table.insert(listed, child)
+			end
+		end
+		return listed, counts
+	end
+
 	-- The `ui` listing and, as a second result, the instance behind each item:
 	-- the elements a player can press or type into, or for a path without a
 	-- label that instance and everything below it, nearest levels first, each
@@ -2217,7 +2266,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		else
 			listed = guiElements(playerGui)
 		end
-		local indexByInstance = {}
+		local indexByInstance, alikeByInstance = {}, {}
 		for _, descendant in ipairs(listed) do
 			if not hierarchy and not descendant:IsA("GuiButton") and not descendant:IsA("TextBox") then
 				continue
@@ -2261,12 +2310,18 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 				indexByInstance[descendant] = #items
 				item.n, item.depth, item.parent = descendant.Name, depth, indexByInstance[descendant.Parent]
 				item.props = changedProperties(descendant)
-				local children = descendant:GetChildren()
+				local children, counts = childrenToList(descendant)
 				local opens = depth < maxDepth and (depth == 0 or not descendant:IsA("ViewportFrame"))
 				local opened = if opens then math.min(#children, limit - #listed) else 0
 				table.move(children, 1, opened, #listed + 1, listed)
-				if opened < #children then
-					item.more = #children - opened
+				item.alike = alikeByInstance[descendant]
+				local more = 0
+				for at, child in children do
+					alikeByInstance[child] = counts[child]
+					more += if at > opened then counts[child] or 1 else 0
+				end
+				if more > 0 then
+					item.more = more
 					truncated = truncated or opens
 				end
 			end

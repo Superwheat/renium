@@ -1,11 +1,12 @@
 //! Stored values as the text forms of `rbx tr`, `rbx f` and `rbx in` print
 //! them.
 
-use rbx_dom_weak::types::BrickColor;
-use serde_json::{Map, Number, Value};
+use rbx_dom_weak::types::{BrickColor, Color3uint8, TerrainMaterials};
+use serde_json::{Map, Number, Value, json};
 
 use crate::bytecode::edit::orientation_from_rotation_rows;
 use crate::bytecode::explorer::compact_path_string;
+use crate::project::place_diff_values::{ALL_TERRAIN_MATERIALS, decode_material_colors};
 use crate::rbx::given::names_constructor;
 use crate::settings::bytecode::canonical_attribute_value;
 
@@ -78,9 +79,10 @@ fn entries(record: Option<&Value>) -> impl Iterator<Item = (&String, &Value)> {
 /// properties as the list of their numbers, a sequence as the list of its
 /// values, with their times unless those are even, a reference as the dotted
 /// path of its target or `nil`, a binary payload as its type and size, and
-/// anything else as compact JSON. `-p NAME=TEXT` takes each of these texts.
+/// anything else as compact JSON. `-p NAME=TEXT` takes each of these texts but
+/// that of a payload.
 pub(crate) fn value_text(value: &Value, place: Place) -> String {
-    let typed = canonical_attribute_value(value);
+    let typed = canonical_attribute_value(value).or_else(|| shown_payload(value));
     let value = typed.as_ref().unwrap_or(value);
     match value {
         Value::Null => "nil".to_string(),
@@ -92,6 +94,28 @@ pub(crate) fn value_text(value: &Value, place: Place) -> String {
             .unwrap_or_else(|| json_text(value)),
         Value::Array(_) => json_text(value),
     }
+}
+
+/// What a reader is shown of a binary payload: the colors of the terrain's
+/// materials by their names, or else its type and its size.
+pub(crate) fn shown_payload(value: &Value) -> Option<Value> {
+    let held = crate::settings::held::resolve(value);
+    let payload = held.as_object()?.get("base64")?.as_str()?;
+    if held["_type"] == "MaterialColors"
+        && let Some(colors) = decode_material_colors(&held)
+    {
+        let color = |material: TerrainMaterials| {
+            let Color3uint8 { r, g, b } = colors.get_color(material);
+            let color = format!("#{r:02x}{g:02x}{b:02x}");
+            (format!("{material:?}"), Value::String(color))
+        };
+        return Some(Value::Object(
+            ALL_TERRAIN_MATERIALS.into_iter().map(color).collect(),
+        ));
+    }
+    let padding = payload.bytes().rev().take_while(|byte| *byte == b'=');
+    let bytes = (payload.len() / 4 * 3).saturating_sub(padding.count());
+    Some(json!({ "_type": held["_type"], "bytes": bytes }))
 }
 
 fn part_text(object: &Map<String, Value>, key: &str) -> Option<String> {
@@ -193,24 +217,13 @@ fn typed_text(object: &Map<String, Value>, place: Place) -> Option<String> {
     }
 }
 
-/// A typed object that only wraps one scalar prints as that scalar, and one
-/// that only carries a binary payload as `<Type N bytes>`.
+/// A typed object that only wraps one scalar prints as that scalar, and a
+/// binary payload as `<Type N bytes>`.
 fn wrapped_text(kind: &str, object: &Map<String, Value>, place: Place) -> Option<String> {
-    let held = crate::settings::held::payload_object(object);
-    let object = held
-        .as_ref()
-        .and_then(|held| held.as_object())
-        .unwrap_or(object);
     if object.len() != 2 {
         return None;
     }
-    if let Some(payload) = object.get("base64").and_then(Value::as_str) {
-        let padding = payload
-            .bytes()
-            .rev()
-            .take_while(|byte| *byte == b'=')
-            .count();
-        let bytes = (payload.len() / 4 * 3).saturating_sub(padding);
+    if let Some(bytes) = object.get("bytes") {
         return Some(format!("<{kind} {bytes} bytes>"));
     }
     match object.get("value")? {
@@ -329,7 +342,11 @@ fn tag_words(value: &Value) -> Option<String> {
 }
 
 fn field_name(name: &str) -> String {
-    if !name.is_empty() && name.chars().all(|ch| ch.is_alphanumeric() || ch == '_') {
+    if !name.is_empty()
+        && name
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '.'))
+    {
         name.to_string()
     } else {
         Value::String(name.to_string()).to_string()
@@ -370,22 +387,36 @@ fn number_text(number: &Number) -> String {
     }
 }
 
-/// A float with at most three decimals, no trailing zeros and no leading
-/// zero: `1`, `.582`, `-12.5`. One too small or too large for that keeps
-/// three significant digits and an exponent (`3.12e-4`), so only zero prints
-/// as `0`.
+/// A float without a leading zero: whole where six digits write it (`1`,
+/// `-12.5`, `1.0004`), as a value set by hand, else to three decimals (`.582`).
+/// One too small or too large for decimals has an exponent (`3.12e-4`) and else
+/// three digits, so only zero prints as `0`.
 fn float_text(value: f64) -> String {
     if value == 0.0 {
         return "0".to_string();
     }
+    let single = value as f32;
+    let shortest = match f64::from(single) == value {
+        true => format!("{single:e}"),
+        false => format!("{value:e}"),
+    };
+    let digits = shortest.split('e').next().unwrap_or_default();
+    let is_short = digits.bytes().filter(u8::is_ascii_digit).count() <= 6;
+    let value = shortest.parse().unwrap_or(value);
     if !(0.0005..1e15).contains(&value.abs()) {
-        let text = format!("{value:.2e}");
+        let text = match is_short {
+            true => shortest,
+            false => format!("{value:.2e}"),
+        };
         return match text.split_once('e') {
             Some((mantissa, exponent)) => format!("{}e{exponent}", trim_decimals(mantissa)),
             None => text,
         };
     }
-    let text = format!("{value:.3}");
+    let text = match is_short {
+        true => value.to_string(),
+        false => format!("{value:.3}"),
+    };
     let trimmed = trim_decimals(&text);
     match trimmed.strip_prefix("-0.") {
         Some(decimals) => format!("-.{decimals}"),
@@ -397,7 +428,7 @@ fn float_text(value: f64) -> String {
 
 /// Whether two numbers are the same, or print the same.
 pub(crate) fn same_number(left: f64, right: f64) -> bool {
-    left == right || float_text(left) == float_text(right)
+    left as f32 == right as f32 || float_text(left) == float_text(right)
 }
 
 fn trim_decimals(text: &str) -> &str {
@@ -428,7 +459,25 @@ fn json_text(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+
+    #[test]
+    fn a_number_prints_as_it_was_set_or_to_three_decimals() {
+        for (value, text) in [
+            (0.0, "0"),
+            (1.0, "1"),
+            (-12.5, "-12.5"),
+            (f64::from(1.0004_f32), "1.0004"),
+            (0.10004, ".10004"),
+            (-0.0625, "-.0625"),
+            (f64::from(0.333_333_34_f32), ".333"),
+            (12.345_678, "12.346"),
+            (1_234_567.0, "1234567"),
+            (0.000_123_45, "1.2345e-4"),
+            (0.000_123_456_78, "1.23e-4"),
+        ] {
+            assert_eq!(float_text(value), text, "{value}");
+        }
+    }
 
     #[test]
     fn fonts_and_equal_corner_radii_print_in_their_short_form() {

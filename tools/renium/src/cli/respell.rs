@@ -614,6 +614,22 @@ mod tests {
                 &["tr", "Workspace", "--depth", "2", "--limit=9"],
             ),
             (
+                &["tr", "Workspace", "-d", "1"],
+                &["tr", "Workspace", "--depth", "1"],
+            ),
+            (
+                &["tr", "Workspace", "-d", "src"],
+                &["tr", "Workspace", "-d", "src"],
+            ),
+            (
+                &["f", "is:Part", "--count"],
+                &["f", "is:Part", "--count-by=className"],
+            ),
+            (
+                &["q", "a.rbxl", "is:Part", "--count", "5"],
+                &["q", "a.rbxl", "is:Part", "--limit", "5"],
+            ),
+            (
                 &["bs", "Lobby", "-props", "A=1", "--set", "B=2"],
                 &["bs", "Lobby", "--property", "A=1", "--property", "B=2"],
             ),

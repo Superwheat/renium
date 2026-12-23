@@ -41,17 +41,33 @@ impl Refusals {
         }
     }
 
+    /// Tells for each reason whom it is the first of: `who` of its ops.
+    pub(crate) fn name(&mut self, who: impl FnOnce(Vec<usize>) -> Vec<String>) {
+        if self.0.is_empty() {
+            return;
+        }
+        let names = who(self.0.iter().map(|refusal| refusal.op).collect());
+        for (refusal, name) in self.0.iter_mut().zip(names) {
+            refusal.who = name;
+        }
+    }
+
     /// Whether `check` names no more reasons than are held.
     pub(crate) fn is_full(&self) -> bool {
         self.0.len() >= LISTED
     }
 
-    pub(crate) fn check(mut self) -> Result<()> {
+    pub(crate) fn check(self) -> Result<()> {
+        self.check_first(LISTED)
+    }
+
+    /// `check` that names no more reasons than `shown`.
+    pub(crate) fn check_first(mut self, shown: usize) -> Result<()> {
         if self.0.is_empty() {
             return Ok(());
         }
         self.0.sort_by_key(|refusal| refusal.op);
-        let mut lines = (self.0.iter().take(LISTED))
+        let mut lines = (self.0.iter().take(shown))
             .map(
                 |Refusal { who, why, more, .. }| match (who.as_str(), more) {
                     ("", 0) => why.clone(),
@@ -61,8 +77,9 @@ impl Refusals {
                 },
             )
             .collect::<Vec<_>>();
-        if self.0.len() > LISTED {
-            lines.push(format!("and {} more", self.0.len() - LISTED));
+        if self.0.len() > shown {
+            let more = self.0[shown..].iter().map(|refusal| refusal.more + 1);
+            lines.push(format!("and {} more", more.sum::<usize>()));
         }
         bail!("{}", lines.join("\n"))
     }

@@ -59,7 +59,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ("build", "Examples:\n  rbx build"),
     (
         "q",
-        "Examples:\n  rbx q Place.rbxl -n Reward\n  rbx q Place.rbxl --source \"Free car\"\n  rbx q Place.rbxl -c Workspace --props PlayerCharacterDestroyBehavior,Gravity",
+        "Examples:\n  rbx q Place.rbxl -n Reward\n  rbx q Place.rbxl 'is:Script Enabled=false'\n  rbx q Place.rbxl --source \"Free car\"\n  rbx q Place.rbxl -c Workspace --props PlayerCharacterDestroyBehavior,Gravity",
     ),
     (
         "cmp",
@@ -94,17 +94,20 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "cp",
-        "Examples:\n  rbx cp Workspace Lobby.Pad -n Pad2\n  rbx cp Workspace Lobby.Pad -I ReplicatedStorage.Models",
+        "Examples:\n  rbx cp Workspace Lobby.Pad -n Pad2\n  rbx cp Workspace.Lobby.Pad ReplicatedStorage.Models",
     ),
     (
         "mv",
-        "Examples:\n  rbx mv Workspace Lobby.Pad Lobby.Sign -I Props\n  rbx mv Workspace Lobby.Pad -I ReplicatedStorage.Props",
+        "Examples:\n  rbx mv Workspace Lobby.Pad Lobby.Sign -I Props\n  rbx mv Workspace Lobby.Pad -I ReplicatedStorage.Props\n  rbx mv Workspace Map --where 'SM_Barrier*' -I Map.Barriers",
     ),
     (
         "rn",
         "Examples:\n  rbx rn Workspace Lobby.Door Gate\n  rbx rn Workspace Lobby --where Glass --replace Glass Window",
     ),
-    ("rm", "Examples:\n  rbx rm Workspace Lobby.Door"),
+    (
+        "rm",
+        "Examples:\n  rbx rm Workspace Lobby.Door Lobby.Sign\n  rbx rm Workspace Lobby --where Trim",
+    ),
     ("upl", "Examples:\n  rbx upl ReplicatedStorage.testPackage"),
     ("pd", "Examples:\n  rbx pd ReplicatedStorage.testPackage"),
     (
@@ -257,7 +260,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "f",
-        "Examples:\n  rbx f Workspace -n Door --limit 5\n  rbx f ReplicatedStorage --path Vehicles.Cars -c Model",
+        "Examples:\n  rbx f Workspace -n Door --limit 5\n  rbx f 'is:BasePart Size.Y>50' --count-by className\n  rbx f ReplicatedStorage --path Vehicles.Cars -c Model",
     ),
     (
         "tr",
@@ -265,7 +268,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "in",
-        "Examples:\n  rbx in Workspace Lobby.Door\n  rbx in Workspace.Lobby.Door -F props",
+        "Examples:\n  rbx in Workspace Lobby.Door\n  rbx in Workspace.Lobby.Door -F props\n  rbx in Workspace.Lobby.Door.Size",
     ),
     (
         "bg",
@@ -273,7 +276,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "bs",
-        "Examples:\n  rbx bs Workspace Lobby.Door Lobby.Gate -p Transparency=0.5 -p @Title=Gate\n  rbx bs Workspace Lobby.Door -p Position.Y=9 -p 'Size=Vector3.new(4,8,1)'",
+        "Examples:\n  rbx bs Workspace Lobby.Door Lobby.Gate -p Transparency=0.5 -p @Title=Gate\n  rbx bs Workspace Lobby.Door -p Position.Y=9 -p 'Size=Vector3.new(4,8,1)'\n  rbx bs Workspace Map --where 'is:BasePart Cone' -p Position.Y+=2 -p 'Size*=1.5'\n  rbx bs Workspace Map --where is:Model -p PrimaryPart=Body",
     ),
     (
         "bss",
