@@ -68,7 +68,7 @@ pub(crate) fn commands_entering_a_project() -> clap::Command {
         "image",
         "input",
         "model",
-        "ops_file",
+        "ops",
         "other",
         "ours",
         "out",
@@ -4319,21 +4319,14 @@ pub(super) struct BytecodeExplorerBatchArgs {
     #[arg(help = "Project root directory", long)]
     pub(super) project_root: Option<PathBuf>,
     #[arg(
-        help = "Operations JSON",
+        help = "The operations: JSON, a file of it, or - for stdin",
         short = 'j',
-        long = "ops",
-        alias = "ops-json",
-        value_name = "JSON",
-        conflicts_with = "ops_file"
-    )]
-    pub(super) ops_json: Option<String>,
-    #[arg(
-        help = "Operations JSON file (- for stdin)",
-        short = 'J',
+        short_alias = 'J',
         long,
-        value_name = "PATH"
+        aliases = ["ops-json", "ops-file", "batch"],
+        value_name = "JSON|PATH"
     )]
-    pub(super) ops_file: Option<PathBuf>,
+    pub(super) ops: PathBuf,
     #[arg(
         help = "Detail level: compact, summary, detail or full",
         short,

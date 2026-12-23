@@ -105,6 +105,20 @@ pub(crate) fn place_store_target(
     Ok(())
 }
 
+/// `place_store_target` for the parent of `ba` and `bim`, whose `-I` names the
+/// service too where no word does.
+pub(crate) fn place_store_parent(
+    input: &mut BytecodeFileArgs,
+    service: Option<&str>,
+    parent: &mut BytecodeParentArgs,
+) -> Result<()> {
+    if input.service_or_file.is_none() && input.settings_file.is_none() && given(service).is_none()
+    {
+        parent.parent = (parent.parent.take()).or_else(|| parent.parent_settings_id.take());
+    }
+    place_store_target(input, service, &mut parent.parent)
+}
+
 fn only(mut targets: Vec<String>) -> Result<Option<String>> {
     let target = targets.pop();
     if !targets.is_empty() {

@@ -932,7 +932,7 @@ fn trim_store_edit_result(value: &mut Value, keep_ids: bool) {
     };
     if result
         .get("settingsFile")
-        .is_some_and(|file| changed.contains(file))
+        .is_some_and(|file| changed.is_empty() || changed.contains(file))
     {
         result.remove("settingsFile");
     }
@@ -974,6 +974,11 @@ fn trim_store_edit_result(value: &mut Value, keep_ids: bool) {
         result.insert("path".to_string(), Value::String(path));
     }
     if !keep_ids {
+        for key in ["storeRemoved", "sourceStoreRemoved"] {
+            if result.get(key) == Some(&Value::Bool(false)) {
+                result.remove(key);
+            }
+        }
         for key in [
             "settingsId",
             "settingsIds",
@@ -981,8 +986,17 @@ fn trim_store_edit_result(value: &mut Value, keep_ids: bool) {
             "removedSettingsIds",
             "sourceWrites",
             "sourceCopies",
+            "sourceService",
+            "sourceSettingsFile",
+            "targetService",
+            "targetSettingsFile",
         ] {
             result.remove(key);
+        }
+        if result.contains_key("path") {
+            for key in ["service", "name", "className"] {
+                result.remove(key);
+            }
         }
         let ops = result.get_mut("ops").and_then(Value::as_array_mut);
         for op in ops.into_iter().flatten() {

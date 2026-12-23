@@ -3441,7 +3441,7 @@ pub(crate) fn json_to_rbx_color3(value: &Value) -> Option<RbxColor3> {
 }
 
 /// `{"number": 21}`, a bare number, or a palette name such as "Bright red".
-fn json_to_rbx_brick_color(value: &Value) -> Option<RbxBrickColor> {
+pub(crate) fn json_to_rbx_brick_color(value: &Value) -> Option<RbxBrickColor> {
     let value = json_wrapped_value(value, "BrickColor");
     if let Some(name) = value.as_str().or_else(|| {
         json_object(value)
