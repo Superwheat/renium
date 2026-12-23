@@ -121,7 +121,7 @@ fn a_batch_resolves_references_against_what_it_leaves() {
         assert_eq!(
             run_batch(&fx, batch).unwrap_err(),
             format!(
-                "{op}: Reference target was not found: Workspace.Never is not in the Workspace store when the batch ends; add it in this batch or before it (`rbx f Workspace NAME` finds a path, `rbx pl` refreshes the store from Studio)"
+                "{op}: Reference target was not found: Workspace.Never is not in the Workspace store; add it first or in the same `rbx ba --batch` (`rbx f Workspace NAME` finds a path, `rbx pl` refreshes the store from Studio)"
             )
         );
         assert_eq!(stores(), before);
@@ -157,7 +157,7 @@ fn a_batch_checks_the_unresolved_references_its_copies_carry() {
         assert_eq!(
             run_batch(&fx, batch).unwrap_err(),
             format!(
-                "{op}: Reference target was not found: Workspace.Never is not in the Workspace store when the batch ends; add it in this batch or before it (`rbx f Workspace NAME` finds a path, `rbx pl` refreshes the store from Studio)"
+                "{op}: Reference target was not found: Workspace.Never is not in the Workspace store; add it first or in the same `rbx ba --batch` (`rbx f Workspace NAME` finds a path, `rbx pl` refreshes the store from Studio)"
             )
         );
         assert_eq!(stores(), before);
@@ -173,10 +173,10 @@ fn a_batch_checks_the_unresolved_references_its_copies_carry() {
         ]"#,
     )
     .unwrap();
-    let late = result["ops"][4]["id"].as_str().unwrap();
+    let late = result["ops"][4]["id"].as_str().unwrap().to_string();
     assert_eq!(
         stored_reference(&fx, "Workspace", "DeferredCopy"),
-        outside_reference(&["Workspace", "Late"], &[1, 1], late)
+        outside_reference(&["Workspace", "Late"], &[1, 1], &late)
     );
     assert_eq!(
         stored_reference(&fx, "Workspace", "Retargeted")["pathSegments"],
@@ -186,4 +186,30 @@ fn a_batch_checks_the_unresolved_references_its_copies_carry() {
         built_reference_target(&fx, "Workspace.DeferredCopy").as_deref(),
         Some("Workspace.Late")
     );
+    // A reference takes the `#ref` of any op of the batch, also below it, and
+    // a copy of what holds both ends points at its own.
+    run_batch(
+        &fx,
+        r##"[
+            {"parent":"Workspace","name":"Lamp","class":"Model","ref":"lamp","props":{"PrimaryPart":"#lamp.Pole"}},
+            {"parent":"#lamp","name":"Weld","class":"WeldConstraint","props":{"Part0":"#pole","Part1":"Lobby.Border[2]"}},
+            {"parent":"#lamp","name":"Pole","class":"Part","ref":"pole"},
+            {"op":"clone","path":"#lamp","name":"Lamp2"}
+        ]"##,
+    )
+    .unwrap();
+    let store = fx.store_arg("Workspace");
+    for lamp in ["Lamp", "Lamp2"] {
+        let target = |path: &str, name: &str| {
+            let read = ["bg", "-f", &store, &format!("{lamp}{path}"), name];
+            fx.both(&read)["pathSegments"].clone()
+        };
+        let pole = json!(["Workspace", lamp, "Pole"]);
+        assert_eq!(target("", "PrimaryPart"), pole);
+        assert_eq!(target(".Weld", "Part0"), pole);
+        assert_eq!(
+            target(".Weld", "Part1"),
+            json!(["Workspace", "Lobby", "Border"])
+        );
+    }
 }

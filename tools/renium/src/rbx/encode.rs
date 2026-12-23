@@ -2530,7 +2530,7 @@ fn saved_property(class_name: &str, name: &str, value: Value) -> Result<(String,
 /// Store writes keep property values in the form of the property's type. A
 /// bare `{x,y,z}` for a Vector3 would reach Studio as a table and fail every
 /// push, and a string in a number property would fail the place build.
-fn typed_store_property_value(
+pub(crate) fn typed_store_property_value(
     class_name: &str,
     property_name: &str,
     value: Value,
@@ -2726,17 +2726,15 @@ pub(crate) fn value_like(current: &Value, given: &Value) -> Option<Value> {
     }
 }
 
-/// An instance reference written as a path ("SoundService.SFX",
-/// "game.Workspace.Lobby.Pad", "Workspace.Lobby.Pad[2]" for the second of two
-/// pads) becomes a path reference, which the store command then completes with
-/// its target; a raw referent id stays as it is.
+/// An instance reference written as a target ("SoundService.SFX",
+/// "Lobby.Pad[2]" for the second of two pads of the same service, a name or an
+/// id) becomes a path reference, which the store command then completes with
+/// its target.
 fn stored_reference(value: &Value) -> Option<Value> {
     let Some(path) = value.as_str() else {
-        return value.is_object().then(|| value.clone());
+        let is_reference = value["_type"] == "Ref" || value.get("Ref").is_some();
+        return is_reference.then(|| value.clone());
     };
-    if path.parse::<RbxRef>().is_ok() {
-        return Some(value.clone());
-    }
     let (segments, ordinals) = crate::bytecode::split_inline_ordinals(
         path.split('.')
             .filter(|segment| !segment.is_empty())
@@ -2744,7 +2742,7 @@ fn stored_reference(value: &Value) -> Option<Value> {
             .map(str::to_string)
             .collect(),
     );
-    if segments.len() < 2 {
+    if segments.is_empty() {
         return None;
     }
     let mut reference = json!({ "_type": "Ref", "pathSegments": segments });
@@ -2850,7 +2848,7 @@ fn value_example(value_type: RbxVariantType) -> (&'static str, &'static str) {
         }
         RbxVariantType::Tags => ("a list of tags", r#"["Enemy"]"#),
         RbxVariantType::Ref => (
-            "the path of an instance from its service",
+            "the path of an instance",
             r#""Workspace.Lobby.Pad""#,
         ),
         RbxVariantType::Vector2 | RbxVariantType::Vector2int16 => ("a Vector2", "[10,20]"),

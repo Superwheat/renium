@@ -11,8 +11,8 @@ use walkdir::WalkDir;
 
 use crate::bytecode::edit::{
     BytecodeCloneRefMap, CloneRefMapInput, build_clone_ref_map, collect_settings_subtree_preorder,
-    instance_path_parts_key, next_editor_settings_id_fast, plan_editor_source_file_removals,
-    ref_old_index, remap_internal_clone_refs_in_record,
+    instance_path_parts_key, next_editor_settings_id_fast, path_at,
+    plan_editor_source_file_removals, ref_old_index, remap_internal_clone_refs_in_record,
 };
 use crate::editor::document::editor_child_by_stem;
 use crate::editor::paths::{
@@ -1650,8 +1650,7 @@ fn prepare_external_package_references(
         CloneRefMapInput {
             source_subtree: &all_indices,
             old_to_new_index: &identity,
-            path_segments_before: &segments,
-            path_ordinals_before: &ordinals,
+            path_before: &path_at(&segments, &ordinals),
         },
     );
     // A reference whose path leads into another service names an instance
@@ -2487,8 +2486,7 @@ fn materialize_package_root(
         CloneRefMapInput {
             source_subtree: &package_indices,
             old_to_new_index: &new_index_by_pkg,
-            path_segments_before: &package_path_segments,
-            path_ordinals_before: &package_path_ordinals,
+            path_before: &path_at(&package_path_segments, &package_path_ordinals),
         },
     );
     for instance in &mut instances {
@@ -2724,8 +2722,7 @@ fn materialize_package_target(
         CloneRefMapInput {
             source_subtree: &package_indices,
             old_to_new_index: &new_index_by_pkg,
-            path_segments_before: &package_path_segments,
-            path_ordinals_before: &package_path_ordinals,
+            path_before: &path_at(&package_path_segments, &package_path_ordinals),
         },
     );
     for doc_index in new_index_by_pkg.values() {
@@ -3015,13 +3012,13 @@ fn target_has_inline_scripts(
 }
 
 #[derive(Clone, Copy)]
-struct LinkCFrame {
-    position: [f64; 3],
-    rotation: [[f64; 3]; 3],
+pub(crate) struct LinkCFrame {
+    pub(crate) position: [f64; 3],
+    pub(crate) rotation: [[f64; 3]; 3],
 }
 
 impl LinkCFrame {
-    fn from_json(value: &Value) -> Option<Self> {
+    pub(crate) fn from_json(value: &Value) -> Option<Self> {
         let components = value
             .as_array()
             .or_else(|| value.as_object()?.get("components")?.as_array())?;
@@ -3042,7 +3039,7 @@ impl LinkCFrame {
         })
     }
 
-    fn inverse(self) -> Self {
+    pub(crate) fn inverse(self) -> Self {
         let rotation = [
             [
                 self.rotation[0][0],
@@ -3067,7 +3064,7 @@ impl LinkCFrame {
         }
     }
 
-    fn then(self, other: Self) -> Self {
+    pub(crate) fn then(self, other: Self) -> Self {
         let rotated = multiply_vector(self.rotation, other.position);
         Self {
             position: [
@@ -3079,7 +3076,7 @@ impl LinkCFrame {
         }
     }
 
-    fn to_json(self, quantize: bool) -> Value {
+    pub(crate) fn to_json(self, quantize: bool) -> Value {
         let normalize = |value: f64| {
             let value = value as f32 as f64;
             if quantize {
@@ -3180,7 +3177,9 @@ fn linked_model_property(class_name: &str) -> Result<Option<&'static str>> {
     )
 }
 
-fn instance_link_cframe(instance: &SettingsBytecodeInstance) -> Result<Option<LinkCFrame>> {
+pub(crate) fn instance_link_cframe(
+    instance: &SettingsBytecodeInstance,
+) -> Result<Option<LinkCFrame>> {
     let Some(property) = linked_model_property(&instance.class_name)? else {
         return Ok(None);
     };
@@ -3249,7 +3248,7 @@ fn placement_anchors(
     Ok(anchors)
 }
 
-fn transform_linked_model(
+pub(crate) fn transform_linked_model(
     document: &mut SettingsBytecode,
     indexes: &[usize],
     transform: LinkCFrame,
@@ -3499,8 +3498,7 @@ fn package_fingerprint_refs(
             CloneRefMapInput {
                 source_subtree: &all_indices,
                 old_to_new_index: &identity,
-                path_segments_before: &path_segments,
-                path_ordinals_before: &path_ordinals,
+                path_before: &path_at(&path_segments, &path_ordinals),
             },
         ),
         path_by_index: relative_fingerprint_paths(subtree, &path_segments, &path_ordinals),

@@ -3989,17 +3989,17 @@ pub(crate) fn decode_if_contains(
             .flat_map(OpenBlock::pool_entries)
             .collect::<AHashSet<_>>();
         let read = store.pool_read(named.iter().copied())?;
-        let holds = |needle: &String| {
+        let holds = |needle: &str| {
             std::iter::once(&structure)
                 .chain(opened.iter().map(|open| &open.content))
                 .any(|content| memmem::find(content, needle.as_bytes()).is_some())
                 || named.iter().any(|entry| {
                     store
                         .entry(&read, *entry)
-                        .is_ok_and(|text| text.contains(needle.as_str()))
+                        .is_ok_and(|text| text.contains(needle))
                 })
         };
-        if !required.iter().any(|needles| needles.iter().all(holds)) {
+        if !super::holds_any_set(required, holds) {
             return Ok(None);
         }
     }

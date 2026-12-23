@@ -848,10 +848,17 @@ pub(crate) fn holds_any_string_set(bytes: &[u8], required: &[Vec<String>]) -> bo
     let Ok((_, decoded)) = decode_settings_bytecode_container(bytes) else {
         return true;
     };
+    holds_any_set(required, |needle| {
+        memmem::find(&decoded, needle.as_bytes()).is_some()
+    })
+}
+
+/// Whether every string of one of the `required` sets is held. The sets of a
+/// large edit share most of their strings, so `holds` is asked once for each.
+fn holds_any_set(required: &[Vec<String>], holds: impl Fn(&str) -> bool) -> bool {
+    let mut held = AHashMap::<&str, bool>::new();
     required.iter().any(|needles| {
-        needles
-            .iter()
-            .all(|needle| memmem::find(&decoded, needle.as_bytes()).is_some())
+        (needles.iter()).all(|needle| *held.entry(needle).or_insert_with(|| holds(needle)))
     })
 }
 
@@ -863,13 +870,8 @@ fn decode_settings_bytecode_if_contains_any_string_set(
         return blocks::decode_if_contains(bytes, required);
     }
     let (version, decoded) = decode_settings_bytecode_container(bytes)?;
-    if !required.is_empty()
-        && !required.iter().any(|needles| {
-            needles
-                .iter()
-                .all(|needle| memmem::find(&decoded, needle.as_bytes()).is_some())
-        })
-    {
+    let holds = |needle: &str| memmem::find(&decoded, needle.as_bytes()).is_some();
+    if !required.is_empty() && !holds_any_set(required, holds) {
         return Ok(None);
     }
     Ok(Some(decode_settings_bytecode_document(

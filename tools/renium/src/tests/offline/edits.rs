@@ -187,7 +187,7 @@ fn add_batch_creates_across_stores_with_references_and_sources() {
             {"parent":"#abilities","name":"CarMods","class":"ModuleScript","source":"return {}"},
             {"parent":"ReplicatedStorage.Shared","name":"Mode","class":"StringValue","props":{"Value":"ranked"},"attrs":{"Version":3}},
             {"parent":"#battle","name":"Main","class":"Script","source":"print('main')\n"},
-            {"parent":"Workspace","name":"Store","class":"Folder","id":"custom:store"},
+            {"parent":"Workspace","name":"Store","class":"Folder","id":"custom:store","tags":["Shop"]},
             {"parent":"lobby","service":"Workspace","name":"Lamp","class":"PointLight","props":{"Brightness":2}}
         ]}"##,
     )
@@ -243,6 +243,10 @@ fn add_batch_creates_across_stores_with_references_and_sources() {
     assert_eq!(
         fx.read_store("Workspace").instances[10].parent_index,
         Some(1)
+    );
+    assert_eq!(
+        fx.read_store("Workspace").instances[9].properties["Tags"],
+        json!(["Shop"])
     );
     let parsed = crate::cli::BytecodeAddInstanceArgs::try_parse_from(["ba", "--batch"]).unwrap();
     assert_eq!(parsed.batch.as_deref(), Some(Path::new("-")));
@@ -321,6 +325,28 @@ fn add_batch_rejects_bad_items_without_writing_any_store() {
     );
     assert_eq!(fs::read(fx.store("Workspace")).unwrap(), before);
     assert!(!fx.exists("src/Workspace/Orphan.luau"));
+    // One answer names every refusal; an op that only builds on a refused one
+    // is none, and the ops refused for one reason share a line.
+    assert_eq!(
+        err(r##"[
+            {"parent":"Workspace.Nope","name":"A","class":"Folder","ref":"a"},
+            {"parent":"#a","name":"B","class":"ObjectValue","ref":"b","props":{"Value":"#a.C"}},
+            {"op":"set","path":"#b.C","props":{"Nope":1}},
+            {"op":"set","path":"Workspace.Lobby.Door","props":{"Nope":1,"Position":"up"}},
+            {"op":"paint","path":"Workspace"},
+            {"op":"set","path":"Workspace.Lobby.Border[1]","props":{"Nope":1}},
+            {"op":"set","path":"Workspace.Lobby.Border[3]","props":{"Transparency":1}},
+            {"op":"remove","path":"Workspace.Lobby"},
+            {"op":"set","path":"Workspace.Lobby.Door","props":{"Transparency":1}}
+        ]"##),
+        "Batch op 0 (add #a): No matching instance path: Workspace.Nope\n\
+         Batch op 3 (set) and 1 more: Property \"Nope\" does not exist on Part; use --scope property only for an unlisted Roblox property\n\
+         Batch op 3 (set): Position needs x, y and z numbers, as {\"x\":..,\"y\":..,\"z\":..} or [x,y,z]\n\
+         Batch op 4: unknown op \"paint\"; use add, upsert, set, clone, rename, move or remove\n\
+         Batch op 6 (set): No matching instance path: Workspace.Lobby.Border[3]\n\
+         Batch op 8 (set): path Workspace.Lobby.Door was removed by an earlier op; the paths of a batch mean the place before it"
+    );
+    assert_eq!(fs::read(fx.store("Workspace")).unwrap(), before);
 }
 
 #[test]
@@ -335,8 +361,8 @@ fn batch_sets_clones_renames_moves_and_removes_in_order() {
             {"op":"clone","path":"Workspace.Lobby.Door","name":"Gate","parent":"#props","ref":"gate","props":{"Anchored":false}},
             {"op":"rename","path":"Workspace.Lobby.Door","name":"FrontDoor"},
             {"op":"move","path":"Workspace.Lobby.Border[2]","parent":"#props"},
-            {"op":"remove","path":"Workspace.Lobby.Border"},
-            {"op":"set","path":"#gate","attrs":{"Kind":"gate"}},
+            {"op":"remove","path":"Workspace.Lobby.Border[1]"},
+            {"op":"set","path":"#props.Gate","attrs":{"Kind":"gate"}},
             {"op":"move","path":"Workspace.Lobby.Helper","parent":"#props"}
         ]}"##,
     )
@@ -427,6 +453,52 @@ fn batch_sets_clones_renames_moves_and_removes_in_order() {
         HELPER_SOURCE
     );
     assert!(!fx.exists("src/Workspace/Lobby"));
+
+    // The number of a sibling is the one it had before the batch, whatever
+    // the earlier ops did to the others, and ops that did the same to alike
+    // siblings are one receipt.
+    let fx = Fixture::new("batch-ops-numbers");
+    let added = run_batch(
+        &fx,
+        r#"[
+            {"parent":"Workspace.Lobby","name":"Border","class":"Part"},
+            {"parent":"Workspace.Lobby","name":"Border","class":"Part"},
+            {"parent":"Workspace.Lobby","name":"Border","class":"Part"}
+        ]"#,
+    );
+    assert_eq!(
+        added.unwrap()["ops"],
+        json!([{"op": "add", "path": "Workspace.Lobby.Border[3-5]", "count": 3}])
+    );
+    let result = run_batch(
+        &fx,
+        r#"[
+            {"op":"remove","path":"Workspace.Lobby.Border[1]"},
+            {"op":"rename","path":"Workspace.Lobby.Border[2]","name":"Rail"},
+            {"op":"move","path":"Workspace.Lobby.Border[3]","parent":"Workspace"},
+            {"op":"set","path":"Workspace.Lobby.Border[2]","props":{"Transparency":0.2}},
+            {"op":"set","path":"Workspace.Lobby.Border[3]","props":{"Transparency":0.3}},
+            {"op":"set","path":"Workspace.Lobby.Border[4]","props":{"Transparency":0.4}},
+            {"op":"remove","path":"Workspace.Lobby.Border[5]"}
+        ]"#,
+    )
+    .unwrap();
+    assert_eq!(result["applied"], 7);
+    assert_eq!(
+        result["ops"],
+        json!([
+            {"op": "remove", "path": "Workspace.Lobby.Border[1,5]", "count": 2, "removed": 2},
+            {"op": "rename", "path": "Workspace.Lobby.Rail", "from": "Workspace.Lobby.Border[2]"},
+            {"op": "move", "path": "Workspace.Border", "from": "Workspace.Lobby.Border[3]"},
+            {"op": "set", "path": "Workspace.Lobby.Rail", "props": ["Transparency"]},
+            {"op": "set", "path": "Workspace.Border", "props": ["Transparency"]},
+            {"op": "set", "path": "Workspace.Lobby.Border", "props": ["Transparency"]},
+        ])
+    );
+    let store = fx.store_arg("Workspace");
+    let read = ["Lobby.Rail", "Border", "Lobby.Border"]
+        .map(|path| fx.both(&["bg", "-f", &store, path, "Transparency"]));
+    assert_eq!(read, [json!(0.2), json!(0.3), json!(0.4)]);
 }
 
 #[test]
@@ -990,7 +1062,7 @@ fn remove_instance_deletes_subtrees_sources_and_keeps_descendants_on_request() {
             "changedPaths": ["<root>/instances/ReplicatedStorage.renium", STORE],
             "ok": true,
             "removed": ["Workspace.Lobby.Door"],
-            "removedSettingsIds": ["door"],
+            "removedInstances": 1,
             "settingsFile": STORE,
             "storeRemoved": false,
         })
@@ -1009,7 +1081,7 @@ fn remove_instance_deletes_subtrees_sources_and_keeps_descendants_on_request() {
             "changedPaths": [STORE, "<root>/src/Workspace/Helper.client.luau", "<root>/src/Workspace/Lobby/Helper.client.luau"],
             "ok": true,
             "removed": ["Workspace.Lobby"],
-            "removedSettingsIds": ["lobby"],
+            "removedInstances": 1,
             "removedSourcePaths": ["<root>/src/Workspace/Lobby/Helper.client.luau"],
             "settingsFile": STORE,
             "storeRemoved": false,
@@ -1038,7 +1110,7 @@ fn remove_instance_deletes_subtrees_sources_and_keeps_descendants_on_request() {
             "changedPaths": ["<root>/instances/ReplicatedStorage.renium", "<root>/src/ReplicatedStorage/Shared/Config.luau"],
             "ok": true,
             "removed": ["ReplicatedStorage.Shared"],
-            "removedSettingsIds": ["shared", "config"],
+            "removedInstances": 2,
             "removedSourcePaths": ["<root>/src/ReplicatedStorage/Shared/Config.luau"],
             "settingsFile": "<root>/instances/ReplicatedStorage.renium",
             "storeRemoved": false,
@@ -1047,12 +1119,17 @@ fn remove_instance_deletes_subtrees_sources_and_keeps_descendants_on_request() {
     assert!(!fx.exists("src/ReplicatedStorage/Shared"));
     assert_eq!(fx.names("ReplicatedStorage"), ["ReplicatedStorage", "Link"]);
     assert_eq!(
-        fx.text(&["br", "-f", &store, "-i", "border2"]).ok()["removedSettingsIds"],
-        json!(["border2"])
+        fx.text(&["br", "-f", &store, "-i", "border2"]).ok()["removed"],
+        json!(["Workspace.Border[2]"])
     );
     assert_eq!(
-        fx.text(&["br", "-f", &store, "-x", "4"]).ok()["removedSettingsIds"],
-        json!(["border1"])
+        fx.text(&["br", "-f", &store, "-x", "4"]).ok()["removed"],
+        json!(["Workspace.Border"])
+    );
+    assert_eq!(
+        fx.text(&["br", &store, "Nope", "Spawner", "Gone.Too"])
+            .err(),
+        "No matching instance path: Workspace.Nope\nNo matching instance path: Workspace.Gone.Too"
     );
     assert_eq!(
         fx.text(&["br", "-f", &store, "-n", "Spawner"]).ok()["removedSourcePaths"],

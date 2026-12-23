@@ -21,14 +21,8 @@ const SEEDS: u64 = 12;
 const STEPS: usize = 12;
 const TAGS: [&str; 3] = ["alpha", "beta", "gamma"];
 const TIERS: [&str; 3] = ["gold", "silver", "tin"];
-const KINDS: [&str; 4] = [
-    "set where",
-    "rename where",
-    "remove where",
-    "query over the limit",
-];
-/// How often each kind of command went through, and how often a query was
-/// refused for matching more instances than a call takes.
+const KINDS: [&str; 3] = ["set where", "rename where", "remove where"];
+/// How often each kind of command went through.
 static DONE: [AtomicUsize; KINDS.len()] = [const { AtomicUsize::new(0) }; KINDS.len()];
 /// How often a store in blocks held values that the whole path settled.
 static APART: AtomicUsize = AtomicUsize::new(0);
@@ -156,7 +150,7 @@ fn query_edit(
 fn run_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
     let mut rng = SimRng(seed ^ 0x9e_0e5);
     let block_rows = [2, 3, 5, 8, 13, 4096][rng.below(6)];
-    // Now and then a store holds more instances than a query edit takes.
+    // Now and then a store holds more instances than an answer lists.
     let large = rng.below(4) == 0;
     let mut stores = BTreeMap::new();
     for service in SERVICES {
@@ -215,14 +209,10 @@ fn run_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
             ));
         }
         log.extend(whole.0.iter().map(|error| format!("  refused: {error}")));
-        let done = match &whole.0 {
-            None => Some(kind),
-            Some(error) => error.contains("narrow the query").then_some(3),
-        };
-        if let Some(done) = done {
-            DONE[done].fetch_add(1, Ordering::Relaxed);
+        if whole.0.is_none() {
+            DONE[kind].fetch_add(1, Ordering::Relaxed);
         }
-        let held = same_projects(&oracle, &sparse, before, (writer, false));
+        let held = same_projects(&oracle, &sparse, before, writer);
         let apart = held.map_err(|error| format!("step {step}: {error}"))?;
         APART.fetch_add(apart, Ordering::Relaxed);
     }

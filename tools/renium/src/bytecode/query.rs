@@ -36,35 +36,43 @@ pub(crate) fn resolve_document_target(document: &SettingsBytecode, raw: &str) ->
     if raw.is_empty() {
         bail!("Target cannot be empty");
     }
-    let path_like = raw.starts_with('[')
-        || raw.ends_with(']')
-        || raw.chars().any(|ch| matches!(ch, '/' | '\\' | '.'));
-    if !path_like {
-        let named = document
-            .instances
-            .iter()
-            .enumerate()
-            .filter_map(|(index, instance)| (instance.name == raw).then_some(index))
-            .collect::<Vec<_>>();
-        let named = prefer_shallowest(document, &named);
-        match named.len() {
-            1 => return Ok(named[0]),
-            0 => {}
-            count => bail!(
-                "{count} instances are named {raw:?}; give a dotted path such as Parent.{raw}, -i ID or -x INDEX"
-            ),
-        }
+    let service = document_root_service_name(document);
+    if let Some((segments, ordinals)) = target_path(raw, service)? {
+        return document_instance_index_by_path_unique(document, &segments, &ordinals);
     }
-    let (segments, ordinals) = if raw.starts_with('[') {
+    let named = document
+        .instances
+        .iter()
+        .enumerate()
+        .filter_map(|(index, instance)| (instance.name == raw).then_some(index))
+        .collect::<Vec<_>>();
+    let named = prefer_shallowest(document, &named);
+    match named.len() {
+        1 => Ok(named[0]),
+        0 => bail!("No matching instance path: {service}.{raw}"),
+        count => bail!(
+            "{count} instances are named {raw:?}; give a dotted path such as Parent.{raw}, -i ID or -x INDEX"
+        ),
+    }
+}
+
+/// The names and numbers of a target that is a path, from `service` down;
+/// None for one that is a single name.
+pub(crate) fn target_path(raw: &str, service: &str) -> Result<Option<(Vec<String>, Vec<usize>)>> {
+    let bracketed = raw.starts_with('[');
+    if !bracketed && !raw.ends_with(']') && !raw.contains(['/', '\\', '.']) {
+        return Ok(None);
+    }
+    let (names, mut ordinals) = if bracketed {
         (super::parse_bracket_path_segments(raw)?, Vec::new())
     } else {
         super::split_inline_ordinals(super::high_level_split_path(raw))
     };
-    let segments = super::ensure_bytecode_service_path_segments(
-        &segments,
-        document_root_service_name(document),
-    );
-    document_instance_index_by_path_unique(document, &segments, &ordinals)
+    let segments = super::ensure_bytecode_service_path_segments(&names, service);
+    if !ordinals.is_empty() && segments.len() > names.len() {
+        ordinals.insert(0, 1);
+    }
+    Ok(Some((segments, ordinals)))
 }
 
 /// Among instances sharing a name, the one nearest the service when it is

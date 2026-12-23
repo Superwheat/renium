@@ -7,9 +7,11 @@ use rbx_dom_weak::types::Ref as RbxRef;
 use serde_json::{Map, Value, json};
 
 use crate::app::output::print_json_output;
+use crate::bytecode::answer::{Refusals, listed_paths};
 use crate::bytecode::missing::add_missing_parents;
 use crate::bytecode::query::{bytecode_parent_index, parse_property_assignments};
-use crate::bytecode::references::{MissingTarget, ReferencedStores};
+use crate::bytecode::references::{ReferencedStores, Unresolved};
+use crate::bytecode::store_index::StoreIndex;
 use crate::bytecode::{
     FolderSpellings, SourcePathsBefore, acquire_settings_file_lock, adopt_single_positional_target,
     collect_source_path_updates, ensure_service_store_exists, lock_existing_service_store,
@@ -25,6 +27,7 @@ use crate::editor::paths::{
 };
 use crate::editor::sync::is_lua_source_class;
 use crate::editor::types::EditorInstancePath;
+use crate::project::package_links::{LinkCFrame, instance_link_cframe, transform_linked_model};
 use crate::rbx::decode::rbx_reflection_class_is_a;
 use crate::rbx::encode::{json_numbers, refused_value, typed_store_attribute_value};
 use crate::rbx::model::canonicalize_settings_references_for_move;
@@ -175,6 +178,100 @@ pub(crate) fn cframe_with_part(
         components[..3].copy_from_slice(&place);
     }
     Ok(json!({ "_type": "CFrame", "components": components }))
+}
+
+/// Whether `name` is a place, as a BasePart has it.
+pub(crate) fn names_place(name: &str) -> bool {
+    ["CFrame", "Position", "Orientation", "Rotation"]
+        .iter()
+        .any(|place| place.eq_ignore_ascii_case(name))
+}
+
+/// Whether `name` is a place that a Model or a Folder, which saves none, takes
+/// for the parts it holds.
+pub(crate) fn places_container(instance: &SettingsBytecodeInstance, name: &str) -> bool {
+    names_place(name)
+        && instance.parent_index.is_some()
+        && (instance.class_name == "Folder"
+            || rbx_reflection_database::get().is_ok_and(|database| {
+                rbx_reflection_class_is_a(database, &instance.class_name, "Model")
+            }))
+}
+
+/// Moves the parts of a Model or a Folder together, so that its pivot gets the
+/// place `name` gives: its PrimaryPart's pivot, its WorldPivot or the middle of
+/// its parts. `rows` is its subtree with it first. Returns how many parts moved.
+pub(crate) fn move_container(
+    document: &mut SettingsBytecode,
+    rows: &[usize],
+    name: &str,
+    value: Value,
+) -> Result<usize> {
+    let database = rbx_reflection_database::get().context("Failed to load Roblox reflection DB")?;
+    let container = &document.instances[rows[0]];
+    let mut parts = Vec::new();
+    for &row in rows {
+        let instance = &document.instances[row];
+        if rbx_reflection_class_is_a(database, &instance.class_name, "BasePart")
+            && let Some(cframe) = instance_link_cframe(instance)?
+        {
+            parts.push((row, cframe));
+        }
+    }
+    if parts.is_empty() {
+        bail!(
+            "{} holds no parts, so it has no {name} to set",
+            container.name
+        );
+    }
+    let primary = container
+        .properties
+        .get("PrimaryPart")
+        .and_then(|reference| {
+            let id = reference.get("settingsId").and_then(Value::as_str);
+            let row = (reference.get("instanceIndex")).and_then(settings_reference_index);
+            let (row, cframe) = (parts.iter()).find(|(part, _)| {
+                row == Some(*part) || id == Some(&document.instances[*part].settings_id)
+            })?;
+            let offset = document.instances[*row].properties.get("PivotOffset");
+            let offset = offset.and_then(LinkCFrame::from_json);
+            Some(offset.map_or(*cframe, |offset| cframe.then(offset)))
+        });
+    let pivot = match primary {
+        Some(pivot) => pivot,
+        None => instance_link_cframe(container)?.unwrap_or_else(|| middle_of(document, &parts)),
+    };
+    let pivot = pivot.to_json(false);
+    let place = if name.eq_ignore_ascii_case("cframe") {
+        crate::rbx::encode::typed_store_property_value("Part", "CFrame", value)?
+    } else {
+        cframe_with_part(Some(&pivot), name, &value)?
+    };
+    let from = LinkCFrame::from_json(&pivot).context("The pivot is no CFrame")?;
+    let to = LinkCFrame::from_json(&place).with_context(|| format!("{name} needs a CFrame"))?;
+    transform_linked_model(document, rows, to.then(from.inverse()), false)?;
+    Ok(parts.len())
+}
+
+/// The middle of the box around `parts`, along the axes of the world.
+fn middle_of(document: &SettingsBytecode, parts: &[(usize, LinkCFrame)]) -> LinkCFrame {
+    let mut low = [f64::INFINITY; 3];
+    let mut high = [f64::NEG_INFINITY; 3];
+    for (row, cframe) in parts {
+        let size = document.instances[*row].properties.get("Size");
+        let size = size.and_then(|size| json_numbers(size, "Vector3", ["x", "y", "z"]));
+        let size = size.unwrap_or_default();
+        for axis in 0..3 {
+            let reach = (0..3).map(|side| cframe.rotation[axis][side].abs() * size[side] / 2.0);
+            let reach = reach.sum::<f64>();
+            low[axis] = low[axis].min(cframe.position[axis] - reach);
+            high[axis] = high[axis].max(cframe.position[axis] + reach);
+        }
+    }
+    LinkCFrame {
+        position: [0, 1, 2].map(|axis| (low[axis] + high[axis]) / 2.0),
+        rotation: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+    }
 }
 
 /// The rows of the rotation matrix of Euler angles in degrees about X, Y and
@@ -658,11 +755,11 @@ pub(crate) fn stored_instances_push(
 /// given their values (`SettingsBytecode::read_by_rows`).
 fn pushed_script_files(settings_file: &Path, settings_ids: &[String]) -> Result<Vec<PathBuf>> {
     let (mut document, mut reader) = SettingsBytecode::read_by_rows(settings_file)?;
+    let pushed = settings_ids.iter().collect::<HashSet<_>>();
     let scripts = (0..document.instances.len())
         .filter(|index| {
             let instance = &document.instances[*index];
-            settings_ids.contains(&instance.settings_id)
-                && is_lua_source_class(&instance.class_name)
+            is_lua_source_class(&instance.class_name) && pushed.contains(&instance.settings_id)
         })
         .collect::<Vec<_>>();
     if scripts.is_empty() {
@@ -985,12 +1082,13 @@ pub(crate) fn add_store_instance(request: StoreInstanceRequest) -> Result<Value>
         parse_property_assignments(&raw_attributes, true)?,
         &mut refused,
     )?;
-    super::refuse_all(refused)?;
     let mut referenced = ReferencedStores::default();
     let mut to_itself = Vec::new();
     for (name, value) in properties.iter_mut() {
-        if referenced.qualify(value, &settings_file, &document, MissingTarget::Defer)? {
-            to_itself.push(name.clone());
+        match referenced.qualify(value, &settings_file, &document) {
+            Ok(None) => {}
+            Ok(Some(_)) => to_itself.push(name.clone()),
+            Err(error) => refused.push(error),
         }
     }
     let added = instance_api::add_instance(
@@ -1013,11 +1111,15 @@ pub(crate) fn add_store_instance(request: StoreInstanceRequest) -> Result<Value>
         else {
             continue;
         };
-        referenced.qualify(&mut value, &settings_file, &document, MissingTarget::Refuse)?;
+        let qualified = referenced.qualify(&mut value, &settings_file, &document);
+        refused.extend(qualified.and_then(Unresolved::check).err());
         document.instances[added.index]
             .properties
             .insert(name, value);
     }
+    let mut refusals = Refusals::default();
+    refused.iter().for_each(|error| refusals.add(0, "", error));
+    refusals.check()?;
     let mut writes = BTreeMap::new();
     let mut removals = Vec::new();
     let source_paths = collect_source_path_updates(
@@ -1138,22 +1240,18 @@ pub(crate) fn clone_stored_instance(
         bail!("Service roots cannot be copied");
     }
     let target_parent_index = index_of(parent_id).context("Parent instance was not found")?;
-    let mut copied = Vec::new();
-    let children = settings_children_by_parent(&document);
-    collect_settings_subtree_preorder(&children, source_index, &mut copied);
-    stored.materialize(&mut document, &copied)?;
+    let mut index = StoreIndex::new(&document);
+    stored.materialize(&mut document, &index.subtree(source_index))?;
 
     let service_dir = crate::project::storage::source_directory(&settings_file);
     let source_paths_before = build_editor_source_paths_by_index(&document, &service, &service_dir);
     let sources_before = SourcePathsBefore::capture(&document, &source_paths_before);
     let _cloning = crate::app::profile::span("subtree copy");
     let cloned = clone_store_subtree(
-        &mut document,
+        (&mut document, &mut index),
         &service,
-        source_index,
-        target_parent_index,
+        (source_index, target_parent_index),
         None,
-        &HashSet::new(),
     )?;
     let cloned_settings_ids = cloned
         .copies
@@ -1248,8 +1346,7 @@ pub(crate) fn clone_stored_instance(
     let others = project_stores.iter().filter(|file| **file != settings_file);
     super::references::materialize_for_moves((&mut document, &mut stored), &[], &names)?;
     let referring = super::references::read_referring_stores(others, &names, &[])?;
-    let links = super::LinkEnforcement::default();
-    super::reject_owned_instance_edit(&document, &service, root_index, &links)?;
+    super::reject_owned_instance(&document, root_index)?;
     let copied = document.clone();
     let (root_index, moves) = renamed_copy(
         (&settings_file, &service, &service_dir),
@@ -1447,54 +1544,33 @@ pub(crate) struct ClonedSubtree {
     pub(crate) copies: Vec<(usize, usize)>,
 }
 
-/// Copies the subtree at `source_index` under `parent_index` in memory. The
-/// copy's root takes `name`, or a name unique among its new siblings; every
-/// copy gets a fresh id that is not in `reserved`, scripts drop their stored
-/// source, no copy keeps the UniqueId of its original, and references inside
-/// the subtree point at the copies.
+/// Copies the subtree at `source_index` under `parent_index` in memory, and
+/// `index` takes the copies in. The copy's root takes `name`, or a name unique
+/// among its new siblings; every copy gets a fresh id, scripts drop their
+/// stored source, no copy keeps the UniqueId of its original, and references
+/// inside the subtree point at the copies.
 pub(crate) fn clone_store_subtree(
-    document: &mut SettingsBytecode,
+    (document, index): (&mut SettingsBytecode, &mut StoreIndex),
     service: &str,
-    source_index: usize,
-    parent_index: usize,
+    (source_index, parent_index): (usize, usize),
     name: Option<&str>,
-    reserved: &HashSet<String>,
 ) -> Result<ClonedSubtree> {
     let _span = crate::app::profile::span("subtree copy in memory");
-    let children_before = settings_children_by_parent(document);
-    let mut source_subtree = Vec::new();
-    collect_settings_subtree_preorder(&children_before, source_index, &mut source_subtree);
+    let source_subtree = index.subtree(source_index);
     reject_package_link_subtree_mutation(document, &source_subtree, "copied")?;
-    let source_set = source_subtree.iter().copied().collect::<HashSet<_>>();
-    if source_set.contains(&parent_index) {
+    if source_subtree.contains(&parent_index) {
         bail!("Cannot copy an instance into itself or one of its descendants");
     }
-    let mut path_segments_before = vec![None; document.instances.len()];
-    let mut path_ordinals_before = vec![None; document.instances.len()];
-    for (index, path) in build_editor_instance_paths_for_indices(document, service, &source_subtree)
-    {
-        path_segments_before[index] = Some(path.path_segments);
-        path_ordinals_before[index] = Some(path.path_ordinals);
-    }
+    let paths_before = (source_subtree.iter())
+        .map(|&row| (row, index.path(document, row)))
+        .collect::<HashMap<_, _>>();
     let root_name = name.map_or_else(
         || {
-            unique_editor_child_name(
-                document,
-                children_before
-                    .get(parent_index)
-                    .map_or(&[][..], Vec::as_slice),
-                &document.instances[source_index].name,
-            )
+            let requested = &document.instances[source_index].name;
+            unique_editor_child_name(document, index.children(parent_index), requested)
         },
         str::to_string,
     );
-    let mut existing_settings_ids = document
-        .instances
-        .iter()
-        .map(|instance| instance.settings_id.clone())
-        .chain(reserved.iter().cloned())
-        .collect::<HashSet<_>>();
-    let mut next_settings_id_seed = document.instances.len();
     let mut old_to_new_index = HashMap::<usize, usize>::with_capacity(source_subtree.len());
     let mut copies = Vec::with_capacity(source_subtree.len());
     for old_index in source_subtree.iter().copied() {
@@ -1511,8 +1587,7 @@ pub(crate) fn clone_store_subtree(
                     })?,
             )
         };
-        let settings_id =
-            next_editor_settings_id_fast(&mut existing_settings_ids, &mut next_settings_id_seed);
+        let settings_id = index.fresh_id(document);
         let new_index = document.instances.len();
         let name = if old_index == source_index {
             root_name.clone()
@@ -1531,6 +1606,7 @@ pub(crate) fn clone_store_subtree(
             properties,
             attributes: old_instance.attributes,
         });
+        index.added(document);
         old_to_new_index.insert(old_index, new_index);
         copies.push((old_index, new_index));
     }
@@ -1539,8 +1615,10 @@ pub(crate) fn clone_store_subtree(
         CloneRefMapInput {
             source_subtree: &source_subtree,
             old_to_new_index: &old_to_new_index,
-            path_segments_before: &path_segments_before,
-            path_ordinals_before: &path_ordinals_before,
+            path_before: &|row| {
+                let path = paths_before.get(&row)?;
+                Some((&path.path_segments, Some(&path.path_ordinals)))
+            },
         },
     );
     ref_map.store_service = Some(service.to_string());
@@ -1678,16 +1756,33 @@ pub(crate) fn next_editor_settings_id_fast(
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct CloneRefMapInput<'a> {
+pub(crate) struct CloneRefMapInput<'a, 'p> {
     pub(crate) source_subtree: &'a [usize],
     pub(crate) old_to_new_index: &'a HashMap<usize, usize>,
-    pub(crate) path_segments_before: &'a [Option<Vec<String>>],
-    pub(crate) path_ordinals_before: &'a [Option<Vec<usize>>],
+    pub(crate) path_before: &'a PathAt<'p>,
+}
+
+/// The names of a path and their numbers.
+type PathParts<'a> = (&'a Vec<String>, Option<&'a Vec<usize>>);
+
+/// The path of the instance at a row.
+pub(crate) type PathAt<'a> = dyn Fn(usize) -> Option<PathParts<'a>> + 'a;
+
+/// `CloneRefMapInput::path_before` of the paths `build_editor_instance_path_parts`
+/// gives.
+pub(crate) fn path_at<'a>(
+    segments: &'a [Option<Vec<String>>],
+    ordinals: &'a [Option<Vec<usize>>],
+) -> impl Fn(usize) -> Option<PathParts<'a>> + 'a {
+    |row| {
+        let segments = segments.get(row)?.as_ref()?;
+        Some((segments, ordinals.get(row).and_then(Option::as_ref)))
+    }
 }
 
 pub(crate) fn build_clone_ref_map(
     document: &SettingsBytecode,
-    input: CloneRefMapInput<'_>,
+    input: CloneRefMapInput<'_, '_>,
 ) -> BytecodeCloneRefMap {
     let mut old_index_by_settings_id = HashMap::with_capacity(input.source_subtree.len());
     let mut old_index_by_debug_id = HashMap::new();
@@ -1700,13 +1795,13 @@ pub(crate) fn build_clone_ref_map(
                 old_index_by_debug_id.insert(debug_id.to_string(), old_index);
             }
         }
-        if let Some(Some(path_segments)) = input.path_segments_before.get(old_index) {
+        if let Some((path_segments, path_ordinals)) = (input.path_before)(old_index) {
             let path_key = instance_path_key(path_segments);
             old_index_by_path_key
                 .entry(path_key)
                 .and_modify(|existing| *existing = None)
                 .or_insert(Some(old_index));
-            if let Some(Some(path_ordinals)) = input.path_ordinals_before.get(old_index) {
+            if let Some(path_ordinals) = path_ordinals {
                 old_index_by_path_parts_key.insert(
                     instance_path_parts_key(path_segments, path_ordinals),
                     old_index,
@@ -1935,8 +2030,7 @@ pub(crate) fn validate_settings_model_internal_references(
         CloneRefMapInput {
             source_subtree: &indexes,
             old_to_new_index: &identity,
-            path_segments_before: &path_segments,
-            path_ordinals_before: &path_ordinals,
+            path_before: &path_at(&path_segments, &path_ordinals),
         },
     );
     for instance in &document.instances {
@@ -2111,16 +2205,7 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
         &service,
         &crate::project::storage::source_directory(&settings_file),
     );
-    let paths_of = |indices: &[usize]| {
-        build_editor_instance_paths_for_indices(&before_document, &service, indices)
-    };
-    let segments_of = |paths: &HashMap<usize, EditorInstancePath>, index: usize| {
-        paths
-            .get(&index)
-            .map(|path| path.path_segments.clone())
-            .unwrap_or_else(|| vec![before_document.instances[index].name.clone()])
-    };
-    let path_of = |index: usize| segments_of(&paths_of(&[index]), index);
+    let mut refusals = Refusals::default();
     let indices = if let Some(query) = args.where_query.as_deref() {
         let scope = super::resolve_bytecode_selector_or_service_root(
             &document,
@@ -2128,59 +2213,47 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
             &args.selector,
             "No matching instance",
         )?;
-        let matched = super::where_matches(&mut document, queried, &service, scope.index, query)?;
-        if matched.is_empty() {
-            bail!(
-                "No instance under {} matches '{query}'",
-                path_of(scope.index).join(".")
-            );
-        }
-        if matched.len() > 500 {
-            bail!(
-                "{} instances under {} match '{query}'; narrow the query (500 at most per call)",
-                matched.len(),
-                path_of(scope.index).join(".")
-            );
-        }
-        matched
+        super::where_matches(&mut document, queried, &service, scope.index, query)?
     } else {
-        let mut indices = vec![
-            resolve_bytecode_selector(&document, &service, &args.selector, "No matching instance")?
-                .index,
-        ];
-        for target in &args.more_targets {
-            let selector = crate::cli::BytecodeInstanceSelectorArgs {
-                target: Some(target.clone()),
+        let more = (args.more_targets.iter()).map(|target| {
+            let target = Some(target.clone());
+            crate::cli::BytecodeInstanceSelectorArgs {
+                target,
                 ..Default::default()
-            };
-            let index =
-                resolve_bytecode_selector(&document, &service, &selector, "No matching instance")?
-                    .index;
-            if !indices.contains(&index) {
-                indices.push(index);
+            }
+        });
+        let mut indices = Vec::new();
+        for selector in std::iter::once(args.selector.clone()).chain(more) {
+            match resolve_bytecode_selector(&document, &service, &selector, "No matching instance")
+            {
+                Ok(found) if indices.contains(&found.index) => {}
+                Ok(found) => indices.push(found.index),
+                Err(error) => refusals.add(indices.len(), "", &error),
             }
         }
         indices
     };
     let links = super::store_link_enforcement(&settings_file, args.override_packages)?;
     let children_by_parent = settings_children_by_parent(&document);
-    for &index in &indices {
-        super::reject_read_only_link_subtree_edit(&links, &document, &service, index)?;
+    let removed_targets = super::instance_paths(&before_document, &service, &indices);
+    for (index, path) in indices.iter().zip(&removed_targets) {
         let mut subtree = Vec::new();
-        collect_settings_subtree_preorder(&children_by_parent, index, &mut subtree);
-        reject_package_link_subtree_mutation(&document, &subtree, "removed")?;
-        if is_protected_engine_container(&document, index) {
-            bail!("{} cannot be removed", document.instances[index].name);
+        collect_settings_subtree_preorder(&children_by_parent, *index, &mut subtree);
+        let check = || {
+            super::check_link_path(&links, &service, path, true)?;
+            reject_package_link_subtree_mutation(&document, &subtree, "removed")?;
+            if is_protected_engine_container(&document, *index) {
+                bail!("{} cannot be removed", document.instances[*index].name);
+            }
+            Ok(())
+        };
+        if let Err(error) = check() {
+            refusals.add(*index, "", &error);
         }
     }
-    let paths_before = paths_of(&indices);
-    let removed_instance_paths = indices
-        .iter()
-        .map(|&index| segments_of(&paths_before, index))
-        .collect::<Vec<_>>();
-    let removed_targets = indices
-        .iter()
-        .filter_map(|index| paths_before.get(index).cloned())
+    refusals.check()?;
+    let removed_instance_paths = (removed_targets.iter())
+        .map(|path| path.path_segments.clone())
         .collect::<Vec<_>>();
     let referring = super::references::read_for_removal(
         &settings_file,
@@ -2197,11 +2270,6 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
     }
     let kept_moves = (args.no_recursive && args.push)
         .then(|| kept_instance_moves(&before_document, &document, &service));
-    let removed_settings_ids = removed
-        .iter()
-        .filter_map(|index| before_document.instances.get(*index))
-        .map(|instance| instance.settings_id.clone())
-        .collect::<Vec<_>>();
     let removed_paths = removed
         .iter()
         .filter_map(|index| source_paths_by_index.get(*index).and_then(Option::as_ref))
@@ -2262,18 +2330,22 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
             prune_empty_source_dirs(source_root, service_dir)?;
         }
     }
+    let (listed, truncated) = listed_paths(&removed_targets);
     let mut result = json!({
         "ok": true,
         "settingsFile": settings_file,
         "storeRemoved": removed_settings_file,
-        "removed": removed_instance_paths.iter().map(|path| path.join(".")).collect::<Vec<_>>(),
-        "removedSettingsIds": removed_settings_ids,
+        "removed": listed,
+        "removedInstances": removed.len(),
         "removedSourcePaths": removed_source_paths_json,
         "changedPaths": changed_paths,
     });
     if let Some(query) = args.where_query.as_deref() {
         result["where"] = json!(query);
-        result["matched"] = json!(removed_instance_paths.len());
+        result["matched"] = json!(removed_targets.len());
+    }
+    if truncated {
+        result["truncated"] = json!(true);
     }
     if args.push {
         let studio = destroy_in_studio(&removed_targets, kept_moves.as_deref())?;
@@ -2282,7 +2354,7 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
             .get("missing")
             .and_then(Value::as_array)
             .is_none_or(Vec::is_empty);
-        result["verified"] = json!(destroyed as usize == removed_instance_paths.len() && missing);
+        result["verified"] = json!(destroyed as usize == removed_targets.len() && missing);
         result["studio"] = studio;
     }
     crate::app::output::drop_empty(&mut result, &["removedSourcePaths"]);

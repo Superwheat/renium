@@ -1,0 +1,305 @@
+//! The instances of one store by id, by name and by path, kept while a
+//! command edits the store in memory.
+
+use std::collections::{HashMap, HashSet};
+
+use anyhow::{Result, bail};
+
+use crate::bytecode::edit::collect_settings_subtree_preorder;
+use crate::bytecode::explorer::display_path;
+use crate::bytecode::query::{document_root_service_name, prefer_shallowest, target_path};
+use crate::editor::types::EditorInstancePath;
+use crate::settings::bytecode::SettingsBytecode;
+use crate::settings::tree::settings_children_by_parent;
+
+/// The rows of one name: the first `read` had it when the store was read, in
+/// the store's order, and the others got it from an edit.
+#[derive(Default)]
+struct Named {
+    read: usize,
+    rows: Vec<usize>,
+}
+
+/// A path or a name leads to what it led to when the store was read, whatever
+/// the edits changed since, and where that is nothing, to what the edits put
+/// there. Every instance keeps its row while the index stands: a new one is
+/// added behind the others, and a removed one is only noted as removed.
+pub(crate) struct StoreIndex {
+    read: usize,
+    ids: Option<HashMap<String, usize>>,
+    next_id: usize,
+    children: Vec<Vec<usize>>,
+    /// The rows by name below a parent, or without one in the whole store,
+    /// of the places looked into.
+    names: HashMap<Option<usize>, HashMap<String, Named>>,
+    removed: HashSet<usize>,
+}
+
+pub(crate) enum Located {
+    At(usize),
+    Missing,
+    /// An edit removed what was there.
+    Removed,
+}
+
+impl StoreIndex {
+    pub(crate) fn new(document: &SettingsBytecode) -> Self {
+        Self {
+            read: document.instances.len(),
+            ids: None,
+            next_id: 0,
+            children: settings_children_by_parent(document),
+            names: HashMap::new(),
+            removed: HashSet::new(),
+        }
+    }
+
+    fn ids(&mut self, document: &SettingsBytecode) -> &HashMap<String, usize> {
+        self.ids.get_or_insert_with(|| {
+            (document.instances.iter().enumerate())
+                .map(|(row, instance)| (instance.settings_id.clone(), row))
+                .collect()
+        })
+    }
+
+    /// The row of the instance with this id, also of a removed one.
+    pub(crate) fn id(&mut self, document: &SettingsBytecode, id: &str) -> Option<usize> {
+        self.ids(document).get(id).copied()
+    }
+
+    /// An id no instance has or had.
+    pub(crate) fn fresh_id(&mut self, document: &SettingsBytecode) -> String {
+        let mut next = self.next_id.max(document.instances.len());
+        let ids = self.ids(document);
+        let id = loop {
+            let id = format!("editor:{next:x}");
+            next += 1;
+            if !ids.contains_key(&id) {
+                break id;
+            }
+        };
+        self.next_id = next;
+        id
+    }
+
+    pub(crate) fn is_removed(&self, row: usize) -> bool {
+        self.removed.contains(&row)
+    }
+
+    pub(crate) fn removed(&self) -> Vec<usize> {
+        self.removed.iter().copied().collect()
+    }
+
+    pub(crate) fn children(&self, row: usize) -> &[usize] {
+        &self.children[row]
+    }
+
+    /// The instance at `row` and those below it, as the edits left them.
+    pub(crate) fn subtree(&self, row: usize) -> Vec<usize> {
+        let mut rows = Vec::new();
+        collect_settings_subtree_preorder(&self.children, row, &mut rows);
+        rows.retain(|row| !self.removed.contains(row));
+        rows
+    }
+
+    fn names(
+        &mut self,
+        document: &SettingsBytecode,
+        parent: Option<usize>,
+    ) -> &HashMap<String, Named> {
+        let (read, children) = (self.read, &self.children);
+        self.names.entry(parent).or_insert_with(|| {
+            let mut names = HashMap::<String, Named>::new();
+            let hold = |row: usize| {
+                let name = document.instances[row].name.clone();
+                let named = names.entry(name).or_default();
+                named.read += usize::from(row < read);
+                named.rows.push(row);
+            };
+            match parent {
+                Some(parent) => children[parent].iter().copied().for_each(hold),
+                None => (0..document.instances.len()).for_each(hold),
+            }
+            names
+        })
+    }
+
+    /// The rows named `name` below `parent`, or in the whole store without
+    /// one: of the store as it was read, or as the edits left it.
+    pub(crate) fn named(
+        &mut self,
+        document: &SettingsBytecode,
+        (parent, name): (Option<usize>, &str),
+        ordinal: Option<usize>,
+        as_read: bool,
+    ) -> Vec<usize> {
+        let Some(named) = self.names(document, parent).get(name) else {
+            return Vec::new();
+        };
+        let stands = |row: usize| {
+            let instance = &document.instances[row];
+            instance.name == name && (parent.is_none() || instance.parent_index == parent)
+        };
+        (named.rows.iter().copied().enumerate())
+            .skip(ordinal.map_or(0, |ordinal| ordinal.saturating_sub(1)))
+            .take(ordinal.map_or(usize::MAX, |_| 1))
+            .filter(|&(at, row)| at < named.read || !as_read && stands(row))
+            .map(|(_, row)| row)
+            .collect()
+    }
+
+    /// What `segments` names from the instance at `from` down.
+    pub(crate) fn locate(
+        &mut self,
+        document: &SettingsBytecode,
+        from: usize,
+        (segments, ordinals): (&[String], &[usize]),
+        label: &str,
+    ) -> Result<Located> {
+        self.settle(label, |index, as_read| {
+            let mut level = vec![from];
+            for (depth, name) in segments.iter().enumerate() {
+                let ordinal = ordinals.get(depth).copied();
+                level = (level.into_iter())
+                    .flat_map(|row| index.named(document, (Some(row), name), ordinal, as_read))
+                    .collect();
+            }
+            level
+        })
+    }
+
+    /// What `raw` names as every store command takes a target: a settings
+    /// id, a name, or a path with or without the service.
+    pub(crate) fn target(&mut self, document: &SettingsBytecode, raw: &str) -> Result<Located> {
+        if let Some(row) = self.id(document, raw) {
+            return Ok(match self.is_removed(row) {
+                true => Located::Removed,
+                false => Located::At(row),
+            });
+        }
+        if raw.contains(':') {
+            bail!("No instance with id {raw}");
+        }
+        if let Some((segments, ordinals)) = target_path(raw, document_root_service_name(document))?
+        {
+            let Some(root) = document.instances.iter().position(is_root) else {
+                return Ok(Located::Missing);
+            };
+            let below = (&segments[1..], ordinals.get(1..).unwrap_or_default());
+            let label = display_path(&segments, Some(&ordinals));
+            return self.locate(document, root, below, &label);
+        }
+        self.settle(raw, |index, as_read| {
+            let rows = index.named(document, (None, raw), None, as_read);
+            prefer_shallowest(document, &rows)
+        })
+    }
+
+    fn settle(
+        &mut self,
+        label: &str,
+        mut rows: impl FnMut(&mut Self, bool) -> Vec<usize>,
+    ) -> Result<Located> {
+        let was = rows(self, true);
+        let gone = was.iter().all(|row| self.is_removed(*row));
+        let found = if was.len() < 2 && gone {
+            let mut now = rows(self, false);
+            now.retain(|row| !was.contains(row) && !self.is_removed(*row));
+            now
+        } else {
+            was.clone()
+        };
+        match found[..] {
+            [row] => Ok(Located::At(row)),
+            [] if was.is_empty() => Ok(Located::Missing),
+            [] => Ok(Located::Removed),
+            _ => bail!(
+                "Ambiguous instance path: {label} names {} instances; give the path with the number, as in {label}[2]",
+                found.len()
+            ),
+        }
+    }
+
+    /// Where the instance at `row` stands. Its number and those above it
+    /// count the siblings an edit took away too.
+    pub(crate) fn path(&mut self, document: &SettingsBytecode, row: usize) -> EditorInstancePath {
+        let mut path = EditorInstancePath {
+            path_segments: Vec::new(),
+            path_ordinals: Vec::new(),
+        };
+        let mut next = Some(row);
+        while let Some(row) = next {
+            let instance = &document.instances[row];
+            next = instance.parent_index;
+            let before = next.and_then(|_| {
+                let named = self.names(document, next).get(&instance.name)?;
+                named.rows.iter().position(|held| *held == row)
+            });
+            path.path_segments.push(instance.name.clone());
+            path.path_ordinals.push(before.unwrap_or(0) + 1);
+        }
+        path.path_segments.reverse();
+        path.path_ordinals.reverse();
+        path
+    }
+
+    /// Takes in the instance an edit put behind the others.
+    pub(crate) fn added(&mut self, document: &SettingsBytecode) {
+        let row = self.children.len();
+        let instance = &document.instances[row];
+        self.children.push(Vec::new());
+        if let Some(ids) = &mut self.ids {
+            ids.insert(instance.settings_id.clone(), row);
+        }
+        if let Some(parent) = instance.parent_index {
+            self.children[parent].push(row);
+        }
+        self.name_given(document, row);
+    }
+
+    /// Runs `edit`, which gives the instance at `row` another name or the
+    /// parent `parent`.
+    pub(crate) fn relocate(
+        &mut self,
+        document: &mut SettingsBytecode,
+        (row, parent): (usize, Option<usize>),
+        edit: impl FnOnce(&mut SettingsBytecode) -> Result<()>,
+    ) -> Result<()> {
+        let from = document.instances[row].parent_index;
+        for place in [None, from, parent] {
+            self.names(document, place);
+        }
+        edit(document)?;
+        if let (Some(from), Some(to)) = (from, parent)
+            && from != to
+        {
+            self.children[from].retain(|child| *child != row);
+            let siblings = &mut self.children[to];
+            let new = siblings.iter().position(|child| *child >= self.read);
+            siblings.insert(new.unwrap_or(siblings.len()), row);
+        }
+        self.name_given(document, row);
+        Ok(())
+    }
+
+    fn name_given(&mut self, document: &SettingsBytecode, row: usize) {
+        let instance = &document.instances[row];
+        for place in [None, instance.parent_index] {
+            if let Some(names) = self.names.get_mut(&place) {
+                let rows = &mut names.entry(instance.name.clone()).or_default().rows;
+                if !rows.contains(&row) {
+                    rows.push(row);
+                }
+            }
+        }
+    }
+
+    /// Notes that an edit removes the instances at `rows`.
+    pub(crate) fn remove(&mut self, rows: &[usize]) {
+        self.removed.extend(rows);
+    }
+}
+
+fn is_root(instance: &crate::settings::bytecode::SettingsBytecodeInstance) -> bool {
+    instance.parent_index.is_none()
+}

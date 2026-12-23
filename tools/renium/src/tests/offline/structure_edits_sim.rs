@@ -687,8 +687,7 @@ fn run_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
             }
         }
         DONE[kind].fetch_add(usize::from(went), Ordering::Relaxed);
-        let restructured = kind == KINDS.len() + 2;
-        let held = same_projects(&oracle, &sparse, before, (writer, restructured));
+        let held = same_projects(&oracle, &sparse, before, writer);
         let apart = held.map_err(|error| format!("step {step}: {error}"))?;
         APART.fetch_add(apart, Ordering::Relaxed);
     }
@@ -744,19 +743,15 @@ pub(super) fn projects(
 /// store in blocks the whole encode of its document; for stores a pull wrote,
 /// the same documents up to the values the two encoders write apart, and
 /// each block the whole encode's or the one the store held before
-/// (`pulled_alike`). `before` holds the stores in blocks as they were;
-/// `cut_whole` where the command writes the stores it changes as a whole
-/// encode cuts them (`encode_settings_bytecode`), not in the blocks of their
-/// files: a `ba -J` batch that restructures reads and writes its stores
-/// whole. The stores of the oracle are of version 11 again after it, and
-/// hold what the stores in blocks hold, as a pull writes it, where a pull
-/// wrote those. Gives how many stores in blocks hold values apart from the
-/// whole path's.
+/// (`pulled_alike`). `before` holds the stores in blocks as they were. The
+/// stores of the oracle are of version 11 again after it, and hold what the
+/// stores in blocks hold, as a pull writes it, where a pull wrote those.
+/// Gives how many stores in blocks hold values apart from the whole path's.
 pub(super) fn same_projects(
     oracle: &Fixture,
     sparse: &Fixture,
     before: [Option<Vec<u8>>; SERVICES.len()],
-    (writer, cut_whole): (Writer, bool),
+    writer: Writer,
 ) -> Result<usize, String> {
     let failed = |error: anyhow::Error| format!("{error:#}");
     let mut apart = 0;
@@ -807,11 +802,7 @@ pub(super) fn same_projects(
         }
         // A file the command left alone may be another writer's.
         if written != before {
-            let encoded = match cut_whole {
-                true => (FORMATS[1].encode)(&expected),
-                false => in_blocks(&expected, block_rows_of(&before)),
-            };
-            let encoded = encoded.map_err(failed)?;
+            let encoded = in_blocks(&expected, block_rows_of(&before)).map_err(failed)?;
             let differing = match writer {
                 Writer::Pull => block_apart(&written, &encoded, &before),
                 _ => (encoded != written).then_some(0),

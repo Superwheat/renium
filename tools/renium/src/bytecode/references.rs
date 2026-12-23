@@ -14,9 +14,11 @@ use serde_json::{Map, Value, json};
 use crate::bytecode::edit::{
     collect_settings_subtree_preorder, instance_path_key, instance_path_parts_key,
 };
-use crate::bytecode::explorer::compact_path_string;
+use crate::bytecode::explorer::display_path;
+use crate::bytecode::store_index::{Located, StoreIndex};
 use crate::editor::paths::build_editor_instance_paths_for_indices;
 use crate::editor::types::EditorInstancePath;
+use crate::roblox::services::explorer_service_order;
 use crate::settings::bytecode::property_edit::{
     RetainedPropertyColumns, read_for_structural_edit_if_contains,
 };
@@ -76,10 +78,6 @@ impl WrittenReferences {
         written
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.settings_ids.is_empty() && self.path_services.is_empty()
-    }
-
     /// Whether a settings id was given alone; its store is not known, so
     /// every store of the project is searched for it.
     pub(crate) fn needs_every_store(&self) -> bool {
@@ -110,212 +108,189 @@ impl WrittenReferences {
     }
 }
 
-struct ReferenceTargetPath {
-    service: String,
-    path: EditorInstancePath,
+/// One store as the references a command writes are looked up in it.
+pub(crate) struct StoreView<'a> {
+    pub(crate) service: &'a str,
+    pub(crate) document: &'a SettingsBytecode,
+    pub(crate) index: &'a mut StoreIndex,
 }
 
-/// What becomes of a path reference that names no instance of its store.
-#[derive(Clone, Copy)]
-pub(crate) enum MissingTarget {
-    /// It stays as written, for a second look once the command has added
-    /// its instances: an instance may refer to itself, and a batch to an
-    /// instance one of its later ops adds.
-    Defer,
-    /// It is refused as the write of one command.
-    Refuse,
-    /// It is refused as what a batch leaves when its last op has run.
-    RefuseAfterBatch,
+/// Where the first names of a reference by path lead.
+pub(crate) enum Start<'a> {
+    /// The instance at this row of a store, by so many of the names.
+    At(StoreView<'a>, usize, usize),
+    /// An op of the batch that is refused already.
+    Refused,
 }
 
-/// Completes the hand-written references in `value` against the stores in
-/// `documents`, by service name. A reference by settings id gains its
-/// target's path, as a pull stores it, so both sides compare equal. A
-/// reference by path gains its target's id and ordinals, so it stays on the
-/// target through later renames and moves. A path that names no instance of
-/// its store is refused or left for later, as `missing` says, and one into a
-/// service without a store cannot be checked and stays as written. Returns
-/// whether a reference was left for later.
-pub(crate) fn qualify_reference_targets(
-    value: &mut Value,
-    documents: &BTreeMap<&str, &SettingsBytecode>,
-    written: &WrittenReferences,
-    missing: MissingTarget,
-) -> Result<bool> {
-    let mut targets_by_settings_id = HashMap::<&str, Vec<ReferenceTargetPath>>::new();
-    for (service, document) in documents {
-        if written.settings_ids.is_empty() {
-            break;
-        }
-        let indices = document
-            .instances
-            .iter()
-            .enumerate()
-            .filter(|(_, instance)| written.settings_ids.contains(&instance.settings_id))
-            .map(|(index, _)| index)
-            .collect::<Vec<_>>();
-        let mut paths = build_editor_instance_paths_for_indices(document, service, &indices);
-        for index in indices {
-            if let Some(path) = paths.remove(&index) {
-                targets_by_settings_id
-                    .entry(document.instances[index].settings_id.as_str())
-                    .or_default()
-                    .push(ReferenceTargetPath {
-                        service: service.to_string(),
-                        path,
-                    });
-            }
+/// The stores the references of a value may lead into, as the command that
+/// writes the value holds them.
+pub(crate) trait ReferenceStores {
+    /// The store of `service`, where it has one.
+    fn store(&mut self, service: &str) -> Result<Option<StoreView<'_>>>;
+
+    /// The store the value is written to.
+    fn own_store(&mut self) -> StoreView<'_>;
+
+    fn every_store(&mut self) -> Result<Vec<StoreView<'_>>>;
+
+    /// The instance of the op whose `#ref` the names start with.
+    fn op_instance(&mut self, _names: &[String]) -> Option<Start<'_>> {
+        None
+    }
+}
+
+/// Why a reference stays as it is written.
+pub(crate) enum Unresolved {
+    /// Its service has no store to look in.
+    Unchecked,
+    /// It names nothing, as this says.
+    Missing(String),
+}
+
+impl Unresolved {
+    /// Refuses a reference that names nothing once every instance is there.
+    pub(crate) fn check(unresolved: Option<Self>) -> Result<()> {
+        match unresolved {
+            Some(Self::Missing(refusal)) => bail!(refusal),
+            _ => Ok(()),
         }
     }
-    let targets = QualifyTargets {
-        documents,
-        by_settings_id: &targets_by_settings_id,
-        missing,
-    };
-    qualify(value, &targets)
 }
 
-struct QualifyTargets<'a> {
-    documents: &'a BTreeMap<&'a str, &'a SettingsBytecode>,
-    by_settings_id: &'a HashMap<&'a str, Vec<ReferenceTargetPath>>,
-    missing: MissingTarget,
-}
-
-fn qualify(value: &mut Value, targets: &QualifyTargets<'_>) -> Result<bool> {
-    let mut deferred = false;
+/// Completes the references in `value`. One by settings id gains its target's
+/// path, as a pull stores it, so both sides compare equal. One by path gains
+/// its target's id and ordinals, so it stays on the target through later
+/// renames and moves; the path starts at a service, or else in the store the
+/// value is written to, as a target of that store does. Returns the first
+/// one that stays as it is.
+pub(crate) fn qualify(
+    value: &mut Value,
+    stores: &mut dyn ReferenceStores,
+) -> Result<Option<Unresolved>> {
+    let mut unresolved = None;
     match value {
         Value::Array(values) => {
             for value in values {
-                deferred |= qualify(value, targets)?;
+                let nested = qualify(value, stores)?;
+                unresolved = unresolved.or(nested);
             }
         }
         Value::Object(object) => {
             match written_reference(object) {
                 Some(WrittenReference::SettingsId(id)) => {
-                    let found = targets
-                        .by_settings_id
-                        .get(id.as_str())
-                        .map(Vec::as_slice)
-                        .unwrap_or_default();
-                    qualify_settings_id(object, &id, found)?;
+                    qualify_settings_id(object, &id, stores)?;
                 }
-                Some(WrittenReference::Path(service)) => {
-                    match targets.documents.get(service.as_str()) {
-                        Some(document) => {
-                            deferred |= qualify_path(object, document, targets.missing)?;
-                        }
-                        // A later op of the batch may create the store.
-                        None => deferred |= matches!(targets.missing, MissingTarget::Defer),
-                    }
-                }
+                Some(WrittenReference::Path(_)) => unresolved = qualify_path(object, stores)?,
                 None => {}
             }
             for nested in object.values_mut() {
-                deferred |= qualify(nested, targets)?;
+                let nested = qualify(nested, stores)?;
+                unresolved = unresolved.or(nested);
             }
         }
         _ => {}
     }
-    Ok(deferred)
+    Ok(unresolved)
 }
 
 fn qualify_settings_id(
     reference: &mut Map<String, Value>,
     settings_id: &str,
-    targets: &[ReferenceTargetPath],
+    stores: &mut dyn ReferenceStores,
 ) -> Result<()> {
-    let [target] = targets else {
-        if targets.is_empty() {
-            bail!("Reference target was not found: {settings_id}");
+    let mut services = BTreeSet::new();
+    let mut found = None;
+    for StoreView {
+        service,
+        document,
+        index,
+    } in stores.every_store()?
+    {
+        if let Some(row) = index.id(document, settings_id)
+            && !index.is_removed(row)
+        {
+            services.insert(service);
+            found = Some(index.path(document, row));
         }
-        let services = targets
-            .iter()
-            .map(|target| target.service.as_str())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>()
-            .join(", ");
+    }
+    let Some(path) = found else {
+        bail!("Reference target was not found: {settings_id}");
+    };
+    if services.len() > 1 {
+        let services = services.into_iter().collect::<Vec<_>>().join(", ");
         bail!(
             "Reference target is ambiguous: {settings_id} exists in {services}; include pathSegments and pathOrdinals"
         );
-    };
-    reference.insert("pathSegments".to_string(), json!(target.path.path_segments));
-    reference.insert("pathOrdinals".to_string(), json!(target.path.path_ordinals));
+    }
+    reference.insert("pathSegments".to_string(), json!(path.path_segments));
+    reference.insert("pathOrdinals".to_string(), json!(path.path_ordinals));
     Ok(())
 }
 
-/// Completes one path reference; returns whether it was left for later.
 fn qualify_path(
     reference: &mut Map<String, Value>,
-    document: &SettingsBytecode,
-    missing: MissingTarget,
-) -> Result<bool> {
-    let (segments, ordinals) =
+    stores: &mut dyn ReferenceStores,
+) -> Result<Option<Unresolved>> {
+    let (names, ordinals) =
         strict_reference_path(reference)?.context("Reference has no pathSegments")?;
-    let service = segments[0].as_str();
-    let matches = instances_at_path(document, &segments, ordinals.as_deref());
-    let [index] = matches[..] else {
-        let path = compact_path_string(&segments, ordinals.as_deref())
-            .unwrap_or_else(|| segments.join("."));
-        if !matches.is_empty() {
-            bail!(
-                "Reference target is ambiguous: {} instances are at {path}; give the ordinal, as in {path}[2]",
-                matches.len()
-            );
+    let label = display_path(&names, ordinals.as_deref());
+    let below = |used: usize| {
+        let ordinals = ordinals.as_deref().unwrap_or_default();
+        (&names[used..], ordinals.get(used..).unwrap_or_default())
+    };
+    let missing = |service: &str| {
+        Unresolved::Missing(if label.starts_with('#') {
+            format!(
+                "Reference target was not found: {label} is the ref of no op in this `rbx ba --batch`"
+            )
+        } else {
+            format!(
+                "Reference target was not found: {label} is not in the {service} store; add it first or in the same `rbx ba --batch` (`rbx f {service} NAME` finds a path, `rbx pl` refreshes the store from Studio)"
+            )
+        })
+    };
+    let root = |view: &StoreView<'_>| editor_service_root_index(view.document, view.service);
+    let (view, found) = match stores.op_instance(&names) {
+        Some(Start::Refused) => return Ok(Some(Unresolved::Unchecked)),
+        Some(Start::At(view, row, used)) => {
+            let found = view.index.locate(view.document, row, below(used), &label)?;
+            (view, found)
         }
-        let lookup = format!(
-            "`rbx f {service} NAME` finds a path, `rbx pl` refreshes the store from Studio"
-        );
-        match missing {
-            MissingTarget::Defer => return Ok(true),
-            MissingTarget::Refuse => bail!(
-                "Reference target was not found: {path} is not in the {service} store; create the target first or add both in one `rbx ba --batch` ({lookup})"
-            ),
-            MissingTarget::RefuseAfterBatch => bail!(
-                "Reference target was not found: {path} is not in the {service} store when the batch ends; add it in this batch or before it ({lookup})"
-            ),
+        None => {
+            let own = stores.own_store();
+            let is_own = own.service == names[0]
+                || root(&own).is_some_and(|root| own.document.instances[root].name == names[0]);
+            let elsewhere = !is_own
+                && (stores.store(&names[0])?.is_some()
+                    || explorer_service_order(&names[0]).is_some());
+            let view = match elsewhere {
+                true => stores.store(&names[0])?,
+                false => Some(stores.own_store()),
+            };
+            let Some(view) = view else {
+                return Ok(Some(Unresolved::Unchecked));
+            };
+            let found = if !is_own && !elsewhere && names.len() == 1 && ordinals.is_none() {
+                view.index.target(view.document, &names[0])?
+            } else {
+                let from = usize::from(is_own || elsewhere);
+                match root(&view) {
+                    Some(root) => view
+                        .index
+                        .locate(view.document, root, below(from), &label)?,
+                    None => Located::Missing,
+                }
+            };
+            (view, found)
         }
     };
-    let target = build_editor_instance_paths_for_indices(document, service, &[index])
-        .remove(&index)
-        .context("Reference target has no path")?;
-    set_reference_target(reference, &document.instances[index].settings_id, &target);
-    Ok(false)
-}
-
-/// The instances `segments` names from the service root down, in store
-/// order; `ordinals` picks one among same-named siblings at each level.
-fn instances_at_path(
-    document: &SettingsBytecode,
-    segments: &[String],
-    ordinals: Option<&[usize]>,
-) -> Vec<usize> {
-    let Some(root) = editor_service_root_index(document, &segments[0])
-        .filter(|root| document.instances[*root].name == segments[0])
-    else {
-        return Vec::new();
+    let Located::At(row) = found else {
+        return Ok(Some(missing(view.service)));
     };
-    let mut level = vec![root];
-    for (depth, segment) in segments.iter().enumerate().skip(1) {
-        let ordinal = ordinals.and_then(|ordinals| ordinals.get(depth)).copied();
-        let mut next = Vec::new();
-        for parent in level {
-            let children = document
-                .instances
-                .iter()
-                .enumerate()
-                .filter_map(|(index, instance)| {
-                    (instance.parent_index == Some(parent) && instance.name == *segment)
-                        .then_some(index)
-                });
-            match ordinal {
-                Some(ordinal) => next.extend(children.skip(ordinal - 1).take(1)),
-                None => next.extend(children),
-            }
-        }
-        level = next;
-    }
-    level
+    let path = view.index.path(view.document, row);
+    set_reference_target(reference, &view.document.instances[row].settings_id, &path);
+    Ok(None)
 }
 
 fn set_reference_target(
@@ -336,75 +311,112 @@ fn set_reference_target(
 /// needs it, and a value written to many instances is completed once.
 #[derive(Default)]
 pub(crate) struct ReferencedStores {
-    stores: BTreeMap<String, SettingsBytecode>,
+    stores: BTreeMap<String, (SettingsBytecode, StoreIndex)>,
     completed: HashMap<String, Value>,
 }
 
 impl ReferencedStores {
     /// Completes the references in `value`, which is written to the store at
-    /// `settings_file` whose content is `own_document`. Returns whether a
-    /// path that names nothing was left for later, as `missing` allows.
+    /// `settings_file` whose content is `own_document` (`qualify`).
     pub(crate) fn qualify(
         &mut self,
         value: &mut Value,
         settings_file: &Path,
         own_document: &SettingsBytecode,
-        missing: MissingTarget,
-    ) -> Result<bool> {
+    ) -> Result<Option<Unresolved>> {
         let written = WrittenReferences::of(value);
-        if written.is_empty() {
-            return Ok(false);
+        if !written.needs_every_store() && written.path_services().next().is_none() {
+            return Ok(None);
         }
         let as_written = value.to_string();
         if let Some(completed) = self.completed.get(&as_written) {
             *value = completed.clone();
-            return Ok(false);
+            return Ok(None);
         }
         let own_service = crate::project::storage::store_service_name(settings_file)
             .context("Service settings path has no service name")?;
-        self.read(settings_file, &own_service, &written)?;
-        let mut documents = self
-            .stores
-            .iter()
-            .map(|(service, document)| (service.as_str(), document))
-            .collect::<BTreeMap<_, _>>();
-        documents.insert(&own_service, own_document);
-        let deferred = qualify_reference_targets(value, &documents, &written, missing)?;
-        if !deferred {
+        let source_directory = crate::project::storage::source_directory(settings_file);
+        let mut stores = CommandStores {
+            others: &mut self.stores,
+            own_service: &own_service,
+            own_document,
+            own_index: StoreIndex::new(own_document),
+            source_root: source_directory.parent(),
+        };
+        let unresolved = qualify(value, &mut stores)?;
+        if unresolved.is_none() {
             self.completed.insert(as_written, value.clone());
         }
-        Ok(deferred)
+        Ok(unresolved)
     }
+}
 
-    fn read(
-        &mut self,
-        settings_file: &Path,
-        own_service: &str,
-        written: &WrittenReferences,
-    ) -> Result<()> {
-        let source_directory = crate::project::storage::source_directory(settings_file);
-        let Some(src_root) = source_directory.parent() else {
-            return Ok(());
-        };
-        let service_dirs = if written.needs_every_store() {
-            crate::project::storage::service_directories(src_root)?
-        } else {
-            written
-                .path_services()
-                .filter(|service| validate_filesystem_instance_name(service, "service").is_ok())
-                .map(|service| src_root.join(service))
-                .collect()
-        };
-        for service_dir in service_dirs {
-            let path = service_settings_path(&service_dir);
-            let service = crate::project::storage::store_service_name(&path)
-                .context("Service settings path has no service name")?;
-            if service != own_service && !self.stores.contains_key(&service) && path.is_file() {
-                self.stores
-                    .insert(service, SettingsBytecode::read_structure_file(&path)?);
-            }
+/// The stores of a command that edits the one of `own_service` alone.
+struct CommandStores<'a> {
+    others: &'a mut BTreeMap<String, (SettingsBytecode, StoreIndex)>,
+    own_service: &'a str,
+    own_document: &'a SettingsBytecode,
+    own_index: StoreIndex,
+    source_root: Option<&'a Path>,
+}
+
+impl CommandStores<'_> {
+    fn read(&mut self, service_dir: &Path) -> Result<()> {
+        let path = service_settings_path(service_dir);
+        let service = crate::project::storage::store_service_name(&path)
+            .context("Service settings path has no service name")?;
+        if service != self.own_service && !self.others.contains_key(&service) && path.is_file() {
+            let document = SettingsBytecode::read_structure_file(&path)?;
+            let index = StoreIndex::new(&document);
+            self.others.insert(service, (document, index));
         }
         Ok(())
+    }
+}
+
+impl ReferenceStores for CommandStores<'_> {
+    fn store(&mut self, service: &str) -> Result<Option<StoreView<'_>>> {
+        if let Some(source_root) = self.source_root
+            && validate_filesystem_instance_name(service, "service").is_ok()
+        {
+            self.read(&source_root.join(service))?;
+        }
+        let mut others = self.others.iter_mut();
+        let held = others.find(|(held, _)| *held == service);
+        Ok(held.map(|(service, (document, index))| StoreView {
+            service,
+            document,
+            index,
+        }))
+    }
+
+    fn own_store(&mut self) -> StoreView<'_> {
+        StoreView {
+            service: self.own_service,
+            document: self.own_document,
+            index: &mut self.own_index,
+        }
+    }
+
+    fn every_store(&mut self) -> Result<Vec<StoreView<'_>>> {
+        if let Some(source_root) = self.source_root {
+            for service_dir in crate::project::storage::service_directories(source_root)? {
+                self.read(&service_dir)?;
+            }
+        }
+        let mut stores = (self.others.iter_mut())
+            .map(|(service, (document, index))| StoreView {
+                service,
+                document,
+                index,
+            })
+            .collect::<Vec<_>>();
+        stores.push(StoreView {
+            service: self.own_service,
+            document: self.own_document,
+            index: &mut self.own_index,
+        });
+        Ok(stores)
     }
 }
 
@@ -782,7 +794,7 @@ pub(crate) fn names_row_of(value: &Value, rows: &HashSet<usize>) -> bool {
 /// that name an instance by an id or a path, of the blocks that hold one of
 /// `names`: the ones whose references an edit of the instances `names`
 /// stand for may change.
-fn materialize_referrers(
+pub(crate) fn materialize_referrers(
     document: &mut SettingsBytecode,
     stored: &mut RetainedPropertyColumns,
     names: &HashSet<String>,

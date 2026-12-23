@@ -681,7 +681,7 @@ fn set_property_where_writes_every_match_or_none() {
         set(&["Border", "-p", "Anchored=true", "-p", "Transparency=0.1"]).ok(),
         json!({
             "changedPaths": ["<root>/instances/Workspace.renium"],
-            "instances": ["Workspace.Lobby.Border", "Workspace.Lobby.Border"],
+            "instances": ["Workspace.Lobby.Border[1-2]"],
             "matched": 2,
             "ok": true,
             "scope": "Workspace",
@@ -1277,6 +1277,44 @@ fn set_property_edits_the_service_root_and_references() {
     assert_eq!(
         set_value(r#"{"_type":"Ref","settingsId":"nope"}"#).err(),
         "Reference target was not found: nope"
+    );
+    // A target of the same service goes with or without the service, or by a
+    // name one instance has.
+    for (path, segments, ordinals) in [
+        (
+            r#""Lobby.Border[2]""#,
+            json!(["Workspace", "Lobby", "Border"]),
+            json!([1, 1, 2]),
+        ),
+        (
+            r#""game.Workspace.Lobby""#,
+            json!(["Workspace", "Lobby"]),
+            json!([1, 1]),
+        ),
+        (
+            r#""Door""#,
+            json!(["Workspace", "Lobby", "Door"]),
+            json!([1, 1, 1]),
+        ),
+    ] {
+        assert_eq!(set_value(path).ok(), set_result("Value"));
+        let stored = fx.both(&["bg", "-f", &store, "Target", "Value"]);
+        assert_eq!(
+            (&stored["pathSegments"], &stored["pathOrdinals"]),
+            (&segments, &ordinals)
+        );
+    }
+    for missing in ["Nowhere.Nope", "Lobby.Border[3]", "hello"] {
+        assert_eq!(
+            set_value(&format!("{missing:?}")).err(),
+            format!(
+                "Reference target was not found: {missing} is not in the Workspace store; add it first or in the same `rbx ba --batch` (`rbx f Workspace NAME` finds a path, `rbx pl` refreshes the store from Studio)"
+            )
+        );
+    }
+    assert_eq!(
+        set_value("12").err(),
+        "Value needs an instance path, got 12; for example `-p 'Value=\"Workspace.Lobby.Pad\"'`, or null for none"
     );
     fx.write_store(
         "StarterGui",
