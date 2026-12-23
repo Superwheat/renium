@@ -115,6 +115,7 @@
 - `rbx init` finds scripts in client, server and shared folders, service folders and loose files, maps them to where Roblox runs them, and says what each becomes. Builds name the sources they leave out, with the text to add.
 - Lighting, Terrain, chat settings and other services can be edited before anything was pulled, and `rbx cp` and `rbx mv` reach services that have nothing in the files yet.
 - Model and metadata files take the same values as `rbx bs`, and references by name or path. An edit of a value that such a file sets is refused and names the file.
+- Projects that map folders one by one, such as converted Rojo projects, push and pull as fast as others: one changed script takes under a second instead of up to two minutes. Every edit command works inside the mapped folders and between them. Their stores move to their place in the game, such as `instances/ServerScriptService/Server.renium`, the first time such a project is loaded, so commit that move.
 - `rbx pa 0 NAME` adds several places that are not published yet, and takes folders you already made.
 - A batch lists the parents it had to make, and one missing right under StarterGui becomes a ScreenGui.
 - `rbx play -s` waits for a busy Studio instead of failing after a second.
@@ -139,6 +140,8 @@
 - Pulls keep service settings that plugins cannot read, such as `Workspace.SignalBehavior`, and `rbx bs --push` can set them.
 - An edit of the files no longer waits for a Studio that is still starting.
 - In a project that never pulled StarterPlayer, `rbx bep` and `rbx build` put `src/StarterPlayer/StarterPlayerScripts` into a plain Folder, so its scripts never ran.
+- A push no longer fails because another program writes files in the project at the same moment. What it wrote is kept and goes out with this push or the next.
+- `rbx ps` sends every edited `.meta.json`, `"Disabled": false` in one enables its script, and an empty folder in the project no longer makes a push fail.
 - Editing a service that `rbx pi -s` had left out no longer loses the rest of that service in the built place.
 - `IgnoreGuiInset` of one ScreenGui in a model or metadata file no longer changes the insets of all others in the built place.
 - Stopping Play lets the game finish its `BindToClose` work. `rbx play -x` used to destroy the game's scripts first, so data saved on leave was lost.
