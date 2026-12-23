@@ -1158,12 +1158,22 @@ fn compare(sides: &Sides<'_>, columns: &[Column]) -> Result<Option<Found>> {
     use ExtractedValue::Json;
     let mut cells = Cells::new(sides.database, sides.service);
     let (mut edits, mut left) = (Vec::new(), Vec::new());
+    let mut addresses = BTreeMap::<(usize, usize), [serde_json::Map<String, Value>; 2]>::new();
     for (name, column) in columns {
         for (d_row, o_row, desired, observed) in column {
             let (d_row, o_row) = (*d_row, *o_row);
             let instance = &sides.desired_rows[d_row];
             let class = instance.class_name.as_str();
             if class == "PackageLink" {
+                continue;
+            }
+            if crate::rbx::encode::other_content_uri_name(class, name).is_some() {
+                let held = addresses.entry((d_row, o_row)).or_default();
+                for (held, value) in held.iter_mut().zip([desired, observed]) {
+                    if let Some(value) = value {
+                        held.insert(name.clone(), value.as_json().into_owned());
+                    }
+                }
                 continue;
             }
             let cell = if matches!(desired, Some(Json(_))) || matches!(observed, Some(Json(_))) {
@@ -1207,7 +1217,33 @@ fn compare(sides: &Sides<'_>, columns: &[Column]) -> Result<Option<Found>> {
             }
         }
     }
+    for ((d_row, o_row), held) in addresses {
+        let class = sides.desired_rows[d_row].class_name.as_str();
+        let [d, o] = held.map(|properties| under_one_name(class, properties));
+        let names = crate::rbx::encode::modern_content_uri_alias(class);
+        for name in names
+            .into_iter()
+            .flat_map(|(modern, legacy)| [modern, legacy])
+        {
+            match cells.cell(class, name, d.get(name), o.get(name)) {
+                Cell::Same => {}
+                Cell::Extra => left.push((d_row, o_row)),
+                Cell::Write(value) => edits.push(BulkEdit::Property(o_row, name.into(), value)),
+            }
+        }
+    }
     Ok(Some((edits, left)))
+}
+
+/// What a row holds for a content address, under the name a document gives it.
+fn under_one_name(
+    class: &str,
+    properties: serde_json::Map<String, Value>,
+) -> serde_json::Map<String, Value> {
+    let mut row = SettingsBytecodeInstance::new(String::new(), String::new(), class.into(), None);
+    row.properties = properties;
+    let _ = crate::settings::equivalence::canonicalize_content_uri_alias(&mut row);
+    row.properties
 }
 
 pub(crate) fn matching_rows_by_column_hash_stores(
@@ -3166,6 +3202,12 @@ mod tests {
                 let phys = csg_blob(i + 1000, 1024);
                 obs_props.insert("MeshData".into(), mesh.clone());
                 obs_props.insert("PhysicsData".into(), phys.clone());
+                let asset = format!("rbxassetid://{i}");
+                obs_props.insert(
+                    "Content".into(),
+                    json!({"_type": "Content", "value": asset}),
+                );
+                des_props.insert("AssetId".into(), json!(asset));
                 des_props.insert("MeshData".into(), mesh);
                 des_props.insert("PhysicsData".into(), phys);
             }

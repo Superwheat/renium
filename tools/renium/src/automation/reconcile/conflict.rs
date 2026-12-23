@@ -922,31 +922,40 @@ pub(crate) fn conflict_message(conflicts: &[Conflict]) -> String {
 /// becomes a conflict no side can be chosen for, which keeps writes held
 /// until the next comparison replaces it.
 pub(crate) mod stored {
-    use super::{Conflict, Value};
+    use super::{Arc, Conflict, Value};
+    use serde::ser::SerializeSeq as _;
     use serde::{Deserialize, Deserializer, Serializer, de::Error as _, ser::Error as _};
+
+    struct Stored(Conflict);
+
+    impl<'de> Deserialize<'de> for Stored {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            Ok(Self(match Value::deserialize(deserializer)? {
+                Value::String(text) => Conflict::legacy(text),
+                value => serde_json::from_value(value).map_err(D::Error::custom)?,
+            }))
+        }
+    }
 
     pub(crate) fn serialize<S: Serializer>(
         conflicts: &[Conflict],
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        let values = conflicts
-            .iter()
-            .map(serde_json::to_value)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(S::Error::custom)?;
-        serializer.collect_seq(values)
+        let mut stored = serializer.serialize_seq(Some(conflicts.len()))?;
+        for conflict in conflicts {
+            let value = serde_json::to_value(conflict).map_err(S::Error::custom)?;
+            stored.serialize_element(&value)?;
+        }
+        stored.end()
     }
 
     pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<Vec<Conflict>, D::Error> {
-        Vec::<Value>::deserialize(deserializer)?
-            .into_iter()
-            .map(|value| match value {
-                Value::String(text) => Ok(Conflict::legacy(text)),
-                value => serde_json::from_value(value).map_err(D::Error::custom),
-            })
-            .collect()
+    ) -> Result<Arc<Vec<Conflict>>, D::Error> {
+        let stored = Vec::<Stored>::deserialize(deserializer)?;
+        Ok(Arc::new(
+            stored.into_iter().map(|stored| stored.0).collect(),
+        ))
     }
 }
 

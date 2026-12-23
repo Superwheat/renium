@@ -18,6 +18,7 @@ pub(super) struct EditsPush<'a> {
     pub(super) studio: &'a ProjectSnapshot,
     pub(super) guard: &'a StudioChangeGuard,
     pub(super) link_enforcement: Option<&'a LinkEnforcement>,
+    pub(super) bulk_eligible: bool,
     pub(super) args: PushEditorChangesArgs,
 }
 
@@ -228,6 +229,7 @@ impl FileEdits {
             studio,
             guard,
             link_enforcement,
+            bulk_eligible,
             mut args,
         } = push;
         let root = Path::new(&context.root);
@@ -235,7 +237,7 @@ impl FileEdits {
             context,
             (project, studio, &merged),
             &mut changes,
-            link_enforcement,
+            (link_enforcement, bulk_eligible),
             &mut HashMap::new(),
             &mut args,
             Some(guard),

@@ -414,6 +414,13 @@ impl serde::Serialize for AsPayloads<'_> {
     }
 }
 
+/// The bytes `value` takes written out as `AsPayloads`.
+pub(crate) fn payload_len(value: &Value) -> serde_json::Result<usize> {
+    let mut size = crate::settings::bytecode::captured::SizeWriter::default();
+    serde_json::to_writer(&mut size, &AsPayloads(value))?;
+    Ok(size.0)
+}
+
 /// An instance's properties as they are written out: each handle as its
 /// payload.
 pub(crate) fn serialize_properties<S: serde::Serializer>(

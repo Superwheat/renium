@@ -3545,7 +3545,7 @@ fn convert_prepared_each<T: Send>(
 }
 
 #[derive(Default)]
-struct SizeWriter(usize);
+pub(crate) struct SizeWriter(pub(crate) usize);
 
 impl Write for SizeWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {

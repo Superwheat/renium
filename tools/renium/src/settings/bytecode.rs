@@ -28,7 +28,7 @@ pub(crate) mod property_edit;
 pub(crate) mod blocks;
 
 #[path = "captured.rs"]
-mod captured;
+pub(crate) mod captured;
 #[cfg(test)]
 #[path = "captured_sim.rs"]
 pub(crate) mod captured_sim;

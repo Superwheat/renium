@@ -7821,7 +7821,9 @@ fn naming_uri_conflict(document: &SettingsBytecode, error: anyhow::Error) -> any
     named.unwrap_or(error)
 }
 
-fn canonicalize_content_uri_alias(instance: &mut SettingsBytecodeInstance) -> Result<()> {
+pub(crate) fn canonicalize_content_uri_alias(
+    instance: &mut SettingsBytecodeInstance,
+) -> Result<()> {
     let Some((modern, legacy)) = modern_content_uri_alias(&instance.class_name) else {
         return Ok(());
     };

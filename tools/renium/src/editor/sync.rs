@@ -68,9 +68,7 @@ use crate::settings::equivalence::drop_settings_document;
 use crate::settings::instance::remove_instances_at_indices;
 use crate::settings::tree::settings_children_by_parent;
 use crate::studio::bridge::BridgeTarget;
-use crate::studio::bridge::{
-    BridgeRequestTooLarge, BridgeServer, MAX_BRIDGE_CHUNK_BYTES, MAX_BRIDGE_REQUEST_BYTES,
-};
+use crate::studio::bridge::{BridgeServer, MAX_BRIDGE_CHUNK_BYTES, MAX_BRIDGE_REQUEST_BYTES};
 use crate::studio::native::editor::{
     property_change_needs_post_native_apply, send_editor_change_batches,
 };
@@ -224,14 +222,13 @@ fn property_change_can_modify_package_root(change: &EditorPropertyChange) -> boo
 const ABANDONED_TRANSACTION: &str = "Studio released the failed transaction; unresolved Studio edits and rollback data are retained only in this plugin session and can be lost when the plugin reloads or Studio closes. Recovery has at most eight scheduled opportunities while the original Studio ownership remains valid. Local data release is scheduled 30 minutes after terminal transfer and waits for the exclusive gate. Package contents are not confirmed restored";
 const NATIVE_OUTCOME_UNKNOWN: &str = "Native work has an unknown terminal outcome; rollback remains blocked because a native write may still be running. Restart Studio to clear this operation";
 
-fn editor_transaction_begin_result(
-    direct: Result<Value>,
-    upload: impl FnOnce() -> Result<Value>,
-) -> Result<Value> {
-    let result = match direct {
-        Err(error) if error.is::<BridgeRequestTooLarge>() => upload(),
-        result => result,
-    };
+fn begin_editor_transaction(bridge: &BridgeServer, id: &str, parameters: Value) -> Result<Value> {
+    let result =
+        if crate::settings::held::payload_len(&parameters)? + 65536 > MAX_BRIDGE_REQUEST_BYTES {
+            EditorTransaction::upload(bridge, id, parameters)
+        } else {
+            bridge.call("beginEditorTransaction", parameters)
+        };
     result.map_err(|error| {
         if format!("{error:#}").contains("Another editor transaction is already active") {
             error.context("Studio still has an active editor transaction; wait for it to finish (`rbx lst` shows Live Sync's). One whose command is gone ends by itself within two minutes")
@@ -948,7 +945,8 @@ impl<'a> EditorTransaction<'a> {
         let mut chunk = Vec::new();
         let mut chunk_bytes = 2usize;
         for row in rows {
-            let row_bytes = serde_json::to_vec(&row)?.len() + usize::from(!chunk.is_empty());
+            let row_bytes =
+                crate::settings::held::payload_len(&row)? + usize::from(!chunk.is_empty());
             if row_bytes + 65536 > MAX_BRIDGE_REQUEST_BYTES {
                 bail!("One editor transaction row exceeds the bridge request limit");
             }
@@ -1016,7 +1014,6 @@ impl<'a> EditorTransaction<'a> {
             current_millis(),
             fnv1a_hex(services.join("\0").as_bytes())
         );
-        let upload_services = services.clone();
         let native_properties_available = {
             let _profile = crate::app::profile::span("native transaction property capability");
             super::native_roots::available(bridge)?
@@ -1049,12 +1046,9 @@ impl<'a> EditorTransaction<'a> {
         };
         #[cfg(not(any(windows, target_os = "macos")))]
         let native_history_suppress = false;
-        let parameters = |services| {
-            let mut parameters = Self::parameters(changes, binary_import, &id, services, guard);
-            parameters["nativePropertiesAvailable"] = json!(native_properties_available);
-            parameters["nativeHistorySuppress"] = json!(native_history_suppress);
-            parameters
-        };
+        let mut parameters = Self::parameters(changes, binary_import, &id, services, guard);
+        parameters["nativePropertiesAvailable"] = json!(native_properties_available);
+        parameters["nativeHistorySuppress"] = json!(native_history_suppress);
         if let Some(started) = mutation_started {
             started.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -1095,15 +1089,9 @@ impl<'a> EditorTransaction<'a> {
         };
         #[cfg(windows)]
         let (result, mut prewarmed_terrain) = std::thread::scope(|scope| {
-            let begin_params = parameters(services);
-            let upload_params = parameters(upload_services);
-            let id_ref = &id;
-            let begin_handle = scope.spawn(move || {
-                editor_transaction_begin_result(
-                    bridge.call("beginEditorTransaction", begin_params),
-                    || Self::upload(bridge, id_ref, upload_params),
-                )
-            });
+            let id = &id;
+            let begin_handle =
+                scope.spawn(move || begin_editor_transaction(bridge, id, parameters));
             let prewarmed = terrain_prewarm.map(|(pid, title, segments, ordinals)| -> Result<_> {
                 let paths = [crate::studio::native::serializer::NativePropertyPath {
                     segments: &segments,
@@ -1125,10 +1113,7 @@ impl<'a> EditorTransaction<'a> {
             (result, prewarmed)
         });
         #[cfg(not(windows))]
-        let result = editor_transaction_begin_result(
-            bridge.call("beginEditorTransaction", parameters(services)),
-            || Self::upload(bridge, &id, parameters(upload_services)),
-        );
+        let result = begin_editor_transaction(bridge, &id, parameters);
         let result = result?;
         if result.get("studioChanged").and_then(Value::as_bool) == Some(true) {
             if let Some(started) = mutation_started {

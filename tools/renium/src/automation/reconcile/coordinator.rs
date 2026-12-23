@@ -20,7 +20,7 @@ pub(crate) struct PairSetup {
     pub(crate) decisions: BTreeMap<String, ConflictSide>,
     pub(crate) resolution_required: bool,
     pub(crate) error: Option<String>,
-    pub(crate) conflicts: Vec<Conflict>,
+    pub(crate) conflicts: Arc<Vec<Conflict>>,
     /// What verify mode found different, path by path.
     pub(crate) differences: Vec<String>,
     pub(crate) requires_reconcile: bool,
@@ -960,13 +960,29 @@ fn log_reconcile_merge_paths(conflict_count: usize, changes: &MergeChanges) {
     }
 }
 
+/// A store with more changed instances than this is pushed with one patch of
+/// their plain values.
+const SENT_ONE_BY_ONE: usize = if cfg!(test) { 64 } else { 256 };
+
+fn reads_more_than(document: &SettingsBytecode, instances: usize) -> bool {
+    document
+        .instances
+        .iter()
+        .filter(|instance| !crate::settings::held::stands_unchanged(&instance.properties))
+        .nth(instances)
+        .is_some()
+}
+
 type BuiltReconcilePushPlan = (ReconcilePushPlan, HashMap<String, Arc<SettingsBytecode>>);
 
 pub(super) fn build_reconcile_push_plan(
     context: &BoundContext,
     (editor, studio, merged): (&ProjectSnapshot, &ProjectSnapshot, &ProjectSnapshot),
     changes: &mut MergeChanges,
-    link_enforcement: Option<&crate::project::package_links::LinkEnforcement>,
+    (link_enforcement, bulk_eligible): (
+        Option<&crate::project::package_links::LinkEnforcement>,
+        bool,
+    ),
     side_prepared: &mut HashMap<PathBuf, PreparedEditorSettingsChange>,
     args: &mut PushEditorChangesArgs,
     writes_saved_fields: Option<&StudioChangeGuard>,
@@ -985,12 +1001,41 @@ pub(super) fn build_reconcile_push_plan(
             }
             _ => StoresRead::Changed,
         };
-    let mut prepared = prepared_studio_settings_changes(merged, changes, stores_read)?;
+    let (mut prepared, mut bulk_patches) = (HashMap::new(), HashMap::new());
+    if bulk_eligible {
+        let heavy = (changes.aligned_studio.iter())
+            .filter(|(path, document)| {
+                changes.studio.contains(*path) && reads_more_than(document, SENT_ONE_BY_ONE)
+            })
+            .map(|(path, _)| path)
+            .collect::<Vec<_>>();
+        let told = super::push_flow::bulk_differences(
+            &heavy,
+            (merged, studio),
+            super::push_flow::changes_sources(&changes.studio, (merged, studio)),
+            &mut prepared,
+            &mut bulk_patches,
+        )?;
+        for path in &told {
+            if let Some(document) = changes.aligned_studio.remove(path) {
+                drop_settings_document(document);
+            }
+            if !prepared.contains_key(path) && !bulk_patches.contains_key(path) {
+                changes.studio.remove(path);
+            }
+        }
+    }
+    prepared.extend(prepared_studio_settings_changes(
+        merged,
+        changes,
+        stores_read,
+    )?);
     let mut unprepared = changes
         .studio
         .iter()
         .filter(|path| {
             !prepared.contains_key(*path)
+                && !bulk_patches.contains_key(*path)
                 && path
                     .file_name()
                     .and_then(|name| name.to_str())
@@ -1021,19 +1066,12 @@ pub(super) fn build_reconcile_push_plan(
             changes.studio.retain(|path| !unchanged.contains(path));
         }
     }
-    let plan = reconciliation_push_plan_for_paths_with_prepared_settings(
-        studio,
-        merged,
-        &changes.studio,
-        &prepared,
-        false,
-        false,
-    )?;
-    let mut plan = super::push_flow::plan_from_whole_stores_with(
-        (stores_read, false, false, plan),
+    let mut plan = super::push_flow::plan_with_bulk_patches(
+        (stores_read, false, false),
         (merged, studio),
         &changes.studio,
         &mut prepared,
+        bulk_patches,
     )?;
     attach_capture_identities(&mut plan, studio, &prepared)?;
     if let Some(guard) = writes_saved_fields {
@@ -1146,7 +1184,7 @@ impl Coordinator {
             runtime_settings: Map::new(),
             baseline: None,
             head: None,
-            conflicts: Vec::new(),
+            conflicts: Arc::default(),
             resolution_required: false,
             last_runtime_id: None,
             local_file_stamp: None,
@@ -1581,11 +1619,20 @@ impl Coordinator {
         let mut sync_history = None;
         let phase = Instant::now();
         let mut args = automation_push_args(context, &json!({ "yes": true }), false)?;
+        let root = Path::new(&context.root);
+        let bulk_eligible = super::push_flow::takes_bulk_patches(
+            bridge,
+            root,
+            (
+                super::push_flow::requires_temporary_stage(root)?,
+                link_enforcement.is_some(),
+            ),
+        )?;
         let (push_plan, prepared_documents) = build_reconcile_push_plan(
             context,
             (&editor, &studio, &merged),
             &mut changes,
-            link_enforcement.as_ref(),
+            (link_enforcement.as_ref(), bulk_eligible),
             &mut side_prepared,
             &mut args,
             None,
@@ -1931,7 +1978,7 @@ impl Coordinator {
             decisions: BTreeMap::new(),
             resolution_required: record.resolution_required,
             error: None,
-            conflicts: Vec::new(),
+            conflicts: Arc::default(),
             differences: Vec::new(),
             requires_reconcile: true,
             runtime_id: context.runtime_id.clone(),
@@ -1988,9 +2035,7 @@ impl Coordinator {
             .collect::<Vec<_>>();
         // The advanced paths now agree on both sides, so their recorded
         // conflicts are resolved; the others stay for the next `lon`.
-        record
-            .conflicts
-            .retain(|conflict| !conflict.covered_by_paths(&paths));
+        Arc::make_mut(&mut record.conflicts).retain(|conflict| !conflict.covered_by_paths(&paths));
         record
             .differences
             .retain(|line| !conflict_covered_by_paths(line, &paths));
@@ -2705,11 +2750,11 @@ fn verify_mode_holds(
         return Ok(false);
     }
     record.differences = verify_difference_lines(&changes.studio, &changes.editor);
-    record.conflicts.clear();
+    record.conflicts = Arc::default();
     record.resolution_required = false;
     setup.error = Some(format!("Sync needs review: {VERIFY_DIFFERENCE_HEADING}"));
     setup.differences = record.differences.clone();
-    setup.conflicts.clear();
+    setup.conflicts = Arc::default();
     record.note_setup(setup);
     write_record(context, &setup.key, record)?;
     setup.resolution_required = false;
@@ -2904,7 +2949,7 @@ fn hold_refused(
     if open.is_empty() {
         setup.mode = PairMode::Verify;
         setup.resolution_required = false;
-        setup.conflicts.clear();
+        setup.conflicts = Arc::default();
         setup.differences.clear();
     } else {
         hold_for_conflicts(context, setup, record, studio_state, open)?;
@@ -2923,7 +2968,7 @@ fn hold_for_conflicts(
     mut conflicts: Vec<Conflict>,
 ) -> Result<()> {
     attach_conflict_evidence(context, record, studio_state, &mut conflicts);
-    record.conflicts = conflicts;
+    record.conflicts = Arc::new(conflicts);
     record.differences.clear();
     record.resolution_required = setup.resolution_preference.is_none()
         && record.conflict_preference == ConflictPreference::None;
@@ -3025,7 +3070,7 @@ mod decision_tests {
                 .collect(),
             resolution_required: false,
             error: None,
-            conflicts: Vec::new(),
+            conflicts: Arc::default(),
             differences: Vec::new(),
             requires_reconcile: true,
             runtime_id: Some("runtime".into()),
@@ -3038,7 +3083,10 @@ mod decision_tests {
         }
     }
 
-    fn record(conflicts: Vec<Conflict>, checkpoint: Option<StudioCheckpoint>) -> PairRecord {
+    fn record(
+        conflicts: impl Into<Arc<Vec<Conflict>>>,
+        checkpoint: Option<StudioCheckpoint>,
+    ) -> PairRecord {
         PairRecord {
             version: RECORD_VERSION,
             identity: setup(&[], None).identity,
@@ -3047,7 +3095,7 @@ mod decision_tests {
             runtime_settings: Map::new(),
             baseline: None,
             head: None,
-            conflicts,
+            conflicts: conflicts.into(),
             resolution_required: false,
             last_runtime_id: None,
             local_file_stamp: None,
