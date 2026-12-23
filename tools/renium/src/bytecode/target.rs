@@ -10,6 +10,7 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use super::explorer::compact_path_string;
 use super::query::prefer_shallowest;
+use super::search::ClassProperty;
 use super::{
     high_level_path_ordinals, parse_bracket_path_segments, place_names, project_knows_service,
 };
@@ -22,7 +23,7 @@ use crate::editor::paths::{build_editor_instance_paths_for_indices, path_ordinal
 use crate::editor::types::EditorInstancePath;
 use crate::project::config;
 use crate::roblox::services::DEFAULT_SYNC_SERVICES;
-use crate::settings::bytecode::SettingsBytecode;
+use crate::settings::bytecode::{SettingsBytecode, SettingsBytecodeInstance};
 
 pub(crate) const SEPARATORS: [char; 3] = ['.', '/', '\\'];
 pub(crate) const LISTED: usize = 8;
@@ -420,6 +421,13 @@ impl<'a> Target<'a> {
             .map_or((root, path.to_string()), |(index, rest)| {
                 (index, rest.text())
             });
+        let class_name = &document.instances[parent].class_name;
+        if ClassProperty::of(class_name, &rest).name.is_some() {
+            let owner = quoted(&path_text(document, parent));
+            return anyhow!(
+                "{typed} is no instance but a property of the {class_name}: `rbx bg {owner} {rest}` reads it, `rbx bs {owner} {rest}=VALUE` sets it"
+            );
+        }
         let mut answer = match parent == root {
             true => format!("{typed} is not in {service}"),
             false => format!(
@@ -716,9 +724,16 @@ fn numbered_as_said(
     found.map(|(index, _)| index).collect()
 }
 
-/// The path of an instance as every command takes it.
+/// The path of an instance as every command takes it, with a number where a
+/// sibling has its name.
 pub(crate) fn path_text(document: &SettingsBytecode, index: usize) -> String {
-    path_texts(document, &[index]).pop().unwrap_or_default()
+    let instance = &document.instances[index];
+    let named = |other: &&SettingsBytecodeInstance| {
+        other.parent_index == instance.parent_index && other.name == instance.name
+    };
+    let shares_name = document.instances.iter().filter(named).nth(1).is_some();
+    let path = paths_of(document, &[index]).pop();
+    path.map_or_else(String::new, |path| text_of(&path, shares_name))
 }
 
 pub(crate) fn path_texts(document: &SettingsBytecode, indices: &[usize]) -> Vec<String> {

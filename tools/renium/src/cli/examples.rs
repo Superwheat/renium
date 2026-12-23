@@ -98,13 +98,16 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "mv",
-        "Examples:\n  rbx mv Workspace Lobby.Pad Lobby.Sign -I Props\n  rbx mv Workspace Lobby.Pad -I ReplicatedStorage.Props",
+        "Examples:\n  rbx mv Workspace Lobby.Pad Lobby.Sign -I Props\n  rbx mv Workspace Lobby.Pad -I ReplicatedStorage.Props\n  rbx mv Workspace Map --where 'SM_Barrier*' -I Map.Barriers",
     ),
     (
         "rn",
         "Examples:\n  rbx rn Workspace Lobby.Door Gate\n  rbx rn Workspace Lobby --where Glass --replace Glass Window",
     ),
-    ("rm", "Examples:\n  rbx rm Workspace Lobby.Door"),
+    (
+        "rm",
+        "Examples:\n  rbx rm Workspace Lobby.Door Lobby.Sign\n  rbx rm Workspace Lobby --where Trim",
+    ),
     ("upl", "Examples:\n  rbx upl ReplicatedStorage.testPackage"),
     ("pd", "Examples:\n  rbx pd ReplicatedStorage.testPackage"),
     (

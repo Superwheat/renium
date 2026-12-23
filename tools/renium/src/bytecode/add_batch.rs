@@ -40,6 +40,7 @@ use crate::editor::paths::{
 use crate::editor::sync::is_lua_source_class;
 use crate::editor::types::EditorInstancePath;
 use crate::project::package_links::LinkEnforcement;
+use crate::rbx::decode::rbx_reflection_class_is_a;
 use crate::rbx::model::canonicalize_settings_references_for_moves;
 use crate::roblox::services::{explorer_service_order, without_game};
 use crate::settings::bytecode::property_edit::RetainedPropertyColumns;
@@ -753,7 +754,7 @@ impl BatchState<'_> {
         self.check_new_ref(item.reference.as_deref())?;
         let service = item.service.as_deref();
         let parent = match item.upsert {
-            true => self.resolve_or_create_parent(&item.parent, service)?,
+            true => self.resolve_or_create_parent(&item.parent, service, &item.class)?,
             false => self.resolve(&item.parent, service, "parent", true)?,
         };
         let Some((store, parent)) = parent else {
@@ -805,6 +806,7 @@ impl BatchState<'_> {
         let NewInstanceValues {
             mut properties,
             attributes,
+            attribute_types,
             given_source,
         } = prepare_new_instance_values(&item.class, props, item.attrs, &mut refused)?;
         refused.iter().for_each(|error| self.refuse(error));
@@ -844,6 +846,10 @@ impl BatchState<'_> {
         if item.upsert {
             let created = json!("created");
             receipt.fields.insert("action".to_string(), created);
+        }
+        if !attribute_types.is_empty() {
+            let types = Value::Object(attribute_types);
+            receipt.fields.insert("attributeTypes".to_string(), types);
         }
         receipt.script_file = script;
         self.record(item.reference, receipt);
@@ -889,11 +895,14 @@ impl BatchState<'_> {
         Ok(())
     }
 
-    /// The parent of an upsert; the folders its path lacks are added.
+    /// The parent of an upsert of `class_name`. What its path lacks is added and
+    /// told: a ScreenGui in StarterGui, which shows nothing in a Folder, and
+    /// folders elsewhere.
     fn resolve_or_create_parent(
         &mut self,
         raw: &str,
         service: Option<&str>,
+        class_name: &str,
     ) -> Result<Option<Place>> {
         let Some((store, found)) = self.find(raw, service, "parent", true)? else {
             return Ok(None);
@@ -920,17 +929,33 @@ impl BatchState<'_> {
                 break;
             }
         }
+        let holds_gui = rbx_reflection_database::get().is_ok_and(|database| {
+            rbx_reflection_class_is_a(database, class_name, "LayerCollector")
+        });
         for name in lacking.unwrap_or(path).names() {
             let name = match split_number(&name) {
                 Some((_, 2..)) => bail!(
-                    "No matching instance path: {raw}; an upsert adds the folders its parent lacks, but none with a number"
+                    "No matching instance path: {raw}; an upsert adds the parents its path lacks, but none with a number"
                 ),
                 Some((name, _)) => name.to_string(),
                 None => name,
             };
             state.check_links(row, false)?;
-            let folder = AddInstanceSpec::new(None, name, "Folder".to_string(), Some(row));
-            row = state.add(folder)?;
+            let class = match state.document.instances[row].class_name.as_str() {
+                "StarterGui" if !holds_gui => "ScreenGui",
+                _ => "Folder",
+            };
+            row = state.add(AddInstanceSpec::new(
+                None,
+                name,
+                class.to_string(),
+                Some(row),
+            ))?;
+            let mut receipt = Receipt::new("parent", (store, row));
+            let created = [("action", "created"), ("class", class)];
+            let created = created.map(|(key, value)| (key.to_string(), json!(value)));
+            receipt.fields.extend(created);
+            self.receipts.push(receipt);
         }
         Ok(Some((store, row)))
     }
@@ -1414,6 +1439,7 @@ impl BatchState<'_> {
         state.check_links(at.1, false)?;
         state.read_values(&[at.1])?;
         let mut fields = Map::new();
+        let mut types = Map::new();
         let mut names = [Vec::new(), Vec::new()];
         let given = (props.into_iter())
             .map(|given| (given, PropertyScope::Auto))
@@ -1424,7 +1450,13 @@ impl BatchState<'_> {
                     names[0].push(place);
                     fields.insert("moved".to_string(), json!(parts));
                 }
-                Ok(Assigned::Value { stored, scope, .. }) => {
+                Ok(Assigned::Value {
+                    stored,
+                    scope,
+                    guessed,
+                    ..
+                }) => {
+                    types.extend(guessed.map(|kind| (stored.clone(), json!(kind))));
                     names[usize::from(scope == PropertyScope::Attribute)].push(stored);
                 }
                 Err(error) => self.refuse(&error),
@@ -1434,6 +1466,9 @@ impl BatchState<'_> {
             if !names.is_empty() {
                 fields.insert(key.to_string(), json!(names));
             }
+        }
+        if !types.is_empty() {
+            fields.insert("attributeTypes".to_string(), Value::Object(types));
         }
         Ok(fields)
     }

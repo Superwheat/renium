@@ -18,7 +18,7 @@ use crate::bytecode::{
 };
 use crate::editor::review::is_engine_managed_editor_property;
 use crate::rbx::decode::rbx_reflection_class_is_a;
-use crate::rbx::encode::{typed_like, typed_store_property_value};
+use crate::rbx::encode::{guessed_type, typed_like, typed_store_property_value};
 use crate::rbx::given::{Reads, given_text};
 use crate::settings::bytecode::{SettingsBytecode, SettingsBytecodeInstance};
 use crate::settings::instance::PropertyScope;
@@ -37,6 +37,8 @@ pub(crate) enum Assigned {
         scope: PropertyScope,
         /// The store has the property under another name than the one given.
         renamed: bool,
+        /// The type a new attribute got where its text could mean another.
+        guessed: Option<String>,
     },
 }
 
@@ -167,6 +169,9 @@ pub(crate) fn assign(
         false => base.to_string(),
     };
     let mut value = value;
+    let is_new = scope == PropertyScope::Attribute
+        && !document.instances[index].attributes.contains_key(&named);
+    let given = is_new.then(|| value.clone());
     fold_derived_property(document, index, &mut named, &mut value, scope)?;
     let (stored, renamed) = stored_property_edit(document, index, &named, &mut value, scope)?;
     let scope = match scope {
@@ -175,12 +180,14 @@ pub(crate) fn assign(
         }
         scope => scope,
     };
+    let guessed = given.and_then(|given| guessed_type(&given, &value).map(str::to_string));
     Ok(Assigned::Value {
         named,
         stored,
         value,
         scope,
         renamed,
+        guessed,
     })
 }
 
