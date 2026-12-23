@@ -774,6 +774,8 @@ pub(crate) struct BridgeServer {
     /// The version a publish gave the place of an Edit runtime. Studio keeps
     /// reporting the version it opened until the place is opened again.
     published_versions: Mutex<HashMap<String, u64>>,
+    /// Since when a runtime has left what it was asked unanswered.
+    silent_since: Mutex<HashMap<String, Instant>>,
     edited_since: Mutex<HashMap<String, Option<std::time::SystemTime>>>,
 }
 
@@ -1562,13 +1564,61 @@ impl BridgeServer {
             .map(|holder| (holder.operation, holder.since.elapsed()))
     }
 
+    /// The command that keeps a runtime busy and for how long, for a reply.
+    pub(crate) fn busy_with(&self, runtime_id: &str) -> Option<String> {
+        let (operation, age) = self.runtime_gate_holder(runtime_id)?;
+        let command = crate::cli::command_of(operation);
+        Some(format!("`{command}` has run for {} s", age.as_secs()))
+    }
+
     fn busy_text(&self, runtime_id: &str) -> String {
-        match self.runtime_gate_holder(runtime_id) {
-            Some((operation, age)) => format!(
-                "Waiting for Studio, where `{operation}` has run for {} s",
-                age.as_secs()
-            ),
+        match self.busy_with(runtime_id) {
+            Some(busy) => format!("Waiting for Studio, where {busy}"),
             None => "Waiting for another request to Studio to end".to_string(),
+        }
+    }
+
+    /// Asks an Edit window for a sign of life. One that serves a request may
+    /// be too busy to give any.
+    pub(crate) fn check_answers(&self, runtime_id: &str) -> Result<()> {
+        if self.runtime_gate_holder(runtime_id).is_some() {
+            return Ok(());
+        }
+        let state = self.call_for_runtime_with_timeout(
+            "getStudioState",
+            json!({}),
+            BridgeTarget::Edit,
+            runtime_id,
+            Some(BRIDGE_QUICK_SOCKET_ATTEMPT_TIMEOUT),
+        );
+        match state {
+            Err(error) if is_response_timeout(&error) => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    /// Keeps since when a runtime answers nothing, and says that of a request
+    /// it left unanswered.
+    fn note_answer<T>(
+        &self,
+        socket: &BridgeSocket,
+        asked: Instant,
+        result: Result<T>,
+    ) -> Result<T> {
+        let runtime_id = &socket.bridge_info.runtime_id;
+        match result {
+            Err(error) if is_response_timeout(&error) => {
+                let mut silent = self.silent_since.lock_recover();
+                let since = *silent.entry(runtime_id.clone()).or_insert(asked);
+                drop(silent);
+                let text = silent_text(&socket.role, socket.studio_pid, since.elapsed());
+                Err(BridgeResponseTimeout(text).into())
+            }
+            Err(error) if !error.is::<BridgeApplicationError>() => Err(error),
+            answered => {
+                self.silent_since.lock_recover().remove(runtime_id);
+                answered
+            }
         }
     }
 
@@ -1978,6 +2028,7 @@ impl BridgeServer {
             performance_manager,
             team_create: Mutex::new(HashMap::new()),
             published_versions: Mutex::new(HashMap::new()),
+            silent_since: Mutex::new(HashMap::new()),
             edited_since: Mutex::new(HashMap::new()),
         };
 
@@ -2973,6 +3024,7 @@ impl BridgeServer {
         }
         self.team_create.lock_recover().remove(runtime_id);
         self.published_versions.lock_recover().remove(runtime_id);
+        self.silent_since.lock_recover().remove(runtime_id);
         self.edited_since.lock_recover().remove(runtime_id);
         // Retire before best-effort cleanup: neither a busy channel nor an
         // in-flight handshake may resurrect this runtime.
@@ -3629,6 +3681,7 @@ impl BridgeServer {
             let attempt_timeout = remaining_timeout.map(|remaining| {
                 bridge_socket_attempt_timeout(context.method, context.params, remaining)
             });
+            let asked = Instant::now();
             let result = call(
                 &mut socket,
                 context.id,
@@ -3637,6 +3690,7 @@ impl BridgeServer {
                 attempt_timeout,
                 context.lease_id,
             );
+            let result = self.note_answer(&socket, asked, result);
             socket.active_request_lease = None;
             socket.cancel_request_id = None;
             self.drain_socket_notifications(&mut socket);
@@ -4021,6 +4075,8 @@ impl BridgeServer {
             for _ in 0..128 {
                 match socket.socket.read() {
                     Ok(Message::Text(text)) => {
+                        let runtime_id = &socket.bridge_info.runtime_id;
+                        self.silent_since.lock_recover().remove(runtime_id);
                         if let Ok(value) = serde_json::from_str::<Value>(text.as_str()) {
                             Self::capture_socket_notification(socket, &value);
                         }
@@ -4716,9 +4772,8 @@ impl BridgeServer {
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                let stop_note = studio_watchdog_stop_note().unwrap_or_default();
                 return Err(BridgeResponseTimeout(format!(
-                    "Bridge response timed out awaiting {method} on port {} after {:.1}s{stop_note}",
+                    "Bridge response timed out awaiting {method} on port {} after {:.1}s",
                     bridge_socket.port,
                     timeout.as_secs_f64()
                 ))
@@ -5130,6 +5185,28 @@ fn latest_studio_log_stopped_by_watchdog() -> bool {
     false
 }
 
+/// What a command is told of a runtime that is connected and answers nothing.
+fn silent_text(role: &str, pid: Option<u32>, silent: Duration) -> String {
+    let pid = pid.map(|pid| pid.to_string()).unwrap_or_default();
+    let (who, next) = match role {
+        BRIDGE_ROLE_PLAY_SERVER => ("The Play server", None),
+        BRIDGE_ROLE_PLAY_CLIENT => ("The Play client", None),
+        _ => ("Studio", studio_watchdog_stop_note()),
+    };
+    let next = next.unwrap_or_else(|| {
+        let ends = if who == "Studio" {
+            format!("`rbx status -w 60` waits until it answers; `rbx sx --pid {pid} --terminate` closes it without saving, and `rbx ro` opens the place again")
+        } else {
+            "`rbx play -x` ends the Play".to_owned()
+        };
+        format!("It is frozen, or code that never yields blocks it. {ends}")
+    });
+    format!(
+        "{who} (pid {pid}) has not answered for {} s. {next}",
+        silent.as_secs().max(1)
+    )
+}
+
 fn studio_watchdog_stop_note() -> Option<String> {
     if !latest_studio_log_stopped_by_watchdog() {
         return None;
@@ -5138,6 +5215,6 @@ fn studio_watchdog_stop_note() -> Option<String> {
         .map(|path| format!(" See {} for what caused the stall.", path.display()))
         .unwrap_or_default();
     Some(format!(
-        " (Roblox Studio's plugin hang watchdog stopped user_Renium.rbxm after 'Yes' was clicked in the 'not responding' dialog; reload the plugin in Studio via Plugins -> Manage Plugins or reopen the place.{log_hint})"
+        "It stopped the Renium plugin when 'Yes' was clicked in its 'not responding' dialog: reload the plugin under Plugins > Manage Plugins or reopen the place.{log_hint}"
     ))
 }
