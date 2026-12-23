@@ -31,7 +31,7 @@ rbx play -r                         # restart after a code change: same players,
 rbx play -s -w 300                  # another session's Play is running: start when it has ended
 rbx play -s --device "iPhone 16 Pro" --orientation landscape   # start on a device; dev set NAME... switches the running client
 rbx cs --wait 30                    # block until a Studio is connected
-rbx play -x                         # stops Play and surfaces any server/client console errors automatically (silent when clean)
+rbx play -x                         # stops Play and tells the server/client console errors that no reply had yet (silent when clean)
 rbx play --kill-orphans             # close test windows whose Edit window was closed or restarted
 ```
 
@@ -45,6 +45,7 @@ It starts Play (restarting when `--push` or `-r` is given), waits on `--until` /
 With nothing running, `test --push` starts ordinary Play unless `-p N` is given, whatever ran before; a running session of yours restarts with the players it has.
 Use `--keep-open` to leave that session running. If Play is already running, `rbx test --until EXPR` reuses it and reports `alreadyRunning:true` and `stopped:false`. Use `--push` or `-r` only if the running session is yours.
 `rbx play -x` and `rbx play --stop-after` also collect console errors automatically before stopping (omitting them when there are none; `--errors` prints empty sections too).
+In a session that ran before the call, `play -s`, `play -x` and `test` report only the errors that no reply has had yet; `earlierErrors` counts the older ones, and `rbx co --all --level error` lists them while Play runs.
 
 Joins and leaves in a running several-client test: `rbx play --add-players 1` adds a client (8 at most) and returns its name, `rbx play --leave -p 2` has the server kick client 2's player (`PlayerRemoving` fires) and closes its window. Ordinary Play has one player and takes neither: `rbx play -r -p 2` restarts it with two. A client window with a game view below 960x540 is enlarged once when it opens, without coming to the front.
 Across such cycles the play server's `Stats.InstanceCount` grows by about 300 per cycle while `#game:GetDescendants()` and memory stay flat (measured over three cycles): those are engine-side objects outside the DataModel that Studio's test server keeps per client that ever connected, not a game leak. Judge leaks by DataModel counts and `rbx perf heap`, not by InstanceCount.
@@ -64,7 +65,7 @@ With `--push NAME...` a wait also ends as soon as one of those scripts cannot go
 Each may run for what the waits left of `-t` (at least 10 s). A start that leaves a menu or a loading picture over the screen or the HUD hidden says so in `screen`, with the click that closes the menu; `--read` says `shown, behind PATH` of what such a picture covers. A chunk that fails leaves a session of `play -s` running: rerun the corrected chunk with `rbx l --server` or `rbx lc`, not with another start.
 A standalone `play -s` leaves the session running on a failed wait, even with `--stop-after`. With both `--until` and `--client-until`, `--result` is read after the client condition holds.
 `--at PATH` (an instance path, or a position `x,y,z`) waits for the first player's character, puts it there as `stand(me, ...)` does and lets the contact register before `--until` runs; `at` is what `stand` returns (`on`, `at`, `touched`). A path that is not there, or a player the game takes elsewhere before he touches it, fails the start at once and no check runs.
-`untilSeconds` is how long the condition took; `--console N` prints the last N server entries and, in ordinary Play, the client's after the result line, as `[level] message` under `server console:` / `client console:`: repeats fold into ` (xN)`, messages differing only in digits into ` (+N similar)`, a stack frame follows its error.
+`untilSeconds` is how long the condition took; `--console N` prints the last N server entries and, in ordinary Play, the client's after the result line, as `[level] message` under `server console:` / `client console:`: repeats fold into ` (xN)`, messages differing only in an id, and assets that did not load, into ` (+N similar: IDS OR PATHS)`, a stack frame follows its error.
 
 `play -x` returns once every test DataModel is gone, so the game's `BindToClose` work and data saves have finished; client windows disappear a moment later. `play -s` can follow at once: after a stop, Studio's own Stop button or a test that ended by itself, the start goes out as soon as Studio takes it.
 `play -s` while a session runs starts nothing: the result says `alreadyRunning: true`, and its waits and results run in that session with whatever earlier calls left there (clones, changed values, `_G`); `play -r` starts fresh. With `-p N` it joins a session of N clients and refuses any other. A start Studio drops because the place is still opening is requested again.
@@ -110,7 +111,7 @@ The result carries `saves`: `separate: true`, `startedFrom` (the real data, an e
 
 Play does not start, and names the script and line, when the game uses something without a copy: `MemoryStoreService:GetDistributedCounter`, `QueueService`, `PlayerDataService`, `AssetService:SavePlaceAsync` or `CreatePlaceAsync`, or, with HTTP requests enabled, `PostAsync`, `RequestAsync` or `CreateWebStreamClient`, which can change data on another site. `--block-http` starts a game with such web requests anyway: requests that only read (GET) still work and all others fail.
 
-Without the Renium daemon the test's saves fail; they never reach the live stores. Studio returns to the real stores 40 seconds after the last such Play closed, so a Play you start by hand before that still uses the copy, and `rbx play -s` with real saves waits for it (`waitedForSavesMs`). Purchases, badges and `MessagingService` messages are not saves and go out as usual. The option needs Studio on Windows; without it, don't spend or alter saved data without asking.
+Without the Renium daemon the test's saves fail; they never reach the live stores. Studio returns to the real stores 40 seconds after the last such Play closed, so a Play you start by hand before that still uses the copy, and `rbx play -s` with real saves waits for it (`waitedForSavesMs`). Purchases, badges and `MessagingService` messages are not saves and go out as usual. The option needs Studio on Windows. On a Mac test a place that is not published, such as a file from `rbx bep -o test.rbxl`: it has no real saves. In a published one don't spend or alter saved data without asking.
 
 ## Live Luau and consoles
 
