@@ -1,5 +1,8 @@
 use super::*;
 
+/// Looked up, never run, to see whether Studio's actions can be found.
+pub(in super::super) const PROBED_ACTION: &str = "simulationPlayAction";
+
 pub(crate) struct NativeMacStudioAction {
     memory: Memory,
     request: Vec<u8>,
@@ -14,8 +17,7 @@ impl NativeMacStudioAction {
         put32(&mut request, 0, 2);
         put32(&mut request, 4, 112);
         put32(&mut request, 8, u32::try_from(window)?);
-        let name = b"simulationPlayAction";
-        request[16..16 + name.len()].copy_from_slice(name);
+        request[16..16 + PROBED_ACTION.len()].copy_from_slice(PROBED_ACTION.as_bytes());
         let response = memory.request(15, &request, "")?;
         anyhow::ensure!(
             response.len() == 112
@@ -25,7 +27,7 @@ impl NativeMacStudioAction {
             "Invalid read-only Studio action receipt"
         );
         Ok(serde_json::json!({"window":window,"title":window_title,
-            "action":"simulationPlayAction","found":1,"activated":false}))
+            "action":PROBED_ACTION,"found":1,"activated":false}))
     }
 
     pub(crate) fn trigger_action(

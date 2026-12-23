@@ -1,7 +1,5 @@
 #[cfg(any(target_os = "macos", test))]
-mod arm64_functions;
-#[cfg(any(target_os = "macos", test))]
-mod arm64_serializer;
+mod arm64_flow;
 #[cfg(any(windows, target_os = "macos", test))]
 mod functions;
 #[cfg(any(windows, target_os = "macos", test))]
@@ -215,6 +213,7 @@ pub(crate) enum PackageAction {
     Update,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) struct PackageTarget {
     pub(crate) path_segments: Vec<String>,
     pub(crate) path_ordinals: Vec<usize>,
