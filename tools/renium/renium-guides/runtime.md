@@ -78,19 +78,18 @@ The result carries `state`, captured `output`, `done` and the final `results`. A
 To time code, take `os.clock` around it in `lc` or `l --server`: a chunk's loop runs as in a game script and yields only after 0.2 s without a yield, which stops runaway loops. The answer then has a `warning` with the frames let through and their milliseconds; time less at once. Each turn of a loop costs about 3 ns more than in a game script.
 Edit runs the same code several times slower, so its times say nothing about the game. For the frame rate and the slowest scripts use `rbx perf -p 1 --seconds 5` ([performance](performance.md)).
 
-For larger programs, pipe code to `rbx l -` or `rbx lc - PLAYER`, or run a file with `rbx l -f FILE` or `rbx lc -f FILE PLAYER` (`-a VALUE` passes it arguments). In PowerShell, single-quote code and double an embedded apostrophe. Windows PowerShell 5.1 also drops double quotes inside an argument; Renium notices and runs nothing. There, put a backslash before each one (`'return game:GetService(\"Players\")'`), write Luau strings as `[[text]]` or pipe the code.
+For larger programs, pipe code to `rbx l -` or `rbx lc - PLAYER`, or run a file with `-f FILE`; an error in a file names its line. In PowerShell, single-quote code and double an embedded apostrophe. Windows PowerShell 5.1 also drops double quotes inside an argument; Renium notices and runs nothing. There, put a backslash before each one (`'return game:GetService(\"Players\")'`), write Luau strings as `[[text]]` or pipe the code.
 
-## Repeat a probe
+## Edit in Studio with Luau
 
-Steps that check something and will run again belong in a kept check (`RENIUM/playtest.md`). Pass one-off code inline. Keep a reusable helper in the project and run `rbx l --client -p 1 -f tests/menu.luau -a Shop`. File failures include the original source location when mapped. `-t SECONDS` increases the time limit. For a cached long answer, run `rbx l --read-output FILE --offset 12000` or add `--grep TEXT` to filter lines before paging.
+Only for what no command covers (computed edits): `rbx l --edit 'LUAU'` applies as one undo step and returns the chunk's value, so return what verifies it; `rbx pl -s SERVICE` afterwards brings the result into the files. Inspect any `keptFiles` and `conflicts`.
+
+## Stopped batches and long answers
+
+Steps that check something and will run again belong in a kept check (`RENIUM/playtest.md`). For a cached long answer, run `rbx l --read-output FILE --offset 12000` or add `--grep TEXT` to filter lines before paging.
 
 After a failed step only what could spread a broken state is held: later pushes, saves and publishes, and after a failed edit or push also a Play start. Reads, `l`, `lc`, input, `play -x`, captures and edits that only touch files still run. A failed lookup (`sr`, `sg`, `in`, `q`, `status`) holds nothing; a failed `ck` does. Between calls sent together for one place only a failed change holds them, and the held one names it.
 A step whose arguments or Luau cannot run is refused before step 1 and counts as failed; the other steps run by the same rule.
 The answer names the failed and the skipped steps, a long one at its very start. `{"resume":"TOKEN"}` runs the skipped ones, with `steps` the corrected ones too, each in its place: several failed steps take several corrected `steps`. A file read after the missing edit is named too (`step 3 read the files without that edit`), and the resume runs it again. When a Play start was skipped, the resume also repeats the runtime steps after it.
 A long reply comes in pages: `{"more":"TOKEN"}` reads the next one, and the last eight pages can be read again.
 MCP `timing:true` reports queue, worker acquisition and execution time. Overlapping calls, a Play start and runs of lookups do not trigger batching tips. An MCP update waits for the replacement CLI. The next command uses it. Reconnect only to refresh the MCP host and its advertised options.
-
-## Short forms
-
-- Pass one-off code inline or via stdin. Keep reusable helpers in your project and run `rbx l --server -f tests/round.luau -a lobby`. Read large results with `l --read-output FILE --offset N`. Use `-t SECONDS` for longer runs (up to 3600), `wait --strict` to end at the first error and `--tolerant` to end at none.
-- Only what no command covers (computed edits): `rbx l --edit 'LUAU'` applies in Studio as one undo step and returns the chunk's value, so return what verifies it; `rbx pl -s SERVICE` afterwards brings the result into the files. Inspect any `keptFiles` and `conflicts`. Edit-mode chunks run in the plugin thread, so yield with `task.wait()` in long loops (Renium's sandbox auto-yields and logs hotspots if a loop runs without yielding).

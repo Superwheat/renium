@@ -1021,7 +1021,7 @@ pub(super) fn resolve_bytecode_settings_file(
         ));
     }
 
-    bail!("Provide a settings file or service")
+    bail!("{WHICH_INSTANCE}")
 }
 
 pub(super) fn resolve_bytecode_cli_settings_file(
@@ -1683,7 +1683,7 @@ fn place_read_words(
         }
         None => place_words(words, known),
     };
-    let service = service.context("Say which instance: SERVICE PATH or SERVICE.PATH")?;
+    let service = service.context(WHICH_INSTANCE)?;
     if !targets.is_empty() {
         args.selector.target = Some(targets.remove(0));
     }
@@ -1955,6 +1955,7 @@ fn stored_property_value(
 }
 
 const PROPERTY_CANDIDATE_LIMIT: usize = 5;
+const WHICH_INSTANCE: &str = "Say which instance: SERVICE PATH or SERVICE.PATH";
 
 fn property_not_found_message(
     instance: &SettingsBytecodeInstance,

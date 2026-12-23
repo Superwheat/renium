@@ -58,8 +58,6 @@ rbx js JOB_ID --wait-seconds 30
 
 `as --details` returns the store's full records (asset, creator, voting) including `hasScripts`; check them before inserting. Live Sync writes inserted assets to the project like any Studio edit: take what you need from inspection-only inserts and delete them in the same step.
 
-Use normal web tools for Roblox documentation.
-
 ## Review metrics and assets
 
 Append `--wait --compact` to the analytics query above for labeled time series. A pending operation returns its poll command. Filter all-zero series with `--nonzero`, total by UTC day or hour with `--group-by day` or `--group-by hour`, or omit points with `--summary`.
@@ -72,8 +70,3 @@ Pending `oc asset` operations support `--wait`.
 `rbx iu --verify` checks journaled assets without uploading. A manifest can also supply `assetId` as a string. Inspect availability, creator, type, name and moderation. Add `--moderation-wait 60` to wait for review independently of upload completion.
 
 On Windows, `rbx iu --stage --manifest assets.json` makes local `rbxasset://` URIs in the current Studio version's content folder. Keep `.renium/staged-assets.json`. Run `rbx iu --audit` to find saved-data references. After upload, `rbx iu --replace` replaces tracked URIs with matching journaled asset IDs in saved stores. Audit again before publishing. `rbx iu --clean` removes only unchanged owned files.
-
-## Short forms
-
-- `gm PROMPT --name NAME --wait-job` and `ai ASSET_ID --wait-job` return the finished job (up to 120 s). For several jobs at once start them without the flag and queue `js JOB_ID --wait-seconds 120` only for those still running; never submit a generation again to check on it.
-- `iu --stage --manifest FILE` previews local assets. Authorized uploads resume with `iu --manifest FILE`. Use `iu --verify`, `--audit`, `--replace` and `--clean` separately.

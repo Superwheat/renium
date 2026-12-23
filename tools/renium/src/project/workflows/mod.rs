@@ -124,7 +124,7 @@ pub struct DoctorArgs {
 #[derive(Args)]
 pub struct DocsArgs {
     #[arg(
-        help = "Renium guide (sync, playtest, runtime, data, ...) or README heading; a Roblox class, member, enum or datatype (Humanoid.MoveTo); words for a job (undo a change, take a screenshot), or words to find in Roblox's creator guides (data stores retry; `roblox WORDS` for those alone); none prints the README"
+        help = "Renium guide (sync, playtest, runtime, data, ...) or README heading; a Roblox class, member, enum or datatype (Humanoid.MoveTo); words for a job (undo a change, take a screenshot), or words to find in Roblox's creator guides (data stores retry; `roblox WORDS` for those alone); without one the guides are listed, `readme` prints the README"
     )]
     pub topic: Vec<String>,
     #[arg(
@@ -868,7 +868,10 @@ fn project_marker_exists_from(start: &Path) -> bool {
 }
 
 pub fn run_docs(args: DocsArgs) -> Result<()> {
-    let topic = args.topic.join(" ");
+    let mut topic = args.topic.join(" ");
+    if topic.is_empty() && args.serve {
+        topic = "readme".into();
+    }
     let text = docs_topic(&topic, |topic| {
         crate::cloud::docs::lookup(topic, &crate::cloud::docs::library()?)
     })?;
@@ -3249,12 +3252,18 @@ fn write_doctor_bundle(path: &Path, result: &Value, project_path: Option<&Path>)
 
 fn docs_topic(topic: &str, roblox: impl FnOnce(&str) -> Result<String>) -> Result<String> {
     let topic = topic.trim();
-    if topic.is_empty() {
-        return Ok(CLI_DOCS.to_string());
-    }
-    let needle = topic.to_ascii_lowercase();
+    let topic = topic.strip_prefix("rbx ").unwrap_or(topic);
+    let needle = match topic {
+        "" => "guides".into(),
+        topic => topic.to_ascii_lowercase(),
+    };
     let guide = needle.replace('\\', "/");
     let guide = guide.trim_start_matches("renium/").trim_end_matches(".md");
+    match guide {
+        "readme" => return Ok(CLI_DOCS.to_string()),
+        "renium" => return Ok(EMBEDDED_AGENT_INSTRUCTIONS.to_string()),
+        _ => {}
+    }
     let guide = format!("{guide}.md");
     if let Some((_, contents)) = EMBEDDED_AGENT_GUIDES
         .iter()
@@ -3269,7 +3278,7 @@ fn docs_topic(topic: &str, roblox: impl FnOnce(&str) -> Result<String>) -> Resul
         && !topic.contains(' ')
         && rbx_reflection_database::get()
             .is_ok_and(|database| database.classes.contains_key(topic));
-    let (commands, whole) = if roblox_class {
+    let (commands, whole) = if roblox_class || topic.is_empty() {
         (String::new(), false)
     } else {
         docs_for_job(topic)
@@ -3855,7 +3864,9 @@ mod tests {
     #[test]
     fn docs_keep_the_renium_topics_and_ask_roblox_for_the_rest() {
         let docs = |topic| docs_topic(topic, |topic| Ok(format!("Roblox: {topic}"))).unwrap();
-        assert!(docs("").starts_with("# Renium CLI"));
+        assert!(docs("").starts_with("## Guides"));
+        assert!(docs("readme").starts_with("# Renium CLI"));
+        assert!(docs("RENIUM.md").contains("# Renium for agents"));
         assert!(docs("sync").starts_with("# Sync"));
         for (topic, command, section) in [
             ("live sync", "rbx lon: ", "## Live Sync"),
@@ -3878,6 +3889,17 @@ mod tests {
             ("import html as ui", "rbx ba --batch: ", "no HTML import"),
             ("set property", "rbx bs: ", "rbx docs "),
             ("save the place", "rbx sx --save: ", "rbx bep: "),
+            ("rbx inp", "rbx inp: ", "rbx docs "),
+            ("bs values", "rbx bs: ", "rbx docs "),
+            ("sync conflicts", "rbx lon: ", "## Sync conflicts"),
+            ("conflicts", "rbx lon: ", "rbx docs "),
+            ("run a check again", "rbx do: ", "rbx docs "),
+            ("walk to a point", "rbx go: ", "Roblox: walk to"),
+            ("go", "rbx go: ", "rbx docs "),
+            ("switch device", "rbx dev: ", "rbx docs "),
+            ("memory leak", "rbx perf: ", "rbx docs "),
+            ("frame rate", "rbx perf: ", "rbx docs "),
+            ("wait for something", "rbx wait: ", "Roblox: wait"),
             ("RENIUM/playtest.md", "# Play", "rbx play -r"),
             // Roblox has pages on these too, or on a word they leave open.
             ("wait", "rbx wait: ", "Roblox: wait"),
@@ -3909,6 +3931,7 @@ mod tests {
             "save player data",
             "touch a part to give coins",
             "walk speed",
+            "point light",
         ] {
             assert_eq!(docs(topic), format!("Roblox: {topic}"));
         }

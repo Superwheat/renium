@@ -6,7 +6,7 @@ Installation, benchmarks, and native helper details are in the [main README](../
 
 - `rbx` or `rbx --help` lists every command.
 - `rbx COMMAND --help` (or `rbx help COMMAND`) shows a command's options and examples.
-- `rbx docs [TOPIC]` prints this reference, any topic guide, or Roblox's current documentation of a class, member, enum or datatype (`rbx docs Humanoid.MoveTo`) or of a subject (`rbx docs data stores retry`) right in your terminal (`--serve` opens it over local HTTP). Words for a job (`rbx docs undo a change`) print the command that does it and what its guide says. The first Roblox lookup of a day downloads that documentation (26 MB).
+- `rbx docs` lists the topic guides, `rbx docs readme` prints this reference, and `rbx docs TOPIC` a guide or Roblox's current documentation of a class, member, enum or datatype (`rbx docs Humanoid.MoveTo`) or of a subject (`rbx docs data stores retry`) right in your terminal (`--serve` opens it over local HTTP). Words for a job (`rbx docs undo a change`) print the command that does it and what its guide says. The first Roblox lookup of a day downloads that documentation (26 MB).
 
 ## Global options
 
@@ -55,7 +55,7 @@ sourcemap.json
 
 - **Scripts (`src/`)**: the filename suffix sets the Roblox class — `.server.luau` is a `Script`, `.client.luau` a `LocalScript`, and `.luau` a `ModuleScript`.
 - **Instance stores (`instances/*.renium`)**: compressed per-service stores holding non-script instances, properties, attributes, tags, references, Terrain, and geometry. Do not edit stores by hand; edit in Studio, in the editor extension, or with `rbx` commands. Inspect any store with `rbx vct FILE` or `rbx v FILE [--json]`.
-- **What to commit**: commit `renium.project.jsonc`, `src/`, `instances/`, and the guides (`RENIUM.md`, `RENIUM/`). Keep `sourcemap.json`, `RENIUM/map.md`, root `.rbxl`/`.rbxlx` files, and `.renium/` local (sync state, cache, and undo history).
+- **What to commit**: commit `renium.project.jsonc`, `src/`, `instances/`, and `RENIUM.md` with `RENIUM/` (the guides and kept checks). Keep `sourcemap.json`, `RENIUM/map.md`, root `.rbxl`/`.rbxlx` files, and `.renium/` local (sync state, cache, and undo history).
 - **Multi-place experiences**: place `renium.experience.json` at the root with one project per place under `places/<alias>/`. Work inside a place folder or pass `--place <alias|placeId>`. Manage places with `rbx pa` (add), `rbx pn` (alias), and `rbx po` (reorder).
 
 ### Configuration and Rojo migration

@@ -50,7 +50,7 @@ fn words(given: &Value) -> Result<Vec<String>, String> {
     if words.first().is_some_and(|word| word == "rbx") {
         words.remove(0);
     }
-    if words.is_empty() {
+    if words.first().is_none_or(|word| word.trim().is_empty()) {
         return Err("no command is given".into());
     }
     Ok(words)
@@ -194,6 +194,7 @@ fn clear_input_is_taken_and_unclear_input_answered_with_its_form() {
             "step 1: args is missing",
         ),
         (json!({"steps": [["co"], []]}), "step 2: no command"),
+        (json!({"args": [""]}), "args: no command"),
         (json!({"steps": [null]}), "step 1: null is not a word"),
         (json!({"steps": "sg A"}), "Give args for"),
         (json!({"args": ["co"], "steps": [["co"]]}), "Give args for"),

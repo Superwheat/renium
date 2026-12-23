@@ -47,7 +47,7 @@ rbx vcm --staged instances/Lighting.renium --prefer theirs
 A Renium project is ordinary files, so Git holds the whole place: scripts under `src`, every other instance and property in `instances/*.renium`, and `renium.project.jsonc`. Run `rbx vci` once in every clone (`rbx init --with git` only creates the repository).
 It writes `.gitattributes` and the ignore rules, and it sets the diff and merge commands for `.renium` files in that clone's Git config with the path of the Renium installed there, which is why a fresh clone needs it again. Worktrees of one clone share it.
 
-- Committed: `src`, `instances`, `renium.project.jsonc`, the guides (`RENIUM.md`, `RENIUM/`, `AGENTS.md`, `CLAUDE.md`), `.renium/.gitignore` and link locks. Ignored: the rest of `.renium` (local sync state), place files at the project root, `sourcemap.json` and `RENIUM/map.md`, which Renium rewrites from the stores. A repository that already tracks the map: `git rm --cached RENIUM/map.md` once.
+- Committed: `src`, `instances`, `renium.project.jsonc`, `RENIUM/checks`, `RENIUM/start.luau`, the guides (`RENIUM.md`, `RENIUM/`, `AGENTS.md`, `CLAUDE.md`), `.renium/.gitignore` and link locks. Ignored: the rest of `.renium` (local sync state), place files at the project root, `sourcemap.json` and `RENIUM/map.md`, which Renium rewrites from the stores. A repository that already tracks the map: `git rm --cached RENIUM/map.md` once.
 - Git sees files only. Work done in Studio is in a commit once it is in the files: with Live Sync on that happens by itself (`rbx lst --wait` when unsure), otherwise `rbx pl` first. `rbx ck` checks the scripts Git reports as changed before a commit.
 - A checkout, merge, pull or rebase changes files only. With Live Sync on, the changed files go to Studio like any other file edit. With it off, send them with `rbx ps` (every change) or `rbx ps FILE...`. Publishing stays a separate step.
 - `git diff` and `git log -p` show a store as text: one line per instance and one per property (`rbx vct FILE` prints the same).
@@ -88,7 +88,3 @@ Without `--relay` the room runs on the host through a Cloudflare quick tunnel an
 `relay deploy` publishes the relay to the user's free Cloudflare account once (needs Node.js; may open a browser sign-in) and makes it the default; `relay set URL` picks an existing one.
 `join` fills an empty folder from the room and overwrites an existing one. Only the host runs Live Sync; others edit files and see results through Team Create or the host.
 `status` lists participants, their open file and selection. Never start a second session for one folder; stop the first.
-
-## Short forms
-
-- `cmp A B --scripts FILE...` compares projects. `--copy` transfers those scripts only. `cmp A B --path Workspace.Map --bounds` includes moves and checks each path. Use `Pad[2]` for duplicates or a JSON segment array for literal dots. `--values` keeps collapsed descendant values. Use `--source-version PLACE_ID:VERSION --target-version PLACE_ID:VERSION` to label snapshots. `--rows` expands every change.
