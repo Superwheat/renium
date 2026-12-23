@@ -15,34 +15,41 @@ Studio's frame cap stays, and a focused window is unchanged. `rbx fps default` r
 `--global` keeps the mode as a user setting for every Studio window and Play process, now and later, without a project or connection: `rbx fps unlock|default|status --global`. The same setting is **Renium: Studio FPS Mode** in the editor and `rbx cfg set studioFpsMode unlock --scope user` (`default`, `unlock`; project overrides are rejected).
 A command for one window overrides the global mode until the next global change. No Studio file is changed; if the controlling Renium process exits, the hold returns within 5 seconds.
 
-## Renium frame counters
+## Measure frames, scripts and memory
 
 ```powershell
-rbx perf snapshot --player 1
-rbx perf start --player 1 --seconds 10
-rbx perf read --player 1 --capture ID
-rbx perf stop --player 1 --capture ID
-rbx perf export --player 1 --capture ID
+rbx perf -p 1 --seconds 5        # a client; --server the play server; neither: Edit
+rbx perf -p 1                    # the counters of this moment
+rbx perf start -p 1 --seconds 60 # returns at once; act, then
+rbx perf stop -p 1               # ends it and gives the same answer
+rbx perf export -p 1             # every frame as JSON, returns its path
 ```
 
-Keep the `captureId` from `start`; `read`, `stop` and `export` require it. Capture stops at its duration limit; `stop` ends it earlier. `read` returns percentiles and the five slowest frames. Request `--page N` only for raw samples. `export` saves every frame as JSON, returns its path and refuses an unfinished or changed capture.
+`--seconds` (0.1 to 120) measures and answers in one call:
+
+- `fps` and `heartbeatMs`: the rate of Heartbeats and the time from one to the next (`mean`, `p50`, `p95`, `max`).
+- `slowestFrames`: the five longest, each with when it came and what the engine reported for it.
+- `slowestScripts` (Play): from Roblox's script profiler, CPU milliseconds per frame of each script with the engine calls it made, and its slowest `functions` as `name:line ms`. `scriptsMissing` says why there are none.
+- `memory`: `luauMb` is the Luau memory of the chosen side alone. `studioProcess` covers the whole Studio process, Edit, server and clients in it together, so it is the same whichever side you ask.
+
+`start`, `read`, `stop` and `export` use the latest capture of their runtime, so they fit in one batch without its ID: `perf start -p 1 --seconds 60`, `inp ...`, `perf stop -p 1`. `read` looks at one that goes on; `--page N` gives raw samples.
+A new capture replaces the last one; export it first if needed. Captures end at 120 seconds or 60,000 frames. These commands never start Play, and nothing is sampled while none runs.
 Without `--out FILE` the files of `export`, `heap`, `micro` and `micro-stop` stay out of the project and Renium removes them later; name a file only when the user should have it.
 
-Target a play client with `--player`, the play server with `--server`, or Edit mode by omitting both. These commands never start Play. Reuse an existing runtime when the question requires runtime measurements.
+Times are milliseconds; network rates are **kilobytes per second**. Memory categories require tracking. `unavailable` names what a side cannot measure; it is not zero.
+Engine timings overlap and may keep their last value during a stall. Do not add timings or infer a cause from one counter.
 
-The sampler records Heartbeat intervals, available CPU/physics timings, Edit/client render CPU/GPU timings, and memory/network/object counters at 5 Hz. Times are milliseconds; network rates are **kilobytes per second**. Memory categories require tracking. Unavailable is not zero.
-
-Engine timings overlap and may retain their last reported value during a stall. Heartbeat gaps measure scheduler stalls, not viewport FPS. Do not add timings or infer a cause from one counter. Captures stop at 120 seconds or 60,000 frames. A new capture replaces the previous completed capture; export it first if needed. Nothing is sampled while inactive.
+To time a piece of code, use `os.clock` in `rbx lc` or `rbx l --server` (see [runtime](runtime.md)). To see what a lag does to the game, a `Heartbeat` handler connected by a chunk holds the frame as a game script does.
 
 ## Luau heap snapshots
 
 ```powershell
 rbx perf heap --server
-rbx perf heap --player 1
+rbx perf heap -p 1 --top 15
 ```
 
-`heap` asks the play server or a play client for the report behind Studio's Luau Heap tool and saves it as JSON at the returned `path`. The result summarises memory categories, object tags, the scripts holding the most, and `unparentedInstanceReferences`: Instances no longer in the DataModel that Luau still references, each with the paths (script, table, key) keeping it alive.
-That is how a departed Player, a destroyed car or a finished round stays in memory. Snapshot, drive the suspected leak (kick players, run rounds), snapshot again and compare the counts; about 15 s before and after the fix is enough. The file holds the full per-script graph (`Report.Graph`) and every root (`Refs.Roots`).
+`heap` asks the play server or a play client for the report behind Studio's Luau Heap tool and saves it as JSON at the returned `path`. The answer lists the five largest (`--top N` for more) memory categories, object tags, userdata classes and scripts, and `unparentedInstanceReferences`: Instances no longer in the DataModel that Luau still references, those of one name and script together, with `heldBy` leading from the table field to the script that keeps them.
+That is how a departed Player, a destroyed car or a finished round stays in memory. Snapshot, drive the suspected leak (kick players, run rounds), snapshot again and compare `unparentedInstances` and the counts; about 15 s before and after the fix is enough. The file holds every path (`Refs`) and the full per-script graph (`Report.Graph`). What chunks run by `rbx` hold is only counted, in `leftOut`.
 Edit mode has no heap report; the snapshot needs a running Play session.
 
 ## MicroProfiler and resource limits

@@ -855,6 +855,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		end)
 		scriptInstance.Parent = parent
 		local path = compactInstancePath(scriptInstance)
+		code = BridgeWatchdog.instrumentLuau(code, "__reniumTurns")
 		local wrapped = ([==[
 local resultEvent = script:FindFirstChild("__ReniumResult")
 if resultEvent == nil then return end
@@ -896,6 +897,34 @@ collectFunction.OnInvoke = function()
 	return { done = finished, status = finalStatus, results = finalValues, output = output, state = state }
 end
 collectFunction.Parent = script
+local __reniumTurns
+do
+	-- A loop holds the frame as in a game script until it has run for a whole
+	-- slice; the deferred call ends the slice when this resumption ends.
+	local sliceStart, lastCheck, turns = nil, 0, 1
+	local pauses, pausedSeconds = 0, 0
+	local function endSlice()
+		sliceStart, turns = nil, 1
+	end
+	__reniumTurns = function()
+		local now = os.clock()
+		if sliceStart == nil then
+			sliceStart, lastCheck = now, now
+			task.defer(endSlice)
+			return turns
+		elseif now - sliceStart >= %s and coroutine.isyieldable() then
+			task.wait()
+			pauses += 1
+			pausedSeconds += os.clock() - now
+			script:SetAttribute("Pauses", pauses)
+			script:SetAttribute("PausedSeconds", pausedSeconds)
+			return 1
+		end
+		turns = math.clamp(turns * 0.001 // (now - lastCheck), 1, math.min(turns * 2, 64))
+		lastCheck = now
+		return turns
+	end
+end
 task.spawn(function()
 	local packed = table.pack(xpcall(function() %s
 %s
@@ -920,6 +949,7 @@ end
 			COMMAND_OUTPUT_MESSAGE_BYTE_LIMIT,
 			COMMAND_OUTPUT_ENTRY_LIMIT,
 			COMMAND_OUTPUT_BYTE_LIMIT,
+			BridgeWatchdog.SLICE_SECONDS,
 			declareNames(parent, names, stores),
 			code,
 			if detach ~= nil then "true" else "false"
@@ -954,6 +984,10 @@ end
 				values[2] = string.gsub(values[2], `\n[^\n]*{PLAY_NAMES_NAME}[^\n]*`, "")
 			end
 		end
+		local pauses = scriptInstance:GetAttribute("Pauses")
+		local warning = if pauses
+			then BridgeWatchdog.pausedWarning(pauses, scriptInstance:GetAttribute("PausedSeconds"))
+			else nil
 		local collect = scriptInstance:FindFirstChild("__ReniumCollect")
 		local output = {}
 		if status ~= nil then
@@ -1061,6 +1095,7 @@ end
 			ok = true,
 			results = results,
 			unnamed = unnamed,
+			warning = warning,
 			output = output,
 			runner = true,
 			background = not not retained,
@@ -5594,7 +5629,7 @@ updateMouse()
 		local guardGlobalName = `__renium_wd_check_{executionToken}`
 		local instrumentSource = if watchdogModule ~= nil and executionGuard ~= nil
 			then function(source)
-				return watchdogModule.instrumentLuau(source, guardGlobalName)
+				return watchdogModule.instrumentLuau(source, guardGlobalName, true)
 			end
 			else nil
 

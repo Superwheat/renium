@@ -48,15 +48,10 @@ fn connect_daemon() -> Option<TcpStream> {
 
 fn send_on_stream(stream: &TcpStream, request: &super::Request) -> Result<super::Response> {
     let timeout = match request.op {
-        op::PERFORMANCE_MONITOR
-            if matches!(request.p["action"].as_str(), Some("micro" | "micro-stop")) =>
-        {
-            Duration::from_secs(30)
-        }
+        // Studio takes long over a heap report or MicroProfiler dump of a large game.
+        op::PERFORMANCE_MONITOR => Duration::from_secs(60),
         op::STUDIOS if request.p["killOrphans"] == true => Duration::from_secs(60),
-        op::CAP | op::BIND | op::STUDIOS | op::PROPERTY_ACCESS | op::PERFORMANCE_MONITOR => {
-            Duration::from_secs(5)
-        }
+        op::CAP | op::BIND | op::STUDIOS | op::PROPERTY_ACCESS => Duration::from_secs(5),
         op::STUDIO_STATUS => status_response_limit(
             request.p["bridgeWaitSeconds"]
                 .as_f64()

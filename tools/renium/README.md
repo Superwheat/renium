@@ -224,7 +224,7 @@ rbx play -x
 
 - **`test`**: checks and pushes named scripts (bare `--push` pushes all changes), starts or restarts Play, stands the player at `--at`, waits on `--until` / `--client-until` / `--until-console`, evaluates `--server` / `--client` chunks, captures `--shot`, surfaces server and client console errors with local `.luau` source lines, and stops any session it started unless `--keep-open`. Supports `--setup`, `--teardown`, and reusable `--fixture FILE` JSON files.
 - **`play`**: `-s` starts solo Play; `--players N` starts a local server and `N` clients (`--add-players N` and `--leave -p N` test join/leave churn); `-r` restarts your session with `--push` or `--device NAME` in one step; `-x` stops Play and automatically surfaces any console errors (`--kill-orphans` closes orphaned test windows).
-- **`l` / `lc`**: `l` runs Luau in Edit when stopped or on the server during Play (`--edit` and `--server` pin the target; `-f FILE -a ARG` runs a script file with arguments). `lc CODE PLAYER` targets a play client (`--detach NAME` / `--collect NAME` for long-lived samplers). Edit-mode chunks run in Renium's sandbox with auto-yielding to stop runaway loops.
+- **`l` / `lc`**: `l` runs Luau in Edit when stopped or on the server during Play (`--edit` and `--server` pin the target; `-f FILE -a ARG` runs a script file with arguments). `lc CODE PLAYER` targets a play client (`--detach NAME` / `--collect NAME` for long-lived samplers). Edit-mode chunks run in Renium's sandbox with auto-yielding to stop runaway loops; a loop runs up to 0.2 s before it yields, in Play too.
 - **`co` / `wait`**: `co` reads server or client consoles (`--level`, `--grep`, `-F`, `--since-seq`); `wait` polls a Luau condition (`--result`, `--shot`, `-t SECONDS`) or waits a fixed duration (`rbx wait 30s`).
 
 ## Input, captures, audio, and performance
@@ -263,7 +263,7 @@ rbx dev set "iPhone 16 Pro" "iPad 10th Generation" --shot ui.png   # in Edit or 
 rbx audio auto --global        # mute unfocused Studio windows automatically (mute|unmute|auto|off|status)
 rbx fps unlock --global        # Windows: keep unfocused Studio at full FPS (unlock|default|status)
 rbx net set --player 1 --preset mid
-rbx perf start --player 1 --seconds 10
+rbx perf --player 1 --seconds 5   # frame rate, slowest frames and scripts, memory
 rbx perf heap --server
 rbx perf micro-start --player 1 --frames 256
 rbx perf micro-stop --player 1 --out reports/spike.gprx
@@ -271,9 +271,9 @@ rbx perf analyze reports/spike.gprx --frame 84 --scope '*Script*'
 rbx pf use iphone-11           # Windows: constrain Studio CPU/cores/memory (ls|cal|use|show|off|adv)
 ```
 
-- `audio` and `fps` accept `--player N`, `--pid PID`, or `--global` (synced with user settings `studioAudioMode` and `studioFpsMode`).
+- `audio` and `fps` accept `-p N`, `--pid PID`, or `--global` (synced with user settings `studioAudioMode` and `studioFpsMode`).
 - `net` applies per-client latency, jitter, and packet loss (`normal`, `mid`, `high`, `poor`, or custom `--in-delay`/`--out-loss`/etc.) without restarting Play (`rbx net restore --player 1` reverts).
-- `perf` records frame/CPU/GPU/memory/network counters (`snapshot`, `start`, `read`, `stop`, `export`), Luau heap snapshots with unparented instance references (`heap`), and `.gprx` MicroProfiler dumps (`micro-start`, `micro-stop`, `micro`, offline `analyze`).
+- `perf` reads the current counters, measures with `--seconds N` (or `start`, `read`, `stop` and `export` while you act), and takes Luau heap snapshots with unparented instance references (`heap`), and `.gprx` MicroProfiler dumps (`micro-start`, `micro-stop`, `micro`, offline `analyze`).
 
 ## Packages, publishing, Open Cloud, and Git
 
