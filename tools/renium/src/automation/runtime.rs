@@ -2325,18 +2325,7 @@ fn luau_operation(
         } else {
             BridgeTarget::main_or_client(parsed.client)
         };
-        let waited = wait_for_play_target(bridge, bridge_wait_seconds, target);
-        if parsed.server && waited.is_err() {
-            bail!(
-                "No play server is connected: {}. Start it with rbx play -s, or drop --server to run in the Edit window",
-                context
-                    .runtime_id
-                    .as_deref()
-                    .and_then(sessions::how_it_ended)
-                    .unwrap_or_else(|| "Play is stopped or still starting".to_string())
-            );
-        }
-        waited?;
+        wait_for_play_target(bridge, bridge_wait_seconds, target)?;
     }
     if let Some(owned) = parameters["ownedLaunch"].as_str() {
         let server = bridge.cached_bridge_info_for_target(BridgeTarget::Server)?;
@@ -5207,7 +5196,7 @@ fn execute_gated(
     };
     drop(gate_wait);
     if let Some((_, owner)) = &play {
-        for news in sessions::news(owner) {
+        for news in sessions::news(owner, false) {
             crate::daemon::emit_request_notice(&news);
         }
     }
@@ -5453,6 +5442,29 @@ enum PlayGate {
 /// yet is resolved again while its connection wait runs.
 const PLAY_GATE_POLL: Duration = Duration::from_millis(50);
 
+/// Waits for the plugin channel of a request's target. A Play target of a
+/// window with no Play runtime connected at all fails at once: the wait could
+/// only end in the same error.
+fn wait_for_play_target(
+    bridge: &BridgeServer,
+    wait_seconds: f64,
+    target: BridgeTarget,
+) -> Result<()> {
+    let (side, instead) = match target {
+        BridgeTarget::Server => ("server", ", or drop --server to run in the Edit window"),
+        BridgeTarget::Client => ("client", ""),
+        _ => return bridge.wait_for_target(wait_seconds, target),
+    };
+    let owner = request_edit_runtime();
+    let runs = |target| !bridge.play_runtimes(target, owner.as_deref()).is_empty();
+    if runs(BridgeTarget::Server) || runs(BridgeTarget::Client) {
+        return bridge.wait_for_target(wait_seconds, target);
+    }
+    let ended = owner.as_deref().and_then(sessions::how_it_ended);
+    let why = ended.unwrap_or_else(|| "Play is stopped or still starting".to_string());
+    bail!("No play {side} is connected: {why}. Start it with rbx play -s{instead}")
+}
+
 /// The gate a request that works inside one play runtime queues on: that
 /// runtime's id, resolved among the runtimes the request's bound Edit window
 /// launched once that window is connected, so the request waits for its own
@@ -5462,33 +5474,6 @@ const PLAY_GATE_POLL: Duration = Duration::from_millis(50);
 /// Edit window, never on the Edit gate, so a play request can never hold up
 /// Edit requests or other Studios. A bare selector with no play server is an
 /// Edit request.
-/// Waits for the plugin channel of a request's target. A Play target with no
-/// Play runtime connected at all fails at once: nothing is starting, so the
-/// wait could only end in the same error.
-fn wait_for_play_target(
-    bridge: &BridgeServer,
-    wait_seconds: f64,
-    target: BridgeTarget,
-) -> Result<()> {
-    if matches!(target, BridgeTarget::Server | BridgeTarget::Client) && !bridge.has_play_runtimes()
-    {
-        bail!(
-            "No play {} is connected: Play is stopped. Start it with rbx play -s{}",
-            if target == BridgeTarget::Server {
-                "server"
-            } else {
-                "client"
-            },
-            if target == BridgeTarget::Server {
-                ", or drop --server to run in the Edit window"
-            } else {
-                ""
-            }
-        );
-    }
-    bridge.wait_for_target(wait_seconds, target)
-}
-
 fn play_request_gate(
     state: &automation::State,
     bridge: &BridgeServer,

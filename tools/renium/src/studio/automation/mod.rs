@@ -3931,7 +3931,7 @@ const ALREADY_RUNNING_NOTE: &str =
 /// status, marked so the caller does not take what follows for a fresh
 /// session.
 fn already_running_result(mut status: Value, edit_runtime_id: &str) -> Value {
-    let mut notes = sessions::news(edit_runtime_id);
+    let mut notes = sessions::news(edit_runtime_id, true);
     notes.insert(0, ALREADY_RUNNING_NOTE.to_string());
     status["alreadyRunning"] = json!(true);
     status["startNote"] = json!(notes.join(". "));

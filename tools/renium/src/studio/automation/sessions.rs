@@ -149,8 +149,9 @@ pub(super) fn launched_as(edit_runtime_id: &str) -> Option<(PlayLaunchPlan, Save
 }
 
 /// What the agent of this request does not know yet of the session it works
-/// in: that it replaced the one the agent used, and that it runs old code.
-pub(crate) fn news(edit_runtime_id: &str) -> Vec<String> {
+/// in: that it replaced the one the agent used, and that it runs old code. A
+/// `test` of old code is told so each time.
+pub(crate) fn news(edit_runtime_id: &str, tests: bool) -> Vec<String> {
     let caller = request_caller().unwrap_or_default();
     let mut sessions = SESSIONS.lock_recover();
     let Some(session) = sessions.get_mut(edit_runtime_id) else {
@@ -164,7 +165,7 @@ pub(crate) fn news(edit_runtime_id: &str) -> Vec<String> {
         ));
     }
     let told = session.agents.entry(caller.agent).or_default();
-    if *told < session.changed.len() {
+    if *told < session.changed.len() || tests && *told > 0 {
         *told = session.changed.len();
         news.push(format!(
             "This Play runs the code from before {} changed; `rbx play -r` runs the new code",
@@ -199,7 +200,7 @@ mod tests {
             };
             began(window, PlayLaunchPlan::Play, saves);
         };
-        let hears = |agent: &str, process: u32| by(agent, process, "l", || news(window));
+        let hears = |agent: &str, process: u32| by(agent, process, "l", || news(window, false));
         let nothing = Vec::<String>::new();
         let restart = "This is a new Play, started 0 s ago by `rbx play -r`; what was set up in the last one is gone";
         let old_code = "This Play runs the code from before Shop.luau, Pets/init.luau changed; `rbx play -r` runs the new code";
@@ -210,6 +211,7 @@ mod tests {
         outdate(window, scripts(files));
         assert_eq!(hears("ann", 3), [old_code]);
         assert_eq!(hears("ann", 4), nothing);
+        assert_eq!(by("ann", 4, "test", || news(window, true)), [old_code]);
 
         by("bob", 5, "play -r", || ended(window, true));
         by("bob", 5, "play -r", begin);

@@ -1303,16 +1303,6 @@ impl BridgeServer {
         self.runtime_role(runtime_id).is_some()
     }
 
-    /// Whether any Play server or client runtime is connected, whoever owns it.
-    pub(crate) fn has_play_runtimes(&self) -> bool {
-        self.list_bridge_clients().iter().any(|entry| {
-            matches!(
-                entry["role"].as_str(),
-                Some(BRIDGE_ROLE_PLAY_SERVER | BRIDGE_ROLE_PLAY_CLIENT)
-            )
-        })
-    }
-
     /// The number in a client selector: `2`, `p2` and `Player2`.
     pub(crate) fn client_number(selector: &str) -> Option<usize> {
         let selector = selector.trim().to_ascii_lowercase();
