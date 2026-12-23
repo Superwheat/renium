@@ -80,12 +80,12 @@ local function living(who)
 		local started = os.clock()
 		repeat
 			task.wait()
-		until alive(who) or who.Parent == nil or os.clock() - started >= waited
-		if alive(who) then
-			-- Roblox puts a new character on its spawn just after it appears.
-			task.wait(REST_SECONDS)
-			model, humanoid, root = alive(who)
-		end
+			if alive(who) then
+				-- Roblox puts a new character on its spawn just after it appears.
+				task.wait(REST_SECONDS)
+				model, humanoid, root = alive(who)
+			end
+		until model or who.Parent == nil or os.clock() - started >= waited
 	end
 	if model == nil then
 		error(whyNotAlive(who, waited), 0)
