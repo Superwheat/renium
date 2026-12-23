@@ -110,6 +110,10 @@
 - Terrain colors are read and set by material, such as `MaterialColors.Grass=#6a7f3f`.
 - `rbx bg Workspace.Door.Size.Y` reads a property or a part of one at the end of a path, `-F Position.Y` shows it in lists, and a binary value shows its type and size instead of its data.
 - A new attribute such as `@Code=007` stays text, and the answer names the type where the text could be read two ways.
+- `rbx init` finds scripts in client, server and shared folders, service folders and loose files, maps them to where Roblox runs them, and says what each becomes. Builds name the sources they leave out, with the text to add.
+- Lighting, Terrain, chat settings and other services can be edited before anything was pulled, and `rbx cp` and `rbx mv` reach services that have nothing in the files yet.
+- Model and metadata files take the same values as `rbx bs`, and references by name or path. An edit of a value that such a file sets is refused and names the file.
+- `rbx pa 0 NAME` adds several places that are not published yet, and takes folders you already made.
 - A batch lists the parents it had to make, and one missing right under StarterGui becomes a ScreenGui.
 - `rbx play -s` waits for a busy Studio instead of failing after a second.
 - `rbx sg` with a remote's name shows who fires and who handles it, also through a constant, a variable or a name built from pieces. Text found in many scripts shows its best lines and counts the rest.
@@ -132,6 +136,8 @@
 - Pulls keep service settings that plugins cannot read, such as `Workspace.SignalBehavior`, and `rbx bs --push` can set them.
 - An edit of the files no longer waits for a Studio that is still starting.
 - In a project that never pulled StarterPlayer, `rbx bep` and `rbx build` put `src/StarterPlayer/StarterPlayerScripts` into a plain Folder, so its scripts never ran.
+- Editing a service that `rbx pi -s` had left out no longer loses the rest of that service in the built place.
+- `IgnoreGuiInset` of one ScreenGui in a model or metadata file no longer changes the insets of all others in the built place.
 - Stopping Play lets the game finish its `BindToClose` work. `rbx play -x` used to destroy the game's scripts first, so data saved on leave was lost.
 - `rbx pl` keeps every local file you haven't pushed yet, also on the first pull. `rbx ps` leaves changes made in Studio alone.
 - `rbx build`, `bep` and publishing from files include scripts you just added and leave out scripts you deleted. New files used to be missing without a word until a sync had seen them.
