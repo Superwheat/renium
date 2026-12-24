@@ -2367,7 +2367,7 @@ pub(super) struct StartStopPlayArgs {
     )]
     pub(super) client_result: Option<Chunk>,
     #[arg(
-        help = "Return as soon as the session runs. Without this a start waits until every player has joined, stands in the game and has his leaderstats, tools, attributes and UI, for up to 10 s, and no loading screen is in front, for up to 30 s; one whose game spawns nobody by itself is not waited for",
+        help = "Return as soon as the session runs. Without this a start waits until every player has joined, stands in the game and has leaderstats, tools, attributes and UI, for up to 10 s, and no loading screen is in front, for up to 30 s; one whose game spawns nobody by itself is not waited for",
         long,
         conflicts_with_all = ["until", "stop", "kill_orphans"]
     )]
