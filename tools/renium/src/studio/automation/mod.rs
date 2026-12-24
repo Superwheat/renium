@@ -5835,8 +5835,8 @@ fn fixed_wait_result(seconds: f64) -> Value {
     })
 }
 
-/// A player's death that is just over when a wait for it begins: they have
-/// respawned, so the condition would wait for the next one.
+/// A player's death before the wait for it begins: a chunk is handed a living
+/// character, so the condition would wait for the next one.
 fn past_death(args: &WaitUntilArgs, bridge: &BridgeServer) -> Option<LuauTaskOutcome> {
     static DEATH: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
@@ -5857,15 +5857,16 @@ fn past_death(args: &WaitUntilArgs, bridge: &BridgeServer) -> Option<LuauTaskOut
         player,
         Some(Duration::from_secs(2)),
     );
-    let mut died = state.ok()?["respawned"].take();
-    let after = died["after"].as_f64().filter(|after| *after < 15.)?;
-    let name = died["name"].take();
-    let ago = after.round();
+    let died = state.ok()?["died"].take();
+    let respawned = died["respawned"] == true;
+    let after = died["after"].as_f64();
+    let ago = after.filter(|after| !respawned || *after < 15.)?.round();
     Some(LuauTaskOutcome {
         success: true,
         detail: json!(format!(
-            "{} died {ago} s ago and has respawned",
-            name.as_str()?
+            "{} died {ago} s ago and has {}respawned",
+            died["name"].as_str()?,
+            if respawned { "" } else { "not " }
         )),
         ..Default::default()
     })
@@ -7770,6 +7771,7 @@ pub(crate) fn stop_play_session(
         !ask_runtimes || owned.is_none() || owned == launch_nonce.as_deref(),
         "A different Play session is active. Check `rbx cs` before stopping it"
     );
+    recording::judge_ending(bridge, &state.running);
     let mut connected = HashSet::new();
     let mut result = if !ask_edit && state.closing.is_empty() {
         state.status
@@ -9272,18 +9274,24 @@ mod wait_condition_tests {
 
     #[test]
     fn a_wait_for_a_death_that_is_over_ends_at_once() {
-        let bridge = play_session(|_, request| match request["code"].as_str() {
-            Some(_) => json!({ "ok": true, "results": [true, "later"] }),
-            None => json!({ "ok": true, "respawned": { "name": "Ann", "after": 6.2 } }),
-        });
         let past = "Ann died 6 s ago and has respawned";
-        for (condition, told) in [
-            ("hum(me).Health <= 0", past),
-            ("LocalPlayer.Character.Humanoid.Health == 0", past),
-            ("p2.Character.Humanoid.Health <= 0", "later"),
-            ("workspace.Boss.Humanoid.Health <= 0", "later"),
-            ("hum(me).Health > 0", "later"),
+        let dead = "Ann died 40 s ago and has not respawned";
+        for (after, respawned, condition, told) in [
+            (6.2, true, "hum(me).Health <= 0", past),
+            (6.2, true, "LocalPlayer.Character.Humanoid.Health == 0", past),
+            (6.2, true, "p2.Character.Humanoid.Health <= 0", "later"),
+            (6.2, true, "workspace.Boss.Humanoid.Health <= 0", "later"),
+            (6.2, true, "hum(me).Health > 0", "later"),
+            (40., true, "hum(me).Health <= 0", "later"),
+            (40., false, "hum(me).Health <= 0", dead),
         ] {
+            let bridge = play_session(move |_, request| match request["code"].as_str() {
+                Some(_) => json!({ "ok": true, "results": [true, "later"] }),
+                None => json!({
+                    "ok": true,
+                    "died": { "name": "Ann", "after": after, "respawned": respawned },
+                }),
+            });
             let met = client_wait(&bridge, condition, "-t 1 --no-settle");
             assert_eq!(met["value"], told, "{condition}: {met}");
         }

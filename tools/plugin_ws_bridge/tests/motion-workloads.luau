@@ -182,6 +182,13 @@ do
 			local by = math.max(0, 0.4 - math.abs(t - 1))
 			return CFrame.new(by * math.sin(40 * t), by * math.cos(47 * t), 0)
 		end, "0.6%d to 1.%d+ s, by up to 0.%d studs" },
+		["two cuts of a camera that drives on"] = { function(t)
+			local drive = CFrame.new(4 * t, 0.5 * t, 6 * t) * CFrame.Angles(0.1 * t, 0.2 * t, 0)
+			return if t > 0.5 and t < 1.2 then CFrame.new(-600, -40, -300) * CFrame.Angles(-1, -2, 0) * drive else drive
+		end },
+		["a camera thrown between two places"] = { function(t, number)
+			return CFrame.new(if t > 1 and number % 2 == 0 then 40 else 0, 5, 0)
+		end, "1.0%d to 2.00 s, by up to %d+.%d studs" },
 		["a look around and back"] = { function(t)
 			return CFrame.Angles(0, 0.5 * math.sin(4 * t), 0) + Vector3.new(0, 0.1 * math.sin(12 * t), 0)
 		end },

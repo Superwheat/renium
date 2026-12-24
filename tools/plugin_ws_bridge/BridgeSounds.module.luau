@@ -18,6 +18,10 @@ local FAULTS_TOLD = 8
 local TIMES_TOLD = 12
 local VOLUMES_TOLD = 16
 
+local function ofRoblox(id: string): boolean
+	return string.find(id, "^rbxasset:") ~= nil
+end
+
 local function short(value: number): string
 	return tostring(math.round(value * 100) / 100)
 end
@@ -142,16 +146,13 @@ function BridgeSounds.follow(pathOf)
 		if play then
 			playing[sound] = nil
 			play.till = os.clock()
-			play.cut = play.ready and play.volume > AUDIBLE and not string.find(play.id, "^rbxasset://")
-				and (play.looped or play.length - play.position - (play.till - play.sampled) > CUT)
+			play.cut = play.ready and play.volume > AUDIBLE and not ofRoblox(play.id)
+				and (play.looped or play.length - play.position > CUT)
 		end
 	end
 
-	local function started(sound, loaded: string, before: boolean?)
+	local function started(sound, runs: string, loaded: string, before: boolean?)
 		local now, last = os.clock(), playing[sound]
-		if last and now - last.at < AT_ONCE then
-			return
-		end
 		ended(sound)
 		if last then
 			last.cut = false
@@ -163,6 +164,7 @@ function BridgeSounds.follow(pathOf)
 			at = now,
 			sampled = now,
 			before = before,
+			runs = runs,
 			loaded = loaded,
 			loudest = 0,
 			near = math.huge,
@@ -184,15 +186,10 @@ function BridgeSounds.follow(pathOf)
 			if not sound[runs] then
 				ended(sound)
 			elseif playing[sound] == nil then
-				started(sound, loaded, before)
+				started(sound, runs, loaded, before)
 			end
 		end
 		on(sound:GetPropertyChangedSignal(runs), look)
-		if plain then
-			on(sound.Played, function()
-				started(sound, loaded)
-			end)
-		end
 		look()
 		before = nil
 	end
@@ -202,15 +199,20 @@ function BridgeSounds.follow(pathOf)
 		end
 	end
 	on(game.DescendantAdded, add)
+	-- Roblox tells neither that a sound came to its end nor that one was played
+	-- again before that.
 	on(RunService.Heartbeat, function()
 		for sound, play in playing do
-			if sound.Parent == nil then
+			local position = sound.TimePosition
+			if sound.Parent == nil or not sound[play.runs] then
 				ended(sound)
-			elseif not play.looped and sound.TimePosition < play.position then
-				started(sound, play.loaded)
+			elseif not play.looped and position < play.position then
+				started(sound, play.runs, play.loaded)
 			elseif os.clock() - play.sampled >= EVERY then
 				play.sampled = os.clock()
 				sample(play)
+			else
+				play.position = position
 			end
 		end
 	end)
@@ -223,7 +225,7 @@ function BridgeSounds.follow(pathOf)
 			near, far, loudest = math.min(near, play.near), math.max(far, play.far), math.max(loudest, play.loudest)
 			paths[play.path] = true
 			if #times < TIMES_TOLD then
-				table.insert(times, if play.at < zero - 0.01 then "from before" else short(math.max(play.at - zero, 0)))
+				table.insert(times, if play.before or play.at < zero - 0.01 then "from before" else short(math.max(play.at - zero, 0)))
 			end
 		end
 		local others = -1
@@ -247,7 +249,7 @@ function BridgeSounds.follow(pathOf)
 			least = math.min(least, first.volumes[index])
 			table.insert(volumes, short(first.volumes[index]))
 		end
-		table.insert(parts, if #group == 1 and #volumes > 1 and loudest - least > 0.1 * loudest
+		table.insert(parts, if #group == 1 and #volumes > 1 and short(least) ~= short(loudest) and loudest - least > 0.1 * loudest
 			then `volume every {short(every * EVERY)} s: {table.concat(volumes, " ")}`
 			else `volume {short(loudest)}`)
 		if far > 0 then
@@ -259,7 +261,7 @@ function BridgeSounds.follow(pathOf)
 	end
 
 	local function isFresh(play, start: number): boolean
-		return not play.before and play.at >= from + start and not string.find(play.id, "^rbxasset:")
+		return not play.before and play.at >= from + start and not ofRoblox(play.id)
 	end
 
 	return function(start: number, seconds: number, fresh: boolean?)
@@ -275,11 +277,11 @@ function BridgeSounds.follow(pathOf)
 			local whole = `{play.path}: {text}`
 			local fault = byText[whole]
 			if fault == nil then
-				fault = { rank = rank + #faults / 1000, text = whole, at = clock and short(math.max(clock - zero, 0)), more = -1 }
+				fault = { rank = rank + #faults / 1000, text = whole, at = clock and `at {short(math.max(clock - zero, 0))} s`, times = 0 }
 				byText[whole] = fault
 				table.insert(faults, fault)
 			end
-			fault.more += 1
+			fault.times += 1
 		end
 		local byAsset, groups, latest = {}, {}, {}
 		for _, play in plays do
@@ -296,7 +298,9 @@ function BridgeSounds.follow(pathOf)
 				wrong(1, play, "has no asset to play")
 			elseif not play.ready then
 				local refused = ContentProvider:GetAssetFetchStatus(play.id) == Enum.AssetFetchStatus.Failure
-				wrong(1, play, `never loaded {play.id}{if refused then ", Roblox refuses it to this game" else ""}`)
+				if refused or not ofRoblox(play.id) or (play.till or os.clock()) - play.at > LOADING then
+					wrong(1, play, `never loaded {play.id}{if refused then ", Roblox refuses it to this game" else ""}`)
+				end
 			elseif play.why then
 				wrong(2, play, play.why)
 			elseif play.ready > LATE and not play.before then
@@ -325,8 +329,12 @@ function BridgeSounds.follow(pathOf)
 			table.insert(lines, `and {#groups - SOUNDS_TOLD} more`)
 		end
 		for index = 1, math.min(#faults, FAULTS_TOLD) do
-			local fault = faults[index]
-			texts[index] = fault.text .. (if fault.at then ` (at {fault.at} s)` else "") .. if fault.more > 0 then ` and {fault.more} times more` else ""
+			local fault, when = faults[index], {}
+			table.insert(when, fault.at)
+			if fault.times > 1 then
+				table.insert(when, `{fault.times} times`)
+			end
+			texts[index] = fault.text .. if #when > 0 then ` ({table.concat(when, ", ")})` else ""
 		end
 		if #faults > FAULTS_TOLD then
 			table.insert(texts, `and {#faults - FAULTS_TOLD} more`)

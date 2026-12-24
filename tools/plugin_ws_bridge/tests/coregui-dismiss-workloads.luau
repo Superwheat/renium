@@ -885,7 +885,8 @@ do
 		local position, size = at(200 * i, 100, 150, 50)
 		local button = new("ImageButton", hud, { Name = "Action", Active = true, AbsolutePosition = position, AbsoluteSize = size })
 		if i == 1 then moving = button end
-		new("TextLabel", button, { Name = "Caption", Text = text, AbsolutePosition = position, AbsoluteSize = size })
+		local caption = new("TextLabel", button, { Name = "Caption", Text = `<b>{text}</b>`, AbsolutePosition = position, AbsoluteSize = size })
+		caption.ContentText = text
 	end
 	local heartbeat = services.RunService.Heartbeat
 	local ticks = 0
@@ -1173,6 +1174,13 @@ do
 	end)
 	result = input(click)
 	assert(result.changed == "nothing but the look of Main.HUD.Shop", lines(result))
+	stage()
+	buy.MouseButton1Click:Connect(function()
+		hud:FindFirstChild("Coins").AbsolutePosition += Vector2.new(0.3, 0)
+		hud:FindFirstChild("Coins").AbsoluteSize -= Vector2.new(0.4, 0)
+	end)
+	result = input(click)
+	assert(result.changed == NOTHING, `a place that reads the same: {lines(result)}`)
 	assert(lines(input({ type = "move", path = "Main.HUD.Timer" })) == NOTHING)
 
 	idle(70)

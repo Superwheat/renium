@@ -81,6 +81,29 @@ struct ActiveRecording {
     /// is watched.
     worker: Option<JoinHandle<Result<FinishedRecording>>>,
     view: Option<View>,
+    /// What its view told when Play ended before the recording did.
+    said: Option<Result<Value>>,
+}
+
+impl ActiveRecording {
+    /// Ends the watching and tells what was seen since `action_ms`.
+    fn judge(&mut self, bridge: &BridgeServer, action_ms: u64) -> Option<Result<Value>> {
+        let view = self.view.take()?;
+        if !bridge.is_connected(&view.runtime) {
+            return Some(Err(anyhow!("the window it watched has closed")));
+        }
+        Some(view.give_back(bridge, Some((self.started_unix_ms + action_ms, self.max_seconds))))
+    }
+}
+
+/// Ends the watching in the runtimes that are about to go with their Play.
+pub(super) fn judge_ending(bridge: &BridgeServer, ending: &[Value]) {
+    for active in ACTIVE.lock_recover().iter_mut() {
+        let ends = |view: &View| ending.iter().any(|client| client["runtimeId"] == view.runtime);
+        if active.view.as_ref().is_some_and(ends) {
+            active.said = active.judge(bridge, 0);
+        }
+    }
 }
 
 /// Frames per second the file actually holds, and whether the recording fell
@@ -1441,6 +1464,7 @@ pub(crate) fn start(
             stop: Arc::default(),
             worker: None,
             view: View::take(bridge, view_target, player, &request.view, watched)?,
+            said: None,
         });
         return Ok(json!({
             "recordingId": id,
@@ -1570,6 +1594,7 @@ pub(crate) fn start(
         stop,
         worker: Some(worker),
         view,
+        said: None,
     });
     let mut result = json!({
         "recordingId": id,
@@ -1634,11 +1659,8 @@ pub(crate) fn end(parameters: &Value, bridge: &BridgeServer) -> Result<Value> {
         slot.remove(index)
     };
     active.stop.store(true, Ordering::Relaxed);
-    // Gone with its Play when that has stopped.
-    let action = active.started_unix_ms + request.action_ms.unwrap_or_default();
-    let video_of = Some((action, active.max_seconds));
-    let said = active.view.take();
-    let said = said.map(|view| view.give_back(bridge, video_of));
+    let said = (active.said.take())
+        .or_else(|| active.judge(bridge, request.action_ms.unwrap_or_default()));
     let mut result = match active.worker.take() {
         Some(worker) => {
             let finished = worker
@@ -1906,6 +1928,7 @@ mod tests {
                 stop,
                 worker: Some(worker),
                 view: None,
+                said: None,
             });
             assert!(end(&json!({"recordingId":"wrong"}), &bridge).is_err());
             done_rx.recv().unwrap();

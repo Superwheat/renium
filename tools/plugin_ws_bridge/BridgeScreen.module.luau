@@ -417,6 +417,11 @@ function BridgeScreen.create(gui, followSounds)
 		return scope ~= nil and (object == scope or object:IsDescendantOf(scope))
 	end
 
+	local function placeText(entry, inset): string
+		local center = entry.place + inset + entry.size / 2
+		return `{math.round(entry.size.X)}x{math.round(entry.size.Y)}@{math.round(center.X)},{math.round(center.Y)}`
+	end
+
 	-- What an input did since `watch`: the lines that say it, and the element
 	-- that was pressed when only its look changed.
 	local function effects(after, held)
@@ -433,7 +438,10 @@ function BridgeScreen.create(gui, followSounds)
 				table.insert(texts, change)
 			elseif within(entry.object, gui.lastPress.object) then
 				ownLook = gui.lastPress.object
-			elseif not within(entry.object, watched.pressed) then
+			elseif
+				not within(entry.object, watched.pressed)
+				and (change.kind ~= "place" or placeText(change.old, after.inset) ~= placeText(entry, after.inset))
+			then
 				table.insert(weak, change)
 			end
 		end
@@ -577,11 +585,6 @@ function BridgeScreen.create(gui, followSounds)
 			end
 		end
 		return state, held, if #names > 0 then listed(names, 4) else nil
-	end
-
-	local function placeText(entry, inset): string
-		local center = entry.place + inset + entry.size / 2
-		return `{math.round(entry.size.X)}x{math.round(entry.size.Y)}@{math.round(center.X)},{math.round(center.Y)}`
 	end
 
 	local function describe(found, after): any

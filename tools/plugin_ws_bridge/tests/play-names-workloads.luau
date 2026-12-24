@@ -10,6 +10,7 @@ local FRAME = 1 / 60
 local SUPER = {
 	Part = "BasePart",
 	SpawnLocation = "BasePart",
+	HingeConstraint = "Constraint",
 	BasePart = "PVInstance",
 	Model = "PVInstance",
 	Workspace = "Model",
@@ -716,6 +717,12 @@ during(function()
 	rec(player, dummy, box, buy)
 	rec(data, "Add", "Never")
 	rec(new("Model", world.Workspace, { Name = "Car" }))
+	local lift = new("Folder", world.Workspace, { Name = "Lift" })
+	new("Part", lift, { Name = "Platform" })
+	local gates = new("Folder", world.Workspace, { Name = "Gates" })
+	new("HingeConstraint", new("Model", gates, { Name = "North" }))
+	new("Part", gates, { Name = "Sign" })
+	rec(lift, gates)
 	dummyHumanoid.PlatformStand = true
 	dummyHumanoid.Health = 75
 	dummyHumanoid.Health = 50
@@ -741,6 +748,8 @@ local lines = rec()
 local log = table.concat(lines, "\n")
 for _, line in {
 	"Car: moved Car",
+	"Lift: moved Lift",
+	"Gates.North: moved North",
 	"Dummy: moved Dummy",
 	"0 s Dummy health 100 -> 75",
 	"0 s Dummy health 75 -> 50",
