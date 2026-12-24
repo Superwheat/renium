@@ -25,7 +25,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "perf",
-        "Examples:\n  rbx perf --player 1 --seconds 5    what limits the frame, slowest frames, scopes and scripts, memory\n  rbx perf --server --seconds 5\n  rbx perf scene --player 1          what of the view costs drawing, and what physics moves\n  rbx perf assets --player 1         textures, meshes, sounds and animations in memory, by asset\n  rbx perf network --player 1        remotes and replicated changes by name, KB each way, pings\n  rbx perf heap --server --top 10    what stays in memory, and which script holds it\n\nTo act meanwhile:\n  rbx perf start --player 1 --seconds 60\n  rbx perf stop --player 1           the same answer\n\nIs it faster:\n  rbx perf --player 1 --seconds 20 --a 'game.Lighting.GlobalShadows = true' --b 'game.Lighting.GlobalShadows = false'\n  rbx perf compare a1.gprx b1.gprx a2.gprx b2.gprx\n\nMore of a recording, by the capture path it answered:\n  rbx perf analyze FILE.gprx --scope ShopGlow\n  rbx perf analyze FILE.gprx --frame 84",
+        "Examples:\n  rbx perf --player 1 --seconds 5    what limits the frame, slowest frames, scopes and scripts, memory\n  rbx perf --server --seconds 5\n  rbx perf scene --player 1          what of the view costs drawing, and what physics moves\n  rbx perf assets --player 1         textures, meshes, sounds and animations in memory, by asset\n  rbx perf network --player 1        remotes and replicated changes by name, KB each way, pings\n  rbx perf heap --server --top 10    what stays in memory, and which script holds it\n  rbx perf --player 1 --repeat 300 'require(Shop).open()'   what every run leaves behind\n\nTo act meanwhile:\n  rbx perf start --player 1 --seconds 60\n  rbx perf stop --player 1           the same answer\n\nIs it faster:\n  rbx perf --player 1 --seconds 20 --a 'game.Lighting.GlobalShadows = true' --b 'game.Lighting.GlobalShadows = false'\n  rbx perf compare a1.gprx b1.gprx a2.gprx b2.gprx\n\nMore of a recording, by the capture path it answered:\n  rbx perf analyze FILE.gprx --scope ShopGlow\n  rbx perf analyze FILE.gprx --frame 84",
     ),
     (
         "gfx",
@@ -33,7 +33,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "net",
-        "Examples:\n  rbx net presets\n  rbx net set --player 1 --preset mid\n  rbx net set --player 1 --in-delay 50 --out-jitter 10\n  rbx net show --player 2\n  rbx net restore --player 1",
+        "Examples:\n  rbx net presets\n  rbx net set --player 1 --preset mid\n  rbx net set --player 1 --in-delay 50 --out-jitter 10\n  rbx net show --player 2\n  rbx net restore --player 1\n  rbx play -s --net high              every client, from its first frame on",
     ),
     (
         "plugin",
@@ -164,7 +164,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ),
     (
         "lc",
-        "Examples:\n  rbx lc \"return hum(me).Health\" 1\n  rbx lc -f probe.luau 1\n  rbx lc -t 30 --detach probe \"state.n = 0 while true do state.n += 1 task.wait(1) end\" 1\n  rbx lc --collect probe 1 --stop",
+        "Examples:\n  rbx lc \"return hum(me).Health\" 1\n  rbx lc -f probe.luau 1\n  rbx lc --times 3 --server \"me.leaderstats.Coins.Value\" \"return game.ReplicatedStorage.Buy:InvokeServer('Dog')\"\n  rbx lc -t 30 --detach probe \"state.n = 0 while true do state.n += 1 task.wait(1) end\" 1\n  rbx lc --collect probe 1 --stop",
     ),
     (
         "dev",
@@ -199,7 +199,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ),
     (
         "play",
-        "Examples:\n  rbx play\n  rbx play -x\n  rbx play -r\n  rbx play -s -w 300\n  rbx play -s --until \"shared.Ready\" --remember\n  rbx play -s --until \"shared.RoundHandler ~= nil\" --result \"shared.RoundHandler:Snapshot()\"",
+        "Examples:\n  rbx play\n  rbx play -x\n  rbx play -r\n  rbx play -s -w 300\n  rbx play -s --net high\n  rbx play -s --until \"shared.Ready\" --remember\n  rbx play -s --until \"shared.RoundHandler ~= nil\" --result \"shared.RoundHandler:Snapshot()\"",
     ),
     (
         "test",

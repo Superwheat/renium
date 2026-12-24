@@ -274,8 +274,8 @@ impl Memory {
     }
 }
 
-/// A restart goes on with the saves, players and device of the start before
-/// it: what the session of a start has and its line does not say.
+/// A restart goes on with the saves, players, device and network of the start
+/// before it: what the session of a start has and its line does not say.
 fn note_session(open: &mut Open, args: &[String], text: &str) -> Started {
     let mut started = Started::default();
     if is_play_stop_step(args) {
@@ -293,6 +293,7 @@ fn note_session(open: &mut Open, args: &[String], text: &str) -> Started {
         take(&PLAYERS, players.map(|players| players.to_string()));
         let device = answer["device"]["device"]["name"].as_str();
         take(&["--device"], device.map(str::to_owned));
+        take(&["--net"], answer["net"].as_str().map(str::to_owned));
         let running = answer["alreadyRunning"] == true;
         started.joined = running || separate && option_value(args, &["--saves"]) != "fresh";
         let session = || Session {
@@ -419,7 +420,7 @@ fn renew(args: &mut Vec<String>, running: bool) {
 /// Whether a session that is already open can stand in for the one the check
 /// starts.
 fn joinable(steps: &[Line], place: &str) -> bool {
-    const OWN_SESSION: [&str; 10] = [
+    const OWN_SESSION: [&str; 11] = [
         "--fixture",
         "--setup",
         "--teardown",
@@ -429,6 +430,7 @@ fn joinable(steps: &[Line], place: &str) -> bool {
         "--mode",
         "--saves",
         "--device",
+        "--net",
         "--at",
     ];
     let mut starts = steps
@@ -1399,14 +1401,12 @@ mod tests {
         );
         assert_eq!(starts(&["l return(1)"], &open), "play -r -p 2");
         let again = line("play -r", None).args;
-        let answer = r#"{"launchNonce":"b","players":2,"saves":{"separate":true},"device":{"device":{"name":"iPad"}}}"#;
+        let answer = r#"{"launchNonce":"b","players":2,"saves":{"separate":true},"net":"high","device":{"device":{"name":"iPad"}}}"#;
         let started = note_session(&mut open, &again, answer);
-        assert_eq!(started.taken.join(" "), "--saves copy -p 2 --device iPad");
+        let taken = "--saves copy -p 2 --device iPad --net high";
+        assert_eq!(started.taken.join(" "), taken);
         assert!(started.joined);
-        assert_eq!(
-            starts(&["l return(1)"], &open),
-            "play -r --saves copy -p 2 --device iPad"
-        );
+        assert_eq!(starts(&["l return(1)"], &open), format!("play -r {taken}"));
         note_session(&mut open, &line("play -x", None).args, "");
         assert_eq!(starts(&["l return(1)"], &open), "l return(1)");
     }
