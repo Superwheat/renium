@@ -436,6 +436,7 @@ fn assert_place_query_text(fx: &Fixture, file: &str) {
         (&["workspace.café ☕"], "Workspace.Café ☕ Folder"),
         (&["lobby/door"], door),
         (&["is:Part Size.Y>5"], door),
+        (&["is:deprecated"], "no matches"),
         (&["Color=#ff8000 Material=Wood"], door),
         (&["-c", "BasePart", "@Owner"], door),
         (&["@Owner=Ada"], door),

@@ -632,6 +632,26 @@ Workspace.Shop (Model): PrimaryPart none -> Workspace.Shop.Counter
         words(place(true), place(true), None),
         "Live.rbxl and Mine.rbxl hold the same"
     );
+    let swept = |source: fn(usize) -> String| {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let scripts = (1..=7).map(|number| {
+            let script = InstanceBuilder::new("Script").with_name(format!("Old{number}"));
+            script.with_property("Source", Variant::String(source(number)))
+        });
+        let service = InstanceBuilder::new("ServerScriptService").with_children(scripts);
+        dom.insert(dom.root_ref(), service);
+        dom
+    };
+    let before = swept(|number| format!("local n = {number}\nwhile wait() do\n\tspawn(n)\nend"));
+    let after = swept(|number| {
+        let own = if number == 7 { "own" } else { "n" };
+        format!("--!strict\nlocal n = {number}\nwhile task.wait(1/30) do\n\ttask.defer({own})\nend")
+    });
+    assert_eq!(
+        words(before, after, Some(50)),
+        "- Live.rbxl  + Mine.rbxl
+"
+    );
     let asked = |extra: &[&str]| {
         let mut args = self::args(extra);
         args.words = true;

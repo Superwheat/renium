@@ -54,7 +54,7 @@ const WHOLE_ROWS_AT_ONCE: usize = if cfg!(test) {
 
 /// Studio session state saved with a place; two saves of unchanged content
 /// disagree on it.
-pub(super) fn is_engine_internal_service(name: &str) -> bool {
+pub(crate) fn is_engine_internal_service(name: &str) -> bool {
     ENGINE_INTERNAL_SERVICES.contains(&name)
 }
 

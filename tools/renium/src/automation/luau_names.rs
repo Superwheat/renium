@@ -34,7 +34,8 @@ pub(super) struct Definition {
     pub(super) top: bool,
 }
 
-/// A name where a value is read or given; what a type names is none.
+/// A name where a value is read or given, or with neither the module a type is
+/// from; what else a type names is none.
 pub(super) struct Use {
     pub(super) name: String,
     pub(super) start: usize,
@@ -83,6 +84,8 @@ pub(super) struct Names {
     pub(super) given: Vec<Given>,
     /// The `while` and `repeat` loops.
     pub(super) loops: Vec<Range<usize>>,
+    /// The `while` and `for` loops.
+    pub(super) steps: Vec<Range<usize>>,
     /// The statements outside every function and block.
     pub(super) statements: Vec<Range<usize>>,
     scopes: Vec<HashMap<String, usize>>,
@@ -228,6 +231,48 @@ impl Names {
     }
 }
 
+impl Names {
+    /// Notes the calls of `whole`, a call or something read of what one
+    /// returns: `game:GetService("Players").LocalPlayer`.
+    fn note_calls<'a>(
+        &mut self,
+        whole: &impl Node,
+        prefix: &ast::Prefix,
+        suffixes: impl Iterator<Item = &'a ast::Suffix>,
+    ) {
+        let (from, line) = (bytes(whole).start, lines(whole).0);
+        let is_statement = self.dropped.take_if(|at| *at == from).is_some();
+        let named = matches!(prefix, ast::Prefix::Name(_));
+        let mut suffixes = suffixes.peekable();
+        while let Some(suffix) = suffixes.next() {
+            let ast::Suffix::Call(call) = suffix else {
+                continue;
+            };
+            let arguments = match call {
+                ast::Call::AnonymousCall(arguments) => arguments,
+                ast::Call::MethodCall(method) => method.args(),
+                _ => continue,
+            };
+            let taken = match arguments {
+                ast::FunctionArgs::Parentheses { arguments, .. } => {
+                    arguments.iter().map(bytes).collect()
+                }
+                arguments => vec![bytes(arguments)],
+            };
+            self.calls.push(Call {
+                bytes: from..bytes(suffix).end,
+                callee: from..bytes(arguments).start,
+                lines: (line, lines(suffix).1),
+                // The prefix is visited after this and is the next use.
+                root: named.then_some(self.uses.len()),
+                arguments: taken,
+                dropped: is_statement && suffixes.peek().is_none(),
+                function: self.around.last().copied(),
+            });
+        }
+    }
+}
+
 impl Visitor for Names {
     fn visit_block(&mut self, block: &ast::Block) {
         self.scopes.push(HashMap::new());
@@ -267,9 +312,11 @@ impl Visitor for Names {
 
     fn visit_while(&mut self, node: &ast::While) {
         self.loops.push(bytes(node));
+        self.steps.push(bytes(node));
     }
 
     fn visit_generic_for(&mut self, node: &ast::GenericFor) {
+        self.steps.push(bytes(node));
         if let Some(block) = node.block().start_position() {
             let names = node.names().iter().cloned();
             self.of_loops.insert(block.bytes(), names.collect());
@@ -277,6 +324,7 @@ impl Visitor for Names {
     }
 
     fn visit_numeric_for(&mut self, node: &ast::NumericFor) {
+        self.steps.push(bytes(node));
         if let Some(block) = node.block().start_position() {
             let name = node.index_variable().clone();
             self.of_loops.insert(block.bytes(), vec![name]);
@@ -385,6 +433,12 @@ impl Visitor for Names {
         }
     }
 
+    fn visit_type_info(&mut self, node: &ast::luau::TypeInfo) {
+        if let ast::luau::TypeInfo::Module { module, .. } = node {
+            self.note(module, false, false);
+        }
+    }
+
     fn visit_stmt(&mut self, node: &ast::Stmt) {
         if let ast::Stmt::FunctionCall(call) = node {
             self.dropped = Some(bytes(call).start);
@@ -392,37 +446,11 @@ impl Visitor for Names {
     }
 
     fn visit_function_call(&mut self, node: &ast::FunctionCall) {
-        let whole = bytes(node);
-        let is_statement = self.dropped.take_if(|at| *at == whole.start).is_some();
-        let named = matches!(node.prefix(), ast::Prefix::Name(_));
-        let suffixes = node.suffixes().collect::<Vec<_>>();
-        for (index, suffix) in suffixes.iter().enumerate() {
-            let ast::Suffix::Call(call) = suffix else {
-                continue;
-            };
-            let arguments = match call {
-                ast::Call::AnonymousCall(arguments) => arguments,
-                ast::Call::MethodCall(method) => method.args(),
-                _ => continue,
-            };
-            let taken = match arguments {
-                ast::FunctionArgs::Parentheses { arguments, .. } => {
-                    arguments.iter().map(bytes).collect()
-                }
-                arguments => vec![bytes(arguments)],
-            };
-            let ends = bytes(*suffix).end;
-            self.calls.push(Call {
-                bytes: whole.start..ends,
-                callee: whole.start..bytes(arguments).start,
-                lines: (lines(node).0, lines(*suffix).1),
-                // The prefix is visited after this and is the next use.
-                root: named.then_some(self.uses.len()),
-                arguments: taken,
-                dropped: is_statement && index + 1 == suffixes.len(),
-                function: self.around.last().copied(),
-            });
-        }
+        self.note_calls(node, node.prefix(), node.suffixes());
+    }
+
+    fn visit_var_expression(&mut self, node: &ast::VarExpression) {
+        self.note_calls(node, node.prefix(), node.suffixes());
     }
 }
 
@@ -450,7 +478,10 @@ pub(super) fn undefined(path: &str, source: &str) -> Vec<(String, Vec<usize>)> {
     let Some(names) = names(source) else {
         return Vec::new();
     };
-    let open = names.uses.iter().filter(|name| name.definition.is_none());
+    let open = names.uses.iter().filter(|name| {
+        let is_value = name.reads || name.writes;
+        is_value && name.definition.is_none()
+    });
     let open = open.collect::<Vec<_>>();
     let mut known = GIVEN.split_whitespace().collect::<HashSet<_>>();
     let set = open.iter().filter(|name| name.writes && !name.reads);
