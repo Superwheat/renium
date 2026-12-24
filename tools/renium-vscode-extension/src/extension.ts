@@ -2272,31 +2272,24 @@ class RobloxSyncController {
   }
 
   private currentEditorCli(): string {
-    const extensionRoot = path.dirname(this.context.extensionPath);
-    const owner = path.basename(path.dirname(extensionRoot)).toLowerCase();
-    const name = owner === ".cursor"
-      ? "cursor"
-      : owner === ".vscode"
-        ? "code"
-        : owner === ".vscode-insiders"
-          ? "code-insiders"
-          : owner === ".windsurf"
-            ? "windsurf"
-            : "";
-    if (!name) {
-      throw new Error(`Renium cannot identify the editor that owns ${extensionRoot}.`);
-    }
+    const appRoot = vscode.env.appRoot;
+    const product = JSON.parse(fs.readFileSync(path.join(appRoot, "product.json"), "utf8")) as {
+      applicationName: string;
+      serverApplicationName?: string;
+    };
+    const name = vscode.env.remoteName ? product.serverApplicationName ?? product.applicationName : product.applicationName;
     const fileNames = process.platform === "win32" ? [`${name}.cmd`, `${name}.exe`] : [name];
-    const candidates = [
-      ...fileNames.map((fileName) => path.join(vscode.env.appRoot, "bin", fileName)),
-      ...(process.env.PATH ?? "")
-        .split(path.delimiter)
-        .filter(Boolean)
-        .flatMap((directory) => fileNames.map((fileName) => path.join(directory, fileName))),
+    // A Linux package keeps the command two folders above the program's files.
+    const directories = [
+      path.join(appRoot, "bin"),
+      path.join(appRoot, "..", "..", "bin"),
+      ...(process.env.PATH ?? "").split(path.delimiter).filter(Boolean),
     ];
-    const found = candidates.find((candidate) => fs.existsSync(candidate));
+    const found = directories
+      .flatMap((directory) => fileNames.map((fileName) => path.join(directory, fileName)))
+      .find((candidate) => fs.existsSync(candidate));
     if (!found) {
-      throw new Error(`Renium cannot locate the ${name} command needed to update this extension.`);
+      throw new Error(`Renium cannot find the ${name} command that updates this extension.`);
     }
     return found;
   }
