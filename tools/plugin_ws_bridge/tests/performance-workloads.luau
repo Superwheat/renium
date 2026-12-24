@@ -75,7 +75,18 @@ end
 local REPORTS = { profile(0, 10000, 0, 0), profile(3100, 100000, 60000, 50000) }
 
 for side, answers in { server = true, client = false } do
-	local now, beat, deliver, calls, sent = 0, nil, nil, {}, {}
+	local now, deliver, calls, sent = 0, nil, {}, {}
+	local handlers = { Heartbeat = {}, RenderStepped = {} }
+	local function signal(name)
+		return { Connect = function(_, handler)
+			handlers[name][handler] = true
+			return { Disconnect = function() handlers[name][handler] = nil end }
+		end }
+	end
+	local function fire(name, delta)
+		for handler in table.clone(handlers[name]) do handler(delta) end
+	end
+	local function listening() return next(handlers.Heartbeat) ~= nil or next(handlers.RenderStepped) ~= nil end
 	local reports = table.clone(REPORTS)
 	local later = {}
 	local profiler = setmetatable({
@@ -91,7 +102,7 @@ for side, answers in { server = true, client = false } do
 		end
 	end })
 	local stats = {
-		HeartbeatTime = 0.004, PhysicsStepTime = 0.001, DataReceiveKbps = 0, PhysicsReceiveKbps = 0, DataSendKbps = 2, MemoryTrackingEnabled = true,
+		HeartbeatTime = 0.004, PhysicsStepTime = 0.001, DataReceiveKbps = 0, PhysicsReceiveKbps = 0, DataSendKbps = 2, FrameTime = 0.01, MemoryTrackingEnabled = true,
 		GetTotalMemoryUsageMb = function() return 3000 end,
 		GetMemoryUsageMbForTag = function(_, tag) return tag.mb end,
 	}
@@ -100,10 +111,11 @@ for side, answers in { server = true, client = false } do
 		client = side == "client", edit = false, runtimeId = side, clock = function() return now end,
 		stats = stats, memoryTags = { { Name = "Script", mb = 5 }, { Name = "LuaHeap", mb = 900 } },
 		scriptMemoryKb = function() return 17 * 1024 end,
-		runService = { Heartbeat = { Connect = function(_, handler)
-			beat = handler
-			return { Disconnect = function() beat = nil end }
-		end } },
+		runService = {
+			Heartbeat = signal("Heartbeat"), RenderStepped = signal("RenderStepped"),
+			IsRunning = function() return true end,
+		},
+		viewport = function() return "1153x520, quality 21" end,
 		scriptProfiler = function() return profiler end,
 		trace = MicroProfiler.create(function() return studio end, function() return now end, function() now += 0.01 end),
 		isGame = function(source) return string.find(source, "^ServerScriptService") ~= nil end,
@@ -122,12 +134,20 @@ for side, answers in { server = true, client = false } do
 	for frame = 1, 31 do
 		local delta = if frame == 20 then 0.2 else 0.01
 		now += delta
-		beat(delta)
+		-- Only the client has a window, and Studio holds this one back.
+		if frame % 4 == 0 then fire("RenderStepped", delta) end
+		fire("Heartbeat", delta)
 	end
 	local wrong, problem = pcall(api.stop, { captureId = "two" })
 	assert(not wrong and string.find(problem, "holds capture one, not two", 1, true), problem)
 	local result = api.stop({})
 	local measured = result.measured
+	if side == "client" then
+		assert(measured.held.drawn == 14 and measured.held.fps == 62 and measured.viewport == "1153x520, quality 21")
+	else
+		assert(measured.held == nil and measured.viewport == nil)
+	end
+	assert(not listening(), "the count ends with the capture")
 	assert(measured.heartbeat.fps == 62 and measured.heartbeat.p50Ms == 10 and measured.heartbeat.maxMs == 200)
 	assert(measured.luauMb == 17 and measured.traceMissing == nil and measured.earlierFrames == 20, measured.traceMissing)
 	assert(result.bytes == 4 * 1024 * 1024 and buffer.len(result.data) == 3 * 1024 * 1024 and result.nextPage == 2)
@@ -141,9 +161,12 @@ for side, answers in { server = true, client = false } do
 	else
 		assert(measured.scripts == nil and string.find(measured.scriptsMissing, "did not answer", 1, true))
 	end
+	api.start({ seconds = 5 })
 	api.cleanup()
+	assert(not listening(), "a capture that is dropped stops counting")
 	assert(sent[#sent] == 60 and table.find(sent, 20) and table.find(sent, 10), "the slot is free again")
 	local snapshot = api.snapshot()
+	assert(snapshot.timingsMs.HeartbeatTime == 4 and snapshot.timingsMs.FrameTime == nil)
 	local received = string.find(serde.encode("json", snapshot.unavailable), "does not measure here what this client receives", 1, true)
 	assert(snapshot.counters.DataSendKbps == 2 and (snapshot.counters.DataReceiveKbps == nil) == (side == "client"))
 	assert((received ~= nil) == (side == "client"), "render numbers a server lacks are named once")

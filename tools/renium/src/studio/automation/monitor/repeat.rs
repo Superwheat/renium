@@ -105,7 +105,7 @@ fn side(args: &MonitorArgs, server: bool, runs: u64) -> Result<Side> {
         },
     )?;
     let instances = format!("local LEAST = {} {INSTANCES}", runs / 10);
-    let instances = run(args, server, &instances, 30.0)?;
+    let instances = returned_value(&run(args, server, &instances, 30.0)?);
     Ok(Side {
         server,
         held: heap::holdings(&heap)?,

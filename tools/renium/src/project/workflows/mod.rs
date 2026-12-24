@@ -2828,14 +2828,19 @@ pub(crate) fn ensure_agent_instructions(root: &Path) -> Result<()> {
 
 /// Rewrites the project's guide copies when their text differs from this
 /// build's and says what it wrote; a copy that differs only in line endings
-/// (a CRLF checkout) counts as current.
+/// (a CRLF checkout) counts as current. A command that `only_reads` puts none
+/// into a project that has none yet.
 pub(crate) fn refresh_outdated_agent_instructions(
     project: Option<&Path>,
+    only_reads: bool,
 ) -> Result<Option<String>> {
     let Some(root) = agent_files_root(project)? else {
         return Ok(None);
     };
     let had_guides = root.join(PROJECT_INSTRUCTIONS_FILE).exists();
+    if only_reads && !had_guides {
+        return Ok(None);
+    }
     let same_text = |path: &Path, expected: &[u8]| {
         fs::read(path).is_ok_and(|contents| without_carriage_returns(&contents) == expected)
     };
@@ -3876,12 +3881,7 @@ pub(crate) fn resolve_studio_file(
 pub(crate) fn studio_executable() -> Result<PathBuf> {
     #[cfg(windows)]
     {
-        newest_studio_executable(
-            ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"]
-                .into_iter()
-                .filter_map(env::var_os)
-                .map(|root| PathBuf::from(root).join("Roblox/Versions")),
-        )
+        installed_studio()
     }
     #[cfg(target_os = "macos")]
     {
@@ -3892,7 +3892,20 @@ pub(crate) fn studio_executable() -> Result<PathBuf> {
     vinegar::launcher(&env::var_os("PATH").unwrap_or_default())
 }
 
-#[cfg(windows)]
+/// The Studio program itself, also where another one starts it.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn installed_studio() -> Result<PathBuf> {
+    #[cfg(windows)]
+    let folders = ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"]
+        .into_iter()
+        .filter_map(env::var_os)
+        .map(|root| PathBuf::from(root).join("Roblox/Versions"));
+    #[cfg(target_os = "linux")]
+    let folders = vinegar::folders().map(|vinegar| vinegar.join("versions"));
+    newest_studio_executable(folders)
+}
+
+#[cfg(not(target_os = "macos"))]
 fn newest_studio_executable(versions: impl IntoIterator<Item = PathBuf>) -> Result<PathBuf> {
     let mut newest = None;
     for root in versions {
@@ -4034,7 +4047,13 @@ mod tests {
                 "rbx sc --preview: ",
                 "## Capture",
             ),
-            ("import html as ui", "rbx ba --batch: ", "no HTML import"),
+            (
+                "make a walk animation",
+                "rbx sc --play: ",
+                "rbx ba --batch: ",
+            ),
+            ("import html as ui", "rbx mip: ", "## UI from HTML"),
+            ("compare with a design", "rbx sc --like: ", "rbx docs "),
             ("set property", "rbx bs: ", "rbx docs "),
             ("save the place", "rbx sx --save: ", "rbx bep: "),
             ("rbx inp", "rbx inp: ", "rbx docs "),
@@ -4069,6 +4088,16 @@ mod tests {
                 "Roblox: lag",
             ),
             ("test with two players", "rbx play -p 2: ", "Roblox: "),
+            (
+                "rejoin and read the save",
+                "rbx test --rejoin: ",
+                "rbx docs best-practices/saves: ",
+            ),
+            (
+                "seed an old save",
+                "rbx play --seed: ",
+                "rbx docs best-practices/saves: ",
+            ),
             (
                 "change many buttons at once",
                 "rbx bs --where: ",
@@ -4125,7 +4154,8 @@ mod tests {
         );
         assert_eq!(value["tree"]["ReplicatedStorage"]["$path"], "src/shared");
         assert!(root.join(PROJECT_INSTRUCTIONS_FILE).is_file());
-        let refreshed = || refresh_outdated_agent_instructions(Some(&root.join(PROJECT_FILE_NAME)));
+        let project = root.join(PROJECT_FILE_NAME);
+        let refreshed = || refresh_outdated_agent_instructions(Some(&project), false);
         assert_eq!(refreshed()?, None);
         fs::remove_dir_all(root.join(PROJECT_GUIDES_DIRECTORY))?;
         let every = format!(
@@ -4134,6 +4164,11 @@ mod tests {
         );
         assert_eq!(refreshed()?, Some(every));
         fs::remove_file(root.join(PROJECT_INSTRUCTIONS_FILE))?;
+        assert_eq!(
+            refresh_outdated_agent_instructions(Some(&project), true)?,
+            None
+        );
+        assert!(!root.join(PROJECT_INSTRUCTIONS_FILE).exists());
         let added = "added the agent guides RENIUM.md and RENIUM/".to_string();
         assert_eq!(refreshed()?, Some(added));
         fs::remove_file(root.join(PROJECT_FILE_NAME))?;
@@ -4245,8 +4280,9 @@ mod tests {
         for path in &removed {
             fs::write(path, "old guide").unwrap();
         }
-        let refreshed =
-            || refresh_outdated_agent_instructions(Some(&root.join(PROJECT_FILE_NAME))).unwrap();
+        let refreshed = || {
+            refresh_outdated_agent_instructions(Some(&root.join(PROJECT_FILE_NAME)), true).unwrap()
+        };
         assert_eq!(
             refreshed().unwrap(),
             format!(

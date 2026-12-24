@@ -2200,9 +2200,9 @@ mod platform {
             unsafe { CloseHandle(handle) };
             bail!("Could not terminate Studio process {pid}");
         }
-        if unsafe { WaitForSingleObject(handle, 5000) } != 0 {
+        if unsafe { WaitForSingleObject(handle, 30_000) } != 0 {
             unsafe { CloseHandle(handle) };
-            bail!("Studio process {pid} did not terminate");
+            bail!("Studio process {pid} is still ending after 30 seconds");
         }
         unsafe { CloseHandle(handle) };
         Ok(())

@@ -56,21 +56,21 @@ struct SyncHistoryRecord {
 }
 
 /// What a file held before and after.
-type Sides = [Option<Held>; 2];
+pub(super) type Sides = [Option<Held>; 2];
 
 /// The first half of the SHA-256 of a piece.
-type PieceId = [u8; 16];
+pub(super) type PieceId = [u8; 16];
 
 /// What a path held: a file of one piece, a store by the head that lists its
 /// frames, or a link.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-enum Held {
+pub(super) enum Held {
     File(PieceId),
     Store(PieceId),
     Link(PathBuf),
 }
 
-type Pieces<'a> = Vec<(PieceId, &'a [u8])>;
+pub(super) type Pieces<'a> = Vec<(PieceId, &'a [u8])>;
 
 /// A path with what it holds before and after, and the pieces of both.
 type Noted<'a> = (PathBuf, [Option<(Held, Pieces<'a>)>; 2]);
@@ -81,7 +81,7 @@ fn piece_id(piece: &[u8]) -> PieceId {
 }
 
 /// What a file holds, and its pieces: of a store its head and its frames.
-fn held(bytes: &[u8]) -> (Held, Pieces<'_>) {
+pub(super) fn held(bytes: &[u8]) -> (Held, Pieces<'_>) {
     let Ok(store) = BlockStore::open(bytes) else {
         let id = piece_id(bytes);
         return (Held::File(id), vec![(id, bytes)]);
@@ -326,6 +326,10 @@ impl SyncHistory {
         })
     }
 
+    pub(super) fn of_id(root: &Path, id: &str) -> Result<Self> {
+        Self::open(root.join(FOLDER).join(id))
+    }
+
     fn create(root: &Path, source: &Path) -> Result<Self> {
         let source = absolutize_under(root, source)
             .strip_prefix(root)?
@@ -475,14 +479,14 @@ impl SyncHistory {
     }
 
     /// The files the command left otherwise than it found them.
-    fn changed(&self) -> impl Iterator<Item = (&PathBuf, &Sides)> {
+    pub(super) fn changed(&self) -> impl Iterator<Item = (&PathBuf, &Sides)> {
         let files = self.record.files.iter();
         files.filter(|(_, [before, after])| before != after)
     }
 
     /// The other name of a script the command moved: `path` is where it was,
     /// or with `side` 1 where it came to.
-    fn moved(&self, path: &Path, side: usize) -> Option<&PathBuf> {
+    pub(super) fn moved(&self, path: &Path, side: usize) -> Option<&PathBuf> {
         let sides = self.record.files.get(path)?;
         let text = sides[side]
             .as_ref()
@@ -633,7 +637,7 @@ pub(crate) struct RevertedSync {
     pub(crate) replaced: Option<String>,
 }
 
-fn entry_id(directory: &Path) -> String {
+pub(super) fn entry_id(directory: &Path) -> String {
     directory
         .file_name()
         .unwrap_or_default()
@@ -642,7 +646,7 @@ fn entry_id(directory: &Path) -> String {
 }
 
 /// Every confirmed entry under the project, newest first.
-fn committed_entries(root: &Path) -> Result<Vec<SyncHistory>> {
+pub(super) fn committed_entries(root: &Path) -> Result<Vec<SyncHistory>> {
     let folder = root.join(FOLDER);
     let entries = match fs::read_dir(&folder) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -706,13 +710,13 @@ pub(crate) fn removed_scripts(root: &Path) -> Result<BTreeSet<PathBuf>> {
 }
 
 /// What the entries keep, taken together to whole files.
-struct KeptPieces<'a> {
+pub(super) struct KeptPieces<'a> {
     entries: &'a [SyncHistory],
     packs: RefCell<HashMap<&'a Path, File>>,
 }
 
 impl<'a> KeptPieces<'a> {
-    fn of(entries: &'a [SyncHistory]) -> Self {
+    pub(super) fn of(entries: &'a [SyncHistory]) -> Self {
         Self {
             entries,
             packs: RefCell::default(),
@@ -737,7 +741,7 @@ impl<'a> KeptPieces<'a> {
     }
 
     /// The whole file `held` names, with the pieces its path still has `now`.
-    fn whole(&self, held_then: &Held, now: Option<&[u8]>) -> Option<Vec<u8>> {
+    pub(super) fn whole(&self, held_then: &Held, now: Option<&[u8]>) -> Option<Vec<u8>> {
         let there = now.map_or_else(Vec::new, |bytes| held(bytes).1);
         let there = there.into_iter().collect::<HashMap<_, _>>();
         let piece = |id: PieceId| match there.get(&id) {

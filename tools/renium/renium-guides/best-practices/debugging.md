@@ -3,7 +3,7 @@
 Good: the reported thing is gone, seen once the way the player met it. Most time is lost reading on and measuring after the cause is known.
 
 1. Look, in one message: `rbx sg -i streak` for a word of the report, `rbx sr PetService Rewards --all` for the server scripts and shared modules, and of client scripts only what the button runs, `rbx sg EquipBest --fn`.
-   - Only in the live game: `rbx oc server list`, then `rbx oc server logs VERSION --active --severity error`.
+   - Only in the live game: `rbx oc server logs --severity error` groups the errors of the servers that run now.
    - Lag that grows, or lost saves: the performance and the saves guide have the search.
 2. A line explains the report: do not play the broken game first. Send the fix and its proof together.
    - A function of plain values (a date, a price): `se`, `rbx l --edit 'return Rewards.State({Day=9},10)'`, no Play.

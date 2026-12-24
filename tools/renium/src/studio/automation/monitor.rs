@@ -8,6 +8,8 @@ use clap::Args;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::studio::fps;
+
 #[derive(Args)]
 pub(crate) struct MonitorArgs {
     #[arg(default_value = "snapshot", value_parser = ["snapshot", "start", "stop", "scene", "assets", "network", "heap", "analyze", "compare"])]
@@ -95,6 +97,8 @@ struct Parameters {
     output_path: Option<PathBuf>,
 }
 
+/// How long the plugin records when `start` names no `--seconds`.
+const DEFAULT_SECONDS: f64 = 10.0;
 /// Studio answers a heap request within HeapProfilerTimeoutSeconds (20 s)
 /// and the plugin gives up at 30 s; the bridge waits a little longer.
 const HEAP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(45);
@@ -296,7 +300,7 @@ fn fast_server(fps: f64) -> Option<String> {
     })
 }
 
-/// Runs Luau on the measured side, or on the server, and returns its value.
+/// Runs Luau on the measured side, or on the server.
 fn run(args: &MonitorArgs, server: bool, code: &str, timeout: f64) -> Result<Value> {
     run_with(args, server, json!({"code": code, "timeout": timeout}))
 }
@@ -307,8 +311,7 @@ fn run_with(args: &MonitorArgs, server: bool, mut parameters: Value) -> Result<V
         _ if server => parameters["server"] = json!(true),
         _ => parameters["edit"] = json!(true),
     }
-    let answer = daemon_result(op::LUAU, None, parameters, false, Some(&args.bridge))?;
-    Ok(returned_value(&answer))
+    daemon_result(op::LUAU, None, parameters, false, Some(&args.bridge))
 }
 
 /// Switches between two variants while a capture runs, each switch marked by
@@ -352,15 +355,19 @@ fn look(args: &MonitorArgs, top: usize) -> Result<Value> {
         "scene" => {
             let mut result = json!({});
             if client {
-                result["drawing"] = run(args, false, &code(SCENE), 60.0)?;
+                let drawing = run(args, false, &code(SCENE), 60.0)?;
+                put_returned(&mut result, "drawing", &drawing);
             }
-            result["physics"] = run(args, !client, &code(BODIES), 10.0)?;
+            let physics = run(args, !client, &code(BODIES), 10.0)?;
+            put_returned(&mut result, "physics", &physics);
             Ok(result)
         }
         _ => {
             let seconds = args.seconds.unwrap_or(5.0);
             let code = code(&format!("local SECONDS = {seconds} {TRAFFIC}"));
-            let side = |server| run(args, server, &code, seconds + 10.0);
+            let side = |server| {
+                run(args, server, &code, seconds + 10.0).map(|answer| returned_value(&answer))
+            };
             thread::scope(|scope| {
                 let server = scope.spawn(|| side(true));
                 let to_client = client.then(|| side(false)).transpose()?;
@@ -467,11 +474,26 @@ pub(crate) fn result(
         Ok(result)
     };
     let pid = bridge.studio_pid_for_runtime(target, &runtime_id)?;
+    // A recording holds what the whole process draws, so the server's needs the
+    // lift as well.
+    let recording = format!("recording {runtime_id}");
+    let lift = match parameters.action.as_str() {
+        "start" => fps::lift(pid).ok(),
+        _ => None,
+    };
     let ask = || call(serde_json::to_value(&parameters)?);
     let mut result = match parameters.action.as_str() {
         "assets" => with_texture_memory(pid, ask)?,
         _ => ask()?,
     };
+    if let Some(lift) = lift {
+        lift.leave_on(recording, parameters.seconds.unwrap_or(DEFAULT_SECONDS));
+    } else if parameters.action == "stop" {
+        fps::put_back(&recording);
+    }
+    if let Some(measured) = result.get_mut("measured") {
+        super::frames::say_held(measured, parameters.player.as_deref());
+    }
     result["pid"] = json!(pid);
     let Some(path) = output_path.filter(|_| result["bytes"].is_u64()) else {
         let answer = ["measured", "assets"]
@@ -623,6 +645,8 @@ mod tests {
         for code in [SCENE, BODIES, TRAFFIC, repeat::INSTANCES] {
             lua.load(code).into_function().unwrap();
         }
+        // What a held window draws cannot be told from what is hidden there.
+        assert!(super::super::frames::times_frames(SCENE));
     }
 
     #[test]
