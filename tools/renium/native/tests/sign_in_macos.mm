@@ -71,7 +71,7 @@ bool lock(short type)
     return fcntl(renewal, F_SETLK, &own) == 0;
 }
 
-bool renew()
+bool renew(int& access)
 {
     if (!expired())
         return true;
@@ -89,7 +89,8 @@ bool renew()
         sent = stored;
     }
     ++server->renewals;
-    store(sent + 1, time(nullptr) + 900);
+    access = sent + 1;
+    store(access, time(nullptr) + 900);
     return true;
 }
 
@@ -109,12 +110,11 @@ int studio(bool helped, int delayMs, int pauseMs, int stayMs)
         while (!lock(F_WRLCK))
             usleep(5000);
         std::atomic<bool> done{false};
-        std::thread worker([&] { @autoreleasepool { signedIn = renew(); } done = true; });
+        std::thread worker([&] { @autoreleasepool { signedIn = renew(access); } done = true; });
         while (!done)
             CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.005, false);
         worker.join();
         lock(F_UNLCK);
-        access = load(@"accessToken");
     }
     signedIn = signedIn && access == server->valid;
     CFRunLoopRunInMode(kCFRunLoopDefaultMode, stayMs / 1000.0, false);
@@ -141,6 +141,7 @@ const Case cases[] = {
     {"six at once", {{true, 100}, {true, 100}, {true, 100}, {true, 100}, {true, 100}, {true, 100}}, false, 0, 1, 0},
     {"one after another", {{true, 100}, {true, 180}, {true, 260}, {true, 340}, {true, 420}}, false, 0, 1, 0},
     {"looks at the expiry after another stored it", {{true, 100}, {true, 200, 300}}, false, 0, 1, 0},
+    {"renews between another's first look and its lock", {{true, 100, 60}, {true, 130}}, false, 0, 1, 0},
     {"after a Studio without the helper", {{false, 100, 0, 2300}, {true, 700}}, false, 0, 2, 1},
     {"a really revoked sign-in", {{true, 0}}, true, 1, 0, 1},
 };
@@ -190,9 +191,19 @@ int main(int count, char** arguments)
             std::fprintf(stderr, "sign-in, %s: %d signed out, %d renewals, %d refused\n",
                 test.name, signedOut, server->renewals.load(), server->refused.load());
         }
+        NSString* file = [NSString stringWithFormat:@"%@/Library/HTTPStorages/%@.binarycookies", NSHomeDirectory(), NSProcessInfo.processInfo.processName];
+        const bool locked = chflags(file.fileSystemRepresentation, UF_IMMUTABLE) == 0;
+        save(@"accessToken", 77);
+        if (!locked || load(@"accessToken") != 77 || ReniumSignInKept())
+        {
+            ++failures;
+            std::fprintf(stderr, "sign-in, a store that cannot be written: %d\n", load(@"accessToken"));
+        }
+        chflags(file.fileSystemRepresentation, 0);
         for (NSString* key in @[@"oauth2RefreshToken", @"accessToken", @"expiresAtSecSinceEpoch"])
             for (NSHTTPCookie* cookie in [NSHTTPCookieStorage.sharedHTTPCookieStorage cookiesForURL:address(key)])
                 [NSHTTPCookieStorage.sharedHTTPCookieStorage deleteCookie:cookie];
+        [NSHTTPCookieStorage.sharedHTTPCookieStorage _saveCookies];
         [NSFileManager.defaultManager removeItemAtPath:@(folder.c_str()) error:nil];
         return failures;
     }

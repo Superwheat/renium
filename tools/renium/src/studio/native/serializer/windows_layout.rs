@@ -116,8 +116,8 @@ fn holder(memory: &ProcessMemory, loaded: &[ModuleEntry], slot: usize) -> Result
         .unwrap_or_default())
 }
 
-/// Studio's only way to read its stored sign-in, where a Studio waits in the
-/// launch library while another one renews it.
+/// Studio's only way to read its stored sign-in, where Studios that start
+/// together take turns in the launch library.
 pub(super) fn probe_sign_in(
     memory: &ProcessMemory,
     loaded: &[ModuleEntry],
@@ -141,8 +141,10 @@ pub(super) fn probe_sign_in(
     if memory.file.is_some() {
         report["runningOnly"] = json!("whether it waits for another Studio");
     } else {
-        let holder = holder(memory, loaded, studio.base + slot)?;
-        report["waits"] = json!(holder.starts_with("renium-launch"));
+        anyhow::ensure!(
+            holder(memory, loaded, studio.base + slot)?.starts_with("renium-launch"),
+            "This Studio started without Renium's part for the sign-in; restart it while Renium runs"
+        );
     }
     Ok(report)
 }

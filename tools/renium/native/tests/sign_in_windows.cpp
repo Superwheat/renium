@@ -12,7 +12,7 @@ static bool holdsForeground() { return false; }
 
 struct Server
 {
-    std::atomic<DWORD> refresh, access, fresh;
+    std::atomic<LONG64> refresh, access, expiry;
     std::atomic<LONG> valid, renewals, refused;
 };
 static Server* server = nullptr;
@@ -21,25 +21,32 @@ static std::wstring host;
 static BOOL WINAPI storedRead(LPCWSTR credential, DWORD, DWORD, PCREDENTIALW* found)
 {
     static thread_local CREDENTIALW value;
-    value.CredentialBlobSize = std::wcsstr(credential, L"accessToken") ? server->access
-        : std::wcsstr(credential, L"oauth2RefreshToken")               ? server->refresh
-                                                                       : server->fresh;
+    static thread_local std::string text;
+    text = std::to_string(std::wcsstr(credential, L"accessToken") ? server->access
+            : std::wcsstr(credential, L"oauth2RefreshToken")      ? server->refresh
+                                                                  : server->expiry);
+    value.CredentialBlob = reinterpret_cast<BYTE*>(text.data());
+    value.CredentialBlobSize = static_cast<DWORD>(text.size());
     *found = &value;
     return TRUE;
 }
 
-static DWORD load(const wchar_t* key)
+static void WINAPI keepRead(void*) {}
+
+static LONG load(const wchar_t* key)
 {
     PCREDENTIALW found = nullptr;
     CredReadW((L"https://" + host + L":RobloxStudioAuth" + key + L"1").c_str(), CRED_TYPE_GENERIC, 0, &found);
-    return found->CredentialBlobSize;
+    return std::atol(std::string(reinterpret_cast<char*>(found->CredentialBlob), found->CredentialBlobSize).c_str());
 }
 
-static bool renew()
+static bool expired() { return load(L"expiresAtSecSinceEpoch") <= std::time(nullptr) + 60; }
+
+static bool renew(LONG& access)
 {
-    if (load(L"expiresAtSecSinceEpoch"))
+    if (!expired())
         return true;
-    LONG sent = load(L"oauth2RefreshToken");
+    const LONG sent = load(L"oauth2RefreshToken");
     Sleep(200);
     LONG valid = sent;
     if (!server->valid.compare_exchange_strong(valid, sent + 1))
@@ -48,8 +55,8 @@ static bool renew()
         return false;
     }
     ++server->renewals;
-    server->refresh = server->access = sent + 1;
-    server->fresh = 1;
+    server->refresh = server->access = access = sent + 1;
+    server->expiry = std::time(nullptr) + 900;
     return true;
 }
 
@@ -59,24 +66,26 @@ static int studio(bool helped, int delayMs, int pauseMs, int endMs)
         renium_sign_in::install();
     const HANDLE renewal = CreateMutexW(nullptr, FALSE, (host + L"-RefreshingAccessTokenMutex-Studio").c_str());
     Sleep(delayMs);
-    DWORD access = load(L"accessToken");
+    LONG access = load(L"accessToken");
     Sleep(pauseMs);
     bool signedIn = true;
-    if (!load(L"expiresAtSecSinceEpoch"))
+    if (expired())
     {
         for (DWORD turn; (turn = WaitForSingleObject(renewal, 0)) != WAIT_OBJECT_0 && turn != WAIT_ABANDONED;)
             Sleep(5);
-        std::thread worker([&] { signedIn = renew(); });
+        std::thread worker([&] { signedIn = renew(access); });
         if (endMs)
         {
             Sleep(endMs);
             TerminateProcess(GetCurrentProcess(), 1);
         }
+        for (HANDLE done = worker.native_handle(); MsgWaitForMultipleObjects(1, &done, FALSE, INFINITE, QS_ALLINPUT) != WAIT_OBJECT_0;)
+            for (MSG message; PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE);)
+                DispatchMessageW(&message);
         worker.join();
-        access = load(L"accessToken");
         ReleaseMutex(renewal);
     }
-    return signedIn && access == static_cast<DWORD>(server->valid) ? 0 : 1;
+    return signedIn && access == server->valid ? 0 : 1;
 }
 
 struct Start
@@ -96,7 +105,8 @@ static const Case cases[] = {
     {"six at once", {{true, 100}, {true, 100}, {true, 100}, {true, 100}, {true, 100}, {true, 100}}, 0, 1},
     {"one after another", {{true, 100}, {true, 180}, {true, 260}, {true, 340}, {true, 420}}, 0, 1},
     {"looks at the expiry after another stored it", {{false, 100}, {true, 200, 300}}, 0, 1},
-    {"another ends while it renews", {{false, 100, 0, 150}, {true, 200}}, 1, 1},
+    {"renews between another's first look and its lock", {{true, 100, 60}, {true, 130}}, 0, 1},
+    {"another ends while it renews", {{true, 100, 0, 150}, {true, 200}}, 1, 1},
 };
 
 int wmain(int count, wchar_t** arguments)
@@ -105,6 +115,7 @@ int wmain(int count, wchar_t** arguments)
     const HANDLE shared = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(Server), (host + L"-server").c_str());
     server = static_cast<Server*>(MapViewOfFile(shared, FILE_MAP_ALL_ACCESS, 0, 0, 0));
     renium_layout::replaceImport(renium_layout::importSlot(GetModuleHandleW(nullptr), "CredReadW"), reinterpret_cast<void*>(storedRead));
+    renium_layout::replaceImport(renium_layout::importSlot(GetModuleHandleW(nullptr), "CredFree"), reinterpret_cast<void*>(keepRead));
     if (count > 1)
         return studio(_wtoi(arguments[2]), _wtoi(arguments[3]), _wtoi(arguments[4]), _wtoi(arguments[5]));
 
@@ -113,7 +124,7 @@ int wmain(int count, wchar_t** arguments)
     {
         server->refresh = server->access = 1;
         server->valid = 1;
-        server->fresh = 0;
+        server->expiry = 0;
         server->renewals = server->refused = 0;
         std::vector<HANDLE> children;
         for (const Start& start : test.starts)

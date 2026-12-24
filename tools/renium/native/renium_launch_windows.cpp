@@ -870,6 +870,16 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumKeepLayout(
     return CallNextHookEx(nullptr, code, wparam, lparam);
 }
 
+extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumKeepSignIn(
+    int code,
+    WPARAM wparam,
+    LPARAM lparam)
+{
+    if (code >= 0 && !renium_sign_in::mainThread && pinModule())
+        renium_sign_in::install();
+    return CallNextHookEx(nullptr, code, wparam, lparam);
+}
+
 extern "C" __declspec(dllexport) const char* ReniumLayoutNeed(int status)
 {
     using namespace renium_layout;
