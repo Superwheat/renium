@@ -113,8 +113,8 @@ impl Frames {
     }
 }
 
-const TIMES: [(&str, fn(&Row) -> Option<f64>); 2] =
-    [("GPU", |row| row.gpu), ("CPU", |row| Some(row.cpu()))];
+type Time = fn(&Row) -> Option<f64>;
+const TIMES: [(&str, Time); 2] = [("GPU", |row| row.gpu), ("CPU", |row| Some(row.cpu()))];
 
 /// The frames of all turns together.
 fn whole(turns: &[Pair]) -> Pair {

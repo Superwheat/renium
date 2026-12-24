@@ -24,6 +24,9 @@ pub(super) enum Whose {
     SharedServer,
 }
 
+const SHARED: &str =
+    "server, client and Edit share one process in this Play, and their frames cannot be told apart";
+
 impl Whose {
     fn of(measured: &Value) -> Self {
         match (&measured["side"], &measured["shared"]) {
@@ -208,6 +211,14 @@ fn withhold_answer(result: &mut Value, captures: &[(String, Value)]) {
             reasons.push(format!("the {name} differ: {seen}"));
         }
     }
+    if captures
+        .iter()
+        .any(|(_, measured)| Whose::of(measured) == Whose::SharedServer)
+    {
+        reasons.push(format!(
+            "{SHARED}: `rbx play -r -p 1 --mode play` gives the server its own"
+        ));
+    }
     if !reasons.is_empty() {
         result["answer"] = json!(format!("No verdict: {}", reasons.join("; ")));
     }
@@ -224,7 +235,7 @@ pub(super) fn compare(paths: &[PathBuf], budget: f64) -> Result<Value> {
     let mut conditions = Vec::new();
     for path in paths {
         let (bytes, mut measured) = read_capture(path)?;
-        let frames = study::frames(&bytes, earlier(&measured))
+        let frames = study::frames(&bytes, earlier(&measured), Whose::of(&measured))
             .with_context(|| path.display().to_string())?;
         add_platform(&mut measured, &frames.platform);
         captures.push(frames);
@@ -244,7 +255,7 @@ pub(super) fn compare(paths: &[PathBuf], budget: f64) -> Result<Value> {
 /// Compares the two variants that took turns while one capture ran.
 pub(super) fn compare_variants(path: &Path, budget: f64) -> Result<Value> {
     let (bytes, measured) = read_capture(path)?;
-    let turns = study::frames(&bytes, earlier(&measured))?.turns();
+    let turns = study::frames(&bytes, earlier(&measured), Whose::of(&measured))?.turns();
     if turns.len() < 2 {
         bail!("The capture holds too few turns of A and B; measure longer, as with --seconds 20");
     }
@@ -350,7 +361,9 @@ pub(super) fn analyze(path: &Path, mut question: Question, output: Option<&Path>
         question.whose = Whose::of(&measured);
     }
     let (mut result, platform) = study::study(&bytes, &question, measured["scripts"].as_array())?;
-    add_platform(&mut measured, &platform);
+    if question.whose == Whose::Process {
+        add_platform(&mut measured, &platform);
+    }
     result["capture"] = json!(std::path::absolute(path)?);
     limit_by_hold(&mut result, &measured);
     if question.asks_all()
@@ -457,6 +470,10 @@ mod tests {
             compared(&[("a", &old), ("b", &new)])["answer"],
             "No verdict: the devices differ: Client, iPhone12,1, iOS and Client, iPhone15,2, iOS"
         );
+        let server = |shared: bool| json!({"side": "server", "shared": shared});
+        assert_eq!(compared(&[("a", &server(false))]), same);
+        let shared = compared(&[("a", &server(true))]);
+        assert!(shared["answer"].as_str().unwrap().contains(SHARED));
     }
 
     #[test]

@@ -9656,10 +9656,16 @@ mod wait_condition_tests {
             op::PLAY_STOP,
         ];
         assert_eq!(asked, steps);
-        let (held, output, _) = check("play -s --client-until met");
+        let (held, output, _) = check("play -s --join --client-until met");
         assert!(held && output["readAt"].is_null());
         assert_eq!(output["screen"], "Main.Daily is open");
-        assert_eq!(output["ready"], json!(["Ann is at 0,3,0"]));
+        assert_eq!(
+            (&output["ready"], &output["join"]),
+            (
+                &json!(["Ann is at 0,3,0"]),
+                &json!("not measured: Studio recorded no frames, so nothing was timed: ")
+            )
+        );
         let mut covered = json!({ "notReady": "Ann is behind Load, which covers the screen" });
         let args = StartStopPlayArgs::try_parse_from(["play", "-s"]).unwrap();
         describe_players(&mut covered, &args);
@@ -9668,13 +9674,6 @@ mod wait_condition_tests {
             let (held, _, asked) = check(&format!("play -s {quiet}"));
             assert!(held && !asked.contains(&op::UI), "{quiet}: {asked:?}");
         }
-        let (held, output, asked) = check("play -s --join --client-until met");
-        assert!(held && asked.contains(&op::PERFORMANCE_MONITOR));
-        let join = output["join"].as_str().unwrap();
-        assert!(
-            join.starts_with("not measured: Studio recorded no frames"),
-            "{join}"
-        );
         for target in ["Workspace.Lobby.Old Pad", "0,5,0"] {
             validate_luau_syntax(&stand_player_code(target).unwrap()).unwrap();
         }

@@ -1,7 +1,7 @@
 //! What a capture says about its frames: where the time of each went, what the
 //! slow ones did more, and the scopes, scripts, draw calls and traffic behind it.
 use super::gprx::{Capture, Counter, Segment, Span, ThreadFrame, Timer, Walk};
-use super::{Question, Whose};
+use super::{Question, SHARED, Whose};
 use ahash::HashMap;
 use anyhow::{Result, ensure};
 use serde_json::{Map, Value, json};
@@ -125,6 +125,9 @@ struct Beside {
     elapsed: f64,
     work: f64,
 }
+
+/// The entry of a scope, what it is for, and whether it runs in Parallel Luau.
+type Place = (u32, Part, bool);
 
 /// A stay in a script or a label of Parallel Luau.
 struct Run {
@@ -405,12 +408,11 @@ impl Study {
                 false => segment.cpu_ms,
             };
             let mut places = Vec::with_capacity(thread.spans.len());
-            let mut open: Vec<usize> = Vec::new();
             // When each job ended, and what it did outside of the scopes in it.
-            let mut jobs: Vec<(u32, i64, f64)> = Vec::new();
+            let mut jobs: Vec<(u32, Part, i64, f64)> = Vec::new();
             // When what runs in parallel on this thread ends, by its entry.
             let mut ends: HashMap<u32, i64> = HashMap::default();
-            for (index, span) in thread.spans.iter().enumerate() {
+            for span in &thread.spans {
                 let (outer, outer_part, parallel) = match span.parent {
                     Some(parent) => places[parent as usize],
                     None => (root, Part::Other, false),
@@ -421,21 +423,11 @@ impl Study {
                 };
                 let parallel = parallel || scope.parallel;
                 let part = Part::of(&scope.timer, outer_part);
-                if timed {
-                    while open.last().map(|top| *top as u32) != span.parent
-                        && let Some(top) = open.pop()
-                    {
-                        let below = open.last().map_or(Part::Idle, |index| places[*index].1);
-                        changes.push((thread.spans[top].end, slot, below));
-                    }
-                    changes.push((span.begin, slot, part));
-                    open.push(index);
-                }
                 let again = scope.script && self.nodes[outer as usize].name == scope.name;
                 let length = (span.end - span.begin).max(0) as f64 * scale;
                 if scope.carrier || again {
                     if scope.timer.group == "Jobs" && scope.timer.name.contains('(') {
-                        jobs.push((scope.name, span.end, length));
+                        jobs.push((scope.name, part, span.end, length));
                     }
                     let outer = match part {
                         Part::Background if outer_part != part => {
@@ -448,7 +440,7 @@ impl Study {
                     continue;
                 }
                 if outer == root
-                    && let Some((_, end, own)) = jobs.last_mut()
+                    && let Some((.., end, own)) = jobs.last_mut()
                     && span.begin < *end
                 {
                     *own -= length;
@@ -458,24 +450,17 @@ impl Study {
                 }
                 let mut place = outer;
                 // A script has one entry for all the places it runs from.
-                for outer in [Some(outer), scope.script.then_some(SCRIPTS)] {
-                    let Some(outer) = outer else { continue };
+                let script = scope.script.then_some(SCRIPTS);
+                for outer in [Some(outer), script].into_iter().flatten() {
                     place = self.node(outer, scope.name, part);
-                    if !counted {
-                        continue;
+                    if counted {
+                        self.stay(place, length, &mut touched);
+                        self.nodes[place as usize].label(segment, span, part);
                     }
-                    let node = &mut self.nodes[place as usize];
-                    if node.now == 0.0 {
-                        touched.push(place);
-                    }
-                    node.now += length;
-                    node.times += 1;
-                    node.label(segment, span, part);
                 }
                 if parallel && counted && (scope.script || scope.timer.user) {
                     let (begin, end) = (span.begin, span.end);
-                    for node in [Some(place), scope.script.then_some(SCRIPTS)] {
-                        let Some(node) = node else { continue };
+                    for node in [Some(place), script].into_iter().flatten() {
                         let last = ends.entry(node).or_insert(i64::MIN);
                         if end > *last {
                             *last = end;
@@ -485,55 +470,61 @@ impl Study {
                 }
                 places.push((place, part, parallel));
             }
-            while let Some(top) = open.pop() {
-                let below = open.last().map_or(Part::Idle, |index| places[*index].1);
-                changes.push((thread.spans[top].end, slot, below));
+            if timed {
+                add_changes(&thread.spans, &places, slot, &mut changes);
             }
-            for (name, _, own) in jobs.into_iter().filter(|job| counted && job.2 > 0.0) {
-                let place = self.node(root, name, Part::Other);
-                let node = &mut self.nodes[place as usize];
-                if node.now == 0.0 {
-                    touched.push(place);
-                }
-                node.now += own;
-                node.times += 1;
+            for (name, part, _, own) in jobs.into_iter().filter(|job| counted && job.3 > 0.0) {
+                let place = self.node(root, name, part);
+                self.stay(place, own, &mut touched);
             }
-            for event in &thread.events {
-                match event.kind {
-                    3 | 4 => {
-                        let what = (event.data >> 40) as u8 & 31;
-                        let sent = self.traffic.entry((event.kind == 4, what)).or_default();
-                        sent.0 += 1;
-                        sent.1 += event.data & 0xffff_ffff;
-                    }
-                    20 => {
-                        if let Some(span) = event.span
-                            && let (node, Part::Scripts, _) = places[span as usize]
-                        {
-                            self.nodes[node as usize].allocated += event.extra >> 32;
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            self.events(thread, &places);
         }
         if self.whose == Whose::Server {
-            for (.., part) in &mut changes {
-                if part.draws() {
-                    *part = Part::Waiting;
-                }
-            }
+            leave_window_out(&mut changes);
         }
         changes.sort_by_key(|(at, ..)| *at);
         let length = (ms / segment.cpu_ms) as i64;
         let split = split(&changes, threads.len() + 1, length).map(|ticks| ticks * segment.cpu_ms);
         let gpu = match self.whose {
-            Whose::Server => None,
+            Whose::Server => Some(0.0),
             _ if gpu > 0.0 => Some(gpu),
             _ => whole_gpu,
         };
         self.end_parallel(runs, segment.cpu_ms);
         self.end_frame(Row { id, ms, split, gpu }, touched);
+    }
+
+    /// Adds a stay in a scope to this frame.
+    fn stay(&mut self, place: u32, length: f64, touched: &mut Vec<u32>) {
+        let node = &mut self.nodes[place as usize];
+        if node.now == 0.0 {
+            touched.push(place);
+        }
+        node.now += length;
+        node.times += 1;
+    }
+
+    /// Adds what a thread sent, received and allocated, by the places of its
+    /// scopes.
+    fn events(&mut self, thread: &ThreadFrame, places: &[Place]) {
+        for event in &thread.events {
+            match event.kind {
+                3 | 4 => {
+                    let what = (event.data >> 40) as u8 & 31;
+                    let sent = self.traffic.entry((event.kind == 4, what)).or_default();
+                    sent.0 += 1;
+                    sent.1 += event.data & 0xffff_ffff;
+                }
+                20 => {
+                    if let Some(span) = event.span
+                        && let (node, Part::Scripts, _) = places[span as usize]
+                    {
+                        self.nodes[node as usize].allocated += event.extra >> 32;
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Adds what ran in parallel in a frame, by when it ran.
@@ -625,6 +616,31 @@ impl Node {
     }
 }
 
+/// Adds when a thread began and ended what each of its scopes is for.
+fn add_changes(all: &[Span], places: &[Place], slot: usize, changes: &mut Vec<(i64, usize, Part)>) {
+    let mut open: Vec<usize> = Vec::new();
+    let spans = all.iter().map(Some).chain([None]).enumerate();
+    for (index, span) in spans {
+        while open.last().map(|top| *top as u32) != span.and_then(|span| span.parent)
+            && let Some(top) = open.pop()
+        {
+            let below = open.last().map_or(Part::Idle, |index| places[*index].1);
+            changes.push((all[top].end, slot, below));
+        }
+        if let Some(span) = span {
+            changes.push((span.begin, slot, places[index].1));
+            open.push(index);
+        }
+    }
+}
+
+/// A server does nothing for its game while it draws its window.
+fn leave_window_out(changes: &mut [(i64, usize, Part)]) {
+    for (.., part) in changes.iter_mut().filter(|(.., part)| part.draws()) {
+        *part = Part::Waiting;
+    }
+}
+
 /// Gives every moment of a frame to what it was for: what the main thread does,
 /// while that waits what the other threads do, and else the wait itself.
 fn split(changes: &[(i64, usize, Part)], threads: usize, length: i64) -> [f64; PARTS.len()] {
@@ -676,6 +692,11 @@ pub(super) type Pair = (Vec<Row>, Vec<Row>);
 fn mean(values: impl ExactSizeIterator<Item = f64>) -> f64 {
     let count = values.len().max(1) as f64;
     values.sum::<f64>() / count
+}
+
+/// The time of the GPU, which works for no server.
+fn shown_gpu(gpu: Option<f64>) -> Option<f64> {
+    gpu.filter(|ms| *ms > 0.0).map(rounded)
 }
 
 fn shown_split(split: &[f64; PARTS.len()]) -> Value {
@@ -1270,9 +1291,9 @@ impl Study {
             });
         }
         if self.whose == Whose::SharedServer {
-            answer["limit"] = json!(
-                "Unknown: server, client and Edit share one process in this Play, and their frames cannot be told apart. Only what is the server's own is here. `rbx play -r -p 1 --mode play` gives the server a process of its own, where this measures all its work in each heartbeat"
-            );
+            answer["limit"] = json!(format!(
+                "Unknown: {SHARED}. Only what is the server's own is here. `rbx play -r -p 1 --mode play` gives the server a process of its own, where this measures all its work in each heartbeat"
+            ));
             answer["scripts"] = json!(self.scripts(&tree, profile, question.top));
             return Ok(answer);
         }
@@ -1299,8 +1320,8 @@ impl Study {
             ));
             answer["workMs"] = work;
         }
-        if let Some(gpu) = gpu {
-            answer["gpuMs"] = json!(rounded(gpu));
+        if let Some(gpu) = shown_gpu(gpu) {
+            answer["gpuMs"] = json!(gpu);
         }
         if let Some(work) = known(&self.rows, Row::work) {
             let share = rounded(over(&work, question.budget));
@@ -1313,7 +1334,7 @@ impl Study {
             answer["everyFrame"] = self
                 .rows
                 .iter()
-                .map(|row| json!({"frame": row.id, "ms": rounded(row.ms), "gpuMs": row.gpu.map(rounded), "splitMs": shown_split(&row.split)}))
+                .map(|row| json!({"frame": row.id, "ms": rounded(row.ms), "gpuMs": shown_gpu(row.gpu), "splitMs": shown_split(&row.split)}))
                 .collect();
         }
         if let Some(mask) = question.scope {
@@ -1347,7 +1368,7 @@ impl Study {
                     .collect();
                 let waiting = Part::Waiting as usize;
                 let longer = self.excess(&tree, taken, row.split[waiting] - split[waiting]);
-                json!({"frame": row.id, "ms": rounded(*ms), "gpuMs": row.gpu.map(rounded), "split": parts.join(", "), "longer": longer})
+                json!({"frame": row.id, "ms": rounded(*ms), "gpuMs": shown_gpu(row.gpu), "split": parts.join(", "), "longer": longer})
             })
             .collect();
         Ok(answer)
@@ -1355,10 +1376,11 @@ impl Study {
 }
 
 /// The frames of a whole capture.
-pub(super) fn frames(bytes: &[u8], earlier: u64) -> Result<Study> {
+pub(super) fn frames(bytes: &[u8], earlier: u64, whose: Whose) -> Result<Study> {
     let question = Question {
         top: 1,
         earlier,
+        whose,
         ..Question::default()
     };
     Study::of(bytes, &question)
@@ -1383,7 +1405,7 @@ fn scene_turns(study: &Study) -> Vec<Turn> {
 
 /// The turns of a recorded scene.
 pub(super) fn views(bytes: &[u8], earlier: u64) -> Result<Vec<Turn>> {
-    Ok(scene_turns(&frames(bytes, earlier)?))
+    Ok(scene_turns(&frames(bytes, earlier, Whose::Process)?))
 }
 
 pub(super) fn study(
