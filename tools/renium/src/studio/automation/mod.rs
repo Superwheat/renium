@@ -1779,8 +1779,8 @@ fn capture_play_shot(
 
 /// The console errors of a session, or of one that ran before the call only
 /// those no reply has had yet, with how many came earlier under `earlierErrors`.
-/// A start that failed also tells which scripts wait for a child that may never
-/// come.
+/// They also tell which scripts wait for a child that can never come, or in a
+/// start that failed for any that is missing.
 fn play_errors_to_report(args: &StartStopPlayArgs, result: &mut Value) -> Option<Value> {
     let mut errors = collect_play_console_errors(args, result);
     let take = |side: &mut Value| {
@@ -1839,10 +1839,9 @@ fn console_errors_has_entries(errors: &Value) -> bool {
 }
 
 fn collect_play_console_errors(args: &StartStopPlayArgs, result: &Value) -> Value {
-    let levels = if result["ok"] == false {
-        json!(["error", console::STALLS])
-    } else {
-        json!("error")
+    let waits = match result["ok"] == false {
+        true => console::STALLS,
+        false => console::STUCK,
     };
     match daemon_control_request(
         op::CONSOLE,
@@ -1857,7 +1856,7 @@ fn collect_play_console_errors(args: &StartStopPlayArgs, result: &Value) -> Valu
             "all": true,
             "markStep": true,
             "sinceStep": args.stop || result["alreadyRunning"] == true,
-            "level": levels,
+            "level": ["error", waits],
             "bridgeWaitSeconds": args.bridge.wait_seconds,
             "bridgePorts": args.bridge.ports,
         }),

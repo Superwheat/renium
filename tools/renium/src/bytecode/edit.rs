@@ -9,6 +9,7 @@ use serde_json::{Map, Value, json};
 use walkdir::WalkDir;
 
 use crate::app::output::print_json_output;
+use crate::automation::requires::{Placed, note_requires, placed_path};
 use crate::bytecode::answer::{EXAMPLES, LISTED, Refusals, listed_paths, unshared};
 use crate::bytecode::assign::{Assigned, assign, is_assignment};
 use crate::bytecode::missing::{add_missing_parents, reject_second_container};
@@ -555,6 +556,7 @@ pub(crate) fn bytecode_add_instance(mut args: BytecodeAddInstanceArgs) -> Result
         .collect::<Vec<_>>();
     if let Some(parent) = args.parent.typed() {
         add_missing_parents(&settings_file, &[parent], args.push)?;
+        make_parent_folders(&settings_file, parent)?;
     }
     let lock = lock_or_create_service_store(&settings_file, &service_hint)?;
     let request = StoreInstanceRequest {
@@ -583,8 +585,8 @@ pub(crate) fn bytecode_add_instance(mut args: BytecodeAddInstanceArgs) -> Result
             None,
         )?;
     }
-    let beside = second_of_its_name(&result);
-    crate::automation::requires::note_requires(&mut result, &beside);
+    let beside = second_of_its_name(&mut result);
+    note_requires(&mut result, &beside, args.push)?;
     print_json_output(&result, args.pretty)
 }
 
@@ -615,12 +617,12 @@ impl ReadBack {
 
 /// The path of the instance an edit added or copied, which stands last in its
 /// parent, where a sibling had its name before.
-pub(crate) fn second_of_its_name(result: &Value) -> Vec<Vec<String>> {
+pub(crate) fn second_of_its_name(result: &mut Value) -> Vec<Placed> {
+    let mut placed = placed_path(result, true);
     let ordinals = result["pathOrdinals"].as_array();
-    match ordinals.and_then(|ordinals| ordinals.last()?.as_u64()) {
-        Some(2..) => crate::automation::requires::placed_path(result),
-        _ => Vec::new(),
-    }
+    let ordinal = ordinals.and_then(|ordinals| ordinals.last()?.as_u64());
+    placed.retain(|_| ordinal > Some(1));
+    placed
 }
 
 /// Pushes the instance a store edit just wrote (its `settingsFile` and
@@ -868,6 +870,22 @@ pub(crate) fn studio_paths(
     let mut paths = build_editor_instance_paths_for_indices(document, &service, indices);
     paths.values_mut().for_each(|path| path.put_below(&above));
     paths
+}
+
+/// The names on the way to the instances with these settings ids, by id.
+pub(crate) fn stored_paths(
+    document: &SettingsBytecode,
+    settings_file: &Path,
+    ids: &HashSet<&String>,
+) -> HashMap<String, Vec<String>> {
+    let rows = document.instances.iter().enumerate();
+    let rows = rows.filter(|(_, instance)| ids.contains(&instance.settings_id));
+    let rows = rows.map(|(row, _)| row).collect::<Vec<_>>();
+    let paths = studio_paths(document, settings_file, &rows).into_iter();
+    let id = |row: usize| document.instances[row].settings_id.clone();
+    paths
+        .map(|(row, path)| (id(row), path.path_segments))
+        .collect()
 }
 
 /// `studio_paths` of the instance with a settings id.
@@ -1322,6 +1340,35 @@ pub(crate) fn prepare_new_instance_values(
     Ok(values)
 }
 
+/// Makes the folders that the path of a parent lacks, and tells them.
+pub(crate) fn make_parent_folders(settings_file: &Path, path: &str) -> Result<()> {
+    let service_hint = crate::project::storage::store_service_name(settings_file);
+    let service_hint = service_hint.unwrap_or_default();
+    let lock = lock_or_create_service_store(settings_file, &service_hint)?;
+    let document = SettingsBytecode::read_structure_file(settings_file)?;
+    let Some((parent, mut folders)) = Target::path(path).new_place(&document, settings_file) else {
+        return Ok(());
+    };
+    let request = StoreInstanceRequest {
+        settings_file: settings_file.to_path_buf(),
+        service_hint,
+        name: folders.pop().unwrap_or_default(),
+        class_name: "Folder".to_string(),
+        settings_id: None,
+        parent: BytecodeParentArgs {
+            parent_index: Some(parent),
+            ..Default::default()
+        },
+        folders,
+        properties: Vec::new(),
+        attributes: Vec::new(),
+        override_packages: false,
+    };
+    add_store_instance(lock, request)?;
+    eprintln!("[renium] made the folder {path}, which was missing");
+    Ok(())
+}
+
 fn add_store_instance(_lock: SettingsFileLock, request: StoreInstanceRequest) -> Result<Value> {
     let StoreInstanceRequest {
         settings_file,
@@ -1590,6 +1637,8 @@ pub(crate) fn clone_stored_instance(
     if from.instances[source_index].parent_index.is_none() {
         bail!("Service roots cannot be copied");
     }
+    let came_from = studio_paths(from, source_file, &[source_index]).remove(&source_index);
+    let came_from = came_from.map(|path| path.path_segments);
     values.materialize(from, &rows.subtree(source_index))?;
     let mut original = original.map(|(document, _, index)| (document, index));
     let original_paths = original.as_ref().map(|(document, _)| {
@@ -1667,6 +1716,7 @@ pub(crate) fn clone_stored_instance(
             "className": root.class_name,
             "pathSegments": path.as_ref().map(|path| &path.path_segments),
             "pathOrdinals": path.as_ref().map(|path| &path.path_ordinals),
+            "from": came_from,
             "settingsIds": cloned_settings_ids,
             "instances": cloned_settings_ids.len(),
             "sourceCopies": source_copies,
@@ -2708,7 +2758,7 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
         result["studio"] = studio;
     }
     crate::app::output::drop_empty(&mut result, &["removedSourcePaths"]);
-    crate::automation::requires::note_requires(&mut result, &[]);
+    note_requires(&mut result, &[], args.push)?;
     print_json_output(&result, args.pretty)
 }
 

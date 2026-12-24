@@ -7,15 +7,17 @@ use anyhow::{Context, Result, bail};
 
 use crate::automation::commands::daemon_result;
 use crate::automation::op;
+use crate::automation::requires::{note_requires, placed_path};
 use serde_json::{Value, json};
 use walkdir::WalkDir;
 
 use crate::app::mcp::checks::quoted;
 use crate::app::output::print_json_output;
+use crate::bytecode::add_batch::{moves_between, run_ops};
 use crate::bytecode::answer::Refusals;
 use crate::bytecode::edit::{
     LUAU_AT, ReadBack, bytecode_add_instance, bytecode_desync_package_link,
-    bytecode_remove_instance, luau_target, stored_instance_path,
+    bytecode_remove_instance, luau_target, make_parent_folders, stored_instance_path,
 };
 use crate::bytecode::missing::add_engine_instances;
 use crate::bytecode::target::{
@@ -23,8 +25,8 @@ use crate::bytecode::target::{
     place_project_target, place_project_words,
 };
 use crate::bytecode::{
-    PushedMatches, UnknownName, apply_file_mutations, bytecode_set_property, find_service_store,
-    matched_to_move, missing_service_store_error, parse_path_segments, place_names, read_store,
+    UnknownName, apply_file_mutations, bytecode_set_property, find_service_store, matched_to_move,
+    missing_service_store_error, parse_path_segments, place_names, read_store,
     take_in_script_files,
 };
 use crate::cli::syntax::is_luau_source;
@@ -39,13 +41,12 @@ use crate::cli::{
 };
 use crate::editor::paths::{build_editor_instance_paths_for_indices, infer_source_script};
 use crate::editor::sync::push_editor_changes_result;
-use crate::editor::types::{EditedValues, EditorInstancePath};
+use crate::editor::types::EditorInstancePath;
 use crate::project::config;
 use crate::project::experience::project_path;
 use crate::project::layout::configured_project_layout;
 use crate::project::package_links::build_loaded_package_enforcement;
 use crate::project::sourcemap::path_to_sourcemap_relative;
-use crate::project::structural::move_instances_between_service_stores;
 use crate::rbx::model::{bytecode_export_model, bytecode_import_model};
 use crate::roblox::services::DEFAULT_SYNC_SERVICES;
 use crate::settings::bytecode::SettingsBytecode;
@@ -189,22 +190,45 @@ fn stage_for_parent(
     service: &str,
     parent: &Target<'_>,
 ) -> Result<(config::ProjectionStage, Structures)> {
-    let service = parent.is_given().then_some(service);
-    stage_reading(loaded, service.as_slice(), parent.path.as_slice())
+    let given = parent.is_given().then_some(service);
+    let (mut stage, mut structures) =
+        stage_reading(loaded, given.as_slice(), parent.path.as_slice())?;
+    let to_make = ready_parent(
+        loaded,
+        (&mut stage, &mut structures),
+        service,
+        service,
+        parent,
+    )?;
+    make_parent(loaded, to_make, (stage, structures))
+}
+
+/// Makes the parent that `ready_parent` found missing, and stages it.
+fn make_parent(
+    loaded: &config::LoadedProject,
+    to_make: Option<(PathBuf, String)>,
+    staged: (config::ProjectionStage, Structures),
+) -> Result<(config::ProjectionStage, Structures)> {
+    let Some((store, path)) = to_make else {
+        return Ok(staged);
+    };
+    make_parent_folders(&store, &path)?;
+    Ok((config::stage_project(loaded)?, Structures::default()))
 }
 
 /// Readies the store of `service` for the instances of `from` that a copy or
-/// a move puts into `parent`.
+/// a move puts into `parent`. Returns the store and the path of a parent that
+/// is still to be made.
 fn ready_parent(
     loaded: &config::LoadedProject,
-    stage: &mut config::ProjectionStage,
+    (stage, structures): (&mut config::ProjectionStage, &mut Structures),
     from: &str,
     service: &str,
     parent: &Target<'_>,
-) -> Result<()> {
+) -> Result<Option<(PathBuf, String)>> {
     let path = parent.path.or(parent.id);
     if path.is_some_and(|id| stage.canonical_identity(service, id).is_some()) {
-        return Ok(());
+        return Ok(None);
     }
     let mapped = path.and_then(|path| MappedStores::of(&loaded.root).place(Some(service), path));
     let (store, path) = match &mapped {
@@ -225,7 +249,15 @@ fn ready_parent(
             *stage = config::stage_project(loaded)?;
         }
     }
-    Ok(())
+    if written() != before {
+        structures.0.remove(&path_key(&store));
+    }
+    let Some(path) = path.filter(|_| store.is_file()) else {
+        return Ok(None);
+    };
+    let document = structures.read(&store)?;
+    let is_missing = (Target::path(path).new_place(document, &store)).is_some();
+    Ok(is_missing.then(|| (store, path.to_string())))
 }
 
 /// Returns the target's projected path plus the settings ID it resolved to,
@@ -754,13 +786,14 @@ pub(crate) fn clone_instance_command(
         beside = parent_id(own, required(&target)?.find(own, &source_store)?)?;
         (target.service.as_str(), Target::id(&beside))
     };
-    ready_parent(
+    let to_make = ready_parent(
         &loaded,
-        &mut stage,
+        (&mut stage, &mut structures),
         &target.service,
         parent_service,
         &parent,
     )?;
+    let (stage, mut structures) = make_parent(&loaded, to_make, (stage, structures))?;
     let (parent_file, _, parent_id) = projected_structural_store(
         &loaded,
         &stage,
@@ -798,10 +831,10 @@ pub(crate) fn clone_instance_command(
         )?;
     }
     let placed = match is_elsewhere {
-        true => crate::automation::requires::placed_path(&result),
-        false => crate::bytecode::edit::second_of_its_name(&result),
+        true => placed_path(&mut result, true),
+        false => crate::bytecode::edit::second_of_its_name(&mut result),
     };
-    crate::automation::requires::note_requires(&mut result, &placed);
+    note_requires(&mut result, &placed, args.push)?;
     crate::app::output::print_json_output(&result, false)
 }
 
@@ -842,12 +875,20 @@ pub(crate) fn move_instances_command(args: MoveInstanceArgs, project: Option<&Pa
     let own = stores.read(service)?;
     place_parent(&mut to, parent.as_mut(), &target.project_root, own)?;
     let (target_service, parent) = destination(&to, parent.as_deref(), service, own)?;
-    if let Some((loaded, stage)) = &mut stores.staged {
-        ready_parent(loaded, stage, service, target_service, &parent)?;
-    }
-    let (target_file, parent_id) = stores.find(target_service, &parent, TargetUse::Parent)?;
+    let to_make = match &mut stores.staged {
+        Some((loaded, stage)) => {
+            let read = (stage, &mut stores.structures);
+            ready_parent(loaded, read, service, target_service, &parent)?
+        }
+        None => None,
+    };
+    let is_new = to_make.is_some();
+    let (target_file, parent_id) = match to_make {
+        Some(place) => place,
+        None => stores.find(target_service, &parent, TargetUse::Parent)?,
+    };
     drop(stores);
-    if source_file == target_file {
+    if source_file == target_file && !is_new {
         let change =
             metadata_property_change(target_file, ids, "Parent", Some(parent_id), args.push);
         return bytecode_set_property(BytecodeSetPropertyArgs {
@@ -859,24 +900,29 @@ pub(crate) fn move_instances_command(args: MoveInstanceArgs, project: Option<&Pa
     if let Some(query) = query {
         ids = matched_to_move(&source_file, &ids[0], query, args.override_packages)?;
     }
-    let (mut result, ids, studio) =
-        move_instances_between_service_stores(&source_file, &ids, &target_file, &parent_id)?;
+    let ops = moves_between((&source_file, &ids), (&target_file, &parent_id));
+    let mut result = run_ops(ops, args.push, args.override_packages)?;
+    if let Some(object) = result.as_object_mut() {
+        object.remove("stores");
+        let ops = object.remove("ops");
+        let mut ops = ops.as_ref().and_then(Value::as_array).into_iter().flatten();
+        let moved = ops.clone().filter(|op| op["op"] == "move");
+        let moved = moved.flat_map(|op| match &op["path"] {
+            Value::Array(paths) => paths.clone(),
+            path => vec![path.clone()],
+        });
+        let moved = moved.collect::<Vec<_>>();
+        match &moved[..] {
+            [path] => object.insert("path".to_string(), path.clone()),
+            _ => object.insert("instances".to_string(), json!(moved)),
+        };
+        if let Some(made) = ops.find(|op| op["op"] == "parent") {
+            object.insert("createdFolder".to_string(), made["path"].clone());
+        }
+    }
     if let Some(query) = query {
         result["where"] = json!(query);
         result["matched"] = json!(ids.len());
-    }
-    if args.push {
-        let edited = EditedValues {
-            names: ["Parent".to_string()].into(),
-            ids: ids.clone(),
-        };
-        let moved = PushedMatches {
-            settings_file: &target_file,
-            ids: &ids,
-            edited: vec![edited],
-            slow_import: false,
-        };
-        moved.push(&mut result, studio, &ReadBack::default())?;
     }
     crate::app::output::print_json_output(&result, false)
 }

@@ -854,6 +854,9 @@ fn run_cli_from_args(
 ) -> Result<()> {
     daemon::runs_command(&raw_arguments);
     let (arguments, root) = rewrite_leading_root_args(raw_arguments)?;
+    let words = arguments.iter().skip(1);
+    let words = words.map(|word| word.to_string_lossy().into_owned());
+    let words = words.collect::<Vec<_>>();
     let Some((mut cli, matches)) = parse_cli_args(arguments, session.is_some(), root.is_some())?
     else {
         return Ok(());
@@ -907,7 +910,10 @@ fn run_cli_from_args(
         }
     }
     context::set_cli_project(cli.project.clone());
-    let keeps_agent_files = !is_plugin_child() && checks_agent_instructions(&cli.command);
+    let running = matches.subcommand_name().unwrap_or_default();
+    let keeps_agent_files = !is_plugin_child()
+        && checks_agent_instructions(&cli.command)
+        && !cli::queue::only_looks(running, &words);
     run_startup_hooks(&cli, keeps_agent_files, session);
     if !runs_on_an_unsupported_version(&cli.command)
         && let Some(minimum) = update::unsupported_below()
@@ -924,7 +930,7 @@ fn run_cli_from_args(
     }
     let project = cli.project.clone();
     let dispatched = app::profile::span("command");
-    let running = context::run_as(matches.subcommand_name().unwrap_or_default());
+    let running = context::run_as(running);
     let result = cli::dispatch::dispatch(cli.command, project.as_deref());
     drop(running);
     drop(dispatched);

@@ -82,7 +82,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ("upd", "Examples:\n  rbx upd"),
     (
         "oc",
-        "Categories from data to server take ACTION [VALUE]...; `rbx oc CATEGORY --help` lists each action with its values, method and path.\n\nExamples:\n  rbx oc key add studio\n  rbx oc games \"Brainrot Town\"\n  rbx oc fetch \"Brainrot Town\" -r ./BrainrotTown\n  rbx oc key\n  rbx oc universe\n  rbx oc server list\n  rbx oc server find 61146e49-9b1a-496d-ab0e-acb8122eba02\n  rbx oc server logs 2797 61146e49-9b1a-496d-ab0e-acb8122eba02 -l 1000 --severity error --grep DataStore\n  rbx oc data entries Players --all\n  rbx oc analytics metrics --field metric=DailyActiveUsers --field granularity=OneDay --field startTime=2026-01-01T00:00:00Z --field endTime=2026-02-01T00:00:00Z\n  rbx oc event list --limit 10",
+        "Categories from data to server take ACTION [VALUE]...; `rbx oc CATEGORY --help` lists each action with its values, method and path.\n\nExamples:\n  rbx oc key add studio\n  rbx oc games \"Brainrot Town\"\n  rbx oc fetch \"Brainrot Town\" -r ./BrainrotTown\n  rbx oc key\n  rbx oc universe\n  rbx oc server list\n  rbx oc server find 61146e49-9b1a-496d-ab0e-acb8122eba02\n  rbx oc server logs 2797 61146e49-9b1a-496d-ab0e-acb8122eba02 -l 1000 --severity error --grep DataStore\n  rbx oc server logs --severity error\n  rbx oc data entries Players --all\n  rbx oc analytics metrics --field metric=DailyActiveUsers --field granularity=OneDay --field startTime=2026-01-01T00:00:00Z --field endTime=2026-02-01T00:00:00Z\n  rbx oc event list --limit 10",
     ),
     (
         "ip",
@@ -160,7 +160,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ("ss", "Examples:\n  rbx ss DataStore UpdateAsync"),
     (
         "sg",
-        "Examples:\n  rbx sg \"DailyReward\"\n  rbx sg DailyReward --fn\n  rbx sg -E 'Fire(Server|AllClients)' --in DataHandler --not Admin\n  rbx sg OnServerEvent --in '*.server.luau'\n  rbx sg --requires DataHandler\n  rbx sg --unrequired --not Packages",
+        "Examples:\n  rbx sg \"DailyReward\"\n  rbx sg DailyReward --fn\n  rbx sg -E 'Fire(Server|AllClients)' --in DataHandler --not Admin\n  rbx sg OnServerEvent --in '*.server.luau'\n  rbx sg --requires DataHandler\n  rbx sg --unrequired --not Packages\n  rbx sg --remotes --in ShopHandler\n  rbx sg --unkept --in ServerScriptService",
     ),
     (
         "sr",
@@ -239,7 +239,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ("dp", "Examples:\n  rbx dp"),
     (
         "se",
-        "Examples:\n  rbx se src/ServerScriptService/Main.server.luau 'local speed = 16' 'local speed = 24'\n  rbx se ServerScriptService.Main 'oldCall()' 'newCall()' 'legacy = true' '' -f src/ReplicatedStorage/Config.luau 'Rounds = 3' 'Rounds = 5'\n  rbx se src/ReplicatedStorage/Config.luau oldName newName --all --no-push\n  rbx se src/ServerScriptService/Rounds.server.luau --new draft.luau",
+        "Examples:\n  rbx se src/ServerScriptService/Main.server.luau 'local speed = 16' 'local speed = 24'\n  rbx se ServerScriptService.Main 'oldCall()' 'newCall()' 'legacy = true' '' -f src/ReplicatedStorage/Config.luau 'Rounds = 3' 'Rounds = 5'\n  rbx se src/ReplicatedStorage/Config.luau oldName newName --all --no-push\n  rbx se src/ServerScriptService 'GetCoins(' 'GetMoney(' --all\n  rbx se Shop:Buy,Sell,120-310 --to Trade\n  rbx se src/ServerScriptService/Rounds.server.luau --new draft.luau",
     ),
     ("ps", "Examples:\n  rbx ps src/StarterGui/Menu.client.luau"),
     (

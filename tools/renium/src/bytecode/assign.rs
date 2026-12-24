@@ -141,6 +141,13 @@ impl Edits {
         self.read.places.insert(id, pivot.clone());
     }
 
+    /// Notes what this has of the instance `id` in `others`, where it is `now`.
+    pub(crate) fn give(&mut self, id: &str, others: &mut Self, now: &str) {
+        if let Some(set) = self.ids.remove(id) {
+            others.note(now, self.sets[set].iter().cloned());
+        }
+    }
+
     /// Forgets the instances whose ids are not among `left`.
     pub(crate) fn keep(&mut self, left: &HashSet<&str>) {
         self.ids.retain(|id, _| left.contains(id.as_str()));

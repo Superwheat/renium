@@ -398,7 +398,15 @@ fn push_hit_line(text: &mut String, hit: &Value, range: Option<&str>) {
         }
         None => text.push_str(line),
     }
+    push_mark(text, hit);
     text.push('\n');
+}
+
+/// What a search says of a hit or a script beside its text.
+fn push_mark(text: &mut String, entry: &Value) {
+    if let Some(mark) = entry.get("mark").and_then(Value::as_str) {
+        text.push_str(&format!(" ({mark})"));
+    }
 }
 
 /// One function of a `--fn` grep: a `FIRST-LAST name` line, then its source,
@@ -496,6 +504,7 @@ fn push_script_row(text: &mut String, result: &Value) {
         (None, Some(lines)) => text.push_str(&format!(" {lines} lines")),
         (None, None) => {}
     }
+    push_mark(text, result);
     text.push('\n');
 }
 
@@ -594,6 +603,10 @@ pub(super) fn script_hits_text(value: &Value) -> String {
             "byVariable",
             "these scripts require what a variable holds, which may be one of them:\n".to_owned(),
         ),
+        (
+            "byCaller",
+            "made once for each call of a function that other scripts may call:\n".to_owned(),
+        ),
     ];
     for (key, told) in sections {
         let results = items(value, key);
@@ -604,6 +617,27 @@ pub(super) fn script_hits_text(value: &Value) -> String {
             push_script_row(&mut text, result);
             push_script_lines(&mut text, result);
         }
+    }
+    if !items(value, "unprinted").is_empty() {
+        text.push_str("also called, not printed:\n");
+    }
+    for unprinted in items(value, "unprinted") {
+        text.push_str(&format!("{}\n", unprinted.as_str().unwrap_or_default()));
+    }
+    if let Some(harmless) = value.get("harmless") {
+        let told = [
+            ("once", "made once at the start"),
+            (
+                "ownInstance",
+                "on what the function around them made or was given, which ends with it",
+            ),
+        ];
+        let told = told.iter().filter(|(key, _)| harmless[key] != json!(0));
+        let told = told.map(|(key, told)| format!("{} {told}", harmless[key]));
+        text.push_str(&format!(
+            "left out: {}\n",
+            told.collect::<Vec<_>>().join(", ")
+        ));
     }
     text.truncate(text.trim_end().len());
     match (note, text.is_empty()) {
@@ -634,6 +668,12 @@ pub(crate) fn script_grep_command(
     let (root, source) = script_roots(project)?;
     if args.requires.is_some() || args.unrequired {
         return print_script_hits(super::requires::search(&root, &source, &args));
+    }
+    if args.remotes {
+        return print_script_hits(super::remotes::remotes(&root, &source, &args));
+    }
+    if args.unkept {
+        return print_script_hits(super::remotes::unkept(&root, &source, &args));
     }
     let mut texts = args.texts;
     let mut words = args.paths;
@@ -811,7 +851,7 @@ fn listed_names(list: &str) -> Vec<&str> {
 
 /// A read target split into its path and the line ranges or the names after
 /// its first `:` that is not a drive's, separated by commas.
-fn split_target(target: &str) -> (&str, LineRanges, Vec<&str>) {
+pub(super) fn split_target(target: &str) -> (&str, LineRanges, Vec<&str>) {
     let parts = target
         .match_indices(':')
         .map(|(at, _)| (&target[..at], &target[at + 1..]))
@@ -2797,6 +2837,27 @@ pub(super) fn named_places(mapping: &ScriptMapping, name: &str) -> Result<Vec<St
         places.extend(below.into_iter().map(str::to_string));
     }
     Ok(places)
+}
+
+/// The scripts of a folder, an instance path or a pattern; none for a name
+/// that only scripts have.
+pub(super) fn scripts_of_folder(
+    mapping: &ScriptMapping,
+    name: &str,
+) -> Result<Vec<PathBuf>, Failure> {
+    let path = mapping.project_path(name);
+    let places = if name.contains('*') {
+        scripts_matching(mapping, name)?
+    } else if mapping.root.join(&path).is_dir() || mapping.scripts_named(&path).is_empty() {
+        named_places(mapping, name)?
+    } else {
+        Vec::new()
+    };
+    let scripts = mapping.tree().0.iter().filter(|script| {
+        let script = relative(mapping.root, script);
+        places.iter().any(|place| in_scope(&script, place))
+    });
+    Ok(scripts.cloned().collect())
 }
 
 /// The scripts whose path, or the end of it, a pattern such as

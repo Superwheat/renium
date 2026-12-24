@@ -28,6 +28,7 @@ pub(crate) mod value_text;
 use crate::app::mcp::checks::quoted;
 use crate::app::output::{OutputMode, ReportedFailure, print_json_output};
 use crate::automation::reconcile::history::{KeptFiles, keep_files, record_published_files};
+use crate::automation::requires::{note_requires, placed_path};
 use crate::automation::tools::{has_script_extension, script_named};
 use crate::bytecode::answer::{EXAMPLES, Refusals, listed, listed_paths, unshared};
 use crate::bytecode::assign::{Assigned, Edits};
@@ -3199,8 +3200,8 @@ fn finish_set_property(
             previous_path,
         )?;
     }
-    let placed = crate::automation::requires::placed_path(&result);
-    crate::automation::requires::note_requires(&mut result, &placed);
+    let placed = placed_path(&mut result, false);
+    note_requires(&mut result, &placed, args.push)?;
     print_json_output(&result, args.pretty)
 }
 
@@ -3345,7 +3346,7 @@ fn set_property_of_several(
     let edits = (ids.iter())
         .map(|id| (Edited::Id(id), assignments.as_slice()))
         .collect::<Vec<_>>();
-    let (outcomes, studio, noted) = set_store_properties(&args, stores, &edits)?;
+    let (mut outcomes, studio, noted) = set_store_properties(&args, stores, &edits)?;
     let mut stands = Vec::with_capacity(paths.len());
     for (path, set) in paths.iter_mut().zip(&outcomes) {
         let now = set.iter().find_map(|outcome| {
@@ -3398,10 +3399,10 @@ fn set_property_of_several(
         };
         edited.push(&mut result, studio, &read)?;
     }
-    let placed = (outcomes.iter().flatten())
-        .flat_map(crate::automation::requires::placed_path)
+    let placed = (outcomes.iter_mut().flatten())
+        .flat_map(|outcome| placed_path(outcome, false))
         .collect::<Vec<_>>();
-    crate::automation::requires::note_requires(&mut result, &placed);
+    note_requires(&mut result, &placed, args.push)?;
     print_json_output(&result, args.pretty)
 }
 
@@ -3472,9 +3473,9 @@ pub(crate) fn bytecode_rename_where(
     let edits = (ids.iter().zip(&named))
         .map(|(id, name)| (Edited::Id(id), name.as_slice()))
         .collect::<Vec<_>>();
-    let (outcomes, studio, noted) = set_store_properties(&args, stores, &edits)?;
-    let placed = (outcomes.iter().flatten())
-        .flat_map(crate::automation::requires::placed_path)
+    let (mut outcomes, studio, noted) = set_store_properties(&args, stores, &edits)?;
+    let placed = (outcomes.iter_mut().flatten())
+        .flat_map(|outcome| placed_path(outcome, false))
         .collect::<Vec<_>>();
     // One write covers every rename, so each outcome lists every changed path.
     let changed_paths = outcomes
@@ -3511,7 +3512,7 @@ pub(crate) fn bytecode_rename_where(
         };
         matches.push(&mut result, studio, &read)?;
     }
-    crate::automation::requires::note_requires(&mut result, &placed);
+    note_requires(&mut result, &placed, push)?;
     print_json_output(&result, false)
 }
 
@@ -4290,7 +4291,8 @@ impl StorePropertyEdit<'_> {
         let preparing = crate::app::profile::span("studio prep");
         let mut studio = add_batch::StudioPrep::default();
         if let Some((before_document, _)) = &self.before {
-            studio.add_store(before_document, &self.document, self.settings_file);
+            let documents = (before_document, &self.document);
+            studio.add_store(documents, self.settings_file, (Vec::new(), &HashSet::new()));
         }
         drop(preparing);
         let folders = FolderSpellings::respell(&writes, &removals, &[]);
@@ -4301,6 +4303,15 @@ impl StorePropertyEdit<'_> {
             .map(|assignment| assignment.index)
             .collect::<Vec<_>>();
         let paths = edit::studio_paths(&self.document, self.settings_file, &structural);
+        let from = self
+            .before
+            .as_ref()
+            .map_or_else(HashMap::new, |(before, _)| {
+                let ids = structural
+                    .iter()
+                    .map(|index| &self.document.instances[*index].settings_id);
+                edit::stored_paths(before, self.settings_file, &ids.collect())
+            });
         let results = applied
             .iter()
             .map(|outcomes| {
@@ -4336,6 +4347,7 @@ impl StorePropertyEdit<'_> {
                             result["className"] = json!(instance.class_name);
                             result["pathSegments"] = json!(path.map(|path| &path.path_segments));
                             result["pathOrdinals"] = json!(path.map(|path| &path.path_ordinals));
+                            result["from"] = json!(from.get(&instance.settings_id));
                         }
                         result
                     })

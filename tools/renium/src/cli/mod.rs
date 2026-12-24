@@ -459,7 +459,7 @@ pub(super) enum Commands {
     #[command(
         name = "ck",
         alias = "check",
-        about = "Check Luau syntax offline without executing code"
+        about = "Check Luau syntax offline without executing code, and name the requires that lead to no module and the names defined nowhere"
     )]
     CheckLuau(syntax::CheckArgs),
     #[command(
@@ -1993,7 +1993,7 @@ pub(super) struct ScriptGrepArgs {
         help = "Text to find; with -c alone every script is listed with its length",
         allow_hyphen_values = true,
         value_parser = SearchText,
-        required_unless_present_any = ["count", "texts", "requires", "unrequired"]
+        required_unless_present_any = ["count", "texts", "requires", "unrequired", "remotes", "unkept"]
     )]
     pub(super) query: Option<String>,
     #[arg(
@@ -2017,6 +2017,18 @@ pub(super) struct ScriptGrepArgs {
         conflicts_with_all = ["query", "texts", "requires", "count", "functions", "body", "only_matching", "regex", "word", "offset", "context", "before_context", "after_context"]
     )]
     pub(super) unrequired: bool,
+    #[arg(
+        help = "Print every remote event and function that clients can call: its server handler whole, also one connected by name or through the game's own network module, who fires it with what, and the functions of the game the handler calls",
+        long,
+        conflicts_with_all = ["query", "texts", "requires", "unrequired", "count", "functions", "body", "only_matching", "regex", "word", "offset", "context", "before_context", "after_context"]
+    )]
+    pub(super) remotes: bool,
+    #[arg(
+        help = "Find event connections that leak: made again and again inside a function and kept by nothing, on a signal that outlives it",
+        long,
+        conflicts_with_all = ["query", "texts", "requires", "unrequired", "remotes", "count", "functions", "body", "only_matching", "regex", "word", "offset", "context", "before_context", "after_context"]
+    )]
+    pub(super) unkept: bool,
     #[arg(
         short = 'n',
         short_aliases = ['F', 'r', 'H'],
@@ -2701,7 +2713,7 @@ pub(super) struct ProjectInstanceArgs {
 #[derive(Args, Default)]
 pub(super) struct DestinationArgs {
     #[arg(
-        help = "Parent settings ID or path, also in another service (ReplicatedStorage.Models); a copy goes beside the original without it",
+        help = "Parent settings ID or path, also in another service (ReplicatedStorage.Models); folders the path lacks are made; a copy goes beside the original without it",
         short = 'I',
         long = "parent",
         aliases = ["parent-settings-id", "parent-id"],
