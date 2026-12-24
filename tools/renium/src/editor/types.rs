@@ -329,21 +329,6 @@ pub(crate) fn expand_editor_target_settings_ids(
             ids.insert(trimmed);
         }
     }
-    for list_path in &args.target_settings_id_files {
-        let raw = fs::read_to_string(list_path).with_context(|| {
-            format!(
-                "Failed to read target settings id file {}",
-                list_path.display()
-            )
-        })?;
-        for line in raw.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            ids.insert(trimmed);
-        }
-    }
     Ok(ids)
 }
 

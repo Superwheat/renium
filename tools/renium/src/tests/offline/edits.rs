@@ -3051,6 +3051,36 @@ fn a_store_edit_prepares_studio_for_its_own_renames_and_moves_only() {
 }
 
 #[test]
+fn a_push_of_an_instance_takes_the_files_of_the_scripts_it_holds() {
+    let fx = Fixture::new("push-of-ids");
+    let (root, store) = (fx.path("."), fx.store_arg("Workspace"));
+    let list = fx.path("ids.txt");
+    fs::write(&list, "# the lobby\nlobby\n").unwrap();
+    crate::daemon::TEST_DAEMON.set(Some(|_, parameters| {
+        json!({
+            "unchanged": parameters["targetSettingsIds"] == json!(["gone"]),
+            "sent": parameters["changedPaths"],
+        })
+    }));
+    let push = |selected: &[&str]| fx.json(&[&["ps", "-r", &root, &store], selected].concat());
+    let helper = "<root>/src/Workspace/Lobby/Helper.client.luau";
+    for (selected, scripts) in [
+        (&["-i", "lobby"][..], &[helper][..]),
+        (&["-I", &list], &[helper]),
+        (&["-i", "Workspace/lobby"], &[helper]),
+        (&["-i", "door"], &[]),
+        (&["-i", "lobby", "-t", "Name"], &[]),
+    ] {
+        let sent = push(selected).ok()["sent"].clone();
+        let expected = [&["<root>/instances/Workspace.renium"], scripts].concat();
+        assert_eq!(sent, json!(expected), "{selected:?}");
+    }
+    let refused = push(&["-i", "gone"]).err();
+    assert!(refused.starts_with("No instance in the files has the ID `gone`"));
+    crate::daemon::TEST_DAEMON.set(None);
+}
+
+#[test]
 fn a_store_edit_notes_the_values_its_push_sends_and_reads_back() {
     use crate::cli::BytecodeSetPropertyArgs;
 

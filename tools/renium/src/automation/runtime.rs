@@ -324,11 +324,6 @@ pub(super) fn automation_push_args(
         args.previous_class_names = serde_json::from_value(previous.clone())
             .context("previousClassNames must map settingsId to a class")?;
     }
-    args.target_settings_id_files = automation_strings(object, "targetSettingsIdFiles")
-        .into_iter()
-        .map(PathBuf::from)
-        .map(|path| bound_context::path(context, path))
-        .collect();
     args.target_properties = automation_strings(object, "targetProperties");
     if let Some(edited) = object.get("editedValues").filter(|v| !v.is_null()) {
         args.edited_values = serde_json::from_value(edited.clone())
@@ -792,7 +787,6 @@ pub(super) fn push_is_filtered(parameters: &Value) -> bool {
         "changedPaths",
         "changedPathsFiles",
         "targetSettingsIds",
-        "targetSettingsIdFiles",
         "targetProperties",
     ]
     .into_iter()
