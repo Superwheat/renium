@@ -1541,8 +1541,9 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 	end
 
 	-- The menu that is open over the game with what closes it, a hidden HUD, and
-	-- as a second result the element the menu stands in.
-	local function guiScreenNote(playerGui): (string?, any)
+	-- after that the element the menu stands in and whether it is a mere cover:
+	-- nothing on it can be pressed, so it goes by itself, as a loading screen does.
+	local function guiScreenNote(playerGui): (string?, any, boolean?)
 		local canvas = canvasOf(nil)
 		local shown, buttons, closers, backs, hud, hudShown = {}, {}, {}, {}, nil, false
 		for _, object in playerGui:GetDescendants() do
@@ -1585,8 +1586,8 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 			end
 			return paths
 		end
-		local function openMenu(): (string?, any)
-			local covered, cover
+		local function openMenu(): (string?, any, boolean?)
+			local covered, cover, isMere
 			for _, hit in shownAtCenter(playerGui, canvas) do
 				local share = screenShare(hit, canvas.screen)
 				if share < 0.05 then
@@ -1612,19 +1613,20 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 					scope = scope.Parent
 				end
 				if #inside > 0 and (covered == nil or share < COVER_SHARE and cover:IsDescendantOf(window)) then
-					covered, cover = `{guiOrdinalPath(playerGui, window)} is open; its buttons: {table.concat(inside, ", ")}`, window
+					covered, cover, isMere = `{guiOrdinalPath(playerGui, window)} is open; its buttons: {table.concat(inside, ", ")}`, window, false
 				elseif covered == nil and hiding then
-					covered, cover = `{guiOrdinalPath(playerGui, hit)} covers the screen`, hit
+					local path = guiOrdinalPath(playerGui, hit)
+					covered, cover, isMere = `{path} covers the screen; wait 'not {path}' returns when it is gone`, hit, true
 				end
 			end
-			return covered, cover
+			return covered, cover, isMere
 		end
-		local menu, scope = openMenu()
+		local menu, scope, isMere = openMenu()
 		local notes = { menu }
 		if hud ~= nil and not hudShown then
 			notes[#notes + 1] = `{guiOrdinalPath(playerGui, hud)} is hidden`
 		end
-		return if #notes > 0 then table.concat(notes, "; ") else nil, scope
+		return if #notes > 0 then table.concat(notes, "; ") else nil, scope, isMere
 	end
 
 	local function guiElements(playerGui)
@@ -3013,6 +3015,10 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		inWorld = standsInWorld,
 		layerOf = layerOf,
 		pathOf = pathOf,
+		cover = function(): string?
+			local _, scope, isMere = guiScreenNote(api.gui.root())
+			return if isMere then pathOf(scope) else nil
+		end,
 		label = guiLabel,
 		imageState = imageState,
 		find = findTarget,

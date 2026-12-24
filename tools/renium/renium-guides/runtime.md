@@ -35,7 +35,7 @@ What a run costs is its code plus its result, so:
 
 ## Names and steps
 
-Every chunk (`l`, `lc`, `wait`, `--until`, `--setup`, `--server`, `--client`, `--result`) has these names, with no `require`, `GetPlayers()` or `WaitForChild` before them. A local, a global or a Luau name of your own wins. Edit has the modules, the services, `change` and `till`; the rest needs Play, and an error says so.
+Every chunk (`l`, `lc`, `wait`, `--until`, `--setup`, `--server`, `--client`, `--result`) has these names, with no `require`, `GetPlayers()` or `WaitForChild` before them. A local, a global or a Luau name of your own wins. Edit has the modules, the services, `change`, `till` and `saved`; the rest needs Play, and an error says so.
 
 - `me` is the client's own player, on the server the first one or the one `-p` names; `p1`, `p2` and so on are the players by the number that `-p` takes, which each keeps when another leaves. A chunk that names one waits up to 5 s for the first player to join.
 - `char(p)`, `root(p)`, `hum(p)` (`me` without an argument) give the living character: the first use in a chunk waits until a dead player has respawned, and when he does not the error says why (`Ann is dead and did not respawn within 5 s; CharacterAutoLoads is off, ...`). After that they give what the player has now, so a chunk that kills `me` can wait for `hum(me).Health <= 0` and then for another `char(me)`.
@@ -44,7 +44,9 @@ Every chunk (`l`, `lc`, `wait`, `--until`, `--setup`, `--server`, `--client`, `-
 - `change(what, act, seconds)` reads `what` (a function, a value object, or a table of them), runs `act` and returns `before`, `after` and `seconds` as soon as the value has changed and rests, for a table only the fields that changed. `note` says `unchanged for 5 s` when nothing did; `act` holds what the act returned or its error.
 - `till(condition, seconds)` returns the condition's value and the seconds it took, or `false` and what it was at the end (10 s).
 - `rec(thing, ...)` records from now on, across chunks: health, deaths and respawns of a player or NPC, attributes, value objects, `leaderstats`, children that come and go, what a remote or bindable receives, and the calls of a module with what they returned (`rec(Shop, "Buy")`, or `rec(Shop)` for all of its functions). `rec()` returns the lines with their times. It follows a respawned character and a replaced object of the same name. The next `rec(thing)` after a read starts over and puts recorded functions back.
-- `saved(who)` returns every key with the player's id or name that the game has read or written, as `Store/key`, from a Play started with `--saves copy`. It never writes.
+- `saved(who)` returns every key with the player's id or name that the game has read or written, as `Store/key`, from a Play started with `--saves copy`.
+  In Edit of the published place it takes any player's name or id and reads his real saves, with no Open Cloud key: `rbx l --edit 'return saved("Ann")'` finds every key with his id in the stores the code names, also under spellings that only other players' keys have. Each has `now`, `savedAt` and `was`: by time, the fields that were different then.
+  `rbx l --edit 'return saved("Ann", function(saves) saves["Main/Player_7"].Coins = 500 end)'` repairs them. It writes only the keys the function changed, refuses one that the game has saved since the read (he is playing), and returns `before` and `after`.
 
 ```powershell
 rbx l --server "return stand(me, workspace.Lobby.Coin), change(function() return DataService.get(me).Coins end, function() Shop.Buy(me, 'Sword') end)"

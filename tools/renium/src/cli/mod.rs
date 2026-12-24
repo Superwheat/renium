@@ -1,6 +1,7 @@
 use std::ffi::OsString;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use clap::builder::{PathBufValueParser, TypedValueParser};
@@ -56,6 +57,58 @@ fn condition_argument(value: &str) -> Result<String, String> {
         }
         quoted => Ok(quoted.unwrap_or(value).to_string()),
     }
+}
+
+/// A chunk of a play start and its turn: the chunks run as they were typed.
+#[derive(Clone, Debug)]
+pub(crate) struct Chunk {
+    code: String,
+    turn: usize,
+}
+
+impl Chunk {
+    pub(crate) fn runs_before(&self, other: &Self) -> bool {
+        self.turn < other.turn
+    }
+}
+
+impl From<&str> for Chunk {
+    fn from(code: &str) -> Self {
+        static TURNS: AtomicUsize = AtomicUsize::new(0);
+        Self {
+            code: code.to_string(),
+            turn: TURNS.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+}
+
+impl std::ops::Deref for Chunk {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.code
+    }
+}
+
+/// A save the copy of a test starts with; null takes the key away.
+#[derive(Clone, Debug, Deserialize, PartialEq, serde::Serialize)]
+pub(crate) struct Seed {
+    pub(crate) store: String,
+    pub(crate) key: String,
+    pub(crate) value: serde_json::Value,
+}
+
+pub(crate) fn seed_argument(text: &str) -> Result<Seed, String> {
+    const FORM: &str = "give STORE/KEY=JSON as in 'Main/Player_{id}={\"Coins\":5}', or STORE/KEY=null to take the key away";
+    let (title, value) = text.split_once('=').ok_or(FORM)?;
+    let (store, key) = title.split_once('/').ok_or(FORM)?;
+    let value = serde_json::from_str(value)
+        .map_err(|error| format!("the value of {title} is not JSON ({error}); {FORM}"))?;
+    Ok(Seed {
+        store: store.to_string(),
+        key: key.to_string(),
+        value,
+    })
 }
 
 fn run_limit_argument(value: &str) -> anyhow::Result<f64> {
@@ -2168,6 +2221,7 @@ pub(crate) enum SavesMode {
 }
 
 const SAVES_HELP: &str = "Data stores and memory stores the test changes: `copy` reads the real saves and keeps every change in a throwaway copy, which later starts go on with; `fresh` starts that copy over from the real saves; `real` changes the real saves, the default. A restart keeps the choice (Windows)";
+const SEED_HELP: &str = "Put this save into the copy after the last session ended and before this one starts; {id} is the user id of the first player, null takes the key away. Starts with --saves copy unless fresh is given (Windows)";
 const BLOCK_HTTP_HELP: &str = "With --saves copy or fresh: start a game that can send data to other sites, and let those requests fail";
 
 #[derive(Parser)]
@@ -2223,6 +2277,14 @@ pub(super) struct StartStopPlayArgs {
         conflicts_with_all = ["stop", "add_players", "leave", "kill_orphans"]
     )]
     pub(super) saves: Option<SavesMode>,
+    #[arg(
+        help = SEED_HELP,
+        long,
+        value_name = "STORE/KEY=JSON",
+        value_parser = seed_argument,
+        conflicts_with_all = ["stop", "add_players", "leave", "kill_orphans"]
+    )]
+    pub(super) seed: Vec<Seed>,
     #[arg(help = BLOCK_HTTP_HELP, long)]
     pub(super) block_http: bool,
     #[arg(
@@ -2260,14 +2322,14 @@ pub(super) struct StartStopPlayArgs {
     )]
     pub(super) until_timeout: f64,
     #[arg(
-        help = "Once the waits hold or one ends unmet, evaluate this Luau expression (or chunk) once on the server and return it as `result`, tables included",
+        help = "Once the waits hold or one ends unmet, evaluate this Luau expression (or chunk) once on the server and return it as `result`, tables included; typed after --client-result it runs after it",
         long,
         alias = "server",
         value_name = "LUAU",
         allow_hyphen_values = true,
         conflicts_with = "stop"
     )]
-    pub(super) result: Option<String>,
+    pub(super) result: Option<Chunk>,
     #[arg(
         help = "Once the waits hold or one ends unmet, evaluate this Luau expression (or chunk) once on the first client and return it as `clientResult`",
         long,
@@ -2276,7 +2338,7 @@ pub(super) struct StartStopPlayArgs {
         allow_hyphen_values = true,
         conflicts_with = "stop"
     )]
-    pub(super) client_result: Option<String>,
+    pub(super) client_result: Option<Chunk>,
     #[arg(
         help = "Return as soon as the session runs. Without this a start waits until every player has joined, stands in the game and has his leaderstats, tools, attributes and UI; one whose game spawns nobody by itself is not waited for",
         long,
@@ -2371,6 +2433,11 @@ pub(super) struct StartStopPlayArgs {
     )]
     pub(super) probe: bool,
     #[arg(skip)]
+    pub(super) rejoin: Option<Chunk>,
+    /// Whether the start also waits until no loading screen hides the game.
+    #[arg(skip)]
+    pub(super) past_cover: bool,
+    #[arg(skip)]
     pub(super) stop_on_failure: bool,
     #[arg(skip)]
     pub(super) session_device: Option<serde_json::Value>,
@@ -2462,6 +2529,8 @@ pub(super) struct TestPlayArgs {
         hide_possible_values = true
     )]
     pub(super) saves: Option<SavesMode>,
+    #[arg(help = SEED_HELP, long, value_name = "STORE/KEY=JSON", value_parser = seed_argument)]
+    pub(super) seed: Vec<Seed>,
     #[arg(help = BLOCK_HTTP_HELP, long)]
     pub(super) block_http: bool,
     #[arg(
@@ -2503,13 +2572,13 @@ pub(super) struct TestPlayArgs {
     )]
     pub(super) until_timeout: f64,
     #[arg(
-        help = "Evaluate this Luau expression/chunk on the server once waits hold or one ends unmet",
+        help = "Evaluate this Luau expression/chunk on the server once waits hold or one ends unmet; typed after --client it runs after it",
         long,
         visible_alias = "server",
         value_name = "LUAU",
         allow_hyphen_values = true
     )]
-    pub(super) result: Option<String>,
+    pub(super) result: Option<Chunk>,
     #[arg(
         help = "Evaluate this Luau expression/chunk on the first client once waits hold or one ends unmet",
         long,
@@ -2517,7 +2586,14 @@ pub(super) struct TestPlayArgs {
         value_name = "LUAU",
         allow_hyphen_values = true
     )]
-    pub(super) client_result: Option<String>,
+    pub(super) client_result: Option<Chunk>,
+    #[arg(
+        help = "After the checks end the session, so the game saves, start it again with the same players, saves and waits, and evaluate this on the server; the value comes back as rejoined",
+        long,
+        value_name = "LUAU",
+        allow_hyphen_values = true
+    )]
+    pub(super) rejoin: Option<Chunk>,
     #[arg(
         help = "Capture a screenshot before stopping Play; pass FILE.png only to keep it",
         long,
@@ -2561,6 +2637,7 @@ impl TestPlayArgs {
             leave: false,
             mode: self.mode,
             saves: self.saves,
+            seed: self.seed,
             block_http: self.block_http,
             until: self.until,
             client_until: self.client_until,
@@ -2568,6 +2645,7 @@ impl TestPlayArgs {
             until_timeout: self.until_timeout,
             result: self.result,
             client_result: self.client_result,
+            rejoin: self.rejoin,
             no_ready: false,
             plain: self.plain,
             remember: false,
@@ -2583,6 +2661,7 @@ impl TestPlayArgs {
             shot: self.shot,
             screen: self.screen,
             probe: false,
+            past_cover: false,
             stop_on_failure: !self.keep_open,
             session_device: None,
         }

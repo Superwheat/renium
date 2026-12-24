@@ -105,7 +105,8 @@ local function client()
 			RaycastParams = { new = function() return {} end },
 		},
 	})()
-	local watcher = module.create()
+	local shown = {}
+	local watcher = module.create(function() return shown.cover end)
 	local function spawn(height)
 		local character = new("Model", nil, "Player1", { position = Vector3.new(0, 3, 0) })
 		local root = new("Part", character, "HumanoidRootPart", { Position = Vector3.new(0, 3, 0), Anchored = false })
@@ -133,14 +134,14 @@ local function client()
 					event()
 				end
 			end
-			waiting = watcher.playerState({ spawns = spawns }).waiting
+			waiting = watcher.playerState({ spawns = spawns, cover = shown.asked }).waiting
 			if waiting == nil then
 				return clock, nil
 			end
 		end
 		return clock, waiting
 	end
-	return { player = player, backpack = backpack, watcher = watcher, spawn = spawn, ready = ready }
+	return { player = player, backpack = backpack, watcher = watcher, spawn = spawn, ready = ready, shown = shown }
 end
 
 do
@@ -182,6 +183,18 @@ do
 		new("Tool", game.backpack, "Sword")
 	end
 	assert(game.watcher.playerState({}).waiting == nil, "a notice that comes back and a respawn are nothing new")
+end
+
+do
+	local game = client()
+	game.spawn(0)
+	game.shown.cover = "Loading.Back"
+	assert(game.ready(10) < 1, "a start with a condition of its own does not wait for a loading screen")
+	game.shown.asked = true
+	local after, waiting = game.ready(3)
+	assert(after > 3 and waiting == "is behind Loading.Back", waiting)
+	after, waiting = game.ready(10, { [4] = function() game.shown.cover = nil end })
+	assert(after > 4 and after < 4.3 and waiting == nil, `the screen is clear at 4 s, got {after}`)
 end
 
 do

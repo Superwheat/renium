@@ -925,18 +925,19 @@ do
 
 	local loading = new("ScreenGui", playerGui, { Name = "Loading", DisplayOrder = 9 })
 	local cover = gui("Frame", loading, "Cover", 0, -58, 1280, 720, { BackgroundTransparency = 0, Active = true })
-	assert(screen() == "Loading.Cover covers the screen", screen())
+	local gone = "Loading.Cover covers the screen; wait 'not Loading.Cover' returns when it is gone"
+	assert(screen() == gone and api.gui.cover() == "Loading.Cover", screen())
 	gui("TextButton", cover, "Play", 600, 500, 80, 40, { Text = "Play" })
-	assert(screen() == "Loading.Cover is open; its buttons: Loading.Cover.Play", screen())
+	assert(screen() == "Loading.Cover is open; its buttons: Loading.Cover.Play" and api.gui.cover() == nil, screen())
 	cover:Destroy()
 	local poster = gui("ImageLabel", loading, "Poster", 0, -58, 1280, 720, { Image = "poster" })
-	assert(screen() == "Loading.Poster covers the screen", screen())
+	assert(screen() == string.gsub(gone, "Cover", "Poster"), screen())
 	assert(api.gui.read("Main") == "shown, behind Loading.Poster, which covers the screen", api.gui.read("Main"))
 	assert(api.gui.read("Loading") == "shown" and string.find(api.gui.read("Main.HUD.Shop"), "@50,378, behind Loading.Poster", 1, true))
 	loading.Name = "Effects"
 	assert(screen() == nil and api.gui.read("Main") == "shown", "a picture by itself may be a vignette")
 	local progress = gui("TextLabel", poster, "Progress", 600, 500, 80, 40, { Text = "30%" })
-	assert(screen() == "Effects.Poster covers the screen", screen())
+	assert(api.gui.cover() == "Effects.Poster", screen())
 	poster.ImageTransparency = 0.8
 	assert(screen() == nil, "it is fading out")
 	progress:Destroy()
