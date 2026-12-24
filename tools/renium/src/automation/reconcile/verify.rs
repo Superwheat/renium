@@ -277,6 +277,16 @@ pub(crate) fn snapshots_equivalent(
     Ok(snapshot_differences(left, right)?.is_empty())
 }
 
+/// Whether `path` is a folder on one side and nothing on the other. A folder
+/// is no more than what is in it: a capture of Studio has one for every
+/// service, and Git keeps no empty one.
+pub(crate) fn only_a_folder(left: &ProjectSnapshot, right: &ProjectSnapshot, path: &Path) -> bool {
+    matches!(
+        (left.entries.get(path), right.entries.get(path)),
+        (Some(SnapshotEntry::Directory), None) | (None, Some(SnapshotEntry::Directory))
+    )
+}
+
 pub(crate) fn snapshot_path_differences(
     left: &ProjectSnapshot,
     right: &ProjectSnapshot,
@@ -599,6 +609,7 @@ fn verify_snapshot_delta(
         .iter()
         .filter(|path| {
             !entries_equivalent(path, before.entries.get(*path), desired.entries.get(*path))
+                && !only_a_folder(before, desired, path)
         })
         .collect::<HashSet<_>>();
     let mut job_paths = asked

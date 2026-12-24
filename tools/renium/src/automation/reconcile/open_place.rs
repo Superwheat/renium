@@ -35,8 +35,8 @@ impl OpenStudio {
         self.pid == other.pid && self.started.abs_diff(other.started) <= CLOCK_SLACK
     }
 
-    fn opened(&self, file: &LocalFileStamp) -> bool {
-        self.started + CLOCK_SLACK >= file.modified_seconds
+    fn opened(&self, file: &SavedFile) -> bool {
+        self.started + CLOCK_SLACK >= file.stamp.modified_seconds
     }
 }
 
@@ -44,9 +44,33 @@ impl OpenStudio {
 /// seconds for the same moment.
 const CLOCK_SLACK: u64 = 2;
 
+/// A place file as it was saved. One that a Git command took away and brought
+/// back has another time and the same bytes.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+struct SavedFile {
+    stamp: LocalFileStamp,
+    digest: u64,
+}
+
+impl SavedFile {
+    /// None while the file is gone or cannot be read.
+    fn of(place: &str, known: Option<&Self>) -> Result<Option<Self>> {
+        let Some(stamp) = local_file_stamp(Some(place))? else {
+            return Ok(None);
+        };
+        if let Some(known) = known.filter(|known| known.stamp == stamp) {
+            return Ok(Some(known.clone()));
+        }
+        Ok(fs::read(place).ok().map(|bytes| Self {
+            stamp,
+            digest: ahash::RandomState::with_seeds(0, 0, 0, 0).hash_one(bytes),
+        }))
+    }
+}
+
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 struct OpenPlace {
-    file: LocalFileStamp,
+    file: SavedFile,
     studio: Option<OpenStudio>,
     /// The paths the file was built from or imported into: what `held` does
     /// not have of them the file has not either.
@@ -57,29 +81,31 @@ struct OpenPlace {
     lost: BTreeSet<PathBuf>,
 }
 
-/// A place file's state on disk: `held` is what its last save held.
+/// A place file and its state on disk: `held` is what its last save held.
 struct PlaceState {
     held: PathBuf,
-    known: PathBuf,
+    known: Option<OpenPlace>,
+    file: SavedFile,
 }
 
 impl PlaceState {
-    fn of(root: &Path, place: &Path) -> Result<Self> {
-        let held = place_state_path(root, place)?;
-        let known = held.with_extension("").with_extension("open");
-        Ok(Self { held, known })
+    fn of(root: &Path, place: Option<&str>) -> Result<Option<Self>> {
+        let Some(place) = place.filter(|place| Path::new(place).exists()) else {
+            return Ok(None);
+        };
+        let held = place_state_path(root, Path::new(place))?;
+        let known = unless_gone(fs::read(Self::known_path(&held)))?
+            .and_then(|bytes| rmp_serde::from_slice::<OpenPlace>(&bytes).ok());
+        let file = SavedFile::of(place, known.as_ref().map(|open| &open.file))?;
+        Ok(file.map(|file| Self { held, known, file }))
     }
 
-    fn read(&self) -> Result<Option<OpenPlace>> {
-        match fs::read(&self.known) {
-            Ok(bytes) => Ok(rmp_serde::from_slice(&bytes).ok()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error.into()),
-        }
+    fn known_path(held: &Path) -> PathBuf {
+        held.with_extension("").with_extension("open")
     }
 
     fn write(&self, open: &OpenPlace) -> Result<()> {
-        atomic_write_file(&self.known, &rmp_serde::to_vec(open)?)
+        atomic_write_file(&Self::known_path(&self.held), &rmp_serde::to_vec(open)?)
     }
 
     fn held(&self) -> Result<SyncedFiles> {
@@ -92,13 +118,8 @@ impl PlaceState {
     }
 
     /// The file was saved with what the last sync left.
-    fn saved(
-        &self,
-        open: &mut OpenPlace,
-        file: LocalFileStamp,
-        last: Option<&SyncedFiles>,
-    ) -> Result<()> {
-        open.file = file;
+    fn saved(&self, open: &mut OpenPlace, last: Option<&SyncedFiles>) -> Result<()> {
+        open.file = self.file.clone();
         if let Some(last) = last {
             last.copy_to(&self.held)?;
             open.stores = stores(last).cloned().collect();
@@ -154,10 +175,8 @@ fn stores(files: &SyncedFiles) -> impl Iterator<Item = &PathBuf> {
     files.hashes.keys().filter(|path| is_store_path(path))
 }
 
-fn state_of(context: &BoundContext, place: Option<&str>) -> Result<Option<PlaceState>> {
-    place
-        .map(|place| PlaceState::of(Path::new(&context.root), Path::new(place)))
-        .transpose()
+fn state_of(context: &BoundContext, identity: &PairIdentity) -> Result<Option<PlaceState>> {
+    PlaceState::of(Path::new(&context.root), identity.local_file.as_deref())
 }
 
 fn last_synced(context: &BoundContext, key: &str) -> Result<Option<SyncedFiles>> {
@@ -183,10 +202,7 @@ pub(super) fn follow_place(
     bridge: &BridgeServer,
     identity: &PairIdentity,
 ) -> Result<Option<SyncedFiles>> {
-    let known = state_of(context, identity.local_file.as_deref())?
-        .map(|state| state.read())
-        .transpose()?
-        .flatten();
+    let known = state_of(context, identity)?.and_then(|state| state.known);
     let studio = OpenStudio::of(context, bridge, known.and_then(|open| open.studio).as_ref());
     follow_studio(context, identity, studio)
 }
@@ -198,23 +214,22 @@ pub(super) fn follow_studio(
 ) -> Result<Option<SyncedFiles>> {
     let key = identity.pair_key();
     let mut last = last_synced(context, &key)?;
-    let place = identity.local_file.as_deref();
-    let (Some(state), Some(file)) = (state_of(context, place)?, local_file_stamp(place)?) else {
+    let Some(state) = state_of(context, identity)? else {
         return Ok(last);
     };
-    let known = state.read()?;
-    let mut open = known.clone().unwrap_or(OpenPlace {
-        file: file.clone(),
+    let known = state.known.as_ref();
+    let mut open = known.cloned().unwrap_or(OpenPlace {
+        file: state.file.clone(),
         ..Default::default()
     });
     let replaced = !(open.studio.as_ref())
         .zip(studio.as_ref())
         .is_some_and(|(known, now)| known.same_process(now));
     let opened = studio.as_ref().filter(|_| replaced);
-    let saved = open.file != file;
-    let saved_before = opened.is_none_or(|studio| studio.opened(&file));
+    let saved = open.file.digest != state.file.digest;
+    let saved_before = opened.is_none_or(|studio| studio.opened(&state.file));
     if saved && saved_before {
-        state.saved(&mut open, file.clone(), last.as_ref())?;
+        state.saved(&mut open, last.as_ref())?;
     }
     if known.is_some() && opened.is_some_and(|studio| studio.opened(&open.file)) {
         let held = state.held()?;
@@ -226,10 +241,11 @@ pub(super) fn follow_studio(
         }
     }
     if saved && !saved_before || known.is_none() {
-        state.saved(&mut open, file, last.as_ref())?;
+        state.saved(&mut open, last.as_ref())?;
     }
+    open.file = state.file.clone();
     open.studio = studio.or(open.studio);
-    if known.as_ref() != Some(&open) {
+    if known != Some(&open) {
         state.write(&open)?;
     }
     Ok(last)
@@ -264,16 +280,19 @@ fn missing(context: &BoundContext, last: &SyncedFiles, held: &SyncedFiles) -> Re
 /// Notes a save of the place file since the last look, before what `record`
 /// synced last moves on.
 pub(super) fn follow_save(context: &BoundContext, key: &str, record: &PairRecord) -> Result<()> {
-    let place = record.identity.local_file.as_deref();
-    let (Some(state), Some(file)) = (state_of(context, place)?, local_file_stamp(place)?) else {
+    let Some(state) = state_of(context, &record.identity)? else {
         return Ok(());
     };
-    let Some(mut open) = state.read()?.filter(|open| open.file != file) else {
+    let known = state.known.as_ref();
+    let Some(mut open) = known.filter(|open| open.file != state.file).cloned() else {
         return Ok(());
     };
-    let root = Path::new(&context.root);
-    let last = saved_synced_files(root, key)?.or_else(|| recorded_sync(root, key, record));
-    state.saved(&mut open, file, last.as_ref())?;
+    if open.file.digest != state.file.digest {
+        let root = Path::new(&context.root);
+        let last = saved_synced_files(root, key)?.or_else(|| recorded_sync(root, key, record));
+        state.saved(&mut open, last.as_ref())?;
+    }
+    open.file = state.file.clone();
     state.write(&open)
 }
 
@@ -289,13 +308,15 @@ pub(super) fn learn_studio(
         return Ok(());
     }
     let identity = PairIdentity::from_context(context, bridge)?;
-    let Some(state) = state_of(context, identity.local_file.as_deref())? else {
+    let mut state = state_of(context, &identity)?;
+    if state.as_ref().is_some_and(|state| state.known.is_none()) {
+        follow_place(context, bridge, &identity)?;
+        state = state_of(context, &identity)?;
+    }
+    let Some(state) = state else {
         return Ok(());
     };
-    if state.read()?.is_none() {
-        follow_place(context, bridge, &identity)?;
-    }
-    let Some(mut open) = state.read()? else {
+    let Some(mut open) = state.known.clone() else {
         return Ok(());
     };
     if !(studio.entries.keys()).any(|path| is_store_path(path) && !open.stores.contains(path)) {
@@ -324,10 +345,10 @@ pub(crate) fn learn_pulled(
     pulled: &BTreeMap<PathBuf, PublishEntryState>,
 ) -> Result<()> {
     let identity = PairIdentity::from_context(context, bridge)?;
-    let Some(state) = state_of(context, identity.local_file.as_deref())? else {
+    let Some(state) = state_of(context, &identity)? else {
         return Ok(());
     };
-    let Some(mut open) = state.read()? else {
+    let Some(mut open) = state.known.clone() else {
         return Ok(());
     };
     if !(pulled.keys()).any(|path| is_store_path(path) && !open.stores.contains(path)) {
@@ -350,15 +371,14 @@ pub(crate) fn remember_place(
     scopes: &[PathBuf],
     files: &BTreeMap<PathBuf, PublishEntryState>,
 ) -> Result<()> {
-    let state = PlaceState::of(root, place)?;
-    let Some(file) = local_file_stamp(place.to_str())? else {
+    let Some(state) = PlaceState::of(root, place.to_str())? else {
         return Ok(());
     };
     state.held()?.remember(scopes, &[], files)?;
-    let mut built = state.read()?.map_or_else(BTreeSet::new, |open| open.scopes);
+    let mut built = (state.known.as_ref()).map_or_else(BTreeSet::new, |open| open.scopes.clone());
     built.extend(scopes.iter().cloned());
     state.write(&OpenPlace {
-        file,
+        file: state.file.clone(),
         scopes: built,
         stores: stores(&state.held()?).cloned().collect(),
         ..Default::default()
@@ -373,13 +393,12 @@ pub(crate) fn note_sent_again(
     summary: &mut Map<String, Value>,
 ) -> Result<()> {
     let identity = PairIdentity::from_context(context, bridge)?;
-    let place = identity.local_file.as_deref();
     if summary.contains_key("protectedOfflineApply")
-        && let (Some(state), Some(file)) = (state_of(context, place)?, local_file_stamp(place)?)
-        && let Some(mut open) = state.read()?
+        && let Some(state) = state_of(context, &identity)?
+        && let Some(mut open) = state.known.clone()
     {
         let last = last_synced(context, &identity.pair_key())?;
-        state.saved(&mut open, file, last.as_ref())?;
+        state.saved(&mut open, last.as_ref())?;
         state.write(&open)?;
     }
     let Some(sent) = sent_again(context, &identity)? else {
@@ -402,10 +421,11 @@ pub(crate) fn sent_again(
     context: &BoundContext,
     identity: &PairIdentity,
 ) -> Result<Option<String>> {
-    let Some(state) = state_of(context, identity.local_file.as_deref())? else {
+    let Some(state) = state_of(context, identity)? else {
         return Ok(None);
     };
-    let Some(mut open) = state.read()?.filter(|open| !open.lost.is_empty()) else {
+    let known = state.known.as_ref();
+    let Some(mut open) = known.filter(|open| !open.lost.is_empty()).cloned() else {
         return Ok(None);
     };
     let (held, last) = (
@@ -450,14 +470,13 @@ mod tests {
         }
         fs::write(root.join("renium.project.jsonc"), br#"{"schemaVersion":1}"#)?;
         let place = root.join("place.rbxl");
-        let at = |seconds: u64| -> Result<()> {
-            (fs::OpenOptions::new()
-                .append(true)
-                .create(true)
-                .open(&place)?)
-            .set_modified(UNIX_EPOCH + Duration::from_secs(seconds))?;
+        let touch = |saved: &[u8], seconds: u64| -> Result<()> {
+            let mut file = (fs::OpenOptions::new().append(true).create(true)).open(&place)?;
+            io::Write::write_all(&mut file, saved)?;
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(seconds))?;
             Ok(())
         };
+        let at = |seconds: u64| touch(b"saved", seconds);
         let context = BoundContext {
             id: 1,
             initialized: true,
@@ -530,6 +549,13 @@ mod tests {
         sync(&first)?;
 
         for start in [1200, 1300] {
+            // A Git command takes the place file away and brings it back.
+            let away = root.join("away.rbxl");
+            fs::rename(&place, &away)?;
+            assert_eq!(from(&first)?.as_deref(), Some("three"));
+            fs::rename(&away, &place)?;
+            touch(b"", start - 10)?;
+            assert_eq!(from(&first)?.as_deref(), Some("three"));
             let opened = studio(start, "");
             assert_eq!(from(&opened)?.as_deref(), Some("two"));
             assert_eq!(again()?, None);
@@ -563,8 +589,8 @@ mod tests {
 
         // The first pull of a store tells what the place file holds, but for
         // the files the place was built from.
-        let state = PlaceState::of(&root, &place)?;
-        let mut open = state.read()?.unwrap();
+        let state = PlaceState::of(&root, place.to_str())?.unwrap();
+        let mut open = state.known.clone().unwrap();
         open.scopes = BTreeSet::from(["src/Lighting/Built.luau".into()]);
         let pulled = [
             "instances/Lighting.renium",

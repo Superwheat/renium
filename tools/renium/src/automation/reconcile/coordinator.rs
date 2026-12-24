@@ -2181,6 +2181,7 @@ impl Coordinator {
             bail!("{UNRESOLVED_CHANGES}");
         }
         let baseline = record.baseline.as_ref().context(NO_SHARED_STATE)?;
+        let _selection = bound_context::select(context);
         let scopes = baseline_scopes(context, paths)?;
         if scopes.is_empty() {
             return Ok(AppliedEditorChanges {
@@ -2225,7 +2226,9 @@ impl Coordinator {
             current,
             prepared: mut prepared_settings,
             changed,
+            files,
         } = inputs;
+        let files = files.as_ref().unwrap_or(&current);
         if changed.is_empty() {
             let baseline = record
                 .baseline
@@ -2236,7 +2239,7 @@ impl Coordinator {
             baseline.replace_scopes(root, key, &refreshed, &current)?;
             write_record(context, key, record)?;
             let accepted =
-                accepted_editor_entries(root, &previous, &current, &ProjectSnapshot::default());
+                accepted_editor_entries(root, &previous, files, &ProjectSnapshot::default());
             return Ok(AppliedEditorChanges {
                 accepted,
                 summary: Map::from_iter([
@@ -2270,7 +2273,7 @@ impl Coordinator {
             baseline.replace_scopes(root, key, &changed_scopes, &current)?;
             write_record(context, key, record)?;
             let accepted =
-                accepted_editor_entries(root, &previous, &current, &ProjectSnapshot::default());
+                accepted_editor_entries(root, &previous, files, &ProjectSnapshot::default());
             return Ok(AppliedEditorChanges {
                 accepted,
                 summary: Map::from_iter([
@@ -2344,7 +2347,7 @@ impl Coordinator {
         )?;
         summary.insert(
             "historyId".into(),
-            Value::String(history.commit(&current, &generated)?),
+            Value::String(history.commit(files, &generated)?),
         );
         crate::editor::sync::finish_committed_saved_fields(
             saved_fields.as_deref(),
@@ -2392,7 +2395,7 @@ impl Coordinator {
             )?
         };
         log_reconcile_timing("incremental baseline update", phase);
-        let mut accepted = accepted_editor_entries(root, &previous, &current, &generated);
+        let mut accepted = accepted_editor_entries(root, &previous, files, &generated);
         for path in &deferred {
             accepted.remove(&root.join(path));
         }
@@ -2585,6 +2588,8 @@ struct IncrementalPushInputs {
     current: ProjectSnapshot,
     prepared: HashMap<PathBuf, PreparedEditorSettingsChange>,
     changed: HashSet<PathBuf>,
+    /// The files as they are, where `current` holds more (`with_kept_scripts`).
+    files: Option<ProjectSnapshot>,
 }
 
 fn incremental_push_inputs(
@@ -2598,10 +2603,19 @@ fn incremental_push_inputs(
     let previous = baseline.load_scopes(root, key, scopes)?;
     log_reconcile_timing("incremental baseline load", phase);
     let phase = Instant::now();
-    let current = capture_snapshot(root, scopes)?;
+    let mut current = capture_snapshot(root, scopes)?;
     log_reconcile_timing("incremental project capture", phase);
     let phase = Instant::now();
-    let prepared = prepare_editor_settings_changes_from(&previous, &current, scopes, by_changed)?;
+    let prepare = |current: &ProjectSnapshot| {
+        prepare_editor_settings_changes_from(&previous, current, scopes, by_changed)
+    };
+    let mut prepared = prepare(&current)?;
+    let has_file = |path: &Path| root.join(path).is_file();
+    let mut files = None;
+    if let Some(whole) = super::kept_scripts::with_kept_scripts(&current, &prepared, &has_file)? {
+        files = Some(std::mem::replace(&mut current, whole));
+        prepared = prepare(&current)?;
+    }
     log_reconcile_timing("incremental settings preparation", phase);
     let changed = previous
         .entries
@@ -2621,6 +2635,7 @@ fn incremental_push_inputs(
         current,
         prepared,
         changed,
+        files,
     })
 }
 

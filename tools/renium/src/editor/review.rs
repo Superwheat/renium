@@ -751,7 +751,8 @@ pub(crate) fn editor_review_payload(changes: &EditorChangeSet) -> (u64, Vec<Valu
     let mut row_index_by_key = HashMap::new();
     let mut change_count: u64 = 0;
     // A new instance arrives with its properties; they are part of the one
-    // addition, not separate changes to review.
+    // addition, not separate changes to review. A service sent whole names
+    // the containers the engine keeps in it, which are no addition.
     let mut added_instances = std::collections::HashSet::new();
     for change in &changes.instance_changes {
         let kind = match change.mode.as_str() {
@@ -761,8 +762,17 @@ pub(crate) fn editor_review_payload(changes: &EditorChangeSet) -> (u64, Vec<Valu
             _ => "instanceReconcile",
         };
         for instance in &change.instances {
-            if kind == "instanceAdd" {
+            if matches!(kind, "instanceAdd" | "instanceReconcile") {
                 added_instances.insert((change.service.clone(), instance.settings_id.clone()));
+            }
+            if kind == "instanceReconcile"
+                && instance.path_segments.len() == 2
+                && crate::roblox::services::is_engine_managed_container(
+                    &change.service,
+                    &instance.class_name,
+                )
+            {
+                continue;
             }
             change_count += 1;
             append_editor_review_entry(

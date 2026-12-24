@@ -1,5 +1,7 @@
+use super::kept_scripts::with_kept_scripts;
 use super::unlike_rows::unlike_rows;
 use super::*;
+use crate::snapshot::export::is_store_path;
 
 #[cfg(test)]
 pub(crate) fn merge_snapshots(
@@ -36,6 +38,43 @@ pub(crate) fn merge_snapshots_with_changes(
 }
 
 pub(crate) fn merge_snapshot_sides(
+    sides: &SnapshotSides<'_>,
+    decisions: ConflictDecisions,
+    known_differences: Option<&HashSet<PathBuf>>,
+) -> Result<(ProjectSnapshot, Vec<Conflict>, MergeChanges)> {
+    let merge = merge_sides_deciding(sides, decisions.clone(), known_differences)?;
+    let (merged, _, changes) = &merge;
+    let (files, studio) = (&sides.editor.entries, &sides.studio.entries);
+    let drops_file = (changes.editor.iter()).any(|path| {
+        is_source_path(path)
+            && !merged.entries.contains_key(path)
+            && files.contains_key(path)
+            && studio.contains_key(path)
+    });
+    if !drops_file {
+        return Ok(merge);
+    }
+    let mut prepared = HashMap::new();
+    for path in changes.studio.iter().filter(|path| is_store_path(path)) {
+        let current = settings_document(files.get(path))?;
+        let mut previous = settings_document(studio.get(path))?;
+        align_settings_ids_to_reference(&current, &mut previous);
+        let change = PreparedEditorSettingsChange { previous, current };
+        prepared.insert(path.clone(), change);
+    }
+    let has_file = |path: &Path| files.contains_key(path);
+    let Some(files) = with_kept_scripts(sides.editor, &prepared, &has_file)? else {
+        return Ok(merge);
+    };
+    let sides = SnapshotSides {
+        editor: &files,
+        paired: None,
+        ..*sides
+    };
+    merge_sides_deciding(&sides, decisions, known_differences)
+}
+
+fn merge_sides_deciding(
     sides: &SnapshotSides<'_>,
     decisions: ConflictDecisions,
     known_differences: Option<&HashSet<PathBuf>>,

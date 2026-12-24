@@ -2759,11 +2759,6 @@ pub(crate) fn push_project(
     };
     let (stage, mut studio) = captured?;
     let project = project?;
-    // Studio's side has a folder for every service, and Git keeps none that
-    // is empty. What a folder holds is told by its files.
-    studio.entries.retain(|path, entry| {
-        *entry != SnapshotEntry::Directory || project.entries.contains_key(path)
-    });
     #[cfg(any(windows, target_os = "macos"))]
     let prior_differing_services = collect_prior_differing_services(
         context,
@@ -2825,11 +2820,7 @@ pub(crate) fn push_project(
     let differences = differences
         .into_iter()
         .filter(|path| bulk_patches.contains_key(path) || !externally_managed_only.contains(path))
-        // A folder is no more to Studio than what is in it.
-        .filter(|path| {
-            studio.entries.contains_key(path)
-                || project.entries.get(path) != Some(&SnapshotEntry::Directory)
-        })
+        .filter(|path| !super::verify::only_a_folder(&project, &studio, path))
         .collect::<HashSet<_>>();
     prepared_settings.retain(|path, _| differences.contains(path));
     log_reconcile_timing(
@@ -2842,14 +2833,14 @@ pub(crate) fn push_project(
     );
     log_full_push_differences(&differences);
     super::open_place::learn_studio(context, bridge, &studio, &differences)?;
-    if keeps_studio_changes
-        && !differences.is_empty()
+    if !differences.is_empty()
         && let Some(edits) = super::file_edits::edits_over_studio(
             context,
             bridge,
             (&project, &studio),
             &differences,
             &prepared_settings,
+            !keeps_studio_changes,
         )?
     {
         let push = super::file_edits::EditsPush {

@@ -1,3 +1,4 @@
+use super::kept_scripts::with_kept_scripts;
 use super::*;
 use crate::project::package_links::LinkEnforcement;
 use crate::snapshot::export::is_store_path;
@@ -158,10 +159,24 @@ pub(super) fn edits_over_studio(
     (project, studio): (&ProjectSnapshot, &ProjectSnapshot),
     differences: &HashSet<PathBuf>,
     prepared: &HashMap<PathBuf, PreparedEditorSettingsChange>,
+    replace: bool,
 ) -> Result<Option<FileEdits>> {
+    let has_file = |path: &Path| project.entries.contains_key(path);
+    let whole = with_kept_scripts(project, prepared, &has_file)?;
+    let kept = |path: &&PathBuf| {
+        (whole.as_ref()).is_some_and(|whole| whole.entries.get(*path) != project.entries.get(*path))
+    };
+    let kept = differences.iter().filter(kept).cloned().collect::<Vec<_>>();
+    if replace && kept.is_empty() {
+        return Ok(None);
+    }
     let files = synced_files(context, bridge)?;
-    let (baseline, studio_unchanged) = last_sync(context, &files, (project, studio), differences)?;
-    if studio_unchanged {
+    let (baseline, studio_unchanged) = if replace {
+        (studio.clone(), true)
+    } else {
+        last_sync(context, &files, (project, studio), differences)?
+    };
+    if studio_unchanged && kept.is_empty() {
         return Ok(None);
     }
     let sides = SnapshotSides {
@@ -189,6 +204,7 @@ pub(super) fn edits_over_studio(
         changes.studio.remove(path);
         changes.editor.insert(path.clone());
     }
+    changes.editor.extend(kept.iter().cloned());
     changes.editor.retain(|path| {
         let entry = merged.entries.get(path).or(project.entries.get(path));
         !matches!(entry, Some(SnapshotEntry::Directory))
@@ -201,7 +217,9 @@ pub(super) fn edits_over_studio(
             && !project.entries.contains_key(*path)
             && !held_at_last_sync(&files, path, None)
     });
-    let unsent = left.iter().chain(removed_here).cloned().collect();
+    let unsent = (left.iter().chain(removed_here).chain(&kept))
+        .cloned()
+        .collect();
     let note = left_alone_note(context, &changes.editor, &unsettled);
     Ok(Some(FileEdits {
         merged,

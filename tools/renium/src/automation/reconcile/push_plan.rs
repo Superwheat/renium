@@ -126,6 +126,7 @@ pub(crate) fn push_staged_project(
         .project_root
         .clone_from(&stage.project_root);
     push_args.project.src_root = stage.project_root.join(source_relative);
+    let stores_root = push_args.project.src_root.clone();
     push_args.paths.clear();
     push_args.changed_paths.clone_from(&plan.changed_paths);
     push_args.changed_paths_files.clear();
@@ -166,7 +167,7 @@ pub(crate) fn push_staged_project(
         },
         |changes| {
             amend_reconciled_changes(changes, plan)?;
-            stage_native_bootstrap_services(changes, &initial_documents)
+            stage_native_bootstrap_services(changes, &initial_documents, &stores_root)
         },
         |changes| {
             let _span = crate::app::profile::span("staged settings writes redirected");
@@ -203,6 +204,7 @@ pub(crate) fn push_staged_project(
 pub(crate) fn stage_native_bootstrap_services(
     changes: &mut EditorChangeSet,
     documents: &HashMap<String, Arc<SettingsBytecode>>,
+    stores_root: &Path,
 ) -> Result<()> {
     changes
         .instance_changes
@@ -217,13 +219,9 @@ pub(crate) fn stage_native_bootstrap_services(
                 preserve_instances: Vec::new(),
             });
         } else {
-            // Only the import of a whole service reads the instances a
-            // document left in its store file.
-            anyhow::ensure!(
-                !crate::settings::equivalence::holds_unread_instances(document),
-                "The store of {service} was prepared for an import that does not take place; retry the push"
-            );
-            crate::editor::diff::append_editor_instance_reconcile(changes, document, service);
+            let mut document = Arc::clone(document);
+            crate::editor::sync::read_whole_for_edit(Some(&mut document), stores_root, service)?;
+            crate::editor::diff::append_editor_instance_reconcile(changes, &document, service);
         }
     }
     Ok(())
@@ -959,6 +957,12 @@ pub(crate) fn append_aligned_settings_push_plan(
         let instance = &desired.instances[delta.desired_index];
         (plan.target_settings_ids).push(format!("{service}/{}", instance.settings_id));
         let Some(observed_index) = delta.observed_index else {
+            // Studio always has these, also where the last sync had none.
+            if is_protected_engine_container(desired, delta.desired_index)
+                || is_reconciliation_protected_workspace_camera(desired, delta.desired_index)
+            {
+                continue;
+            }
             plan.recreated_settings_ids
                 .insert(instance.settings_id.clone());
             plan.recreated_instances

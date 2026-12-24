@@ -76,6 +76,7 @@ mod guards;
 mod identity;
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod import_settle;
+mod kept_scripts;
 mod merge;
 mod open_place;
 mod pairing;

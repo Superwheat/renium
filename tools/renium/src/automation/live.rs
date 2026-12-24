@@ -35,7 +35,7 @@ use crate::snapshot::export::{
 use crate::studio::automation::sessions;
 use crate::studio::bridge::{BridgeRequestLease, BridgeServer, BridgeTarget};
 use crate::system::LockRecover;
-use crate::system::files::{OnDrop, atomic_write_file, fnv1a};
+use crate::system::files::{OnDrop, atomic_write_file, fnv1a, unless_gone};
 use crate::system::watch::FileWatcher;
 
 const EVENT_DEBOUNCE: Duration = Duration::from_millis(10);
@@ -2008,8 +2008,9 @@ fn scan(project: &WatchProject) -> Result<BTreeMap<PathBuf, FileStamp>> {
             .into_iter()
             .filter_entry(|entry| !ignored_under(entry.path(), root))
         {
-            let entry = entry.with_context(|| format!("Failed to scan {}", root.display()))?;
-            paths.push(entry.into_path());
+            let entry = unless_gone(entry.map_err(Into::into))
+                .with_context(|| format!("Failed to scan {}", root.display()))?;
+            paths.extend(entry.map(walkdir::DirEntry::into_path));
         }
     }
     // A project's stores are few and large: reading them takes the scan.
@@ -2050,8 +2051,11 @@ fn capture_pending(
             .into_iter()
             .filter_entry(|entry| !ignored_under(entry.path(), path))
         {
-            let entry = entry.with_context(|| format!("Failed to scan {}", path.display()))?;
-            let entry_path = entry.into_path();
+            let entry = unless_gone(entry.map_err(Into::into))
+                .with_context(|| format!("Failed to scan {}", path.display()))?;
+            let Some(entry_path) = entry.map(walkdir::DirEntry::into_path) else {
+                continue;
+            };
             if relevant(project, &entry_path)
                 && let Some(stamp) = stamp(&entry_path)?
             {
@@ -3704,10 +3708,12 @@ impl LiveLoop {
             self.last_event = Instant::now();
         } else {
             for path in &push.paths {
-                self.blocked.insert(
-                    path.clone(),
-                    push.captured.get(path).copied().unwrap_or(None),
-                );
+                let captured = push.captured.get(path).copied().unwrap_or(None);
+                // A folder goes with the next push: nothing in it failed.
+                let folder = captured.or(self.baseline.get(path).copied());
+                if !folder.is_some_and(|stamp| stamp.directory) {
+                    self.blocked.insert(path.clone(), captured);
+                }
             }
         }
         Ok(false)

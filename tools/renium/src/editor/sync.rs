@@ -7101,7 +7101,7 @@ fn build_native_import(
 
 /// Reads the instances a document left in its store file before the
 /// document is edited: an edited store is written whole.
-fn read_whole_for_edit(
+pub(crate) fn read_whole_for_edit(
     document: Option<&mut Arc<SettingsBytecode>>,
     src_root: &Path,
     service: &str,

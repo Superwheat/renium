@@ -742,14 +742,23 @@ fn push_services(
     guard: Option<&StudioChangeGuard>,
     replace: bool,
 ) -> Result<Map<String, Value>> {
-    let synced = synced_files(context, bridge)?;
-    let lost = (synced.hashes.keys())
-        .filter(|path| crate::snapshot::export::is_store_path(path))
-        .filter_map(|path| Some((path, super::merge::service_of(path)?)))
-        .filter(|(path, service)| {
-            services.contains(service) && !Path::new(&context.root).join(path).exists()
+    let root = Path::new(&context.root);
+    let own = |service: &String| {
+        let folder = Path::new(&context.source).join(service);
+        (vec![service.clone()], service_settings_path(&folder))
+    };
+    let mut lost = (services.iter().map(own))
+        .chain(crate::project::storage::mapped_stores(root))
+        .filter(|(target, store)| services.contains(&target[0]) && !store.exists())
+        .filter_map(|(target, store)| {
+            let path = store.strip_prefix(root).ok()?.to_path_buf();
+            Some((path, target[0].clone()))
         })
         .collect::<BTreeMap<_, _>>();
+    if !lost.is_empty() {
+        let synced = synced_files(context, bridge)?;
+        lost.retain(|path, _| synced.hashes.contains_key(path));
+    }
     if lost.is_empty() {
         return push_project(context, bridge, services, push_args, guard, replace);
     }

@@ -327,7 +327,8 @@ fn native_bootstrap_does_not_replace_nonempty_service_deltas() {
     }
     let empty = HashMap::new();
     let before = serde_json::to_value(&changes.instance_changes).unwrap();
-    stage_native_bootstrap_services(&mut changes, &empty).unwrap();
+    let root = Path::new("");
+    stage_native_bootstrap_services(&mut changes, &empty, root).unwrap();
     assert_eq!(
         serde_json::to_value(&changes.instance_changes).unwrap(),
         before
@@ -335,6 +336,7 @@ fn native_bootstrap_does_not_replace_nonempty_service_deltas() {
     stage_native_bootstrap_services(
         &mut changes,
         &HashMap::from([("Workspace".into(), Arc::clone(&document))]),
+        root,
     )
     .unwrap();
     assert_eq!(changes.instance_changes.len(), 3);
@@ -2452,9 +2454,13 @@ fn omitted_engine_container_keeps_anchor_but_removes_ordinary_contents() {
                     .map(|entry| entry.settings_id.as_str())
             })
             .collect();
+        let authored = ["child", "namesake"];
+        assert_eq!(deleted, HashSet::from(authored), "{class_name}");
+        let mut back = ReconcilePushPlan::default();
+        append_aligned_settings_push_plan(&path, &before, &desired, &mut back).unwrap();
         assert_eq!(
-            deleted,
-            HashSet::from(["child", "namesake"]),
+            back.recreated_settings_ids,
+            HashSet::from(authored.map(String::from)),
             "{class_name}"
         );
         let entry =
