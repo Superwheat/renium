@@ -21,12 +21,14 @@ use crate::system::files::{absolutize_for_daemon as absolute_path, path_extensio
 use crate::system::watch::FileWatcher;
 
 fn roblox_ts_executable(loaded: &LoadedProject) -> Result<PathBuf> {
-    let local = loaded.root.join(if cfg!(windows) {
+    let program = if cfg!(windows) {
         "node_modules/.bin/rbxtsc.cmd"
     } else {
         "node_modules/.bin/rbxtsc"
-    });
-    if local.is_file() {
+    };
+    // A workspace of several packages keeps it at its top.
+    let mut local = loaded.root.ancestors().map(|folder| folder.join(program));
+    if let Some(local) = local.find(|local| local.is_file()) {
         return Ok(local);
     }
     find_command("rbxtsc")
@@ -83,10 +85,11 @@ pub(super) fn roblox_ts_command(
         .unwrap_or_default()
         .to_ascii_lowercase();
     let mut args = match name.as_str() {
-        "npm" => vec!["exec".to_string(), "--".to_string(), "rbxtsc".to_string()],
         "pnpm" | "yarn" => vec!["exec".to_string(), "rbxtsc".to_string()],
-        "bun" => vec!["x".to_string(), "rbxtsc".to_string()],
-        _ => bail!("Unsupported package manager {}", manager.display()),
+        // `npm exec` and `bun x` would download another package by that name.
+        _ => bail!(
+            "package.json asks for roblox-ts, and it is not installed. Run `{name} install`, or build what is compiled already with `rbx build --ts never`"
+        ),
     };
     if watch {
         args.push("--watch".to_string());

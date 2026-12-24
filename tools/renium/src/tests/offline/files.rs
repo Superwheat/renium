@@ -1392,6 +1392,10 @@ fn export_place_writes_asset_ids_in_the_form_studio_reads() {
         [&json!(1), &Value::Null]
     );
     assert_eq!(log(&["feature", "Lighting"]).ok()["commits"], json!([]));
+    assert!(git(&fx.root, &["checkout", "-q", "-f", "feature"]));
+    let checked = fx.text(&["ck", "--project", &project]).value;
+    let note = "nothing changed since the last commit: checked every script of the project";
+    assert_eq!(checked["note"], note, "{checked}");
     assert!(
         log(&["feature", "Workspace.Nope"])
             .err()

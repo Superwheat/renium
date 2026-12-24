@@ -913,7 +913,7 @@ fn difference_value(
     Value::Object(value)
 }
 
-fn project_dom(
+pub(super) fn project_dom(
     root: &Path,
     only: Option<&BTreeSet<String>>,
     instead: Option<String>,

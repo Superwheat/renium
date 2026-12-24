@@ -2363,7 +2363,10 @@ pub fn sources_without_a_service(loaded: &LoadedProject) -> Result<Vec<String>> 
                     false => crate::rbx::model::is_service_class(&name),
                 };
             builds |= is_service && in_source_root;
+            let of_wally = ["Packages", "ServerPackages", "DevPackages"].contains(&&*name)
+                && loaded.root.join("wally.toml").is_file();
             if name.starts_with('.')
+                || !in_source_root && of_wally
                 || path_is_ignored(loaded, &path)?
                 || match in_source_root {
                     true => is_service,

@@ -19,7 +19,7 @@ use crate::studio::automation::validate_luau_syntax;
 
 #[derive(Args)]
 pub(crate) struct CheckArgs {
-    /// Script files, folders, scripts' unique names (HonkHandler) or instance paths (ReplicatedStorage.Shared) to parse (- reads stdin); with no paths, the Luau files git reports as changed in the project, or every Luau file of a project that is not in git
+    /// Script files, folders, scripts' unique names (HonkHandler) or instance paths (ReplicatedStorage.Shared) to parse (- reads stdin); with no paths, the Luau files git reports as changed in the project, or every one where nothing changed or there is no git
     #[arg(value_name = "PATH")]
     files: Vec<PathBuf>,
     /// Also find type errors as Studio's Script Analysis does, and the old names of Roblox's API with the newer ones (the first use downloads the type checker, 6 MB)
@@ -31,7 +31,7 @@ pub(crate) struct CheckArgs {
 }
 
 pub(crate) fn run(args: CheckArgs, project: Option<&Path>) -> Result<()> {
-    let mut whole_project = false;
+    let mut whole_project = None;
     let named = args.files.clone();
     let of_project = args.types || args.strict;
     if of_project && named.iter().any(|file| file == Path::new("-")) {
@@ -40,23 +40,27 @@ pub(crate) fn run(args: CheckArgs, project: Option<&Path>) -> Result<()> {
         );
     }
     let files = if args.files.is_empty() {
-        let (files, in_git) = default_luau_files(project)?;
+        let (mut files, in_git) = default_luau_files(project)?;
+        let changed = !files.is_empty();
+        if in_git && !changed && config::try_resolve_project_path(project, None)?.is_some() {
+            files = project_luau_files(project, Path::new("."))?;
+        }
         if files.is_empty() {
-            let unbuilt = match in_git {
-                true => None,
-                false => {
-                    let loaded = config::load_project(project, None)?;
+            let unbuilt = match config::try_load_project(project, None)? {
+                None => None,
+                Some(loaded) => {
                     let stage = config::stage_project_cached(&loaded, &[])?;
                     config::unbuilt_sources_note(&loaded, &stage)?
                 }
             };
-            let note = unbuilt.as_deref().unwrap_or(match in_git {
-                true => "git reports no changed .luau or .lua files; pass files or folders to check specific ones",
-                false => "the project has no .luau or .lua files",
-            });
+            let note = unbuilt.as_deref().unwrap_or("no .luau or .lua files here");
             return print_json_output(&json!({"ok": true, "checked": 0, "note": note}), false);
         }
-        whole_project = !in_git;
+        whole_project = match (in_git, changed) {
+            (true, true) => None,
+            (true, false) => Some("nothing changed since the last commit"),
+            (false, _) => Some("no git repository here"),
+        };
         files
     } else {
         expand_folders(named_scripts(args.files, project)?)?
@@ -86,8 +90,8 @@ pub(crate) fn run(args: CheckArgs, project: Option<&Path>) -> Result<()> {
     if crate::app::output::compact_text_output() {
         compact_check_result(&mut printed);
     }
-    if whole_project {
-        printed["note"] = json!("no git repository here: checked every script of the project");
+    if let Some(why) = whole_project {
+        printed["note"] = json!(format!("{why}: checked every script of the project"));
     }
     print_json_output(&printed, false)?;
     if result["ok"] == false {
@@ -124,6 +128,20 @@ pub(crate) fn is_luau_source(path: &Path) -> bool {
         })
 }
 
+/// The Luau files below a folder, but what Wally and npm put there.
+fn scripts_below(folder: &Path) -> impl Iterator<Item = PathBuf> {
+    walkdir::WalkDir::new(folder)
+        .into_iter()
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy();
+            let of_others = ["_Index", "node_modules"].contains(&&*name);
+            entry.depth() == 0 || !name.starts_with('.') && !of_others
+        })
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_file() && is_luau_source(entry.path()))
+        .map(walkdir::DirEntry::into_path)
+}
+
 fn expand_folders(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for path in paths {
@@ -131,15 +149,7 @@ fn expand_folders(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
             files.push(path);
             continue;
         }
-        let mut found = walkdir::WalkDir::new(&path)
-            .into_iter()
-            .filter_entry(|entry| {
-                entry.depth() == 0 || !entry.file_name().to_string_lossy().starts_with('.')
-            })
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_type().is_file() && is_luau_source(entry.path()))
-            .map(walkdir::DirEntry::into_path)
-            .collect::<Vec<_>>();
+        let mut found = scripts_below(&path).collect::<Vec<_>>();
         if found.is_empty() {
             bail!("No .luau or .lua files under {}", path.display());
         }
@@ -211,16 +221,7 @@ fn project_luau_files(project: Option<&Path>, scope: &Path) -> Result<Vec<PathBu
     let mut files = BTreeSet::new();
     for root in roots {
         if root.is_dir() {
-            files.extend(
-                walkdir::WalkDir::new(&root)
-                    .into_iter()
-                    .filter_entry(|entry| {
-                        entry.depth() == 0 || !entry.file_name().to_string_lossy().starts_with('.')
-                    })
-                    .filter_map(Result::ok)
-                    .filter(|entry| entry.file_type().is_file() && is_luau_source(entry.path()))
-                    .map(walkdir::DirEntry::into_path),
-            );
+            files.extend(scripts_below(&root));
         } else if root.is_file() && is_luau_source(&root) {
             files.insert(root);
         }

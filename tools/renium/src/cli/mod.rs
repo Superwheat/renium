@@ -2582,6 +2582,14 @@ pub(crate) struct DoArgs {
 
 #[derive(Parser)]
 pub(super) struct TestPlayArgs {
+    #[arg(
+        long,
+        num_args = 0..,
+        value_name = "PATH",
+        conflicts_with_all = ["push", "restart", "keep_open", "players", "mode", "saves", "until", "client_until", "result", "client_result", "shot", "device"],
+        help = "Run test scripts without Studio, as CI does: these files or folders, or every NAME.spec.luau and NAME.test.luau of the project. They have describe, it and expect (TestEZ or Jest style), read the project's instances and wait in no time; what a running game makes needs Studio"
+    )]
+    pub(super) offline: Option<Vec<PathBuf>>,
     #[command(flatten)]
     pub(crate) fixture: FixtureArgs,
     #[command(flatten)]

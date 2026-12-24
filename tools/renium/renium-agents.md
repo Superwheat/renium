@@ -79,7 +79,7 @@ Without Live Sync, Studio's changes come with `rbx pl` and file changes go with 
 ## Places, Git, other agents
 
 - Several places: `places/<alias>/src` (`rbx pa PLACE_ID NAME` adds one, 0 for one not published yet), and `place` (or `--place`) names one, as does a path that holds it (`places/lobby/src/Main.luau`). A place file: `rbx pi FILE` imports it without Studio. Open another place only with `rbx so FILE|PLACE_ID`, never by starting Studio yourself; never take focus or global input.
-- The project is plain files: commit `src`, `instances`, `RENIUM/checks` and `renium.project.jsonc`. `rbx vci` once per clone makes `git diff` and `git merge` understand the stores.
+- The project is plain files: commit `src`, `instances`, `RENIUM/checks` and `renium.project.jsonc`. `rbx vci` once per clone makes `git diff` and `git merge` understand the stores. Who changed it and when: `rbx cmp HEAD Workspace.Map.Door --log`; `git revert` takes one old change back and keeps the later ones. CI needs only `rbx`: `rbx build`, `rbx ck src --types`, `rbx test --offline` (the `NAME.spec.luau` scripts, without Studio).
 - Another agent on the project: your own Git worktree and your own place in it (`rbx bep -o place.rbxl`, `rbx so place.rbxl`) before you write to Studio. Never stop or restart a Play you did not start.
 - Publishing, uploads and purchases need the user's authorization. Game settings are changed through `rbx oc`, not in place files.
 - A newer Renium: `rbx upd apply` when no Play is running, then reread the guides. A Renium failure: `RENIUM/bug-reports.md`.

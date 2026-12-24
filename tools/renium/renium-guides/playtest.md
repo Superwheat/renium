@@ -8,6 +8,11 @@ Start Play for a concrete runtime question that those checks cannot answer: repl
 
 A Play test is yours to set up. Put the game in the state the check needs instead of waiting for its own flow to reach it: set the value or attribute, call the function, hold the round or timer loop (`play -s --setup 'RoundService.start = function() end'`), reset or move the character, open the menu directly. Wait only for what cannot be set: loading, replication, an animation that has to finish. Never wait out a round, a countdown, a cooldown or a daily reset unless that flow itself is what you are testing.
 
+## Tests without Studio
+
+`rbx test --offline` runs every `NAME.spec.luau` and `NAME.test.luau` of the project, or the files and folders you name, inside `rbx`: for formulas, tables and rules, and for CI. `describe`, `it`, `expect` work as in TestEZ and Jest, and so do `require`, services, value types, `task`, signals and the project's instances with their properties, attributes and tags. Waits take no time.
+What only a running game has (`Instance.new`, players, data stores, physics) fails with a sentence that says so: hand such things to the function as arguments, or test them in Play.
+
 ## Sessions
 
 One-client checks (UI, HUD, menus, a single car) use ordinary Play: `rbx play -s`.
