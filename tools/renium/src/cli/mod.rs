@@ -466,6 +466,14 @@ pub(super) struct ComparePlaceArgs {
     pub(super) log: bool,
     #[arg(
         long,
+        requires = "log",
+        value_name = "N",
+        default_value = "0",
+        help = "Leave out the newest N commits a longer list has looked at; the end of such a list names the command"
+    )]
+    pub(super) skip: usize,
+    #[arg(
+        long,
         help = "Compare all saved instances and values, not only scripts; text output and the options below always do"
     )]
     pub(super) full: bool,

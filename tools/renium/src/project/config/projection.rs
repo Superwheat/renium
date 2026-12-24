@@ -115,6 +115,24 @@ pub(super) fn compile_projection(loaded: &LoadedProject) -> CompiledProjection {
     }
 }
 
+/// The files and folders of the project that hold a service: its own, those
+/// mapped into it, and the project file.
+pub(crate) fn files_of_service(loaded: &LoadedProject, service: &str) -> Vec<PathBuf> {
+    let folder = loaded.root.join(&loaded.project.source_root).join(service);
+    let below = format!("{service}.");
+    let mapped = compile_projection(loaded)
+        .entries
+        .into_iter()
+        .filter(|entry| {
+            matches!(entry.kind.as_str(), "tree" | "mount" | "adapter")
+                && (entry.target == service || entry.target.starts_with(&below))
+        });
+    let mut files = (mapped.map(|entry| loaded.root.join(entry.source))).collect::<Vec<_>>();
+    let store = service_settings_path(&folder);
+    files.extend([store.with_extension(""), store, folder, loaded.path.clone()]);
+    files
+}
+
 fn projection_entry(
     kind: &str,
     source: &str,

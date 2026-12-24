@@ -14,7 +14,7 @@ fn exported(format: &str, output: &str, root_id: &str, instances: usize) -> Valu
     })
 }
 
-fn git(folder: &Path, args: &[&str]) -> bool {
+pub(super) fn git(folder: &Path, args: &[&str]) -> bool {
     std::process::Command::new("git")
         .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
         .args(["-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"])

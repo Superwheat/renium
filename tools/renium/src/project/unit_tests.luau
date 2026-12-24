@@ -537,8 +537,8 @@ local realOs = os
 local now, order = 0, 0
 local startedAt, startedClock = os.time(), os.clock()
 local sleeping, stray = {}, {}
-local frames = {}
 local FRAME = 1 / 60
+local frames, frameAt = {}, FRAME
 local PATIENCE = 24 * 3600
 
 local function located(problem)
@@ -565,8 +565,9 @@ local function step()
 			first = index
 		end
 	end
-	if next(frames) and (first == nil or sleeping[first].at > now + FRAME) then
-		now += FRAME
+	if next(frames) and (first == nil or sleeping[first].at >= frameAt) then
+		now = frameAt
+		frameAt += FRAME
 		for connection in table.clone(frames) do
 			connection.fire(FRAME)
 		end
@@ -680,6 +681,9 @@ local function frameSignal(name)
 		function connection.Disconnect()
 			connection.Connected = false
 			frames[connection] = nil
+		end
+		if next(frames) == nil then
+			frameAt = now + FRAME
 		end
 		frames[connection] = true
 		return connection

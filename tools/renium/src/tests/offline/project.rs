@@ -301,7 +301,7 @@ end
             ),
             (
                 "checks/Thread.luau",
-                "task.spawn(function() error(\"lost\") end)\ntask.defer(function() error(\"later\") end)\n",
+                "task.spawn(function() error(\"lost\") end)\ntask.defer(function() error(\"later\") end)\ngame:GetService(\"RunService\").Heartbeat:Once(function() error(\"frame\") end)\ntask.wait()\n",
             ),
         ],
     );
@@ -328,9 +328,49 @@ end
     let threads = run(&["checks/Thread.luau"]).value;
     assert_eq!(
         [&threads["passed"], &threads["failed"]],
-        [&json!(0), &json!(2)],
+        [&json!(0), &json!(3)],
         "{threads}"
     );
+}
+
+/// The commits of two branches that change a script below a mapped folder,
+/// more than one list holds.
+fn the_history_of_a_mapped_script(fx: &Fixture, project: &str) {
+    let git = |args: &[&str]| assert!(super::files::git(&fx.root, args), "{args:?}");
+    let commit = |file: &str, count: i32| {
+        write_files(fx, &[(file, &format!("return {count}\n"))]);
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", &format!("{file} {count}")]);
+    };
+    git(&["init", "-q"]);
+    commit("src/shared/Other.luau", 0);
+    git(&["checkout", "-q", "-b", "side"]);
+    for count in 0..12 {
+        commit("src/shared/Links/Side.luau", count);
+    }
+    git(&["checkout", "-q", "-"]);
+    for count in 1..12 {
+        commit("src/shared/Config.luau", count);
+    }
+    git(&["merge", "-q", "--no-edit", "side"]);
+    let mut asked = vec!["cmp", "HEAD", "ReplicatedStorage.TS", "--log"]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    let mut subjects = std::collections::BTreeSet::new();
+    let mut lists = 0;
+    while !asked.is_empty() {
+        asked.extend(["--project".into(), project.into()]);
+        let words = asked.iter().map(String::as_str).collect::<Vec<_>>();
+        let listed = fx.text(&words).ok();
+        let commits = listed["commits"].as_array().unwrap();
+        subjects.extend(commits.iter().map(|commit| commit["subject"].to_string()));
+        let older = listed["olderCommits"].as_str().unwrap_or_default();
+        asked = (older.split(' ').skip(1).map(str::to_string)).collect();
+        lists += 1;
+    }
+    assert_eq!((lists, subjects.len()), (2, 23), "{subjects:?}");
+    std::fs::remove_dir_all(fx.root.join(".git")).unwrap();
 }
 
 #[test]
@@ -359,6 +399,7 @@ fn a_mapped_folder_is_edited_as_what_it_holds_is_named_in_the_place() {
         ],
     );
     let (root, project) = (fx.path(""), fx.path("renium.project.jsonc"));
+    the_history_of_a_mapped_script(&fx, &project);
     let run = |words: &[&str]| {
         let place = match words[0] {
             "ba" | "bs" | "bg" | "br" | "bem" => ["--project", &project],

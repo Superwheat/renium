@@ -5,7 +5,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use rayon::prelude::*;
 use serde_json::{Map, Value, json};
 
@@ -2878,53 +2878,85 @@ pub(super) fn merge_base(project: Option<&Path>, one: &str, other: &str) -> Resu
     Ok(commit.trim().chars().take(12).collect())
 }
 
-/// Puts the project's files as the commit `revision` holds them in `folder`,
-/// where the files of another one may stand from an earlier call.
+/// The id of the commit a revision names.
+pub(super) fn commit_id(root: &Path, revision: &str) -> Result<String> {
+    let commit = format!("{revision}^{{commit}}");
+    let asked = ["rev-parse", "--verify", &commit].map(str::to_string);
+    let id = run_git_checked("git", &asked, root);
+    let id = id.ok().with_context(|| {
+        format!(
+            "{revision} is no place file, project folder, place of this project or Git revision"
+        )
+    })?;
+    Ok(id)
+}
+
+/// Where a project lies in its Git repository.
+pub(super) struct Repository {
+    top: PathBuf,
+    inside: String,
+}
+
+impl Repository {
+    pub(super) fn of(root: &Path) -> Result<Self> {
+        let asked = ["rev-parse", "--show-toplevel", "--show-prefix"].map(str::to_string);
+        let told = run_git_checked("git", &asked, root)?;
+        let mut lines = told.lines();
+        let mut line = || lines.next().unwrap_or_default().to_string();
+        Ok(Self {
+            top: PathBuf::from(line()),
+            inside: line(),
+        })
+    }
+
+    /// Puts the project's files as a commit holds them in `folder`, where the
+    /// files of another one may stand from an earlier call.
+    pub(super) fn checkout(&self, commit: &str, folder: &Path) -> Result<()> {
+        let index = folder.join(".renium").join("index");
+        fs::create_dir_all(index.with_file_name(""))?;
+        let git = |arguments: &[&str]| -> Result<()> {
+            let output = hidden_command("git")
+                .args(arguments)
+                .current_dir(&self.top)
+                .env("GIT_INDEX_FILE", &index)
+                .output()
+                .context("Could not run git")?;
+            if !output.status.success() {
+                bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
+            }
+            Ok(())
+        };
+        let tree = format!("{commit}:{}", self.inside);
+        let to = format!("--work-tree={}", folder.display());
+        let whole = ["-c", "core.sparseCheckout=false", "read-tree"];
+        let written = git(&[&[to.as_str()], &whole[..], &["--reset", "-u", &tree]].concat());
+        if written.is_err() {
+            git(&["rev-parse", "--verify", &tree])
+                .with_context(|| format!("{commit} does not hold this project"))?;
+        }
+        written
+    }
+}
+
+/// Puts the project's files as the commit `revision` holds them in `folder`.
 pub(super) fn checkout_revision(
     project: Option<&Path>,
     revision: &str,
     folder: &Path,
 ) -> Result<()> {
     let root = crate::project::config::load_project(project, None)?.root;
-    let index = folder.join(".renium").join("index");
-    fs::create_dir_all(index.with_file_name(""))?;
-    let git = |cwd: &Path, arguments: &[&str]| -> Result<String> {
-        let output = hidden_command("git")
-            .args(arguments)
-            .current_dir(cwd)
-            .env("GIT_INDEX_FILE", &index)
-            .output()
-            .context("Could not run git")?;
-        if !output.status.success() {
-            bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
-        }
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-    };
-    let commit = format!("{revision}^{{commit}}");
-    let commit = git(&root, &["rev-parse", "--verify", &commit])
-        .ok()
-        .with_context(|| {
-            format!(
-                "{revision} is no place file, project folder, place of this project or Git revision"
-            )
-        })?;
-    let top = git(&root, &["rev-parse", "--show-toplevel"])?;
-    let inside = git(&root, &["rev-parse", "--show-prefix"])?;
-    let tree = format!("{commit}:{inside}");
-    git(&root, &["rev-parse", "--verify", &tree])
-        .with_context(|| format!("{revision} does not hold this project"))?;
-    let to = format!("--work-tree={}", folder.display());
-    let whole = ["-c", "core.sparseCheckout=false", "read-tree"];
-    git(
-        Path::new(&top),
-        &[&[to.as_str()], &whole[..], &["--reset", "-u", &tree]].concat(),
-    )?;
-    Ok(())
+    let commit = commit_id(&root, revision)?;
+    let checkout = Repository::of(&root)?.checkout(&commit, folder);
+    checkout.map_err(|error| match error.to_string().starts_with(&commit) {
+        true => anyhow!("{revision} does not hold this project"),
+        false => error,
+    })
 }
 
 /// A commit as a list names it.
 pub(super) struct Commit {
     pub(super) id: String,
+    pub(super) short: String,
     /// The first commit has none.
     pub(super) parent: Option<String>,
     pub(super) date: String,
@@ -2935,7 +2967,7 @@ pub(super) struct Commit {
 /// The commits of a revision's past, or of a range `A..B`, that changed one
 /// of the project's `files`, the newest first.
 pub(super) fn commits(root: &Path, range: &str, files: &[PathBuf]) -> Result<Vec<Commit>> {
-    let format = "--format=%h%x09%p%x09%as%x09%an%x09%s";
+    let format = "--format=%H%x09%h%x09%P%x09%as%x09%an%x09%s";
     let files = files.iter().map(|file| file.to_string_lossy().into_owned());
     let mut arguments = ["log", "--no-merges", format, range, "--"]
         .map(str::to_string)
@@ -2943,9 +2975,10 @@ pub(super) fn commits(root: &Path, range: &str, files: &[PathBuf]) -> Result<Vec
     arguments.extend(files);
     let listed = run_git_checked("git", &arguments, root)?;
     let commit = |line: &str| {
-        let mut parts = line.splitn(5, '\t').map(str::to_string);
+        let mut parts = line.splitn(6, '\t').map(str::to_string);
         Some(Commit {
             id: parts.next()?,
+            short: parts.next()?,
             parent: parts.next().filter(|parent| !parent.is_empty()),
             date: parts.next()?,
             author: parts.next()?,

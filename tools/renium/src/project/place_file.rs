@@ -32,7 +32,7 @@ use crate::roblox::services::DEFAULT_SYNC_SERVICES;
 use crate::settings::bytecode::{
     SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance,
 };
-use crate::system::files::service_settings_path;
+use crate::system::files::{create_unique_directory, service_settings_path};
 use crate::system::text::normalized_source_bytes;
 
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
@@ -1205,10 +1205,12 @@ fn split_range(args: &mut ComparePlaceArgs, project: Option<&Path>) -> Result<()
 /// The alias of a place where a place is expected stands for its folder,
 /// `studio` for the open place, and a Git revision for the project as it was
 /// then, the one in the folder beside it if there is one: `copies` gets a copy
-/// of it, made without touching the place or the project, and its name.
+/// of it in `within`, made without touching the place or the project, and its
+/// name.
 fn copy_sides(
     args: &mut ComparePlaceArgs,
     project: Option<&Path>,
+    within: &Path,
     copies: &mut Vec<(PathBuf, String)>,
 ) -> Result<()> {
     let is_place = |side: &Path| {
@@ -1241,8 +1243,7 @@ fn copy_sides(
             continue;
         }
         let name = side.to_string_lossy().into_owned();
-        let stem = format!("renium-compare-{}-{}", std::process::id(), copies.len());
-        let copy = std::env::temp_dir().join(stem);
+        let copy = within.join(copies.len().to_string());
         if name == "studio" {
             let copy = copy.with_extension("rbxl");
             copies.push((copy.clone(), "Studio".to_string()));
@@ -1264,123 +1265,132 @@ type Compared = (Value, Option<String>);
 const LISTED_COMMITS: usize = 20;
 const LOG_TIME: std::time::Duration = std::time::Duration::from_secs(40);
 
+/// The range with the commits its names stand for now, so that it stays the
+/// same one while the branch goes on.
+fn pinned(root: &Path, range: &str) -> Result<String> {
+    let id = |name: &str| super::version_control::commit_id(root, name).map(|id| id[..12].into());
+    let ends = |dots: &str| {
+        range
+            .split_once(dots)
+            .map(|(from, to)| (from, dots.len(), to))
+    };
+    match ends("...").or_else(|| ends("..")) {
+        Some((from, dots, to)) => {
+            let [from, to]: [Result<String>; 2] =
+                [from, to].map(|end| id(if end.is_empty() { "HEAD" } else { end }));
+            Ok(format!("{}{}{}", from?, ".".repeat(dots), to?))
+        }
+        None => id(range),
+    }
+}
+
 /// Each commit of the past of a revision, or of a range, that changed what
 /// is compared, with what it changed.
-fn compare_commits(args: &ComparePlaceArgs, project: Option<&Path>) -> Result<Compared> {
+fn compare_commits(
+    args: &ComparePlaceArgs,
+    project: Option<&Path>,
+    within: &Path,
+) -> Result<Compared> {
     let started = std::time::Instant::now();
     let loaded = config::load_project(project, None)?;
     let range = args.input.to_string_lossy();
-    let source = loaded.root.join(&loaded.project.source_root);
     let files = (args.path.iter())
         .map(|path| match path_of_file(&loaded.root, path) {
             Some(_) => Some(vec![loaded.root.join(path)]),
-            None => {
-                let folder = source.join(asked_service(path)?);
-                Some(vec![service_settings_path(&folder), folder])
-            }
+            None => Some(config::files_of_service(&loaded, asked_service(path)?)),
         })
         .collect::<Option<Vec<_>>>()
         .filter(|files| !files.is_empty())
         .map_or_else(|| vec![loaded.root.clone()], |files| files.concat());
     let commits = super::version_control::commits(&loaded.root, &range, &files)?;
-    let stem = format!("renium-compare-{}", std::process::id());
-    let folders =
-        ["before", "after"].map(|side| std::env::temp_dir().join(format!("{stem}-{side}")));
-    let looked = (|| {
-        let (mut records, mut words) = (Vec::new(), String::new());
-        let mut nowhere = None;
-        let (from, _) = range.rsplit_once("..").unwrap_or_default();
-        let quote = |word: &String| match word.contains([' ', '[', '(', '\'']) {
-            true => format!("\"{word}\""),
-            false => word.clone(),
-        };
-        let mut what = args.path.iter().map(quote).collect::<Vec<_>>();
-        if !args.props.is_empty() {
-            what.push(format!("--props {}", args.props.join(",")));
-        }
-        what.extend(args.class.iter().map(|class| format!("--class {class}")));
-        let mut older = None;
-        for commit in &commits {
-            let Some(parent) = &commit.parent else {
-                continue;
-            };
-            if records.len() == LISTED_COMMITS || started.elapsed() > LOG_TIME {
-                let to = match from.is_empty() {
-                    true => commit.id.clone(),
-                    false => format!("{from}..{}", commit.id),
-                };
-                let next = [&["rbx cmp".to_string(), to], &what[..]].concat().join(" ");
-                older = Some(format!("{next} --log"));
-                break;
-            }
-            let sides = [
-                (parent, format!("{}~1", commit.id)),
-                (&commit.id, commit.id.clone()),
-            ];
-            let mut copies = Vec::new();
-            for (folder, (revision, name)) in folders.iter().zip(sides) {
-                super::version_control::checkout_revision(project, revision, folder)?;
-                copies.push((folder.clone(), name));
-            }
-            let mut args = args.clone();
-            [args.input, _] = folders.clone();
-            args.against = Some(folders[1].clone());
-            let (mut record, told) = match compare_places(args, project, &copies) {
-                Err(error)
-                    if error
-                        .to_string()
-                        .contains(super::place_diff::ON_NEITHER_SIDE) =>
-                {
-                    nowhere.get_or_insert(error);
-                    continue;
-                }
-                compared => compared?,
-            };
-            if record["matches"] == true {
-                continue;
-            }
-            for (key, value) in [
-                ("commit", &commit.id),
-                ("date", &commit.date),
-                ("author", &commit.author),
-                ("subject", &commit.subject),
-            ] {
-                record[key] = json!(value);
-            }
-            records.push(record);
-            words += &format!(
-                "{} {} {}: {}\n",
-                commit.id, commit.date, commit.author, commit.subject
-            );
-            let told = told.unwrap_or_default();
-            let lines = told.lines().skip(1);
-            for line in lines.filter(|line| !line.starts_with(super::place_diff_words::THE_REST)) {
-                words += &format!("  {line}\n");
-            }
-        }
-        let mut result = json!({"commits": records});
-        if let Some(older) = older {
-            words += &format!("Older commits: `{older}`");
-            result["olderCommits"] = json!(older);
-        } else if records.is_empty() {
-            if let Some(nowhere) = nowhere {
-                return Err(nowhere);
-            }
-            words = match commits.iter().find(|commit| commit.parent.is_none()) {
-                Some(first) => format!(
-                    "No commit of {range} changed it since the first, {} {} {}: {}",
-                    first.id, first.date, first.author, first.subject
-                ),
-                None => format!("No commit of {range} changed it"),
-            };
-        }
-        let words = args.words.then(|| words.trim_end().to_string());
-        Ok((result, words))
-    })();
-    for folder in folders {
-        let _ = std::fs::remove_dir_all(folder);
+    let repository = super::version_control::Repository::of(&loaded.root)?;
+    let mut folders = ["before", "after"].map(|side| within.join(side));
+    let mut before = None;
+    let (mut records, mut words) = (Vec::new(), String::new());
+    let mut nowhere = None;
+    let quote = |word: &String| match word.contains([' ', '[', '(', '\'']) {
+        true => format!("\"{word}\""),
+        false => word.clone(),
+    };
+    let mut what = args.path.iter().map(quote).collect::<Vec<_>>();
+    if !args.props.is_empty() {
+        what.push(format!("--props {}", args.props.join(",")));
     }
-    looked
+    what.extend(args.class.iter().map(|class| format!("--class {class}")));
+    let mut older = None;
+    for (at, commit) in commits.iter().enumerate().skip(args.skip) {
+        let Some(parent) = &commit.parent else {
+            continue;
+        };
+        if records.len() == LISTED_COMMITS || started.elapsed() > LOG_TIME {
+            let whole = pinned(&loaded.root, &range)?;
+            let next = [&["rbx cmp".to_string(), whole], &what[..]].concat();
+            older = Some(format!("{} --log --skip {at}", next.join(" ")));
+            break;
+        }
+        if before == Some(&commit.id) {
+            folders.reverse();
+        } else {
+            repository.checkout(&commit.id, &folders[1])?;
+        }
+        repository.checkout(parent, &folders[0])?;
+        before = Some(parent);
+        let names = [format!("{}~1", commit.short), commit.short.clone()];
+        let copies = folders.iter().cloned().zip(names).collect::<Vec<_>>();
+        let mut args = args.clone();
+        [args.input, _] = folders.clone();
+        args.against = Some(folders[1].clone());
+        let (mut record, told) = match compare_places(args, project, &copies) {
+            Err(error)
+                if error
+                    .to_string()
+                    .contains(super::place_diff::ON_NEITHER_SIDE) =>
+            {
+                nowhere.get_or_insert(error);
+                continue;
+            }
+            compared => compared?,
+        };
+        if record["matches"] == true {
+            continue;
+        }
+        for (key, value) in [
+            ("commit", &commit.short),
+            ("date", &commit.date),
+            ("author", &commit.author),
+            ("subject", &commit.subject),
+        ] {
+            record[key] = json!(value);
+        }
+        records.push(record);
+        words += &format!(
+            "{} {} {}: {}\n",
+            commit.short, commit.date, commit.author, commit.subject
+        );
+        let told = told.unwrap_or_default();
+        let lines = told.lines().skip(1);
+        for line in lines.filter(|line| !line.starts_with(super::place_diff_words::THE_REST)) {
+            words += &format!("  {line}\n");
+        }
+    }
+    let mut result = json!({"commits": records});
+    if let Some(older) = older {
+        words += &format!("Older commits: `{older}`");
+        result["olderCommits"] = json!(older);
+    } else if records.is_empty() {
+        if let Some(nowhere) = nowhere {
+            return Err(nowhere);
+        }
+        words = match commits.iter().find(|commit| commit.parent.is_none()) {
+            Some(first) => format!(
+                "No commit of {range} changed it since the first, {} {} {}: {}",
+                first.short, first.date, first.author, first.subject
+            ),
+            None => format!("No commit of {range} changed it"),
+        };
+    }
+    let words = args.words.then(|| words.trim_end().to_string());
+    Ok((result, words))
 }
 
 pub(crate) fn compare_place(mut args: ComparePlaceArgs, project: Option<&Path>) -> Result<()> {
@@ -1411,17 +1421,16 @@ pub(crate) fn compare_place(mut args: ComparePlaceArgs, project: Option<&Path>) 
         args.full |= !args.path.is_empty() || !args.props.is_empty() || args.log;
     }
     let pretty = args.pretty;
-    let (result, words) = if args.log {
-        compare_commits(&args, project)?
+    let folder = create_unique_directory(&std::env::temp_dir(), "renium-compare-")?;
+    let compared = if args.log {
+        compare_commits(&args, project, &folder)
     } else {
         let mut copies = Vec::new();
-        let compared = copy_sides(&mut args, project, &mut copies)
-            .and_then(|()| compare_places(args, project, &copies));
-        for (copy, _) in copies {
-            let _ = std::fs::remove_file(&copy).or_else(|_| std::fs::remove_dir_all(&copy));
-        }
-        compared?
+        copy_sides(&mut args, project, &folder, &mut copies)
+            .and_then(|()| compare_places(args, project, &copies))
     };
+    let _ = std::fs::remove_dir_all(folder);
+    let (result, words) = compared?;
     match words {
         Some(words) => println!("{words}"),
         None => print_json_output(&result, pretty)?,
