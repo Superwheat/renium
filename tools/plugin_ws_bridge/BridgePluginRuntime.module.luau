@@ -541,6 +541,22 @@ function BridgePluginRuntime.start(context)
 			return if run.ok then run.results[1] else nil
 		end,
 		localPlayer = function() return game:GetService("Players").LocalPlayer end,
+		remotes = function()
+			local found = {}
+			for _, home in { "ReplicatedStorage", "Workspace", "Players" } do
+				local remotes = game:GetService(home):QueryDescendants("RemoteEvent, UnreliableRemoteEvent")
+				table.move(remotes, 1, #remotes, #found + 1, found)
+			end
+			return found
+		end,
+		pings = function()
+			local Players = game:GetService("Players")
+			local pings = {}
+			for _, player in if Players.LocalPlayer then { Players.LocalPlayer } else Players:GetPlayers() do
+				pings[player.Name] = math.round(player:GetNetworkPing() * 1000)
+			end
+			return pings
+		end,
 	})
 	local microProfiler = requireChildModule("BridgeMicroProfiler").create(function()
 		return game:GetService("MicroProfilerService")

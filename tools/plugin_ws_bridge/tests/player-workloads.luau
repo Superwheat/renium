@@ -5,7 +5,7 @@ local roblox = require("@lune/roblox")
 local Vector3, CFrame, Enum = roblox.Vector3, roblox.CFrame, roblox.Enum
 local State = Enum.HumanoidStateType
 local source = fs.readFile("tools/plugin_ws_bridge/BridgePlayer.module.luau")
-local clock, workspace, floor
+local clock, ping, workspace, floor
 
 local function signal()
 	local handlers = {}
@@ -82,13 +82,13 @@ function Fake:GetPivot()
 end
 
 local function client()
-	clock = 0
+	clock, ping = 0, 0.004
 	workspace = new("Workspace")
 	function workspace:Raycast()
 		return if floor then { Instance = floor } else nil
 	end
 	floor = new("SpawnLocation", nil, "SpawnLocation", { Duration = 10 })
-	local player = new("Player", nil, "Player1", { CharacterAdded = signal() })
+	local player = new("Player", nil, "Player1", { CharacterAdded = signal(), GetNetworkPing = function() return ping end })
 	new("PlayerGui", player)
 	local backpack = new("Backpack", player)
 	local module = luau.load(source, {
@@ -263,4 +263,6 @@ do
 	)
 	floor = nil
 	assert(string.find(game.watcher.line(), "Player1 is at 0,3,0;", 1, true), game.watcher.line())
+	ping = 0.2421
+	assert(string.find(game.watcher.line(), "spawn shield; ping 242 ms; leaderstats", 1, true), game.watcher.line())
 end

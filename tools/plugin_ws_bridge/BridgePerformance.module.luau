@@ -8,6 +8,10 @@ local COUNTER_FIELDS = {
 	"InstanceCount", "PrimitivesCount", "MovingPrimitivesCount", "ContactsCount",
 	"DataReceiveKbps", "DataSendKbps", "PhysicsReceiveKbps", "PhysicsSendKbps",
 }
+local NETWORK_FIELDS = {
+	DataReceiveKbps = "dataReceive", DataSendKbps = "dataSend",
+	PhysicsReceiveKbps = "physicsReceive", PhysicsSendKbps = "physicsSend",
+}
 local DRAW_FIELDS = {
 	"SceneDrawcallCount", "SceneTriangleCount", "ShadowsDrawcallCount", "ShadowsTriangleCount",
 	"UI2DDrawcallCount", "UI2DTriangleCount", "UI3DDrawcallCount", "UI3DTriangleCount",
@@ -21,10 +25,32 @@ local SCRIPT_WAIT_SECONDS = 2
 local TOP_CATEGORIES = 8
 local TOP_SCRIPTS = 8
 local TOP_FUNCTIONS = 3
+local TOP_REMOTES = 8
 local PLUGIN_FUNCTION = 2
 
 local function rounded(value)
 	return math.round(value * 100) / 100
+end
+
+-- About what a remote's argument takes on the wire.
+local function wireBytes(value, depth)
+	local kind = typeof(value)
+	if kind == "buffer" then
+		return buffer.len(value) + 3
+	elseif kind == "string" then
+		return #value + 2
+	elseif kind == "table" and depth < 8 then
+		local bytes = 2
+		for key, item in value do
+			bytes += wireBytes(item, depth + 1) + (if type(key) == "string" then #key + 2 else 0)
+		end
+		return bytes
+	end
+	return if kind == "number" then 9
+		elseif kind == "boolean" or kind == "nil" then 2
+		elseif kind == "CFrame" then 20
+		elseif kind == "Vector3" then 13
+		else 5
 end
 
 -- The scripts that took the most time in a report of Roblox's script profiler.
@@ -309,12 +335,65 @@ function BridgePerformance.create(context)
 		profileScripts("RequestData")
 	end
 
+	-- What arrives here through each remote that is there when it starts.
+	local function countRemotes(current)
+		for _, remote in if context.edit then {} else context.remotes() do
+			local count = { remote = remote:GetFullName(), events = 0, bytes = 0 }
+			current.remotes[#current.remotes + 1] = count
+			local signal = if context.client then remote.OnClientEvent else remote.OnServerEvent
+			current.listening[#current.listening + 1] = signal:Connect(function(...)
+				local values = table.pack(...)
+				count.events += 1
+				for index = if context.client then 1 else 2, values.n do
+					count.bytes += wireBytes(values[index], 0)
+				end
+			end)
+		end
+	end
+
+	local function network(current)
+		local result = { unit = "kilobytes/second" }
+		for column, name in current.counterColumns do
+			local label = NETWORK_FIELDS[name]
+			if label then
+				local total, most = 0, 0
+				for _, row in current.counters do
+					total += row[column]
+					most = math.max(most, row[column])
+				end
+				if most > 0 then
+					result[label] = { mean = rounded(total / #current.counters), max = rounded(most) }
+				end
+			end
+		end
+		local seconds = math.max(current.finished - current.started, 0.1)
+		local remotes = {}
+		table.sort(current.remotes, function(a, b)
+			return a.bytes > b.bytes
+		end)
+		for index = 1, math.min(#current.remotes, TOP_REMOTES) do
+			local count = current.remotes[index]
+			if count.events > 0 then
+				remotes[index] = {
+					remote = count.remote, perSecond = rounded(count.events / seconds),
+					bytesEach = math.round(count.bytes / count.events), kbPerSecond = rounded(count.bytes / 1000 / seconds),
+				}
+			end
+		end
+		result.arrivesByRemote = if #remotes > 0 then remotes else nil
+		result.pingMs = context.pings()
+		return result
+	end
+
 	local function stop(current, reason)
 		if current.active then
 			current.active = false
 			current.finished = clock()
 			current.stopReason = reason
 			current.connection:Disconnect()
+			for _, connection in current.listening do
+				connection:Disconnect()
+			end
 			if current.timer then
 				context.cancel(current.timer)
 				current.timer = nil
@@ -343,7 +422,7 @@ function BridgePerformance.create(context)
 		end
 		local current = {
 			id = context.newId(), active = true, started = clock(), frames = {}, counters = {},
-			columns = columns, counterColumns = counterColumns, unavailable = unavailable,
+			columns = columns, counterColumns = counterColumns, unavailable = unavailable, remotes = {}, listening = {},
 			overheadMs = 0, memoryStart = processMemory(), nextCounter = 0,
 			metadata = metadata(),
 		}
@@ -371,6 +450,7 @@ function BridgePerformance.create(context)
 			end
 		end)
 		capture = current
+		countRemotes(current)
 		-- Also bounds captures while Play is paused (no Heartbeat).
 		current.timer = context.delay(seconds, function()
 			current.timer = nil
@@ -455,6 +535,7 @@ function BridgePerformance.create(context)
 		if not current.active then
 			result.slowestScripts, result.scriptsMissing = current.scripts, current.scriptsMissing
 			result.memory = memory()
+			result.network = if context.edit then nil else network(current)
 		end
 		return result
 	end

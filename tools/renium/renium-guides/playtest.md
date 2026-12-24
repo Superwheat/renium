@@ -103,6 +103,7 @@ rbx play -s --saves fresh           # start over from the real data
 The unchanged game loads its real data, then saves, loads and rejoins as usual, but every write goes to a throwaway copy: data stores with their versions and metadata, ordered data stores and memory stores (which start empty). Don't replace the game's save code with a fake store and don't clean up by hand.
 It covers solo and multi-client tests and saves made while Play closes (`BindToClose`). In a several-client test Player1 plays with your saves where the key has the user id as a part of its own (`Player_-1`, `-1`), and goes on with them when you play alone; the others (ids -2, -3) start as new players. The copy lasts across Play sessions while the same place stays open in that Studio and Renium runs; `startedFrom` says when one ended with its Studio. `play -r` and `test --push` keep the choice of the last start; `--saves real` goes back to the live data.
 A place that is not published or has no API access works the same way with stores that start empty. `MessagingService` works there within the test: a server hears what it publishes itself.
+Without `--saves copy`, a place that is not published raises an error for every data and memory store, and `MessagingService` calls never return: start them with `task.spawn`. What several servers do together is tested in Edit ([several servers](runtime.md)).
 
 `return saved(me)` on the server returns what the stores hold for that player, without naming a store or key.
 

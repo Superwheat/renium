@@ -1342,6 +1342,7 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         "orientation": args.orientation,
         "scalingMode": args.scaling_mode,
         "restart": args.restart,
+        "plain": args.plain,
         "noReady": args.no_ready,
         "bridgeWaitSeconds": args.bridge.wait_seconds,
         "bridgePorts": args.bridge.ports,
@@ -3890,6 +3891,11 @@ fn start_play_with_retries(
         .runtime_pin_for_selector(BridgeTarget::Edit, None)?
         .runtime_id;
     let (closed_orphans, orphan_errors) = close_same_place_orphans(bridge, &edit_runtime_id);
+    let connections = if args.restart && !args.plain {
+        sessions::connections(&edit_runtime_id)
+    } else {
+        Default::default()
+    };
     let mut first_request: Option<Instant> = None;
     let mut last_reason = String::new();
     let mut attempts = 0;
@@ -3942,6 +3948,11 @@ fn start_play_with_retries(
         }
         if !orphan_errors.is_empty() {
             result["orphanErrors"] = json!(orphan_errors);
+        }
+        if !connections.is_empty()
+            && let Some(clients) = result["clients"].as_array()
+        {
+            result["network"] = network::repeat(bridge, connections, clients);
         }
         attach_play_readiness(
             bridge,
@@ -7249,6 +7260,9 @@ pub(crate) fn stop_play_session(
         Duration::from_secs(5),
         wait,
     );
+    if own_processes {
+        network::forget(bridge, edit_runtime_id);
+    }
     if session_device.is_object() {
         if !own_processes {
             match device::restore(bridge, edit_runtime_id) {

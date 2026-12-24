@@ -5530,12 +5530,17 @@ updateMouse()
 			packed = table.pack(xpcall(function()
 				local names = params.names or {}
 				if #names > 0 then
+					local wanted = table.clone(names)
+					wanted.task = trackedTask
+					wanted.apart = function(globals)
+						return createRunRequire(setmetatable(globals, { __index = env }), baseEnv.require, instrumentSource)
+					end
 					local given = table.create(#names)
 					for index, name in names do
 						given[index] = env[name]
 					end
 					local values = table.pack(
-						require(script.Parent.BridgePlayNames)(env.require, names, table.unpack(given, 1, #names))
+						require(script.Parent.BridgePlayNames)(env.require, wanted, table.unpack(given, 1, #names))
 					)
 					unnamed = values[1]
 					for index, name in names do

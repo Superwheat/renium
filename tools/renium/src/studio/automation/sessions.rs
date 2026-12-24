@@ -1,10 +1,12 @@
 //! What the daemon keeps of the Play session it started in each Edit window:
 //! how to start it again, the scripts that changed since, and the agents that
 //! work in it.
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
+
+use serde_json::Value;
 
 use super::{PlayLaunchPlan, Saves, SavesMode};
 use crate::daemon::{Caller, is_process_alive, request_caller};
@@ -48,6 +50,8 @@ struct Session {
     saves: Saves,
     began: Event,
     ended: Option<End>,
+    /// The connection `rbx net set` gave each player, by his name.
+    network: BTreeMap<String, Value>,
     outdated: bool,
     changed: Vec<String>,
     /// The agents in it, each with how many of `changed` it was told of.
@@ -82,6 +86,7 @@ pub(super) fn began(studio: u32, edit_runtime_id: &str, plan: PlayLaunchPlan, mu
             agents: HashMap::from([(began.by.agent.clone(), 0)]),
             began,
             ended: None,
+            network: BTreeMap::new(),
             outdated: false,
             changed: Vec::new(),
             lost,
@@ -205,6 +210,22 @@ pub(crate) fn has_no_clients(edit_runtime_id: &str) -> bool {
         .is_some_and(|session| session.plan == PlayLaunchPlan::Run && session.ended.is_none())
 }
 
+/// Notes the connection a player has from now on, None for his real one.
+pub(super) fn connects(edit_runtime_id: &str, player: String, settings: Option<Value>) {
+    if let Some(session) = SESSIONS.lock_recover().get_mut(edit_runtime_id) {
+        match settings {
+            Some(settings) => session.network.insert(player, settings),
+            None => session.network.remove(&player),
+        };
+    }
+}
+
+pub(super) fn connections(edit_runtime_id: &str) -> BTreeMap<String, Value> {
+    let sessions = SESSIONS.lock_recover();
+    let session = sessions.get(edit_runtime_id);
+    session.map_or_else(BTreeMap::new, |session| session.network.clone())
+}
+
 pub(super) fn launched_as(edit_runtime_id: &str) -> Option<(PlayLaunchPlan, Saves)> {
     let sessions = SESSIONS.lock_recover();
     let session = sessions.get(edit_runtime_id)?;
@@ -240,6 +261,8 @@ pub(crate) fn news(edit_runtime_id: &str, tests: bool) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     fn by<T>(agent: &str, process: u32, command: &str, act: impl FnOnce() -> T) -> T {
@@ -316,6 +339,13 @@ mod tests {
         let gone = Some("The Play started 0 s ago by `rbx play -s` ended when its Studio closed");
 
         start("ann", "closed-1", "game");
+        for (player, settings) in [
+            ("Player1", None),
+            ("Player2", Some(json!({"inDelay": 100}))),
+        ] {
+            connects("closed-1", player.into(), Some(json!({"inDelay": 50})));
+            connects("closed-1", player.into(), settings);
+        }
         by("bob", 1, "l", || news("closed-1", false));
         assert_eq!(hears("ann", "closed-2", "game", true), None);
         assert_eq!(hears("ann", "closed-2", "other", false), None);
@@ -328,10 +358,13 @@ mod tests {
             (plan, saves.mode),
             (PlayLaunchPlan::Multi(2), SavesMode::Copy)
         );
+        let slow = BTreeMap::from([("Player2".to_string(), json!({"inDelay": 100}))]);
+        assert_eq!(connections("closed-2"), slow);
 
         // A new start tells the others that theirs is gone, and a stopped
         // session only leaves how it was started.
         start("ann", "closed-2", "game");
+        assert!(connections("closed-2").is_empty());
         assert_eq!(by("bob", 3, "l", || news("closed-2", false)).len(), 1);
         by("ann", 4, "play -x", || ended("closed-2", false));
         assert_eq!(hears("bob", "closed-3", "game", false), None);

@@ -30,6 +30,7 @@ rbx perf export -p 1             # every frame as JSON, returns its path
 - `fps` and `heartbeatMs`: the rate of Heartbeats and the time from one to the next (`mean`, `p50`, `p95`, `max`).
 - `slowestFrames`: the five longest, each with when it came and what the engine reported for it.
 - `slowestScripts` (Play): from Roblox's script profiler, CPU milliseconds per frame of each script with the engine calls it made, and its slowest `functions` as `name:line ms`. `scriptsMissing` says why there are none.
+- `network` (Play): kilobytes per second of data and physics in each direction, `pingMs`, and `arrivesByRemote`, the eight remotes that bring the chosen side the most, with how often, the bytes of one call and kilobytes per second. The bytes are those of the arguments, without the engine's own few per call. With `-p N` this is what one player pays for, and what he could read.
 - `memory`: `luauMb` is the Luau memory of the chosen side alone. `studioProcess` covers the whole Studio process, Edit, server and clients in it together, so it is the same whichever side you ask.
 
 `start`, `read`, `stop` and `export` use the latest capture of their runtime, so they fit in one batch without its ID: `perf start -p 1 --seconds 60`, `inp ...`, `perf stop -p 1`. `read` looks at one that goes on; `--page N` gives raw samples.

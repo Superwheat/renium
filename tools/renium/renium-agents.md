@@ -12,7 +12,7 @@ Do what was asked and nothing more. See each asked thing work once, then stop: o
 - Behavior: set up the state (money, place, timer, one hit from dying), do it as a player does (`inp`, `go`), read the value it changes. A range, price or cooldown: one value just inside, one just outside. If it must last: the one next moment that could break it (respawn, second round, other tab, rejoin with `--saves copy`).
 - Motion, handling, effects: real client and input, frames (`rs`, `inp`, `re`). Measure what has a number, then hand over: feel and taste are the user's.
 - A second player (`-p 2`) only when they must act or see. A clone of the character can be hit.
-- Lag, leaks: once reading shows the cause, fix it, then count for 15 s what should be gone. `rbx perf -p 1 --seconds 5` (or `--server`) names the frame rate and the slowest scripts, `rbx perf heap --server` what stays in memory.
+- Lag, leaks: once reading shows the cause, fix it, then count for 15 s what should be gone. `rbx perf -p 1 --seconds 5` (or `--server`) names the frame rate, the slowest scripts and what each remote brings, `rbx perf heap --server` what stays in memory.
 - Reported again: first do what the user did, with the same input.
 - A Play the user started: read in it, change nothing, leave it running.
 
@@ -50,6 +50,7 @@ Use these instead of working them out or testing them; change them only where th
 - Walk, or prove a course can be finished: `rbx go Obby.Stage1 Obby.Finish -p 1` walks and jumps there and says where it fell, died or got stuck. Write no walking code.
 - Every Luau chunk in Play has `me`, `p1` to `p8`, `char(p)`, `root(p)`, `hum(p)` and any ModuleScript by its name (`DataService.get(me).Coins`): no `require`, `GetPlayers` or `WaitForChild`. Act and read in one call: `rbx l --server "stand(me, workspace.Shop.Pad) return change(function() return DataService.get(me).Coins end, function() Shop.Buy(me, 'Sword') end)"`. `rec(me, Shop)`, later `return rec()`, lists what happened; `saved(me)` reads the saves of a `--saves copy` test.
 - A state, and the answer the moment it holds: `rbx wait -p 1 'Main.Trade and me@Coins>=50' --read Main.Trade.Title.Text --shot` on the screen (`not PATH`, `=`, `~=`, `<`, `or`), `rbx wait 'RoundService.State == "Playing"' --result 'LUAU' -t 30` on the server. `--until` takes both.
+- Online play: `rbx net set -p 2 --preset poor` is lag for client 2, `rbx lc 'return fuzz(REMOTE, GOOD ARGUMENTS)'` a client that cheats. Parties, matchmaking and whatever servers share need no Play: `rbx l "local a, b = server(), server() a.require('Queue') ..."` (`RENIUM/runtime.md`).
 - Tests that earn, spend, buy or save: `--saves copy` on `play` or `test`. The game runs on its real saves, writes go to a copy, and the next start goes on with it. The option needs Studio on Windows; elsewhere test a place that is not published, without it.
 
 ## Instances
