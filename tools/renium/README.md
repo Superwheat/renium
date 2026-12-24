@@ -363,7 +363,7 @@ Agents and humans share the same topic guides, starting from the [agent guide](r
 | Models, place builds/imports, Roblox packages, Wally, project diffs | [projects.md](renium-guides/projects.md) |
 | Local/Git/shared links, Git merges, multiple agents, live collaboration | [links.md](renium-guides/links.md) |
 | Play sessions, `rbx test`, multiplayer, fixtures | [playtest.md](renium-guides/playtest.md) |
-| Live Luau (`l`, `lc`), detached runners, consoles (`co`), `wait` | [runtime.md](renium-guides/runtime.md) |
+| Live Luau (`l`, `lc`), several servers in Edit, detached runners, consoles (`co`), `wait` | [runtime.md](renium-guides/runtime.md) |
 | Per-client network latency, jitter, and packet loss (`net`) | [network.md](renium-guides/network.md) |
 | Visible UI inspection (`ui`), background keyboard/mouse/gamepad input (`inp`) | [input.md](renium-guides/input.md) |
 | Screenshots, 60 FPS video/audio recordings, render quality, device simulator | [capture-device.md](renium-guides/capture-device.md) |

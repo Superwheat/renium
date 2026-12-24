@@ -229,7 +229,7 @@ impl Sides {
             .collect::<Vec<_>>();
         let sent = collect_publish_hashes(&self.root, &args.changed_paths)?;
         let edit = args.sent_edit.as_ref();
-        let push = Some((args, args.changed_paths.as_slice(), partly_sent.as_slice()));
+        let push = Some((args, &sent, partly_sent.as_slice()));
         let settled = settled_by_edit(&self.synced()?, &self.root, edit, push)?;
         self.synced()?
             .remember(&args.changed_paths, &partly_sent, &sent, settled)
