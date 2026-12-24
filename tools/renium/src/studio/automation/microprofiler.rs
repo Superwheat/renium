@@ -6,14 +6,40 @@ use std::collections::BTreeSet;
 
 mod compare;
 mod gprx;
+mod join;
 mod study;
 pub(super) use study::{SWITCH, VARIANTS};
 
 /// Studio ends a recording at 128 MiB, after the frame that filled it.
 pub(super) const MAX_CAPTURE_BYTES: u64 = 160 * 1024 * 1024;
 
+/// Whose work a whole answer is about.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Whose {
+    #[default]
+    Process,
+    /// A server in a process of its own, which has a window as well.
+    Server,
+    /// A server in the process of its client and of Edit.
+    SharedServer,
+}
+
+const SHARED: &str =
+    "server, client and Edit share one process in this Play, and their frames cannot be told apart";
+
+impl Whose {
+    fn of(measured: &Value) -> Self {
+        match (&measured["side"], &measured["shared"]) {
+            (side, _) if side != "server" => Self::Process,
+            (_, Value::Bool(true)) => Self::SharedServer,
+            _ => Self::Server,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct Question<'a> {
+    pub whose: Whose,
     pub frame: Option<u32>,
     pub top: usize,
     pub scope: Option<&'a str>,
@@ -185,6 +211,14 @@ fn withhold_answer(result: &mut Value, captures: &[(String, Value)]) {
             reasons.push(format!("the {name} differ: {seen}"));
         }
     }
+    if captures
+        .iter()
+        .any(|(_, measured)| Whose::of(measured) == Whose::SharedServer)
+    {
+        reasons.push(format!(
+            "{SHARED}: `rbx play -r -p 1 --mode play` gives the server its own"
+        ));
+    }
     if !reasons.is_empty() {
         result["answer"] = json!(format!("No verdict: {}", reasons.join("; ")));
     }
@@ -201,7 +235,7 @@ pub(super) fn compare(paths: &[PathBuf], budget: f64) -> Result<Value> {
     let mut conditions = Vec::new();
     for path in paths {
         let (bytes, mut measured) = read_capture(path)?;
-        let frames = study::frames(&bytes, earlier(&measured))
+        let frames = study::frames(&bytes, earlier(&measured), Whose::of(&measured))
             .with_context(|| path.display().to_string())?;
         add_platform(&mut measured, &frames.platform);
         captures.push(frames);
@@ -221,7 +255,7 @@ pub(super) fn compare(paths: &[PathBuf], budget: f64) -> Result<Value> {
 /// Compares the two variants that took turns while one capture ran.
 pub(super) fn compare_variants(path: &Path, budget: f64) -> Result<Value> {
     let (bytes, measured) = read_capture(path)?;
-    let turns = study::frames(&bytes, earlier(&measured))?.turns();
+    let turns = study::frames(&bytes, earlier(&measured), Whose::of(&measured))?.turns();
     if turns.len() < 2 {
         bail!("The capture holds too few turns of A and B; measure longer, as with --seconds 20");
     }
@@ -232,6 +266,67 @@ pub(super) fn compare_variants(path: &Path, budget: f64) -> Result<Value> {
     withhold_answer(&mut result, &[("this recording".to_owned(), measured)]);
     result["capture"] = json!(path);
     Ok(result)
+}
+
+/// Puts beside each thing of a scene what the frames took less without it.
+pub(super) fn add_costs(path: &Path, drawing: &mut Value) -> Result<()> {
+    let (bytes, measured) = read_capture(path)?;
+    let turns = study::views(&bytes, earlier(&measured))?;
+    for list in ["models", "looks", "kinds"] {
+        let lines = drawing[list].as_array().into_iter().flatten();
+        let mut lines: Vec<_> = lines
+            .map(|line| {
+                let view = line["view"].as_u64().unwrap_or(0) as usize;
+                let beside: Vec<_> = turns
+                    .iter()
+                    .filter(|_| view > 0)
+                    .filter_map(|turn| Some((turn.get(&0)?.clone(), turn.get(&view)?.clone())))
+                    .collect();
+                let (sure, cost) = match beside.len() {
+                    0 | 1 => (f64::MIN, String::new()),
+                    _ => compare::cost(beside),
+                };
+                let [name, counts] =
+                    ["name", "cost"].map(|key| line[key].as_str().unwrap_or_default());
+                let between = if cost.is_empty() { "" } else { ", " };
+                (sure, format!("{name}: {cost}{between}{counts}"))
+            })
+            .collect();
+        lines.sort_by(|a, b| b.0.total_cmp(&a.0));
+        drawing[list] = lines.into_iter().map(|(_, line)| line).collect();
+    }
+    let whole: Vec<_> = (turns.iter())
+        .filter_map(|turn| turn.get(&0))
+        .flatten()
+        .cloned()
+        .collect();
+    let view = drawing["view"].as_str().unwrap_or_default();
+    drawing["view"] = json!(format!("{} a frame, {view}", compare::middle(&whole)));
+    drawing["turns"] = json!(turns.len());
+    drawing["capture"] = json!(path);
+    if measured["held"].is_string() {
+        drawing["held"] = measured["held"].clone();
+    }
+    Ok(())
+}
+
+/// What a join waited for up to `ready`, in Unix milliseconds. `find` gives the
+/// paths of the scripts of these names that are the game's.
+pub(super) fn join(
+    path: &Path,
+    ready: Option<f64>,
+    find: impl FnOnce(&[String]) -> Result<Value>,
+) -> Result<Value> {
+    let (bytes, measured) = read_capture(path)?;
+    let join = join::Join::of(&bytes, earlier(&measured))?;
+    let paths = find(&join.scripts())?;
+    let started = measured["startedAt"].as_f64();
+    let ready = ready
+        .zip(started)
+        .map(|(at, started)| (at - started) / 1000.0);
+    let mut answer = join.answer(&measured, ready, &paths);
+    answer["capture"] = json!(path);
+    Ok(answer)
 }
 
 /// A held window waits because Studio holds it, not for a frame cap or the
@@ -262,14 +357,20 @@ pub(super) fn analyze(path: &Path, mut question: Question, output: Option<&Path>
     let (bytes, mut measured) = read_capture(path)?;
     question.earlier = earlier(&measured);
     question.every = output.is_some();
+    if question.asks_all() {
+        question.whose = Whose::of(&measured);
+    }
     let (mut result, platform) = study::study(&bytes, &question, measured["scripts"].as_array())?;
-    add_platform(&mut measured, &platform);
+    if question.whose == Whose::Process {
+        add_platform(&mut measured, &platform);
+    }
     result["capture"] = json!(std::path::absolute(path)?);
     limit_by_hold(&mut result, &measured);
     if question.asks_all()
         && let Value::Object(measured) = measured
     {
-        let covered = result["seconds"].as_f64().unwrap_or(0.0);
+        let seconds = |part: &Value| part["seconds"].as_f64().unwrap_or(0.0);
+        let covered = seconds(&result) + seconds(&result["leftOut"]);
         if let Some(seconds) = measured.get("seconds").and_then(Value::as_f64)
             && covered < seconds * 0.8
         {
@@ -279,8 +380,12 @@ pub(super) fn analyze(path: &Path, mut question: Question, output: Option<&Path>
         }
         for (key, value) in measured {
             match key.as_str() {
-                "scripts" | "seconds" | "earlierFrames" => {}
-                "totalMb" => result["memoryMb"]["studioReports"] = value,
+                "scripts" | "seconds" | "earlierFrames" | "startedAt" | "joined" | "shared" => {}
+                "totalMb" => {
+                    if let Some(memory) = result.get_mut("memoryMb") {
+                        memory["studioReports"] = value;
+                    }
+                }
                 _ => result[key] = value,
             }
         }
@@ -365,6 +470,10 @@ mod tests {
             compared(&[("a", &old), ("b", &new)])["answer"],
             "No verdict: the devices differ: Client, iPhone12,1, iOS and Client, iPhone15,2, iOS"
         );
+        let server = |shared: bool| json!({"side": "server", "shared": shared});
+        assert_eq!(compared(&[("a", &server(false))]), same);
+        let shared = compared(&[("a", &server(true))]);
+        assert!(shared["answer"].as_str().unwrap().contains(SHARED));
     }
 
     #[test]
