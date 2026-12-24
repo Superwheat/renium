@@ -39,18 +39,18 @@ rbx perf network -p 1            # remotes and replicated changes by name, both 
 The recording costs about 0.05 ms of a frame and stays in memory until it ends. A solo Play runs server, client and Edit in one process, so a recording holds all of them; the scripts of the other side are summed in one line.
 A Mac's GPU runs slower when it has little to do, so its `gpuMs` is comparable only at the same frame rate.
 `capture` is the saved recording, for `analyze` and `compare` ([MicroProfiler](performance-profiler.md)). Without `--out FILE` it stays out of the project and Renium removes it later; name a file only when the user should have it.
-`stop` ends the latest recording of its runtime, so `perf start -p 1 --seconds 60`, `inp ...`, `perf stop -p 1` fit in one batch. A place whose frames fill the recorder's 128 MB gets the first part, and a `note` says how much. These commands never start Play, and nothing is recorded while none runs.
+`stop` ends the latest recording of its runtime, so `perf start -p 1 --seconds 60`, `inp ...`, `perf stop -p 1` fit in one batch. The recorder holds 128 MB, about half a minute of a large game at 60 frames a second; a longer recording keeps its first part, and a `note` says how much. These commands never start Play, and nothing is recorded while none runs.
 
 To time a piece of code, use `os.clock` in `rbx lc` or `rbx l --server` (see [runtime](runtime.md)). To see what a lag does to the game, a `Heartbeat` handler connected by a chunk holds the frame as a game script does.
 
 ## Is it faster
 
 ```powershell
-rbx perf -p 1 --seconds 20 --a 'workspace.Lamps.Parent = workspace' --b 'workspace.Lamps.Parent = nil'
+rbx perf -p 1 --seconds 20 --a 'game.Lighting.GlobalShadows = true' --b 'game.Lighting.GlobalShadows = false'
 rbx perf compare a1.gprx b1.gprx a2.gprx b2.gprx
 ```
 
-`--a` and `--b` are Luau that switches the running game to one variant and to the other. They take turns while one recording runs, and A stays at the end. `answer` says "B takes 0.6 ms less per frame, 6.5 instead of 7.1" or "no difference that can be measured, less than 0.1 ms", for CPU and GPU apart; what the turns of one variant differ among themselves is the `noise`.
+`--a` and `--b` are Luau that switches the running game to one variant and to the other. They take turns while one recording runs, and A stays at the end; each must be able to follow the other. `answer` says "B takes 0.6 ms less per frame, 6.5 instead of 7.1" or "no difference that can be measured, less than 0.1 ms", for CPU and GPU apart; what the turns of one variant differ among themselves is the `noise`.
 Two builds that cannot be switched while running are measured in turns, A B A B, with `--out`, and given to `compare` in that order. One of each cannot tell a change from the noise between two runs.
 
 ## What costs drawing, physics, memory and traffic

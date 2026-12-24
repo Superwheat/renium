@@ -6,7 +6,8 @@ mod gprx;
 mod study;
 pub(super) use study::VARIANTS;
 
-const MAX_CAPTURE_BYTES: u64 = 128 * 1024 * 1024;
+/// Studio ends a recording at 128 MiB, after the frame that filled it.
+pub(super) const MAX_CAPTURE_BYTES: u64 = 160 * 1024 * 1024;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Question<'a> {
@@ -123,7 +124,7 @@ fn read_capture(path: &Path) -> Result<(Vec<u8>, Value)> {
     let mut bytes = Vec::new();
     file.take(MAX_CAPTURE_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.is_empty() || bytes.len() as u64 > MAX_CAPTURE_BYTES {
-        bail!("MicroProfiler captures must be nonempty and at most 128 MiB");
+        bail!("MicroProfiler captures must be nonempty and at most 160 MiB");
     }
     let measured = read_metadata(path, &bytes)?
         .map(|mut metadata| metadata["measured"].take())

@@ -90,7 +90,6 @@ const ENDED_CAPTURE_TIMEOUT: Duration = Duration::from_secs(12);
 /// Finding the users of every asset takes as long as the place is large.
 const ASSETS_TIMEOUT: Duration = Duration::from_secs(30);
 const PAGE_BYTES: u64 = 3 * 1024 * 1024;
-const MAX_BYTES: u64 = 128 * 1024 * 1024;
 const PAGES_AT_ONCE: usize = 4;
 
 impl Parameters {
@@ -452,7 +451,10 @@ fn with_texture_memory<T>(_: u32, _: impl FnOnce() -> Result<T>) -> Result<T> {
 /// The capture or report an answer brought the first page of.
 fn download(first: &Value, call: impl Fn(Value) -> Result<Value> + Sync) -> Result<Vec<u8>> {
     let total = first["bytes"].as_u64().unwrap_or(0);
-    ensure!((1..=MAX_BYTES).contains(&total), "Capture size is invalid");
+    ensure!(
+        (1..=super::microprofiler::MAX_CAPTURE_BYTES).contains(&total),
+        "Capture size is invalid"
+    );
     let id = &first["captureId"];
     let decoded = |part: &Value| {
         ensure!(part["captureId"] == *id, "Studio's capture changed");
