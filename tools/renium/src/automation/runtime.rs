@@ -15,7 +15,7 @@ use crate::automation::places;
 use crate::automation::presence::{self, DEFAULT_WAIT_SECONDS, waits_for_turn};
 use crate::automation::reconcile::{
     BaselineSide, SentEdit, forget_told_changes, push_project_delta, push_project_replacement,
-    selected_push_delta_services, settled_while, sync_services, synced_files,
+    selected_push_delta_services, settle_beside, sync_services, synced_files,
 };
 use crate::automation::studio_args;
 use crate::automation::{self, op};
@@ -2389,22 +2389,14 @@ fn luau_operation(
     let edit = sent_edit(parameters)?;
     let step =
         parsed.runner.keep_alive && (parsed.server || parsed.client || parsed.player.is_some());
-    let execute = || execute_luau_result(parsed, bridge);
-    let (mut answer, settled) = match &edit {
-        Some(edit) => {
-            let synced = synced_files(context, bridge)?;
-            settled_while(context, &synced, (Some(edit), None), execute)?
-        }
-        None => (execute()?, None),
-    };
+    let mut answer = execute_luau_result(parsed, bridge)?;
     let outcome = &answer["results"][0];
     let found = outcome["missing"].as_array().is_none_or(Vec::is_empty);
-    if let Some(settled) = settled
+    if let Some(edit) = edit
         && found
         && outcome["refused"].is_null()
     {
-        let synced = synced_files(context, bridge)?;
-        synced.advance(&[], &[], std::iter::empty(), settled)?;
+        settle_beside(context, synced_files(context, bridge)?, edit);
     }
     if step {
         crate::studio::automation::attach_script_notes(&mut answer, Path::new(&context.root));

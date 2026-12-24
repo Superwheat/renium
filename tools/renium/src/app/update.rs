@@ -520,16 +520,27 @@ pub(crate) fn process_start_identity(pid: u32) -> Option<String> {
         let tail = stat.rsplit_once(')')?.1.trim();
         tail.split_whitespace().nth(19).map(str::to_string)
     }
-    #[cfg(all(unix, not(target_os = "linux")))]
+    #[cfg(target_os = "macos")]
     {
-        let output = Command::new("ps")
-            .args(["-o", "lstart=", "-p", &pid.to_string()])
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        normalized_start_identity(&String::from_utf8(output.stdout).ok()?)
+        // The installer scripts read the same time with `ps -o lstart=`, which
+        // writes it as the user's language does.
+        static LANGUAGE: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+            // SAFETY: an empty name asks for the language of the environment.
+            unsafe {
+                libc::newlocale(libc::LC_ALL_MASK, c"".as_ptr(), std::ptr::null_mut()) as usize
+            }
+        });
+        let started = crate::daemon::process_info(pid)?.pbi_start_tvsec as libc::time_t;
+        let mut text = [0u8; 200];
+        // SAFETY: the buffer holds what strftime_l reports to have written.
+        let length = unsafe {
+            let mut time = std::mem::zeroed();
+            libc::localtime_r(&started, &mut time);
+            let out = text.as_mut_ptr().cast();
+            let language = *LANGUAGE as libc::locale_t;
+            libc::strftime_l(out, text.len(), c"%c".as_ptr(), &time, language)
+        };
+        normalized_start_identity(std::str::from_utf8(&text[..length]).ok()?)
     }
 }
 

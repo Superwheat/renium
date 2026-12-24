@@ -21,10 +21,14 @@ pub(super) struct MergedEdits {
     own: HashSet<PathBuf>,
 }
 
+/// What Studio holds after a push, and which of it the push left alone.
+type Held = (LeftAlone, ProjectSnapshot);
+
 pub(super) struct EditsPush<'a> {
     pub(super) stage: &'a ExportProjectStage,
     pub(super) project: &'a ProjectSnapshot,
     pub(super) studio: &'a ProjectSnapshot,
+    pub(super) left: LeftAlone,
     pub(super) guard: &'a StudioChangeGuard,
     pub(super) link_enforcement: Option<&'a LinkEnforcement>,
     pub(super) bulk_eligible: bool,
@@ -183,14 +187,15 @@ pub(super) fn last_sync_of(
 /// from the last sync, or nothing where both changed the same thing. One that
 /// `replace`s all of Studio leaves it the scripts that have files, and each
 /// push leaves it what stands in the stores the files `lost`. `None` where
-/// Studio keeps nothing of its own.
+/// Studio keeps nothing of its own. What the push before `left` alone still
+/// is, and `project` holds it as Studio does.
 pub(super) fn edits_over_studio(
     context: &BoundContext,
     bridge: &BridgeServer,
     (project, studio): (&ProjectSnapshot, &ProjectSnapshot),
     differences: &HashSet<PathBuf>,
     prepared: &HashMap<PathBuf, PreparedEditorSettingsChange>,
-    (replace, lost): (bool, &[PathBuf]),
+    (replace, lost, left): (bool, &[PathBuf], &LeftAlone),
 ) -> Result<Option<FileEdits>> {
     let has_file = |path: &Path| project.entries.contains_key(path);
     let whole = with_kept_scripts(project, prepared, &has_file)?;
@@ -211,7 +216,7 @@ pub(super) fn edits_over_studio(
     } else {
         last_sync(context, &files, (project, studio), differences)?
     };
-    if studio_unchanged && kept.is_empty() {
+    if studio_unchanged && kept.is_empty() && left.changed.is_empty() {
         return Ok(None);
     }
     let sides = SnapshotSides {
@@ -230,6 +235,7 @@ pub(super) fn edits_over_studio(
         return Ok(Some(FileEdits::Held { conflicts, synced }));
     }
     changes.editor.extend(kept.iter().cloned());
+    changes.editor.extend(left.changed.iter().cloned());
     changes.editor.retain(|path| {
         let entry = merged.entries.get(path).or(project.entries.get(path));
         !matches!(entry, Some(SnapshotEntry::Directory))
@@ -255,10 +261,13 @@ pub(super) fn edits_over_studio(
     let own = (changes
         .editor
         .difference(&removed_here.clone().cloned().collect()))
-    .filter(|path| !as_here(path))
+    .filter(|path| !as_here(path) && !left.changed.contains(*path))
     .cloned()
     .collect::<HashSet<_>>();
-    let unsent = removed_here.chain(&kept).cloned().collect();
+    let unsent = (removed_here.chain(&kept))
+        .chain(&left.changed)
+        .cloned()
+        .collect();
     Ok(Some(FileEdits::Merged(Box::new(MergedEdits {
         merged,
         changes,
@@ -276,7 +285,7 @@ impl FileEdits {
         bridge: &BridgeServer,
         push: EditsPush<'_>,
         tracking: &mut StudioTrackingGuardRelease<'_>,
-    ) -> Result<(Map<String, Value>, Option<ProjectSnapshot>)> {
+    ) -> Result<(Map<String, Value>, Option<Held>)> {
         match self {
             Self::Merged(edits) => edits.push(context, bridge, push, tracking),
             Self::Held { conflicts, synced } => {
@@ -285,7 +294,7 @@ impl FileEdits {
                     .map(|conflict| conflict.path.clone().into());
                 let services = services_for_snapshot_paths(context, &paths.collect());
                 let answer = unsent_answer((&conflicts, synced), &services);
-                Ok((answer, Some(push.studio.clone())))
+                Ok((answer, Some((push.left, push.studio.clone()))))
             }
         }
     }
@@ -296,14 +305,18 @@ impl MergedEdits {
         self,
         context: &BoundContext,
         bridge: &BridgeServer,
-        push: EditsPush<'_>,
+        mut push: EditsPush<'_>,
         tracking: &mut StudioTrackingGuardRelease<'_>,
-    ) -> Result<(Map<String, Value>, Option<ProjectSnapshot>)> {
-        let own = own_changes(push.project, &self.merged, &self.own)?;
+    ) -> Result<(Map<String, Value>, Option<Held>)> {
+        let mut own = own_changes(push.project, &self.merged, &self.own)?;
+        own.extend(std::mem::take(&mut push.left.told));
         let paths = push.stage.publish_paths().to_vec();
-        let (mut summary, held) = self.send(context, bridge, push, tracking)?;
+        let (mut summary, mut held) = self.send(context, bridge, push, tracking)?;
         let note = untold_changes(context, bridge, &paths, &own)?;
         summary.extend(note.map(|note| ("note".into(), json!(note))));
+        if let Some((left, _)) = &mut held {
+            left.told = own;
+        }
         Ok((summary, held))
     }
 
@@ -313,7 +326,7 @@ impl MergedEdits {
         bridge: &BridgeServer,
         push: EditsPush<'_>,
         tracking: &mut StudioTrackingGuardRelease<'_>,
-    ) -> Result<(Map<String, Value>, Option<ProjectSnapshot>)> {
+    ) -> Result<(Map<String, Value>, Option<Held>)> {
         let Self {
             mut merged,
             mut changes,
@@ -328,6 +341,7 @@ impl MergedEdits {
             link_enforcement,
             bulk_eligible,
             mut args,
+            ..
         } = push;
         let root = Path::new(&context.root);
         let (plan, prepared_documents) = super::coordinator::build_reconcile_push_plan(
@@ -345,7 +359,8 @@ impl MergedEdits {
                 ("ok".into(), json!(true)),
                 ("unchanged".into(), json!(true)),
             ]);
-            return Ok((summary, Some(studio.clone())));
+            let left = LeftAlone::of(project, studio, changes.editor);
+            return Ok((summary, Some((left, studio.clone()))));
         }
         let saved_fields = args.saved_fields.clone();
         let source = args.project.src_root.clone();
@@ -373,7 +388,7 @@ impl MergedEdits {
             },
         )?;
         if push_applied_nothing(&summary) {
-            return Ok((summary, Some(studio.clone())));
+            return Ok((summary, Some((LeftAlone::default(), studio.clone()))));
         }
         merged.entries.extend(generated.entries.clone());
         let written = generated.entries.keys().cloned().collect();
@@ -440,14 +455,14 @@ impl MergedEdits {
             )?;
             unkept::settle(context, bridge, &mut summary, unkept)?;
         }
-        if pending.is_empty() {
-            let mut held = project.clone();
-            held.entries.extend(generated.entries);
-            remember_sent(context, bridge, stage.publish_paths(), &unsent, &held)?;
-        } else {
+        if !pending.is_empty() {
             summary.insert("verified".into(), json!(false));
+            return Ok((summary, None));
         }
-        let holds_merged = pending.is_empty() && reopened.is_none();
-        Ok((summary, holds_merged.then_some(merged)))
+        let mut held = project.clone();
+        held.entries.extend(generated.entries);
+        remember_sent(context, bridge, stage.publish_paths(), &unsent, &held)?;
+        let left = LeftAlone::of(&held, &merged, changes.editor);
+        Ok((summary, reopened.is_none().then_some((left, merged))))
     }
 }
