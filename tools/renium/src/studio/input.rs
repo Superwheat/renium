@@ -232,6 +232,21 @@ where
     platform::verified_studio_window_for_pid(pid, runtime, &mut set_probe_phase)
 }
 
+#[cfg(target_os = "linux")]
+pub use platform::bring_back;
+
+#[cfg(target_os = "linux")]
+pub fn verified_studio_window_for_pid<F>(
+    pid: u32,
+    drawn: (i32, i32),
+    mut set_probe_phase: F,
+) -> Result<StudioWindow>
+where
+    F: FnMut(u8, &[u32]) -> Result<()>,
+{
+    platform::verified_studio_window_for_pid(pid, drawn, &mut set_probe_phase)
+}
+
 #[cfg(windows)]
 pub(crate) fn studio_recording_window(pid: u32) -> Result<StudioWindow> {
     platform::studio_recording_window(pid)
@@ -498,11 +513,11 @@ pub fn capture_window_rgba(
     window: &StudioWindow,
     drawn_size: DrawnSize<'_>,
 ) -> Result<(u32, u32, Vec<u8>)> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         platform::capture_window_rgba(&window.handle, drawn_size)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = drawn_size;
         platform::capture_window_rgba(&window.handle)
@@ -511,11 +526,8 @@ pub fn capture_window_rgba(
 
 /// Refuses where the system lets this process copy no window.
 pub(crate) fn preflight_capture_access() -> Result<()> {
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     platform::preflight_capture_access()?;
-    #[cfg(not(any(windows, target_os = "macos")))]
-    anyhow::bail!("Renium cannot copy Studio's window on Linux");
-    #[cfg(any(windows, target_os = "macos"))]
     Ok(())
 }
 
@@ -733,6 +745,46 @@ fn mac_letter_keycode(ch: u8) -> u16 {
 fn mac_digit_keycode(ch: u8) -> u16 {
     const CODES: [u16; 10] = [29, 18, 19, 20, 21, 23, 22, 26, 28, 25];
     CODES[(ch - b'0') as usize]
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+struct CaptureProbe<'a, F: FnMut(u8, &[u32]) -> Result<()>> {
+    callback: &'a mut F,
+    armed: bool,
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+impl<F: FnMut(u8, &[u32]) -> Result<()>> Drop for CaptureProbe<'_, F> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = (self.callback)(2, &[]);
+        }
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn with_capture_probe<T, F: FnMut(u8, &[u32]) -> Result<()>>(
+    callback: &mut F,
+    capture: impl FnOnce(&mut F) -> Result<T>,
+) -> Result<T> {
+    use anyhow::Context;
+    // Arm before start: a lost response does not imply the GUI wasn't created.
+    let mut probe = CaptureProbe {
+        callback,
+        armed: true,
+    };
+    let result = capture(probe.callback);
+    let cleanup = (probe.callback)(2, &[]);
+    probe.armed = false;
+    if let Err(error) = cleanup {
+        return Err(error).context(match result {
+            Err(error) => {
+                format!("Capture failed ({error:#}); also failed to remove its viewport probe")
+            }
+            Ok(_) => "Failed to remove the Studio viewport capture probe".to_string(),
+        });
+    }
+    result
 }
 
 pub(crate) fn write_png(
@@ -1624,42 +1676,6 @@ mod platform {
         pixels: Vec<u8>,
     }
 
-    struct CaptureProbe<'a, F: FnMut(u8, &[u32]) -> Result<()>> {
-        callback: &'a mut F,
-        armed: bool,
-    }
-
-    impl<F: FnMut(u8, &[u32]) -> Result<()>> Drop for CaptureProbe<'_, F> {
-        fn drop(&mut self) {
-            if self.armed {
-                let _ = (self.callback)(2, &[]);
-            }
-        }
-    }
-
-    fn with_capture_probe<T, F: FnMut(u8, &[u32]) -> Result<()>>(
-        callback: &mut F,
-        capture: impl FnOnce(&mut F) -> Result<T>,
-    ) -> Result<T> {
-        // Arm before start: a lost response does not imply the GUI wasn't created.
-        let mut probe = CaptureProbe {
-            callback,
-            armed: true,
-        };
-        let result = capture(probe.callback);
-        let cleanup = (probe.callback)(2, &[]);
-        probe.armed = false;
-        if let Err(error) = cleanup {
-            return Err(error).context(match result {
-                Err(error) => {
-                    format!("Capture failed ({error:#}); also failed to remove its viewport probe")
-                }
-                Ok(_) => "Failed to remove the Studio viewport capture probe".to_string(),
-            });
-        }
-        result
-    }
-
     fn matching_probe_frames(
         before: &[ProbeFrame],
         after: Vec<ProbeFrame>,
@@ -2380,7 +2396,7 @@ mod platform {
             ^ hwnd as u64;
         let mut first_colors = probe_palette(seed ^ 0x4f1b_7ca3_8d25_e691);
         let mut second_colors = first_colors.map(|color| 0x00ff_ffff ^ color);
-        let contenders = with_capture_probe(set_probe_phase, |set_probe_phase| {
+        let contenders = super::with_capture_probe(set_probe_phase, |set_probe_phase| {
             set_probe_phase(0, &first_colors)?;
             let candidates = capture_candidates(hwnd);
             if candidates.is_empty() {

@@ -287,7 +287,7 @@ fn edit_window(
     input_inject::studio_recording_window(pid)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn edit_window(
     bridge: &BridgeServer,
     _probe_target: BridgeTarget,
@@ -296,6 +296,7 @@ fn edit_window(
     input_inject::window_for_pid(pid, None)
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 fn client_window(
     bridge: &BridgeServer,
     player: Option<&str>,
@@ -312,6 +313,9 @@ fn client_window(
         input_inject::window_for_pid(pid, viewport)
     }
 }
+
+#[cfg(target_os = "linux")]
+use super::{resolve_client_capture_window as client_window, resolve_edit_window as edit_window};
 
 fn even_rgba(pixels: &[u8], width: u32, height: u32) -> Result<(Cow<'_, [u8]>, usize, usize)> {
     let width = usize::try_from(width).context("Recording width is out of range")?;
