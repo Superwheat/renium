@@ -919,7 +919,7 @@ impl Study {
     }
 
     /// The largest counters under a path, in megabytes.
-    fn largest(&self, path: &str, top: usize) -> Value {
+    fn largest(&self, path: &str, top: usize) -> Vec<String> {
         let mut sizes: Vec<_> = self
             .counters
             .keys()
@@ -935,7 +935,7 @@ impl Study {
                 if peak - settled >= settled.mul_add(0.01, 1.0) {
                     line += &format!(", peak {}", rounded(peak));
                 }
-                json!(line)
+                line
             })
             .collect()
     }
@@ -1349,10 +1349,15 @@ impl Study {
             answer["parallel"] = json!(parallel);
         }
         answer["network"] = self.traffic(ms * self.frames() / 1000.0);
-        answer["memoryMb"] = json!({"cpu": self.largest("memory/", question.top / 2 + 1)});
+        answer["memoryMb"] = json!({});
+        for (name, path) in [("cpu", "memory/"), ("gpu", "memorygpu/")] {
+            let largest = self.largest(path, question.top / 2 + 1);
+            if !largest.is_empty() && (name == "cpu" || self.whose != Whose::Server) {
+                answer["memoryMb"][name] = json!(largest);
+            }
+        }
         if self.whose != Whose::Server {
             answer["render"] = json!(self.passes(question.top));
-            answer["memoryMb"]["gpu"] = self.largest("memorygpu/", question.top / 2 + 1);
         }
         answer["slowestFrames"] = self
             .slow
@@ -1749,7 +1754,7 @@ mod tests {
             (&json!(3), &json!(200.0 * MB))
         );
         let answer = study.summed().answer(&question(None), None).unwrap();
-        assert_eq!(answer["memoryMb"]["cpu"], json!(["total 200, peak 500"]));
+        assert_eq!(answer["memoryMb"], json!({"cpu": ["total 200, peak 500"]}));
         assert_eq!(
             answer["overBudget"],
             "25% of the frames need more than 16.7 ms"

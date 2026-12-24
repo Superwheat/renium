@@ -23,7 +23,11 @@ Compare two runs only at the same picture size and render quality (`viewport`), 
 
 Ordinary Play runs server, client and Edit in one process. For the server alone use `rbx play -r -p 1 --mode play`, with `crowd(39)` ([live Luau](runtime.md)) for the work of 40 players. A recording holds about half a minute of a large game; `note` says when it was longer.
 
-To see how the game plays at a low frame rate, let a chunk connect a `Heartbeat` handler that uses up the time.
+To see how the game plays at a low frame rate, use up the time of every frame; `rbx play -r` ends it:
+
+```powershell
+rbx lc "game:GetService('RunService').Heartbeat:Connect(function() local t = os.clock() while os.clock() - t < 0.05 do end end)"
+```
 
 ## Unfocused windows: `held` and `rbx fps`
 

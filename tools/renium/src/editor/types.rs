@@ -1,5 +1,4 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -443,6 +442,7 @@ impl VirtualStageFiles {
 #[cfg(test)]
 mod virtual_stage_files_tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn virtual_stage_files_matches_extended_prefix_separators_and_dirs() {

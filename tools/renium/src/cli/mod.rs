@@ -118,9 +118,19 @@ fn run_limit_argument(value: &str) -> anyhow::Result<f64> {
 
 /// The commands, built once a process: that takes longer than a parse.
 pub(crate) fn commands() -> MutexGuard<'static, clap::Command> {
-    static COMMANDS: LazyLock<Mutex<clap::Command>> = LazyLock::new(|| Mutex::new(command()));
-    COMMANDS.lock_recover()
+    let mut commands = COMMANDS.lock_recover();
+    if commands.get_name().is_empty() {
+        *commands = command();
+    }
+    commands
 }
+
+/// Frees what `commands` keeps, 10 MB, until it is asked again.
+pub(crate) fn forget_commands() {
+    *COMMANDS.lock_recover() = clap::Command::default();
+}
+
+static COMMANDS: LazyLock<Mutex<clap::Command>> = LazyLock::new(Mutex::default);
 
 /// The arguments that name a service, or a path that begins with one.
 const SERVICE_ARGUMENTS: &[&str] = &[
@@ -1987,14 +1997,22 @@ pub(super) struct AssetSearchArgs {
 #[derive(Parser)]
 pub(super) struct AssetInsertArgs {
     #[arg(
-        help = "Asset to insert: its ID, rbxassetid://ID or its store link",
+        help = "Assets to insert: the ID, rbxassetid://ID or store link of each",
+        required = true,
         value_parser = crate::cloud::assets::named::given_id
     )]
-    pub(super) asset_id: NonZeroU64,
-    #[arg(help = "Parent path in Studio", long, default_value = "Workspace")]
+    pub(super) asset_id: Vec<NonZeroU64>,
+    #[arg(
+        help = "Parent path in Studio; missing folders are made",
+        long,
+        default_value = "Workspace"
+    )]
     pub(super) parent: String,
-    #[arg(help = "Name for the inserted instance", long)]
-    pub(super) name: Option<String>,
+    #[arg(
+        help = "Name for the inserted instance; repeat it for the next assets",
+        long
+    )]
+    pub(super) name: Vec<String>,
     #[arg(
         help = "Refuse the asset unless it is of this type (Model, Decal, Audio, ...)",
         long = "type"
@@ -2016,7 +2034,11 @@ pub(super) struct GenerateModelArgs {
         value_parser = crate::cloud::assets::named::given_id
     )]
     pub(super) image_asset_id: Option<NonZeroU64>,
-    #[arg(help = "Parent path in Studio", long, default_value = "Workspace")]
+    #[arg(
+        help = "Parent path in Studio; missing folders are made",
+        long,
+        default_value = "Workspace"
+    )]
     pub(super) parent: String,
     #[arg(
         help = "Name of the generated model",

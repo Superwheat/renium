@@ -200,9 +200,19 @@ const build = page => {
     // A scaled text takes the whole size below; this makes it the nearest.
     box.y -= 0.25;
     box.h += 0.5;
-    const side = /center/.test(style.textAlign) ? "Center" : /right|end/.test(style.textAlign) ? "Right" : "Left";
+    const outer = element.getBoundingClientRect(), edge = side => px(style[`border${side}Width`]) + px(style[`padding${side}`]);
+    const left = outer.left + edge("Left"), end = outer.right - edge("Right");
+    const alone = style.display !== "inline" && !element.children.length;
+    let side = /center/.test(style.textAlign) ? "Center" : /right|end/.test(style.textAlign) ? "Right" : "Left";
+    if (alone && side === "Left" && x - left > 1) side = Math.abs(x - left - end + right) < 2 ? "Center" : end - right < 1 ? "Right" : side;
     box.x -= side === "Center" ? room / 2 : side === "Right" ? room : 0;
     box.w += room;
+    // The only text of a box has all of its width: a script may set a longer one.
+    if (alone) {
+      const to = Math.max(box.x + box.w, end);
+      if (side !== "Left") box.x = Math.min(box.x, left);
+      box.w = to - box.x;
+    }
     const cut = style.webkitBackgroundClip === "text" && /^linear/.test(style.backgroundImage);
     const ink = color(cut ? "#fff" : style.webkitTextFillColor), font = known(families(style)[0]);
     const op = add(at, name, "TextLabel", {

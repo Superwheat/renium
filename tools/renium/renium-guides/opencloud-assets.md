@@ -8,7 +8,7 @@ Keys and how to call `rbx oc` are in [opencloud](opencloud.md).
 rbx as "wooden crate" -l 5
 rbx as "smoke flipbook" --type Decal -l 12 --shot                 # look at them side by side
 rbx as "sword hit" --type SoundEffect --creator ProSoundEffects --details --fields id,name,heard
-rbx ai ASSET_ID --parent Workspace.Props --name Crate
+rbx ai ASSET_ID OTHER_ID --parent ServerStorage.Props --name Crate --name Barrel
 ```
 
 - `--type` is Model, Decal, Audio, Music, SoundEffect, MeshPart, Plugin, Video or FontFamily. IDs instead of words (`as 446111271,243660364 --shot`) tell what those are.

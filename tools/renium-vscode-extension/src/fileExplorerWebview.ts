@@ -64,11 +64,12 @@ body{position:relative;display:flex;flex-direction:column}
 .row.renium-package{box-shadow:inset 3px 0 0 var(--vscode-charts-purple,var(--vscode-focusBorder))}
 .row.renium-broken{box-shadow:inset 3px 0 0 var(--vscode-editorWarning-foreground,var(--vscode-charts-yellow))}
 .row.placeholder{color:var(--vscode-descriptionForeground)}
-.twisty{width:16px;height:22px;display:flex;align-items:center;justify-content:center;font-size:9px;opacity:1;color:#fff}
+.twisty{width:16px;height:22px;display:flex;align-items:center;justify-content:center;font-size:9px;color:var(--vscode-icon-foreground)}
 .twisty::before{content:'\\25B6'}
 .twisty.open::before{transform:rotate(90deg)}
 .twisty.leaf{visibility:hidden}
 .icon{width:16px;height:16px;flex:0 0 16px;margin-right:4px;display:block;object-fit:contain;object-position:center center;image-rendering:pixelated}
+.vscode-light .icon,.vscode-high-contrast-light .icon{filter:brightness(.6)}
 .labelWrap{display:inline-flex;align-items:center;min-width:0;flex:1 1 auto;overflow:hidden}
 .name{display:flex;align-items:center;min-width:0;max-width:100%;height:22px;line-height:22px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:0 1 auto}
 .linkBadge{margin-left:6px;box-sizing:border-box;height:16px;line-height:14px;display:inline-flex;align-items:center;transform:translateY(1px);border-radius:999px;border:1px solid currentColor;padding:0 5px;font-size:10px;font-weight:600;letter-spacing:.02em;opacity:.9;flex:0 0 auto}

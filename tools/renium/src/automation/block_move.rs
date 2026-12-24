@@ -65,7 +65,7 @@ fn first_name(text: &str) -> &str {
 }
 
 /// Where `word` stands by itself.
-fn word_at<'a>(text: &'a str, word: &'a str) -> impl Iterator<Item = usize> + 'a {
+pub(super) fn word_at<'a>(text: &'a str, word: &'a str) -> impl Iterator<Item = usize> + 'a {
     let is_part = |ch: char| ch.is_alphanumeric() || ch == '_';
     let found = text.match_indices(word).map(|(at, _)| at);
     found.filter(move |at| {

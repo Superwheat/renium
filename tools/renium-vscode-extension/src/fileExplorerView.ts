@@ -600,11 +600,6 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
       const canonicalServices = canonicalExplorerServices(getExplorerConfig(), services);
       const affected = new Set(canonicalServices);
       this.model.invalidateServices(canonicalServices);
-      if (this.selectedId && affected.has(this.serviceFromNodeId(this.selectedId) ?? "")) {
-        this.selectedId = undefined;
-        this.referencePreviewId = undefined;
-        this.propertiesProvider.resetProjectState();
-      }
       if (this.clipboardNodeId && affected.has(this.serviceFromNodeId(this.clipboardNodeId) ?? "")) {
         this.clipboardNodeId = undefined;
       }
@@ -615,15 +610,9 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
       for (const service of canonicalServices) {
         this.propertyOnlyStaleServices.delete(service);
       }
-      try {
-        await this.propertiesProvider.refreshCurrentForServices(canonicalServices);
-        if (generation !== this.projectGeneration) {
-          return;
-        }
-      } catch (error) {
-        if (!isNoMatchingInstanceError(error)) {
-          throw error;
-        }
+      await this.refreshSelected(canonicalServices);
+      if (generation !== this.projectGeneration) {
+        return;
       }
       await this.requestRows();
     } catch (error) {
@@ -636,6 +625,32 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
       }
       this.pushError(error instanceof Error ? error.message : String(error));
       vscode.window.showErrorMessage(`Failed to refresh Explorer changes. ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  /** Shows the selected instance as it is now, or clears it when it is gone. */
+  private async refreshSelected(services: string[]): Promise<void> {
+    const generation = this.projectGeneration;
+    const selected = this.selectedId;
+    if (!selected || !services.includes(this.serviceFromNodeId(selected) ?? "")) {
+      return;
+    }
+    const current = () => generation === this.projectGeneration && this.selectedId === selected;
+    try {
+      const details = await this.backend.selectDetails(selected);
+      if (current()) {
+        this.model.rememberNode(this.nodeFromBackend(details.details ?? { id: selected }), true);
+        await this.propertiesProvider.refreshCurrentForServices(services);
+      }
+    } catch (error) {
+      if (!isNoMatchingInstanceError(error)) {
+        throw error;
+      }
+      if (current()) {
+        this.selectedId = undefined;
+        this.referencePreviewId = undefined;
+        this.propertiesProvider.resetProjectState();
+      }
     }
   }
 
