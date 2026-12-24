@@ -26,7 +26,7 @@ Do what was asked and nothing more. See each asked thing work once, then stop: o
 - Behavior: set up the state (money, place, timer, one hit from dying), do it as a player does (`inp`, `go`), read the value it changes. A range, price or cooldown: one value just inside, one just outside. If it must last: the one next moment that could break it (respawn, second round, other tab, rejoin).
 - Motion, handling, effects: real client and input, `rbx inp -p 1 key E --frames-ms 0,100,200,400`. Measure what has a number, then hand over: feel and taste are the user's.
 - A second player (`-p 2`) only when they must act or see. A clone of the character can be hit.
-- Frame rate, lag: `rbx fps unlock -p 1` after every start of Play, or a window nobody focuses is measured at a quarter of its frames. Then `rbx perf -p 1 --seconds 5` before and after, under the same load. Growth: repeat what causes it and count what is left.
+- Frame rate, lag: `rbx perf -p 1 --seconds 5` before and after, under the same load. A reply that says `held` measured a window that drew a quarter of its frames: do what it names and measure again. Growth: repeat what causes it and count what is left.
 - Reported again: first do what the user did, with the same input.
 - A Play the user started: read in it, change nothing, leave it running.
 

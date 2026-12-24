@@ -686,7 +686,12 @@ mod tests {
         let asked = Some(("r10", Action::Default));
         assert_eq!(step(asked), says(true, "default", false));
         drop(third);
-        assert_eq!(step(None), says(false, "default", true));
+        // On Unix a child that another test starts holds the lock until it runs.
+        let ended = (0..200).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            step(None) == says(false, "default", true)
+        });
+        assert!(ended);
 
         let _ = fs::remove_dir_all(&dir);
     }

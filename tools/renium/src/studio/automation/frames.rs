@@ -69,7 +69,7 @@ pub(super) fn say_held(result: &mut Value, player: Option<&str>) {
         return;
     };
     let way = if cfg!(target_os = "macos") {
-        format!("Renium cannot lift that on macOS: {MAC_WAY}, and measure again")
+        format!("On macOS, {MAC_WAY}, and measure again")
     } else {
         let player = player.map(|player| format!(" -p {player}"));
         format!(
@@ -78,7 +78,7 @@ pub(super) fn say_held(result: &mut Value, player: Option<&str>) {
         )
     };
     *held = json!(format!(
-        "Studio drew {drawn} of {fps} frames a second, as its window is not the active one. The frames it skipped look too fast and RenderStepped came only {drawn} times a second, so these times compare only with others held like this. {way}"
+        "Studio drew {drawn} of {fps} frames a second, as its window is not the active one. These times leave out the drawing of the others and compare only with times held like this. {way}"
     ));
 }
 
