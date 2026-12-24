@@ -597,7 +597,7 @@ export class PackageSyncController<TConfig extends PackageSyncControllerConfig> 
   }
 
   private linkCommandArgs(cfg: TConfig, command: string, includeSource = true): string[] {
-    const args = [command, "-r", cfg.projectRoot];
+    const args = ["--output-mode", "json", command, "-r", cfg.projectRoot];
     if (includeSource) {
       args.push("-d", cfg.srcDir);
     }

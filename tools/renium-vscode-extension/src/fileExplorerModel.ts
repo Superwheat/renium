@@ -860,8 +860,6 @@ export class FileExplorerModel {
     }
     const config = getExplorerConfig();
     const args = [
-      "--output-mode",
-      "json",
       "create",
       loadedParent.service,
       "-r",
@@ -915,8 +913,6 @@ export class FileExplorerModel {
     }
     const config = getExplorerConfig();
     const args = [
-      "--output-mode",
-      "json",
       "clone",
       loadedParent.service,
       "-r",
@@ -974,8 +970,6 @@ export class FileExplorerModel {
     }
     const config = getExplorerConfig();
     const args = [
-      "--output-mode",
-      "json",
       "import-model",
       loadedParent.service,
       "-r",
