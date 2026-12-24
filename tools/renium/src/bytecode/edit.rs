@@ -62,7 +62,7 @@ use crate::system::files::{ensure_existing_ancestor_inside, exact_path_key};
 /// service); a store holding one makes every push of that service fail, and
 /// an imported Player leaves the Studio window unusable. A name that is no
 /// class would leave an instance Studio drops.
-fn ensure_creatable_class(class_name: &str) -> Result<()> {
+pub(crate) fn ensure_creatable_class(class_name: &str) -> Result<()> {
     let database = rbx_reflection_database::get().context("Failed to load Roblox reflection DB")?;
     // The reflection database does not tag Player or Terrain; both are
     // engine-owned and break the push that carries them.
@@ -600,11 +600,11 @@ pub(crate) struct ReadBack {
 
 impl ReadBack {
     /// Adds the property or attribute `name`; the path read of an instance
-    /// tells its name and parent, and the push itself checks a script's text.
+    /// tells its name, class and parent, and the push itself checks a script's text.
     pub(crate) fn add(&mut self, name: &str, attribute: bool) {
         let names = match attribute {
             true => &mut self.attributes,
-            false if matches!(name, "Name" | "Parent" | "Source") => return,
+            false if matches!(name, "Name" | "ClassName" | "Parent" | "Source") => return,
             false => &mut self.properties,
         };
         if !names.iter().any(|held| held == name) {
@@ -992,12 +992,16 @@ pub(crate) fn unless_closed(answer: Result<Value>) -> Result<Value> {
 
 /// The push `push_stored_instances` sends, for the project in the working
 /// directory: the instances `whole` with what stands below them, and the
-/// `edited` values of others.
+/// `edited` values of others. Studio makes one anew that got another class, so
+/// it goes whole too.
 pub(crate) fn stored_instances_push(
     settings_file: PathBuf,
-    whole: Vec<String>,
+    mut whole: Vec<String>,
     edited: Vec<EditedValues>,
 ) -> crate::cli::PushEditorChangesArgs {
+    let (remade, edited): (Vec<_>, Vec<_>) =
+        (edited.into_iter()).partition(|edit| edit.names.contains("ClassName"));
+    whole.extend(remade.into_iter().flat_map(|edit| edit.ids));
     let mut args = crate::cli::PushEditorChangesArgs::new(
         crate::cli::ProjectSourceArgs::current(),
         crate::cli::BridgeConnectionArgs::default_connection(),
