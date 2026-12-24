@@ -5021,7 +5021,7 @@ fn play_virtual_input(
     player: Option<&str>,
     actions: Vec<Value>,
 ) -> Result<Value> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     let _shield = {
         let pid = bridge.studio_pid_for_selector(BridgeTarget::Client, player)?;
         let window = input_inject::window_for_pid(pid, client_viewport_size(bridge, player))?;
