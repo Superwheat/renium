@@ -179,7 +179,7 @@ local function weekly(env)
 			local day = time // 86400
 			env.task.wait((day + 1) * 86400 - time)
 			Weekly.days += 1
-			assert(env.os.date("!%j") == day + 1 and env.serverTimeNow({ GetServerTimeNow = utc }) >= (day + 1) * 86400)
+			assert(env.os.date("!%j") == day + 1 and env.serverTimeNow() >= (day + 1) * 86400)
 			local mine = false
 			claims:UpdateAsync(day, function(by)
 				mine = by == nil

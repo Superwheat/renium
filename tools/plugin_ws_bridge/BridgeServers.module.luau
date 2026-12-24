@@ -879,8 +879,8 @@ return function(context)
 				clock = now,
 			}, { __index = os }),
 			DateTime = setmetatable({ now = dateNow }, { __index = DateTime }),
-			serverTimeNow = function(space)
-				return space:GetServerTimeNow() + skipped
+			serverTimeNow = function()
+				return dateNow().UnixTimestampMillis / 1000
 			end,
 		}, askingForTime)
 		-- The module of that name, or the ModuleScript itself, as this server has it.
