@@ -1772,16 +1772,24 @@ fn compare_scripts(
             .collect::<BTreeSet<_>>();
         (before, target, against.clone(), services)
     } else {
-        let before = PlaceScripts::of_file(&args.input)?;
-        let loaded = config::load_project(project, None)?;
-        let projection = config::stage_project(&loaded)?;
-        let services = compared_services(projection.root(), &loaded, &args.input)?;
-        let mut service_set = services.iter().cloned().collect::<BTreeSet<_>>();
+        let of_project = || -> Result<_> {
+            let loaded = config::load_project(project, None)?;
+            let projection = config::stage_project(&loaded)?;
+            let services = compared_services(projection.root(), &loaded, &args.input)?;
+            let service_set = services.iter().cloned().collect::<BTreeSet<_>>();
+            let dom = stores_dom(projection.root(), services, None)?;
+            Ok((PlaceScripts::of_dom(&dom), loaded.path, service_set))
+        };
+        // A place that cannot be read is what the command says first.
+        let (before, held) = match is_light(&args.input) {
+            true => rayon::join(|| PlaceScripts::of_file(&args.input), of_project),
+            false => (Ok(PlaceScripts::of_file(&args.input)?), of_project()),
+        };
+        let (before, (target, path, mut service_set)) = (before?, held?);
         if args.input.is_dir() {
             service_set.extend(before.services.iter().cloned());
         }
-        let dom = stores_dom(projection.root(), services, None)?;
-        (before, PlaceScripts::of_dom(&dom), loaded.path, service_set)
+        (before, target, path, service_set)
     };
     crate::app::output::log_global(
         4,
