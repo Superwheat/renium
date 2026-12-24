@@ -105,10 +105,7 @@ pub(super) fn told(
         return None;
     }
     lines.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let studio = bridge
-        .runtime_pin_for_selector(BridgeTarget::Edit, None)
-        .map(|pin| pin.runtime_id)
-        .unwrap_or_default();
+    let studio = edit_runtime(bridge);
     let mut memory = TOLD.lock_recover();
     memory.retain(|(at, _, _)| at.elapsed() < REMEMBERED);
     let (mut full, mut again) = (Vec::new(), Vec::new());

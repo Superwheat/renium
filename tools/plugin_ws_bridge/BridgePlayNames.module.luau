@@ -229,6 +229,10 @@ function steps.stand(who, where)
 	model:PivotTo(spot * root.CFrame:ToObjectSpace(model:GetPivot()))
 	root.AssemblyLinearVelocity = Vector3.zero
 	root.AssemblyAngularVelocity = Vector3.zero
+	if who:IsA("Player") then
+		-- BridgePlayer on that client turns the camera too.
+		who:SetAttribute("_ReniumFacing", spot.LookVector)
+	end
 
 	local started, seconds = os.clock(), 0
 	local last, stillFor, awaySince = point, 0, nil
@@ -249,6 +253,9 @@ function steps.stand(who, where)
 		last = root.Position
 	until seconds >= 2 or (seconds >= 0.5 and stillFor >= REST_SECONDS)
 	touching:Disconnect()
+	if who:IsA("Player") then
+		who:SetAttribute("_ReniumFacing", nil)
+	end
 
 	local under = floorUnder(root.Position, height + 1, Enum.RaycastFilterType.Exclude, bodies)
 		or floorUnder(root.Position, height + 1, Enum.RaycastFilterType.Exclude, bodies, 1)
@@ -268,6 +275,27 @@ function steps.stand(who, where)
 		report.anchored = true
 	end
 	return report
+end
+
+-- A copy of a player's character to hit: nothing shields, heals or moves it.
+function steps.dummy(who, where)
+	if not onServer then
+		error("dummy() stands only on the server, where every client sees it: rbx l --server 'return dummy(me)'", 0)
+	end
+	local model = living(who)
+	model.Archivable = true
+	local copy = model:Clone()
+	for _, item in copy:GetDescendants() do
+		if item:IsA("LuaSourceContainer") or item:IsA("ForceField") or item:IsA("Tool") then
+			item:Destroy()
+		end
+	end
+	copy.Name = "Dummy"
+	local humanoid = copy:FindFirstChildOfClass("Humanoid")
+	humanoid.Health = humanoid.MaxHealth
+	copy.Parent = workspace
+	steps.stand(copy, where or who)
+	return copy
 end
 
 local function snapshot(value, depth)
@@ -1451,6 +1479,9 @@ return function(load, wanted, ...)
 				elseif name == "saved" and inPlay then function(...)
 					local who, change = ...
 					return steps.saved(if type(who) == "string" then who else person(wanted.me, ...), change)
+				end
+				elseif name == "dummy" then function(where)
+					return steps.dummy(mePlayer(wanted.me), where)
 				end
 				else steps[name]
 			continue

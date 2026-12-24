@@ -4,6 +4,7 @@ local MARGIN = 1.15
 local NEAREST = 2
 local EYES = Vector3.new(0, 5, 0)
 local LONGEST = 75
+local FARTHEST = 5000
 local LOADING_SECONDS = 5
 -- Where a copy of a stored thing stands: beside every map, over the ground.
 local SHELF = CFrame.new(20000, 500, 20000)
@@ -51,9 +52,12 @@ end
 -- A place to look at a box from, in the box's own space (its front is -Z):
 -- the first from its front around that nothing stands in front of, nearer with
 -- a wider lens in a tight room, else the one that shows the most.
--- `blocker(from, to)` names what is between two points.
-function BridgeView.choose(size: Vector3, fov: number?, aspect: number, blocker)
+-- `blocker(from, to)` names what is between two points. `inner` and `solid`
+-- are the middle and size of what has to be seen of it, all of it by default:
+-- effects may reach into the ground.
+function BridgeView.choose(size: Vector3, fov: number?, aspect: number, blocker, inner: Vector3?, solid: Vector3?)
 	local half = size / 2
+	local middle, core = inner or Vector3.zero, (solid or size) / 2
 	local heights = if size.Y < 0.25 * math.max(size.X, size.Z) then FLAT else STANDING
 	local best
 	for _, lens in if fov then { fov } else { 70, 100 } do
@@ -64,7 +68,7 @@ function BridgeView.choose(size: Vector3, fov: number?, aspect: number, blocker)
 				local position = out * BridgeView.distance(half, out, lens, aspect)
 				local seen, hidden = 0, nil
 				for _, sample in SAMPLES do
-					local by = blocker(half * sample, position)
+					local by = blocker(middle + core * sample, position)
 					seen += if by then 0 else 1
 					hidden = hidden or by
 				end
@@ -93,12 +97,14 @@ local function numbers(value, count: number): boolean
 end
 
 -- `context`: `find(path)` gives an instance or nil and an error,
--- `box(target, parts)` the place and size of its visible parts or of `parts`,
+-- `box(target, parts)` the place and size of `parts`, or of its visible parts
+-- with what their effects reach and then the middle and size of the parts alone,
 -- `isPlace(folder)` whether it is one place, `ground(x, z)` a place on the
--- ground. `load(target, seconds)` waits for its meshes and says how many are
--- missing, `set` writes a property and `move` a parent without a Live Sync
--- change, `effects` is BridgeEffects, `motion` BridgeMotion, and `sounds`
--- follows what plays as BridgeSounds does.
+-- ground, `element(x, y)` what the interface draws at a point of the screen,
+-- `load(target, seconds)` waits for its meshes and says how many are missing,
+-- `set` writes a property and `move` a parent without a Live Sync change,
+-- `effects` is BridgeEffects, `motion` BridgeMotion, and `sounds` follows what
+-- plays as BridgeSounds does.
 function BridgeView.create(context)
 	local RunService = game:GetService("RunService")
 	local HttpService = game:GetService("HttpService")
@@ -435,7 +441,7 @@ function BridgeView.create(context)
 			RunService.Heartbeat:Wait()
 			return { ok = true }
 		end
-		local target, shown, box, size
+		local target, shown, box, size, inner, solid
 		local origin, notes = Vector3.zero, {}
 		if params.path then
 			local problem
@@ -460,7 +466,7 @@ function BridgeView.create(context)
 				origin = SHELF.Position
 			end
 			if shown then
-				box, size = context.box(shown)
+				box, size, inner, solid = context.box(shown)
 			end
 			view.effects = if shown then context.effects.of(shown) else {}
 			if target:IsA("Terrain") then
@@ -487,7 +493,7 @@ function BridgeView.create(context)
 			view.fov = params.fov or camera.FieldOfView
 			offset = box:PointToObjectSpace(from)
 		else
-			local chosen = BridgeView.choose(size, params.fov, viewport.X / math.max(viewport.Y, 1), blockerFor(shown, box))
+			local chosen = BridgeView.choose(size, params.fov, viewport.X / math.max(viewport.Y, 1), blockerFor(shown, box), inner, solid)
 			view.fov, offset = chosen.fov, chosen.position
 			if chosen.hidden then
 				table.insert(notes, `{context.pathOf(chosen.hidden)} hides part of it from every side; this is the clearest`)
@@ -513,6 +519,7 @@ function BridgeView.create(context)
 			ok = true,
 			lookAt = if target then context.pathOf(target) else nil,
 			from = { place.X, place.Y, place.Z },
+			at = if origin == Vector3.zero then { view.look.X, view.look.Y, view.look.Z } else nil,
 			fov = view.fov,
 			held = (actual.Position - view.goal.Position).Magnitude < 1 and look:Dot(view.goal.LookVector) > 0.999,
 			note = if #notes > 0 then table.concat(notes, "; ") else nil,
@@ -520,10 +527,28 @@ function BridgeView.create(context)
 		}
 	end
 
+	-- What the picture shows at `points`, each its share of the width and height.
+	local function shownAt(points, view)
+		local camera = workspace.CurrentCamera
+		local tall = math.tan(math.rad(view.fov or camera.FieldOfView) / 2)
+		local wide = tall * camera.ViewportSize.X / camera.ViewportSize.Y
+		local blocker = blockerFor(nil, view.actual or camera.CFrame)
+		local names = {}
+		for index, point in points do
+			local across, down = point[1], point[2]
+			local shown = context.element(across, down)
+				or blocker(Vector3.zero, Vector3.new((2 * across - 1) * wide, (1 - 2 * down) * tall, -1) * FARTHEST)
+			names[index] = if shown then context.pathOf(shown) else "the sky"
+		end
+		return { ok = true, names = names }
+	end
+
 	local api = {}
 
 	function api.cameraCapture(params, _sessionGeneration, leaseId)
-		if params.action == "restore" then
+		if params.action == "name" then
+			return shownAt(params.points, views[params.token] or {})
+		elseif params.action == "restore" then
 			local view = views[params.token]
 			local report = if view then view.report else ended[params.token]
 			if view == nil and report == nil then
@@ -549,7 +574,7 @@ function BridgeView.create(context)
 			local at = DateTime.now().UnixTimestampMillis
 			return { ok = true, actionUnixMs = at, effect = context.effects.tell(view.effects, true) }
 		elseif params.action ~= "prepare" then
-			return { ok = false, error = "cameraCapture action must be prepare, play or restore" }
+			return { ok = false, error = "cameraCapture action must be prepare, name, play or restore" }
 		end
 		local active = 0
 		for _ in views do

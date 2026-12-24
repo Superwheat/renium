@@ -25,12 +25,15 @@
 - `rbx sc --look-at ReplicatedStorage.Models.Axe` photographs a stored model, and a whole folder of them side by side. It waits up to 5 s for meshes and textures and says when some did not load.
 - **Effects can be seen and judged.** `rbx sc --look-at ReplicatedStorage.VFX.Hit --frames-ms 0,60,120,250,500` plays an effect, also a stored one without Play, and shows those moments side by side. `rbx sc -p 1 --run LUAU --frames-ms 0,100,250` does the same for a moment your code starts. Effects that draw nothing are named with the reason.
 - `--lit` on `rbx sc` and `rbx rs` lights a dark place for the picture, and a picture that is almost black says so.
+- `rbx sc --same-as before.png` tells whether a view still looks the same after a change.
 - `rbx sc --preview` opens the closed window of a screen by itself, or names the windows to choose from.
-- `rbx inp` waits for a still screen and answers with what the input changed: opened and closed windows, texts, stats, attributes, health and position. `--read PATH` reads values without Luau.
-- Luau in Play knows the players and your modules by name: `DataService.get(me).Coins` needs no `require` or `GetPlayers`. `stand`, `change`, `till`, `rec` and `saved` cover the usual test steps.
+- `rbx inp` waits for a still screen and answers with what the input changed: opened and closed windows, texts, stats, attributes, health, position and the sounds it played. `--read PATH` reads values without Luau.
+- `rbx inp ... --sample LUAU` reads a value every frame while the keys run and shows it beside the first run of the same call. `--frames-ms` and `--shot` take `--look-at`, `--from` and `--no-ui`.
+- Luau in Play knows the players and your modules by name: `DataService.get(me).Coins` needs no `require` or `GetPlayers`. `stand`, `dummy`, `change`, `till`, `rec` and `saved` cover the usual test steps.
 - `rbx docs Humanoid.MoveTo` prints Roblox's current documentation for a class, member, enum or datatype, and `rbx docs data stores retry` the matching part of a creator guide.
 - `rbx ui StarterGui.Shop` prints a whole UI with its layout, text and colors. Add `-p 1` for the running client, with sizes in pixels.
 - `rbx go A B C` walks and jumps through several targets in order and says where the character fell, died or got stuck.
+- `rbx go` without Play plans the course in Edit and names the tightest jumps and the kill parts in the way.
 - `rbx perf -p 1 --seconds 5` (or `--server`) says in one call what limits the frame (CPU, GPU or a frame cap), splits it into scripts, physics, rendering, network and waiting, lists each script's exact time and allocations with its functions and `debug.profilebegin` labels, and tells what made the slowest frames long.
 - `rbx perf -p 1 --seconds 20 --a LUAU --b LUAU` lets two variants take turns and says which is faster and by how much, or that no difference can be measured. `rbx perf compare` does the same for saved captures.
 - Measuring works in a Studio window nobody clicked. On Windows `rbx perf`, recordings and Luau that times frames lift Studio's limit on unfocused windows only while they measure. Where that is not possible the reply says that the window was held.
@@ -57,6 +60,7 @@
 
 ### Improvements
 
+- `rbx f --count-by` counts by several fields at once, and queries can follow references, such as `Part0.Anchored=true`.
 - `rbx mip` and `rbx bim` take `--push`, which puts the imported model into Studio too.
 - Starting, stopping and restarting Play no longer adds waits of its own. In an empty place Play starts in about 2 seconds and stops in half a second.
 - Starting Play returns when every player stands in the game with stats, tools and UI. `rbx play -r` repeats the last start's options, and `--remember` keeps a start condition for the project.
@@ -177,6 +181,8 @@
 
 ### Bug fixes
 
+- Editing one of several instances with the same name changes the right one, also when Studio lists them in another order. An edit that could mean several is refused, and Studio stays unchanged.
+- Pushing an edit no longer fails because a sibling of the same name was deleted in Studio.
 - Setting `Friction`, `Density` or `Mass` of a part is refused with the `CustomPhysicalProperties` form that works, and places built from the files hold welded parts where they stand.
 - Opening a project in the editor no longer deletes `RENIUM/map.md`.
 - When a service's store file is gone, its edited scripts are still merged and keep their instances once Studio's copy of the store is taken. A push whose stores are all missing is refused and changes no file.

@@ -5059,7 +5059,7 @@ fn send_editor_service_replacement(
     result
 }
 
-const INSTANCE_BATCH_SIZE: usize = 5000;
+pub(crate) const INSTANCE_BATCH_SIZE: usize = 5000;
 const SOURCE_BATCH_SIZE: usize = 16;
 const PROPERTY_BATCH_MAX_ITEMS: usize = 512;
 

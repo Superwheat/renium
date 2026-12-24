@@ -176,14 +176,42 @@ fn store_result(item: &Value, details: bool) -> Value {
     record
 }
 
+/// Says of each sound among `records` how it sounds.
+fn add_heard<'a>(records: impl Iterator<Item = &'a mut Value>) {
+    let records = Vec::from_iter(records);
+    let id = |record: &Value| record["id"].as_u64();
+    let heard = super::sounds::library(records.iter().filter_map(|record| id(record)));
+    for record in records {
+        if let Some(told) = id(record).and_then(|id| heard.get(&id)?.told(0.0)) {
+            record["heard"] = json!(told);
+        }
+    }
+}
+
 pub(crate) fn asset_search_command(args: AssetSearchArgs) -> anyhow::Result<()> {
-    let mut result = match named::listed_ids(&args.query) {
-        Some(ids) => json!({ "results": named::Assets::records(&ids) }),
-        None => store_search(&args)?,
+    let (mut ids, mut words) = (Vec::new(), Vec::new());
+    for text in &args.query {
+        match named::listed_ids(text) {
+            Some(listed) => ids.extend(listed),
+            None => words.push(text.as_str()),
+        }
+    }
+    let mut result = match words.is_empty() {
+        true => json!({}),
+        false => store_search(&args, &words.join(" "))?,
     };
+    let mut records = named::Assets::records(&ids);
+    if args.details {
+        add_heard(
+            records
+                .iter_mut()
+                .filter(|record| record["type"] == "Audio"),
+        );
+    }
+    records.extend(items(&result, "results").iter().cloned());
     if let Some(shot) = args.shot {
         let shown = |record: &Value| record["textureId"].as_u64().or(record["id"].as_u64());
-        let ids = (items(&result, "results").iter().enumerate())
+        let ids = (records.iter().enumerate())
             .filter(|(_, record)| record["problem"].is_null())
             .filter_map(|(index, record)| Some((index + 1, shown(record)?)))
             .collect::<Vec<_>>();
@@ -200,10 +228,11 @@ pub(crate) fn asset_search_command(args: AssetSearchArgs) -> anyhow::Result<()> 
             result["noPicture"] = json!(missing);
         }
     }
+    result["results"] = json!(records);
     print_json_output(&result, false)
 }
 
-fn store_search(args: &AssetSearchArgs) -> anyhow::Result<Value> {
+fn store_search(args: &AssetSearchArgs, words: &str) -> anyhow::Result<Value> {
     let asset_type = args.asset_type.to_possible_value();
     let asset_type = asset_type.as_ref().map(PossibleValue::get_name);
     let (category, kinds) = match asset_type {
@@ -215,7 +244,7 @@ fn store_search(args: &AssetSearchArgs) -> anyhow::Result<Value> {
     let mut result = crate::cloud::assets::search(
         &json!({
             "scope": "creator-store",
-            "query": args.query,
+            "query": words,
             "assetType": category,
             "maxResults": args.limit,
             "cursor": args.cursor,
@@ -229,13 +258,7 @@ fn store_search(args: &AssetSearchArgs) -> anyhow::Result<Value> {
         .map(|item| store_result(item, args.details))
         .collect::<Vec<_>>();
     if args.details && category == Some("Audio") {
-        let id = |record: &Value| record["id"].as_u64();
-        let heard = super::sounds::library(records.iter().filter_map(id));
-        for record in &mut records {
-            if let Some(told) = id(record).and_then(|id| heard.get(&id)?.told(0.0)) {
-                record["heard"] = json!(told);
-            }
-        }
+        add_heard(records.iter_mut());
     }
     result["results"] = json!(records);
     Ok(result)

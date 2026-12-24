@@ -356,10 +356,11 @@ pub(super) struct SearchArgs {
     pub(super) contains: Option<String>,
     #[arg(
         long,
-        value_name = "FIELD",
-        help = "Group matches by property or @attribute and count each value"
+        value_name = "FIELD,FIELD",
+        value_delimiter = ',',
+        help = "Count the matches for each value of these properties, @attributes, Parent or ClassName, most frequent first"
     )]
-    pub(super) count_by: Option<String>,
+    pub(super) count_by: Vec<String>,
     #[arg(help = "Match exact name (repeatable: any of them)", short, long)]
     pub(super) name: Vec<String>,
     #[arg(
@@ -909,7 +910,7 @@ pub(super) enum Commands {
     #[command(
         name = "go",
         alias = "goto",
-        about = "Walk and jump the character to parts or positions in order"
+        about = "Walk and jump the character to parts or positions in order; without Play, plan that way in Edit"
     )]
     Goto(GotoArgs),
     #[command(
@@ -1928,8 +1929,11 @@ pub(super) struct StudioDeviceArgs {
 
 #[derive(Parser)]
 pub(super) struct AssetSearchArgs {
-    #[arg(help = "Search text, or the ids of assets to tell what they are")]
-    pub(super) query: String,
+    #[arg(
+        help = "Search text, the ids of assets to tell what they are, or both",
+        required = true
+    )]
+    pub(super) query: Vec<String>,
     #[arg(help = "Maximum results", short, long, default_value_t = 5)]
     pub(super) limit: u32,
     #[arg(
@@ -3388,6 +3392,13 @@ pub(super) struct ShotArgs {
     pub(super) crop: Option<String>,
     #[arg(long, help = "Draw a border around a GUI path")]
     pub(super) annotate: Option<String>,
+    #[arg(
+        help = "Look again from where this picture was taken and tell whether it still shows the same; the picture is then of what differs, before and after",
+        long,
+        value_name = "PNG",
+        conflicts_with_all = ["preview", "like", "crop", "annotate", "look_at", "no_ui", "lit"]
+    )]
+    pub(super) same_as: Option<PathBuf>,
     #[arg(long,value_name="SECONDS",num_args=0..=1,default_missing_value="5",help="Wait up to this long for visible images (default 5 seconds)")]
     pub(super) wait_assets: Option<f64>,
     #[arg(
@@ -3443,7 +3454,7 @@ pub(super) struct ShotArgs {
 
 // Not a doc comment: clap would take it for the help of each command that
 // flattens this.
-#[derive(Args, Default, Deserialize, serde::Serialize)]
+#[derive(Args, Clone, Default, Debug, PartialEq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub(super) struct CameraArgs {
     #[arg(

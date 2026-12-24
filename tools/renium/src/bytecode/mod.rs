@@ -44,7 +44,7 @@ use crate::bytecode::explorer::{
     text_form_prints_fields,
 };
 use crate::bytecode::query::parse_property_scope;
-use crate::bytecode::search::{Field, FieldScope, Search, Searched, StoreInstance, Test};
+use crate::bytecode::search::{Counts, Field, FieldScope, Search, Searched, StoreInstance, Test};
 use crate::bytecode::target::{
     Route, Shared, Start, Target, check_service, last_on_the_way, leading_service,
     place_read_target, place_store_target, place_store_words, place_text, place_words,
@@ -1499,7 +1499,7 @@ struct Find {
     /// where was searched.
     is_place: bool,
     placed: bool,
-    count_by: Option<Field>,
+    counts: Option<Counts>,
     /// The properties and attributes named by `--fields`.
     shown: Vec<Field>,
     mode: OutputMode,
@@ -1510,7 +1510,6 @@ struct Find {
     matched: usize,
     printed: usize,
     stopped: bool,
-    counts: BTreeMap<String, usize>,
     texts: Vec<String>,
     records: Vec<Value>,
     /// What `-o full` says beside the records.
@@ -1580,7 +1579,10 @@ fn find_places(
         services.push(service);
         scope = below;
     }
-    if args.search.matching.is_some() && scope.is_none() && !words.is_empty() {
+    if args.search.matching.is_some()
+        && scope.is_none()
+        && Test::query(&words.join(" "))?.is_some_and(|words| words.is_words())
+    {
         scope = Some(std::mem::take(&mut words).join(" "));
     }
     let text = (!words.is_empty()).then(|| words.join(" and "));
@@ -1594,16 +1596,10 @@ fn find_places(
 pub(super) fn find_command(args: FindArgs) -> Result<()> {
     let lines = prints_match_lines(&args, OutputMode::parse(&args.output)?);
     let (find, args, note) = find(args, lines)?;
-    let Some(field) = &find.count_by else {
+    let Some(counts) = &find.counts else {
         return find.print(&args, note);
     };
-    if let Some(missing) = field
-        .missing()
-        .filter(|_| find.matched > 0 && find.counts.is_empty())
-    {
-        bail!("{missing}");
-    }
-    print_json_output(&json!(find.counts), args.pretty)?;
+    counts.print(&args.search, args.pretty, find.matched > 0)?;
     note.into_iter().for_each(|note| eprintln!("{note}"));
     Ok(())
 }
@@ -1620,7 +1616,7 @@ pub(crate) fn find_records(place: Option<&str>, query: &str, fields: &str) -> Re
 /// was found with a note on what was left out or on why there is nothing.
 fn find(mut args: FindArgs, lines: bool) -> Result<(Find, FindArgs, Option<String>)> {
     let filters = Test::asked(&args.search)?;
-    let filtered = !filters.is_empty() || args.search.count_by.is_some();
+    let filtered = !filters.is_empty() || !args.search.count_by.is_empty();
     let project = args.project.clone();
     let mut stores = Stores::new(&project);
     let (services, scope, text) = find_places(&mut args, &mut stores, filtered)?;
@@ -1631,9 +1627,7 @@ fn find(mut args: FindArgs, lines: bool) -> Result<(Find, FindArgs, Option<Strin
             "Say what to find: rbx f {service} NAME or rbx f {service} -c CLASS; rbx tr {service} shows its tree"
         );
     }
-    let count_by = (args.search.count_by.as_deref())
-        .map(|field| Field::new(field, FieldScope::Any))
-        .transpose()?;
+    let counts = Counts::asked(&args.search)?;
     let query = text.as_deref().map(Test::query).transpose()?.flatten();
     let named = !args.search.name.is_empty();
     let is_place = (query.as_ref()).is_some_and(|query| query.is_place(named));
@@ -1654,7 +1648,7 @@ fn find(mut args: FindArgs, lines: bool) -> Result<(Find, FindArgs, Option<Strin
         beside,
         is_place,
         placed: false,
-        count_by,
+        counts,
         shown: shown_fields(&args.fields)?,
         mode: OutputMode::parse(&args.output)?,
         lines,
@@ -1665,7 +1659,6 @@ fn find(mut args: FindArgs, lines: bool) -> Result<(Find, FindArgs, Option<Strin
         matched: 0,
         printed: 0,
         stopped: false,
-        counts: BTreeMap::new(),
         texts: Vec::new(),
         records: Vec::new(),
         response: None,
@@ -1700,7 +1693,7 @@ fn find(mut args: FindArgs, lines: bool) -> Result<(Find, FindArgs, Option<Strin
     let hints = Vec::from_iter(search.hint().into_iter().chain(below));
     let left_out = match (find.matched, find.printed) {
         (0, _) => Some(hints.join("; ")).filter(|hints| !hints.is_empty()),
-        _ if find.count_by.is_some() => None,
+        _ if find.counts.is_some() => None,
         (_, printed) if find.stopped => Some(format!(
             "{printed} shown, more match; --all or -l N shows them"
         )),
@@ -1724,7 +1717,7 @@ impl Find {
 
     /// Whether more match than the limit shows.
     fn is_over(&self) -> bool {
-        self.count_by.is_none() && self.matched > self.printed
+        self.counts.is_none() && self.matched > self.printed
     }
 
     /// An error where the place to search was found in no service.
@@ -1843,7 +1836,7 @@ fn search_rows(
     rows: Option<&RowReader>,
     paths: &StorePaths,
     indices: &[usize],
-    (search, counted): (&Search, Option<&Field>),
+    (search, counted): (&Search, &[Field]),
     mut found: impl FnMut(&StoreInstance<'_>) -> bool,
 ) -> Result<()> {
     let names = search.reads(document, counted);
@@ -1851,7 +1844,12 @@ fn search_rows(
         let names = names.as_ref()?;
         Some(|name: &str| names.contains(&name.to_ascii_lowercase()))
     };
-    let counts_place = counted.is_some_and(|field| edit::place_name(field.base()).is_some());
+    let counts_place = (counted.iter()).any(|field| edit::place_name(field.base()).is_some());
+    let mut held = Vec::new();
+    for field in search.beyond(counted) {
+        let Some(rows) = rows else { break };
+        field.give_referred(document, rows, paths, indices, &mut held)?;
+    }
     // A Model is matched once the rows below it said where it is.
     let mut unplaced = Vec::new();
     let mut goes_on = true;
@@ -1879,6 +1877,10 @@ fn search_rows(
             goes_on = !search.matches(&instance) || found(&instance);
             goes_on
         })?;
+    }
+    for (row, properties, attributes) in held.into_iter().rev() {
+        document.instances[row].properties = properties;
+        document.instances[row].attributes = attributes;
     }
     Ok(())
 }
@@ -1940,19 +1942,20 @@ fn find_service(
     };
     let mut matches = Vec::new();
     // Names and classes are read with the store, so counting them all is free.
-    let reads_values = search.reads(&ctx.document, None).is_some();
+    let reads_values = search.reads(&ctx.document, &[]).is_some();
     search_rows(
         &mut ctx.document,
         ctx.rows.as_ref(),
         &ctx.paths,
         &scoped,
-        (search, find.count_by.as_ref()),
+        (
+            search,
+            find.counts.as_ref().map_or(&[], |counts| &counts.fields),
+        ),
         |instance| {
             find.matched += 1;
-            if let Some(field) = &find.count_by {
-                if let Some(text) = field.text(instance) {
-                    *find.counts.entry(text).or_default() += 1;
-                }
+            if let Some(counts) = &find.counts {
+                counts.add(instance);
             } else if find.limit == 0 || find.printed < find.limit {
                 find.printed += 1;
                 matches.push(instance.index);
@@ -2103,7 +2106,7 @@ fn first_level_with(
         ctx.rows.as_ref(),
         &ctx.paths,
         &rows,
-        (&Search::new(Vec::new()), Some(field)),
+        (&Search::new(Vec::new()), std::slice::from_ref(field)),
         |instance| {
             if field.value(instance).is_some() {
                 let depth = target::depth(instance.document, instance.index) - top;
@@ -2887,6 +2890,7 @@ pub(crate) fn instance_paths(
     let named = |row: &usize| EditorInstancePath {
         path_segments: vec![document.instances[*row].name.clone()],
         path_ordinals: vec![1],
+        ..Default::default()
     };
     (rows.iter())
         .map(|row| paths.get(row).cloned().unwrap_or_else(|| named(row)))
@@ -3414,6 +3418,7 @@ fn set_property_of_several(
             Some(EditorInstancePath {
                 path_segments: edit::path_segments_from_value(outcome.get("pathSegments")?)?,
                 path_ordinals: edit::path_ordinals_from_value(outcome.get("pathOrdinals")?)?,
+                settings_id: path.settings_id.clone(),
             })
         });
         stands.push(now.is_none());
@@ -3724,7 +3729,7 @@ pub(crate) fn where_matches(
         rows.as_ref(),
         &paths,
         &scoped,
-        (&search, None),
+        (&search, &[]),
         |instance| {
             matched.push(instance.index);
             true

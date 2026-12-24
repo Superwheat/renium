@@ -1200,6 +1200,7 @@ fn stored_service_path(
     let service_root = EditorInstancePath {
         path_segments: vec![service.to_string()],
         path_ordinals: vec![1],
+        ..Default::default()
     };
     let Some(settings_id) = settings_id else {
         return Ok(service_root);

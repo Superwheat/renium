@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use rayon::prelude::*;
 use rbx_reflection::ReflectionDatabase;
 use serde_json::{Map, Value};
 
@@ -21,7 +22,6 @@ use crate::settings::equivalence::is_reconciliation_protected_workspace_camera;
 use crate::settings::tree::editor_service_root_index;
 
 const MAX_EDITOR_MATCH_FIELDS: usize = 64;
-const MAX_EDITOR_MATCH_VALUE_BYTES: usize = 256;
 const MAX_EDITOR_MATCH_TOTAL_BYTES: usize = 512;
 const MAX_EDITOR_MATCH_CANDIDATES_TO_SCORE: usize = 32;
 
@@ -53,6 +53,7 @@ fn editor_match_field_priority(attribute: bool, name: &str) -> usize {
         "Value"
             | "Text"
             | "CFrame"
+            | "WorldPivot"
             | "Position"
             | "Orientation"
             | "Size"
@@ -105,30 +106,58 @@ fn collect_editor_reference_indices(
     }
 }
 
+/// The properties that the `siblings` of a class hold.
+fn held_names<'a>(
+    document: &'a SettingsBytecode,
+    siblings: &[usize],
+    class: &str,
+) -> HashSet<&'a String> {
+    siblings
+        .iter()
+        .map(|index| &document.instances[*index])
+        .filter(|sibling| sibling.class_name == class)
+        .flat_map(|sibling| sibling.properties.keys())
+        .collect()
+}
+
+type MatchValues = (Map<String, Value>, Map<String, Value>);
+
+/// The properties and attributes that tell each of the instances `ids` from
+/// its namesakes, however many those are.
+pub(crate) fn editor_match_values<'a>(
+    document: &'a SettingsBytecode,
+    ids: &HashSet<&str>,
+) -> HashMap<&'a str, MatchValues> {
+    let siblings = editor_sibling_group_counts(document);
+    let mut names = HashMap::new();
+    let chosen = (document.instances.iter()).filter(|row| ids.contains(row.settings_id.as_str()));
+    chosen
+        .filter_map(|row| {
+            let group = (row.parent_index?, row.name.as_str());
+            let names = names
+                .entry((group, row.class_name.as_str()))
+                .or_insert_with(|| held_names(document, &siblings[&group], &row.class_name));
+            Some((row.settings_id.as_str(), editor_match_records(row, names)))
+        })
+        .collect()
+}
+
 fn editor_match_records(
     instance: &SettingsBytecodeInstance,
-    document: &SettingsBytecode,
-    siblings: &[usize],
-) -> (Map<String, Value>, Map<String, Value>) {
+    sibling_names: &HashSet<&String>,
+) -> MatchValues {
     // A missing saved override still has a value. Include defaults for fields
     // used by these siblings so e.g. Front competes fairly with explicit faces.
-    // Restrict this to the already bounded sibling group, not the whole schema.
     let mut defaults = Map::new();
     if let Ok(database) = rbx_reflection_database::get() {
-        let names = siblings
-            .iter()
-            .map(|index| &document.instances[*index])
-            .filter(|sibling| sibling.class_name == instance.class_name)
-            .flat_map(|sibling| sibling.properties.keys())
-            .filter(|name| !instance.properties.contains_key(*name))
-            .collect::<HashSet<_>>();
+        let names = (sibling_names.iter()).filter(|name| !instance.properties.contains_key(**name));
         for name in names {
             if let Some(value) = crate::settings::equivalence::reflection_default_settings_value(
                 database,
                 &instance.class_name,
                 name,
             ) {
-                defaults.insert(name.clone(), value);
+                defaults.insert((*name).clone(), value);
             }
         }
     }
@@ -164,9 +193,6 @@ fn editor_match_records(
                 continue;
             };
             let encoded_bytes = name.len().saturating_add(value_bytes.len());
-            if encoded_bytes > MAX_EDITOR_MATCH_VALUE_BYTES {
-                continue;
-            }
             candidates.push((
                 editor_match_field_priority(attribute, name),
                 encoded_bytes,
@@ -219,12 +245,17 @@ pub(crate) fn editor_instance_descriptor_from_path(
     let ambiguous_siblings = name_sibling_count > 1;
     let (match_properties, match_attributes) =
         if ambiguous_siblings && name_sibling_count <= MAX_EDITOR_MATCH_CANDIDATES_TO_SCORE {
-            editor_match_records(instance, document, siblings)
+            let names = held_names(document, siblings, &instance.class_name);
+            editor_match_records(instance, &names)
         } else {
             (Map::new(), Map::new())
         };
+    let parent_settings_id = (instance.parent_index)
+        .filter(|_| path_segments.len() > 2)
+        .map(|parent| document.instances[parent].settings_id.clone());
     Some(EditorInstanceDescriptor {
         settings_id: instance.settings_id.clone(),
+        parent_settings_id,
         path_segments,
         path_ordinals,
         previous_path_segments: Vec::new(),
@@ -470,7 +501,7 @@ fn append_editor_target_instance_upserts_for_indices(
     selected_indices: &HashSet<usize>,
 ) {
     let instances = selected_indices
-        .iter()
+        .par_iter()
         .copied()
         .filter_map(|index| {
             let mut descriptor = editor_instance_descriptor(
@@ -1317,6 +1348,38 @@ mod native_property_tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Studio can list same-named siblings in another order than the store, so
+    /// a push looks for each by its values: where it stands first of all.
+    #[test]
+    fn a_push_tells_same_named_siblings_apart_by_where_they_stand() {
+        let turned = json!({ "_type": "CFrame", "components": [
+            -432.8838195800781, 315.58221435546875, 1534.07373046875,
+            -0.9594420194625854, 0.23679086565971375, 0.15296611189842224,
+            0.24954324960708618, 0.9658222198486328, 0.07011086493730545,
+            -0.1311403512954712, 0.10544037073850632, -0.9857407808303833,
+        ] });
+        for (class, place) in [("Model", "WorldPivot"), ("MeshPart", "CFrame")] {
+            let mut document = target_first_fixture(1);
+            let template = document.instances[1].clone();
+            for at in [1, 2] {
+                let mut twin = template.clone();
+                twin.name = "Twin".into();
+                twin.class_name = class.into();
+                twin.settings_id = format!("twin-{at}");
+                twin.properties = Map::from_iter([(place.to_string(), turned.clone())]);
+                document.instances.push(twin);
+            }
+            let twin = editor_instance_descriptor_for_known_path(
+                &document,
+                document.instances.len() - 1,
+                vec!["Workspace".into(), "Twin".into()],
+                vec![1, 2],
+            )
+            .unwrap();
+            assert!(twin.match_properties.contains_key(place), "{class}");
         }
     }
 

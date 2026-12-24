@@ -118,7 +118,7 @@ function BridgePluginRuntime.start(context)
 	Config.editorReviewUploads = {}
 	local EDITOR_REVIEW_UPLOAD_TTL_SECONDS = 120
 	local MAX_EDITOR_REVIEW_UPLOADS = 4
-	local MAX_EDITOR_REVIEW_CHANGES = 100000
+	local MAX_EDITOR_REVIEW_CHANGES = 1000000
 	local nextEditorReviewExpiryToken = 0
 
 	local function pruneEditorReviewUploads()
@@ -450,6 +450,9 @@ function BridgePluginRuntime.start(context)
 		watchDrawing = watchDrawing,
 		runtimeId = Config.bridgeRuntimeId,
 		bridgeRole = Config.bridgeRole,
+		storedInstance = function(serviceName, settingsId)
+			return editorSync.storedInstance(serviceName, settingsId)
+		end,
 		watchdog = Config.watchdog,
 		watchdogModule = WatchdogModule,
 		bridgePorts = function()
@@ -522,14 +525,16 @@ function BridgePluginRuntime.start(context)
 			instance.Parent = parent
 		end)
 	end
+	function Config.followSounds()
+		return requireChildModule("BridgeSounds").follow(RuntimeApi.pathOf)
+	end
 	Config.view = requireChildModule("BridgeView").create({
 		find = Config.looks.find,
 		box = Config.looks.box,
 		isPlace = Config.looks.isPlace,
+		element = RuntimeApi.elementAt,
 		motion = motion,
-		sounds = function()
-			return requireChildModule("BridgeSounds").follow(RuntimeApi.pathOf)
-		end,
+		sounds = Config.followSounds,
 		load = Config.looks.load,
 		effects = requireChildModule("BridgeEffects"),
 		ground = requireChildModule("BridgeWalk").ground,
@@ -4762,7 +4767,7 @@ function BridgePluginRuntime.start(context)
 	Config.bridgeMethodHandlers.findModules = RuntimeApi.findModules
 	if Config.bridgeRole == "play-client" then
 		local ownPlayer = requireChildModule("BridgePlayer").create(RuntimeApi.coveredBy)
-		local readScreen, followScreen = requireChildModule("BridgeScreen").create(RuntimeApi.gui)
+		local readScreen, followScreen = requireChildModule("BridgeScreen").create(RuntimeApi.gui, Config.followSounds)
 		Config.bridgeMethodHandlers.playerState = ownPlayer.playerState
 		Config.bridgeMethodHandlers.readScreen = readScreen
 		Config.bridgeMethodHandlers.getGuiInventory = function(p)
@@ -4774,10 +4779,12 @@ function BridgePluginRuntime.start(context)
 			return listing
 		end
 	end
-	Config.bridgeMethodHandlers.walkCharacter = requireChildModule("BridgeWalk").create({
+	local walker = requireChildModule("BridgeWalk").create({
 		guard = RuntimeApi.operationGuard,
 		resolve = RuntimeApi.resolveWorldInstance,
-	}).walkCharacter
+	})
+	Config.bridgeMethodHandlers.walkCharacter = walker.walkCharacter
+	Config.bridgeMethodHandlers.planCourse = walker.planCourse
 	Config.bridgeMethodHandlers.getMouseLocation = RuntimeApi.getMouseLocation
 	Config.bridgeMethodHandlers.sendVirtualInput = RuntimeApi.sendVirtualInput
 	Config.bridgeMethodHandlers.deviceSimulator = RuntimeApi.deviceSimulator

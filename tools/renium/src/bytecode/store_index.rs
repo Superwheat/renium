@@ -414,6 +414,7 @@ impl StoreIndex {
         let mut path = EditorInstancePath {
             path_segments: Vec::new(),
             path_ordinals: Vec::new(),
+            ..Default::default()
         };
         let mut next = Some(row);
         while let Some(row) = next {
