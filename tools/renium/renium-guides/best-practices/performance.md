@@ -16,5 +16,6 @@ Studio draws one frame in four in a window nobody focuses. On Windows `perf`, re
 - Time frames of your own on `RenderStepped`, with a clock or a count in the same chunk: that is how Renium knows it. A `task.wait` loop runs on at full speed while the window draws one frame in four. Recordings stop at 60 FPS.
 - Many moving parts: `BulkMoveTo` with `FireCFrameChanged` costs a third of setting each `CFrame`.
 - Runs of the same build differ by up to double. For a small gain let both take turns in one run, `perf -p 1 --seconds 20 --a LUAU --b LUAU`, or measure old, new, old, new for `perf compare`.
+- A goal such as 60 FPS is met by `overBudget` and p95, not by the mean, and on a phone only by captures from that phone before and after: [how to get them](../performance.md).
 
 Done: the number fell under the same load. A promised frame rate has to hold in `p95`; 240, Studio's cap, never does.
