@@ -3288,12 +3288,15 @@ updateMouse()
 		local y = probe:GetAttribute("MouseY")
 		local camera = game:GetService("Workspace").CurrentCamera
 		local viewport = if camera ~= nil then camera.ViewportSize else Vector2.new(0, 0)
+		-- With what a phone's notch takes at its sides, as a picture shows it.
+		local _, _, screen = guiScreenArea()
 		if type(x) ~= "number" or type(y) ~= "number" then
 			return {
 				ok = false,
 				error = "Mouse probe is not ready yet",
 				viewportWidth = viewport.X,
 				viewportHeight = viewport.Y,
+				screenWidth = screen.X,
 			}
 		end
 		return {
@@ -3304,6 +3307,7 @@ updateMouse()
 			answered = probe:GetAttribute("ResponseSeq") == requestSeq,
 			viewportWidth = viewport.X,
 			viewportHeight = viewport.Y,
+			screenWidth = screen.X,
 		}
 	end
 
@@ -3817,7 +3821,7 @@ updateMouse()
 				if position == nil then
 					return nil, refuse(action, "The pointer has no place yet; name a PATH or X,Y")
 				end
-				local screen = game:GetService("Workspace").CurrentCamera.ViewportSize
+				local _, _, screen = guiScreenArea()
 				if press and (position:Max(Vector2.zero) ~= position or position:Min(screen) ~= position) then
 					return nil,
 						refuse(
@@ -3841,7 +3845,7 @@ updateMouse()
 			if last ~= nil and last.x == position.X and last.y == position.Y then
 				return last
 			end
-			local gui = if target or clickDetectorOf(under.part) then under.gui else under.top
+			local gui = under.gui or if target or clickDetectorOf(under.part) then nil else under.top
 			local object = gui or under.part
 			local hit = {
 				x = position.X,
@@ -4891,7 +4895,11 @@ updateMouse()
 							local from = if UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter
 								then viewportCenter()
 								else UserInputService:GetMouseLocation()
-							sayMouseFree(sendMousePosition(position, from), hit)
+							local turned = sendMousePosition(position, from)
+							local after = actions[index + 1]
+							if after == nil or after.type ~= "button" then
+								sayMouseFree(turned, hit)
+							end
 						end
 					elseif actionType == "button" then
 						local slot = if down then hotbarSlot else held and held.slot

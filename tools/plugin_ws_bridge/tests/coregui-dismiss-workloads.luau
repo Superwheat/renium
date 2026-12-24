@@ -1976,8 +1976,26 @@ do
 		box:CaptureFocus()
 	end)
 	assert(send({ typed("?") }).ok and box.Text == "Sir Lancelot!?", "a box that the game focuses a frame later takes it")
-	result = send({ { type = "button", button = "left", x = 1300, y = 20, down = true } })
-	assert(not result.ok and string.find(result.error, "1300,20 is outside the screen, which is 1280x720", 1, true), result.error)
+	local function press(x, down)
+		return send({ { type = "button", button = "left", x = x, y = 80, down = down } })
+	end
+	result = press(1300, true)
+	assert(not result.ok and string.find(result.error, "1300,80 is outside the screen, which is 1280x720", 1, true), result.error)
+	local camera, uncut = services.Workspace.CurrentCamera, services.Workspace.CurrentCamera.ViewportSize
+	camera.ViewportSize = Vector2.new(749, 389)
+	guiService.GetInsetArea = function() return roblox.Rect.new(-47, -58, 796, 331) end
+	assert(press(840, true).ok and press(840, false).ok, "a phone's screen reaches past its cutouts")
+	result = press(850, true)
+	assert(not result.ok and string.find(result.error, "which is 843x389", 1, true), result.error)
+	camera.ViewportSize, guiService.GetInsetArea = uncut, nil
+end
+do
+	reset()
+	local position, size = at(500, 300, 200, 100)
+	local button = new("TextButton", playerGui:FindFirstChildOfClass("ScreenGui"), { Name = "Fire", AbsolutePosition = position, AbsoluteSize = size, ZIndex = 2 })
+	new("Frame", playerGui:FindFirstChildOfClass("ScreenGui"), { Name = "Thumbstick", AbsolutePosition = position, AbsoluteSize = size, ZIndex = 3 })
+	result = send({ { type = "button", button = "left", x = 600, y = 400, down = true }, { type = "button", button = "left", down = false } })
+	assert(result.ok and result.hits[1].path == "Hud.Fire", `the button that takes the press is named, not the frame over it: {result.hits[1].path}`)
 end
 for _, unavailable in { false, true } do
 	reset()
@@ -2548,6 +2566,8 @@ do
 	engine.turned, close.AbsolutePosition = Vector2.new(0, 0), Vector2.new(900, 600)
 	result = send({ { type = "move", x = 710, y = 300 } })
 	assert(result.ok and engine.turned == Vector2.new(0, 0) and string.find(result.hits[1].note, "the camera did not turn", 1, true), "a menu of the game keeps the mouse free, and the move says so")
+	result = send(clickPoint(720, 300))
+	assert(result.ok and result.hits[1].note == nil, "a click there needs no camera")
 	menu:Destroy()
 	services.RunService.RenderStepped, services.RunService.Heartbeat, virtualInput.SendMouseDelta = frames, heartbeat, sendDelta
 end
