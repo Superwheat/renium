@@ -429,7 +429,7 @@ pub(crate) fn drive_path(path: &str) -> Option<String> {
     Some(file.display().to_string())
 }
 
-fn prefix() -> Option<PathBuf> {
+pub(super) fn prefix() -> Option<PathBuf> {
     let roblox = roblox_directory()?;
     let vinegar = folders().find(|vinegar| roblox.starts_with(vinegar))?;
     Some(vinegar.join("prefixes/studio"))
