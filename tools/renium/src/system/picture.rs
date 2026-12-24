@@ -55,6 +55,17 @@ pub(crate) fn for_reply(png: &[u8]) -> Result<Option<(Vec<u8>, usize, usize)>> {
     Ok(Some((bytes, from.0, to.0)))
 }
 
+/// The pixels of a PNG with four channels, and its size.
+pub(crate) fn rgba(png: &[u8]) -> Result<(Vec<u8>, (usize, usize))> {
+    let mut decoder = png::Decoder::new(png);
+    decoder.set_transformations(png::Transformations::ALPHA | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().context("Not a PNG")?;
+    let mut pixels = vec![0; reader.output_buffer_size()];
+    let frame = reader.next_frame(&mut pixels)?;
+    anyhow::ensure!(frame.color_type == png::ColorType::Rgba, "A PNG in gray");
+    Ok((pixels, (frame.width as usize, frame.height as usize)))
+}
+
 /// The pixels each output pixel covers, with how much of each it covers; the
 /// shares of one output pixel add up to `from`.
 fn covered(from: usize, to: usize) -> Vec<Vec<(usize, u64)>> {

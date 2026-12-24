@@ -150,4 +150,6 @@ Errors include the file and syntax location, and return a failing exit code. Thi
 
 ## UI from HTML, CSS or Figma
 
-There is no HTML import. Read the page and write its elements as one `rbx ba --batch` (Frame, TextLabel, TextButton and ImageLabel under a ScreenGui, with UIListLayout, UIPadding, UICorner and UIStroke for the CSS), upload its pictures with `rbx iu`, and look at it with `rbx sc --preview StarterGui.NAME`.
+`rbx mip StarterGui -m design/Shop.html --push` builds an HTML page as the ScreenGui `Shop`: Chrome, Edge or Chromium lays it out at 1280x720 (or at the size its body sets) with Studio's own fonts, and every box and text becomes an instance in Scale, named after its id or class, with its corners, borders, gradients, shadows and scrolling. `notes` says what Roblox has no form for: pictures to upload with `rbx iu`, fonts and symbols that are missing. A `<button>`, a link and what has `cursor: pointer` become buttons; for others `rbx bs StarterGui Shop.Stage.Close -p ClassName=TextButton`.
+`rbx sc -p 1 --like design/Shop.html` (or a picture; in Edit without `-p`, for a closed window with `--preview StarterGui.Shop`) compares: `design.off` names each box and text that is more than 2 px off, too large or of another color, and the picture shows the design under the screen.
+From Figma export a picture or HTML, or write the elements as one `rbx ba --batch`.

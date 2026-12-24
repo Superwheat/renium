@@ -56,8 +56,8 @@ end
 -- What a play client's player has got so far, watched from the client's first
 -- frame: by the time a start asks, the quiet moment that says he is complete
 -- has usually passed. A name counts once, so a respawn or a notice that comes
--- and goes does not keep a start waiting.
-function BridgePlayer.create()
+-- and goes does not keep a start waiting. `coveredBy` names a loading screen.
+function BridgePlayer.create(coveredBy: () -> string?)
 	local Players = game:GetService("Players")
 	local player
 	local seen = {}
@@ -144,6 +144,10 @@ function BridgePlayer.create()
 		end
 		if waiting == nil and quiet < QUIET_SECONDS then
 			waiting = `is still being set up ({latest} just appeared)`
+		end
+		local cover = if waiting == nil then coveredBy() else nil
+		if cover then
+			waiting = `is behind {cover}, which covers the screen; \`rbx wait -p 1 'not {cover}'\` waits for the end of it`
 		end
 		return { ok = true, waiting = waiting }
 	end

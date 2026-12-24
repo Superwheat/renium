@@ -148,7 +148,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ("pu", "Examples:\n  rbx pu ReplicatedStorage.testPackage"),
     (
         "mip",
-        "Examples:\n  rbx mip ReplicatedStorage Cars --model car.rbxm",
+        "Examples:\n  rbx mip ReplicatedStorage Cars --model car.rbxm\n  rbx mip StarterGui --model design/Shop.html --push",
     ),
     (
         "mep",
@@ -230,7 +230,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ),
     (
         "sc",
-        "Examples:\n  rbx sc --studio\n  rbx sc -p 1 docs/menu.png\n  rbx sc --look-at Workspace.Dummy\n  rbx sc -p 1 --look-at Workspace.Shop --from 20,12,20 --no-ui\n  rbx sc --look-at Workspace.Cave --lit\n  rbx sc --look-at R15 --play ServerStorage.Anims.Walk",
+        "Examples:\n  rbx sc --studio\n  rbx sc -p 1 docs/menu.png\n  rbx sc --look-at Workspace.Dummy\n  rbx sc -p 1 --look-at Workspace.Shop --from 20,12,20 --no-ui\n  rbx sc --look-at Workspace.Cave --lit\n  rbx sc --look-at R15 --play ServerStorage.Anims.Walk\n  rbx sc -p 1 --like design/Shop.html",
     ),
     (
         "inp",

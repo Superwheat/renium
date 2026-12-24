@@ -742,6 +742,17 @@ local window = object("CanvasGroup", object("Frame", shop, "Root", 0, 0, 900, 60
 assert(table.concat(looks.closed(shop), ",") == "Root.Win.GroupTransparency=0", looks.closed(shop)[1])
 window.GroupTransparency = 0
 assert(looks.closed(shop) == nil, "An open window shows")
+local scale = new("UIScale", window, { Scale = 0 })
+local closed, itself = looks.closed(shop, window)
+assert(table.concat(closed, ",") == "Root.Win.UIScale.Scale=1" and itself, "A window shrunk to nothing is closed: " .. table.concat(closed, ","))
+scale.Scale = 1
+assert(looks.closed(shop, window) == nil, "An open window shows in an open screen")
+
+local players = object("Frame", new("ScreenGui", CoreGui, { Name = "PlayerList", Enabled = true }), "Children", 1600, 62, 300, 260, { BackgroundTransparency = 1 })
+object("Frame", players, "Body", 1600, 80, 300, 40, { BackgroundTransparency = 0.3 })
+object("TextButton", hud, "Map", 1700, 60, 60, 30)
+object("TextButton", hud, "Bag", 1700, 90, 60, 30)
+assert(screenTold("Hud.Map") == "Hud.Map: under Roblox's player list", screenTold("Hud.Map"))
 
 -- A picture the plugin takes shows a preview, crosses the bridge in pieces and
 -- is let go of.
@@ -749,7 +760,7 @@ local released = 0
 local preview = { Parent = services.CoreGui }
 services.CaptureService = {
 	CaptureScreenshot = function(_, taken)
-		assert(preview.Parent == StarterGui)
+		assert(preview.Parent == gui)
 		taken("rbxtemp://7")
 	end,
 }

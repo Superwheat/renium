@@ -5,7 +5,7 @@ local roblox = require("@lune/roblox")
 local Vector3, CFrame, Enum = roblox.Vector3, roblox.CFrame, roblox.Enum
 local State = Enum.HumanoidStateType
 local source = fs.readFile("tools/plugin_ws_bridge/BridgePlayer.module.luau")
-local clock, workspace, floor
+local clock, workspace, floor, cover
 
 local function signal()
 	local handlers = {}
@@ -105,7 +105,9 @@ local function client()
 			RaycastParams = { new = function() return {} end },
 		},
 	})()
-	local watcher = module.create()
+	local watcher = module.create(function()
+		return cover
+	end)
 	local function spawn(height)
 		local character = new("Model", nil, "Player1", { position = Vector3.new(0, 3, 0) })
 		local root = new("Part", character, "HumanoidRootPart", { Position = Vector3.new(0, 3, 0), Anchored = false })
@@ -222,6 +224,9 @@ do
 	humanoid.state = nil
 	character:FindFirstChild("HumanoidRootPart").Anchored = true
 	assert(waiting() == nil, "a character held by a menu is no fall")
+	cover = "Loading.Back"
+	assert(waiting() == "is behind Loading.Back, which covers the screen; `rbx wait -p 1 'not Loading.Back'` waits for the end of it", waiting())
+	cover = nil
 	humanoid.Health = 0
 	assert(waiting() == "is dead")
 end

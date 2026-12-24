@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use crate::app::mcp::checks::quoted;
 use crate::app::output::print_json_output;
 use crate::bytecode::answer::{LISTED, Refusals, listed, listed_paths, unshared};
-use crate::bytecode::assign::{Assigned, Edits, assign, places, split_sign};
+use crate::bytecode::assign::{Assigned, Edits, assign, is_class, places, split_sign};
 use crate::bytecode::edit::{
     LUAU_AT, NewInstanceValues, bytecode_service_name, change_in_studio, clone_store_subtree,
     is_unseated_joint, luau_target, new_script_source, prepare_new_instance_values,
@@ -36,7 +36,7 @@ use crate::bytecode::{
     check_link_path, check_new_source_file, collect_source_path_updates, locked_store_key,
     missing_service_store_error, preserve_source_path_extension, read_decoded_store,
     read_store_for_structure, reject_owned_instance, release_settings_file_locks,
-    resolve_bytecode_cli_settings_file, settings_lock_order_key, store_link_enforcement,
+    resolve_bytecode_settings_file, settings_lock_order_key, store_link_enforcement,
 };
 use crate::cloud::assets::named::{Assets, note_settled};
 use crate::editor::document::is_protected_engine_container;
@@ -61,6 +61,8 @@ use crate::system::files::{exact_path_key, path_key, read_file_if_present};
 
 mod keyframes;
 mod limbs;
+
+const CLASS_NAME: &str = "ClassName";
 
 /// The longest first name of a dotted string that is looked up as a service.
 const MAX_SERVICE_NAME_LEN: usize = 100;
@@ -106,6 +108,8 @@ pub(crate) struct BatchSetOp {
     path: String,
     #[serde(default)]
     service: Option<String>,
+    #[serde(default, alias = "className", alias = "class_name")]
+    class: Option<String>,
     #[serde(default, alias = "properties")]
     props: Map<String, Value>,
     #[serde(default, alias = "attributes")]
@@ -227,7 +231,7 @@ impl BatchOp {
                 r#"`{"op":"add","parent":"Workspace.Lobby","name":"Door","class":"Part","props":{"Anchored":true}}`, also with attrs, tags, ref, source or sourceFile, and for a KeyframeSequence with keyframes, mirror and rig"#
             }
             "set" => {
-                r#"`{"op":"set","path":"Workspace.Lobby.Door","props":{"Anchored":true}}`, also with attrs, tags, source or sourceFile"#
+                r#"`{"op":"set","path":"Workspace.Lobby.Door","props":{"Anchored":true}}`, also with class (keeps values and children), attrs, tags, source or sourceFile"#
             }
             "clone" => {
                 r#"`{"op":"clone","path":"Workspace.Lobby.Door","name":"Door2"}`, also with parent, props, attrs, tags or ref"#
@@ -395,19 +399,26 @@ pub(crate) fn bytecode_add_batch(
     override_packages: bool,
 ) -> Result<()> {
     let ops = parse_batch_ops(&read_batch_input(input)?)?;
-    let result = run_batch(ops, default_service, push, override_packages)?;
+    let result = run_batch(
+        ops,
+        default_service,
+        Path::new("."),
+        push,
+        override_packages,
+    )?;
     print_json_output(&result, pretty)
 }
 
-/// Applies the ops to the project's stores, and with `push` to Studio.
+/// Runs a batch in the project at `root` and answers what it did.
 pub(crate) fn run_batch(
     mut ops: Vec<BatchOp>,
     default_service: Option<&str>,
+    root: &Path,
     push: bool,
     override_packages: bool,
 ) -> Result<Value> {
     let service = default_service.map(str::trim).filter(|s| !s.is_empty());
-    let mapped = MappedStores::of(Path::new("."));
+    let mapped = MappedStores::of(root);
     for op in &mut ops {
         op.place(service);
     }
@@ -418,7 +429,9 @@ pub(crate) fn run_batch(
         placed,
     } = apply_store_batch(
         ops,
-        &|service| resolve_bytecode_cli_settings_file(None, Some(service), None),
+        &|service| {
+            resolve_bytecode_settings_file(None, Some(service), None, root, Path::new("src"))
+        },
         ScriptFiles::TakenIn,
         &mapped,
         push,
@@ -910,6 +923,9 @@ impl BatchState<'_> {
             && let Some(row) = self.stores[store].child(parent, &item.name, &item.class)
         {
             let op = "upsert";
+            if self.stores[store].document.instances[row].class_name != item.class {
+                props.insert(CLASS_NAME.to_string(), json!(item.class));
+            }
             return self.add_to_existing(
                 op,
                 (store, row),
@@ -1106,8 +1122,9 @@ impl BatchState<'_> {
         let mut props = op.props;
         let source = given_source(op.source, op.source_file.as_deref(), &mut props)?;
         with_tags(&mut props, op.tags)?;
+        props.extend(op.class.map(|class| (CLASS_NAME.to_string(), json!(class))));
         if props.is_empty() && op.attrs.is_empty() && source.is_none() {
-            bail!("set needs props, attrs, tags, source or sourceFile");
+            bail!("set needs props, class, attrs, tags, source or sourceFile");
         }
         let mut receipt = Receipt::new("set", at);
         receipt.fields = self.set_values(at, props, op.attrs)?;
@@ -1622,7 +1639,9 @@ impl BatchState<'_> {
         let mut fields = Map::new();
         let mut types = Map::new();
         let mut names = [Vec::new(), Vec::new()];
-        let given = (props.into_iter())
+        let (class, props): (Vec<_>, Vec<_>) =
+            (props.into_iter()).partition(|(name, _)| is_class(name));
+        let given = (class.into_iter().chain(props))
             .map(|given| (given, PropertyScope::Auto))
             .chain((attrs.into_iter()).map(|given| (given, PropertyScope::Attribute)));
         for ((name, value), scope) in given {
@@ -1670,7 +1689,6 @@ impl BatchState<'_> {
         for (fixed, how) in [
             ("Name", "Name changes through a rename op"),
             ("Parent", "Parent changes through a move op"),
-            ("ClassName", "ClassName is read-only"),
         ] {
             if scope == PropertyScope::Auto && name.eq_ignore_ascii_case(fixed) {
                 bail!(how);
@@ -2121,15 +2139,20 @@ impl StoreState {
             .with_context(|| format!("The {} store has no root", self.service))
     }
 
-    /// The child `name` of this class that stands below `parent`.
+    /// The child `name` that stands below `parent`: of this class, or the only
+    /// one, where it is of the same kind and so takes the class.
     fn child(&mut self, parent: usize, name: &str, class_name: &str) -> Option<usize> {
-        let named = (self.index).named(&self.document, (Some(parent), name), None, false);
-        named.into_iter().find(|row| {
-            let instance = &self.document.instances[*row];
-            instance.class_name == class_name
-                && instance.name == name
-                && instance.parent_index == Some(parent)
+        let mut named = (self.index).named(&self.document, (Some(parent), name), None, false);
+        let at = |row: usize| &self.document.instances[row];
+        named.retain(|row| {
+            at(*row).name == name
+                && at(*row).parent_index == Some(parent)
                 && !self.index.is_removed(*row)
+        });
+        let same = (named.iter()).find(|row| at(**row).class_name == class_name);
+        same.copied().or_else(|| match named[..] {
+            [row] if same_kind(&at(row).class_name, class_name) => Some(row),
+            _ => None,
         })
     }
 
@@ -2682,6 +2705,18 @@ fn given_source(
         Some(_) => bail!("Source must be a string"),
         None => Ok(source),
     }
+}
+
+/// Whether both are interface elements or both are parts, of which a parent has
+/// one of a name and not one of each class.
+fn same_kind(left: &str, right: &str) -> bool {
+    rbx_reflection_database::get().is_ok_and(|database| {
+        (["GuiObject", "BasePart"].iter()).any(|kind| {
+            [left, right]
+                .iter()
+                .all(|class| rbx_reflection_class_is_a(database, class, kind))
+        })
+    })
 }
 
 /// Adds the `tags` of an op to the properties it writes.

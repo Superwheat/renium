@@ -3876,12 +3876,7 @@ pub(crate) fn resolve_studio_file(
 pub(crate) fn studio_executable() -> Result<PathBuf> {
     #[cfg(windows)]
     {
-        newest_studio_executable(
-            ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"]
-                .into_iter()
-                .filter_map(env::var_os)
-                .map(|root| PathBuf::from(root).join("Roblox/Versions")),
-        )
+        installed_studio()
     }
     #[cfg(target_os = "macos")]
     {
@@ -3892,7 +3887,20 @@ pub(crate) fn studio_executable() -> Result<PathBuf> {
     vinegar::launcher(&env::var_os("PATH").unwrap_or_default())
 }
 
-#[cfg(windows)]
+/// The Studio program itself, also where another one starts it.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn installed_studio() -> Result<PathBuf> {
+    #[cfg(windows)]
+    let folders = ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"]
+        .into_iter()
+        .filter_map(env::var_os)
+        .map(|root| PathBuf::from(root).join("Roblox/Versions"));
+    #[cfg(target_os = "linux")]
+    let folders = vinegar::folders().map(|vinegar| vinegar.join("versions"));
+    newest_studio_executable(folders)
+}
+
+#[cfg(not(target_os = "macos"))]
 fn newest_studio_executable(versions: impl IntoIterator<Item = PathBuf>) -> Result<PathBuf> {
     let mut newest = None;
     for root in versions {
@@ -4034,12 +4042,13 @@ mod tests {
                 "rbx sc --preview: ",
                 "## Capture",
             ),
-            ("import html as ui", "rbx ba --batch: ", "no HTML import"),
             (
                 "make a walk animation",
                 "rbx sc --play: ",
                 "rbx ba --batch: ",
             ),
+            ("import html as ui", "rbx mip: ", "## UI from HTML"),
+            ("compare with a design", "rbx sc --like: ", "rbx docs "),
             ("set property", "rbx bs: ", "rbx docs "),
             ("save the place", "rbx sx --save: ", "rbx bep: "),
             ("rbx inp", "rbx inp: ", "rbx docs "),

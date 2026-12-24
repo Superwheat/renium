@@ -227,7 +227,7 @@ fn build_world(file: &Path, push: bool, answer: &mut Map<String, Value>) -> Resu
         file.display()
     );
     let ops = ops.into_iter().map(BatchOp::read).collect();
-    let done = run_batch(ops, None, push, false)?;
+    let done = run_batch(ops, None, Path::new("."), push, false)?;
     let told = done.as_object().into_iter().flatten();
     let told = told.filter(|(name, _)| {
         !matches!(

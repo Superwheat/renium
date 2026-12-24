@@ -37,6 +37,7 @@ pub(crate) mod device;
 mod gui_capture;
 mod heap;
 mod input;
+mod likeness;
 mod looks;
 mod microprofiler;
 pub(crate) mod monitor;
@@ -6163,11 +6164,6 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
                 .ok()
     };
     let use_simulator = simulated && !args.client && (!play_running || client_is_in_studio());
-    if args.preview.is_some() && play_running {
-        bail!(
-            "Preview requires Edit mode. Stop your own session with `rbx play -x`. If someone else owns Play, wait or inspect with `rbx l --edit`"
-        );
-    }
     if use_simulator {
         let settle_seconds = studio_status
             .as_ref()
@@ -6182,7 +6178,7 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     let client_ready =
         bridge.channel_count_for_target(BridgeTarget::Client) >= bridge.expected_channel_count();
     let use_studio = args.studio
-        || args.preview.is_some()
+        || (args.preview.is_some() && !play_running)
         || use_simulator
         || (player.is_none() && !args.client && !client_ready);
     let probe_target = if play_running {
@@ -6190,7 +6186,11 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     } else {
         BridgeTarget::Edit
     };
-    let source = if let Err(refused) = input_inject::preflight_capture_access() {
+    // On a Mac the window's picture has its frame around the view.
+    let only_the_view = (cfg!(target_os = "macos") && args.like.is_some())
+        .then(|| anyhow!("--like measures the 3D view alone"));
+    let refused = only_the_view.or_else(|| input_inject::preflight_capture_access().err());
+    let source = if let Some(refused) = refused {
         anyhow::ensure!(
             use_studio || client_is_in_studio(),
             "{refused}. A test client in a window of its own needs that; in `rbx play -s`, which has one player in Studio's window, `rbx sc` works without it"
@@ -6219,11 +6219,12 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     // is wrong on the screen and with what was built since the last one.
     let sees_ui = args.view.look_at.is_none()
         && !args.view.no_ui
-        && (gui_target == BridgeTarget::Client || args.preview.is_some());
+        && (gui_target == BridgeTarget::Client || args.preview.is_some() || args.like.is_some());
     let thing = view.as_ref().and_then(|view| view.said["lookAt"].as_str());
     let see = |token: Option<&Value>| {
         let look = json!({
             "ui": sees_ui,
+            "boxes": args.like.is_some(),
             "path": args.crop.as_ref().or(args.annotate.as_ref()),
             "token": token,
             "world": args.view.look_at.is_none() || thing.is_some() && args.view.play.is_empty(),
@@ -6262,6 +6263,9 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     }
     if let Some(info) = picture.gui {
         result["gui"] = info;
+    }
+    if let Some(likeness) = picture.likeness {
+        result["design"] = likeness;
     }
     if let Some(mut said) = said? {
         let (wrong, motion) = looks::judged(&mut said);
@@ -6717,7 +6721,7 @@ pub(crate) fn shot_command(args: ShotArgs) -> Result<()> {
             "studio": args.studio,
             "client": args.client,
             "view": args.view,
-            "preview":args.preview,"previewSet":args.preview_set,"crop":args.crop,"annotate":args.annotate,"waitAssets":args.wait_assets,
+            "preview":args.preview,"previewSet":args.preview_set,"crop":args.crop,"annotate":args.annotate,"waitAssets":args.wait_assets,"like":args.like.map(absolute_from_cwd),
             "noSettle": args.no_settle,
         }),
         &args.bridge,

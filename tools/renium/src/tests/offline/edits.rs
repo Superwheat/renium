@@ -1031,6 +1031,44 @@ fn batch_sets_clones_renames_moves_and_removes_in_order() {
 }
 
 #[test]
+fn another_class_keeps_the_children_and_the_values_it_has_too() {
+    let fx = Fixture::new("batch-ops-class");
+    let result = run_batch(
+        &fx,
+        r#"[
+            {"op":"set","path":"Workspace.Lobby.Door","props":{"Shape":"Ball","Transparency":0.5}},
+            {"parent":"Workspace.Lobby.Door","name":"Knob","class":"Part"},
+            {"op":"set","path":"Workspace.Lobby.Door","class":"TrussPart","props":{"Style":"BridgeStyleSupports"}},
+            {"op":"upsert","parent":"Workspace.Lobby.Door","name":"Knob","class":"WedgePart"}
+        ]"#,
+    )
+    .unwrap();
+    assert_eq!(
+        result["ops"].as_array().unwrap()[2..],
+        [
+            json!({"op": "set", "path": "Workspace.Lobby.Door", "props": ["ClassName", "Style"]}),
+            json!({"op": "upsert", "path": "Workspace.Lobby.Door.Knob", "props": ["ClassName"], "action": "updated", "id": "editor:9"}),
+        ]
+    );
+    let workspace = fx.read_store("Workspace");
+    let door = &workspace.instances[2];
+    assert_eq!(door.class_name, "TrussPart");
+    assert_eq!(door.properties["Transparency"], json!(0.5));
+    assert!(!door.properties.contains_key("Shape"));
+    let knob = workspace.instances.last().unwrap();
+    assert_eq!(
+        (knob.class_name.as_str(), knob.parent_index),
+        ("WedgePart", Some(2))
+    );
+    let refused = |class: &str| {
+        let op = json!([{"op": "set", "path": "Workspace.Lobby.Door", "class": class}]);
+        run_batch(&fx, &op.to_string()).unwrap_err()
+    };
+    assert!(refused("Script").contains("Door is a TrussPart, which cannot become a Script"));
+    assert!(refused("Sead").contains("Roblox has no class Sead; nearest: Seat"));
+}
+
+#[test]
 fn an_older_property_name_sets_the_property_studio_saves() {
     let fx = Fixture::new("older-names");
     let stored = |name: &str| {
@@ -1782,7 +1820,7 @@ fn protected_containers_and_package_links_refuse_structural_edits() {
     );
     assert_eq!(
         err(&["Terrain", "-p", "ClassName", "--str", "Folder"]),
-        "ClassName is read-only"
+        "Terrain is Roblox's own Terrain and stays one"
     );
     assert_eq!(
         fx.text(&[
@@ -2860,6 +2898,11 @@ fn a_store_edit_notes_the_values_its_push_sends_and_reads_back() {
             json!([{"names": ["@Tier", "CFrame", "Name"], "ids": ["pad"]}]),
             json!([["Position"], ["Tier"], {}])
         )
+    );
+    let (edited, _) = edit("pad", &["Disabled=true", "classname=Seat"]);
+    assert_eq!(
+        edited,
+        json!([{"names": ["ClassName", "Disabled"], "ids": ["pad"]}])
     );
     let (edited, read) = edit("spare", &["Position=[1,2,3]"]);
     assert_eq!(
