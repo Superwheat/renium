@@ -28,6 +28,9 @@ use crate::settings::bytecode::{
     SettingsBytecodeInstance, decode_settings_bytecode, for_each_reference, for_each_reference_mut,
     reference_leads_out_of, reindex_store_reference_indices,
 };
+use crate::settings::equivalence::{
+    reconciliation_property_values_equal, reconciliation_store_property_values_equal,
+};
 use crate::settings::tree::settings_children_by_parent;
 use crate::snapshot::refs::{
     remap_store_reference_ids, settings_instance_path, stabilize_record_references,
@@ -1258,6 +1261,7 @@ struct VcMergeContext<'a> {
     resolver: &'a mut dyn VcResolve,
     document: &'a SettingsBytecode,
     index: usize,
+    service: &'a str,
     conflicts: &'a mut Vec<VcMergeConflict>,
 }
 
@@ -1353,12 +1357,25 @@ impl VcMergeContext<'_> {
             let b = base.get(key.as_str());
             let o = ours.get(key.as_str());
             let t = theirs.get(key.as_str());
+            // An instance holds the default of its class where it says none.
+            let same = |one, other| {
+                label == "property"
+                    && reconciliation_store_property_values_equal(
+                        Some(self.service),
+                        &document.instances[self.index].class_name,
+                        key,
+                        one,
+                        other,
+                    )
+            };
             let merged = if o == t {
                 o.cloned()
             } else if o == b {
                 t.cloned()
-            } else if t == b {
+            } else if t == b || same(o, t) || known && same(t, b) {
                 o.cloned()
+            } else if known && same(o, b) {
+                t.cloned()
             } else if label == "property"
                 && self.property_is_engine_state(key, o.or(t).unwrap_or(&Value::Null))
             {
@@ -1371,7 +1388,6 @@ impl VcMergeContext<'_> {
                 } else {
                     VcConflictKind::Attribute
                 };
-                // An instance holds the default of its class where it says none.
                 let held = |value: Option<&Value>| {
                     let default = || {
                         let database = rbx_reflection_database::get().ok();
@@ -1867,7 +1883,12 @@ fn changed_fields(
         keys.sort();
         keys.dedup();
         for key in keys {
-            compare(format!("{prefix}{key}"), left.get(key), right.get(key));
+            let (left, right) = (left.get(key), right.get(key));
+            let (class, is_property) = (&new.class_name, prefix.is_empty());
+            let same = reconciliation_property_values_equal;
+            if !is_property || !same(class, key, left, right) {
+                compare(format!("{prefix}{key}"), left, right);
+            }
         }
     }
     if source_changed && !after.contains_key("Source") {
@@ -2534,6 +2555,7 @@ fn merge_prepared_settings_documents(
                     resolver: &mut *resolver,
                     document: ours,
                     index: ours_index,
+                    service: &service,
                     conflicts: &mut conflicts,
                 };
                 let texts = |pick: fn(&SettingsBytecodeInstance) -> &String| VcConflictValues {

@@ -216,6 +216,28 @@ fn a_part_the_last_sync_had_goes_and_its_unsaid_value_is_named() {
     let (_, conflicts) = merge([sent, files, studio]);
     let detail = &conflicts[0].detail;
     assert!(detail.ends_with("the last sync had 0"), "{detail}");
+    // Each side anchors another part, so both stores are changed.
+    for ([last, files, studio], merged_to) in [
+        ([None, Some(0.), Some(0.9)], 0.9),
+        ([None, Some(0.9), Some(0.)], 0.9),
+        ([Some(0.5), Some(0.), None], 0.),
+        ([Some(0.), None, Some(0.9)], 0.9),
+    ] {
+        let stands = |value, field: &str| {
+            let mut part = part(false, value);
+            part.properties.insert(field.into(), json!(true));
+            store(vec![part])
+        };
+        let last = store(vec![part(false, last)]);
+        let sides = [last, stands(files, "Anchored"), stands(studio, "Locked")];
+        let (merged, conflicts) = merge(sides);
+        assert!(conflicts.is_empty(), "{conflicts:?}");
+        let merged = settings_document(merged.entries.get(&path)).unwrap();
+        let properties = &merged.instances[1].properties;
+        let value = properties.get("Transparency").and_then(Value::as_f64);
+        assert_eq!(value.unwrap_or(0.), merged_to);
+        assert!(properties.contains_key("Anchored") && properties.contains_key("Locked"));
+    }
 }
 
 #[test]

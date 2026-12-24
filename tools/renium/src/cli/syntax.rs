@@ -10,7 +10,6 @@ use clap::Args;
 use rayon::prelude::*;
 use serde_json::{Value, json};
 
-use crate::app::mcp::checks::quoted;
 use crate::app::output::{ReportedFailure, print_json_output};
 use crate::automation::luau_types::Analysis;
 use crate::automation::requires::{astray_files, note_astray};
@@ -75,12 +74,14 @@ pub(crate) fn run(args: CheckArgs, project: Option<&Path>) -> Result<()> {
         let loaded = config::load_project(project, folder)
             .context("--types and --strict check the scripts of a project")?;
         let analysis = Analysis::of(&loaded, &files, args.strict)?;
-        let named = match named.is_empty() {
-            true => vec![loaded.project.source_root.clone()],
-            false => named,
+        let asked = match named.is_empty() {
+            true if whole_project => Some(vec![loaded.project.source_root.clone()]),
+            true => None,
+            false => Some(named),
         };
-        let named = named.iter().map(|path| quoted(&path.display().to_string()));
-        analysis.tell(&mut result, &named.collect::<Vec<_>>().join(" "));
+        let shown = |path: PathBuf| path.display().to_string();
+        let asked = asked.map(|asked| asked.into_iter().map(shown).collect());
+        analysis.tell(&mut result, asked);
     }
     let mut printed = result.clone();
     if crate::app::output::compact_text_output() {

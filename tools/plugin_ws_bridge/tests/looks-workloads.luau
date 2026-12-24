@@ -648,11 +648,17 @@ expect(
 )
 
 -- What is set down, with what stands on it, and what is left where it is.
+local heights = {}
 local function setDown(name, paths, found, meant)
 	local result = looks.ground({ paths = paths, found = found })
 	local lines = { result.error }
 	for _, move in result.moves or {} do
 		table.insert(lines, string.format("%s %+.1f onto %s", move.p, move.by, move.on))
+		local parts = 0
+		for _, height in move.parts do
+			parts += height[2]
+		end
+		heights[move.p] = parts
 	end
 	table.move(result.left or {}, 1, #(result.left or {}), #lines + 1, lines)
 	assert(table.concat(lines, "\n") == meant, `{name}:\n{table.concat(lines, "\n")}`)
@@ -723,6 +729,10 @@ expect(
 	"Workspace.Town.Woods.Pine5: floats 3.0 studs above Workspace.Field, while most of the 6 of its kind stand\n"
 		.. "5 of 6 things stand on or in what is below them; 2 more were not looked at in 2 seconds (2 in Workspace.Town.Woods); the same look again goes on with them"
 )
+-- A part of a folder does not tell what stands out in all of it.
+tick = 1.5
+setDown("what is not seen whole", { "Workspace.Town.Woods" }, false, [[
+Workspace.Town.Woods: nothing was set down, 3 of its things were not looked at in 8 seconds (3 in Workspace.Town.Woods); name folders or things in it]])
 tick = 0
 expect("the same look again", woods, "Workspace.Town.Woods.Pine5: floats 3.0 studs above Workspace.Field, while most of the 8 of its kind stand\n7 of 8 things stand on or in what is below them")
 
@@ -731,6 +741,8 @@ Workspace.Town.Woods.Pine5 -3.0 onto Workspace.Field
 Workspace.Town.Yard.Box -5.0 onto Workspace.Field
 Workspace.Town.Yard.Load -5.0 onto Workspace.Town.Yard.Box
 Workspace.Town.Yard.Cup -5.0 onto Workspace.Town.Yard.Load]])
+assert(heights["Workspace.Town.Woods.Pine5"] == 8 + 18, "Every part of what goes down is told")
+setDown("what is only elsewhere", { "Workspace.Town.Box" }, false, "Path segment 'Box' not found")
 setDown("the usual gap of a folder", { "Workspace.Props" }, false, [[
 Workspace.Props.Barrier -8.5 onto Workspace.Baseplate
 Workspace.Props: 15 further things float like others of their kind or what is around them: 15 Cone by 0.4 to 1.8; `--where 'NAME'` sets a kind down too]])
