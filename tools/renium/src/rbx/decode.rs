@@ -334,6 +334,10 @@ pub(crate) fn rbx_reflection_class_is_a(
         .any(|descriptor| descriptor.name == target)
 }
 
+pub(crate) fn is_deprecated_class(class: &rbx_reflection::ClassDescriptor<'_>) -> bool {
+    class.tags.contains(&rbx_reflection::ClassTag::Deprecated)
+}
+
 pub(crate) fn native_property_filter(
     database: &ReflectionDatabase<'_>,
     class_name: &str,

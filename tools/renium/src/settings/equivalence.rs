@@ -8769,6 +8769,9 @@ fn studio_rewritten_values_match(
             _ => false,
         },
         ("AnimationRigData", _) => rig_tables_match(left, right),
+        ("LocalizationTable", "Contents") => {
+            crate::project::localization::same_entries(left, right)
+        }
         ("HumanoidDescription", "EmotesDataInternal" | "EquippedEmotesDataInternal") => {
             emote_tables_equal(left, right)
         }

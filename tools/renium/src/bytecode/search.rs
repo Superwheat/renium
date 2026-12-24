@@ -29,7 +29,7 @@ use crate::bytecode::{
 use crate::cli::SearchArgs;
 use crate::editor::paths::StorePaths;
 use crate::project::place_diff_values::{ALL_TERRAIN_MATERIALS, decode_material_colors};
-use crate::rbx::decode::rbx_reflection_class_is_a;
+use crate::rbx::decode::{is_deprecated_class, rbx_reflection_class_is_a};
 use crate::rbx::encode::{
     FONT_FAMILIES, json_to_rbx_brick_color, json_to_rbx_color3, json_to_rbx_font,
     other_content_uri_name, physical_hint, rbx_logical_property_name, rbx_property_descriptor,
@@ -1210,6 +1210,9 @@ impl Comparison {
     }
 }
 
+/// `is:Deprecated`: the instances of the classes Roblox gave up.
+const DEPRECATED: &str = "Deprecated";
+
 /// `is:Class`: the instances of a class and of those that inherit from it. A
 /// service answers to its own class only, though Workspace is also a Model.
 pub(crate) struct Kind {
@@ -1225,7 +1228,10 @@ impl Kind {
         let kept = self.classes.borrow().get(class_name).copied();
         let inherits = kept.unwrap_or_else(|| {
             let is_a = rbx_reflection_database::get().is_ok_and(|database| {
-                rbx_reflection_class_is_a(database, class_name, &self.class_name)
+                match self.class_name == DEPRECATED {
+                    true => (database.classes.get(class_name)).is_some_and(is_deprecated_class),
+                    false => rbx_reflection_class_is_a(database, class_name, &self.class_name),
+                }
             });
             let mut classes = self.classes.borrow_mut();
             classes.insert(class_name.to_string(), is_a);
@@ -1526,11 +1532,12 @@ impl Test {
 
     pub(crate) fn kind(class_name: &str) -> Self {
         let known = rbx_reflection_database::get().ok().and_then(|database| {
-            let mut classes = database.classes.keys();
+            let classes = database.classes.keys().map(|name| &**name);
+            let mut classes = classes.chain([DEPRECATED]);
             classes.find(|name| name.eq_ignore_ascii_case(class_name))
         });
         Self::Kind(Kind {
-            class_name: known.map_or(class_name, |name| &**name).to_string(),
+            class_name: known.unwrap_or(class_name).to_string(),
             known: known.is_some(),
             classes: RefCell::default(),
             matched: Cell::new(false),

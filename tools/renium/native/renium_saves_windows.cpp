@@ -111,7 +111,7 @@ Route RouteOf(std::string_view url) {
         "roblox.cn", "robloxdev.cn", "roblox.qq.com"};
     if (std::ranges::none_of(domains, isPartOf)) return Route::Web;
     const auto text = host + Lower(PlainPath(address.substr(slash)));
-    for (const char* part : {"persistence", "datastore", "data-store", "memorystore", "memory-store", "ums-service", "queue-api"})
+    for (const char* part : {"persistence", "datastore", "data-store", "memorystore", "memory-store", "ums-service", "queue-api", "/award-badge"})
         if (text.find(part) != std::string::npos) return Route::Save;
     return Route::Direct;
 }

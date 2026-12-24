@@ -1,7 +1,7 @@
 use crate::system::LockRecover;
 use crate::system::files::OnDrop;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, Cursor, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -35,6 +35,9 @@ struct RunningCommand {
     name: String,
     /// The history entry of the files it changed, by project.
     entries: BTreeMap<PathBuf, PathBuf>,
+    /// The instances its stores got, lost or made another class after script
+    /// files that other programs wrote.
+    taken_in: BTreeSet<String>,
 }
 
 /// Until the guard drops, the history keeps the files this thread changes as
@@ -44,6 +47,7 @@ pub(crate) fn run_as(name: &str) -> OnDrop<impl FnOnce() + use<>> {
     let previous = RUNNING_COMMAND.replace(Some(RunningCommand {
         name: name.to_string(),
         entries: BTreeMap::new(),
+        taken_in: BTreeSet::new(),
     }));
     OnDrop::new(|| {
         RUNNING_COMMAND.replace(previous);
@@ -73,6 +77,21 @@ pub(crate) fn set_running_entry(root: &Path, entry: Option<PathBuf>) {
             Some(entry) => running.entries.insert(root.to_path_buf(), entry),
             None => running.entries.remove(root),
         };
+    });
+}
+
+pub(crate) fn taken_in() -> BTreeSet<String> {
+    RUNNING_COMMAND.with_borrow(|running| {
+        let taken_in = running.as_ref().map(|running| running.taken_in.clone());
+        taken_in.unwrap_or_default()
+    })
+}
+
+pub(crate) fn note_taken_in(ids: impl IntoIterator<Item = String>) {
+    RUNNING_COMMAND.with_borrow_mut(|running| {
+        if let Some(running) = running {
+            running.taken_in.extend(ids);
+        }
     });
 }
 
