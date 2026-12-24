@@ -633,7 +633,7 @@ fn bulk_difference(
         );
     };
     let started = Instant::now();
-    let outcome = diff_v12_bulk_paired(desired_bytes, observed_bytes, service_name, paired)?;
+    let outcome = diff_v12_bulk_paired(desired_bytes, observed_bytes, service_name, paired, &[])?;
     log_reconcile_timing("bulk property diff", started);
     Ok(match outcome {
         BulkDiffOutcome::Unchanged => {
@@ -3772,15 +3772,107 @@ fn dropped_since_last_sync(
     }))
 }
 
+/// An edit gives at least so many instances values, and an eighth of their
+/// store, for one patch made against Studio to be quicker than their rows.
+const EDITED_IN_ONE_PATCH: usize = if cfg!(test) { 64 } else { 1024 };
+
+/// The service of a store and the patch that gives Studio the `edited` values
+/// as its `bytes` hold them, empty where it has them. None for few values, for a project whose
+/// stores go another way, and where a value needs more than a patch.
+pub(super) fn edited_values_patch(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    args: &PushEditorChangesArgs,
+    (store, bytes): (&Path, &[u8]),
+    edited: &[crate::editor::types::EditedValues],
+) -> Result<Option<(String, Vec<crate::editor::types::EditorBulkPropertyPatch>)>> {
+    use crate::settings::bytecode::blocks::bulk_diff::{BulkDiffOutcome, diff_v12_bulk_paired};
+    let (root, source) = (Path::new(&context.root), Path::new(&context.source));
+    let store = absolutize_under(root, store);
+    let count = edited.iter().map(|edit| edit.ids.len()).sum::<usize>();
+    let all = crate::settings::bytecode::blocks::instance_count(bytes);
+    let Some(service) = crate::editor::paths::service_from_changed_path(source, &store) else {
+        return Ok(None);
+    };
+    if count < EDITED_IN_ONE_PATCH || all.is_none_or(|all| all > count * 8) {
+        return Ok(None);
+    }
+    let staged = !crate::editor::sync::project_pushes_stores_as_held(args)?;
+    let links = super::staging::packing_link_enforcement(root, source)?.is_some();
+    if !takes_bulk_patches(bridge, root, (staged, links))? {
+        return Ok(None);
+    }
+    let stage = super::guards::project_comparison_stage(context, std::slice::from_ref(&service))?;
+    let studio = capture_studio_services_in_memory_options(
+        context,
+        bridge,
+        std::slice::from_ref(&service),
+        &stage,
+        false,
+        true,
+        None,
+    )?
+    .0;
+    let Some(SnapshotEntry::File(held)) = studio.entries.get(store.strip_prefix(root)?) else {
+        return Ok(None);
+    };
+    let patches = match diff_v12_bulk_paired(bytes, held, &service, None, edited)? {
+        BulkDiffOutcome::Unchanged => Vec::new(),
+        BulkDiffOutcome::Patch(patch) => vec![patch],
+        BulkDiffOutcome::Hybrid(_) | BulkDiffOutcome::Fallback => return Ok(None),
+    };
+    Ok(Some((service, patches)))
+}
+
+/// Pushes what `args` chooses. The values an edit gave much of a store go as
+/// one patch.
+#[cfg(any(windows, target_os = "macos"))]
+fn push_chosen(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    args: PushEditorChangesArgs,
+) -> Result<Map<String, Value>> {
+    if let [store] = args.changed_paths.as_slice()
+        && args.exact_target_ids
+        && !args.edited_values.is_empty()
+        && crate::snapshot::export::is_store_path(store)
+        && let bytes = fs::read(absolutize_under(Path::new(&context.root), store))?
+        && let edited = &args.edited_values
+        && let Some((service, patches)) =
+            edited_values_patch(context, bridge, &args, (store, &bytes), edited)?
+    {
+        let mut patched = args.clone();
+        if let Some(told) = patched.told.take() {
+            _ = told.send(crate::editor::types::SentParts::edited(&service, edited));
+        }
+        patched.changed_paths.clear();
+        patched.target_settings_ids.clear();
+        let summary = push_reconciled_editor_changes_with_warm_bridge(
+            patched,
+            bridge,
+            None,
+            PreparedEditorDocuments::default(),
+            |changes| {
+                changes.bulk_property_patches = patches;
+                Ok(())
+            },
+            |_| Ok(()),
+        )?;
+        if summary.get("fallbackFullCapture") != Some(&Value::Bool(true)) {
+            return Ok(summary);
+        }
+    }
+    crate::editor::sync::push_editor_changes_with_warm_bridge(args, bridge)
+}
+
 #[cfg(any(windows, target_os = "macos"))]
 fn push_targeted_inner(
     context: &BoundContext,
     bridge: &BridgeServer,
     args: PushEditorChangesArgs,
 ) -> Result<Map<String, Value>> {
-    use crate::editor::sync::push_editor_changes_with_warm_bridge;
     let Some(held) = take_baseline(context, bridge, &plain_push_input(&args)?) else {
-        return push_editor_changes_with_warm_bridge(args, bridge);
+        return push_chosen(context, bridge, args);
     };
     let not_kept = |reason: &str| {
         log_global(
@@ -3803,17 +3895,17 @@ fn push_targeted_inner(
             if let Some(runtime_id) = context.runtime_id.as_deref() {
                 keep_baseline(bridge, runtime_id, held, "targeted push prior baseline");
             }
-            return push_editor_changes_with_warm_bridge(args, bridge);
+            return push_chosen(context, bridge, args);
         }
         Err(error) => {
             not_kept(&format!("{error:#}"));
-            return push_editor_changes_with_warm_bridge(args, bridge);
+            return push_chosen(context, bridge, args);
         }
     };
     let pushed = TargetedPush::of(&args);
     let summary = {
         let _span = crate::app::profile::span("push of the chosen paths");
-        push_editor_changes_with_warm_bridge(args, bridge)?
+        push_chosen(context, bridge, args)?
     };
     if !targeted_push_keeps_baseline_on_structure_change(&summary, &pushed, &held) {
         // No comparison of the stores can keep these files: skip it.

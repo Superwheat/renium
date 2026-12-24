@@ -92,6 +92,12 @@ impl WeakDom {
         (self.root_ref, self.instances)
     }
 
+    /// How many instances there are, the root among them.
+    #[inline]
+    pub fn instance_count(&self) -> usize {
+        self.instances.len()
+    }
+
     /// Returns the referent of the root instance of the `WeakDom`.
     pub fn root_ref(&self) -> Ref {
         self.root_ref

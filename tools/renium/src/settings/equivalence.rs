@@ -4063,7 +4063,8 @@ fn prepare_subtree_levels(
 
 #[inline]
 fn property_name_is_stable_no_ref(name: &str, value: &Value) -> bool {
-    name != "ScriptGuid"
+    // Studio adds the last two to a mesh the files made, once it has loaded.
+    !matches!(name, "ScriptGuid" | "MeshSize" | "PhysicalConfigData")
         && !reconciliation_property_is_derived(name)
         && !reconciliation_property_is_metadata(name, value)
 }
@@ -5548,7 +5549,8 @@ impl<'a> IdentityAssignment<'a> {
                 .filter(|id| lookup.observed_by_unique_id.get(id) == Some(&Some(index)))
                 .and_then(|id| lookup.reference_by_unique_id.get(id).copied().flatten())
                 .filter(|candidate| {
-                    reference.instances[*candidate].class_name == instance.class_name
+                    let held = &reference.instances[*candidate];
+                    held.class_name == instance.class_name || held.name == instance.name
                 });
             let Some(candidate) = persistent
                 .or_else(|| {
@@ -5935,7 +5937,7 @@ impl<'a> IdentityAssignment<'a> {
             groups.sort_unstable_by(|left, right| left.0.cmp(&right.0));
         }
         for (key, observed_group) in groups {
-            let candidates = reference_groups
+            let mut candidates = reference_groups
                 .get(&key)
                 .map(GroupIndices::as_slice)
                 .into_iter()
@@ -5943,6 +5945,27 @@ impl<'a> IdentityAssignment<'a> {
                 .copied()
                 .filter(|candidate| !self.is_reference_used(*candidate))
                 .collect::<Vec<_>>();
+            // A child its own identity tells says which one holds it.
+            if candidates.len() > 1 {
+                for &index in observed_group.as_slice() {
+                    let holder = observed_tree.children(index).iter().find_map(|child| {
+                        let child = self.assigned_reference[*child as usize]?;
+                        let holder = self.reference.instances[child].parent_index?;
+                        let held = &self.reference.instances[holder];
+                        let held = (
+                            held.parent_index,
+                            held.name.as_str(),
+                            held.class_name.as_str(),
+                        );
+                        (held == key && !self.is_reference_used(holder)).then_some(holder)
+                    });
+                    if let Some(holder) = holder {
+                        self.assign_and_unblock(index, holder, observed_tree);
+                        progressed = true;
+                    }
+                }
+                candidates.retain(|candidate| !self.is_reference_used(*candidate));
+            }
             let mut by_shape: AHashMap<u64, std::collections::VecDeque<usize>> =
                 AHashMap::with_capacity(candidates.len());
             for (position, candidate) in candidates.iter().enumerate() {
@@ -5954,6 +5977,9 @@ impl<'a> IdentityAssignment<'a> {
             let mut taken = vec![false; candidates.len()];
             let mut unpaired = Vec::new();
             for &index in observed_group.as_slice() {
+                if self.is_assigned(index) {
+                    continue;
+                }
                 match by_shape
                     .get_mut(&shapes.1[index])
                     .and_then(std::collections::VecDeque::pop_front)
@@ -9222,10 +9248,7 @@ pub(crate) fn identity_value_is_stable(
     value: &Value,
     ignore_transient_properties: bool,
 ) -> bool {
-    (!ignore_transient_properties
-        || name != "ScriptGuid"
-            && !reconciliation_property_is_derived(name)
-            && !reconciliation_property_is_metadata(name, value))
+    (!ignore_transient_properties || property_name_is_stable_no_ref(name, value))
         && !reconciliation_value_contains_reference(value)
 }
 
@@ -10637,6 +10660,62 @@ mod tests {
             version: crate::settings::bytecode::SETTINGS_BINARY_VERSION,
             instances,
         }
+    }
+
+    #[test]
+    fn namesakes_pair_by_their_values_where_studio_measured_their_meshes() {
+        let mut reference = duplicate_geometry(3);
+        for instance in &mut reference.instances[1..] {
+            instance.class_name = "MeshPart".into();
+        }
+        let mut observed = reference.clone();
+        observed.instances[1..].reverse();
+        for (index, instance) in observed.instances.iter_mut().enumerate().skip(1) {
+            instance.settings_id = format!("debug:fresh:{index}");
+            for (name, value) in [
+                ("MeshSize", json!({"_type":"Vector3","x":1,"y":2,"z":3})),
+                (
+                    "PhysicalConfigData",
+                    json!({"_type":"SharedString","base64":"QUJD"}),
+                ),
+            ] {
+                instance.properties.insert(name.into(), value);
+            }
+        }
+        assert!(align_settings_ids_to_reference(&reference, &mut observed));
+        let ids = observed.instances.iter().map(|row| &*row.settings_id);
+        assert_eq!(
+            ids.collect::<Vec<_>>(),
+            ["root", "editor:2", "editor:1", "editor:0"]
+        );
+        // One Studio made anew is told by what its identity tells inside it.
+        for index in 1..4 {
+            let unique_id = json!({"_type":"UniqueId","value":format!("{index:032x}")});
+            let mut decal = SettingsBytecodeInstance::new(
+                format!("decal:{index}"),
+                "Decal".into(),
+                "Decal".into(),
+                Some(index),
+            );
+            decal.properties.insert("UniqueId".into(), unique_id);
+            reference.instances.push(decal);
+        }
+        let mut observed = reference.clone();
+        for (index, instance) in observed.instances.iter_mut().enumerate().skip(1) {
+            instance.settings_id = format!("debug:fresh:{index}");
+            match instance.parent_index {
+                Some(0) => _ = (instance.properties).insert("Reflectance".into(), json!(index)),
+                parent => instance.parent_index = parent.map(|parent| 4 - parent),
+            }
+        }
+        assert!(align_settings_ids_to_reference(&reference, &mut observed));
+        let ids = observed.instances.iter().map(|row| &*row.settings_id);
+        assert_eq!(
+            ids.collect::<Vec<_>>(),
+            [
+                "root", "editor:2", "editor:1", "editor:0", "decal:1", "decal:2", "decal:3"
+            ]
+        );
     }
 
     #[test]

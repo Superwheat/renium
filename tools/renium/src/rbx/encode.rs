@@ -349,15 +349,7 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
             content_alias_pair,
         )?;
 
-        // Studio treats an omitted Workspace flag as a legacy place and
-        // migrates pivots throughout the DataModel, including ServerStorage.
-        // Renium's captured pivots are already in the current representation.
-        if (instance.class_name == "Workspace"
-            || class_metadata.model && builder.has_property("WorldPivotData"))
-            && !builder.has_property("NeedsPivotMigration")
-        {
-            builder.add_property("NeedsPivotMigration", RbxVariant::Bool(false));
-        }
+        add_format_flags(&mut builder, &instance.class_name, class_metadata.model);
 
         if let Some(initial_size) = synthesized_initial_size
             && !builder.has_property(MESH_INITIAL_SIZE_PROPERTY)
@@ -628,12 +620,7 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
             content_alias_pair,
         )?;
 
-        if (instance.class_name == "Workspace"
-            || class_metadata.model && builder.has_property("WorldPivotData"))
-            && !builder.has_property("NeedsPivotMigration")
-        {
-            builder.add_property("NeedsPivotMigration", RbxVariant::Bool(false));
-        }
+        add_format_flags(&mut builder, &instance.class_name, class_metadata.model);
 
         if let Some(initial_size) = initial_size
             && !builder.has_property(MESH_INITIAL_SIZE_PROPERTY)
@@ -1086,6 +1073,21 @@ fn bytecode_export_script_source_raw(
     Ok(stored_source.unwrap_or("").to_string())
 }
 
+/// Studio takes a place without these flags for one saved before they were
+/// made: it migrates pivots throughout the DataModel, including ServerStorage,
+/// and joins studded parts that touch. What Renium captured is past both.
+fn add_format_flags(builder: &mut RbxInstanceBuilder, class_name: &str, is_model: bool) {
+    let is_workspace = class_name == "Workspace";
+    if (is_workspace || is_model && builder.has_property("WorldPivotData"))
+        && !builder.has_property("NeedsPivotMigration")
+    {
+        builder.add_property("NeedsPivotMigration", RbxVariant::Bool(false));
+    }
+    if is_workspace && !builder.has_property("ExplicitAutoJoints") {
+        builder.add_property("ExplicitAutoJoints", RbxVariant::Bool(true));
+    }
+}
+
 pub(crate) fn modern_content_uri_alias(class_name: &str) -> Option<(&'static str, &'static str)> {
     match class_name {
         "PartOperation" | "UnionOperation" | "NegateOperation" | "IntersectOperation" => {
@@ -1096,6 +1098,8 @@ pub(crate) fn modern_content_uri_alias(class_name: &str) -> Option<(&'static str
         }
         "Shirt" => Some(("ShirtTemplateContent", "ShirtTemplate")),
         "Pants" => Some(("PantsTemplateContent", "PantsTemplate")),
+        "ShirtGraphic" => Some(("TextureContent", "Graphic")),
+        "WrapLayer" | "WrapTarget" => Some(("HSRContent", "HSRAssetId")),
         _ => None,
     }
 }
@@ -1647,11 +1651,15 @@ pub(crate) fn normalize_export_dom(dom: &mut RbxWeakDom, database: &ReflectionDa
                 continue;
             };
             for referent in &referents {
-                if let Some(instance) = dom.get_by_ref_mut(*referent) {
-                    instance
-                        .properties
-                        .entry(name)
-                        .or_insert_with(|| fill.clone());
+                if let Some(instance) = dom.get_by_ref_mut(*referent)
+                    && !instance.properties.contains_key(&name)
+                {
+                    let fill = if name == "CollisionFidelity" && has_box_hull(instance) {
+                        RbxVariant::Enum(RbxEnum::from_u32(COLLISION_FIDELITY_BOX))
+                    } else {
+                        fill.clone()
+                    };
+                    instance.properties.insert(name, fill);
                 }
             }
         }
@@ -1947,6 +1955,13 @@ fn collides_as_box(instance: &rbx_dom_weak::Instance) -> bool {
     }
 }
 
+fn has_box_hull(instance: &rbx_dom_weak::Instance) -> bool {
+    matches!(
+        instance.properties.get(&rbx_dom_weak::Ustr::from(COLLISION_HULL_PROPERTY)),
+        Some(RbxVariant::SharedString(hull)) if hull.data() == BOX_COLLISION_HULL
+    )
+}
+
 fn has_collision_hull(instance: &rbx_dom_weak::Instance) -> bool {
     has_data(instance, COLLISION_HULL_PROPERTY)
 }
@@ -2116,7 +2131,6 @@ pub(crate) fn fill_engine_geometry_from_cache(dom: &mut RbxWeakDom, geometry: &E
 /// Gives the parts without a collision hull that `takes` picks the one Studio
 /// stores for a Box part.
 pub(crate) fn fill_box_hulls(dom: &mut RbxWeakDom, takes: fn(&rbx_dom_weak::Instance) -> bool) {
-    let key = rbx_dom_weak::Ustr::from(COLLISION_HULL_PROPERTY);
     let boxed = dom
         .descendants()
         .filter(|instance| {
@@ -2125,13 +2139,17 @@ pub(crate) fn fill_box_hulls(dom: &mut RbxWeakDom, takes: fn(&rbx_dom_weak::Inst
                 && takes(instance)
         })
         .map(|instance| instance.referent())
-        .collect::<Vec<_>>();
-    for referent in boxed {
-        if let Some(instance) = dom.get_by_ref_mut(referent) {
-            instance.properties.insert(
-                key,
-                RbxVariant::SharedString(RbxSharedString::new(BOX_COLLISION_HULL.to_vec())),
-            );
+        .collect();
+    give_box_hulls(dom, boxed);
+}
+
+fn give_box_hulls(dom: &mut RbxWeakDom, parts: Vec<RbxRef>) {
+    let key = rbx_dom_weak::Ustr::from(COLLISION_HULL_PROPERTY);
+    let hull = RbxSharedString::new(BOX_COLLISION_HULL.to_vec());
+    for part in parts {
+        if let Some(part) = dom.get_by_ref_mut(part) {
+            let hull = RbxVariant::SharedString(hull.clone());
+            part.properties.insert(key, hull);
         }
     }
 }
@@ -2175,30 +2193,58 @@ fn saves_switch(
     true
 }
 
-/// Gives each WeldConstraint the offset its two parts stand at, which Studio
-/// saves with it and holds them to once the game runs: a new one has none, and
-/// that of one whose part was moved is out of date.
-fn settle_weld_offsets(dom: &mut RbxWeakDom) {
+const WELD_PROPERTIES: [&str; 4] = ["CFrame0", "Part0", "Part1", "CFrame"];
+
+/// The offset the two parts of a WeldConstraint stand at, where the weld does
+/// not hold it. Studio saves it with the weld and holds the parts to it once
+/// the game runs: a new weld has none, and that of one whose part was moved is
+/// out of date. `names` are those of `WELD_PROPERTIES`.
+fn weld_offset(
+    dom: &RbxWeakDom,
+    weld: &rbx_dom_weak::Instance,
+    [offset, part0, part1, cframe]: &[rbx_dom_weak::Ustr; 4],
+) -> Option<LinkCFrame> {
     const NEAR: f64 = 0.02;
-    let [offset, part0, part1, state, cframe] =
-        ["CFrame0", "Part0", "Part1", "State", "CFrame"].map(rbx_dom_weak::Ustr::from);
     let place = |instance: &rbx_dom_weak::Instance, name| match instance.properties.get(name)? {
         RbxVariant::CFrame(place) => Some(LinkCFrame::from(place)),
         _ => None,
     };
     let part = |weld: &rbx_dom_weak::Instance, name| match weld.properties.get(name)? {
-        RbxVariant::Ref(part) => place(dom.get_by_ref(*part)?, &cframe),
+        RbxVariant::Ref(part) => place(dom.get_by_ref(*part)?, cframe),
         _ => None,
     };
-    let welds = dom
-        .descendants()
-        .filter(|instance| instance.class == "WeldConstraint")
-        .filter_map(|weld| {
-            let stands = part(weld, &part0)?.inverse().then(part(weld, &part1)?);
-            let holds = place(weld, &offset).is_some_and(|held| held.is_near(stands, NEAR));
-            (!holds).then_some((weld.referent(), stands))
-        })
-        .collect::<Vec<_>>();
+    let stands = part(weld, part0)?.inverse().then(part(weld, part1)?);
+    let holds = place(weld, offset).is_some_and(|held| held.is_near(stands, NEAR));
+    (!holds).then_some(stands)
+}
+
+/// The last step before a place or model is written: welds hold their parts as
+/// they stand, and Box parts take their hull. Every other part keeps the hull
+/// it has; one without a hull loads in Studio as a Box part whatever the file
+/// says of it, since Studio reads the fidelity from the hull alone and cooks
+/// none on load, so the parts left that way are counted in the log.
+pub(crate) fn finish_place_dom(dom: &mut RbxWeakDom) {
+    let weld_names = WELD_PROPERTIES.map(rbx_dom_weak::Ustr::from);
+    let (mut welds, mut boxed) = (Vec::new(), Vec::new());
+    let mut by_class = std::collections::BTreeMap::<&str, (usize, usize)>::new();
+    for instance in dom.descendants() {
+        if instance.class == "WeldConstraint" {
+            let offset = weld_offset(dom, instance, &weld_names);
+            welds.extend(offset.map(|offset| (instance.referent(), offset)));
+        }
+        if !carries_collision_hull(instance.class.as_str()) {
+            continue;
+        }
+        let takes_box = !has_collision_hull(instance) && collides_as_box(instance);
+        if takes_box {
+            boxed.push(instance.referent());
+        }
+        let entry = by_class.entry(instance.class.as_str()).or_default();
+        entry.0 += 1;
+        entry.1 += usize::from(takes_box || has_collision_hull(instance));
+    }
+    let [offset, ..] = weld_names;
+    let state = rbx_dom_weak::Ustr::from("State");
     for (weld, stands) in welds {
         if let Some(weld) = dom.get_by_ref_mut(weld) {
             let properties = &mut weld.properties;
@@ -2208,25 +2254,7 @@ fn settle_weld_offsets(dom: &mut RbxWeakDom) {
             }
         }
     }
-}
-
-/// The last step before a place or model is written: welds hold their parts as
-/// they stand, and Box parts take their hull. Every other part keeps the hull
-/// it has; one without a hull loads in Studio as a Box part whatever the file
-/// says of it, since Studio reads the fidelity from the hull alone and cooks
-/// none on load, so the parts left that way are counted in the log.
-pub(crate) fn finish_place_dom(dom: &mut RbxWeakDom) {
-    settle_weld_offsets(dom);
-    fill_box_hulls(dom, collides_as_box);
-    let mut by_class = std::collections::BTreeMap::<&str, (usize, usize)>::new();
-    for instance in dom.descendants() {
-        if !carries_collision_hull(instance.class.as_str()) {
-            continue;
-        }
-        let entry = by_class.entry(instance.class.as_str()).or_default();
-        entry.0 += 1;
-        entry.1 += usize::from(has_collision_hull(instance));
-    }
+    give_box_hulls(dom, boxed);
     for (class, (parts, with_hull)) in by_class {
         if with_hull == parts {
             continue;
@@ -4591,6 +4619,15 @@ mod tests {
             RbxInstanceBuilder::new("Part").with_property("Transparency", RbxVariant::Float32(0.5)),
         );
         dom.insert(workspace, RbxInstanceBuilder::new("Part"));
+        let mesh = |property: &str, value: RbxVariant| {
+            RbxInstanceBuilder::new("MeshPart").with_property(property, value)
+        };
+        let fidelity = |value| RbxVariant::Enum(RbxEnum::from_u32(value));
+        dom.insert(workspace, mesh("CollisionFidelity", fidelity(0)));
+        let unstated = [b"CSGPHS-computed".as_slice(), BOX_COLLISION_HULL].map(|hull| {
+            let hull = RbxVariant::SharedString(RbxSharedString::new(hull.to_vec()));
+            dom.insert(workspace, mesh(COLLISION_HULL_PROPERTY, hull))
+        });
         normalize_export_dom(&mut dom, database);
         let property = |referent: RbxRef, name: &str| {
             dom.get_by_ref(referent)
@@ -4610,6 +4647,11 @@ mod tests {
         assert_eq!(
             property(plain_texture, "UndefaultedMode"),
             Some(RbxVariant::Enum(RbxEnum::from_u32(0)))
+        );
+        assert_eq!(
+            unstated.map(|part| property(part, "CollisionFidelity")),
+            [Some(fidelity(0)), Some(fidelity(COLLISION_FIDELITY_BOX))],
+            "a part with the box hull is a Box part"
         );
         assert_eq!(property(model, "SerializedOverrides"), None);
         assert_eq!(

@@ -15,7 +15,7 @@ use crate::bytecode::edit::{fresh_id_start, next_editor_settings_id_fast};
 use crate::bytecode::stabilize_reference_output;
 use crate::bytecode::value_text::{Place, value_text};
 use crate::cli::args::{VcInitArgs, VcMergeArgs, VcTextconvArgs, ViewArgs};
-use crate::editor::document::keep_properties_of;
+use crate::editor::document::keep_fields_of;
 use crate::editor::paths::{
     build_editor_instance_path_parts, build_editor_source_paths_by_index, path_of_parts,
 };
@@ -2641,14 +2641,10 @@ fn merge_prepared_settings_documents(
                     &theirs_inst.properties,
                     "property",
                 );
-                // One side made the folder a script or the script a folder.
-                if instance.class_name != theirs_inst.class_name
-                    && (class_name == "Folder" || is_lua_source_class(&class_name))
-                {
-                    let is = [instance, theirs_inst];
-                    let is = is.into_iter().find(|side| side.class_name == class_name);
-                    let is = is.map(|side| &side.properties);
-                    keep_properties_of(&class_name, &mut properties, is);
+                if instance.class_name != theirs_inst.class_name {
+                    let mut sides = [instance, theirs_inst].into_iter();
+                    let is = sides.find(|side| side.class_name == class_name);
+                    keep_fields_of(&class_name, &mut properties, is.map(|is| &is.properties));
                 }
                 let attributes = merge_context.merge_maps(
                     base_inst.map(|instance| &instance.attributes),

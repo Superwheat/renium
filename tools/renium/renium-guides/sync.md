@@ -45,12 +45,12 @@ rbx ps instances/Workspace.renium -i ID   # one instance with what it holds
 
 - `ps` also takes the path a deleted file had, and `renium.project.jsonc` for what its `tree` defines. `-u` adds and updates without deleting; `-i` never deletes either.
 - Scripts are read back from Studio (`verified: true`). `rbx ps --verify` only compares the scripts and names those that differ in `sourceVerifyErrors`. Do not check with `Instance.Source`, because an open script can differ from it.
-- More than 5 changes other than scripts are not sent but come back as `heldForReview` with the list in `review`, and later pushes, saves and Play starts of the call are held. Explain the effect, ask, and repeat with `--yes`. `liveSync.changesThreshold` sets the number. A review that waits in Studio takes `rbx rv apply` or `rbx rv skip`. `--no-review` sends all but protected properties, which `unsupportedProperties` then names.
+- More than 5 changes other than scripts are not sent but come back as `heldForReview` with the list in `review` (`Workspace.Door: Transparency 0 -> 0.5` for a value, `+` or `-` before an instance that comes or goes), and later pushes, saves and Play starts of the call are held. Explain the effect, ask, and repeat with `--yes`. `liveSync.changesThreshold` sets the number. A review that waits in Studio takes `rbx rv apply` or `rbx rv skip`. `--no-review` sends all but protected properties, which `unsupportedProperties` then names.
 - `conflicts` in the answer means that both sides changed the same thing and nothing was sent: decide them as above. `--replace-studio` makes Studio hold exactly what the files hold, undoing its own changes; with a FILE it does so for that script only.
 - `note` names services with changes only Studio has, or with values the files no longer give. They stay in Studio, and `rbx pl -s SERVICE` brings them. `unsupportedProperties` names values Studio does not keep; the files keep them.
-- A script file you move or rename keeps its instance with attributes, tags and children. If you also rewrite most of it, it counts as a new script. A script that holds instances becomes a Folder when its `init` file goes.
+- A script file you move or rename keeps its instance with attributes, tags and children. If you also rewrite most of it, it counts as a new script. A script that holds instances becomes a Folder when its `init` file goes, or its `X.luau` beside the folder `X`.
 - If the error says that the bulk reader failed, repeat the same call with `--slow-import`.
-- A push into a Roblox package of another owner is refused. Put the package's content back or let the user unlink it in Studio.
+- A push into a Roblox package of another owner is refused; `rbx se` over a folder leaves its scripts as they are and names it in `foreignPackages`. Put the package's content back or let the user unlink it in Studio.
 
 Game settings such as `Players.MaxPlayers`, permissions and API access do not reach live servers from files. Change them with `rbx oc`, for example `rbx oc place update`.
 

@@ -149,6 +149,9 @@ pub(super) fn automation_failure(error: anyhow::Error) -> automation::Failure {
 
 pub(super) fn automation_failure_ref(error: &anyhow::Error) -> automation::Failure {
     let failure = classify_failure(error);
+    if let Some(foreign) = error.downcast_ref::<crate::editor::sync::ForeignPackages>() {
+        return failure.detail(json!({ "foreignPackages": foreign.0 }));
+    }
     match error
         .chain()
         .find_map(|cause| cause.downcast_ref::<crate::app::output::LuauRunFailure>())
@@ -685,7 +688,6 @@ fn compact_push_summary(
         "historyId",
         "skippedByReview",
         "heldForReview",
-        "reviewChanges",
         "effectiveChanges",
         "reviewInstances",
         "reviewThreshold",

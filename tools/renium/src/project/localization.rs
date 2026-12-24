@@ -82,10 +82,15 @@ pub(crate) fn lacking(entries: &[Entry]) -> Vec<String> {
         format!(
             "{language} lacks {}: {}{more}",
             texts.len(),
-            named.join(", ").replace('\n', "\\n")
+            on_one_line(&named.join(", "))
         )
     };
     lacking.map(line).collect()
+}
+
+/// A text with its line breaks written out, as `merged` reads them.
+pub(crate) fn on_one_line(text: &str) -> String {
+    text.replace('\r', "\\r").replace('\n', "\\n")
 }
 
 /// Whether a column goes by a language code: de, fil, pt-br, zh-hans, ar-001.
@@ -129,9 +134,8 @@ pub(crate) struct Merged {
 /// with its key, or with its source and context, and a cell left empty changes
 /// nothing.
 pub(crate) fn merged(csv: &str, held: Option<&Value>) -> Result<Merged> {
-    // `rbx sg --untranslated` prints a line break as `\n`.
     let rows = localization_csv_to_json(csv.trim_start_matches('\u{feff}'))?;
-    let rows = rows.replace(r"\\n", r"\n");
+    let rows = rows.replace(r"\\n", r"\n").replace(r"\\r", r"\r");
     let rows = entries(&json!(rows)).unwrap_or_default();
     if rows.is_empty() {
         bail!(
@@ -218,12 +222,13 @@ mod tests {
         );
         let held = json!(first.contents);
         let again = merged(
-            "Source,Key,ar\nBuy\\nnow,,اشتر\n\"Buy, now\",,اشتر الآن\nYou have {coins} coins,,لديك {coins} عملة\nClose,,أغلق\n",
+            "Source,Key,ar\nBuy\\r\\nnow,,اشتر\n\"Buy, now\",,اشتر الآن\nYou have {coins} coins,,لديك {coins} عملة\nClose,,أغلق\n",
             Some(&held),
         )
         .unwrap();
-        assert_eq!(again.notes, ["de lacks 2: Buy\\nnow, Close"]);
+        assert_eq!(again.notes, ["de lacks 2: Buy\\r\\nnow, Close"]);
         let entries = entries(&json!(again.contents)).unwrap();
+        assert!(entries.iter().any(|entry| entry["source"] == "Buy\r\nnow"));
         assert_eq!(
             entries[1]["values"],
             json!({ "de": "Kaufen, jetzt", "ar": "اشتر الآن" })

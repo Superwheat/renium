@@ -263,37 +263,61 @@ pub(crate) fn align_observation_ids_to_baseline(
     align_settings_ids_to_reference(baseline, observed);
 }
 
-/// The identities `editor` has for another instance than `baseline`: a
-/// Roblox instance never changes class. Only a script and the folder its
-/// `init` file is of are the same instance where neither its name nor its
-/// parent changed.
-pub(super) fn reassigned_ids<'a>(
+/// The same for the files, where an instance whose class they changed is still
+/// the one of its identity: what it holds tells it as if it had kept its class.
+pub(super) fn align_editor_ids_to_baseline(
     baseline: &SettingsBytecode,
-    editor: &'a SettingsBytecode,
-) -> HashSet<&'a str> {
-    let rows = (baseline.instances.iter().enumerate())
-        .map(|(row, instance)| (instance.settings_id.as_str(), row))
-        .collect::<HashMap<_, _>>();
-    let has_files = |class: &str| class == "Folder" || is_lua_source_class(class);
-    (editor.instances.iter().enumerate())
-        .filter(|(row, instance)| {
-            rows.get(instance.settings_id.as_str()).is_some_and(|was| {
-                let old = &baseline.instances[*was];
-                old.class_name != instance.class_name
-                    && !(has_files(&old.class_name)
-                        && has_files(&instance.class_name)
-                        && old.name == instance.name
-                        && settings_parent_id(baseline, *was) == settings_parent_id(editor, *row))
-            })
+    editor: &mut SettingsBytecode,
+) {
+    let changed = other_classes(baseline, editor)
+        .filter(|(synced, row)| synced.name == editor.instances[*row].name)
+        .map(|(synced, row)| (row, synced.class_name.clone()))
+        .collect::<Vec<_>>();
+    let own = changed
+        .into_iter()
+        .map(|(row, class)| {
+            let own = std::mem::replace(&mut editor.instances[row].class_name, class);
+            (row, own)
         })
-        .map(|(_, instance)| instance.settings_id.as_str())
-        .collect()
+        .collect::<Vec<_>>();
+    align_settings_ids_to_reference(baseline, editor);
+    for (row, own) in own {
+        editor.instances[row].class_name = own;
+    }
 }
 
-/// A store can reuse an identity for another instance when a subtree is
-/// replaced, since fresh identities are numbered from the store's size. Such
-/// an instance gets a fresh identity before pairing, and the baseline's
-/// instance of that identity is merged as removed instead of as replaced in
+/// The rows of `editor` whose identity the last sync had for another class.
+fn other_classes<'a>(
+    baseline: &'a SettingsBytecode,
+    editor: &'a SettingsBytecode,
+) -> impl Iterator<Item = (&'a SettingsBytecodeInstance, usize)> {
+    let synced = baseline
+        .instances
+        .iter()
+        .map(|instance| (instance.settings_id.as_str(), instance))
+        .collect::<HashMap<_, _>>();
+    (editor.instances.iter().enumerate()).filter_map(move |(row, instance)| {
+        let synced = *synced.get(instance.settings_id.as_str())?;
+        (synced.class_name != instance.class_name).then_some((synced, row))
+    })
+}
+
+/// The identities the files give to another instance than the last sync did: a
+/// store numbers fresh identities from its size, so a replaced subtree can
+/// reuse them. Another name with another class tells them apart; one name with
+/// another class is an instance whose class changed.
+pub(super) fn reassigned_ids<'a>(
+    baseline: &'a SettingsBytecode,
+    editor: &'a SettingsBytecode,
+) -> impl Iterator<Item = &'a str> {
+    other_classes(baseline, editor)
+        .map(|(synced, row)| (synced, &editor.instances[row]))
+        .filter(|(synced, instance)| synced.name != instance.name)
+        .map(|(_, instance)| instance.settings_id.as_str())
+}
+
+/// Gives a reassigned identity's new instance a fresh one before pairing, so
+/// that the baseline's instance is merged as removed instead of as replaced in
 /// place by a stranger.
 pub(crate) fn release_reassigned_editor_ids(
     baseline: &SettingsBytecode,
@@ -304,11 +328,9 @@ pub(crate) fn release_reassigned_editor_ids(
     // A reference from another store names the identity as the files author
     // it; renaming it here would leave that reference behind, so such an
     // identity keeps the alignment it had.
-    let reassigned = reassigned_ids(baseline, editor);
-    let reassigned = (editor.instances.iter())
-        .map(|instance| &instance.settings_id)
-        .filter(|id| reassigned.contains(id.as_str()) && !referenced_elsewhere.contains(*id))
-        .cloned()
+    let reassigned = reassigned_ids(baseline, editor)
+        .filter(|id| !referenced_elsewhere.contains(*id))
+        .map(str::to_owned)
         .collect::<Vec<_>>();
     if reassigned.is_empty() {
         return;

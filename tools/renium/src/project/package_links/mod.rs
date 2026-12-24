@@ -4483,6 +4483,23 @@ pub(crate) fn build_loaded_package_enforcement(
     build_package_enforcement(&loaded.root, &loaded.project.source_root)
 }
 
+/// The path of each instance a script file stands for, from its service on.
+pub(crate) fn instances_of_script(
+    loaded: &config::LoadedProject,
+    file: &Path,
+) -> Result<Vec<PathBuf>> {
+    let naming = config::project_script_naming(&loaded.project);
+    let staged = config::project_source_to_staged_relatives(loaded, file)?.into_iter();
+    let instances = staged.map(|staged| {
+        let name = staged.file_name().and_then(OsStr::to_str);
+        match name.and_then(|name| infer_source_script(name, &naming)) {
+            Some((_, Some(stem), _)) => staged.with_file_name(stem),
+            _ => staged,
+        }
+    });
+    Ok(instances.collect())
+}
+
 /// Refuses an edit of a script file that the last `rbx lk` wrote as the
 /// read-only copy of a link. The lock names those files, so it holds whether
 /// or not the sources of the links can be read now.
@@ -4496,17 +4513,7 @@ pub(crate) fn refuse_read_only_copy(loaded: &config::LoadedProject, file: &Path)
     let lock = read_link_lock(project_root)?;
     let broken: HashSet<String> = manifest.broken.iter().map(link_target_ref_key).collect();
     let shown = link_mirror_lock_key(project_root, file);
-    let naming = config::project_script_naming(&loaded.project);
-    let instances = config::project_source_to_staged_relatives(loaded, file)?
-        .into_iter()
-        .map(|staged| {
-            let name = staged.file_name().and_then(OsStr::to_str);
-            match name.and_then(|name| infer_source_script(name, &naming)) {
-                Some((_, Some(stem), _)) => staged.with_file_name(stem),
-                _ => staged,
-            }
-        })
-        .collect::<Vec<_>>();
+    let instances = instances_of_script(loaded, file)?;
     let within = |target: &LinkTargetRef| {
         let mut path = PathBuf::from(&target.service);
         path.extend(link_target_segments(target));

@@ -351,23 +351,25 @@ pub(super) fn uses(
     built: &HashSet<(usize, usize)>,
     query: &Query,
 ) -> Vec<(usize, usize)> {
-    let mut all = Vec::new();
-    for (script, (_, source)) in scripts.iter().enumerate() {
-        let (mut lines, mut next) = (source.lines(), 1);
-        for &line in &found[script] {
+    let given_in = |script: usize| {
+        let (mut lines, mut next) = (scripts[script].1.lines(), 1);
+        let given = found[script].iter().filter_map(move |&line| {
             let line_text = lines.nth(line - next).unwrap_or_default();
             next = line + 1;
             let given = given(line_text, query, built.contains(&(script, line)));
-            all.extend(given.map(|(local, name, text)| Given {
+            given.map(|(local, name, text)| Given {
                 script,
                 line,
                 name,
                 local,
                 indented: line_text.starts_with(char::is_whitespace),
                 text,
-            }));
-        }
-    }
+            })
+        });
+        given.collect::<Vec<_>>()
+    };
+    let all = (0..scripts.len()).into_par_iter().flat_map_iter(given_in);
+    let mut all = all.collect::<Vec<_>>();
     let texts = all.iter().filter_map(|given| given.text);
     if texts.collect::<HashSet<_>>().len() > FOLLOWED_TEXTS {
         all.retain(|given| given.text.is_none());

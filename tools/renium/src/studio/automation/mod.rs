@@ -32,7 +32,7 @@ use crate::studio::bridge::{
 use crate::studio::fps::Lift;
 use crate::studio::input as input_inject;
 use crate::system::captures;
-use crate::system::picture_diff::{Comparison, Picture};
+use crate::system::picture_diff::{Comparison, LOOKS_AGAIN, Picture, still_view};
 
 mod console;
 pub(crate) mod device;
@@ -323,7 +323,6 @@ fn luau_trailer(result: &Value) -> Vec<String> {
                     | "timeoutSeconds"
                     | "note"
                     | "hint"
-                    | "nativeProfile"
                     | "watchdog"
                     | "server"
             )
@@ -6652,7 +6651,9 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
         }
         None => (None, None),
     };
-    let wanted = taken_from.as_ref().unwrap_or(&args.view);
+    let mut wanted = taken_from.unwrap_or_else(|| args.view.clone());
+    let size = args.size.as_deref().map(device::resolution).transpose()?;
+    wanted.aspect = size.map(|(width, height)| f64::from(width) / f64::from(height));
     // On a Mac the window's picture has its frame around the view.
     let only_the_view = (cfg!(target_os = "macos") && (args.like.is_some() || args.size.is_some()))
         .then(|| anyhow!("--like and --size take the 3D view alone"));
@@ -6686,7 +6687,7 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     } else {
         BridgeTarget::Client
     };
-    let view = View::take(bridge, gui_target, player, wanted, None)?;
+    let view = View::take(bridge, gui_target, player, &wanted, None)?;
     // A picture of one thing is about that thing; another one also says what
     // is wrong on the screen and with what was built since the last one.
     let sees_ui = args.view.look_at.is_none()
@@ -6729,9 +6730,11 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     }
     let taken_from = view.as_ref().and_then(|view| view.exact.as_deref());
     let picture = (taken_from.filter(|_| args.output.is_some()))
-        .map_or(Ok(()), |_| wait_for_still_view(look))
-        .and_then(|()| {
-            gui_capture::capture(args, bridge, gui_target, &source, &output, taken_from, see)
+        .map(|_| still_view(look))
+        .transpose()
+        .and_then(|still| {
+            let source = (&source, still);
+            gui_capture::capture(args, bridge, gui_target, source, &output, taken_from, see)
         });
     let said = view.map(|view| view.give_back(bridge, None)).transpose();
     let mut picture = picture?;
@@ -6786,23 +6789,6 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
         result["looked"] = looked;
     }
     Ok(result)
-}
-
-/// How often a view that differs is looked at again, to leave out what moves.
-const LOOKS_AGAIN: usize = 3;
-
-/// What comes into view with the camera loads its textures and details first.
-/// A picture that is kept to be compared with later ones waits for them.
-fn wait_for_still_view(look: impl Fn() -> Result<Picture>) -> Result<()> {
-    let mut last = look()?;
-    for _ in 0..LOOKS_AGAIN {
-        let comparison = Comparison::new(last, look()?);
-        if comparison.is_same() {
-            break;
-        }
-        last = comparison.after;
-    }
-    Ok(())
 }
 
 /// Whether the view still shows what the picture `before` does. A picture of
@@ -6928,6 +6914,8 @@ impl View {
                 "watch": watched.map(|_| true),
                 "sounds": watched.map(|watched| watched.sounds),
                 "light": args.lit,
+                "clear": args.clear,
+                "aspect": args.aspect,
                 "seconds": watched.map(|watched| watched.seconds),
             }),
             target,
@@ -6957,6 +6945,7 @@ impl View {
             look_at: point(&said["at"], &args.look_at),
             from: point(&said["from"], &args.from),
             fov: said["fov"].as_f64().or(args.fov),
+            clear: said["clear"] == true,
             ..args.clone()
         });
         if said["held"] == false {
@@ -6964,7 +6953,7 @@ impl View {
                 "Studio did not hold this view; look at the picture before using it. Make the 3D view the active tab and retry"
             );
         }
-        for key in ["ok", "token", "held", "at"] {
+        for key in ["ok", "token", "held", "at", "clear"] {
             said[key].take();
         }
         if let Some(from) = said["from"].as_array_mut() {

@@ -341,7 +341,13 @@ during(function()
 	assert(others:ReadAsync(2, false, 0)[1] == "new" and #mine == 0 and waits == 1, "a server that is gone takes no ticket")
 	skip(5)
 	others:RemoveAsync(id)
+	local back = nil
+	task.spawn(function() back = others:ReadAsync(3, true, 30) end)
+	task.wait(0.2)
 	assert(#others:ReadAsync(2, true, 0) == 2, "what it had read comes back, and its id removes nothing any more")
+	skip(30)
+	task.wait(0.2)
+	assert(back ~= nil, "the skipped time ends a read that waits")
 end)
 
 during(function()

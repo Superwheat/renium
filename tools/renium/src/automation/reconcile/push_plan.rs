@@ -648,6 +648,13 @@ pub(crate) fn reconciliation_push_plan_for_paths_with_prepared_settings(
                 )?;
                 log_reconcile_timing("incremental settings delta", phase);
                 if plan.target_settings_ids.len() > targets_before {
+                    let texts = moved_script_texts(
+                        &path,
+                        prepared,
+                        (studio, merged),
+                        (&plan, targets_before),
+                    )?;
+                    plan.changed_paths.extend(texts);
                     plan.changed_paths.push(path);
                 }
                 continue;
@@ -674,6 +681,59 @@ pub(crate) fn reconciliation_push_plan_for_paths_with_prepared_settings(
     plan.target_settings_ids.sort();
     plan.target_settings_ids.dedup();
     Ok(plan)
+}
+
+/// The files of the scripts that `plan`, from its target `from` on, moves or
+/// renames in the store at `path`, itself or with what they are in, and that
+/// hold another text than the script has in Studio: where one goes, Studio
+/// can hold another script with the same text, and the path alone does not
+/// tell.
+fn moved_script_texts(
+    path: &Path,
+    change: &PreparedEditorSettingsChange,
+    (studio, merged): (&ProjectSnapshot, &ProjectSnapshot),
+    (plan, from): (&ReconcilePushPlan, usize),
+) -> Result<Vec<PathBuf>> {
+    let service = settings_service_name(path, &change.current, &change.previous)?;
+    if plan.initial_native_services.contains(&service) {
+        return Ok(Vec::new());
+    }
+    let moved = (plan.target_settings_ids[from..].iter())
+        .filter_map(|target| Some(target.split_once('/')?.1))
+        .filter(|id| {
+            let target = (service.clone(), id.to_string());
+            !plan.in_place_instances.contains(&target)
+                && !plan.recreated_instances.contains(&target)
+        })
+        .collect::<HashSet<_>>();
+    let instances = &change.current.instances;
+    let goes = |script: &SettingsBytecodeInstance| {
+        let above = |at: &&SettingsBytecodeInstance| at.parent_index.map(|at| &instances[at]);
+        let mut above = std::iter::successors(Some(script), above);
+        above.any(|at| moved.contains(at.settings_id.as_str()))
+    };
+    let scripts = (instances.iter())
+        .filter(|instance| !moved.is_empty() && is_lua_source_class(&instance.class_name))
+        .filter(|script| goes(script))
+        .collect::<Vec<_>>();
+    if scripts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let paths = |store: &SettingsBytecode, holds: &ProjectSnapshot| {
+        let paths = script_paths_of(store, path)?;
+        Ok::<_, anyhow::Error>(paths_as_held(paths, |path| {
+            holds.entries.contains_key(path)
+        }))
+    };
+    let was = paths(&change.previous, studio)?;
+    let mut now = paths(&change.current, merged)?;
+    let differ = scripts.into_iter().filter_map(|script| {
+        let now = now.remove(&script.settings_id)?;
+        let held = studio.entries.get(was.get(&script.settings_id)?);
+        let text = merged.entries.get(&now)?;
+        (!entries_equivalent(&now, held, Some(text))).then_some(now)
+    });
+    Ok(differ.collect())
 }
 
 pub(crate) fn append_recreated_reference_pushes(
@@ -1051,6 +1111,13 @@ pub(crate) fn append_aligned_settings_push_plan(
                                     && !(name.as_str() == "TriangleCount"
                                         && crate::rbx::encode::is_solid_model_operation(
                                             &instance.class_name
+                                        ))
+                                    // Studio packs the textures of a decal itself
+                                    // and takes no write of that.
+                                    && (name.as_str() != crate::roblox::schema::TEXTURE_PACK_PROPERTY
+                                        || crate::editor::native_roots::is_property(
+                                            &instance.class_name,
+                                            name,
                                         ))
                                     // Resets obey the same capability rules as writes.
                                     // Engine-derived fields (for example cooked mesh

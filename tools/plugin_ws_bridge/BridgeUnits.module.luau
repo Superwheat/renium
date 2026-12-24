@@ -105,7 +105,7 @@ function BridgeUnits.watch(read)
 	local units, numbers, order = {}, {}, {}
 	local faults = {}
 	local elapsed, sinceStep, steps = 0, 0, 0
-	local most, mostAt, now, came, died = 0, 0, 0, 0, 0
+	local most, mostAt, now, came, died, lay = 0, 0, 0, 0, 0, 0
 	local crowd = { sum = 0, looks = 0, most = 0, of = 0, at = 0, nextLook = 0 }
 	local overlap = OverlapParams.new()
 	overlap.RespectCanCollide = true
@@ -178,7 +178,11 @@ function BridgeUnits.watch(read)
 		local last, humanoid = unit.position, unit.humanoid
 		unit.position = position
 		if humanoid and humanoid.Health <= 0 then
-			died += if unit.dead then 0 else 1
+			if last == nil then
+				lay += 1
+			elseif not unit.dead then
+				died += 1
+			end
 			unit.dead = true
 			return
 		elseif last == nil or unit.dead or unit.step < steps - 3 then
@@ -431,8 +435,9 @@ function BridgeUnits.watch(read)
 			head ..= ` in {rounded(elapsed)} s`
 		end
 		head ..= if seconds > 0 then `, at {rounded(walked / seconds)} studs/s while moving` else ""
-		head ..= if came > #order then `, {came} spawns` else ""
+		head ..= if came > #order - lay then `, {came} spawns` else ""
 		head ..= if died > 0 then `, {died} died` else ""
+		head ..= if lay > 0 then `, {lay} dead from the start` else ""
 		head ..= if gone > 0 then `, {gone} gone{if order[1].humanoid then " without dying" else ""}` else ""
 		local lines = { head }
 		for _, entry in {

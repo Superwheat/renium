@@ -4,7 +4,8 @@ use std::{
     io::Write,
 };
 
-use ahash::{HashMap, HashMapExt};
+use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use rayon::prelude::*;
 use rbx_dom_weak::{
     types::{
         Attributes, Axes, BinaryString, BrickColor, CFrame, Color3, Color3uint8, ColorSequence,
@@ -35,6 +36,12 @@ use super::error::InnerError;
 use super::{CompressionType, InstanceBindingMode, SerializedInstanceBinding};
 
 static FILE_FOOTER: &[u8] = b"</roblox>";
+
+/// How many chunks are made at a time before they are written.
+const CHUNKS_AT_ONCE: usize = 256;
+
+/// How many instances of a type one thread collects the properties of.
+const INSTANCES_AT_ONCE: usize = 4096;
 
 /// Represents all of the state during a single serialization session. A new
 /// `BinarySerializer` object should be created every time we want to serialize
@@ -93,8 +100,14 @@ struct TypeInfo<'dom, 'db> {
     /// All of the instances referenced by this type.
     instances: Vec<&'dom Instance>,
 
-    /// All of the defined properties for this type found on any instance of
-    /// this type. Only one entry should be present for each logical property.
+    properties: PropInfos<'dom, 'db>,
+}
+
+/// The properties of some instances of one type.
+#[derive(Debug)]
+struct PropInfos<'dom, 'db> {
+    /// All of the defined properties for this type found on any of the
+    /// instances. Only one entry should be present for each logical property.
     ///
     /// Sorted by canonical name just before serialization to ensure that
     /// we write out properties in a deterministic order.
@@ -236,7 +249,7 @@ struct TypeInfos<'dom, 'db> {
     next_type_id: u32,
 }
 
-impl<'dom, 'db> TypeInfos<'dom, 'db> {
+impl<'dom, 'db: 'dom> TypeInfos<'dom, 'db> {
     fn new(database: &'db ReflectionDatabase<'db>) -> Self {
         Self {
             database,
@@ -265,10 +278,7 @@ impl<'dom, 'db> TypeInfos<'dom, 'db> {
                 type_id,
                 is_service,
                 instances: Vec::new(),
-                properties: Vec::new(),
-                class_descriptor,
-                resolved_properties_by_visited_name: UstrMap::new(),
-                prop_info_indices_by_canonical_name: UstrMap::new(),
+                properties: PropInfos::new(class_descriptor),
             });
         }
 
@@ -433,9 +443,44 @@ fn get_or_create_prop_info<'dom>(
     Ok(prop_info_index)
 }
 
-impl<'dom, 'db: 'dom> TypeInfo<'dom, 'db> {
+impl<'dom, 'db: 'dom> PropInfos<'dom, 'db> {
+    fn new(class_descriptor: Option<&'db ClassDescriptor<'db>>) -> Self {
+        Self {
+            properties: Vec::new(),
+            class_descriptor,
+            resolved_properties_by_visited_name: UstrMap::new(),
+            prop_info_indices_by_canonical_name: UstrMap::new(),
+        }
+    }
+
+    /// Adds the properties of the instances that follow the `len` these are of.
+    fn append(&mut self, len: usize, next: Self) {
+        for mut property in next.properties {
+            match self
+                .prop_info_indices_by_canonical_name
+                .entry(property.canonical_name)
+            {
+                hash_map::Entry::Occupied(index) => {
+                    let known = &mut self.properties[*index.get()];
+                    known.extend_with_default(len);
+                    known.values.append(&mut property.values);
+                    if let Some(migration) = property.migration {
+                        known.set_migration(migration);
+                    }
+                }
+                hash_map::Entry::Vacant(index) => {
+                    index.insert(self.properties.len());
+                    let values = std::mem::take(&mut property.values);
+                    property.extend_with_default(len);
+                    property.values.extend(values);
+                    self.properties.push(property);
+                }
+            }
+        }
+    }
+
     /// Resolve a visited property name into a PropInfoResolution, which
-    /// contains the indices into TypeInfo.properties of the relevant PropInfos.
+    /// contains the indices into `self.properties` of the relevant PropInfos.
     fn resolve_visited_property(
         &mut self,
         push_sstr: &mut impl FnMut(&Variant),
@@ -523,6 +568,82 @@ impl<'dom, 'db: 'dom> TypeInfo<'dom, 'db> {
 
         Ok(vacant_entry.insert(resolved_property))
     }
+
+    /// Collects the values of the properties of these instances, and returns
+    /// the SharedStrings among them, each once.
+    fn collect(
+        &mut self,
+        instances: &[&'dom Instance],
+        database: &'db ReflectionDatabase<'db>,
+        type_name: Ustr,
+        seeded: Option<&std::collections::HashMap<Ustr, &Variant>>,
+    ) -> Result<HashSet<SharedString>, InnerError> {
+        let mut shared_strings = HashSet::new();
+        // NetAssetRef is serialized identically as `SharedString` and
+        // uses the same repository, so we just treat them all the same
+        let mut push_sstr = |variant: &Variant| {
+            let shared_string = match variant {
+                Variant::SharedString(value) => value,
+                Variant::NetAssetRef(value) => value.as_ref(),
+                _ => return,
+            };
+            if !shared_strings.contains(shared_string) {
+                shared_strings.insert(shared_string.clone());
+            }
+        };
+        for (name, sample) in seeded.into_iter().flatten() {
+            self.resolve_visited_property(&mut push_sstr, database, type_name, *name, sample)?;
+        }
+
+        // List mapping PropInfo indices to a property value reference, for any
+        // migrated properties.
+        let mut deferred_migrations = Vec::new();
+
+        // `index` is the desired length of all PropInfo.values.
+        // Some instances may have missing properties, meaning the
+        // corresponding PropInfo is never visited and no value is inserted.
+        for (index, instance) in instances.iter().enumerate() {
+            for (prop_name, prop_value) in &instance.properties {
+                let resolved_property = self.resolve_visited_property(
+                    &mut push_sstr,
+                    database,
+                    type_name,
+                    *prop_name,
+                    prop_value,
+                )?;
+
+                match resolved_property {
+                    PropInfoResolution::DoesNotSerialize => {
+                        // Property does not serialize, skip
+                    }
+                    PropInfoResolution::MigratesTo(prop_info_indices) => {
+                        push_sstr(prop_value);
+
+                        // This property migrates to one or more other properties. Populate
+                        // deferred_migrations with its indices and value, and wait until
+                        // later to push its instance value, because we don't know yet if the
+                        // instance specifies any of the migration target properties, which
+                        // should take precedence.
+                        deferred_migrations.push((prop_info_indices.clone(), prop_value));
+                    }
+                    &PropInfoResolution::SerializesTo(prop_info_index) => {
+                        // This property does not migrate, so no need to fill deferred_migrations
+                        // and we may proceed
+                        push_sstr(prop_value);
+                        self.properties[prop_info_index].push_value_for_instance(index, prop_value);
+                    }
+                };
+            }
+
+            for (prop_info_indices, prop_value) in deferred_migrations.drain(..) {
+                for prop_info_index in prop_info_indices {
+                    self.properties[prop_info_index].push_value_for_instance(index, prop_value);
+                }
+            }
+        }
+
+        Ok(shared_strings)
+    }
 }
 
 impl<'dom, 'db: 'dom, W: Write> SerializerState<'dom, 'db, W> {
@@ -592,14 +713,12 @@ impl<'dom, 'db: 'dom, W: Write> SerializerState<'dom, 'db, W> {
                     break;
                 }
 
-                self.relevant_instances.push(*referent);
-                self.collect_type_info(instance)?;
+                self.add_instance(instance);
                 last_visited_child = to_visit.pop();
             }
         }
 
-        self.finish_discovery();
-        Ok(())
+        self.finish_discovery(None)
     }
 
     pub fn add_selection(
@@ -607,7 +726,6 @@ impl<'dom, 'db: 'dom, W: Write> SerializerState<'dom, 'db, W> {
         postorder: &[Ref],
         schema: &std::collections::HashMap<Ustr, std::collections::HashMap<Ustr, &Variant>>,
     ) -> Result<(), InnerError> {
-        let mut seeded = std::collections::HashSet::new();
         for referent in postorder {
             let instance = self
                 .dom
@@ -615,50 +733,79 @@ impl<'dom, 'db: 'dom, W: Write> SerializerState<'dom, 'db, W> {
                 .ok_or(InnerError::InvalidInstanceId {
                     referent: *referent,
                 })?;
-            self.relevant_instances.push(*referent);
-            if self.bindings.and_then(|bindings| bindings.get(referent))
-                != Some(&InstanceBindingMode::ReferenceOnly)
-                && seeded.insert(instance.class)
-            {
-                let type_info = self.type_infos.get_or_create(instance.class, false);
-                let shared_string_ids = &mut self.shared_string_ids;
-                let shared_strings = &mut self.shared_strings;
-                let database = self.serializer.database;
-                let mut push_sstr = |variant: &Variant| {
-                    let shared = match variant {
-                        Variant::SharedString(value) => Some(value),
-                        Variant::NetAssetRef(value) => Some(value.as_ref()),
-                        _ => None,
-                    };
-                    if let Some(value) = shared {
-                        if !shared_string_ids.contains_key(value) {
-                            shared_string_ids.insert(value.clone(), 0);
-                            shared_strings.push(value.clone());
-                        }
-                    }
-                };
-                if let Some(properties) = schema.get(&instance.class) {
-                    for (name, sample) in properties {
-                        type_info.resolve_visited_property(
-                            &mut push_sstr,
-                            database,
-                            instance.class,
-                            *name,
-                            sample,
-                        )?;
-                    }
-                }
-            }
-            self.collect_type_info(instance)?;
+            self.add_instance(instance);
         }
-        self.finish_discovery();
-        Ok(())
+        self.finish_discovery(Some(schema))
     }
 
-    fn finish_discovery(&mut self) {
+    fn add_instance(&mut self, instance: &'dom Instance) {
+        self.relevant_instances.push(instance.referent());
+        let binding = self
+            .bindings
+            .and_then(|bindings| bindings.get(&instance.referent()));
+        let reference_only = binding == Some(&InstanceBindingMode::ReferenceOnly);
+        if matches!(
+            binding,
+            Some(InstanceBindingMode::Properties | InstanceBindingMode::ReferenceOnly)
+        ) {
+            self.preserved_parent_count += 1;
+        }
+        let type_info = self
+            .type_infos
+            .get_or_create(instance.class, reference_only);
+        type_info.instances.push(instance);
+    }
+
+    /// Collects the properties of every type, those `schema` names for one
+    /// first, and all of the SharedStrings they hold.
+    #[profiling::function]
+    fn finish_discovery(
+        &mut self,
+        schema: Option<
+            &std::collections::HashMap<Ustr, std::collections::HashMap<Ustr, &Variant>>,
+        >,
+    ) -> Result<(), InnerError> {
+        let database = self.serializer.database;
+        let types = self.type_infos.values.iter_mut();
+        let mut types = types
+            .filter(|((_, reference_only), _)| !reference_only)
+            .collect::<Vec<_>>();
+        let parts = types.iter().enumerate().flat_map(|(index, (_, type_info))| {
+            let parts = type_info.instances.chunks(INSTANCES_AT_ONCE);
+            parts.enumerate().map(move |(part, some)| (index, part, some))
+        });
+        let collected = parts
+            .collect::<Vec<_>>()
+            .into_par_iter()
+            .with_max_len(1)
+            .map(|(index, part, instances)| {
+                let ((type_name, _), type_info) = &types[index];
+                let mut properties = PropInfos::new(type_info.properties.class_descriptor);
+                let seeded = schema.filter(|_| part == 0);
+                let seeded = seeded.and_then(|schema| schema.get(type_name));
+                let shared_strings = properties.collect(instances, database, *type_name, seeded)?;
+                Ok((index, properties, shared_strings))
+            })
+            .collect::<Vec<Result<_, InnerError>>>();
+        let mut parts_by_type = types.iter().map(|_| Vec::new()).collect::<Vec<_>>();
+        for part in collected {
+            let (index, properties, shared_strings) = part?;
+            parts_by_type[index].push(properties);
+            self.shared_strings.extend(shared_strings);
+        }
+        types
+            .par_iter_mut()
+            .zip(parts_by_type)
+            .for_each(|((_, type_info), parts)| {
+                for (part, properties) in parts.into_iter().enumerate() {
+                    type_info.properties.append(part * INSTANCES_AT_ONCE, properties);
+                }
+            });
+
         // Sort shared_strings by their hash, to ensure they are deterministically added
         // into the SSTR chunk, then assign them corresponding ids
         self.shared_strings.sort_by_key(SharedString::hash);
+        self.shared_strings.dedup();
         for (id, shared_string) in self.shared_strings.iter().cloned().enumerate() {
             self.shared_string_ids.insert(shared_string, id as u32);
         }
@@ -667,108 +814,6 @@ impl<'dom, 'db: 'dom, W: Write> SerializerState<'dom, 'db, W> {
             "Discovered {} unique TypeInfos",
             self.type_infos.values.len()
         );
-    }
-
-    /// Collect information about all the different types of instance and their
-    /// properties.
-    #[profiling::function]
-    pub fn collect_type_info(&mut self, instance: &'dom Instance) -> Result<(), InnerError> {
-        let SerializerState {
-            serializer: Serializer { database, .. },
-            type_infos,
-            shared_strings,
-            shared_string_ids,
-            bindings,
-            preserved_parent_count,
-            ..
-        } = self;
-
-        let binding = bindings.and_then(|bindings| bindings.get(&instance.referent()));
-        let reference_only = binding == Some(&InstanceBindingMode::ReferenceOnly);
-        if matches!(
-            binding,
-            Some(InstanceBindingMode::Properties | InstanceBindingMode::ReferenceOnly)
-        ) {
-            *preserved_parent_count += 1;
-        }
-        let type_info = type_infos.get_or_create(instance.class, reference_only);
-        // The desired length of all PropInfo.values in this TypeInfo.
-        // Some instances may have missing properties, meaning the
-        // corresponding PropInfo is never visited and no value is inserted.
-        //
-        // Used in the loop below (push_value_for_instance)
-        let desired_len = type_info.instances.len();
-        type_info.instances.push(instance);
-        if reference_only {
-            return Ok(());
-        }
-
-        // Helper to track a SharedString Variant
-        let mut push_sstr = |variant: &Variant| {
-            if let Variant::SharedString(sstr) = variant {
-                if !shared_string_ids.contains_key(sstr) {
-                    shared_string_ids.insert(sstr.clone(), 0);
-                    shared_strings.push(sstr.clone());
-                }
-            } else if let Variant::NetAssetRef(net) = variant {
-                // NetAssetRef is serialized identically as `SharedString` and
-                // uses the same repository, so we just treat them all the same
-                let sstr_ref = net.as_ref();
-                if !shared_string_ids.contains_key(sstr_ref) {
-                    shared_string_ids.insert(sstr_ref.clone(), 0);
-                    shared_strings.push(sstr_ref.clone())
-                }
-            }
-        };
-
-        // List mapping PropInfo indices to a property value reference, for any
-        // migrated properties.
-        let mut deferred_migrations = Vec::new();
-
-        for (prop_name, prop_value) in &instance.properties {
-            let resolved_property = type_info.resolve_visited_property(
-                &mut push_sstr,
-                database,
-                instance.class,
-                *prop_name,
-                prop_value,
-            )?;
-
-            match resolved_property {
-                PropInfoResolution::DoesNotSerialize => {
-                    // Property does not serialize, skip
-                }
-                PropInfoResolution::MigratesTo(prop_info_indices) => {
-                    // Discover and track any shared strings we come across.
-                    push_sstr(prop_value);
-
-                    // This property migrates to one or more other properties. Populate
-                    // deferred_migrations with its indices and value, and wait until
-                    // later to push its instance value, because we don't know yet if the
-                    // instance specifies any of the migration target properties, which
-                    // should take precedence.
-                    deferred_migrations.push((prop_info_indices.clone(), prop_value));
-                }
-                &PropInfoResolution::SerializesTo(prop_info_index) => {
-                    // This property does not migrate, so no need to fill deferred_migrations
-                    // and we may proceed
-
-                    // Discover and track any shared strings we come across.
-                    push_sstr(prop_value);
-
-                    let prop_info = &mut type_info.properties[prop_info_index];
-                    prop_info.push_value_for_instance(desired_len, prop_value);
-                }
-            };
-        }
-
-        for (prop_info_indices, prop_value) in deferred_migrations {
-            for prop_info_index in prop_info_indices {
-                let prop_info = &mut type_info.properties[prop_info_index];
-                prop_info.push_value_for_instance(desired_len, prop_value);
-            }
-        }
-
         Ok(())
     }
 
@@ -849,921 +894,278 @@ impl<'dom, 'db: 'dom, W: Write> SerializerState<'dom, 'db, W> {
         Ok(())
     }
 
-    /// Write out all of the SharedStrings in this file, if any exist,
-    /// stored in a chunk named SSTR.
+    /// Write out everything between the header and the end of the file, chunk
+    /// by chunk: all of the SharedStrings, if any exist, the declarations of
+    /// all instances, their property values and their hierarchy.
+    ///
+    /// Several chunks are made at once, and written in their order.
     #[profiling::function]
-    pub fn serialize_shared_strings(&mut self) -> Result<(), InnerError> {
-        log::trace!("Writing shared string chunk");
-
-        if self.shared_strings.is_empty() {
-            return Ok(());
+    pub fn serialize_chunks(&mut self) -> Result<(), InnerError> {
+        let name_ustr = rbx_dom_weak::ustr("Name");
+        let (mut instances, mut properties) = (Vec::new(), Vec::new());
+        for ((type_name, reference_only), type_info) in &mut self.type_infos.values {
+            let TypeInfo {
+                type_id,
+                is_service,
+                instances: of_type,
+                properties: of_instances,
+                ..
+            } = type_info;
+            let of_instances = &mut of_instances.properties;
+            let (type_id, type_name, of_type) = (*type_id, *type_name, of_type.as_slice());
+            instances.push(ChunkSource::Instances {
+                type_id,
+                type_name,
+                is_service: *is_service,
+                instances: of_type,
+            });
+            if *reference_only {
+                continue;
+            }
+            // Sort logical properties by canonical name, with "Name" among them
+            of_instances.sort_by_key(|prop_info| prop_info.canonical_name);
+            let name_index =
+                of_instances.partition_point(|prop_info| prop_info.canonical_name < name_ustr);
+            for (index, prop_info) in of_instances.iter_mut().map(Some).chain([None]).enumerate() {
+                if index == name_index {
+                    properties.push(ChunkSource::Names {
+                        type_id,
+                        instances: of_type,
+                    });
+                }
+                let Some(prop_info) = prop_info else {
+                    continue;
+                };
+                if prop_info.canonical_name == name_ustr {
+                    log::warn!("Name property should not exist in Instance.properties. Use Instance.name instead. Property was ignored.");
+                    continue;
+                }
+                properties.push(ChunkSource::Property {
+                    type_id,
+                    type_name,
+                    instances: of_type,
+                    prop_info,
+                });
+            }
         }
+        let shared_strings =
+            (!self.shared_strings.is_empty()).then_some(ChunkSource::SharedStrings);
+        // The parents come last in the file. They take longest, so they are
+        // made first.
+        let mut sources = std::iter::once(ChunkSource::Parents)
+            .chain(shared_strings)
+            .chain(instances)
+            .chain(properties);
+        let mut parents = None;
 
-        let mut chunk = ChunkBuilder::new(b"SSTR", self.serializer.compression);
+        let made_from = ChunkContext {
+            compression: self.serializer.compression,
+            dom: self.dom,
+            relevant_instances: &self.relevant_instances,
+            bindings: self.bindings,
+            preserved_parent_count: self.preserved_parent_count,
+            id_to_referent: &self.id_to_referent,
+            shared_strings: &self.shared_strings,
+            shared_string_ids: &self.shared_string_ids,
+        };
+        loop {
+            let some = sources.by_ref().take(CHUNKS_AT_ONCE).collect::<Vec<_>>();
+            if some.is_empty() {
+                break;
+            }
+            let chunks = some
+                .into_par_iter()
+                .with_max_len(1)
+                .map(|source| made_from.chunk(source))
+                .collect::<Vec<_>>();
+            let mut chunks = chunks.into_iter();
+            if parents.is_none() {
+                parents = chunks.next();
+            }
+            for chunk in chunks {
+                self.output.write_all(&chunk?)?;
+            }
+        }
+        self.output.write_all(&parents.expect("a first chunk")?)?;
+        Ok(())
+    }
+
+    /// Write the fixed, uncompressed end chunk used to verify that the file
+    /// hasn't been truncated mistakenly. This chunk is named END\0, with a zero
+    /// byte at the end.
+    #[profiling::function]
+    pub fn serialize_end(&mut self) -> Result<(), InnerError> {
+        log::trace!("Writing file end");
+
+        let mut end = ChunkBuilder::new(b"END\0", CompressionType::None);
+        end.write_all(FILE_FOOTER)?;
+        end.dump(&mut self.output)?;
+
+        Ok(())
+    }
+}
+
+/// What one chunk between the header and the end of a file is made of.
+enum ChunkSource<'a, 'dom> {
+    /// SSTR: every SharedString.
+    SharedStrings,
+    /// INST: the instances of a type.
+    Instances {
+        type_id: u32,
+        type_name: Ustr,
+        is_service: bool,
+        instances: &'a [&'dom Instance],
+    },
+    /// PROP: the names of the instances of a type.
+    Names {
+        type_id: u32,
+        instances: &'a [&'dom Instance],
+    },
+    /// PROP: the values the instances of a type have for one property.
+    Property {
+        type_id: u32,
+        type_name: Ustr,
+        instances: &'a [&'dom Instance],
+        prop_info: &'a mut PropInfo<'dom>,
+    },
+    /// PRNT: the parent of every instance.
+    Parents,
+}
+
+/// What `SerializerState` holds of the whole file for making a chunk.
+struct ChunkContext<'a, 'dom> {
+    compression: CompressionType,
+    dom: &'dom WeakDom,
+    relevant_instances: &'a [Ref],
+    bindings: Option<&'dom std::collections::HashMap<Ref, InstanceBindingMode>>,
+    preserved_parent_count: usize,
+    id_to_referent: &'a HashMap<Ref, i32>,
+    shared_strings: &'a [SharedString],
+    shared_string_ids: &'a HashMap<SharedString, u32>,
+}
+
+impl<'dom> ChunkContext<'_, 'dom> {
+    /// The bytes of a chunk as they stand in the file.
+    fn chunk(&self, source: ChunkSource<'_, 'dom>) -> Result<Vec<u8>, InnerError> {
+        let chunk = match source {
+            ChunkSource::SharedStrings => self.shared_strings()?,
+            ChunkSource::Instances {
+                type_id,
+                type_name,
+                is_service,
+                instances,
+            } => self.instances(type_id, type_name, is_service, instances)?,
+            ChunkSource::Names { type_id, instances } => {
+                let mut chunk = self.property(type_id, "Name", Type::String)?;
+                for &instance in instances {
+                    chunk.write_string(&instance.name)?;
+                }
+                chunk
+            }
+            ChunkSource::Property {
+                type_id,
+                type_name,
+                instances,
+                prop_info,
+            } => {
+                let mut chunk =
+                    self.property(type_id, &prop_info.serialized_name, prop_info.prop_type)?;
+                write_prop_info(
+                    prop_info,
+                    &mut chunk,
+                    self.dom,
+                    self.id_to_referent,
+                    self.shared_string_ids,
+                    instances,
+                    &type_name,
+                )?;
+                chunk
+            }
+            ChunkSource::Parents => self.parents()?,
+        };
+        let mut bytes = Vec::new();
+        chunk.dump(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn property(
+        &self,
+        type_id: u32,
+        name: &str,
+        prop_type: Type,
+    ) -> Result<ChunkBuilder, InnerError> {
+        let mut chunk = ChunkBuilder::new(b"PROP", self.compression);
+        chunk.write_le_u32(type_id)?;
+        chunk.write_string(name)?;
+        chunk.write_u8(prop_type as u8)?;
+        Ok(chunk)
+    }
+
+    fn shared_strings(&self) -> Result<ChunkBuilder, InnerError> {
+        let mut chunk = ChunkBuilder::new(b"SSTR", self.compression);
 
         chunk.write_le_u32(0)?; // SSTR version number
         chunk.write_le_u32(self.shared_strings.len() as u32)?;
 
-        for shared_string in &self.shared_strings {
+        for shared_string in self.shared_strings {
             // Better to write nothing than write half a hash
             chunk.write_all(&[0; 16])?;
             chunk.write_binary_string(shared_string.data())?;
         }
 
-        chunk.dump(&mut self.output)?;
-
-        Ok(())
+        Ok(chunk)
     }
 
-    /// Write out the declarations of all instances, stored in a series of
-    /// chunks named INST.
-    #[profiling::function]
-    pub fn serialize_instances(&mut self) -> Result<(), InnerError> {
-        log::trace!("Writing instance chunks");
+    fn instances(
+        &self,
+        type_id: u32,
+        type_name: Ustr,
+        is_service: bool,
+        instances: &[&Instance],
+    ) -> Result<ChunkBuilder, InnerError> {
+        let mut chunk = ChunkBuilder::new(b"INST", self.compression);
 
-        for ((type_name, _), type_info) in &self.type_infos.values {
-            log::trace!(
-                "Writing chunk for {} ({} instances)",
-                type_name,
-                type_info.instances.len()
-            );
+        chunk.write_le_u32(type_id)?;
+        chunk.write_string(&type_name)?;
 
-            let mut chunk = ChunkBuilder::new(b"INST", self.serializer.compression);
+        // It's possible that this integer will be expanded in the future to
+        // be a general version/format field instead of just service vs
+        // non-service.
+        //
+        // At that point, we'll start thinking about it like it's a u8
+        // instead of a bool.
+        chunk.write_bool(is_service)?;
 
-            chunk.write_le_u32(type_info.type_id)?;
-            chunk.write_string(type_name)?;
+        chunk.write_le_u32(instances.len() as u32)?;
 
-            // It's possible that this integer will be expanded in the future to
-            // be a general version/format field instead of just service vs
-            // non-service.
+        chunk.write_referent_array(
+            instances
+                .iter()
+                .map(|instance| self.id_to_referent[&instance.referent()]),
+        )?;
+
+        if is_service {
+            // It's unclear what this byte is used for, but when the type is
+            // a service (like Workspace, Lighting, etc), we need to write
+            // the value `1` for every instance in our file of that type.
             //
-            // At that point, we'll start thinking about it like it's a u8
-            // instead of a bool.
-            chunk.write_bool(type_info.is_service)?;
-
-            chunk.write_le_u32(type_info.instances.len() as u32)?;
-
-            chunk.write_referent_array(
-                type_info
-                    .instances
-                    .iter()
-                    .map(|instance| self.id_to_referent[&instance.referent()]),
-            )?;
-
-            if type_info.is_service {
-                // It's unclear what this byte is used for, but when the type is
-                // a service (like Workspace, Lighting, etc), we need to write
-                // the value `1` for every instance in our file of that type.
-                //
-                // In 99.9% of cases, there's only going to be one copy of a
-                // given service, so we're not worried about doing this super
-                // efficiently.
-                for _ in 0..type_info.instances.len() {
-                    chunk.write_u8(1)?;
-                }
-            }
-
-            chunk.dump(&mut self.output)?;
-        }
-
-        Ok(())
-    }
-
-    /// Write out batch declarations of property values for the instances
-    /// previously defined in the INST chunks. Property data is contained in
-    /// chunks named PROP.
-    #[profiling::function]
-    pub fn serialize_properties(&mut self) -> Result<(), InnerError> {
-        log::trace!("Writing properties");
-
-        let name_ustr = rbx_dom_weak::ustr("Name");
-        for ((type_name, reference_only), type_info) in &mut self.type_infos.values {
-            if *reference_only {
-                continue;
-            }
-            // Sort logical properties by canonical name
-            type_info
-                .properties
-                .sort_by_key(|prop_info| prop_info.canonical_name);
-
-            // Locate the index where "Name" could be inserted
-            let name_location = type_info
-                .properties
-                .binary_search_by_key(&name_ustr, |prop_info| prop_info.canonical_name);
-
-            let (properties_before_name, properties_after_name) = match name_location {
-                // Split properties at the sort location of "Name"
-                Err(name_insert_index) => type_info.properties.split_at_mut(name_insert_index),
-                // "Name" logical property exists.  Ignore it.
-                Ok(name_index) => {
-                    log::warn!("Name property should not exist in Instance.properties. Use Instance.name instead. Property was ignored.");
-
-                    let (properties_before_name, properties_after_name) =
-                        type_info.properties.split_at_mut(name_index);
-
-                    // Skip "Name" logical property
-                    (properties_before_name, &mut properties_after_name[1..])
-                }
-            };
-
-            for prop_info in properties_before_name {
-                let mut chunk = ChunkBuilder::new(b"PROP", self.serializer.compression);
-
-                chunk.write_le_u32(type_info.type_id)?;
-                chunk.write_string(&prop_info.serialized_name)?;
-                chunk.write_u8(prop_info.prop_type as u8)?;
-
-                write_prop_info(
-                    prop_info,
-                    &mut chunk,
-                    self.dom,
-                    &self.id_to_referent,
-                    &self.shared_string_ids,
-                    &type_info.instances,
-                    type_name,
-                )?;
-
-                chunk.dump(&mut self.output)?;
-            }
-
-            // Write name properties as a special case
-            {
-                let mut chunk = ChunkBuilder::new(b"PROP", self.serializer.compression);
-
-                chunk.write_le_u32(type_info.type_id)?;
-                chunk.write_string("Name")?;
-                chunk.write_u8(Type::String as u8)?;
-
-                for &instance in &type_info.instances {
-                    chunk.write_string(&instance.name)?;
-                }
-
-                chunk.dump(&mut self.output)?;
-            }
-
-            for prop_info in properties_after_name {
-                let mut chunk = ChunkBuilder::new(b"PROP", self.serializer.compression);
-
-                chunk.write_le_u32(type_info.type_id)?;
-                chunk.write_string(&prop_info.serialized_name)?;
-                chunk.write_u8(prop_info.prop_type as u8)?;
-
-                write_prop_info(
-                    prop_info,
-                    &mut chunk,
-                    self.dom,
-                    &self.id_to_referent,
-                    &self.shared_string_ids,
-                    &type_info.instances,
-                    type_name,
-                )?;
-
-                chunk.dump(&mut self.output)?;
-            }
-
-            fn write_prop_info<'dom>(
-                prop_info: &mut PropInfo<'dom>,
-                chunk: &mut ChunkBuilder,
-                dom: &'dom WeakDom,
-                id_to_referent: &HashMap<Ref, i32>,
-                shared_string_ids: &HashMap<SharedString, u32>,
-                instances: &[&Instance],
-                type_name: &str,
-            ) -> Result<(), InnerError> {
-                profiling::scope!("serialize property", &prop_info.canonical_name);
-                log::trace!(
-                    "Writing property {}.{} (type {:?})",
-                    type_name,
-                    prop_info.canonical_name,
-                    prop_info.prop_type
-                );
-
-                // Ensure the number of values matches the number of referents.
-                // This happens when instances of the same class have different
-                // sets of properties.
-                prop_info.extend_with_default(instances.len());
-
-                // Helper to generate a type mismatch error with context from
-                // this chunk.
-                let type_mismatch =
-                    |i: usize, bad_value: &Variant, valid_type_names: &'static str| {
-                        Err(InnerError::PropTypeMismatch {
-                            type_name: type_name.to_string(),
-                            prop_name: prop_info.canonical_name.to_string(),
-                            valid_type_names,
-                            actual_type_name: format!("{:?}", bad_value.ty()),
-                            instance_full_name: dom.full_path_of(instances[i].referent(), "."),
-                        })
-                    };
-
-                let invalid_value = |i: usize, bad_value: &Variant| InnerError::InvalidPropValue {
-                    instance_full_name: dom.full_path_of(instances[i].referent(), "."),
-                    type_name: type_name.to_string(),
-                    prop_name: prop_info.canonical_name.to_string(),
-                    prop_type: format!("{:?}", bad_value.ty()),
-                };
-
-                if let Some(property_migration) = prop_info.migration {
-                    let migrated_values: Vec<_> = prop_info
-                        .values
-                        .iter()
-                        .map(|&value| {
-                            property_migration
-                                .perform(value)
-                                // Take original if migration failed
-                                .map_or(Cow::Borrowed(value), Cow::Owned)
-                        })
-                        .collect();
-
-                    write_prop_values(
-                        chunk,
-                        id_to_referent,
-                        shared_string_ids,
-                        prop_info.prop_type,
-                        migrated_values.iter().map(Cow::as_ref).enumerate(),
-                        type_mismatch,
-                        invalid_value,
-                    )?;
-                } else {
-                    write_prop_values(
-                        chunk,
-                        id_to_referent,
-                        shared_string_ids,
-                        prop_info.prop_type,
-                        prop_info.values.iter().copied().enumerate(),
-                        type_mismatch,
-                        invalid_value,
-                    )?;
-                };
-
-                Ok(())
-            }
-            fn write_prop_values<'a, I, TypeMismatch, InvalidValue>(
-                chunk: &mut ChunkBuilder,
-                id_to_referent: &HashMap<Ref, i32>,
-                shared_string_ids: &HashMap<SharedString, u32>,
-                prop_type: Type,
-                values: I,
-                type_mismatch: TypeMismatch,
-                invalid_value: InvalidValue,
-            ) -> Result<(), InnerError>
-            where
-                I: ExactSizeIterator<Item = (usize, &'a Variant)>,
-                TypeMismatch: Fn(usize, &Variant, &'static str) -> Result<(), InnerError>,
-                InvalidValue: Fn(usize, &Variant) -> InnerError,
-            {
-                match prop_type {
-                    Type::String => {
-                        for (i, rbx_value) in values {
-                            match rbx_value {
-                                Variant::String(value) => {
-                                    chunk.write_string(value)?;
-                                }
-                                Variant::ContentId(value) => {
-                                    chunk.write_string(value.as_ref())?;
-                                }
-                                Variant::BinaryString(value) => {
-                                    chunk.write_binary_string(value.as_ref())?;
-                                }
-                                Variant::Tags(value) => {
-                                    let buf = value.encode();
-                                    chunk.write_binary_string(&buf)?;
-                                }
-                                Variant::Attributes(value) => {
-                                    let mut buf = Vec::new();
-
-                                    value
-                                        .to_writer(&mut buf)
-                                        .map_err(|_| invalid_value(i, rbx_value))?;
-
-                                    chunk.write_binary_string(&buf)?;
-                                }
-                                Variant::MaterialColors(value) => {
-                                    chunk.write_binary_string(&value.encode())?;
-                                }
-                                _ => {
-                                    return type_mismatch(
-                                        i,
-                                        rbx_value,
-                                        "String, ContentId, Tags, Attributes, MaterialColors, or BinaryString",
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    Type::Bool => {
-                        for (i, rbx_value) in values {
-                            if let Variant::Bool(value) = rbx_value {
-                                chunk.write_bool(*value)?;
-                            } else {
-                                return type_mismatch(i, rbx_value, "Bool");
-                            }
-                        }
-                    }
-                    // A number wider than the reflection database declares
-                    // (Studio writes some float properties as doubles) is
-                    // narrowed instead of failing the whole file.
-                    Type::Int32 => {
-                        let mut buf = Vec::with_capacity(values.len());
-
-                        for (i, rbx_value) in values {
-                            match rbx_value {
-                                Variant::Int32(value) => buf.push(*value),
-                                Variant::Int64(value) => buf.push(*value as i32),
-                                Variant::Float32(value) if value.fract() == 0.0 => {
-                                    buf.push(*value as i32)
-                                }
-                                Variant::Float64(value) if value.fract() == 0.0 => {
-                                    buf.push(*value as i32)
-                                }
-                                _ => return type_mismatch(i, rbx_value, "Int32"),
-                            }
-                        }
-
-                        chunk.write_interleaved_i32_array(buf)?;
-                    }
-                    Type::Float32 => {
-                        let mut buf = Vec::with_capacity(values.len());
-
-                        for (i, rbx_value) in values {
-                            match rbx_value {
-                                Variant::Float32(value) => buf.push(*value),
-                                Variant::Float64(value) => buf.push(*value as f32),
-                                Variant::Int32(value) => buf.push(*value as f32),
-                                Variant::Int64(value) => buf.push(*value as f32),
-                                _ => return type_mismatch(i, rbx_value, "Float32"),
-                            }
-                        }
-
-                        chunk.write_interleaved_f32_array(buf)?;
-                    }
-                    Type::Float64 => {
-                        for (i, rbx_value) in values {
-                            match rbx_value {
-                                Variant::Float64(value) => {
-                                    chunk.write_le_f64(*value)?;
-                                }
-                                Variant::Float32(value) => {
-                                    chunk.write_le_f64(*value as f64)?;
-                                }
-                                Variant::Int32(value) => {
-                                    chunk.write_le_f64(*value as f64)?;
-                                }
-                                Variant::Int64(value) => {
-                                    chunk.write_le_f64(*value as f64)?;
-                                }
-                                _ => return type_mismatch(i, rbx_value, "Float64"),
-                            }
-                        }
-                    }
-                    Type::UDim => {
-                        let mut scale = Vec::with_capacity(values.len());
-                        let mut offset = Vec::with_capacity(values.len());
-
-                        for (i, rbx_value) in values {
-                            if let Variant::UDim(value) = rbx_value {
-                                scale.push(value.scale);
-                                offset.push(value.offset);
-                            } else {
-                                return type_mismatch(i, rbx_value, "UDim");
-                            }
-                        }
-
-                        chunk.write_interleaved_f32_array(scale)?;
-                        chunk.write_interleaved_i32_array(offset)?;
-                    }
-                    Type::UDim2 => {
-                        let mut scale_x = Vec::with_capacity(values.len());
-                        let mut scale_y = Vec::with_capacity(values.len());
-                        let mut offset_x = Vec::with_capacity(values.len());
-                        let mut offset_y = Vec::with_capacity(values.len());
-
-                        for (i, rbx_value) in values {
-                            if let Variant::UDim2(value) = rbx_value {
-                                scale_x.push(value.x.scale);
-                                scale_y.push(value.y.scale);
-                                offset_x.push(value.x.offset);
-                                offset_y.push(value.y.offset);
-                            } else {
-                                return type_mismatch(i, rbx_value, "UDim2");
-                            }
-                        }
-
-                        chunk.write_interleaved_f32_array(scale_x)?;
-                        chunk.write_interleaved_f32_array(scale_y)?;
-                        chunk.write_interleaved_i32_array(offset_x)?;
-                        chunk.write_interleaved_i32_array(offset_y)?;
-                    }
-                    Type::Font => {
-                        for (i, rbx_value) in values {
-                            if let Variant::Font(value) = rbx_value {
-                                chunk.write_string(&value.family)?;
-                                chunk.write_le_u16(value.weight.as_u16())?;
-                                chunk.write_u8(value.style.as_u8())?;
-                                chunk.write_string(
-                                    value.cached_face_id.as_deref().unwrap_or_default(),
-                                )?;
-                            } else {
-                                return type_mismatch(i, rbx_value, "Font");
-                            }
-                        }
-                    }
-                    Type::Ray => {
-                        for (i, rbx_value) in values {
-                            if let Variant::Ray(value) = rbx_value {
-                                chunk.write_le_f32(value.origin.x)?;
-                                chunk.write_le_f32(value.origin.y)?;
-                                chunk.write_le_f32(value.origin.z)?;
-                                chunk.write_le_f32(value.direction.x)?;
-                                chunk.write_le_f32(value.direction.y)?;
-                                chunk.write_le_f32(value.direction.z)?;
-                            } else {
-                                return type_mismatch(i, rbx_value, "Ray");
-                            }
-                        }
-                    }
-                    Type::Faces => {
-                        for (i, rbx_value) in values {
-                            if let Variant::Faces(value) = rbx_value {
-                                chunk.write_u8(value.bits())?;
-                            } else {
-                                return type_mismatch(i, rbx_value, "Faces");
-                            }
-                        }
-                    }
-                    Type::Axes => {
-                        for (i, rbx_value) in values {
-                            if let Variant::Axes(value) = rbx_value {
-                                chunk.write_u8(value.bits())?;
-                            } else {
-                                return type_mismatch(i, rbx_value, "Axes");
-                            }
-                        }
-                    }
-                    Type::BrickColor => {
-                        let mut numbers = Vec::with_capacity(values.len());
-
-                        for (i, rbx_value) in values {
-                            if let Variant::BrickColor(value) = rbx_value {
-                                numbers.push(*value as u32);
-                            } else if let Variant::Int32(value) = rbx_value {
-                                numbers.push(*value as u32);
-                            } else {
-                                return type_mismatch(i, rbx_value, "BrickColor");
-                            }
-                        }
-
-                        chunk.write_interleaved_u32_array(numbers)?;
-                    }
-                    Type::Color3 => {
-                        let mut r = Vec::with_capacity(values.len());
-                        let mut g = Vec::with_capacity(values.len());
-                        let mut b = Vec::with_capacity(values.len());
-
-                        for (i, rbx_value) in values {
-                            if let Variant::Color3(value) = rbx_value {
-                                r.push(value.r);
-                                g.push(value.g);
-                                b.push(value.b);
-                            } else {
-                                return type_mismatch(i, rbx_value, "Color3");
-                            }
-                        }
-
-                        chunk.write_interleaved_f32_array(r)?;
-                        chunk.write_interleaved_f32_array(g)?;
-                        chunk.write_interleaved_f32_array(b)?;
-                    }
-                    Type::Vector2 => {
-                        let mut x = Vec::with_capacity(values.len());
-                        let mut y = Vec::with_capacity(values.len());
-
-                        for (i, rbx_value) in values {
-                            if let Variant::Vector2(value) = rbx_value {
-                                x.push(value.x);
-                                y.push(value.y)
-                            } else {
-                                return type_mismatch(i, rbx_value, "Vector2");
-                            }
-                        }
-
-                        chunk.write_interleaved_f32_array(x)?;
-                        chunk.write_interleaved_f32_array(y)?;
-                    }
-                    Type::Vector3 => {
-                        let mut x = Vec::with_capacity(values.len());
-                        let mut y = Vec::with_capacity(values.len());
-                        let mut z = Vec::with_capacity(values.len());
-
-                        for (i, rbx_value) in values {
-                            if let Variant::Vector3(value) = rbx_value {
-                                x.push(value.x);
-                                y.push(value.y);
-                                z.push(value.z)
-                            } else {
-                                return type_mismatch(i, rbx_value, "Vector3");
-                            }
-                        }
-
-                        chunk.write_interleaved_f32_array(x)?;
-                        chunk.write_interleaved_f32_array(y)?;
-                        chunk.write_interleaved_f32_array(z)?;
-                    }
-                    Type::CFrame => {
-                        let mut rotations = Vec::with_capacity(values.len());
-                        let mut x = Vec::with_capacity(values.len());
-                        let mut y = Vec::with_capacity(values.len());
-                        let mut z = Vec::with_capacity(values.len());
-
-                        for (i, rbx_value) in values {
-                            if let Variant::CFrame(value) = rbx_value {
-                                rotations.push(value.orientation);
-                                x.push(value.position.x);
-                                y.push(value.position.y);
-                                z.push(value.position.z);
-                            } else {
-                                return type_mismatch(i, rbx_value, "CFrame");
-                            }
-                        }
-
-                        for matrix in rotations {
-                            if let Some(id) = matrix.to_basic_rotation_id() {
-                                chunk.write_u8(id)?;
-                            } else {
-                                chunk.write_u8(0x00)?;
-
-                                chunk.write_le_f32(matrix.x.x)?;
-                                chunk.write_le_f32(matrix.x.y)?;
-                                chunk.write_le_f32(matrix.x.z)?;
-
-                                chunk.write_le_f32(matrix.y.x)?;
-                                chunk.write_le_f32(matrix.y.y)?;
-                                chunk.write_le_f32(matrix.y.z)?;
-
-                                chunk.write_le_f32(matrix.z.x)?;
-                                chunk.write_le_f32(matrix.z.y)?;
-                                chunk.write_le_f32(matrix.z.z)?;
-                            }
-                        }
-
-                        chunk.write_interleaved_f32_array(x)?;
-                        chunk.write_interleaved_f32_array(y)?;
-                        chunk.write_interleaved_f32_array(z)?;
-                    }
-                    Type::Enum => {
-                        let mut buf = Vec::with_capacity(values.len());
-
-                        for (i, rbx_value) in values {
-                            match rbx_value {
-                                Variant::Enum(value) => buf.push(value.to_u32()),
-                                Variant::EnumItem(EnumItem { value, .. }) => buf.push(*value),
-                                _ => return type_mismatch(i, rbx_value, "Enum or EnumItem"),
-                            }
-                        }
-
-                        chunk.write_interleaved_u32_array(buf)?;
-                    }
-                    Type::Ref => {
-                        let mut buf = Vec::with_capacity(values.len());
-
-                        for (i, rbx_value) in values {
-                            if let Variant::Ref(value) = rbx_value {
-                                if let Some(id) = id_to_referent.get(value) {
-                                    buf.push(*id);
-                                } else {
-                                    buf.push(-1);
-                                }
-                            } else {
-                                return type_mismatch(i, rbx_value, "Ref");
-                            }
-                        }
-
-                        chunk.write_referent_array(buf)?;
-                    }
-                    Type::Vector3int16 => {
-                        for (i, rbx_value) in values {
-                            if let Variant::Vector3int16(value) = rbx_value {
-                                chunk.write_le_i16(value.x)?;
-                                chunk.write_le_i16(value.y)?;
-                                chunk.write_le_i16(value.z)?;
-                            } else {
-                                return type_mismatch(i, rbx_value, "Vector3int16");
-                            }
-                        }
-                    }
-                    Type::NumberSequence => {
-                        for (i, rbx_value) in values {
-                            if let Variant::NumberSequence(value) = rbx_value {
-                                chunk.write_le_u32(value.keypoints.len() as u32)?;
-
-                                for keypoint in &value.keypoints {
-                                    chunk.write_le_f32(keypoint.time)?;
-                                    chunk.write_le_f32(keypoint.value)?;
-                                    chunk.write_le_f32(keypoint.envelope)?;
-                                }
-                            } else {
-                                return type_mismatch(i, rbx_value, "NumberSequence");
-                            }
-                        }
-                    }
-                    Type::ColorSequence => {
-                        for (i, rbx_value) in values {
-                            if let Variant::ColorSequence(value) = rbx_value {
-                                chunk.write_le_u32(value.keypoints.len() as u32)?;
-
-                                for keypoint in &value.keypoints {
-                                    chunk.write_le_f32(keypoint.time)?;
-                                    chunk.write_le_f32(keypoint.color.r)?;
-                                    chunk.write_le_f32(keypoint.color.g)?;
-                                    chunk.write_le_f32(keypoint.color.b)?;
-
-                                    // write out a dummy value for envelope, which is serialized but doesn't do anything
-                                    chunk.write_le_f32(0.0)?;
-                                }
-                            } else {
-                                return type_mismatch(i, rbx_value, "ColorSequence");
-                            }
-                        }
-                    }
-                    Type::NumberRange => {
-                        for (i, rbx_value) in values {
-                            if let Variant::NumberRange(value) = rbx_value {
-                                chunk.write_le_f32(value.min)?;
-                                chunk.write_le_f32(value.max)?;
-                            } else {
-                                return type_mismatch(i, rbx_value, "NumberRange");
-                            }
-                        }
-                    }
-                    Type::Rect => {
-                        let mut x_min = Vec::with_capacity(values.len());
-                        let mut y_min = Vec::with_capacity(values.len());
-                        let mut x_max = Vec::with_capacity(values.len());
-                        let mut y_max = Vec::with_capacity(values.len());
-
-                        for (i, rbx_value) in values {
-                            if let Variant::Rect(value) = rbx_value {
-                                x_min.push(value.min.x);
-                                y_min.push(value.min.y);
-                                x_max.push(value.max.x);
-                                y_max.push(value.max.y);
-                            } else {
-                                return type_mismatch(i, rbx_value, "Rect");
-                            }
-                        }
-
-                        chunk.write_interleaved_f32_array(x_min)?;
-                        chunk.write_interleaved_f32_array(y_min)?;
-                        chunk.write_interleaved_f32_array(x_max)?;
-                        chunk.write_interleaved_f32_array(y_max)?;
-                    }
-                    Type::PhysicalProperties => {
-                        for (i, rbx_value) in values {
-                            if let Variant::PhysicalProperties(value) = rbx_value {
-                                // So that we better roundtrip files, we only
-                                // write the AcousticAbsorption bit if we
-                                // have to.
-                                match value {
-                                    PhysicalProperties::Default => {
-                                        chunk.write_u8(0b00)?;
-                                    }
-                                    PhysicalProperties::Custom(props) => {
-                                        let skip_acoustics = props.acoustic_absorption() == 1.0;
-                                        chunk.write_u8(if skip_acoustics { 0b01 } else { 0b11 })?;
-                                        chunk.write_le_f32(props.density())?;
-                                        chunk.write_le_f32(props.friction())?;
-                                        chunk.write_le_f32(props.elasticity())?;
-                                        chunk.write_le_f32(props.friction_weight())?;
-                                        chunk.write_le_f32(props.elasticity_weight())?;
-                                        if !skip_acoustics {
-                                            chunk.write_le_f32(props.acoustic_absorption())?;
-                                        }
-                                    }
-                                }
-                            } else {
-                                return type_mismatch(i, rbx_value, "PhysicalProperties");
-                            }
-                        }
-                    }
-                    Type::Color3uint8 => {
-                        let mut r = Vec::with_capacity(values.len());
-                        let mut g = Vec::with_capacity(values.len());
-                        let mut b = Vec::with_capacity(values.len());
-
-                        for (i, rbx_value) in values {
-                            match rbx_value {
-                                Variant::Color3uint8(value) => {
-                                    r.push(value.r);
-                                    g.push(value.g);
-                                    b.push(value.b);
-                                }
-                                Variant::Color3(value) => {
-                                    let color: Color3uint8 = (*value).into();
-
-                                    r.push(color.r);
-                                    g.push(color.g);
-                                    b.push(color.b);
-                                }
-                                _ => return type_mismatch(i, rbx_value, "Color3uint8 or Color3"),
-                            }
-                        }
-
-                        chunk.write_all(r.as_slice())?;
-                        chunk.write_all(g.as_slice())?;
-                        chunk.write_all(b.as_slice())?;
-                    }
-                    Type::Int64 => {
-                        let mut buf = Vec::with_capacity(values.len());
-
-                        for (i, rbx_value) in values {
-                            match rbx_value {
-                                Variant::Int64(value) => {
-                                    buf.push(*value);
-                                }
-                                Variant::Int32(value) => {
-                                    buf.push(*value as i64);
-                                }
-                                _ => return type_mismatch(i, rbx_value, "Int64"),
-                            }
-                        }
-
-                        chunk.write_interleaved_i64_array(buf)?;
-                    }
-                    Type::SharedString => {
-                        let mut entries = Vec::with_capacity(values.len());
-
-                        for (i, rbx_value) in values {
-                            if let Variant::SharedString(value) = rbx_value {
-                                if let Some(id) = shared_string_ids.get(value) {
-                                    entries.push(*id);
-                                } else {
-                                    panic!(
-                                        "SharedString {} was not found during type collection",
-                                        value.hash()
-                                    )
-                                }
-                            } else if let Variant::NetAssetRef(value) = rbx_value {
-                                let sstr_ref = value.as_ref();
-                                if let Some(id) = shared_string_ids.get(sstr_ref) {
-                                    entries.push(*id)
-                                } else {
-                                    panic!(
-                                        "NetAssetRef {} was not found during type collection",
-                                        value.hash()
-                                    );
-                                }
-                            } else {
-                                return type_mismatch(i, rbx_value, "SharedString or NetAssetRef");
-                            }
-                        }
-
-                        chunk.write_interleaved_u32_array(entries)?;
-                    }
-                    Type::OptionalCFrame => {
-                        let mut rotations = Vec::with_capacity(values.len());
-                        let mut bools = Vec::with_capacity(values.len());
-                        let mut x = Vec::with_capacity(values.len());
-                        let mut y = Vec::with_capacity(values.len());
-                        let mut z = Vec::with_capacity(values.len());
-
-                        chunk.write_u8(Type::CFrame as u8)?;
-
-                        for (i, rbx_value) in values {
-                            if let Variant::OptionalCFrame(value) = rbx_value {
-                                if let Some(value) = value {
-                                    rotations.push(value.orientation);
-                                    x.push(value.position.x);
-                                    y.push(value.position.y);
-                                    z.push(value.position.z);
-                                    bools.push(0x01);
-                                } else {
-                                    rotations.push(Matrix3::identity());
-                                    x.push(0.0);
-                                    y.push(0.0);
-                                    z.push(0.0);
-                                    bools.push(0x00);
-                                }
-                            } else {
-                                return type_mismatch(i, rbx_value, "OptionalCFrame");
-                            }
-                        }
-
-                        for matrix in rotations {
-                            if let Some(id) = matrix.to_basic_rotation_id() {
-                                chunk.write_u8(id)?;
-                            } else {
-                                chunk.write_u8(0x00)?;
-
-                                chunk.write_le_f32(matrix.x.x)?;
-                                chunk.write_le_f32(matrix.x.y)?;
-                                chunk.write_le_f32(matrix.x.z)?;
-
-                                chunk.write_le_f32(matrix.y.x)?;
-                                chunk.write_le_f32(matrix.y.y)?;
-                                chunk.write_le_f32(matrix.y.z)?;
-
-                                chunk.write_le_f32(matrix.z.x)?;
-                                chunk.write_le_f32(matrix.z.y)?;
-                                chunk.write_le_f32(matrix.z.z)?;
-                            }
-                        }
-
-                        chunk.write_interleaved_f32_array(x)?;
-                        chunk.write_interleaved_f32_array(y)?;
-                        chunk.write_interleaved_f32_array(z)?;
-
-                        chunk.write_u8(Type::Bool as u8)?;
-                        chunk.write_all(bools.as_slice())?;
-                    }
-                    Type::UniqueId => {
-                        let mut blobs = Vec::with_capacity(values.len());
-                        for (i, rbx_value) in values {
-                            if let Variant::UniqueId(value) = rbx_value {
-                                let mut blob = [0; 16];
-                                // This is maybe not the best solution to this
-                                // but we can always change it.
-                                blob[0..4].copy_from_slice(&value.index().to_be_bytes());
-                                blob[4..8].copy_from_slice(&value.time().to_be_bytes());
-                                blob[8..]
-                                    .copy_from_slice(&value.random().rotate_left(1).to_be_bytes());
-                                blobs.push(blob);
-                            } else {
-                                return type_mismatch(i, rbx_value, "UniqueId");
-                            }
-                        }
-
-                        chunk.write_interleaved_bytes::<16, _>(blobs)?;
-                    }
-                    Type::SecurityCapabilities => {
-                        let mut capabilities = Vec::with_capacity(values.len());
-
-                        for (i, rbx_value) in values {
-                            if let Variant::SecurityCapabilities(value) = rbx_value {
-                                capabilities.push(value.bits() as i64)
-                            } else {
-                                return type_mismatch(i, rbx_value, "SecurityCapabilities");
-                            }
-                        }
-
-                        chunk.write_interleaved_i64_array(capabilities)?;
-                    }
-                    Type::Content => {
-                        let mut source_types = Vec::with_capacity(values.len());
-                        let mut uris = Vec::with_capacity(values.len());
-                        let mut objects = Vec::new();
-                        for (i, rbx_value) in values {
-                            if let Variant::Content(content) = rbx_value {
-                                source_types.push(match content.value() {
-                                    ContentType::None => 0,
-                                    ContentType::Uri(uri) => {
-                                        uris.push(uri.as_str());
-                                        1
-                                    }
-                                    ContentType::Object(referent) => {
-                                        if let Some(id) = id_to_referent.get(referent) {
-                                            objects.push(*id);
-                                        } else {
-                                            objects.push(-1);
-                                        }
-                                        2
-                                    }
-                                    _ => return Err(invalid_value(i, rbx_value)),
-                                });
-                            } else {
-                                return type_mismatch(i, rbx_value, "Content");
-                            }
-                        }
-                        chunk.write_interleaved_i32_array(source_types)?;
-
-                        chunk.write_le_u32(uris.len() as u32)?;
-                        for uri in uris {
-                            chunk.write_string(uri)?;
-                        }
-                        chunk.write_le_u32(objects.len() as u32)?;
-                        chunk.write_referent_array(objects)?;
-
-                        // If we ever need to support the external referents,
-                        // we will need to add it here.
-                        chunk.write_le_u32(0)?;
-                    }
-                }
-                Ok(())
+            // In 99.9% of cases, there's only going to be one copy of a
+            // given service, so we're not worried about doing this super
+            // efficiently.
+            for _ in 0..instances.len() {
+                chunk.write_u8(1)?;
             }
         }
 
-        Ok(())
+        Ok(chunk)
     }
 
-    /// Write out the hierarchical relations between instances, stored in a
-    /// chunk named PRNT.
-    #[profiling::function]
-    pub fn serialize_parents(&mut self) -> Result<(), InnerError> {
-        log::trace!("Writing parent relationships");
-
-        let mut chunk = ChunkBuilder::new(b"PRNT", self.serializer.compression);
+    /// The hierarchical relations between instances.
+    fn parents(&self) -> Result<ChunkBuilder, InnerError> {
+        let mut chunk = ChunkBuilder::new(b"PRNT", self.compression);
 
         let hierarchy: Cow<'_, [Ref]> = if self.preserved_parent_count == 0 {
-            Cow::Borrowed(&self.relevant_instances)
+            Cow::Borrowed(self.relevant_instances)
         } else {
             Cow::Owned(
                 self.relevant_instances
@@ -1806,25 +1208,739 @@ impl<'dom, 'db: 'dom, W: Write> SerializerState<'dom, 'db, W> {
         chunk.write_referent_array(object_referents)?;
         chunk.write_referent_array(parent_referents)?;
 
-        chunk.dump(&mut self.output)?;
-
-        Ok(())
-    }
-
-    /// Write the fixed, uncompressed end chunk used to verify that the file
-    /// hasn't been truncated mistakenly. This chunk is named END\0, with a zero
-    /// byte at the end.
-    #[profiling::function]
-    pub fn serialize_end(&mut self) -> Result<(), InnerError> {
-        log::trace!("Writing file end");
-
-        let mut end = ChunkBuilder::new(b"END\0", CompressionType::None);
-        end.write_all(FILE_FOOTER)?;
-        end.dump(&mut self.output)?;
-
-        Ok(())
+        Ok(chunk)
     }
 }
+
+fn write_prop_info<'dom>(
+    prop_info: &mut PropInfo<'dom>,
+    chunk: &mut ChunkBuilder,
+    dom: &'dom WeakDom,
+    id_to_referent: &HashMap<Ref, i32>,
+    shared_string_ids: &HashMap<SharedString, u32>,
+    instances: &[&Instance],
+    type_name: &str,
+) -> Result<(), InnerError> {
+    profiling::scope!("serialize property", &prop_info.canonical_name);
+    log::trace!(
+        "Writing property {}.{} (type {:?})",
+        type_name,
+        prop_info.canonical_name,
+        prop_info.prop_type
+    );
+
+    // Ensure the number of values matches the number of referents.
+    // This happens when instances of the same class have different
+    // sets of properties.
+    prop_info.extend_with_default(instances.len());
+
+    // Helper to generate a type mismatch error with context from
+    // this chunk.
+    let type_mismatch =
+        |i: usize, bad_value: &Variant, valid_type_names: &'static str| {
+            Err(InnerError::PropTypeMismatch {
+                type_name: type_name.to_string(),
+                prop_name: prop_info.canonical_name.to_string(),
+                valid_type_names,
+                actual_type_name: format!("{:?}", bad_value.ty()),
+                instance_full_name: dom.full_path_of(instances[i].referent(), "."),
+            })
+        };
+
+    let invalid_value = |i: usize, bad_value: &Variant| InnerError::InvalidPropValue {
+        instance_full_name: dom.full_path_of(instances[i].referent(), "."),
+        type_name: type_name.to_string(),
+        prop_name: prop_info.canonical_name.to_string(),
+        prop_type: format!("{:?}", bad_value.ty()),
+    };
+
+    if let Some(property_migration) = prop_info.migration {
+        let migrated_values: Vec<_> = prop_info
+            .values
+            .iter()
+            .map(|&value| {
+                property_migration
+                    .perform(value)
+                    // Take original if migration failed
+                    .map_or(Cow::Borrowed(value), Cow::Owned)
+            })
+            .collect();
+
+        write_prop_values(
+            chunk,
+            id_to_referent,
+            shared_string_ids,
+            prop_info.prop_type,
+            migrated_values.iter().map(Cow::as_ref).enumerate(),
+            type_mismatch,
+            invalid_value,
+        )?;
+    } else {
+        write_prop_values(
+            chunk,
+            id_to_referent,
+            shared_string_ids,
+            prop_info.prop_type,
+            prop_info.values.iter().copied().enumerate(),
+            type_mismatch,
+            invalid_value,
+        )?;
+    };
+
+    Ok(())
+}
+fn write_prop_values<'a, I, TypeMismatch, InvalidValue>(
+    chunk: &mut ChunkBuilder,
+    id_to_referent: &HashMap<Ref, i32>,
+    shared_string_ids: &HashMap<SharedString, u32>,
+    prop_type: Type,
+    values: I,
+    type_mismatch: TypeMismatch,
+    invalid_value: InvalidValue,
+) -> Result<(), InnerError>
+where
+    I: ExactSizeIterator<Item = (usize, &'a Variant)>,
+    TypeMismatch: Fn(usize, &Variant, &'static str) -> Result<(), InnerError>,
+    InvalidValue: Fn(usize, &Variant) -> InnerError,
+{
+    match prop_type {
+        Type::String => {
+            for (i, rbx_value) in values {
+                match rbx_value {
+                    Variant::String(value) => {
+                        chunk.write_string(value)?;
+                    }
+                    Variant::ContentId(value) => {
+                        chunk.write_string(value.as_ref())?;
+                    }
+                    Variant::BinaryString(value) => {
+                        chunk.write_binary_string(value.as_ref())?;
+                    }
+                    Variant::Tags(value) => {
+                        let buf = value.encode();
+                        chunk.write_binary_string(&buf)?;
+                    }
+                    Variant::Attributes(value) => {
+                        let mut buf = Vec::new();
+
+                        value
+                            .to_writer(&mut buf)
+                            .map_err(|_| invalid_value(i, rbx_value))?;
+
+                        chunk.write_binary_string(&buf)?;
+                    }
+                    Variant::MaterialColors(value) => {
+                        chunk.write_binary_string(&value.encode())?;
+                    }
+                    _ => {
+                        return type_mismatch(
+                            i,
+                            rbx_value,
+                            "String, ContentId, Tags, Attributes, MaterialColors, or BinaryString",
+                        );
+                    }
+                }
+            }
+        }
+        Type::Bool => {
+            for (i, rbx_value) in values {
+                if let Variant::Bool(value) = rbx_value {
+                    chunk.write_bool(*value)?;
+                } else {
+                    return type_mismatch(i, rbx_value, "Bool");
+                }
+            }
+        }
+        // A number wider than the reflection database declares
+        // (Studio writes some float properties as doubles) is
+        // narrowed instead of failing the whole file.
+        Type::Int32 => {
+            let mut buf = Vec::with_capacity(values.len());
+
+            for (i, rbx_value) in values {
+                match rbx_value {
+                    Variant::Int32(value) => buf.push(*value),
+                    Variant::Int64(value) => buf.push(*value as i32),
+                    Variant::Float32(value) if value.fract() == 0.0 => {
+                        buf.push(*value as i32)
+                    }
+                    Variant::Float64(value) if value.fract() == 0.0 => {
+                        buf.push(*value as i32)
+                    }
+                    _ => return type_mismatch(i, rbx_value, "Int32"),
+                }
+            }
+
+            chunk.write_interleaved_i32_array(buf)?;
+        }
+        Type::Float32 => {
+            let mut buf = Vec::with_capacity(values.len());
+
+            for (i, rbx_value) in values {
+                match rbx_value {
+                    Variant::Float32(value) => buf.push(*value),
+                    Variant::Float64(value) => buf.push(*value as f32),
+                    Variant::Int32(value) => buf.push(*value as f32),
+                    Variant::Int64(value) => buf.push(*value as f32),
+                    _ => return type_mismatch(i, rbx_value, "Float32"),
+                }
+            }
+
+            chunk.write_interleaved_f32_array(buf)?;
+        }
+        Type::Float64 => {
+            for (i, rbx_value) in values {
+                match rbx_value {
+                    Variant::Float64(value) => {
+                        chunk.write_le_f64(*value)?;
+                    }
+                    Variant::Float32(value) => {
+                        chunk.write_le_f64(*value as f64)?;
+                    }
+                    Variant::Int32(value) => {
+                        chunk.write_le_f64(*value as f64)?;
+                    }
+                    Variant::Int64(value) => {
+                        chunk.write_le_f64(*value as f64)?;
+                    }
+                    _ => return type_mismatch(i, rbx_value, "Float64"),
+                }
+            }
+        }
+        Type::UDim => {
+            let mut scale = Vec::with_capacity(values.len());
+            let mut offset = Vec::with_capacity(values.len());
+
+            for (i, rbx_value) in values {
+                if let Variant::UDim(value) = rbx_value {
+                    scale.push(value.scale);
+                    offset.push(value.offset);
+                } else {
+                    return type_mismatch(i, rbx_value, "UDim");
+                }
+            }
+
+            chunk.write_interleaved_f32_array(scale)?;
+            chunk.write_interleaved_i32_array(offset)?;
+        }
+        Type::UDim2 => {
+            let mut scale_x = Vec::with_capacity(values.len());
+            let mut scale_y = Vec::with_capacity(values.len());
+            let mut offset_x = Vec::with_capacity(values.len());
+            let mut offset_y = Vec::with_capacity(values.len());
+
+            for (i, rbx_value) in values {
+                if let Variant::UDim2(value) = rbx_value {
+                    scale_x.push(value.x.scale);
+                    scale_y.push(value.y.scale);
+                    offset_x.push(value.x.offset);
+                    offset_y.push(value.y.offset);
+                } else {
+                    return type_mismatch(i, rbx_value, "UDim2");
+                }
+            }
+
+            chunk.write_interleaved_f32_array(scale_x)?;
+            chunk.write_interleaved_f32_array(scale_y)?;
+            chunk.write_interleaved_i32_array(offset_x)?;
+            chunk.write_interleaved_i32_array(offset_y)?;
+        }
+        Type::Font => {
+            for (i, rbx_value) in values {
+                if let Variant::Font(value) = rbx_value {
+                    chunk.write_string(&value.family)?;
+                    chunk.write_le_u16(value.weight.as_u16())?;
+                    chunk.write_u8(value.style.as_u8())?;
+                    chunk.write_string(
+                        value.cached_face_id.as_deref().unwrap_or_default(),
+                    )?;
+                } else {
+                    return type_mismatch(i, rbx_value, "Font");
+                }
+            }
+        }
+        Type::Ray => {
+            for (i, rbx_value) in values {
+                if let Variant::Ray(value) = rbx_value {
+                    chunk.write_le_f32(value.origin.x)?;
+                    chunk.write_le_f32(value.origin.y)?;
+                    chunk.write_le_f32(value.origin.z)?;
+                    chunk.write_le_f32(value.direction.x)?;
+                    chunk.write_le_f32(value.direction.y)?;
+                    chunk.write_le_f32(value.direction.z)?;
+                } else {
+                    return type_mismatch(i, rbx_value, "Ray");
+                }
+            }
+        }
+        Type::Faces => {
+            for (i, rbx_value) in values {
+                if let Variant::Faces(value) = rbx_value {
+                    chunk.write_u8(value.bits())?;
+                } else {
+                    return type_mismatch(i, rbx_value, "Faces");
+                }
+            }
+        }
+        Type::Axes => {
+            for (i, rbx_value) in values {
+                if let Variant::Axes(value) = rbx_value {
+                    chunk.write_u8(value.bits())?;
+                } else {
+                    return type_mismatch(i, rbx_value, "Axes");
+                }
+            }
+        }
+        Type::BrickColor => {
+            let mut numbers = Vec::with_capacity(values.len());
+
+            for (i, rbx_value) in values {
+                if let Variant::BrickColor(value) = rbx_value {
+                    numbers.push(*value as u32);
+                } else if let Variant::Int32(value) = rbx_value {
+                    numbers.push(*value as u32);
+                } else {
+                    return type_mismatch(i, rbx_value, "BrickColor");
+                }
+            }
+
+            chunk.write_interleaved_u32_array(numbers)?;
+        }
+        Type::Color3 => {
+            let mut r = Vec::with_capacity(values.len());
+            let mut g = Vec::with_capacity(values.len());
+            let mut b = Vec::with_capacity(values.len());
+
+            for (i, rbx_value) in values {
+                if let Variant::Color3(value) = rbx_value {
+                    r.push(value.r);
+                    g.push(value.g);
+                    b.push(value.b);
+                } else {
+                    return type_mismatch(i, rbx_value, "Color3");
+                }
+            }
+
+            chunk.write_interleaved_f32_array(r)?;
+            chunk.write_interleaved_f32_array(g)?;
+            chunk.write_interleaved_f32_array(b)?;
+        }
+        Type::Vector2 => {
+            let mut x = Vec::with_capacity(values.len());
+            let mut y = Vec::with_capacity(values.len());
+
+            for (i, rbx_value) in values {
+                if let Variant::Vector2(value) = rbx_value {
+                    x.push(value.x);
+                    y.push(value.y)
+                } else {
+                    return type_mismatch(i, rbx_value, "Vector2");
+                }
+            }
+
+            chunk.write_interleaved_f32_array(x)?;
+            chunk.write_interleaved_f32_array(y)?;
+        }
+        Type::Vector3 => {
+            let mut x = Vec::with_capacity(values.len());
+            let mut y = Vec::with_capacity(values.len());
+            let mut z = Vec::with_capacity(values.len());
+
+            for (i, rbx_value) in values {
+                if let Variant::Vector3(value) = rbx_value {
+                    x.push(value.x);
+                    y.push(value.y);
+                    z.push(value.z)
+                } else {
+                    return type_mismatch(i, rbx_value, "Vector3");
+                }
+            }
+
+            chunk.write_interleaved_f32_array(x)?;
+            chunk.write_interleaved_f32_array(y)?;
+            chunk.write_interleaved_f32_array(z)?;
+        }
+        Type::CFrame => {
+            let mut rotations = Vec::with_capacity(values.len());
+            let mut x = Vec::with_capacity(values.len());
+            let mut y = Vec::with_capacity(values.len());
+            let mut z = Vec::with_capacity(values.len());
+
+            for (i, rbx_value) in values {
+                if let Variant::CFrame(value) = rbx_value {
+                    rotations.push(value.orientation);
+                    x.push(value.position.x);
+                    y.push(value.position.y);
+                    z.push(value.position.z);
+                } else {
+                    return type_mismatch(i, rbx_value, "CFrame");
+                }
+            }
+
+            for matrix in rotations {
+                if let Some(id) = matrix.to_basic_rotation_id() {
+                    chunk.write_u8(id)?;
+                } else {
+                    chunk.write_u8(0x00)?;
+
+                    chunk.write_le_f32(matrix.x.x)?;
+                    chunk.write_le_f32(matrix.x.y)?;
+                    chunk.write_le_f32(matrix.x.z)?;
+
+                    chunk.write_le_f32(matrix.y.x)?;
+                    chunk.write_le_f32(matrix.y.y)?;
+                    chunk.write_le_f32(matrix.y.z)?;
+
+                    chunk.write_le_f32(matrix.z.x)?;
+                    chunk.write_le_f32(matrix.z.y)?;
+                    chunk.write_le_f32(matrix.z.z)?;
+                }
+            }
+
+            chunk.write_interleaved_f32_array(x)?;
+            chunk.write_interleaved_f32_array(y)?;
+            chunk.write_interleaved_f32_array(z)?;
+        }
+        Type::Enum => {
+            let mut buf = Vec::with_capacity(values.len());
+
+            for (i, rbx_value) in values {
+                match rbx_value {
+                    Variant::Enum(value) => buf.push(value.to_u32()),
+                    Variant::EnumItem(EnumItem { value, .. }) => buf.push(*value),
+                    _ => return type_mismatch(i, rbx_value, "Enum or EnumItem"),
+                }
+            }
+
+            chunk.write_interleaved_u32_array(buf)?;
+        }
+        Type::Ref => {
+            let mut buf = Vec::with_capacity(values.len());
+
+            for (i, rbx_value) in values {
+                if let Variant::Ref(value) = rbx_value {
+                    if let Some(id) = id_to_referent.get(value) {
+                        buf.push(*id);
+                    } else {
+                        buf.push(-1);
+                    }
+                } else {
+                    return type_mismatch(i, rbx_value, "Ref");
+                }
+            }
+
+            chunk.write_referent_array(buf)?;
+        }
+        Type::Vector3int16 => {
+            for (i, rbx_value) in values {
+                if let Variant::Vector3int16(value) = rbx_value {
+                    chunk.write_le_i16(value.x)?;
+                    chunk.write_le_i16(value.y)?;
+                    chunk.write_le_i16(value.z)?;
+                } else {
+                    return type_mismatch(i, rbx_value, "Vector3int16");
+                }
+            }
+        }
+        Type::NumberSequence => {
+            for (i, rbx_value) in values {
+                if let Variant::NumberSequence(value) = rbx_value {
+                    chunk.write_le_u32(value.keypoints.len() as u32)?;
+
+                    for keypoint in &value.keypoints {
+                        chunk.write_le_f32(keypoint.time)?;
+                        chunk.write_le_f32(keypoint.value)?;
+                        chunk.write_le_f32(keypoint.envelope)?;
+                    }
+                } else {
+                    return type_mismatch(i, rbx_value, "NumberSequence");
+                }
+            }
+        }
+        Type::ColorSequence => {
+            for (i, rbx_value) in values {
+                if let Variant::ColorSequence(value) = rbx_value {
+                    chunk.write_le_u32(value.keypoints.len() as u32)?;
+
+                    for keypoint in &value.keypoints {
+                        chunk.write_le_f32(keypoint.time)?;
+                        chunk.write_le_f32(keypoint.color.r)?;
+                        chunk.write_le_f32(keypoint.color.g)?;
+                        chunk.write_le_f32(keypoint.color.b)?;
+
+                        // write out a dummy value for envelope, which is serialized but doesn't do anything
+                        chunk.write_le_f32(0.0)?;
+                    }
+                } else {
+                    return type_mismatch(i, rbx_value, "ColorSequence");
+                }
+            }
+        }
+        Type::NumberRange => {
+            for (i, rbx_value) in values {
+                if let Variant::NumberRange(value) = rbx_value {
+                    chunk.write_le_f32(value.min)?;
+                    chunk.write_le_f32(value.max)?;
+                } else {
+                    return type_mismatch(i, rbx_value, "NumberRange");
+                }
+            }
+        }
+        Type::Rect => {
+            let mut x_min = Vec::with_capacity(values.len());
+            let mut y_min = Vec::with_capacity(values.len());
+            let mut x_max = Vec::with_capacity(values.len());
+            let mut y_max = Vec::with_capacity(values.len());
+
+            for (i, rbx_value) in values {
+                if let Variant::Rect(value) = rbx_value {
+                    x_min.push(value.min.x);
+                    y_min.push(value.min.y);
+                    x_max.push(value.max.x);
+                    y_max.push(value.max.y);
+                } else {
+                    return type_mismatch(i, rbx_value, "Rect");
+                }
+            }
+
+            chunk.write_interleaved_f32_array(x_min)?;
+            chunk.write_interleaved_f32_array(y_min)?;
+            chunk.write_interleaved_f32_array(x_max)?;
+            chunk.write_interleaved_f32_array(y_max)?;
+        }
+        Type::PhysicalProperties => {
+            for (i, rbx_value) in values {
+                if let Variant::PhysicalProperties(value) = rbx_value {
+                    // So that we better roundtrip files, we only
+                    // write the AcousticAbsorption bit if we
+                    // have to.
+                    match value {
+                        PhysicalProperties::Default => {
+                            chunk.write_u8(0b00)?;
+                        }
+                        PhysicalProperties::Custom(props) => {
+                            let skip_acoustics = props.acoustic_absorption() == 1.0;
+                            chunk.write_u8(if skip_acoustics { 0b01 } else { 0b11 })?;
+                            chunk.write_le_f32(props.density())?;
+                            chunk.write_le_f32(props.friction())?;
+                            chunk.write_le_f32(props.elasticity())?;
+                            chunk.write_le_f32(props.friction_weight())?;
+                            chunk.write_le_f32(props.elasticity_weight())?;
+                            if !skip_acoustics {
+                                chunk.write_le_f32(props.acoustic_absorption())?;
+                            }
+                        }
+                    }
+                } else {
+                    return type_mismatch(i, rbx_value, "PhysicalProperties");
+                }
+            }
+        }
+        Type::Color3uint8 => {
+            let mut r = Vec::with_capacity(values.len());
+            let mut g = Vec::with_capacity(values.len());
+            let mut b = Vec::with_capacity(values.len());
+
+            for (i, rbx_value) in values {
+                match rbx_value {
+                    Variant::Color3uint8(value) => {
+                        r.push(value.r);
+                        g.push(value.g);
+                        b.push(value.b);
+                    }
+                    Variant::Color3(value) => {
+                        let color: Color3uint8 = (*value).into();
+
+                        r.push(color.r);
+                        g.push(color.g);
+                        b.push(color.b);
+                    }
+                    _ => return type_mismatch(i, rbx_value, "Color3uint8 or Color3"),
+                }
+            }
+
+            chunk.write_all(r.as_slice())?;
+            chunk.write_all(g.as_slice())?;
+            chunk.write_all(b.as_slice())?;
+        }
+        Type::Int64 => {
+            let mut buf = Vec::with_capacity(values.len());
+
+            for (i, rbx_value) in values {
+                match rbx_value {
+                    Variant::Int64(value) => {
+                        buf.push(*value);
+                    }
+                    Variant::Int32(value) => {
+                        buf.push(*value as i64);
+                    }
+                    _ => return type_mismatch(i, rbx_value, "Int64"),
+                }
+            }
+
+            chunk.write_interleaved_i64_array(buf)?;
+        }
+        Type::SharedString => {
+            let mut entries = Vec::with_capacity(values.len());
+
+            for (i, rbx_value) in values {
+                if let Variant::SharedString(value) = rbx_value {
+                    if let Some(id) = shared_string_ids.get(value) {
+                        entries.push(*id);
+                    } else {
+                        panic!(
+                            "SharedString {} was not found during type collection",
+                            value.hash()
+                        )
+                    }
+                } else if let Variant::NetAssetRef(value) = rbx_value {
+                    let sstr_ref = value.as_ref();
+                    if let Some(id) = shared_string_ids.get(sstr_ref) {
+                        entries.push(*id)
+                    } else {
+                        panic!(
+                            "NetAssetRef {} was not found during type collection",
+                            value.hash()
+                        );
+                    }
+                } else {
+                    return type_mismatch(i, rbx_value, "SharedString or NetAssetRef");
+                }
+            }
+
+            chunk.write_interleaved_u32_array(entries)?;
+        }
+        Type::OptionalCFrame => {
+            let mut rotations = Vec::with_capacity(values.len());
+            let mut bools = Vec::with_capacity(values.len());
+            let mut x = Vec::with_capacity(values.len());
+            let mut y = Vec::with_capacity(values.len());
+            let mut z = Vec::with_capacity(values.len());
+
+            chunk.write_u8(Type::CFrame as u8)?;
+
+            for (i, rbx_value) in values {
+                if let Variant::OptionalCFrame(value) = rbx_value {
+                    if let Some(value) = value {
+                        rotations.push(value.orientation);
+                        x.push(value.position.x);
+                        y.push(value.position.y);
+                        z.push(value.position.z);
+                        bools.push(0x01);
+                    } else {
+                        rotations.push(Matrix3::identity());
+                        x.push(0.0);
+                        y.push(0.0);
+                        z.push(0.0);
+                        bools.push(0x00);
+                    }
+                } else {
+                    return type_mismatch(i, rbx_value, "OptionalCFrame");
+                }
+            }
+
+            for matrix in rotations {
+                if let Some(id) = matrix.to_basic_rotation_id() {
+                    chunk.write_u8(id)?;
+                } else {
+                    chunk.write_u8(0x00)?;
+
+                    chunk.write_le_f32(matrix.x.x)?;
+                    chunk.write_le_f32(matrix.x.y)?;
+                    chunk.write_le_f32(matrix.x.z)?;
+
+                    chunk.write_le_f32(matrix.y.x)?;
+                    chunk.write_le_f32(matrix.y.y)?;
+                    chunk.write_le_f32(matrix.y.z)?;
+
+                    chunk.write_le_f32(matrix.z.x)?;
+                    chunk.write_le_f32(matrix.z.y)?;
+                    chunk.write_le_f32(matrix.z.z)?;
+                }
+            }
+
+            chunk.write_interleaved_f32_array(x)?;
+            chunk.write_interleaved_f32_array(y)?;
+            chunk.write_interleaved_f32_array(z)?;
+
+            chunk.write_u8(Type::Bool as u8)?;
+            chunk.write_all(bools.as_slice())?;
+        }
+        Type::UniqueId => {
+            let mut blobs = Vec::with_capacity(values.len());
+            for (i, rbx_value) in values {
+                if let Variant::UniqueId(value) = rbx_value {
+                    let mut blob = [0; 16];
+                    // This is maybe not the best solution to this
+                    // but we can always change it.
+                    blob[0..4].copy_from_slice(&value.index().to_be_bytes());
+                    blob[4..8].copy_from_slice(&value.time().to_be_bytes());
+                    blob[8..]
+                        .copy_from_slice(&value.random().rotate_left(1).to_be_bytes());
+                    blobs.push(blob);
+                } else {
+                    return type_mismatch(i, rbx_value, "UniqueId");
+                }
+            }
+
+            chunk.write_interleaved_bytes::<16, _>(blobs)?;
+        }
+        Type::SecurityCapabilities => {
+            let mut capabilities = Vec::with_capacity(values.len());
+
+            for (i, rbx_value) in values {
+                if let Variant::SecurityCapabilities(value) = rbx_value {
+                    capabilities.push(value.bits() as i64)
+                } else {
+                    return type_mismatch(i, rbx_value, "SecurityCapabilities");
+                }
+            }
+
+            chunk.write_interleaved_i64_array(capabilities)?;
+        }
+        Type::Content => {
+            let mut source_types = Vec::with_capacity(values.len());
+            let mut uris = Vec::with_capacity(values.len());
+            let mut objects = Vec::new();
+            for (i, rbx_value) in values {
+                if let Variant::Content(content) = rbx_value {
+                    source_types.push(match content.value() {
+                        ContentType::None => 0,
+                        ContentType::Uri(uri) => {
+                            uris.push(uri.as_str());
+                            1
+                        }
+                        ContentType::Object(referent) => {
+                            if let Some(id) = id_to_referent.get(referent) {
+                                objects.push(*id);
+                            } else {
+                                objects.push(-1);
+                            }
+                            2
+                        }
+                        _ => return Err(invalid_value(i, rbx_value)),
+                    });
+                } else {
+                    return type_mismatch(i, rbx_value, "Content");
+                }
+            }
+            chunk.write_interleaved_i32_array(source_types)?;
+
+            chunk.write_le_u32(uris.len() as u32)?;
+            for uri in uris {
+                chunk.write_string(uri)?;
+            }
+            chunk.write_le_u32(objects.len() as u32)?;
+            chunk.write_referent_array(objects)?;
+
+            // If we ever need to support the external referents,
+            // we will need to add it here.
+            chunk.write_le_u32(0)?;
+        }
+    }
+    Ok(())
+}
+
 fn fallback_default_value(rbx_type: VariantType) -> Option<&'static Variant> {
     use std::sync::LazyLock;
     static DEFAULT_STRING: Variant = Variant::String(String::new());

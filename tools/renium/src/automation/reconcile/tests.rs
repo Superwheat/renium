@@ -3288,6 +3288,74 @@ fn a_file_identity_reused_for_another_class_is_a_new_instance_not_a_replacement(
     assert_eq!(plan.in_place_instances.len(), 3);
 }
 
+/// Told by the last sync, or without one by the UniqueIds both copies hold.
+#[test]
+fn a_class_changed_in_the_files_among_namesakes_changes_in_place() {
+    let store = PathBuf::from("instances/Workspace.renium");
+    for last_sync in [true, false] {
+        let mut document = twin_document();
+        twin_add(&mut document, 0, "Car", "Model", json!({}));
+        for size in 1..=40 {
+            let mut held = json!({ "Size": { "_type": "Vector3", "x": size, "y": 1, "z": 1 } });
+            if !last_sync {
+                let id = format!("{size:032x}");
+                held["UniqueId"] = json!({ "_type": "UniqueId", "value": id });
+            }
+            let color = twin_add(&mut document, 1, "Color", "MeshPart", held);
+            twin_add(&mut document, color, "Mesh", "Folder", json!({}));
+        }
+        // Every Studio session numbers its instances anew.
+        let [synced, studio] = [0, 3].map(|session| {
+            if session > 0 {
+                let mesh_alone = ("DoubleSided".to_string(), json!(true));
+                document.instances[8].properties.extend([mesh_alone]);
+            }
+            for (index, instance) in document.instances.iter_mut().enumerate() {
+                instance.settings_id = format!("debug:0_{}", index + session);
+            }
+            workspace_store_snapshot(document.clone())
+        });
+        let mut document = settings_document(synced.entries.get(&store)).unwrap();
+        let mut ids = HashSet::new();
+        for (index, instance) in document.instances.iter_mut().enumerate().skip(2) {
+            match index % 6 {
+                2 => {
+                    instance.class_name = "Part".to_string();
+                    ids.insert(("Workspace".to_string(), instance.settings_id.clone()));
+                }
+                4 => _ = (instance.properties).insert("Transparency".to_string(), json!(0.25)),
+                _ => {}
+            }
+        }
+        let files = workspace_store_snapshot(document);
+        let mut prepared = HashMap::new();
+        let differing = if last_sync {
+            let preference = ConflictPreference::None;
+            let (merged, conflicts, changes) =
+                merge_snapshots_with_changes(Some(&synced), &files, &studio, preference, None)
+                    .unwrap();
+            assert!(conflicts.is_empty(), "{conflicts:?}");
+            assert!(merged.entries.get(&store) == files.entries.get(&store));
+            let previous = changes.aligned_studio[&store].clone();
+            let current = settings_document(merged.entries.get(&store)).unwrap();
+            let change = PreparedEditorSettingsChange { previous, current };
+            prepared.insert(store.clone(), change);
+            changes.studio
+        } else {
+            let found = Some(&mut prepared);
+            super::replacement::snapshot_differences_prepared(&files, &studio, found, true).unwrap()
+        };
+        let plan = reconciliation_push_plan_for_paths_with_prepared_settings(
+            &studio, &files, &differing, &prepared, false, false,
+        )
+        .unwrap();
+        assert!(plan.instance_deletes.is_empty());
+        let changed = plan.previous_class_names.into_keys();
+        assert_eq!(changed.collect::<HashSet<_>>(), ids);
+        assert_eq!(plan.target_settings_ids.len(), 27);
+    }
+}
+
 #[test]
 fn a_store_missing_from_the_files_is_a_conflict_not_a_deletion() {
     let store = PathBuf::from("instances/Workspace.renium");
@@ -3510,6 +3578,31 @@ fn both_sides_editing_a_script_one_side_renamed_is_a_conflict_at_the_files_path(
         assert_eq!(script_text(&merged, "B.luau").as_deref(), Some(text));
         assert_eq!(script_text(&merged, "A.luau"), None);
     }
+
+    // Studio can hold a copy of the script at its new name already: the text
+    // goes to the script, whatever stands at the path.
+    let files = scripts_snapshot(
+        &[("a", "B", "ModuleScript"), ("copy", "B", "ModuleScript")],
+        &[("B.luau", "return 'edit'"), ("B_2.luau", "return 'edit'")],
+    );
+    let studio = scripts_snapshot(
+        &[("a", "A", "ModuleScript"), ("copy", "B", "ModuleScript")],
+        &[("A.luau", "return 'base'"), ("B.luau", "return 'edit'")],
+    );
+    let mut prepared = HashMap::new();
+    let found = Some(&mut prepared);
+    let differing =
+        super::replacement::snapshot_differences_prepared(&files, &studio, found, true).unwrap();
+    let plan = reconciliation_push_plan_for_paths_with_prepared_settings(
+        &studio, &files, &differing, &prepared, false, false,
+    )
+    .unwrap();
+    let text = PathBuf::from("src/ReplicatedStorage/B.luau");
+    assert!(
+        plan.changed_paths.contains(&text),
+        "{:?}",
+        plan.changed_paths
+    );
 }
 
 #[test]

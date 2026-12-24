@@ -1451,7 +1451,7 @@ pub(crate) fn saved_children_line_in(root: &Path, src: &Path, error: &str) -> Op
         .iter()
         .any(|child| ctx.document.instances[*child].name == missing)
         .then(|| format!(
-            "the saved place has {missing} in {path}; it is not there in this session (not replicated or streamed in yet, or removed by a script)"
+            "the project has {missing} in {path}; it is not there in this session (not pushed, not replicated or streamed in yet, or removed by a script)"
         ))
 }
 

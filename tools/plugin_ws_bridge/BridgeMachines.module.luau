@@ -15,6 +15,8 @@ local ALONE = { VectorForce = true, LinearVelocity = true, AngularVelocity = tru
 -- Classes that hold their two attachments on one point, or on one line.
 local ON_POINT = { HingeConstraint = true, BallSocketConstraint = true, UniversalConstraint = true, RigidConstraint = true }
 local ON_LINE = { PrismaticConstraint = true, CylindricalConstraint = true }
+-- What hangs between two points of a map as a rope or a bar that shows.
+local DRAWN = { RopeConstraint = true, RodConstraint = true, SpringConstraint = true }
 local SAME_AXIS = { HingeConstraint = true, RigidConstraint = true, PrismaticConstraint = true }
 
 local BridgeMachines = {}
@@ -128,7 +130,7 @@ function BridgeMachines.faults(target, say)
 			joined[other] = true
 		end
 		if root.Anchored and (ALONE[class] or other.Anchored) then
-			if not isCharacter then
+			if not isCharacter and not (DRAWN[class] and joint.Visible) then
 				say(97, joint, "moves nothing: %s is anchored", first)
 			end
 			continue
@@ -658,7 +660,7 @@ function BridgeMachines.watch(target)
 			table.insert(lines, if seat then nil else stopLine(false))
 		elseif not (broke or worst.held) then
 			local spun = spinLine()
-			table.insert(lines, if spun then `{rounded(elapsed)} s, {spun}` elseif isBody or not body.Anchored then `did not move in {rounded(elapsed)} s{if body.Anchored then `: {body.Name} is anchored` else ""}` else nil)
+			table.insert(lines, if spun then `{rounded(elapsed)} s, {spun}` elseif isBody == body.Anchored then `did not move in {rounded(elapsed)} s{if body.Anchored then `: {body.Name} is anchored` else ""}` else nil)
 		end
 		if broke then
 			local lost = pieces.most - pieces.now

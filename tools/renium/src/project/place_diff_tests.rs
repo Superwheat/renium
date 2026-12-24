@@ -110,6 +110,18 @@ fn changed_field_scan_knows_class_defaults_and_asset_spellings() {
         1,
         "a box placeholder is reported even if a default happened to match"
     );
+    for (fidelity, changed) in [("Box", 0), ("Hull", 1)] {
+        let mut pulled = placeholder.clone();
+        let fidelity =
+            json!({"_type": "EnumItem", "enumType": "CollisionFidelity", "name": fidelity});
+        pulled.insert("CollisionFidelity".into(), fidelity);
+        assert_eq!(
+            changed_fields_of(Some("MeshPart"), &placeholder, &pulled, false).len(),
+            changed
+        );
+    }
+    let state = |state: i32| Map::from_iter([("ModifiedState".to_string(), json!(state))]);
+    assert!(changed_fields_of(Some("PackageLink"), &state(1), &state(-1), false).is_empty());
 
     let url = serde_json::from_value::<Map<String, Value>>(
         json!({"TextureContent": "http://www.roblox.com/asset/?id=13125202269"}),
@@ -448,6 +460,27 @@ fn modern_content_uri_aliases_match_legacy_and_dual_serialized_properties() {
             "PantsTemplate",
             "http://www.roblox.com/asset/?id=6494081391",
         ),
+        (
+            "Print",
+            "ShirtGraphic",
+            "TextureContent",
+            "Graphic",
+            "http://www.roblox.com/asset/?id=6494081392",
+        ),
+        (
+            "Cage",
+            "WrapTarget",
+            "HSRContent",
+            "HSRAssetId",
+            "https://assetdelivery.roblox.com/v1/asset?id=6494081393",
+        ),
+        (
+            "Coat",
+            "WrapLayer",
+            "HSRContent",
+            "HSRAssetId",
+            "rbxassetid://6494081394",
+        ),
     ];
     let build = |mode: &str| {
         let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
@@ -703,6 +736,29 @@ Workspace.Shop (Model): PrimaryPart none -> Workspace.Shop.Counter
         words(place(true), place(true), None),
         "Live.rbxl and Mine.rbxl hold the same"
     );
+    let run = |empty: &[&str]| {
+        let mut dom = place(true);
+        for service in empty {
+            dom.insert(dom.root_ref(), InstanceBuilder::new(*service));
+        }
+        dom
+    };
+    for (empty, told) in [
+        (&["Debris"][..], "Debris (empty service)"),
+        (
+            &["Debris", "HttpService", "TweenService"],
+            "3 empty services: Debris, HttpService, TweenService",
+        ),
+    ] {
+        let services = (services.iter().cloned())
+            .chain(empty.iter().map(|service| service.to_string()))
+            .collect();
+        let result = compare(place(true), run(empty), &services, &args).unwrap();
+        assert_eq!(
+            crate::project::place_diff_words::text(&result, &sides, None),
+            format!("- Live.rbxl  + Mine.rbxl\nonly in Mine.rbxl: {told}\n{same}")
+        );
+    }
     let swept = |source: fn(usize) -> String| {
         let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
         let scripts = (1..=7).map(|number| {

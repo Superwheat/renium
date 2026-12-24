@@ -19,7 +19,7 @@ use super::super::sim::{
     FOLDER_ONLY, Node, Op, Side, Tree, add_second_service, edit_freely, first_tree,
 };
 use super::*;
-use crate::tests::support::{SimRng as Rng, run_seeds};
+use crate::tests::support::{SimRng as Rng, run_seeds_and};
 
 type Marks = BTreeMap<String, usize>;
 
@@ -1818,7 +1818,8 @@ fn run_day(seed: u64, log: &mut Vec<String>) -> Result<()> {
 
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
-    run_seeds(60, |seed, log| {
+    const FAILED: [u64; 8] = [186, 894, 1136, 1983, 2068, 2841, 30249, 32023];
+    run_seeds_and(60, &FAILED, |seed, log| {
         run_day(seed, log).map_err(|error| format!("{error:#}"))
     });
 }

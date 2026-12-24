@@ -499,7 +499,12 @@ local function compareReviewNodes(a, b)
 	local bn = string.lower(b.name)
 	local ap, ad = string.match(an, "^(.-)(%d+)$")
 	local bp, bd = string.match(bn, "^(.-)(%d+)$")
-	if ap and bp and ap == bp then
+	if an == bn then
+		if a.ordinal == b.ordinal then
+			return a.status == "removed" and b.status ~= "removed"
+		end
+		return a.ordinal < b.ordinal
+	elseif ap and bp and ap == bp then
 		return tonumber(ad) < tonumber(bd)
 	end
 	return an < bn
@@ -595,6 +600,32 @@ local function buildReviewTree(summaryRows, groups, helpers)
 		return node
 	end
 
+	-- A new instance is no other than itself, also where Studio holds one at its
+	-- path: it and what goes into it have nodes of their own.
+	local function pathStep(group, index)
+		local ordinal = if type(group.pathOrdinals) == "table" then tonumber(group.pathOrdinals[index]) or 1 else 1
+		return tostring(group.pathSegments[index]), ordinal
+	end
+	local function removes(group)
+		for _, entry in group.entries do
+			if entry.kind == "instanceRemove" then
+				return true
+			end
+		end
+		return false
+	end
+	local newPaths = {}
+	for _, group in groups do
+		if group.recreate and not removes(group) then
+			local path = tostring(group.pathSegments[1])
+			for index = 2, #group.pathSegments do
+				local name, ordinal = pathStep(group, index)
+				path ..= `\1{name}\1{ordinal}`
+			end
+			newPaths[path] = true
+		end
+	end
+
 	for _, group in ipairs(groups) do
 		if helpers.yieldForBudget then
 			helpers.yieldForBudget()
@@ -602,21 +633,24 @@ local function buildReviewTree(summaryRows, groups, helpers)
 		local segments = group.pathSegments
 		local node = serviceNode(tostring(segments[1]))
 		local resolvedInstance = nil
-		local resolved = helpers.resolveInstance(group, liveChildrenByParent)
+		local goes = removes(group)
+		local resolved = if group.recreate and not goes then nil else helpers.resolveInstance(group, liveChildrenByParent)
 		if typeof(resolved) == "Instance" then
 			resolvedInstance = resolved
 		end
 		local desiredParentNode = node
+		local path = tostring(segments[1])
 		for i = 2, #segments do
-			local name = tostring(segments[i])
-			local ordinal = if type(group.pathOrdinals) == "table" then tonumber(group.pathOrdinals[i]) or 1 else 1
-			local key = name .. "\1" .. tostring(ordinal)
+			local name, ordinal = pathStep(group, i)
+			path ..= `\1{name}\1{ordinal}`
+			local isNew = not goes and newPaths[path]
+			local key = `{name}\1{ordinal}{if isNew then "\1new" else ""}`
 			local child = node.childByKey[key]
 			if not child then
 				local liveSameName = liveNamed(node.instance, name)
-				local liveChild = i == #segments and resolvedInstance
-					or liveSameName and liveSameName[math.max(ordinal, 1)]
-					or nil
+				local liveChild = if isNew
+					then nil
+					else i == #segments and resolvedInstance or liveSameName and liveSameName[math.max(ordinal, 1)] or nil
 				local className = if liveChild
 					then liveChild.ClassName
 					elseif i == #segments then tostring(group.className or "Folder")
@@ -694,23 +728,25 @@ local function buildReviewTree(summaryRows, groups, helpers)
 				end
 			end
 		end
+		local function becomes(className)
+			if node.instance.ClassName ~= className then
+				table.insert(node.props, {
+					name = "ClassName",
+					typeName = "string",
+					oldText = node.instance.ClassName,
+					newText = className,
+				})
+			end
+		end
 		for _, entry in ipairs(group.entries) do
-			if entry.kind == "instanceRemove" or (entry.kind == "source" and entry.deleted == true) then
+			if entry.kind == "instanceRemove" and not group.recreate or entry.kind == "source" and entry.deleted == true then
 				node.status = "removed"
-			elseif entry.kind == "instanceReconcile" then
-				local className = tostring(group.className or node.className)
-				if not node.instance then
-					node.status = "added"
-				elseif node.instance.ClassName ~= className then
-					table.insert(node.props, {
-						name = "ClassName",
-						typeName = "string",
-						oldText = node.instance.ClassName,
-						newText = className,
-					})
+			elseif entry.kind == "instanceReconcile" or entry.kind == "instanceAdd" then
+				if node.instance then
+					becomes(tostring(group.className or node.className))
+				else
+					node.status = node.status or "added"
 				end
-			elseif entry.kind == "instanceAdd" and not node.instance and not node.status then
-				node.status = "added"
 			elseif entry.kind == "instanceReplace" then
 				local newClass = tostring(group.className or "")
 				if not node.instance then
@@ -719,13 +755,8 @@ local function buildReviewTree(summaryRows, groups, helpers)
 					end
 				elseif newClass == "Folder" and node.instance:IsA("LuaSourceContainer") then
 					node.status = "removed"
-				elseif newClass ~= "" and node.instance.ClassName ~= newClass then
-					table.insert(node.props, {
-						name = "ClassName",
-						typeName = "string",
-						oldText = node.instance.ClassName,
-						newText = newClass,
-					})
+				elseif newClass ~= "" then
+					becomes(newClass)
 				end
 			elseif entry.kind == "source" then
 				node.sourceEdited = true
@@ -739,7 +770,7 @@ local function buildReviewTree(summaryRows, groups, helpers)
 						haveOld = true
 					else
 						local okCall, okDecode, decoded =
-							pcall(helpers.decodeValue, entry.oldValue, name, group.service, liveChildrenByParent)
+							pcall(helpers.decodeValue, entry.oldValue, name, group.service, liveChildrenByParent, node.instance)
 						if okCall and okDecode then
 							haveOld = true
 							oldValue = decoded
@@ -766,9 +797,12 @@ local function buildReviewTree(summaryRows, groups, helpers)
 				local truncated = type(entry.value) == "table" and entry.value._reviewTruncated == true
 				if deleting then
 					haveNew = true
+				elseif entry.reset and node.instance then
+					local okCall, okRead, value = pcall(helpers.readProperty, node.instance, name, true)
+					haveNew, newValue = okCall and okRead, value
 				elseif not truncated then
 					local okCall, okDecode, decoded =
-						pcall(helpers.decodeValue, entry.value, name, group.service, liveChildrenByParent)
+						pcall(helpers.decodeValue, entry.value, name, group.service, liveChildrenByParent, node.instance)
 					if okCall and okDecode then
 						haveNew = true
 						newValue = decoded
@@ -781,6 +815,7 @@ local function buildReviewTree(summaryRows, groups, helpers)
 					local newText = if deleting
 						then "Not set"
 						elseif haveNew then formatLiveValue(newValue) or "Default"
+						elseif entry.reset then "Default"
 						elseif truncated then tostring(entry.value.summary or "Structured value")
 						else formatPushValue(entry.value)
 					local componentOldValue = haveOld and not oldValueMissing and oldValue or nil
@@ -871,6 +906,51 @@ local function isScriptWork(row)
 	return true
 end
 
+-- What will not be the same after the push, a line for each instance: `+` a new
+-- and `-` a removed one with the number of those that come or go inside it, and
+-- of the others each value before and after. Also how many lines are left out.
+local function reviewLines(roots, most)
+	local lines, more = {}, 0
+	local function add(line)
+		if #lines < most then
+			table.insert(lines, line)
+		else
+			more += 1
+		end
+	end
+	local function addedIn(node)
+		local count = 0
+		for _, child in node.children do
+			count += (if child.status == "added" then 1 else 0) + addedIn(child)
+		end
+		return count
+	end
+	local function visit(node, path, parentStatus)
+		if node.summary then
+			add(`{node.name}: {node.note}`)
+		elseif node.status == nil then
+			local changes = if node.sourceEdited then { "Source" } else {}
+			for _, prop in node.props do
+				table.insert(changes, `{prop.name} {if prop.oldText then `{prop.oldText} -> ` else "= "}{prop.newText}`)
+			end
+			if #changes > 0 then
+				add(`{path}: {table.concat(changes, "; ")}`)
+			end
+		elseif node.status ~= parentStatus then
+			local isNew = node.status == "added"
+			local inside = if isNew then addedIn(node) elseif node.instance then #node.instance:GetDescendants() else 0
+			add(`{if isNew then "+" else "-"} {path} {node.className}{if inside > 0 then ` with {inside} inside` else ""}`)
+		end
+		for _, child in node.children do
+			visit(child, `{path}.{child.displayName}`, node.status)
+		end
+	end
+	for _, node in roots do
+		visit(node, node.displayName, nil)
+	end
+	return lines, more
+end
+
 local function flattenReviewTree(roots)
 	local visible = {}
 	local function visit(node, depth)
@@ -924,5 +1004,6 @@ return {
 	classIconData = reviewClassIconData,
 	buildTree = buildReviewTree,
 	isScriptWork = isScriptWork,
+	lines = reviewLines,
 	flattenTree = flattenReviewTree,
 }

@@ -316,8 +316,9 @@ fn follow_moves(
 }
 
 /// What a push of `chosen` sends too: the stores and the file of each script
-/// that moved from or to one of those, and the files gone from there, but
-/// for those gone with a store. One that moved to such a service is refused.
+/// that moved from or to one of those, and the files gone from there, each
+/// with the other form its script's file has now, but for those gone with a
+/// store. One that moved to such a service is refused.
 pub(crate) fn with_moved(
     context: &BoundContext,
     synced: &SyncedFiles,
@@ -368,7 +369,11 @@ pub(crate) fn with_moved(
             let place = script_place(source, path);
             place.is_some_and(|place| is_chosen(&place) && !away.contains(&place[0]))
         })
-        .filter(|path| !path.exists());
+        .filter(|path| !path.exists())
+        .flat_map(|path| {
+            let now = other_file_form(&path).filter(|now| now.exists());
+            std::iter::once(path).chain(now)
+        });
     paths.extend(gone);
     Ok(paths.into_iter().collect())
 }

@@ -52,17 +52,16 @@ pub(crate) fn ensure_editor_source_target_in_bytecode(
     ensure_editor_source_target_with_index(document, spec, &HashSet::new(), &mut index)
 }
 
-/// Gives an instance another class, with only the properties that one has.
-/// A property the database does not know yet is taken for one of the old
-/// class.
+/// Gives an instance another class, without the properties only its old one
+/// has.
 pub(crate) fn change_class(instance: &mut SettingsBytecodeInstance, class_name: &str) {
     instance.class_name = class_name.to_string();
-    keep_properties_of(class_name, &mut instance.properties, None);
+    keep_fields_of(class_name, &mut instance.properties, None);
 }
 
-/// Leaves of `properties` those a `class_name` has, as the database says or
-/// an instance that `is` one.
-pub(crate) fn keep_properties_of(
+/// Leaves of `properties` those that `class_name` has, as the database says or
+/// an instance that `is` one. Any other is one of the class it had before.
+pub(crate) fn keep_fields_of(
     class_name: &str,
     properties: &mut Map<String, Value>,
     is: Option<&Map<String, Value>>,
@@ -462,6 +461,32 @@ pub(crate) fn document_instance_index_by_settings_id(
 mod tests {
     use super::*;
     use crate::tests::support::{SimRng, settings_document, settings_instance};
+
+    #[test]
+    fn a_script_file_takes_the_place_of_a_folder_alone() {
+        let root = settings_instance("root", "Workspace", "Workspace", None);
+        for (class, taken) in [("Folder", true), ("StringValue", false)] {
+            let mut held = settings_instance("held", "Main", class, Some(0));
+            let of_folders = ("NotInTheDatabase".to_string(), Value::Bool(true));
+            held.properties.extend([of_folders]);
+            let mut document = settings_document(vec![root.clone(), held]);
+            let spec = EditorSourcePathSpec {
+                service: "Workspace".into(),
+                class_name: "ModuleScript".into(),
+                run_context: None,
+                is_init: false,
+                instance_name: "Main".into(),
+                instance_stem: "Main".into(),
+                parent_components: Vec::new(),
+                path_segments: vec!["Main".into()],
+            };
+            let ensured = ensure_editor_source_target_in_bytecode(&mut document, &spec);
+            assert_eq!(ensured.is_ok(), taken);
+            let held = &document.instances[1];
+            assert_eq!(held.class_name == "ModuleScript", taken);
+            assert_eq!(held.properties.is_empty(), taken);
+        }
+    }
 
     /// The ordinal among same-named siblings as it was counted over the
     /// whole document.

@@ -167,9 +167,13 @@ int main()
     REQUIRE(ReniumConfigureLaunch(selfPid));
     REQUIRE(!ReniumConfigureLaunch(selfPid + 1));
 
-    const RECT work{0, 0, 2560, 1380};
-    REQUIRE(matchesWorkArea({0, 25, 2560, 1405}, work));
-    REQUIRE(!matchesWorkArea({0, 0, 1280, 1380}, work));
+    const MONITORINFO monitor{sizeof(monitor), {0, 0, 2560, 1440}, {0, 0, 2560, 1380}, 0};
+    REQUIRE(renium_layout::fillsWorkArea(2560, 1380, monitor, 1));
+    REQUIRE(!renium_layout::fillsWorkArea(1280, 1380, monitor, 1));
+    // Qt saves 0, 20 to 2047, 1123 for that work area on a display at 125 %.
+    const wchar_t saved[45]{1, 0xD9, 0xD0, 0xCB, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20, 0, 0, 7, 0xFF, 0, 0, 4, 0x63};
+    REQUIRE(renium_layout::savedFrameFills(saved, monitor, 1.25));
+    REQUIRE(!renium_layout::savedFrameFills(saved, monitor, 1));
 
     HWND mainWindow = reinterpret_cast<HWND>(3);
     HWND replacementWindow = reinterpret_cast<HWND>(7);
