@@ -23,10 +23,14 @@ thread_local! {
 /// may already have it open.
 fn lock_file(root: &Path, name: &str) -> Result<File> {
     let directory = root.join(".renium");
-    fs::create_dir_all(&directory)?;
+    fs::create_dir_all(&directory)
+        .with_context(|| format!("Cannot create {}", directory.display()))?;
     let mut options = File::options();
     options.create(true).truncate(false).read(true).write(true);
-    Ok(options.open(directory.join(name))?)
+    let path = directory.join(name);
+    options
+        .open(&path)
+        .with_context(|| format!("Cannot write {}", path.display()))
 }
 
 /// Held from reading a script to writing it back, so that edits from several
