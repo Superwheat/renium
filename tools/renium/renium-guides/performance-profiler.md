@@ -30,7 +30,7 @@ rbx pf off
 rbx pf adv cpu=40 cores=4 headroom=2g save=slow-test   # your own, then: rbx pf use slow-test
 ```
 
-Windows only. A profile limits CPU, cores, memory and priority of every connected Studio until `pf off`. The names stand for rough tiers: GPU, storage and screen are not limited. Judge the GPU by `gpuMs`, the look by `rbx gfx`, the screen by `rbx dev set`.
+Windows only; on a Mac or Linux let a `Heartbeat` handler use up the time ([performance](performance.md)). A profile limits CPU, cores, memory and priority of every connected Studio until `pf off`. The names stand for rough tiers: GPU, storage and screen are not limited. Judge the GPU by `gpuMs`, the look by `rbx gfx`, the screen by `rbx dev set`.
 
 - `cpu` is percent of the whole computer, `cores` logical processors, `headroom` memory above what is in use, `prio` `normal`, `below` or `low`. `mem=1g` caps the memory and can crash Studio, so it needs `risk=crash`.
 - Run `rbx pf cal` after a change of hardware or power mode.
