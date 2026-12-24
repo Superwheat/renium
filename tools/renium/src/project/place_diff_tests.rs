@@ -703,6 +703,29 @@ Workspace.Shop (Model): PrimaryPart none -> Workspace.Shop.Counter
         words(place(true), place(true), None),
         "Live.rbxl and Mine.rbxl hold the same"
     );
+    let run = |empty: &[&str]| {
+        let mut dom = place(true);
+        for service in empty {
+            dom.insert(dom.root_ref(), InstanceBuilder::new(*service));
+        }
+        dom
+    };
+    for (empty, told) in [
+        (&["Debris"][..], "Debris (empty service)"),
+        (
+            &["Debris", "HttpService", "TweenService"],
+            "3 empty services: Debris, HttpService, TweenService",
+        ),
+    ] {
+        let services = (services.iter().cloned())
+            .chain(empty.iter().map(|service| service.to_string()))
+            .collect();
+        let result = compare(place(true), run(empty), &services, &args).unwrap();
+        assert_eq!(
+            crate::project::place_diff_words::text(&result, &sides, None),
+            format!("- Live.rbxl  + Mine.rbxl\nonly in Mine.rbxl: {told}\n{same}")
+        );
+    }
     let swept = |source: fn(usize) -> String| {
         let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
         let scripts = (1..=7).map(|number| {
