@@ -1721,7 +1721,8 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		return if #shown > 0 then shown else named
 	end
 
-	-- What `pathText` names, from PlayerGui unless it starts at another root:
+	-- What `pathText` names, from PlayerGui unless it starts at another root
+	-- (StarterGui holds what the player's copy was made of):
 	-- the instances its segments lead to, and the index of the first segment
 	-- that named nothing under them, past the last when all did. A name alone,
 	-- or with one of its properties, is found at any depth of the GUI.
@@ -1737,6 +1738,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 			LocalPlayer = localPlayer,
 			me = localPlayer,
 			PlayerGui = playerGui,
+			StarterGui = playerGui,
 		}
 		local root = roots[first]
 		if root == nil and #sameNameChildren(playerGui, first) == 0 then
@@ -3288,12 +3290,15 @@ updateMouse()
 		local y = probe:GetAttribute("MouseY")
 		local camera = game:GetService("Workspace").CurrentCamera
 		local viewport = if camera ~= nil then camera.ViewportSize else Vector2.new(0, 0)
+		-- With what a phone's notch takes at its sides, as a picture shows it.
+		local _, _, screen = guiScreenArea()
 		if type(x) ~= "number" or type(y) ~= "number" then
 			return {
 				ok = false,
 				error = "Mouse probe is not ready yet",
 				viewportWidth = viewport.X,
 				viewportHeight = viewport.Y,
+				screenWidth = screen.X,
 			}
 		end
 		return {
@@ -3304,6 +3309,7 @@ updateMouse()
 			answered = probe:GetAttribute("ResponseSeq") == requestSeq,
 			viewportWidth = viewport.X,
 			viewportHeight = viewport.Y,
+			screenWidth = screen.X,
 		}
 	end
 
@@ -3416,8 +3422,6 @@ updateMouse()
 			end
 			return true
 		end
-		local focusedTextBox = nil
-		local focusedTextBefore = nil
 		local textObserved = nil
 		local StarterGui = game:GetService("StarterGui")
 		local coreGuiStates = nil
@@ -3437,9 +3441,7 @@ updateMouse()
 					end
 				end
 			end
-			local okHide = pcall(StarterGui.SetCoreGuiEnabled, StarterGui, Enum.CoreGuiType.All, false)
-			task.wait()
-			return okHide
+			return (pcall(StarterGui.SetCoreGuiEnabled, StarterGui, Enum.CoreGuiType.All, false))
 		end
 		local function restoreCoreGui()
 			if coreGuiStates == nil then
@@ -3556,19 +3558,18 @@ updateMouse()
 			if press then
 				refusePromptPress(position)
 			end
-			local okSend, sendError = pcall(send)
-			if okSend then
-				return
-			end
-			if not string.find(tostring(sendError), "hits CoreGUI", 1, true) then
-				error(sendError, 0)
-			end
-			if hideCoreGui() then
-				local okRetry, retryError = pcall(send)
-				if okRetry then
-					return
+			local sendError
+			local function passes(): boolean
+				local okSend
+				okSend, sendError = pcall(send)
+				if not okSend and not string.find(tostring(sendError), "hits CoreGUI", 1, true) then
+					error(sendError, 0)
 				end
-				sendError = retryError
+				return okSend
+			end
+			-- The chat window takes some frames to go.
+			if passes() or (hideCoreGui() and observed(POINTER_OBSERVE_SECONDS, passes)) then
+				return
 			end
 			local element = sendThroughSystemUi(position, send, press)
 			if element == nil then
@@ -3819,7 +3820,18 @@ updateMouse()
 		local function pointerTarget(action, press: boolean?): (Vector2?, any, any, string?)
 			if action.path == nil then
 				local position = if action.x then Vector2.new(action.x, action.y) else sharedPointerPosition
-				return position, if position then nil else refuse(action, "The pointer has no place yet; name a PATH or X,Y")
+				if position == nil then
+					return nil, refuse(action, "The pointer has no place yet; name a PATH or X,Y")
+				end
+				local _, _, screen = guiScreenArea()
+				if press and (position:Max(Vector2.zero) ~= position or position:Min(screen) ~= position) then
+					return nil,
+						refuse(
+							action,
+							`{position.X},{position.Y} is outside the screen, which is {screen.X}x{screen.Y}. A point on a picture is X,Y@WIDTH, as the reply with the picture says in clickAs`
+						)
+				end
+				return position
 			end
 			local target, found = findTarget(action)
 			if target == nil then
@@ -3835,7 +3847,7 @@ updateMouse()
 			if last ~= nil and last.x == position.X and last.y == position.Y then
 				return last
 			end
-			local gui = if target or clickDetectorOf(under.part) then under.gui else under.top
+			local gui = under.gui or if target or clickDetectorOf(under.part) then nil else under.top
 			local object = gui or under.part
 			local hit = {
 				x = position.X,
@@ -3973,8 +3985,6 @@ updateMouse()
 			end
 			RunService.Heartbeat:Wait()
 			assertOperationOwnership(operationGeneration)
-			focusedTextBox = target
-			focusedTextBefore = target.Text
 		end
 		-- Why a press that fired no event may have missed, read after it, and
 		-- whether no such press can arrive.
@@ -4709,66 +4719,48 @@ updateMouse()
 					elseif not sendKey(action.down == true, keyCode, action.sent) then
 						native = { code = keyCode.Value }
 					end
-				elseif actionType == "text" and robloxTextBox() then
-					local box = robloxTextBox()
-					box.Text ..= action.text
-					box.CursorPosition = #box.Text + 1
-					coreGuiResult().typedInto = box:GetFullName()
 				elseif actionType == "text" then
 					local text = tostring(action.text or "")
-					-- A box that lost focus since (a click elsewhere, Return)
-					-- no longer takes the text, so it is not the one to check.
-					if focusedTextBox ~= nil and UserInputService:GetFocusedTextBox() ~= focusedTextBox then
-						focusedTextBox = nil
-					end
-					-- A box whose handler takes the text and puts its old value
-					-- back still changed; the signal sees that, the value does not.
-					local textChanged = false
-					local textConnection = nil
-					if focusedTextBox ~= nil then
-						local okSignal, signal = pcall(focusedTextBox.GetPropertyChangedSignal, focusedTextBox, "Text")
-						if okSignal and signal ~= nil then
-							textConnection = signal:Connect(function()
-								textChanged = true
-							end)
-						end
-					end
-					local function sendText()
-						local okSend, sendError = pcall(virtualInput.SendTextInput, virtualInput, text)
-						if not okSend then
-							if textConnection ~= nil then
-								textConnection:Disconnect()
+					-- A game may focus the box some frames after the action before.
+					observed(KEY_OBSERVE_SECONDS, function()
+						return UserInputService:GetFocusedTextBox() ~= nil
+					end)
+					local box = UserInputService:GetFocusedTextBox()
+					if box and box:IsDescendantOf(CoreGui) then
+						box.Text ..= text
+						box.CursorPosition = #box.Text + 1
+						coreGuiResult().typedInto = box:GetFullName()
+					else
+						local function sendText()
+							local okSend, sendError = pcall(virtualInput.SendTextInput, virtualInput, text)
+							if not okSend then
+								error(keyboardRefusal(sendError), 0)
 							end
-							error(keyboardRefusal(sendError), 0)
 						end
-					end
-					sendText()
-					-- Text sent in the frame a box took focus can be dropped by the
-					-- engine; a box focused in this batch is checked, and the text
-					-- is sent once more after refocusing when it did not arrive.
-					if focusedTextBox ~= nil and text ~= "" then
-						local function textArrived()
-							return textChanged or focusedTextBox.Text ~= focusedTextBefore
+						sendText()
+						if box == nil then
+							error("No text box has the focus, so nothing took the text; click one first", 0)
 						end
-						local function awaitText()
-							local deadline = os.clock() + 0.5
-							while not textArrived() and os.clock() < deadline do
-								RunService.Heartbeat:Wait()
-								assertOperationOwnership(operationGeneration)
-							end
-							return textArrived()
+						-- The engine types on a later frame, before which a Return
+						-- would close the box, and drops text sent in the frame the
+						-- box took focus. A handler that puts the old text back
+						-- changed it all the same: the signal sees that.
+						local arrived = text == ""
+						local connection = box:GetPropertyChangedSignal("Text"):Connect(function()
+							arrived = true
+						end)
+						local function hasArrived(): boolean
+							return arrived
 						end
-						textObserved = awaitText()
+						textObserved = observed(KEY_OBSERVE_SECONDS, hasArrived)
 						if not textObserved then
-							focusedTextBox:CaptureFocus()
+							box:CaptureFocus()
 							RunService.Heartbeat:Wait()
 							assertOperationOwnership(operationGeneration)
 							sendText()
-							textObserved = awaitText()
+							textObserved = observed(KEY_OBSERVE_SECONDS, hasArrived)
 						end
-					end
-					if textConnection ~= nil then
-						textConnection:Disconnect()
+						connection:Disconnect()
 					end
 				elseif actionType == "release" then
 					releaseHeldInput()
@@ -4905,7 +4897,11 @@ updateMouse()
 							local from = if UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter
 								then viewportCenter()
 								else UserInputService:GetMouseLocation()
-							sayMouseFree(sendMousePosition(position, from), hit)
+							local turned = sendMousePosition(position, from)
+							local after = actions[index + 1]
+							if after == nil or after.type ~= "button" then
+								sayMouseFree(turned, hit)
+							end
 						end
 					elseif actionType == "button" then
 						local slot = if down then hotbarSlot else held and held.slot
@@ -5004,6 +5000,8 @@ updateMouse()
 			end
 			if next(keysObserved) ~= nil then
 				result.keysObserved = keysObserved
+				local box = UserInputService:GetFocusedTextBox()
+				result.keyboardIn = if box then `{pathOf(box)} has the keyboard focus, so the game gets no keys; \`key Return\` leaves it` else nil
 			end
 		end
 		return result

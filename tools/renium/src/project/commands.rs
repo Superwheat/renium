@@ -13,7 +13,7 @@ use walkdir::WalkDir;
 
 use crate::app::mcp::checks::quoted;
 use crate::app::output::print_json_output;
-use crate::bytecode::add_batch::{moves_between, parse_batch_ops, run_batch};
+use crate::bytecode::add_batch::{moves_between, parse_batch_ops, run_across_services, run_batch};
 use crate::bytecode::answer::Refusals;
 use crate::bytecode::edit::{
     LUAU_AT, ReadBack, bytecode_add_instance, bytecode_desync_package_link,
@@ -869,6 +869,23 @@ pub(crate) fn move_instances_command(args: MoveInstanceArgs, project: Option<&Pa
         );
     }
     let service = target.service.as_str();
+    if query.is_none()
+        && let Some(path) = parent.as_deref().or(to.parent_settings_id.as_deref())
+    {
+        let path = match to.to_service.as_deref() {
+            Some(service) => format!("{service}.{path}"),
+            None => path.to_string(),
+        };
+        let across = run_across_services(
+            Some(service),
+            &words,
+            |target| json!({ "op": "move", "path": target, "parent": path }),
+            (args.push, args.override_packages),
+        )?;
+        if let Some(result) = across {
+            return crate::app::output::print_json_output(&result, false);
+        }
+    }
     let src_root = args.src_root.as_deref();
     let targets = given_targets(&target, &words);
     let mut stores =

@@ -1,39 +1,70 @@
+//! Studio's windows as the X server knows them.
 use super::StudioWindow;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
+use std::collections::HashSet;
+use std::time::Duration;
+use x11rb::connection::Connection as _;
+use x11rb::protocol::res::{ClientIdMask, ClientIdSpec, ConnectionExt as _};
+use x11rb::protocol::xproto::{
+    AtomEnum, ConfigureWindowAux, ConnectionExt as _, StackMode, Window,
+};
+use x11rb::rust_connection::RustConnection;
 
-const HELPER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/renium-input-shield"));
+pub struct WindowHandle;
 
-pub struct WindowHandle {
-    pid: u32,
-    viewport: Option<(i32, i32)>,
-}
-
-pub type InputShield = super::unix_shield::InputShield;
-
-pub fn input_shield(handle: &WindowHandle) -> Result<InputShield> {
-    let (width, height) = handle.viewport.unwrap_or_default();
-    super::unix_shield::start(
-        HELPER,
-        "Linux",
-        [
-            handle.pid.to_string(),
-            width.to_string(),
-            height.to_string(),
-            std::process::id().to_string(),
-            concat!("Renium ", env!("CARGO_PKG_VERSION")).to_string(),
-        ],
-    )?
-    .ready()
-}
-
-pub fn window_for_pid(pid: u32, viewport: Option<(i32, i32)>) -> Result<StudioWindow> {
-    if pid == 0 {
-        bail!("Studio PID is invalid");
-    }
+pub fn window_for_pid(pid: u32, _viewport: Option<(i32, i32)>) -> Result<StudioWindow> {
     Ok(StudioWindow {
         label: format!("Studio PID {pid}"),
-        handle: WindowHandle { pid, viewport },
+        handle: WindowHandle,
     })
+}
+
+fn connect() -> Result<(RustConnection, usize)> {
+    x11rb::connect(None).context(
+        "Renium sees no X11 desktop: set DISPLAY to what `echo $DISPLAY` says in a terminal there, then run `rbx dm stop`",
+    )
+}
+
+/// The windows of a process on the desktop. Wine tells its windows the process
+/// number it has inside Vinegar's sandbox; the X server knows the one outside.
+fn windows_of(x: &RustConnection, root: Window, pid: u32) -> Result<Vec<Window>> {
+    let every = ClientIdSpec {
+        client: 0,
+        mask: ClientIdMask::LOCAL_CLIENT_PID,
+    };
+    let clients = x.res_query_client_ids(&[every])?.reply()?.ids;
+    let client = !x.setup().resource_id_mask;
+    let own = (clients.iter().filter(|known| known.value == [pid]))
+        .map(|known| known.spec.client & client)
+        .collect::<HashSet<_>>();
+    let list = x.intern_atom(false, b"_NET_CLIENT_LIST")?.reply()?.atom;
+    let list = (x.get_property(false, root, list, AtomEnum::WINDOW, 0, u32::MAX)?).reply()?;
+    let windows = list.value32().into_iter().flatten();
+    Ok(windows
+        .filter(|window| own.contains(&(window & client)))
+        .collect())
+}
+
+/// Studio draws no world while it is minimized. Its window comes back behind
+/// all others and without the focus.
+pub fn bring_back(pid: u32) -> Result<()> {
+    const ICONIC: u32 = 3;
+    let (x, screen) = connect()?;
+    let state = x.intern_atom(false, b"WM_STATE")?.reply()?.atom;
+    let mut minimized = false;
+    for window in windows_of(&x, x.setup().roots[screen].root, pid)? {
+        let state = x.get_property(false, window, state, state, 0, 1)?.reply()?;
+        if state.value32().and_then(|mut state| state.next()) == Some(ICONIC) {
+            let below = ConfigureWindowAux::new().stack_mode(StackMode::BELOW);
+            x.configure_window(window, &below)?;
+            x.map_window(window)?.check()?;
+            minimized = true;
+        }
+    }
+    if minimized {
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    Ok(())
 }
 
 pub fn capture_window_rgba(_handle: &WindowHandle) -> Result<(u32, u32, Vec<u8>)> {
