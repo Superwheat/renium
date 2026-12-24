@@ -7,9 +7,11 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
+use rayon::prelude::*;
 use serde_json::{Value, json};
 
 use crate::app::output::{ReportedFailure, print_json_output};
+use crate::automation::requires::{astray_files, note_astray};
 use crate::project::config;
 use crate::studio::automation::validate_luau_syntax;
 
@@ -44,7 +46,13 @@ pub(crate) fn run(args: CheckArgs, project: Option<&Path>) -> Result<()> {
     } else {
         expand_folders(named_scripts(args.files, project)?)?
     };
-    let result = crate::app::context::with_stdin_reader(|stdin| check(&files, stdin))?;
+    let (result, astray) = std::thread::scope(|scope| {
+        let astray = scope.spawn(|| astray_files(&files));
+        let result = crate::app::context::with_stdin_reader(|stdin| check(&files, stdin));
+        (result, astray.join())
+    });
+    let mut result = result?;
+    note_astray(&mut result, astray.unwrap_or_default());
     let mut printed = result.clone();
     if crate::app::output::compact_text_output() {
         compact_check_result(&mut printed);
@@ -276,23 +284,24 @@ fn check(files: &[PathBuf], stdin: &mut (impl Read + ?Sized)) -> Result<Value> {
     {
         bail!("Use - only once to read source from stdin");
     }
-    let results: Vec<_> = files
-        .iter()
-        .map(|file| {
-            let source = if file == Path::new("-") {
-                crate::app::context::read_given_text(stdin)
-                    .map(|source| source.trim_start_matches('\u{feff}').to_string())
-                    .map_err(anyhow::Error::from)
-            } else {
-                fs::read_to_string(file)
-                    .with_context(|| format!("Cannot read {} as UTF-8 text", file.display()))
-            };
-            match source.and_then(|source| validate_luau_syntax(&source)) {
-                Ok(()) => json!({"file": file, "ok": true}),
-                Err(error) => json!({"file": file, "ok": false, "error": format!("{error:#}")}),
-            }
-        })
-        .collect();
+    let sources = files.iter().map(|file| {
+        if file == Path::new("-") {
+            crate::app::context::read_given_text(stdin)
+                .map(|source| source.trim_start_matches('\u{feff}').to_string())
+                .map_err(anyhow::Error::from)
+        } else {
+            fs::read_to_string(file)
+                .with_context(|| format!("Cannot read {} as UTF-8 text", file.display()))
+        }
+    });
+    let sources = sources.collect::<Vec<_>>();
+    let results = files.par_iter().zip(sources).map(|(file, source)| {
+        match source.and_then(|source| validate_luau_syntax(&source)) {
+            Ok(()) => json!({"file": file, "ok": true}),
+            Err(error) => json!({"file": file, "ok": false, "error": format!("{error:#}")}),
+        }
+    });
+    let results = results.collect::<Vec<_>>();
     Ok(json!({"ok": results.iter().all(|item| item["ok"] == true), "files": results}))
 }
 

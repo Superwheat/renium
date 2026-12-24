@@ -393,7 +393,7 @@ do
 		end
 		return luau.load(fs.readFile(`tools/plugin_ws_bridge/{file}.module.luau`), { environment = environment })()
 	end
-	local canRedo, steps, seen, recording = false, 0, {}, {}
+	local canRedo, step, seen, recording = false, nil, {}, {}
 	local signal = {
 		Connect = function(_, callback)
 			seen[callback] = true
@@ -403,7 +403,8 @@ do
 	local services = {
 		ChangeHistoryService = {
 			GetCanRedo = function() return canRedo end,
-			SetWaypoint = function() steps += 1 end,
+			GetCanUndo = function() return step ~= nil, step end,
+			SetWaypoint = function(_, name) step = name end,
 			FinishRecording = function(_, token) table.insert(recording, token) end,
 		},
 		HttpService = { GenerateGUID = function() return "watchdog-test" end },
@@ -472,16 +473,23 @@ do
 		assert(warning and string.find(warning, expected, 1, true), `{code}: {warning}`)
 	end
 	-- Each run is an undo step; one that only reads keeps what the user can redo.
-	for _, case in { { false, "local read = 1", 1 }, { true, "local read = 1", 0 }, { true, "plugin.change()", 1 }, { true, "plugin.change() error('no')", 1 } } do
-		canRedo, steps = case[1], 0
-		api.executeLuau({ code = case[2] })
-		assert(steps == case[3] and next(seen) == nil, `{case[2]} with redo {case[1]} set {steps} undo steps`)
+	for _, case in {
+		{ false, nil, "local read = 1", "rbx l (read)" },
+		{ false, "rbx l (read)", "plugin.change()", "rbx l" },
+		{ false, "Move", "local read = 1", "rbx l" },
+		{ true, "Move", "local read = 1", "Move" },
+		{ true, "Move", "plugin.change()", "rbx l" },
+		{ true, "Move", "plugin.change() error('no')", "rbx l" },
+	} do
+		canRedo, step = case[1], case[2]
+		api.executeLuau({ code = case[3] })
+		assert(step == case[4] and next(seen) == nil, `{case[3]} after {case[2]} with redo {case[1]} left {step}`)
 	end
 	-- Renium's own edits leave Studio's undo alone, also where one fails.
 	for _, code in { "plugin.change()", "error('no')" } do
-		steps, recording = 0, {}
+		canRedo, step, recording = false, nil, {}
 		api.executeLuau({ code = code, nativeHistorySuppress = true })
-		assert(steps == 0 and table.concat(recording, " ") == "__ReniumPause __ReniumResume", `{code}: {steps} steps`)
+		assert(step == nil and table.concat(recording, " ") == "__ReniumPause __ReniumResume", `{code} left {step}`)
 	end
 end
 

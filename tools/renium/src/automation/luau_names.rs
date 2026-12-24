@@ -1,0 +1,517 @@
+//! What the names in a script mean: its locals with where they are used, its
+//! functions and the calls it makes, and the names nothing defines.
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+
+use full_moon::ast;
+use full_moon::ast::punctuated::Punctuated;
+use full_moon::node::Node;
+use full_moon::tokenizer::{TokenReference, TokenType};
+use full_moon::visitors::Visitor;
+
+/// The names Luau and Roblox give every script.
+const GIVEN: &str = "_G _VERSION assert collectgarbage error gcinfo getfenv getmetatable ipairs loadstring \
+newproxy next pairs pcall print rawequal rawget rawlen rawset require select setfenv setmetatable tonumber \
+tostring type typeof unpack xpcall ypcall bit32 buffer coroutine debug integer math os string table task \
+utf8 vector game Game workspace Workspace script shared plugin delay Delay spawn Spawn wait Wait tick time \
+elapsedTime ElapsedTime settings UserSettings stats Stats version Version warn printidentity \
+PluginManager DebuggerManager AdReward Axes BrickColor CatalogSearchParams CFrame Color3 ColorSequence \
+ColorSequenceKeypoint Content DateTime DockWidgetPluginGuiInfo Enum Faces FloatCurveKey Font Instance \
+NumberRange NumberSequence NumberSequenceKeypoint OpenCloudContext OverlapParams Path2DControlPoint \
+PathWaypoint PhysicalProperties PluginDrag Random Ray RaycastParams Rect Region3 Region3int16 \
+RotationCurveKey Secret SecurityCapabilities SharedTable TweenInfo UDim UDim2 ValueCurveKey Vector2 \
+Vector2int16 Vector3 Vector3int16";
+
+/// A local, a parameter or a loop variable.
+pub(super) struct Definition {
+    pub(super) name: String,
+    pub(super) start: usize,
+    /// The bytes of the value it is given where it is defined.
+    pub(super) value: Option<Range<usize>>,
+    /// The function it is a local or a parameter of.
+    pub(super) function: Option<usize>,
+    /// Outside every function and block.
+    pub(super) top: bool,
+}
+
+/// A name where a value is read or given; what a type names is none.
+pub(super) struct Use {
+    pub(super) name: String,
+    pub(super) start: usize,
+    pub(super) line: usize,
+    pub(super) definition: Option<usize>,
+    pub(super) reads: bool,
+    pub(super) writes: bool,
+}
+
+pub(super) struct Function {
+    /// From its `function` or `local` through its `end`.
+    pub(super) bytes: Range<usize>,
+    pub(super) lines: (usize, usize),
+    pub(super) around: Option<usize>,
+    /// `f`, `T.f` for `T:f`, or the text a value is given to.
+    pub(super) name: Option<String>,
+}
+
+/// One call: `Remotes.Buy.OnServerEvent:Connect(f)` has that text up to the
+/// arguments as its `callee`.
+pub(super) struct Call {
+    pub(super) bytes: Range<usize>,
+    pub(super) callee: Range<usize>,
+    pub(super) lines: (usize, usize),
+    /// The use its first name is.
+    pub(super) root: Option<usize>,
+    pub(super) arguments: Vec<Range<usize>>,
+    /// Nothing takes what it returns.
+    pub(super) dropped: bool,
+    pub(super) function: Option<usize>,
+}
+
+/// `T.f = value`.
+pub(super) struct Given {
+    pub(super) target: Range<usize>,
+    pub(super) value: Range<usize>,
+    pub(super) line: usize,
+}
+
+#[derive(Default)]
+pub(super) struct Names {
+    pub(super) definitions: Vec<Definition>,
+    pub(super) uses: Vec<Use>,
+    pub(super) functions: Vec<Function>,
+    pub(super) calls: Vec<Call>,
+    pub(super) given: Vec<Given>,
+    /// The `while` and `repeat` loops.
+    pub(super) loops: Vec<Range<usize>>,
+    /// The statements outside every function and block.
+    pub(super) statements: Vec<Range<usize>>,
+    scopes: Vec<HashMap<String, usize>>,
+    around: Vec<usize>,
+    /// The loop variables a block begins with, by the block's first byte.
+    of_loops: HashMap<usize, Vec<TokenReference>>,
+    /// The blocks whose locals the `until` after them reads too.
+    until: HashSet<usize>,
+    written: HashSet<usize>,
+    /// The first byte and the name of functions not visited yet, by their
+    /// `function`.
+    named: HashMap<usize, (usize, Option<String>)>,
+    of_table: bool,
+    dropped: Option<usize>,
+    in_type_function: usize,
+}
+
+fn text(token: &TokenReference) -> String {
+    token.token().to_string()
+}
+
+fn start(token: &TokenReference) -> usize {
+    token.token().start_position().bytes()
+}
+
+pub(super) fn bytes(node: &impl Node) -> Range<usize> {
+    let first = node.start_position().map_or(0, |at| at.bytes());
+    first..node.end_position().map_or(first, |at| at.bytes())
+}
+
+fn lines(node: &impl Node) -> (usize, usize) {
+    let first = node.start_position().map_or(0, |at| at.line());
+    (first, node.end_position().map_or(first, |at| at.line()))
+}
+
+fn variable(token: &TokenReference) -> bool {
+    matches!(token.token().token_type(), TokenType::Identifier { .. })
+}
+
+impl Names {
+    fn define(&mut self, token: &TokenReference, value: Option<Range<usize>>) {
+        self.define_named(text(token), start(token), value);
+    }
+
+    fn define_named(&mut self, name: String, start: usize, value: Option<Range<usize>>) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name.clone(), self.definitions.len());
+        }
+        self.definitions.push(Definition {
+            name,
+            start,
+            value,
+            function: self.around.last().copied(),
+            top: self.scopes.len() == 1,
+        });
+    }
+
+    fn note(&mut self, token: &TokenReference, reads: bool, writes: bool) {
+        if self.in_type_function > 0 || !variable(token) {
+            return;
+        }
+        let name = text(token);
+        let mut scopes = self.scopes.iter().rev();
+        self.uses.push(Use {
+            definition: scopes.find_map(|scope| scope.get(&name).copied()),
+            name,
+            start: start(token),
+            line: token.token().start_position().line(),
+            reads,
+            writes,
+        });
+    }
+
+    fn name_function(&mut self, function: &TokenReference, first: usize, name: Option<String>) {
+        self.named.insert(start(function), (first, name));
+    }
+
+    fn name_values<T>(
+        &mut self,
+        names: impl Iterator<Item = T>,
+        values: &Punctuated<ast::Expression>,
+        name: impl Fn(T) -> String,
+    ) {
+        for (target, value) in names.zip(values.iter()) {
+            if let ast::Expression::Function(function) = value {
+                let token = function.function_token();
+                self.name_function(token, start(token), Some(name(target)));
+            }
+        }
+    }
+
+    fn define_values(
+        &mut self,
+        names: &Punctuated<TokenReference>,
+        values: &Punctuated<ast::Expression>,
+    ) {
+        let mut values = values.iter();
+        for name in names {
+            self.define(name, values.next().map(bytes));
+        }
+    }
+
+    fn begin_function(&mut self, body: &ast::FunctionBody) {
+        let (open, _) = body.parameters_parentheses().tokens();
+        let before = self.named.keys().filter(|at| **at <= start(open)).max();
+        let (first, name) = match before.copied() {
+            Some(at) => self.named.remove(&at).unwrap_or((at, None)),
+            None => (start(open), None),
+        };
+        let first_line = open.token().start_position().line();
+        self.functions.push(Function {
+            bytes: first..body.end_token().token().end_position().bytes(),
+            lines: (first_line, body.end_token().token().end_position().line()),
+            around: self.around.last().copied(),
+            name,
+        });
+        self.around.push(self.functions.len() - 1);
+        self.scopes.push(HashMap::new());
+        if std::mem::take(&mut self.of_table) {
+            self.define_named("self".to_string(), start(open), None);
+        }
+        for parameter in body.parameters() {
+            if let ast::Parameter::Name(name) = parameter {
+                self.define(name, None);
+            }
+        }
+    }
+
+    pub(super) fn holding(&self, at: usize) -> Option<usize> {
+        let holding = |function: &&Function| function.bytes.contains(&at);
+        let around = self.functions.iter().filter(holding);
+        let inner = around.min_by_key(|function| function.bytes.len())?;
+        self.functions
+            .iter()
+            .position(|function| std::ptr::eq(function, inner))
+    }
+
+    /// The function that starts where `value` does, past parentheses.
+    pub(super) fn function_at(&self, source: &str, value: &Range<usize>) -> Option<usize> {
+        let text = &source[value.clone()];
+        let start = value.start + text.len() - text.trim_start_matches(['(', ' ']).len();
+        (self.functions.iter()).position(|function| function.bytes.start == start)
+    }
+}
+
+impl Visitor for Names {
+    fn visit_block(&mut self, block: &ast::Block) {
+        self.scopes.push(HashMap::new());
+        let start = block.start_position().map(|at| at.bytes());
+        for name in start
+            .and_then(|start| self.of_loops.remove(&start))
+            .into_iter()
+            .flatten()
+        {
+            self.define(&name, None);
+        }
+        if self.scopes.len() == 1 {
+            self.statements = block.stmts().map(bytes).collect();
+            self.statements.extend(block.last_stmt().map(bytes));
+        }
+    }
+
+    fn visit_block_end(&mut self, block: &ast::Block) {
+        let start = block.start_position().map(|at| at.bytes());
+        if self.scopes.len() > 1 && !start.is_some_and(|start| self.until.contains(&start)) {
+            self.scopes.pop();
+        }
+    }
+
+    fn visit_repeat(&mut self, repeat: &ast::Repeat) {
+        let block = repeat.block().start_position();
+        self.until.extend(block.map(|at| at.bytes()));
+        self.loops.push(bytes(repeat));
+    }
+
+    fn visit_repeat_end(&mut self, repeat: &ast::Repeat) {
+        if let Some(block) = repeat.block().start_position() {
+            self.until.remove(&block.bytes());
+            self.scopes.pop();
+        }
+    }
+
+    fn visit_while(&mut self, node: &ast::While) {
+        self.loops.push(bytes(node));
+    }
+
+    fn visit_generic_for(&mut self, node: &ast::GenericFor) {
+        if let Some(block) = node.block().start_position() {
+            let names = node.names().iter().cloned();
+            self.of_loops.insert(block.bytes(), names.collect());
+        }
+    }
+
+    fn visit_numeric_for(&mut self, node: &ast::NumericFor) {
+        if let Some(block) = node.block().start_position() {
+            let name = node.index_variable().clone();
+            self.of_loops.insert(block.bytes(), vec![name]);
+        }
+    }
+
+    fn visit_local_assignment(&mut self, node: &ast::LocalAssignment) {
+        self.name_values(node.names().iter(), node.expressions(), text);
+    }
+
+    fn visit_local_assignment_end(&mut self, node: &ast::LocalAssignment) {
+        self.define_values(node.names(), node.expressions());
+    }
+
+    fn visit_const_assignment(&mut self, node: &ast::luau::ConstAssignment) {
+        self.name_values(node.names().iter(), node.expressions(), text);
+    }
+
+    fn visit_const_assignment_end(&mut self, node: &ast::luau::ConstAssignment) {
+        self.define_values(node.names(), node.expressions());
+    }
+
+    fn visit_local_function(&mut self, node: &ast::LocalFunction) {
+        self.define(node.name(), Some(bytes(node)));
+        let first = start(node.local_token());
+        self.name_function(node.function_token(), first, Some(text(node.name())));
+    }
+
+    fn visit_const_function(&mut self, node: &ast::luau::ConstFunction) {
+        self.define(node.name(), Some(bytes(node)));
+        let first = start(node.const_token());
+        self.name_function(node.function_token(), first, Some(text(node.name())));
+    }
+
+    fn visit_function_declaration(&mut self, node: &ast::FunctionDeclaration) {
+        let name = node.name();
+        let names = name.names().iter().chain(name.method_name());
+        let names = names.map(text).collect::<Vec<_>>();
+        if let Some(first) = name.names().iter().next() {
+            self.note(first, names.len() > 1, names.len() == 1);
+        }
+        self.of_table = name.method_name().is_some();
+        let token = node.function_token();
+        self.name_function(token, start(token), Some(names.join(".")));
+    }
+
+    fn visit_anonymous_function(&mut self, node: &ast::AnonymousFunction) {
+        let token = node.function_token();
+        let at = start(token);
+        self.named.entry(at).or_insert((at, None));
+    }
+
+    fn visit_function_body(&mut self, body: &ast::FunctionBody) {
+        self.begin_function(body);
+    }
+
+    fn visit_function_body_end(&mut self, _: &ast::FunctionBody) {
+        self.scopes.pop();
+        self.around.pop();
+    }
+
+    fn visit_type_function(&mut self, _: &ast::luau::TypeFunction) {
+        self.in_type_function += 1;
+    }
+
+    fn visit_type_function_end(&mut self, _: &ast::luau::TypeFunction) {
+        self.in_type_function -= 1;
+    }
+
+    fn visit_assignment(&mut self, node: &ast::Assignment) {
+        let targets = || node.variables().iter();
+        for target in targets() {
+            if let ast::Var::Name(name) = target {
+                self.written.insert(start(name));
+            }
+        }
+        self.name_values(targets(), node.expressions(), |target| {
+            target.to_string().trim().to_string()
+        });
+        let line = lines(node).0;
+        for (target, value) in targets().zip(node.expressions()) {
+            self.given.push(Given {
+                target: bytes(target),
+                value: bytes(value),
+                line,
+            });
+        }
+    }
+
+    fn visit_compound_assignment(&mut self, node: &ast::CompoundAssignment) {
+        if let ast::Var::Name(name) = node.lhs() {
+            self.note(name, true, true);
+        }
+    }
+
+    fn visit_var(&mut self, node: &ast::Var) {
+        if let ast::Var::Name(name) = node {
+            let writes = self.written.remove(&start(name));
+            self.note(name, !writes, writes);
+        }
+    }
+
+    fn visit_prefix(&mut self, node: &ast::Prefix) {
+        if let ast::Prefix::Name(name) = node {
+            self.note(name, true, false);
+        }
+    }
+
+    fn visit_stmt(&mut self, node: &ast::Stmt) {
+        if let ast::Stmt::FunctionCall(call) = node {
+            self.dropped = Some(bytes(call).start);
+        }
+    }
+
+    fn visit_function_call(&mut self, node: &ast::FunctionCall) {
+        let whole = bytes(node);
+        let is_statement = self.dropped.take_if(|at| *at == whole.start).is_some();
+        let named = matches!(node.prefix(), ast::Prefix::Name(_));
+        let suffixes = node.suffixes().collect::<Vec<_>>();
+        for (index, suffix) in suffixes.iter().enumerate() {
+            let ast::Suffix::Call(call) = suffix else {
+                continue;
+            };
+            let arguments = match call {
+                ast::Call::AnonymousCall(arguments) => arguments,
+                ast::Call::MethodCall(method) => method.args(),
+                _ => continue,
+            };
+            let taken = match arguments {
+                ast::FunctionArgs::Parentheses { arguments, .. } => {
+                    arguments.iter().map(bytes).collect()
+                }
+                arguments => vec![bytes(arguments)],
+            };
+            let ends = bytes(*suffix).end;
+            self.calls.push(Call {
+                bytes: whole.start..ends,
+                callee: whole.start..bytes(arguments).start,
+                lines: (lines(node).0, lines(*suffix).1),
+                // The prefix is visited after this and is the next use.
+                root: named.then_some(self.uses.len()),
+                arguments: taken,
+                dropped: is_statement && index + 1 == suffixes.len(),
+                function: self.around.last().copied(),
+            });
+        }
+    }
+}
+
+/// The names of a script; `None` where it does not parse.
+pub(super) fn names(source: &str) -> Option<Names> {
+    mlua::Compiler::new().compile(source).ok()?;
+    let read = crate::studio::automation::on_luau_parser_stack(|| {
+        let parsed = crate::studio::automation::parse_compiled_luau(source);
+        parsed.errors().is_empty().then(|| {
+            let mut names = Names::default();
+            names.visit_ast(parsed.ast());
+            names
+        })
+    });
+    read.ok().flatten()
+}
+
+/// The names a script reads that neither it nor Roblox defines, each with the
+/// lines it is read on. A script that sets its environment, or that a test
+/// runner gives one, may have any.
+pub(super) fn undefined(path: &str, source: &str) -> Vec<(String, Vec<usize>)> {
+    if path.contains(".spec.") || source.contains("setfenv") || source.contains("getfenv") {
+        return Vec::new();
+    }
+    let Some(names) = names(source) else {
+        return Vec::new();
+    };
+    let open = names.uses.iter().filter(|name| name.definition.is_none());
+    let open = open.collect::<Vec<_>>();
+    let mut known = GIVEN.split_whitespace().collect::<HashSet<_>>();
+    let set = open.iter().filter(|name| name.writes && !name.reads);
+    known.extend(set.map(|name| name.name.as_str()));
+    let mut found: Vec<(String, Vec<usize>)> = Vec::new();
+    for name in open.iter().filter(|name| !known.contains(&*name.name)) {
+        match found.iter_mut().find(|(known, _)| *known == name.name) {
+            Some((_, lines)) => lines.push(name.line),
+            None => found.push((name.name.clone(), vec![name.line])),
+        }
+    }
+    for (_, lines) in &mut found {
+        lines.dedup();
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::undefined;
+
+    #[test]
+    fn a_name_is_undefined_where_no_scope_around_it_has_it() {
+        for (source, told) in [
+            ("local a = b", "b 1"),
+            ("local a = a", "a 1"),
+            ("local function f() return f, g end", "g 1"),
+            ("function f() end f()", ""),
+            ("x = 1 print(x)", ""),
+            ("x += 1", "x 1"),
+            ("do local a = 1 end print(a)", "a 1"),
+            (
+                "for i, v in next, { v } do print(i, v) end\nprint(i)",
+                "v 1, i 2",
+            ),
+            ("for i = 1, 2 do end return i", "i 1"),
+            (
+                "repeat local done = f() until done\nprint(done)",
+                "f 1, done 2",
+            ),
+            (
+                "local t = {} function t:Buy(n) return self, n end print(self)",
+                "self 1",
+            ),
+            ("local t = { key = 1 } t.other = t.key t.x.y()", ""),
+            (
+                "type T = { a: Foo } local a: Bar.Baz = 1 :: Qux return a",
+                "",
+            ),
+            ("print(`{coins} of {1}`)\nprint(coins)", "coins 1 2"),
+            ("setfenv(1, {}) print(any)", ""),
+            ("return function(...) return ... end", ""),
+        ] {
+            let found = undefined("A.luau", source)
+                .into_iter()
+                .map(|(name, lines)| {
+                    let lines = lines.iter().map(usize::to_string);
+                    format!("{name} {}", lines.collect::<Vec<_>>().join(" "))
+                });
+            assert_eq!(found.collect::<Vec<_>>().join(", "), told, "{source}");
+        }
+        assert!(undefined("A.spec.luau", "describe(it)").is_empty());
+    }
+}

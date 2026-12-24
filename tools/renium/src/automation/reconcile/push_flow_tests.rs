@@ -471,6 +471,7 @@ fn pull_protection_tracks_the_latest_sync_of_each_path() -> Result<()> {
         &[service],
         &[],
         &BTreeMap::from([(file.clone(), file_publish_state(b"new"))]),
+        BTreeMap::new(),
     )?;
     let snapshot = |bytes: &[u8]| ProjectSnapshot {
         entries: BTreeMap::from([(store.clone(), SnapshotEntry::File(bytes.to_vec()))]),
@@ -530,7 +531,10 @@ fn a_store_only_a_script_push_wrote_stays_synced_and_one_edited_before_does_not(
         EditorSettingsTransaction::apply(&mut changes)?.commit();
         let written = store_writes(&changes)?;
         assert_eq!(written.len(), 1);
-        synced_files(context, bridge)?.wrote(root, &written)?;
+        let synced = synced_files(context, bridge)?;
+        let mut settled = BTreeMap::new();
+        synced.wrote(root, &written, &mut settled);
+        synced.advance(&[], &[], std::iter::empty(), settled)?;
         let now = file_publish_state(&fs::read(root.join(&store))?);
         let guard = synced_files(context, bridge)?.guard();
         assert_eq!(guard.synced(&store, Some(&now)), !edited);
@@ -3470,7 +3474,7 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
         let note = answer.get("note").and_then(Value::as_str);
         assert!(
             note.is_some_and(|note| note.starts_with(
-                "Studio has changes of its own in ReplicatedStorage, which this push left alone. `rbx pl -s ReplicatedStorage`"
+                "Studio has changes of its own, which this push left alone; `rbx pl -s ReplicatedStorage`"
             )),
             "{index}: {answer:?}"
         );

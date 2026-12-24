@@ -207,6 +207,11 @@ pub(super) fn play(operation: u16, parameters: &Value) -> Result<StartStopPlayAr
             .map(Option::<SavesMode>::deserialize)
             .transpose()?
             .flatten(),
+        seed: object
+            .get("seed")
+            .map(Vec::deserialize)
+            .transpose()?
+            .unwrap_or_default(),
         block_http: boolean(object, "blockHttp")?,
         until: None,
         client_until: None,
@@ -214,6 +219,8 @@ pub(super) fn play(operation: u16, parameters: &Value) -> Result<StartStopPlayAr
         until_timeout: 120.0,
         result: None,
         client_result: None,
+        rejoin: None,
+        cover_seconds: number(object, "coverSeconds", 0)?,
         console: None,
         at: None,
         stop_after: false,

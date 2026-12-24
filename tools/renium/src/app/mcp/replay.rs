@@ -158,15 +158,17 @@ fn without_earlier_saves(args: &mut [String]) {
 /// Captures get a file of their own again, not the one this call named.
 fn without_capture_names(args: &mut Vec<String>) {
     let media = |name: &str| is_image_file_name(name) || name.ends_with(".mp4");
-    let captures = matches!(
-        step_subcommand(args),
-        Some((_, "sc" | "shot" | "screenshot" | "rs" | "record-start"))
-    );
+    let written = match queue::read(args) {
+        Ok(Commands::Shot(shot)) => shot.path,
+        Ok(Commands::RecordStart(record)) => record.output,
+        _ => None,
+    };
     let (mut at, mut shot) = (0, false);
     while at < args.len() {
         let (flag, value) = args[at].split_once('=').unwrap_or((&args[at], ""));
         let takes = matches!(flag, "--shot" | "-o" | "--output");
-        let words = if takes && media(value) || captures && media(&args[at]) {
+        let names = written.as_deref() == Some(Path::new(&args[at]));
+        let words = if takes && media(value) || names {
             1
         } else if takes && args.get(at + 1).is_some_and(|next| media(next)) {
             2
@@ -202,6 +204,12 @@ fn repeatable(line: &Line, cwd: &Path, playing: bool) -> Option<Line> {
                     return None;
                 }
             }
+        }
+        Commands::Shot(shot)
+            if (shot.studio || !playing && !shot.client && shot.player.is_none())
+                && shot.run.as_deref().is_some_and(builds) =>
+        {
+            return None;
         }
         Commands::Do(_)
         | Commands::Help(_)
@@ -499,7 +507,8 @@ fn play_round(
             if found.joined {
                 without_restart(&mut args);
             } else {
-                if found.separate && option_value(&args, &["--saves"]).is_empty() {
+                let separate = found.separate || !option_value(&args, &["--seed"]).is_empty();
+                if separate && option_value(&args, &["--saves"]).is_empty() {
                     args.extend(["--saves".into(), "copy".into()]);
                 }
                 if first {
@@ -1302,6 +1311,11 @@ mod tests {
             ]
         );
 
+        (game.separate, game.outdated) = (false, true);
+        let seeded = [line("play -s --seed Main/7=5", Some(""))];
+        game.settled(&seeded, false).unwrap();
+        assert!(game.log[1].contains("--saves fresh"), "{:?}", game.log);
+
         game.by_hand = true;
         let refused = game.settled(&steps, false).err().unwrap();
         assert!(refused.contains("did not start"), "{refused}");
@@ -1335,10 +1349,15 @@ mod tests {
             "sr A",
             "l --edit Instance.new('Part',workspace)",
             "l --edit return(#workspace:GetChildren())",
+            "sc --frames-ms 0 --run Instance.new('Part',workspace)",
+            "sc --frames-ms 0,90 --run workspace.Fire:Emit(9)",
             "test --push A.luau B.luau --until X --shot a.png -t 5",
             "play -r --device iPad --saves copy",
             "lc return(1)",
             "sc -p 1 -o out/a.png",
+            "sc -p 1 --like design.png",
+            "sc -p 1 --like=design.png out/a.png",
+            "sc -p 1 --frames-ms 0 --run Instance.new('Part',workspace)",
             "inp -p 1 --shot=b.png click Shop wait 1",
             "ps",
             "play -x",
@@ -1356,15 +1375,19 @@ mod tests {
             kept.collect::<Vec<_>>(),
             [
                 "l --edit return(#workspace:GetChildren())",
+                "sc --frames-ms 0,90 --run workspace.Fire:Emit(9)",
                 "test --until X -t 5 --shot",
                 "play -r --device iPad --saves copy",
                 "lc return(1)",
                 "sc -p 1",
+                "sc -p 1 --like design.png",
+                "sc -p 1 --like=design.png",
+                "sc -p 1 --frames-ms 0 --run Instance.new('Part',workspace)",
                 "inp -p 1 click Shop wait 1 --shot",
                 "play -x",
             ]
         );
-        assert_eq!(left, [1, 2, 3, 10]);
+        assert_eq!(left, [1, 2, 3, 5, 15]);
     }
 
     #[test]

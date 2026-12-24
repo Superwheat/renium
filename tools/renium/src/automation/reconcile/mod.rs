@@ -67,6 +67,7 @@ use crate::system::files::{
 pub(crate) mod history;
 mod store;
 
+mod common_state;
 mod conflict;
 mod coordinator;
 #[cfg(test)]
@@ -82,6 +83,7 @@ mod merge;
 mod moved_files;
 mod moves_across;
 mod open_place;
+mod own_changes;
 mod pairing;
 mod push_flow;
 #[cfg(all(test, any(windows, target_os = "macos")))]
@@ -102,6 +104,7 @@ mod unlike_rows;
 pub(crate) use types::NativeRelay;
 pub(crate) mod verify;
 
+pub(crate) use common_state::*;
 pub(crate) use conflict::*;
 pub(crate) use coordinator::*;
 pub(crate) use file_edits::holds_digest;
@@ -113,6 +116,7 @@ pub(crate) use moved_files::{
     script_file_form, with_moved,
 };
 pub(crate) use open_place::{learn_pulled, lost_work, note_sent_again, remember_place, sent_again};
+pub(crate) use own_changes::*;
 pub(crate) use pairing::*;
 pub(crate) use push_flow::*;
 pub(crate) use push_plan::*;

@@ -207,9 +207,13 @@ end
 -- What an Edit chunk of the user changed becomes one step of Studio's undo.
 -- What Renium's own changes stays out of it, as its pushes do. A waypoint also
 -- drops the steps the user can still redo, so while there are some it takes a
--- change that was seen; reading then costs the user nothing.
+-- change that was seen; reading then costs the user nothing. As the first step
+-- of a place, one says by its name when no change was seen: Studio keeps it all
+-- the same.
 local function beginUndoStep(history: ChangeHistoryService): () -> ()
-	if not history:GetCanRedo() then
+	local canRedo = history:GetCanRedo()
+	local canUndo, last = history:GetCanUndo()
+	if not canRedo and canUndo and last ~= "rbx l (read)" then
 		return function()
 			history:SetWaypoint("rbx l")
 		end
@@ -227,6 +231,8 @@ local function beginUndoStep(history: ChangeHistoryService): () -> ()
 		end
 		if changed then
 			history:SetWaypoint("rbx l")
+		elseif not canRedo then
+			history:SetWaypoint("rbx l (read)")
 		end
 	end
 end
@@ -1616,9 +1622,11 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 				if #inside > 0 and (covered == nil or share < COVER_SHARE and cover:IsDescendantOf(window)) then
 					covered, cover, bare = `{guiOrdinalPath(playerGui, window)} is open; its buttons: {table.concat(inside, ", ")}`, window, false
 				elseif covered == nil and hiding then
-					covered, cover = `{guiOrdinalPath(playerGui, hit)} covers the screen`, hit
+					local path = guiOrdinalPath(playerGui, hit)
+					covered, cover = `{path} covers the screen`, hit
 					bare = #reachable(shown, layerOf(hit), 1) == 0
 					if bare then
+						covered ..= `; \`rbx wait -p 1 'not {path}'\` waits for the end of it`
 						break
 					end
 				end
@@ -1666,20 +1674,17 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		return false
 	end
 
-	-- Everything called `name` at any depth of the GUI that also has `member`,
-	-- a child or a property: what the player sees of it, or all when none shows.
-	local function namedInside(playerGui, name: string, member: string?): { any }
+	-- The windows and controls called `name` at any depth of the GUI that have
+	-- `property`: those the player sees, or all when none shows.
+	local function namedInside(playerGui, name: string, property: string?): { any }
 		local named, shown = {}, {}
 		for _, object in if playerGui:FindFirstChild(name, true) then playerGui:GetDescendants() else {} do
 			if
 				object.Name == name
-				and (
-					member == nil
-					or #sameNameChildren(object, parseGuiSegment(member)) > 0
-					or pcall(function()
-						return object[unescapePathSegment(member)]
-					end)
-				)
+				and (object:IsA("GuiObject") or object:IsA("LayerCollector"))
+				and (property == nil or not object:FindFirstChild(property) and pcall(function()
+					return object[property]
+				end))
 			then
 				table.insert(if isEffectivelyVisible(object) then shown else named, object)
 			end
@@ -1687,10 +1692,10 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		return if #shown > 0 then shown else named
 	end
 
-	-- What `pathText` names, from PlayerGui unless it starts at another root,
-	-- or from wherever in the GUI its first name is: the instances its segments
-	-- lead to, and the index of the first segment that named nothing under them,
-	-- past the last when all did.
+	-- What `pathText` names, from PlayerGui unless it starts at another root:
+	-- the instances its segments lead to, and the index of the first segment
+	-- that named nothing under them, past the last when all did. A name alone,
+	-- or with one of its properties, is found at any depth of the GUI.
 	local function locate(pathText: string)
 		local localPlayer = game:GetService("Players").LocalPlayer
 		local playerGui = localPlayer:FindFirstChildOfClass("PlayerGui")
@@ -1724,7 +1729,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 				end
 				table.move(named, 1, #named, #matches + 1, matches)
 			end
-			if #matches == 0 and found.index == 1 and ordinal == nil then
+			if #matches == 0 and found.index == 1 and ordinal == nil and #segments <= 2 then
 				matches = namedInside(playerGui, name, segments[2])
 			end
 			if #matches == 0 then
