@@ -1928,7 +1928,7 @@ pub(super) struct StudioDeviceArgs {
 
 #[derive(Parser)]
 pub(super) struct AssetSearchArgs {
-    #[arg(help = "Search text")]
+    #[arg(help = "Search text, or the ids of assets to tell what they are")]
     pub(super) query: String,
     #[arg(help = "Maximum results", short, long, default_value_t = 5)]
     pub(super) limit: u32,
@@ -1946,6 +1946,12 @@ pub(super) struct AssetSearchArgs {
         long
     )]
     pub(super) details: bool,
+    #[arg(
+        help = "Show what the results look like, side by side in their order; pass FILE.png only to keep the picture",
+        long,
+        value_name = "FILE.png"
+    )]
+    pub(super) shot: Option<Option<PathBuf>>,
 }
 
 #[derive(Parser)]
@@ -3411,6 +3417,21 @@ pub(super) struct ShotArgs {
     pub(super) studio: bool,
     #[arg(help = "Capture a play client", long, conflicts_with = "studio")]
     pub(super) client: bool,
+    #[arg(
+        help = "Show these moments side by side, in ms from when the effect --look-at names is played or --run starts",
+        long,
+        value_name = "0,100,250,600",
+        conflicts_with_all = ["preview", "like", "crop", "annotate", "wait_assets", "output", "png"]
+    )]
+    pub(super) frames_ms: Option<String>,
+    #[arg(
+        help = "Luau to run in the client, or in Edit without Play, as --frames-ms starts to count",
+        long,
+        value_name = "LUAU",
+        requires = "frames_ms",
+        allow_hyphen_values = true
+    )]
+    pub(super) run: Option<String>,
     #[command(flatten)]
     pub(super) view: CameraArgs,
 }

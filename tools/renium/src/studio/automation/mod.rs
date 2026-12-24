@@ -6728,6 +6728,28 @@ impl View {
         }))
     }
 
+    /// Plays the effects it shows, and tells when that began and what they do.
+    pub(super) fn play(&self, bridge: &BridgeServer) -> Result<Value> {
+        let answer = bridge.call_for_selector_runtime_with_timeout(
+            "cameraCapture",
+            json!({ "action": "play", "token": self.token }),
+            self.target,
+            self.player.as_deref(),
+            Some(&self.runtime),
+            None,
+        )?;
+        ensure_plugin_api_ok(&answer)?;
+        Ok(answer)
+    }
+
+    /// What is wrong with the thing it shows.
+    pub(super) fn faults(&self, bridge: &BridgeServer) -> Option<Vec<String>> {
+        let thing = self.said["lookAt"].as_str()?;
+        let look = json!({ "world": true, "target": thing });
+        let seen = looks::ask(bridge, self.target, self.player.as_deref(), look);
+        looks::told(bridge, looks::lines(&seen, None), true)
+    }
+
     /// Puts the camera and the interface back and tells where it looked from,
     /// and how what it watched moved in the seconds since the video started.
     pub(super) fn give_back(
@@ -7058,6 +7080,9 @@ pub(crate) fn absolute_from_cwd(path: PathBuf) -> PathBuf {
 }
 
 pub(crate) fn shot_command(args: ShotArgs) -> Result<()> {
+    if let Some(times) = &args.frames_ms {
+        return crate::automation::commands::shot_frames(&args, times);
+    }
     let output = args.path.or(args.output).map(absolute_from_cwd);
     run_input_command(
         op::SHOT,
@@ -7076,7 +7101,7 @@ pub(crate) fn shot_command(args: ShotArgs) -> Result<()> {
 }
 
 pub(crate) fn record_start_command(args: RecordStartArgs) -> Result<()> {
-    let result = daemon_result(
+    let mut result = daemon_result(
         op::RECORD_START,
         None,
         json!({
@@ -7093,6 +7118,8 @@ pub(crate) fn record_start_command(args: RecordStartArgs) -> Result<()> {
         false,
         None,
     )?;
+    result["client"].take();
+    let result = compact_json(result);
     print_json_output(&result, false)
 }
 

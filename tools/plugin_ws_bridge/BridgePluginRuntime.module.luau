@@ -496,6 +496,7 @@ function BridgePluginRuntime.start(context)
 		end,
 	})
 	Config.looks = requireChildModule("BridgeLooks").create({
+		effects = requireChildModule("BridgeEffects"),
 		rigFaults = motion.rigFaults,
 		rules = requireChildModule("BridgeUiFaults"),
 		screenArea = RuntimeApi.guiScreenArea,
@@ -522,6 +523,7 @@ function BridgePluginRuntime.start(context)
 		box = Config.looks.box,
 		motion = motion,
 		load = Config.looks.load,
+		effects = requireChildModule("BridgeEffects"),
 		ground = requireChildModule("BridgeWalk").ground,
 		move = Config.moveQuietly,
 		pathOf = RuntimeApi.pathOf,

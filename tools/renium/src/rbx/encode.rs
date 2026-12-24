@@ -2704,6 +2704,7 @@ pub(crate) fn typed_store_property_value(
         let hint = match property_name {
             "Transparency" => "; set BackgroundTransparency, TextTransparency or ImageTransparency",
             "Position" | "Orientation" | "Rotation" => "; set CFrame",
+            "Attributes" => "; set each attribute by its name, as in `-p @Price=5`",
             _ => "",
         };
         bail!(

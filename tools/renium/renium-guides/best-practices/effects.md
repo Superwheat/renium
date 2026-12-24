@@ -3,14 +3,17 @@
 Good: one glance from where the player stands is enough, and it is cheap on a phone. The costliest mistake is choosing the glow before reading the lighting: bloom turns it white.
 
 1. Look, in one call: `rbx tr Lighting -F tree,props`, the object with `--depth 3`, `rbx sg -i -E 'fountain|:Emit\(|shake' -c` for effect code to reuse.
-2. Record it in Play.
-   - A moment: `inp -p 1 key E --frames-ms 0,100,200,300,500,800`, counted from the input, without sound.
+2. Choose textures by eye: `as "smoke flipbook" --type Decal --limit 12 --shot`.
+3. Tune the effect alone, in Edit: `sc --look-at ReplicatedStorage.VFX.Hit --frames-ms 0,60,120,250,500` plays it. Change values with `bs` and `sc` in one message.
+4. See it in Play.
+   - A moment: `inp -p 1 key E --frames-ms 0,100,200,300,500,800`, or what a script starts: `sc -p 1 --run 'VFX.hit(root().Position)' --frames-ms 0,60,120,250,500`. `motion` has the start of each sound and the camera's shake: flash, sound and shake begin within 0.05 s.
    - A loop, or from the side: `rs -p 1 --look-at Workspace.Fountain --no-ui`, `wait 3s`, `re`. This camera does not show shake and zoom.
-   - Sound: mute the music, `rs -p 1`, `inp`, and `re` gives `audioSignal`.
-3. Tune the running client with `lc`, write all values into the files once, record the final version, and read its cost with `perf -p 1 --seconds 3`.
+   - Loudness: mute the music, `rs -p 1`, `inp`, and `re` gives `audioSignal`.
+5. Look once at quality 1 (`gfx 1`, `sc`, `gfx restore`): what the player must read is still there. Read the cost with `perf -p 1 --seconds 3`.
 
 - Strong bloom: deep colors, little Neon, `LightEmission` near 0. A texture drawn on black then shows black squares: give that one 1 and a low `Brightness`.
 - One motion and one particle layer. More looks busy.
+- A hit: one frame of flash, a burst with high Drag that is gone in 0.3 s, few slow leftovers. `Acceleration` is in world space, one emitter gives at most 400 particles a second and 100 on phones, Transparency ends at 1.
 - "Too long" or "too weak": change it by half. A quarter is hardly felt.
 - Another sound: `sg -i -E 'sound\w*[.:]play' --in '*Button*'` shows which one plays; press and release may both play, keep one. `as "soft tap" --type Audio --limit 20`, then one `lc` plays the old and ten new ones and returns `TimeLength` and the highest `PlaybackLoudness` (0 is silent; it ignores `Volume`).
 

@@ -231,7 +231,10 @@ impl Video {
                     }
                     if let Ok(tile) = selected.binary_search(&shown) {
                         picture.write_rgb8(&mut rgb);
-                        sheet.add(tile, &rgb, shown, self.times[(shown - 1) as usize]);
+                        let at = self.times[(shown - 1) as usize];
+                        let (minutes, seconds) = (at / 60_000, at / 1000 % 60);
+                        let label = format!("#{shown} {minutes}:{seconds:02}.{:03}", at % 1000);
+                        sheet.add(tile, &rgb, &label);
                     }
                 }
             }
@@ -298,7 +301,7 @@ fn selection(times: &[u64], page: Option<u32>, frame: Option<u32>) -> Result<Vec
     Ok(frames)
 }
 
-struct Sheet {
+pub(crate) struct Sheet {
     pixels: Vec<u8>,
     width: usize,
     height: usize,
@@ -309,7 +312,7 @@ struct Sheet {
 }
 
 impl Sheet {
-    fn new(source: (usize, usize), count: usize, labels: bool) -> Self {
+    pub(crate) fn new(source: (usize, usize), count: usize, labels: bool) -> Self {
         let scale = if labels {
             (TILE_WIDTH as f64 / source.0 as f64)
                 .min(TILE_HEIGHT as f64 / source.1 as f64)
@@ -321,7 +324,7 @@ impl Sheet {
             (source.0 as f64 * scale).max(1.0) as usize,
             (source.1 as f64 * scale).max(1.0) as usize,
         );
-        let columns = count.min(3);
+        let columns = count.min(if tile.0 <= TILE_HEIGHT { 4 } else { 3 });
         // Keep labels readable even for portrait or very small recordings.
         let width = columns * tile.0.max(if labels { 240 } else { 1 });
         let height = count.div_ceil(columns) * (tile.1 + if labels { LABEL_HEIGHT } else { 0 });
@@ -336,7 +339,7 @@ impl Sheet {
         }
     }
 
-    fn add(&mut self, index: usize, source: &[u8], frame: u32, timestamp: u64) {
+    pub(crate) fn add(&mut self, index: usize, source: &[u8], label: &str) {
         let cell_width = self.width / self.columns;
         let left = (index % self.columns) * cell_width;
         let top =
@@ -355,17 +358,12 @@ impl Sheet {
                 &mut self.pixels,
                 (self.width, 3),
                 (left + 4, top + self.tile.1 + 4),
-                &format!(
-                    "#{frame} {}:{:02}.{:03}",
-                    timestamp / 60_000,
-                    timestamp / 1000 % 60,
-                    timestamp % 1000
-                ),
+                label,
             );
         }
     }
 
-    fn save(&self, output: &Path) -> Result<()> {
+    pub(crate) fn save(&self, output: &Path) -> Result<()> {
         if let Some(parent) = output.parent() {
             fs::create_dir_all(parent)?;
         }
