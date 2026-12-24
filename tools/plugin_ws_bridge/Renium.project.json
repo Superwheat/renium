@@ -91,6 +91,9 @@
       "BridgeAssets": {
         "$path": "BridgeAssets.module.luau"
       },
+      "BridgeUnits": {
+        "$path": "BridgeUnits.module.luau"
+      },
       "BridgePerformance": {
         "$path": "BridgePerformance.module.luau"
       },

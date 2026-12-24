@@ -5,6 +5,7 @@ local serde = require("@lune/serde")
 
 local Vector3, CFrame, Enum = roblox.Vector3, roblox.CFrame, roblox.Enum
 local SOURCE = fs.readFile("tools/plugin_ws_bridge/BridgePlayNames.module.luau")
+local UNITS = fs.readFile("tools/plugin_ws_bridge/BridgeUnits.module.luau")
 local FRAME = 1 / 60
 local SUPER = {
 	Part = "BasePart",
@@ -16,10 +17,10 @@ local SUPER = {
 }
 local EVENTS = {
 	"ChildAdded", "ChildRemoved", "AttributeChanged", "HealthChanged", "Died", "Touched", "Changed", "CharacterAdded",
-	"OnServerEvent",
+	"OnServerEvent", "DescendantAdded", "DescendantRemoving",
 }
 
-local clock, waiting, onFrame
+local clock, waiting, onFrame, onHeartbeat
 local world
 
 local function resume(thread, ...)
@@ -49,6 +50,9 @@ local function during(callback)
 		clock += FRAME
 		if onFrame then
 			onFrame()
+		end
+		for _, handler in table.clone(onHeartbeat) do
+			handler(FRAME)
 		end
 		local due = waiting
 		waiting = {}
@@ -81,6 +85,9 @@ local function new(class, parent, props)
 			end,
 		}
 	end
+	if class == "Humanoid" then
+		fields.MoveDirection, fields.WalkToPoint, fields.WalkSpeed = Vector3.zero, Vector3.zero, 16
+	end
 	for key, value in props or {} do
 		fields[key] = value
 	end
@@ -110,10 +117,15 @@ Fake.__newindex = function(instance, key, value)
 		if old then
 			table.remove(rawget(old, "children"), table.find(rawget(old, "children"), instance))
 			fire(old, "ChildRemoved", instance)
+			fire(old, "DescendantRemoving", instance)
 		end
 		if value then
 			table.insert(rawget(value, "children"), instance)
 			fire(value, "ChildAdded", instance)
+			fire(value, "DescendantAdded", instance)
+			for _, item in instance:GetDescendants() do
+				fire(value, "DescendantAdded", item)
+			end
 		end
 	elseif key == "Health" then
 		fire(instance, "HealthChanged", value)
@@ -160,6 +172,9 @@ function Fake:FindFirstChild(name)
 	return nil
 end
 Fake.WaitForChild = Fake.FindFirstChild
+function Fake:FindFirstChildWhichIsA(class)
+	return self:QueryDescendants(class)[1]
+end
 function Fake:FindFirstChildOfClass(class)
 	for _, child in self:GetChildren() do
 		if child.ClassName == class then
@@ -174,6 +189,13 @@ function Fake:IsDescendantOf(ancestor)
 		parent = parent.Parent
 	end
 	return parent == ancestor
+end
+function Fake:FindFirstAncestorWhichIsA(class)
+	local parent = self.Parent
+	while parent and not parent:IsA(class) do
+		parent = parent.Parent
+	end
+	return parent
 end
 function Fake:FindFirstAncestor(name)
 	local parent = self.Parent
@@ -196,7 +218,8 @@ function Fake:SetAttribute(name, value)
 	fire(self, "AttributeChanged", name)
 end
 function Fake:GetPivot()
-	return self:FindFirstChild("HumanoidRootPart").CFrame
+	local root = self:FindFirstChild("HumanoidRootPart")
+	return if root then root.CFrame else CFrame.new()
 end
 function Fake:PivotTo(place)
 	local root = self:FindFirstChild("HumanoidRootPart")
@@ -218,7 +241,7 @@ local function load(module)
 	return module.loaded()
 end
 local function studio(role)
-	clock, waiting, onFrame = 0, {}, nil
+	clock, waiting, onFrame, onHeartbeat = 0, {}, nil, {}
 	local game = new("DataModel")
 	world = { game = game, services = {}, stored = {} }
 	for _, name in {
@@ -254,6 +277,27 @@ local function studio(role)
 		end
 		return best
 	end
+	world.Workspace.Spherecast = function(self, from, _, direction, cast)
+		return self:Raycast(from, direction, cast)
+	end
+	world.Workspace.GetPartBoundsInRadius = function(_, point)
+		local found = {}
+		for _, item in world.Workspace:GetDescendants() do
+			local away = if item:IsA("BasePart") and item.CanCollide then item.Position - point else nil
+			if away and math.abs(away.X) < item.Size.X / 2 and math.abs(away.Y) < item.Size.Y / 2 and math.abs(away.Z) < item.Size.Z / 2 then
+				table.insert(found, item)
+			end
+		end
+		return found
+	end
+	world.Players.GetPlayerFromCharacter = function(self, model)
+		for _, player in self:GetPlayers() do
+			if player.Character == model then
+				return player
+			end
+		end
+		return nil
+	end
 	world.Players.CharacterAutoLoads, world.Players.RespawnTime = true, 5
 	world.Players.GetPlayers = function(self)
 		local list = {}
@@ -265,7 +309,14 @@ local function studio(role)
 	world.services.RunService = {
 		IsServer = function() return role ~= "client" end,
 		IsRunning = function() return role ~= "edit" end,
-		Heartbeat = { Wait = function() return task.wait() end },
+		IsClient = function() return role == "client" end,
+		Heartbeat = {
+			Wait = function() return task.wait() end,
+			Connect = function(_, handler)
+				table.insert(onHeartbeat, handler)
+				return { Disconnect = function() table.remove(onHeartbeat, table.find(onHeartbeat, handler)) end }
+			end,
+		},
 	}
 	world.services.HttpService = {
 		JSONEncode = function(_, value) return serde.encode("json", value) end,
@@ -292,24 +343,29 @@ local function studio(role)
 		return world.services[name] or error(`'{name}' is not a valid Service name`)
 	end
 	world.script = new("ModuleScript", new("Folder", world.ServerScriptService, { Name = "__Renium" }), { Name = "BridgePlayNames" })
-	world.names = luau.load(SOURCE, {
-		environment = {
-			game = game,
-			workspace = world.Workspace,
-			script = world.script,
-			task = task,
-			os = { clock = function() return clock end },
-			Enum = Enum,
-			Vector3 = Vector3,
-			CFrame = CFrame,
-			RaycastParams = { new = function() return {} end },
-			Instance = { new = function() return {} end },
-			typeof = function(value)
-				return if getmetatable(value) == Fake then "Instance" else typeof(value)
-			end,
-			require = load,
-		},
-	})()
+	world.script.Parent.BridgeUnits = { loaded = function() return world.units end }
+	local function run(source)
+		return luau.load(source, { environment = world.environment })()
+	end
+	world.environment = {
+		game = game,
+		workspace = world.Workspace,
+		script = world.script,
+		task = task,
+		os = { clock = function() return clock end },
+		Enum = Enum,
+		Vector3 = Vector3,
+		CFrame = CFrame,
+		RaycastParams = { new = function() return {} end },
+		OverlapParams = { new = function() return {} end },
+		Instance = { new = function() return {} end },
+		typeof = function(value)
+			return if getmetatable(value) == Fake then "Instance" else typeof(value)
+		end,
+		require = load,
+	}
+	world.units = run(UNITS)
+	world.names = run(SOURCE)
 	return world
 end
 
@@ -600,6 +656,74 @@ equal(table.concat(rec(), "\n"), "0 s Coins children 1 -> 2 (+Gem)", "only what 
 refused(function() rec(new("RemoteFunction", nil)) end, "nothing can listen in on the RemoteFunction", "a remote function")
 refused(function() rec(nil) end, "its argument 1 is nil", "nothing to record")
 refused(function() rec(table.freeze({ Add = original }), "Add") end, "its table is frozen", "a frozen module")
+
+-- Units are told by how they moved, and values of a function by their changes.
+studio("server")
+player, _, humanoid = join("Ann", 7)
+rec = select(2, get({ "rec" }))
+part(world.Workspace, "Ground", Vector3.new(0, -5, 0), Vector3.new(400, 10, 400))
+part(world.Workspace, "Tower", Vector3.new(60, 10, 0), Vector3.new(24, 20, 10))
+local raiders = new("Folder", world.Workspace, { Name = "Raiders" })
+local function raider(at, name)
+	local model = new("Model", nil, { Name = name or "Raider" })
+	local root = part(model, "HumanoidRootPart", at, Vector3.new(2, 2, 1))
+	local walks = new("Humanoid", model, { RootPart = root, Health = 80, HipHeight = 2, WalkSpeed = 16, WalkToPoint = Vector3.new(900, 0, 0) })
+	model.Parent = raiders
+	return root, walks
+end
+local state, gap = "Patrol", 0
+during(function()
+	rec(raiders, "squad", function() return { state = state, size = 5 } end, "gap", function() return gap end)
+	local walker = raider(Vector3.new(0, 3, 0))
+	raider(Vector3.new(0, 3, 40))
+	raider(Vector3.new(0.5, 3, 40))
+	local jerks = raider(Vector3.new(-90, 3, 90))
+	raider(Vector3.new(150, 9, 90))
+	local falls = raider(Vector3.new(250, 3, 60))
+	local pooled, dies = raider(Vector3.new(-50, 3, 0), "Leader")
+	onFrame = function()
+		walker.Position += Vector3.new(16 * FRAME, 0, 0)
+		if clock % 0.6 < 0.35 then
+			jerks.Position += Vector3.new(16 * FRAME, 0, 0)
+		end
+		if clock > 2 then
+			falls.Position -= Vector3.new(0, 60 * FRAME, 0)
+		end
+		gap = 10 + math.sin(clock * 9)
+	end
+	task.wait(1)
+	dies.Health = 0
+	state = "Chase"
+	task.wait(1)
+	pooled.Parent.Parent = world.ServerStorage
+	task.wait(1)
+	dies.Health, pooled.Position, dies.WalkToPoint = 80, Vector3.new(-90, 3, 0), Vector3.zero
+	pooled.Parent.Parent = raiders
+	task.wait(3)
+	onFrame = nil
+end)
+log = table.concat(rec(), "\n")
+for _, line in {
+	"Raiders: 7 units in 6 s, 7 at once at 0.1 s, 7 now; each walked ",
+	" studs/s, 8 spawns, 1 died",
+	"Raiders: 1 of 7 fell, Raider #6 237 studs at 5.9 s; at 250,3,60",
+	"Raiders: 3 of 7 walked on the spot for 3 s or more, most Raider #",
+	"x2",
+	"Raiders: 1 of 7 stood inside something solid, Raider #1; at ",
+	"(Workspace.Tower)",
+	"Raiders: 1 of 7 stopped for a moment again and again on the way, Raider #4; at ",
+	",90 (Workspace.Ground)",
+	"Raiders: 1 of 7 floated above the floor, Raider #5 by 6 studs; at 150,9,90 (Workspace.Ground)",
+	"stood within 1 stud of another on average, 2 of ",
+	"unchanged: squad size 5",
+	's squad state "Patrol" -> "Chase"',
+	"gap 10.15 -> 9.44, lowest 9 at ", "highest 11 at ",
+} do
+	has(log, line, "how the units moved")
+end
+for _, part in { "children", "changed place" } do
+	assert(not string.find(log, part, 1, true), `a unit that comes back from a pool is a spawn: {log}`)
+end
 
 -- What the stores hold for a player.
 studio("server")

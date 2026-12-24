@@ -5,10 +5,14 @@ local HttpService = game:GetService("HttpService")
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 
+local BridgeUnits = require(script.Parent.BridgeUnits)
+
 local SPAWN_SECONDS = 5
 local REST_SECONDS = 0.2
 local ACT_SECONDS = 30
 local LOG_LINES = 200
+local SINGLE_LINES = 12
+local ALIKE_LINES = 30
 local TEXT_LENGTH = 120
 local NEXT_TO = 4
 local AWAY = 8
@@ -130,12 +134,15 @@ local function bodyStep(part: number, met, mine)
 	end
 end
 
-local function floorUnder(point, depth, filterType, instances)
+-- With `reach` also what lies that far beside the point, as an edge does that
+-- somebody stands on.
+local function floorUnder(point, depth, filterType, instances, reach)
 	local cast = RaycastParams.new()
 	cast.FilterType = filterType
 	cast.FilterDescendantsInstances = instances
 	cast.RespectCanCollide = true
-	return workspace:Raycast(point, Vector3.new(0, -depth, 0), cast)
+	local down = Vector3.new(0, -depth, 0)
+	return if reach then workspace:Spherecast(point, reach, down, cast) else workspace:Raycast(point, down, cast)
 end
 
 local function placeFor(where, root, height, bodies)
@@ -192,8 +199,7 @@ function steps.stand(who, where)
 			return humanoid.SeatPart == nil
 		end, 1)
 	end
-	local leg = model:FindFirstChild("Left Leg")
-	local height = math.max(humanoid.HipHeight + (if leg then leg.Size.Y else 0), 0.5) + root.Size.Y / 2
+	local height = BridgeUnits.standing(model, humanoid, root)
 	local bodies = { model }
 	for _, player in Players:GetPlayers() do
 		table.insert(bodies, player.Character)
@@ -239,6 +245,7 @@ function steps.stand(who, where)
 	touching:Disconnect()
 
 	local under = floorUnder(root.Position, height + 1, Enum.RaycastFilterType.Exclude, bodies)
+		or floorUnder(root.Position, height + 1, Enum.RaycastFilterType.Exclude, bodies, 1)
 	report.on = if under then under.Instance else "nothing"
 	report.at = root.Position
 	if awaySince then
@@ -458,6 +465,113 @@ local function noteChange(subject, from, to, about)
 	end
 	local entry = note(subject, about)
 	entry.from, entry.to, entry.rises, entry.till, entry.count = from, to, rises, now, 1
+	return entry
+end
+
+local function watchUnits(subject, read)
+	local group = BridgeUnits.watch(read)
+	table.insert(recording.groups, { subject = subject, lines = group.lines })
+	return group.step
+end
+
+local function isUnit(object)
+	return object:IsA("Model")
+		and (object:FindFirstChildOfClass("Humanoid") or object:FindFirstChildOfClass("AnimationController")) ~= nil
+		and Players:GetPlayerFromCharacter(object) == nil
+end
+
+-- The units in a folder, also those that come while it is recorded.
+local function followUnits(object, subject)
+	local units, step = {}, nil
+	local function met(item)
+		local model = item.Parent
+		if (item:IsA("Humanoid") or item:IsA("AnimationController")) and model ~= object and isUnit(model) and not table.find(units, model) then
+			table.insert(units, model)
+			if step == nil then
+				step = watchUnits(subject, function()
+					return units
+				end)
+				on(RunService.Heartbeat, step)
+			end
+		end
+	end
+	for _, class in { "Humanoid", "AnimationController" } do
+		for _, item in object:QueryDescendants(class) do
+			met(item)
+		end
+	end
+	on(object.DescendantAdded, met)
+	on(object.DescendantRemoving, function(item)
+		local at = item:IsA("Model") and table.find(units, item)
+		if at then
+			table.remove(units, at)
+		end
+	end)
+end
+
+local function isPlace(value)
+	return typeof(value) == "Vector3" or typeof(value) == "CFrame" or (typeof(value) == "Instance" and value:IsA("PVInstance"))
+end
+
+-- A function is read every frame. The places it gives are units; of anything
+-- else each change is a line.
+local function sample(subject, readIt)
+	local last, step, source = {}, nil, {}
+	local function values()
+		local ok, value = pcall(readIt)
+		return if not ok then { [subject] = `error: {value}` }
+			elseif typeof(value) == "table" then value
+			else { [subject] = value }
+	end
+	local function see(key, value)
+		local name = if key == subject then subject else `{subject} {if typeof(key) == "Instance" then key.Name else tostring(key)}`
+		local now = os.clock() - recording.started
+		local seen = recording.seen[name]
+		if seen == nil then
+			seen = { first = value, lines = 0, low = value, lowAt = now, high = value, highAt = now, sum = 0, count = 0 }
+			recording.seen[name] = seen
+			table.insert(recording.sampled, name)
+		elseif last[key] ~= value then
+			local entry = noteChange(name, last[key], value)
+			if entry then
+				entry.source = source
+				seen.lines += 1
+			end
+		end
+		seen.last = value
+		if type(value) == "number" and type(seen.low) == "number" then
+			seen.sum += value
+			seen.count += 1
+			if value < seen.low then
+				seen.low, seen.lowAt = value, now
+			elseif value > seen.high then
+				seen.high, seen.highAt = value, now
+			end
+		end
+	end
+	on(RunService.Heartbeat, function(delta)
+		if step then
+			step(delta)
+			return
+		end
+		local read = values()
+		if isPlace(select(2, next(read))) then
+			step = watchUnits(subject, function()
+				local places = values()
+				return if isPlace(select(2, next(places))) then places else {}
+			end)
+			return
+		end
+		for key, value in read do
+			see(key, value)
+		end
+		for key in last do
+			if read[key] == nil then
+				see(key, nil)
+			end
+		end
+		last = table.clone(read)
+	end)
 end
 
 local function watchHumanoid(humanoid, subject)
@@ -503,6 +617,7 @@ local function watch(object, subject)
 	elseif humanoid then
 		watchHumanoid(humanoid, subject)
 	elseif not object:IsA("Player") then
+		followUnits(object, subject)
 		local children = object:GetChildren()
 		for _, child in children do
 			if child:IsA("ValueBase") then
@@ -512,6 +627,13 @@ local function watch(object, subject)
 		local count = #children
 		local function changed(by)
 			return function(child)
+				if by > 0 and not onServer and child:IsA("Model") then
+					-- A client gets the parts of a model after the model.
+					task.wait(REST_SECONDS)
+				end
+				if isUnit(child) then
+					return
+				end
 				count += by
 				noteChange(`{subject} children`, count - by, count, ` ({if by > 0 then "+" else "-"}{child.Name})`)
 			end
@@ -547,6 +669,11 @@ local function follow(object)
 		end
 	elseif object.Parent then
 		local parent = object.Parent
+		if isUnit(object) then
+			on(RunService.Heartbeat, watchUnits(subject, function()
+				return { object }
+			end))
+		end
 		local function replace(child)
 			if object == nil and child and child.Name == subject then
 				object = child
@@ -602,12 +729,69 @@ local function spy(module, name)
 	end)
 end
 
+-- A value that changed on and on is one line, as are many alike changes of
+-- one function's values.
+local function sampledLines(lines)
+	local unchanged = {}
+	for _, name in recording.sampled do
+		local seen = recording.seen[name]
+		if seen.lines == 0 and seen.first == seen.last then
+			table.insert(unchanged, `{name} {shown(seen.last)}`)
+		elseif seen.lines > SINGLE_LINES and seen.count > 0 then
+			table.insert(
+				lines,
+				`{name} {shown(seen.first)} -> {shown(seen.last)}, lowest {shown(seen.low)} at {rounded(seen.lowAt)} s, highest {shown(seen.high)} at {rounded(seen.highAt)} s, {shown(seen.sum / seen.count)} on average`
+			)
+		end
+	end
+	if #unchanged > 0 then
+		local more = if #unchanged > SINGLE_LINES then ` and {#unchanged - SINGLE_LINES} more` else ""
+		table.insert(lines, `unchanged: {table.concat(unchanged, ", ", 1, math.min(#unchanged, SINGLE_LINES))}{more}`)
+	end
+end
+
+local function shownEntries()
+	local entries, alike, counts = {}, {}, {}
+	local function isRange(entry)
+		local seen = entry.source and recording.seen[entry.subject]
+		return seen and seen.lines > SINGLE_LINES and seen.count > 0
+	end
+	for _, entry in recording.entries do
+		if entry.source and not isRange(entry) then
+			counts[entry.source] = (counts[entry.source] or 0) + 1
+		end
+	end
+	for _, entry in recording.entries do
+		if isRange(entry) then
+			continue
+		elseif (counts[entry.source] or 0) > ALIKE_LINES then
+			local text = `{shown(entry.from)} -> {shown(entry.to)}`
+			local first = alike[text]
+			if first then
+				first.times += 1
+				first.till = entry.at
+				continue
+			end
+			entry = table.clone(entry)
+			entry.times, alike[text] = 1, entry
+		end
+		table.insert(entries, entry)
+	end
+	return entries
+end
+
 local function recordedLines()
 	recording.isRead = true
-	local entries, lines = recording.entries, {}
+	local entries, lines = shownEntries(), {}
+	for _, group in recording.groups do
+		for _, line in group.lines() do
+			table.insert(lines, `{group.subject}: {line}`)
+		end
+	end
+	sampledLines(lines)
 	local first = math.max(#entries - LOG_LINES + 1, 1)
 	if first > 1 then
-		lines[1] = `... {first - 1} earlier lines`
+		table.insert(lines, `... {first - 1} earlier lines`)
 	end
 	for index = first, #entries do
 		local entry = entries[index]
@@ -618,6 +802,9 @@ local function recordedLines()
 		local text = entry.text or ""
 		if entry.count then
 			text = `{shown(entry.from)} -> {shown(entry.to)}{if entry.count > 1 then ` in {entry.count} steps` else text}`
+		end
+		if entry.times and entry.times > 1 then
+			text ..= ` and {entry.times - 1} more alike until {rounded(entry.till)} s`
 		end
 		table.insert(lines, `{at} {entry.subject} {text}{if entry.open then " (did not return)" else ""}`)
 	end
@@ -638,7 +825,7 @@ function steps.rec(...)
 		return if recording then recordedLines() else "nothing is recorded yet: rec(thing, ...) starts it"
 	end
 	-- Nothing starts before all of it can be recorded.
-	local starts, module = {}, nil
+	local starts, module, label = {}, nil, nil
 	for index = 1, things.n do
 		local thing = things[index]
 		if typeof(thing) == "table" then
@@ -651,13 +838,18 @@ function steps.rec(...)
 					end
 				end
 			end
-		elseif type(thing) == "string" and module then
+		elseif type(thing) == "string" and module and (type(things[index + 1]) ~= "function" or type(module[thing]) == "function") then
 			spyable(module, thing)
 			table.insert(starts, { spy, module, thing })
+		elseif type(thing) == "function" then
+			table.insert(starts, { sample, label or "value", thing })
+			module, label = nil, nil
+		elseif type(thing) == "string" and type(things[index + 1]) == "function" then
+			label = thing
 		elseif type(thing) == "string" then
-			error(`rec takes "{thing}" only after the module that has this function: rec(Module, "{thing}"); rec(me) records all of a player`, 0)
+			error(`rec takes "{thing}" only after the module that has this function: rec(Module, "{thing}"); rec(me) records all of a player, and rec("{thing}", function() return ... end) any value`, 0)
 		elseif typeof(thing) ~= "Instance" then
-			error(`rec takes instances, players and modules; its argument {index} is {thing}`, 0)
+			error(`rec takes instances, players, modules and functions that read a value; its argument {index} is {thing}`, 0)
 		elseif thing:IsA("RemoteFunction") or thing:IsA("BindableFunction") then
 			error(`nothing can listen in on the {thing.ClassName} {thing.Name}; record the module function it calls: rec(Module, "Fn")`, 0)
 		else
@@ -669,7 +861,10 @@ function steps.rec(...)
 			for _, undo in if recording then recording.undo else {} do
 				undo()
 			end
-			recording = { started = os.clock(), entries = {}, latest = {}, calls = {}, followed = {}, undo = {} }
+			recording = {
+				started = os.clock(), entries = {}, latest = {}, calls = {}, followed = {}, undo = {},
+				groups = {}, sampled = {}, seen = {},
+			}
 		end
 		for _, start in starts do
 			start[1](start[2], start[3])
