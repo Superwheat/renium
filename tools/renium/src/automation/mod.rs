@@ -18,7 +18,7 @@ pub(crate) mod context;
 pub(crate) mod live;
 pub(crate) mod local;
 mod luau_constants;
-mod luau_names;
+pub(crate) mod luau_names;
 pub(crate) mod luau_outline;
 mod luau_statements;
 pub(crate) mod luau_types;

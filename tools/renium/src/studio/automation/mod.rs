@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::io::Read;
@@ -558,15 +559,31 @@ fn without_optional_marks_after_parentheses(code: &str) -> Option<String> {
     String::from_utf8(blanked).ok().filter(|text| text != code)
 }
 
-/// Runs `work` on one joined worker with its own 64 MiB stack. full_moon's
-/// recursive parser can exhaust an ordinary daemon request thread even with a
-/// few nested loops in a debug build, so parsing, traversal and AST
-/// destruction all belong inside `work`.
+pub(crate) const LUAU_PARSER_STACK: usize = 64 * 1024 * 1024;
+
+thread_local! {
+    static HAS_LUAU_PARSER_STACK: Cell<bool> = const { Cell::new(false) };
+}
+
+/// For a thread that starts with a stack of `LUAU_PARSER_STACK`.
+pub(crate) fn note_luau_parser_stack() {
+    HAS_LUAU_PARSER_STACK.set(true);
+}
+
+/// Runs `work` on this thread where it is a worker of the shared pool, whose
+/// stacks are large, and otherwise on one joined thread with such a stack.
+/// full_moon's recursive parser can exhaust an ordinary daemon request thread
+/// even with a few nested loops in a debug build, so parsing, traversal and
+/// AST destruction all belong inside `work`.
 pub(crate) fn on_luau_parser_stack<T: Send>(work: impl FnOnce() -> T + Send) -> Result<T> {
+    if HAS_LUAU_PARSER_STACK.get() {
+        return std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+            .map_err(|_| anyhow::anyhow!("The Luau parser failed"));
+    }
     thread::scope(|scope| {
         thread::Builder::new()
             .name("renium-luau-parser".into())
-            .stack_size(64 * 1024 * 1024)
+            .stack_size(LUAU_PARSER_STACK)
             .spawn_scoped(scope, work)
             .context("Could not start the Luau parser")?
             .join()
