@@ -4702,11 +4702,13 @@ fn launch_play_session(
     plan: PlayLaunchPlan,
     wait: PollWait<'_>,
 ) -> Result<LaunchOutcome> {
+    let asked = Instant::now();
     #[cfg(target_os = "linux")]
     let mut turn = match plan.players() {
         Some(_) => crate::project::workflows::sign_in_turn::take_for_test()?,
         None => None,
     };
+    let waited = asked.elapsed().as_secs();
     let mut watch = LaunchWatch::new(bridge, &launch.edit_runtime_id);
     #[cfg(windows)]
     let _child_guard = matches!(plan, PlayLaunchPlan::Multi(_)).then(|| watch.protect_children());
@@ -4733,9 +4735,13 @@ fn launch_play_session(
             .filter(|entry| entry["role"] == BRIDGE_ROLE_PLAY_CLIENT)
             .count();
         if server_ready && client_count >= plan.clients_needed() {
-            return Ok(LaunchOutcome::Started(started_result(
-                bridge, launch, plan, clients,
-            )));
+            let mut result = started_result(bridge, launch, plan, clients);
+            if waited > 1 {
+                result["startNote"] = json!(format!(
+                    "Waited {waited} s for the server to renew Studio's sign-in first: players who renew it together sign the user out"
+                ));
+            }
+            return Ok(LaunchOutcome::Started(result));
         }
         let status =
             studio_play_status_for_runtime(bridge, &launch.edit_runtime_id, PLAY_POLL_LIMIT);
