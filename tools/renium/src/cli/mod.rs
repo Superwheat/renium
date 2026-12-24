@@ -3761,6 +3761,8 @@ pub(super) struct PullArgs {
     pub(crate) replace_local: bool,
     #[arg(skip)]
     pub(crate) guard: Option<crate::snapshot::export::PullGuard>,
+    #[arg(skip)]
+    pub(crate) last_sync: Option<crate::snapshot::export::SyncedFiles>,
     #[arg(
         help = "Project root directory",
         short = 'r',
@@ -3931,6 +3933,9 @@ pub(super) struct PushEditorChangesArgs {
     #[arg(skip)]
     pub(crate) written_stores:
         Option<std::sync::Arc<std::sync::Mutex<Vec<crate::editor::types::StoreWrite>>>>,
+    /// What the named files no longer give.
+    #[arg(skip)]
+    pub(crate) dropped: Option<std::sync::Arc<crate::automation::reconcile::ReconcilePushPlan>>,
     #[arg(
         help = "Skip the Studio review and protected property writes (prefer --yes)",
         long
@@ -3987,6 +3992,7 @@ impl PushEditorChangesArgs {
             saved_fields: None,
             inline_release_tracking: None,
             written_stores: None,
+            dropped: None,
             no_review: false,
             yes: false,
             review_report: false,

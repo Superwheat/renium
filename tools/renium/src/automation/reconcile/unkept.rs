@@ -33,7 +33,61 @@ pub(crate) struct Unkept {
     reason: String,
 }
 
+/// How a capture of Studio reads the values that files describing instances
+/// give and Studio does not keep.
+#[derive(Default)]
+pub(crate) enum UnkeptValues {
+    /// As the pair knows them.
+    #[default]
+    Unread,
+    /// As the files have those the pair knows.
+    Known(Known),
+    /// As changes of Studio.
+    Changed,
+    /// As the files have them, which were just sent: those of `sent`, and
+    /// the project's own beside them. Each is `found` with its file.
+    Sent {
+        sent: BTreeMap<PathBuf, Option<Vec<u8>>>,
+        found: Vec<(PathBuf, Unkept)>,
+    },
+}
+
+impl UnkeptValues {
+    pub(crate) fn sent(sent: BTreeMap<PathBuf, Option<Vec<u8>>>) -> Mutex<Self> {
+        let found = Vec::new();
+        Mutex::new(Self::Sent { sent, found })
+    }
+}
+
 impl Unkept {
+    /// The value `name` that `wanted` has and `held` has otherwise, of the
+    /// instance at `path_segments`.
+    pub(crate) fn of(
+        path_segments: Vec<String>,
+        path_ordinals: Vec<usize>,
+        (wanted, held): (&SettingsBytecodeInstance, &SettingsBytecodeInstance),
+        (attribute, name): (bool, String),
+    ) -> Self {
+        let mut unkept = Self {
+            path_segments,
+            path_ordinals,
+            class_name: wanted.class_name.clone(),
+            name,
+            attribute,
+            files: Value::Null,
+            studio: None,
+            reason: String::new(),
+        };
+        unkept.files = unkept.held(wanted);
+        let kept = unkept.held(held);
+        unkept.reason = match &kept {
+            Value::Null => "Studio does not keep it".into(),
+            kept => format!("Studio holds {}", short_reconciliation_value(Some(kept))),
+        };
+        unkept.studio = Some(kept);
+        unkept
+    }
+
     /// The row of a write that a push's summary lists as not taken.
     fn of_write(row: &Value) -> Option<Self> {
         let mut unkept = Self::deserialize(row).ok()?;
@@ -51,7 +105,7 @@ impl Unkept {
             && self.name == other.name
     }
 
-    fn label(&self) -> String {
+    pub(crate) fn label(&self) -> String {
         let path = self.path_segments.join(".");
         format!("{path}.{} ({})", self.name, self.reason)
     }
@@ -64,8 +118,12 @@ impl Unkept {
         }
     }
 
-    fn held(&self, document: &mut SettingsBytecode, row: usize) -> Value {
-        let values = self.values(&mut document.instances[row]);
+    fn held(&self, instance: &SettingsBytecodeInstance) -> Value {
+        let values = if self.attribute {
+            &instance.attributes
+        } else {
+            &instance.properties
+        };
         verify::verification_value(values, &self.name, !self.attribute)
             .map_or(Value::Null, |value| Value::clone(&resolve(value)))
     }
@@ -81,9 +139,11 @@ impl Unkept {
         )
     }
 
-    fn put(&self, document: &mut SettingsBytecode, row: usize, value: Value) {
+    /// Gives `instance` the files' value.
+    pub(crate) fn give(&self, instance: &mut SettingsBytecodeInstance) {
         let other = other_content_uri_name(&self.class_name, &self.name);
-        let values = self.values(&mut document.instances[row]);
+        let value = self.files.clone();
+        let values = self.values(instance);
         values.remove(other.unwrap_or(&self.name));
         if value.is_null() {
             values.remove(&self.name);
@@ -152,22 +212,36 @@ impl Known {
         studio: impl FnOnce() -> Result<Vec<u8>>,
     ) -> Result<Option<Vec<u8>>> {
         let target = crate::project::storage::store_target(path).unwrap_or_default();
-        let mut rows = (self.rows.iter_mut())
-            .filter(|row| !target.is_empty() && row.path_segments.starts_with(&target))
-            .peekable();
-        if rows.peek().is_none() {
+        if target.is_empty() || !self.knows(&target) {
             return Ok(None);
         }
-        let mut files = decoded_settings_document(Some(&SnapshotEntry::File(files()?)))?;
+        let files = decoded_settings_document(Some(&SnapshotEntry::File(files()?)))?;
         let mut studio = decoded_settings_document(Some(&SnapshotEntry::File(studio()?)))?;
+        let given = self.give(&target, &files, &mut studio);
+        given.then(|| encode_settings_bytecode(&studio)).transpose()
+    }
+
+    fn knows(&self, target: &[String]) -> bool {
+        (self.rows.iter()).any(|row| row.path_segments.starts_with(target))
+    }
+
+    /// `stand_in` for the instance at `target` and those below it, and
+    /// whether that changed `studio`.
+    pub(crate) fn give(
+        &mut self,
+        target: &[String],
+        files: &SettingsBytecode,
+        studio: &mut SettingsBytecode,
+    ) -> bool {
         let mut given = false;
-        for row in rows {
+        for row in (self.rows.iter_mut()).filter(|row| row.path_segments.starts_with(target)) {
             let (Some(wanted), Some(place)) =
-                (row.row_in(&files, &target), row.row_in(&studio, &target))
+                (row.row_in(files, target), row.row_in(studio, target))
             else {
                 continue;
             };
-            let (wanted, held) = (row.held(&mut files, wanted), row.held(&mut studio, place));
+            let held = row.held(&studio.instances[place]);
+            let wanted = row.held(&files.instances[wanted]);
             if !row.same(&wanted, &row.files) || row.same(&wanted, &held) {
                 continue;
             }
@@ -177,11 +251,11 @@ impl Known {
             });
             let known = known.clone();
             if row.same(&known, &held) {
-                row.put(&mut studio, place, wanted);
+                row.give(&mut studio.instances[place]);
                 given = true;
             }
         }
-        given.then(|| encode_settings_bytecode(&studio)).transpose()
+        given
     }
 }
 
@@ -231,7 +305,7 @@ pub(super) fn stand_in_for_push(
 /// Verifies what a push left in Studio at the paths it changed.
 pub(super) fn verified_push(
     context: &BoundContext,
-    bridge: &BridgeServer,
+    (bridge, readback): (&BridgeServer, &ExportProjectStage),
     sides: (&ProjectSnapshot, &ProjectSnapshot),
     observed: &mut ProjectSnapshot,
     paths: &HashSet<PathBuf>,
@@ -239,10 +313,12 @@ pub(super) fn verified_push(
 ) -> Result<Vec<Unkept>> {
     let values = NewInstanceValues::of(bridge, context.runtime_id.as_deref());
     let policy = verify::Verification::of(false, pending, &values);
-    verified(sides, observed, (pending, &values), |observed| {
+    let mut unkept = verified(sides, observed, (pending, &values), |observed| {
         let prepared = &mut HashMap::new();
         verify::verify_committed_push_readback(sides.0, sides.1, observed, paths, prepared, policy)
-    })
+    })?;
+    unkept.extend(readback.found_unkept(paths));
+    Ok(unkept)
 }
 
 /// Verifies what a push left in Studio with `verify`. A field in which Studio
@@ -318,26 +394,13 @@ fn take(
             continue;
         }
         for (attribute, name) in values.with_left_out((&desired, row), (&mut read, place), unlike) {
-            let mut field = Unkept {
-                path_segments: [above.as_slice(), &at.path_segments].concat(),
-                path_ordinals: [&vec![1; above.len()][..], &at.path_ordinals].concat(),
-                class_name: instance.class_name.clone(),
-                name,
-                attribute,
-                files: Value::Null,
-                studio: None,
-                reason: String::new(),
-            };
-            let stated = field.values(&mut instance.clone()).clone();
-            field.files = verify::verification_value(&stated, &field.name, !attribute)
-                .map_or(Value::Null, |value| Value::clone(&resolve(value)));
-            let kept = field.held(&mut read, place);
-            field.reason = match &kept {
-                Value::Null => "Studio does not keep it".into(),
-                kept => format!("Studio holds {}", short_reconciliation_value(Some(kept))),
-            };
-            field.studio = Some(kept);
-            field.put(&mut held, place, field.files.clone());
+            let field = Unkept::of(
+                [above.as_slice(), &at.path_segments].concat(),
+                [&vec![1; above.len()][..], &at.path_ordinals].concat(),
+                (instance, &read.instances[place]),
+                (attribute, name),
+            );
+            field.give(&mut held.instances[place]);
             unkept.push(field);
         }
     }

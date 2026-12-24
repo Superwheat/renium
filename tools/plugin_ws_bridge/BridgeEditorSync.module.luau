@@ -2112,11 +2112,19 @@ local function writePropertyForSync(
 	local alone = followers ~= nil
 		and BridgeFollowers.beforeWrite(followers, instance, propertyName, value, readProperty, ctx.getPropertySchema)
 	local token = if ctx ~= nil then ctx.expectPropertyEvent(instance, propertyName, value) else nil
+	if token ~= nil then
+		-- An event that arrives inside the setter is of this write, also when
+		-- Studio keeps another value than the wanted one.
+		token.writing = true
+	end
 	local ok, result
 	if alone then
 		ok, result = pcall(BridgeFollowers.place, instance, value)
 	else
 		ok, result = writeProperty(instance, propertyName, value)
+	end
+	if token ~= nil then
+		token.writing = nil
 	end
 	if not ok then
 		cancelExpectedEvent(ctx, token)

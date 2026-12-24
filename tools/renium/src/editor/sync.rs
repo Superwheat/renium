@@ -1900,7 +1900,12 @@ pub(crate) fn name_script_paths(
         configured_project_layout(&args.project.project_root, &args.project.src_root)?;
     let root = absolutize_under(invocation_root, &root);
     let source = absolutize_under(&root, &source);
+    let described = config::DescribedFiles::of(&root)?;
     for path in args.paths.iter_mut().filter(|path| missing(path)) {
+        let named = absolutize_under(invocation_root, path);
+        if described.holds(named.strip_prefix(&root).unwrap_or(&named)) {
+            continue;
+        }
         let named = path
             .to_str()
             .map(|name| crate::automation::tools::script_by_name(&root, &source, name, "ps"))
@@ -1919,7 +1924,7 @@ pub(crate) fn name_script_paths(
             })
         {
             bail!(
-                "`{}` is not a file or a folder, and no script goes by that name; nothing was pushed. A deleted script is pushed by its file name (`rbx ps src/Folder/Old.luau`); `rbx ps` without paths pushes every edit",
+                "`{}` is not a file or a folder, and no script goes by that name; nothing was pushed. A deleted file is pushed by its name (`rbx ps src/Folder/Old.luau`); `rbx ps` without paths pushes every edit",
                 path.display()
             );
         }
@@ -2050,19 +2055,51 @@ pub(crate) fn push_request_with_reader_setting(
     })
 }
 
-/// `-s SERVICE` names a service's store file the way `rbx pl -s` does.
+/// `-s SERVICE` names a service's store file the way `rbx pl -s` does, or
+/// what else the files have of a service that has none.
+/// The project file named stands for the services its tree gives values.
 fn add_service_store_paths(args: &mut PushEditorChangesArgs) -> Result<()> {
-    if args.services.is_empty() {
+    let names_values = |path: &Path| config::project_part(path).is_some();
+    let project_file = |path: &Path| config::project_part(&path.join("Service")).is_some();
+    let named = |path: &PathBuf| names_values(path) || project_file(path);
+    if args.services.is_empty() && !args.changed_paths.iter().any(named) {
         return Ok(());
     }
     let stores = crate::project::structural::store_paths(&args.project.src_root)?;
+    let loaded = config::try_load_project(None, Some(&args.project.project_root))?;
+    if let Some(loaded) = &loaded {
+        let services = &mut args.services;
+        args.changed_paths
+            .retain(|path| match config::project_part(path) {
+                Some((file, service)) if file == loaded.path => {
+                    services.push(service.to_string());
+                    false
+                }
+                _ if *path == loaded.path => {
+                    services.extend(config::services_given_values(loaded));
+                    false
+                }
+                _ => true,
+            });
+    }
     for service in std::mem::take(&mut args.services) {
-        let within = |key: &str| key.split('/').next() == Some(service.trim());
+        let service = service.trim();
+        let within = |key: &str| key.split('/').next() == Some(service);
         let paths = (stores.iter()).filter(|(key, _)| within(key));
-        let paths = paths.map(|(_, store)| store.clone()).collect::<Vec<_>>();
+        let mut paths = paths.map(|(_, store)| store.clone()).collect::<Vec<_>>();
+        if paths.is_empty() {
+            let folder = absolutize_under(&args.project.project_root, &args.project.src_root);
+            let folder = folder.join(service);
+            let mapped = loaded.as_ref();
+            if mapped.is_some_and(|loaded| config::maps_into_service(loaded, service)) {
+                paths.push(crate::project::storage::service_store(&folder));
+            } else if folder.is_dir() {
+                paths.push(folder);
+            }
+        }
         if paths.is_empty() {
             bail!(
-                "No store file for {service} under {}; `rbx pl -s {service}` pulls it first",
+                "{} has nothing of {service}; `rbx pl -s {service}` pulls it first",
                 args.project.src_root.display()
             );
         }
@@ -2176,7 +2213,10 @@ fn push_selected_editor_changes(
     if native_editor_full_push_eligible(&args)? {
         bail!("A full push must use the managed replacement path; Studio was not changed");
     }
-    let (changes, projection) = collect_pushed_editor_changes(&args)?;
+    let (mut changes, projection) = collect_pushed_editor_changes(&args)?;
+    if let Some(dropped) = args.dropped.as_deref() {
+        crate::automation::reconcile::amend_reconciled_changes(&mut changes, dropped.clone())?;
+    }
     validate_source_verification_selection(&args, &changes)?;
     let mut args = args;
     if !args.verify_sources && !changes.source_changes.is_empty() {
@@ -2955,12 +2995,17 @@ fn named_file_instances(
         .and_then(|name| name.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if !source.is_file()
-        || name.ends_with(".renium")
+    if name.ends_with(".renium")
         || name.ends_with(".project.json")
         || name.ends_with(".project.jsonc")
     {
         return Ok(None);
+    }
+    if !source.is_file() {
+        // What it made or gave is told by what the last sync left in it.
+        let described = config::DescribedFiles::of(&loaded.root)?;
+        let relative = source.strip_prefix(&loaded.root).unwrap_or(source);
+        return Ok(described.holds(relative).then(NamedFileInstances::default));
     }
     let relatives = config::project_source_to_staged_relatives(loaded, source)?;
     if relatives.is_empty()
