@@ -67,6 +67,8 @@ function artifact(name) {
   };
 }
 
+// Renium 0.7.6 fails where a Linux row names a plugin; later versions take the
+// one of any other row, which is the same file.
 const platforms = [
   ["linux-aarch64", `renium-${version}-linux-arm64.zip`, `renium-${version}-linux-arm64.vsix`, false],
   ["linux-x86_64", `renium-${version}-linux-x64.zip`, `renium-${version}-linux-x64.vsix`, false],

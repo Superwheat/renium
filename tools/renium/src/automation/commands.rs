@@ -466,6 +466,7 @@ fn studio_status_result(args: &StudioStatusArgs, project: Option<&Path>) -> Resu
                     .flatten()
                     .filter_map(Value::as_object_mut)
                 {
+                    client.remove("bridgeVersion");
                     client.remove("bridgeBuildUnix");
                     client.remove("channels");
                     client.remove("ports");

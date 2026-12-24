@@ -57,8 +57,8 @@ const ELSEWHERE: &[(&str, &str, &str)] = &[
 ];
 
 /// Parses a command line for `root` and gives it as it was meant, or refuses
-/// it in one line. A call for help or the version comes back as clap's own
-/// error.
+/// it in one line. A call for help or the version, and a line without a word,
+/// come back as clap's own error, which prints the help.
 pub(crate) fn parse(
     root: &mut Command,
     arguments: Vec<OsString>,
@@ -75,7 +75,7 @@ pub(crate) fn parse(
                 }
                 continue;
             }
-            Err(error) if error.use_stderr() => error,
+            Err(error) if error.use_stderr() && arguments.len() > 1 => error,
             Err(help) => return Err(help.into()),
         };
         let line = Line::new(root, arguments);
@@ -857,5 +857,7 @@ mod tests {
                 "{typed:?}: {error}"
             );
         }
+        let alone = read(&[]).unwrap_err().to_string();
+        assert!(alone.contains("New here?") && alone.contains("Create a Renium project here"));
     }
 }

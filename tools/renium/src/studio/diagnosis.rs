@@ -1,9 +1,12 @@
+use std::cmp::Ordering;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use semver::Version;
 use serde_json::{Value, json};
 
+use crate::app::build::VERSION;
 use crate::app::setup::{PLUGIN_ASSET_NAME, roblox_plugins_dir};
 use crate::automation::StudioReopenTarget;
 #[cfg(target_os = "linux")]
@@ -109,25 +112,16 @@ fn process_list(titles: bool) -> Vec<StudioProcess> {
 
 #[cfg(target_os = "macos")]
 fn process_list(titles: bool) -> Vec<StudioProcess> {
-    use std::time::SystemTime;
-
     let Ok(output) = std::process::Command::new("ps")
-        .args(["-axo", "pid=,etime=,comm="])
+        .args(["-axo", "pid=,comm="])
         .output()
     else {
         return Vec::new();
     };
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|value| value.as_secs())
-        .unwrap_or(0);
     let mut processes = Vec::new();
     for line in String::from_utf8_lossy(&output.stdout).lines() {
         let mut parts = line.split_whitespace();
-        let (Some(pid), Some(elapsed)) = (
-            parts.next().and_then(|value| value.parse::<u32>().ok()),
-            parts.next().and_then(elapsed_seconds),
-        ) else {
+        let Some(pid) = parts.next().and_then(|value| value.parse::<u32>().ok()) else {
             continue;
         };
         let command = parts.collect::<Vec<_>>().join(" ");
@@ -137,7 +131,7 @@ fn process_list(titles: bool) -> Vec<StudioProcess> {
         ) {
             processes.push(StudioProcess {
                 pid,
-                started_unix: Some(now.saturating_sub(elapsed)),
+                started_unix: studio_process_started_unix(pid),
                 title: titles
                     .then(|| crate::studio::input::studio_window_title(pid).ok())
                     .flatten(),
@@ -166,6 +160,19 @@ pub(crate) fn studio_processes() -> Vec<StudioProcess> {
     process_list(true)
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn studio_process_started_unix(pid: u32) -> Option<u64> {
+    // SAFETY: all-zero is a valid proc_bsdinfo, and proc_pidinfo writes no more than `size` into it.
+    unsafe {
+        let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+        let size = size_of_val(&info) as libc::c_int;
+        let out = (&raw mut info).cast();
+        let written = libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDTBSDINFO, 0, out, size);
+        (written == size).then_some(info.pbi_start_tvsec)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn studio_process_started_unix(pid: u32) -> Option<u64> {
     process_list(false)
         .into_iter()
@@ -178,21 +185,6 @@ pub(crate) fn studio_process_ids() -> Vec<u32> {
         .into_iter()
         .map(|process| process.pid)
         .collect()
-}
-
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn elapsed_seconds(text: &str) -> Option<u64> {
-    let (days, clock) = match text.split_once('-') {
-        Some((days, clock)) => (days.parse::<u64>().ok()?, clock),
-        None => (0, text),
-    };
-    let mut seconds = 0u64;
-    for part in clock.split(':') {
-        seconds = seconds
-            .checked_mul(60)?
-            .checked_add(part.parse::<u64>().ok()?)?;
-    }
-    Some(days * 86_400 + seconds)
 }
 
 pub(crate) fn studio_log_directory() -> Option<PathBuf> {
@@ -579,17 +571,70 @@ fn open_failure_in_log(text: &str) -> Option<String> {
     failure
 }
 
+fn modified_unix(path: &Path) -> Option<u64> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    let since_epoch = modified.duration_since(UNIX_EPOCH).ok()?;
+    Some(since_epoch.as_secs())
+}
+
 fn plugin_file() -> Option<(String, Option<u64>)> {
     let path = roblox_plugins_dir().ok()?.join(PLUGIN_ASSET_NAME);
-    let modified = std::fs::metadata(&path).ok().and_then(|metadata| {
-        metadata
-            .modified()
-            .ok()?
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .map(|value| value.as_secs())
-    });
-    Some((path.display().to_string(), modified))
+    Some((path.display().to_string(), modified_unix(&path)))
+}
+
+pub(crate) fn note_outdated(clients: &mut [Value]) {
+    for client in clients.iter_mut().filter(|c| c["role"] == "edit") {
+        if let Some(outdated) = outdated_studio(client) {
+            client["outdated"] = json!(outdated);
+        }
+    }
+}
+
+/// What a connected Studio still runs of another Renium than this one, with
+/// the step that ends it.
+pub(crate) fn outdated_studio(client: &Value) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    let helper = crate::studio::native::serializer::studio_external_helper().ok()?;
+    #[cfg(target_os = "macos")]
+    let helper = modified_unix(&helper);
+    #[cfg(not(target_os = "macos"))]
+    let helper = None;
+    let plugin = client["bridgeVersion"].as_str()?;
+    if plugin == VERSION && helper.is_none() {
+        return None;
+    }
+    let pid = client["pid"].as_u64()?.try_into().ok()?;
+    let started = studio_process_started_unix(pid)?;
+    let replaced = |file: Option<u64>| file.is_some_and(|modified| modified > started);
+    let plugin_file = plugin_file().and_then(|(_, modified)| modified);
+    outdated_part(plugin, VERSION, replaced(plugin_file), replaced(helper))
+}
+
+/// `plugin_replaced` and `helper_replaced` tell that the file a Studio loaded
+/// has been replaced since it started.
+fn outdated_part(
+    plugin: &str,
+    running: &str,
+    plugin_replaced: bool,
+    helper_replaced: bool,
+) -> Option<String> {
+    let release = |text: &str| Version::parse(text).ok();
+    let part = match release(plugin).cmp(&release(running)) {
+        Ordering::Greater => {
+            return Some(format!(
+                "This Studio runs the plugin of Renium {plugin} and this is Renium {running}: run `rbx upd apply`"
+            ));
+        }
+        Ordering::Less => format!("the plugin of Renium {plugin}"),
+        Ordering::Equal if helper_replaced => "the native helper of an older Renium".to_string(),
+        Ordering::Equal => return None,
+    };
+    let step = if plugin_replaced || helper_replaced {
+        "restart Studio"
+    } else {
+        "run `rbx setup`, then restart Studio"
+    };
+    Some(format!("This Studio still runs {part}: {step}"))
 }
 
 /// How long a Studio process may take to open its place and connect the
@@ -1317,6 +1362,38 @@ mod tests {
         Observation, PermissionPrompts, StartupHang, open_failure_in_log, opened_place_in_log,
         startup_hang_in_log, verdict_text,
     };
+
+    #[test]
+    fn a_studio_from_before_an_update_is_named_with_the_step_that_helps() {
+        let part = |plugin: &str, replaced: [bool; 2]| {
+            super::outdated_part(plugin, "0.8.0", replaced[0], replaced[1])
+        };
+        assert_eq!(part("0.8.0", [true, false]), None);
+        for (plugin, replaced, expected) in [
+            (
+                "0.7.6",
+                [true, false],
+                "This Studio still runs the plugin of Renium 0.7.6: restart Studio",
+            ),
+            (
+                "0.7.6",
+                [false, false],
+                "This Studio still runs the plugin of Renium 0.7.6: run `rbx setup`, then restart Studio",
+            ),
+            (
+                "0.8.0",
+                [false, true],
+                "This Studio still runs the native helper of an older Renium: restart Studio",
+            ),
+            (
+                "0.10.0",
+                [true, true],
+                "This Studio runs the plugin of Renium 0.10.0 and this is Renium 0.8.0: run `rbx upd apply`",
+            ),
+        ] {
+            assert_eq!(part(plugin, replaced).as_deref(), Some(expected));
+        }
+    }
 
     static NO_PROMPTS: PermissionPrompts = PermissionPrompts {
         named: Vec::new(),

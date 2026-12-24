@@ -128,7 +128,7 @@ jobs:
 
   cli:
     name: CLI (${{ matrix.os }})
-    needs: verify-tag
+    needs: [verify-tag, integration]
     strategy:
       fail-fast: false
       matrix:
@@ -246,6 +246,14 @@ jobs:
           $binaryDir = if ($target) { "tools/renium/target/$target/release" } else { "tools/renium/target/release" }
           "RENIUM_BINARY_DIR=$binaryDir" >> $env:GITHUB_ENV
 
+      # The updater of Renium 0.7.6 fetches no plugin on Linux, so the core
+      # brings it and the first run places it.
+      - uses: actions/download-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: integration
+          path: ${{ runner.temp }}/integration
+
       - name: Package CLI
         shell: pwsh
         run: |
@@ -276,6 +284,9 @@ jobs:
             Copy-Item tools/renium/package/rbx $stage
             Copy-Item tools/renium/package/install.sh $stage
             chmod +x (Join-Path $stage "renium") (Join-Path $stage "rbx") (Join-Path $stage "install.sh")
+            if ("${{ runner.os }}" -eq "Linux") {
+              Copy-Item (Join-Path $env:RUNNER_TEMP "integration/Renium.rbxm") $stage
+            }
             if ("${{ runner.os }}" -eq "macOS") {
               Copy-Item tools/renium/package/install-macos.command (Join-Path $stage "Install Renium.command")
               chmod +x (Join-Path $stage "Install Renium.command")

@@ -43,6 +43,8 @@ struct StoredKey {
     protected: Option<String>,
 }
 
+pub(crate) const KEYS_FILE: &str = "private/api-keys.json";
+
 fn storage_kind() -> &'static str {
     if cfg!(windows) {
         "dpapi"
@@ -54,9 +56,7 @@ fn storage_kind() -> &'static str {
 }
 
 fn store_path() -> Result<PathBuf> {
-    Ok(crate::app::update::user_data_dir()?
-        .join("private")
-        .join("api-keys.json"))
+    Ok(crate::app::update::lifecycle_state_dir()?.join(KEYS_FILE))
 }
 
 fn read_store(path: &Path) -> Result<Store> {

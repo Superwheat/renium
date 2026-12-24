@@ -13,7 +13,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -62,6 +62,12 @@ pub(super) struct Worker {
     seq: u64,
     pub(super) version: Option<String>,
     alive: bool,
+    program: PathBuf,
+    installed: Option<SystemTime>,
+}
+
+fn installed_at(program: &Path) -> Option<SystemTime> {
+    std::fs::metadata(program).ok()?.modified().ok()
 }
 
 impl Worker {
@@ -71,6 +77,7 @@ impl Worker {
         #[cfg(windows)] job: &CommandJob,
     ) -> Result<Self> {
         let token = fresh_token();
+        let installed = installed_at(program);
         let mut command = Command::new(program);
         command
             .arg("mcp-worker")
@@ -115,11 +122,14 @@ impl Worker {
             seq: 0,
             version: None,
             alive: true,
+            program: program.to_path_buf(),
+            installed,
         })
     }
 
+    /// Whether the worker still runs and an update has not replaced its program.
     pub(super) fn is_alive(&self) -> bool {
-        self.alive
+        self.alive && installed_at(&self.program) == self.installed
     }
 
     pub(super) fn run_step(
@@ -532,6 +542,23 @@ pub(crate) fn run_worker() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_ends_with_the_program_it_runs() {
+        use std::os::unix::fs::PermissionsExt;
+        let program = crate::tests::support::temp_dir("replaced-worker").join("renium");
+        std::fs::write(&program, "#!/bin/sh\ncat\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let worker = Worker::spawn(&program, Path::new("/")).unwrap();
+        assert!(worker.is_alive());
+        let update = std::fs::File::options()
+            .append(true)
+            .open(&program)
+            .unwrap();
+        update.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        assert!(!worker.is_alive());
+    }
 
     #[test]
     fn take_frame_handles_split_markers_no_trailing_newline_and_multiple_frames() {

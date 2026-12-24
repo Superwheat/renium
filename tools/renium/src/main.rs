@@ -286,6 +286,8 @@ pub(crate) struct WorkerSession {
     checked_agent_update: bool,
     #[cfg(windows)]
     synced_studio_patches: bool,
+    #[cfg(not(windows))]
+    finished_update: bool,
     resumed_global_controls: bool,
     refreshed_agent_roots: std::collections::HashSet<(std::path::PathBuf, bool)>,
 }
@@ -303,6 +305,8 @@ impl WorkerSession {
             checked_agent_update: false,
             #[cfg(windows)]
             synced_studio_patches: false,
+            #[cfg(not(windows))]
+            finished_update: false,
             resumed_global_controls: false,
             refreshed_agent_roots: std::collections::HashSet::new(),
         }
@@ -812,6 +816,20 @@ fn run_startup_hooks(
             studio::native::patches::maybe_spawn_background_sync();
         }
     }
+    #[cfg(not(windows))]
+    if !installs_elsewhere(&cli.command)
+        && session
+            .as_deref_mut()
+            .is_none_or(|state| !std::mem::replace(&mut state.finished_update, true))
+        && let Err(error) = app::setup::finish_update()
+    {
+        log_global(
+            4,
+            format_args!(
+                "[renium] the update of the parts Studio loads is not finished: {error:#}"
+            ),
+        );
+    }
     if keeps_agent_files {
         let refresh_key = cli.project.clone().or_else(|| std::env::current_dir().ok());
         let should_run = match (session.as_deref_mut(), refresh_key) {
@@ -984,6 +1002,15 @@ fn resumes_global_studio_controls(command: &Commands) -> bool {
             | Commands::Mcp(_)
             | Commands::McpWorker
     )
+}
+
+/// Whether a command installs the plugin into a folder of its own, not into
+/// the one the Studio of this user loads.
+#[cfg(not(windows))]
+fn installs_elsewhere(command: &Commands) -> bool {
+    matches!(command, Commands::Setup(args) if args.dir.as_ref().is_some_and(|dir| {
+        !app::setup::roblox_plugins_dir().is_ok_and(|own| own == Path::new(dir))
+    }))
 }
 
 #[cfg(windows)]

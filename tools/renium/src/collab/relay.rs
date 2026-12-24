@@ -20,8 +20,10 @@ struct Preferences {
     relay_url: Option<String>,
 }
 
+pub(crate) const PREFERENCES_FILE: &str = "collab.json";
+
 fn preferences_path() -> Result<PathBuf> {
-    Ok(crate::app::update::user_data_dir()?.join("collab.json"))
+    Ok(crate::app::update::lifecycle_state_dir()?.join(PREFERENCES_FILE))
 }
 
 fn read_preferences() -> Preferences {

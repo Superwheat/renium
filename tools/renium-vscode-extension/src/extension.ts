@@ -1921,9 +1921,7 @@ class RobloxSyncController {
         }
         this.output.appendLine(`[plugin-install] ${sourcePath ?? "downloaded by Renium"}`);
         void vscode.window.showInformationMessage(
-          process.platform === "darwin"
-            ? "Studio plugin installed. Open Renium Studio from Applications."
-            : "Studio plugin installed. Restart Roblox Studio to load it.",
+          "Studio plugin installed. Restart Roblox Studio to load it.",
         );
       },
     );

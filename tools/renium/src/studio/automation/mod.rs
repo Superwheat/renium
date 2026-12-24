@@ -7424,7 +7424,12 @@ pub(crate) fn connected_clients_output(result: &Value) -> Value {
         client.remove("channels");
         client.remove("ports");
         if text {
-            for key in ["bridgeBuildUnix", "launchNonce", "launchEditRuntimeId"] {
+            for key in [
+                "bridgeVersion",
+                "bridgeBuildUnix",
+                "launchNonce",
+                "launchEditRuntimeId",
+            ] {
                 client.remove(key);
             }
             for key in ["gameId", "placeId"] {

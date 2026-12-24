@@ -21,8 +21,7 @@ const FOLLOWED_TEXTS: usize = 8;
 const BUILT_FROM: usize = 3;
 
 /// What follows a remote where it is fired or handled.
-const REMOTE_USE: &str =
-    r"\s*[.:]\s*(?:U?Fire|Invoke|On(?:Server|Client)?(?:Event|Invoke)|Event\b)";
+const REMOTE_USE: &str = r"[.:]\s*(?:U?Fire|Invoke|On(?:Server|Client)?(?:Event|Invoke)|Event\b)";
 
 fn pattern(text: &str) -> Regex {
     Regex::new(text).expect("a pattern of this file")
@@ -310,15 +309,36 @@ fn given<'a>(
     query.matches(named).then_some((local, name, None))
 }
 
-/// The pattern of what uses `name`: any line that has it, or of a remote one
-/// that fires or handles it.
-fn use_of(name: &str, remote: bool) -> Regex {
-    let end = match remote {
-        true => REMOTE_USE,
-        false if name.ends_with(']') => "",
-        false => r"\b",
-    };
-    pattern(&format!(r"(?:^|[^\w.:]){}{end}", regex::escape(name)))
+/// Whether a line uses `name`: any that has it, or of a remote one that fires
+/// or handles it.
+fn uses_name(line: &str, name: &str, remote: bool) -> bool {
+    static REMOTE: LazyLock<Regex> = LazyLock::new(|| pattern(&format!("^{REMOTE_USE}")));
+    let in_word = |ch: char| ch.is_alphanumeric() || ch == '_';
+    line.match_indices(name).any(|(at, _)| {
+        let (before, after) = (&line[..at], &line[at + name.len()..]);
+        !before.ends_with(|ch| in_word(ch) || matches!(ch, '.' | ':'))
+            && match remote {
+                true => REMOTE.is_match(after.trim_start()),
+                false => name.ends_with(']') || !after.starts_with(in_word),
+            }
+    })
+}
+
+/// The word at the end of a name, without the quotes and brackets after it.
+fn last_word(name: &str) -> &str {
+    let name = name.trim_end_matches(|ch: char| ch.is_whitespace() || "\"')]".contains(ch));
+    let word = name.rfind(|ch: char| !ch.is_alphanumeric() && ch != '_');
+    word.map_or(name, |at| &name[at + 1..])
+}
+
+/// The last words of everything the scripts fire or handle.
+fn fired(scripts: &[(String, String)]) -> HashSet<&str> {
+    static REMOTE: LazyLock<Regex> = LazyLock::new(|| pattern(REMOTE_USE));
+    let words = scripts.par_iter().flat_map_iter(|(_, source)| {
+        let uses = REMOTE.find_iter(source);
+        uses.map(|used| last_word(&source[..used.start()]))
+    });
+    words.collect()
 }
 
 /// The lines of the scripts that use a name the lines `found` in each give to
@@ -352,6 +372,10 @@ pub(super) fn uses(
     if texts.collect::<HashSet<_>>().len() > FOLLOWED_TEXTS {
         all.retain(|given| given.text.is_none());
     }
+    if all.iter().any(|given| given.text.is_none()) {
+        let fired = fired(scripts);
+        all.retain(|given| given.text.is_some() || fired.contains(last_word(given.name)));
+    }
     let by_script = all.chunk_by(|a, b| a.script == b.script);
     let by_script = by_script.collect::<Vec<_>>().into_par_iter();
     let uses = by_script.flat_map_iter(|given| uses_from(scripts, given));
@@ -369,14 +393,22 @@ fn uses_from(scripts: &[(String, String)], given: &[Given]) -> Vec<(usize, usize
             .as_slice()
     };
     let mut uses = Vec::new();
-    let mut add = |given: &Given, at: usize, name: &str, from: usize, to: usize| {
+    let mut add = |given: &Given, at: usize, name: &str| {
         let remote = given.text.is_none();
-        let wanted = use_of(name, remote);
-        let lines = scripts[at].1.lines().enumerate().take(to).skip(from);
-        let lines = lines.filter(|(_, line)| line.contains(name) && wanted.is_match(line));
+        let from = if given.local { given.line } else { 0 };
+        let lines = scripts[at].1.lines().enumerate().skip(from);
+        let lines = lines.filter(|(_, line)| uses_name(line, name, remote));
         let lines = lines.map(|(index, line)| (index + 1, line));
         let lines = lines.filter(|(number, _)| (at, *number) != (script, given.line));
-        let lines = lines.collect::<Vec<_>>();
+        let mut lines = lines.collect::<Vec<_>>();
+        if given.local && given.indented && !lines.is_empty() {
+            let around = parts().iter();
+            let around =
+                around.filter(|part| part.part <= Part::Callback && part.holds(given.line));
+            if let Some(last) = around.map(|part| part.last_line).min() {
+                lines.retain(|(number, _)| *number <= last);
+            }
+        }
         // A variable that is given something else later holds the text no more.
         let set = |(_, line): &(usize, &str)| {
             let after = line.trim_start().strip_prefix(name).map(str::trim_start);
@@ -388,12 +420,7 @@ fn uses_from(scripts: &[(String, String)], given: &[Given]) -> Vec<(usize, usize
     };
     for given in given {
         if given.local {
-            let around = if given.indented { parts() } else { &[][..] }.iter();
-            let around =
-                around.filter(|part| part.part <= Part::Callback && part.holds(given.line));
-            let last = around.map(|part| part.last_line).min();
-            let last = last.unwrap_or(usize::MAX);
-            add(given, script, given.name, given.line, last);
+            add(given, script, given.name);
             continue;
         }
         let key = parts().iter().rfind(|part| {
@@ -406,7 +433,7 @@ fn uses_from(scripts: &[(String, String)], given: &[Given]) -> Vec<(usize, usize
         });
         let name = key.map_or(given.name, |part| &part.name);
         if given.text.is_none() || name.contains(['.', '[']) {
-            add(given, script, name, 0, usize::MAX);
+            add(given, script, name);
         }
         if key.is_none() {
             continue;
@@ -419,7 +446,7 @@ fn uses_from(scripts: &[(String, String)], given: &[Given]) -> Vec<(usize, usize
             None => format!(".{name}"),
         };
         for (at, module) in modules {
-            add(given, *at, &format!("{module}{below}"), 0, usize::MAX);
+            add(given, *at, &format!("{module}{below}"));
         }
     }
     uses

@@ -10,8 +10,9 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     DEFAULT_UPDATE_MANIFEST, SignedUpdateManifest, fetch_manifest, install_bytes,
-    lifecycle_lock_owner_is_alive, newer_than_running, parse_lifecycle_lock_owner, parse_manifest,
-    process_start_identity, signed_minimum_version, user_data_dir, verify_manifest,
+    lifecycle_lock_owner_is_alive, lifecycle_state_dir, newer_than_running,
+    parse_lifecycle_lock_owner, parse_manifest, process_start_identity, signed_minimum_version,
+    verify_manifest,
 };
 use crate::app::timing::current_millis;
 
@@ -44,7 +45,7 @@ struct Lock {
 // The short expiry also recovers a launcher killed before it starts the child.
 pub(super) fn reserve_agent_refresh() -> Result<Option<RefreshReservation>> {
     reserve_refresh_at(
-        user_data_dir()?.join("update-refresh.pending"),
+        lifecycle_state_dir()?.join("update-refresh.pending"),
         current_millis(),
     )
 }
@@ -172,7 +173,7 @@ fn release_manifest(version: &str) -> Result<SignedUpdateManifest> {
 }
 
 fn cache_path() -> Result<PathBuf> {
-    Ok(user_data_dir()?.join("update-check.json"))
+    Ok(lifecycle_state_dir()?.join("update-check.json"))
 }
 
 fn read_cache() -> Option<Cache> {
@@ -250,7 +251,7 @@ fn cached_version(cache: Cache) -> Result<String> {
 }
 
 fn acquire_lock() -> Result<Lock> {
-    let root = user_data_dir()?;
+    let root = lifecycle_state_dir()?;
     fs::create_dir_all(&root)?;
     let path = root.join("update-check.lock");
     let start = process_start_identity(std::process::id())

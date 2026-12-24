@@ -635,7 +635,7 @@ fn committed_deferred_failures_survive_full_push_readback_without_masking_other_
             assert!(
                 root.join(".renium/editor-history/sync")
                     .join(id)
-                    .join("sync.rmp")
+                    .join("entry.rmp")
                     .is_file()
             );
         } else {
@@ -873,7 +873,7 @@ fn reconcile_keeps_pending_deferred_fields_and_retries_against_the_actual_baseli
             assert!(
                 fs::read_dir(undo)?
                     .filter_map(std::result::Result::ok)
-                    .any(|entry| entry.path().join("sync.rmp").is_file())
+                    .any(|entry| entry.path().join("entry.rmp").is_file())
             );
         }
     }
