@@ -4,7 +4,7 @@
 //! and `Name[2]` is the second of the siblings with that name.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 
@@ -23,6 +23,7 @@ use crate::editor::paths::{StorePaths, infer_source_script, path_ordinals_match}
 use crate::project::commands::load_structural_project;
 use crate::project::config;
 use crate::project::experience::project_path;
+use crate::project::storage::{mapped_stores, names_above};
 use crate::roblox::services::DEFAULT_SYNC_SERVICES;
 use crate::settings::bytecode::SettingsBytecode;
 
@@ -125,14 +126,65 @@ pub(crate) fn place_words(
     (Some(service), targets)
 }
 
-fn known_here(name: &str) -> bool {
+pub(crate) fn known_here(name: &str) -> bool {
     project_knows_service(Path::new("."), Path::new("src"), name)
 }
 
-/// The targets the words of a command on one store name. The store stays in
-/// `input`; with `-f` or `-s` the first word is a target too. With `each`,
-/// every word is a target that may name an instance as `place_names` reads it.
-pub(crate) fn place_store_words(
+/// The folders below a service that the project maps to a source of their own,
+/// by the names from the service down, each with its store.
+#[derive(Default)]
+pub(crate) struct MappedStores(Vec<(Vec<String>, PathBuf)>);
+
+impl MappedStores {
+    pub(crate) fn of(project_root: &Path) -> Self {
+        let explicit = crate::app::context::project_override();
+        let loaded = config::try_load_project(explicit.as_deref(), Some(project_root));
+        let loaded = loaded.ok().flatten();
+        Self(loaded.map_or_else(Vec::new, |loaded| mapped_stores(&loaded.root)))
+    }
+
+    /// The store that holds what lies at `path` in `service`, and the path
+    /// there. None where the store of the service holds it.
+    pub(crate) fn place(&self, service: Option<&str>, path: &str) -> Option<(PathBuf, String)> {
+        let holds = |(target, store): &(Vec<String>, PathBuf)| {
+            let (folder, above) = target.split_last()?;
+            if service.is_some_and(|service| above.first().is_some_and(|name| name != service)) {
+                return None;
+            }
+            let mut route = Route::of(path);
+            for (depth, name) in above.iter().enumerate() {
+                route = match route.below(name) {
+                    Some(below) => below?,
+                    None if depth == 0 && service == Some(name) => route,
+                    None => return None,
+                };
+            }
+            route.below(folder)?;
+            let path = match route {
+                Route::Text(text) => text.to_string(),
+                Route::Names(names) => serde_json::json!(names).to_string(),
+            };
+            Some((target.len(), (store.clone(), path)))
+        };
+        let found = self.0.iter().filter_map(holds);
+        found
+            .max_by_key(|(depth, _)| *depth)
+            .map(|(_, found)| found)
+    }
+}
+
+fn names_a_store(input: &BytecodeFileArgs, service: Option<&str>) -> bool {
+    let first = input.service_or_file.as_deref();
+    first.is_some_and(super::bytecode_input_looks_like_settings_file)
+        || input.settings_file.is_some()
+        || given(service).is_some()
+}
+
+/// The targets the words of a command that reads name, in the project as it
+/// is built. The store stays in `input`; with `-f` or `-s` the first word is a
+/// target too. With `each`, every word is a target that may name an instance
+/// as `place_names` reads it.
+fn place_read_words(
     input: &mut BytecodeFileArgs,
     service: Option<&str>,
     words: impl IntoIterator<Item = String>,
@@ -142,14 +194,54 @@ pub(crate) fn place_store_words(
     if first.is_some_and(super::bytecode_input_looks_like_settings_file) {
         return Ok(words.into_iter().collect());
     }
+    let named = names_a_store(input, service);
     let all = input.service_or_file.take().into_iter().chain(words);
     let mut all = all.collect::<Vec<_>>();
-    if input.settings_file.is_some() || given(service).is_some() {
+    if named {
         return Ok(all);
     }
     place_names(&ProjectSourceArgs::current(), &mut all, each)?;
     let (service, targets) = place_words(all, known_here);
     input.service_or_file = service;
+    Ok(targets)
+}
+
+/// `place_read_words` for a command that reads one target.
+pub(crate) fn place_read_target(
+    input: &mut BytecodeFileArgs,
+    service: Option<&str>,
+    target: &mut Option<String>,
+) -> Result<()> {
+    *target = only(place_read_words(input, service, target.take(), false)?)?;
+    Ok(())
+}
+
+/// `place_read_words` for a command that changes the store its targets are in,
+/// which is the one of the folder they lie in where the project maps it.
+pub(crate) fn place_store_words(
+    input: &mut BytecodeFileArgs,
+    service: Option<&str>,
+    words: impl IntoIterator<Item = String>,
+    each: bool,
+) -> Result<Vec<String>> {
+    let named = names_a_store(input, service);
+    let targets = place_read_words(input, service, words, each)?;
+    if named {
+        return Ok(targets);
+    }
+    let mapped = MappedStores::of(Path::new("."));
+    let placed = (targets.iter())
+        .map(|target| mapped.place(input.service_or_file.as_deref(), target))
+        .collect::<Option<Vec<_>>>()
+        .filter(|placed| {
+            !placed.is_empty() && placed.windows(2).all(|pair| pair[0].0 == pair[1].0)
+        });
+    let Some(placed) = placed else {
+        return Ok(targets);
+    };
+    let (mut stores, targets) = placed.into_iter().unzip::<_, _, Vec<_>, Vec<_>>();
+    input.service_or_file = None;
+    input.settings_file = stores.pop();
     Ok(targets)
 }
 
@@ -404,7 +496,7 @@ impl<'a> Target<'a> {
         match found[..] {
             [index] if !self.stands_for_declared(document, store, index) => Ok(index),
             [] | [_] => Err(self.missing(document, store)),
-            _ => Err(self.ambiguous(document, &found)),
+            _ => Err(self.ambiguous(document, store, &found)),
         }
     }
 
@@ -419,13 +511,14 @@ impl<'a> Target<'a> {
         let name = self.path.or(self.id);
         name.is_some_and(|name| {
             document.instances[found].name == name
-                && document.instances[found].parent_index != root(document)
-                && declared_in(
+                && (document.instances[found].parent_index)
+                    .is_some_and(|parent| Some(parent) != root(document))
+                && Declared::of(
                     store,
                     super::query::document_root_service_name(document),
                     name,
                 )
-                .is_some()
+                .is_some_and(|declared| !declared.below)
         })
     }
 
@@ -457,16 +550,17 @@ impl<'a> Target<'a> {
         store: &Path,
     ) -> Result<usize> {
         self.find_or_service(document, store)
-            .map_err(|error| self.with_creation(document, error))
+            .map_err(|error| self.with_creation(document, store, error))
     }
 
     /// The error of a parent the store lacks, with the command that makes it.
     pub(crate) fn with_creation(
         &self,
         document: &SettingsBytecode,
+        store: &Path,
         error: anyhow::Error,
     ) -> anyhow::Error {
-        match self.creation(document) {
+        match self.creation(document, store) {
             Some(creation) => anyhow!("{error}, and {creation}"),
             None => error,
         }
@@ -474,7 +568,7 @@ impl<'a> Target<'a> {
 
     /// The command that makes the first instance on the way to a path that
     /// the store lacks.
-    fn creation(&self, document: &SettingsBytecode) -> Option<String> {
+    fn creation(&self, document: &SettingsBytecode, store: &Path) -> Option<String> {
         let path = self
             .path
             .or(self.id)
@@ -486,12 +580,15 @@ impl<'a> Target<'a> {
                 .1
                 .is_empty()
         };
-        if other.is_some_and(|other| other != service) || named() {
+        if other.is_some_and(|other| other != service)
+            || named()
+            || Declared::anywhere(store, service, path).is_some()
+        {
             return None;
         }
         let (parent, rest) = last_on_the_way(document, path, false).ok()?;
         let name = rest.names().into_iter().next()?;
-        let parent = quoted(&path_text(document, parent));
+        let parent = quoted(&place_text(document, store, parent));
         Some(format!(
             "`rbx ba {parent} -n {} -c Folder` makes a folder of that name",
             quoted(&name)
@@ -506,23 +603,31 @@ impl<'a> Target<'a> {
         )
     }
 
-    pub(crate) fn ambiguous(&self, document: &SettingsBytecode, found: &[usize]) -> anyhow::Error {
-        shared_name(&self.typed(), found.len(), &listed(document, found))
+    pub(crate) fn ambiguous(
+        &self,
+        document: &SettingsBytecode,
+        store: &Path,
+        found: &[usize],
+    ) -> anyhow::Error {
+        let listed = listed(document, store, found);
+        shared_name(&self.typed(), found.len(), &listed)
     }
 
     pub(crate) fn missing(&self, document: &SettingsBytecode, store: &Path) -> anyhow::Error {
-        let typed = self.typed();
+        let mut typed = self.typed();
         let Some(root) = root(document) else {
             return anyhow!("{typed} is not in {}, which is empty", store.display());
         };
         let service = document.instances[root].name.as_str();
+        let place = place_text(document, store, root);
         let Some(path) = self.path.or(self.id).or(self.name) else {
-            return anyhow!("{typed} is not in {service}");
+            return anyhow!("{typed} is not in {place}");
         };
-        if let Some(file) = declared_in(store, service, path) {
-            return anyhow!(
-                "{typed} is defined in {file}, not in the {service} store; change it there"
-            );
+        if Route::of(path).below(service).is_some() && !path.starts_with('[') {
+            typed.insert_str(0, &place[..place.len() - service.len()]);
+        }
+        if let Some(declared) = Declared::anywhere(store, service, path) {
+            return declared.refusal(&typed, &place);
         }
         let other = leading_service(path, |name| DEFAULT_SYNC_SERVICES.contains(&name));
         if let Some(other) = other
@@ -543,7 +648,7 @@ impl<'a> Target<'a> {
             };
             return anyhow!(
                 "{typed}: only {count} named {name}, {}",
-                listed(document, &found)
+                listed(document, store, &found)
             );
         }
         let (parents, front, rest) = way_down(document, path, false);
@@ -552,24 +657,26 @@ impl<'a> Target<'a> {
         let first = rest.split('.').next().unwrap_or_default();
         if super::is_property(&document.instances[parent], first) {
             if parents.len() > 1 {
-                return Target::path(&front).ambiguous(document, &parents);
+                return Target::path(&front).ambiguous(document, store, &parents);
             }
-            let owner = quoted(&path_text(document, parent));
+            let owner = quoted(&place_text(document, store, parent));
             return anyhow!(
                 "{typed} is no instance but a property of the {}: `rbx bg {owner} {rest}` reads it, `rbx bs {owner} {rest}=VALUE` sets it",
                 document.instances[parent].class_name
             );
         }
         let mut answer = match parent == root || parents.len() > 1 {
-            true => format!("{typed} is not in {service}"),
+            true => format!("{typed} is not in {place}"),
             false => format!(
-                "{typed} is not in {service}: {} has no {rest}",
-                path_text(document, parent)
+                "{typed} is not in {place}: {} has no {rest}",
+                place_text(document, store, parent)
             ),
         };
         if let Some((_, closest)) = closest(document, &parents, path, &rest) {
-            answer += &format!("; the closest is {}", path_text(document, closest));
+            answer += &format!("; the closest is {}", place_text(document, store, closest));
         }
+        let above = names_above(store).into_iter().next();
+        let service = above.as_deref().unwrap_or(service);
         anyhow!("{answer}. `rbx pl -s {service}` pulls what only Studio has")
     }
 }
@@ -892,7 +999,7 @@ pub(crate) fn last_on_the_way<'a>(
     match found[..] {
         [] => bail!("The store has no service"),
         [index] => Ok((index, rest)),
-        _ => Err(Target::path(&front).ambiguous(document, &found)),
+        _ => Err(Target::path(&front).ambiguous(document, Path::new(""), &found)),
     }
 }
 
@@ -933,9 +1040,32 @@ pub(crate) fn path_texts(document: &SettingsBytecode, indices: &[usize]) -> Vec<
     names.map(|names| path_of_names(&names)).collect()
 }
 
+/// `path_text` with what the store at `store` has above its root.
+pub(crate) fn place_text(document: &SettingsBytecode, store: &Path, index: usize) -> String {
+    place_texts(document, store, &[index])
+        .pop()
+        .unwrap_or_default()
+}
+
+pub(crate) fn place_texts(
+    document: &SettingsBytecode,
+    store: &Path,
+    indices: &[usize],
+) -> Vec<String> {
+    let above = names_above(store);
+    let paths = StorePaths::default();
+    let names = indices.iter().map(|index| {
+        let above = above.iter().map(|name| (name.as_str(), None));
+        above
+            .chain(paths.names(document, *index))
+            .collect::<Vec<_>>()
+    });
+    names.map(|names| path_of_names(&names)).collect()
+}
+
 /// The paths of `found`, each one naming its instance alone; many siblings
 /// with one name as the first to the last.
-fn listed(document: &SettingsBytecode, found: &[usize]) -> String {
+fn listed(document: &SettingsBytecode, store: &Path, found: &[usize]) -> String {
     let of = |index: &usize| &document.instances[*index];
     let siblings = found.windows(2).all(|pair| {
         let (left, right) = (of(&pair[0]), of(&pair[1]));
@@ -945,7 +1075,7 @@ fn listed(document: &SettingsBytecode, found: &[usize]) -> String {
         [first, .., last] if siblings && found.len() > 2 => vec![*first, *last],
         _ => found[..found.len().min(LISTED)].to_vec(),
     };
-    let texts = path_texts(document, &shown);
+    let texts = place_texts(document, store, &shown);
     match found.len() - shown.len() {
         0 => texts.join(", "),
         _ if siblings => texts.join(" to "),
@@ -953,17 +1083,92 @@ fn listed(document: &SettingsBytecode, found: &[usize]) -> String {
     }
 }
 
-/// The project file and the place in it that define `path`, for an instance
-/// that is no part of the store.
-fn declared_in(store: &Path, service: &str, path: &str) -> Option<String> {
-    let loaded = config::try_load_project(None, store.parent()).ok()??;
-    let nodes = config::project_tree_nodes(&loaded.project.tree);
-    let (names, _) = nodes.into_iter().find(|(names, _)| {
-        let below = names[1..].join(".");
-        names[0] == service && (path == names.join(".") || path == below)
-    })?;
-    let file = loaded.path.file_name()?.to_string_lossy();
-    Some(format!("{file} under tree.{}", names.join(".")))
+/// What defines an instance that is no part of the store.
+struct Declared {
+    /// The place in the project file, or the file that makes the instance.
+    node: String,
+    /// Whether the instance is in what the file at that place holds.
+    below: bool,
+}
+
+impl Declared {
+    /// By the project file or by a model, data or metadata file.
+    fn anywhere(store: &Path, service: &str, path: &str) -> Option<Self> {
+        Self::of(store, service, path).or_else(|| {
+            let loaded = config::try_load_project(None, store.parent()).ok()??;
+            let stage = config::stage_project_cached(&loaded, &[]).ok()?;
+            let source = stage.source_of(&whole_path(store, service, path))?;
+            let source = source.strip_prefix(&loaded.root).unwrap_or(source);
+            Some(Self {
+                node: source.to_string_lossy().replace('\\', "/"),
+                below: false,
+            })
+        })
+    }
+
+    /// By the project file, or by a file it maps; a folder it maps has a store.
+    fn of(store: &Path, service: &str, path: &str) -> Option<Self> {
+        let loaded = config::try_load_project(None, store.parent()).ok()??;
+        let path = whole_path(store, service, path);
+        let nodes = config::project_tree_nodes(&loaded.project.tree);
+        let nodes = nodes.into_iter().filter_map(|(names, node)| {
+            let name = names.join(".");
+            let rest = path.strip_prefix(&name)?;
+            let place = format!("{} under tree.{name}", project_file_name(&loaded.path));
+            if rest.is_empty() {
+                return Some(Self {
+                    node: place,
+                    below: false,
+                });
+            }
+            let file = node.path.filter(|path| loaded.root.join(path).is_file())?;
+            rest.starts_with('.').then(|| Self {
+                node: format!("{} ({place})", file.to_string_lossy().replace('\\', "/")),
+                below: true,
+            })
+        });
+        nodes.max_by_key(|declared| declared.node.len())
+    }
+
+    fn refusal(&self, typed: &str, service: &str) -> anyhow::Error {
+        let node = &self.node;
+        anyhow!("{typed} is defined in {node}, not in the {service} store; change it there")
+    }
+}
+
+/// Refuses to rename, move, copy or remove a folder the project maps, which is
+/// the root of its store.
+pub(crate) fn reject_mapped_root(
+    document: &SettingsBytecode,
+    store: &Path,
+    index: usize,
+) -> Result<()> {
+    let instance = &document.instances[index];
+    if instance.parent_index.is_none()
+        && let Some(service) = names_above(store).first()
+        && let Some(declared) = Declared::of(store, &instance.name, &instance.name)
+    {
+        return Err(declared.refusal(&place_text(document, store, index), service));
+    }
+    Ok(())
+}
+
+/// A path typed for the store at `store`, whose root is `service`, with dots
+/// and every name from the service down.
+fn whole_path(store: &Path, service: &str, path: &str) -> String {
+    let path = path.replace(SEPARATORS, ".");
+    let path = match leading_service(&path, |name| name == service) {
+        Some(_) => path,
+        None => format!("{service}.{path}"),
+    };
+    let mut names = names_above(store);
+    names.push(path);
+    names.join(".")
+}
+
+fn project_file_name(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default();
+    name.to_string_lossy().into_owned()
 }
 
 /// How far off a name is, whether it lies where the path says (0), below that
@@ -984,12 +1189,13 @@ pub(crate) fn depth(document: &SettingsBytecode, index: usize) -> usize {
 /// `Spawn3`, what the rest of it leads to below a child of `parents`, the last
 /// instances on the way, whose name is misspelled in it, or the closest name,
 /// first among their children, then below them. Elsewhere in the store a name
-/// is only close when no place was given for it.
-fn closest<'a>(
+/// is only close when no place was given for it. Last the instance that the
+/// path without a property at its end may mean.
+fn closest(
     document: &SettingsBytecode,
     parents: &[usize],
-    path: &'a str,
-    rest: &'a str,
+    path: &str,
+    rest: &str,
 ) -> Option<(Nearness, usize)> {
     let anywhere = || anywhere(document, &Route::of(path), &[], Shared::Nearest).1;
     let meant = numbered_sibling(document, path).or_else(|| anywhere().first().copied());
@@ -1011,7 +1217,7 @@ fn closest<'a>(
             _ => None,
         }
     };
-    let unnumbered = |name: &'a str| split_number(name).map_or(name, |(name, _)| name);
+    let unnumbered = |name| split_number(name).map_or(name, |(name, _)| name);
     // A name may hold a separator, so each can end the misspelled one.
     let misspelled = rest.match_indices(SEPARATORS).find_map(|(at, _)| {
         let (misspelled, below) = (unnumbered(&rest[..at]), &rest[at..]);
@@ -1047,6 +1253,13 @@ fn closest<'a>(
                 .then(|| ((distance, place, depth(document, index)), index))
         })
         .min()
+        .or_else(|| {
+            let (owner, name) = path.rsplit_once(SEPARATORS)?;
+            super::search::known_property(name)?;
+            let (parents, _, rest) = way_down(document, owner, false);
+            let found = closest(document, &parents, owner, &rest.text())?;
+            super::is_property(&document.instances[found.1], name).then_some(found)
+        })
 }
 
 /// The path of the instance nearest to `path` in a store that has nothing at

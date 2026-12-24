@@ -3,7 +3,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use rbx_dom_weak::types::{Ref as RbxRef, Variant as RbxVariant};
 use rbx_dom_weak::{Instance as RbxInstance, InstanceBuilder, Ustr, WeakDom as RbxWeakDom};
 use rbx_reflection::ReflectionDatabase;
@@ -533,6 +533,11 @@ pub(crate) fn query_place(args: QueryPlaceArgs) -> Result<()> {
         .map(|field| Field::new(field, FieldScope::Any))
         .transpose()?;
     if query.is_none() && !filtered && count_by.is_none() {
+        let input = args.input.display();
+        ensure!(
+            args.input.exists(),
+            "There is no place file {input}. `rbx q PLACE.rbxl '{input}'` searches a saved place, `rbx f --where '{input}'` the project files"
+        );
         bail!("Provide a query, --name, --class, or --source");
     }
     let properties = PropertyRequest::parse(&args.props)?;

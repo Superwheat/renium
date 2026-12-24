@@ -2845,7 +2845,7 @@ fn selected_sides(documents: [&SettingsBytecode; 2], asked: &[String]) -> Result
                 (instance.parent_index, &instance.name)
             };
             if rows.iter().any(|row| named(row) != named(&rows[0])) {
-                return Err(Target::path(asked).ambiguous(document, rows));
+                return Err(Target::path(asked).ambiguous(document, Path::new(""), rows));
             }
             rows.iter().for_each(|row| selected[*row] = true);
         }

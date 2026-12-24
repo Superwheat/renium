@@ -627,12 +627,11 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		return if ok then digest else nil
 	end
 	function api.capturePushProof(deferTerrainProof: boolean?): (number?, string?)
-		local attributes = api.nativeAttributeProof()
 		if config.exportProofGeneration == nil or config.observeProofDocuments == nil
 			or CollectionService.TagAdded == nil or CollectionService.TagRemoved == nil then return nil, "proof observers unavailable" end
 		local relay = nativeAttributeRelay
 		local localObservation = nil
-		if attributes == nil then
+		if api.nativeAttributeProof() == nil then
 			-- macOS uses the existing local attribute subscriptions. Keep their
 			-- exact observation epochs, not the filtered Live Sync dirty counts.
 			if not localPushProofRequested or not state.started or state.onlyCodeMode or not state.syncbackProperties or not state.itemChangedAvailable then
@@ -652,7 +651,16 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				releaseProofConnections(relay)
 				relay.camera = Workspace.CurrentCamera
 			end
-			attributes = {}
+		end
+		-- Studio reports the last writes of a push while its Terrain is
+		-- serialized, so everything else is read after that.
+		local terrainRequired = relay.services.Workspace == true
+		local terrainPending = deferTerrainProof == true and terrainRequired
+		local terrain = if terrainPending then nil else proofTerrain(terrainRequired)
+		if terrain == nil and not terrainPending then return nil, "Terrain proof unavailable" end
+		local attributes = if localObservation == nil then api.nativeAttributeProof() else {}
+		if attributes == nil then return nil, "native proof unavailable" end
+		if localObservation ~= nil then
 			for service in pairs(relay.services) do
 				local observation = api.attributeObservation(service)
 				if observation == nil then return nil, `{service} attribute observation unavailable` end
@@ -686,17 +694,11 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		local documents = proofDocuments(services)
 		if documents == nil then return nil, "script editor documents unavailable" end
 		local proof = { attributes = attributes, services = services, generations = generations, documents = documents,
-			tags = rawTagGeneration, documentGeneration = rawDocumentGeneration, terrainRequired = relay.services.Workspace == true,
+			tags = rawTagGeneration, documentGeneration = rawDocumentGeneration, terrainRequired = terrainRequired,
+			terrain = terrain, terrainPending = if terrainPending then true else nil,
 			localObservation = localObservation, camera = Workspace.CurrentCamera, cameraGeneration = relay.cameraGeneration,
 			attributeServices = table.clone(proofLedger.attributes), tagServices = table.clone(proofLedger.tags),
 			unplaced = proofLedger.unplaced }
-		if deferTerrainProof == true and proof.terrainRequired then
-			proof.terrain = nil
-			proof.terrainPending = true
-		else
-			proof.terrain = proofTerrain(proof.terrainRequired)
-			if proof.terrain == nil then return nil, "Terrain proof unavailable" end
-		end
 		local matches, reason = matchesPushState(proof)
 		if not matches then return nil, reason end
 		nextPushProof += 1
@@ -6134,8 +6136,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			response.nativeAttributeRelay = prepareNativeAttributeRelay(services)
 		end
 		if params.includeGenerations == true then
-			local canUndo, last = game:GetService("ChangeHistoryService"):GetCanUndo()
-			response.edited = canUndo and last ~= "rbx l (read)"
+			local history = game:GetService("ChangeHistoryService")
+			local canUndo, last = history:GetCanUndo()
+			response.edited = canUndo and last ~= "rbx l (read)" or history:GetCanRedo()
 			local generations = {}
 			local checkpointGenerations = {}
 			for _, serviceName in ipairs(responseServices) do

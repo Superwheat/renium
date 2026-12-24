@@ -279,9 +279,7 @@ impl Sides {
         self.write(files)?;
         let store = self.root.join(store_of(SERVICE));
         let mut args = self.push_args();
-        let later = pushed.map(|(id, _)| self.root.join(self.store(id)));
-        let later = later.iter().map(PathBuf::as_path).collect::<Vec<_>>();
-        args.sent_edit = SentEdit::of(&store, &later);
+        args.sent_edit = SentEdit::of(&store, &[]);
         args.exact_target_ids = true;
         let script =
             |files: &Tree, id: &str| -> Option<PathBuf> { script_paths(files).get(id).cloned() };
@@ -344,20 +342,27 @@ impl Sides {
         if !send || !goes_together(&common, &self.files, &studio) {
             return Ok(false);
         }
+        let pushed = pushed.filter(|(id, _)| {
+            [&studio, &common].iter().all(|side| {
+                side.nodes.contains_key(*id) && side.service_of(id) == self.files.service_of(id)
+            })
+        });
         if whole.is_some() {
             self.sent(&args)?;
         } else {
-            let edit = args.sent_edit.as_ref();
+            let later = pushed.map(|(id, _)| self.root.join(self.store(id)));
+            let later = later.iter().map(PathBuf::as_path).collect::<Vec<_>>();
+            let edit = SentEdit::of(&store, &later);
+            let edit = edit.as_ref();
             let settled = settled_by_edit(&self.synced()?, &self.root, edit, None)?;
             (self.synced()?).advance(&[], &[], std::iter::empty(), settled)?;
         }
         (self.studio, self.common) = (studio, common);
-        let known = |id: &str| self.studio.nodes.contains_key(id);
-        let Some((id, op)) = pushed.filter(|(id, _)| known(id) && self.is_found(id)) else {
+        let Some((id, op)) = pushed else {
             return Ok(true);
         };
-        self.check()?;
-        let mut args = self.push_args();
+        args = self.push_args();
+        args.sent_edit = SentEdit::of(&store, &[]);
         args.changed_paths = vec![self.store(id)];
         args.target_settings_ids = vec![id.to_string()];
         args.exact_target_ids = true;
@@ -614,10 +619,15 @@ fn sync_steps(root: &Path, seed: u64, log: &mut Vec<String>) -> Result<()> {
                 if matches!(op, Op::Rename(..) | Op::Move(..) | Op::Delete(_)) && kind > 3 {
                     let mut ids = files.nodes.keys().cloned().collect::<Vec<_>>();
                     ids.retain(|id| !id.starts_with(ROOT));
-                    pushed = match &op {
-                        Op::Move(id, _) if rng.below(2) == 0 => Some(id.clone()),
-                        _ => rng.pick(&ids),
+                    // After a move to another service, only that one is pushed.
+                    let moved = match &op {
+                        Op::Move(id, _) => Some(id.clone()),
+                        _ => None,
                     };
+                    let crossed = moved.filter(|id| {
+                        files.service_of(id) != sides.files.service_of(id) || rng.below(2) == 0
+                    });
+                    pushed = crossed.or_else(|| rng.pick(&ids));
                     value = (pushed.clone()).filter(|_| rng.below(2) == 0).map(|id| {
                         let value = format!("sent{step}");
                         Op::Attribute(id, "Sent".into(), Some(value))

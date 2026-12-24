@@ -3,26 +3,28 @@
 
 use super::file_edits::held_at_last_sync;
 use super::history::{KeptPieces, Sides, SyncHistory, committed_entries, entry_id, held};
-use super::replacement::rows_read;
-use super::unlike_rows::{instances_apart, instances_at, rows_changed};
+use super::replacement::rows_as_whole;
+use super::unlike_rows::{instances_apart, instances_at};
 use super::*;
 use crate::app::context;
 use crate::bytecode::edit::{bytecode_service_name, collect_settings_subtree_preorder};
 use crate::editor::sync::{send_as_new, widen_target_ids_to_subtrees};
 use crate::editor::types::{EditedValues, EditorPropertyFilter};
 use crate::project::storage;
-use crate::project::version_control::{
-    VcConflictKind, VcMergeConflict, VcResolve, merge_settings_documents_resolving,
-    merge_stores_by_rows,
+use crate::settings::bytecode::blocks::{
+    EditedStore, is_block_store, rows_of_other_blocks, same_structure_frame,
 };
 use crate::settings::instance::remove_instances_at_indices;
 use crate::settings::tree::settings_children_by_parent;
 use crate::snapshot::export::{SettledFiles, is_store_path};
 use crate::system::files::{read_file_if_present, sha256_hex};
+use ahash::AHashSet;
+use std::cell::OnceCell;
+use std::rc::Rc;
 
 /// What a running command changed in the project's files, for the request that
-/// has Studio take it: all of its history entry, and of the stores that a
-/// `later` request of the command sends only where their instances stand.
+/// has Studio take it: all of its history entry but the stores that a `later`
+/// request of the command sends.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct SentEdit {
     entry: String,
@@ -43,6 +45,7 @@ impl SentEdit {
 }
 
 /// What a push sends of the instances of a store.
+#[derive(Default)]
 struct SentRows(HashMap<String, SentRow>);
 
 #[derive(Default)]
@@ -54,92 +57,57 @@ struct SentRow {
 
 impl SentRows {
     /// Of the store `after`, where the last sync has the instances `known`.
-    fn of(
-        push: &PushEditorChangesArgs,
-        (service, after, structure): (&str, &[u8], &SettingsBytecode),
-        known: &HashSet<String>,
-    ) -> Result<Self> {
+    fn of(push: &PushEditorChangesArgs, path: &Path, after: &Store, known: &Rows) -> Result<Self> {
+        let document = &after.rows()?.document;
+        let service = bytecode_service_name(document, path, "");
         let mut push = push.clone();
         let edited = push.edited_values.iter().flat_map(|edit| &edit.ids);
-        let new = edited.filter(|id| !known.contains(*id)).cloned();
+        let new = edited.filter(|id| !known.at.contains_key(*id)).cloned();
         let new = new.collect::<Vec<_>>();
         send_as_new(&mut push, &new);
         let mut filter = EditorPropertyFilter::from_args(&push)?;
-        let documents = HashMap::from([(service.to_string(), Some(Arc::new(structure.clone())))]);
+        let documents = HashMap::from([(service.clone(), Some(Arc::new(document.clone())))]);
         widen_target_ids_to_subtrees(&mut filter, &documents, &push);
         let edited = EditedValues::names_by_id(&push.edited_values);
         let every_attribute = filter.property_names.is_empty();
-        let rows = (structure.instances.iter().enumerate())
-            .filter(|(_, row)| filter.includes_instance_in(service, &row.settings_id))
+        let rows = (document.instances.iter().enumerate())
+            .filter(|(_, row)| filter.includes_instance_in(&service, &row.settings_id))
             .map(|(row, _)| row)
             .collect::<Vec<_>>();
-        let sent = instances_at(after, structure, &rows)?
-            .into_iter()
-            .map(|row| {
-                if let Some(names) = edited.get(row.settings_id.as_str()) {
-                    let sent = SentRow {
-                        names: (*names).clone(),
-                        every_attribute: false,
-                    };
-                    return (row.settings_id, sent);
-                }
-                let names = row.properties.into_iter().map(|(name, _)| name);
+        let sent = after.values(&rows)?;
+        let sent = (sent.into_iter()).map(|row| {
+            if let Some(names) = edited.get(row.settings_id.as_str()) {
                 let sent = SentRow {
-                    names: names
-                        .filter(|name| filter.includes_property(name))
-                        .collect(),
-                    every_attribute,
+                    names: (*names).clone(),
+                    every_attribute: false,
                 };
-                (row.settings_id, sent)
-            });
+                return (row.settings_id, sent);
+            }
+            let names = row.properties.into_iter().map(|(name, _)| name);
+            let sent = SentRow {
+                names: names
+                    .filter(|name| filter.includes_property(name))
+                    .collect(),
+                every_attribute,
+            };
+            (row.settings_id, sent)
+        });
         Ok(Self(sent.collect()))
     }
+}
 
-    /// `store` without the values sent. An instance sent that the last sync
-    /// lacks gets a value none has, so that it counts as changed.
-    fn taken_from(&self, store: &[u8], known: &HashSet<String>) -> Result<Vec<u8>> {
-        let instances = SettingsBytecode::decode_structure(store)?.instances;
-        let rows = (instances.iter().enumerate())
-            .filter(|(_, row)| self.0.contains_key(&row.settings_id))
-            .map(|(index, _)| index)
-            .collect::<Vec<_>>();
-        if rows.is_empty() {
-            return Ok(store.to_vec());
-        }
-        rows_changed(store, &rows, |document| {
-            for row in &rows {
-                let instance = &mut document.instances[*row];
-                let sent = &self.0[&instance.settings_id];
-                for name in &sent.names {
-                    match name.strip_prefix('@') {
-                        Some(name) => _ = instance.attributes.remove(name),
-                        None => _ = instance.properties.remove(name),
-                    }
-                }
-                if sent.every_attribute {
-                    instance.attributes.clear();
-                }
-                if !known.contains(&instance.settings_id) {
-                    instance.properties.insert(String::new(), json!(true));
-                }
+impl SentRow {
+    /// Gives `instance` what was sent of `now`.
+    fn give(&self, now: &SettingsBytecodeInstance, instance: &mut SettingsBytecodeInstance) {
+        for name in &self.names {
+            match name.strip_prefix('@') {
+                Some(name) => take(&mut instance.attributes, &now.attributes, name),
+                None => take(&mut instance.properties, &now.properties, name),
             }
-            Ok(())
-        })
-    }
-}
-
-/// A command's change of a store on top of the last sync's: what both sides
-/// did to a value ends as the command left it, and an instance the last sync
-/// lacks is new only where it was sent.
-struct Sent<'a> {
-    unsent: &'a HashSet<String>,
-}
-
-impl VcResolve for Sent<'_> {
-    fn resolve(&mut self, conflict: &VcMergeConflict) -> Option<bool> {
-        let kept = conflict.kind != VcConflictKind::Removal
-            || !self.unsent.contains(&conflict.settings_id);
-        conflict.decidable.then_some(kept)
+        }
+        if self.every_attribute {
+            instance.attributes.clone_from(&now.attributes);
+        }
     }
 }
 
@@ -147,10 +115,10 @@ impl VcResolve for Sent<'_> {
 /// took a command: `None` where there is no store.
 struct Versions {
     /// What both held.
-    base: Option<Vec<u8>>,
+    base: Option<Rc<Store>>,
     /// The files before the command where they held more than that.
-    before: Option<Vec<u8>>,
-    after: Option<Vec<u8>>,
+    before: Option<Rc<Store>>,
+    after: Option<Rc<Store>>,
     /// Whether the file holds what both do.
     on_disk: bool,
     /// Whether a script may have its file at another path since.
@@ -187,7 +155,13 @@ pub(crate) fn settled_by_edit(
     for (path, sides) in stores {
         versions.extend(versions_of(files, root, path, sides)?.map(|store| (path, store)));
     }
-    if let (Some(edit), None) = (edit, push) {
+    if push.is_some() {
+        for (_, store) in &mut versions {
+            if holds_what_came(store)? {
+                store.before.clone_from(&store.after);
+            }
+        }
+    } else if let Some(edit) = edit {
         as_moved_alone(&mut versions, &edit.later)?;
     }
     as_studio_moved(&mut versions)?;
@@ -196,16 +170,14 @@ pub(crate) fn settled_by_edit(
     let mut settled = SettledFiles::new();
     let mut moving = MovedScripts::new();
     for (path, store) in versions {
-        let moves_scripts = moves_scripts || store.moves_scripts;
+        let may_move_scripts = moves_scripts || store.moves_scripts;
         let file = store.on_disk.then(|| root.join(path));
-        let base = store.base.clone().filter(|_| moves_scripts);
-        let Some(both) = settled_store(path, store, push.map(|(push, ..)| push))? else {
-            continue;
-        };
+        let base = store.base.clone().filter(|_| may_move_scripts);
+        let both = settled_store(path, store, push.map(|(push, ..)| push))?;
         let digest = both.as_deref();
-        let digest = digest.map(|both| files.keep_store(both, file.as_deref()));
+        let digest = digest.map(|both| files.keep_store(&both.bytes, file.as_deref()));
         settled.insert(path.clone(), digest.transpose()?);
-        if moves_scripts {
+        if moves_scripts || may_move_scripts && !hold_scripts_alike([&base, &both])? {
             moving.insert(path, [base, both]);
         }
     }
@@ -220,8 +192,8 @@ pub(crate) fn settled_by_edit(
             .filter(|(_, folder)| root.join(script).starts_with(folder))
             .max_by_key(|(_, folder)| folder.components().count());
         if let Some((store, _)) = store {
-            let held = || files.store(store);
-            moving.entry(store).or_insert_with(|| [held(), held()]);
+            let held = files.store(store).map(Store::of);
+            moving.entry(store).or_insert([held.clone(), held]);
         }
     }
     settle_scripts(files, root, (moving, sent), &mut settled)?;
@@ -230,7 +202,7 @@ pub(crate) fn settled_by_edit(
 
 /// The stores whose scripts may have moved, as both sides held them and as
 /// they do now.
-type MovedScripts<'a> = BTreeMap<&'a PathBuf, [Option<Vec<u8>>; 2]>;
+type MovedScripts<'a> = BTreeMap<&'a PathBuf, [Option<Rc<Store>>; 2]>;
 
 /// Puts each script of the stores `moving` where its store has it now, with
 /// the text it was `sent` with or the one it had.
@@ -246,7 +218,8 @@ fn settle_scripts(
     };
     let mut was = HashMap::new();
     let mut is = Vec::new();
-    for (path, [before, both]) in moving {
+    for (path, stores) in moving {
+        let [before, both] = stores.map(|store| store.map(|store| store.bytes.clone()));
         was.extend(scripts(path, before)?);
         let now = scripts(path, read_file_if_present(&root.join(path))?)?;
         let sent = now.values().filter(|script| sent.contains(script));
@@ -278,7 +251,7 @@ fn versions_of(
     let base = files.store(path);
     let Some(now) = read_file_if_present(&root.join(path))? else {
         return Ok(Some(Versions {
-            base,
+            base: base.map(Store::of),
             before: None,
             after: None,
             on_disk: false,
@@ -295,7 +268,7 @@ fn versions_of(
         return Ok(is_new.then_some(Versions {
             base: None,
             before: None,
-            after: Some(now),
+            after: Some(Store::of(now)),
             on_disk: true,
             moves_scripts: true,
         }));
@@ -320,9 +293,9 @@ fn versions_of(
     Ok(after
         .filter(|_| before != Some(None) && (before.is_some() || !worked_on))
         .map(|after| Versions {
-            base: Some(base),
-            before: before.flatten(),
-            after: Some(after),
+            base: Some(Store::of(base)),
+            before: before.flatten().map(Store::of),
+            after: Some(Store::of(after)),
             on_disk,
             moves_scripts: worked_on,
         }))
@@ -338,11 +311,89 @@ fn parents_first(store: &SettingsBytecode) -> impl Iterator<Item = &SettingsByte
     rows.into_iter().map(|row| &store.instances[row])
 }
 
-/// A store with the row of each instance.
-#[derive(Default)]
+/// A store as its file holds it, read once.
+struct Store {
+    bytes: Vec<u8>,
+    rows: OnceCell<Rows>,
+}
+
+impl Store {
+    fn of(bytes: Vec<u8>) -> Rc<Self> {
+        let rows = OnceCell::new();
+        Rc::new(Self { bytes, rows })
+    }
+
+    /// Its instances, without their values.
+    fn rows(&self) -> Result<&Rows> {
+        if self.rows.get().is_none() {
+            let document = SettingsBytecode::decode_structure(&self.bytes)?;
+            _ = self.rows.set(Rows::of(document));
+        }
+        self.rows.get().context("The rows were just read")
+    }
+
+    /// The instances at `rows` with their values.
+    fn values(&self, rows: &[usize]) -> Result<Vec<SettingsBytecodeInstance>> {
+        let instances = &self.rows()?.document.instances;
+        rows_as_whole(
+            instances,
+            instances_at(&self.bytes, instances, rows)?,
+            false,
+        )
+    }
+
+    /// The ones named by `ids`, by their id.
+    fn values_of<'a>(
+        &self,
+        ids: impl IntoIterator<Item = &'a String>,
+    ) -> Result<HashMap<String, SettingsBytecodeInstance>> {
+        let values = self.values(&self.rows()?.at_ids(ids))?;
+        let values = values.into_iter();
+        Ok(values.map(|row| (row.settings_id.clone(), row)).collect())
+    }
+
+    /// This store as `change` makes it, which has the values of the instances
+    /// at `rows` alone.
+    fn changed(
+        &self,
+        rows: &[usize],
+        change: impl FnOnce(&mut Rows) -> Result<()>,
+    ) -> Result<Rc<Self>> {
+        let blocks = is_block_store(&self.bytes);
+        let mut whole = if blocks {
+            let mut whole = self.rows()?.clone();
+            for (row, values) in rows.iter().zip(self.values(rows)?) {
+                whole.document.instances[*row] = values;
+            }
+            whole
+        } else {
+            Rows::of(decode_settings_bytecode(&self.bytes)?)
+        };
+        change(&mut whole)?;
+        let bytes = if blocks {
+            EditedStore::with_rows(&self.bytes, rows)?.encode_restructured(&whole.document)?
+        } else {
+            encode_settings_bytecode(&whole.document)?
+        };
+        Ok(Self::of(bytes))
+    }
+
+    fn without(self: Rc<Self>, ids: &AHashSet<String>) -> Result<Rc<Self>> {
+        let rows = self.rows()?.at_ids(ids);
+        if rows.is_empty() {
+            return Ok(self);
+        }
+        self.changed(&[], |store| {
+            remove_instances_at_indices(&mut store.document, &rows, true).map(drop)
+        })
+    }
+}
+
+/// The instances of a store with the row of each.
+#[derive(Clone, Default)]
 struct Rows {
     document: SettingsBytecode,
-    at: HashMap<String, usize>,
+    at: AHashMap<String, usize>,
 }
 
 impl Rows {
@@ -355,6 +406,13 @@ impl Rows {
         }
     }
 
+    fn at_ids<'a>(&self, ids: impl IntoIterator<Item = &'a String>) -> Vec<usize> {
+        let rows = ids.into_iter().filter_map(|id| self.at.get(id).copied());
+        let mut rows = rows.collect::<Vec<_>>();
+        rows.sort_unstable();
+        rows
+    }
+
     fn get(&self, id: &str) -> Option<&SettingsBytecodeInstance> {
         self.at.get(id).map(|row| &self.document.instances[*row])
     }
@@ -362,6 +420,18 @@ impl Rows {
     fn parent(&self, id: &str) -> Option<&String> {
         let parent = self.get(id)?.parent_index?;
         Some(&self.document.instances[parent].settings_id)
+    }
+
+    /// What the instance at `row` is, and where.
+    fn place_at(&self, row: usize) -> [Option<&String>; 3] {
+        let instance = &self.document.instances[row];
+        let parent = instance.parent_index;
+        let parent = parent.map(|parent| &self.document.instances[parent].settings_id);
+        [Some(&instance.name), Some(&instance.class_name), parent]
+    }
+
+    fn place(&self, id: &str) -> Option<[Option<&String>; 3]> {
+        self.at.get(id).map(|row| self.place_at(*row))
     }
 
     fn add(&mut self, mut instance: SettingsBytecodeInstance, parent: &str) {
@@ -372,111 +442,146 @@ impl Rows {
     }
 }
 
-/// Leaves in the stores `later` only what a command did to where instances
-/// stand and to their names: the values it gave, and the instances it made but
-/// for those it put others below, are still to be sent.
-fn as_moved_alone(stores: &mut [(&PathBuf, Versions)], later: &[PathBuf]) -> Result<()> {
-    if !stores.iter().any(|(path, _)| later.contains(path)) {
+/// Whether two stores hold the same scripts under the same names, as their
+/// blocks tell.
+fn hold_scripts_alike([base, both]: [&Option<Rc<Store>>; 2]) -> Result<bool> {
+    let (Some(base), Some(both)) = (base, both) else {
+        return Ok(false);
+    };
+    if !same_structure_frame(&base.bytes, &both.bytes) {
+        return Ok(false);
+    }
+    let instances = &base.rows()?.document.instances[..];
+    let [rows, _] = rows_of_other_blocks([base, both].map(|store| (&store.bytes[..], instances)))?;
+    let mut classes = rows.iter().map(|row| &instances[*row].class_name);
+    Ok(!classes.any(|class| is_lua_source_class(class)))
+}
+
+/// The instances that an edit which made one store of the other may have
+/// changed.
+fn edited_between([before, after]: [&Store; 2]) -> Result<AHashSet<String>> {
+    if before.bytes == after.bytes {
+        return Ok(AHashSet::new());
+    }
+    let [then, now] = [before.rows()?, after.rows()?];
+    let mut ids = AHashSet::new();
+    if is_block_store(&before.bytes) && is_block_store(&after.bytes) {
+        let files = [(before, then), (after, now)];
+        let files = files.map(|(store, rows)| (&store.bytes[..], &rows.document.instances[..]));
+        for (rows, side) in rows_of_other_blocks(files)?.into_iter().zip([then, now]) {
+            let rows = rows.into_iter().map(|row| &side.document.instances[row]);
+            ids.extend(rows.map(|row| row.settings_id.clone()));
+        }
+    } else {
+        ids.extend(then.at.keys().chain(now.at.keys()).cloned());
+    }
+    for (row, instance) in now.document.instances.iter().enumerate() {
+        let id = &instance.settings_id;
+        let was = then.at.get(id).map(|row| then.place_at(*row));
+        if was != Some(now.place_at(row)) {
+            ids.insert(id.clone());
+        }
+    }
+    let gone = then.at.keys().filter(|id| !now.at.contains_key(*id));
+    ids.extend(gone.cloned());
+    Ok(ids)
+}
+
+/// Leaves of the stores `later`, which the next push of a command settles,
+/// only those that the command moved instances to from another store, each
+/// with the values it had there: that push does not see where they were.
+fn as_moved_alone(stores: &mut Vec<(&PathBuf, Versions)>, later: &[PathBuf]) -> Result<()> {
+    if stores.len() < 2 || later.is_empty() {
+        stores.retain(|(path, _)| !later.contains(path));
         return Ok(());
     }
     let stood = (stores.iter())
-        .filter_map(|(_, store)| store.before.clone().or_else(|| store.base.clone()))
-        .map(|store| Ok((SettingsBytecode::decode_structure(&store)?, store)))
-        .collect::<Result<Vec<_>>>()?;
-    for (path, store) in stores {
-        let Some(after) = store.after.take_if(|_| later.contains(path)) else {
-            continue;
-        };
-        let before = store.before.as_ref().or(store.base.as_ref());
-        let before = before.map(|store| SnapshotEntry::File(store.clone()));
-        let structure = SettingsBytecode::decode_structure(&after)?;
-        let [_, apart] = instances_apart(before.as_ref(), &SnapshotEntry::File(after.clone()))?;
-        let apart = apart.into_iter().map(|instance| instance.settings_id);
-        let apart = apart.collect::<HashSet<_>>();
-        let rows_of = |store: &SettingsBytecode| {
-            let rows = store.instances.iter().enumerate();
-            let rows = rows.filter(|(_, instance)| apart.contains(&instance.settings_id));
-            rows.map(|(row, _)| row).collect::<Vec<_>>()
-        };
-        let mut was = HashMap::new();
-        for (structure, store) in &stood {
-            let rows = rows_of(structure);
-            let held = instances_at(store, structure, &rows)?;
-            let mut held = rows_read(structure.clone(), &rows, held, false)?.instances;
-            was.extend(rows.into_iter().map(|row| {
-                let instance = &mut held[row];
-                let values = [&mut instance.properties, &mut instance.attributes];
-                (instance.settings_id.clone(), values.map(std::mem::take))
-            }));
-        }
-        let mut rows = rows_of(&structure);
-        let is_new = |row: &usize| !was.contains_key(&structure.instances[*row].settings_id);
-        let made = rows.iter().copied().filter(is_new).collect::<HashSet<_>>();
-        let mut unsent = made.clone();
-        for row in (0..structure.instances.len()).filter(|row| !made.contains(row)) {
-            let mut above = structure.instances[row].parent_index;
-            while let Some(row) = above.filter(|row| unsent.remove(row)) {
-                above = structure.instances[row].parent_index;
+        .map(|(_, store)| store.before.clone().or(store.base.clone()))
+        .collect::<Vec<_>>();
+    for (at, (path, mut store)) in std::mem::take(stores).into_iter().enumerate() {
+        if later.contains(path) {
+            let Some(after) = &store.after else { continue };
+            let own = stood[at].as_ref().map(|own| own.rows()).transpose()?;
+            let own = |id: &String| own.is_some_and(|own| own.at.contains_key(id));
+            let ids = after.rows()?.at.keys().filter(|id| !own(id));
+            let ids = ids.collect::<Vec<_>>();
+            let (mut came, mut held) = (false, HashMap::new());
+            for (_, from) in stood.iter().enumerate().filter(|(from, _)| *from != at) {
+                let Some(from) = from else { continue };
+                let from_ids = &from.rows()?.at;
+                let moved = ids.iter().filter(|id| from_ids.contains_key(**id));
+                let moved = moved.copied().collect::<Vec<_>>();
+                came |= !moved.is_empty();
+                held.extend(from.values_of(moved)?);
+            }
+            if !came {
+                continue;
+            }
+            let values = after.values_of(held.keys())?;
+            held.retain(|id, held| {
+                let now = &values[id];
+                [&held.properties, &held.attributes] != [&now.properties, &now.attributes]
+            });
+            if !held.is_empty() {
+                let rows = after.rows()?.at_ids(held.keys());
+                let changed = after.changed(&rows, |after| {
+                    for row in &rows {
+                        let instance = &mut after.document.instances[*row];
+                        if let Some(held) = held.remove(&instance.settings_id) {
+                            instance.properties = held.properties;
+                            instance.attributes = held.attributes;
+                        }
+                    }
+                    Ok(())
+                })?;
+                store.on_disk = false;
+                store.after = Some(changed);
             }
         }
-        rows.retain(|row| !unsent.contains(row));
-        store.on_disk = false;
-        store.after = Some(rows_changed(&after, &rows, |document| {
-            for row in &rows {
-                let instance = &mut document.instances[*row];
-                let held = was.remove(&instance.settings_id).unwrap_or_default();
-                [instance.properties, instance.attributes] = held;
-            }
-            if unsent.is_empty() {
-                return Ok(());
-            }
-            let unsent = unsent.into_iter().collect::<Vec<_>>();
-            remove_instances_at_indices(document, &unsent, true).map(drop)
-        })?);
+        stores.push((path, store));
     }
     Ok(())
+}
+
+/// Whether both sides hold an instance that a command put in the store since:
+/// the request before its push settled that, so the push sends the values
+/// alone.
+fn holds_what_came(store: &Versions) -> Result<bool> {
+    let (Some(base), Some(before), Some(after)) = (&store.base, &store.before, &store.after) else {
+        return Ok(false);
+    };
+    let (base, before) = (&base.rows()?.at, &before.rows()?.at);
+    let mut ids = after.rows()?.at.keys();
+    Ok(ids.any(|id| !before.contains_key(id) && base.contains_key(id)))
 }
 
 /// Has the stores hold what a command moved from one to another as Studio
 /// moved it: without work the files alone did on it.
 fn as_studio_moved(stores: &mut [(&PathBuf, Versions)]) -> Result<()> {
-    let structure = |store: &Option<Vec<u8>>| {
-        let store = store.as_deref().map(SettingsBytecode::decode_structure);
-        store.transpose().map(|store| store.map(Rows::of))
-    };
-    let whole = |store: &Option<Vec<u8>>| {
-        let store = store.as_deref().map(decode_settings_bytecode);
-        store.transpose().map(|store| {
-            store.map(|mut store| {
-                stabilize_settings_reference_ids(&mut store);
-                Rows::of(store)
-            })
-        })
-    };
     for from in 0..stores.len() {
-        let [before, after] = [&stores[from].1.before, &stores[from].1.after];
-        let Some(before) = structure(before)?.filter(|_| stores.len() > 1) else {
-            continue;
-        };
-        let left = structure(after)?.unwrap_or_default();
         for to in (0..stores.len()).filter(|to| *to != from) {
-            let after = structure(&stores[to].1.after)?.unwrap_or_default();
-            let moved = |id: &String| before.at.contains_key(id) && !left.at.contains_key(id);
-            let here = after.at.into_keys().filter(moved).collect::<HashSet<_>>();
+            let store = &stores[from].1;
+            let (Some(base), Some(before)) = (&store.base, &store.before) else {
+                continue;
+            };
+            let Some(after) = &stores[to].1.after else {
+                continue;
+            };
+            let none = Rows::default();
+            let left = store.after.as_ref().map(|left| left.rows());
+            let left = left.transpose()?.unwrap_or(&none);
+            let stood = &before.rows()?.at;
+            let ids = after.rows()?.at.keys();
+            let here = ids.filter(|id| stood.contains_key(*id) && !left.at.contains_key(*id));
+            let here = here.cloned().collect::<AHashSet<_>>();
             if here.is_empty() {
                 continue;
             }
-            let [base, files] = [&stores[from].1.base, &stores[from].1.before].map(whole);
-            let (Some(base), Some(files), Some(after)) =
-                (base?, files?, whole(&stores[to].1.after)?)
-            else {
-                continue;
-            };
-            let (after, went) = with_moved(&base, [&files, &left], &after, &here)?;
+            let (after, went) = with_moved(base, (before, left), after, &here)?;
             let store = &mut stores[to].1;
-            let files = store.before.take().map(|files| without(files, &went));
+            let files = store.before.take().map(|files| files.without(&went));
             store.before = files.transpose()?;
-            store.after = Some(encode_settings_bytecode(&after)?);
+            store.after = Some(after);
             store.on_disk = false;
             store.moves_scripts = true;
         }
@@ -489,45 +594,49 @@ fn as_studio_moved(stores: &mut [(&PathBuf, Versions)]) -> Result<()> {
 /// the files' store they were in went from `before` to `left`. Also gives
 /// their ids.
 fn with_moved(
-    base: &Rows,
-    [before, left]: [&Rows; 2],
-    after: &Rows,
-    here: &HashSet<String>,
-) -> Result<(SettingsBytecode, HashSet<String>)> {
+    base: &Store,
+    (before, left): (&Store, &Rows),
+    after: &Store,
+    here: &AHashSet<String>,
+) -> Result<(Rc<Store>, AHashSet<String>)> {
+    let [both, stood, now] = [base.rows()?, before.rows()?, after.rows()?];
     let mut goes = Vec::new();
     let mut places = HashMap::new();
-    for both in parents_first(&base.document) {
-        let id = &both.settings_id;
-        let top = after.parent(id).filter(|_| here.contains(id));
+    for row in parents_first(&both.document) {
+        let id = &row.settings_id;
+        let top = now.parent(id).filter(|_| here.contains(id));
         let place = top.filter(|parent| !here.contains(*parent)).or_else(|| {
-            let parent = base.parent(id).filter(|id| places.contains_key(*id))?;
-            let stood = before.parent(id) == Some(parent);
-            let stays = !stood || here.contains(id) || left.parent(id) == Some(parent);
+            let parent = both.parent(id).filter(|id| places.contains_key(*id))?;
+            let in_place = stood.parent(id) == Some(parent);
+            let stays = !in_place || here.contains(id) || left.parent(id) == Some(parent);
             stays.then_some(parent)
         });
-        let Some(parent) = place else { continue };
-        let mut both = both.clone();
-        if let (Some(files), Some(now)) = (before.get(id), after.get(id)) {
-            if files.name != now.name {
-                both.name.clone_from(&now.name);
-            }
-            take_changes(&mut both.properties, &files.properties, &now.properties);
-            take_changes(&mut both.attributes, &files.attributes, &now.attributes);
+        if let Some(parent) = place {
+            places.insert(id, parent);
+            goes.push(id);
         }
-        places.insert(id, parent);
-        goes.push(both);
     }
-    let mut store = after.document.clone();
-    let rows = here.iter().chain(places.keys().copied());
-    let rows = rows.filter_map(|id| after.at.get(id).copied());
-    remove_instances_at_indices(&mut store, &rows.collect::<Vec<_>>(), true)?;
-    let mut store = Rows::of(store);
-    let went = places.keys().map(|id| (*id).clone()).collect();
-    for both in goes {
-        let parent = places[&both.settings_id];
-        store.add(both, parent);
-    }
-    Ok((store.document, went))
+    let went = goes.iter().map(|id| (*id).clone()).collect::<AHashSet<_>>();
+    let [held, files, taken] = [base, before, after].map(|store| store.values_of(&went));
+    let (mut held, files, taken) = (held?, files?, taken?);
+    let store = after.changed(&now.at_ids(&went), |store| {
+        let rows = store.at_ids(here.union(&went));
+        remove_instances_at_indices(&mut store.document, &rows, true)?;
+        *store = Rows::of(std::mem::take(&mut store.document));
+        for id in goes {
+            let mut both = held.remove(id).context("A moved instance is lost")?;
+            if let (Some(files), Some(now)) = (files.get(id), taken.get(id)) {
+                if files.name != now.name {
+                    both.name.clone_from(&now.name);
+                }
+                take_changes(&mut both.properties, &files.properties, &now.properties);
+                take_changes(&mut both.attributes, &files.attributes, &now.attributes);
+            }
+            store.add(both, places[id]);
+        }
+        Ok(())
+    })?;
+    Ok((store, went))
 }
 
 /// Gives `values` what differs between `before` and `after`.
@@ -537,23 +646,26 @@ fn take_changes(
     after: &Map<String, Value>,
 ) {
     for name in before.keys().chain(after.keys()) {
-        if before.get(name) == after.get(name) {
-            continue;
-        }
-        match after.get(name) {
-            Some(value) => _ = values.insert(name.clone(), value.clone()),
-            None => _ = values.remove(name),
+        if before.get(name) != after.get(name) {
+            take(values, after, name);
         }
     }
 }
 
-/// The store at `path` as both sides hold it, or the inner `None` for no
-/// store. `None` where its versions do not go together.
+/// Gives `values` the one of that `name` in `from`.
+fn take(values: &mut Map<String, Value>, from: &Map<String, Value>, name: &str) {
+    match from.get(name) {
+        Some(value) => _ = values.insert(name.into(), value.clone()),
+        None => _ = values.remove(name),
+    }
+}
+
+/// The store at `path` as both sides hold it; `None` for no store.
 fn settled_store(
     path: &Path,
     store: Versions,
     push: Option<&PushEditorChangesArgs>,
-) -> Result<Option<Option<Vec<u8>>>> {
+) -> Result<Option<Rc<Store>>> {
     let Versions {
         base: Some(base),
         before: Some(before),
@@ -561,104 +673,105 @@ fn settled_store(
         ..
     } = store
     else {
-        return Ok(Some(store.after));
+        return Ok(store.after);
     };
-    let ids = |store: &SettingsBytecode| {
-        let ids = store.instances.iter().map(|row| row.settings_id.clone());
-        ids.collect::<HashSet<_>>()
-    };
-    let base_rows = SettingsBytecode::decode_structure(&base)?;
-    let known = ids(&base_rows);
-    let [before, after] = removed_as_below(&base_rows, before, after)?;
-    let after_rows = SettingsBytecode::decode_structure(&after)?;
-    let mut unsent = ids(&after_rows);
-    unsent.retain(|id| !known.contains(id));
-    let both = if let Some(push) = push {
-        let service = bytecode_service_name(&after_rows, path, "");
-        let sent = SentRows::of(push, (&service, &after, &after_rows), &known)?;
-        unsent.retain(|id| !sent.0.contains_key(id));
-        let base = sent.taken_from(&base, &known)?;
-        let before = sent.taken_from(&before, &known)?;
-        with_change(&base, &before, &after, &unsent)?
-    } else {
-        with_change(&base, &before, &after, &unsent)?
-    };
-    Ok(both.map(Some))
+    let known = base.rows()?;
+    let sent = push.map(|push| SentRows::of(push, path, &after, known));
+    let sent = sent.transpose()?.unwrap_or_default();
+    let ids = before.rows()?.at.keys();
+    let unsent = ids.filter(|id| !known.at.contains_key(*id) && !sent.0.contains_key(*id));
+    let unsent = unsent.cloned().collect();
+    let edited = edited_between([&before, &after])?;
+    with_change(&base, [&before, &after], edited, (&sent, &unsent)).map(Some)
 }
 
-/// The stores `before` and `after` with the removals of the command as they
-/// fell in Studio, which had `base`: what stood below an instance there went
-/// with it, and nothing else did, wherever the files alone had moved it to.
-fn removed_as_below(
-    base: &SettingsBytecode,
-    before: Vec<u8>,
-    after: Vec<u8>,
-) -> Result<[Vec<u8>; 2]> {
-    let rows = [&before, &after].map(|store| SettingsBytecode::decode_structure(store));
-    let [then, now] = rows;
-    let (then, now) = (then?, now?);
-    let parent = |store: &SettingsBytecode, row: &SettingsBytecodeInstance| {
-        let parent = row.parent_index?;
-        Some(store.instances[parent].settings_id.clone())
-    };
-    let [then, now] = [&then, &now].map(|store| {
-        let rows = store.instances.iter();
-        rows.map(|row| (row.settings_id.clone(), parent(store, row)))
-            .collect::<HashMap<_, _>>()
+/// The store `base` with what differs in the instances `ids` between two
+/// others as the second has it, and with what was `sent` of that one, without
+/// the instances `unsent` where it lacks them.
+fn with_change(
+    base: &Rc<Store>,
+    [before, after]: [&Store; 2],
+    mut ids: AHashSet<String>,
+    (sent, unsent): (&SentRows, &AHashSet<String>),
+) -> Result<Rc<Store>> {
+    ids.extend(sent.0.keys().cloned());
+    let [both, then, now] = [base.rows()?, before.rows()?, after.rows()?];
+    let (was, mut is) = (before.values_of(&ids)?, after.values_of(&ids)?);
+    let removed = was.keys().any(|id| !now.at.contains_key(id));
+    let lost = removed.then(|| fallen(both, then, now));
+    let lost = lost.unwrap_or_default();
+    is.retain(|id, instance| {
+        let stands = then.place(id) == now.place(id)
+            && was
+                .get(id)
+                .is_some_and(|was| instance_values_equal(None, was, instance));
+        (!stands || sent.0.contains_key(id))
+            && !lost.contains(id)
+            && (both.at.contains_key(id) || !unsent.contains(id))
     });
-    let removed = |id: &String| then.contains_key(id) && !now.contains_key(id);
-    let mut lost = HashSet::new();
-    let mut stays = HashSet::new();
-    for row in parents_first(base) {
-        let id = &row.settings_id;
-        let itself = removed(id) && !then[id].as_ref().is_some_and(&removed);
-        let below = parent(base, row).is_some_and(|parent| lost.contains(&parent));
-        if itself || below && (removed(id) || then.get(id) == now.get(id)) {
-            lost.insert(id.clone());
-        } else if removed(id) {
-            stays.insert(id.clone());
+    if is.is_empty() && lost.is_empty() {
+        return Ok(base.clone());
+    }
+    let mut changed = is.into_values().collect::<Vec<_>>();
+    changed.sort_by_cached_key(|instance| {
+        let above = |id: &&String| now.parent(id);
+        let above = std::iter::successors(now.parent(&instance.settings_id), above);
+        (above.count(), now.at[&instance.settings_id])
+    });
+    let rows = both.at_ids(changed.iter().map(|instance| &instance.settings_id));
+    base.changed(&rows, |both| {
+        for instance in &changed {
+            let id = &instance.settings_id;
+            let (was, parent) = (was.get(id), now.parent(id));
+            let Some(row) = both.at.get(id).copied() else {
+                if let Some(parent) = parent.filter(|id| both.at.contains_key(*id)) {
+                    both.add(instance.clone(), parent);
+                }
+                continue;
+            };
+            let place = parent.and_then(|parent| both.at.get(parent)).copied();
+            let held = &mut both.document.instances[row];
+            if was.is_none_or(|was| was.name != instance.name) {
+                held.name.clone_from(&instance.name);
+            }
+            if was.is_none_or(|was| was.class_name != instance.class_name) {
+                held.class_name.clone_from(&instance.class_name);
+            }
+            if place.is_some() && then.parent(id) != parent {
+                held.parent_index = place;
+            }
+            let none = Map::new();
+            let (properties, attributes) =
+                was.map_or((&none, &none), |was| (&was.properties, &was.attributes));
+            take_changes(&mut held.properties, properties, &instance.properties);
+            take_changes(&mut held.attributes, attributes, &instance.attributes);
+            if let Some(sent) = sent.0.get(id) {
+                sent.give(instance, held);
+            }
         }
-    }
-    Ok([without(before, &stays)?, without(after, &lost)?])
-}
-
-fn without(store: Vec<u8>, ids: &HashSet<String>) -> Result<Vec<u8>> {
-    if ids.is_empty() {
-        return Ok(store);
-    }
-    let structure = SettingsBytecode::decode_structure(&store)?;
-    let rows = structure.instances.iter().enumerate();
-    let rows = rows.filter(|(_, row)| ids.contains(&row.settings_id));
-    let rows = rows.map(|(row, _)| row).collect::<Vec<_>>();
-    if rows.is_empty() {
-        return Ok(store);
-    }
-    rows_changed(&store, &[], |document| {
-        remove_instances_at_indices(document, &rows, true).map(drop)
+        let lost = both.at_ids(&lost);
+        if lost.is_empty() {
+            return Ok(());
+        }
+        remove_instances_at_indices(&mut both.document, &lost, true).map(drop)
     })
 }
 
-/// The store `base` with what differs between `before` and `after` as `after`
-/// has it, without the instances `unsent` where it lacks them. `None` where
-/// the three do not go together.
-fn with_change(
-    base: &[u8],
-    before: &[u8],
-    after: &[u8],
-    unsent: &HashSet<String>,
-) -> Result<Option<Vec<u8>>> {
-    let mut sent = Sent { unsent };
-    let by_rows = merge_stores_by_rows(before, after, base, &mut sent);
-    if let Some((store, _, conflicts)) = by_rows.ok().flatten() {
-        return Ok(conflicts.is_empty().then_some(store));
+/// What a command that changed the files from `then` to `now` removed in
+/// Studio, which held `both`: what stood below an instance there went with
+/// it, and nothing else did, wherever the files alone had moved it to.
+fn fallen(both: &Rows, then: &Rows, now: &Rows) -> AHashSet<String> {
+    let removed = |id: &String| then.at.contains_key(id) && !now.at.contains_key(id);
+    let mut lost = AHashSet::new();
+    for row in parents_first(&both.document) {
+        let id = &row.settings_id;
+        let itself = removed(id) && !then.parent(id).is_some_and(&removed);
+        let below = both.parent(id).is_some_and(|parent| lost.contains(parent));
+        if itself || below && (removed(id) || then.parent(id) == now.parent(id)) {
+            lost.insert(id.clone());
+        }
     }
-    let [before, after, base] = [before, after, base].map(decode_settings_bytecode);
-    let (store, conflicts) =
-        merge_settings_documents_resolving(&before?, &after?, &base?, &mut sent);
-    match conflicts.is_empty() {
-        true => encode_settings_bytecode(&store).map(Some),
-        false => Ok(None),
-    }
+    lost
 }
 
 /// A service as a pull leaves it where the files and Studio both changed it.
@@ -709,10 +822,18 @@ pub(crate) fn pulled_service(
             Some(SnapshotEntry::File(studio)),
             Some(SnapshotEntry::File(files)),
         ] = [&baseline, studio, &files].map(|side| side.entries.get(path))
-            && let Some(unlike) = with_change(base, studio, files, &HashSet::new())?
-            && let Some(both) = with_change(base, &unlike, files, &HashSet::new())?
         {
-            Some(last_sync.keep_store(&both, None)?)
+            let [base, studio, files] = [base, studio, files].map(|side| Store::of(side.clone()));
+            let none = (&SentRows::default(), &AHashSet::new());
+            let with = |sides: [&Store; 2]| {
+                let entries = sides.map(|side| SnapshotEntry::File(side.bytes.clone()));
+                let apart = instances_apart(Some(&entries[0]), &entries[1])?.into_iter();
+                let apart = apart.flatten().map(|instance| instance.settings_id);
+                with_change(&base, sides, apart.collect(), none)
+            };
+            let with_studio = with([&studio, &files])?;
+            let both = with([&with_studio, &files])?;
+            Some(last_sync.keep_store(&both.bytes, None)?)
         } else {
             return Ok(None);
         };

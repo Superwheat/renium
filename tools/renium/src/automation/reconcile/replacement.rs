@@ -1,8 +1,9 @@
 use super::*;
 use crate::settings::bytecode::blocks::store_payload_len;
 use crate::settings::bytecode::property_edit::Moved;
-use crate::settings::equivalence::{ByOrder, run_is_told};
+use crate::settings::equivalence::{ByOrder, canonicalize_instances, run_is_told};
 use crate::settings::tree::settings_children_by_parent;
+use crate::snapshot::refs::stabilize_record_references;
 
 pub(crate) fn project_replacement_paths(
     desired: &ProjectSnapshot,
@@ -54,11 +55,6 @@ pub(crate) fn prepare_project_replacement_from(
 /// (`imported_store`).
 pub(crate) type ImportedStores = std::sync::Mutex<HashSet<PathBuf>>;
 
-/// Stores whose entire difference is eligible plain scriptable properties and
-/// can be pushed directly through the compact columnar bulk property patch.
-pub(crate) type BulkPropertyPatches =
-    std::sync::Mutex<HashMap<PathBuf, crate::editor::types::EditorBulkPropertyPatch>>;
-
 /// Extracts the Roblox service name from a service settings path, supporting both
 /// `instances/<Service>.renium` and `src/<Service>/__roblox_sync_settings.renium`.
 pub(crate) fn settings_path_service_name(path: &Path) -> Option<&str> {
@@ -96,28 +92,6 @@ pub(crate) fn prepare_project_replacement_importing(
     read: StoresRead,
     imported: Option<&ImportedStores>,
 ) -> Result<HashSet<PathBuf>> {
-    prepare_project_replacement_with_bulk(desired, observed, paths, prepared, read, imported, None)
-}
-
-pub(crate) fn prepare_project_replacement_with_bulk(
-    desired: &ProjectSnapshot,
-    observed: &ProjectSnapshot,
-    paths: &HashSet<PathBuf>,
-    prepared: &mut HashMap<PathBuf, PreparedEditorSettingsChange>,
-    read: StoresRead,
-    imported: Option<&ImportedStores>,
-    bulk: Option<&BulkPropertyPatches>,
-) -> Result<HashSet<PathBuf>> {
-    enum PreparedSlot {
-        Unchanged,
-        Bulk,
-        Prepared(PreparedEditorSettingsChange),
-    }
-
-    let has_changed_sources = paths.iter().any(|path| {
-        super::merge::is_source_path(path)
-            && desired.entries.get(path) != observed.entries.get(path)
-    });
     let documents = paths
         .par_iter()
         .filter(|path| {
@@ -128,84 +102,7 @@ pub(crate) fn prepare_project_replacement_with_bulk(
         .map(|path| {
             // Byte-identical settings files decode to identical documents.
             if desired.entries.get(path) == observed.entries.get(path) {
-                return Ok((path.clone(), PreparedSlot::Unchanged));
-            }
-            if let Some(bulk_patches) = bulk
-                && read != StoresRead::Whole
-                && let (
-                    Some(SnapshotEntry::File(desired_bytes)),
-                    Some(SnapshotEntry::File(observed_bytes)),
-                ) = (desired.entries.get(path), observed.entries.get(path))
-                && let Some(service_name) = settings_path_service_name(path)
-            {
-                let bulk_started = std::time::Instant::now();
-                match crate::settings::bytecode::blocks::bulk_diff::diff_v12_bulk_plain_properties(
-                    desired_bytes,
-                    observed_bytes,
-                    service_name,
-                )? {
-                    crate::settings::bytecode::blocks::bulk_diff::BulkDiffOutcome::Unchanged => {
-                        return Ok((path.clone(), PreparedSlot::Unchanged));
-                    }
-                    crate::settings::bytecode::blocks::bulk_diff::BulkDiffOutcome::Patch(patch) => {
-                        crate::app::timing::log_timing(
-                            &format!(
-                                "columnar bulk property diff ({} instances, {} fields, {} tree nodes)",
-                                patch.instance_count,
-                                patch.field_count,
-                                patch.nodes.len()
-                            ),
-                            bulk_started,
-                        );
-                        bulk_patches
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .insert(path.clone(), patch);
-                        return Ok((path.clone(), PreparedSlot::Bulk));
-                    }
-                    crate::settings::bytecode::blocks::bulk_diff::BulkDiffOutcome::Hybrid(
-                        hybrid,
-                    ) => {
-                        let (patch_instances, patch_fields, patch_nodes) = hybrid
-                            .patch
-                            .as_ref()
-                            .map_or((0, 0, 0), |p| (p.instance_count, p.field_count, p.nodes.len()));
-                        let extra_count =
-                            hybrid.extra_desired_rows.len() + hybrid.extra_observed_rows.len();
-                        let patch = hybrid.patch.clone();
-                        if let Some(prepared) = prepare_hybrid_bulk_delta(
-                            desired_bytes,
-                            observed_bytes,
-                            *hybrid,
-                            has_changed_sources,
-                        )? {
-                            crate::app::timing::log_timing(
-                                &format!(
-                                    "columnar hybrid bulk+delta diff ({patch_instances} bulk instances, {patch_fields} bulk fields, {patch_nodes} tree nodes, {extra_count} delta rows)"
-                                ),
-                                bulk_started,
-                            );
-                            let has_patch = patch.is_some();
-                            if let Some(patch) = patch {
-                                bulk_patches
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .insert(path.clone(), patch);
-                            }
-                            if settings_documents_equivalent(&prepared.current, &prepared.previous)
-                            {
-                                let slot = if has_patch {
-                                    PreparedSlot::Bulk
-                                } else {
-                                    PreparedSlot::Unchanged
-                                };
-                                return Ok((path.clone(), slot));
-                            }
-                            return Ok((path.clone(), PreparedSlot::Prepared(prepared)));
-                        }
-                    }
-                    crate::settings::bytecode::blocks::bulk_diff::BulkDiffOutcome::Fallback => {}
-                }
+                return Ok((path.clone(), None));
             }
             let step_started = std::time::Instant::now();
             let replaced_fast = if read != StoresRead::Whole
@@ -217,7 +114,9 @@ pub(crate) fn prepare_project_replacement_with_bulk(
                 && store_payload_len(observed_bytes).saturating_mul(4)
                     < store_payload_len(desired_bytes)
                 && crate::settings::bytecode::blocks::instance_count(observed_bytes)
-                    .zip(crate::settings::bytecode::blocks::instance_count(desired_bytes))
+                    .zip(crate::settings::bytecode::blocks::instance_count(
+                        desired_bytes,
+                    ))
                     .is_some_and(|(obs_rows, des_rows)| obs_rows.saturating_mul(4) < des_rows)
             {
                 replaced_store_alone(desired.entries.get(path), observed.entries.get(path))?
@@ -240,9 +139,9 @@ pub(crate) fn prepare_project_replacement_with_bulk(
                     )?
                 };
                 match changed {
-                    ChangedInstances::None => return Ok((path.clone(), PreparedSlot::Unchanged)),
+                    ChangedInstances::None => return Ok((path.clone(), None)),
                     ChangedInstances::Prepared(change) => {
-                        return Ok((path.clone(), PreparedSlot::Prepared(*change)));
+                        return Ok((path.clone(), Some(*change)));
                     }
                     ChangedInstances::Whole(None) if read != StoresRead::Whole => (
                         None,
@@ -291,7 +190,7 @@ pub(crate) fn prepare_project_replacement_with_bulk(
             let step_started = step("decode", step_started);
             if settings_documents_positionally_equivalent(&current, &previous) {
                 drop_settings_documents(current, previous);
-                return Ok((path.clone(), PreparedSlot::Unchanged));
+                return Ok((path.clone(), None));
             }
             let previous = if current.instances.is_empty() {
                 // An omitted store clears authored contents through the existing
@@ -333,7 +232,7 @@ pub(crate) fn prepare_project_replacement_with_bulk(
                 let step_started = step("comparison", step_started);
                 if equivalent {
                     drop_settings_documents(current, previous);
-                    return Ok((path.clone(), PreparedSlot::Unchanged));
+                    return Ok((path.clone(), None));
                 }
                 let current_by_id = current
                     .instances
@@ -381,20 +280,19 @@ pub(crate) fn prepare_project_replacement_with_bulk(
             }
             Ok((
                 path.clone(),
-                PreparedSlot::Prepared(PreparedEditorSettingsChange { previous, current }),
+                Some(PreparedEditorSettingsChange { previous, current }),
             ))
         })
         .collect::<Result<Vec<_>>>()?;
     let mut unchanged = HashSet::new();
-    for (path, slot) in documents {
-        match slot {
-            PreparedSlot::Prepared(change) => {
+    for (path, change) in documents {
+        match change {
+            Some(change) => {
                 prepared.insert(path, change);
             }
-            PreparedSlot::Unchanged => {
+            None => {
                 unchanged.insert(path);
             }
-            PreparedSlot::Bulk => {}
         }
     }
     Ok(unchanged)
@@ -803,12 +701,20 @@ pub(super) fn rows_read(
     rows: Vec<SettingsBytecodeInstance>,
     as_stored: bool,
 ) -> Result<SettingsBytecode> {
-    for (index, mut row) in read.iter().zip(rows) {
-        for value in row.properties.values_mut() {
-            *value = crate::settings::held::held(std::mem::take(value));
-        }
+    let rows = rows_as_whole(&document.instances, rows, as_stored)?;
+    for (index, row) in read.iter().zip(rows) {
         document.instances[*index] = row;
     }
+    Ok(document)
+}
+
+/// `rows` of the store that holds `instances`, each as a whole document holds
+/// it.
+pub(super) fn rows_as_whole(
+    instances: &[SettingsBytecodeInstance],
+    mut rows: Vec<SettingsBytecodeInstance>,
+    as_stored: bool,
+) -> Result<Vec<SettingsBytecodeInstance>> {
     fn has_ref(value: &Value) -> bool {
         match value {
             Value::Object(map) => {
@@ -818,33 +724,31 @@ pub(super) fn rows_read(
             _ => false,
         }
     }
-    let ids = read
-        .iter()
-        .any(|&i| {
-            let r = &document.instances[i];
-            r.properties
-                .values()
-                .chain(r.attributes.values())
-                .any(has_ref)
-        })
+    let ids = (rows.par_iter())
+        .any(|row| (row.properties.values().chain(row.attributes.values())).any(has_ref))
         .then(|| {
-            document
-                .instances
-                .iter()
-                .map(|i| i.settings_id.clone())
+            (instances.iter())
+                .map(|instance| instance.settings_id.clone())
                 .collect::<Vec<_>>()
         });
-    for &index in read {
-        if let Some(ids) = &ids {
-            crate::settings::equivalence::stabilize_rows(&mut document, index..index + 1, ids);
+    rows.par_chunks_mut(256).try_for_each(|rows| {
+        for row in rows.iter_mut() {
+            crate::settings::held::hold_payloads(&mut row.properties);
+            if let Some(ids) = &ids {
+                stabilize_record_references(&mut row.properties, ids);
+                stabilize_record_references(&mut row.attributes, ids);
+            }
         }
         if !as_stored {
-            crate::settings::equivalence::canonicalize_instances(
-                &mut document.instances[index..index + 1],
-            )?;
+            canonicalize_instances(rows)?;
         }
-    }
-    Ok(document)
+        for row in rows {
+            row.properties.share();
+            row.attributes.share();
+        }
+        anyhow::Ok(())
+    })?;
+    Ok(rows)
 }
 
 /// The instances of a copy that stand under their parent beside a namesake,
@@ -3071,71 +2975,6 @@ mod heavy_delta_tests {
             serde_json::json!("http://www.roblox.com/asset/?id=12345"),
         );
         assert_eq!(delta_weight(&current, &previous).native_writes, 0);
-    }
-
-    #[test]
-    fn prepare_project_replacement_with_bulk_emits_bulk_patch_without_promoting_service() {
-        let root = crate::tests::support::temp_dir("r10-replacement-bulk-branch");
-        let src = root.join("src");
-        let ws_dir = src.join("ReplicatedStorage");
-        std::fs::create_dir_all(&ws_dir).unwrap();
-        let store_rel = PathBuf::from("src/ReplicatedStorage/__roblox_sync_settings.renium");
-
-        let count = 64;
-        let mut studio_doc = document(count, "Part");
-        let mut desired_doc = document(count, "Part");
-        for i in 1..=count {
-            studio_doc.instances[i]
-                .properties
-                .insert("Transparency".into(), serde_json::json!(0.0));
-            desired_doc.instances[i]
-                .properties
-                .insert("Transparency".into(), serde_json::json!(0.5));
-        }
-        let studio_bytes =
-            crate::settings::bytecode::encode_settings_bytecode(&studio_doc).unwrap();
-        let desired_bytes =
-            crate::settings::bytecode::encode_settings_bytecode(&desired_doc).unwrap();
-
-        let studio = ProjectSnapshot {
-            entries: std::collections::BTreeMap::from([(
-                store_rel.clone(),
-                SnapshotEntry::File(studio_bytes),
-            )]),
-        };
-        let desired = ProjectSnapshot {
-            entries: std::collections::BTreeMap::from([(
-                store_rel.clone(),
-                SnapshotEntry::File(desired_bytes),
-            )]),
-        };
-        let paths = HashSet::from([store_rel.clone()]);
-        let mut prepared = HashMap::new();
-        let bulk_patches = std::sync::Mutex::new(HashMap::new());
-        let unchanged = prepare_project_replacement_with_bulk(
-            &desired,
-            &studio,
-            &paths,
-            &mut prepared,
-            StoresRead::ChangedOfBoth,
-            None,
-            Some(&bulk_patches),
-        )
-        .unwrap();
-        assert!(
-            prepared.is_empty(),
-            "plain property edit must not promote Workspace to prepared/native replacement"
-        );
-        assert!(
-            unchanged.is_empty(),
-            "modified Workspace must not be marked unchanged"
-        );
-        let patches = bulk_patches.into_inner().unwrap();
-        assert!(
-            patches.contains_key(&store_rel),
-            "R10: prepare_project_replacement_with_bulk must populate bulk_patches for Workspace"
-        );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

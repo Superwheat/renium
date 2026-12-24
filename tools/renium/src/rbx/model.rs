@@ -24,8 +24,9 @@ use crate::bytecode::edit::{
     stored_instances_push, unique_editor_child_name,
 };
 use crate::bytecode::explorer::explorer_daemon_services;
+use crate::bytecode::references::PlacedStores;
 use crate::bytecode::target::{
-    Route, Target, find_parent, path_texts, place_store_parent, place_store_target,
+    Route, Target, find_parent, place_store_parent, place_store_target, place_texts,
 };
 use crate::bytecode::{
     FolderSpellings, SourcePathsBefore, bytecode_input_looks_like_settings_file,
@@ -35,10 +36,9 @@ use crate::cli::{
     BytecodeExportModelArgs, BytecodeExportPlaceArgs, BytecodeImportModelArgs, BytecodeRepackArgs,
 };
 use crate::editor::paths::{
-    ServiceScripts, build_editor_instance_paths, build_editor_instance_paths_for_indices,
-    build_editor_instance_paths_with_children, build_editor_source_paths_by_index,
-    build_editor_source_paths_by_index_with_children, editor_run_context_value,
-    infer_source_script,
+    ServiceScripts, build_editor_instance_paths, build_editor_instance_paths_with_children,
+    build_editor_source_paths_by_index, build_editor_source_paths_by_index_with_children,
+    editor_run_context_value, infer_source_script,
 };
 use crate::project::config;
 use crate::project::layout::apply_configured_project_layout;
@@ -663,33 +663,33 @@ fn insert_unique_settings_ref_target(
 
 pub(crate) fn canonicalize_settings_reference_documents(
     documents: &mut BTreeMap<String, SettingsBytecode>,
+    placed: &PlacedStores,
 ) -> BTreeSet<String> {
-    canonicalize_settings_reference_documents_scoped(documents, None)
-}
-
-pub(crate) fn canonicalize_settings_references_for_move(
-    documents: &mut BTreeMap<String, SettingsBytecode>,
-    source_service: &str,
-    moved_indices: &HashSet<usize>,
-) -> BTreeSet<String> {
-    let scope = HashMap::from([(source_service, moved_indices)]);
-    canonicalize_settings_reference_documents_scoped(documents, Some(&scope))
+    placed.respell(documents, true);
+    let changed = canonicalize_settings_reference_documents_scoped(documents, None, placed);
+    placed.respell(documents, false);
+    changed
 }
 
 pub(crate) fn canonicalize_settings_references_for_moves(
     documents: &mut BTreeMap<String, SettingsBytecode>,
     moved_indices: &HashMap<String, HashSet<usize>>,
+    placed: &PlacedStores,
 ) -> BTreeSet<String> {
     let scope = moved_indices
         .iter()
         .map(|(service, indices)| (service.as_str(), indices))
         .collect::<HashMap<_, _>>();
-    canonicalize_settings_reference_documents_scoped(documents, Some(&scope))
+    placed.respell(documents, true);
+    let changed = canonicalize_settings_reference_documents_scoped(documents, Some(&scope), placed);
+    placed.respell(documents, false);
+    changed
 }
 
 fn canonicalize_settings_reference_documents_scoped(
     documents: &mut BTreeMap<String, SettingsBytecode>,
     move_scope: Option<&HashMap<&str, &HashSet<usize>>>,
+    placed: &PlacedStores,
 ) -> BTreeSet<String> {
     let _span = crate::app::profile::span("references canonicalized");
     // A reference resolves to an instance with one of its selectors. Those
@@ -711,7 +711,7 @@ fn canonicalize_settings_reference_documents_scoped(
     let mut segment_paths = HashMap::<String, Option<usize>>::new();
     for (service, document) in documents.iter() {
         let named = keys.named(service, document);
-        let paths = build_editor_instance_paths_for_indices(document, service, &named);
+        let paths = placed.paths(document, service, &named);
         for index in named {
             let instance = &document.instances[index];
             let Some(path) = paths.get(&index) else {
@@ -759,6 +759,7 @@ fn canonicalize_settings_reference_documents_scoped(
         exact_paths: &'a HashMap<String, Option<usize>>,
         segment_paths: &'a HashMap<String, Option<usize>>,
         move_scope: Option<&'a HashMap<&'a str, &'a HashSet<usize>>>,
+        placed: &'a PlacedStores,
     }
 
     fn resolve(
@@ -777,8 +778,7 @@ fn canonicalize_settings_reference_documents_scoped(
         let path_service = object
             .get("pathSegments")
             .and_then(Value::as_array)
-            .and_then(|segments| segments.first())
-            .and_then(Value::as_str);
+            .and_then(|segments| context.placed.store_of(segments));
         if let Some(target) = path_service
             .and_then(|service| context.local_ids.get(service))
             .zip(persistent_id)
@@ -975,6 +975,7 @@ fn canonicalize_settings_reference_documents_scoped(
         exact_paths: &exact_paths,
         segment_paths: &segment_paths,
         move_scope,
+        placed,
     };
     let _rewritten = crate::app::profile::span("references rewritten");
     let mut changed_services = BTreeSet::new();
@@ -1038,6 +1039,11 @@ pub(crate) fn source_only_settings_document(
     service: &str,
 ) -> Result<SettingsBytecode> {
     source_settings_document(service_dir, service, None, &[], true)
+}
+
+/// `source_only_settings_document` without the texts of the scripts.
+pub(crate) fn source_rows_document(service_dir: &Path, service: &str) -> Result<SettingsBytecode> {
+    source_settings_document(service_dir, service, None, &[], false)
 }
 
 pub(crate) fn source_structure_settings_document(
@@ -2835,7 +2841,7 @@ fn record_import_base(root: &Path, place: &Path) -> Result<()> {
 /// that a later build can take the services it does not track (HttpService,
 /// AvatarSettings, PhysicsService, ...) and the root fields it cannot read
 /// from that file. With it stands the hash the file had.
-fn recorded_import_base(root: &Path) -> Result<Option<(PathBuf, String)>> {
+pub(crate) fn recorded_import_base(root: &Path) -> Result<Option<(PathBuf, String)>> {
     let path = root.join(".renium").join(IMPORT_BASE_FILE);
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
@@ -3148,9 +3154,8 @@ pub(crate) fn bytecode_export_place(mut args: BytecodeExportPlaceArgs) -> Result
         Some(raw) => RbxPlaceFormat::parse(raw)?,
         None => RbxPlaceFormat::from_path(&args.output)?,
     };
-    let unbuilt = loaded
-        .as_ref()
-        .map(config::unbuilt_sources_note)
+    let unbuilt = (loaded.as_ref().zip(projection.as_ref()))
+        .map(|(loaded, stage)| config::unbuilt_sources_note(loaded, stage))
         .transpose()?
         .flatten();
     let named = !args.services.concat().trim().is_empty();
@@ -3356,7 +3361,7 @@ pub(crate) fn bytecode_import_model(mut args: BytecodeImportModelArgs) -> Result
     drop(lock);
     let mut result = json!({
         "ok": true,
-        "imported": path_texts(&document, &roots),
+        "imported": place_texts(&document, &settings_file, &roots),
         "instances": imported.len(),
         "settingsFile": settings_file,
         "service": service,

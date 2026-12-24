@@ -85,6 +85,11 @@ fn told_by(path: &Path, [files, merged]: [Option<&SnapshotEntry>; 2]) -> Result<
     let mut changes = Vec::new();
     for instance in after {
         let old = before.remove(&instance.settings_id);
+        if old.as_ref().is_some_and(|old| {
+            old.name == instance.name && instance_values_equal(None, old, &instance)
+        }) {
+            continue;
+        }
         let fields = |instance: &SettingsBytecodeInstance| {
             let values = [&instance.properties, &instance.attributes];
             let own = |(name, value): &(&String, &Value)| {
@@ -110,15 +115,8 @@ fn told_by(path: &Path, [files, merged]: [Option<&SnapshotEntry>; 2]) -> Result<
             let set = set.map(|(name, value)| (name.clone(), value.clone()));
             set.chain(gone).collect::<BTreeMap<_, _>>()
         };
-        let [properties, attributes] = [differs(0), differs(1)];
-        let place = |instance: &SettingsBytecodeInstance| {
-            (instance.name.clone(), instance.class_name.clone())
-        };
-        let stands = old.as_ref().map(place) == Some(place(&instance));
-        if !stands || !properties.is_empty() || !attributes.is_empty() {
-            let (name, class) = place(&instance);
-            changes.push(json!([name, class, properties, attributes]).to_string());
-        }
+        let (name, class) = (&instance.name, &instance.class_name);
+        changes.push(json!([name, class, differs(0), differs(1)]).to_string());
     }
     let gone = before.into_values();
     changes.extend(gone.map(|gone| json!([gone.name, gone.class_name]).to_string()));
@@ -176,4 +174,61 @@ pub(super) fn note_built(root: &Path, place: &Path) -> Result<()> {
 
 fn built_path(root: &Path, place: &Path) -> Result<PathBuf> {
     Ok(place_state_path(root, place)?.with_extension("built"))
+}
+
+#[test]
+fn a_store_has_changes_of_studio_where_its_values_really_differ() {
+    let store = |class: &str, properties: Value| {
+        let root = SettingsBytecodeInstance::new(
+            "root".into(),
+            "Workspace".into(),
+            "Workspace".into(),
+            None,
+        );
+        let mut held =
+            SettingsBytecodeInstance::new("held".into(), "Held".into(), class.into(), Some(0));
+        held.properties = properties.as_object().unwrap().clone();
+        let instances = vec![root, held];
+        let document = SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances,
+        };
+        SnapshotEntry::File(encode_settings_bytecode(&document).unwrap())
+    };
+    let icon = json!({ "_type": "Content", "value": "" });
+    let link = |id: &str| json!({ "_type": "Ref", "settingsId": id, "pathSegments": ["Workspace", "Gone"] });
+    for (class, files, studio, differs) in [
+        (
+            "Folder",
+            json!({}),
+            json!({ "ExplorerIconContent": icon }),
+            false,
+        ),
+        (
+            "Part",
+            json!({ "Transparency": 0.7 }),
+            json!({ "Transparency": 0.7f32 }),
+            false,
+        ),
+        (
+            "Part",
+            json!({ "Transparency": 0.7 }),
+            json!({ "Transparency": 0.5 }),
+            true,
+        ),
+        ("Part", json!({ "Transparency": 0.7 }), json!({}), true),
+        (
+            "ObjectValue",
+            json!({}),
+            json!({ "Value": link("a") }),
+            true,
+        ),
+    ] {
+        let sides = [files.clone(), studio.clone()].map(|side| store(class, side));
+        let path = Path::new("instances/Workspace.renium");
+        let told = told_by(path, [Some(&sides[0]), Some(&sides[1])]).unwrap();
+        assert_eq!(told.is_some(), differs, "{class}: {files} and {studio}");
+    }
+    let [one, other] = ["a", "b"].map(|id| without_ids(link(id)));
+    assert_eq!(one, other);
 }

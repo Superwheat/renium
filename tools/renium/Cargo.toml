@@ -22,7 +22,7 @@ clap = { version = "4.5.53", features = ["derive", "string"] }
 renium-plugin-sdk = { path = "../renium-plugin-sdk" }
 full_moon = { version = "2.2.0", features = ["luau"] }
 mlua = { version = "0.11.6", features = ["luau", "vendored", "serialize", "error-send"] }
-serde = { version = "1.0.228", features = ["derive"] }
+serde = { version = "1.0.228", features = ["derive", "rc"] }
 serde_json = "1.0.145"
 ureq = { version = "=2.10.1", features = ["json", "proxy-from-env"] }
 url = "=2.4.1"
@@ -66,6 +66,10 @@ windows-sys = { version = "0.59.0", features = ["Win32_Foundation", "Win32_Globa
 
 [dev-dependencies]
 iced-x86 = { version = "1.21.0", default-features = false, features = ["std", "decoder", "instr_info", "code_asm"] }
+
+# serde_json whose equal objects share their entries (src/shared.rs there).
+[patch.crates-io]
+serde_json = { path = "../vendor/serde_json" }
 
 [build-dependencies]
 cc = "1.2"

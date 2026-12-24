@@ -19,7 +19,7 @@ use crate::bytecode::edit::has_direct_package_link_child;
 use crate::bytecode::search::{
     ClassProperty, FieldScope, Search, StoreInstance, Test, entry, folded, part_at,
 };
-use crate::bytecode::target::{Shared, Target, check_service, place_store_target, split_number};
+use crate::bytecode::target::{Shared, Target, check_service, place_read_target, split_number};
 use crate::bytecode::value_text::shown_payload;
 use crate::bytecode::{
     bytecode_input_looks_like_settings_file, fill_rows, read_store, resolve_bytecode_read_input,
@@ -828,7 +828,7 @@ pub(crate) fn bytecode_explorer_batch_result(mut args: BytecodeExplorerBatchArgs
     if ops.is_empty() {
         bail!("Batch request is empty")
     }
-    place_store_target(&mut args.input, Some(&args.service), &mut args.target)?;
+    place_read_target(&mut args.input, Some(&args.service), &mut args.target)?;
     for op in &mut ops {
         if !op_target(op).is_given() {
             op.path.clone_from(&args.target);
@@ -994,7 +994,7 @@ pub(crate) fn bytecode_explorer_batch_result(mut args: BytecodeExplorerBatchArgs
         .and_then(|index| {
             projection
                 .as_ref()?
-                .canonical_identity(&document.instances[index].settings_id)
+                .canonical_identity(&service, &document.instances[index].settings_id)
         })
         .map(|(path, _)| path.to_path_buf())
         .or_else(|| {
@@ -1032,7 +1032,7 @@ pub(crate) fn bytecode_explorer_batch_result(mut args: BytecodeExplorerBatchArgs
         }
         for (index, instance) in document.instances.iter().enumerate() {
             if let Some((settings_file, settings_id)) =
-                stage.canonical_identity(&instance.settings_id)
+                stage.canonical_identity(&service, &instance.settings_id)
             {
                 if let Some(target) = service_settings_files_by_index.get_mut(index) {
                     *target = Some(settings_file.to_path_buf());
@@ -1816,7 +1816,7 @@ impl ExplorerDaemonState {
                         if let Some(document) = state.document.as_ref() {
                             for (index, instance) in document.instances.iter().enumerate() {
                                 if let Some((settings_file, settings_id)) =
-                                    projection.canonical_identity(&instance.settings_id)
+                                    projection.canonical_identity(service, &instance.settings_id)
                                 {
                                     state.settings_files_by_index[index] =
                                         Some(settings_file.to_path_buf());

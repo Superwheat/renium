@@ -130,7 +130,7 @@ for _, name in names do corner[name] = roblox.UDim.new(0, 8) end
 local nextRelay = 0
 local services = {
 	ReplicatedStorage = storage, Workspace = workspace, EncodingService = {},
-	ChangeHistoryService = { GetCanUndo = function() return false end },
+	ChangeHistoryService = { GetCanUndo = function() return false end, GetCanRedo = function() return false end },
 	CollectionService = { GetTags = function() return {} end, GetAllTags = function() return {} end,
 		GetTagged = function() return {} end, GetInstanceAddedSignal = function() return signal() end,
 		GetInstanceRemovedSignal = function() return signal() end,
@@ -2175,6 +2175,9 @@ do
 					elseif mode == "document-aba" then changed:Fire() changed:Fire()
 					elseif mode == "unarm" then relay.Changed:Fire(nil)
 					elseif mode == "unavailable" then error("DataModel closed during serialization") end
+				elseif generation == 0 then
+					-- The last writes of a push are reported meanwhile.
+					generation += 1
 				end
 				return "native terrain digest"
 			end

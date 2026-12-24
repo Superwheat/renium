@@ -16,6 +16,7 @@ use crate::bytecode::edit::{instance_path_key, instance_path_parts_key};
 use crate::bytecode::explorer::compact_path_string;
 use crate::editor::paths::build_editor_instance_paths;
 use crate::project::version_control::restore_removed_instances;
+use crate::settings::bytecode::blocks::same_structure_frame;
 use crate::settings::bytecode::{
     SETTINGS_REFERENCE_SELECTOR_KEYS, for_each_reference, for_each_reference_mut,
     strict_reference_path,
@@ -96,7 +97,7 @@ impl LostTargets {
         let (SnapshotEntry::File(base), SnapshotEntry::File(merged)) = (base, merged) else {
             return Ok(None);
         };
-        if base == merged {
+        if base == merged || same_structure_frame(base, merged) {
             return Ok(None);
         }
         let base = SettingsBytecode::decode_structure(base)?;

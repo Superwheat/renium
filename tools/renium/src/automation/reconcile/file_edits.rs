@@ -19,6 +19,7 @@ pub(super) struct EditsPush<'a> {
     pub(super) studio: &'a ProjectSnapshot,
     pub(super) guard: &'a StudioChangeGuard,
     pub(super) link_enforcement: Option<&'a LinkEnforcement>,
+    pub(super) bulk_eligible: bool,
     pub(super) args: PushEditorChangesArgs,
 }
 
@@ -188,22 +189,24 @@ fn unsettled_note(context: &BoundContext, unsettled: &HashSet<PathBuf>) -> Strin
 }
 
 impl FileEdits {
+    /// Sends the edits and answers, with the push's summary, what Studio holds
+    /// after it where the push says so.
     pub(super) fn push(
         mut self,
         context: &BoundContext,
         bridge: &BridgeServer,
         push: EditsPush<'_>,
         tracking: &mut StudioTrackingGuardRelease<'_>,
-    ) -> Result<Map<String, Value>> {
+    ) -> Result<(Map<String, Value>, Option<ProjectSnapshot>)> {
         let unsettled = self.note.take();
         let own = own_changes(push.project, &self.merged, &self.own)?;
-        let mut summary = self.send(context, bridge, push, tracking)?;
+        let (mut summary, held) = self.send(context, bridge, push, tracking)?;
         let own = untold_changes(context, bridge, &own)?;
         let notes = own.into_iter().chain(unsettled).collect::<Vec<_>>();
         if !notes.is_empty() {
             summary.insert("note".into(), json!(notes.join(" ")));
         }
-        Ok(summary)
+        Ok((summary, held))
     }
 
     fn send(
@@ -212,7 +215,7 @@ impl FileEdits {
         bridge: &BridgeServer,
         push: EditsPush<'_>,
         tracking: &mut StudioTrackingGuardRelease<'_>,
-    ) -> Result<Map<String, Value>> {
+    ) -> Result<(Map<String, Value>, Option<ProjectSnapshot>)> {
         let Self {
             mut merged,
             mut changes,
@@ -225,6 +228,7 @@ impl FileEdits {
             studio,
             guard,
             link_enforcement,
+            bulk_eligible,
             mut args,
         } = push;
         let root = Path::new(&context.root);
@@ -232,17 +236,18 @@ impl FileEdits {
             context,
             (project, studio, &merged),
             &mut changes,
-            link_enforcement,
+            (link_enforcement, bulk_eligible),
             &mut HashMap::new(),
             &mut args,
             Some(guard),
         )?;
         if plan.is_empty() {
             remember_sent(context, bridge, stage.publish_paths(), &unsent, project)?;
-            return Ok(Map::from_iter([
+            let summary = Map::from_iter([
                 ("ok".into(), json!(true)),
                 ("unchanged".into(), json!(true)),
-            ]));
+            ]);
+            return Ok((summary, Some(studio.clone())));
         }
         let saved_fields = args.saved_fields.clone();
         let source = args.project.src_root.clone();
@@ -265,14 +270,15 @@ impl FileEdits {
                 guard: Some(guard),
                 args,
                 expected_project: Some(project),
-                later_edits_follow: false,
                 kept_stores: changes.editor.clone(),
             },
         )?;
         if push_applied_nothing(&summary) {
-            return Ok(summary);
+            return Ok((summary, Some(studio.clone())));
         }
         merged.entries.extend(generated.entries.clone());
+        let written = generated.entries.keys().cloned().collect();
+        apply_snapshot_paths(&stage.project_root, &written, &merged)?;
         generated
             .entries
             .retain(|path, _| !changes.editor.contains(path));
@@ -286,14 +292,13 @@ impl FileEdits {
             bridge,
             &mut summary,
         );
-        summary.remove("verifiedPushProof");
         let pending = super::coordinator::deferred_fields(&summary)?;
         let recovering = summary
             .get("protectedOfflineApply")
             .is_some_and(|receipt| receipt["recoveryPending"] == true);
         if recovering {
             summary.insert("verified".into(), json!(false));
-            return Ok(summary);
+            return Ok((summary, None));
         }
         let reopened = reopened_push_context(context, &summary)?;
         let _selection = reopened.as_ref().map(bound_context::select);
@@ -307,9 +312,22 @@ impl FileEdits {
             .into_iter()
             .filter(|path| !matches!(merged.entries.get(path), Some(SnapshotEntry::Directory)))
             .collect::<HashSet<_>>();
-        if !exact_source_push_verified(&summary, &sent) {
-            let services = services_for_snapshot_paths(context, &sent);
-            let (_, mut captured) = capture_studio_services(context, bridge, &services, false)?;
+        let written = generated.entries.keys().cloned().collect();
+        let unverified = push_flow::zero_capture_verification_paths(
+            context,
+            &summary,
+            &written,
+            &sent,
+            None,
+            None,
+            (stage.loaded.as_ref()).is_some_and(|loaded| !loaded.project.adapters.is_empty()),
+            reopened.is_some(),
+        );
+        if !unverified.is_empty() {
+            let services = services_for_snapshot_paths(context, &unverified);
+            let pushed = push_flow::requires_temporary_stage(root)?.then_some(stage);
+            let (_, mut captured, _) =
+                capture_push_readback(context, bridge, &services, &source, pushed, None, false)?;
             if let Some(enforcement) = link_enforcement {
                 pack_read_only_link_scripts_with(enforcement, root, &merged, &mut captured)?;
             }
@@ -317,7 +335,7 @@ impl FileEdits {
                 studio,
                 &merged,
                 &mut captured,
-                &sent,
+                &unverified,
                 &mut HashMap::new(),
                 verify::Verification::of(
                     false,
@@ -340,6 +358,7 @@ impl FileEdits {
         } else {
             summary.insert("verified".into(), json!(false));
         }
-        Ok(summary)
+        let holds_merged = pending.is_empty() && reopened.is_none();
+        Ok((summary, holds_merged.then_some(merged)))
     }
 }

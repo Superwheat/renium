@@ -221,10 +221,22 @@ impl Sides<'_> {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn diff_v12_bulk_plain_properties(
     desired_bytes: &[u8],
     observed_bytes: &[u8],
     service: &str,
+) -> Result<BulkDiffOutcome> {
+    diff_v12_bulk_paired(desired_bytes, observed_bytes, service, None)
+}
+
+/// `paired` is the observed store's document whose instances have the ids of
+/// their counterparts in the desired one, where a merge paired the two.
+pub(crate) fn diff_v12_bulk_paired(
+    desired_bytes: &[u8],
+    observed_bytes: &[u8],
+    service: &str,
+    paired: Option<&SettingsBytecode>,
 ) -> Result<BulkDiffOutcome> {
     if !is_block_store(desired_bytes) || !is_block_store(observed_bytes) {
         return Ok(BulkDiffOutcome::Fallback);
@@ -259,7 +271,11 @@ pub(crate) fn diff_v12_bulk_plain_properties(
             desired_rows: &topology.rows,
             observed_rows: &topology.rows,
             obs_to_des: &[],
-            is_twin: &topology.is_twin,
+            is_twin: if paired.is_some() {
+                &[]
+            } else {
+                &topology.is_twin
+            },
             database,
             service,
         };
@@ -272,7 +288,7 @@ pub(crate) fn diff_v12_bulk_plain_properties(
             [topology.rows.clone(), topology.rows.clone()]
         }));
     }
-    let paired = crate::app::profile::span("bulk diff rows paired");
+    let pairing = crate::app::profile::span("bulk diff rows paired");
     let (desired_rows, observed_rows) =
         rayon::join(|| desired.structure(), || observed.structure());
     let (mut desired_rows, mut observed_rows) = (desired_rows?.instances, observed_rows?.instances);
@@ -285,11 +301,24 @@ pub(crate) fn diff_v12_bulk_plain_properties(
         log_fallback(service, format_args!("root mismatch"));
         return Ok(BulkDiffOutcome::Fallback);
     }
-    let (desired_ids, observed_ids) = rayon::join(
-        || desired.extract_unique_ids_and_root_camera(&mut desired_rows),
-        || observed.extract_unique_ids_and_root_camera(&mut observed_rows),
-    );
-    let (desired_ids, observed_ids) = (desired_ids?, observed_ids?);
+    let (desired_ids, observed_ids) = if let Some(paired) = paired {
+        anyhow::ensure!(
+            paired.instances.len() == observed.rows,
+            "A store changed while its push was being prepared; retry the sync"
+        );
+        let ids = |rows: &[SettingsBytecodeInstance]| {
+            rows.iter()
+                .map(|row| Some(row.settings_id.as_str().into()))
+                .collect::<Vec<Option<Box<str>>>>()
+        };
+        (ids(&desired_rows), ids(&paired.instances))
+    } else {
+        let (desired_ids, observed_ids) = rayon::join(
+            || desired.extract_unique_ids_and_root_camera(&mut desired_rows),
+            || observed.extract_unique_ids_and_root_camera(&mut observed_rows),
+        );
+        (desired_ids?, observed_ids?)
+    };
     desired_rows[0].properties.clear();
     observed_rows[0].properties.clear();
     let Some(obs_to_des) = pair_rows(
@@ -314,11 +343,11 @@ pub(crate) fn diff_v12_bulk_plain_properties(
         desired_rows: &desired_rows,
         observed_rows: &observed_rows,
         obs_to_des: &obs_to_des,
-        is_twin: &is_twin,
+        is_twin: if paired.is_some() { &[] } else { &is_twin },
         database,
         service,
     };
-    drop(paired);
+    drop(pairing);
     let outcome = diff_paired(&sides, (&ordinals, &observed_packages), &desired_packages)?;
     Ok(with_rows(outcome, || [desired_rows, observed_rows]))
 }
@@ -1158,6 +1187,7 @@ fn compare(sides: &Sides<'_>, columns: &[Column]) -> Result<Option<Found>> {
     use ExtractedValue::Json;
     let mut cells = Cells::new(sides.database, sides.service);
     let (mut edits, mut left) = (Vec::new(), Vec::new());
+    let mut addresses = BTreeMap::<(usize, usize), [serde_json::Map<String, Value>; 2]>::new();
     for (name, column) in columns {
         for (d_row, o_row, desired, observed) in column {
             let (d_row, o_row) = (*d_row, *o_row);
@@ -1166,13 +1196,22 @@ fn compare(sides: &Sides<'_>, columns: &[Column]) -> Result<Option<Found>> {
             if class == "PackageLink" {
                 continue;
             }
+            if crate::rbx::encode::other_content_uri_name(class, name).is_some() {
+                let held = addresses.entry((d_row, o_row)).or_default();
+                for (held, value) in held.iter_mut().zip([desired, observed]) {
+                    if let Some(value) = value {
+                        held.insert(name.clone(), value.as_json().into_owned());
+                    }
+                }
+                continue;
+            }
             let cell = if matches!(desired, Some(Json(_))) || matches!(observed, Some(Json(_))) {
                 let d = desired.as_ref().map(ExtractedValue::as_json);
                 let o = observed.as_ref().map(ExtractedValue::as_json);
                 let (d, o) = (d.as_deref(), o.as_deref());
                 let extra_if = |extra: bool| if extra { Cell::Extra } else { Cell::Same };
                 match name.as_str() {
-                    UNIQUE_ID if sides.is_twin[d_row] && d != o => {
+                    UNIQUE_ID if sides.is_twin.get(d_row) == Some(&true) && d != o => {
                         log_fallback(
                             sides.service,
                             format_args!("UniqueId differs on a same-named sibling, row {d_row}"),
@@ -1207,7 +1246,33 @@ fn compare(sides: &Sides<'_>, columns: &[Column]) -> Result<Option<Found>> {
             }
         }
     }
+    for ((d_row, o_row), held) in addresses {
+        let class = sides.desired_rows[d_row].class_name.as_str();
+        let [d, o] = held.map(|properties| under_one_name(class, properties));
+        let names = crate::rbx::encode::modern_content_uri_alias(class);
+        for name in names
+            .into_iter()
+            .flat_map(|(modern, legacy)| [modern, legacy])
+        {
+            match cells.cell(class, name, d.get(name), o.get(name)) {
+                Cell::Same => {}
+                Cell::Extra => left.push((d_row, o_row)),
+                Cell::Write(value) => edits.push(BulkEdit::Property(o_row, name.into(), value)),
+            }
+        }
+    }
     Ok(Some((edits, left)))
+}
+
+/// What a row holds for a content address, under the name a document gives it.
+fn under_one_name(
+    class: &str,
+    properties: serde_json::Map<String, Value>,
+) -> serde_json::Map<String, Value> {
+    let mut row = SettingsBytecodeInstance::new(String::new(), String::new(), class.into(), None);
+    row.properties = properties;
+    let _ = crate::settings::equivalence::canonicalize_content_uri_alias(&mut row);
+    row.properties
 }
 
 pub(crate) fn matching_rows_by_column_hash_stores(
@@ -3166,6 +3231,12 @@ mod tests {
                 let phys = csg_blob(i + 1000, 1024);
                 obs_props.insert("MeshData".into(), mesh.clone());
                 obs_props.insert("PhysicsData".into(), phys.clone());
+                let asset = format!("rbxassetid://{i}");
+                obs_props.insert(
+                    "Content".into(),
+                    json!({"_type": "Content", "value": asset}),
+                );
+                des_props.insert("AssetId".into(), json!(asset));
                 des_props.insert("MeshData".into(), mesh);
                 des_props.insert("PhysicsData".into(), phys);
             }

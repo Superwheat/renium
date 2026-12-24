@@ -10,9 +10,9 @@ use walkdir::WalkDir;
 
 use crate::app::output::print_json_output;
 use crate::automation::reconcile::SentEdit;
-use crate::bytecode::answer::{EXAMPLES, LISTED, Refusals, listed_paths};
+use crate::bytecode::answer::{EXAMPLES, LISTED, Refusals, listed_paths, unshared};
 use crate::bytecode::assign::{Assigned, assign, is_assignment};
-use crate::bytecode::missing::add_missing_parents;
+use crate::bytecode::missing::{add_missing_parents, reject_second_container};
 use crate::bytecode::query::parse_property_assignments;
 use crate::bytecode::references::{Holder, ReferencedStores, Unresolved, WrittenReferences};
 use crate::bytecode::search::unknown_class;
@@ -46,7 +46,7 @@ use crate::project::package_links::{
 };
 use crate::rbx::decode::rbx_reflection_class_is_a;
 use crate::rbx::encode::{json_numbers, refused_value};
-use crate::rbx::model::canonicalize_settings_references_for_move;
+use crate::rbx::model::canonicalize_settings_references_for_moves;
 use crate::roblox::services::container_class;
 use crate::settings::EXTERNAL_SOURCE_MARKER;
 use crate::settings::bytecode::blocks::RowReader;
@@ -667,8 +667,7 @@ pub(crate) fn push_stored_instance_reading(
     let Some((document, index)) = read_store_for_instance(&settings_file, &settings_id)? else {
         return Ok(());
     };
-    let service = bytecode_service_name(&document, &settings_file, "");
-    if let Some(path) = stored_instance_path(&document, &service, &settings_id)
+    if let Some(path) = stored_instance_path(&document, &settings_file, &settings_id)
         && let Ok(studio) = read_back_from_studio(&path, read)
     {
         let refuted = result["push"]["verified"] == false;
@@ -712,10 +711,8 @@ pub(crate) fn note_unread(result: &mut Value, class_name: &str, properties: &[St
 }
 
 /// Studio has the other files an edit changed once its renames and moves are
-/// applied there; where a request before the push did, that is settled too.
+/// applied there.
 pub(crate) fn settles_changed_paths(args: &mut crate::cli::PushEditorChangesArgs, result: &Value) {
-    args.sent_edit
-        .take_if(|_| !result["studioApplied"].is_null());
     args.moved_paths = (result["changedPaths"].as_array().into_iter().flatten())
         .filter_map(Value::as_str)
         .map(PathBuf::from)
@@ -861,17 +858,30 @@ fn live_value_agrees(expected: &Value, live: &Value) -> Option<bool> {
     }
 }
 
-/// The full path (service first) of a stored instance, by settings id.
+/// The paths of stored instances in the place, from the service down.
+pub(crate) fn studio_paths(
+    document: &SettingsBytecode,
+    settings_file: &Path,
+    indices: &[usize],
+) -> HashMap<usize, EditorInstancePath> {
+    let service = bytecode_service_name(document, settings_file, "");
+    let above = crate::project::storage::names_above(settings_file);
+    let mut paths = build_editor_instance_paths_for_indices(document, &service, indices);
+    paths.values_mut().for_each(|path| path.put_below(&above));
+    paths
+}
+
+/// `studio_paths` of the instance with a settings id.
 pub(crate) fn stored_instance_path(
     document: &SettingsBytecode,
-    service: &str,
+    settings_file: &Path,
     settings_id: &str,
 ) -> Option<EditorInstancePath> {
     let index = document
         .instances
         .iter()
         .position(|instance| instance.settings_id == settings_id)?;
-    build_editor_instance_paths_for_indices(document, service, &[index]).remove(&index)
+    studio_paths(document, settings_file, &[index]).remove(&index)
 }
 
 /// Luau that defines `at(target)`, the live instance a store path names, and
@@ -1120,13 +1130,19 @@ pub(crate) fn register_script_file(
     if segments.len() < 2 {
         return Ok(None);
     }
-    let src_root = loaded.root.join(&loaded.project.source_root);
+    let mut mapped = crate::project::storage::mapped_stores(&loaded.root);
+    mapped.retain(|(target, _)| segments.len() > target.len() && segments.starts_with(target));
+    let mapped = mapped.into_iter().max_by_key(|(target, _)| target.len());
+    let segments = match &mapped {
+        Some((target, _)) => &segments[target.len() - 1..],
+        None => segments,
+    };
     let (settings_file, service_hint) = crate::bytecode::resolve_bytecode_settings_file(
-        None,
-        Some(&segments[0]),
+        mapped.as_ref().map(|(_, store)| store.as_path()),
+        mapped.is_none().then_some(segments[0].as_str()),
         None,
         &loaded.root,
-        &src_root,
+        &loaded.root.join(&loaded.project.source_root),
     )?;
     if source.is_none() && !settings_file.is_file() {
         return Ok(None);
@@ -1345,7 +1361,7 @@ fn add_store_instance(_lock: SettingsFileLock, request: StoreInstanceRequest) ->
     let mut parent_index = find_parent(&parent, &document, &settings_file)?;
     if let Some(parent_index) = parent_index {
         let links = super::store_link_enforcement(&settings_file, override_packages)?;
-        super::reject_read_only_link_edit(&links, &document, &service, parent_index)?;
+        super::reject_read_only_link_edit(&links, &document, &settings_file, parent_index)?;
     }
     let mut created_folders = Vec::with_capacity(folders.len());
     for name in folders {
@@ -1355,6 +1371,9 @@ fn add_store_instance(_lock: SettingsFileLock, request: StoreInstanceRequest) ->
         let added = instance_api::add_instance(&mut document, spec)?;
         parent_index = Some(added.index);
         created_folders.push(added.settings_id);
+    }
+    if let Some(parent) = parent_index {
+        reject_second_container(&document, parent, &name, &class_name)?;
     }
     let mut refused = Vec::new();
     let NewInstanceValues {
@@ -1449,8 +1468,7 @@ fn add_store_instance(_lock: SettingsFileLock, request: StoreInstanceRequest) ->
         .collect::<Vec<_>>();
     let adopted_source = adopted_source.map(|path| folders.spelled(&path, true));
     folders.apply(&writes, &removals)?;
-    let path = build_editor_instance_paths_for_indices(&document, &service, &[added.index])
-        .remove(&added.index);
+    let path = studio_paths(&document, &settings_file, &[added.index]).remove(&added.index);
     let mut result = json!({
         "ok": true,
         "settingsFile": settings_file,
@@ -1638,8 +1656,7 @@ pub(crate) fn clone_stored_instance(
                   source_copies: Vec<(PathBuf, PathBuf)>| {
         let _answer = crate::app::profile::span("copy answer");
         let root = &document.instances[root_index];
-        let path = build_editor_instance_paths_for_indices(document, &service, &[root_index])
-            .remove(&root_index);
+        let path = studio_paths(document, &settings_file, &[root_index]).remove(&root_index);
         let source_copies = (source_copies.into_iter())
             .map(|(from, to)| json!({ "from": from, "to": to }))
             .collect::<Vec<_>>();
@@ -1767,8 +1784,9 @@ fn renamed_copy(
         }
     }
     moved_after_copy(&moves, writes, removals)?;
-    let own = crate::project::storage::store_service_name(settings_file)
+    let own = crate::project::storage::store_key(settings_file)
         .context("Service settings path has no service name")?;
+    let placed = super::references::PlacedStores::beside(settings_file);
     let version = document.version;
     let instances = std::mem::take(&mut document.instances);
     let mut documents = BTreeMap::from([(own.clone(), SettingsBytecode { version, instances })]);
@@ -1778,12 +1796,12 @@ fn renamed_copy(
         stores.insert(service, (store.file, store.stored));
     }
     let edited = BTreeMap::from([(own.clone(), copied)]);
-    let mut changed = super::references::follow_edited_references(&edited, &mut documents);
-    let moved = moved.into_iter().collect::<HashSet<_>>();
-    changed.extend(canonicalize_settings_references_for_move(
+    let mut changed = super::references::follow_edited_references(&edited, &mut documents, &placed);
+    let moved = HashMap::from([(own.clone(), moved.into_iter().collect::<HashSet<_>>())]);
+    changed.extend(canonicalize_settings_references_for_moves(
         &mut documents,
-        service,
         &moved,
+        &placed,
     ));
     for changed in changed {
         if let Some((file, stored)) = stores.get(&changed) {
@@ -2018,7 +2036,7 @@ pub(crate) fn bytecode_service_name(
     settings_file: &Path,
     service: &str,
 ) -> String {
-    if !service.is_empty() {
+    if !service.is_empty() && crate::project::storage::names_above(settings_file).is_empty() {
         return service.to_string();
     }
     document
@@ -2574,12 +2592,13 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
     };
     let links = super::store_link_enforcement(&settings_file, args.override_packages)?;
     let children_by_parent = settings_children_by_parent(&document);
-    let removed_targets = super::instance_paths(&before_document, &service, &indices);
-    for (index, path) in indices.iter().zip(&removed_targets) {
+    let in_studio = super::instance_paths(&before_document, &settings_file, &indices);
+    for (index, path) in indices.iter().zip(&in_studio) {
         let mut subtree = Vec::new();
         collect_settings_subtree_preorder(&children_by_parent, *index, &mut subtree);
         let check = || {
-            super::check_link_path(&links, &service, path, true)?;
+            super::check_link_path(&links, path, true)?;
+            super::target::reject_mapped_root(&document, &settings_file, *index)?;
             reject_package_link_subtree_mutation(&document, &subtree, "removed")?;
             if is_protected_engine_container(&document, *index) {
                 bail!("{} cannot be removed", document.instances[*index].name);
@@ -2591,7 +2610,7 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
         }
     }
     refusals.check()?;
-    let removed_instance_paths = (removed_targets.iter())
+    let removed_instance_paths = (in_studio.iter())
         .map(|path| path.path_segments.clone())
         .collect::<Vec<_>>();
     let referring = super::references::read_for_removal(
@@ -2608,7 +2627,7 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
         instance_api::order_reparented_instances_last(&mut document, &before_document);
     }
     let kept_moves = (args.no_recursive && args.push)
-        .then(|| kept_instance_moves(&before_document, &document, &service));
+        .then(|| kept_instance_moves(&before_document, &document, &settings_file));
     let removed_paths = removed
         .iter()
         .filter_map(|index| source_paths_by_index.get(*index).and_then(Option::as_ref))
@@ -2663,7 +2682,7 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
         prune_empty_source_dirs(source_root, service_dir)?;
     }
     let most = args.where_query.as_ref().map_or(LISTED, |_| EXAMPLES);
-    let (listed, truncated) = listed_paths(&removed_targets, most);
+    let (listed, truncated) = listed_paths(&in_studio, most, unshared);
     let mut result = json!({
         "ok": true,
         "settingsFile": settings_file,
@@ -2675,20 +2694,20 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
     });
     if let Some(query) = args.where_query.as_deref() {
         result["where"] = json!(query);
-        result["matched"] = json!(removed_targets.len());
+        result["matched"] = json!(in_studio.len());
     }
     if truncated {
         result["truncated"] = json!(true);
     }
     if args.push {
         let edit = SentEdit::of(&settings_file, &[]);
-        let studio = destroy_in_studio(&removed_targets, kept_moves.as_deref(), edit)?;
+        let studio = destroy_in_studio(&in_studio, kept_moves.as_deref(), edit)?;
         let destroyed = studio.get("destroyed").and_then(Value::as_u64).unwrap_or(0);
         let missing = studio
             .get("missing")
             .and_then(Value::as_array)
             .is_none_or(Vec::is_empty);
-        result["verified"] = json!(destroyed as usize == removed_targets.len() && missing);
+        result["verified"] = json!(destroyed as usize == in_studio.len() && missing);
         result["studio"] = studio;
     }
     crate::app::output::drop_empty(&mut result, &["removedSourcePaths"]);
@@ -2714,7 +2733,7 @@ fn clear_references_to_removed(
     if referring.is_empty() {
         return Ok(after);
     }
-    let own_service = crate::project::storage::store_service_name(settings_file)
+    let own_service = crate::project::storage::store_key(settings_file)
         .context("Service settings path has no service name")?;
     let mut stores = BTreeMap::new();
     let mut documents = BTreeMap::new();
@@ -2726,6 +2745,7 @@ fn clear_references_to_removed(
     let changed = super::references::follow_edited_references(
         &BTreeMap::from([(own_service.clone(), before)]),
         &mut documents,
+        &super::references::PlacedStores::beside(settings_file),
     );
     for service in changed {
         if let Some((file, stored)) = stores.get(&service) {
@@ -2770,7 +2790,7 @@ pub(crate) fn destroy_luau(
 pub(crate) fn kept_instance_moves(
     before: &SettingsBytecode,
     after: &SettingsBytecode,
-    service: &str,
+    settings_file: &Path,
 ) -> Vec<(EditorInstancePath, EditorInstancePath)> {
     let parent_id = |document: &SettingsBytecode, index: usize| {
         let parent = document.instances[index].parent_index?;
@@ -2799,7 +2819,7 @@ pub(crate) fn kept_instance_moves(
         .iter()
         .flat_map(|&(index, parent)| [index, parent])
         .collect::<Vec<_>>();
-    let paths = build_editor_instance_paths_for_indices(before, service, &indices);
+    let paths = studio_paths(before, settings_file, &indices);
     moves
         .into_iter()
         .filter_map(|(index, parent)| {

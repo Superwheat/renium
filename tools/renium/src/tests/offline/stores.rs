@@ -218,6 +218,10 @@ fn a_find_goes_on_with_what_is_left_out() {
             "Workspace.Loby is not in Workspace; the closest is Workspace.Lobby.",
         ),
         (
+            &["in", "Workspace.Lobby.Dor.Size"],
+            "Workspace.Lobby.Dor.Size is not in Workspace: Workspace.Lobby has no Dor.Size; the closest is Workspace.Lobby.Door.",
+        ),
+        (
             &["f", "--parent", "Loby", "-n", "Door"],
             "Nothing is at Loby; nearest: Workspace.Lobby",
         ),
@@ -418,7 +422,10 @@ fn set_property_writes_every_value_form() {
         set(&["Anchored", "--bool", "false"]),
         set_result("Anchored")
     );
-    assert_eq!(get("Anchored"), json!(false));
+    assert_eq!(
+        get("Anchored,Transparency"),
+        json!({"Anchored": false, "Transparency": 0.25})
+    );
     assert_eq!(set(&["Transparency", "--null"]), set_result("Transparency"));
     assert_eq!(get("Transparency"), json!(0.0));
     assert!(
@@ -697,7 +704,7 @@ fn set_property_reparents_and_rewrites_cross_service_references() {
     );
     assert_eq!(
         err(&["Lobby", "-p", "Parent", "--str", "nope"]),
-        "Parent takes a settings ID; `rbx mv SERVICE PATH -I PARENT` moves an instance by path"
+        "Parent takes a settings ID; `rbx mv SERVICE PATH -I nope` moves an instance by path"
     );
     assert_eq!(
         err(&["-p", "Parent", "--str", "lobby"]),
@@ -826,7 +833,7 @@ fn references_into_another_service_follow_renames_and_moves_and_clear_on_removal
 
 #[test]
 fn set_property_where_writes_every_match_or_none() {
-    use crate::bytecode::answer::listed_paths;
+    use crate::bytecode::answer::{listed_paths, unshared};
     use crate::editor::types::EditorInstancePath;
     let fx = Fixture::new("set-where");
     let store = fx.store_arg("Workspace");
@@ -856,6 +863,12 @@ fn set_property_where_writes_every_match_or_none() {
         .text(&[&["bs", "-f", &store], &several[..]].concat())
         .ok();
     assert_eq!(several["instances"], json!(["Workspace.Lobby.Border[1-2]"]));
+    let first = ["Lobby.Border[1]", "Lobby.Door", "-p", "Transparency=0.1"];
+    let first = fx.text(&[&["bs", "-f", &store], &first[..]].concat()).ok();
+    assert_eq!(
+        first["instances"],
+        json!(["Workspace.Lobby.Border[1]", "Workspace.Lobby.Door"])
+    );
     let absent = ["Lobby.Border[1]", "Lobby.Rail", "-p", "Anchored=false"];
     fx.text(&[&["bs", "-f", &store], &absent[..]].concat())
         .err();
@@ -870,7 +883,7 @@ fn set_property_where_writes_every_match_or_none() {
     });
     let every_other = every_other.collect::<Vec<_>>();
     assert_eq!(
-        listed_paths(&every_other, 5).0,
+        listed_paths(&every_other, 5, unshared).0,
         ["Workspace.Tile[1,3,5,7,9,11,13,15,17,19 and 20 more]"]
     );
     for name in ["A B", "A B", "Car"] {
@@ -1328,6 +1341,8 @@ fn set_property_stores_a_value_in_the_property_type_or_refuses_it() {
         ("Door", "CFrame+=[0,1,0]", "CFrame=5,10,0;0,90,0"),
         ("Door", "Material=Enum.Material.Neon", "Material=Neon"),
         ("Door", "Tags=Spawn, Safe", r#"Tags=["Spawn","Safe"]"#),
+        ("Door", "Tags+=Safe,Red", r#"Tags=["Spawn","Safe","Red"]"#),
+        ("Door", "Tags-=Safe,Blue", r#"Tags=["Spawn","Red"]"#),
         ("Door", r##"Tags=#Spawn #"A,B""##, r#"Tags=["Spawn","A,B"]"#),
         (
             "Door",
@@ -1870,7 +1885,7 @@ fn ui_reads_a_saved_ui_with_its_layout_and_text_and_without_defaults() {
         "Window Position,Size",
         "Handler ",
     ];
-    assert_eq!(listed(&["StarterGui", "-n", "4"]), nearest);
+    assert_eq!(listed(&["StarterGui", "-l", "4"]), nearest);
     assert_eq!(listed(&["StarterGui", "--depth", "2"]), nearest);
     let missing = fx.text(&["ui", "Nope", "-r", &root]).err();
     assert!(missing.contains("with -p 1"), "{missing}");

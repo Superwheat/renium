@@ -609,10 +609,7 @@ fn audit(project: &config::LoadedProject, journal: &Path, replace: bool) -> Resu
     let source = root.join(&project.project.source_root);
     let mut references = Vec::new();
     let mut replaced = 0usize;
-    for service in storage::service_directories(&source)? {
-        let Some(path) = storage::settings_path(&service).filter(|p| p.is_file()) else {
-            continue;
-        };
+    for path in storage::stores_beside(&source)? {
         let _lock = replace
             .then(|| crate::bytecode::acquire_settings_file_lock(&path))
             .transpose()?;

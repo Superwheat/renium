@@ -134,6 +134,7 @@ fn main() -> ExitCode {
     let started = std::time::Instant::now();
     let code = main_result();
     let discarding = app::profile::span("free discarded data");
+    project::config::drop_projection_cache();
     system::files::wait_for_discards();
     drop(discarding);
     // A command that ran in this process says where its time went, like one

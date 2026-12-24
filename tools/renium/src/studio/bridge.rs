@@ -160,24 +160,6 @@ impl Drop for HandshakePermit {
 }
 
 #[derive(Debug)]
-pub(crate) struct BridgeRequestTooLarge {
-    method: String,
-    bytes: usize,
-}
-
-impl std::fmt::Display for BridgeRequestTooLarge {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            formatter,
-            "Bridge request for {} is {} bytes, above the {MAX_BRIDGE_REQUEST_BYTES}-byte safety limit",
-            self.method, self.bytes
-        )
-    }
-}
-
-impl std::error::Error for BridgeRequestTooLarge {}
-
-#[derive(Debug)]
 struct BridgeResponseTimeout(String);
 
 impl std::fmt::Display for BridgeResponseTimeout {
@@ -4592,10 +4574,10 @@ impl BridgeServer {
             profile: crate::app::profile::enabled().then_some(true),
         })?;
         if payload.len() > MAX_BRIDGE_REQUEST_BYTES {
-            return Err(anyhow::Error::new(BridgeRequestTooLarge {
-                method: method.to_string(),
-                bytes: payload.len(),
-            }));
+            bail!(
+                "Bridge request for {method} is {} bytes, above the {MAX_BRIDGE_REQUEST_BYTES}-byte safety limit",
+                payload.len()
+            );
         }
 
         Ok(payload)

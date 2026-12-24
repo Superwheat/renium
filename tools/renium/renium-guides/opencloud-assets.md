@@ -61,7 +61,7 @@ rbx js JOB_ID --wait-seconds 30
 
 `ai` takes an ID, `rbxassetid://ID` or a store link, and finds the type itself. What `ai`, or `gm` once its job is done, made is in the project files too (`filesPulled`), so its path works in `bs`, `in` and `rm` at once; `filesError` says why not. Delete what you inserted only to look at.
 
-An asset ID given to `bs`, `ba` or `cr` is checked with Roblox first. A decal ID becomes the ID of its image, which `assets` in the answer tells, and one that the property cannot load is refused with its type. `se` names the decals and unknown IDs among the `rbxassetid://` addresses you write.
+An asset ID given to `bs`, `ba` or `cr` is checked with Roblox first. A decal ID becomes the ID of its image, which `assets` in the answer tells, as does the ID of a shirt, T-shirt or pants while the place is open in Studio, which alone can read those, and one that the property cannot load is refused with its type. `se` names the decals and unknown IDs among the `rbxassetid://` addresses you write.
 
 ## Review metrics and assets
 

@@ -410,7 +410,7 @@ fn a_record_with_sentence_conflicts_still_loads_and_keeps_writes_held() {
     assert!(record.resolution_required);
     assert!(record.differences.is_empty());
     assert_eq!(record.conflicts.len(), 2);
-    for conflict in &record.conflicts {
+    for conflict in record.conflicts.iter() {
         assert!(!conflict.decidable && is_conflict_id(&conflict.id));
     }
     assert!(record.has_open_review(), "the sentences still hold writes");
@@ -449,7 +449,7 @@ fn a_record_with_sentence_conflicts_still_loads_and_keeps_writes_held() {
         false,
         &mut log,
     );
-    record.conflicts = log.finish().unwrap();
+    record.conflicts = Arc::new(log.finish().unwrap());
     let decoded: PairRecord = rmp_serde::from_slice(&rmp_serde::to_vec(&record).unwrap()).unwrap();
     assert_eq!(
         serde_json::to_value(&decoded.conflicts).unwrap(),

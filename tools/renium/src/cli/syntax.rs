@@ -10,6 +10,7 @@ use clap::Args;
 use serde_json::{Value, json};
 
 use crate::app::output::{ReportedFailure, print_json_output};
+use crate::project::config;
 use crate::studio::automation::validate_luau_syntax;
 
 #[derive(Args)]
@@ -24,11 +25,18 @@ pub(crate) fn run(args: CheckArgs, project: Option<&Path>) -> Result<()> {
     let files = if args.files.is_empty() {
         let (files, in_git) = default_luau_files(project)?;
         if files.is_empty() {
-            let note = if in_git {
-                "git reports no changed .luau or .lua files; pass files or folders to check specific ones"
-            } else {
-                "the project has no .luau or .lua files"
+            let unbuilt = match in_git {
+                true => None,
+                false => {
+                    let loaded = config::load_project(project, None)?;
+                    let stage = config::stage_project_cached(&loaded, &[])?;
+                    config::unbuilt_sources_note(&loaded, &stage)?
+                }
             };
+            let note = unbuilt.as_deref().unwrap_or(match in_git {
+                true => "git reports no changed .luau or .lua files; pass files or folders to check specific ones",
+                false => "the project has no .luau or .lua files",
+            });
             return print_json_output(&json!({"ok": true, "checked": 0, "note": note}), false);
         }
         whole_project = !in_git;

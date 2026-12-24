@@ -310,6 +310,9 @@ fn cframe_text(components: &[Value]) -> Option<String> {
 }
 
 fn reference_text(object: &Map<String, Value>, place: Place) -> Option<String> {
+    if object.len() == 1 {
+        return Some("nil".to_string());
+    }
     let segments = object
         .get("pathSegments")?
         .as_array()?
