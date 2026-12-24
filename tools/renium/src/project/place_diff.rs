@@ -24,8 +24,8 @@ use crate::cli::ComparePlaceArgs;
 use crate::daemon::memory::release_between_phases;
 use crate::editor::sync::is_lua_source_class;
 use crate::rbx::encode::{
-    rbx_logical_property_name, rbx_model_property_descriptor, rbx_property_descriptor,
-    rbx_serialized_property_name_for_logical,
+    box_hull, needs_box_hull, rbx_logical_property_name, rbx_model_property_descriptor,
+    rbx_property_descriptor, rbx_serialized_property_name_for_logical,
 };
 use crate::rbx::{
     decode::{native_property_filter, rbx_variant_to_settings_json},
@@ -348,19 +348,19 @@ mod tests;
 /// hull gets the placeholder.
 pub(super) fn project_properties_as_saved(dom: &mut WeakDom) -> Result<BTreeMap<String, usize>> {
     use rbx_reflection::{PropertyKind, PropertySerialization};
-    crate::rbx::encode::fill_box_hulls(dom, |_| true);
+    let (hull_name, hull) = &box_hull();
     let database = rbx_reflection_database::get()?;
-    let mut omitted = HashMap::<rbx_dom_weak::Ustr, usize>::new();
-    // How a class saves a name is looked up once: a place holds each many
-    // times over.
-    let mut saved = ahash::AHashMap::new();
-    let refs = dom
-        .descendants()
-        .map(|node| node.referent())
-        .collect::<Vec<_>>();
-    for id in refs {
-        let node = dom.get_by_ref_mut(id).unwrap();
+    type Saved = ahash::AHashMap<
+        (rbx_dom_weak::Ustr, rbx_dom_weak::Ustr),
+        Option<&'static PropertySerialization<'static>>,
+    >;
+    let as_saved = |saved: &mut Saved, node: &mut rbx_dom_weak::Instance| {
+        if needs_box_hull(node) {
+            let hull = Variant::SharedString(hull.clone());
+            node.properties.insert(*hull_name, hull);
+        }
         let class = node.class;
+        let mut omitted = Vec::new();
         let mut migrated = Vec::new();
         node.properties.retain(|name, value| {
             let serialization = *saved.entry((class, *name)).or_insert_with(|| {
@@ -373,7 +373,7 @@ pub(super) fn project_properties_as_saved(dom: &mut WeakDom) -> Result<BTreeMap<
             });
             match serialization {
                 Some(PropertySerialization::DoesNotSerialize) => {
-                    *omitted.entry(*name).or_default() += 1;
+                    omitted.push(*name);
                     false
                 }
                 Some(PropertySerialization::Migrate(migration)) => {
@@ -396,8 +396,20 @@ pub(super) fn project_properties_as_saved(dom: &mut WeakDom) -> Result<BTreeMap<
                     .or_insert_with(|| value.clone());
             }
         }
+        omitted
+    };
+    let nodes = dom.instances_mut().collect::<Vec<_>>();
+    // How a class saves a name is looked up once by a thread: a place holds
+    // each many times over.
+    let omitted = (nodes.into_par_iter())
+        .map_init(Saved::new, as_saved)
+        .flatten_iter()
+        .collect::<Vec<_>>();
+    let mut counted = ahash::AHashMap::<_, usize>::new();
+    for name in omitted {
+        *counted.entry(name).or_default() += 1;
     }
-    Ok((omitted.into_iter())
+    Ok((counted.into_iter())
         .map(|(name, count)| (name.to_string(), count))
         .collect())
 }
