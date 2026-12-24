@@ -511,7 +511,6 @@ fn verified_import(
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[cfg_attr(not(windows), allow(dead_code))]
 pub(super) struct AdditiveSettleRoot {
     pub(super) service: String,
     pub(super) path_segments: Vec<String>,
@@ -520,7 +519,6 @@ pub(super) struct AdditiveSettleRoot {
     pub(super) debug_id: String,
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
 pub(super) struct AdditiveSettleScope<'a> {
     pub(super) roots: &'a [AdditiveSettleRoot],
     pub(super) field_verified: &'a HashSet<String>,
@@ -617,17 +615,11 @@ pub(super) fn settle(
         .filter(|path| scopes.contains(path))
         .collect::<Vec<_>>();
     crate::daemon::memory::release_between_phases();
-    #[cfg(windows)]
     let subtree_readback = match additive {
         Some(scope) => {
             try_settle_additive_subtrees(context, bridge, services, scope, &mut stage, work, proof)?
         }
         None => None,
-    };
-    #[cfg(not(windows))]
-    let subtree_readback: Option<ProjectSnapshot> = {
-        let _ = additive;
-        None
     };
     let readback = if let Some(readback) = subtree_readback {
         stage.mark_settings_aligned();
@@ -749,14 +741,11 @@ pub(super) fn holds_sourcemap(root: &Path, sourcemap: &SourcemapState) -> bool {
         .is_ok_and(|held| held == *sourcemap)
 }
 
-#[cfg(windows)]
 const ADDITIVE_SETTLE_MAX_ROWS: usize = 4_096;
-#[cfg(windows)]
 const ADDITIVE_SETTLE_MAX_ROOTS: usize = 256;
 
 /// A store whose push only added the subtrees under `roots`, each with the
 /// row of its root, and deleted rows nothing still refers to.
-#[cfg(windows)]
 struct AdditiveServicePlan {
     service: String,
     store_rel: PathBuf,
@@ -766,7 +755,6 @@ struct AdditiveServicePlan {
     roots: Vec<(AdditiveSettleRoot, usize)>,
 }
 
-#[cfg(windows)]
 fn plan_additive_service_settle(
     service: &str,
     store_rel: PathBuf,
@@ -893,7 +881,6 @@ fn plan_additive_service_settle(
 
 /// The store of `plan` with the values Studio holds for its added rows, or
 /// nothing where the captured subtrees are not the rows the push added.
-#[cfg(windows)]
 fn apply_captured_additive_subtrees(
     plan: &mut AdditiveServicePlan,
     captured_roots: &[Vec<super::types::instance_pull::CapturedInstance>],
@@ -994,7 +981,6 @@ fn apply_captured_additive_subtrees(
 /// What Studio holds of `services` after a push that added roots, read from
 /// the added subtrees alone where a store's push did nothing else; the other
 /// services are read back whole. Nothing where no store can be read so.
-#[cfg(windows)]
 fn try_settle_additive_subtrees(
     context: &BoundContext,
     bridge: &BridgeServer,
@@ -1083,17 +1069,14 @@ fn try_settle_additive_subtrees(
         };
         let asked = (plans.iter().flat_map(|plan| &plan.roots))
             .map(|(root, _)| serializer::NativeCaptureRoot {
-                path: serializer::NativePropertyPath {
-                    segments: &root.path_segments,
-                    ordinals: &root.path_ordinals,
-                },
-                descendants: true,
+                segments: &root.path_segments,
+                ordinals: &root.path_ordinals,
                 expected_debug_id: &root.debug_id,
             })
             .collect::<Vec<_>>();
         let subtrees =
             serializer::capture_live_instances(pid, &title, &asked, Duration::from_secs(5))
-                .and_then(|capture| instance_pull::captured_subtrees(capture, asked.len()));
+                .and_then(instance_pull::captured_subtrees);
         let subtrees = match subtrees {
             Ok(subtrees) => subtrees,
             Err(error) => return not_taken(&format!("subtree capture failed: {error:#}")),
@@ -1696,11 +1679,9 @@ fn recover(
     mut work: ImportWork,
     input: Option<Value>,
 ) -> Result<bool> {
-    #[cfg(windows)]
     let mut attributes = None;
     let (guard, _) =
         current_studio_change_guard_verifying(context, bridge, Some(services), None, |state| {
-            #[cfg(windows)]
             super::push_flow::arm_native_attribute_relay(
                 state,
                 bridge,
@@ -1708,16 +1689,13 @@ fn recover(
                 &mut None,
                 &mut attributes,
             )?;
-            #[cfg(not(windows))]
-            let _ = state;
             Ok(())
         })?;
     let mut release =
         StudioTrackingGuardRelease::new(bridge, &guard.runtime_id, guard.tracking_guard_id.clone());
-    #[cfg(windows)]
-    {
-        release.retain_until = attributes.as_ref().map(|relay: &NativeRelay| relay.ends);
-    }
+    release.retain_until = attributes
+        .as_ref()
+        .and_then(|relay: &NativeRelay| relay.ends);
     let proof = capture_push_proof(bridge, &guard)?
         .context("Studio cannot prove a stable recovery capture; run rbx pl --replace-local")?;
     let settlement = settle(context, bridge, (services, None), &mut work, &proof)?;
@@ -1733,7 +1711,6 @@ fn recover(
         &work.paths,
         current,
         &release,
-        #[cfg(windows)]
         &mut attributes,
     );
     Ok(true)
@@ -2753,7 +2730,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(windows)]
     #[test]
     fn additive_subtree_settle_splices_engine_values_and_rejects_outside_changes() -> Result<()> {
         use crate::settings::bytecode::encode_settings_bytecode;

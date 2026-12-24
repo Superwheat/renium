@@ -1450,9 +1450,9 @@ impl Coordinator {
             record.studio_checkpoint = None;
             log_reconcile_timing("held baseline as the last sync", phase);
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let mut entry = entry;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if let Some(relay) = entry.relay.take() {
             bridge
                 .live_attribute_relays
@@ -3504,7 +3504,6 @@ mod pushed_alone_tests {
             sourcemap: Some(Box::default()),
             pushed_from_pull: None,
             left: LeftAlone::default(),
-            #[cfg(windows)]
             relay: None,
         };
         let held = HeldFiles {

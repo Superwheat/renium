@@ -4,7 +4,7 @@ pub(crate) fn fixture() -> BridgeServer {
     BridgeServer {
         #[cfg(any(windows, target_os = "macos"))]
         verified_full_pushes: Default::default(),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         live_attribute_relays: Mutex::new(HashMap::new()),
         channels: (0..2)
             .map(|port| {

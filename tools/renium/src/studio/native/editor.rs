@@ -90,7 +90,7 @@ use super::capture::CaptureUnavailable;
 #[cfg(any(windows, all(target_os = "macos", any(target_arch = "aarch64", test))))]
 use super::capture::capture_join_error;
 use super::capture::{
-    AmbiguousCaptureUniqueIds, CaptureReport, export_with_fallback, record_report,
+    AmbiguousCaptureUniqueIds, CaptureReport, export_with_fallback, record_report, unique_id,
 };
 
 const NATIVE_SERIALIZATION_SERVICE_LIMIT: usize = 4_096;
@@ -1005,11 +1005,7 @@ fn native_capture_debug_ids(
         .enumerate()
         .map(|(index, row)| {
             let word = |offset| u32::from_le_bytes(row[offset..offset + 4].try_into().unwrap());
-            let id = UniqueId::new(
-                word(12),
-                word(8),
-                ((u64::from(word(0)) << 32) | u64::from(word(4))) as i64,
-            );
+            let id = unique_id(row);
             let text = &row[16..64];
             let length = text
                 .iter()
