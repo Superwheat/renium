@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Result, bail};
+use rayon::prelude::*;
 
 use crate::bytecode::edit::collect_settings_subtree_preorder;
 use crate::bytecode::explorer::path_of_names;
@@ -21,18 +22,53 @@ struct Named {
     rows: Vec<usize>,
 }
 
+/// The rows of a store by the hash of a text each has.
+struct ByText {
+    hasher: ahash::RandomState,
+    rows: Vec<(u64, usize)>,
+}
+
+impl ByText {
+    fn of<'a>(count: usize, text: impl Fn(usize) -> &'a str + Sync) -> Self {
+        let hasher = ahash::RandomState::new();
+        let rows = (0..count).into_par_iter();
+        let mut rows = rows
+            .map(|row| (hasher.hash_one(text(row)), row))
+            .collect::<Vec<_>>();
+        rows.par_sort_unstable();
+        Self { hasher, rows }
+    }
+
+    /// The rows that may have `text`, in the store's order: another text can
+    /// have its hash.
+    fn candidates(&self, text: &str) -> impl Iterator<Item = usize> {
+        let hash = self.hasher.hash_one(text);
+        let from = self.rows.partition_point(|(other, _)| *other < hash);
+        let alike = self.rows[from..].iter();
+        alike
+            .take_while(move |(other, _)| *other == hash)
+            .map(|(_, row)| *row)
+    }
+}
+
 /// A path or a name leads to what it led to when the store was read, whatever
 /// the edits changed since, and where that is nothing, to what the edits put
 /// there. Every instance keeps its row while the index stands: a new one is
 /// added behind the others, and a removed one is only noted as removed.
 pub(crate) struct StoreIndex {
     read: usize,
-    ids: Option<HashMap<String, usize>>,
+    ids: Option<ByText>,
+    added_ids: HashMap<String, usize>,
     next_id: usize,
     children: Vec<Vec<usize>>,
-    /// The rows by name below a parent, or without one in the whole store,
-    /// of the places looked into.
-    names: HashMap<Option<usize>, HashMap<String, Named>>,
+    /// The rows by name below each parent looked into.
+    names: HashMap<usize, HashMap<String, Named>>,
+    /// The rows by the name each was read with.
+    read_names: Option<ByText>,
+    /// The name each instance was read with that an edit relocated.
+    renamed: HashMap<usize, String>,
+    /// The rows that got each name from an edit.
+    given: HashMap<String, Vec<usize>>,
     removed: HashSet<usize>,
 }
 
@@ -48,24 +84,25 @@ impl StoreIndex {
         Self {
             read: document.instances.len(),
             ids: None,
+            added_ids: HashMap::new(),
             next_id: 0,
             children: settings_children_by_parent(document),
             names: HashMap::new(),
+            read_names: None,
+            renamed: HashMap::new(),
+            given: HashMap::new(),
             removed: HashSet::new(),
         }
     }
 
-    fn ids(&mut self, document: &SettingsBytecode) -> &HashMap<String, usize> {
-        self.ids.get_or_insert_with(|| {
-            (document.instances.iter().enumerate())
-                .map(|(row, instance)| (instance.settings_id.clone(), row))
-                .collect()
-        })
-    }
-
     /// The row of the instance with this id, also of a removed one.
     pub(crate) fn id(&mut self, document: &SettingsBytecode, id: &str) -> Option<usize> {
-        self.ids(document).get(id).copied()
+        if let Some(row) = self.added_ids.get(id) {
+            return Some(*row);
+        }
+        let id_of = |row: usize| document.instances[row].settings_id.as_str();
+        let ids = (self.ids).get_or_insert_with(|| ByText::of(self.read, id_of));
+        ids.candidates(id).find(|row| id_of(*row) == id)
     }
 
     /// An id no instance has or had.
@@ -74,11 +111,10 @@ impl StoreIndex {
             self.next_id = super::edit::fresh_id_start(document.instances.len());
         }
         let mut next = self.next_id;
-        let ids = self.ids(document);
         let id = loop {
             let id = format!("editor:{next:x}");
             next += 1;
-            if !ids.contains_key(&id) {
+            if self.id(document, &id).is_none() {
                 break id;
             }
         };
@@ -106,11 +142,27 @@ impl StoreIndex {
         rows
     }
 
-    fn names(
-        &mut self,
-        document: &SettingsBytecode,
-        parent: Option<usize>,
-    ) -> &HashMap<String, Named> {
+    /// The rows named `name` in the whole store.
+    fn anywhere(&mut self, document: &SettingsBytecode, name: &str) -> Named {
+        let renamed = &self.renamed;
+        let read_with = |row: usize| match renamed.get(&row) {
+            Some(name) => name.as_str(),
+            None => document.instances[row].name.as_str(),
+        };
+        let names = (self.read_names).get_or_insert_with(|| ByText::of(self.read, read_with));
+        let rows = names.candidates(name);
+        let mut rows = rows
+            .filter(|row| read_with(*row) == name)
+            .collect::<Vec<_>>();
+        let read = rows.len();
+        let given = self.given.get(name).into_iter().flatten();
+        let given = given.filter(|row| rows[..read].binary_search(row).is_err());
+        let given = given.copied().collect::<Vec<_>>();
+        rows.extend(given);
+        Named { read, rows }
+    }
+
+    fn names(&mut self, document: &SettingsBytecode, parent: usize) -> &HashMap<String, Named> {
         let (read, children) = (self.read, &self.children);
         self.names.entry(parent).or_insert_with(|| {
             let mut names = HashMap::<String, Named>::new();
@@ -120,10 +172,7 @@ impl StoreIndex {
                 named.read += usize::from(row < read);
                 named.rows.push(row);
             };
-            match parent {
-                Some(parent) => children[parent].iter().copied().for_each(hold),
-                None => (0..document.instances.len()).for_each(hold),
-            }
+            children[parent].iter().copied().for_each(hold);
             names
         })
     }
@@ -137,7 +186,15 @@ impl StoreIndex {
         ordinal: Option<usize>,
         as_read: bool,
     ) -> Vec<usize> {
-        let Some(named) = self.names(document, parent).get(name) else {
+        let whole;
+        let named = match parent {
+            Some(parent) => self.names(document, parent).get(name),
+            None => {
+                whole = self.anywhere(document, name);
+                Some(&whole)
+            }
+        };
+        let Some(named) = named else {
             return Vec::new();
         };
         let stands = |row: usize| {
@@ -400,7 +457,7 @@ impl StoreIndex {
             .map(|row| {
                 let name = document.instances[row].name.as_str();
                 let siblings = parent(&row)
-                    .and_then(|parent| self.names(document, Some(parent)).get(name))
+                    .and_then(|parent| self.names(document, parent).get(name))
                     .filter(|named| named.rows.len() > 1);
                 let before =
                     siblings.and_then(|named| named.rows.iter().position(|held| *held == row));
@@ -423,8 +480,8 @@ impl StoreIndex {
         while let Some(row) = next {
             let instance = &document.instances[row];
             next = instance.parent_index;
-            let before = next.and_then(|_| {
-                let named = self.names(document, next).get(&instance.name)?;
+            let before = next.and_then(|parent| {
+                let named = self.names(document, parent).get(&instance.name)?;
                 named.rows.iter().position(|held| *held == row)
             });
             path.path_segments.push(instance.name.clone());
@@ -440,13 +497,11 @@ impl StoreIndex {
         let row = self.children.len();
         let instance = &document.instances[row];
         self.children.push(Vec::new());
-        if let Some(ids) = &mut self.ids {
-            ids.insert(instance.settings_id.clone(), row);
-        }
+        self.added_ids.insert(instance.settings_id.clone(), row);
         if let Some(parent) = instance.parent_index {
             self.children[parent].push(row);
         }
-        self.name_given(document, row);
+        self.name_given(document, row, false);
     }
 
     /// Runs `edit`, which gives the instance at `row` another name or the
@@ -458,8 +513,12 @@ impl StoreIndex {
         edit: impl FnOnce(&mut SettingsBytecode) -> Result<()>,
     ) -> Result<()> {
         let from = document.instances[row].parent_index;
-        for place in [None, from, parent] {
+        for place in [from, parent].into_iter().flatten() {
             self.names(document, place);
+        }
+        if row < self.read {
+            let name = &document.instances[row].name;
+            (self.renamed).entry(row).or_insert_with(|| name.clone());
         }
         edit(document)?;
         if let (Some(from), Some(to)) = (from, parent)
@@ -470,18 +529,20 @@ impl StoreIndex {
             let new = siblings.iter().position(|child| *child >= self.read);
             siblings.insert(new.unwrap_or(siblings.len()), row);
         }
-        self.name_given(document, row);
+        self.name_given(document, row, true);
         Ok(())
     }
 
-    fn name_given(&mut self, document: &SettingsBytecode, row: usize) {
+    fn name_given(&mut self, document: &SettingsBytecode, row: usize, had_one: bool) {
         let instance = &document.instances[row];
-        for place in [None, instance.parent_index] {
-            if let Some(names) = self.names.get_mut(&place) {
-                let rows = &mut names.entry(instance.name.clone()).or_default().rows;
-                if !rows.contains(&row) {
-                    rows.push(row);
-                }
+        let names = instance
+            .parent_index
+            .and_then(|parent| self.names.get_mut(&parent));
+        let named = names.map(|names| &mut names.entry(instance.name.clone()).or_default().rows);
+        let given = self.given.entry(instance.name.clone()).or_default();
+        for rows in named.into_iter().chain([given]) {
+            if !had_one || !rows.contains(&row) {
+                rows.push(row);
             }
         }
     }

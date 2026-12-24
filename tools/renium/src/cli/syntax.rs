@@ -11,8 +11,9 @@ use rayon::prelude::*;
 use serde_json::{Value, json};
 
 use crate::app::output::{ReportedFailure, print_json_output};
+use crate::automation::luau_names::{Globals, globals};
 use crate::automation::luau_types::Analysis;
-use crate::automation::requires::{astray_files, note_astray};
+use crate::automation::requires::{astray_sources, note_astray};
 use crate::project::config;
 use crate::studio::automation::validate_luau_syntax;
 
@@ -64,13 +65,13 @@ pub(crate) fn run(args: CheckArgs, project: Option<&Path>) -> Result<()> {
     } else {
         expand_folders(named_scripts(args.files, project)?)?
     };
-    let (result, astray) = std::thread::scope(|scope| {
-        let astray = scope.spawn(|| astray_files(&files));
-        let result = crate::app::context::with_stdin_reader(|stdin| check(&files, stdin));
-        (result, astray.join())
+    let sources = crate::app::context::with_stdin_reader(|stdin| read_sources(&files, stdin))?;
+    let (mut result, globals) = check(&files, &sources);
+    let read = files.iter().zip(&sources).zip(&globals);
+    let read = read.filter_map(|((file, source), globals)| {
+        Some((&**file, source.as_deref().ok()?, globals.as_ref()))
     });
-    let mut result = result?;
-    note_astray(&mut result, astray.unwrap_or_default());
+    note_astray(&mut result, astray_sources(&read.collect::<Vec<_>>()));
     if of_project {
         let files = files.iter().map(std::path::absolute);
         let files = files.collect::<std::io::Result<Vec<_>>>()?;
@@ -179,19 +180,24 @@ fn default_luau_files(project: Option<&Path>) -> Result<(Vec<PathBuf>, bool)> {
             .filter(|output| output.status.success())
             .map(|output| output.stdout)
     };
-    let Some(top) = git(&["rev-parse", "--show-toplevel"]) else {
-        return Ok((project_luau_files(project, &scope)?, false));
-    };
-    let top = PathBuf::from(String::from_utf8_lossy(&top).trim());
-    let listing = git(&[
+    let status = [
         "status",
         "--porcelain",
         "-z",
         "--untracked-files=all",
         "--",
         ".",
-    ])
-    .context("git status failed; pass the files or folders to check")?;
+    ];
+    let (top, listing) = std::thread::scope(|scope| {
+        let listing = scope.spawn(|| git(&status));
+        let top = git(&["rev-parse", "--show-toplevel"]);
+        (top, listing.join().unwrap_or_default())
+    });
+    let Some(top) = top else {
+        return Ok((project_luau_files(project, &scope)?, false));
+    };
+    let top = PathBuf::from(String::from_utf8_lossy(&top).trim());
+    let listing = listing.context("git status failed; pass the files or folders to check")?;
     Ok((changed_luau_paths(&listing, &top), true))
 }
 
@@ -306,7 +312,10 @@ pub(crate) fn ensure_script_files_parse(paths: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
-fn check(files: &[PathBuf], stdin: &mut (impl Read + ?Sized)) -> Result<Value> {
+fn read_sources(
+    files: &[PathBuf],
+    stdin: &mut (impl Read + ?Sized),
+) -> Result<Vec<Result<String>>> {
     if files
         .iter()
         .filter(|file| file.as_path() == Path::new("-"))
@@ -315,25 +324,41 @@ fn check(files: &[PathBuf], stdin: &mut (impl Read + ?Sized)) -> Result<Value> {
     {
         bail!("Use - only once to read source from stdin");
     }
-    let sources = files.iter().map(|file| {
-        if file == Path::new("-") {
-            crate::app::context::read_given_text(stdin)
-                .map(|source| source.trim_start_matches('\u{feff}').to_string())
-                .map_err(anyhow::Error::from)
-        } else {
-            fs::read_to_string(file)
-                .with_context(|| format!("Cannot read {} as UTF-8 text", file.display()))
-        }
+    let sources = files.par_iter().map(|file| {
+        fs::read_to_string(file)
+            .with_context(|| format!("Cannot read {} as UTF-8 text", file.display()))
     });
-    let sources = sources.collect::<Vec<_>>();
+    let mut sources = sources.collect::<Vec<_>>();
+    if let Some(given) = files.iter().position(|file| file == Path::new("-")) {
+        sources[given] = crate::app::context::read_given_text(stdin)
+            .map(|source| source.trim_start_matches('\u{feff}').to_string())
+            .map_err(anyhow::Error::from);
+    }
+    Ok(sources)
+}
+
+/// What a check of each file gives, and its globals where they are known.
+fn check(files: &[PathBuf], sources: &[Result<String>]) -> (Value, Vec<Option<Globals>>) {
     let results = files.par_iter().zip(sources).map(|(file, source)| {
-        match source.and_then(|source| validate_luau_syntax(&source)) {
+        let globals = match source {
+            Ok(source) if !source.starts_with('\u{feff}') => globals(source),
+            _ => None,
+        };
+        let told = |error: &anyhow::Error| format!("{error:#}");
+        let checked = match source {
+            Err(error) => Err(told(error)),
+            Ok(_) if globals.is_some() => Ok(()),
+            Ok(source) => validate_luau_syntax(source).map_err(|error| told(&error)),
+        };
+        let result = match checked {
             Ok(()) => json!({"file": file, "ok": true}),
-            Err(error) => json!({"file": file, "ok": false, "error": format!("{error:#}")}),
-        }
+            Err(error) => json!({"file": file, "ok": false, "error": error}),
+        };
+        (result, globals)
     });
-    let results = results.collect::<Vec<_>>();
-    Ok(json!({"ok": results.iter().all(|item| item["ok"] == true), "files": results}))
+    let (results, globals) = results.unzip::<_, _, Vec<_>, Vec<_>>();
+    let ok = results.iter().all(|item| item["ok"] == true);
+    (json!({"ok": ok, "files": results}), globals)
 }
 
 /// Text mode counts the files that passed and lists only the failing ones.
@@ -362,7 +387,12 @@ mod tests {
     #[test]
     fn rejects_native_luau_statement_ambiguity_without_execution() {
         let invalid = "error('must not execute')\n(target :: any).Value = 1";
-        let result = check(&["-".into()], &mut invalid.as_bytes()).unwrap();
+        let check_given = |source: &str| {
+            let files = ["-".into()];
+            let sources = read_sources(&files, &mut source.as_bytes()).unwrap();
+            check(&files, &sources).0
+        };
+        let result = check_given(invalid);
         assert_eq!(result["ok"], false);
         assert!(
             result["files"][0]["error"]
@@ -371,9 +401,6 @@ mod tests {
                 .contains("Ambiguous syntax")
         );
         let valid = "error('must not execute');\n(target :: any).Value = 1";
-        assert_eq!(
-            check(&["-".into()], &mut valid.as_bytes()).unwrap()["ok"],
-            true
-        );
+        assert_eq!(check_given(valid)["ok"], true);
     }
 }

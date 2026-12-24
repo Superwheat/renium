@@ -1766,6 +1766,7 @@ fn create(
         file: &created.path,
         before: None,
         now: &source,
+        globals: None,
     };
     let (outcome, faults) = push_and_faults(loaded, &[text], || {
         if request.no_push {
@@ -1922,6 +1923,7 @@ fn move_to_module(
         file,
         before: Some(before),
         now,
+        globals: None,
     });
     let (outcome, faults) = push_and_faults(loaded, &texts, || {
         if request.no_push {
@@ -2016,6 +2018,7 @@ pub(crate) fn run(
         file: &change.path,
         before: Some(&change.original),
         now: &change.edited.text,
+        globals: None,
     });
     let texts = texts.collect::<Vec<_>>();
     let (outcome, mut faults) = push_and_faults(&loaded, &texts, || {

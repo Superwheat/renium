@@ -28,6 +28,9 @@ pub(crate) mod property_edit;
 #[path = "blocks.rs"]
 pub(crate) mod blocks;
 
+#[path = "outline.rs"]
+pub(crate) mod outline;
+
 #[path = "captured.rs"]
 pub(crate) mod captured;
 #[cfg(test)]
@@ -2320,6 +2323,7 @@ fn collect_settings_bytecode_chunk<'a>(
 }
 
 /// Counts the strings of an instance's record: its id, name and class.
+#[cfg(test)]
 fn collect_settings_record_strings<'a>(
     out: &mut SettingsBinaryCollection<'a>,
     instance: &'a SettingsBytecodeInstance,
@@ -2415,6 +2419,7 @@ fn document_reference_lookup(
     }
 }
 
+#[cfg(test)]
 fn encode_settings_bytecode_payload_collected(
     document: &SettingsBytecode,
     lookup: &SettingsBinaryInstanceLookup<'_>,

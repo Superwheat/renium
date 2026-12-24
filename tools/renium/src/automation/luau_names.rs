@@ -1,6 +1,6 @@
 //! What the names in a script mean: its locals with where they are used, its
 //! functions and the calls it makes, and the names nothing defines.
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
 
@@ -529,12 +529,194 @@ pub(super) fn with_names<T: Send>(source: &str, work: impl FnOnce(Names) -> T + 
     read.ok().flatten()
 }
 
+/// A global of a script: the lines that read it, and whether one sets it.
+#[derive(Default)]
+pub(crate) struct Global {
+    read: Vec<usize>,
+    set: bool,
+}
+
+/// The globals of a script by their names.
+pub(crate) type Globals = BTreeMap<String, Global>;
+
+/// The globals of a script. They stand in what Luau compiles it
+/// to, which takes a fraction of the time `names` does. `None` where it does
+/// not compile, or to a format this does not know.
+pub(crate) fn globals(source: &str) -> Option<Globals> {
+    const FORMAT: [u8; 2] = [6, 3];
+    const GET_GLOBAL: u8 = 7;
+    const SET_GLOBAL: u8 = 8;
+    let compiler = mlua::Compiler::new()
+        .set_optimization_level(0)
+        .set_debug_level(1);
+    let compiled = compiler.compile(source).ok()?;
+    let mut code = Compiled(&compiled);
+    if code.take(2)? != FORMAT {
+        return None;
+    }
+    let texts = (0..code.number()?).map(|_| code.counted(1));
+    let texts = texts.collect::<Option<Vec<_>>>()?;
+    while code.byte()? != 0 {
+        code.number()?;
+    }
+    let mut globals = Globals::new();
+    for _ in 0..code.number()? {
+        let _registers_and_flags = code.take(5)?;
+        let _types = code.counted(1)?;
+        let instructions = code.counted(4)?.chunks_exact(4);
+        let count = instructions.len();
+        let constants = (0..code.number()?).map(|_| code.constant());
+        let constants = constants.collect::<Option<Vec<_>>>()?;
+        for _function_in_it in 0..code.number()? {
+            code.number()?;
+        }
+        let _line_and_name = (code.number()?, code.number()?);
+        let lines = code.lines(count)?;
+        let _no_locals = code.byte().filter(|locals| *locals == 0)?;
+        let mut instructions = instructions.zip(lines);
+        while let Some((instruction, line)) = instructions.next() {
+            // These are followed by a number of their own.
+            if !matches!(instruction[0], 7 | 8 | 12 | 15 | 16 | 20 | 27..=32 | 53 | 55 | 58 | 60 | 66 | 74 | 75 | 77..=80)
+            {
+                continue;
+            }
+            let (number, _) = instructions.next()?;
+            if ![GET_GLOBAL, SET_GLOBAL].contains(&instruction[0]) {
+                continue;
+            }
+            let number = u32::from_le_bytes(number.try_into().ok()?);
+            let text = (*constants.get(number as usize)?)?.checked_sub(1)?;
+            let name = std::str::from_utf8(texts.get(text)?).ok()?;
+            let global = globals.entry(name.to_owned()).or_default();
+            match instruction[0] {
+                GET_GLOBAL => global.read.push(line),
+                _ => global.set = true,
+            }
+        }
+    }
+    for global in globals.values_mut() {
+        global.read.sort_unstable();
+        global.read.dedup();
+    }
+    Some(globals)
+}
+
+/// What is left to read of a compiled script.
+struct Compiled<'a>(&'a [u8]);
+
+impl<'a> Compiled<'a> {
+    fn take(&mut self, count: usize) -> Option<&'a [u8]> {
+        let (taken, left) = self.0.split_at_checked(count)?;
+        self.0 = left;
+        Some(taken)
+    }
+
+    fn byte(&mut self) -> Option<u8> {
+        self.take(1).map(|taken| taken[0])
+    }
+
+    fn number(&mut self) -> Option<usize> {
+        let mut number = 0;
+        for shift in (0..32).step_by(7) {
+            let byte = self.byte()?;
+            number |= usize::from(byte & 127) << shift;
+            if byte < 128 {
+                return Some(number);
+            }
+        }
+        None
+    }
+
+    /// As many items of `size` bytes as the number before them says.
+    fn counted(&mut self, size: usize) -> Option<&'a [u8]> {
+        let count = self.number()?;
+        self.take(count.checked_mul(size)?)
+    }
+
+    /// The line of each of `count` instructions: its distance from the line
+    /// its span of them starts from, as what that adds to the one before.
+    fn lines(&mut self, count: usize) -> Option<Vec<usize>> {
+        let _has_lines = self.byte().filter(|has| *has == 1)?;
+        let span = u32::from(self.byte()?);
+        let distances = self.take(count)?;
+        let spans = (count.checked_sub(1)?).checked_shr(span)? + 1;
+        let (mut line, mut distance) = (0, 0u8);
+        let starts = self.take(spans * 4)?.chunks_exact(4).map(|start| {
+            line += i32::from_le_bytes(start.try_into().ok()?);
+            Some(line)
+        });
+        let starts = starts.collect::<Option<Vec<_>>>()?;
+        let lines = distances.iter().enumerate().map(|(at, more)| {
+            distance = distance.wrapping_add(*more);
+            usize::try_from(starts[at >> span] + i32::from(distance)).ok()
+        });
+        lines.collect()
+    }
+
+    /// The place of a text among the texts, from 1; `Some(None)` for a
+    /// constant that is none.
+    fn constant(&mut self) -> Option<Option<usize>> {
+        let size = match self.byte()? {
+            0 => 0,
+            1 => 1,
+            2 => 8,
+            3 => return self.number().map(Some),
+            4 => 4,
+            5 => {
+                for _ in 0..self.number()? {
+                    self.number()?;
+                }
+                0
+            }
+            6 => {
+                self.number()?;
+                0
+            }
+            7 => 16,
+            _ => return None,
+        };
+        self.take(size).map(|_| None)
+    }
+}
+
 /// The names a script reads that neither it nor Roblox defines, each with the
 /// lines it is read on. A script that sets its environment, or that a test
 /// runner gives one, may have any.
 pub(super) fn undefined(path: &str, source: &str) -> Vec<(String, Vec<usize>)> {
+    undefined_among(path, source, None)
+}
+
+/// `undefined` of a script whose globals are known already.
+pub(super) fn undefined_among(
+    path: &str,
+    source: &str,
+    known_globals: Option<&Globals>,
+) -> Vec<(String, Vec<usize>)> {
     if is_test(Path::new(path)) || source.contains("setfenv") || source.contains("getfenv") {
         return Vec::new();
+    }
+    let mut known = GIVEN.split_whitespace().collect::<HashSet<_>>();
+    let read;
+    let globals = match known_globals {
+        Some(_) => known_globals,
+        None => {
+            read = globals(source);
+            read.as_ref()
+        }
+    };
+    if let Some(globals) = globals {
+        let open = globals.iter();
+        let open =
+            open.filter(|(name, global)| !global.read.is_empty() && !known.contains(name.as_str()));
+        let mut open = open.collect::<Vec<_>>();
+        // What `x += 1` and `x = x + 1` compile to does not tell them apart.
+        if open.iter().all(|(_, global)| !global.set) {
+            open.sort_by_key(|(_, global)| global.read[0]);
+            let open = open.into_iter();
+            return open
+                .map(|(name, global)| (name.clone(), global.read.clone()))
+                .collect();
+        }
     }
     let Some(names) = names(source) else {
         return Vec::new();
@@ -544,7 +726,6 @@ pub(super) fn undefined(path: &str, source: &str) -> Vec<(String, Vec<usize>)> {
         is_value && name.definition.is_none()
     });
     let open = open.collect::<Vec<_>>();
-    let mut known = GIVEN.split_whitespace().collect::<HashSet<_>>();
     let set = open.iter().filter(|name| name.writes && !name.reads);
     known.extend(set.map(|name| name.name.as_str()));
     let mut found: Vec<(String, Vec<usize>)> = Vec::new();
@@ -562,7 +743,44 @@ pub(super) fn undefined(path: &str, source: &str) -> Vec<(String, Vec<usize>)> {
 
 #[cfg(test)]
 mod tests {
-    use super::undefined;
+    use std::collections::BTreeMap;
+
+    use super::{globals, names, undefined};
+
+    #[test]
+    fn the_compiled_script_has_the_globals_its_names_do() {
+        let long = (0..300).map(|line| format!("local a{line} = f({line})\n"));
+        let long = long.collect::<String>().replace("local a", "t.a") + "\n\n\nreturn g";
+        for source in [
+            "",
+            "print(math.floor(1.5), workspace.Part,\nvector.create(1, 2, 3))",
+            "local t = { a = 1,\n[2] = b, c } t.a = d t[1] = t.e\nreturn t:f(g)",
+            "local function f(a: number, ...): string?\nreturn a // 2 + h ^ 2, ... end",
+            "for i, v in pairs(t) do if i == nil or v == true or v == 1 then\nx = y end end",
+            "for i = 1, #n do while p ~= \"a\" do\nq += 1 end end repeat until r < s",
+            "local s = `{u}` .. \"v\"\nlocal c = s and w or if z then 1 else 2.5",
+            "type A = { b: B } local a: A = nil :: any a = function() return\nA1 end",
+            "game:GetService(\"Players\")\n.PlayerAdded:Connect(function(p)\nk(p, 1, 2, 3) end)",
+            &long,
+        ] {
+            let globals = globals(source).unwrap_or_else(|| panic!("{source}"));
+            let mut told = BTreeMap::<String, (Vec<usize>, bool)>::new();
+            for name in names(source).unwrap().uses {
+                if name.definition.is_none() && (name.reads || name.writes) {
+                    let (read, set) = told.entry(name.name.to_string()).or_default();
+                    read.extend(name.reads.then_some(name.line));
+                    *set |= name.writes;
+                }
+            }
+            for (read, _) in told.values_mut() {
+                read.dedup();
+            }
+            let globals = globals.into_iter();
+            let globals = globals.map(|(name, global)| (name, (global.read, global.set)));
+            assert_eq!(globals.collect::<BTreeMap<_, _>>(), told, "{source}");
+        }
+        assert!(globals("local function").is_none());
+    }
 
     #[test]
     fn a_name_is_undefined_where_no_scope_around_it_has_it() {

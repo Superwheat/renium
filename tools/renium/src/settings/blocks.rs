@@ -470,9 +470,28 @@ pub(crate) struct BlockStore<'a> {
     rows: usize,
     budget: DecodeBudget,
     read_pool: Vec<Mutex<Option<Arc<Vec<String>>>>>,
+    /// What `positions` learned of the blocks, with what hashed their texts
+    /// and the service of the store.
+    referring: OnceLock<(ahash::RandomState, Option<String>, Vec<Referring>)>,
     /// The most a read of one frame reserved.
     #[cfg(test)]
     reserved: AtomicUsize,
+}
+
+fn values_of(row: &DecodedRowValues) -> impl Iterator<Item = &Value> {
+    row.properties.values().chain(row.attributes.values())
+}
+
+/// What an edit elsewhere in a store can change of a value block.
+struct Referring {
+    /// The hashes of the strings of its table, rising, and the pool entries
+    /// it names.
+    texts: Vec<u64>,
+    entries: Vec<usize>,
+    /// The rows its references name by position, and whether each reference
+    /// is written as it stands (`references_alike`).
+    named: Vec<usize>,
+    alike: bool,
 }
 
 /// A value block's content with its string table and the ids of its
@@ -655,7 +674,7 @@ pub(super) fn encode_with_lookup(
             &ranges,
             previous,
             || {
-                let content = structure_content(document, lookup)?;
+                let content = structure_content(document)?;
                 framed_with(&content, held_structure(previous), &mut FrameCodec::new())
             },
             |codec, at, range| {
@@ -953,14 +972,132 @@ fn framed<'s>(content: &[u8], held: Option<(&'s BlockStore<'_>, Frame)>) -> Resu
 }
 
 /// The v11 payload of `document`'s instances without their values.
-fn structure_content(
-    document: &SettingsBytecode,
-    lookup: &SettingsBinaryInstanceLookup<'_>,
-) -> Result<Vec<u8>> {
-    let collecting = crate::app::profile::span("store records collected");
-    let records = collected_records(&document.instances, collect_settings_record_strings);
-    drop(collecting);
-    encode_settings_bytecode_payload_collected(document, lookup, records)
+fn structure_content(document: &SettingsBytecode) -> Result<Vec<u8>> {
+    let _span = crate::app::profile::span("store structure encoded");
+    let instances = &document.instances;
+    let texts = CountedTexts::of(instances, |instance, take| {
+        let id = instance.settings_id.as_str();
+        if parse_numeric_debug_settings_id(id).is_none() {
+            take(id);
+        }
+        take(&instance.name);
+        take(&instance.class_name);
+    });
+    let classes = CountedTexts::of(instances, |instance, take| take(&instance.class_name));
+    let bodies = (instances.par_chunks(BLOCK_ROWS).enumerate())
+        .map(|(chunk, instances)| {
+            let mut body = Vec::with_capacity(instances.len() * 12);
+            for (offset, instance) in instances.iter().enumerate() {
+                let id = match parse_numeric_debug_settings_id(&instance.settings_id) {
+                    Some(number) => (number << 1) | 1,
+                    None => texts.place(&instance.settings_id)? << 1,
+                };
+                let row = chunk * BLOCK_ROWS + offset;
+                for number in [
+                    id,
+                    texts.place(&instance.name)?,
+                    classes.place(&instance.class_name)?,
+                    encode_parent_index(instance.parent_index, row)?,
+                ] {
+                    write_var_u64(&mut body, number)?;
+                }
+            }
+            Ok(body)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let sizes = texts
+        .sorted
+        .iter()
+        .map(|text| text.len() + 5)
+        .sum::<usize>()
+        + bodies.iter().map(Vec::len).sum::<usize>();
+    let mut content = Vec::with_capacity(sizes + classes.sorted.len() * 10 + 40);
+    write_var_u64(&mut content, texts.sorted.len() as u64)?;
+    for text in &texts.sorted {
+        write_var_u64(&mut content, text.len() as u64)?;
+        content.extend_from_slice(text.as_bytes());
+    }
+    write_var_u64(&mut content, classes.sorted.len() as u64)?;
+    for class in &classes.sorted {
+        write_var_u64(&mut content, texts.place(class)?)?;
+    }
+    let no_properties = 0;
+    write_var_u64(&mut content, no_properties)?;
+    write_var_u64(&mut content, instances.len() as u64)?;
+    for body in bodies {
+        content.extend_from_slice(&body);
+    }
+    write_var_u64(&mut content, no_properties)?;
+    Ok(content)
+}
+
+/// Texts by how many times they were taken, the most taken first and alike
+/// ones in their order, with the place of each.
+struct CountedTexts<'a> {
+    sorted: Vec<&'a str>,
+    hasher: ahash::RandomState,
+    /// Each text is in the map its hash picks, so that every map is made on a
+    /// thread of its own.
+    places: Vec<AHashMap<&'a str, u64>>,
+}
+
+impl<'a> CountedTexts<'a> {
+    const MAPS: usize = 64;
+
+    fn of<T: Sync>(items: &'a [T], texts: impl Fn(&'a T, &mut dyn FnMut(&'a str)) + Sync) -> Self {
+        let hasher = ahash::RandomState::new();
+        let map_of = |text: &str| hasher.hash_one(text) as usize % Self::MAPS;
+        let spread = |texts: &mut dyn Iterator<Item = (&'a str, u64)>| {
+            let mut maps = vec![Vec::new(); Self::MAPS];
+            texts.for_each(|(text, number)| maps[map_of(text)].push((text, number)));
+            maps
+        };
+        let taken = (items.par_chunks(BLOCK_ROWS))
+            .map(|items| {
+                let mut counts = AHashMap::<&str, u64>::new();
+                for item in items {
+                    texts(item, &mut |text| *counts.entry(text).or_default() += 1);
+                }
+                spread(&mut counts.into_iter())
+            })
+            .collect::<Vec<_>>();
+        let mut counted = (0..Self::MAPS)
+            .into_par_iter()
+            .flat_map_iter(|map| {
+                let mut counts = AHashMap::<&str, u64>::new();
+                for (text, count) in taken.iter().flat_map(|taken| &taken[map]) {
+                    *counts.entry(*text).or_default() += *count;
+                }
+                counts
+            })
+            .collect::<Vec<_>>();
+        counted.par_sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        let sorted = (counted.par_iter().map(|(text, _)| *text)).collect::<Vec<_>>();
+        let placed = (sorted.par_chunks(BLOCK_ROWS).enumerate())
+            .map(|(chunk, texts)| {
+                let first = (chunk * BLOCK_ROWS) as u64;
+                spread(&mut texts.iter().copied().zip(first..))
+            })
+            .collect::<Vec<_>>();
+        let places = (0..Self::MAPS)
+            .into_par_iter()
+            .map(|map| {
+                let placed = placed.iter().flat_map(|placed| &placed[map]);
+                placed.copied().collect()
+            })
+            .collect();
+        Self {
+            sorted,
+            hasher,
+            places,
+        }
+    }
+
+    fn place(&self, text: &str) -> Result<u64> {
+        let map = &self.places[self.hasher.hash_one(text) as usize % Self::MAPS];
+        let place = map.get(text).copied();
+        place.with_context(|| format!("Missing binary string id for {text:?}"))
+    }
 }
 
 fn prepared<'a>(
@@ -1446,6 +1583,7 @@ impl<'a> BlockStore<'a> {
             rows,
             budget,
             read_pool,
+            referring: OnceLock::new(),
             #[cfg(test)]
             reserved: AtomicUsize::new(0),
         };
@@ -1499,7 +1637,12 @@ impl<'a> BlockStore<'a> {
 
     /// Every instance with its id, name, class and parent, and no values.
     pub(crate) fn structure(&self) -> Result<SettingsBytecode> {
-        self.structure_of(self.content(self.structure)?)
+        self.structure_of(self.structure_frame()?)
+    }
+
+    /// The payload the instances are read from.
+    pub(super) fn structure_frame(&self) -> Result<Vec<u8>> {
+        self.content(self.structure)
     }
 
     /// Whether the structure holds `text`, read without building an
@@ -1810,12 +1953,12 @@ impl<'a> BlockStore<'a> {
         let structure = || {
             let _structuring = crate::app::profile::span("store structure written");
             if whole {
-                let content = structure_content(&settled, &edit.dense)?;
+                let content = structure_content(&settled)?;
                 framed(&content, Some((self, self.structure)))
             } else if kept && settled.instances.len() == self.rows && moved.is_empty() {
                 self.raw(self.structure)
             } else {
-                compressed(&structure_content(&settled, &edit.dense)?)
+                compressed(&structure_content(&settled)?)
             }
         };
         let (written, structure) = match whole || (kept && settled.instances.len() < 4096) {
@@ -2096,22 +2239,37 @@ impl<'a> BlockStore<'a> {
             return Ok(Some(None));
         }
         let _checking = crate::app::profile::span("store block checked");
-        let open = self.open_block(index)?;
-        let names = |string: &BlockString| match string {
-            BlockString::Own(text) => edit.moved.contains(text.as_str()),
-            BlockString::Pool(entry) => edit.long.contains(&self.hashes[*entry]),
+        let root_service = edit.dense.root_service.as_deref();
+        let long = |entry: usize| edit.long.contains(&self.hashes[entry]);
+        let known = (self.referring.get()).filter(|(_, root, _)| root.as_deref() == root_service);
+        let entries = if let Some((hasher, _, blocks)) = known {
+            let block = &blocks[index];
+            let holds = |text: &&str| block.texts.binary_search(&hasher.hash_one(*text)).is_ok();
+            if edit.moved.iter().any(holds) || block.entries.iter().copied().any(long) {
+                return Ok(None);
+            }
+            let stands = |row: &usize| to.get(*row) == Some(&Some(*row));
+            if !(untouched || block.alike && block.named.iter().all(stands)) {
+                return Ok(None);
+            }
+            block.entries.clone()
+        } else {
+            let open = self.open_block(index)?;
+            let names = |string: &BlockString| match string {
+                BlockString::Own(text) => edit.moved.contains(text.as_str()),
+                BlockString::Pool(entry) => long(*entry),
+            };
+            if open.strings.iter().any(names)
+                || !untouched && !self.references_stay((&open, index), to, root_service)?
+            {
+                return Ok(None);
+            }
+            open.pool_entries().collect()
         };
-        if open.strings.iter().any(names) {
-            return Ok(None);
-        }
         if untouched {
             return Ok(Some(None));
         }
-        let root_service = edit.dense.root_service.as_deref();
-        if !self.references_stay((&open, index), to, root_service)? {
-            return Ok(None);
-        }
-        let named = open.pool_entries().map(|entry| self.hashes[entry]);
+        let named = entries.into_iter().map(|entry| self.hashes[entry]);
         let section = self.raw(self.blocks[index].frame)?;
         let now = (named.collect::<AHashSet<_>>().into_iter())
             .map(|hash| (hash, None))
@@ -2270,11 +2428,11 @@ impl<'a> BlockStore<'a> {
     /// reference, a marker in place of each pool entry: of the blocks whose
     /// table holds one of `strings`, or of every block where there are none.
     /// Blocks are read a few at a time, each batch on a budget of its own.
-    fn rows_where<T: Send>(
+    fn rows_where(
         &self,
         strings: Option<&AHashSet<&str>>,
-        wanted: impl Fn(&DecodedRowValues) -> Option<T> + Sync,
-    ) -> Result<Vec<(usize, T)>> {
+        wanted: impl Fn(&DecodedRowValues) -> bool + Sync,
+    ) -> Result<Vec<usize>> {
         let long = (strings.into_iter().flatten())
             .filter(|text| text.len() >= POOL_MIN_BYTES)
             .map(|text| digest(&[text.as_bytes()]))
@@ -2286,7 +2444,7 @@ impl<'a> BlockStore<'a> {
         };
         let indices = (0..self.blocks.len()).collect::<Vec<_>>();
         let mut rows = Vec::new();
-        for batch in indices.chunks(RESTRUCTURED_BATCH) {
+        for batch in indices.chunks(STANDING_BATCH) {
             self.budget.renew(self.bytes.len());
             let _batch = crate::app::profile::span("store rows batch searched");
             let found = (batch.par_iter())
@@ -2302,14 +2460,59 @@ impl<'a> BlockStore<'a> {
                     let referring = |_: &str, kind: u8| REFERRING_KINDS.contains(&kind);
                     self.values(&open, &mut values, |_| true, referring, Texts::Marked)?;
                     let rows = block.rows().zip(&values);
-                    Ok(rows
-                        .filter_map(|(row, values)| Some((row, wanted(values)?)))
+                    Ok((rows.filter(|(_, values)| wanted(values)))
+                        .map(|(row, _)| row)
                         .collect::<Vec<_>>())
                 })
                 .collect::<Result<Vec<_>>>()?;
             rows.extend(found.into_iter().flatten());
         }
         Ok(rows)
+    }
+
+    /// The rows that refer to others by their position, each with those it
+    /// names. What the pass learns of each block stays for `standing`.
+    fn positions(&self, root_service: Option<&str>) -> Result<Vec<(usize, Vec<usize>)>> {
+        let hasher = ahash::RandomState::new();
+        let mut positions = Vec::new();
+        let mut blocks = Vec::with_capacity(self.blocks.len());
+        let indices = (0..self.blocks.len()).collect::<Vec<_>>();
+        for batch in indices.chunks(STANDING_BATCH) {
+            self.budget.renew(self.bytes.len());
+            let read = batch.par_iter().map(|index| {
+                let open = self.open_block(*index)?;
+                let held = self.referring_values(&open, *index)?;
+                let mut texts = (open.strings.iter())
+                    .filter_map(|string| match string {
+                        BlockString::Own(text) => Some(hasher.hash_one(text.as_str())),
+                        BlockString::Pool(_) => None,
+                    })
+                    .collect::<Vec<_>>();
+                texts.sort_unstable();
+                let alike = (held.iter())
+                    .all(|row| values_of(row).all(|value| references_alike(value, root_service)));
+                let rows = self.blocks[*index].rows().zip(&held);
+                let named = rows.filter_map(|(row, held)| {
+                    let named = positions_named(values_of(held));
+                    (!named.is_empty()).then_some((row, named))
+                });
+                let block = Referring {
+                    texts,
+                    entries: open.pool_entries().collect(),
+                    alike,
+                    named: Vec::new(),
+                };
+                Ok((named.collect::<Vec<_>>(), block))
+            });
+            for (named, mut block) in read.collect::<Result<Vec<_>>>()? {
+                block.named = named.iter().flat_map(|(_, named)| named).copied().collect();
+                positions.extend(named);
+                blocks.push(block);
+            }
+        }
+        let root_service = root_service.map(str::to_string);
+        let _ = self.referring.set((hasher, root_service, blocks));
+        Ok(positions)
     }
 
     /// Whether the store holds every string of one of the sets in `required`:
@@ -3628,6 +3831,17 @@ impl<'a> BlockStore<'a> {
         self.values(open, rows, keep, |_, _| true, texts)
     }
 
+    /// The values of the rows of block `index`, opened as `open`, that may
+    /// hold a reference.
+    fn referring_values(&self, open: &OpenBlock, index: usize) -> Result<Vec<DecodedRowValues>> {
+        let mut rows = (0..self.blocks[index].count)
+            .map(|_| DecodedRowValues::default())
+            .collect::<Vec<_>>();
+        let referring = |_: &str, kind: u8| REFERRING_KINDS.contains(&kind);
+        self.values(open, &mut rows, |_| true, referring, Texts::Marked)?;
+        Ok(rows)
+    }
+
     /// Whether the references block `index`, opened as `open`, holds are
     /// written as they stand once the rows stand where `to` puts them: each
     /// by position names the row it named, and none names an instance of the
@@ -3642,11 +3856,7 @@ impl<'a> BlockStore<'a> {
         to: &[Option<usize>],
         root_service: Option<&str>,
     ) -> Result<bool> {
-        let mut rows = (0..self.blocks[index].count)
-            .map(|_| DecodedRowValues::default())
-            .collect::<Vec<_>>();
-        let referring = |_: &str, kind: u8| REFERRING_KINDS.contains(&kind);
-        self.values(open, &mut rows, |_| true, referring, Texts::Marked)?;
+        let mut rows = self.referring_values(open, index)?;
         let mut values = (rows.iter_mut()).flat_map(|row| {
             row.properties
                 .values_mut()
@@ -3905,7 +4115,7 @@ impl<'a> BlockStore<'a> {
     /// a time with a marker for each pool entry, and a row's markers take
     /// their texts as the row is given. A call is a pass on a budget of its
     /// own, as a whole decode is.
-    fn read(
+    pub(super) fn read(
         &self,
         rows: &[usize],
         at_once: usize,
@@ -4962,12 +5172,10 @@ impl EditedStore {
         wanted: impl Fn(&Value) -> bool + Sync,
     ) -> Result<()> {
         let _span = crate::app::profile::span("store rows found by values");
-        let rows = self.store.rows_where(strings, |row| {
-            let mut values = row.properties.values().chain(row.attributes.values());
-            values.any(&wanted).then_some(())
-        })?;
+        let rows = self
+            .store
+            .rows_where(strings, |row| values_of(row).any(&wanted))?;
         let rows = (rows.into_iter())
-            .map(|(row, ())| row)
             .filter(|row| !self.complete[*row])
             .collect::<Vec<_>>();
         self.materialize(document, &rows)
@@ -4977,10 +5185,8 @@ impl EditedStore {
     /// with the rows it names.
     pub(crate) fn positions_held(&self) -> Result<Vec<(usize, Vec<usize>)>> {
         let _span = crate::app::profile::span("references by position found");
-        let mut held = self.store.rows_where(None, |row| {
-            let named = positions_named(row.properties.values().chain(row.attributes.values()));
-            (!named.is_empty()).then_some(named)
-        })?;
+        let root = self.records().iter().find(|row| row.parent_index.is_none());
+        let mut held = (self.store).positions(root.map(|root| root.name.as_str()))?;
         held.retain(|(row, _)| !self.complete[*row]);
         Ok(held)
     }
@@ -5603,6 +5809,34 @@ mod fast_path_regression_tests {
         );
         instance.properties = properties;
         instance
+    }
+
+    #[test]
+    fn the_structure_is_the_v11_payload_of_its_records() -> Result<()> {
+        for count in [0, 1, 40, 2 * BLOCK_ROWS + 9] {
+            let instances = (0..count).map(|row| {
+                let id = match row % 3 {
+                    0 => format!("editor-{row:x}"),
+                    1 => format!("debug:0_{}", row * 7),
+                    _ => format!("0_{row}"),
+                };
+                let class = ["Part", "Model", "Folder", "MeshPart"][row * row % 7 % 4];
+                let name = match row % 5 {
+                    0 => class.to_string(),
+                    1 => id.clone(),
+                    left => format!("Name{}", row / left % 97),
+                };
+                let parent = (row > 0).then(|| row - 1 - row % 11 % row);
+                doc_instance(&id, class, &name, parent, Map::new())
+            });
+            let document = SettingsBytecode {
+                version: SETTINGS_BINARY_VERSION,
+                instances: instances.collect(),
+            };
+            let whole = encode_settings_bytecode_payload(&document)?;
+            assert!(structure_content(&document)? == whole, "{count} rows");
+        }
+        Ok(())
     }
 
     #[test]

@@ -1338,6 +1338,7 @@ impl BatchState<'_> {
     /// Moves the instance at `at`, with what is below it, to `parent` in
     /// another store. Returns where it is now and where it stood.
     fn cross(&mut self, at: Place, parent: Place) -> Result<(Place, EditorInstancePath)> {
+        let _span = crate::app::profile::span("batch instances crossed");
         let op = self.running();
         let Ok([state, target]) = self.stores.get_disjoint_mut([at.0, parent.0]) else {
             bail!("The parent is in the same store");
@@ -1912,6 +1913,7 @@ impl BatchState<'_> {
     /// any path below it, so every store is read; removals alone concern only
     /// the stores that hold a removed path.
     fn read_references(&mut self) -> Result<()> {
+        let _span = crate::app::profile::span("batch references read");
         let mut names = HashSet::new();
         let mut source_roots = BTreeSet::new();
         for store in self.stores.iter_mut().filter(|store| store.restructured) {
@@ -1952,6 +1954,7 @@ impl BatchState<'_> {
 
     /// Brings the references up to date with what the batch did.
     fn update_references(&mut self, left: &BTreeMap<String, LeftStore>) {
+        let _span = crate::app::profile::span("batch references updated");
         let placed = (self.stores.first()).map(|store| PlacedStores::beside(&store.settings_file));
         let placed = placed.unwrap_or_default();
         let mut documents = BTreeMap::new();
@@ -2576,6 +2579,7 @@ impl StoreState {
     /// has them, once the last op has run. Returns the row each instance has
     /// from then on.
     fn settle(&mut self) -> Result<Vec<Option<usize>>> {
+        let _span = crate::app::profile::span("batch store settled");
         let removed = self.index.removed();
         let mut kept = 0..;
         let mut rows = (0..self.document.instances.len())

@@ -2636,44 +2636,44 @@ fn first_sibling_folder(folder: &str) -> String {
 /// One store's line of the map, without its scripts, and for Workspace where
 /// the ground is; neither when the store has no service root.
 fn project_map_store_line(store: &Path, service: &str) -> Result<(Option<String>, Option<String>)> {
-    use crate::settings::bytecode::SettingsBytecode;
-    use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
+    use crate::settings::bytecode::outline::Outline;
     let _span = crate::app::profile::span("project map store line");
-    let (mut document, mut rows) = if service == "Workspace" {
-        SettingsBytecode::read_by_rows(store)?
-    } else {
-        (SettingsBytecode::read_structure_file(store)?, None)
+    let of_ground = |outline: &Outline| match outline.root(service) {
+        Some(root) if service == "Workspace" => place_facts::ground_rows(outline, root),
+        _ => place_facts::GroundRows::default(),
     };
-    let Some(root_index) = editor_service_root_index(&document, service) else {
+    let (outline, values) = Outline::read(
+        store,
+        |outline| of_ground(outline).named(),
+        |property| ["Size", "CFrame"].contains(&property),
+    )?;
+    let Some(root) = outline.root(service) else {
         return Ok((None, None));
     };
-    let ground = if service == "Workspace" {
-        place_facts::ground(&mut document, rows.as_mut(), root_index)?
-    } else {
-        None
-    };
-    let children = settings_children_by_parent(&document);
+    let ground = place_facts::ground(&outline, &of_ground(&outline), &values, root)?;
+    const LEVELS: usize = 2;
+    let children = outline.children(root, LEVELS);
     fn below(
-        document: &SettingsBytecode,
-        children: &[Vec<usize>],
+        outline: &Outline,
+        children: &ahash::AHashMap<usize, Vec<usize>>,
         index: usize,
         depth: usize,
     ) -> String {
-        let is_script = |index: &usize| is_lua_source_class(&document.instances[*index].class_name);
+        let is_script = |row: &usize| is_lua_source_class(outline.class(*row));
+        let of = |row: usize| children.get(&row).map_or(&[][..], Vec::as_slice);
         let mut named = Vec::new();
-        for kid in children[index].iter().filter(|_| depth < 2) {
-            if is_script(kid) && children[*kid].iter().all(is_script) {
+        for kid in of(index).iter().filter(|_| depth < LEVELS) {
+            if is_script(kid) && of(*kid).iter().all(is_script) {
                 continue;
             }
-            let instance = &document.instances[*kid];
-            let mut text = format!("{} {}", instance.name, instance.class_name);
-            let inside = below(document, children, *kid, depth + 1);
+            let mut text = format!("{} {}", outline.name(*kid), outline.class(*kid));
+            let inside = below(outline, children, *kid, depth + 1);
             if !inside.is_empty() {
                 text.push_str(&format!("{{{inside}}}"));
             }
             named.push(text);
         }
-        let left_out = children[index].len() - named.len();
+        let left_out = of(index).len() - named.len();
         let mut entries = fold_sibling_runs(&named);
         if left_out > 0 {
             entries.push(format!("+{left_out}"));
@@ -2682,16 +2682,15 @@ fn project_map_store_line(store: &Path, service: &str) -> Result<(Option<String>
     }
     let mut line = format!(
         "- **{service}** ({} instances): {}",
-        document.instances.len().saturating_sub(1),
-        below(&document, &children, root_index, 0)
+        outline.len().saturating_sub(1),
+        below(&outline, &children, root, 0)
     );
-    if children[root_index].is_empty() {
+    if !children.contains_key(&root) {
         line.push_str("empty");
     }
     if let Some((cut, _)) = line.char_indices().nth(PROJECT_MAP_INSTANCE_CHARS) {
         line.truncate(cut);
     }
-    rayon::spawn(move || drop((document, children)));
     Ok((Some(line), ground))
 }
 
