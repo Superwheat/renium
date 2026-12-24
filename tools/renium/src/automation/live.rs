@@ -98,6 +98,9 @@ struct Status {
     /// Which stores the project lost, as long as they are missing.
     #[serde(skip)]
     missing_stores: Option<String>,
+    /// What Studio changed that no file of the project can say.
+    #[serde(skip)]
+    unheld: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -324,6 +327,10 @@ fn auto_desynced_packages(summary: &serde_json::Map<String, Value>) -> Vec<Strin
         .collect()
 }
 
+fn joined<const N: usize>(notes: [Option<String>; N]) -> Option<String> {
+    (notes.into_iter().flatten()).reduce(|said, more| format!("{said} {more}"))
+}
+
 fn record_successful_push(status: &mut Status, auto_desynced_packages: Vec<String>) {
     status.pushes = status.pushes.saturating_add(1);
     status.note = None;
@@ -339,6 +346,7 @@ struct Control {
     observer_thread: Mutex<Option<thread::JoinHandle<()>>>,
     retry: AtomicBool,
     retry_pull: AtomicBool,
+    review_settled: AtomicBool,
     reset: AtomicBool,
     pull_changes: AtomicBool,
     writes_enabled: AtomicBool,
@@ -407,6 +415,7 @@ impl Control {
             observer_thread: Mutex::new(None),
             retry: AtomicBool::new(false),
             retry_pull: AtomicBool::new(false),
+            review_settled: AtomicBool::new(false),
             reset: AtomicBool::new(false),
             pull_changes: AtomicBool::new(pull_changes),
             writes_enabled: AtomicBool::new(mode.writes()),
@@ -551,6 +560,26 @@ impl Control {
         self.notify_sync_state();
     }
 
+    /// What came of recording a push or pull as the last sync: where that
+    /// decided the last open conflict, the session compares both sides and
+    /// goes on.
+    fn note_recorded(&self, settled: &Result<bool>) {
+        match settled {
+            Ok(true) => {
+                self.review_settled.store(true, Ordering::Release);
+                self.set_resolution_required(false);
+                self.clear_error();
+            }
+            Ok(false) => {}
+            Err(error) => {
+                self.set_mode(PairMode::Verify);
+                self.fail(format!(
+                    "Live sync could not record the shared state: {error:#}"
+                ));
+            }
+        }
+    }
+
     fn set_pull_changes(&self, pull_changes: bool) {
         let changed = self.pull_changes.swap(pull_changes, Ordering::AcqRel) != pull_changes;
         self.status.lock_recover().pull_changes = pull_changes;
@@ -669,8 +698,11 @@ impl Control {
             let status = self.status.lock_recover();
             let plugin = self.plugin_state.lock_recover();
             let plugin_pending = studio_has_pending_changes(&plugin);
-            let settled =
-                !*active && !status.paused && status.pending_paths.is_empty() && !plugin_pending;
+            let settled = !*active
+                && !status.paused
+                && status.pending_paths.is_empty()
+                && !plugin_pending
+                && !self.review_settled.load(Ordering::Acquire);
             let cannot_progress = !status.running
                 || status.paused
                 || status.error.is_some()
@@ -728,9 +760,12 @@ impl Control {
 
     fn snapshot(&self) -> Value {
         let mut status = self.status.lock_recover().clone();
-        let notes = [status.note.take(), status.missing_stores.take()];
-        let notes = notes.into_iter().flatten().collect::<Vec<_>>();
-        status.note = (!notes.is_empty()).then(|| notes.join(" "));
+        let notes = [
+            &mut status.note,
+            &mut status.missing_stores,
+            &mut status.unheld,
+        ];
+        status.note = joined(notes.map(Option::take));
         json!(status)
     }
 
@@ -1127,6 +1162,10 @@ impl Manager {
         configuration: PairConfiguration,
     ) -> Result<StartResult> {
         let phase = Instant::now();
+        if !configuration.decisions.is_empty() && self.attach(&context, &bridge)? {
+            let key = self.coordinator.pair_key(&context, &bridge)?;
+            Coordinator::refuse_stale_decisions(&context, &key, &configuration.decisions)?;
+        }
         let setup = self.coordinator.prepare(&context, &bridge, configuration)?;
         log_live_timing("startup pair preparation", phase);
         let pair_key = setup.key.clone();
@@ -1259,9 +1298,11 @@ impl Manager {
         if let Some(error) = setup.error.clone() {
             control.fail_with_review(error, setup.conflicts.clone(), setup.differences.clone());
         }
-        let notes = [sent_again(&context, &setup.identity)?, setup.unkept.take()];
-        let notes = notes.into_iter().flatten().collect::<Vec<_>>();
-        control.status.lock_recover().note = (!notes.is_empty()).then(|| notes.join(" "));
+        {
+            let mut status = control.status.lock_recover();
+            status.note = joined([sent_again(&context, &setup.identity)?, setup.unkept.take()]);
+            status.unheld = setup.unheld.take();
+        }
         #[cfg(any(windows, target_os = "macos"))]
         {
             control.status.lock_recover().terrain_observation = terrain_observer.error.clone();
@@ -1635,19 +1676,15 @@ impl Manager {
                         .session_key(context.id)
                         .context("Live sync has no reconciliation context")?;
                     self.coordinator
-                        .record_full_editor_push_with_gate_held(context, &key, bridge)?;
+                        .record_full_editor_push_with_gate_held(context, &key, bridge)
                 } else if let Some(key) = self.session_key(context.id) {
                     self.coordinator
-                        .advance_baseline(context, &key, &paths, side)?;
+                        .advance_baseline(context, &key, &paths, side)
+                } else {
+                    Ok(false)
                 }
-                Ok(())
             })();
-            if let Err(error) = &result {
-                control.set_mode(PairMode::Verify);
-                control.fail(format!(
-                    "Live sync could not record the shared state: {error:#}"
-                ));
-            }
+            control.note_recorded(&result);
             control.release_pause();
             result?;
         }
@@ -1679,14 +1716,9 @@ impl Manager {
                 self.coordinator
                     .advance_pulled_baseline(context, &key, &paths, &studio_overrides)
             } else {
-                Ok(())
+                Ok(false)
             };
-            if let Err(error) = &result {
-                control.set_mode(PairMode::Verify);
-                control.fail(format!(
-                    "Live sync could not record the shared state: {error:#}"
-                ));
-            }
+            control.note_recorded(&result);
             control.release_pause();
             result?;
         }
@@ -1953,6 +1985,11 @@ fn unpushed_edits_guard(
     let (files, roots) = (project.files.clone(), project.roots.clone());
     let baseline = baseline.clone();
     PullGuard::new(move |relative, state| {
+        if let Some((file, _)) = config::project_part(relative) {
+            let file = root.join(file);
+            return !unpushed.contains(&file)
+                && stamp(&file).is_ok_and(|now| now == baseline.get(&file).copied());
+        }
         let path = root.join(relative);
         !unpushed.contains(&path)
             && (!watched((&files, &roots), &path)
@@ -3237,6 +3274,10 @@ impl LiveLoop {
     }
 
     fn apply_retry_requests(&mut self) {
+        if self.control.review_settled.swap(false, Ordering::AcqRel) {
+            self.reconcile_retry = Some(Instant::now());
+            self.reconcile_retry_delay = Duration::ZERO;
+        }
         if self.control.retry.swap(false, Ordering::AcqRel) {
             if self.reconcile_retry.is_some() {
                 self.reconcile_retry = Some(Instant::now());
@@ -3404,6 +3445,7 @@ impl LiveLoop {
                 self.control.set_mode(setup.mode);
                 self.control
                     .set_resolution_required(setup.resolution_required);
+                self.control.status.lock_recover().unheld = setup.unheld;
                 if let Some(error) = setup.error.clone() {
                     self.control.fail_with_review(
                         error,
@@ -3618,6 +3660,7 @@ impl LiveLoop {
                 self.control.set_mode(setup.mode);
                 self.control
                     .set_resolution_required(setup.resolution_required);
+                self.control.status.lock_recover().unheld = setup.unheld;
                 if let Some(error) = setup.error.clone() {
                     self.control.fail_with_review(
                         error,
@@ -3962,6 +4005,7 @@ impl LiveLoop {
         status.pulls = status.pulls.saturating_add(1);
         status.note = None;
         status.read_only_links_restored = pulled.published.read_only_links_restored.clone();
+        status.unheld.clone_from(&pulled.published.unheld);
         if !holds_failed(&self.blocked) {
             status.error = None;
         }

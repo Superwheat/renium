@@ -126,7 +126,8 @@ impl PlaceState {
     }
 
     /// Those of `paths` at which Studio still holds what the place file does:
-    /// neither a save nor a sync says anything of them yet.
+    /// neither a save nor a sync says anything of them yet. A script of a
+    /// service whose store was synced came after that.
     fn unknown<'a>(
         &self,
         context: &BoundContext,
@@ -150,13 +151,19 @@ impl PlaceState {
             .filter(|path| !held.contains_key(*path))
             .filter_map(|path| service(path))
             .collect::<HashSet<_>>();
+        let stored = (last.hashes.keys().filter(|path| is_store_path(path)))
+            .filter_map(|path| service(path))
+            .collect::<HashSet<_>>();
         let built = self.known.iter().flat_map(|open| &open.scopes);
         let built = ScopeSet::new(&built.cloned().collect::<Vec<_>>());
         unknown.retain(|path| {
             !held.contains_key(*path)
                 && match is_store_path(path) {
                     true => service(path).is_none_or(|service| !sent.contains(&service)),
-                    false => !built.contains(path),
+                    false => {
+                        !built.contains(path)
+                            && service(path).is_none_or(|service| !stored.contains(&service))
+                    }
                 }
         });
         Ok(unknown)
@@ -212,7 +219,7 @@ fn last_synced(context: &BoundContext, key: &str) -> Result<Option<SyncedFiles>>
     Ok(read_record(context, key)?.and_then(|record| recorded_sync(root, key, &record)))
 }
 
-fn recorded_sync(root: &Path, key: &str, record: &PairRecord) -> Option<SyncedFiles> {
+pub(super) fn recorded_sync(root: &Path, key: &str, record: &PairRecord) -> Option<SyncedFiles> {
     let baseline = record.baseline.as_ref()?;
     Some(SyncedFiles {
         path: pull_state_path(root, key),
@@ -295,7 +302,7 @@ fn missing(
         differing.partition::<HashSet<_>, _>(|path: &PathBuf| is_store_path(path));
     let copies = |files: &SyncedFiles| ProjectSnapshot {
         entries: (stores.iter())
-            .filter_map(|path| Some((path.clone(), SnapshotEntry::File(files.store(path)?))))
+            .filter_map(|path| Some((path.clone(), SnapshotEntry::File(files.kept(path)?))))
             .collect(),
     };
     missing.extend(snapshot_path_differences(
@@ -649,7 +656,7 @@ mod tests {
         };
         let from = |studio: &OpenStudio| -> Result<Option<String>> {
             let last = look(studio)?.unwrap();
-            let store = last.store(Path::new(FILES[1])).map(SnapshotEntry::File);
+            let store = last.kept(Path::new(FILES[1])).map(SnapshotEntry::File);
             let document = settings_document(store.as_ref())?;
             let text = document.instances[0].attributes.get("Text");
             Ok(text.and_then(Value::as_str).map(str::to_string))

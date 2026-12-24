@@ -63,7 +63,7 @@ function syncAgentInstructions() {
   const source = path.join(repoRoot, "tools", "renium");
   const guidePath = path.join(source, "renium-agents.md");
   const topicSource = path.join(source, "renium-guides");
-  const topicNames = fs.readdirSync(topicSource).filter((name) => name.endsWith(".md")).sort();
+  const topicNames = fs.readdirSync(topicSource, { recursive: true }).filter((name) => name.endsWith(".md")).sort();
   const instructionFiles = [guidePath, ...topicNames.map((name) => path.join(topicSource, name))];
   const hash = createHash("sha256");
   for (const file of instructionFiles) {

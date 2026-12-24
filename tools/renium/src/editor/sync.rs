@@ -15,7 +15,7 @@ use crate::app::output::{
     global_log_enabled, global_pretty_output, global_yes, log_global, print_json_result,
 };
 use crate::app::timing::{current_millis, elapsed_ms, log_timing};
-use crate::automation::reconcile::note_not_taken;
+use crate::automation::reconcile::{holds_digest, note_not_taken};
 use crate::automation::{op, presence::OPENS_STUDIO};
 use crate::bytecode::{
     SettingsFileLock, acquire_settings_file_locks, parse_path_and_ordinals, place_editor_target,
@@ -29,7 +29,7 @@ use crate::editor::diff::{
     append_editor_target_changes, editor_instance_descriptor_for_known_path,
 };
 use crate::editor::document::{
-    EditorDocumentIndex, document_instance_index_by_settings_id,
+    EditorDocumentIndex, change_class, document_instance_index_by_settings_id,
     ensure_editor_source_target_with_index, read_editor_service_settings,
     read_editor_service_settings_cached,
 };
@@ -37,7 +37,8 @@ use crate::editor::history::save_editor_history_entries;
 use crate::editor::paths::{
     EditorChildStemCache, build_editor_instance_paths, build_editor_instance_paths_for_indices,
     editor_directory_target, editor_run_context_value, editor_source_target_with_cache,
-    infer_editor_source_path_spec, infer_source_script, service_from_changed_path,
+    infer_editor_source_path_spec, infer_source_script, place_key, script_place,
+    service_from_changed_path,
 };
 use crate::editor::review::{
     EditorReviewOutcome, OutsideReferencePaths, ProtectedPlaceCache,
@@ -678,6 +679,34 @@ pub(crate) fn resolve_editor_package_target(
     }
 }
 
+/// Whether the native helper keeps what Renium changes in the Edit window out
+/// of Studio's undo history.
+pub(crate) fn keeps_out_of_undo(bridge: &BridgeServer) -> bool {
+    #[cfg(test)]
+    if crate::editor::native_roots::RECORDED_WRITES.with_borrow(Option::is_some) {
+        return false;
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        use crate::studio::native::serializer::{ensure_history_suppression, target_name};
+        let edit = || {
+            let info = bridge
+                .cached_bridge_info_for_target(BridgeTarget::Edit)
+                .ok()?;
+            let pid = bridge
+                .studio_pid_for_runtime(BridgeTarget::Edit, &info.runtime_id)
+                .ok()?;
+            Some((pid, target_name(pid, &info.place_name).ok()?))
+        };
+        edit().is_some_and(|(pid, title)| ensure_history_suppression(pid, &title))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = bridge;
+        false
+    }
+}
+
 impl<'a> EditorTransaction<'a> {
     fn parameters<'c>(
         changes: &'c EditorChangeSet,
@@ -1018,34 +1047,7 @@ impl<'a> EditorTransaction<'a> {
             let _profile = crate::app::profile::span("native transaction property capability");
             super::native_roots::available(bridge)?
         };
-        #[cfg(any(windows, target_os = "macos"))]
-        let native_history_suppress = {
-            #[cfg(test)]
-            let mocked = crate::editor::native_roots::RECORDED_WRITES.with_borrow(Option::is_some);
-            #[cfg(not(test))]
-            let mocked = false;
-            if mocked {
-                false
-            } else {
-                bridge
-                    .cached_bridge_info_for_target(BridgeTarget::Edit)
-                    .ok()
-                    .and_then(|info| {
-                        let pid = bridge
-                            .studio_pid_for_runtime(BridgeTarget::Edit, &info.runtime_id)
-                            .ok()?;
-                        let title =
-                            crate::studio::native::serializer::target_name(pid, &info.place_name)
-                                .ok()?;
-                        Some((pid, title))
-                    })
-                    .is_some_and(|(pid, title)| {
-                        crate::studio::native::serializer::ensure_history_suppression(pid, &title)
-                    })
-            }
-        };
-        #[cfg(not(any(windows, target_os = "macos")))]
-        let native_history_suppress = false;
+        let native_history_suppress = keeps_out_of_undo(bridge);
         let mut parameters = Self::parameters(changes, binary_import, &id, services, guard);
         parameters["nativePropertiesAvailable"] = json!(native_properties_available);
         parameters["nativeHistorySuppress"] = json!(native_history_suppress);
@@ -1900,7 +1902,12 @@ pub(crate) fn name_script_paths(
         configured_project_layout(&args.project.project_root, &args.project.src_root)?;
     let root = absolutize_under(invocation_root, &root);
     let source = absolutize_under(&root, &source);
+    let described = config::DescribedFiles::of(&root)?;
     for path in args.paths.iter_mut().filter(|path| missing(path)) {
+        let named = absolutize_under(invocation_root, path);
+        if described.holds(named.strip_prefix(&root).unwrap_or(&named)) {
+            continue;
+        }
         let named = path
             .to_str()
             .map(|name| crate::automation::tools::script_by_name(&root, &source, name, "ps"))
@@ -1919,7 +1926,7 @@ pub(crate) fn name_script_paths(
             })
         {
             bail!(
-                "`{}` is not a file or a folder, and no script goes by that name; nothing was pushed. A deleted script is pushed by its file name (`rbx ps src/Folder/Old.luau`); `rbx ps` without paths pushes every edit",
+                "`{}` is not a file or a folder, and no script goes by that name; nothing was pushed. A deleted file is pushed by its name (`rbx ps src/Folder/Old.luau`); `rbx ps` without paths pushes every edit",
                 path.display()
             );
         }
@@ -2050,19 +2057,51 @@ pub(crate) fn push_request_with_reader_setting(
     })
 }
 
-/// `-s SERVICE` names a service's store file the way `rbx pl -s` does.
+/// `-s SERVICE` names a service's store file the way `rbx pl -s` does, or
+/// what else the files have of a service that has none.
+/// The project file named stands for the services its tree gives values.
 fn add_service_store_paths(args: &mut PushEditorChangesArgs) -> Result<()> {
-    if args.services.is_empty() {
+    let names_values = |path: &Path| config::project_part(path).is_some();
+    let project_file = |path: &Path| config::project_part(&path.join("Service")).is_some();
+    let named = |path: &PathBuf| names_values(path) || project_file(path);
+    if args.services.is_empty() && !args.changed_paths.iter().any(named) {
         return Ok(());
     }
     let stores = crate::project::structural::store_paths(&args.project.src_root)?;
+    let loaded = config::try_load_project(None, Some(&args.project.project_root))?;
+    if let Some(loaded) = &loaded {
+        let services = &mut args.services;
+        args.changed_paths
+            .retain(|path| match config::project_part(path) {
+                Some((file, service)) if file == loaded.path => {
+                    services.push(service.to_string());
+                    false
+                }
+                _ if *path == loaded.path => {
+                    services.extend(config::services_given_values(loaded));
+                    false
+                }
+                _ => true,
+            });
+    }
     for service in std::mem::take(&mut args.services) {
-        let within = |key: &str| key.split('/').next() == Some(service.trim());
+        let service = service.trim();
+        let within = |key: &str| key.split('/').next() == Some(service);
         let paths = (stores.iter()).filter(|(key, _)| within(key));
-        let paths = paths.map(|(_, store)| store.clone()).collect::<Vec<_>>();
+        let mut paths = paths.map(|(_, store)| store.clone()).collect::<Vec<_>>();
+        if paths.is_empty() {
+            let folder = absolutize_under(&args.project.project_root, &args.project.src_root);
+            let folder = folder.join(service);
+            let mapped = loaded.as_ref();
+            if mapped.is_some_and(|loaded| config::maps_into_service(loaded, service)) {
+                paths.push(crate::project::storage::service_store(&folder));
+            } else if folder.is_dir() {
+                paths.push(folder);
+            }
+        }
         if paths.is_empty() {
             bail!(
-                "No store file for {service} under {}; `rbx pl -s {service}` pulls it first",
+                "{} has nothing of {service}; `rbx pl -s {service}` pulls it first",
                 args.project.src_root.display()
             );
         }
@@ -2177,6 +2216,9 @@ fn push_selected_editor_changes(
         bail!("A full push must use the managed replacement path; Studio was not changed");
     }
     let (mut changes, projection) = collect_pushed_editor_changes(&args)?;
+    if let Some(dropped) = args.dropped.as_deref() {
+        crate::automation::reconcile::amend_reconciled_changes(&mut changes, dropped.clone())?;
+    }
     (changes.settings_writes).retain(|write| !args.lost_stores.contains(&write.path));
     validate_source_verification_selection(&args, &changes)?;
     let mut args = args;
@@ -2956,12 +2998,17 @@ fn named_file_instances(
         .and_then(|name| name.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if !source.is_file()
-        || name.ends_with(".renium")
+    if name.ends_with(".renium")
         || name.ends_with(".project.json")
         || name.ends_with(".project.jsonc")
     {
         return Ok(None);
+    }
+    if !source.is_file() {
+        // What it made or gave is told by what the last sync left in it.
+        let described = config::DescribedFiles::of(&loaded.root)?;
+        let relative = source.strip_prefix(&loaded.root).unwrap_or(source);
+        return Ok(described.holds(relative).then(NamedFileInstances::default));
     }
     let relatives = config::project_source_to_staged_relatives(loaded, source)?;
     if relatives.is_empty()
@@ -4494,7 +4541,7 @@ fn push_with_reader_platform(
     log_timing("native editor push filters", phase_started);
     let phase_started = Instant::now();
     let unchanged_sources = if prepared_binary_import.is_none() {
-        drop_unchanged_source_changes(bridge, &mut changes)?
+        drop_unchanged_source_changes(bridge, &mut changes, &args)?
     } else {
         0
     };
@@ -5954,6 +6001,45 @@ fn fetch_live_editor_sources(
     Ok(sources)
 }
 
+/// The text of each script as Studio holds it, by service and path.
+pub(crate) fn live_source_texts(
+    bridge: &BridgeServer,
+    scripts: Vec<(String, EditorInstancePath)>,
+) -> Result<Vec<Option<String>>> {
+    #[cfg(test)]
+    if let Some(texts) = LIVE_TEXTS.with(|slot| slot.borrow().as_ref().map(|read| read(&scripts))) {
+        return Ok(texts);
+    }
+    let changes = EditorChangeSet {
+        source_changes: (scripts.into_iter())
+            .map(|(service, path)| EditorSourceChange {
+                service,
+                settings_id: None,
+                path_segments: path.path_segments,
+                path_ordinals: path.path_ordinals,
+                class_name: String::new(),
+                source: Some(String::new()),
+                deleted: false,
+            })
+            .collect(),
+        ..EditorChangeSet::default()
+    };
+    let indexes = (0..changes.source_changes.len()).collect::<Vec<_>>();
+    let mut sources = fetch_live_editor_sources(bridge, &changes, &indexes, None)?;
+    Ok((indexes.iter())
+        .map(|index| Some(sources.remove(index)?.ok()?.source))
+        .collect())
+}
+
+#[cfg(test)]
+type LiveTexts = dyn Fn(&[(String, EditorInstancePath)]) -> Vec<Option<String>>;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LIVE_TEXTS: std::cell::RefCell<Option<Box<LiveTexts>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn fetch_live_source_batch(
     bridge: &BridgeServer,
     changes: &EditorChangeSet,
@@ -6022,11 +6108,18 @@ fn fetch_live_source_batch(
 // preflight and history recording scoped to real edits. A final line break
 // the file has and Studio lacks is an edit: a sync compares the two texts as
 // they are, so leaving it out would make the next one see Studio differ.
-// Returns how many it dropped.
+// Returns how many it dropped. Where the push knows what the last sync left,
+// it is refused for a script Studio changed since.
 fn drop_unchanged_source_changes(
     bridge: &BridgeServer,
     changes: &mut EditorChangeSet,
+    args: &PushEditorChangesArgs,
 ) -> Result<usize> {
+    let own = changes.source_changes.len();
+    if args.last_sync.is_some() {
+        let removed = removed_scripts(changes);
+        changes.source_changes.extend(removed);
+    }
     let indexes = changes
         .source_changes
         .iter()
@@ -6038,7 +6131,8 @@ fn drop_unchanged_source_changes(
     }
     let sources = fetch_live_editor_sources(bridge, changes, &indexes, None)?;
     let unchanged = indexes
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|index| {
             let change = &changes.source_changes[*index];
             matches!(
@@ -6052,6 +6146,11 @@ fn drop_unchanged_source_changes(
             )
         })
         .collect::<HashSet<_>>();
+    if let Some(last_sync) = &args.last_sync {
+        let edited = indexes.iter().filter(|index| !unchanged.contains(index));
+        refuse_studio_edits(changes, edited, &sources, (args, last_sync))?;
+        changes.source_changes.truncate(own);
+    }
     if unchanged.is_empty() {
         return Ok(0);
     }
@@ -6091,6 +6190,72 @@ fn drop_unchanged_source_changes(
         keep
     });
     Ok(unchanged.len())
+}
+
+/// The scripts a push removes because their files are gone.
+fn removed_scripts(changes: &EditorChangeSet) -> Vec<EditorSourceChange> {
+    (changes.history_entries.iter())
+        .filter(|entry| (entry.source_path.as_deref()).is_some_and(|path| !path.exists()))
+        .map(|entry| EditorSourceChange {
+            service: entry.service.clone(),
+            settings_id: entry.settings_id.clone(),
+            path_segments: entry.path_segments.clone(),
+            path_ordinals: entry.path_ordinals.clone(),
+            class_name: String::new(),
+            source: Some(String::new()),
+            deleted: false,
+        })
+        .collect()
+}
+
+fn refuse_studio_edits<'a>(
+    changes: &EditorChangeSet,
+    edited: impl Iterator<Item = &'a usize>,
+    sources: &HashMap<usize, std::result::Result<LiveSource, String>>,
+    (args, last_sync): (&PushEditorChangesArgs, &BTreeMap<PathBuf, String>),
+) -> Result<()> {
+    let root = &args.project.project_root;
+    let canonical = canonical_path(root).map(strip_extended_prefix);
+    let files = (changes.history_entries.iter())
+        .filter_map(|entry| {
+            let path = entry.source_path.as_deref()?;
+            let relative = (path.strip_prefix(root).ok())
+                .or_else(|| path.strip_prefix(canonical.as_deref().ok()?).ok())?;
+            Some(((&entry.path_segments, &entry.path_ordinals), relative))
+        })
+        .collect::<HashMap<_, _>>();
+    let changed = edited
+        .filter_map(|index| {
+            let change = &changes.source_changes[*index];
+            let file = files.get(&(&change.path_segments, &change.path_ordinals))?;
+            let synced = last_sync.get(*file)?;
+            let held = sources.get(index).is_some_and(|live| {
+                live.as_ref().is_ok_and(|live| {
+                    [live.source.clone(), format!("{}\n", live.source)]
+                        .iter()
+                        .any(|text| holds_digest(file, text.as_bytes(), synced))
+                })
+            });
+            (!held).then(|| file.to_string_lossy().replace('\\', "/"))
+        })
+        .collect::<BTreeSet<_>>();
+    if changed.is_empty() {
+        return Ok(());
+    }
+    let files = (changed.iter().take(5))
+        .map(|file| match file.contains(' ') {
+            true => format!("\"{file}\""),
+            false => file.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let more = match changed.len().saturating_sub(5) {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    bail!(
+        "Nothing was sent: Studio changed or removed {files}{more} since the last sync. `rbx ps` without paths merges both and lists what needs a decision; `rbx ps {files} --replace-studio` sends the files' version"
+    )
 }
 
 fn verify_editor_source_changes(
@@ -7587,7 +7752,7 @@ fn inspect_enforced_changed_paths(
     let held_files = prepared_documents.virtual_files.as_deref();
     let virtual_dirs = held_files
         .map(|files| build_virtual_canonical_dirs(project_root, &enforced_changed_paths, files));
-    let inspected_paths = enforced_changed_paths
+    let mut inspected_paths = enforced_changed_paths
         .par_iter()
         .map(|changed_path| {
             inspect_editor_changed_path(
@@ -7598,6 +7763,17 @@ fn inspect_enforced_changed_paths(
             )
         })
         .collect::<Vec<_>>();
+    if inspected_paths.iter().any(|(_, kind, _)| kind.is_none()) {
+        // A script whose file took another name of the same script stays.
+        let place = |path: &Path| script_place(src_root, path).map(|place| place_key(&place));
+        let held = (inspected_paths.iter())
+            .filter(|(_, kind, _)| *kind == Some(ChangedPathKind::File))
+            .filter_map(|(path, ..)| place(path))
+            .collect::<HashSet<_>>();
+        inspected_paths.retain(|(path, kind, _)| {
+            kind.is_some() || !place(path).is_some_and(|place| held.contains(&place))
+        });
+    }
     log_editor_collection_timing("path inspection", phase_started);
     Ok((full_reconcile, inspected_paths))
 }
@@ -7783,7 +7959,7 @@ fn collect_directory_target_change(
     true
 }
 
-fn collect_editor_changes_with_link_enforcement_and_documents(
+pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
     args: &PushEditorChangesArgs,
     project_root: &Path,
     src_root: &Path,
@@ -8033,8 +8209,8 @@ fn collect_editor_changes_with_link_enforcement_and_documents(
                             .children;
                         let settings_before =
                             snapshot.before_changing_subtree(document, children, Some(index))?;
-                        document.instances[index].class_name = "Folder".to_string();
-                        let descriptor = bulk::descriptor_for_known_path(
+                        change_class(&mut document.instances[index], "Folder");
+                        let mut descriptor = bulk::descriptor_for_known_path(
                             document,
                             children,
                             index,
@@ -8042,6 +8218,7 @@ fn collect_editor_changes_with_link_enforcement_and_documents(
                             target.path_ordinals.clone(),
                         )
                         .context("Failed to describe the replaced source instance")?;
+                        descriptor.previous_class_name = Some(original_class.clone());
                         changes.instance_changes.push(EditorInstanceChange {
                             mode: "replaceInstances".to_string(),
                             service: service.clone(),
@@ -9700,7 +9877,17 @@ mod sync_tests {
         };
         let verification = verify_editor_source_changes(&bridge, &changes, None)?;
         assert_eq!((verification.verified, verification.inexact), (3, 1));
-        assert_eq!(drop_unchanged_source_changes(&bridge, &mut changes)?, 2);
+        let args = crate::cli::PushEditorChangesArgs::new(
+            crate::cli::ProjectSourceArgs {
+                project_root: ".".into(),
+                src_root: "src".into(),
+            },
+            crate::cli::BridgeConnectionArgs::local(0.1),
+        );
+        assert_eq!(
+            drop_unchanged_source_changes(&bridge, &mut changes, &args)?,
+            2
+        );
         drop(bridge);
         let _ = plugin.join();
         Ok(())
