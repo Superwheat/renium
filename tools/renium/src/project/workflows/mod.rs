@@ -3457,12 +3457,16 @@ fn docs_topic(topic: &str, roblox: impl FnOnce(&str) -> Result<String>) -> Resul
 fn docs_for_job(topic: &str) -> (String, bool) {
     let root = crate::cli::commands();
     let (lines, whole) = crate::cli::jobs::asked(&root, topic);
+    let kind = crate::cli::jobs::kind_of_work(topic)
+        .filter(|_| topic.split_whitespace().nth(1).is_some())
+        .map(|kind| format!("rbx docs best-practices/{kind}: how to do this kind of work well\n"));
     if lines.is_empty() {
-        return (String::new(), false);
+        return (kind.map(|kind| kind + "\n").unwrap_or_default(), false);
     }
     let mut told = lines
         .iter()
         .map(|line| format!("rbx {line}: {}\n", crate::cli::jobs::about(&root, line)))
+        .chain(kind)
         .collect::<String>();
     told.push('\n');
     if whole {
@@ -3872,12 +3876,7 @@ pub(crate) fn resolve_studio_file(
 pub(crate) fn studio_executable() -> Result<PathBuf> {
     #[cfg(windows)]
     {
-        newest_studio_executable(
-            ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"]
-                .into_iter()
-                .filter_map(env::var_os)
-                .map(|root| PathBuf::from(root).join("Roblox/Versions")),
-        )
+        installed_studio()
     }
     #[cfg(target_os = "macos")]
     {
@@ -3888,7 +3887,20 @@ pub(crate) fn studio_executable() -> Result<PathBuf> {
     vinegar::launcher(&env::var_os("PATH").unwrap_or_default())
 }
 
-#[cfg(windows)]
+/// The Studio program itself, also where another one starts it.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn installed_studio() -> Result<PathBuf> {
+    #[cfg(windows)]
+    let folders = ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"]
+        .into_iter()
+        .filter_map(env::var_os)
+        .map(|root| PathBuf::from(root).join("Roblox/Versions"));
+    #[cfg(target_os = "linux")]
+    let folders = vinegar::folders().map(|vinegar| vinegar.join("versions"));
+    newest_studio_executable(folders)
+}
+
+#[cfg(not(target_os = "macos"))]
 fn newest_studio_executable(versions: impl IntoIterator<Item = PathBuf>) -> Result<PathBuf> {
     let mut newest = None;
     for root in versions {
@@ -4030,7 +4042,13 @@ mod tests {
                 "rbx sc --preview: ",
                 "## Capture",
             ),
-            ("import html as ui", "rbx ba --batch: ", "no HTML import"),
+            (
+                "make a walk animation",
+                "rbx sc --play: ",
+                "rbx ba --batch: ",
+            ),
+            ("import html as ui", "rbx mip: ", "## UI from HTML"),
+            ("compare with a design", "rbx sc --like: ", "rbx docs "),
             ("set property", "rbx bs: ", "rbx docs "),
             ("save the place", "rbx sx --save: ", "rbx bep: "),
             ("rbx inp", "rbx inp: ", "rbx docs "),
@@ -4051,6 +4069,19 @@ mod tests {
             ("click a button", "rbx inp: ", "Roblox: click a button"),
             ("list players", "rbx cs: ", "Roblox: list players"),
             ("import a model", "rbx mip: ", "Roblox: import a model"),
+            ("turn a place file into files", "rbx pi: ", "rbx docs "),
+            ("git merge conflict", "rbx vcm: ", "rbx docs "),
+            ("why does studio not connect", "rbx status: ", "Roblox: why"),
+            (
+                "save player data",
+                "rbx docs best-practices/saves: ",
+                "Roblox: save player data",
+            ),
+            (
+                "lag on phones",
+                "rbx docs best-practices/performance: ",
+                "Roblox: lag",
+            ),
             ("test with two players", "rbx play -p 2: ", "Roblox: "),
             (
                 "change many buttons at once",
@@ -4071,8 +4102,6 @@ mod tests {
             "Focus",
             "Humanoid.MoveTo",
             "string.find",
-            "data stores retry",
-            "save player data",
             "touch a part to give coins",
             "walk speed",
             "point light",

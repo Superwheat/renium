@@ -4,6 +4,9 @@
     "$className": "Folder",
     "Renium": {
       "$path": "Renium.plugin.luau",
+      "BridgeMotion": {
+        "$path": "BridgeMotion.module.luau"
+      },
       "BridgeSettings": {
         "$path": "BridgeSettings.module.luau"
       },
@@ -87,6 +90,12 @@
       },
       "BridgePlayNames": {
         "$path": "BridgePlayNames.module.luau"
+      },
+      "BridgeAssets": {
+        "$path": "BridgeAssets.module.luau"
+      },
+      "BridgeUnits": {
+        "$path": "BridgeUnits.module.luau"
       },
       "BridgePerformance": {
         "$path": "BridgePerformance.module.luau"

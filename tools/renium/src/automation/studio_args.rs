@@ -143,6 +143,7 @@ pub(super) fn luau(root: &Path, parameters: &Value) -> Result<ExecuteLuauArgs> {
         player: string(object, "player"),
         server: boolean(object, "server")?,
         edit: boolean(object, "edit")?,
+        own_edit: boolean(object, "changesPlace")?,
         timeout: Some(run_limit(number(
             object,
             "timeout",
@@ -251,6 +252,7 @@ pub(super) fn shot(root: &Path, parameters: &Value) -> Result<ShotArgs> {
         annotate: string(object, "annotate"),
         wait_assets: optional_number(object, "waitAssets")?,
         no_settle: boolean(object, "noSettle")?,
+        like: string(object, "like").map(PathBuf::from),
         bridge: bridge(object)?,
         output: string(object, "output").map(|output| root.join(output)),
         path: None,
@@ -275,6 +277,7 @@ pub(super) fn device(parameters: &Value) -> Result<StudioDeviceArgs> {
         result: None,
         screen: Default::default(),
         shot: None,
+        preview: None,
         orientation: string(object, "orientation"),
         scaling_mode: string(object, "scalingMode"),
         resolution: string(object, "resolution"),

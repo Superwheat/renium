@@ -3114,7 +3114,7 @@ fn parse_set_assignments(args: &BytecodeSetPropertyArgs) -> Result<(Vec<(String,
     {
         bail!("Give values as -p NAME=VALUE or with one -p NAME and a value flag, not both");
     }
-    let assignments = args
+    let mut assignments = args
         .property
         .iter()
         .map(|assignment| {
@@ -3124,6 +3124,7 @@ fn parse_set_assignments(args: &BytecodeSetPropertyArgs) -> Result<(Vec<(String,
             Ok((name.to_string(), given(value)))
         })
         .collect::<Result<Vec<_>>>()?;
+    assignments.sort_by_key(|(name, _)| !assign::is_class(name));
     Ok((assignments, true))
 }
 
@@ -3770,9 +3771,6 @@ impl EditedStores {
         assignments: &[(String, Value)],
     ) -> Result<Self> {
         let names = || assignments.iter().map(|(property, _)| property);
-        if names().any(|property| property.eq_ignore_ascii_case("classname")) {
-            bail!("ClassName is read-only");
-        }
         let (edited, service_hint) = resolve_bytecode_cli_settings_file(
             args.input.settings_file.as_deref(),
             args.input.service_or_file.as_deref(),

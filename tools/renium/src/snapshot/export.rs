@@ -1302,6 +1302,7 @@ impl ExportProjectStage {
             preserved,
             gone,
             conflicts,
+            synced: false,
             unheld: None,
             history_id: None,
             previous: Some(PublishBackups {
@@ -1817,6 +1818,8 @@ pub(crate) struct PublishedProjectChanges {
     /// or not in that form.
     pub(crate) gone: Vec<PathBuf>,
     pub(crate) conflicts: Vec<PathBuf>,
+    /// Whether one of the `conflicts` had synced with this place before.
+    pub(crate) synced: bool,
     /// What Studio changed that no file of the project can say.
     pub(crate) unheld: Option<String>,
     pub(crate) previous: Option<PublishBackups>,

@@ -29,14 +29,17 @@ use crate::studio::bridge::{
     BRIDGE_ROLE_EDIT, BRIDGE_ROLE_PLAY_CLIENT, BRIDGE_ROLE_PLAY_SERVER, BridgeServer, BridgeTarget,
     OLDER_PLUGIN, RuntimeGateGuard, is_response_timeout, request_edit_runtime,
 };
+use crate::studio::fps::Lift;
 use crate::studio::input as input_inject;
 use crate::system::captures;
 
 mod console;
 pub(crate) mod device;
+mod frames;
 mod gui_capture;
 mod heap;
 mod input;
+mod likeness;
 mod looks;
 mod microprofiler;
 pub(crate) mod monitor;
@@ -571,15 +574,38 @@ fn call_execute_luau(
     timeout: f64,
     response_padding: f64,
 ) -> Result<Value> {
-    let mut request = luau_request(code, chunk_name, target, timeout)?;
+    let request = luau_request(code, chunk_name, target, timeout)?;
+    let limit = timeout + response_padding;
+    send_luau(bridge, target, player, request, None, limit).map(|(result, _)| result)
+}
+
+/// Runs a chunk. `written` is its code when it is the caller's own and may
+/// time frames: the hold on an unfocused window is then lifted until the
+/// returned `Lift` goes.
+fn send_luau(
+    bridge: &BridgeServer,
+    target: BridgeTarget,
+    player: Option<&str>,
+    mut request: Value,
+    written: Option<&str>,
+    limit: f64,
+) -> Result<(Value, Option<Lift>)> {
     play_names::add_play_names(&mut request, bridge, target, player);
-    bridge.call_for_selector_with_timeout(
-        "executeLuau",
-        request,
-        target,
-        player,
-        Some(Duration::from_secs_f64(timeout + response_padding)),
-    )
+    let mut lift = None;
+    if written.is_some_and(frames::times_frames) && !runs_on_server(bridge, target) {
+        request["timesFrames"] = json!(true);
+        lift = frames::lift(bridge, target, player);
+    }
+    let limit = Some(Duration::from_secs_f64(limit));
+    let mut result =
+        bridge.call_for_selector_with_timeout("executeLuau", request, target, player, limit)?;
+    frames::say_held(&mut result, player);
+    Ok((result, lift))
+}
+
+fn runs_on_server(bridge: &BridgeServer, target: BridgeTarget) -> bool {
+    let server = || bridge.play_runtime_for_selector(BridgeTarget::Server, None);
+    target == BridgeTarget::Server || target == BridgeTarget::Main && server().is_some()
 }
 
 fn runner_name(name: &str) -> Result<&str> {
@@ -592,6 +618,10 @@ fn runner_name(name: &str) -> Result<&str> {
         bail!("Runner names use up to 64 letters, digits, '_' or '-'");
     }
     Ok(name)
+}
+
+fn runner_lift(name: &str) -> String {
+    format!("runner {name}")
 }
 
 pub(crate) const EDIT_WINDOW: &str = "Edit window";
@@ -831,6 +861,9 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
     }
     if let Some(name) = args.runner.collect.as_deref() {
         let payload = json!({ "name": runner_name(name)?, "stop": args.runner.stop });
+        if args.runner.stop {
+            crate::studio::fps::put_back(&runner_lift(name));
+        }
         let mut result = bridge.call_for_selector_with_timeout(
             "collectLuauRunner",
             payload.clone(),
@@ -879,15 +912,12 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
         let file = args.file.as_deref().and_then(Path::file_name);
         request["file"] = json!(file.map(|name| name.to_string_lossy()));
     }
-    play_names::add_play_names(&mut request, bridge, target, player);
+    if args.own_edit {
+        request["nativeHistorySuppress"] = json!(crate::editor::sync::keeps_out_of_undo(bridge));
+    }
     let kept = request.get("keepAliveSeconds").is_some();
-    let mut result = bridge.call_for_selector_with_timeout(
-        "executeLuau",
-        request,
-        target,
-        player,
-        Some(Duration::from_secs_f64(timeout + 10.0)),
-    )?;
+    let limit = timeout + 10.0;
+    let (mut result, lift) = send_luau(bridge, target, player, request, Some(&written), limit)?;
     if result["timedOut"] == true
         && let Some(error) = result["error"].as_str()
         && !error.contains(&format!("after {timeout:.1}s"))
@@ -907,6 +937,15 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
     }
     if kept {
         strip_kept_runner_fields(&mut result);
+    }
+    if let Some(lift) = lift {
+        match args.runner.detach.as_deref() {
+            Some(name) => lift.leave_on(runner_lift(name), args.runner.lifetime),
+            None if kept && frames::goes_on(&written) => {
+                lift.leave_on(runner_lift(""), LUAU_KEEP_ALIVE_SECONDS)
+            }
+            None => {}
+        }
     }
     // Advice goes to the runs a caller wrote, not to chunks Renium composes.
     if args.runner.keep_alive && args.runner.detach.is_none() {
@@ -2151,6 +2190,18 @@ pub(crate) fn returned_value(run: &Value) -> Value {
     }
 }
 
+/// Puts what a chunk returned into `result`, with what it says about its frames.
+pub(crate) fn put_returned(result: &mut Value, key: &str, run: &Value) {
+    result[key] = returned_value(run);
+    add_held(result, &run["held"]);
+}
+
+fn add_held(result: &mut Value, held: &Value) {
+    if held.is_string() {
+        result["held"] = held.clone();
+    }
+}
+
 /// Evaluates `--result` or `--client-result` once the waits hold, on the
 /// server or on the first client, for up to `timeout` seconds, and adds the
 /// value to the start result.
@@ -2172,7 +2223,7 @@ fn evaluate_after_wait(
         daemon_control_request(op::LUAU, None, parameters, false)
     });
     match run {
-        Ok(run) => result[key] = returned_value(&run),
+        Ok(run) => put_returned(result, key, &run),
         Err(error) => {
             let error = failed_chunk(&format!("{error:#}"), client, result, args);
             fail(result, &format!("{option}: {error}"));
@@ -5577,6 +5628,7 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
                     detail: seen["state"].take(),
                     results: Vec::new(),
                     unnamed: Vec::new(),
+                    held: Value::Null,
                 };
                 (outcome, seen)
             })
@@ -5618,6 +5670,7 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
                 }
                 Some(body) => {
                     let read = read_result(body)?;
+                    outcome.held = read.held;
                     Some(observed(body, &read.unnamed, &read.results))
                 }
             };
@@ -5628,6 +5681,7 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
             if seen["note"].is_string() {
                 record["note"] = seen["note"].take();
             }
+            add_held(&mut record, &outcome.held);
             return Ok(record);
         }
         explainer.unnamed = std::mem::take(&mut outcome.unnamed);
@@ -6066,6 +6120,7 @@ struct LuauTaskOutcome {
     detail: Value,
     results: Vec<Value>,
     unnamed: Vec<Value>,
+    held: Value,
 }
 
 fn run_luau_task(
@@ -6075,7 +6130,9 @@ fn run_luau_task(
     code: &str,
     timeout: f64,
 ) -> Result<LuauTaskOutcome> {
-    let mut result = call_execute_luau(bridge, target, player, code, "ReniumTask", timeout, 2.0)?;
+    let request = luau_request(code, "ReniumTask", target, timeout)?;
+    let (mut result, _lift) =
+        send_luau(bridge, target, player, request, Some(code), timeout + 2.0)?;
     ensure_luau_api_ok(&result)?;
     let list = |value: &mut Value| match value.take() {
         Value::Array(items) => Some(items),
@@ -6094,6 +6151,7 @@ fn run_luau_task(
         detail: results.get(1).cloned().unwrap_or(Value::Null),
         results,
         unnamed,
+        held: result["held"].take(),
     })
 }
 
@@ -6106,10 +6164,10 @@ pub(crate) fn goto_result(args: &GotoArgs, bridge: &BridgeServer) -> Result<Valu
         bail!("--timeout, --near and --speed-multiplier must be finite numbers");
     }
     let mut targets = (args.targets.iter())
-        .map(|target| parse_vector3(target, "").map_or_else(|_| json!(target), |at| json!(at)))
+        .map(|target| parse_point(target, "").map_or_else(|_| json!(target), |at| json!(at)))
         .collect::<Vec<_>>();
     for position in &args.pos {
-        targets.push(json!(parse_vector3(position, "--pos X,Y,Z")?));
+        targets.push(json!(parse_point(position, "--pos")?));
     }
     let timeout = args.timeout.max(1.0);
     let result = bridge.call_for_selector_with_timeout(
@@ -6171,11 +6229,6 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
                 .ok()
     };
     let use_simulator = simulated && !args.client && (!play_running || client_is_in_studio());
-    if args.preview.is_some() && play_running {
-        bail!(
-            "Preview requires Edit mode. Stop your own session with `rbx play -x`. If someone else owns Play, wait or inspect with `rbx l --edit`"
-        );
-    }
     if use_simulator {
         let settle_seconds = studio_status
             .as_ref()
@@ -6190,7 +6243,7 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     let client_ready =
         bridge.channel_count_for_target(BridgeTarget::Client) >= bridge.expected_channel_count();
     let use_studio = args.studio
-        || args.preview.is_some()
+        || (args.preview.is_some() && !play_running)
         || use_simulator
         || (player.is_none() && !args.client && !client_ready);
     let probe_target = if play_running {
@@ -6198,7 +6251,11 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     } else {
         BridgeTarget::Edit
     };
-    let source = if let Err(refused) = input_inject::preflight_capture_access() {
+    // On a Mac the window's picture has its frame around the view.
+    let only_the_view = (cfg!(target_os = "macos") && args.like.is_some())
+        .then(|| anyhow!("--like measures the 3D view alone"));
+    let refused = only_the_view.or_else(|| input_inject::preflight_capture_access().err());
+    let source = if let Some(refused) = refused {
         anyhow::ensure!(
             use_studio || client_is_in_studio(),
             "{refused}. A test client in a window of its own needs that; in `rbx play -s`, which has one player in Studio's window, `rbx sc` works without it"
@@ -6227,14 +6284,15 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     // is wrong on the screen and with what was built since the last one.
     let sees_ui = args.view.look_at.is_none()
         && !args.view.no_ui
-        && (gui_target == BridgeTarget::Client || args.preview.is_some());
+        && (gui_target == BridgeTarget::Client || args.preview.is_some() || args.like.is_some());
     let thing = view.as_ref().and_then(|view| view.said["lookAt"].as_str());
     let see = |token: Option<&Value>| {
         let look = json!({
             "ui": sees_ui,
+            "boxes": args.like.is_some(),
             "path": args.crop.as_ref().or(args.annotate.as_ref()),
             "token": token,
-            "world": args.view.look_at.is_none() || thing.is_some(),
+            "world": args.view.look_at.is_none() || thing.is_some() && args.view.play.is_empty(),
             "target": thing,
         });
         let mut seen = looks::ask(bridge, gui_target, player, look);
@@ -6247,8 +6305,8 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
         seen
     };
     let picture = gui_capture::capture(args, bridge, gui_target, &source, &output, see);
-    let said = view.map(|view| view.give_back(bridge)).transpose();
-    let picture = picture?;
+    let said = view.map(|view| view.give_back(bridge, None)).transpose();
+    let mut picture = picture?;
     let named = args.view.look_at.is_some() || args.crop.is_some() || args.preview.is_some();
     let mut result = json!({
         "ok": true,
@@ -6271,7 +6329,15 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     if let Some(info) = picture.gui {
         result["gui"] = info;
     }
+    if let Some(likeness) = picture.likeness {
+        result["design"] = likeness;
+    }
     if let Some(mut said) = said? {
+        let (wrong, motion) = looks::judged(&mut said);
+        picture.wrong.extend(wrong);
+        if !motion.is_null() {
+            result["motion"] = motion;
+        }
         let named = |path: &str| path.trim_start_matches("Workspace.").to_string();
         if said["lookAt"].as_str().map(named) == args.view.look_at.as_deref().map(named) {
             said["lookAt"].take();
@@ -6290,6 +6356,7 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
 /// A camera the plugin holds, or an interface it hides, until given back.
 pub(super) struct View {
     token: Value,
+    since: Instant,
     runtime: String,
     target: BridgeTarget,
     player: Option<String>,
@@ -6297,8 +6364,8 @@ pub(super) struct View {
 }
 
 impl View {
-    /// None when `args` ask for nothing. `seconds` lets the view outlive the
-    /// request, up to that time.
+    /// None when `args` ask for nothing. `seconds` is for a recording: the view
+    /// outlives the request, up to that time, and what it shows is watched.
     pub(super) fn take(
         bridge: &BridgeServer,
         target: BridgeTarget,
@@ -6306,17 +6373,17 @@ impl View {
         args: &CameraArgs,
         seconds: Option<f64>,
     ) -> Result<Option<Self>> {
-        if args.look_at.is_none() && !args.no_ui && !args.lit {
+        if args.look_at.is_none() && !args.no_ui && !args.lit && seconds.is_none() {
             return Ok(None);
         }
         let point = args
             .look_at
             .as_deref()
-            .and_then(|text| parse_vector3(text, "--look-at").ok());
+            .and_then(|text| parse_point(text, "--look-at").ok());
         let from = args
             .from
             .as_deref()
-            .map(|text| parse_vector3(text, "--from"))
+            .map(|text| parse_point(text, "--from"))
             .transpose()?;
         if let Some(fov) = args.fov {
             anyhow::ensure!((1.0..=120.).contains(&fov), "Use --fov 1 to 120");
@@ -6335,6 +6402,8 @@ impl View {
                 "position": from,
                 "fov": args.fov,
                 "hideUi": args.no_ui,
+                "play": Some(&args.play).filter(|play| !play.is_empty()),
+                "watch": seconds.map(|_| true),
                 "light": args.lit,
                 "seconds": seconds,
             }),
@@ -6370,6 +6439,7 @@ impl View {
         }
         Ok(Some(Self {
             token,
+            since: Instant::now(),
             runtime,
             target,
             player: player.map(str::to_string),
@@ -6377,16 +6447,33 @@ impl View {
         }))
     }
 
-    /// Puts the camera and the interface back and tells where it looked from.
-    pub(super) fn give_back(self, bridge: &BridgeServer) -> Result<Value> {
-        ensure_plugin_api_ok(&bridge.call_for_selector_runtime_with_timeout(
+    /// Puts the camera and the interface back and tells where it looked from,
+    /// and how what it watched moved in the seconds since the video started.
+    pub(super) fn give_back(
+        mut self,
+        bridge: &BridgeServer,
+        video: Option<(Instant, f64)>,
+    ) -> Result<Value> {
+        let start = video.map(|(at, _)| at.saturating_duration_since(self.since).as_secs_f64());
+        let mut answer = bridge.call_for_selector_runtime_with_timeout(
             "cameraCapture",
-            json!({ "action": "restore", "token": self.token }),
+            compact_json(json!({
+                "action": "restore",
+                "token": self.token,
+                "start": start,
+                "seconds": video.map(|(_, seconds)| seconds),
+            })),
             self.target,
             self.player.as_deref(),
             Some(&self.runtime),
             None,
-        )?)?;
+        )?;
+        ensure_plugin_api_ok(&answer)?;
+        for key in ["lines", "motion"] {
+            if !answer[key].is_null() {
+                self.said[key] = answer[key].take();
+            }
+        }
         Ok(self.said)
     }
 }
@@ -6412,19 +6499,16 @@ fn missing_step(error: &str) -> Option<(&str, &str)> {
     Some((parent, name))
 }
 
-fn parse_vector3(text: &str, label: &str) -> Result<[f64; 3]> {
+/// A point `X,Y,Z`, or `X,Z` for the ground there.
+fn parse_point(text: &str, label: &str) -> Result<Vec<f64>> {
     let values = text
         .split(',')
-        .map(|value| value.trim().parse::<f64>())
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .with_context(|| format!("{label} must contain three comma-separated numbers"))?;
-    let [x, y, z] = values.as_slice() else {
-        bail!("{label} must contain exactly three numbers");
-    };
-    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
-        bail!("{label} values must be finite");
+        .map(|value| value.trim().parse::<f64>().ok());
+    let values = values.collect::<Option<Vec<_>>>().unwrap_or_default();
+    if !matches!(values.len(), 2 | 3) || !values.iter().all(|value| value.is_finite()) {
+        bail!("{label} takes X,Y,Z, or X,Z for the ground there, got {text}");
     }
-    Ok([*x, *y, *z])
+    Ok(values)
 }
 
 fn compact_json(mut value: Value) -> Value {
@@ -6702,7 +6786,7 @@ pub(crate) fn shot_command(args: ShotArgs) -> Result<()> {
             "studio": args.studio,
             "client": args.client,
             "view": args.view,
-            "preview":args.preview,"previewSet":args.preview_set,"crop":args.crop,"annotate":args.annotate,"waitAssets":args.wait_assets,
+            "preview":args.preview,"previewSet":args.preview_set,"crop":args.crop,"annotate":args.annotate,"waitAssets":args.wait_assets,"like":args.like.map(absolute_from_cwd),
             "noSettle": args.no_settle,
         }),
         &args.bridge,
@@ -6739,7 +6823,7 @@ pub(crate) fn record_end_command(args: RecordEndArgs) -> Result<()> {
         }),
     )?
     .context("No Renium recording is active")?;
-    if !args.no_review {
+    if !args.no_review && result["video"] != false {
         recording_review::attach_review(&mut result, &args.review);
     }
     print_json_output(&result, false)

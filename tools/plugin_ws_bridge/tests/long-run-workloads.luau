@@ -229,6 +229,7 @@ local function run(role, code, timeoutSeconds, names, file)
 		BridgeValueCodec = moduleNamed("BridgeValueCodec"),
 		BridgeWatchdog = moduleNamed("BridgeWatchdog"),
 		BridgePlayNames = moduleNamed("BridgePlayNames"),
+		BridgeUnits = moduleNamed("BridgeUnits"),
 		BridgeRun = moduleNamed("BridgeRun"),
 	}
 	local values = {

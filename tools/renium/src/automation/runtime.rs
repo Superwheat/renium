@@ -897,7 +897,9 @@ pub(crate) fn pull_into_files(
     let parsed_services = parse_services(&args.services)?;
     let info = bridge.cached_bridge_info_for_target(BridgeTarget::Main)?;
     let pending_ack = pending_change_ack(bridge, &parsed_services)?;
-    let published = pull_publication(context, bridge, &info, args)?;
+    let mut published = pull_publication(context, bridge, &info, args)?;
+    let known = |path: &PathBuf| synced.hashes.contains_key(path);
+    published.synced = published.conflicts.iter().any(known);
     synced.remember(
         &published.publish_paths,
         &[&published.preserved[..], &published.gone].concat(),
@@ -915,12 +917,18 @@ pub(crate) fn pull_into_files(
     Ok((result, published))
 }
 
-/// What a pull answers while Live Sync waits for the `conflicts` it kept.
-fn note_unpulled(result: &mut Value, conflicts: usize) {
+/// Says that a pull left the `conflicts` it kept, of a project that differs
+/// from Studio since the last sync or never `synced`.
+fn note_unpulled(result: &mut Value, conflicts: usize, synced: bool) {
     if conflicts > 0 {
+        let why = if synced {
+            "the files changed too since the last sync"
+        } else {
+            "the files differ and no sync of these yet tells which side is newer"
+        };
         result["ok"] = json!(false);
         result["error"] = json!(format!(
-            "Not pulled, because the files changed too since the last sync: {conflicts} of the `keptFiles`"
+            "Not pulled, because {why}: {conflicts} of the `keptFiles`"
         ));
     }
 }
@@ -3104,11 +3112,12 @@ fn automation_dispatch_managed(
                     .context("Pull did not return published project changes")
                     .map_err(automation_failure)?;
                 let conflicts = published.conflicts.len();
+                let synced = published.synced;
                 state
                     .live_sync()
                     .reconcile_then_resume(context, published)
                     .map_err(automation_failure)?;
-                note_unpulled(&mut result, conflicts);
+                note_unpulled(&mut result, conflicts, synced);
             } else {
                 state.live_sync().resume(context.id, std::iter::empty());
             }
@@ -5916,6 +5925,24 @@ mod tests {
             pull_summary(&services, &published)["next"],
             "`keptFiles` hold local work Studio does not have; `rbx ps src/Workspace/0.luau \"src/Workspace/My Shop.luau\"` sends it. `rbx pl -s Workspace --replace-local` takes Studio's copy and drops all local work there."
         );
+    }
+
+    #[test]
+    fn a_pull_that_kept_conflicts_says_whether_a_sync_came_before() {
+        let told = |conflicts, synced| {
+            let mut result = json!({"ok": true});
+            note_unpulled(&mut result, conflicts, synced);
+            result
+        };
+        assert_eq!(told(0, true), json!({"ok": true}));
+        for (synced, reason) in [
+            (true, "since the last sync"),
+            (false, "no sync of these yet"),
+        ] {
+            let result = told(2, synced);
+            assert_eq!(result["ok"], false);
+            assert!(result["error"].as_str().unwrap().contains(reason));
+        }
     }
 
     /// A project folder with a place file, Live Synced with `live_sync` (a

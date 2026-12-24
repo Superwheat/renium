@@ -263,17 +263,17 @@ rbx dev set "iPhone 16 Pro" "iPad 10th Generation" --shot ui.png   # in Edit or 
 rbx audio auto --global        # mute unfocused Studio windows automatically (mute|unmute|auto|off|status)
 rbx fps unlock --global        # Windows: keep unfocused Studio at full FPS (unlock|default|status)
 rbx net set --player 1 --preset mid
-rbx perf --player 1 --seconds 5   # frame rate, slowest frames and scripts, memory
+rbx perf --player 1 --seconds 5   # what limits the frame, slowest frames, scopes and scripts, memory
+rbx perf --player 1 --seconds 20 --a 'LUAU' --b 'LUAU'   # is B faster than A
+rbx perf scene --player 1         # what of the view costs drawing (assets, network)
 rbx perf heap --server
-rbx perf micro-start --player 1 --frames 256
-rbx perf micro-stop --player 1 --out reports/spike.gprx
-rbx perf analyze reports/spike.gprx --frame 84 --scope '*Script*'
+rbx perf analyze FILE.gprx --frame 84 --scope '*Script*'
 rbx pf use iphone-11           # Windows: constrain Studio CPU/cores/memory (ls|cal|use|show|off|adv)
 ```
 
 - `audio` and `fps` accept `-p N`, `--pid PID`, or `--global` (synced with user settings `studioAudioMode` and `studioFpsMode`).
 - `net` applies per-client latency, jitter, and packet loss (`normal`, `mid`, `high`, `poor`, or custom `--in-delay`/`--out-loss`/etc.) without restarting Play (`rbx net restore --player 1` reverts).
-- `perf` reads the current counters, measures with `--seconds N` (or `start`, `read`, `stop` and `export` while you act), and takes Luau heap snapshots with unparented instance references (`heap`), and `.gprx` MicroProfiler dumps (`micro-start`, `micro-stop`, `micro`, offline `analyze`).
+- `perf --seconds N` (or `start` and `stop` while you act) records every frame with the MicroProfiler and says what limits it, with the time of scripts, physics, rendering and GPU, the slowest frames and what made them long. `--a`/`--b` and `compare` tell whether a change is faster, `scene`, `assets` and `network` name what costs drawing, memory and traffic, `heap` finds what Luau keeps, and `analyze` reads a saved `.gprx` offline.
 
 ## Packages, publishing, Open Cloud, and Git
 
@@ -360,12 +360,12 @@ Agents and humans share the same topic guides, starting from the [agent guide](r
 | Models, place builds/imports, Roblox packages, Wally, project diffs | [projects.md](renium-guides/projects.md) |
 | Local/Git/shared links, Git merges, multiple agents, live collaboration | [links.md](renium-guides/links.md) |
 | Play sessions, `rbx test`, multiplayer, fixtures | [playtest.md](renium-guides/playtest.md) |
-| Live Luau (`l`, `lc`), detached runners, consoles (`co`), `wait` | [runtime.md](renium-guides/runtime.md) |
+| Live Luau (`l`, `lc`), several servers in Edit, detached runners, consoles (`co`), `wait` | [runtime.md](renium-guides/runtime.md) |
 | Per-client network latency, jitter, and packet loss (`net`) | [network.md](renium-guides/network.md) |
 | Visible UI inspection (`ui`), background keyboard/mouse/gamepad input (`inp`) | [input.md](renium-guides/input.md) |
 | Screenshots, 60 FPS video/audio recordings, render quality, device simulator | [capture-device.md](renium-guides/capture-device.md) |
-| Frame counters, Luau heap snapshots, unfocused Studio FPS (`fps`) | [performance.md](renium-guides/performance.md) |
-| MicroProfiler captures and offline analysis, resource limits (`pf`) | [performance-profiler.md](renium-guides/performance-profiler.md) |
+| What limits the frame, comparing variants, cost of drawing, assets and traffic, Luau heap snapshots, unfocused Studio FPS (`fps`) | [performance.md](renium-guides/performance.md) |
+| Reading saved MicroProfiler recordings (`perf analyze`), resource limits (`pf`) | [performance-profiler.md](renium-guides/performance-profiler.md) |
 | Open Cloud keys, finding and fetching experiences, bulk DataStore reads | [opencloud.md](renium-guides/opencloud.md) |
 | Open Cloud resources, live server logs, migrations, Team Create publishing | [opencloud-resources.md](renium-guides/opencloud-resources.md) |
 | Open Cloud analytics, products, passes, assets, image uploads (`iu`), Creator Store | [opencloud-assets.md](renium-guides/opencloud-assets.md) |

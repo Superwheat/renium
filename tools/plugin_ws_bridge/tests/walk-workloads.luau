@@ -245,6 +245,7 @@ local environment = {
 		end,
 	},
 	workspace = Workspace,
+	Vector2 = roblox.Vector2,
 	Vector3 = Vector3,
 	CFrame = CFrame,
 	Enum = Enum,
@@ -423,8 +424,9 @@ assert(climbed.reached[1] == "on Workspace.Ledge" and character.feet.Y > 4.9, cl
 local door = go({ "Door" })
 arrives(door, 1, "door behind a fence")
 assert(door.reached[1] == "touched Workspace.Door" and character.feet.Z > 18, door.reached[1])
-arrives(go({ { 15, 3, -25 }, { -15, 3, 25 } }), 2, "positions in order")
+arrives(go({ { 15, 3, -25 }, { -15, 25 } }), 2, "positions in order, the second one on the ground")
 assert((character.feet - Vector3.new(-15, 0, 25)).Magnitude < 1.5, tostring(character.feet))
+says(go({ { 15, 60, 25 } }), "the floor under it is at Y=0, and `rbx go 15,25` walks to it", "a point high in the air")
 
 scene()
 part(Workspace, "Ground", Vector3.new(0, -0.5, 0), Vector3.new(120, 1, 120))

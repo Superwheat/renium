@@ -1,5 +1,4 @@
 use super::*;
-use anyhow::ensure;
 use serde::Deserialize;
 
 const TOP_ENTRIES: usize = 5;
@@ -8,23 +7,20 @@ const TOP_ENTRIES: usize = 5;
 /// the largest memory categories, tags and scripts, and the Instances that
 /// left the DataModel but are still referenced from Luau, each kind with the
 /// path to the script that keeps it alive.
-pub(super) fn save_report(path: &Path, result: &Value, top: Option<usize>) -> Result<Value> {
-    let encoded = result["data"]
-        .as_str()
-        .context("Heap response omitted the report")?;
-    let bytes = base64::decode(encoded).context("Invalid Luau heap report encoding")?;
-    ensure!(
-        result["bytes"].as_u64() == Some(bytes.len() as u64) && !bytes.is_empty(),
-        "Luau heap report was incomplete; no file was written"
-    );
+pub(super) fn save_report(
+    path: &Path,
+    bytes: &[u8],
+    target: Option<&str>,
+    top: Option<usize>,
+) -> Result<Value> {
     let report: Snapshot =
-        serde_json::from_slice(&bytes).context("Invalid Luau heap report from Studio")?;
+        serde_json::from_slice(bytes).context("Invalid Luau heap report from Studio")?;
     let path = std::path::absolute(path)?;
-    crate::system::files::atomic_write_file(&path, &bytes)?;
+    crate::system::files::atomic_write_file(&path, bytes)?;
     Ok(json!({
         "ok": true,
         "path": path,
-        "target": result["target"],
+        "target": target,
         "summary": summarize(report, top.unwrap_or(TOP_ENTRIES)),
         "hint": "unparentedInstanceReferences are Instances outside the DataModel that Luau still holds; heldBy leads from the table field to the script that keeps them. The file has every path (Refs) and the whole graph (Report.Graph); --top N lists more",
     }))
@@ -235,20 +231,14 @@ mod tests {
             {"Name":"Part","Count":1,"Instances":4,"Paths":[["from table field 'mine'","from function 'unnamed:31 =ServerScriptService.__ReniumServerRunner_1' field 'upvalue'"]]}]}}"#;
 
     #[test]
-    fn save_report_writes_the_decoded_json_and_refuses_short_data() {
+    fn save_report_keeps_the_report_and_sums_it_up() {
         let directory = std::env::temp_dir().join(format!("renium-heap-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("heap.json");
         let nested = format!("{}{{}}{}", r#"{"Children":["#.repeat(150), "]}".repeat(150));
         let report = REPORT.replace(r#""Children":[]"#, &format!(r#""Children":[{nested}]"#));
-        let result = json!({
-            "data": base64::encode(report.as_bytes()),
-            "bytes": report.len(),
-            "target": "server",
-            "runtimeId": "r1",
-            "pid": 7,
-        });
-        let saved = save_report(&path, &result, None).unwrap();
+        let save = |bytes: &[u8], top| save_report(&path, bytes, Some("server"), top);
+        let saved = save(report.as_bytes(), None).unwrap();
         assert_eq!(saved["target"], "server");
         let summary = &saved["summary"];
         assert_eq!(
@@ -268,19 +258,13 @@ mod tests {
             summary["leftOut"],
             "chunks rbx ran: 9000 bytes, 4 instances held"
         );
-        let one = save_report(&path, &result, Some(1)).unwrap();
+        let one = save(report.as_bytes(), Some(1)).unwrap();
         assert_eq!(
             one["summary"]["memoryCategories"].as_array().unwrap().len(),
             1
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), report);
-        let mut short = result.clone();
-        short["bytes"] = json!(report.len() - 1);
-        assert!(save_report(&path, &short, None).is_err());
-        let mut text = result;
-        text["data"] = json!(base64::encode(b"not json"));
-        text["bytes"] = json!(8);
-        assert!(save_report(&path, &text, None).is_err());
+        assert!(save(b"not json", None).is_err());
         let _ = std::fs::remove_dir_all(directory);
     }
 }

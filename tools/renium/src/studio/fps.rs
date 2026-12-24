@@ -1,6 +1,8 @@
-use std::fs::{self, OpenOptions};
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -10,9 +12,13 @@ use serde_json::{Value, json};
 
 use crate::app::{output, update};
 use crate::automation::{commands::daemon_result, op};
+use crate::system::LockRecover;
 use crate::system::files::atomic_write_file;
 
 pub(crate) mod global;
+
+const LIFT_LOCK: &str = "lift.lock";
+const WINDOWS_ONLY: &str = "`rbx fps` is supported on Windows only. On macOS a Studio window draws every frame while it is active, or as long as nobody has clicked it since it opened";
 
 #[cfg(windows)]
 #[path = "fps_windows.rs"]
@@ -143,6 +149,15 @@ fn state_dir(pid: u32, identity: &str) -> Result<PathBuf> {
     Ok(state_dir_in(&state_root()?, pid, identity))
 }
 
+fn open_lock(path: &Path) -> Result<File> {
+    Ok(OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?)
+}
+
 #[cfg(any(windows, test))]
 fn prune_stale_state_dirs_in(root: &Path, current_identity: impl Fn(u32) -> Option<String>) {
     let Ok(entries) = fs::read_dir(root) else {
@@ -230,15 +245,18 @@ fn validate_studio(pid: u32) -> Result<String> {
     #[cfg(not(windows))]
     {
         let _ = pid;
-        bail!("Studio FPS control is supported on Windows")
+        bail!(WINDOWS_ONLY)
     }
 }
 
 #[cfg(windows)]
 pub(crate) fn unlocked(pid: u32) -> bool {
-    let Some(dir) = identity(pid).and_then(|identity| state_dir(pid, &identity).ok()) else {
-        return false;
-    };
+    identity(pid)
+        .and_then(|identity| state_dir(pid, &identity).ok())
+        .is_some_and(|dir| unlocked_in(&dir))
+}
+
+fn unlocked_in(dir: &Path) -> bool {
     let working = OpenOptions::new()
         .read(true)
         .write(true)
@@ -251,44 +269,45 @@ pub(crate) fn unlocked(pid: u32) -> bool {
             .is_some_and(|reply| reply.status.unlocked)
 }
 
-#[cfg(windows)]
-pub(crate) struct RecordingRate {
-    pid: u32,
-    identity: String,
-    restore: bool,
+/// Keeps one Studio process at its focused frame rate for as long as it lives.
+/// It is a shared lock on a file the FPS worker watches: several measurements
+/// can hold it at once, one that dies lets go of it, and the mode `rbx fps`
+/// set stays as it is.
+pub(crate) struct Lift(#[allow(dead_code)] File);
+
+static LEFT_ON: Mutex<BTreeMap<String, mpsc::Sender<()>>> = Mutex::new(BTreeMap::new());
+
+pub(crate) fn lift(pid: u32) -> Result<Lift> {
+    let dir = state_dir(pid, &validate_studio(pid)?)?;
+    fs::create_dir_all(&dir)?;
+    let lock = open_lock(&dir.join(LIFT_LOCK))?;
+    lock.lock_shared()?;
+    if !unlocked_in(&dir) {
+        command(pid, Action::Status)?;
+    }
+    Ok(Lift(lock))
 }
 
-#[cfg(windows)]
-impl RecordingRate {
-    pub(crate) fn acquire(pid: u32) -> Result<Self> {
-        let identity = validate_studio(pid)?;
-        let restore = !unlocked(pid);
-        if restore {
-            command(pid, Action::Unlock)
-                .context("Could not lift the recording frame cap. Check `rbx fps status`")?;
-        }
-        Ok(Self {
-            pid,
-            identity,
-            restore,
-        })
-    }
-
-    pub(crate) fn restore(&mut self) -> Result<()> {
-        if std::mem::take(&mut self.restore) && identity(self.pid).as_ref() == Some(&self.identity)
-        {
-            command(self.pid, Action::Default)
-                .context("Could not restore the frame cap. Run `rbx fps default`")?;
-        }
-        Ok(())
+impl Lift {
+    /// Holds on for a measurement that outlives its request, until `put_back`
+    /// with the same name or for this many seconds.
+    pub(crate) fn leave_on(self, name: String, seconds: f64) {
+        let (end, ended) = mpsc::channel();
+        LEFT_ON.lock_recover().insert(name, end);
+        std::thread::spawn(move || {
+            let _ = ended.recv_timeout(Duration::from_secs_f64(seconds));
+            drop(self);
+        });
     }
 }
 
-#[cfg(windows)]
-impl Drop for RecordingRate {
-    fn drop(&mut self) {
-        let _ = self.restore();
-    }
+pub(crate) fn put_back(name: &str) {
+    LEFT_ON.lock_recover().remove(name);
+}
+
+#[cfg(any(windows, test))]
+fn lifted(dir: &Path) -> Result<bool> {
+    Ok(open_lock(&dir.join(LIFT_LOCK))?.try_lock().is_err())
 }
 
 pub(crate) fn command(pid: u32, action: Action) -> Result<Value> {
@@ -299,12 +318,7 @@ pub(crate) fn command(pid: u32, action: Action) -> Result<Value> {
     prune_stale_state_dirs();
     let dir = state_dir(pid, &identity)?;
     fs::create_dir_all(&dir)?;
-    let command_lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(dir.join("command.lock"))?;
+    let command_lock = open_lock(&dir.join("command.lock"))?;
     let lock_deadline = Instant::now() + Duration::from_secs(3);
     loop {
         match command_lock.try_lock() {
@@ -339,18 +353,8 @@ pub(crate) fn command(pid: u32, action: Action) -> Result<Value> {
         "--identity",
         &identity,
     ]);
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(dir.join("worker.lock"))?;
-    if lock.try_lock().is_ok() {
-        lock.unlock()?;
-        worker
-            .spawn()
-            .context("Could not start Studio FPS control")?;
-    }
+    let lock = open_lock(&dir.join("worker.lock"))?;
+    let mut started = false;
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
         if let Ok(bytes) = fs::read(dir.join("status.json"))
@@ -363,6 +367,14 @@ pub(crate) fn command(pid: u32, action: Action) -> Result<Value> {
             let mut value = serde_json::to_value(reply.status)?;
             value["pid"] = json!(pid);
             return Ok(value);
+        }
+        // Also after a worker that was about to end when the request came.
+        if !started && lock.try_lock().is_ok() {
+            lock.unlock()?;
+            worker
+                .spawn()
+                .context("Could not start Studio FPS control")?;
+            started = true;
         }
         if Instant::now() >= deadline {
             bail!(
@@ -403,16 +415,17 @@ impl WorkerState {
             return Ok(true);
         }
         let request: Request = serde_json::from_slice(&fs::read(dir.join("request.json"))?)?;
-        let is_new_request = request.id != self.last_request;
-        let action = if is_new_request {
+        let mut action = self.mode;
+        if request.id != self.last_request {
             self.last_request = request.id;
-            if request.action != Action::Status {
-                self.mode = request.action;
+            action = request.action;
+            if action != Action::Status {
+                self.mode = action;
             }
-            request.action
-        } else {
-            self.mode
-        };
+        }
+        if lifted(dir)? {
+            action = Action::Unlock;
+        }
         let mut status = match backend.step(action) {
             Ok(status) => status,
             Err(error) => {
@@ -440,15 +453,10 @@ impl WorkerState {
             self.last_bytes = bytes;
         }
         if idle {
-            let command_lock = OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(dir.join("command.lock"))?;
+            let command_lock = open_lock(&dir.join("command.lock"))?;
             if command_lock.try_lock().is_ok() {
                 let latest: Request = serde_json::from_slice(&fs::read(dir.join("request.json"))?)?;
-                if latest.id == self.last_request {
+                if latest.id == self.last_request && !lifted(dir)? {
                     return Ok(true);
                 }
             }
@@ -465,12 +473,7 @@ pub(crate) fn run_worker(args: WorkerArgs) -> Result<()> {
             "Studio process identity changed before FPS control started"
         );
         let dir = state_dir(args.pid, &args.identity)?;
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(dir.join("worker.lock"))?;
+        let lock = open_lock(&dir.join("worker.lock"))?;
         if lock.try_lock().is_err() {
             return Ok(());
         }
@@ -506,7 +509,7 @@ pub(crate) fn run_worker(args: WorkerArgs) -> Result<()> {
     #[cfg(not(windows))]
     {
         let _ = args;
-        bail!("Studio FPS control is supported on Windows")
+        bail!(WINDOWS_ONLY)
     }
 }
 
@@ -645,6 +648,50 @@ mod tests {
                 .unwrap()
                 .contains("probe refused")
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_measured_window_is_unlocked_while_anyone_measures_and_keeps_the_chosen_mode() {
+        let dir = crate::tests::support::temp_dir("fps-worker-lift");
+        let mut backend = FakeBackend::new();
+        let mut worker = WorkerState::new();
+        let hold = || {
+            let lock = open_lock(&dir.join(LIFT_LOCK)).unwrap();
+            lock.lock_shared().unwrap();
+            lock
+        };
+        let mut step = |request: Option<(&str, Action)>| {
+            if let Some((id, action)) = request {
+                write_req(&dir, id, action);
+            }
+            let ended = worker.step_once(&dir, &mut backend, true).unwrap();
+            let status = read_reply(&dir).status;
+            (status.unlocked, status.mode, ended)
+        };
+        let says = |unlocked, mode: &str, ended| (unlocked, mode.to_string(), ended);
+        let (first, second) = (hold(), hold());
+        let asked = Some(("r7", Action::Status));
+        assert_eq!(step(asked), says(true, "default", false));
+        drop(first);
+        assert_eq!(step(None), says(true, "default", false));
+        let asked = Some(("r8", Action::Default));
+        assert_eq!(step(asked), says(true, "default", false));
+        let asked = Some(("r9", Action::Unlock));
+        assert_eq!(step(asked), says(true, "unlock", false));
+        drop(second);
+        assert_eq!(step(None), says(true, "unlock", false));
+        let third = hold();
+        let asked = Some(("r10", Action::Default));
+        assert_eq!(step(asked), says(true, "default", false));
+        drop(third);
+        // On Unix a child that another test starts holds the lock until it runs.
+        let ended = (0..200).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            step(None) == says(false, "default", true)
+        });
+        assert!(ended);
 
         let _ = fs::remove_dir_all(&dir);
     }
