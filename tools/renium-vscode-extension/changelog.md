@@ -4,7 +4,7 @@
 
 ### New
 
-- **Test saving without touching real saves.** `rbx play --saves copy` and `rbx test --saves copy` start the unchanged game from its real saves and send every DataStore and MemoryStore write to a throwaway copy. The next test goes on with that copy, `--saves fresh` starts over. In a test with several players the first one plays with your saves. Windows only.
+- **Test saving without touching real saves.** `rbx play --saves copy` and `rbx test --saves copy` start the unchanged game from its real saves and send every DataStore and MemoryStore write to a throwaway copy. Badges are not awarded for real either. The next test goes on with that copy, `--saves fresh` starts over. In a test with several players the first one plays with your saves. Windows only.
 - `rbx play -s --seed 'Main/Player_{id}={"Coins":5}'` starts a test on that save. `rbx test --rejoin LUAU` leaves the game, joins it again and reads what was saved.
 - `saved("NAME")` in Edit shows a player's real saves under every spelling of the key, now and earlier, and repairs them unless the game has saved in between.
 - **Studio remembers your layout and settings right away.** Moving or resizing a window, panel or toolbar is saved within a second, also in the server and player windows of a test. Closing, crashing or updating Studio no longer loses it, and another open Studio no longer puts old values back. Windows only for now.
@@ -49,7 +49,7 @@
 - **NPCs and values over time.** `rec(workspace.Enemies)` in Play says which NPCs got stuck, fell, stood in walls, shook or turned back and forth, and where. `rec("boss", function() return { phase = boss.Phase } end)` lists how any value changed.
 - **What a game sounds like.** `rbx rf SoundService` and `rbx rf FILE|ASSET_ID` tell length, loudness, hits, loops and faults of sounds without Studio. `rbx re` lists the sounds that played, when, how loud at the player's ear and what was wrong with them, and when the camera shook. On Windows it also hears clicks and crackling in the recording.
 - **Cars, lifts and ragdolls in numbers.** `rec(workspace.Car)` in Play tells top speed, acceleration, stopping distance, turning circle, whether it shakes, tips or stutters on a client, where a lift stops, what broke off and who was left behind.
-- **Several servers without Play.** `rbx l "local a, b = server(), server() ..."` loads your modules once per server in Edit, with memory stores, data stores and messages the servers share for that run. Test parties, matchmaking, global events and session locks there, with players who join, a server that crashes and time that is skipped.
+- **Several servers without Play.** `rbx l "local a, b = server(), server() ..."` loads your modules once per server in Edit, with memory stores, data stores and messages the servers share for that run. Test parties, teleports, matchmaking, receipts, badges, leaderboards, global events and session locks there, with players who join, a teleport that fails for one of them, a write whose answer is lost, a server that crashes and time that is skipped.
 - **A client that cheats.** `rbx lc 'return fuzz(REMOTE, GOOD ARGUMENTS)'` sends a remote every kind of wrong argument and 50 calls at once, and returns what the server answered.
 - `rbx lc --times 5 LUAU` runs the same code five times at once and counts the answers, and `--server LUAU` shows a server value before and after it: `server: 500 -> 400`.
 - `rbx perf -p 1 --repeat 300 LUAU` runs an action again and again and names what every run leaves behind: instances, connections, tables, memory.
