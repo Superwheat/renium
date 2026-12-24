@@ -3681,6 +3681,10 @@ return Config
             ),
             ("(?<!a|b)c", "is not supported; --not TEXT leaves lines out"),
             (
+                r"coins\.(\w+",
+                "is not a regular expression: unclosed group",
+            ),
+            (
                 r"(a)\1",
                 "is not a regular expression: backreferences are not supported",
             ),
