@@ -198,17 +198,18 @@ pub(super) fn refusal(text: &str, error: &str) -> String {
 }
 
 /// A pattern that holds code such as `Pop(main` with the alternatives that do
-/// not parse as their text; `None` where that is not what is wrong with it.
+/// not parse as their text; `None` where that is not what is wrong with it,
+/// as in one with an escape, which is meant as a pattern.
 pub(super) fn escaped_code(text: &str) -> Option<String> {
     let error = Regex::new(text).err()?.to_string();
     if error.contains("not supported") {
         return None;
     }
     let parts = text.split('|').map(|part| match Regex::new(part) {
-        Ok(_) => part.to_owned(),
-        Err(_) => regex::escape(part),
+        Ok(_) => Some(part.to_owned()),
+        Err(_) => (!part.contains('\\')).then(|| regex::escape(part)),
     });
-    let escaped = parts.collect::<Vec<_>>().join("|");
+    let escaped = parts.collect::<Option<Vec<_>>>()?.join("|");
     Regex::new(&escaped).is_ok().then_some(escaped)
 }
 
