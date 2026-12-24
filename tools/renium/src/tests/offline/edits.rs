@@ -3023,7 +3023,7 @@ fn a_store_edit_prepares_studio_for_its_own_renames_and_moves_only() {
         "--push",
     ]);
     crate::daemon::TEST_DAEMON.set(None);
-    assert_eq!(SENT.take(), [json!(1.0)]);
+    assert_eq!(SENT.take(), [json!(1)]);
 }
 
 #[test]
