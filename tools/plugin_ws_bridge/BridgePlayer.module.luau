@@ -1,6 +1,7 @@
 local BridgePlayer = {}
 
 local QUIET_SECONDS = 0.3
+local LOOK_SECONDS = 0.25
 local SPAWN_SECONDS = 5
 local FLOOR_REACH = Vector3.new(0, -20, 0)
 local MAX_ENTRIES = 6
@@ -65,6 +66,7 @@ function BridgePlayer.create(coveredBy: () -> string?)
 	local shieldedAt = 0
 	local restsAt, restsSince = Vector3.zero, 0
 	local spawns = true
+	local cover, lookedAt = nil, -LOOK_SECONDS
 
 	local function arrived(name)
 		if not seen[name] then
@@ -145,9 +147,14 @@ function BridgePlayer.create(coveredBy: () -> string?)
 		if waiting == nil and quiet < QUIET_SECONDS then
 			waiting = `is still being set up ({latest} just appeared)`
 		end
-		local cover = if waiting == nil then coveredBy() else nil
-		if cover then
-			waiting = `is behind {cover}, which covers the screen; \`rbx wait -p 1 'not {cover}'\` waits for the end of it`
+		if waiting == nil and params.cover then
+			if os.clock() - lookedAt >= LOOK_SECONDS then
+				cover, lookedAt = coveredBy(), os.clock()
+			end
+			if cover then
+				waiting = `is behind {cover}, which covers the screen; \`rbx wait -p 1 'not {cover}'\` waits for the end of it`
+				return { ok = true, waiting = waiting, isCovered = true }
+			end
 		end
 		return { ok = true, waiting = waiting }
 	end

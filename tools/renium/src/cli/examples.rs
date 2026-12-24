@@ -160,7 +160,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ("co", "Examples:\n  rbx co --player 1 --limit 20"),
     (
         "l",
-        "Examples:\n  rbx l \"return game.PlaceId\"\n  rbx l --server \"return DataService.get(me).Coins, stand(me, workspace.Lobby.Pad)\"\n\nNames in every Play chunk (also lc, wait and the chunks of play and test); your own locals win:\n  me, p1, p2 ...                    players, by the number that -p takes\n  char(p) root(p) hum(p)            of the living character, after a respawn if need be\n  Name                              the ModuleScript of that name, required\n  stand(who, where)                 put a character on a part, position or player; what happened next\n  change(what, act, seconds)        before, after and the seconds an act took to show\n  till(condition, seconds)          its value once it holds, or false and why not\n  rec(thing, ...) then rec()        record health, values, children, remotes, rec(Module, \"Fn\"); the lines\n  rec(folder of NPCs), rec(\"name\", function)   how units moved and got stuck; how a value went\n  saved(who)                        what the stores hold for a player (with --saves copy)\n\nNote: Edit-mode chunks run in the plugin thread (auto-yielded by Renium's sandbox); yield with task.wait() in long loops.",
+        "Examples:\n  rbx l \"return game.PlaceId\"\n  rbx l --server \"return DataService.get(me).Coins, stand(me, workspace.Lobby.Pad)\"\n\nNames in every Play chunk (also lc, wait and the chunks of play and test); your own locals win:\n  me, p1, p2 ...                    players, by the number that -p takes\n  char(p) root(p) hum(p)            of the living character, after a respawn if need be\n  Name                              the ModuleScript of that name, required\n  stand(who, where)                 put a character on a part, position or player; what happened next\n  change(what, act, seconds)        before, after and the seconds an act took to show\n  till(condition, seconds)          its value once it holds, or false and why not\n  rec(thing, ...) then rec()        record health, values, children, remotes, rec(Module, \"Fn\"); the lines\n  rec(folder of NPCs), rec(\"name\", function)   how units moved and got stuck; how a value went\n  saved(who)                        what the stores hold for a player (with --saves copy; in Edit the real saves)\n\nNote: Edit-mode chunks run in the plugin thread (auto-yielded by Renium's sandbox); yield with task.wait() in long loops.",
     ),
     (
         "lc",
@@ -203,7 +203,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ),
     (
         "test",
-        "Examples:\n  rbx test --push Main --until \"shared.Ready\" --server \"return shared.State\" --shot\n  rbx test --saves copy --server \"return shared.Buy('Sword')\"",
+        "Examples:\n  rbx test --push Main --until \"shared.Ready\" --server \"return shared.State\" --shot\n  rbx test --saves copy --server \"return Shop.Buy(me, 'Sword')\" --rejoin \"return DataService.get(me).Items\"",
     ),
     ("cs", "Examples:\n  rbx cs"),
     ("rv", "Examples:\n  rbx rv apply"),

@@ -499,7 +499,8 @@ fn play_round(
             if found.joined {
                 without_restart(&mut args);
             } else {
-                if found.separate && option_value(&args, &["--saves"]).is_empty() {
+                let separate = found.separate || !option_value(&args, &["--seed"]).is_empty();
+                if separate && option_value(&args, &["--saves"]).is_empty() {
                     args.extend(["--saves".into(), "copy".into()]);
                 }
                 if first {
@@ -1301,6 +1302,11 @@ mod tests {
                 "play -r --saves copy",
             ]
         );
+
+        (game.separate, game.outdated) = (false, true);
+        let seeded = [line("play -s --seed Main/7=5", Some(""))];
+        game.settled(&seeded, false).unwrap();
+        assert!(game.log[1].contains("--saves fresh"), "{:?}", game.log);
 
         game.by_hand = true;
         let refused = game.settled(&steps, false).err().unwrap();
