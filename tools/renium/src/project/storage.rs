@@ -794,6 +794,16 @@ mod tests {
             1
         );
         assert!(!in_folder.exists());
+
+        for folder in ["Child", "Gone/Below", "Noted"] {
+            fs::create_dir_all(root.join("src/shared").join(folder))?;
+            fs::write(root.join("src/shared").join(folder).join(".gitkeep"), "")?;
+        }
+        fs::write(root.join("src/shared/Noted/notes.md"), "kept")?;
+        config::syncback_project_projection(&loaded, &next, None, &mut Default::default())?;
+        let left = |folder: &str| root.join("src/shared").join(folder).exists();
+        assert!(left("Child/.gitkeep") && left("Noted/notes.md"));
+        assert!(!left("Gone"));
         Ok(())
     }
 }
