@@ -1,6 +1,7 @@
 //! Roblox Studio on Linux: Vinegar runs it in Wine, as a command of its own or
 //! as the Flatpak.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -8,11 +9,13 @@ use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+
+use crate::system::LockRecover;
 
 const FLATPAK_APP: &str = "org.vinegarhq.Vinegar";
 const STUDIO_START_LIMIT: Duration = Duration::from_secs(120);
@@ -300,8 +303,41 @@ fn linux_path(path: &str) -> Option<PathBuf> {
         .then(|| PathBuf::from(path.replace('\\', "/")))
 }
 
+/// The log a running Studio writes.
+pub(crate) fn log_file(pid: u32) -> Option<PathBuf> {
+    fs::read_dir(format!("/proc/{pid}/fd"))
+        .ok()?
+        .flatten()
+        .filter_map(|open| fs::read_link(open.path()).ok())
+        .find(|file| {
+            file.file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|name| name.contains("_Studio_") && name.ends_with(".log"))
+        })
+}
+
+/// The session a running Studio names at the top of its log.
+pub(crate) fn session(pid: u32) -> Option<String> {
+    static KNOWN: Mutex<BTreeMap<(u32, u64), String>> = Mutex::new(BTreeMap::new());
+    const LOG_HEAD_BYTES: u64 = 64 * 1024;
+
+    let studio = (pid, start_ticks(pid)?);
+    let mut known = KNOWN.lock_recover();
+    if let Some(session) = known.get(&studio) {
+        return Some(session.clone());
+    }
+    let mut head = Vec::new();
+    let log = fs::File::open(log_file(pid)?).ok()?;
+    log.take(LOG_HEAD_BYTES).read_to_end(&mut head).ok()?;
+    let head = String::from_utf8_lossy(&head);
+    let (_, session) = head.split_once("Session GUID is ")?;
+    let session = session.split_whitespace().next()?.to_string();
+    known.insert(studio, session.clone());
+    Some(session)
+}
+
 /// When a process started, in clock ticks after the boot.
-pub(crate) fn start_ticks(pid: u32) -> Option<u64> {
+fn start_ticks(pid: u32) -> Option<u64> {
     crate::app::update::process_start_identity(pid)?
         .parse()
         .ok()
