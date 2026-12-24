@@ -169,6 +169,19 @@ fn terrain_observation_retains_one_subscription_and_validates_model_ownership() 
     );
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn studios_that_start_together_share_one_renewal() {
+    assert!(
+        crate::system::tools::hidden_command(
+            std::path::Path::new(env!("OUT_DIR")).join("renium-sign-in-test")
+        )
+        .status()
+        .expect("run shared sign-in regression")
+        .success()
+    );
+}
+
 #[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn terrain_transactions_allow_physics_rebuilds_and_retain_rejected_commit_rollback() {

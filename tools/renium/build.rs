@@ -628,6 +628,7 @@ fn build_windows(out_dir: &Path, native_digest: &str) {
         launch_source.display().to_string(),
         "native/renium_layout_policy.h".to_string(),
         "native/renium_layout_windows.h".to_string(),
+        "native/renium_sign_in_windows.h".to_string(),
         source.display().to_string(),
         "native/renium_studio_reader.h".to_string(),
         "native/renium_studio_observation.h".to_string(),
@@ -690,6 +691,7 @@ fn build_macos(out_dir: &Path, native_digest: &str) {
                     .arg(&helper)
                     .arg(&helper_source)
                     .arg(&launch_guard_source)
+                    .arg("native/renium_sign_in_macos.mm")
                     .arg("native/renium_studio_window_macos.mm")
                     .arg("native/renium_audio_macos.mm");
                 run(&mut helper_command, "macOS Studio helper build");
@@ -740,6 +742,7 @@ fn build_macos(out_dir: &Path, native_digest: &str) {
     });
     println!("cargo:rerun-if-changed={}", helper_source.display());
     println!("cargo:rerun-if-changed=native/renium_audio_macos.mm");
+    println!("cargo:rerun-if-changed=native/renium_sign_in_macos.mm");
     println!("cargo:rerun-if-changed=native/renium_studio_window_macos.mm");
     println!("cargo:rerun-if-changed={}", launch_guard_source.display());
     println!("cargo:rerun-if-changed={}", launcher_source.display());
@@ -1026,6 +1029,7 @@ fn build_native_test(out_dir: &Path, name: &str, source: &Path, native_digest: &
                 command.args(["-O2", "-std=c++20", "-pthread"]);
                 if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
                     command.args(macos_arch_flags());
+                    command.args(["-framework", "AppKit"]);
                 }
                 command.arg(source).arg("-o").arg(&output);
             }
@@ -1086,6 +1090,9 @@ fn main() {
                 ("layout", Path::new("native/tests/layout_windows.cpp")),
             ]);
         }
+        if target_os == "macos" {
+            tests.push(("sign-in", Path::new("native/tests/sign_in_macos.mm")));
+        }
         if matches!(target_os.as_str(), "windows" | "macos") {
             tests.push((
                 "terrain-transaction",
@@ -1104,6 +1111,8 @@ fn main() {
     }
     match target_os.as_str() {
         "windows" => {
+            let sign_in = Path::new("native/tests/sign_in_windows.cpp");
+            build_native_test(&out_dir, "sign-in", sign_in, &native_digest);
             build_windows(&out_dir, &native_digest);
             embed_windows_manifest(&out_dir);
         }

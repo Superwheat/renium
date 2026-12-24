@@ -13,6 +13,9 @@ Changes made by Renium, a test or Studio itself are not saved as the user's pref
 A window the user did not change no longer replaces a newer layout when it closes, and Studio's settings files keep newer values another Studio saved. Studio takes its panels apart while it plays in the same window, so a panel moved during such a Play is saved when Play stops. Studio saves the settings of the in-game menu when the game ends.
 A Studio build without a needed Qt function or layout name saves as it does without Renium, and the verdict names what is missing.
 
+`signIn` lets Studios that start together share one renewal of the user's sign-in, which otherwise can sign the user out. A starting Studio waits while another one renews, and on the Mac, where Studio stores a renewed sign-in two seconds late and reads an old copy, the helper stores and reads it at once. On Windows this covers the Studios and test windows Renium starts, on the Mac every Studio of the app that holds the helper, also those the user opens.
+A Studio without this part has only Studio's own lock and its second try with the stored sign-in, and on the Mac it can still miss a renewal made while it starts.
+
 A failed operation uses its available plugin path. Source verification remains available. Protected values without a lossless bridge path remain pending with a precise error. Cancelling a recording restores Terrain explicitly on every platform.
 
 Maintainers: `powershell -File tools/renium/tests/native-canary.ps1` downloads the current WindowsStudio64 deployment into a scratch directory, probes its files, then launches its scratch place without taking focus, probes that Studio and writes a per-operation table for both. It stops only its own scratch window and leaves evidence. Use `-Studio PATH -Place FILE` to compare an installed build.

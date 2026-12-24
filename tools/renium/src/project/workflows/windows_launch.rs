@@ -732,6 +732,11 @@ mod tests {
     }
 
     #[test]
+    fn studios_that_start_together_share_one_renewal() {
+        native_test_passes("renium-sign-in-test.exe");
+    }
+
+    #[test]
     fn launch_guard_dll_uses_stable_filename_and_has_no_remote_injection_imports() {
         let scratch = std::env::temp_dir().join(format!(
             "renium-launch-test-{}-{}",
