@@ -1,55 +1,36 @@
-# MicroProfiler and resource limits
+# MicroProfiler captures and slow computers
 
-See [performance](performance.md) for the main workflow.
+What limits the frame rate is in [performance](performance.md).
 
-## More of a recording
+## Look into a recording: `perf analyze`
 
-`rbx perf -p 1 --seconds 5` and `perf stop` name their `capture`. Its path goes on to:
+Every measurement names its `capture`, a file that is read without Studio:
 
 ```powershell
-rbx perf analyze FILE.gprx                      # the same answer again
-rbx perf analyze FILE.gprx --frame 84           # one frame, by the number the lists give
 rbx perf analyze FILE.gprx --scope 'raycast*'   # a scope, script or label: callers, contents, worst frame
-rbx perf analyze FILE.gprx --thread workers     # one thread's scopes
+rbx perf analyze FILE.gprx --frame 84           # one frame, by the number the lists give
+rbx perf analyze FILE.gprx --thread workers     # the scopes of one thread
 rbx perf analyze FILE.gprx --counter memorygpu/ # the engine's counters
-rbx perf analyze FILE.gprx --out all.json       # with the split of every frame
+rbx perf analyze FILE.gprx --out all.json       # the split of every frame
 ```
 
-A filter is part of a name; `*` stands for any text and `|` separates several. `--frame` goes with the others, and `--top 1–50` sets the length of the lists. Analysis runs offline.
+- A filter is part of a name, `*` stands for any text, `|` separates several. `--frame` goes with the others, `--top 1-50` sets the length of the lists.
+- `x6` is how often a scope ran per frame, `>` leads into the scope that is all of its caller. `waitOnGpu` is waiting, not work. [What Roblox's scopes do](https://github.com/Roblox/libmp/blob/main/docs/ALL-SCOPES.md).
+- `debug.profilebegin("spawnPets")` and `debug.profileend()` give your own code a name with its exact time and allocations.
+- When you move a `.gprx`, move its `.gprx.json` along. Files that Studio saved itself, and the `.x.html` of a phone or server, are read too, with scripts by name only.
+- One recording runs at a time per Studio, and none while its MicroProfiler window is open.
 
-Scopes are named `Group/Name` as Roblox names them ([what each does](https://github.com/Roblox/libmp/blob/main/docs/ALL-SCOPES.md)). `x6` is how often one ran per frame, `>` leads into a scope that is all of its caller, and brackets hold what its labels said: `[Model.PivotTo x3]`, `[Triangles 149482]`.
-Scopes of different threads overlap in time, so only `splitMs` adds up to the frame. A long `waitOnGpu` is waiting, not work.
-Name your own code with `debug.profilebegin("spawnPets")` and `debug.profileend()`: the label appears under its script with its exact time and allocations.
-
-The MicroProfiler belongs to the whole Studio process: one recording at a time, and none while its window is in use. Edit can be recorded during a sync; a busy engine delays the answer.
-The first frames of a recording are older than its start and are left out. When you move a capture, move its `.gprx.json` along: it holds the script profile, the runtime, the versions and the file's hash. A `.gprx` that Studio saved itself is read too, with scripts by name only.
-
-## Constrain resources
-
-Profiles constrain connected Studio process trees, not FPS. The profile is global and reapplies when a connected process is replaced. It does not move windows or take input.
+## Play as on a slow computer: `rbx pf`
 
 ```powershell
-rbx pf ls
+rbx pf ls                                         # the profiles this computer can enforce
 rbx pf use iphone-11
 rbx pf show
 rbx pf off
+rbx pf adv cpu=40 cores=4 headroom=2g save=slow-test   # your own, then: rbx pf use slow-test
 ```
 
-Device names are approximate performance tiers, not hardware emulation: a profile limits the CPU, cores, memory and priority of Studio's processes. It does not limit the GPU, memory speed, storage or screen. Judge the GPU by `gpuMs` at the level `rbx gfx` sets, and the screen with `rbx dev set`.
-`ls` shows tiers this host can enforce; profiles cannot grant extra resources.
-First use calibrates if needed. Run `pf cal` after hardware or power-mode changes.
+Windows only. A profile limits CPU, cores, memory and priority of every connected Studio until `pf off`. The names stand for rough tiers: GPU, storage and screen are not limited. Judge the GPU by `gpuMs`, the look by `rbx gfx`, the screen by `rbx dev set`.
 
-```powershell
-rbx pf adv cpu=25 cores=2 headroom=1g prio=low
-rbx pf adv cpu=40 cores=4 headroom=2g save=slow-test
-rbx pf use slow-test
-```
-
-- `cpu`: aggregate CPU percent.
-- `cores`: logical processors.
-- `headroom`: memory allowed above current committed memory.
-- `prio`: `normal`, `below`, or `low`.
-- `mem=1g`: absolute memory cap; can crash Studio and requires `risk=crash`.
-
-Windows applies and verifies Job Object limits. `pf off` removes limits; neutral job membership lasts until process exit.
-macOS/Linux report profiles unavailable when controls cannot be enforced.
+- `cpu` is percent of the whole computer, `cores` logical processors, `headroom` memory above what is in use, `prio` `normal`, `below` or `low`. `mem=1g` caps the memory and can crash Studio, so it needs `risk=crash`.
+- Run `rbx pf cal` after a change of hardware or power mode.

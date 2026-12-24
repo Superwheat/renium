@@ -1999,13 +1999,15 @@ impl Coordinator {
         })
     }
 
+    /// Whether this settled the last open conflict or difference, and the files
+    /// that a push left to be sent.
     pub(crate) fn advance_baseline(
         &self,
         context: &BoundContext,
         key: &str,
         paths: &[PathBuf],
         side: BaselineSide,
-    ) -> Result<bool> {
+    ) -> Result<(bool, Vec<PathBuf>)> {
         self.advance_baseline_inner(context, key, paths, side, &BTreeMap::new())
     }
 
@@ -2017,9 +2019,9 @@ impl Coordinator {
         studio_overrides: &crate::project::package_links::StudioOverrides,
     ) -> Result<bool> {
         self.advance_baseline_inner(context, key, paths, BaselineSide::Studio, studio_overrides)
+            .map(|(settled, _)| settled)
     }
 
-    /// Whether this settled the last open conflict or difference.
     fn advance_baseline_inner(
         &self,
         context: &BoundContext,
@@ -2027,15 +2029,15 @@ impl Coordinator {
         paths: &[PathBuf],
         side: BaselineSide,
         studio_overrides: &crate::project::package_links::StudioOverrides,
-    ) -> Result<bool> {
+    ) -> Result<(bool, Vec<PathBuf>)> {
         if paths.is_empty() && studio_overrides.is_empty() {
-            return Ok(false);
+            return Ok((false, Vec::new()));
         }
         let pair_lock = self.pair_lock(key);
         let _pair = pair_lock.lock_recover();
         let mut record = load_record(context, key)?.context("Reconciliation state is missing")?;
         if record.mode != PairMode::Reconcile {
-            return Ok(false);
+            return Ok((false, Vec::new()));
         }
         let paths = paths
             .iter()
@@ -2043,25 +2045,41 @@ impl Coordinator {
             .chain(studio_overrides.keys().cloned())
             .collect::<Vec<_>>();
         let scopes = baseline_scopes(context, &paths)?;
+        let root = Path::new(&context.root);
+        let mut left = Vec::new();
+        if matches!(side, BaselineSide::Pushed) && !scopes.is_empty() {
+            let current = capture_snapshot(root, &scopes)?;
+            let mut none = StoredSnapshot::default();
+            let baseline = match record.baseline.as_mut() {
+                Some(baseline) => {
+                    let previous = baseline.load_scopes(root, key, &scopes)?;
+                    validate_editor_package_links(&previous, &current, &scopes)?;
+                    baseline
+                }
+                None => &mut none,
+            };
+            left = baseline.replace_pushed(root, key, &scopes, &current)?;
+        }
         // The advanced paths now agree on both sides, so their recorded
         // conflicts are resolved; the others stay for the next `lon`.
         let settled = record.settle_review(|record| {
-            Arc::make_mut(&mut record.conflicts)
-                .retain(|conflict| !conflict.covered_by_paths(&scopes));
-            record
-                .differences
-                .retain(|line| !conflict_covered_by_paths(line, &scopes));
+            Arc::make_mut(&mut record.conflicts).retain(|conflict| {
+                !conflict.covered_by_paths(&scopes) || conflict.covered_by_paths(&left)
+            });
+            record.differences.retain(|line| {
+                !conflict_covered_by_paths(line, &scopes) || conflict_covered_by_paths(line, &left)
+            });
         });
         // Without a last Live Sync the push or pull that got here recorded
         // what it synced itself.
-        let Some(baseline) = record.baseline.as_mut() else {
+        let baseline = (record.baseline.as_mut()).filter(|_| !matches!(side, BaselineSide::Pushed));
+        let Some(baseline) = baseline else {
             write_record(context, key, &record)?;
-            return Ok(settled);
+            return Ok((settled, left));
         };
         if scopes.is_empty() {
-            return Ok(settled);
+            return Ok((settled, left));
         }
-        let root = Path::new(&context.root);
         let mut current = capture_snapshot(root, &scopes)?;
         let selected = ScopeSet::new(&scopes);
         for (path, entry) in studio_overrides
@@ -2083,7 +2101,7 @@ impl Coordinator {
         }
         baseline.replace_scopes(root, key, &scopes, &current)?;
         write_record(context, key, &record)?;
-        Ok(settled)
+        Ok((settled, left))
     }
 
     /// A session about to stop, with no review open and Studio at its last
@@ -2371,7 +2389,7 @@ impl Coordinator {
                 && reads_more_than(&change.current, SENT_ONE_BY_ONE)
                 && let Some(SnapshotEntry::File(bytes)) = current.entries.get(path)
                 && let Some(edited) = values_edited(change)
-                && let Some(patch) = super::push_flow::edited_values_patch(
+                && let Some((_, patch)) = super::push_flow::edited_values_patch(
                     context,
                     bridge,
                     &args,

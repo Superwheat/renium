@@ -8,6 +8,8 @@ local MOST_NAMED = 12
 local MOST_KINDS = 6
 local MOST_APART = 30
 local MOST_SECONDS = 2
+-- What sets things down has to see all of them first.
+local GROUND_SECONDS = 8
 -- What stands within this far of each other is compared.
 local AROUND = 50
 -- So many make a kind, or a neighborhood, that has a usual gap.
@@ -1249,13 +1251,13 @@ function BridgeLooks.create(context)
 		end
 	end
 
-	-- Measures what `holder` holds, as much as MOST_SECONDS allow; the next look
-	-- at it goes on there. Gives the faults by their weight, the worst first,
-	-- the things, how many pieces the ground is made of, and a word about those it
-	-- did not get to. Of what floats comes first what is `odd` for its kind, then
-	-- what else stands out, then what is `alike` its kind or the things around it.
-	local function survey(holder)
-		local deadline = os.clock() + MOST_SECONDS
+	-- Measures what `holder` holds, as much as it can until `deadline`; the next
+	-- look at it goes on there. Gives the faults by their weight, the worst first,
+	-- the things, how many pieces the ground is made of, and how many things it
+	-- did not get to, and where. Of what floats comes first what is `odd` for its
+	-- kind, then what else stands out, then what is `alike` its kind or the things
+	-- around it.
+	local function survey(holder, deadline: number)
 		local all, ground = thingsIn(holder)
 		local things, faults, floating = {}, {}, {}
 		local function add(weight, element, text, other, amount)
@@ -1320,7 +1322,7 @@ function BridgeLooks.create(context)
 			end)
 		end
 		if looked == #all then
-			return kinds, things, ground, nil
+			return kinds, things, ground, 0, ""
 		end
 		local counts, left = {}, {}
 		for index = looked, #all - 1 do
@@ -1334,7 +1336,7 @@ function BridgeLooks.create(context)
 		for index = 1, math.min(#left, 5) do
 			table.insert(places, `{counts[left[index]]} in {pathOf(left[index])}`)
 		end
-		return kinds, things, ground, `{#all - looked} more were not looked at in {MOST_SECONDS} seconds ({table.concat(places, ", ")}{if #left > 5 then ", ..." else ""}); the same look again goes on with them`
+		return kinds, things, ground, #all - looked, `{table.concat(places, ", ")}{if #left > 5 then ", ..." else ""}`
 	end
 
 	-- Where what is alike begins in the floating `faults`, how many it is, and
@@ -1426,7 +1428,7 @@ function BridgeLooks.create(context)
 	-- A line for each kind of fault: the thing it is worst for, how many more
 	-- have it, and the next ones with their numbers. Then how the rest stands.
 	local function linesInside(holder)
-		local kinds, things, ground, later = survey(holder)
+		local kinds, things, ground, unseen, places = survey(holder, os.clock() + MOST_SECONDS)
 		local lines = {}
 		for weight, faults in kinds do
 			local alike, others, usual = alikeIn(faults)
@@ -1450,15 +1452,16 @@ function BridgeLooks.create(context)
 			return a.w > b.w
 		end)
 		local rest = standsInside(holder, things, ground)
-		if rest and later then
-			rest = `{rest}; {later}`
+		if unseen > 0 then
+			local later = `{unseen} more were not looked at in {MOST_SECONDS} seconds ({places}); the same look again goes on with them`
+			rest = if rest then `{rest}; {later}` else later
 		end
-		return lines, rest or later
+		return lines, rest
 	end
 
 	-- The instance at `path`, or where that is stored in a place, its copy.
 	local function standing(path: string)
-		local target, problem = api.find(path)
+		local target, problem = api.find(path, true)
 		if target == nil then
 			error(problem, 0)
 		elseif target == workspace or target:IsDescendantOf(workspace) then
@@ -1490,6 +1493,7 @@ function BridgeLooks.create(context)
 	-- the outermost, and what something beside it holds stays where it is.
 	local function toGround(params)
 		local things, left, targets, asked = {}, {}, {}, {}
+		local deadline = os.clock() + GROUND_SECONDS
 		for _, path in params.paths do
 			local target = standing(path)
 			if not asked[target] then
@@ -1505,7 +1509,11 @@ function BridgeLooks.create(context)
 			if params.found and over then
 				continue
 			elseif target:IsA("Folder") or api.isPlace(target) then
-				local kinds, _, _, later = survey(target)
+				local kinds, _, _, unseen, places = survey(target, deadline)
+				if unseen > 0 then
+					table.insert(left, `{pathOf(target)}: nothing was set down, {unseen} of its things were not looked at in {GROUND_SECONDS} seconds ({places}); name folders or things in it`)
+					continue
+				end
 				local faults = kinds[FLOATS] or {}
 				local alike, others, usual = alikeIn(faults)
 				for index = 1, alike - 1 do
@@ -1517,7 +1525,6 @@ function BridgeLooks.create(context)
 				if kinds[LEANS] then
 					table.insert(left, `{pathOf(target)}: up, but touching something beside it, so set down only by name: {named(target, kinds[LEANS], 1, MOST_NAMED)}`)
 				end
-				table.insert(left, later)
 				continue
 			end
 			local thing = measure(target, nil, "named")
@@ -1571,8 +1578,13 @@ function BridgeLooks.create(context)
 				continue
 			end
 			local target = realOf(thing.target)
-			local part = if target:IsA("BasePart") then target else target:FindFirstChildWhichIsA("BasePart", true)
-			table.insert(moves, { p = context.pathOf(target), by = by, part = context.pathOf(part), y = part.Position.Y, on = pathOf(thing.ground) })
+			local parts = {}
+			for _, part in { target, table.unpack(target:GetDescendants()) } do
+				if part:IsA("BasePart") then
+					table.insert(parts, { part.Position.X, part.Position.Y, part.Position.Z })
+				end
+			end
+			table.insert(moves, { p = context.pathOf(target), by = by, parts = parts, on = pathOf(thing.ground) })
 		end
 		return { ok = true, moves = moves, stands = stands, left = left }
 	end
@@ -1741,17 +1753,17 @@ function BridgeLooks.create(context)
 		return result
 	end
 
-	-- A path in Workspace or in another service, or the only instance of that
-	-- name anywhere in Workspace. A part named like the model it is in is not
-	-- another one.
-	function api.find(path: string)
+	-- A path in Workspace or in another service, or where it is not `whole` the
+	-- only instance of that name anywhere in Workspace. A part named like the
+	-- model it is in is not another one.
+	function api.find(path: string, whole: boolean?)
 		local first = string.match(path, "^[^%.]+") or path
-		local stored = workspace:FindFirstChild(first) == nil and game:FindFirstChild(first) ~= nil
+		local stored = (whole or workspace:FindFirstChild(first) == nil) and game:FindFirstChild(first) ~= nil
 		local target, problem = context.resolve(if stored then `game.{path}` else path)
 		if target then
 			return target, nil
 		end
-		if stored then
+		if stored or whole then
 			return nil, problem
 		end
 		local name = string.gsub(string.match(path, "([^%.]+)$") or path, "%[%d+%]$", "")

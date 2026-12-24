@@ -16,7 +16,7 @@ pub(crate) struct MonitorArgs {
     action: String,
     #[arg(
         value_name = "FILE",
-        help = "Saved .gprx captures: one for analyze; for compare two or more, in turns of A and B"
+        help = "Saved captures, .gprx or the .x.html of a phone or server: one for analyze; for compare two or more, in turns of A and B"
     )]
     files: Vec<PathBuf>,
     #[arg(
@@ -34,6 +34,13 @@ pub(crate) struct MonitorArgs {
     a: Option<String>,
     #[arg(long, value_name = "LUAU", requires = "a")]
     b: Option<String>,
+    #[arg(
+        long,
+        value_name = "MS",
+        default_value_t = 16.7,
+        help = "How long a frame may take: 16.7 is 60 a second"
+    )]
+    budget: f64,
     #[arg(
         long,
         num_args = 2,
@@ -80,7 +87,7 @@ pub(crate) struct MonitorArgs {
     bridge: BridgeConnectionArgs,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Parameters {
     action: String,
@@ -95,6 +102,9 @@ struct Parameters {
     target: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     output_path: Option<PathBuf>,
+    /// Whether a client joined while Edit recorded, and says what it got when.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    join: bool,
 }
 
 /// How long the plugin records when `start` names no `--seconds`.
@@ -107,6 +117,10 @@ const HEAP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(45);
 const ENDED_CAPTURE_TIMEOUT: Duration = Duration::from_secs(12);
 /// Finding the users of every asset takes as long as the place is large.
 const ASSETS_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long `scene` hides one thing after the other, and how long all of it may
+/// take: a little more than the chunk gives itself.
+const SCENE_SECONDS: f64 = 15.0;
+const SCENE_LONGEST_SECONDS: f64 = 115.0;
 const PAGE_BYTES: u64 = 3 * 1024 * 1024;
 const PAGES_AT_ONCE: usize = 4;
 
@@ -117,11 +131,6 @@ impl Parameters {
             "snapshot" | "start" | "stop" | "heap" | "assets"
         ) {
             bail!("Unknown performance action");
-        }
-        if self.action == "assets" && self.server {
-            bail!(
-                "A server loads no textures, meshes or sounds; give --player N, or neither for Edit"
-            );
         }
         if self.action == "heap" && self.player.is_none() && !self.server {
             bail!(
@@ -176,6 +185,7 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
         scope: args.scope.as_deref(),
         thread: args.thread.as_deref(),
         counter: args.counter.as_deref(),
+        budget: args.budget,
         ..Default::default()
     };
     if matches!(args.action.as_str(), "analyze" | "compare") {
@@ -187,7 +197,7 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
             );
         }
         let result = if args.action == "compare" {
-            super::microprofiler::compare(&args.files)?
+            super::microprofiler::compare(&args.files, args.budget)?
         } else {
             let [path] = args.files.as_slice() else {
                 bail!("analyze takes one capture, as in `rbx perf analyze FILE.gprx`");
@@ -227,8 +237,14 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
     }
     let out = match args.out.clone() {
         Some(path) => Some(std::path::absolute(path)?),
-        None if heap => Some(captures::new_file("heap.json")?),
-        None if stops => Some(captures::new_file("perf.gprx")?),
+        None if heap => Some(captures::new_file(&format!(
+            "{}.json",
+            automation_token("heap")
+        ))?),
+        None if stops => Some(captures::new_file(&format!(
+            "{}.gprx",
+            automation_token("perf")
+        ))?),
         None => None,
     };
     let mut parameters = Parameters {
@@ -249,9 +265,10 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
         server: args.server,
         target: heap.then(|| if args.server { "server" } else { "client" }.to_string()),
         output_path: out.clone().filter(|_| measured.is_none()),
+        join: false,
     };
     parameters.validate()?;
-    let mut result = ask(&args, &parameters)?;
+    let mut result = ask(&args.bridge, &parameters)?;
     if let Some(seconds) = measured {
         match (&args.a, &args.b) {
             (Some(a), Some(b)) => take_turns(&args, seconds, [a, b])?,
@@ -261,16 +278,16 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
         parameters.seconds = None;
         parameters.capture_id = result["captureId"].as_str().map(str::to_owned);
         parameters.output_path = out;
-        result = ask(&args, &parameters)?;
+        result = ask(&args.bridge, &parameters)?;
     }
     if stops && let Some(path) = result["path"].as_str() {
         let path = Path::new(path);
         result = match args.a {
-            Some(_) => super::microprofiler::compare_variants(path)?,
+            Some(_) => super::microprofiler::compare_variants(path, args.budget)?,
             None => super::microprofiler::analyze(path, question, None)?,
         };
         if args.server
-            && let Some(rate) = result["heartbeat"]["fps"].as_f64().and_then(fast_server)
+            && let Some(rate) = result["heartbeat"]["fps"].as_f64().and_then(other_rate)
         {
             result["serverRate"] = json!(rate);
         }
@@ -278,24 +295,73 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
     print_json_output(&result, false)
 }
 
-fn ask(args: &MonitorArgs, parameters: &Parameters) -> Result<Value> {
+fn ask(bridge: &BridgeConnectionArgs, parameters: &Parameters) -> Result<Value> {
     daemon_result(
         op::PERFORMANCE_MONITOR,
         None,
         serde_json::to_value(parameters)?,
         false,
-        Some(&args.bridge),
+        Some(bridge),
     )
 }
 
-/// Studio's play server runs several frames where a live one runs one, so what
-/// a game does every frame looks as much more expensive there.
-fn fast_server(fps: f64) -> Option<String> {
+/// Begins to record the Edit window, in which ordinary Play then runs.
+pub(super) fn record_join(bridge: &BridgeConnectionArgs) -> Result<()> {
+    let parameters = Parameters {
+        action: "start".into(),
+        seconds: Some(120.0),
+        ..Default::default()
+    };
+    ask(bridge, &parameters).map(|_| ())
+}
+
+/// Ends that recording unread, when nobody joined.
+pub(super) fn drop_join(bridge: &BridgeConnectionArgs) -> Result<()> {
+    let parameters = Parameters {
+        action: "stop".into(),
+        ..Default::default()
+    };
+    ask(bridge, &parameters).map(|_| ())
+}
+
+/// Ends that recording and tells what the player waited for until now, or as
+/// far as the join came.
+pub(super) fn end_join(bridge: &BridgeConnectionArgs, is_ready: bool) -> Result<Value> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    let parameters = Parameters {
+        action: "stop".into(),
+        output_path: Some(captures::new_file("join.gprx")?),
+        join: true,
+        ..Default::default()
+    };
+    let recorded = ask(bridge, &parameters)?;
+    let ready = is_ready.then_some(now.as_millis() as f64);
+    super::microprofiler::join(recorded_path(&recorded)?, ready, |names| {
+        let names = crate::bytecode::edit::luau_string_list(names);
+        let code = format!("local NAMES = {names} {SCRIPTS}");
+        let parameters = json!({"code": code, "timeout": 10.0, "edit": true});
+        daemon_result(op::LUAU, None, parameters, false, Some(bridge))
+            .map(|answer| returned_value(&answer))
+    })
+}
+
+fn recorded_path(recorded: &Value) -> Result<&Path> {
+    let path = recorded["path"].as_str().with_context(|| {
+        let why = recorded["traceMissing"].as_str().unwrap_or_default();
+        format!("Studio recorded no frames, so nothing was timed: {why}")
+    })?;
+    Ok(Path::new(path))
+}
+
+/// Studio's play server has another rate than a live one, four times as high or
+/// lower on a busy computer, so its heartbeats hold more or less of the work.
+fn other_rate(fps: f64) -> Option<String> {
     const LIVE: f64 = 60.0;
-    (fps > LIVE * 1.2).then(|| {
+    let times = LIVE / fps;
+    (!(0.83..1.2).contains(&times)).then(|| {
         format!(
-            "{fps:.0} frames a second here, {LIVE} on a live server: what is sent every frame is {:.1} times less there",
-            fps / LIVE
+            "{fps:.0} heartbeats a second here, {LIVE} on a live server: there what runs or is sent in every heartbeat comes {times:.2} times as often, and each holds {:.2} times the calls and the physics",
+            1.0 / times
         )
     })
 }
@@ -314,18 +380,32 @@ fn run_with(args: &MonitorArgs, server: bool, mut parameters: Value) -> Result<V
     daemon_result(op::LUAU, None, parameters, false, Some(&args.bridge))
 }
 
-/// Switches between two variants while a capture runs, each switch marked by
-/// a scope, and leaves the first.
+/// The frames in which the engine still does what a switch asked for.
+const SETTLING_FRAMES: usize = 3;
+
+/// Ends what the variant before connected and started. In Edit, `script` is the
+/// plugin itself.
+const REPLACE: &str = "local before = shared.reniumVariant shared.reniumVariant = script if before then before:Destroy() end";
+
+/// Switches between two variants while a capture runs and leaves the first. Two
+/// scopes mark each switch: where it begins, and where it has taken effect.
 fn take_turns(args: &MonitorArgs, seconds: f64, variants: [&str; 2]) -> Result<()> {
     let pairs = (seconds / 2.0).clamp(2.0, 10.0) as usize;
     let turn = Duration::from_secs_f64(seconds / (pairs * 2) as f64);
+    let replace = match args.server || args.player.is_some() {
+        true => REPLACE,
+        false => "",
+    };
     let switch = |variant: usize| {
-        let scope = super::microprofiler::VARIANTS[variant];
+        let mark = |scope| format!("debug.profilebegin(\"{scope}\") debug.profileend()");
         let code = format!(
-            "debug.profilebegin(\"{scope}\") debug.profileend() {}",
-            variants[variant]
+            "{} {replace}; (function() {}\nend)() for _ = 1, {SETTLING_FRAMES} do task.wait() end {}",
+            mark(super::microprofiler::SWITCH),
+            variants[variant],
+            mark(super::microprofiler::VARIANTS[variant])
         );
-        run(args, args.server, &code, 10.0)
+        let parameters = json!({"code": code, "timeout": 10, "keepAlive": true});
+        run_with(args, args.server, parameters)
     };
     for index in 0..pairs * 2 {
         // A B, B A, A B: a trend over the whole capture evens out.
@@ -339,6 +419,7 @@ fn take_turns(args: &MonitorArgs, seconds: f64, variants: [&str; 2]) -> Result<(
 const SCENE: &str = include_str!("monitor/scene.luau");
 const BODIES: &str = include_str!("monitor/bodies.luau");
 const TRAFFIC: &str = include_str!("monitor/traffic.luau");
+const SCRIPTS: &str = include_str!("monitor/scripts.luau");
 
 /// What of the game costs drawing, physics or traffic, by name.
 fn look(args: &MonitorArgs, top: usize) -> Result<Value> {
@@ -355,8 +436,7 @@ fn look(args: &MonitorArgs, top: usize) -> Result<Value> {
         "scene" => {
             let mut result = json!({});
             if client {
-                let drawing = run(args, false, &code(SCENE), 60.0)?;
-                put_returned(&mut result, "drawing", &drawing);
+                result["drawing"] = scene(args, top)?;
             }
             let physics = run(args, !client, &code(BODIES), 10.0)?;
             put_returned(&mut result, "physics", &physics);
@@ -379,28 +459,51 @@ fn look(args: &MonitorArgs, top: usize) -> Result<Value> {
                 let sent =
                     |side: &mut Value| side.as_object_mut().and_then(|side| side.remove("remotes"));
                 result["toServer"] = sent(&mut result).into();
-                let rate = result["framesPerSecond"].as_f64().and_then(fast_server);
+                let mut engine = json!({"server": result["engine"].take()});
+                let rate = result["framesPerSecond"].as_f64().and_then(other_rate);
                 if let Some(rate) = rate {
                     result["framesPerSecond"] = json!(rate);
                 }
                 if let Some(mut to_client) = to_client {
                     result["toClient"] = sent(&mut to_client).into();
                     add_held(&mut result, &to_client["held"]);
-                    // Studio on Windows does not measure what a client
-                    // receives, so there the server's number stays.
-                    let mut engine = result["engine"].as_object().cloned().unwrap_or_default();
-                    if let Some(measured) = to_client["engine"].as_object_mut() {
-                        engine.append(measured);
-                    }
-                    result["engine"] = json!(engine);
+                    engine["client"] = to_client["engine"].take();
                 } else {
                     result["toClient"] =
                         json!("counted where it arrives: `rbx perf network -p 1` has both sides");
                 }
+                result["engine"] = engine;
                 Ok(result)
             })
         }
     }
+}
+
+/// What each thing in view takes the CPU and the GPU: the chunk hides one at a
+/// time while a recording runs, which knows the frames by what they are without.
+fn scene(args: &MonitorArgs, top: usize) -> Result<Value> {
+    let seconds = args.seconds.unwrap_or(SCENE_SECONDS);
+    ensure!(
+        (1.0..=60.0).contains(&seconds),
+        "scene takes --seconds 1 to 60, the time for its measured frames"
+    );
+    let ask = |action: &str, seconds, output_path| {
+        let parameters = Parameters {
+            action: action.into(),
+            seconds,
+            player: args.player.clone(),
+            output_path,
+            ..Default::default()
+        };
+        ask(&args.bridge, &parameters)
+    };
+    ask("start", Some(120.0), None)?;
+    let code = format!("local TOP, SECONDS = {top}, {seconds} {SCENE}");
+    let seen = run(args, false, &code, SCENE_LONGEST_SECONDS);
+    let recorded = ask("stop", None, Some(captures::new_file("scene.gprx")?))?;
+    let mut drawing = returned_value(&seen?);
+    super::microprofiler::add_costs(recorded_path(&recorded)?, &mut drawing)?;
+    Ok(drawing)
 }
 
 // Edit diagnostics use an explicit bound runtime and never change place data or
@@ -455,6 +558,16 @@ pub(crate) fn result(
                 .runtime_id
         }
     };
+    // Studio tells the memory of textures at the next frame of the window, and
+    // that of Edit draws none until the Play in it ends.
+    ensure!(
+        parameters.action != "assets"
+            || target != BridgeTarget::Edit
+            || !bridge
+                .runtime_pin_for_selector(BridgeTarget::Server, None)
+                .is_ok_and(|server| in_edit_window(bridge, &server.runtime_id)),
+        "Edit draws nothing while a Play runs in its window: list what the player holds with --player 1, or stop the Play"
+    );
     let heap = parameters.action == "heap";
     let call = |mut request: Value| -> Result<Value> {
         request["runtimeId"] = json!(runtime_id);
@@ -479,6 +592,7 @@ pub(crate) fn result(
         Ok(result)
     };
     let pid = bridge.studio_pid_for_runtime(target, &runtime_id)?;
+    let shared = parameters.server && in_edit_window(bridge, &runtime_id);
     // A recording holds what the whole process draws, so the server's needs the
     // lift as well.
     let recording = format!("recording {runtime_id}");
@@ -488,7 +602,7 @@ pub(crate) fn result(
     };
     let ask = || call(serde_json::to_value(&parameters)?);
     let mut result = match parameters.action.as_str() {
-        "assets" => with_texture_memory(pid, ask)?,
+        "assets" if !parameters.server => with_texture_memory(pid, ask)?,
         _ => ask()?,
     };
     if let Some(lift) = lift {
@@ -498,6 +612,20 @@ pub(crate) fn result(
     }
     if let Some(measured) = result.get_mut("measured") {
         super::frames::say_held(measured, parameters.player.as_deref());
+        if shared {
+            measured["shared"] = json!(true);
+        }
+        if parameters.join {
+            let state = bridge.call_for_selector_runtime_with_timeout(
+                "playerState",
+                json!({"joined": true}),
+                BridgeTarget::Client,
+                None,
+                None,
+                Some(Duration::from_secs(3)),
+            )?;
+            measured["joined"] = state["joined"].clone();
+        }
     }
     result["pid"] = json!(pid);
     let Some(path) = output_path.filter(|_| result["bytes"].is_u64()) else {
@@ -613,7 +741,6 @@ mod tests {
                 ][..],
                 "--a and --b go with",
             ),
-            (&["assets", "--server"], "give --player N"),
             (&["scene"], "`rbx perf scene -p 1`"),
             (&["--repeat", "1", "x()"], "2 to 2000"),
             (
@@ -638,6 +765,7 @@ mod tests {
         };
         let here = std::env::current_dir().unwrap();
         let [unnamed, named] = [saved(&[]), saved(&["--out", "heap.json"])];
+        assert_ne!(unnamed, saved(&[]), "the next one leaves it alone");
         crate::daemon::TEST_DAEMON.set(None);
         assert_eq!(unnamed.extension(), Some("json".as_ref()));
         assert!(unnamed.is_absolute() && !unnamed.starts_with(&here));
@@ -645,9 +773,27 @@ mod tests {
     }
 
     #[test]
+    fn a_server_that_is_faster_or_slower_than_a_live_one_says_so() {
+        assert_eq!(other_rate(59.8), None);
+        for (fps, said) in [
+            (
+                240.0,
+                "comes 0.25 times as often, and each holds 4.00 times the calls",
+            ),
+            (
+                30.0,
+                "comes 2.00 times as often, and each holds 0.50 times the calls",
+            ),
+        ] {
+            let rate = other_rate(fps).unwrap();
+            assert!(rate.contains(said), "{rate}");
+        }
+    }
+
+    #[test]
     fn the_scripts_a_look_runs_are_whole() {
         let lua = mlua::Lua::new();
-        for code in [SCENE, BODIES, TRAFFIC, repeat::INSTANCES] {
+        for code in [SCENE, BODIES, TRAFFIC, SCRIPTS, repeat::INSTANCES] {
             lua.load(code).into_function().unwrap();
         }
         // What a held window draws cannot be told from what is hidden there.
@@ -668,7 +814,7 @@ mod tests {
             ("stop", Some("id"), None, Some("1"), true, false),
             ("snapshot", None, Some(10.), None, false, false),
             ("assets", None, None, Some("1"), false, true),
-            ("assets", None, None, None, true, false),
+            ("assets", None, None, None, true, true),
         ] {
             assert_eq!(
                 Parameters {
@@ -679,7 +825,7 @@ mod tests {
                     player: player.map(str::to_owned),
                     target: (action == "heap").then(|| "server".into()),
                     server,
-                    output_path: None,
+                    ..Default::default()
                 }
                 .validate()
                 .is_ok(),

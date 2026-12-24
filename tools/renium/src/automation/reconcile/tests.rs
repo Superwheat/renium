@@ -293,17 +293,36 @@ fn pulled_baseline_records_studio_bytes_even_when_restoration_publishes_no_file_
     assert!(!recorded.entries.contains_key(&added));
     assert_eq!(fs::read(root.join(&source))?, b"return 'later user edit'");
     // A push of the file settles its conflict and with that the review.
-    let mut record = load_record(&context, "pull-test")?.unwrap();
     let detail = format!("{} changed on both sides", conflict_path(&source));
-    record.conflicts = vec![Conflict::new(ConflictKind::Script, &source, detail)].into();
-    write_record(&context, "pull-test", &record)?;
-    let pushed = [root.join(&source)];
-    assert!(Coordinator::default().advance_baseline(
-        &context,
-        "pull-test",
-        &pushed,
-        BaselineSide::Editor
-    )?);
+    let conflicts = Arc::from(vec![Conflict::new(ConflictKind::Script, &source, detail)]);
+    let synced = || SyncedFiles {
+        path: pull_state_path(&root, "pull-test"),
+        ..Default::default()
+    };
+    let sent = std::slice::from_ref(&source);
+    synced().remember(
+        sent,
+        &[],
+        &crate::snapshot::export::collect_publish_hashes(&root, sent)?,
+        BTreeMap::new(),
+    )?;
+    for (text, left) in [
+        ("return 'later user edit'", Vec::new()),
+        ("return 'not sent'", vec![source.clone()]),
+    ] {
+        fs::write(root.join(&source), text)?;
+        let mut record = load_record(&context, "pull-test")?.unwrap();
+        record.conflicts = Arc::clone(&conflicts);
+        write_record(&context, "pull-test", &record)?;
+        let (pushed, side) = ([root.join(&source)], BaselineSide::Pushed);
+        let advanced =
+            Coordinator::default().advance_baseline(&context, "pull-test", &pushed, side)?;
+        assert_eq!(advanced, (left.is_empty(), left), "{text}");
+        let recorded = load_record(&context, "pull-test")?.unwrap();
+        let held = recorded.baseline.unwrap().load(&root, "pull-test")?;
+        let sent = SnapshotEntry::File(b"return 'later user edit'".to_vec());
+        assert!(held.entries[&source] == sent, "{text}");
+    }
     let _ = fs::remove_dir_all(root);
     Ok(())
 }
@@ -4341,7 +4360,7 @@ fn copies_apart(
 
 #[test]
 fn a_store_prepared_from_its_changed_instances_is_pushed_as_the_whole_documents_push_it() {
-    use crate::tests::support::{SimRng, run_seeds};
+    use crate::tests::support::{SimRng, run_seeds_and};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let (from_changed, whole, planned, unchanged_stores) = (
@@ -4362,7 +4381,7 @@ fn a_store_prepared_from_its_changed_instances_is_pushed_as_the_whole_documents_
     // The copies of each store this test prepares (`copies_key`).
     let copies = std::sync::Mutex::new(HashSet::new());
     let paired_first_before = super::replacement::PAIRED_FIRST.load(Ordering::Relaxed);
-    run_seeds(300, |seed, _| {
+    run_seeds_and(300, &[596, 2601], |seed, _| {
         use crate::settings::bytecode::blocks::sim::{blocks_of_both, in_blocks};
         let mut rng = SimRng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         // Stores of several blocks: a block both copies hold byte for byte
@@ -4557,6 +4576,8 @@ fn a_store_prepared_from_its_changed_instances_is_pushed_as_the_whole_documents_
                         after.entries.get(&path),
                         verification,
                     )
+                    // Of two instances apart either one may be named.
+                    .map(|mismatch| mismatch.is_some())
                     .map_err(|error| format!("{error:#}"))
                 ));
             }

@@ -2170,7 +2170,7 @@ pub(super) struct ScriptGrepArgs {
     )]
     pub(super) untranslated: bool,
     #[arg(
-        help = "Find what backdoors and viruses in free models are made of: code required by an id or a computed value, run from a text, pushed out of sight or spelled in codes, data sent out, sales of a fixed id, teleports away; the same script in many models comes once",
+        help = "Find what backdoors and viruses in free models are made of: code required by an id or a computed value, run from a text, pushed out of sight or spelled in codes, assets inserted by id, web requests; fixed ids for sale and of teleports come apart from it, the same script in many models comes once",
         long,
         conflicts_with_all = ["query", "texts", "requires", "unrequired", "remotes", "unkept", "count", "functions", "body", "only_matching", "regex", "word", "offset", "context", "before_context", "after_context"]
     )]
@@ -2458,6 +2458,12 @@ pub(super) struct StartStopPlayArgs {
         conflicts_with_all = ["until", "stop", "kill_orphans"]
     )]
     pub(super) no_ready: bool,
+    #[arg(
+        help = "Record the join of ordinary Play from its launch on and return as `join` what the player waited for: the phases until the game is ready (--until, --client-until, or what a start waits for by itself), scripts that waited and in which call, frames that froze, assets",
+        long,
+        conflicts_with_all = ["no_ready", "stop", "add_players", "leave", "kill_orphans"]
+    )]
+    pub(super) join: bool,
     #[arg(
         help = "Start without the project's start condition and without what a restart repeats",
         long,
@@ -2771,6 +2777,7 @@ impl TestPlayArgs {
             client_result: self.client_result,
             rejoin: self.rejoin,
             no_ready: false,
+            join: false,
             plain: self.plain,
             remember: false,
             at: self.at,
@@ -4219,6 +4226,9 @@ pub(super) struct PushEditorChangesArgs {
     #[arg(skip)]
     pub(crate) written_stores:
         Option<std::sync::Arc<std::sync::Mutex<Vec<crate::editor::types::StoreWrite>>>>,
+    /// Is told what the push sends.
+    #[arg(skip)]
+    pub(crate) told: Option<std::sync::mpsc::Sender<crate::editor::types::SentParts>>,
     /// What the named files no longer give.
     #[arg(skip)]
     pub(crate) dropped: Option<std::sync::Arc<crate::automation::reconcile::ReconcilePushPlan>>,
@@ -4282,6 +4292,7 @@ impl PushEditorChangesArgs {
             inline_release_tracking: None,
             last_sync: None,
             written_stores: None,
+            told: None,
             dropped: None,
             lost_stores: Vec::new(),
             no_review: false,

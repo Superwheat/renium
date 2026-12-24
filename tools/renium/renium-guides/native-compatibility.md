@@ -1,31 +1,37 @@
-# Native compatibility
+# Native compatibility: what works after a Studio update
 
-Studio updates do not disable native features by version. `rbx native-probe --pid PID` performs read-only structural checks and prints one verdict per operation: `native`, `degraded` with what was found instead, or `unsupported` where Renium has no such operation on this platform. `--require-native` exits unsuccessfully if any operation is degraded. `rbx status` and `rbx dr` include the selected process's cached verdicts and reasons. A passing probe validates locators; it does not claim a runtime stress test passed.
+Some of what Renium does calls functions inside Studio. After an update of Studio it looks for each of them again.
 
-`rbx native-probe --studio PATH_TO_STUDIO_EXECUTABLE` does the same lookups in an executable for this computer's platform without starting it. What only a running Studio can show is named in the reason, or has the verdict `runningOnly`. On Windows a library that lies beside the executable, such as Studio's Qt and `mimalloc.dll`, is checked with it.
+```powershell
+rbx status                                       # the verdicts of the connected Studio; also in rbx dr
+rbx native-probe --pid PID                       # one verdict per operation, with the reason
+rbx native-probe --studio PATH_TO_STUDIO_EXE     # of a Studio that is not running
+rbx native-patch update                          # signed patches for the installed Studio, which Renium also fetches by itself
+```
 
-On Windows, `publishAs` locates StudioPublishService in the active Edit model and discovers the method and its defaults from the running Studio. It checks the signature, ownership and identity request. If discovery fails, the probe and Publish As report the same reason. To run the identity read without uploading, use `rbx publish --as PLACE_ID --universe UNIVERSE_ID --dry-run`.
+- `native`: the operation is there. This is not a test of what it does.
+- `degraded`: this Studio has changed, and the reason says what was found instead. Renium uses the plugin where that can do the job. A protected value it cannot move safely stays pending with an error. Run `rbx upd apply` and `rbx native-patch update`, and if it stays, report it (`RENIUM/bug-reports.md`).
+- `unsupported`: this system has no such operation.
+- `runningOnly`: only a running Studio can tell.
 
-`textureMemory` lets `rbx perf assets` ask Studio for the memory of each texture. Studio answers only its own scripts that question; Renium lifts that for this one function while it asks and puts it back at once. Without it the command refuses and changes nothing.
+`--require-native` fails when anything is degraded.
 
-On Windows, `layoutSaving` writes the user's own changes to Studio's window, toolbars and panels where Studio reads them at its next start, within a second of the change, so ending Studio in any way keeps them. It covers the main window and the server and client windows of a test in every connected Studio.
-Changes made by Renium, a test or Studio itself are not saved as the user's preference: window sizes, panels, simulated devices, and the render quality and network conditions of one test window. `gfx` and `net` in Edit still persist, because the next test window reads them from Studio's settings file.
-A window the user did not change no longer replaces a newer layout when it closes, and Studio's settings files keep newer values another Studio saved. Studio takes its panels apart while it plays in the same window, so a panel moved during such a Play is saved when Play stops. Studio saves the settings of the in-game menu when the game ends.
-A Studio build without a needed Qt function or layout name saves as it does without Renium, and the verdict names what is missing.
+## What single operations mean for the user
 
-A failed operation uses its available plugin path. Source verification remains available. Protected values without a lossless bridge path remain pending with a precise error. Cancelling a recording restores Terrain explicitly on every platform.
+- `publishAs`: `rbx publish --as PLACE_ID --universe UNIVERSE_ID --dry-run` tests it without an upload.
+- `textureMemory`: without it `rbx perf assets` refuses.
+- `separateSaves`: without it `--saves copy` does not start.
+- `layoutSaving`: what the user changes of Studio's windows, toolbars and panels is saved within a second, so ending Studio in any way keeps it. A panel moved during ordinary Play is saved when Play stops. What Renium, a test or Studio changes is not saved as the user's, except `gfx` and `net` in Edit.
+- `signIn`: Studios that start together take turns with renewing the sign-in. A Studio without it that starts beside others can sign the user out everywhere. On Windows it covers the Studios Renium starts, and others while Renium's background process runs.
 
-Maintainers: `powershell -File tools/renium/tests/native-canary.ps1` downloads the current WindowsStudio64 deployment into a scratch directory, probes its files, then launches its scratch place without taking focus, probes that Studio and writes a per-operation table for both. It stops only its own scratch window and leaves evidence. Use `-Studio PATH -Place FILE` to compare an installed build.
-The scheduled **Studio native canary** workflow looks for the newest released Windows and Mac Studio every four hours and probes a build once for the locators as they are. The Windows job runs on `self-hosted, Windows, X64` and starts that Studio; the Mac job runs on GitHub's macOS runner and reads only the executable (`tools/renium/tests/native-canary.sh RENIUM VERSION DIRECTORY`). A degraded operation fails the run and every later run until the locators or the released build change.
+## What a Mac does not have
 
-When a probe fails, retain `probes.json` and the deployment manifest; read what the reason says was found instead, and correct what the lookup in `src/studio/native/serializer` knows about Studio. Never match instruction bytes, registers or distances. Add the new form as a small synthetic sample beside the old one and rerun probes plus the affected operation on a scratch place, including reconnects. Never extend a build allowlist or relax allocator/ownership checks to make a probe pass. Windows CI does not verify macOS runtime behavior, and the Mac canary does not start Studio.
+`--saves copy`, `rbx fps`, the gamepad, package actions, protected functions (`rbx access call`) and `layoutSaving`. In a Studio before 0.745 protected properties go through the plugin.
 
-On Windows the lookups are in `x64/`: `flow.rs` follows arguments, fields and calls through a function, `image.rs` answers with the strings, types, method tables, functions and callers of the executable, and every other file finds one part of Studio with them, exactly one or a report of what it found. They run the same on a Studio's files and for a running Studio, whose code must equal its file before anything is called. Results are kept per executable.
-Native `functionCalls` that answer later need a Studio that hands callbacks over as tagged callables, which Studio does since 0.745.
-`packageNotices` finds the flag by its name in Studio's own registration. `backgroundLaunch` checks the window functions Studio imports, which Renium replaces so a starting Studio does not take the focus, and `instanceLimit` the local flags that let more Studio windows open.
+## For maintainers of Renium
 
-macOS uses the same verdict model. Its lookups follow what a function does with its arguments across calls, whatever registers, instruction order or offsets the compiler chose (`arm64_flow.rs`): the types, strings, reflected members and call graph of the executable name the candidates (`macos_image.rs`), and each lookup in `macos_lookup.rs` accepts exactly one or reports what it found. Results are kept per executable. A running Studio must still hold the same code, method tables and reflected members before anything is called.
-Reflected properties are read and written through the method that copies them between two instances; the text form comes from the slots that `Instance.Name` shows. Work reaches a place through the only queue method that moves a tagged callback, and Studio before 0.745 has none, so protected properties use the plugin path there.
-Studio action probes look up the window's QAction without activating it; for a file they check the Qt functions its libraries export. Viewport capture accepts both the engine and launcher bundle layouts and checks Screen Recording access without opening a permission prompt.
-Service deserialization, native attribute observation, package actions, separate saves, the frame rate unlock and the virtual gamepad have no macOS implementation, and macOS input uses the Studio bridge. Of the native functions only `GetDocumentationUrl` is callable there, which Studio removed in 0.750; the others answer through a callback Renium does not make on macOS.
-`layoutSaving` is also missing there: it needs the same Qt and docking functions rebound in the macOS helper, that helper in Studios the user opened, and the time of the last user input from `CGEventSourceSecondsSinceLastEventType`. These gaps report `unsupported`.
+- `powershell -File tools/renium/tests/native-canary.ps1` downloads the current Windows Studio into a scratch folder, probes its files, starts it with a scratch place in the background, probes it again and writes a table of both. `-Studio PATH -Place FILE` takes an installed one. `tools/renium/tests/native-canary.sh RENIUM VERSION DIRECTORY` reads a Mac Studio's executable without starting it.
+- The workflow **Studio native canary** does both for every new release of Studio, and fails until a degraded operation is fixed.
+- When a probe fails keep `probes.json` and the deployment manifest, and correct what the lookup in `src/studio/native/serializer` knows (Windows in `x64/`, Mac in `macos_lookup.rs` and `arm64_flow.rs`). A lookup accepts exactly one place or reports what it found.
+- Never match instruction bytes, registers or distances, never extend a list of allowed builds, and never relax the checks of allocator or ownership to make a probe pass.
+- Add the new form as a small made-up sample beside the old one, then run the probes and the affected operation on a scratch place, with reconnects. CI on Windows proves nothing about a running Mac Studio.

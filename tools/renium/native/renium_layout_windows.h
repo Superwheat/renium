@@ -54,6 +54,8 @@ struct Qt
     void* (*saveGeometry)(const void*, void*);
     void* (*saveToolbars)(const void*, void*, int);
     bool (*saveDocks)(void*, void*);
+    void* (*application)();
+    void (*stateChanged)(void*, int);
 };
 
 struct Hooks
@@ -511,6 +513,8 @@ static const Need needs[] = {
     {"Qt5Widgets.dll", "?saveGeometry@QWidget@@QEBA?AVQByteArray@@XZ", &qt.saveGeometry},
     {"Qt5Widgets.dll", "?saveState@QMainWindow@@QEBA?AVQByteArray@@H@Z", &qt.saveToolbars},
     {"QtitanDocking.dll", "?saveStateToDevice@DockPanelManager@Qtitan@@QEAA_NPEAVQIODevice@@@Z", &qt.saveDocks},
+    {"Qt5Core.dll", "?instance@QCoreApplication@@SAPEAV1@XZ", &qt.application},
+    {"Qt5Gui.dll", "?applicationStateChanged@QGuiApplication@@QEAAXW4ApplicationState@Qt@@@Z", &qt.stateChanged},
 };
 
 // Whichever library it is imported from: Windows spreads its functions over several.

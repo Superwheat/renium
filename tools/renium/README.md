@@ -361,7 +361,7 @@ Agents and humans share the same topic guides, starting from the [agent guide](r
 | Bulk store queries (`bb`), protected properties and functions (`access`) | [data-properties.md](renium-guides/data-properties.md) |
 | Inspecting, searching, and comparing `.rbxl`/`.rbxm`/`.renium` files | [data-inspect.md](renium-guides/data-inspect.md) |
 | Layout, settings, mappings, mounts, adapters, filters, Rojo import | [configuration.md](renium-guides/configuration.md) |
-| Models, place builds/imports, Roblox packages, Wally, project diffs | [projects.md](renium-guides/projects.md) |
+| Models, place builds/imports, Roblox packages, Wally, roblox-ts | [projects.md](renium-guides/projects.md) |
 | Local/Git/shared links, Git merges, multiple agents, live collaboration | [links.md](renium-guides/links.md) |
 | Play sessions, `rbx test`, multiplayer, fixtures | [playtest.md](renium-guides/playtest.md) |
 | Live Luau (`l`, `lc`), several servers in Edit, detached runners, consoles (`co`), `wait` | [runtime.md](renium-guides/runtime.md) |

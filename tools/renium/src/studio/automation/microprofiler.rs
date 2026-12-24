@@ -1,23 +1,52 @@
 //! MicroProfiler captures on disk: a `.gprx` as Studio recorded it, with what
-//! else was measured beside it, and the analysis of both.
+//! else was measured beside it, or the page a phone or a server saved, and the
+//! analysis of both.
 use super::*;
 use std::collections::BTreeSet;
 
 mod compare;
 mod gprx;
+mod join;
 mod study;
-pub(super) use study::VARIANTS;
+pub(super) use study::{SWITCH, VARIANTS};
 
 /// Studio ends a recording at 128 MiB, after the frame that filled it.
 pub(super) const MAX_CAPTURE_BYTES: u64 = 160 * 1024 * 1024;
 
+/// Whose work a whole answer is about.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Whose {
+    #[default]
+    Process,
+    /// A server in a process of its own, which has a window as well.
+    Server,
+    /// A server in the process of its client and of Edit.
+    SharedServer,
+}
+
+const SHARED: &str =
+    "server, client and Edit share one process in this Play, and their frames cannot be told apart";
+
+impl Whose {
+    fn of(measured: &Value) -> Self {
+        match (&measured["side"], &measured["shared"]) {
+            (side, _) if side != "server" => Self::Process,
+            (_, Value::Bool(true)) => Self::SharedServer,
+            _ => Self::Server,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct Question<'a> {
+    pub whose: Whose,
     pub frame: Option<u32>,
     pub top: usize,
     pub scope: Option<&'a str>,
     pub thread: Option<&'a str>,
     pub counter: Option<&'a str>,
+    /// How long a frame may take, in milliseconds.
+    pub budget: f64,
     /// Frames at the start that are older than the measurement.
     pub earlier: u64,
     /// Whether the answer goes to a file, which has room for every frame.
@@ -138,36 +167,65 @@ fn earlier(measured: &Value) -> u64 {
     measured["earlierFrames"].as_u64().unwrap_or(0)
 }
 
-/// Says before the answer what keeps these captures from telling which variant
-/// is faster: a window Studio held, or pictures that differ.
-fn name_doubts(result: &mut Value, captures: &[(String, Value)]) {
+/// Adds what a capture says itself of the device and the picture: Studio's
+/// recordings and the pages of phones and servers name both.
+fn add_platform(measured: &mut Value, platform: &str) {
+    let Ok(Value::Object(platform)) = serde_json::from_str(platform) else {
+        return;
+    };
+    let named = |keys: &[&str], between| {
+        let named = keys.iter().filter_map(|key| platform.get(*key)?.as_str());
+        Vec::from_iter(named.filter(|name| !name.is_empty())).join(between)
+    };
+    measured["device"] = json!(named(&["Build", "DeviceName", "Platform"], ", "));
+    if measured["viewport"].is_null() {
+        measured["viewport"] = json!(named(&["DrawSize", "QualityLevel"], ", quality "));
+    }
+}
+
+/// Withholds the answer when something else than the variants made these
+/// captures differ: a window Studio held, another picture or another device.
+fn withhold_answer(result: &mut Value, captures: &[(String, Value)]) {
     let held = |(_, measured): &&(String, Value)| measured["held"].is_string();
     let named: Vec<_> = (captures.iter().filter(held))
         .map(|(name, _)| name.as_str())
         .collect();
-    let pictures: BTreeSet<_> = (captures.iter())
-        .filter_map(|(_, measured)| measured["viewport"].as_str())
-        .collect();
-    let mut told = Vec::new();
+    let mut reasons = Vec::new();
     if let Some((_, measured)) = captures.iter().find(held) {
         result["held"] = measured["held"].clone();
-        told.push(format!(
-            "Studio held the window during {} (see held), so this does not tell which is faster in the game",
+        reasons.push(format!(
+            "Studio held the window during {} (see held)",
             named.join(", ")
         ));
     }
-    if pictures.len() > 1 {
-        let pictures = Vec::from_iter(pictures).join(" and ");
-        told.push(format!(
-            "The pictures differ, {pictures}, which changes the times by itself"
+    for (key, name) in [
+        ("viewport", "pictures"),
+        ("side", "runtimes"),
+        ("device", "devices"),
+    ] {
+        let seen: BTreeSet<_> = (captures.iter())
+            .filter_map(|(_, measured)| measured[key].as_str())
+            .collect();
+        if seen.len() > 1 {
+            let seen = Vec::from_iter(seen).join(" and ");
+            reasons.push(format!("the {name} differ: {seen}"));
+        }
+    }
+    if captures
+        .iter()
+        .any(|(_, measured)| Whose::of(measured) == Whose::SharedServer)
+    {
+        reasons.push(format!(
+            "{SHARED}: `rbx play -r -p 1 --mode play` gives the server its own"
         ));
     }
-    told.extend(result["answer"].as_str().map(str::to_owned));
-    result["answer"] = json!(told.join(". "));
+    if !reasons.is_empty() {
+        result["answer"] = json!(format!("No verdict: {}", reasons.join("; ")));
+    }
 }
 
 /// Compares captures measured in turns, as A B A B.
-pub(super) fn compare(paths: &[PathBuf]) -> Result<Value> {
+pub(super) fn compare(paths: &[PathBuf], budget: f64) -> Result<Value> {
     if paths.len() < 2 || paths.len() % 2 == 1 {
         bail!(
             "compare takes captures in the order they were measured, in turns: `rbx perf compare a1.gprx b1.gprx a2.gprx b2.gprx`"
@@ -176,34 +234,99 @@ pub(super) fn compare(paths: &[PathBuf]) -> Result<Value> {
     let mut captures = Vec::new();
     let mut conditions = Vec::new();
     for path in paths {
-        let (bytes, measured) = read_capture(path)?;
-        let rows = study::rows(&bytes, earlier(&measured));
-        captures.push(rows.with_context(|| path.display().to_string())?);
+        let (bytes, mut measured) = read_capture(path)?;
+        let frames = study::frames(&bytes, earlier(&measured), Whose::of(&measured))
+            .with_context(|| path.display().to_string())?;
+        add_platform(&mut measured, &frames.platform);
+        captures.push(frames);
         conditions.push((path.display().to_string(), measured));
     }
-    let turns = captures
-        .chunks_exact(2)
-        .map(|pair| (pair[0].clone(), pair[1].clone()))
+    let (pairs, _) = captures.as_chunks::<2>();
+    let turns = pairs
+        .iter()
+        .map(|[a, b]| (a.rows.clone(), b.rows.clone()))
         .collect();
-    let mut result = compare::answer(turns);
-    name_doubts(&mut result, &conditions);
+    let mut result = compare::answer(turns, budget);
+    compare::add_memory(&mut result, pairs);
+    withhold_answer(&mut result, &conditions);
     Ok(result)
 }
 
 /// Compares the two variants that took turns while one capture ran.
-pub(super) fn compare_variants(path: &Path) -> Result<Value> {
+pub(super) fn compare_variants(path: &Path, budget: f64) -> Result<Value> {
     let (bytes, measured) = read_capture(path)?;
-    let turns = study::turns(&bytes, earlier(&measured))?;
+    let turns = study::frames(&bytes, earlier(&measured), Whose::of(&measured))?.turns();
     if turns.len() < 2 {
         bail!("The capture holds too few turns of A and B; measure longer, as with --seconds 20");
     }
-    let mut result = compare::answer(turns);
+    let mut result = compare::answer(turns, budget);
     if measured["viewport"].is_string() {
         result["viewport"] = measured["viewport"].clone();
     }
-    name_doubts(&mut result, &[("this recording".to_owned(), measured)]);
+    withhold_answer(&mut result, &[("this recording".to_owned(), measured)]);
     result["capture"] = json!(path);
     Ok(result)
+}
+
+/// Puts beside each thing of a scene what the frames took less without it.
+pub(super) fn add_costs(path: &Path, drawing: &mut Value) -> Result<()> {
+    let (bytes, measured) = read_capture(path)?;
+    let turns = study::views(&bytes, earlier(&measured))?;
+    for list in ["models", "looks", "kinds"] {
+        let lines = drawing[list].as_array().into_iter().flatten();
+        let mut lines: Vec<_> = lines
+            .map(|line| {
+                let view = line["view"].as_u64().unwrap_or(0) as usize;
+                let beside: Vec<_> = turns
+                    .iter()
+                    .filter(|_| view > 0)
+                    .filter_map(|turn| Some((turn.get(&0)?.clone(), turn.get(&view)?.clone())))
+                    .collect();
+                let (sure, cost) = match beside.len() {
+                    0 | 1 => (f64::MIN, String::new()),
+                    _ => compare::cost(beside),
+                };
+                let [name, counts] =
+                    ["name", "cost"].map(|key| line[key].as_str().unwrap_or_default());
+                let between = if cost.is_empty() { "" } else { ", " };
+                (sure, format!("{name}: {cost}{between}{counts}"))
+            })
+            .collect();
+        lines.sort_by(|a, b| b.0.total_cmp(&a.0));
+        drawing[list] = lines.into_iter().map(|(_, line)| line).collect();
+    }
+    let whole: Vec<_> = (turns.iter())
+        .filter_map(|turn| turn.get(&0))
+        .flatten()
+        .cloned()
+        .collect();
+    let view = drawing["view"].as_str().unwrap_or_default();
+    drawing["view"] = json!(format!("{} a frame, {view}", compare::middle(&whole)));
+    drawing["turns"] = json!(turns.len());
+    drawing["capture"] = json!(path);
+    if measured["held"].is_string() {
+        drawing["held"] = measured["held"].clone();
+    }
+    Ok(())
+}
+
+/// What a join waited for up to `ready`, in Unix milliseconds. `find` gives the
+/// paths of the scripts of these names that are the game's.
+pub(super) fn join(
+    path: &Path,
+    ready: Option<f64>,
+    find: impl FnOnce(&[String]) -> Result<Value>,
+) -> Result<Value> {
+    let (bytes, measured) = read_capture(path)?;
+    let join = join::Join::of(&bytes, earlier(&measured))?;
+    let paths = find(&join.scripts())?;
+    let started = measured["startedAt"].as_f64();
+    let ready = ready
+        .zip(started)
+        .map(|(at, started)| (at - started) / 1000.0);
+    let mut answer = join.answer(&measured, ready, &paths);
+    answer["capture"] = json!(path);
+    Ok(answer)
 }
 
 /// A held window waits because Studio holds it, not for a frame cap or the
@@ -231,28 +354,39 @@ pub(super) fn analyze(path: &Path, mut question: Question, output: Option<&Path>
     if let Some(output) = output {
         validate_output(path, output)?;
     }
-    let (bytes, measured) = read_capture(path)?;
+    let (bytes, mut measured) = read_capture(path)?;
     question.earlier = earlier(&measured);
     question.every = output.is_some();
-    let mut result = study::study(&bytes, &question, measured["scripts"].as_array())?;
+    if question.asks_all() {
+        question.whose = Whose::of(&measured);
+    }
+    let (mut result, platform) = study::study(&bytes, &question, measured["scripts"].as_array())?;
+    if question.whose == Whose::Process {
+        add_platform(&mut measured, &platform);
+    }
     result["capture"] = json!(std::path::absolute(path)?);
     limit_by_hold(&mut result, &measured);
     if question.asks_all()
         && let Value::Object(measured) = measured
     {
-        let covered = result["seconds"].as_f64().unwrap_or(0.0);
-        if measured["seconds"]
-            .as_f64()
-            .is_some_and(|seconds| covered < seconds * 0.8)
+        let seconds = |part: &Value| part["seconds"].as_f64().unwrap_or(0.0);
+        let covered = seconds(&result) + seconds(&result["leftOut"]);
+        if let Some(seconds) = measured.get("seconds").and_then(Value::as_f64)
+            && covered < seconds * 0.8
         {
             result["note"] = json!(format!(
-                "The recording holds the first {covered:.1} of {} s: it was full. heartbeat covers them all",
-                measured["seconds"]
+                "The recording holds the first {covered:.1} of {seconds} s: it was full. heartbeat covers them all"
             ));
         }
         for (key, value) in measured {
-            if !matches!(key.as_str(), "scripts" | "seconds" | "earlierFrames") {
-                result[key] = value;
+            match key.as_str() {
+                "scripts" | "seconds" | "earlierFrames" | "startedAt" | "joined" | "shared" => {}
+                "totalMb" => {
+                    if let Some(memory) = result.get_mut("memoryMb") {
+                        memory["studioReports"] = value;
+                    }
+                }
+                _ => result[key] = value,
             }
         }
     }
@@ -312,20 +446,34 @@ mod tests {
                 .map(|(name, measured)| ((*name).to_owned(), (*measured).clone()))
                 .collect();
             let mut result = json!({"answer": "CPU: B takes 2 ms less"});
-            name_doubts(&mut result, &captures);
+            withhold_answer(&mut result, &captures);
             result
         };
         let same = compared(&[("a.gprx", &free), ("b.gprx", &free)]);
         assert_eq!(same, json!({"answer": "CPU: B takes 2 ms less"}));
         let mixed = compared(&[("a.gprx", &free), ("b.gprx", &held)]);
         assert_eq!(mixed["held"], held["held"]);
-        let answer = mixed["answer"].as_str().unwrap();
-        assert!(
-            answer.starts_with("Studio held the window during b.gprx (see held)")
-                && answer.contains("1153x520, quality 21 and 800x600")
-                && answer.ends_with("CPU: B takes 2 ms less"),
-            "{answer}"
+        assert_eq!(
+            mixed["answer"],
+            "No verdict: Studio held the window during b.gprx (see held); the pictures differ: 1153x520, quality 21 and 800x600"
         );
+        let on = |device: &str, quality: &str| {
+            let mut measured = Value::Null;
+            let platform = json!({"Build": "Client", "DeviceName": device, "Platform": "iOS", "DrawSize": "1170 x 540", "QualityLevel": quality});
+            add_platform(&mut measured, &platform.to_string());
+            measured
+        };
+        let (old, new) = (on("iPhone12,1", "3"), on("iPhone15,2", "3"));
+        assert_eq!(old["viewport"], "1170 x 540, quality 3");
+        assert_eq!(compared(&[("a", &old), ("b", &old)]), same);
+        assert_eq!(
+            compared(&[("a", &old), ("b", &new)])["answer"],
+            "No verdict: the devices differ: Client, iPhone12,1, iOS and Client, iPhone15,2, iOS"
+        );
+        let server = |shared: bool| json!({"side": "server", "shared": shared});
+        assert_eq!(compared(&[("a", &server(false))]), same);
+        let shared = compared(&[("a", &server(true))]);
+        assert!(shared["answer"].as_str().unwrap().contains(SHARED));
     }
 
     #[test]

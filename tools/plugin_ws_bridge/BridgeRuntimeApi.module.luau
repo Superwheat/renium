@@ -454,6 +454,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 	local retainedRunners = {}
 	local detachedRunners = {}
 	local sharedVirtualInput = nil
+	local sharedMouse: InputObject? = nil
 	local sharedHeldKeys = {}
 	local sharedHeldButtons = {}
 	local sharedTouches = {}
@@ -628,6 +629,21 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		return folder
 	end
 
+	local lastStepSeq = 0
+	local function isError(entry): boolean
+		return string.find(string.lower(entry.type), "error", 1, true) ~= nil
+	end
+	local function unreportedErrors()
+		local errors = {}
+		for position = consoleCount, 1, -1 do
+			local entry = consoleEntryAt(position)
+			if entry.seq <= lastStepSeq then break end
+			if isError(entry) then
+				table.insert(errors, 1, entry)
+			end
+		end
+		return errors
+	end
 	-- The chunk starts on the first line of its script, so every line number the
 	-- engine tells is the caller's own.
 	local function executeWithRunner(
@@ -658,6 +674,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 			runner.RunContext = runContext
 		end
 		local logError = nil
+		local earlierErrors = #unreportedErrors()
 		local runErrors = {}
 		local logConnection = LogService.MessageOut:Connect(function(message, messageType)
 			if not string.find(string.lower(consoleTypeName(messageType)), "error", 1, true) then
@@ -677,7 +694,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 			runner,
 			`local __renium = require(script.Parent.{RUN_MODULES_NAME}.BridgeRun).play(script, {BridgeWatchdog.SLICE_SECONDS}) `
 				.. "local state, print, warn, __reniumTurns = __renium.state, __renium.print, __renium.warn, __renium.turns "
-				.. "__renium.run(function() "
+				.. "__renium.run(function(...) "
 				.. (if #names > 0
 					then `local {declared} = __renium.names(require, \{ "{table.concat(names, '", "')}"{if params.me then `, me = "{params.me}"` else ""} }, {declared}) `
 					else "")
@@ -745,6 +762,10 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		else
 			runner.Enabled = false
 			runner:Destroy()
+		end
+		-- A failed run tells these itself, so the next step does not.
+		if problem ~= nil and earlierErrors == 0 and #unreportedErrors() == #runErrors then
+			lastStepSeq = consoleSeq
 		end
 		return {
 			ok = problem == nil,
@@ -3359,6 +3380,13 @@ updateMouse()
 		end
 		if sharedVirtualInput == nil then
 			sharedVirtualInput = UserInputService:CreateVirtualInput()
+			local hears
+			hears = UserInputService.InputChanged:Connect(function(input)
+				if input.UserInputType == Enum.UserInputType.MouseMovement then
+					sharedMouse = input
+					hears:Disconnect()
+				end
+			end)
 		end
 		local virtualInput = sharedVirtualInput
 		local verifiedClicks = 0
@@ -3548,16 +3576,85 @@ updateMouse()
 			end
 			throughSystemUi[#throughSystemUi + 1] = { x = position.X, y = position.Y, hid = element }
 		end
-		-- While the game holds the mouse, the engine takes only how far it went.
-		local function sendMousePosition(position, from: Vector2?)
-			awaitPointerFrame()
-			if from and pcall(virtualInput.SendMouseDelta, virtualInput, position - from) then
+		local function turnBy(way: Vector2): boolean
+			return (pcall(virtualInput.SendMouseDelta, virtualInput, way))
+		end
+		local function modalButtonShown(): boolean
+			for _, root in { game:GetService("Players").LocalPlayer:FindFirstChildOfClass("PlayerGui"), CoreGui } do
+				for _, button in root:QueryDescendants("GuiButton[Modal = true]") do
+					if isEffectivelyVisible(button) and guiCenterOnScreen(button, canvasOf(layerOf(button))) then
+						return true
+					end
+				end
+			end
+			return false
+		end
+		-- Roblox lets LockCenter hold the mouse only while it counts the view as
+		-- focused, which ends when the user leaves this Studio. LockCurrentPosition
+		-- needs no focus, and each frame reads it after the game's scripts set theirs.
+		local mouseHold = nil
+		local function holdUnfocused()
+			if UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter then
+				UserInputService.MouseBehavior = Enum.MouseBehavior.LockCurrentPosition
+			end
+		end
+		-- A way arrives in the frame after it was sent, and only if the hold
+		-- still stands then.
+		local function endMouseHold()
+			if mouseHold == nil then
 				return
+			end
+			RunService.RenderStepped:Wait()
+			mouseHold:Disconnect()
+			mouseHold = nil
+			if UserInputService.MouseBehavior == Enum.MouseBehavior.LockCurrentPosition then
+				UserInputService.MouseBehavior = Enum.MouseBehavior.LockCenter
+			end
+			RunService.RenderStepped:Wait()
+		end
+		-- Once the mouse has left the view, its next way comes as InputBegan, and
+		-- cameras turn by InputChanged. So a way of nothing brings it back first.
+		local function takeMouse(): boolean
+			if not turnBy(Vector2.zero) then
+				if
+					mouseHold ~= nil
+					or UserInputService.MouseBehavior ~= Enum.MouseBehavior.LockCenter
+					or modalButtonShown()
+				then
+					return false
+				end
+				holdUnfocused()
+				mouseHold = RunService.Heartbeat:Connect(holdUnfocused)
+			end
+			return observed(POINTER_OBSERVE_SECONDS, function()
+				return turnBy(Vector2.zero)
+					and sharedMouse ~= nil
+					and sharedMouse.UserInputState ~= Enum.UserInputState.End
+			end)
+		end
+		local function viewportCenter(): Vector2
+			local camera = game:GetService("Workspace").CurrentCamera
+			local size = if camera ~= nil then camera.ViewportSize else Vector2.new(0, 0)
+			return Vector2.new(math.floor(size.X / 2), math.floor(size.Y / 2))
+		end
+		-- While the game holds the mouse, the engine takes only how far it went.
+		-- Returns whether it did.
+		local function sendMousePosition(position, from: Vector2?): boolean
+			awaitPointerFrame()
+			if from and takeMouse() and turnBy(position - from) then
+				return true
 			end
 			sendPointer(position, function()
 				virtualInput:SendMousePosition(position)
 			end)
 			sharedPointerPosition = position
+			return false
+		end
+		local function sayMouseFree(turned: boolean, hit)
+			if not turned and hit and UserInputService.MouseBehavior ~= Enum.MouseBehavior.Default then
+				hit.note = hit.note
+					or "the game holds the mouse, but Roblox leaves it free, as under an open menu or a Modal button, so the camera did not turn"
+			end
 		end
 		local function gameHoldsKey(keyCode)
 			local snapshot = api.getMouseLocation({})
@@ -3987,11 +4084,6 @@ updateMouse()
 		end
 		local GuiService = game:GetService("GuiService")
 		local coreGuiReport = nil
-		local function viewportCenter(): Vector2
-			local camera = game:GetService("Workspace").CurrentCamera
-			local size = if camera ~= nil then camera.ViewportSize else Vector2.new(0, 0)
-			return Vector2.new(math.floor(size.X / 2), math.floor(size.Y / 2))
-		end
 		-- Releasing a middle button that is not held fails after the engine's
 		-- CoreGui hit test ("duplicate button state"), so this asks the engine
 		-- whether Roblox UI takes a point without delivering anything.
@@ -4769,15 +4861,16 @@ updateMouse()
 					local started = os.clock()
 					local moves = 0
 					local at = from
-					local alpha
+					local alpha, turned
 					repeat
 						moves += 1
 						alpha = if seconds > 0 then math.min((os.clock() - started) / seconds, 1) else 1
 						alpha = math.min(alpha, moves / DRAG_MIN_MOVES)
 						local last = at
 						at = from + (to - from) * alpha
-						sendMousePosition(at, last)
+						turned = sendMousePosition(at, last)
 					until alpha >= 1
+					sayMouseFree(turned, if target and target:IsA("GuiObject") then nil else hits[#hits])
 					releaseAt(to, button)
 				else
 					local down = actionType == "button" and action.down == true
@@ -4789,6 +4882,7 @@ updateMouse()
 					local button = mouseButtonOf(action.button)
 					local held = heldButtons[button.Name]
 					if actionType == "move" then
+						local hit = nil
 						if held and held.slot and held.position == position then
 							hotbarSlot = held.slot
 						else
@@ -4800,7 +4894,7 @@ updateMouse()
 							end
 						else
 							local under = underPointer(position, if target then clickScope(target) else nil)
-							recordHit(position, under, target, hotbarSlot)
+							hit = recordHit(position, under, target, hotbarSlot)
 							if next(heldButtons) == nil then
 								watchDetector(clickDetectorOf(under.part))
 							end
@@ -4808,7 +4902,10 @@ updateMouse()
 						if hotbarSlot then
 							sharedPointerPosition = position
 						else
-							sendMousePosition(position, UserInputService:GetMouseLocation())
+							local from = if UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter
+								then viewportCenter()
+								else UserInputService:GetMouseLocation()
+							sayMouseFree(sendMousePosition(position, from), hit)
 						end
 					elseif actionType == "button" then
 						local slot = if down then hotbarSlot else held and held.slot
@@ -4835,6 +4932,7 @@ updateMouse()
 						error("Unknown virtual input action " .. actionType, 0)
 					end
 				end
+				endMouseHold()
 				if actionType ~= "wait" and actionType ~= "wait-for" then
 					lastPress.at = os.clock()
 				end
@@ -4871,6 +4969,7 @@ updateMouse()
 		if not ok or result.ok ~= true then
 			releaseHeldInput()
 		end
+		endMouseHold()
 		restoreCoreGui()
 		restoreSystemUi()
 		if not ok then
@@ -4909,20 +5008,9 @@ updateMouse()
 		return result
 	end
 
-	local lastStepSeq = 0
-	local function isError(entry): boolean
-		return string.find(string.lower(entry.type), "error", 1, true) ~= nil
-	end
 	function api.getConsoleOutput(params)
 		if params.stepErrors then
-			local errors = {}
-			for position = consoleCount, 1, -1 do
-				local entry = consoleEntryAt(position)
-				if entry.seq <= lastStepSeq then break end
-				if isError(entry) then
-					table.insert(errors, 1, entry)
-				end
-			end
+			local errors = unreportedErrors()
 			lastStepSeq = consoleSeq
 			return { ok = true, errors = errors }
 		end

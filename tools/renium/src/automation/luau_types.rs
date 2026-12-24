@@ -1,52 +1,53 @@
 //! What Studio's Script Analysis says of the scripts, without Studio: their
 //! type errors, by luau-lsp's analyzer, and the names of Roblox's API they use
 //! that have a newer one.
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
-use regex::Regex;
+use rbx_reflection::{PropertyDescriptor as RbxPropertyDescriptor, PropertyKind, PropertyTag};
+use regex::{Captures, Regex};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::luau_names::{Call, Names, names};
+use super::luau_constants::{Constant, Constants};
+use super::luau_names::{Names, with_names};
 use super::tools::{ScriptMapping, read_script, relative};
+use crate::app::mcp::checks::quoted;
 use crate::project::config;
 use crate::project::sourcemap::SourcemapNode;
 use crate::project::unit_tests::is_test;
 use crate::settings::bytecode::SettingsBytecode;
-use crate::system::files::{atomic_write_file, path_key, service_settings_path};
-use crate::system::tools::{download, fetched_program};
+use crate::system::files::{path_key, service_settings_path};
+use crate::system::tools::{fetched, fetched_program};
 
-const VERSION: &str = "1.71.0";
-#[cfg(windows)]
-const BUILD: (&str, &str) = (
-    "win64",
-    "161e790671463b39b2f5060df1846c2e7cb1caa62bb579d0e49c695045cf1693",
-);
-#[cfg(target_os = "macos")]
-const BUILD: (&str, &str) = (
-    "macos",
-    "612629aebc90b80d5925409d42958bacbca4921879ed01474308af1324dea726",
-);
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-const BUILD: (&str, &str) = (
-    "linux-x86_64",
-    "8da6ed202c577bca5907ba40d43eb8f50c8807f427a866622c8831fdc11418c2",
-);
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-const BUILD: (&str, &str) = (
-    "linux-arm64",
-    "840f1a91119fccf677bedebc695bc7ec74cb72be130cab890d7dcc733517036b",
-);
-const DEFINITIONS: &str = "https://luau-lsp.pages.dev/type-definitions/globalTypes.None.d.luau";
-/// Roblox adds to its API every week.
-const DEFINITIONS_LAST: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// The analyzer and the types of Roblox's API of this release, which
+/// `tools/generate-type-checker.mjs` renews.
+#[derive(Deserialize)]
+struct Pinned {
+    version: String,
+    /// The SHA-256 of the program of each build.
+    programs: HashMap<String, String>,
+    /// The commit of luau-lsp the types are from, and their SHA-256.
+    commit: String,
+    types: String,
+}
+
+const BUILD: &str = if cfg!(windows) {
+    "win64"
+} else if cfg!(target_os = "macos") {
+    "macos"
+} else if cfg!(target_arch = "aarch64") {
+    "linux-arm64"
+} else {
+    "linux-x86_64"
+};
 /// What Roblox still takes and the definitions leave out: a function, and the
 /// old methods of signals, which go before `SIGNAL`. These ask for so many
 /// arguments that each call of one is told, and still give the types of what
@@ -55,16 +56,128 @@ const SPAWN: &str = "\n@[deprecated { use = \"task.spawn\" }]\ndeclare function 
 const SIGNAL: &str = "    Wait: (self: RBXScriptSignal<";
 const OLD_SIGNAL: &str = "    wait: (self: RBXScriptSignal<T...>, a: never, b: never, c: never, d: never, e: never, f: never, g: never, h: never) -> T...,\n    connect: (self: RBXScriptSignal<T...>, callback: (T...) -> (), a: never, b: never, c: never, d: never, e: never, f: never, g: never) -> RBXScriptConnection,\n";
 const LEFT_OUT_TOLD: [&str; 2] = ["Argument count mismatch. Function", " expects 9 arguments"];
+/// A type no script has, which the copy of each script names first: what is
+/// told of it says that the analyzer read that script.
+const MARK: &str = "local _renium_checked: renium_checked; ";
+const MARK_TOLD: &str = "'renium_checked'";
 /// The old methods of signals and their connections and the newer ones.
 const OF_SIGNALS: [(&str, &str); 3] = [
     ("connect", "Connect"),
     ("wait", "Wait"),
     ("disconnect", "Disconnect"),
 ];
-/// The pace of the old `wait` where it was given less.
-const OLD_PACE: f64 = 1.0 / 30.0;
-/// Paths of more scripts than this could be too long for a command line.
-const NAMED_FILES: usize = 60;
+/// The old methods whose newer one took and gave the same when both were
+/// called in Studio, by the class that has the newer one.
+const SAME: [(&str, &str, &str); 38] = [
+    ("BadgeService", "AwardBadge", "AwardBadgeAsync"),
+    ("BasePart", "getMass", "GetMass"),
+    ("BasePart", "resize", "Resize"),
+    ("BodyPosition", "lastForce", "GetLastForce"),
+    ("Humanoid", "ApplyDescription", "ApplyDescriptionAsync"),
+    (
+        "Humanoid",
+        "ApplyDescriptionReset",
+        "ApplyDescriptionResetAsync",
+    ),
+    ("Humanoid", "takeDamage", "TakeDamage"),
+    ("Instance", "children", "GetChildren"),
+    ("Instance", "clone", "Clone"),
+    ("Instance", "destroy", "Destroy"),
+    ("Instance", "findFirstChild", "FindFirstChild"),
+    ("Instance", "getChildren", "GetChildren"),
+    ("Instance", "isDescendantOf", "IsDescendantOf"),
+    (
+        "Lighting",
+        "getMinutesAfterMidnight",
+        "GetMinutesAfterMidnight",
+    ),
+    (
+        "Lighting",
+        "setMinutesAfterMidnight",
+        "SetMinutesAfterMidnight",
+    ),
+    (
+        "MarketplaceService",
+        "GetProductInfo",
+        "GetProductInfoAsync",
+    ),
+    (
+        "MarketplaceService",
+        "PlayerOwnsAsset",
+        "PlayerOwnsAssetAsync",
+    ),
+    (
+        "MarketplaceService",
+        "PlayerOwnsBundle",
+        "PlayerOwnsBundleAsync",
+    ),
+    ("Model", "move", "MoveTo"),
+    ("Model", "moveTo", "MoveTo"),
+    ("Object", "isA", "IsA"),
+    ("Player", "IsFriendsWith", "IsFriendsWithAsync"),
+    ("Player", "IsInGroup", "IsInGroupAsync"),
+    ("Player", "LoadCharacter", "LoadCharacterAsync"),
+    (
+        "Player",
+        "LoadCharacterWithHumanoidDescription",
+        "LoadCharacterWithHumanoidDescriptionAsync",
+    ),
+    (
+        "Players",
+        "CreateHumanoidModelFromDescription",
+        "CreateHumanoidModelFromDescriptionAsync",
+    ),
+    (
+        "Players",
+        "CreateHumanoidModelFromUserId",
+        "CreateHumanoidModelFromUserIdAsync",
+    ),
+    (
+        "Players",
+        "GetHumanoidDescriptionFromOutfitId",
+        "GetHumanoidDescriptionFromOutfitIdAsync",
+    ),
+    (
+        "Players",
+        "GetHumanoidDescriptionFromUserId",
+        "GetHumanoidDescriptionFromUserIdAsync",
+    ),
+    ("Players", "getPlayers", "GetPlayers"),
+    ("Players", "playerFromCharacter", "GetPlayerFromCharacter"),
+    ("Players", "players", "GetPlayers"),
+    ("RocketPropulsion", "fire", "Fire"),
+    ("ServiceProvider", "getService", "GetService"),
+    ("ServiceProvider", "service", "GetService"),
+    ("Sound", "pause", "Pause"),
+    ("Sound", "play", "Play"),
+    ("Sound", "stop", "Stop"),
+];
+/// The members of what is no instance that Studio also takes in lower case.
+const SAME_OF_VALUES: [(&str, &str); 6] = [
+    (
+        "CFrame",
+        "inverse lerp lookVector pointToObjectSpace pointToWorldSpace rightVector toAxisAngle \
+         toEulerAnglesXYZ toEulerAnglesYXZ toObjectSpace toOrientation toWorldSpace upVector \
+         vectorToObjectSpace vectorToWorldSpace x y z",
+    ),
+    ("Color3", "b g lerp r"),
+    ("Ray", "unit"),
+    ("UDim2", "lerp"),
+    ("Vector2", "lerp magnitude unit x y"),
+    ("Vector3", "lerp magnitude unit x y z"),
+];
+/// The old global functions and what is named as the newer one.
+const GLOBALS: [(&str, &str); 6] = [
+    ("Delay", "task.delay"),
+    ("delay", "task.delay"),
+    ("Spawn", "task.spawn"),
+    ("spawn", "task.spawn"),
+    ("Wait", "task.wait"),
+    ("wait", "task.wait"),
+];
+/// The old functions waited for the second frame at least; with this time the
+/// newer ones do too, and not for a third one.
+const TWO_FRAMES: f64 = 0.029;
 /// The type errors listed one by one, of all the scripts and of one alone.
 const LISTED: [usize; 2] = [40, 120];
 const LISTED_PLACES: usize = 8;
@@ -82,48 +195,77 @@ fn pattern(text: &str) -> Regex {
     Regex::new(text).expect("a pattern of this file")
 }
 
-/// The types of Roblox's API: the copy of this week, or the last one where no
-/// newer can be had.
-fn definitions(folder: &Path) -> Result<PathBuf> {
-    let file = folder.join("roblox.d.luau");
-    let age = fs::metadata(&file).and_then(|file| file.modified());
-    let age = age.ok().and_then(|written| written.elapsed().ok());
-    if age.is_some_and(|age| age < DEFINITIONS_LAST) {
-        return Ok(file);
-    }
-    let written = download(DEFINITIONS).and_then(|text| {
-        let mut text = String::from_utf8(text)?;
-        if let Some(at) = text.find(SIGNAL) {
-            text.insert_str(at, OLD_SIGNAL);
-        }
-        text.push_str(SPAWN);
-        atomic_write_file(&file, text.as_bytes())
-    });
-    match written {
-        Err(error) if age.is_none() => Err(error),
-        _ => Ok(file),
-    }
-}
-
-/// The analyzer and the types it reads, downloaded where they are not here.
-fn tools() -> Result<(PathBuf, PathBuf)> {
+/// The analyzer and the types it reads.
+fn tools() -> Result<(PathBuf, String)> {
+    let pins = serde_json::from_str::<Pinned>(include_str!("../../type-checker.json"))?;
     let folder = crate::app::update::user_data_dir()?
         .join("cache")
         .join("luau-lsp");
     fs::create_dir_all(&folder)?;
-    let (build, digest) = BUILD;
-    let url = format!(
-        "https://github.com/JohnnyMorganz/luau-lsp/releases/download/{VERSION}/luau-lsp-{build}.zip"
+    let version = &pins.version;
+    let releases = "https://github.com/JohnnyMorganz/luau-lsp/releases/download";
+    let program = format!("{releases}/{version}/luau-lsp-{BUILD}.zip");
+    let types = format!(
+        "https://raw.githubusercontent.com/JohnnyMorganz/luau-lsp/{}/scripts/globalTypes.None.d.luau",
+        pins.commit
     );
-    let analyzer = || fetched_program("luau-lsp", VERSION, &url, digest);
-    let (program, types) = rayon::join(analyzer, || definitions(&folder));
-    Ok((program?, types?))
+    let kept = folder.join("roblox.d.luau");
+    let (program, types) = rayon::join(
+        || fetched_program("luau-lsp", version, &program, &pins.programs[BUILD]),
+        || fetched(&kept, &types, None, &pins.types),
+    );
+    let mut types = String::from_utf8(types?)?;
+    if let Some(at) = types.find(SIGNAL) {
+        types.insert_str(at, OLD_SIGNAL);
+    }
+    types.push_str(SPAWN);
+    Ok((program?, types))
+}
+
+/// What stands before the first token of a script.
+pub(crate) struct Head {
+    /// The `--!strict`, `--!nonstrict` or `--!nocheck` that counts.
+    pub(crate) mode: Option<Range<usize>>,
+    /// Where the script begins, after a byte order mark.
+    pub(crate) start: usize,
+    /// Where its first token is.
+    pub(crate) end: usize,
+}
+
+impl Head {
+    pub(crate) fn of(source: &str) -> Self {
+        let start = source.len() - source.trim_start_matches('\u{feff}').len();
+        let (mut mode, mut end) = (None, start);
+        loop {
+            end = source.len() - source[end..].trim_start().len();
+            let Some(comment) = source[end..].strip_prefix("--") else {
+                return Self { mode, start, end };
+            };
+            let long = comment.strip_prefix('[').and_then(|opened| {
+                let level = opened.trim_start_matches('=');
+                let level = level
+                    .starts_with('[')
+                    .then_some(opened.len() - level.len())?;
+                Some(format!("]{}]", "=".repeat(level)))
+            });
+            let until = match &long {
+                Some(close) => comment.find(close).map(|at| at + close.len()),
+                None => comment.find('\n'),
+            };
+            let until = end + 2 + until.unwrap_or(comment.len());
+            let text = source[end..until].trim_end();
+            if mode.is_none() && ["--!strict", "--!nonstrict", "--!nocheck"].contains(&text) {
+                mode = Some(end..end + text.len());
+            }
+            end = until;
+        }
+    }
 }
 
 /// A script to check: its file, the name an answer gives it and its text.
 pub(crate) struct Checked {
     file: PathBuf,
-    name: String,
+    pub(crate) name: String,
     pub(crate) text: String,
 }
 
@@ -149,50 +291,137 @@ struct OldName {
     is_same: bool,
 }
 
-/// The files of a sourcemap by their whole paths, some by another.
-fn place_files(node: &mut SourcemapNode, root: &Path, instead: &HashMap<String, PathBuf>) {
+/// The files of a sourcemap by their whole paths, or by those of their copies,
+/// which leave `copies`, and each instance by a path of its own: the analyzer
+/// checks one script of those it has under one path.
+fn place_files(node: &mut SourcemapNode, root: &Path, copies: &mut HashMap<String, PathBuf>) {
     for path in &mut node.file_paths {
         let file = root.join(&*path);
-        let file = instead.get(&path_key(&file)).unwrap_or(&file);
+        let file = copies.remove(&path_key(&file)).unwrap_or(file);
         *path = file.to_string_lossy().replace('\\', "/");
     }
+    let mut named = HashMap::new();
     for child in &mut node.children {
-        place_files(child, root, instead);
+        let count = named.entry(child.name.clone()).or_insert(0);
+        *count += 1;
+        if *count > 1 {
+            child.name = format!("{}[{count}]", child.name);
+        }
+        place_files(child, root, copies);
     }
 }
 
-fn read_told(printed: &str, scripts: &HashMap<String, usize>, root: &Path) -> Vec<Told> {
-    static LINE: LazyLock<Regex> =
-        LazyLock::new(|| pattern(r"^(.+?)(?: \[game/.*\])?:\d+\.\d+-(\d+)\.(\d+): (\w+): (.*)$"));
+/// The `.luaurc` of `folder` as copies of its scripts need it: with whole
+/// paths, and with no other mode where all are read as strict.
+fn settings_of(folder: &Path, strict: bool) -> Option<String> {
+    static ALIASES: LazyLock<Regex> = LazyLock::new(|| pattern(r#""aliases"\s*:\s*\{[^}]*"#));
+    static ALIAS: LazyLock<Regex> = LazyLock::new(|| pattern(r#"(:\s*")([^"@~][^"]*)"#));
+    static MODE: LazyLock<Regex> = LazyLock::new(|| pattern(r#"("languageMode"\s*:\s*")\w+"#));
+    let text = fs::read_to_string(folder.join(".luaurc")).ok()?;
+    let whole = |alias: &Captures| {
+        let path = folder.join(&alias[2]);
+        format!("{}{}", &alias[1], path.to_string_lossy().replace('\\', "/"))
+    };
+    let text = ALIASES.replace(&text, |aliases: &Captures| {
+        ALIAS.replace_all(&aliases[0], whole).into_owned()
+    });
+    Some(match strict {
+        true => MODE.replace(&text, "${1}strict").into_owned(),
+        false => text.into_owned(),
+    })
+}
+
+/// Where copies of the scripts of `folder` go: a folder in `work` for each
+/// `.luaurc` that counts for them, one in the other.
+fn copies_of(
+    folder: &Path,
+    (work, strict): (&Path, bool),
+    made: &mut HashMap<PathBuf, PathBuf>,
+) -> Result<PathBuf> {
+    if let Some(copies) = made.get(folder) {
+        return Ok(copies.clone());
+    }
+    let mut copies = match folder.parent() {
+        Some(around) => copies_of(around, (work, strict), made)?,
+        None => work.to_path_buf(),
+    };
+    if let Some(settings) = settings_of(folder, strict) {
+        copies.push(made.len().to_string());
+        fs::create_dir(&copies)?;
+        fs::write(copies.join(".luaurc"), settings)?;
+    }
+    made.insert(folder.to_path_buf(), copies.clone());
+    Ok(copies)
+}
+
+/// The text of the copy of a script the analyzer reads: with `MARK` before the
+/// first token and every line where it was.
+fn copy_of(text: &str, strict: bool) -> String {
+    let head = Head::of(text);
+    let mut before = format!("{}{}", " ".repeat(head.start), &text[head.start..head.end]);
+    if let Some(mode) = head.mode.filter(|_| strict) {
+        before.replace_range(mode, "--!strict");
+    }
+    // Nothing follows a comment on its line.
+    let ends = if head.end == text.len() { "\n" } else { "" };
+    format!("{before}{ends}{MARK}{}", &text[head.end..])
+}
+
+/// What the analyzer printed of the copies of these scripts, and which of them
+/// it read.
+fn read_told(printed: &str, scripts: &[Checked]) -> (Vec<Told>, BTreeSet<usize>) {
+    static LINE: LazyLock<Regex> = LazyLock::new(|| {
+        pattern(r"renium_checked_(\d+)\.luau(?: \[game/.*\])?:\d+\.\d+-(\d+)\.(\d+): (\w+): (.*)$")
+    });
+    static OTHER: LazyLock<Regex> =
+        LazyLock::new(|| pattern(r"^\S.*(?: \[game/.*\])?:\d+\.\d+-\d+\.\d+: \w+: "));
+    static MODULE: LazyLock<Regex> = LazyLock::new(|| pattern(r"'[^']* \[(game/[^']*)\]'"));
+    let marked = scripts.iter().map(|script| {
+        let before = &script.text[..Head::of(&script.text).end];
+        before.matches('\n').count() + 1
+    });
+    let marked = marked.collect::<Vec<_>>();
     let mut told = Vec::<Told>::new();
-    let mut seen = HashSet::new();
-    // Whether the line before belongs to a script that is asked for.
+    let (mut checked, mut seen) = (BTreeSet::new(), HashSet::new());
+    // Whether the line before belongs to what is told of a script.
     let mut goes_on = false;
     for line in printed.lines() {
         let Some(found) = LINE.captures(line) else {
+            goes_on &= !OTHER.is_match(line);
             if goes_on && let Some(last) = told.last_mut() {
                 last.text.push(' ');
                 last.text.push_str(line.trim());
             }
             continue;
         };
-        let script = scripts.get(&path_key(&root.join(&found[1])));
-        // A test finds describe, it and expect where it runs.
-        let given = found[5].starts_with("Unknown global '") && is_test(Path::new(&found[1]));
-        goes_on = script.is_some() && !given && seen.insert(line);
-        if let Some(&script) = script.filter(|_| goes_on) {
+        let number = |part: usize| found[part].parse().unwrap_or(1);
+        let (script, at, column) = (number(1), number(2), number(3));
+        goes_on = false;
+        if found[5].contains(MARK_TOLD) {
+            checked.insert(script);
+        } else if script < scripts.len() && seen.insert(line) {
+            // A test finds describe, it and expect where it runs.
+            goes_on = !(found[5].starts_with("Unknown global '") && is_test(&scripts[script].file));
+        }
+        if goes_on {
             told.push(Told {
                 script,
-                line: found[2].parse().unwrap_or(1),
-                column: found[3].parse().unwrap_or(1),
+                line: at,
+                column: match at == marked[script] {
+                    true => column.saturating_sub(MARK.len()),
+                    false => column,
+                },
                 kind: found[4].to_string(),
                 text: found[5].to_string(),
                 old: None,
             });
         }
     }
+    for told in &mut told {
+        told.text = MODULE.replace_all(&told.text, "'$1'").into_owned();
+    }
     told.sort_by_key(|told| (told.script, told.line));
-    told
+    (told, checked)
 }
 
 /// Whether the place turned Luau's new type solver off, by which Studio then
@@ -224,155 +453,73 @@ struct Reading {
     old_solver: bool,
 }
 
-/// Runs the analyzer over the scripts.
+/// Runs the analyzer over copies of the scripts: what it tells, and which of
+/// them it read.
 fn analyze(
     root: &Path,
     map: &SourcemapNode,
     scripts: &[Checked],
     Reading { strict, old_solver }: Reading,
-    (program, types): (&Path, &Path),
-) -> Result<Vec<Told>> {
+    (program, types): (&Path, &str),
+) -> Result<(Vec<Told>, BTreeSet<usize>)> {
     static RUNS: AtomicUsize = AtomicUsize::new(0);
-    static MODE: LazyLock<Regex> =
-        LazyLock::new(|| pattern(r"(?m)^--!(?:nonstrict|nocheck|strict)\b[^\r\n]*"));
     let run = RUNS.fetch_add(1, Ordering::Relaxed);
     let work = std::env::temp_dir().join(format!("renium-types-{}-{run}", std::process::id()));
-    fs::create_dir_all(&work)?;
+    let folder = work.join("scripts");
+    fs::create_dir_all(&folder)?;
     let checked = (|| {
-        let mut known = HashMap::new();
-        let mut instead = HashMap::new();
-        let mut asked = BTreeSet::new();
+        let (mut copies, mut made) = (HashMap::new(), HashMap::new());
         for (index, script) in scripts.iter().enumerate() {
-            let key = path_key(&script.file);
-            let mut file = script.file.clone();
-            if strict && MODE.is_match(&script.text) {
-                file = work.join(format!("{index}.luau"));
-                fs::write(&file, &*MODE.replace(&script.text, "--!strict"))?;
-                instead.insert(key, file.clone());
-            }
-            known.insert(path_key(&file), index);
-            let within = file.strip_prefix(root).ok();
-            let within = within.filter(|_| scripts.len() > NAMED_FILES);
-            asked.insert(match within.and_then(|file| file.iter().next()) {
-                Some(folder) => root.join(folder),
-                None if file.starts_with(&work) && scripts.len() > NAMED_FILES => work.clone(),
-                None => file,
-            });
+            let of = script.file.parent().unwrap_or(root);
+            let copy = copies_of(of, (&folder, strict), &mut made)?;
+            let copy = copy.join(format!("renium_checked_{index}.luau"));
+            fs::write(&copy, copy_of(&script.text, strict))?;
+            copies.insert(path_key(&script.file), copy);
         }
+        // One script more, which has nothing else to read and nothing to stop at.
+        let last = scripts.len();
+        let proof = folder.join(format!("renium_checked_{last}.luau"));
+        fs::write(proof, copy_of("--!strict\n", true))?;
         let mut map = map.clone();
-        place_files(&mut map, root, &instead);
-        let sourcemap = work.join("sourcemap.json");
-        fs::write(&sourcemap, serde_json::to_vec(&map)?)?;
-        let modes = work.join("modes.json");
+        place_files(&mut map, root, &mut copies);
+        // What a script that is not in the game requires is not known here.
+        copies.into_values().try_for_each(fs::remove_file)?;
+        let written = |name: &str, bytes: &[u8]| {
+            let file = work.join(name);
+            fs::write(&file, bytes).map(|()| file.display().to_string())
+        };
         let mode = if strict { "strict" } else { "nonstrict" };
-        fs::write(&modes, json!({ "languageMode": mode }).to_string())?;
-        let option = |name: &str, path: &Path| format!("--{name}={}", path.display());
+        let mode = json!({ "languageMode": mode }).to_string();
         let output = crate::system::tools::hidden_command(program)
-            .arg("analyze")
-            .args(["--formatter=gnu", "--platform=roblox"])
-            .arg(option("sourcemap", &sourcemap))
-            .arg(option("base-luaurc", &modes))
-            .arg(format!("--definitions=@roblox={}", types.display()))
+            .args(["analyze", "--formatter=gnu", "--platform=roblox"])
+            .arg(format!(
+                "--sourcemap={}",
+                written("sourcemap.json", &serde_json::to_vec(&map)?)?
+            ))
+            .arg(format!(
+                "--base-luaurc={}",
+                written("modes.json", mode.as_bytes())?
+            ))
+            .arg(format!(
+                "--definitions=@roblox={}",
+                written("types.d.luau", types.as_bytes())?
+            ))
             .arg(format!("--flag:LuauSolverV2={}", !old_solver))
-            .args(asked)
-            .current_dir(root)
+            .arg(&folder)
+            .current_dir(&work)
             .output()
             .context("The type checker did not start")?;
         let printed = [output.stdout, output.stderr].concat();
         let printed = String::from_utf8_lossy(&printed);
-        if !matches!(output.status.code(), Some(0 | 1)) {
-            let last = printed.lines().last().unwrap_or_default();
-            bail!("The type checker stopped ({}): {last}", output.status);
+        let (told, mut checked) = read_told(&printed, scripts);
+        if !checked.remove(&last) {
+            let said = printed.lines().last().unwrap_or_default();
+            bail!("The type checker failed ({}): {said}", output.status);
         }
-        if printed.contains("Failed to read definitions file") {
-            bail!(
-                "The type checker cannot read {}; delete that file and check again, which downloads the types of Roblox's API anew",
-                types.display()
-            );
-        }
-        Ok(read_told(&printed, &known, root))
+        Ok((told, checked))
     })();
     let _ = fs::remove_dir_all(&work);
     checked
-}
-
-/// The old names of Roblox's API and the newer ones that do the same.
-struct Api {
-    functions: HashMap<String, String>,
-    /// By the class that has the method.
-    methods: HashMap<(String, String), String>,
-    /// The methods no class has under a name that is not old.
-    everywhere: HashMap<String, String>,
-}
-
-impl Api {
-    fn read(definitions: &str) -> Self {
-        static CLASS: LazyLock<Regex> =
-            LazyLock::new(|| pattern(r"^declare (?:extern type|class) (\w+)"));
-        static OLD: LazyLock<Regex> = LazyLock::new(|| {
-            pattern(r#"^\s*@\[?deprecated(?:\s*\{\s*use\s*=\s*"(?:(\w+)[:.])?(\w+)")?"#)
-        });
-        static FUNCTION: LazyLock<Regex> =
-            LazyLock::new(|| pattern(r"^(?:declare |\s+)function (\w+)\((.*)\)(?::|$| ->)"));
-        static PARAMETER: LazyLock<Regex> = LazyLock::new(|| pattern(r"\b\w+: "));
-        let mut class = String::new();
-        let mut old = None;
-        let mut functions = HashMap::new();
-        // Of each method the class, its parameters and what is newer.
-        let mut declared = HashMap::<String, Vec<(String, String, Option<_>)>>::new();
-        for line in definitions.lines() {
-            if let Some(found) = CLASS.captures(line) {
-                class = found[1].to_string();
-            } else if let Some(found) = OLD.captures(line) {
-                let part = |at: usize| found.get(at).map(|part| part.as_str().to_string());
-                old = Some((part(1).unwrap_or_default(), part(2).unwrap_or_default()));
-            } else if let Some(found) = FUNCTION.captures(line) {
-                let (name, old) = (found[1].to_string(), old.take());
-                if line.starts_with("declare") {
-                    if let Some((library, newer)) = old.filter(|(library, _)| library == "task") {
-                        functions.insert(name, format!("{library}.{newer}"));
-                    }
-                    continue;
-                }
-                let takes = PARAMETER.replace_all(&found[2], "").into_owned();
-                let named = declared.entry(name).or_default();
-                named.push((class.clone(), takes, old));
-            }
-        }
-        let mut methods = HashMap::new();
-        for (name, all) in &declared {
-            for (class, takes, old) in all {
-                let newer = old.as_ref().filter(|(of, _)| of == class);
-                let newer = newer.map(|(_, newer)| newer);
-                let same = newer.filter(|newer| {
-                    let mut newer = declared.get(*newer).into_iter().flatten();
-                    newer.any(|(of, theirs, old)| of == class && takes == theirs && old.is_none())
-                });
-                if let Some(newer) = same {
-                    methods.insert((class.clone(), name.clone()), newer.clone());
-                }
-            }
-        }
-        let mut everywhere = HashMap::new();
-        for (name, all) in &declared {
-            let newer = all.iter().map(|(class, ..)| {
-                let method = (class.clone(), name.clone());
-                methods.get(&method)
-            });
-            let newer = newer.collect::<Option<BTreeSet<_>>>().unwrap_or_default();
-            if let (Some(newer), 1) = (newer.first(), newer.len()) {
-                everywhere.insert(name.clone(), (*newer).clone());
-            }
-        }
-        for (name, newer) in OF_SIGNALS {
-            everywhere.insert(name.to_string(), newer.to_string());
-        }
-        Self {
-            functions,
-            methods,
-            everywhere,
-        }
-    }
 }
 
 /// An old name a script uses.
@@ -414,56 +561,8 @@ impl Lines {
     }
 }
 
-/// Whether the function given to `spawn` or `delay` takes what only they
-/// give it, or is the one the call is in: it would start itself in one frame.
-fn takes_more(text: &str, names: &Names, call: &Call) -> bool {
-    static PARAMETER: LazyLock<Regex> = LazyLock::new(|| pattern(r"^function\s*\(\s*[\w.]"));
-    let Some(given) = call.arguments.last().map(|given| &text[given.clone()]) else {
-        return false;
-    };
-    let around = call.function.map(|function| &names.functions[function]);
-    PARAMETER.is_match(given) || around.is_some_and(|around| around.name.as_deref() == Some(given))
-}
-
-/// What does the same as the old global function `name`, used at `at` and
-/// there in `call` unless it is only named.
-fn newer_function(
-    text: &str,
-    names: &Names,
-    newer: &str,
-    at: &Range<usize>,
-    call: Option<&Call>,
-) -> Result<(Range<usize>, String), &'static str> {
-    static SEVERAL: LazyLock<Regex> = LazyLock::new(|| pattern(r"^[^=()]*,[^=()]*=\s*$"));
-    let named = |newer: &str| Ok((at.clone(), newer.to_string()));
-    let Some(call) = call else {
-        return named(newer);
-    };
-    if newer != "task.wait" {
-        if takes_more(text, names, call) {
-            return Err("its function takes the times only the old one gives, or calls itself");
-        }
-        // `spawn` let the code after it run first.
-        return named(newer.replace("task.spawn", "task.defer").as_str());
-    }
-    let line = text[..at.start].rfind('\n').map_or(0, |end| end + 1);
-    if SEVERAL.is_match(&text[line..at.start]) {
-        return Err("a second result is used, which task.wait does not give");
-    }
-    let function = names.holding(at.start);
-    let from = function.map_or(0, |function| names.functions[function].bytes.start);
-    let is_in = |held: &&Range<usize>| held.start >= from && held.contains(&at.start);
-    let steps = names.steps.iter().any(|held| is_in(&held));
-    let time = call.arguments.first().map(|time| &text[time.clone()]);
-    let is_short = time.is_none_or(|time| time.parse::<f64>().is_ok_and(|time| time < OLD_PACE));
-    if steps && is_short {
-        return Ok((call.bytes.clone(), "task.wait(1/30)".to_string()));
-    }
-    named(newer)
-}
-
-/// The old name in the script `text` this tells of, if it tells of one.
-fn old_name(api: &Api, told: &Told, text: &str, lines: &Lines) -> Option<OldName> {
+/// The old name an analysis tells of, if it tells of one, in the script `text`.
+fn old_name(told: &Told, text: &str, lines: &Lines) -> Option<OldName> {
     static LINT: LazyLock<Regex> = LazyLock::new(|| {
         pattern(
             r"^(?:Member|Function) '(?:[^']*[.:])?(\w+)' is deprecated(?:.* '(?:(\w+)[:.])?(\w+)')?",
@@ -476,153 +575,256 @@ fn old_name(api: &Api, told: &Told, text: &str, lines: &Lines) -> Option<OldName
     });
     let end = lines.0.get(told.line - 1)? + told.column;
     let before = text.get(..end)?;
-    let old = |name: String, newer: String, is_same: bool| {
-        let is_same = is_same && before.ends_with(&name);
+    let old = |name: &str, newer: String, is_same: bool| {
         Some(OldName {
             end,
-            name,
+            name: name.to_string(),
             newer,
-            is_same,
+            is_same: is_same && before.ends_with(name),
         })
     };
     let of_signal = |name: &str| {
         let mut known = OF_SIGNALS.into_iter();
         let (_, newer) = known.find(|(old, _)| *old == name)?;
-        old(name.to_string(), newer.to_string(), true)
+        old(name, newer.to_string(), true)
     };
     if LEFT_OUT_TOLD.iter().all(|part| told.text.contains(part)) {
         return of_signal(before.rsplit(':').next()?.trim());
     }
-    let part = |found: &regex::Captures, at: usize| {
-        let part = found.get(at).map_or("", |part| part.as_str());
-        part.to_string()
+    let parts = |found: Captures<'_>| {
+        let part = |at: usize| found.get(at).map_or("", |part| part.as_str()).to_string();
+        [part(1), part(2), part(3)]
     };
     if let Some(found) = LINT.captures(&told.text) {
-        let (name, class, newer) = (part(&found, 1), part(&found, 2), part(&found, 3));
+        let [name, class, newer] = parts(found);
         if newer.is_empty() {
-            return of_signal(&name).or_else(|| old(name, newer, false));
+            return of_signal(&name).or_else(|| old(&name, newer, false));
         }
-        let method = (class, name);
-        let is_same = api.methods.get(&method) == Some(&newer);
-        let (class, name) = method;
+        let is_same = SAME.contains(&(&*class, &*name, &*newer));
         let newer = match is_same || class.is_empty() {
             true => newer,
             false => format!("{class}:{newer}"),
         };
-        return old(name, newer, is_same);
+        return old(&name, newer, is_same);
     }
-    let found = PROPERTY.captures(&told.text)?;
-    let (name, class, newer) = (part(&found, 1), part(&found, 2), part(&found, 3));
-    if newer.eq_ignore_ascii_case(&name) {
-        return old(name, newer, true);
-    }
+    let [name, class, mut newer] = parts(PROPERTY.captures(&told.text)?);
     let database = rbx_reflection_database::get().ok()?;
-    let known = crate::rbx::encode::rbx_property_descriptor(database, &class, &name)?;
-    match &known.kind {
-        rbx_reflection::PropertyKind::Alias { alias_for } => {
-            let is_same = alias_for.eq_ignore_ascii_case(&name);
-            old(name, alias_for.to_string(), is_same)
+    let known = |name: &str| crate::rbx::encode::rbx_property_descriptor(database, &class, name);
+    let is_old = known(&name).filter(|known| {
+        matches!(known.kind, PropertyKind::Alias { .. })
+            || known.tags.contains(&PropertyTag::Deprecated)
+    });
+    if let Some(PropertyKind::Alias { alias_for }) = is_old.map(|old| &old.kind) {
+        newer = alias_for.to_string();
+    }
+    let is_spelled = newer.eq_ignore_ascii_case(&name);
+    if is_old.is_none() && !is_spelled {
+        return None;
+    }
+    let kind =
+        |known: &RbxPropertyDescriptor| format!("{:?} {:?}", known.data_type, known.scriptability);
+    let mut values = SAME_OF_VALUES.into_iter();
+    let is_same = match is_old {
+        Some(old) => known(&newer).is_some_and(|new| kind(old) == kind(new)),
+        None => values.any(|(of, names)| of == class && names.split(' ').any(|one| one == name)),
+    };
+    old(&name, newer, is_spelled && is_same)
+}
+
+/// One script, for what does the same as its old global functions.
+struct Script<'a> {
+    text: &'a str,
+    names: &'a Names,
+    constants: Constants<'a>,
+    /// Whether `task` may be something of the game's own.
+    has_own_task: OnceCell<bool>,
+}
+
+impl Script<'_> {
+    fn has_own_task(&self) -> bool {
+        *self.has_own_task.get_or_init(|| {
+            let mut uses = self.names.uses.iter();
+            self.names.redefines("task")
+                || uses.any(|used| ["getfenv", "setfenv"].contains(&&*used.name))
+        })
+    }
+
+    /// Whether a value is a function of this script that takes nothing, and so
+    /// not the times only `spawn` and `delay` give either.
+    fn takes_nothing(&self, value: &Range<usize>) -> bool {
+        let names = self.names;
+        let mut uses = names.uses.iter();
+        let named = uses.find(|used| {
+            used.start == value.start && used.name.len() == value.len() && !used.writes
+        });
+        let mut functions = names.functions.iter();
+        let function = match named {
+            None => functions.find(|function| function.bytes == *value),
+            Some(named) => match named.definition {
+                Some(definition) => functions.find(|function| {
+                    names.definitions[definition].value.as_ref() == Some(&function.bytes)
+                        && !names.is_set_again(definition)
+                }),
+                None => {
+                    let sets = names.uses.iter().filter(|used| {
+                        used.writes && used.definition.is_none() && used.name == named.name
+                    });
+                    let sets = sets.map(|used| used.start).collect::<Vec<_>>();
+                    functions.find(|function| {
+                        function.name.as_deref() == Some(&*named.name)
+                            && matches!(sets[..], [set] if function.bytes.contains(&set))
+                    })
+                }
+            },
+        };
+        function.is_some_and(|function| !function.takes)
+    }
+
+    /// What does the same as the old global function read at `used`, or why
+    /// nothing does for certain.
+    fn newer(&self, used: usize, newer: &str) -> Result<(Range<usize>, String), &'static str> {
+        if self.has_own_task() {
+            return Err("the script has a task of its own or changes what names mean");
         }
-        _ if known
-            .tags
-            .contains(&rbx_reflection::PropertyTag::Deprecated) =>
-        {
-            old(name, String::new(), false)
+        let start = self.names.uses[used].start;
+        let name = start..start + self.names.uses[used].name.len();
+        let mut calls = self.names.calls.iter();
+        let call = calls.find(|call| {
+            let callee = self.text[call.callee.clone()].trim_end();
+            call.root == Some(used) && callee.len() == name.len()
+        });
+        let Some(call) = call else {
+            return Err("it is used as a value");
+        };
+        let given = &call.arguments[..];
+        let time = |given: &Range<usize>| match self.constants.at(given) {
+            Some(Constant::Number(time)) => Ok(time),
+            _ => Err("its time may be too short or no number, which only the old one takes"),
+        };
+        if newer == "task.wait" {
+            if call.open {
+                return Err("its second value may be used, which task.wait does not give");
+            }
+            let time = given.first().map_or(Ok(0.0), time)?;
+            return Ok(match time >= TWO_FRAMES {
+                true => (name, newer.to_string()),
+                false => (call.bytes.clone(), format!("{newer}({TWO_FRAMES})")),
+            });
         }
-        _ => None,
+        if !call.dropped {
+            return Err("what it returns is used");
+        }
+        let opened = call.callee.end + 1;
+        let (time, before, function) = match given {
+            [function] if newer == "task.spawn" => (0.0, start..opened, function),
+            [given, function] if newer == "task.delay" => {
+                (time(given)?, start..given.end, function)
+            }
+            _ => return Err("it is given something else than it takes"),
+        };
+        if !self.takes_nothing(function) {
+            return Err("its function may take the times only the old one gives");
+        }
+        let comma = if before.end == opened { ", " } else { "" };
+        Ok(match time >= TWO_FRAMES {
+            true => (name, newer.to_string()),
+            false => (before, format!("task.delay({TWO_FRAMES}{comma}")),
+        })
     }
 }
 
-fn olds_of(
-    api: &Api,
-    (index, text, lines): (usize, &str, &Lines),
-    told: &[&Told],
-    own: &HashMap<&str, &str>,
-) -> Vec<Old> {
-    static MADE: LazyLock<Regex> =
-        LazyLock::new(|| pattern(r#"(?m)^([^\n]*?)\bInstance\.new\(\s*["'](\w+)["']"#));
-    let mut typed = told
-        .iter()
-        .filter_map(|told| told.old.as_ref().map(|old| (old.end, old)))
-        .collect::<BTreeMap<_, _>>();
-    let mut olds = Vec::new();
-    let mut add = |line: usize, name: &str, newer: Option<String>, edit: Result<_, String>| {
-        let (edit, why) = match edit {
-            Ok(edit) => (Some(edit), String::new()),
-            Err(why) => (None, why),
-        };
-        olds.push(Old {
-            script: index,
-            line,
-            name: name.to_string(),
-            newer,
-            edit,
-            why,
-        });
-    };
-    let read = names(text).unwrap_or_default();
-    let set = |name: &str| {
-        let mut uses = read.uses.iter();
-        uses.any(|used| used.writes && used.definition.is_none() && used.name == name)
-    };
-    for (at, used) in read.uses.iter().enumerate() {
-        let newer = api.functions.get(&used.name);
-        let Some(newer) = newer.filter(|_| used.definition.is_none() && !set(&used.name)) else {
-            continue;
-        };
-        let bytes = used.start..used.start + used.name.len();
-        typed.remove(&bytes.end);
-        let mut calls = read.calls.iter().filter(|call| call.root == Some(at));
-        let call = calls.find(|call| text[call.callee.clone()].trim_end() == used.name);
-        let edit = newer_function(text, &read, newer, &bytes, call);
-        let newer = edit.as_ref().map_or(newer.as_str(), |(_, newer)| newer);
-        let newer = newer.split('(').next().map(str::to_string);
-        add(used.line, &used.name, newer, edit.map_err(str::to_string));
-    }
-    for call in &read.calls {
-        let callee = text[call.callee.clone()].trim_end();
-        let Some((_, name)) = callee.rsplit_once(':') else {
-            continue;
-        };
-        let name = name.trim_start();
-        let end = call.callee.start + callee.len();
-        let bytes = end - name.len()..end;
-        let line = lines.at(bytes.start);
-        if typed.contains_key(&end) {
-            continue;
-        }
-        if let Some(newer) = api.everywhere.get(name) {
-            let edit = match own.get(name) {
-                Some(file) => Err(format!("unless it is the game's own, as in {file}")),
-                None => Ok((bytes, newer.clone())),
+/// The old names the script `index` uses, those of members by what is `told`
+/// of it.
+fn olds_of(index: usize, text: &str, told: &[&Told], own: &HashMap<&str, &str>) -> Vec<Old> {
+    let olds = with_names(text, |names| {
+        let lines = Lines::of(text);
+        let mut typed = told
+            .iter()
+            .filter_map(|told| told.old.as_ref().map(|old| (old.end, old)))
+            .collect::<BTreeMap<_, _>>();
+        let mut olds = Vec::new();
+        let mut add = |line: usize, name: &str, newer: Option<&str>, edit: Result<_, String>| {
+            let (edit, why) = match edit {
+                Ok(edit) => (Some(edit), String::new()),
+                Err(why) => (None, why),
             };
-            add(line, name, Some(newer.clone()), edit);
-        }
-    }
-    for old in typed.into_values() {
-        let edit = match old.is_same {
-            true => Ok((old.end - old.name.len()..old.end, old.newer.clone())),
-            false => Err(String::new()),
-        };
-        let newer = Some(old.newer.clone()).filter(|newer| !newer.is_empty());
-        add(lines.at(old.end), &old.name, newer, edit);
-    }
-    let database = rbx_reflection_database::get().ok();
-    let classes = database.map(|database| &database.classes);
-    for found in MADE.captures_iter(text) {
-        let class = classes.and_then(|classes| classes.get(&found[2]));
-        let is_old = class.is_some_and(crate::rbx::decode::is_deprecated_class);
-        if is_old && !found[1].contains("--") {
-            let line = lines.at(found.get(2).map_or(0, |class| class.start()));
-            add(
+            olds.push(Old {
+                script: index,
                 line,
-                &format!("Instance.new {}", &found[2]),
-                None,
-                Err(String::new()),
-            );
+                name: name.to_string(),
+                newer: newer.map(str::to_string),
+                edit,
+                why,
+            });
+        };
+        let script = Script {
+            text,
+            names: &names,
+            constants: Constants::new(text, &names, false),
+            has_own_task: OnceCell::new(),
+        };
+        let is_set = |name: &str| {
+            let mut uses = names.uses.iter();
+            uses.any(|used| used.writes && used.definition.is_none() && used.name == name)
+        };
+        for (at, used) in names.uses.iter().enumerate() {
+            let known = GLOBALS.into_iter().find(|(old, _)| *old == used.name);
+            let known = known.filter(|(old, _)| used.definition.is_none() && !is_set(old));
+            let Some((old, newer)) = known else {
+                continue;
+            };
+            typed.remove(&(used.start + old.len()));
+            let edit = script.newer(at, newer).map_err(str::to_string);
+            let written = edit
+                .as_ref()
+                .ok()
+                .and_then(|(_, text)| text.split('(').next());
+            let newer = written.unwrap_or(newer).to_string();
+            add(used.line, old, Some(&newer), edit);
         }
-    }
-    olds
+        let database = rbx_reflection_database::get().ok();
+        for call in &names.calls {
+            let callee = text[call.callee.clone()].trim_end();
+            if callee == "Instance.new" {
+                let class = call.arguments.first();
+                let Some(Constant::Text(class)) = class.and_then(|at| script.constants.at(at))
+                else {
+                    continue;
+                };
+                let known = database.and_then(|database| database.classes.get(&*class));
+                if known.is_some_and(crate::rbx::decode::is_deprecated_class) {
+                    let name = format!("Instance.new {class}");
+                    add(call.lines.0, &name, None, Err(String::new()));
+                }
+                continue;
+            }
+            let Some((_, name)) = callee.rsplit_once(':') else {
+                continue;
+            };
+            let name = name.trim_start();
+            let end = call.callee.start + callee.len();
+            let methods = SAME.into_iter().map(|(_, old, newer)| (old, newer));
+            let newer = OF_SIGNALS.into_iter().chain(methods);
+            let newer = newer.filter(|(old, _)| *old == name && !typed.contains_key(&end));
+            if let Some((_, newer)) = { newer }.next() {
+                let why = match own.get(name) {
+                    Some(file) => format!("unless it is the game's own, as in {file}"),
+                    None => "if it is Roblox's; its type is not known here".to_string(),
+                };
+                add(lines.at(end), name, Some(newer), Err(why));
+            }
+        }
+        for old in typed.into_values() {
+            let edit = match old.is_same {
+                true => Ok((old.end - old.name.len()..old.end, old.newer.clone())),
+                false => Err(String::new()),
+            };
+            let newer = Some(&*old.newer).filter(|newer| !newer.is_empty());
+            add(lines.at(old.end), &old.name, newer, edit);
+        }
+        olds
+    });
+    olds.unwrap_or_default()
 }
 
 pub(crate) fn scripts_of(count: usize) -> String {
@@ -719,6 +921,8 @@ pub(crate) struct Analysis {
     pub(crate) scripts: Vec<Checked>,
     told: Vec<Told>,
     pub(crate) olds: Vec<Old>,
+    /// The scripts nothing is known of: the analyzer did not check them.
+    pub(crate) unchecked: BTreeSet<usize>,
 }
 
 impl Analysis {
@@ -758,27 +962,35 @@ impl Analysis {
             || run(most),
             || (!strict || asked.old_solver).then(|| run(asked)),
         );
-        let api = Api::read(&fs::read_to_string(&types)?);
-        let lines = scripts.par_iter().map(|script| Lines::of(&script.text));
-        let lines = lines.collect::<Vec<_>>();
-        let with_olds = |mut told: Vec<Told>| {
-            for told in &mut told {
-                let text = &scripts[told.script].text;
-                told.old = old_name(&api, told, text, &lines[told.script]);
-            }
-            told
+        let with_olds = |told: &mut [Told]| {
+            let of_scripts = told.par_chunk_by_mut(|one, other| one.script == other.script);
+            of_scripts.for_each(|told| {
+                let text = &scripts[told[0].script].text;
+                let lines = Lines::of(text);
+                for told in told {
+                    told.old = old_name(told, text, &lines);
+                }
+            });
         };
-        let of_types = with_olds(of_types?);
+        let (mut of_types, read) = of_types?;
+        with_olds(&mut of_types);
         let own = own_names(&all);
         let olds = scripts.par_iter().enumerate();
         let olds = olds.flat_map_iter(|(at, script)| {
             let of_script = of_types.iter().filter(|told| told.script == at);
-            let of_script = of_script.collect::<Vec<_>>();
-            olds_of(&api, (at, &script.text, &lines[at]), &of_script, &own)
+            olds_of(at, &script.text, &of_script.collect::<Vec<_>>(), &own)
         });
         let olds = olds.collect();
-        let told = as_asked.transpose()?.map_or(of_types, with_olds);
+        let (told, read) = match as_asked.transpose()? {
+            Some((mut told, read)) => {
+                with_olds(&mut told);
+                (told, read)
+            }
+            None => (of_types, read),
+        };
+        let unchecked = (0..scripts.len()).filter(|script| !read.contains(script));
         Ok(Self {
+            unchecked: unchecked.collect(),
             scripts,
             told,
             olds,
@@ -848,8 +1060,9 @@ impl Analysis {
         })
     }
 
-    /// Adds what was found to the answer of `rbx ck`.
-    pub(crate) fn tell(&self, result: &mut Value, again: &str) {
+    /// Adds what was found to the answer of `rbx ck` for the scripts `asked`,
+    /// or for those git named.
+    pub(crate) fn tell(&self, result: &mut Value, asked: Option<Vec<String>>) {
         let errors = self.of_kind(|kind| kind.ends_with("Error"));
         if !errors.is_empty() {
             result["ok"] = json!(false);
@@ -868,10 +1081,29 @@ impl Analysis {
         if !self.olds.is_empty() {
             result["oldApi"] = json!(told_olds(self.olds.iter(), &self.scripts));
         }
-        let renamed = self.olds.iter().filter(|old| old.edit.is_some()).count();
-        if renamed > 0 {
+        if !self.unchecked.is_empty() {
+            let named = self.unchecked.iter().map(|&at| &*self.scripts[at].name);
+            result["notChecked"] = json!({
+                "why": "not in the game, --!nocheck, or the type checker failed at them",
+                "scripts": named.collect::<Vec<_>>(),
+            });
+        }
+        let edited = |old: &&Old| old.edit.is_some();
+        let mut edits = self.olds.iter().filter(edited).collect::<Vec<_>>();
+        let asked = asked.unwrap_or_else(|| {
+            let of = edits.iter().map(|old| old.script).collect::<BTreeSet<_>>();
+            let of = of.into_iter().take(LISTED_PLACES).collect::<Vec<_>>();
+            edits.retain(|old| of.contains(&old.script));
+            of.into_iter()
+                .map(|at| self.scripts[at].name.clone())
+                .collect()
+        });
+        if !edits.is_empty() {
+            let asked = asked.iter().map(|name| quoted(name)).collect::<Vec<_>>();
             result["next"] = json!(format!(
-                "`rbx se {again} --modernize` writes the {renamed} that only got another name"
+                "`rbx se {} --modernize` writes the {} that do the same",
+                asked.join(" "),
+                edits.len()
             ));
         }
     }
@@ -881,34 +1113,16 @@ impl Analysis {
 mod tests {
     use super::*;
 
-    const TYPES: &str = "@[deprecated { use = \"task.wait\" }]
-declare function wait(seconds: number?): (number, number)
-@[deprecated { use = \"task.spawn\" }]
-declare function spawn(callback: (dt: number, gt: number) -> ())
-@[deprecated { use = \"task.delay\" }]
-declare function delay(delay: number, callback: (dt: number, gt: number) -> ())
-declare extern type Instance extends Object with
-	@[deprecated {use = \"Instance:GetChildren\"}]
-		function children(self): { Instance }
-	@[deprecated {use = \"Instance:FindFirstChild\"}]
-		function findFirstChild(self, name: string, recursive: boolean?): Instance
-	@deprecated
-		function Remove(self): nil
-	function FindFirstChild(self, childName: string, recursive: boolean?): Instance?
-	function GetChildren(self): { Instance }
-end
-declare extern type Humanoid extends Instance with
-	@[deprecated {use = \"Animator:LoadAnimation\"}]
-		function LoadAnimation(self, animation: Animation): AnimationTrack
-end
-declare extern type Animator extends Instance with
-	function LoadAnimation(self, animation: Animation): AnimationTrack
-end
-";
+    fn script(text: &str) -> Checked {
+        Checked {
+            file: "A.luau".into(),
+            name: "A".into(),
+            text: text.into(),
+        }
+    }
 
     #[test]
     fn an_old_name_gives_way_to_what_does_the_same() {
-        let api = Api::read(TYPES);
         let read = |source: &str, (until, text): &(&str, &str)| {
             let end = source.find(until).unwrap() + until.len();
             let line = source[..end].rfind('\n').map_or(0, |at| at + 1);
@@ -920,74 +1134,90 @@ end
                 text: text.to_string(),
                 old: None,
             };
-            told.old = old_name(&api, &told, source, &Lines::of(source));
+            told.old = old_name(&told, source, &Lines::of(source));
             told
         };
-        let animation =
-            "Member 'LoadAnimation' is deprecated, use 'Animator:LoadAnimation' instead";
-        for (source, own, lints, now, left) in [
+        let of_time = "its time may be too short or no number, which only the old one takes";
+        let of_times = "its function may take the times only the old one gives";
+        let of_second = "its second value may be used, which task.wait does not give";
+        let of_type = "if it is Roblox's; its type is not known here";
+        for (source, lints, now, left) in [
             (
-                "wait() wait(0.5)",
-                "",
+                "wait() wait(0.5) wait(1e-3) local T = 2 while wait(T) do local a = wait() end",
                 vec![],
-                "task.wait() task.wait(0.5)",
-                "",
+                "task.wait(0.029) task.wait(0.5) task.wait(0.029) local T = 2 while task.wait(T) do local a = task.wait(0.029) end",
+                String::new(),
             ),
             (
-                "while wait() do end for i = 1, 9 do wait(0.01) wait(1) end",
-                "",
+                "local T = 2 T = nil wait(T) wait(\"1\") wait(Config.Time)",
                 vec![],
-                "while task.wait(1/30) do end for i = 1, 9 do task.wait(1/30) task.wait(1) end",
-                "",
+                "local T = 2 T = nil wait(T) wait(\"1\") wait(Config.Time)",
+                format!("wait -> task.wait ({of_time}): A:1,1,1"),
             ),
             (
-                "repeat wait() until a while true do spawn(function() wait() end) end",
-                "",
+                "local a, b = wait(1)\nprint(select(2, wait()))\nlocal t = { wait() }\nreturn wait()",
                 vec![],
-                "repeat task.wait() until a while true do task.defer(function() task.wait() end) end",
-                "",
+                "local a, b = wait(1)\nprint(select(2, wait()))\nlocal t = { wait() }\nreturn wait()",
+                format!("wait -> task.wait ({of_second}): A:1,2,3,4"),
             ),
             (
-                "local dt, now = wait(1)",
-                "",
+                "local s, w = spawn, wait s(f) w()\nlocal x = spawn(function() end) wait \"1\"",
                 vec![],
-                "local dt, now = wait(1)",
-                "wait -> task.wait (a second result is used, which task.wait does not give): A:1",
+                "local s, w = spawn, wait s(f) w()\nlocal x = spawn(function() end) wait \"1\"",
+                format!(
+                    "spawn -> task.spawn (it is used as a value): A:1\nspawn -> task.spawn (what it returns is used): A:2\nwait -> task.wait (it is used as a value): A:1\nwait -> task.wait ({of_time}): A:2"
+                ),
             ),
             (
-                "local function f() spawn(f) end delay(1, function(dt) end) delay(1, f)",
-                "",
+                "local function f() end spawn(f) spawn( -- g\nfunction() wait() end) delay(1, f) delay(0, f)\nlocal function h(delay) delay(1, f) end",
                 vec![],
-                "local function f() spawn(f) end delay(1, function(dt) end) task.delay(1, f)",
-                "delay -> task.delay (its function takes the times only the old one gives, or calls itself): A:1\nspawn -> task.spawn (its function takes the times only the old one gives, or calls itself): A:1",
+                "local function f() end task.delay(0.029, f) task.delay(0.029,  -- g\nfunction() task.wait(0.029) end) task.delay(1, f) task.delay(0.029, f)\nlocal function h(delay) delay(1, f) end",
+                String::new(),
+            ),
+            (
+                "function g() end spawn(g) local function f(t) end spawn(f)\nspawn(M.run) delay(1, function(...) end)",
+                vec![],
+                "function g() end task.delay(0.029, g) local function f(t) end spawn(f)\nspawn(M.run) delay(1, function(...) end)",
+                format!("delay -> task.delay ({of_times}): A:2\nspawn -> task.spawn ({of_times}): A:1,2"),
+            ),
+            (
+                "local task = {} wait()",
+                vec![],
+                "local task = {} wait()",
+                "wait -> task.wait (the script has a task of its own or changes what names mean): A:1".to_string(),
             ),
             (
                 "local function wait() end wait() x.wait() -- wait()\nlocal s = \"wait()\"",
-                "",
                 vec![],
                 "local function wait() end wait() x.wait() -- wait()\nlocal s = \"wait()\"",
-                "",
+                String::new(),
             ),
             (
-                "a.Touched:connect(f) for _, c in b:children() do c:findFirstChild(\"D\"):Remove() end",
-                "",
-                vec![],
-                "a.Touched:Connect(f) for _, c in b:GetChildren() do c:FindFirstChild(\"D\"):Remove() end",
-                "",
-            ),
-            (
-                "a:connect(f)\nb:connect(f)",
-                "connect",
+                "a:connect(f)\nb:connect(f) c:fire()",
                 vec![(
                     "b:connect",
                     "Argument count mismatch. Function 'b.connect' expects 9 arguments, but only 2 are specified",
                 )],
-                "a:connect(f)\nb:Connect(f)",
-                "connect -> Connect (unless it is the game's own, as in Signal): A:1",
+                "a:connect(f)\nb:Connect(f) c:fire()",
+                format!("connect -> Connect ({of_type}): A:1\nfire -> Fire (unless it is the game's own, as in Signal): A:2"),
+            ),
+            (
+                "c:children() p:CreateCollisionGroup(\"A\")",
+                vec![
+                    (
+                        "c:children",
+                        "Member 'Instance.children' is deprecated, use 'Instance:GetChildren' instead",
+                    ),
+                    (
+                        "p:CreateCollisionGroup",
+                        "Member 'PhysicsService.CreateCollisionGroup' is deprecated, use 'PhysicsService:RegisterCollisionGroup' instead",
+                    ),
+                ],
+                "c:GetChildren() p:CreateCollisionGroup(\"A\")",
+                "CreateCollisionGroup -> PhysicsService:RegisterCollisionGroup: A:1".to_string(),
             ),
             (
                 "v.maxForce = p.userId print(b.Velocity, b.Foo)",
-                "",
                 vec![
                     (
                         "v.maxForce",
@@ -1004,55 +1234,106 @@ end
                     ("b.Foo", "Key 'Foo' not found in external type 'Part'"),
                 ],
                 "v.MaxForce = p.UserId print(b.Velocity, b.Foo)",
-                "Velocity: A:1",
+                "Velocity: A:1".to_string(),
             ),
             (
-                "h:LoadAnimation(a)\nInstance.new(\"BodyVelocity\")",
-                "",
-                vec![("h:LoadAnimation", animation)],
-                "h:LoadAnimation(a)\nInstance.new(\"BodyVelocity\")",
-                "Instance.new BodyVelocity: A:2\nLoadAnimation -> Animator:LoadAnimation: A:1",
+                "print(v.unit, v:dot(v))",
+                vec![
+                    (
+                        "v.unit",
+                        "Key 'unit' not found in external type 'Vector3'.  Did you mean 'Unit'?",
+                    ),
+                    (
+                        "v:dot",
+                        "Key 'dot' not found in external type 'Vector3'.  Did you mean 'Dot'?",
+                    ),
+                ],
+                "print(v.Unit, v:dot(v))",
+                "dot -> Dot: A:1".to_string(),
+            ),
+            (
+                "h:LoadAnimation(a)\nInstance.new(\"BodyVelocity\") -- Instance.new(\"BodyVelocity\")",
+                vec![(
+                    "h:LoadAnimation",
+                    "Member 'LoadAnimation' is deprecated, use 'Animator:LoadAnimation' instead",
+                )],
+                "h:LoadAnimation(a)\nInstance.new(\"BodyVelocity\") -- Instance.new(\"BodyVelocity\")",
+                "Instance.new BodyVelocity: A:2\nLoadAnimation -> Animator:LoadAnimation: A:1".to_string(),
             ),
         ] {
-            let own = own.split_whitespace().map(|name| (name, "Signal"));
-            let own = own.collect();
+            let own = HashMap::from([("fire", "Signal")]);
             let told = lints.iter().map(|lint| read(source, lint));
             let told = told.collect::<Vec<_>>();
-            let lines = Lines::of(source);
-            let olds = olds_of(
-                &api,
-                (0, source, &lines),
-                &told.iter().collect::<Vec<_>>(),
-                &own,
-            );
-            let scripts = [Checked {
-                file: "A.luau".into(),
-                name: "A".into(),
-                text: source.into(),
-            }];
+            let olds = olds_of(0, source, &told.iter().collect::<Vec<_>>(), &own);
             assert_eq!(modern(source, olds.iter()).0, now);
             let by_hand = olds.iter().filter(|old| old.edit.is_none());
-            assert_eq!(told_olds(by_hand, &scripts).join("\n"), left, "{source}");
+            let by_hand = told_olds(by_hand, &[script(source)]);
+            assert_eq!(by_hand.join("\n"), left, "{source}");
         }
     }
 
     #[test]
-    fn what_the_analyzer_prints_is_read_by_script() {
-        let root = Path::new(if cfg!(windows) { "C:/game" } else { "/game" });
-        let known = ["src/A.luau", "src/B [x].client.luau"].map(|file| path_key(&root.join(file)));
-        let known = known.into_iter().zip(0..).collect();
-        let whole = root.join("src/B [x].client.luau");
-        let printed = format!(
-            "[INFO] Loading\n{0} [game/A/B [x]]:2.1-3.9: TypeError: Expected this\n\tto be so\n{0} [game/A/B [x]]:2.1-3.9: TypeError: Expected this\nsrc/C.luau:1.1-1.2: TypeError: not asked\n\tfor\nsrc/A.luau:4.2-4.6: LocalUnused: Variable 'x'\n",
-            whole.display()
-        );
-        let told = read_told(&printed, &known, root);
-        let told = told
+    fn only_what_stands_before_the_first_token_says_how_a_script_is_checked() {
+        for (source, strict) in [
+            (
+                "\u{feff}-- Shop\r\n--!nocheck \r\n--!strict\r\nreturn 1",
+                "   -- Shop\r\n--!strict \r\n--!strict\r\nMARKreturn 1",
+            ),
+            (
+                "--[==[\n--!nocheck\n]]\n]==] local s = [[\n--!nocheck\n]]",
+                "--[==[\n--!nocheck\n]]\n]==] MARKlocal s = [[\n--!nocheck\n]]",
+            ),
+            ("--!strictly\n--!native", "--!strictly\n--!native\nMARK"),
+        ] {
+            assert_eq!(copy_of(source, true).replace(MARK, "MARK"), strict);
+        }
+    }
+
+    #[test]
+    fn instances_of_one_name_have_paths_of_their_own() {
+        let script =
+            |file: &str| json!({ "name": "A", "className": "Script", "filePaths": [file] });
+        let map = json!({ "name": "game", "className": "DataModel", "children": [script("a"), script("b")] });
+        let mut map = serde_json::from_value::<SourcemapNode>(map).unwrap();
+        let copies = ["b", "c"].map(|file| path_key(&Path::new("/game").join(file)));
+        let mut copies = HashMap::from(copies.map(|file| (file, "/copy".into())));
+        place_files(&mut map, Path::new("/game"), &mut copies);
+        assert_eq!(copies.len(), 1, "c is in no instance");
+        let told = map
+            .children
             .iter()
-            .map(|told| format!("{} {} {} {}", told.script, told.line, told.kind, told.text));
+            .map(|node| (&*node.name, &*node.file_paths[0]));
+        let told = told.collect::<Vec<_>>();
+        assert_eq!(told, [("A", "/game/a"), ("A[2]", "/copy")]);
+    }
+
+    #[test]
+    fn what_the_analyzer_prints_is_read_by_script() {
+        let scripts = ["-- A\nreturn 1", "return 2", "return 3"].map(script);
+        let of = |script: usize| format!("C:\\T p\\0\\renium_checked_{script}.luau [game/A/B [x]]");
+        let mark = MARK.len();
+        let printed = format!(
+            "[INFO] Loading\n{1}:1.1-3.9: TypeError: Expected 'T' from '{0}'\n\tto be so\n{1}:1.1-3.9: TypeError: Expected 'T' from '{0}'\nsrc/C.luau:1.1-1.2: TypeError: not asked\n\tfor\n../0/renium_checked_0.luau:2.2-2.{2}: LocalUnused: Variable 'x'\n{0}:2.24-2.37: TypeError: Unknown type 'renium_checked'\n",
+            of(0),
+            of(1),
+            mark + 6
+        );
+        let (told, checked) = read_told(&printed, &scripts);
+        let told = told.iter().map(|told| {
+            let Told {
+                script,
+                line,
+                column,
+                kind,
+                text,
+                ..
+            } = told;
+            format!("{script} {line}.{column} {kind} {text}")
+        });
         assert_eq!(
             told.collect::<Vec<_>>().join("\n"),
-            "0 4 LocalUnused Variable 'x'\n1 3 TypeError Expected this to be so"
+            "0 2.6 LocalUnused Variable 'x'\n1 3.9 TypeError Expected 'T' from 'game/A/B [x]' to be so"
         );
+        assert_eq!(checked, BTreeSet::from([0]));
     }
 }

@@ -1,90 +1,84 @@
-# Performance: lag spikes, replication and resource limits
+# Performance: frame rate, memory, traffic
 
-## Access and targeting
-
-Performance diagnostics need no protected-property mode or per-property approval.
-
-Select the intended place and Edit/server/client runtime. Reuse existing sessions; profiling is not a reason to start Play when the data needed is already captured. Keep raw captures tied to their runtime, build and timestamps. Report measured frame times and supporting scopes, not guessed causes or sums of overlapping work.
-Frame times of two runs compare only at the same picture size and render quality, which `rbx perf` names as `viewport`. Change the quality (`rbx gfx`) only when the task names a level, and `rbx gfx restore` afterwards.
-
-## Frame rate of an unfocused Studio
-
-Studio draws one frame in four while its window is not the active one (240 FPS becomes 60). Scripts, physics and `Heartbeat` keep their rate, so times measured there leave out most of the drawing and `RenderStepped` comes a quarter as often.
-On Windows, whatever times frames lifts that hold from the window it measures and puts it back afterwards: `rbx perf --seconds` and `start`, `perf scene`, `inp --profile`, recordings, and a chunk of `l`, `lc`, `wait` or `test` that uses `RenderStepped`, `Heartbeat` or another frame signal with a clock or a count. On macOS nothing lifts it, but a window nobody has clicked since Studio opened is not held. `perf --server` cannot tell a held window there: measure with `-p 1`. A reply with `held` comes from a window that was held all the same and says what to do; do not take its numbers for the game's.
-`rbx fps unlock` (Windows) keeps the hold off for the selected Studio process, also while nothing measures: an unfocused or covered Edit, Play solo or local-test window renders at the rate it has when focused. Studio's frame cap stays, and a focused window is unchanged. `rbx fps default` restores Studio's behaviour and removes Renium's hook; `rbx fps status` reads mode, focus and throttle state. Target a test process with `--player 1`, `--server` or `--pid PID`. Keep the window restored, not minimized.
-
-`--global` keeps the mode as a user setting for every Studio window and Play process, now and later, without a project or connection: `rbx fps unlock|default|status --global`. The same setting is **Renium: Studio FPS Mode** in the editor and `rbx cfg set studioFpsMode unlock --scope user` (`default`, `unlock`; project overrides are rejected).
-A command for one window overrides the global mode until the next global change. No Studio file is changed; if the controlling Renium process exits, the hold returns within 5 seconds.
-
-## Measure frames, scripts and memory
+## What limits the frame rate: `rbx perf --seconds`
 
 ```powershell
-rbx perf -p 1 --seconds 5        # a client; --server the play server; neither: Edit
-rbx perf start -p 1 --seconds 60 # returns at once; act, then
-rbx perf stop -p 1               # ends it and gives the same answer
-rbx perf -p 1                    # the counters of this moment, no frame times
-rbx perf scene -p 1              # what of the view costs drawing, and what physics moves
-rbx perf assets -p 1             # textures, meshes, sounds and animations in memory, by asset
-rbx perf network -p 1            # remotes and replicated changes by name, KB each way, pings
-rbx perf -p 1 --repeat 300 'LUAU' # what every run of this leaves behind
+rbx perf -p 1 --seconds 5              # a client
+rbx perf --server --seconds 5          # the server
+rbx perf start -p 1 --seconds 60       # returns at once: act, then
+rbx perf stop -p 1                     # the same answer
 ```
 
-`--seconds` (0.1 to 120) records every frame with Roblox's MicroProfiler, with no window open, and answers with the largest first. All times are milliseconds per frame:
+`perf` never starts Play, and without `--seconds` it only reads the counters of the moment. The answer has the largest first, in ms per frame:
 
-- `limit`: what sets the frame rate, in a sentence: the CPU, the GPU, a frame cap and the display, or Studio's hold on the window (`held`, above). Behind a cap it says the rates the CPU's and the GPU's own time would allow, so a measurement needs no cap lifted: judge work by those times, not by `fps`.
-- `splitMs`: the frame divided into `scripts`, `luauGc`, `physics`, `render`, `network`, `sound`, `studio` (its own windows and tools), `other` and `waiting`; the parts add up to `frameMs.mean`. Work on several threads at one moment counts once. `gpuMs` is the GPU's time of the same frames, beside them.
-- `viewport`: the size of the picture, with the render quality when it is not automatic.
-- `slowestFrames`: the split of the longest and what took `longer` in them than usual, with its callers.
-- `scopes`: the longest engine scopes under their callers, by thread (`main`, `workers` together).
-- `scripts` (Play): each script's time and allocations, exact, with the engine calls it makes, its `debug.profilebegin` labels in quotes, and `functions` as `name:line ms`. Functions come from Roblox's script profiler, which looks once a millisecond: a function of 0.05 ms needs `--seconds 20`, or a label, which is exact.
-- `network`: kilobytes a second received and sent, by kind (remotes, properties, physics and others). `pingMs`: the player's ping, with `--server` every player's.
-- `render`: draw calls, triangles and instances by pass. `memoryMb`: the largest CPU and GPU memory categories of the Studio process. `luauMb` is the Luau memory of the chosen side alone.
+- `limit` says in a sentence whether the CPU, the GPU or a frame cap sets the rate. Judge work by the CPU and GPU times it names, not by `fps`, which stays the same until the frame is full.
+- `overBudget` is the share of frames that need more than `--budget MS` (16.7). `slowestFrames` says what took `longer` in the spikes. `leftOut` counts frames too full to record, so a spike can be among them.
+- `splitMs` divides the frame and adds up to it. `scopes` overlap and do not.
+- `scripts` is exact per script and per `debug.profilebegin("NAME")` label. Its `functions` are sampled once a millisecond, so one of 0.05 ms needs `--seconds 20` or a label.
+- `workMs` with `--server` is how long the server worked in a heartbeat. A live one has 16.67 ms.
+- `memoryMb` and `gpuMs` belong to the whole Studio process, `luauMb` to the side you chose.
+- `capture` is the recording for [`perf analyze`](performance-profiler.md). `--out FILE` keeps it.
 
-The recording costs about 0.05 ms of a frame and stays in memory until it ends. A solo Play runs server, client and Edit in one process, so a recording holds all of them; scripts this side's profile does not name (the other side's, Roblox's, plugins') are summed in one line, and `perf analyze FILE --scope NAME` shows one of them.
-A Mac's GPU runs slower when it has little to do, so its `gpuMs` is comparable only at the same frame rate.
-`capture` is the saved recording, for `analyze` and `compare` ([MicroProfiler](performance-profiler.md)). Without `--out FILE` it stays out of the project and Renium removes it later; name a file only when the user should have it.
-`stop` ends the latest recording of its runtime, so `perf start -p 1 --seconds 60`, `inp ...`, `perf stop -p 1` fit in one batch. The recorder holds 128 MB, about half a minute of a large game at 60 frames a second; a longer recording keeps its first part, and a `note` says how much. These commands never start Play, and nothing is recorded while none runs.
+Compare two runs only at the same picture size and render quality (`viewport`), and change the quality only when the task names one. On a Mac compare `gpuMs` only at the same frame rate, since its GPU slows down when it has little to do.
 
-To time a piece of code, use `os.clock` in `rbx lc` or `rbx l --server` (see [runtime](runtime.md)). To see what a lag does to the game, a `Heartbeat` handler connected by a chunk holds the frame as a game script does.
+Ordinary Play runs server, client and Edit in one process. For the server alone use `rbx play -r -p 1 --mode play`, with `crowd(39)` ([live Luau](runtime.md)) for the work of 40 players. A recording holds about half a minute of a large game; `note` says when it was longer.
 
-## Is it faster
+To see how the game plays at a low frame rate, let a chunk connect a `Heartbeat` handler that uses up the time.
+
+## Unfocused windows: `held` and `rbx fps`
+
+Studio draws one frame in four in a window nobody focuses. On Windows `perf`, recordings, `inp --profile` and chunks that time `RenderStepped` or `Heartbeat` lift that while they measure. A reply with `held` measured such a window all the same: do what it says and take none of its numbers.
+
+- `rbx fps unlock` keeps the full rate also while nothing measures (`-p 1`, `--server`, `--global` for every window now and later). `rbx fps default` puts Studio's behavior back. The window must not be minimized.
+- On a Mac nothing lifts it, but a window nobody has clicked since Studio opened is not held. `perf --server` cannot tell it there: measure with `-p 1`.
+
+## Is it faster: `--a` and `--b`
 
 ```powershell
 rbx perf -p 1 --seconds 20 --a 'game.Lighting.GlobalShadows = true' --b 'game.Lighting.GlobalShadows = false'
 rbx perf compare a1.gprx b1.gprx a2.gprx b2.gprx
 ```
 
-`--a` and `--b` are Luau that switches the running game to one variant and to the other. They take turns while one recording runs, and A stays at the end; each must be able to follow the other. `answer` says "B takes 0.6 ms less per frame, 6.5 instead of 7.1" or "no difference that can be measured, less than 0.1 ms", for CPU and GPU apart; what the turns of one variant differ among themselves is the `noise`.
-Two builds that cannot be switched while running are measured in turns, A B A B, with `--out`, and given to `compare` in that order. One of each cannot tell a change from the noise between two runs.
+- `--a` and `--b` are Luau that switches the running game to one variant and to the other. They take turns in one recording, and A stays at the end. What a variant connects ends when the other one begins.
+- `answer` names the winner by its slow frames (p95) and frames over budget, then CPU and GPU apart, or says that no difference can be measured.
+- Two builds that cannot be switched are recorded in turns, A B A B, each with `--out`, and compared in that order. One of each cannot tell a change from noise.
+
+## Captures from a phone or a live server
+
+Only a capture from the device itself proves its frame rate. `analyze` and `compare` read the `.x.html` it saves. The user has to take it:
+
+- Phone: turn on MicroProfiler in the game's Settings, open the address it shows (`IP:1338/256`) in a browser on a computer in the same network, and save the file there.
+- Live server: join a game they can edit, open the Developer Console (Ctrl+F9), MicroProfiler, Server, and record. The file is in Roblox's `logs` folder.
 
 ## What costs drawing, physics, memory and traffic
 
-These look at everything in the place and disturb the game for a moment: do not measure frame times meanwhile.
-
-- `scene -p 1` hides models, looks (mesh, material and texture), materials and kinds (transparent parts, shadows, lights, particles, guis) for a few frames each, on that client only, and lists what the picture then lacked: draw calls and triangles, those in shadows apart. It takes a few seconds; hold the camera still, for only what it sees counts. `physics`, alone with `--server`, lists the moving assemblies with parts and contacts by model, and each character with its state, animations and parts.
-- `assets` lists every texture by its real memory with an instance that names it, what is loaded but shown by nothing now, sounds and animations with their users, and meshes of one exact size under several IDs, most often one mesh uploaded again. One ID is loaded once, however many use it. Two uploads of one picture have different IDs and cannot be told.
-- `network` counts for `--seconds N` (5 by default) the remotes each side receives, and which properties, attributes and new instances the server changes: how often, the bytes of one and KB a second, estimated from the values. `engine` is what the connection really carried each way, on average and at `most`; `pingMs` is every player's ping. A cheating player can read all that `toClient` lists. `framesPerSecond` is the server's: Studio runs it at up to 240, so what the game sends every frame counts up to four times as much as on a live server. RemoteFunctions are not counted.
-
-## What grows
-
-`perf -p 1 --repeat N LUAU` (`--server` runs it there) runs the code N times, 2 to 2000, one a frame, and compares client and server after the first five (of fewer than ten the first half), which fill what the game keeps once, and after the last: `instances` by class and parent, `unparentedInstances` with who holds them, `luauObjects` such as connections and tables, `scriptMemory` by function and `scriptMsPerFrame`. It lists only what grew with the runs, as `Frame in Players.Ann.PlayerGui.Shop.List: 1 a run, 310 now`. The look after them comes 2 seconds late, so effects that end sooner do not count.
-Use the call that is suspected, a remote or `require(Shop).open()`, not a copy of what it does.
-
-## What a map costs
-
-`rbx f Workspace is:BasePart --count-by CanTouch,CastShadow,MeshId,Parent.Name -l 10` says in one call what a map is made of and where most of it is. Then change all of it at once, 25,000 parts in some seconds, and prove that it looks the same (`rbx sc --same-as`, see [capture-device](capture-device.md)):
-
-- Joints between anchored parts hold nothing, and each is an instance that the server and every client keep: `rbx br Workspace --where 'is:Weld Part0.Anchored=true Part1.Anchored=true' --push` (also WeldConstraint and Motor6D). First `rbx sg -E 'Weld|Joint|Anchored = false'`: a script that lets the parts fall needs them.
-- `CanTouch` and `CanQuery` cost where characters move through many parts. `rbx sg Touched` and `rbx sg -E 'Raycast|GetPartBounds'` tell which parts need them; the rest `rbx bs Workspace Map --where 'is:BasePart' -p CanTouch=false --push`.
-- A table for each of 200,000 records takes 1 KB each: `rbx perf heap --server` names the script. One array per value (`positions[id]`, `kinds[id]`) and a table only for records that changed take a seventh of it.
-
-## Luau heap snapshots
-
 ```powershell
-rbx perf heap --server
-rbx perf heap -p 1 --top 15
+rbx perf scene -p 1                    # GPU and CPU ms of each model, look, light and effect in view
+rbx perf assets -p 1                   # textures, meshes, sounds and animations in memory, with who uses them
+rbx perf network -p 1                  # remotes and replicated changes by name, KB each way, pings
 ```
 
-`heap` asks the play server or a play client for the report behind Studio's Luau Heap tool and saves it as JSON at the returned `path`. The answer lists the five largest (`--top N` for more) memory categories, object tags, userdata classes and scripts, and `unparentedInstanceReferences`: Instances no longer in the DataModel that Luau still references, those of one name and script together, with `heldBy` leading from the table field to the script that keeps them.
-That is how a departed Player, a destroyed car or a finished round stays in memory. Where one line of Luau is not enough to drive the leak (kick players, run rounds), snapshot before and after it and compare `unparentedInstances` and the counts; about 15 s each is enough. The file holds every path (`Refs`) and the full per-script graph (`Report.Graph`). What chunks run by `rbx` hold is only counted, in `leftOut`.
-Edit mode has no heap report; the snapshot needs a running Play session.
+They disturb the game for a moment, so measure no frame times meanwhile.
+
+- `scene`: stand where the game is slow. It hides one thing after the other for 15 s (`--seconds`, up to 60). A time below its ± is noise, and more seconds make that smaller. Things overlap, so the lines do not add up. `physics` (alone with `--server`) lists the moving assemblies and the characters.
+- `assets`: a mesh or picture uploaded twice has two IDs and is loaded twice. Meshes of the same size are listed together, two uploads of one picture are not found. `made` lists EditableImages (4 bytes a pixel) and EditableMeshes, `refused` the calls for which a client had no budget left.
+- `network` counts for 5 s (`--seconds`). `engine` is what the connection really carried, under `server` for all players together. A cheating player can read all that `toClient` lists. Studio's server runs at up to 240 frames a second, so what goes out every frame goes out less often live; the reply gives the factor. RemoteFunctions are not counted.
+
+## Memory leaks: what grows
+
+```powershell
+rbx perf -p 1 --repeat 300 'require(Shop).open()'     # --server runs it there
+rbx perf heap --server                                # what stays in memory and which script holds it
+```
+
+- `--repeat N LUAU` runs the suspected call N times (2 to 2000), one a frame, and lists what grew with every run on client and server. Use the game's own call, not a copy of it. `grewUnevenly` is what grew in one half only, such as a pool that fills up once: more runs tell.
+- `perf heap` takes a snapshot in Play. `unparentedInstanceReferences` are Instances that are gone from the game while Luau still holds them, with `heldBy` leading to the script: departed players, finished rounds. When one call cannot cause the leak, take one before and one after it and compare.
+- `Stats.InstanceCount` of a test server grows by about 300 for every client that joins and leaves. That is Studio's own and no leak.
+
+## Make a map cheaper
+
+`rbx f Workspace is:BasePart --count-by CanTouch,CastShadow,MeshId,Parent.Name -l 10` tells what a map is made of. Change all of it at once and prove the look with `rbx sc --same-as` ([capture-device](capture-device.md)).
+
+- Joints between anchored parts hold nothing but cost server and clients an instance each: `rbx br Workspace --where 'is:Weld Part0.Anchored=true Part1.Anchored=true' --push`, also for WeldConstraint and Motor6D. First check with `rbx sg -E 'Weld|Joint|Anchored = false'` that no script lets these parts fall.
+- `CanTouch` and `CanQuery` cost where characters move through many parts. `rbx sg Touched` and `rbx sg -E 'Raycast|GetPartBounds'` tell which parts need them. For the rest: `rbx bs Workspace Map --where 'is:BasePart' -p CanTouch=false --push`.
+- A table for each of 200,000 records takes 1 KB each. One array per value (`positions[id]`, `kinds[id]`) takes a seventh of that.

@@ -5,6 +5,7 @@
 #include <cwchar>
 
 #include "renium_layout_windows.h"
+#include "renium_sign_in_windows.h"
 
 static DWORD rootPid = 0;
 static wchar_t tracePath[32768] = {};
@@ -594,13 +595,6 @@ static UINT backgroundCommand(UINT command)
     }
 }
 
-// The place a game in the background asked to hold the mouse at, in the client
-// area of the window whose mouse move made it ask. Windows would hold the
-// pointer of the program in front there.
-static HWND pointedWindow = nullptr;
-static HWND holdWindow = nullptr;
-static RECT holdArea{};
-
 // The calls by which a module of Studio takes the user's focus or mouse.
 // WH_CBT can refuse an activation only after Windows has taken the focus from
 // the user's window, and lets Studio's next one pass as an Explorer handoff,
@@ -652,23 +646,18 @@ struct OwnCalls
         return mayTakeFocus("SetForegroundWindow", window) && raise(window);
     }
 
+    // A game asks for the mouse once, when its view has the focus. No view
+    // gets that in the background, in a Studio the user opened neither, so
+    // each asks anew when the user comes to it.
     static HWND WINAPI onFocus(HWND window)
     {
-        return mayTakeFocus("SetFocus", window) ? focus(window) : nullptr;
+        const bool allowed = belongsToLaunch() ? mayTakeFocus("SetFocus", window) : holdsForeground();
+        return allowed ? focus(window) : nullptr;
     }
 
     static BOOL WINAPI onHold(const RECT* area)
     {
-        holdWindow = nullptr;
-        if (holdsForeground())
-            return hold(area);
-        if (area)
-        {
-            holdWindow = pointedWindow;
-            holdArea = *area;
-            MapWindowPoints(nullptr, holdWindow, reinterpret_cast<POINT*>(&holdArea), 2);
-        }
-        return TRUE;
+        return !holdsForeground() || hold(area);
     }
 
     static BOOL WINAPI onPoint(int x, int y)
@@ -676,10 +665,10 @@ struct OwnCalls
         return !holdsForeground() || point(x, y);
     }
 
-    // A game that holds the mouse hides the pointer over its view.
+    // A running game hides the pointer over its view.
     static HCURSOR WINAPI onDraw(HCURSOR cursor)
     {
-        return draw(holdWindow && !holdsForeground() ? LoadCursorW(nullptr, IDC_ARROW) : cursor);
+        return draw(holdsForeground() ? cursor : LoadCursorW(nullptr, IDC_ARROW));
     }
 
     template <class Call>
@@ -710,28 +699,8 @@ struct OwnCalls
     }
 };
 
-// Studio asks for the mouse once, so the user's first move over the game in
-// front gives it.
-static LRESULT CALLBACK followMouse(int code, WPARAM removed, LPARAM data)
-{
-    const auto* message = reinterpret_cast<const MSG*>(data);
-    if (code == HC_ACTION && message->message == WM_MOUSEMOVE)
-    {
-        pointedWindow = message->hwnd;
-        if (pointedWindow == holdWindow && holdsForeground())
-        {
-            RECT area = holdArea;
-            MapWindowPoints(holdWindow, nullptr, reinterpret_cast<POINT*>(&area), 2);
-            OwnCalls<0>::onHold(&area);
-        }
-    }
-    return CallNextHookEx(nullptr, code, removed, data);
-}
-
 static void guardOwnCalls()
 {
-    [[maybe_unused]] static const HHOOK follows =
-        SetWindowsHookExW(WH_GETMESSAGE, followMouse, nullptr, GetCurrentThreadId());
     OwnCalls<0>::guard(nullptr);
     OwnCalls<1>::guard(L"qwindows.dll");
     OwnCalls<2>::guard(L"QtitanBase.dll");
@@ -857,6 +826,8 @@ static void armCurrentThread()
     ReniumConfigureLaunch(pid);
     if (pinModule())
     {
+        renium_sign_in::install();
+        guardOwnCalls();
         SetWindowsHookExW(WH_CBT, ReniumLaunchHook, nullptr, GetCurrentThreadId());
         SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
@@ -915,6 +886,20 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumBootstrapCallWndProc(
     return CallNextHookEx(nullptr, code, wparam, lparam);
 }
 
+// The user opened this Studio, so its window stays where they left it among the others.
+extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumBootstrapOpened(
+    int code,
+    WPARAM wparam,
+    LPARAM lparam)
+{
+    if (code >= 0 && !localHookInstalled)
+    {
+        InterlockedExchange(&userSelectedStudio, 1);
+        armCurrentThread();
+    }
+    return CallNextHookEx(nullptr, code, wparam, lparam);
+}
+
 extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumKeepLayout(
     int code,
     WPARAM wparam,
@@ -926,6 +911,30 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumKeepLayout(
         guardOwnCalls();
         renium_layout::attach(message->hwnd);
     }
+    return CallNextHookEx(nullptr, code, wparam, lparam);
+}
+
+extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumKeepSignIn(
+    int code,
+    WPARAM wparam,
+    LPARAM lparam)
+{
+    if (code >= 0 && !renium_sign_in::mainThread && pinModule())
+        renium_sign_in::install();
+    return CallNextHookEx(nullptr, code, wparam, lparam);
+}
+
+// Studio plays its sound only while Qt calls the application active. Telling
+// it so leaves the focus of the game view alone, which decides over the mouse.
+extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumSayActive(
+    int code,
+    WPARAM wparam,
+    LPARAM lparam)
+{
+    const auto* message = reinterpret_cast<const CWPSTRUCT*>(lparam);
+    if (code >= 0 && message->message == WM_NULL && message->wParam
+        && renium_layout::load() == renium_layout::kKept)
+        renium_layout::qt.stateChanged(renium_layout::qt.application(), static_cast<int>(message->wParam));
     return CallNextHookEx(nullptr, code, wparam, lparam);
 }
 

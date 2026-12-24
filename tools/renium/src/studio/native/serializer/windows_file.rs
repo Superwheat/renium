@@ -89,10 +89,11 @@ impl FileMemory {
         for library in [
             "mimalloc.dll",
             "Qt5Core.dll",
+            "Qt5Gui.dll",
             "Qt5Widgets.dll",
             "QtitanDocking.dll",
             "QtitanBase.dll",
-            "platforms/qwindows.dll",
+            "Plugins/Qt5/platforms/qwindows.dll",
         ] {
             let path = directory.join(library);
             if path.is_file() {

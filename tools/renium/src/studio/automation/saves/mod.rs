@@ -202,7 +202,7 @@ pub(super) fn with_report(mut result: Value, bridge: &BridgeServer) -> Value {
     let unread = session.copy.unread(&activity.players);
     if result["playersReady"] == true && !unread.is_empty() {
         report["notRead"] = json!(format!(
-            "the game has asked for no key with the user id {} yet, so it has not loaded that player's data; --until 'CONDITION' waits for the game's own sign of it",
+            "the game has asked for no key with the user id {} yet: unless it saves under another name, it has not loaded that player's data; --until 'CONDITION' waits for the game's own sign of it",
             unread.join(" or ")
         ));
     }

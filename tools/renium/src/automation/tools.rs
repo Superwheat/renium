@@ -11,7 +11,6 @@ use rayon::prelude::*;
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use walkdir::WalkDir;
 
 use crate::app::mcp::checks::quoted;
 use crate::app::output::{automation_token, print_json_output};
@@ -718,6 +717,10 @@ pub(super) fn script_hits_text(value: &Value) -> String {
             "byCaller",
             "made once for each call of a function that other scripts may call:\n".to_owned(),
         ),
+        (
+            "ids",
+            "fixed ids, as many games have; look whether they are your own:\n".to_owned(),
+        ),
     ];
     for (key, told) in sections {
         let results = items(value, key);
@@ -1120,15 +1123,24 @@ pub(crate) fn has_script_extension(path: &Path) -> bool {
 
 /// The script files below a folder and the folders, itself among them.
 fn source_tree(source: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let entries = WalkDir::new(source).follow_links(false).into_iter();
-    let (mut scripts, mut folders) = (Vec::new(), Vec::new());
+    let Ok(entries) = fs::read_dir(source) else {
+        let script = source.is_file() && has_script_extension(source);
+        return (script.then(|| source.into()).into_iter().collect(), vec![]);
+    };
+    let (mut scripts, mut folders) = (Vec::new(), vec![source.to_path_buf()]);
+    let mut inner = Vec::new();
     for entry in entries.filter_map(Result::ok) {
-        let kind = entry.file_type();
-        if kind.is_dir() {
-            folders.push(entry.into_path());
-        } else if kind.is_file() && has_script_extension(entry.path()) {
-            scripts.push(entry.into_path());
+        let (path, kind) = (entry.path(), entry.file_type());
+        if kind.as_ref().is_ok_and(fs::FileType::is_dir) {
+            inner.push(path);
+        } else if kind.is_ok_and(|kind| kind.is_file()) && has_script_extension(&path) {
+            scripts.push(path);
         }
+    }
+    let inner = inner.par_iter().map(|folder| source_tree(folder));
+    for (more_scripts, more_folders) in inner.collect::<Vec<_>>() {
+        scripts.extend(more_scripts);
+        folders.extend(more_folders);
     }
     scripts.sort();
     (scripts, folders)
@@ -1718,8 +1730,9 @@ impl<'a> ScriptMapping<'a> {
     ) -> Result<Vec<(String, String)>, Failure> {
         let files = self.tree().0.iter();
         let files = files.map(|file| (relative(self.root, file), file));
+        let files = files.filter(|(path, _)| is_asked(path)).collect::<Vec<_>>();
         files
-            .filter(|(path, _)| is_asked(path))
+            .into_par_iter()
             .map(|(path, file)| Ok((path, read_script(file, "script-grep")?)))
             .collect()
     }

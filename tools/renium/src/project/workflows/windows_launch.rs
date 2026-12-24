@@ -31,6 +31,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetWindowsHookExW, UnhookWindowsHookEx, WH_CALLWNDPROC, WH_CBT, WM_NULL,
 };
 
+/// How a Studio that answers its messages is asked, and how long, in ms.
+const ANSWER: (u32, u32) = (SMTO_ABORTIFHUNG | SMTO_BLOCK, 2000);
 const UOI_NAME: u32 = 2;
 const DESKTOP_READOBJECTS: u32 = 0x0001;
 const DESKTOP_ENUMERATE: u32 = 0x0040;
@@ -467,7 +469,7 @@ fn wait_and_arm_thread(
             if let Some((_, window_tid)) = find_process_window(pid)
                 && window_tid != main_thread_id
             {
-                let _ = protect_process(pid);
+                let _ = protect_new_process(pid);
                 if is_process_armed(pid) {
                     return Ok(());
                 }
@@ -481,20 +483,52 @@ fn wait_and_arm_thread(
     result
 }
 
+/// Guards a Studio that starts now: until the user visits it, it stays under
+/// every other window.
+fn protect_new_process(pid: u32) -> Result<()> {
+    arm_process(pid, c"ReniumBootstrapCallWndProc")
+}
+
+/// Guards a Studio that is open already, where the user may have it in view.
 pub(crate) fn protect_process(pid: u32) -> Result<()> {
+    arm_process(pid, c"ReniumBootstrapOpened")
+}
+
+fn arm_process(pid: u32, hook: &std::ffi::CStr) -> Result<()> {
     if is_process_armed(pid) {
         return Ok(());
     }
-    call_on_ui_thread(pid, c"ReniumBootstrapCallWndProc")
+    call_on_ui_thread(pid, hook, 0, ANSWER)
+}
+
+/// Joins a Studio the user opened to the others before it reads its sign-in.
+/// Its UI thread can stay busy until shortly before that.
+pub(crate) fn keep_sign_in(pid: u32) -> Result<()> {
+    if is_process_armed(pid) {
+        return Ok(());
+    }
+    call_on_ui_thread(pid, c"ReniumKeepSignIn", 0, (SMTO_BLOCK, 20_000))
 }
 
 pub(crate) fn keep_layout(pid: u32) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(30);
     while layout_window(pid).is_none() && Instant::now() < deadline {
-        call_on_ui_thread(pid, c"ReniumKeepLayout")?;
+        call_on_ui_thread(pid, c"ReniumKeepLayout", 0, ANSWER)?;
         std::thread::sleep(Duration::from_millis(500));
     }
     Ok(())
+}
+
+/// Tells a Studio in the background that its application is active, or no longer.
+pub(crate) fn say_active(pid: u32, active: bool) -> Result<()> {
+    const INACTIVE: usize = 2;
+    const ACTIVE: usize = 4;
+    call_on_ui_thread(
+        pid,
+        c"ReniumSayActive",
+        if active { ACTIVE } else { INACTIVE },
+        ANSWER,
+    )
 }
 
 fn layout_window(pid: u32) -> Option<(HWND, i32)> {
@@ -537,7 +571,12 @@ pub(crate) fn layout_status(pid: u32) -> Result<()> {
 
 // Attach a thread-scoped window guard to an existing Studio UI thread using
 // standard Win32 message hooks (no remote memory allocation or remote threads).
-fn call_on_ui_thread(pid: u32, hook: &std::ffi::CStr) -> Result<()> {
+fn call_on_ui_thread(
+    pid: u32,
+    hook: &std::ffi::CStr,
+    parameter: usize,
+    (flags, wait_ms): (u32, u32),
+) -> Result<()> {
     let Some((window, thread_id)) = find_process_window(pid) else {
         return Ok(());
     };
@@ -553,15 +592,7 @@ fn call_on_ui_thread(pid: u32, hook: &std::ffi::CStr) -> Result<()> {
     });
     let mut ignored = 0usize;
     unsafe {
-        SendMessageTimeoutW(
-            window,
-            WM_NULL,
-            0,
-            0,
-            SMTO_ABORTIFHUNG | SMTO_BLOCK,
-            2000,
-            &mut ignored,
-        );
+        SendMessageTimeoutW(window, WM_NULL, parameter, 0, flags, wait_ms, &mut ignored);
     }
     Ok(())
 }
@@ -616,7 +647,7 @@ pub(crate) fn watch_and_protect_children(
                         });
                     }
                 } else {
-                    let _ = protect_process(pid);
+                    let _ = protect_new_process(pid);
                 }
             }
             match stop_rx.recv_timeout(Duration::from_millis(15)) {
@@ -732,6 +763,11 @@ mod tests {
     }
 
     #[test]
+    fn studios_that_start_together_share_one_renewal() {
+        native_test_passes("renium-sign-in-test.exe");
+    }
+
+    #[test]
     fn launch_guard_dll_uses_stable_filename_and_has_no_remote_injection_imports() {
         let scratch = std::env::temp_dir().join(format!(
             "renium-launch-test-{}-{}",
@@ -774,9 +810,11 @@ mod tests {
         for symbol in [
             c"ReniumBootstrapCbtHook",
             c"ReniumBootstrapCallWndProc",
+            c"ReniumBootstrapOpened",
             c"ReniumLaunchHook",
             c"ReniumConfigureLaunch",
             c"ReniumKeepLayout",
+            c"ReniumSayActive",
             c"ReniumLayoutNeed",
         ] {
             let address = unsafe { GetProcAddress(module, symbol.as_ptr().cast()) };

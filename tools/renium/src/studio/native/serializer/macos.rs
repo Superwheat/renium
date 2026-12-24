@@ -5,11 +5,13 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
 use super::probes::{NativeOperation, Unjudged};
+use crate::app::build::VERSION;
 use crate::app::timing::current_millis;
 use crate::studio::native::snapshot::{
     NativeSnapshot, NativeSnapshotRoots, finalize_native_snapshot, temporary_output_path,
@@ -70,6 +72,11 @@ pub(super) fn probe_operation(
             launch_guard(pid, LaunchGuard::Check)?;
             Ok(json!({"contract":"process-local AppKit activation methods"}))
         }
+        NativeOperation::SignIn => {
+            sign_in_names(&process_executable_path(pid)?)?;
+            launch_guard(pid, LaunchGuard::SignIn)?;
+            Ok(json!({"contract":"process-local cookie store methods and Studio's lock files"}))
+        }
         _ => Err(unsupported(operation).into()),
     }
 }
@@ -83,6 +90,10 @@ pub(super) fn probe_file(path: &Path, operation: NativeOperation) -> Result<serd
         NativeOperation::ViewportCapture => Err(Unjudged::RunningOnly("its windows").into()),
         NativeOperation::BackgroundLaunch => {
             Err(Unjudged::RunningOnly("whether it stays in the background").into())
+        }
+        NativeOperation::SignIn => {
+            sign_in_names(path)?;
+            Ok(serde_json::json!({"runningOnly": "whether it shares its sign-in at once"}))
         }
         NativeOperation::StudioActions => studio_symbols(path),
         NativeOperation::TaskQueue
@@ -106,6 +117,17 @@ pub(super) fn probe_file(path: &Path, operation: NativeOperation) -> Result<serd
         }
         _ => Err(unsupported(operation).into()),
     }
+}
+
+fn sign_in_names(path: &Path) -> Result<()> {
+    let build = lookup::Build::of(path)?;
+    for name in super::probes::SIGN_IN_NAMES {
+        anyhow::ensure!(
+            !build.image.strings(name).is_empty(),
+            "This Studio build no longer uses {name} for its sign-in"
+        );
+    }
+    Ok(())
 }
 
 /// The Qt functions the helper calls by name, in the libraries this Studio
@@ -206,7 +228,7 @@ fn native_helper_error(error: &str) -> String {
         || error.contains("Invalid protected-property request")
         || error.contains("incompatible native helper protocol")
     {
-        format!("{error}. Restart this Studio window to load the installed Renium native helper")
+        "This Studio still runs the native helper of another Renium: restart Studio".to_string()
     } else {
         error.to_string()
     }
@@ -311,9 +333,8 @@ pub(crate) fn studio_audio(
     if action != Action::Status {
         super::probes::run(pid, "", NativeOperation::AudioGate)?;
     }
-    let mut socket = UnixStream::connect(format!("/tmp/renium-studio-{pid}.sock")).context(
-        "Audio control needs the current Renium helper; reopen this Studio window with `rbx ro`",
-    )?;
+    let mut socket = UnixStream::connect(format!("/tmp/renium-studio-{pid}.sock"))
+        .context("Audio control needs the current Renium helper; restart Studio")?;
     socket.set_read_timeout(Some(Duration::from_secs(2)))?;
     socket.set_write_timeout(Some(Duration::from_secs(2)))?;
     let mut request = [0u8; 56];
@@ -357,9 +378,11 @@ pub(crate) fn studio_audio(
     })
 }
 
+#[derive(Clone, Copy)]
 enum LaunchGuard {
     Arm = 0,
     Check = 1,
+    SignIn = 2,
 }
 
 /// Protect an existing Edit process before it starts or closes Play children.
@@ -375,7 +398,7 @@ fn launch_guard(pid: u32, action: LaunchGuard) -> Result<()> {
     socket.set_write_timeout(Some(Duration::from_secs(2)))?;
     let version = match action {
         LaunchGuard::Arm => REQUEST_VERSION,
-        LaunchGuard::Check => PLAYTEST_REQUEST_VERSION,
+        LaunchGuard::Check | LaunchGuard::SignIn => PLAYTEST_REQUEST_VERSION,
     };
     let mut request = [0u8; 56];
     request[..4].copy_from_slice(&REQUEST_MAGIC.to_le_bytes());
@@ -386,7 +409,13 @@ fn launch_guard(pid: u32, action: LaunchGuard) -> Result<()> {
     let mut response = [0u8; RESPONSE_SIZE];
     socket.read_exact(&mut response)?;
     if read_u32(&response, 0) != Some(REQUEST_MAGIC) || read_u32(&response, 4) != Some(0) {
-        bail!("Studio could not protect background launching; update Renium and restart Studio");
+        bail!(
+            "Studio could not {}; update Renium and restart Studio",
+            match action {
+                LaunchGuard::Arm | LaunchGuard::Check => "protect background launching",
+                LaunchGuard::SignIn => "share its sign-in with other Studios at once",
+            }
+        );
     }
     Ok(())
 }
@@ -726,7 +755,7 @@ fn studio_native_root() -> Result<PathBuf> {
         .join("native"))
 }
 
-fn studio_external_helper() -> Result<PathBuf> {
+pub(crate) fn studio_external_helper() -> Result<PathBuf> {
     Ok(studio_native_root()?.join(PATCH_HELPER_NAME))
 }
 
@@ -787,30 +816,45 @@ fn expected_patch_signature(state: &StudioPatchState) -> String {
     )
 }
 
-fn external_helper_is_current() -> bool {
-    let Ok(path) = studio_external_helper() else {
-        return false;
-    };
-    let Ok(state_path) = studio_external_helper_state() else {
-        return false;
-    };
-    let Ok(state) = fs::read_to_string(state_path) else {
-        return false;
-    };
-    let Some((source_hash, installed_hash)) = state.trim().split_once(':') else {
-        return false;
-    };
-    source_hash == sha256_hex(HELPER_BYTES)
-        && sha256_file(&path).ok().as_deref() == Some(installed_hash)
+/// Set once an update has installed the helper of the release it brings: the
+/// program that reopens Studio is still the one it replaced.
+static HELPER_OF_UPDATE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn keep_helper_of_update() {
+    HELPER_OF_UPDATE.store(true, Ordering::Relaxed);
+}
+
+/// Renium 0.7.6 leaves its own helper behind when it updates itself, and a
+/// Studio opened from the Dock loads whichever is installed.
+pub(crate) fn replace_older_helper() -> Result<()> {
+    match fs::read_to_string(studio_external_helper_state()?) {
+        Ok(state) if super::macos_patch::helper_is_older(&state, VERSION) => {
+            install_external_helper()
+        }
+        _ => Ok(()),
+    }
 }
 
 fn install_external_helper() -> Result<()> {
-    if external_helper_is_current() {
-        return Ok(());
-    }
     let root = studio_native_root()?;
-    fs::create_dir_all(&root).with_context(|| format!("Could not create {}", root.display()))?;
     let helper = studio_external_helper()?;
+    let state_path = studio_external_helper_state()?;
+    let source = sha256_hex(HELPER_BYTES);
+    let recorded = fs::read_to_string(&state_path).unwrap_or_default();
+    let state_of = |installed: &str| format!("{source}:{installed}:{VERSION}\n");
+    if let Ok(installed) = sha256_file(&helper)
+        && recorded
+            .trim_end()
+            .starts_with(&format!("{source}:{installed}"))
+    {
+        let state = state_of(&installed);
+        return if recorded == state {
+            Ok(())
+        } else {
+            atomic_write_file(&state_path, state.as_bytes())
+        };
+    }
+    fs::create_dir_all(&root).with_context(|| format!("Could not create {}", root.display()))?;
     let next = root.join(format!(
         ".{PATCH_HELPER_NAME}.next-{}-{}",
         std::process::id(),
@@ -833,8 +877,7 @@ fn install_external_helper() -> Result<()> {
         )?;
         fs::rename(&next, &helper)
             .with_context(|| format!("Could not install {}", helper.display()))?;
-        let state = format!("{}:{}\n", sha256_hex(HELPER_BYTES), sha256_file(&helper)?);
-        atomic_write_file(&studio_external_helper_state()?, state.as_bytes())
+        atomic_write_file(&state_path, state_of(&sha256_file(&helper)?).as_bytes())
     })();
     if result.is_err() {
         let _ = remove_file_if_present(&next);
@@ -1389,7 +1432,9 @@ pub fn setup_studio_patch(dry_run: bool) -> Result<PathBuf> {
         return Ok(studio);
     }
     recover_studio_patch_install()?;
-    install_external_helper()?;
+    if !HELPER_OF_UPDATE.load(Ordering::Relaxed) {
+        install_external_helper()?;
+    }
     if read_patch_state()?.is_none_or(|state| state.studio != studio)
         && complete_owned_patch(&studio)?
     {

@@ -1,82 +1,59 @@
-# Open Cloud resource operations
+# Live servers, bans, messages and publishing through Open Cloud
 
-See [opencloud](opencloud.md) for the main workflow.
+Keys and how to call are in [opencloud](opencloud.md).
 
-## Resource commands
-
-`rbx publish --open-cloud` builds the project or accepts `--file`.
-It and `rbx oc place publish FILE` validate size, parsing and binary float widths
-before upload, including `versionType=Saved`. Check locally:
-`rbx publish --open-cloud --file FILE --universe ID --place-id ID --dry-run`.
-
-Before any Open Cloud upload verify that the [instances the API cannot
-update](publishing-validation.md) (unions, `SurfaceAppearance`, wraps, editable
-images and meshes) are unchanged from the destination; if they are not, or you
-cannot tell, use `rbx publish`.
-
-Prefer a resource command over raw HTTP. Run writes only when requested.
+## Live servers and their logs
 
 ```powershell
-rbx oc data stores --limit 25
-rbx oc data get PlayerData user-42
-rbx oc data upsert PlayerData user-42 '{"coins":100}'
-rbx oc data increment Counters visits 1
-rbx oc ordered list Wins --limit 20
-rbx oc memory queue-add Matchmaking '{"userId":42}' --field ttl=60s
-rbx oc universe message updates refresh
+rbx oc server logs --severity error --grep DataStore       # the servers that run now
+rbx oc server logs 2797                                    # all of one version, also ended ones (--active without them)
+rbx oc server logs 2797 JOB_ID -l 1000
+rbx oc server list                                         # running servers and players by version
+rbx oc server find JOB_ID
+```
+
+Logs of several servers come grouped, with counts and the jobs concerned. One request covers 128 servers, so check what it says about coverage and jobs it could not read.
+
+## Restart servers
+
+Only with the user's authorization. Publishing never restarts servers.
+
+```powershell
+rbx oc universe migrate PLACE_ID --preview                 # what a restart would do
+rbx oc universe migrate PLACE_ID --wait --wait-timeout 120 # restart outdated servers and watch
+rbx oc server forecast                                     # check later
+```
+
+`migrate` takes several places. `rbx oc universe restart -f 'placeIds=[PLACE_ID]' -f closeAllVersions=false -f bleedOffServers=false` is the direct request.
+
+## Is the new version live?
+
+`rbx publish` and `rbx oc place publish` answer `live: true` once players get the version, so a restart after that lands on it. In `rbx oc place history` `publishStatus` 1 is the version players get, 2 an earlier published one and 0 a save; publishes from Studio show 0 too, and only Open Cloud uploads have `isPublished`. `updated` of `rbx oc universe` moves on saves as well and proves nothing.
+
+## Bans, messages, users and groups
+
+```powershell
 rbx oc restriction ban 42 "Exploit abuse" --field gameJoinRestriction.duration=86400s
-rbx oc restriction logs SomePlayer           # the bans of one user, by ID or username
-rbx oc badge list
-rbx oc place list                            # the places of the experience, with their IDs
-rbx oc user inventory 42 --limit 25
+rbx oc restriction logs SomePlayer
+rbx oc universe message updates refresh                    # MessagingService: topic, message
+rbx oc user inventory 42 -l 25
 rbx oc group role-assign GROUP MEMBERSHIP groups/GROUP/roles/ROLE
-rbx oc place publish build.rbxl
-rbx oc localization game-info
 rbx oc localization product-name PRODUCT fr "Nom français"
 rbx oc ai speech "Welcome back" --field speechStyle.voiceId=VOICE
 ```
 
-Data/ordered stores default to `global`; override with `--scope`.
-`update` requires an entry; `upsert` may create one.
-`--field a.b=value` sets nested JSON. JSON-like values retain their types; others are strings.
-A USER is an ID or a username. An action refuses an option it has no use for and names its own; there is no dry run for writes.
-
-`rbx oc CATEGORY --help` lists that category's actions with their values, method and path, marks paged and destructive ones, shows a filter for each list that takes `--filter`, and says which flag fills `{place}` (`--place-id`) or `{universe}`. An unknown action fails at once with the valid list. Actions that answer with an empty body (such as `universe restart`) return what ran. Every list takes `-l N` (a total, fetched 100 per request), `--all`, `--pages N` and `--cursor TOKEN`, and says `"more": true` when it goes on. `place history` narrows with `-q isPublished=true`.
-Words such as `ban`, `bans`, `datastore`, `gamepass`, `message`, `versions` and `players` lead to the category that has the job; a category without an action lists or reads what needs no value.
-
-```powershell
-rbx oc universe                              # includes playing, visits, votes, updated (last save or publish)
-rbx oc server list                           # running servers of one place, by version
-rbx oc server find JOB_ID
-rbx oc server logs VERSION JOB -l 1000 --severity error --grep "Ranked"
-rbx oc server logs --severity error          # the servers that run now, whatever their version
-```
-
-Categories include data, ordered, memory, universe, place, restriction, secret, notification, user, group, interaction, team, asset, creator-store, pass, localization, config, luau, server, advertising, analytics, avatar, badge, experiment, event, ai, matchmaking, and thumbnail.
-Use `oc request` for unlisted endpoints; pipe complex bodies through stdin.
-
-`team members` lists who is in a place's Team Create session now; version-history saves only show who was there then, and neither blocks `rbx publish` from Studio. `team remove-members` does not end a session: it revokes their collaborator access for the whole universe; only run it when the user asks for exactly that.
-
-After an upload, `publish` and `oc place publish` report `live: true` once the version history lists the version as the current published one, which is normally the first check (`--wait-live SECONDS` bounds it on `publish`); a restart right after that result lands on the new version.
-In `oc place history`, `publishStatus` 1 marks the version players currently get, 2 a published version a later publish replaced, 0 a save; Studio publishes show 0 like saves and only `isPublished` is true for Open Cloud uploads. The `updated` stamp from `oc universe` moves on saves as well as publishes, so it does not mean a publish went live.
+`rbx oc team members` lists who is in the Team Create session now. `team remove-members` does not end a session: it takes away these people's access to the whole experience, so run it only when the user asks for exactly that.
 
 ## Publish while someone else is in the live place
 
-An Open Cloud upload to a place that another collaborator has open in Team Create fails with HTTP 409; the error names the members and any newer unpublished saves. Publish from inside the session instead:
+An upload to a place that is open in Team Create fails with HTTP 409 and names the people in it and newer unpublished saves. Publish from inside the session:
 
 ```powershell
-rbx oc fetch --version N -r ./live             # the live place as a project
-rbx cmp ./live/place.rbxl dev.rbxl   # confirm their saves changed nothing you need
-rbx so ./live/place.rbxl                       # open the live place
-rbx cfg set liveSync.initialSyncPriority verify   # in ./live: first contact must not overwrite anything
-rbx --place LIVE_PLACE_ID ps src/Path/Changed.luau    # copy only the changed files in, then push them
+rbx oc fetch --version N -r ./live -o ./live/place.rbxl     # N is the newest save
+rbx cmp ./live/place.rbxl dev.rbxl                         # against your build: what did their saves change?
+rbx so ./live/place.rbxl
+rbx cfg set liveSync.initialSyncPriority verify            # in ./live, so that the first contact overwrites nothing
+rbx --place LIVE_PLACE_ID ps src/Path/Changed.luau         # after copying only the changed files there
 rbx --place LIVE_PLACE_ID ps --verify
-rbx --place LIVE_PLACE_ID publish              # Studio-side publish inside the session
+rbx --place LIVE_PLACE_ID publish
 ```
-
-## Diagnose or migrate servers
-
-`rbx oc server logs --severity error,warning` reads the servers that run now; `logs VERSION` those of one version, also ended ones (`--active` without them), and job IDs name single ones. Multiple jobs return grouped examples with counts and affected jobs. Check coverage, unavailable jobs and truncation (128 jobs per request). Use `--pages N` to limit pages.
-
-Preview first with `rbx oc --key NAME --universe ID universe migrate PLACE_ID... --preview`. With authorization, `rbx oc --key NAME --universe ID universe migrate PLACE_ID... --wait --wait-timeout 120` restarts outdated servers in those places and checks remaining players and versions. Use `rbx oc server forecast` to check later. Publishing never starts this operation.
-The equivalent direct request for one place is `rbx oc --key NAME --universe ID universe restart -f 'placeIds=[112966546347918]' -f closeAllVersions=false -f bleedOffServers=false`.

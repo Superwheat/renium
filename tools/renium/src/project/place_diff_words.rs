@@ -12,6 +12,7 @@ use super::version_control::VcMergeConflict;
 use crate::bytecode::explorer::compact_path_string;
 use crate::bytecode::value_text::{Place, value_text};
 use crate::editor::sync::is_lua_source_class;
+use crate::rbx::model::is_service_class;
 use crate::settings::bytecode::{SettingsBytecode, SettingsBytecodeInstance};
 use crate::settings::equivalence::reflection_default_settings_value;
 
@@ -335,6 +336,9 @@ struct Line {
 /// So many instances with one change share a line.
 const FOLDED: usize = 3;
 const NAMED: usize = 6;
+/// Studio makes most services as it runs, so a place it saved has many that
+/// one written from files does not.
+const EMPTY_SERVICE: &str = "empty service";
 pub(super) const THE_REST: &str = "Everything else is the same";
 /// The conflicts of a merge one answer lists.
 const CONFLICTS: usize = 50;
@@ -379,6 +383,9 @@ impl Line {
             shared => format!(" under {shared}"),
         };
         let count = self.paths.len();
+        if class == EMPTY_SERVICE {
+            return format!("{lead}{count} {EMPTY_SERVICE}s: {names}");
+        }
         format!("{lead}{count}{under} ({class}){change}: {names}")
     }
 }
@@ -463,6 +470,8 @@ impl Parts {
         };
         if let Some(inside) = inside {
             line.class += &format!(", {}", counted(inside));
+        } else if !line.paths[0].contains('.') && is_service_class(class) {
+            line.class = EMPTY_SERVICE.into();
         }
         if self.all {
             let is_script = self.script_text(entry, side, only_in);

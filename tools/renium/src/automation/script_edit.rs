@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use super::DaemonFailure;
 use super::block_move::{Side, move_block};
-use super::luau_types::{Analysis, modern, scripts_of, told_olds};
+use super::luau_types::{Analysis, Head, modern, scripts_of, told_olds};
 use super::requires::{Written, astray, circle_with, stands_at};
 use super::tools::{
     ScriptMapping, has_script_extension, read_script, relative, resolve_read_target,
@@ -53,7 +53,7 @@ pub(crate) struct ScriptEditArgs {
     )]
     file: String,
     #[arg(
-        help = "Text to find and its replacement, in pairs applied in order: OLD must occur exactly once in the file as the earlier pairs left it, an empty NEW deletes it. Other options go before the first OLD",
+        help = "Text to find and its replacement, in pairs applied in order: OLD must occur exactly once in the file as the earlier pairs left it, an empty NEW deletes it",
         value_name = "OLD NEW",
         num_args = 0..,
         trailing_var_arg = true,
@@ -86,13 +86,13 @@ pub(crate) struct ScriptEditArgs {
     )]
     word: bool,
     #[arg(
-        help = "Write the newer name of Roblox's API for every old one that does the same (wait -> task.wait, :connect -> :Connect) in the script or folder, and list the others; takes no OLD NEW",
+        help = "Write the newer name of Roblox's API for every old one that is certain to do the same (wait -> task.wait, :connect -> :Connect of a known signal) in the script or folder, and list the others; takes no OLD NEW",
         long,
         conflicts_with_all = ["new", "to", "strict"]
     )]
     modernize: bool,
     #[arg(
-        help = "Begin with --!strict every script of the script or folder that has no type error under it; takes no OLD NEW",
+        help = "Begin with --!strict every script of the script or folder that was checked and has no type error under it; takes no OLD NEW",
         long,
         conflicts_with_all = ["new", "to"]
     )]
@@ -197,7 +197,7 @@ fn option_named(value: &str) -> Option<&str> {
 /// A value that reads like an option where an OLD was expected.
 fn option_hint(value: &str) -> &'static str {
     if value.starts_with('-') && !value.contains(char::is_whitespace) {
-        "; options other than -f, --all, --no-push and --place go before FILE"
+        "; `rbx se --help` lists the options, and this is none of them"
     } else {
         ""
     }
@@ -214,7 +214,7 @@ fn edit_request(mut args: ScriptEditArgs) -> Result<Request> {
         args.edits.insert(0, first_old);
     } else if !args.more_files.is_empty() {
         bail!(
-            "-f FILE comes after the pairs of the file before it (rbx se FILE OLD NEW -f FILE OLD NEW); put -- before an OLD that starts with -f"
+            "-f FILE comes after the pairs of the file before it (rbx se FILE OLD NEW -f FILE OLD NEW)"
         );
     }
     let asks = |given: bool, flag: &str| given || args.edits.iter().any(|value| value == flag);
@@ -1179,10 +1179,6 @@ fn rewritten(
     request: &Request,
     rewrite: Rewrite,
 ) -> Result<(Vec<Change>, Faults)> {
-    static MODE: LazyLock<Regex> = LazyLock::new(|| {
-        let mode = r"(?m)^--!(?:nonstrict|nocheck|strict)\b[^\r\n]*";
-        Regex::new(mode).expect("a pattern of this file")
-    });
     let root = loaded.root.as_path();
     let source = root.join(&loaded.project.source_root);
     let mapping = ScriptMapping::new(root, &source);
@@ -1205,12 +1201,24 @@ fn rewritten(
                 modern(original, olds)
             }
             Rewrite::Strict if mistyped.contains(&index) => continue,
+            Rewrite::Strict if analysis.unchecked.contains(&index) => {
+                left.push(format!("{} could not be checked", script.name));
+                continue;
+            }
             Rewrite::Strict => {
-                let (text, at) = match MODE.find(original) {
-                    Some(mode) => (MODE.replace(original, STRICT).into_owned(), mode.start()),
-                    None => (format!("{STRICT}\n{original}"), 0),
+                let Head { mode, start, .. } = Head::of(original);
+                let line = match original.contains("\r\n") {
+                    true => format!("{STRICT}\r\n"),
+                    false => format!("{STRICT}\n"),
                 };
-                (text, std::iter::once(at..at + STRICT.len()).collect())
+                let (at, written) = match mode {
+                    Some(mode) => (mode, STRICT),
+                    None => (start..start, &*line),
+                };
+                let mut text = original.clone();
+                let span = at.start..at.start + STRICT.len();
+                text.replace_range(at, written);
+                (text, vec![span])
             }
         };
         if text == *original {
@@ -1320,6 +1328,16 @@ fn plan(loaded: &LoadedProject, request: &Request) -> Result<Result<Vec<Change>,
     } else {
         Err(refusals)
     })
+}
+
+/// Takes out the changes of scripts that were changed or taken away since they
+/// were read, and names those.
+fn outdated(changes: &mut Vec<Change>) -> Vec<String> {
+    let changed = changes.extract_if(.., |change| {
+        let now = std::fs::read(&change.path);
+        now.map_or(true, |now| now != change.original.as_bytes())
+    });
+    changed.map(|change| change.file).collect()
 }
 
 /// Writes every changed file or none.
@@ -1974,13 +1992,22 @@ pub(crate) fn run(
     if let Some(module) = &request.to {
         return move_to_module(&loaded, &request, module, push);
     }
-    let editing = crate::system::project_access::edit_scripts(&loaded.root)?;
-    let (changes, left) = match request.rewrite {
-        Some(rewrite) => rewritten(&loaded, &request, rewrite)?,
-        None => match plan(&loaded, &request)? {
-            Ok(changes) => (changes, Vec::new()),
-            Err(refusals) => return refuse(&refusals),
-        },
+    let edit = || crate::system::project_access::edit_scripts(&loaded.root);
+    let (editing, changes, left) = match request.rewrite {
+        Some(rewrite) => {
+            // Its analysis takes too long to keep other edits waiting.
+            let (mut changes, mut left) = rewritten(&loaded, &request, rewrite)?;
+            let editing = edit()?;
+            left.push(("changedMeanwhile", outdated(&mut changes)));
+            (editing, changes, left)
+        }
+        None => {
+            let editing = edit()?;
+            match plan(&loaded, &request)? {
+                Ok(changes) => (editing, changes, Vec::new()),
+                Err(refusals) => return refuse(&refusals),
+            }
+        }
     };
     let mut written = write_changes(&changes)?;
     drop(editing);
@@ -2487,6 +2514,11 @@ mod tests {
             "return 1
 "
         );
+        let saved = root.join("C.luau");
+        fs::write(&saved, "return 3\n").unwrap();
+        let mut changes = vec![change(&first, "A.luau"), change(&saved, "C.luau")];
+        assert_eq!(outdated(&mut changes), ["C.luau"]);
+        assert_eq!(write_changes(&changes).unwrap(), [first]);
         fs::remove_dir_all(root).unwrap();
     }
 }

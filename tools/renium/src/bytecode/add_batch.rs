@@ -482,14 +482,15 @@ pub(crate) fn run_batch(
         }
         let mut summaries = Map::new();
         for store in pushes {
-            let summary = crate::bytecode::edit::push_stored_instances(
-                crate::bytecode::edit::stored_instances_push(
-                    store.settings_file,
-                    store.settings_ids,
-                    store.edited,
-                ),
-                false,
-            )?;
+            let mut args = crate::bytecode::edit::stored_instances_push(
+                store.settings_file,
+                store.settings_ids,
+                store.edited,
+            );
+            if let Some(edit) = &mut args.sent_edit {
+                edit.follows(&result["studio"]);
+            }
+            let summary = crate::bytecode::edit::push_stored_instances(args, false)?;
             if summary["pushed"] == false {
                 verified = false;
                 summaries = summary.as_object().cloned().unwrap_or_default();
@@ -1590,10 +1591,15 @@ impl BatchState<'_> {
             {
                 bail!("{role} {raw} lives in {}, not {service}", state.service);
             }
+            let removed = state.index.is_removed(row);
             let found = match below {
                 Some(path) => (state.index).below(&state.document, row, &Route::Text(path), raw)?,
+                None if removed => Located::Removed,
                 None => Located::At(row),
             };
+            if removed && !matches!(found, Located::At(_)) {
+                bail!("{role} {raw} was removed by an earlier op");
+            }
             return Ok(Some((store, found)));
         }
         let service = match named_service(raw, service) {

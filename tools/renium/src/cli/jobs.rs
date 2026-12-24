@@ -21,6 +21,11 @@ const JOBS: &[(&str, &str)] = &[
     ("so", "open launch"),
     ("ro", "restart"),
     ("rs", "record recording video clip"),
+    ("rf", "sound sounds loudness listen hear"),
+    ("audio", "mute unmute silence"),
+    ("access", "protected"),
+    ("ui", "screen visible"),
+    ("sc --size", "thumbnail icon"),
     ("f", "query locate lookup"),
     ("sg", "search grep rg find text string word"),
     (
@@ -86,7 +91,7 @@ const JOBS: &[(&str, &str)] = &[
     ("cmp", "diff compare changed difference"),
     (
         "inp",
-        "click tap press button drag key keyboard mouse touch finger pinch",
+        "click tap press button drag key keyboard mouse touch finger pinch gamepad controller",
     ),
     ("go", "walk jump point"),
     ("do", "check kept again"),
@@ -179,7 +184,8 @@ const PLAIN: &str = "something a an the all my of in into to from for on at with
 /// Words for a job that Roblox's documentation has pages on as well.
 const SHARED: &str = "start end run history property attribute click tap press button drag key \
     keyboard mouse walk jump phone tablet mobile memory lag profile marketplace share settings \
-    new create import export players color text point animation cycle motion";
+    new create import export players color text point animation cycle motion \
+    sound gamepad controller screen thumbnail icon";
 
 /// The most commands a misspelled name or a job is answered with.
 const SHOWN: usize = 4;

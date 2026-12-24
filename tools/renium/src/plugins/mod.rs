@@ -477,7 +477,7 @@ fn process_report(pid: u32, terminate_studio: bool, started_unix: Option<u64>) -
 }
 
 fn terminate_owned_studio(pid: u32) -> Result<()> {
-    crate::studio::input::terminate_studio_process(pid)
+    crate::studio::automation::end_studio(pid)
 }
 
 fn diagnostics_note(diagnostics: &str) -> String {

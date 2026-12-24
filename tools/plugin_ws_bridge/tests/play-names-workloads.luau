@@ -656,6 +656,28 @@ assert(target.Name == "Dummy" and target.Parent == world.Workspace and target ~=
 assert(target:FindFirstChildOfClass("Humanoid").Health == 100 and #target:GetChildren() == 2, "whole, without shield and scripts")
 equal(target:FindFirstChild("HumanoidRootPart").Position, Vector3.new(20, 5, 0), "it stands where it was asked to")
 humanoid.Health = 100
+local _, crowd = get({ "crowd" })
+Fake.CanSetNetworkOwnership = function() return true end
+Fake.SetNetworkOwner = function(root, owner) root.owner = owner end
+Fake.MoveTo = function(who, place) who.walksTo = place end
+local acted = {}
+local ran, report = during(function()
+	return crowd(3, function(index, character) table.insert(acted, `{index} {character.Name}`) end, 2)
+end)
+assert(ran and report.calls == "6 a second", report)
+has(report.missing, "Players:GetPlayers() still gives 2", "what a crowd does not cover")
+local walker = world.Workspace:FindFirstChild("Crowd2")
+assert(walker:FindFirstChild("HumanoidRootPart").owner == player and walker:FindFirstChildOfClass("Humanoid").walksTo, "a client moves it, as real ones do")
+walker:FindFirstChildOfClass("Humanoid").Health = 0
+during(function() task.wait(4) end)
+assert(world.Workspace:FindFirstChild("Crowd2") ~= walker and walker.Parent == nil, "another comes for one that died")
+assert(#acted >= 23 and #acted <= 26 and acted[2] == "1 Crowd1" and acted[4] == "3 Crowd3", `{#acted} calls`)
+during(function() return crowd(0) end)
+local calls = #acted
+during(function() task.wait(1) end)
+assert(#acted == calls and world.Workspace:FindFirstChild("Crowd1") == nil, "nothing of it stays")
+refused(function() crowd(400) end, "0 to 100", "too many")
+refused(function() crowd(4, 5) end, "act is a function", "an act that is none")
 onFrame = function()
 	if humanoid.Health > 0 and body.Position.X > 15 then
 		humanoid.Health = 0

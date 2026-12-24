@@ -777,6 +777,9 @@ pub(crate) fn settles_changed_paths(args: &mut crate::cli::PushEditorChangesArgs
         .map(PathBuf::from)
         .filter(|path| !args.changed_paths.contains(path))
         .collect();
+    if let Some(edit) = &mut args.sent_edit {
+        edit.follows(&result["studioApplied"]);
+    }
 }
 
 /// A store read for one instance: every instance where it stands, and the

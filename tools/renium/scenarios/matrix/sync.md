@@ -300,5 +300,5 @@ Resolve with one: ...", "ok": false}` with no `daemon` object (rows 078/084-087/
 - **H12 second-agent**: a detached process running a timed loop of `rbx` commands or file writes concurrently.
 - **H13 save-in-place**: Ctrl+S to the Studio window without closing (Studio input helper); only D2/SYNC-091 variants need it.
 - **H14 review-decide**: `rbx rv apply` / `rbx rv skip` from a second shell while a push is held.
-- **H15 history-check**: list `.renium/editor-history/sync/*/sync.rmp` before/after; `rbx rev --path FILE --print` to read saved bytes.
+- **H15 history-check**: list `.renium/editor-history/sync/*/entry.rmp` before/after; `rbx rev --path FILE --print` to read saved bytes.
 - **H16 plugin harness**: Lune `tests/run.luau` workloads extracting plugin sections for rows 140–147.

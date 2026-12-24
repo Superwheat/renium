@@ -244,7 +244,7 @@ end
 function Fake:QueryDescendants(selector)
 	local found = {}
 	for _, object in self:GetDescendants() do
-		if object.ClassName == selector then
+		if object.ClassName == selector or selector == "GuiButton[Modal = true]" and object:IsA("GuiButton") and object.Modal then
 			table.insert(found, object)
 		end
 		for outer, inner in string.gmatch(selector, "(%w+) >> (%w+)") do
@@ -465,12 +465,22 @@ function virtualInput:SendMousePosition(position)
 	table.insert(engine.pointerFrames, engine.frame)
 	engine.lastMove = position
 end
-function virtualInput:SendMouseDelta(way)
-	assert(services.UserInputService.MouseBehavior ~= Enum.MouseBehavior.Default, "VirtualInput::SendMouseDelta: cursor is not locked.")
+local mouse = { UserInputType = Enum.UserInputType.MouseMovement, UserInputState = Enum.UserInputState.Change }
+local function mouseMoves(way)
+	local begins = mouse.UserInputState == Enum.UserInputState.End
+	mouse.UserInputState = if begins then Enum.UserInputState.Begin else Enum.UserInputState.Change
+	if begins then
+		return
+	end
 	engine.turned += way
 	if engine.onTurn then
 		engine.onTurn()
 	end
+	services.UserInputService.InputChanged:Fire(mouse)
+end
+function virtualInput:SendMouseDelta(way)
+	assert(services.UserInputService.MouseBehavior ~= Enum.MouseBehavior.Default, "VirtualInput::SendMouseDelta: cursor is not locked.")
+	mouseMoves(way)
 end
 function virtualInput:SendPointerAction(_, _)
 	table.insert(engine.delivered, "wheel")
@@ -563,6 +573,7 @@ services = {
 		GetMouseLocation = function()
 			return engine.lastMove
 		end,
+		InputChanged = newSignal(),
 		IsMouseButtonPressed = function(_, button)
 			local change = engine.buttonChanges[button.Name]
 			if change ~= nil and engine.frame - change.frame < 2 then
@@ -2413,6 +2424,73 @@ assert(result.ok and engine.turned == Vector2.new(120, -120), `each move turns t
 engine.turned = Vector2.new(0, 0)
 result = send({ { type = "drag", x = 300, y = 300, toX = 500, toY = 340, button = "right", ms = 100 } })
 assert(result.ok and (engine.turned - Vector2.new(200, 40)).Magnitude < 0.01, `a drag turns it by its own way: {engine.turned}`)
+
+do
+	-- In a view the user has left, each frame reads the behavior and drops what
+	-- LockCenter would turn; then the game's camera script asks for it again.
+	-- The view of a test's player keeps counting as focused, so it turns there.
+	local frames, heartbeat, sendDelta = services.RunService.RenderStepped, services.RunService.Heartbeat, virtualInput.SendMouseDelta
+	local holds, focused, locked, sent = {}, false, false, nil
+	local function frame()
+		locked = focused or userInput.MouseBehavior == Enum.MouseBehavior.LockCurrentPosition
+		if locked and sent then
+			mouseMoves(sent)
+		end
+		sent = nil
+		userInput.MouseBehavior = Enum.MouseBehavior.LockCenter
+	end
+	local function beat()
+		for callback in holds do
+			callback()
+		end
+	end
+	services.RunService.RenderStepped = { Wait = function()
+		beat()
+		frame()
+	end }
+	services.RunService.Heartbeat = {
+		Connect = function(_, callback)
+			holds[callback] = true
+			return { Disconnect = function() holds[callback] = nil end }
+		end,
+		Wait = function()
+			heartbeat.Wait()
+			frame()
+			beat()
+		end,
+	}
+	virtualInput.SendMouseDelta = function(_, way)
+		assert(locked, "VirtualInput::SendMouseDelta: cursor is not locked.")
+		sent = (sent or Vector2.new(0, 0)) + way
+	end
+	engine.lastMove = Vector2.new(20, 20)
+	for _, view in { "a game the user has left", "a player's window the user has left" } do
+		focused, mouse.UserInputState, engine.turned = view ~= "a game the user has left", Enum.UserInputState.End, Vector2.new(0, 0)
+		frame()
+		result = send({ { type = "move", x = 700, y = 300 } })
+		frame()
+		assert(result.ok and engine.turned == Vector2.new(60, -60) and result.hits[1].note == nil, `the first move in {view} turns as before: {engine.turned}`)
+		assert(next(holds) == nil and userInput.MouseBehavior == Enum.MouseBehavior.LockCenter, "and the game gets its mouse back")
+		result = send({ { type = "move", x = 700, y = 300 }, { type = "move", x = 700, y = 300 } })
+		frame()
+		assert(result.ok and engine.turned == Vector2.new(180, -180), `and so does each after it: {engine.turned}`)
+		mouse.UserInputState, engine.turned = Enum.UserInputState.End, Vector2.new(0, 0)
+		result = send({ { type = "drag", x = 300, y = 300, toX = 500, toY = 340, button = "right", ms = 100 } })
+		frame()
+		assert(result.ok and (engine.turned - Vector2.new(200, 40)).Magnitude < 0.01, `by a drag too: {engine.turned}`)
+	end
+	focused, engine.turned = false, Vector2.new(0, 0)
+	frame()
+	local menu = new("ScreenGui", playerGui, { Name = "Menu" })
+	local close = new("TextButton", menu, { Name = "Close", Modal = true, AbsolutePosition = Vector2.new(900, 9000), AbsoluteSize = Vector2.new(20, 20) })
+	result = send({ { type = "move", x = 700, y = 300 } })
+	assert(result.ok and engine.turned == Vector2.new(60, -60) and result.hits[1].note == nil, "a menu that waits off the screen frees no mouse")
+	engine.turned, close.AbsolutePosition = Vector2.new(0, 0), Vector2.new(900, 600)
+	result = send({ { type = "move", x = 710, y = 300 } })
+	assert(result.ok and engine.turned == Vector2.new(0, 0) and string.find(result.hits[1].note, "the camera did not turn", 1, true), "a menu of the game keeps the mouse free, and the move says so")
+	menu:Destroy()
+	services.RunService.RenderStepped, services.RunService.Heartbeat, virtualInput.SendMouseDelta = frames, heartbeat, sendDelta
+end
 userInput.MouseBehavior, virtualInput.SendMousePosition = Enum.MouseBehavior.Default, moveMouse
 part("Behind", workspace, 300, 300, -50, 60)
 part("Aside", workspace, -200, 300, 50, 60)

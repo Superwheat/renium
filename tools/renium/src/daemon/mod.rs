@@ -148,7 +148,7 @@ pub(super) fn bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
     release_freed_memory_when_idle();
     #[cfg(windows)]
     if is_default_daemon() {
-        crate::studio::input::watch_auto_recovery_dialogs();
+        crate::studio::input::watch_studio_windows();
     }
     let automation_state = Arc::new(automation::State::default());
     let update_check_running = Arc::new(AtomicBool::new(false));

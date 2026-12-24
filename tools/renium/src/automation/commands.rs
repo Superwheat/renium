@@ -466,6 +466,7 @@ fn studio_status_result(args: &StudioStatusArgs, project: Option<&Path>) -> Resu
                     .flatten()
                     .filter_map(Value::as_object_mut)
                 {
+                    client.remove("bridgeVersion");
                     client.remove("bridgeBuildUnix");
                     client.remove("channels");
                     client.remove("ports");
@@ -1467,7 +1468,10 @@ pub(crate) fn shot_frames(args: &ShotArgs, times: &str) -> Result<()> {
             let returned = answer["results"].as_array_mut();
             let returned = returned.context("--run gave no answer; run it with `rbx l`")?;
             said["actionUnixMs"] = json!(returned.remove(0).as_f64().unwrap_or_default() as u64);
-            if returned.iter().any(|value| !value.is_null()) {
+            if returned
+                .iter()
+                .any(|value| *value != json!({ "_type": "Nil" }))
+            {
                 said["result"] = crate::studio::automation::returned_value(&answer);
             }
         }

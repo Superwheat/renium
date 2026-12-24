@@ -15,9 +15,14 @@ use crate::snapshot::export::is_store_path;
 use crate::system::files::{case_folded_path_key, read_file_if_present};
 use crate::system::project_access;
 
+#[path = "older_history.rs"]
+mod older;
+
 const VERSION: u8 = 2;
 const FOLDER: &str = ".renium/editor-history/sync";
-const RECORD: &str = "sync.rmp";
+/// Renium up to 0.7.6 reads every `sync.rmp` in the folder, and none of them
+/// where it cannot read one.
+const RECORD: &str = "entry.rmp";
 const PIECES: &str = "pieces.bin";
 /// The newest entries the history keeps, and the bytes they may take
 /// together before the oldest go as well.
@@ -335,7 +340,9 @@ impl SyncHistory {
             .strip_prefix(root)?
             .to_path_buf();
         let folder = root.join(FOLDER);
-        if !folder.is_dir() {
+        if folder.is_dir() {
+            older::take_over(root, &folder)?;
+        } else {
             crate::project::version_control::ensure_renium_local_state_ignored(root)?;
         }
         Ok(Self {
@@ -648,10 +655,12 @@ pub(super) fn entry_id(directory: &Path) -> String {
 /// Every confirmed entry under the project, newest first.
 pub(super) fn committed_entries(root: &Path) -> Result<Vec<SyncHistory>> {
     let folder = root.join(FOLDER);
-    let entries = match fs::read_dir(&folder) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        entries => entries.with_context(|| format!("Failed to read {}", folder.display()))?,
-    };
+    if !folder.is_dir() {
+        return Ok(Vec::new());
+    }
+    older::take_over(root, &folder)?;
+    let entries =
+        fs::read_dir(&folder).with_context(|| format!("Failed to read {}", folder.display()))?;
     let mut entries = entries
         .flatten()
         .filter_map(|entry| SyncHistory::open(entry.path()).ok())
@@ -1439,7 +1448,7 @@ mod tests {
             .collect();
         let mut history = SyncHistory::begin(&root, Path::new("src"), &before, &paths).unwrap();
         let pending: SyncHistoryRecord =
-            rmp_serde::from_slice(&fs::read(history.directory.join("sync.rmp")).unwrap()).unwrap();
+            rmp_serde::from_slice(&fs::read(history.directory.join(RECORD)).unwrap()).unwrap();
         assert!(pending.committed_at.is_none());
         let id = history.commit(&after, &ProjectSnapshot::default()).unwrap();
         apply_snapshot_paths(&root, &paths, &after).unwrap();

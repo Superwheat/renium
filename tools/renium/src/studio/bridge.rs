@@ -4067,6 +4067,7 @@ impl BridgeServer {
             launch_place_name: String,
             team_create: Option<bool>,
             place_facts: String,
+            version: String,
             build_unix: i64,
             ports: Vec<u16>,
             pid: Option<u32>,
@@ -4168,6 +4169,7 @@ impl BridgeServer {
                         launch_place_name: info.launch_place_name.clone(),
                         team_create: info.team_create,
                         place_facts: info.place_facts.clone(),
+                        version: info.bridge_version.clone(),
                         build_unix: info.bridge_build_unix,
                         ports: vec![snapshot.port],
                         pid: snapshot.studio_pid,
@@ -4247,6 +4249,7 @@ impl BridgeServer {
                 if let Some(pid) = entry.pid {
                     object.insert("pid".to_string(), json!(pid));
                 }
+                object.insert("bridgeVersion".to_string(), json!(entry.version));
                 object.insert("bridgeBuildUnix".to_string(), json!(entry.build_unix));
                 object.insert("channels".to_string(), json!(entry.ports.len()));
                 object.insert("ports".to_string(), json!(entry.ports));

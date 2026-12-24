@@ -868,15 +868,15 @@ fn fetched_wally() -> Result<PathBuf> {
     let (build, digest) = match std::env::consts::OS {
         "windows" => (
             "win64",
-            "957dd85c1f0626007018a252cf099b75e1e23d9a181c4830b66cf298707d8fb7",
+            "3c758cc15d67b96e71d6b53eed5510502a470ee12d9083954d98ded5f0b3cbf9",
         ),
         "macos" => (
             "macos",
-            "f743afd894bd41f285fd45f638f368af6f01f77078ae140f2991a3fb4612d2f0",
+            "fe32f4efcf13bbc7ed3e0772e337571de87b0bf0bbe0162dd66502698ab6205b",
         ),
         _ => (
             "linux",
-            "21fdbb53dfee397fd21ca7fdd208db65cff0f87f0fd045cdb594b951981bd73f",
+            "97aac6fe084b6594d8c37875f19920a19e13b085184b33f988c66cc01973470d",
         ),
     };
     let url = format!(

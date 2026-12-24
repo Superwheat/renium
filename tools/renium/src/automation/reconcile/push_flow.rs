@@ -3689,7 +3689,8 @@ pub(crate) fn push_targeted(
     let sends_part_of_a_store = !args.target_settings_ids.is_empty()
         || !args.target_settings_id_files.is_empty()
         || !args.target_properties.is_empty()
-        || args.upsert_instances_only;
+        || args.upsert_instances_only
+        || crate::editor::sync::files_to_studio_filter_rules(root)?.is_some();
     let partly_sent = paths
         .iter()
         .filter(|path| sends_part_of_a_store && crate::snapshot::export::is_store_path(path))
@@ -3706,11 +3707,16 @@ pub(crate) fn push_targeted(
         args.last_sync = Some(Arc::clone(&synced.hashes));
     }
     args.dropped = dropped_since_last_sync(context, &synced, &args, &paths)?.map(Arc::new);
-    let (chosen, edit) = (args.clone(), args.sent_edit.clone());
-    let push = Some((&chosen, &sent, partly_sent.as_slice()));
+    let edit = args.sent_edit.clone();
+    let (tell, told) = std::sync::mpsc::channel();
+    args.told = Some(tell);
+    let push = SentPush::of((&paths, &sent), &partly_sent, told);
     let send = || push_targeted_inner(context, bridge, args);
-    let (summary, mut settled) = settled_while(context, &synced, (edit.as_ref(), push), send)?;
-    if !push_applied_nothing(&summary) && summary.get("verified") != Some(&Value::Bool(false)) {
+    let (summary, settled) = settled_while(context, &synced, (edit.as_ref(), Some(push)), send)?;
+    if let Some(mut settled) = settled
+        && !push_applied_nothing(&summary)
+        && summary.get("verified") != Some(&Value::Bool(false))
+    {
         let synced = synced_files(context, bridge)?;
         synced.wrote(root, &written.lock_recover(), &mut settled);
         synced.remember(&paths, &partly_sent, &sent, settled)?;
@@ -3770,8 +3776,8 @@ fn dropped_since_last_sync(
 /// store, for one patch made against Studio to be quicker than their rows.
 const EDITED_IN_ONE_PATCH: usize = if cfg!(test) { 64 } else { 1024 };
 
-/// The patch that gives Studio the `edited` values of a store as `bytes` hold
-/// them, empty where it has them. None for few values, for a project whose
+/// The service of a store and the patch that gives Studio the `edited` values
+/// as its `bytes` hold them, empty where it has them. None for few values, for a project whose
 /// stores go another way, and where a value needs more than a patch.
 pub(super) fn edited_values_patch(
     context: &BoundContext,
@@ -3779,7 +3785,7 @@ pub(super) fn edited_values_patch(
     args: &PushEditorChangesArgs,
     (store, bytes): (&Path, &[u8]),
     edited: &[crate::editor::types::EditedValues],
-) -> Result<Option<Vec<crate::editor::types::EditorBulkPropertyPatch>>> {
+) -> Result<Option<(String, Vec<crate::editor::types::EditorBulkPropertyPatch>)>> {
     use crate::settings::bytecode::blocks::bulk_diff::{BulkDiffOutcome, diff_v12_bulk_paired};
     let (root, source) = (Path::new(&context.root), Path::new(&context.source));
     let store = absolutize_under(root, store);
@@ -3796,22 +3802,26 @@ pub(super) fn edited_values_patch(
     if !takes_bulk_patches(bridge, root, (staged, links))? {
         return Ok(None);
     }
-    let services = [service];
-    let stage = super::guards::project_comparison_stage(context, &services)?;
+    let stage = super::guards::project_comparison_stage(context, std::slice::from_ref(&service))?;
     let studio = capture_studio_services_in_memory_options(
-        context, bridge, &services, &stage, false, true, None,
+        context,
+        bridge,
+        std::slice::from_ref(&service),
+        &stage,
+        false,
+        true,
+        None,
     )?
     .0;
     let Some(SnapshotEntry::File(held)) = studio.entries.get(store.strip_prefix(root)?) else {
         return Ok(None);
     };
-    Ok(
-        match diff_v12_bulk_paired(bytes, held, &services[0], None, edited)? {
-            BulkDiffOutcome::Unchanged => Some(Vec::new()),
-            BulkDiffOutcome::Patch(patch) => Some(vec![patch]),
-            BulkDiffOutcome::Hybrid(_) | BulkDiffOutcome::Fallback => None,
-        },
-    )
+    let patches = match diff_v12_bulk_paired(bytes, held, &service, None, edited)? {
+        BulkDiffOutcome::Unchanged => Vec::new(),
+        BulkDiffOutcome::Patch(patch) => vec![patch],
+        BulkDiffOutcome::Hybrid(_) | BulkDiffOutcome::Fallback => return Ok(None),
+    };
+    Ok(Some((service, patches)))
 }
 
 /// Pushes what `args` chooses. The values an edit gave much of a store go as
@@ -3828,9 +3838,13 @@ fn push_chosen(
         && crate::snapshot::export::is_store_path(store)
         && let bytes = fs::read(absolutize_under(Path::new(&context.root), store))?
         && let edited = &args.edited_values
-        && let Some(patches) = edited_values_patch(context, bridge, &args, (store, &bytes), edited)?
+        && let Some((service, patches)) =
+            edited_values_patch(context, bridge, &args, (store, &bytes), edited)?
     {
         let mut patched = args.clone();
+        if let Some(told) = patched.told.take() {
+            _ = told.send(crate::editor::types::SentParts::edited(&service, edited));
+        }
         patched.changed_paths.clear();
         patched.target_settings_ids.clear();
         let summary = push_reconciled_editor_changes_with_warm_bridge(

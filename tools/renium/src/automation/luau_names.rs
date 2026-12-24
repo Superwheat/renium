@@ -55,6 +55,8 @@ pub(super) struct Function {
     pub(super) around: Option<usize>,
     /// `f`, `T.f` for `T:f`, or the text a value is given to.
     pub(super) name: Option<String>,
+    /// Whether it has a parameter.
+    pub(super) takes: bool,
 }
 
 /// One call: `Remotes.Buy.OnServerEvent:Connect(f)` has that text up to the
@@ -68,6 +70,8 @@ pub(super) struct Call {
     pub(super) arguments: Vec<Range<usize>>,
     /// Nothing takes what it returns.
     pub(super) dropped: bool,
+    /// All it returns is taken, not the first value alone: `f(g())`.
+    pub(super) open: bool,
     pub(super) function: Option<usize>,
 }
 
@@ -87,8 +91,6 @@ pub(super) struct Names {
     pub(super) given: Vec<Given>,
     /// The `while` and `repeat` loops.
     pub(super) loops: Vec<Range<usize>>,
-    /// The `while` and `for` loops.
-    pub(super) steps: Vec<Range<usize>>,
     /// The statements outside every function and block.
     pub(super) statements: Vec<Range<usize>>,
     scopes: Vec<HashMap<String, usize>>,
@@ -103,6 +105,8 @@ pub(super) struct Names {
     named: HashMap<usize, (usize, Option<String>)>,
     of_table: bool,
     dropped: Option<usize>,
+    /// The first bytes of the calls all of whose values are taken.
+    open: HashSet<usize>,
     in_type_function: usize,
 }
 
@@ -204,6 +208,7 @@ impl Names {
             lines: (first_line, body.end_token().token().end_position().line()),
             around: self.around.last().copied(),
             name,
+            takes: !body.parameters().is_empty(),
         });
         self.around.push(self.functions.len() - 1);
         self.scopes.push(HashMap::new());
@@ -215,6 +220,31 @@ impl Names {
                 self.define(name, None);
             }
         }
+    }
+
+    /// Whether the script gives this name a meaning of its own anywhere.
+    pub(super) fn redefines(&self, name: &str) -> bool {
+        let mut set = self.uses.iter().filter(|used| used.writes);
+        self.definitions.iter().any(|defined| defined.name == name)
+            || set.any(|used| used.name == name)
+    }
+
+    /// Whether anything but its definition gives a local a value.
+    pub(super) fn is_set_again(&self, definition: usize) -> bool {
+        let mut uses = self.uses.iter();
+        uses.any(|used| used.writes && used.definition == Some(definition))
+    }
+
+    /// Notes the last of some values where every value a call there returns
+    /// is taken.
+    fn note_open(&mut self, last: Option<&ast::Expression>) {
+        if let Some(call @ ast::Expression::FunctionCall(_)) = last {
+            self.open.insert(bytes(call).start);
+        }
+    }
+
+    fn note_open_for(&mut self, names: usize, values: &Punctuated<ast::Expression>) {
+        self.note_open(values.iter().last().filter(|_| values.len() < names));
     }
 
     pub(super) fn holding(&self, at: usize) -> Option<usize> {
@@ -245,6 +275,7 @@ impl Names {
     ) {
         let (from, line) = (bytes(whole).start, lines(whole).0);
         let is_statement = self.dropped.take_if(|at| *at == from).is_some();
+        let is_open = self.open.remove(&from);
         let named = matches!(prefix, ast::Prefix::Name(_));
         let mut suffixes = suffixes.peekable();
         while let Some(suffix) = suffixes.next() {
@@ -270,6 +301,7 @@ impl Names {
                 root: named.then_some(self.uses.len()),
                 arguments: taken,
                 dropped: is_statement && suffixes.peek().is_none(),
+                open: is_open && suffixes.peek().is_none(),
                 function: self.around.last().copied(),
             });
         }
@@ -315,11 +347,10 @@ impl Visitor for Names {
 
     fn visit_while(&mut self, node: &ast::While) {
         self.loops.push(bytes(node));
-        self.steps.push(bytes(node));
     }
 
     fn visit_generic_for(&mut self, node: &ast::GenericFor) {
-        self.steps.push(bytes(node));
+        self.note_open(node.expressions().iter().last());
         if let Some(block) = node.block().start_position() {
             let names = node.names().iter().cloned();
             self.of_loops.insert(block.bytes(), names.collect());
@@ -327,14 +358,30 @@ impl Visitor for Names {
     }
 
     fn visit_numeric_for(&mut self, node: &ast::NumericFor) {
-        self.steps.push(bytes(node));
         if let Some(block) = node.block().start_position() {
             let name = node.index_variable().clone();
             self.of_loops.insert(block.bytes(), vec![name]);
         }
     }
 
+    fn visit_function_args(&mut self, node: &ast::FunctionArgs) {
+        if let ast::FunctionArgs::Parentheses { arguments, .. } = node {
+            self.note_open(arguments.iter().last());
+        }
+    }
+
+    fn visit_return(&mut self, node: &ast::Return) {
+        self.note_open(node.returns().iter().last());
+    }
+
+    fn visit_table_constructor(&mut self, node: &ast::TableConstructor) {
+        if let Some(ast::Field::NoKey(last)) = node.fields().iter().last() {
+            self.note_open(Some(last));
+        }
+    }
+
     fn visit_local_assignment(&mut self, node: &ast::LocalAssignment) {
+        self.note_open_for(node.names().len(), node.expressions());
         self.name_values(node.names().iter(), node.expressions(), text);
     }
 
@@ -343,6 +390,7 @@ impl Visitor for Names {
     }
 
     fn visit_const_assignment(&mut self, node: &ast::luau::ConstAssignment) {
+        self.note_open_for(node.names().len(), node.expressions());
         self.name_values(node.names().iter(), node.expressions(), text);
     }
 
@@ -399,6 +447,7 @@ impl Visitor for Names {
 
     fn visit_assignment(&mut self, node: &ast::Assignment) {
         let targets = || node.variables().iter();
+        self.note_open_for(node.variables().len(), node.expressions());
         for target in targets() {
             if let ast::Var::Name(name) = target {
                 self.written.insert(start(name));
@@ -459,14 +508,23 @@ impl Visitor for Names {
 
 /// The names of a script; `None` where it does not parse.
 pub(super) fn names(source: &str) -> Option<Names> {
+    with_names(source, |names| names)
+}
+
+/// What `work` makes of the names of a script, on a stack that parsing more
+/// of it fits; `None` where the script does not parse.
+pub(super) fn with_names<T: Send>(source: &str, work: impl FnOnce(Names) -> T + Send) -> Option<T> {
     mlua::Compiler::new().compile(source).ok()?;
     let read = crate::studio::automation::on_luau_parser_stack(|| {
-        let parsed = crate::studio::automation::parse_compiled_luau(source);
-        parsed.errors().is_empty().then(|| {
-            let mut names = Names::default();
+        let mut names = Names::default();
+        {
+            let parsed = crate::studio::automation::parse_compiled_luau(source);
+            if !parsed.errors().is_empty() {
+                return None;
+            }
             names.visit_ast(parsed.ast());
-            names
-        })
+        }
+        Some(work(names))
     });
     read.ok().flatten()
 }

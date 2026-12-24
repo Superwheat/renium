@@ -6,6 +6,7 @@ local Vector3, CFrame, Enum = roblox.Vector3, roblox.CFrame, roblox.Enum
 local State = Enum.HumanoidStateType
 local source = fs.readFile("tools/plugin_ws_bridge/BridgePlayer.module.luau")
 local clock, ping, workspace, floor
+local isLoaded, loaded, sampled
 
 local function signal()
 	local handlers = {}
@@ -106,8 +107,15 @@ local function client()
 		environment = {
 			game = {
 				GetService = function()
-					return { LocalPlayer = player }
+					return { LocalPlayer = player, RequestQueueSize = 7, InstanceCount = 900 }
 				end,
+				IsLoaded = function() return isLoaded end,
+				Loaded = { Once = function(_, handler) loaded = handler end },
+			},
+			DateTime = { now = function() return { UnixTimestampMillis = 5000 + clock * 1000 } end },
+			task = {
+				spawn = function(callback) sampled = coroutine.wrap(callback) sampled() end,
+				wait = coroutine.yield,
 			},
 			workspace = workspace,
 			os = { clock = function() return clock end },
@@ -171,6 +179,25 @@ do
 		end,
 	})
 	assert(after - landed < 2 / 60, `a small place waits for nothing but the landing, took {after - landed} s more`)
+end
+
+do
+	local game = client()
+	clock = 2
+	loaded()
+	sampled()
+	clock = 3
+	game.spawn(0)
+	game.spawn(0)
+	clock = 70
+	sampled()
+	assert(coroutine.status(coroutine.create(sampled)) == "suspended" and not pcall(sampled), "a client that has joined long ago is not watched")
+	local joined = game.watcher.playerState({ joined = true }).joined
+	assert(joined.attached == 5000 and joined.loaded == 7000 and joined.character == 8000 and joined.loadedBefore == nil)
+	assert(joined.assets == 7000 and joined.mostAssets == 7 and joined.instances == 5000)
+	isLoaded = true
+	assert(client().watcher.playerState({ joined = true }).joined.loadedBefore, "what came before is said to have come before")
+	isLoaded = false
 end
 
 do
