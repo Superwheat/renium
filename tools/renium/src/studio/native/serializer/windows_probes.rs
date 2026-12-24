@@ -94,6 +94,7 @@ fn check_locators(
         NativeOperation::BackgroundLaunch => return layout::probe_launch(memory, loaded, studio),
         NativeOperation::InstanceLimit => return instance_limit_probe(studio),
         NativeOperation::SignIn => return layout::probe_sign_in(memory, loaded, studio),
+        NativeOperation::ShaderCache => return layout::probe_shader_cache(memory, loaded),
         NativeOperation::Input | NativeOperation::ViewportCapture => {
             if from_file {
                 return Err(Unjudged::RunningOnly("its windows").into());
