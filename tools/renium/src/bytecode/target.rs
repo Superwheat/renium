@@ -566,6 +566,33 @@ impl<'a> Target<'a> {
         }
     }
 
+    /// Where the folders go that a path to a parent lacks, and their names;
+    /// None for a path that is likely misspelled or leads to no folder.
+    pub(crate) fn new_place(
+        &self,
+        document: &SettingsBytecode,
+        store: &Path,
+    ) -> Option<(usize, Vec<String>)> {
+        self.creation(document, store)?;
+        let path = self.path.or(self.id)?;
+        let named = Target::id(path).matches(document, Shared::Refused).ok()?;
+        let (parents, _, rest) = way_down(document, path, false);
+        let near = closest(document, &parents, path, &rest.text());
+        let is_misspelled =
+            near.is_some_and(|((distance, place, _), _)| distance < 4 && place == 0);
+        let (parent, rest) = last_on_the_way(document, path, false).ok()?;
+        let names = rest.names();
+        // A bare name that nothing has is likelier a wrong name or id.
+        let is_placed = Some(parent) != root(document)
+            || Route::of(path)
+                .below(&document.instances[parent].name)
+                .is_some();
+        let is_open = is_placed
+            && document.instances[parent].class_name != "StarterGui"
+            && !names.iter().any(|name| split_number(name).is_some());
+        (is_open && named.is_empty() && !is_misspelled).then_some((parent, names))
+    }
+
     /// The command that makes the first instance on the way to a path that
     /// the store lacks.
     fn creation(&self, document: &SettingsBytecode, store: &Path) -> Option<String> {

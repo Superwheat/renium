@@ -585,6 +585,14 @@ function BridgePluginRuntime.start(context)
 			return if run.ok then run.results[1] else nil
 		end,
 		localPlayer = function() return game:GetService("Players").LocalPlayer end,
+		pings = function()
+			local Players = game:GetService("Players")
+			local pings = {}
+			for _, player in if Players.LocalPlayer then { Players.LocalPlayer } else Players:GetPlayers() do
+				pings[player.Name] = math.round(player:GetNetworkPing() * 1000)
+			end
+			return pings
+		end,
 		viewport = function()
 			local size = workspace.CurrentCamera.ViewportSize
 			local settings = renderQuality.handle({}).settings
@@ -4799,14 +4807,20 @@ function BridgePluginRuntime.start(context)
 	end
 	Config.bridgeMethodHandlers.captureViewportProbe = RuntimeApi.captureViewportProbe
 	Config.bridgeMethodHandlers.executeLuau = function(p)
-		if not p.timesFrames then return RuntimeApi.executeLuau(p) end
+		if not p.timesFrames then
+			return RuntimeApi.executeLuau(p)
+		end
 		local drawing, started = watchDrawing(), os.clock()
 		local ok, result = pcall(RuntimeApi.executeLuau, p)
 		-- A chunk that only connects its counters returns at once.
 		local left = 0.2 - (os.clock() - started)
-		if left > 0 then task.wait(left) end
+		if left > 0 then
+			task.wait(left)
+		end
 		local held = drawing()
-		if not ok then error(result, 0) end
+		if not ok then
+			error(result, 0)
+		end
 		result.held = held
 		return result
 	end

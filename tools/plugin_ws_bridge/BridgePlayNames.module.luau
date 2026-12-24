@@ -16,6 +16,9 @@ local ALIKE_LINES = 30
 local TEXT_LENGTH = 120
 local NEXT_TO = 4
 local AWAY = 8
+local STORE_PAGES = 5
+local STORE_COUNT = 10
+local AUTOSAVE_MINUTES = 10
 local onServer = RunService:IsServer()
 local inPlay = RunService:IsRunning()
 local steps = {}
@@ -430,6 +433,7 @@ local function shown(value)
 		then value.Name
 		elseif kind == "string" then `"{value}"`
 		elseif kind == "number" then tostring(rounded(value))
+		elseif kind == "buffer" then `a buffer of {buffer.len(value)} bytes`
 		else tostring(value)
 	if kind == "table" then
 		local ok, json = pcall(HttpService.JSONEncode, HttpService, value)
@@ -873,43 +877,178 @@ function steps.rec(...)
 	return nil
 end
 
-function steps.saved(who)
-	if not onServer then
-		return "a client cannot read saves; ask the server: rbx l --server 'return saved(me)'"
+-- What no honest client sends in place of `good`; `nil` stands for itself.
+local function oddFor(good)
+	local kind = typeof(good)
+	local odd = { "nil", 0 / 0, math.huge, -1, "", string.rep("x", 5000), true, {}, workspace, Vector3.zero }
+	local more = if kind == "number" then { -good, good + 0.5, good + 1e9, tostring(good) }
+		elseif kind == "string" then { `{good} `, string.upper(good), "__index", "..", { good } }
+		elseif kind == "Vector3" then { good * (0 / 0), good + Vector3.one * 1e6, -good }
+		elseif kind == "CFrame" then { good * CFrame.new(0 / 0, 0, 0), good + Vector3.one * 1e6 }
+		elseif kind == "buffer" then { buffer.create(0), buffer.create(buffer.len(good)), buffer.create(buffer.len(good) + 1) }
+		elseif kind == "Instance" then { Players.LocalPlayer, Players.LocalPlayer.Character, game }
+		elseif kind == "table" then { { good }, { [1] = good, [3] = "gap" } }
+		else {}
+	return table.move(more, 1, #more, #odd + 1, odd)
+end
+
+local FLOOD = 50
+
+function steps.fuzz(remote, ...)
+	if onServer then
+		error("fuzz plays the client that cheats: rbx lc 'return fuzz(REMOTE, GOOD ARGUMENTS)'", 0)
+	elseif typeof(remote) ~= "Instance" or not (remote:IsA("RemoteFunction") or remote:IsA("RemoteEvent") or remote:IsA("UnreliableRemoteEvent")) then
+		error("fuzz(remote, ...): remote is a RemoteEvent or RemoteFunction, then the arguments an honest client sends", 0)
 	end
-	local calls = script:GetAttribute("Stores")
-	if calls == nil then
-		return "Renium sees the game's stores and keys only in a Play started with --saves copy (rbx play -r --saves copy); without it name them: game:GetService('DataStoreService'):GetDataStore(STORE):GetAsync(KEY)"
-	end
-	local stores = game:GetService("DataStoreService")
-	local options = Instance.new("DataStoreGetOptions")
-	options.UseCache = false
-	local id = `{if who.UserId < 0 then "%" else "%f[%d]"}{who.UserId}%f[^%d]`
-	local values, empty, others, open = {}, {}, {}, 0
-	for _, call in HttpService:JSONDecode(calls) do
-		local name, scope, key, ordered = call[1], call[2], call[3], call[4]
-		local title = `{if name == "" then "global store" else name}/{key}`
-		if not string.find(key, id) and not string.find(key, who.Name, 1, true) then
-			table.insert(others, title)
-			continue
+	local good = table.pack(...)
+	local report = { sent = 0, flood = FLOOD }
+	local open = 0
+	local function send(...)
+		report.sent += 1
+		if not remote:IsA("RemoteFunction") then
+			remote:FireServer(...)
+			return
 		end
 		open += 1
-		task.spawn(function()
-			local ok, value = pcall(function()
-				if ordered then
-					return (stores:GetOrderedDataStore(name, scope):GetAsync(key))
+		task.spawn(function(...)
+			local answer = table.pack(pcall(remote.InvokeServer, remote, ...))
+			local text = if answer[1] then list(table.unpack(answer, 2, answer.n)) else `error: {answer[2]}`
+			report.answers = report.answers or {}
+			report.answers[text] = (report.answers[text] or 0) + 1
+			open -= 1
+		end, ...)
+	end
+	send()
+	for index = 1, good.n do
+		for _, odd in oddFor(good[index]) do
+			local values = table.clone(good)
+			values[index] = if odd == "nil" then nil else odd
+			send(table.unpack(values, 1, good.n))
+		end
+		task.wait()
+	end
+	for _ = 1, FLOOD do
+		send(table.unpack(good, 1, good.n))
+	end
+	-- Errors of the server's handlers are in the reply once they had time to come.
+	task.wait(0.5 + 2 * Players.LocalPlayer:GetNetworkPing())
+	steps.till(function()
+		return open == 0
+	end, 3)
+	report.unanswered = if open > 0 then open else nil
+	return report
+end
+
+local function titleOf(name, key)
+	return `{if name == "" then "global store" else name}/{key}`
+end
+
+-- The keys of a player among those the game has used in a Play with separate
+-- saves, and the names of the others.
+local function usedKeys(calls, id, name)
+	local pattern = `{if string.sub(id, 1, 1) == "-" then "%" else "%f[%d]"}{id}%f[^%d]`
+	local found, others = {}, {}
+	for _, call in HttpService:JSONDecode(calls) do
+		local title = titleOf(call[1], call[3])
+		if string.find(call[3], pattern) or string.find(call[3], name, 1, true) then
+			table.insert(found, { title = title, store = call[1], scope = call[2], key = call[3], ordered = call[4] })
+		else
+			table.insert(others, title)
+		end
+	end
+	table.sort(others)
+	return found, others
+end
+
+local function storeSources()
+	local sources = {}
+	for _, script in game:QueryDescendants("LuaSourceContainer") do
+		local ok, source = pcall(function()
+			return script.Source
+		end)
+		if ok and string.find(source, "Store", 1, true) then
+			table.insert(sources, source)
+		end
+	end
+	return sources
+end
+
+-- The data stores the scripts name, or all when they name none that exists.
+local function namedStores(sources)
+	local named, others = {}, {}
+	for _, source in sources do
+		for opener, name in string.gmatch(source, `([%w_.:]+)%s*%(%s*["']([^"'\n]+)["']`) do
+			if
+				(string.find(opener, "Store$") or string.find(opener, "Store%.[nN]ew$"))
+				and not string.find(opener, "Ordered", 1, true)
+			then
+				named[name] = true
+			end
+		end
+	end
+	local pages = game:GetService("DataStoreService"):ListDataStoresAsync()
+	for page = 1, STORE_PAGES do
+		for _, info in pages:GetCurrentPage() do
+			local name = info.DataStoreName
+			for _, source in sources do
+				if string.find(source, `"{name}"`, 1, true) or string.find(source, `'{name}'`, 1, true) then
+					named[name] = true
+					break
 				end
-				local store = if name == ""
-					then stores:GetGlobalDataStore()
-					else stores:GetDataStore(name, scope)
-				return (store:GetAsync(key, options))
-			end)
+			end
+			if not named[name] then
+				table.insert(others, name)
+			end
+		end
+		if pages.IsFinished or page == STORE_PAGES then
+			break
+		end
+		pages:AdvanceToNextPageAsync()
+	end
+	local names = {}
+	for name in named do
+		table.insert(names, name)
+	end
+	if #names == 0 then
+		return table.move(others, 1, STORE_COUNT, 1, names), {}
+	end
+	return names, others
+end
+
+-- How the scripts spell a player's key, and how `listed` keys do, with `id` in it.
+local function spelledKeys(sources, listed, id, name)
+	local spelled = { [`global/{id}`] = true, [`global/{name}`] = true }
+	for _, key in listed do
+		local own, count = string.gsub(key, "%d%d%d%d%d+", id)
+		if count > 0 then
+			spelled[own] = true
+		end
+	end
+	for _, source in sources do
+		for before in string.gmatch(source, `["']([%w_%-:/|.]+)["']%s*%.%.%s*[%w_.:(]*[Uu]ser[Ii][Dd]`) do
+			spelled[`global/{before}{id}`] = true
+		end
+		for after in string.gmatch(source, `[Uu]ser[Ii][Dd]%)?%s*%.%.%s*["']([%w_%-:/|.]+)["']`) do
+			spelled[`global/{id}{after}`] = true
+		end
+		for before, after in string.gmatch(source, `["']([%w_%-:/|.]*)%%[dsi]([%w_%-:/|.]*)["'][^\n]-[Uu]ser[Ii][Dd]`) do
+			spelled[`global/{before}{id}{after}`] = true
+		end
+		for before, after in string.gmatch(source, "`([%w_%-:/|.]*){[^}`\n]*[Uu]ser[Ii][Dd][^}`\n]*}([%w_%-:/|.]*)`") do
+			spelled[`global/{before}{id}{after}`] = true
+		end
+	end
+	return spelled
+end
+
+local function together(items, act)
+	local open = 0
+	for _, item in items do
+		open += 1
+		task.spawn(function()
+			local ok, problem = pcall(act, item)
 			if not ok then
-				values[title] = `error: {value}`
-			elseif value == nil then
-				table.insert(empty, title)
-			else
-				values[title] = value
+				item.problem = problem
 			end
 			open -= 1
 		end)
@@ -917,14 +1056,229 @@ function steps.saved(who)
 	while open > 0 do
 		task.wait()
 	end
+end
+
+local function readKey(entry)
+	local stores = game:GetService("DataStoreService")
+	if entry.ordered then
+		entry.value = stores:GetOrderedDataStore(entry.store, entry.scope):GetAsync(entry.key)
+		return
+	end
+	local options = Instance.new("DataStoreGetOptions")
+	options.UseCache = false
+	entry.open = entry.open
+		or if entry.store == "" then stores:GetGlobalDataStore() else stores:GetDataStore(entry.store, entry.scope)
+	entry.value, entry.info = entry.open:GetAsync(entry.key, options)
+end
+
+-- The keys of a player in the live stores of the place that is open in Edit,
+-- in every spelling the code or the keys of other players have.
+local function liveKeys(id, name)
+	local sources = storeSources()
+	local listing, names, others = pcall(namedStores, sources)
+	if not listing then
+		error(`Studio may not read the saves of this experience: {names}`, 0)
+	end
+	local options = Instance.new("DataStoreOptions")
+	options.AllScopes = true
+	local places = {}
+	for _, store in names do
+		table.insert(places, { store = store })
+	end
+	local found = {}
+	together(places, function(place)
+		place.open = game:GetService("DataStoreService"):GetDataStore(place.store, "", options)
+		local listed = {}
+		for _, info in place.open:ListKeysAsync("", 100):GetCurrentPage() do
+			table.insert(listed, info.KeyName)
+		end
+		local entries = {}
+		for key in spelledKeys(sources, listed, id, name) do
+			local title = titleOf(place.store, (string.gsub(key, "^global/", "")))
+			table.insert(entries, { title = title, store = place.store, open = place.open, key = key })
+		end
+		together(entries, readKey)
+		for _, entry in entries do
+			if entry.value ~= nil or entry.problem or table.find(listed, entry.key) then
+				table.insert(found, entry)
+			end
+		end
+	end)
+	local without = {}
+	for _, place in places do
+		if place.problem and not string.find(place.problem, "404", 1, true) then
+			table.insert(found, { title = place.store, problem = place.problem })
+		else
+			table.insert(without, place.store)
+		end
+	end
+	return found, without, others
+end
+
+local function savedAt(info, millis)
+	local text = string.gsub(DateTime.fromUnixTimestampMillis(info.UpdatedTime):ToIsoDate(), "%.%d+Z$", "Z")
+	local minutes = math.max(millis - info.UpdatedTime, 0) // 60000
+	return if minutes < 60 then `{text}, {minutes} min ago` else text
+end
+
+-- What a save held before: only the fields that are not what they are now.
+local function history(entry)
+	local millis = DateTime.now().UnixTimestampMillis
+	local earlier, seen = {}, { [if entry.info then entry.info.Version else ""] = true }
+	for _, version in entry.open:ListVersionsAsync(entry.key, Enum.SortDirection.Descending, 0, 0, 2):GetCurrentPage() do
+		if not (version.IsDeleted or seen[version.Version]) then
+			table.insert(earlier, { version = version.Version })
+		end
+	end
+	for _, hours in { 1, 24, 72, 168, 696 } do
+		table.insert(earlier, { millis = millis - hours * 3600000 })
+	end
+	together(earlier, function(one)
+		if one.version then
+			one.value, one.info = entry.open:GetVersionAsync(entry.key, one.version)
+		else
+			one.value, one.info = entry.open:GetVersionAtTimeAsync(entry.key, one.millis)
+		end
+	end)
+	local was = {}
+	for _, one in earlier do
+		if one.info and one.value ~= nil and not seen[one.info.Version] then
+			seen[one.info.Version] = true
+			local differs, before = difference(one.value, entry.value)
+			if differs then
+				was[savedAt(one.info, millis)] = before
+			end
+		end
+	end
+	entry.report = {
+		now = if entry.value == nil then "removed" else entry.value,
+		savedAt = if entry.info then savedAt(entry.info, millis) else nil,
+		was = if next(was) then was else nil,
+	}
+end
+
+-- Writes what `change` changed in the values, unless the game saved the key
+-- in between.
+local function rewrite(entries, change)
+	local values, byTitle = {}, {}
+	for _, entry in entries do
+		if entry.info then
+			values[entry.title], byTitle[entry.title] = snapshot(entry.value, math.huge), entry
+		end
+	end
+	change(values)
+	local writes = {}
+	for title, entry in byTitle do
+		local differs, was, is = difference(entry.value, values[title])
+		if values[title] == nil then
+			error(`{title} is nil after the change; give it a value, nothing was written`, 0)
+		elseif differs then
+			table.insert(writes, { title = title, entry = entry, was = was, is = is })
+		end
+	end
+	for title in values do
+		if byTitle[title] == nil then
+			local titles = {}
+			for known in byTitle do
+				table.insert(titles, known)
+			end
+			error(`This player has no key {title}, so nothing was written; there are {table.concat(titles, ", ")}`, 0)
+		end
+	end
+	local report, millis = {}, DateTime.now().UnixTimestampMillis
+	together(writes, function(write)
+		local entry, free = write.entry, false
+		entry.open:UpdateAsync(entry.key, function(_, info)
+			free = info ~= nil and info.Version == entry.info.Version
+			if free then
+				return values[write.title], info:GetUserIds(), info:GetMetadata()
+			end
+			return nil
+		end)
+		write.done = free
+	end)
+	for _, write in writes do
+		report[write.title] = if write.done
+			then {
+				before = write.was,
+				after = write.is,
+				note = if millis - write.entry.info.UpdatedTime < AUTOSAVE_MINUTES * 60000
+					then `saved last {savedAt(write.entry.info, millis)}: if the player is in the game, that server overwrites this when it saves; have them leave, then read it again`
+					else nil,
+			}
+			else `not written: {write.problem or "the game saved it in between, so the player is in it now; run this again once they have left"}`
+	end
+	return if next(report) then report else "nothing was changed, so nothing was written"
+end
+
+local function owner(who)
+	if typeof(who) == "Instance" then
+		return string.format("%d", who.UserId), who.Name
+	end
+	local id = tonumber(who)
+	if id then
+		local named, name = pcall(Players.GetNameFromUserIdAsync, Players, id)
+		return string.format("%d", id), if named then name else tostring(who)
+	end
+	local found, userId = pcall(Players.GetUserIdFromNameAsync, Players, who)
+	if not found then
+		error(`Roblox has no user called {who}`, 0)
+	end
+	return string.format("%d", userId), who
+end
+
+function steps.saved(who, change)
+	if not onServer then
+		return "a client cannot read saves; ask the server: rbx l --server 'return saved(me)'"
+	end
+	local calls = script:GetAttribute("Stores")
+	if inPlay and calls == nil then
+		return "Renium sees the game's stores and keys only in a Play started with --saves copy (rbx play -r --saves copy); rbx l --edit 'return saved(\"NAME\")' reads the real saves of a player"
+	end
+	if game.GameId == 0 and not inPlay then
+		error("this place is not published, so no saves belong to it; open the live place (rbx ro PLACE_ID) and ask there", 0)
+	end
+	local id, name = owner(who)
+	local entries, others, unnamed = nil, nil, {}
+	if inPlay then
+		entries, others = usedKeys(calls, id, name)
+		together(entries, readKey)
+	else
+		entries, others, unnamed = liveKeys(id, name)
+	end
+	if change then
+		needsFunction(change, "saved(who, change): change is a function that gets their saves by key and changes them")
+		return rewrite(entries, change)
+	end
+	if not inPlay then
+		together(entries, function(entry)
+			if entry.open and entry.problem == nil then
+				history(entry)
+			end
+		end)
+	end
+	local values, empty = {}, {}
+	for _, entry in entries do
+		if entry.problem then
+			values[entry.title] = `error: {entry.problem}`
+		elseif entry.report then
+			values[entry.title] = entry.report
+		elseif entry.value == nil then
+			table.insert(empty, entry.title)
+		else
+			values[entry.title] = entry.value
+		end
+	end
 	if next(values) then
 		return values
 	elseif #empty > 0 then
-		return `nothing is saved for {who.Name} yet; the game read {table.concat(empty, ", ")}`
+		return `nothing is saved for {name} yet; the game read {table.concat(empty, ", ")}`
+	elseif inPlay then
+		return `the game has read and written no key with {name} or {id} in it`
+			.. (if #others > 0 then `; its keys: {table.concat(others, ", ", 1, math.min(#others, 10))}` else ", nor any other key")
 	end
-	table.sort(others)
-	return `the game has read and written no key with {who.Name} or {who.UserId} in it`
-		.. (if #others > 0 then `; its keys: {table.concat(others, ", ", 1, math.min(#others, 10))}` else ", nor any other key")
+	return `no key with {name} or {id} in {table.concat(others, ", ")}`
+		.. (if #unnamed > 0 then `; no script names {table.concat(unnamed, ", ", 1, math.min(#unnamed, 10))}` else "")
 end
 
 -- `_Index` holds what the packages next to it link to, under the same names.
@@ -963,12 +1317,33 @@ local function gameModules()
 	return modulesIn(homes)
 end
 
+-- What `load` gives for the module called `name`, or nil without one.
+local function moduleCalled(byName, name, load)
+	local same = byName[name]
+	if same == nil then
+		return nil
+	elseif #same > 1 then
+		local paths = {}
+		for _, module in same do
+			table.insert(paths, module:GetFullName())
+		end
+		error(`{#same} modules are called {name}: {table.concat(paths, ", ")}; require the one you mean by its path`, 0)
+	end
+	local value = load(same[1])
+	if type(value) == "table" then
+		moduleNames[value] = name
+	end
+	return value
+end
+
 -- Gives the names in `wanted` that have no value yet, and first the ones that
 -- nothing here has, with `why` when that is known and whether that is `lasting`.
--- `load` is the chunk's `require`, and `wanted.me` names the player `me` is.
+-- `load` is the chunk's `require`, `wanted.me` names the player `me` is, and in
+-- Edit `wanted.apart` makes a `load` with globals and modules of its own.
 return function(load, wanted, ...)
 	local values, unnamed, met = table.pack(...), {}, {}
 	local modules, inWorld = nil, nil
+	local servers = nil
 	local function missing(name, why, lasting)
 		table.insert(unnamed, { name = name, why = why, lasting = lasting })
 	end
@@ -978,8 +1353,25 @@ return function(load, wanted, ...)
 		end
 		local number = tonumber(string.match(name, "^p([1-9]%d?)$"))
 		local ofClient = name == "PlayerGui" or name == "LocalPlayer"
-		if not inPlay and (name == "me" or number or ofClient or BODY[name] or steps[name]) and not (name == "change" or name == "till") then
+		if not inPlay and (name == "me" or number or ofClient or BODY[name] or steps[name]) and not (name == "change" or name == "till" or name == "saved") then
 			missing(name, "works only in Play; `rbx play -s` starts it", true)
+			continue
+		elseif name == "server" or name == "skip" then
+			if wanted.apart == nil then
+				missing(name, "makes servers beside the running one, which only the Edit window can: rbx l --edit", true)
+				continue
+			end
+			modules = modules or gameModules()
+			servers = servers or {
+				require(script.Parent.BridgeServers)({
+					task = wanted.task,
+					load = wanted.apart,
+					module = function(called, apart)
+						return moduleCalled(modules, called, apart) or error(`no ModuleScript is called {called}`, 0)
+					end,
+				}),
+			}
+			values[index] = servers[if name == "server" then 1 else 2]
 			continue
 		elseif name == "me" or number then
 			local started = os.clock()
@@ -1016,38 +1408,28 @@ return function(load, wanted, ...)
 		elseif BODY[name] or steps[name] then
 			values[index] = if BODY[name]
 				then bodyStep(BODY[name], met, wanted.me)
-				elseif name == "saved" then function(...)
-					return steps.saved(person(wanted.me, ...))
+				elseif name == "saved" and inPlay then function(...)
+					local who, change = ...
+					return steps.saved(if type(who) == "string" then who else person(wanted.me, ...), change)
 				end
 				else steps[name]
 			continue
 		end
 		modules = modules or gameModules()
-		local same = modules[name]
-		if same == nil then
+		local value = moduleCalled(modules, name, load)
+		if value == nil then
 			inWorld = inWorld or modulesIn({ workspace })
-			same = inWorld[name]
+			value = moduleCalled(inWorld, name, load)
 		end
-		if same == nil then
+		if value == nil then
 			local isService, service = pcall(game.GetService, game, name)
 			if isService and service then
-				values[index] = service
+				value = service
 			else
 				missing(name)
 			end
-		elseif #same > 1 then
-			local paths = {}
-			for _, module in same do
-				table.insert(paths, module:GetFullName())
-			end
-			error(`{#same} modules are called {name}: {table.concat(paths, ", ")}; require the one you mean by its path`, 0)
-		else
-			local value = load(same[1])
-			values[index] = value
-			if type(value) == "table" then
-				moduleNames[value] = name
-			end
 		end
+		values[index] = value
 	end
 	return unnamed, table.unpack(values, 1, #wanted)
 end

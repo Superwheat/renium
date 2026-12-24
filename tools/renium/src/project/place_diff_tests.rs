@@ -67,7 +67,17 @@ fn changed_field_scan_knows_class_defaults_and_asset_spellings() {
             .with_property("GameSettingsAssetIDFace", 0i64)
             .with_property("CharacterWalkSpeed", 16.0f32),
     );
+    let materials = place.insert(
+        place.root_ref(),
+        InstanceBuilder::new("MaterialService").with_property("Use2022MaterialsXml", true),
+    );
     let omitted = omit_unsaved_service_properties(&mut place).unwrap();
+    let materials = place.get_by_ref(materials).unwrap();
+    assert_eq!(
+        materials.properties.len(),
+        1,
+        "a project holds Use2022Materials"
+    );
     assert_eq!(
         omitted,
         BTreeMap::from([
@@ -362,6 +372,38 @@ fn full_diff_skips_engine_managed_values_and_migration_markers() {
             .get("Technology")
             .is_none()
     );
+}
+
+/// One store was written again since Studio knows a member, another was not.
+#[test]
+fn a_member_older_stores_lack_is_no_difference() {
+    let place = |older: &[usize], rate: f32| {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        for (row, service) in ["Workspace", "ReplicatedStorage"].into_iter().enumerate() {
+            let service = dom.insert(dom.root_ref(), InstanceBuilder::new(service));
+            for name in ["Smoke", "Smoke", "Fire"] {
+                let mut emitter = InstanceBuilder::new("ParticleEmitter")
+                    .with_name(name)
+                    .with_property("Rate", rate);
+                if !older.contains(&row) {
+                    emitter = emitter.with_property("AlphaErosionOfTests", 0.5f32);
+                }
+                dom.insert(service, emitter);
+            }
+        }
+        dom
+    };
+    let services = BTreeSet::from(["Workspace".to_string(), "ReplicatedStorage".to_string()]);
+    for older in [&[1][..], &[0, 1]] {
+        let same = compare(place(&[], 5.0), place(older, 5.0), &services, &args(&[])).unwrap();
+        assert_eq!(same["matches"], true, "{same}");
+        assert_eq!(
+            same["oneSidedProperties"]["AlphaErosionOfTests"],
+            3 * older.len()
+        );
+    }
+    let edited = compare(place(&[], 5.0), place(&[1], 9.0), &services, &args(&[])).unwrap();
+    assert_eq!(edited["changed"], 6, "{edited}");
 }
 
 #[test]

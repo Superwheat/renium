@@ -549,16 +549,12 @@ fn add_batch_rejects_bad_items_without_writing_any_store() {
             "parent editor:1 is a settings id; add \"service\" to say which store it is in",
         ),
         (
-            r#"[{"parent":"Workspace.Nope","name":"A","class":"Folder"}]"#,
-            "Batch op 0 (add): Workspace.Nope is not in Workspace",
+            r#"[{"parent":"Workspace.Loby","name":"A","class":"Folder"}]"#,
+            "Batch op 0 (add): Workspace.Loby is not in Workspace; the closest is Workspace.Lobby",
         ),
         (
             r#"[{"op":"upsert","parent":"Workspace","name":"A","class":"Prat"}]"#,
             "Batch op 0 (upsert): Roblox has no class Prat; nearest: Part",
-        ),
-        (
-            r#"[{"op":"move","path":"Workspace.Lobby.Border[1]","parent":"ReplicatedStorage"}]"#,
-            "is in ReplicatedStorage, not Workspace: `rbx mv 'Workspace.Lobby.Border[1]' -I ReplicatedStorage` moves it there",
         ),
         (
             r#"[{"parent":"Workspace.Lobby.Border","name":"A","class":"Folder"}]"#,
@@ -623,7 +619,7 @@ fn add_batch_rejects_bad_items_without_writing_any_store() {
     // is none, and the ops refused for one reason share a line.
     assert_eq!(
         err(r##"[
-            {"parent":"Workspace.Nope","name":"A","class":"Folder","ref":"a"},
+            {"parent":"Workspace.Loby","name":"A","class":"Folder","ref":"a"},
             {"parent":"#a","name":"B","class":"ObjectValue","ref":"b","props":{"Value":"#a.C"}},
             {"op":"set","path":"#b.C","props":{"Nope":1}},
             {"op":"set","path":"Workspace.Lobby.Door","props":{"Nope":1,"Position":"up"}},
@@ -634,7 +630,7 @@ fn add_batch_rejects_bad_items_without_writing_any_store() {
             {"op":"set","path":"Workspace.Lobby.Door","props":{"Transparency":1}},
             {"parent":"Workspace","name":"Hit","class":"Sound","props":{"SoundId":903}}
         ]"##),
-        "Batch op 0 (add #a): Workspace.Nope is not in Workspace. `rbx pl -s Workspace` pulls what only Studio has, and `rbx ba Workspace -n Nope -c Folder` makes a folder of that name\n\
+        "Batch op 0 (add #a): Workspace.Loby is not in Workspace; the closest is Workspace.Lobby. `rbx pl -s Workspace` pulls what only Studio has, and `rbx ba Workspace -n Loby -c Folder` makes a folder of that name\n\
          Batch op 3 (set) and 1 more: Property \"Nope\" does not exist on Part, nearest: Name; an attribute is written @Nope\n\
          Batch op 3 (set): Position needs a Vector3, got \"up\"; for example `-p 'Position=[1,2,3]'`\n\
          Batch op 4: unknown op \"paint\"; use add, upsert, set, clone, rename, move or remove\n\
@@ -1280,14 +1276,18 @@ fn batches_and_single_adds_reach_the_parents_a_store_lacks() {
     let server = fs::read(fx.store("ServerScriptService")).unwrap();
     let in_systems =
         r#"[{"parent":"ServerScriptService.Systems","name":"Rounds","class":"Folder"}]"#;
-    run_batch(&fx, in_systems).unwrap_err();
-    add("ServerScriptService", "ServerScriptService.Systems").err();
-    crate::daemon::TEST_DAEMON.set(Some(studio_with_systems));
-    let nowhere = run_batch(&fx, &in_systems.replace("Systems", "Nowhere"));
+    let made = ["ServerScriptService", "Folder", "Folder"];
+    run_batch(&fx, in_systems).unwrap();
+    assert_eq!(classes(&fx, "ServerScriptService"), made);
+    fs::write(fx.store("ServerScriptService"), &server).unwrap();
+    add("ServerScriptService", "ServerScriptService.Systems").ok();
+    let made = ["ServerScriptService", "Folder", "LocalScript"];
+    assert_eq!(classes(&fx, "ServerScriptService"), made);
+    fs::write(fx.store("ServerScriptService"), &server).unwrap();
+    fs::remove_dir_all(fx.service_dir("ServerScriptService").join("Systems")).unwrap();
     crate::daemon::TEST_DAEMON.set(Some(|_, _| Value::Null));
-    let unread = run_batch(&fx, &in_systems.replace("[{", r#"[{"op":"upsert","#));
+    let unread = run_batch(&fx, in_systems);
     crate::daemon::TEST_DAEMON.set(None);
-    nowhere.unwrap_err();
     let unread = unread.unwrap_err();
     assert!(
         unread.contains("`rbx pl -s ServerScriptService` pulls the service"),
@@ -1934,22 +1934,13 @@ fn move_command_reparents_within_and_across_services() {
         crossed,
         json!({
             "changedPaths": [
-                "<root>/instances/ReplicatedStorage.renium",
                 STORE,
-                "<root>/src/ReplicatedStorage/Shared/Lobby/Helper.client.luau",
                 "<root>/src/Workspace/Lobby/Helper.client.luau",
+                "<root>/instances/ReplicatedStorage.renium",
+                "<root>/src/ReplicatedStorage/Shared/Lobby/Helper.client.luau",
             ],
-            "className": "Folder",
-            "movedInstances": 5,
-            "name": "Lobby",
             "ok": true,
-            "pathOrdinals": [1, 1, 1],
-            "pathSegments": ["ReplicatedStorage", "Shared", "Lobby"],
-            "settingsId": "lobby",
-            "sourceService": "Workspace",
-            "sourceSettingsFile": STORE,
-            "targetService": "ReplicatedStorage",
-            "targetSettingsFile": "<root>/instances/ReplicatedStorage.renium",
+            "path": "ReplicatedStorage.Shared.Lobby",
         })
     );
     assert_eq!(
@@ -1983,7 +1974,7 @@ fn move_command_reparents_within_and_across_services() {
             &root,
         ])
         .ok();
-    assert_eq!(back["pathSegments"], json!(["Workspace", "Lobby"]));
+    assert_eq!(back["path"], json!("Workspace.Lobby"));
     assert_eq!(
         fx.both(&["bg", "-f", &replicated, "Link", "Value"]),
         json!({"_type": "Ref", "pathOrdinals": [1, 1, 1], "pathSegments": ["Workspace", "Lobby", "Door"], "settingsId": "door"})
@@ -2017,14 +2008,7 @@ fn move_command_reparents_within_and_across_services() {
             &root,
         ])
         .ok();
-    assert_eq!(
-        into_new["targetSettingsFile"],
-        json!("<root>/instances/StarterGui.renium")
-    );
-    assert_eq!(
-        into_new["pathSegments"],
-        json!(["StarterGui", "Menu", "Spawner"])
-    );
+    assert_eq!(into_new["path"], json!("StarterGui.Menu.Spawner"));
     assert_eq!(
         fs::read_to_string(fx.root.join("src/StarterGui/Menu/Spawner.server.luau")).unwrap(),
         SPAWNER_SOURCE
@@ -2665,7 +2649,11 @@ fn pushed_edit(edit: impl Fn(&mut SettingsBytecode)) -> (Value, mlua::Lua, Setti
     edit(&mut after);
     crate::settings::instance::order_reparented_instances_last(&mut after, &before);
     let mut prep = crate::bytecode::add_batch::StudioPrep::default();
-    prep.add_store(&before, &after, Path::new("Workspace.renium"));
+    prep.add_store(
+        (&before, &after),
+        Path::new("Workspace.renium"),
+        (Vec::new(), &Default::default()),
+    );
     let place = mock_place();
     (run_in(&place, &prep.luau()), place, after)
 }
@@ -3010,6 +2998,10 @@ fn pushed_batch_finds_renamed_moved_and_removed_instances_by_their_old_paths() {
         ]),
         json!({"_type": "Ref", "pathOrdinals": [1, 1, 1], "pathSegments": ["Workspace", "Café ☕", "Door"], "settingsId": "door"})
     );
+    let removal = r#"{"op":"remove","path":"Workspace.Hall"}"#;
+    let removed = batch_outcome(&fx, &format!("[{removal}]"), true).unwrap();
+    assert!(removed.pushes.is_empty());
+    assert_eq!(removed.studio.store, Some(fx.store("Workspace")));
     let outcome = batch_outcome(
         &fx,
         r##"[
@@ -3051,6 +3043,87 @@ fn pushed_batch_finds_renamed_moved_and_removed_instances_by_their_old_paths() {
             .unwrap()
             .studio
             .is_empty()
+    );
+}
+
+#[test]
+fn a_pushed_batch_moves_instances_between_services_and_back() {
+    let fx = Fixture::new("batch-ops-across");
+    let outcome = batch_outcome(
+        &fx,
+        r##"[
+            {"op":"set","path":"Workspace.Lobby.Door","attrs":{"Owner":"Grace"}},
+            {"op":"move","path":"Workspace.Lobby","parent":"ReplicatedStorage.Shared.Rooms"},
+            {"op":"rename","path":"ReplicatedStorage.Shared.Rooms.Lobby.Helper","name":"Aid"},
+            {"op":"move","path":"ReplicatedStorage.Shared.Rooms.Lobby.Door","parent":"Workspace"},
+            {"op":"remove","path":"ReplicatedStorage.Shared.Rooms.Lobby.Border[2]"}
+        ]"##,
+        true,
+    )
+    .unwrap();
+    let studio = &outcome.studio;
+    let at = |slot: &usize| {
+        let path = &studio.paths[*slot];
+        format!("{} {:?}", path.path_segments.join("/"), path.path_ordinals)
+    };
+    let rooms = "ReplicatedStorage/Shared/Rooms [1, 1, 1]";
+    let moves = studio.moves.iter().map(|(moved, to)| [at(moved), at(to)]);
+    assert_eq!(
+        moves.collect::<Vec<_>>(),
+        [
+            ["Workspace/Lobby/Door [1, 1, 1]", "Workspace [1]"],
+            [rooms, "ReplicatedStorage/Shared [1, 1]"],
+            ["Workspace/Lobby [1, 1]", rooms],
+        ]
+    );
+    let (renamed, name) = &studio.renames[0];
+    assert_eq!(at(renamed), "Workspace/Lobby/Helper [1, 1, 1]");
+    assert_eq!((name.as_str(), studio.renames.len()), ("Aid", 1));
+    assert_eq!(at(&studio.creates[0].0), rooms);
+    let destroyed = studio.destroys.iter().map(at).collect::<Vec<_>>();
+    assert_eq!(destroyed, ["Workspace/Lobby/Border [1, 1, 2]"]);
+    crate::studio::automation::validate_luau_syntax(&studio.luau()).unwrap();
+    let pushes = outcome.pushes.iter().map(|push| {
+        let edited = push.edited.iter().flat_map(|edit| &edit.names);
+        (
+            push.service.as_str(),
+            push.settings_ids.len(),
+            json!(edited.collect::<Vec<_>>()),
+        )
+    });
+    assert_eq!(
+        pushes.collect::<Vec<_>>(),
+        [
+            ("ReplicatedStorage", 1, json!(["Name", "Parent"])),
+            ("Workspace", 0, json!(["@Owner", "Parent"])),
+        ]
+    );
+    let link = &fx.store_arg("ReplicatedStorage");
+    let link = fx.both(&["bg", "-f", link, "Link", "Value"]);
+    assert_eq!(link["pathSegments"], json!(["Workspace", "Door"]));
+    let door = fx.read_store("Workspace").instances.pop().unwrap();
+    assert_eq!(
+        (door.name.as_str(), &door.attributes["Owner"]),
+        ("Door", &json!("Grace"))
+    );
+    assert_eq!(
+        fx.names("ReplicatedStorage"),
+        [
+            "ReplicatedStorage",
+            "Shared",
+            "Config",
+            "Link",
+            "Rooms",
+            "Lobby",
+            "Border",
+            "Aid"
+        ]
+    );
+    assert!(!fx.exists("src/Workspace/Lobby"));
+    let aid = "src/ReplicatedStorage/Shared/Rooms/Lobby/Aid.client.luau";
+    assert_eq!(
+        fs::read_to_string(fx.root.join(aid)).unwrap(),
+        HELPER_SOURCE
     );
 }
 
@@ -3546,75 +3619,99 @@ fn an_edit_takes_a_script_by_its_file_or_name_and_tells_what_it_does_to_requires
         let words = words.collect::<Vec<_>>();
         fx.text(&words)
     };
-    let left: &[u64] = &[2, 3, 4];
+    // The requires by path follow; the one whose name is worked out may not.
+    let left: &[u64] = &[4];
+    let none: &[u64] = &[];
     for (line, path, broken, ambiguous) in [
-        ("rn Config Other", "ReplicatedStorage.Shared.Other", left, 0),
+        (
+            "rn Config Other",
+            "ReplicatedStorage.Shared.Other",
+            left,
+            none,
+        ),
         (
             "rn src/ReplicatedStorage/Shared/Config.luau -n Other.luau",
             "ReplicatedStorage.Shared.Other",
             left,
-            0,
+            none,
         ),
         (
             "rn ReplicatedStorage/Shared/Config.luau Util",
             "ReplicatedStorage.Shared.Util",
             left,
-            5,
+            &[2, 3, 5],
         ),
         (
             "cp Shared/Config.luau Util",
             "ReplicatedStorage.Shared.Util",
             &[],
-            5,
+            &[5],
         ),
         (
             "cp Config ServerScriptService.Main",
             "ServerScriptService.Main.Config",
             &[],
-            0,
+            none,
         ),
         (
             "cp Shared/Config.luau ServerScriptService Other",
             "ServerScriptService.Other",
             &[],
-            0,
+            none,
         ),
         (
             "cp ReplicatedStorage Shared.Config src/ServerScriptService",
             "ServerScriptService.Config",
             &[],
-            0,
+            none,
         ),
         (
             "mv Config ServerScriptService",
             "ServerScriptService.Config",
             left,
-            0,
+            none,
+        ),
+        (
+            "mv Config -I ReplicatedStorage.Kits.Deep",
+            "ReplicatedStorage.Kits.Deep.Config",
+            left,
+            none,
+        ),
+        (
+            "cp Config -I ReplicatedStorage.Kits",
+            "ReplicatedStorage.Kits.Config",
+            &[],
+            none,
         ),
         (
             "mv ReplicatedStorage Config.luau -I Main",
             "ServerScriptService.Main.Config",
             left,
-            0,
+            none,
         ),
         (
             "mv shared.config serverscriptservice",
             "ServerScriptService.Config",
             left,
-            0,
+            none,
         ),
         (
             "mv replicatedstorage Shared/config -I main",
             "ServerScriptService.Main.Config",
             left,
-            0,
+            none,
         ),
-        ("br Config", "ReplicatedStorage.Shared.Config", left, 0),
+        (
+            "br Config",
+            "ReplicatedStorage.Shared.Config",
+            &[2, 3, 4],
+            none,
+        ),
         (
             "rm src/ReplicatedStorage/Shared",
             "ReplicatedStorage.Shared",
             &[2, 3, 4, 5],
-            0,
+            none,
         ),
     ] {
         let answer = run(line).ok();
@@ -3623,18 +3720,26 @@ fn an_edit_takes_a_script_by_its_file_or_name_and_tells_what_it_does_to_requires
             let number = |line: &Value| line.as_str()?.split(':').nth(1)?.parse::<u64>().ok();
             lines.filter_map(number).collect::<Vec<_>>()
         };
-        let placed = crate::automation::requires::placed_path(&answer);
-        let placed = placed.first().map(|names| json!(names.join(".")));
-        let placed = placed.as_ref().unwrap_or(&answer["removed"][0]);
+        let names = |path: &Value| {
+            path.as_array().map(|names| {
+                names
+                    .iter()
+                    .map(|name| name.as_str().unwrap())
+                    .collect::<Vec<_>>()
+                    .join(".")
+            })
+        };
+        let placed = names(&answer["pathSegments"]).map(Value::String);
+        let placed = placed.as_ref().or(answer.get("path"));
+        let placed = placed.unwrap_or(&answer["removed"][0]);
         assert_eq!(placed, path, "{line}: {answer}");
         assert_eq!(lines("brokenRequires"), broken, "{line}: {answer}");
-        assert_eq!(
-            lines("ambiguousRequires"),
-            Vec::from_iter((ambiguous > 0).then_some(ambiguous)),
-            "{line}"
-        );
+        let follows = line.starts_with("mv") || line.starts_with("rn");
+        let rewritten: &[u64] = if follows { &[2, 3] } else { &[] };
+        assert_eq!(lines("rewrittenRequires"), rewritten, "{line}: {answer}");
+        assert_eq!(lines("ambiguousRequires"), ambiguous, "{line}");
         let same_name = "ReplicatedStorage.Shared has 2 children named Util now, and scripts find only the first";
-        let told = (ambiguous > 0).then(|| json!([same_name]));
+        let told = (!ambiguous.is_empty()).then(|| json!([same_name]));
         assert_eq!(answer.get("sameName"), told.as_ref(), "{line}");
     }
     for (line, told) in [
@@ -3668,8 +3773,8 @@ fn an_edit_takes_a_script_by_its_file_or_name_and_tells_what_it_does_to_requires
         ),
         ("mv Config -I ServerStorage.Kits", "ServerStorage"),
         (
-            "cp Config -I ReplicatedStorage.Kits",
-            "`rbx ba ReplicatedStorage -n Kits -c Folder` makes a folder of that name",
+            "cp Config -I ReplicatedStorage.Shard",
+            "the closest is ReplicatedStorage.Shared. `rbx pl -s ReplicatedStorage` pulls what only Studio has, and `rbx ba ReplicatedStorage -n Shard -c Folder` makes a folder of that name",
         ),
     ] {
         let error = run(line).err();
