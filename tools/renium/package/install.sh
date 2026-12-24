@@ -1009,6 +1009,10 @@ chmod +x "$staged_install/renium"
 if [ -f "$staged_install/rbx" ]; then
   chmod +x "$staged_install/rbx"
 fi
+if ! "$staged_install/renium" --version >/dev/null; then
+  printf '%s\n' "Renium $version does not start on this system. Nothing was changed." >&2
+  exit 1
+fi
 ensure_daemons_stopped "$install_root/renium" "$staged_install/renium"
 retire_update_state
 require_owned_or_missing_bin_entry() {

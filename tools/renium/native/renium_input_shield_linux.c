@@ -218,8 +218,26 @@ static unsigned long property_value(Display *display, Window window, Atom proper
     return value;
 }
 
+static bool minimized(Display *display, Window window) {
+    Atom state = x.InternAtom(display, "_NET_WM_STATE", false);
+    Atom hidden = x.InternAtom(display, "_NET_WM_STATE_HIDDEN", false);
+    Atom actual_type = 0;
+    int actual_format = 0;
+    unsigned long count = 0;
+    unsigned long remaining = 0;
+    unsigned char *data = NULL;
+    int status = x.GetWindowProperty(display, window, state, 0, 32, false, ANY_PROPERTY_TYPE, &actual_type, &actual_format, &count, &remaining, &data);
+    bool found = false;
+    if (status == SUCCESS && data != NULL && actual_format == 32) {
+        for (unsigned long index = 0; index < count; index++) found = found || ((Atom *)data)[index] == hidden;
+    }
+    if (data != NULL) x.Free(data);
+    return found;
+}
+
 static long window_score(XWindowAttributes *attributes, int viewport_width, int viewport_height) {
-    if (attributes->class == INPUT_ONLY || attributes->map_state != IS_VIEWABLE || attributes->width < 320 || attributes->height < 240) return -1;
+    if (attributes->class == INPUT_ONLY || attributes->width < 320 || attributes->height < 240) return -1;
+    if (attributes->map_state != IS_VIEWABLE) return 0;
     if (viewport_width > 0 && viewport_height > 0) {
         long delta = labs((long)attributes->width - viewport_width) + labs((long)attributes->height - viewport_height);
         return 1000000000L - delta;
@@ -387,10 +405,16 @@ int main(int argc, char **argv) {
     Atom active_atom = x.InternAtom(display, "_NET_ACTIVE_WINDOW", false);
     Window target = 0;
     Window owner = 0;
-    for (int attempt = 0; attempt < 50 && target == 0; attempt++) {
+    bool restoring = false;
+    for (int attempt = 0; attempt < 50 && (target == 0 || restoring); attempt++) {
         long score = -1;
         find_window(display, root, pid_atom, target_pid, viewport_width, viewport_height, &target, &owner, &score, 0);
-        if (target == 0) {
+        restoring = target != 0 && minimized(display, owner);
+        if (restoring) {
+            x.MapWindow(display, owner);
+            x.Flush(display);
+        }
+        if (target == 0 || restoring) {
             struct timespec pause = {0, 16000000};
             nanosleep(&pause, NULL);
         }
@@ -399,6 +423,11 @@ int main(int argc, char **argv) {
         fputs("Could not find the target X11 window\n", stderr);
         x.CloseDisplay(display);
         return 4;
+    }
+    if (*label == '\0') {
+        puts("ready");
+        x.CloseDisplay(display);
+        return 0;
     }
     owner = top_level_window(display, owner, root);
     XSetWindowAttributes attributes = {0};

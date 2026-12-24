@@ -5,8 +5,7 @@ local RunService = game:GetService("RunService")
 local STILL_FRAMES = 4
 local STILL_SECONDS = 0.1
 local LIMIT_SECONDS = 1.5
--- How long an input has to show a first and a further effect.
-local SILENT_SECONDS = 0.7
+-- How long an input has to show its effects, beside the way to the server.
 local ANSWER_SECONDS = 0.3
 local SAMPLE_SECONDS = 0.5
 local SAMPLING_SECONDS = 30
@@ -234,11 +233,8 @@ function BridgeScreen.create(gui, followSounds, followed)
 	-- The sounds that begin from now on, and what is wrong with them.
 	local function listen()
 		local from, start = os.clock(), 0
-		local tell, stop, began = followSounds()
+		local tell, stop = followSounds()
 		local heard = { stop = stop }
-		function heard.any(): boolean
-			return began(start)
-		end
 		function heard.forget()
 			start = os.clock() - from
 		end
@@ -473,7 +469,6 @@ function BridgeScreen.create(gui, followSounds, followed)
 			restless = restless,
 			ownLook = ownLook,
 			menu = if menu ~= watched.menu then menu else nil,
-			any = menu ~= watched.menu or watched.heard.any() or #shown + #texts + #weak + #values > 0 or #watched.selected > 1,
 		}
 	end
 
@@ -545,10 +540,11 @@ function BridgeScreen.create(gui, followSounds, followed)
 		if answers and (gui.lastPress.at or 0) > watched.state.at then
 			since = gui.lastPress.at
 		end
+		local answered = since + ANSWER_SECONDS + game:GetService("Players").LocalPlayer:GetNetworkPing()
 		local deadline = os.clock() + LIMIT_SECONDS
 		local state = look()
 		local stillAt, frames, moved = state.at, 0, {}
-		local held, waiting
+		local waiting
 		repeat
 			RunService.Heartbeat:Wait()
 			local current = look()
@@ -560,12 +556,9 @@ function BridgeScreen.create(gui, followSounds, followed)
 				frames += 1
 			end
 			waiting = frames < STILL_FRAMES or current.at - stillAt < STILL_SECONDS
-			held = if answers then stats() else nil
 			if not waiting then
 				moved = {}
-				if answers and current.at - since < SILENT_SECONDS then
-					waiting = current.at - since < ANSWER_SECONDS or not effects(state, held).any
-				end
+				waiting = answers and current.at < answered
 				if not waiting then
 					moved = loadingImages(state)
 					waiting = #moved > 0
@@ -588,7 +581,7 @@ function BridgeScreen.create(gui, followSounds, followed)
 				table.insert(names, if change.key then pathOfEntry(entry) else `{pathOfEntry(entry)} (image loading)`)
 			end
 		end
-		return state, held, if #names > 0 then listed(names, 4) else nil
+		return state, if answers then stats() else nil, if #names > 0 then listed(names, 4) else nil
 	end
 
 	local function describe(found, after): any

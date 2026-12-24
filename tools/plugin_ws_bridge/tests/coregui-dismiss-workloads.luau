@@ -519,6 +519,9 @@ end
 
 local players = new("Players", nil, { Name = "Players" })
 local localPlayer = new("Player", players, { Name = "Player1" })
+function localPlayer:GetNetworkPing()
+	return 0.03
+end
 local guiService = setmetatable({
 	GetGuiInset = function()
 		return INSET, Vector2.new(0, 0)
@@ -1107,7 +1110,10 @@ do
 	stage()
 	local result, waited = input(click)
 	assert(result.changed == NOTHING and result.stillMoving == nil, lines(result))
-	assert(waited > 0.6 and waited < 0.8, "a dead button is given time for the server's answer")
+	assert(waited > 0.3 and waited < 0.4, "a dead button is given time for the server's answer")
+	local HELD = 0.06
+	result, waited = input({ type = "key", key = "E", down = true }, { type = "wait", ms = HELD * 1000 }, { type = "key", key = "E", down = false })
+	assert(result.changed == NOTHING and waited < 0.4 - HELD, `a key counts from when it went down: {waited}`)
 
 	-- What a gamepad selects and points at is told, also where nothing moved.
 	stage()
@@ -1183,7 +1189,7 @@ do
 	close.MouseButton1Click:Connect(function()
 		shop:Destroy()
 	end)
-	result = input({ type = "click", path = "Main.Window.Close" })
+	result = input({ type = "click", path = "StarterGui.Main.Window.Close" })
 	assert(lines(result) == "closed Main.Window", lines(result))
 
 	stage()
@@ -1922,6 +1928,17 @@ do
 	assert(delivered() == "Slash down" and played() == "", "the chat keeps the keyboard")
 	chat:ReleaseFocus()
 	assert(delivered() == "Slash down,Slash up", "the key that opened the chat goes up once the chat gives the keyboard back")
+end
+do
+	reset()
+	local nick = new("TextBox", new("ScreenGui", playerGui, { Name = "Form" }), { Name = "Nick", Text = "" })
+	nick:CaptureFocus()
+	result = daemon({ press("W") })
+	assert(result.ok and string.find(result.keyboardIn, "Form.Nick has the keyboard focus", 1, true), "a key that the game does not get is told")
+	nick:ReleaseFocus()
+	result = daemon({ press("W") })
+	assert(result.ok and result.keyboardIn == nil, result.keyboardIn)
+	nick.Parent:Destroy()
 end
 for _, unavailable in { false, true } do
 	reset()

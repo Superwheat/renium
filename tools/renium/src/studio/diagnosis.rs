@@ -7,7 +7,7 @@ use semver::Version;
 use serde_json::{Value, json};
 
 use crate::app::build::VERSION;
-use crate::app::setup::{PLUGIN_ASSET_NAME, roblox_plugins_dir};
+use crate::app::setup::{PLUGIN_ASSET_NAME, roblox_plugins_dir, studio_user_dir};
 use crate::automation::StudioReopenTarget;
 #[cfg(target_os = "linux")]
 use crate::project::workflows::vinegar;
@@ -369,7 +369,13 @@ pub(crate) fn studio_signed_out(pid: u32, started_unix: Option<u64>) -> bool {
 
 fn signed_out_in_log(text: &str) -> bool {
     text.lines()
-        .any(|line| line.contains("[FLog::StudioKeyEvents] show login dialog"))
+        .filter_map(|line| {
+            let asks = line.contains("[FLog::StudioKeyEvents] show login dialog")
+                || line.contains("[FLog::QuickSignInUtil] Starting awaitQuickSignIn");
+            (asks || line.contains("[FLog::StudioKeyEvents] login [end][success]")).then_some(asks)
+        })
+        .next_back()
+        .unwrap_or_default()
 }
 
 /// A Studio whose own hang monitor escalated a main-thread hang before it
@@ -494,19 +500,33 @@ fn studio_place_open_pending(pid: u32, started_unix: Option<u64>) -> Option<u64>
     place_open_pending_in_log(&studio_log_startup(pid, started_unix)?)
 }
 
+/// When a Studio opened its place, if it has not loaded the plugin there.
+fn opened_without_plugin_in_log(text: &str) -> Option<u64> {
+    let (_, opening) = text.rsplit_once("[telemetryLog] State: OpenPlaceLoadDataModel")?;
+    let (before, _) = opening.split_once("[telemetryLog] State: OpenPlaceSuccess")?;
+    let loaded = format!("loadPlugin user_{PLUGIN_ASSET_NAME}");
+    (!opening.contains(&loaded)).then(|| log_seconds(before.lines().last()?))?
+}
+
 /// A Studio log line carries the seconds since Studio started as its second
 /// field.
+fn log_seconds(line: &str) -> Option<u64> {
+    line.split(',')
+        .nth(1)?
+        .split('.')
+        .next()?
+        .trim()
+        .parse()
+        .ok()
+}
+
 fn place_open_pending_in_log(text: &str) -> Option<u64> {
     let mut requested = None;
     let mut loading = false;
     for line in text.lines() {
         if line.contains("[FLog::PlaceManager] Start to open place") {
             loading = false;
-            requested = line
-                .split(',')
-                .nth(1)
-                .and_then(|seconds| seconds.split('.').next())
-                .and_then(|seconds| seconds.trim().parse::<u64>().ok());
+            requested = log_seconds(line);
         } else if line.contains("[telemetryLog] State: OpenPlaceSuccess")
             || line.contains("[telemetryLog] State: OpenPlaceFailure")
         {
@@ -650,6 +670,8 @@ struct Observation<'a> {
     prompts: &'a PermissionPrompts,
     prompt_held: &'a [u32],
     panel: Option<&'a PanelFinding>,
+    /// Opened their place and did not load the plugin.
+    without_plugin: &'a [u32],
 }
 
 /// What the Renium panel of a Studio that serves no command was told to do,
@@ -705,10 +727,9 @@ fn panel_settings_in(text: &str) -> Option<PanelSettings> {
 }
 
 /// The settings of the Studio user who used a plugin last: Studio keeps one
-/// settings file per signed-in user beside the Plugins folder.
+/// settings file per signed-in user.
 fn panel_settings() -> Option<PanelSettings> {
-    let root = roblox_plugins_dir().ok()?.parent()?.to_path_buf();
-    let newest = std::fs::read_dir(root)
+    let newest = std::fs::read_dir(studio_user_dir().ok()?)
         .ok()?
         .filter_map(|entry| {
             let path = entry.ok()?.path().join("InstalledPlugins/0/settings.json");
@@ -897,6 +918,7 @@ fn connection_verdict(observation: &Observation<'_>) -> String {
         open_places,
         starting,
         panel,
+        without_plugin,
         ..
     } = *observation;
     if let Some((path, None)) = plugin {
@@ -914,6 +936,11 @@ fn connection_verdict(observation: &Observation<'_>) -> String {
     if !clients_connected && let Some(panel) = panel.filter(|p| p.of_a_place) {
         return panel.text.clone();
     }
+    if let (Some(pid), Some((path, _))) = (without_plugin.first(), plugin) {
+        return format!(
+            "Studio (pid {pid}) opened its place but did not load {path}. Turn Renium on in Studio under Plugins > Manage Plugins, then reopen the place with `rbx ro`."
+        );
+    }
     if let Some((pid, elapsed)) = starting.first() {
         return format!(
             "Studio (pid {pid}) started {elapsed}s ago and has not connected. Check the Renium panel and run `rbx status` to see current progress."
@@ -922,7 +949,7 @@ fn connection_verdict(observation: &Observation<'_>) -> String {
     if !clients_connected {
         return match panel {
             Some(panel) => panel.text.clone(),
-            None => "Studio is running with the plugin installed, but no Renium plugin has connected. In Studio, check the Renium panel's connect setting and that the plugin is enabled in the Plugins Manager.".to_string(),
+            None => "Studio is running, but no Renium plugin has connected. Press Connect in its Renium panel, or reopen the place with `rbx ro`.".to_string(),
         };
     }
     if open_places.is_empty() {
@@ -932,10 +959,17 @@ fn connection_verdict(observation: &Observation<'_>) -> String {
         .filter(|panel| panel.of_a_place)
         .map(|panel| format!(" {}", panel.text))
         .unwrap_or_default();
-    format!(
-        "Studio has {} open, but no connected Studio matches this project; `rbx ro` reopens the project's place (`rbx ro --check` names it), or pass --place.{disconnected}",
-        open_places.join(", ")
-    )
+    let open = open_places.join(", ");
+    match crate::studio::target::place_filter() {
+        Some(place) => {
+            format!(
+                "Studio has {open} open, not {place}, which --place or RENIUM_PLACE names.{disconnected}"
+            )
+        }
+        None => format!(
+            "Studio has {open} open, but no connected Studio matches this project; `rbx ro` reopens the project's place (`rbx ro --check` names it), or pass --place.{disconnected}"
+        ),
+    }
 }
 
 /// What the running Studios are to the project whose place `target` names,
@@ -1182,6 +1216,18 @@ pub(crate) fn diagnose_pid(
             let ports = crate::studio::bridge::daemon_bridge_ports();
             panel_finding(&settings, &waiting, ports.as_deref())
         });
+    let without_plugin = unconnected
+        .iter()
+        .filter(|process| {
+            let opened = studio_log_startup(process.pid, process.started_unix)
+                .and_then(|text| opened_without_plugin_in_log(&text));
+            pending_for_the_hold_period(
+                process.started_unix.map(|at| now.saturating_sub(at)),
+                opened,
+            )
+        })
+        .map(|process| process.pid)
+        .collect::<Vec<_>>();
     let mut verdict = verdict_text(&Observation {
         studio_running: !processes.is_empty(),
         plugin: plugin.as_ref(),
@@ -1196,6 +1242,7 @@ pub(crate) fn diagnose_pid(
         prompts: &prompts,
         prompt_held: &prompt_held,
         panel: panel.as_ref(),
+        without_plugin: &without_plugin,
     });
     let progress = if closed.is_some() {
         None
@@ -1400,7 +1447,15 @@ mod tests {
         let log = "2026-11-02T09:56:58.340Z,1.3,b63c,6 [FLog::StudioTimingLog] Authenticated : NO
                    2026-11-02T09:56:58.401Z,1.4,b63c,6,Info [FLog::StudioKeyEvents] show login dialog [start]
 ";
-        assert!(super::signed_out_in_log(log));
+        let page = "2026-12-24T18:51:19.933Z,4.9,0190,6,Info [FLog::StudioKeyEvents] login (automatic) [start]
+                   2026-12-24T18:51:21.419Z,6.4,0208,6,Info [FLog::QuickSignInUtil] Starting awaitQuickSignIn via polling: code=ABC123
+";
+        for prompt in [log, page] {
+            assert!(super::signed_out_in_log(prompt), "{prompt}");
+            assert!(!super::signed_out_in_log(&format!(
+                "{prompt}2026-12-24T18:52:01.946Z,46.9,0190,6,Info [FLog::StudioKeyEvents] login [end][success]\n"
+            )));
+        }
         assert!(!super::signed_out_in_log(
             "2026-11-02T09:56:58.340Z,1.3,b63c,6 [FLog::StudioTimingLog] Authenticated : NO
 "
@@ -1419,6 +1474,7 @@ mod tests {
             prompts: &NO_PROMPTS,
             prompt_held: &[],
             panel: None,
+            without_plugin: &[],
         });
         assert!(
             verdict.contains("4711") && verdict.contains("signed out"),
@@ -1444,6 +1500,7 @@ mod tests {
             prompts: &NO_PROMPTS,
             prompt_held: &[],
             panel: None,
+            without_plugin: &[],
         });
         let diagnosis = serde_json::json!({
             "closed": "Obby.rbxl", "studioProcesses": [{"pid": 4711}], "verdict": closed,
@@ -1479,6 +1536,7 @@ mod tests {
                 prompts: &NO_PROMPTS,
                 prompt_held: &[],
                 panel: finding,
+                without_plugin: &[],
             })
         };
         // The record of a Studio that is still running names its place and
@@ -1525,6 +1583,23 @@ mod tests {
         ]);
         assert!(prompts.launch_block.unwrap().contains(question));
         assert_eq!(prompts.named, [question]);
+    }
+
+    #[test]
+    fn a_studio_that_left_the_plugin_out_is_told_from_one_that_loads_it() {
+        let start = "2026-12-24T20:07:22.392Z,10.392339,017c,6 [telemetryLog] State: OpenPlaceLoadDataModel\n";
+        let loads = "2026-12-24T20:07:26.386Z,14.386553,0198,6,Info [FLog::PluginLoadingEnhanced] loadPlugin user_Renium.rbxm took 64.7 msec [dm=Edit otaVersion=-3]\n";
+        let opened =
+            "2026-12-24T20:07:26.500Z,14.500227,018c,6 [telemetryLog] State: OpenPlaceSuccess\n";
+        for (log, expected) in [
+            (format!("{start}{opened}"), Some(14)),
+            (format!("{start}{loads}{opened}"), None),
+            (format!("{start}{opened}{loads}"), None),
+            (format!("{start}{loads}{opened}{start}{opened}"), Some(14)),
+            (start.to_string(), None),
+        ] {
+            assert_eq!(super::opened_without_plugin_in_log(&log), expected);
+        }
     }
 
     #[test]

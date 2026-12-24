@@ -6681,6 +6681,8 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
             use_studio || client_is_in_studio(),
             "{refused}. A test client in a window of its own needs that; in `rbx play -s`, which has one player in Studio's window, `rbx sc` works without it"
         );
+        #[cfg(target_os = "linux")]
+        let _ = input_inject::restore_window(&resolve_edit_window(bridge, probe_target)?);
         gui_capture::Source::View
     } else if cfg!(target_os = "macos")
         && (wanted.look_at.is_some() || before.is_some())

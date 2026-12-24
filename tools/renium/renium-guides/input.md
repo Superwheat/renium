@@ -12,7 +12,7 @@ rbx inp -p 1 click-if-visible Popup::Close click Main.Play wait-for Main.Lobby 5
 ```
 
 - Write no `wait` before a click, a reading or a picture. A click waits up to 2 s for its target and scrolls it into view, and after the last action the call waits up to 1.5 s for a still screen (`--no-settle` does not).
-- `changed` tells the effect: windows that opened and closed, texts, stats and attributes of the player, position, health, tool, camera, sounds, the gamepad's selection. `nothing on screen or on the player` means the input did nothing there within 0.7 s. What it did to the world is not in it: read that with `--result` or on the server.
+- `changed` tells the effect: windows that opened and closed, texts, stats and attributes of the player, position, health, tool, camera, sounds, the gamepad's selection. `nothing on screen or on the player` means the input did nothing there within 0.3 s. What it did to the world is not in it: read that with `--result` or on the server.
 - The first action that fails ends the list, and `--read`, `--result` and `--shot` do not run then. `--failure-shot` takes a picture of that moment.
 - `--read PATH...`, `--result LUAU` (on the same client) and `--shot` are options. They run once, after the last action.
 - `verifiedClicks` counts clicks that a button took, `hits` names what was under the pointer. A button that replaces itself or opens a prompt reports no click: it is counted in `unconfirmedClicks`, and a list of clicks and waits alone fails there.
