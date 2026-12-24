@@ -3494,8 +3494,12 @@ updateMouse()
 			end
 			throughSystemUi[#throughSystemUi + 1] = { x = position.X, y = position.Y, hid = element }
 		end
-		local function sendMousePosition(position)
+		-- While the game holds the mouse, the engine takes only how far it went.
+		local function sendMousePosition(position, from: Vector2?)
 			awaitPointerFrame()
+			if from and pcall(virtualInput.SendMouseDelta, virtualInput, position - from) then
+				return
+			end
 			sendPointer(position, function()
 				virtualInput:SendMousePosition(position)
 			end)
@@ -4647,12 +4651,15 @@ updateMouse()
 					local seconds = math.clamp((tonumber(action.ms) or 300) / 1000, 0, 10)
 					local started = os.clock()
 					local moves = 0
+					local at = from
 					local alpha
 					repeat
 						moves += 1
 						alpha = if seconds > 0 then math.min((os.clock() - started) / seconds, 1) else 1
 						alpha = math.min(alpha, moves / DRAG_MIN_MOVES)
-						sendMousePosition(from + (to - from) * alpha)
+						local last = at
+						at = from + (to - from) * alpha
+						sendMousePosition(at, last)
 					until alpha >= 1
 					releaseAt(to, button)
 				else
@@ -4684,7 +4691,7 @@ updateMouse()
 						if hotbarSlot then
 							sharedPointerPosition = position
 						else
-							sendMousePosition(position)
+							sendMousePosition(position, UserInputService:GetMouseLocation())
 						end
 					elseif actionType == "button" then
 						local slot = if down then hotbarSlot else held and held.slot
