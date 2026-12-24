@@ -74,6 +74,8 @@
 - `rbx sg` shows where a word is used across the whole project, not only the first scripts, and names the remote handler a line is in. It takes `-e TEXT`, file patterns such as `--in '*.server.luau'`, and patterns without `-E`.
 - The outline of a long script lists its remote handlers, big tables and types too, and `rbx sr FILE:NAME` reads any of them.
 - Script files that another tool creates, renames or deletes are picked up at once by every command.
+- **Scripts and folders moved outside Renium stay the same instances.** Move or rename them in your editor, the shell or Git, also into another service, and they keep their attributes, tags, children and the references to them.
+- A conflict between two instances of different classes names both classes and the instance.
 - Editing files never opens Studio or waits for it. With the place closed, an edit that asks for a push is kept and the reply says at once that it was not pushed.
 - `rbx docs undo a change` finds the Renium command for a job, and an unknown command names the one that does it.
 - `rbx docs` alone lists the guides, and `rbx docs readme` prints the full reference.
@@ -142,6 +144,7 @@
 ### Bug fixes
 
 - Opening a project in the editor no longer deletes `RENIUM/map.md`.
+- When a service's store file is gone, its edited scripts are still merged and keep their instances once Studio's copy of the store is taken. A push whose stores are all missing is refused and changes no file.
 - A place built with `rbx build` from a project that sets Lighting opens in Studio with exactly those values, without an added ColorGrading or Bloom.
 - A pull that changed the project file can be undone with `rbx rev --sync latest`.
 - A push that changed an instance's class and gave it a value Studio limits, such as a Sound with Volume 50, was refused every time. It goes through and names the value.
