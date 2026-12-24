@@ -156,12 +156,14 @@ jobs:
           - os: linux-x64
             runner: '["self-hosted", "Linux", "X64"]'
             hosted: false
+            glibc: x86_64-unknown-linux-gnu.2.28
             platform: linux-x64
             artifact: cli-Linux-X64
           - os: linux-arm64
             runner: '["self-hosted", "Linux", "X64"]'
             hosted: false
             target: aarch64-unknown-linux-gnu
+            glibc: aarch64-unknown-linux-gnu.2.28
             skip_tests: true
             platform: linux-arm64
             artifact: cli-Linux-ARM64
@@ -182,12 +184,6 @@ jobs:
     timeout-minutes: 30
     env:
       RENIUM_UPDATE_PUBLIC_KEY: ${{ vars.RENIUM_UPDATE_PUBLIC_KEY }}
-      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64 -L /usr/aarch64-linux-gnu
-      QEMU_LD_PREFIX: /usr/aarch64-linux-gnu
-      CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
-      CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
-      AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
     steps:
       # A self-hosted runner keeps its target directory between runs; the
       # checkout must not clean it away.
@@ -203,6 +199,18 @@ jobs:
         if: matrix.hosted
         with:
           workspaces: tools/renium
+
+      # Zig links the Linux programs for the glibc `matrix.glibc` names, so they
+      # also start on systems older than the runner.
+      - uses: mlugg/setup-zig@v2
+        if: matrix.glibc
+        with:
+          version: 0.17.1
+
+      - uses: taiki-e/install-action@v2
+        if: matrix.glibc
+        with:
+          tool: cargo-zigbuild@0.25.1
 
       # Self-hosted workspaces keep target directories between runs; prune old
       # hashed artifacts past 14 GB and only reset the whole cache past 24 GB.
@@ -242,7 +250,13 @@ jobs:
           $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME ".cargo" }
           $env:RUSTFLAGS = "--remap-path-prefix=$cargoHome=/cargo --remap-path-prefix=$PWD=/renium --remap-path-prefix=$HOME=/home"
           $env:CARGO_INCREMENTAL = "0"
-          cargo build --locked --release --bin renium --manifest-path tools/renium/Cargo.toml @targetArgs
+          $build = "build"
+          if ("${{ matrix.glibc }}") {
+            $build = "zigbuild"
+            $targetArgs = @("--target", "${{ matrix.glibc }}")
+            $target = "${{ matrix.glibc }}" -replace '\.\d.*$'
+          }
+          cargo $build --locked --release --bin renium --manifest-path tools/renium/Cargo.toml @targetArgs
           $binaryDir = if ($target) { "tools/renium/target/$target/release" } else { "tools/renium/target/release" }
           "RENIUM_BINARY_DIR=$binaryDir" >> $env:GITHUB_ENV
 

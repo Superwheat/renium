@@ -4,7 +4,7 @@
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -34,12 +34,27 @@ pub(super) fn launcher(path: &OsStr) -> Result<PathBuf> {
     super::find_command_in(path, "flatpak")
         .filter(has_app)
         .context(format!(
-            "Roblox Studio runs on Linux through Vinegar, which is not installed. Install it with `flatpak install flathub {FLATPAK_APP}`, run it once to set Studio up, then retry"
+            "Roblox Studio runs on Linux through Vinegar, which is not installed. Install it with `flatpak install flathub {FLATPAK_APP}`, then retry"
         ))
 }
 
 /// Starts Studio through Vinegar and tells the pid of Studio itself.
 pub(super) fn spawn(launcher: &Path, arguments: &[&OsStr]) -> Result<u32> {
+    let kind = usize::from(is_flatpak(launcher));
+    let [data, cache] = [DATA, CACHE].map(|place| homes(place).map(|homes| homes[kind].clone()));
+    let (data, cache) = data.zip(cache).context("HOME is not set")?;
+    // Vinegar's very first run would only show a welcome page, and Studio
+    // loads no plugin that comes after it started.
+    if !data.exists() {
+        fs::create_dir_all(data.join("appdata/Roblox"))
+            .with_context(|| format!("Failed to create {}", data.display()))?;
+        crate::app::setup::finish_update()?;
+    }
+    start(launcher, arguments, &cache.join("logs"))
+}
+
+fn start(launcher: &Path, arguments: &[&OsStr], logs: &Path) -> Result<u32> {
+    let logged = log_end(logs);
     let running = studios()
         .into_iter()
         .map(|(pid, _)| pid)
@@ -55,7 +70,7 @@ pub(super) fn spawn(launcher: &Path, arguments: &[&OsStr]) -> Result<u32> {
         .find(|argument| argument.is_absolute());
     let folder = file.and_then(Path::parent);
     let mut command = Command::new(launcher);
-    if launcher.file_name() == Some(OsStr::new("flatpak")) {
+    if is_flatpak(launcher) {
         command.arg("run");
         if let Some(folder) = folder {
             let mut access = OsString::from("--filesystem=");
@@ -91,6 +106,9 @@ pub(super) fn spawn(launcher: &Path, arguments: &[&OsStr]) -> Result<u32> {
                 command_line(launcher)
             );
         }
+        if let Some(error) = logged_error(logs, logged.as_ref()) {
+            bail!("Vinegar could not start Studio: {error}");
+        }
         if started.elapsed() > STUDIO_START_LIMIT {
             bail!(
                 "Vinegar has not started Studio within {} s. Its first run downloads Wine and Studio: wait until its window has gone, then retry",
@@ -112,8 +130,41 @@ pub(super) fn spawn(launcher: &Path, arguments: &[&OsStr]) -> Result<u32> {
     Ok(pid)
 }
 
+/// Vinegar's newest log and how long it is.
+fn log_end(logs: &Path) -> Option<(PathBuf, u64)> {
+    fs::read_dir(logs)
+        .ok()?
+        .flatten()
+        .filter_map(|log| Some((log.metadata().ok()?, log.path())))
+        .max_by_key(|(log, _)| log.modified().ok())
+        .map(|(log, path)| (path, log.len()))
+}
+
+/// The error Vinegar shows in a window of its own, logged after `before`.
+fn logged_error(logs: &Path, before: Option<&(PathBuf, u64)>) -> Option<String> {
+    let now = log_end(logs)?;
+    if Some(&now) == before {
+        return None;
+    }
+    let mut log = fs::File::open(&now.0).ok()?;
+    if let Some((_, length)) = before.filter(|(path, _)| *path == now.0) {
+        log.seek(SeekFrom::Start(*length)).ok()?;
+    }
+    let mut added = Vec::new();
+    log.read_to_end(&mut added).ok()?;
+    let added = String::from_utf8_lossy(&added);
+    let (_, error) = added
+        .lines()
+        .find_map(|line| line.split_once(" ERR Error! err="))?;
+    Some(serde_json::from_str(error).unwrap_or_else(|_| error.to_string()))
+}
+
+fn is_flatpak(launcher: &Path) -> bool {
+    launcher.file_name() == Some(OsStr::new("flatpak"))
+}
+
 fn command_line(launcher: &Path) -> String {
-    if launcher.file_name() == Some(OsStr::new("flatpak")) {
+    if is_flatpak(launcher) {
         format!("flatpak run {FLATPAK_APP}")
     } else {
         "vinegar".to_string()
@@ -209,15 +260,17 @@ pub(crate) fn roblox_directory() -> Option<PathBuf> {
 
 /// Where Vinegar keeps its things, as a command of its own and as the Flatpak.
 pub(super) fn folders() -> impl Iterator<Item = PathBuf> {
-    let home = env::var_os("HOME").map(PathBuf::from);
-    home.into_iter().flat_map(|home| {
-        let data =
-            env::var_os("XDG_DATA_HOME").map_or_else(|| home.join(".local/share"), PathBuf::from);
-        [
-            data.join("vinegar"),
-            home.join(".var/app").join(FLATPAK_APP).join("data/vinegar"),
-        ]
-    })
+    homes(DATA).into_iter().flatten()
+}
+
+const DATA: [&str; 3] = ["XDG_DATA_HOME", ".local/share", "data"];
+const CACHE: [&str; 3] = ["XDG_CACHE_HOME", ".cache", "cache"];
+
+fn homes([variable, own, flatpak]: [&str; 3]) -> Option<[PathBuf; 2]> {
+    let home = PathBuf::from(env::var_os("HOME")?);
+    let own = env::var_os(variable).map_or_else(|| home.join(own), PathBuf::from);
+    let flatpak = home.join(".var/app").join(FLATPAK_APP).join(flatpak);
+    Some([own, flatpak].map(|home| home.join("vinegar")))
 }
 
 /// Vinegar keeps the folder in its own; a prefix from before it did so holds
@@ -287,7 +340,7 @@ mod tests {
             let file = home.0.join("My Game.rbxl");
             let launcher = launcher(home.0.as_os_str()).unwrap();
             assert_eq!(launcher, home.0.join(program));
-            let pid = spawn(&launcher, &[file.as_os_str()]).unwrap();
+            let pid = start(&launcher, &[file.as_os_str()], &home.0).unwrap();
             let line = studios().into_iter().find(|(found, _)| *found == pid);
             let target = super::super::launched_place(&line.unwrap().1).unwrap();
             assert_eq!(target.file, Some(file));
@@ -310,10 +363,26 @@ mod tests {
             error.contains("flatpak install flathub org.vinegarhq.Vinegar"),
             "{error}"
         );
-        let error = spawn(&home.0.join("flatpak"), &[]).unwrap_err().to_string();
+        let [flatpak, logs] = ["flatpak", "logs"].map(|name| home.0.join(name));
+        let error = start(&flatpak, &[], &logs).unwrap_err().to_string();
         assert!(
             error.contains("flatpak run org.vinegarhq.Vinegar"),
             "{error}"
+        );
+        fs::create_dir_all(&logs).unwrap();
+        fs::write(logs.join("a.log"), "18:10:53 ERR Error! err=old\n").unwrap();
+        fs::write(
+            &flatpak,
+            r#"#!/bin/sh
+echo '18:10:54 ERR Error! err="setup: Get \"https://a.b\": no route"' >> "${0%/*}/logs/a.log"
+sleep 5
+"#,
+        )
+        .unwrap();
+        let error = start(&flatpak, &[], &logs).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "Vinegar could not start Studio: setup: Get \"https://a.b\": no route"
         );
     }
 

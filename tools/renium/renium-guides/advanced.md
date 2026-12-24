@@ -12,7 +12,7 @@ rbx ro                             # the place this project belongs to; --check 
 - Both return once the place is connected, after 120 s at most; `--no-wait` returns after the launch. They reuse a Studio that has the place open.
 - Other open places belong to other work: do not read or change them. If the project has no place of its own, a plain `ro`, `sx` or `lon` takes the one open Studio and records it as the project's.
 - On macOS a permission prompt can stop the launch. Renium quotes it. Only the user may answer it, so tell them. Finding a window by its title also needs the Accessibility permission for the app that runs Renium, over SSH `sshd-keygen-wrapper`.
-- On Linux Studio runs through Vinegar. After its first start the next `rbx` command installs the plugin.
+- On Linux Studio runs through Vinegar. The first `rbx so` also downloads Wine and Studio and brings the plugin, which takes a minute or two. Then the user signs in to Studio.
 
 ## Studio is busy, frozen or not connected
 
