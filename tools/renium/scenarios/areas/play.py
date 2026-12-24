@@ -1860,7 +1860,7 @@ def microprofiler_capture(ctx: Context):
         scene = ctx.rbx("perf", "scene", "--player", "1", timeout=120)
         ctx.expect(scene.pointer("/drawing/models") and scene.get("physics"), f"perf scene: {str(scene.json)[:600]}")
         network = ctx.rbx("perf", "network", "--player", "1", "--seconds", "1", timeout=60)
-        ctx.expect("engine" in (network.json or {}) and "toServer" in network.json, f"perf network: {str(network.json)[:600]}")
+        ctx.expect("engine" in (network.json or {}) and "toServer" in network.json and network.get("pingMs"), f"perf network: {str(network.json)[:600]}")
         assets = ctx.rbx("perf", "assets", "--player", "1", timeout=60)
         ctx.expect((assets.pointer("/textures/count") or 0) > 0, f"perf assets: {str(assets.json)[:600]}")
     finally:

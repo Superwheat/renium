@@ -582,6 +582,14 @@ function BridgePluginRuntime.start(context)
 			return if run.ok then run.results[1] else nil
 		end,
 		localPlayer = function() return game:GetService("Players").LocalPlayer end,
+		pings = function()
+			local Players = game:GetService("Players")
+			local pings = {}
+			for _, player in if Players.LocalPlayer then { Players.LocalPlayer } else Players:GetPlayers() do
+				pings[player.Name] = math.round(player:GetNetworkPing() * 1000)
+			end
+			return pings
+		end,
 		viewport = function()
 			local size = workspace.CurrentCamera.ViewportSize
 			local settings = renderQuality.handle({}).settings

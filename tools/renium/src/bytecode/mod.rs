@@ -6264,8 +6264,10 @@ pub(super) fn acquire_settings_file_lock(settings_file: &Path) -> Result<Setting
     let locked = || -> io::Result<same_file::Handle> {
         loop {
             let mut options = OpenOptions::new();
-            let file = options.create(true).truncate(false).write(true).open(&path);
-            let file = same_file::Handle::from_file(file?)?;
+            options.create(true).truncate(false).write(true);
+            // Denied while the holder before removes the file.
+            let file = crate::system::files::retry_denied(|| options.open(&path))?;
+            let file = same_file::Handle::from_file(file)?;
             file.as_file().lock()?;
             // The holder before removed the file; one made since is another lock.
             if same_file::Handle::from_path(&path).is_ok_and(|current| current == file) {

@@ -26,13 +26,14 @@ rbx net reset --player 2                     # Zero all six simulation values
 
 `poor` keeps jitter at 30 ms: Studio applies jitter cumulatively to a 20 Hz replication stream, so 100 ms made a client fall a whole round behind.
 
-These are test templates, not measured device profiles. Added round-trip delay is at least twice the listed delay. Studio supports 0–1000 ms delay/jitter per direction and at most 0.5% loss; a loss value of `0.5` means **0.5%**, not 50%. Presets do not simulate outages or bandwidth caps.
+These are test templates, not measured device profiles. Added round-trip delay is at least twice the listed delay. What a client draws of another player is later still: its delay from the server plus about 60 ms of interpolation, 160 ms on `poor`. A server that checks a shot against the past needs that much history. Studio supports 0–1000 ms delay/jitter per direction and at most 0.5% loss; a loss value of `0.5` means **0.5%**, not 50%. Presets do not simulate outages or bandwidth caps.
 
 For custom asymmetric conditions, use `--in-delay`, `--out-delay`, `--in-jitter`, `--out-jitter`, `--in-loss` and `--out-loss`. Inbound means server→client; outbound means client→server. A preset fills all six values; explicit flags override it. Without a preset, omitted settings stay unchanged.
 
 `set`, `reset` and `restore` return the selected runtime/PID, applied settings and changed fields; trust a successful result instead of rereading. `show` returns `settings`, `active` (any non-zero value) and the matching `preset` or `null`. A readback does not prove gameplay works under those conditions. Large latency jumps trigger congestion control—step changes gradually when measuring steady state.
 
-Without `--player`, `net show/set/reset` targets the selected Studio's settings in Edit. During Play, use `--player` to avoid changing the server/defaults. These settings are process-local; Renium refuses a shared-process layout that cannot isolate the requested client. Client overrides are restored when its plugin unloads, without undoing later manual changes.
-Explicit `restore` is useful before ending a test. An abrupt process crash cannot run cleanup; on Windows a client's override is still not saved to Studio's settings.
+Without `--player`, `net set` in Edit is for every client of every later test, from its join on, so loading and joining under lag are tested too; Studio keeps it until `rbx net reset`. During Play, use `--player`, which changes one client and ends with the test. On a Mac, a Studio opened while such a test runs starts with its lag; `rbx net reset` there clears it.
+`play -r`, `test -r` and `test --push` give each player their connection again (`network` in the answer), but not `--plain`. Clients can differ only in a test with `--players N`, where each has a process of its own; `net` refuses a client that shares one.
+`play -s` adds a player's ping to the `ready` line from 80 ms on; `rbx l --server 'return p2:GetNetworkPing()'` reads it in seconds. It follows a change within a few seconds.
 
 This uses Studio's plugin API, not injected game code or OS-level throttling, and does not touch `IncomingReplicationLag`, which stays additive if enabled. See [Roblox's network simulation reference](https://create.roblox.com/docs/studio/testing-modes#network-simulation).

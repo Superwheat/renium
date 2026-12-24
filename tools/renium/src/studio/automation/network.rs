@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use super::*;
 use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
@@ -9,7 +11,7 @@ pub(crate) struct NetworkArgs {
     #[arg(
         short,
         long,
-        help = "Play client name or index; required for changes during Play"
+        help = "One play client by name or number, needed during Play; without it set and reset are for every client of every later test"
     )]
     player: Option<String>,
     #[arg(
@@ -253,6 +255,56 @@ fn verify_scope(
     Ok(())
 }
 
+/// Gives the players of a restarted session the connections they had, and
+/// says which. One who is not in it any more is left out.
+pub(super) fn repeat(
+    bridge: &BridgeServer,
+    connections: BTreeMap<String, Value>,
+    clients: &[Value],
+) -> Value {
+    let present = |player: &str| clients.iter().any(|client| client["playerName"] == player);
+    connections
+        .into_iter()
+        .filter(|(player, _)| present(player))
+        .map(|(player, settings)| {
+            let parameters = json!({"action": "set", "player": player, "values": settings});
+            let told = match result(&parameters, bridge, 5.0) {
+                Ok(answer) => told(&answer),
+                Err(error) => json!(format!("error: {error:#}")),
+            };
+            (player, told)
+        })
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
+
+/// A connection in short: the preset it is, or its six values.
+fn told(answer: &Value) -> Value {
+    let summary = show_summary(answer);
+    let short = if summary["preset"].is_null() {
+        "settings"
+    } else {
+        "preset"
+    };
+    summary[short].clone()
+}
+
+/// A test window on a Mac writes what it simulates into the settings every
+/// Studio starts with. The Edit window writes nothing while a test runs, so it
+/// puts its own back once the test is over. On Windows a test window cannot
+/// write them.
+pub(super) fn keep_out_of_settings(bridge: &BridgeServer, edit_runtime: &str) {
+    if cfg!(target_os = "macos") && !sessions::connections(edit_runtime).is_empty() {
+        let _ = bridge.call_for_runtime_with_timeout(
+            "networkSimulation",
+            json!({"action": "save"}),
+            BridgeTarget::Edit,
+            edit_runtime,
+            Some(Duration::from_secs(3)),
+        );
+    }
+}
+
 pub(crate) fn result(
     parameters: &Value,
     bridge: &BridgeServer,
@@ -316,6 +368,23 @@ pub(crate) fn result(
     result["pid"] = json!(pid);
     result["player"] = json!(request.player);
     result["preset"] = json!(request.preset);
+    if request.action == "show" {
+        return Ok(result);
+    }
+    if !client && show_summary(&result)["active"] == true {
+        result["note"] = json!(
+            "every client of every test has this connection from its join on, also in windows opened later, until `rbx net reset`; -p N changes one client of a running test"
+        );
+    }
+    if let Ok(edit) = bridge.runtime_pin_for_selector(BridgeTarget::Edit, None)
+        && let Some(player) = clients
+            .iter()
+            .find(|entry| entry["runtimeId"].as_str() == Some(&pin.runtime_id))
+            .and_then(|entry| entry["playerName"].as_str())
+    {
+        let kept = (request.action == "set").then(|| result["settings"].clone());
+        sessions::connects(&edit.runtime_id, player.to_string(), kept);
+    }
     Ok(result)
 }
 
