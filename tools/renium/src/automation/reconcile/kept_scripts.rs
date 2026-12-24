@@ -63,7 +63,7 @@ pub(super) fn with_kept_scripts(
 }
 
 /// Adds the instance `from` has at `row`, below what holds it there.
-fn give_instance(
+pub(super) fn give_instance(
     store: &mut SettingsBytecode,
     from: &SettingsBytecode,
     row: usize,

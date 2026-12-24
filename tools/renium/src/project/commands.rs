@@ -900,7 +900,8 @@ pub(crate) fn move_instances_command(args: MoveInstanceArgs, project: Option<&Pa
     if let Some(query) = query {
         ids = matched_to_move(&source_file, &ids[0], query, args.override_packages)?;
     }
-    let ops = moves_between((&source_file, &ids), (&target_file, &parent_id));
+    let [from, to] = [&source_file, &target_file].map(|store| store.to_string_lossy());
+    let ops = moves_between((&from, &ids), (&to, &parent_id));
     let mut result = run_ops(ops, args.push, args.override_packages)?;
     if let Some(object) = result.as_object_mut() {
         object.remove("stores");

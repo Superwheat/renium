@@ -46,6 +46,7 @@ A folder directly in `src/` must be named as a service or be mapped. `rbx init` 
 ```
 
 Values take the forms `rbx bs -p` takes (RENIUM/data.md), a reference the path of its instance, below a service or from the instance itself outward. These files and the `tree` win over the stores: `bs` and `ba` on what they define are refused and name the file to change.
+They sync like every other file. A pull writes what Studio changed of such an instance into the file that gives it, its comments and layout kept, and `changedPaths` names it. A value taken out of one, or the whole file deleted, leaves Studio with the next push. What a file cannot say (an edit of the script a `.json` file makes, a mapped folder renamed in Studio) stays in Studio, and `note` names the file and the command that settles it; everything else goes through.
 
 ## Settings and validation
 

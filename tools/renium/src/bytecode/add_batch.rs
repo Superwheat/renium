@@ -32,7 +32,7 @@ use crate::bytecode::target::{
     split_number,
 };
 use crate::bytecode::{
-    FolderSpellings, SettingsFileLock, SourcePathsBefore, acquire_settings_file_locks,
+    FolderSpellings, ScriptFiles, SettingsFileLock, SourcePathsBefore, acquire_settings_file_locks,
     check_link_path, check_new_source_file, collect_source_path_updates, locked_store_key,
     missing_service_store_error, preserve_source_path_extension, read_decoded_store,
     read_store_for_structure, reject_owned_instance, release_settings_file_locks,
@@ -144,8 +144,8 @@ pub(crate) struct BatchMoveOp {
     #[serde(default)]
     service: Option<String>,
     parent: String,
-    /// The store of the parent where it is given by its id.
-    #[serde(skip)]
+    /// The service, or the store, of a parent given by its id.
+    #[serde(default)]
     into: Option<String>,
 }
 
@@ -404,15 +404,15 @@ pub(crate) fn bytecode_add_batch(
 /// The ops that move the instances `ids` of the store `from` to the instance
 /// `parent` of the store `to`.
 pub(crate) fn moves_between(
-    (from, ids): (&Path, &[String]),
-    (to, parent): (&Path, &str),
+    (from, ids): (&str, &[String]),
+    (to, parent): (&str, &str),
 ) -> Vec<BatchOp> {
     let ops = ids.iter().map(|id| {
         BatchOp::Move(BatchMoveOp {
             path: id.clone(),
-            service: Some(from.to_string_lossy().into_owned()),
+            service: Some(from.to_string()),
             parent: parent.to_string(),
-            into: Some(to.to_string_lossy().into_owned()),
+            into: Some(to.to_string()),
         })
     });
     ops.collect()
@@ -431,6 +431,7 @@ pub(crate) fn run_ops(ops: Vec<BatchOp>, push: bool, override_packages: bool) ->
     } = apply_store_batch(
         ops,
         &|service| resolve_bytecode_cli_settings_file(None, Some(service), None),
+        ScriptFiles::TakenIn,
         &mapped,
         push,
         override_packages,
@@ -531,6 +532,7 @@ fn settle_assets(ops: &mut [BatchOp]) -> Vec<String> {
 pub(crate) fn apply_store_batch(
     mut ops: Vec<BatchOp>,
     resolve_store: &StoreResolver<'_>,
+    script_files: ScriptFiles,
     mapped: &MappedStores,
     push: bool,
     override_packages: bool,
@@ -540,10 +542,11 @@ pub(crate) fn apply_store_batch(
     loop {
         let mut batch = BatchState {
             resolve_store,
+            script_files,
             mapped,
             push,
             override_packages,
-            locks: BatchLocks::acquire(&ops, resolve_store, mapped)?,
+            locks: BatchLocks::acquire(&ops, resolve_store, (script_files, mapped))?,
             stores: Vec::new(),
             positions: HashMap::new(),
             services: HashMap::new(),
@@ -656,7 +659,7 @@ impl BatchLocks {
     fn acquire(
         ops: &[BatchOp],
         resolve_store: &StoreResolver<'_>,
-        mapped: &MappedStores,
+        (script_files, mapped): (ScriptFiles, &MappedStores),
     ) -> Result<Self> {
         let mut files = Vec::new();
         let mut seen = HashSet::new();
@@ -679,6 +682,9 @@ impl BatchLocks {
             // The op on a service that stays without a store tells so.
             let _ = crate::bytecode::find_service_store(file);
             source_roots.extend(crate::project::storage::source_root_of(file));
+        }
+        if let (ScriptFiles::TakenIn, Some(file)) = (script_files, files.first()) {
+            crate::automation::reconcile::follow_moves_offline(file)?;
         }
         let mut services = BTreeSet::new();
         let mut every_store = ops.iter().any(BatchOp::restructures);
@@ -791,6 +797,7 @@ struct PendingReference {
 
 struct BatchState<'a> {
     resolve_store: &'a StoreResolver<'a>,
+    script_files: ScriptFiles,
     mapped: &'a MappedStores,
     push: bool,
     override_packages: bool,
@@ -1288,8 +1295,13 @@ impl BatchState<'_> {
             (state.read).extend(name_positions(store, &mut state.stored, &above)?);
         }
         state.read_values(&subtree)?;
+        let ids = subtree.iter().map(|row| state.id(*row));
+        let ids = ids.collect::<HashSet<_>>();
         let mut rows = HashMap::with_capacity(subtree.len());
         for &row in &subtree {
+            if self.script_files == ScriptFiles::Moved {
+                state.source_paths_before[row] = None;
+            }
             let source = match script_file_names(&state.document.instances[row].class_name) {
                 Some(_) => state.current_source(row)?,
                 None => None,
@@ -1298,7 +1310,12 @@ impl BatchState<'_> {
             let instance = &mut state.document.instances[row];
             let old = instance.settings_id.as_str();
             let id = match target.index.id(&target.document, old) {
-                Some(_) => target.index.fresh_id(&target.document),
+                Some(_) => loop {
+                    let id = target.index.fresh_id(&target.document);
+                    if !ids.contains(&id) {
+                        break id;
+                    }
+                },
                 None => old.to_string(),
             };
             let mut moved = SettingsBytecodeInstance::new(
@@ -1579,7 +1596,7 @@ impl BatchState<'_> {
             None if crate::settings::bytecode::blocks::damaged(&settings_file) => {
                 whole(read_decoded_store(&settings_file)?)
             }
-            None => read_store_for_structure(&settings_file)?,
+            None => read_store_for_structure(&settings_file, self.script_files)?,
         };
         let service = bytecode_service_name(&document, &settings_file, service_hint);
         let service_dir = crate::project::storage::source_directory(&settings_file);
@@ -2921,7 +2938,7 @@ fn with_tags(props: &mut Map<String, Value>, tags: Option<Value>) -> Result<()> 
 /// The store at `settings_file` before it holds anything but its root: the
 /// service, or the folder the project maps there, which an init script in it
 /// makes a script.
-pub(super) fn new_store_document(settings_file: &Path, service: &str) -> Result<SettingsBytecode> {
+pub(crate) fn new_store_document(settings_file: &Path, service: &str) -> Result<SettingsBytecode> {
     let mut document = SettingsBytecode {
         version: SETTINGS_BINARY_VERSION,
         instances: Vec::new(),
@@ -2980,6 +2997,7 @@ mod tests {
         apply_store_batch(
             parse_batch_ops(raw)?,
             &resolver(root),
+            ScriptFiles::TakenIn,
             &MappedStores::default(),
             false,
             false,
