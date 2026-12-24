@@ -204,7 +204,8 @@ local function setRunnerSource(runner, code)
 	runner.Enabled = true
 end
 
--- What an Edit chunk changed becomes one step of Studio's undo. A waypoint also
+-- What an Edit chunk of the user changed becomes one step of Studio's undo.
+-- What Renium's own changes stays out of it, as its pushes do. A waypoint also
 -- drops the steps the user can still redo, so while there are some it takes a
 -- change that was seen; reading then costs the user nothing.
 local function beginUndoStep(history: ChangeHistoryService): () -> ()
@@ -5545,7 +5546,15 @@ updateMouse()
 		local finishedAt = nil
 		local deadline = os.clock() + timeoutSeconds
 		local cancelDeadline = if executionGuard ~= nil then deadline + 0.05 else deadline
-		local finishUndoStep = beginUndoStep(game:GetService("ChangeHistoryService"))
+		local finishUndoStep = function() end
+		if params.nativeHistorySuppress == true then
+			local ownEdit = chunk
+			chunk = function()
+				return BridgeRun.withoutUndo(ownEdit)
+			end
+		else
+			finishUndoStep = beginUndoStep(game:GetService("ChangeHistoryService"))
+		end
 		local executionThread = task.defer(function()
 			packed = table.pack(xpcall(function()
 				local names = params.names or {}

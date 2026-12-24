@@ -992,20 +992,17 @@ pub(crate) fn conflict_line(record: &Value) -> Value {
 }
 
 /// What a push answers that sent nothing because Studio changed the same
-/// thing since the last sync, or differs and never `synced`.
-pub(super) fn unsent_answer(
-    conflicts: &[Conflict],
-    services: &[String],
-    synced: bool,
-) -> Map<String, Value> {
+/// thing since the last sync, or differs where no sync came before.
+pub(super) fn unsent_answer(conflicts: &[Conflict], services: &[String]) -> Map<String, Value> {
     let shown = (conflicts.iter().take(SHOWN_CONFLICTS))
         .map(|conflict| conflict_line(&json!(conflict)))
         .collect::<Vec<_>>();
     let list = services.join(",");
-    let why = if synced {
+    let known = |conflict: &Conflict| !conflict.absent.iter().any(|place| place == "base");
+    let why = if conflicts.iter().any(known) {
         "Studio changed the same thing since the last sync"
     } else {
-        "Studio differs, and no sync yet tells which side is newer"
+        "Studio differs, and no sync of these yet tells which side is newer"
     };
     let counts = conflict_counts(conflicts);
     Map::from_iter([

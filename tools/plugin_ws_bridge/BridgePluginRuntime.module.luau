@@ -519,6 +519,7 @@ function BridgePluginRuntime.start(context)
 		assertRequestLeaseActive = function()
 			editorSync.assertCurrentRequestLeaseActive()
 		end,
+		withoutUndo = requireChildModule("BridgeRun").withoutUndo,
 	})
 	local Publish = requireChildModule("BridgePublish")
 	local networkSimulation = requireChildModule("BridgeNetworkSimulation").create(function()

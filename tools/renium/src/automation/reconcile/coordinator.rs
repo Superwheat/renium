@@ -1156,6 +1156,23 @@ impl Coordinator {
         )
     }
 
+    /// Refuses `decisions` for a running pair with nothing open, before its
+    /// session is touched. Elsewhere the comparison they start checks them: a
+    /// push that sent nothing names conflicts no record holds.
+    pub(crate) fn refuse_stale_decisions(
+        context: &BoundContext,
+        key: &str,
+        decisions: &BTreeMap<String, ConflictSide>,
+    ) -> Result<()> {
+        if decisions.is_empty()
+            || load_record(context, key)?.is_some_and(|record| !record.conflicts.is_empty())
+        {
+            return Ok(());
+        }
+        let ids = decisions.keys().map(String::as_str).collect::<Vec<_>>();
+        bail!("{}", unknown_decisions_message(&ids))
+    }
+
     pub(crate) fn prepare(
         &self,
         context: &BoundContext,
@@ -1219,7 +1236,6 @@ impl Coordinator {
             studio_checkpoint: None,
             differences: Vec::new(),
         });
-        refuse_decisions_with_nothing_open(&decisions, &record)?;
         let runtime_replaced =
             record.last_runtime_id.is_some() && record.last_runtime_id != current_runtime_id;
         let configuration_changed = record.identity.fingerprint != identity.fingerprint;
@@ -1233,6 +1249,7 @@ impl Coordinator {
             || record.conflict_preference != conflict_preference
             || record.runtime_settings != runtime_settings;
         let requires_reconcile = record_missing
+            || !decisions.is_empty()
             || configuration_changed
             || mode_changed
             || record.conflict_preference != conflict_preference
@@ -2783,20 +2800,6 @@ pub(crate) fn verify_difference_lines(
     lines
 }
 
-/// With nothing open in the pair, every decision is stale; it is refused
-/// before a running session is touched. Open conflicts are checked by the
-/// comparison that decides them.
-fn refuse_decisions_with_nothing_open(
-    decisions: &BTreeMap<String, ConflictSide>,
-    record: &PairRecord,
-) -> Result<()> {
-    if decisions.is_empty() || !record.conflicts.is_empty() {
-        return Ok(());
-    }
-    let ids = decisions.keys().map(String::as_str).collect::<Vec<_>>();
-    bail!("{}", unknown_decisions_message(&ids))
-}
-
 /// A comparison that meets no conflict at all has nothing a decision could
 /// name: the decisions are stale, and nothing is applied.
 fn refuse_unmatched_decisions(decisions: &BTreeMap<String, ConflictSide>) -> Result<()> {
@@ -3233,18 +3236,24 @@ mod decision_tests {
             runtime_settings: Map::new(),
         };
         let coordinator = Coordinator::default();
-        let refused = coordinator
-            .prepare_pair(
-                &context,
-                identity.clone(),
-                configuration(&[("0a1b2c3d", ConflictSide::Studio)]),
-            )
-            .map(|_| ());
-        let prepared = coordinator.prepare_pair(&context, identity, configuration(&[]));
+        let decided = configuration(&[("0a1b2c3d", ConflictSide::Studio)]);
+        let refused = Coordinator::refuse_stale_decisions(
+            &context,
+            &identity.pair_key(),
+            &decided.decisions,
+        );
+        let prepare = |configuration| {
+            coordinator
+                .prepare_pair(&context, identity.clone(), configuration)
+                .unwrap()
+        };
+        let first = prepare(configuration(&[]));
+        let compared = prepare(decided);
         fs::remove_dir_all(&root).unwrap();
         let error = refused.unwrap_err().to_string();
         assert!(error.contains("0a1b2c3d"), "{error}");
-        assert!(prepared.unwrap().decisions.is_empty());
+        assert!(first.decisions.is_empty());
+        assert!(compared.requires_reconcile && compared.decisions.len() == 1);
     }
 
     #[test]

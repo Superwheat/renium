@@ -2829,8 +2829,8 @@ pub(crate) fn kept_instance_moves(
         .collect()
 }
 
-/// Destroys the instances at `paths` in the open place as one undo step;
-/// `destroyed` counts them and `missing` lists the paths Studio no longer had.
+/// Destroys the instances at `paths` in the open place; `destroyed` counts them
+/// and `missing` lists the paths Studio no longer had.
 fn destroy_in_studio(
     paths: &[EditorInstancePath],
     kept: Option<&[(EditorInstancePath, EditorInstancePath)]>,

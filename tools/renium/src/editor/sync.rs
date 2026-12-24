@@ -679,6 +679,34 @@ pub(crate) fn resolve_editor_package_target(
     }
 }
 
+/// Whether the native helper keeps what Renium changes in the Edit window out
+/// of Studio's undo history.
+pub(crate) fn keeps_out_of_undo(bridge: &BridgeServer) -> bool {
+    #[cfg(test)]
+    if crate::editor::native_roots::RECORDED_WRITES.with_borrow(Option::is_some) {
+        return false;
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        use crate::studio::native::serializer::{ensure_history_suppression, target_name};
+        let edit = || {
+            let info = bridge
+                .cached_bridge_info_for_target(BridgeTarget::Edit)
+                .ok()?;
+            let pid = bridge
+                .studio_pid_for_runtime(BridgeTarget::Edit, &info.runtime_id)
+                .ok()?;
+            Some((pid, target_name(pid, &info.place_name).ok()?))
+        };
+        edit().is_some_and(|(pid, title)| ensure_history_suppression(pid, &title))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = bridge;
+        false
+    }
+}
+
 impl<'a> EditorTransaction<'a> {
     fn parameters<'c>(
         changes: &'c EditorChangeSet,
@@ -1019,34 +1047,7 @@ impl<'a> EditorTransaction<'a> {
             let _profile = crate::app::profile::span("native transaction property capability");
             super::native_roots::available(bridge)?
         };
-        #[cfg(any(windows, target_os = "macos"))]
-        let native_history_suppress = {
-            #[cfg(test)]
-            let mocked = crate::editor::native_roots::RECORDED_WRITES.with_borrow(Option::is_some);
-            #[cfg(not(test))]
-            let mocked = false;
-            if mocked {
-                false
-            } else {
-                bridge
-                    .cached_bridge_info_for_target(BridgeTarget::Edit)
-                    .ok()
-                    .and_then(|info| {
-                        let pid = bridge
-                            .studio_pid_for_runtime(BridgeTarget::Edit, &info.runtime_id)
-                            .ok()?;
-                        let title =
-                            crate::studio::native::serializer::target_name(pid, &info.place_name)
-                                .ok()?;
-                        Some((pid, title))
-                    })
-                    .is_some_and(|(pid, title)| {
-                        crate::studio::native::serializer::ensure_history_suppression(pid, &title)
-                    })
-            }
-        };
-        #[cfg(not(any(windows, target_os = "macos")))]
-        let native_history_suppress = false;
+        let native_history_suppress = keeps_out_of_undo(bridge);
         let mut parameters = Self::parameters(changes, binary_import, &id, services, guard);
         parameters["nativePropertiesAvailable"] = json!(native_properties_available);
         parameters["nativeHistorySuppress"] = json!(native_history_suppress);

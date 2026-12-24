@@ -879,6 +879,9 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
         let file = args.file.as_deref().and_then(Path::file_name);
         request["file"] = json!(file.map(|name| name.to_string_lossy()));
     }
+    if args.own_edit {
+        request["nativeHistorySuppress"] = json!(crate::editor::sync::keeps_out_of_undo(bridge));
+    }
     play_names::add_play_names(&mut request, bridge, target, player);
     let kept = request.get("keepAliveSeconds").is_some();
     let mut result = bridge.call_for_selector_with_timeout(

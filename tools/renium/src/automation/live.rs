@@ -1152,6 +1152,10 @@ impl Manager {
         configuration: PairConfiguration,
     ) -> Result<StartResult> {
         let phase = Instant::now();
+        if !configuration.decisions.is_empty() && self.attach(&context, &bridge)? {
+            let key = self.coordinator.pair_key(&context, &bridge)?;
+            Coordinator::refuse_stale_decisions(&context, &key, &configuration.decisions)?;
+        }
         let setup = self.coordinator.prepare(&context, &bridge, configuration)?;
         log_live_timing("startup pair preparation", phase);
         let pair_key = setup.key.clone();

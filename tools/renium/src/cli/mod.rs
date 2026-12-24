@@ -1540,6 +1540,9 @@ pub(super) struct ExecuteLuauArgs {
         conflicts_with_all = ["client", "player"]
     )]
     pub(super) edit: bool,
+    /// An edit of Renium's own, which stays out of Studio's undo.
+    #[arg(skip)]
+    pub(super) own_edit: bool,
     #[arg(
         help = "Seconds before the run is cancelled, up to 3600; what it printed so far comes back [default: 10, more for code that sleeps or waits in a loop]",
         short,
@@ -1712,6 +1715,7 @@ impl ExecuteClientLuauArgs {
             player: self.player,
             server: false,
             edit: false,
+            own_edit: false,
             timeout: self.timeout,
             arg: self.arg,
             out: self.out,

@@ -898,7 +898,8 @@ pub(crate) fn pull_into_files(
     let info = bridge.cached_bridge_info_for_target(BridgeTarget::Main)?;
     let pending_ack = pending_change_ack(bridge, &parsed_services)?;
     let mut published = pull_publication(context, bridge, &info, args)?;
-    published.synced = !synced.hashes.is_empty();
+    let known = |path: &PathBuf| synced.hashes.contains_key(path);
+    published.synced = published.conflicts.iter().any(known);
     synced.remember(
         &published.publish_paths,
         &[&published.preserved[..], &published.gone].concat(),
@@ -923,7 +924,7 @@ fn note_unpulled(result: &mut Value, conflicts: usize, synced: bool) {
         let why = if synced {
             "the files changed too since the last sync"
         } else {
-            "the files differ and no sync yet tells which side is newer"
+            "the files differ and no sync of these yet tells which side is newer"
         };
         result["ok"] = json!(false);
         result["error"] = json!(format!(
@@ -5934,7 +5935,7 @@ mod tests {
             result
         };
         assert_eq!(told(0, true), json!({"ok": true}));
-        for (synced, reason) in [(true, "since the last sync"), (false, "no sync yet")] {
+        for (synced, reason) in [(true, "since the last sync"), (false, "no sync of these yet")] {
             let result = told(2, synced);
             assert_eq!(result["ok"], false);
             assert!(result["error"].as_str().unwrap().contains(reason));

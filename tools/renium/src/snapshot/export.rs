@@ -1818,7 +1818,7 @@ pub(crate) struct PublishedProjectChanges {
     /// or not in that form.
     pub(crate) gone: Vec<PathBuf>,
     pub(crate) conflicts: Vec<PathBuf>,
-    /// Whether the project had synced with this place before.
+    /// Whether one of the `conflicts` had synced with this place before.
     pub(crate) synced: bool,
     /// What Studio changed that no file of the project can say.
     pub(crate) unheld: Option<String>,
