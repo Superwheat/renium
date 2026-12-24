@@ -79,9 +79,7 @@ fn start_worker(dir: &Path) -> Result<()> {
     let lock = open_lock(&dir.join("worker.lock"))?;
     if lock.try_lock().is_ok() {
         lock.unlock()?;
-        super::background_command()?
-            .arg("audio-global-worker")
-            .spawn()
+        super::start_in_background(super::background_command()?.arg("audio-global-worker"))
             .context("Could not start global Studio audio control")?;
     }
     Ok(())

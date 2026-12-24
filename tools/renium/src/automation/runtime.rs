@@ -276,6 +276,7 @@ pub(super) fn automation_pull_args(
         quiet_timings: std::env::var_os("RENIUM_PROFILE_PULL").is_none(),
         replace_local: automation_bool(object, "replaceLocal", false)?,
         guard: None,
+        last_sync: None,
         layout_src_root: None,
     })
 }
@@ -892,6 +893,7 @@ pub(crate) fn pull_into_files(
         crate::automation::reconcile::follow_moved_files(context, bridge, &synced)?;
         args.guard = Some(synced.guard());
     }
+    args.last_sync = Some(synced.clone());
     let parsed_services = parse_services(&args.services)?;
     let info = bridge.cached_bridge_info_for_target(BridgeTarget::Main)?;
     let pending_ack = pending_change_ack(bridge, &parsed_services)?;
@@ -1000,11 +1002,19 @@ pub(crate) fn pull_summary(services: &[String], published: &PublishedProjectChan
     if !published.preserved.is_empty() {
         result["next"] = json!(kept_files_next(services, published));
     }
+    let mut notes = published
+        .unheld
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
     if !published.read_only_links_restored.is_empty() {
         result["readOnlyLinksRestored"] = json!(published.read_only_links_restored);
-        result["note"] = json!(
-            "These read-only mirrors differ from their saved packages; the files keep the package. This does not establish which copy is newer. Push the link path to apply it in Studio, or edit the source and run lk to update the package and its copies"
+        notes.push(
+            "These read-only mirrors differ from their saved packages; the files keep the package. This does not establish which copy is newer. Push the link path to apply it in Studio, or edit the source and run lk to update the package and its copies",
         );
+    }
+    if !notes.is_empty() {
+        result["note"] = json!(notes.join(" "));
     }
     result
 }

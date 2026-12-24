@@ -32,6 +32,8 @@ pub(crate) struct PairSetup {
     pub(crate) unkept: Option<String>,
     /// The decisions the comparison took without effect.
     pub(crate) moot_decisions: Vec<MootDecision>,
+    /// What Studio changed that no file of the project can say.
+    pub(crate) unheld: Option<String>,
 }
 
 /// What a comparison of the captured sides gives.
@@ -508,7 +510,7 @@ fn compared_capture(
     HashSet<PathBuf>,
     HashMap<PathBuf, PreparedEditorSettingsChange>,
 )> {
-    let capture = match start {
+    let mut capture = match start {
         #[cfg(any(windows, target_os = "macos"))]
         HeldStart::Unchanged(held) => {
             let (stage, editor) = *held;
@@ -573,6 +575,7 @@ fn compared_capture(
         }
         HeldStart::NotHeld => capture_for_reconcile(context, bridge, setup, record, studio_state)?,
     };
+    (capture.stage).settle_unheld(&mut capture.studio, Some(&capture.editor));
     let phase = Instant::now();
     // The files against Studio's capture, as a push compares them: a
     // store by the instances that differ where that says as much.
@@ -807,10 +810,10 @@ fn record_deferred_push(
     ),
 ) -> Result<Vec<PathBuf>> {
     let services = services_for_snapshot_paths(context, pushed);
-    let (_, mut captured) = capture_studio_services(context, bridge, &services, false)?;
+    let (stage, mut captured) = capture_sent_services(context, bridge, &services, (pushed, sent))?;
     let unkept = unkept::verified_push(
         context,
-        bridge,
+        (bridge, &stage),
         (previous, sent),
         &mut captured,
         pushed,
@@ -1280,6 +1283,7 @@ impl Coordinator {
             unsynced_paths: Vec::new(),
             unkept: None,
             moot_decisions: Vec::new(),
+            unheld: None,
         })
     }
 
@@ -1546,6 +1550,7 @@ impl Coordinator {
             side_differences,
             mut side_prepared,
         ) = compared_capture(context, bridge, (&*setup, &record), &studio_state, start)?;
+        setup.unheld = stage.unheld_note();
         super::open_place::learn_studio(context, bridge, &studio, &side_differences)?;
         let phase = Instant::now();
         let comparison = compare_sides(
@@ -1656,6 +1661,7 @@ impl Coordinator {
                 bridge,
                 StagedPushRequest {
                     plan: push_plan,
+                    studio: &studio,
                     prepared_documents,
                     virtual_files: None,
                     guard: Some(&studio_guard),
@@ -1697,9 +1703,10 @@ impl Coordinator {
             log_reconcile_timing("Studio push", phase);
             let phase = Instant::now();
             let (readback_stage, readback) = if changes.editor.is_empty() {
-                let services = services_for_snapshot_paths(context, &changes.studio);
+                let sent = &changes.studio;
+                let services = services_for_snapshot_paths(context, sent);
                 let (readback_stage, mut captured) =
-                    capture_studio_services(context, bridge, &services, false)?;
+                    capture_sent_services(context, bridge, &services, (sent, &merged))?;
                 if let Some(enforcement) = &link_enforcement {
                     pack_read_only_link_scripts_with(
                         enforcement,
@@ -1708,10 +1715,10 @@ impl Coordinator {
                         &mut captured,
                     )?;
                 }
-                let sent = &changes.studio;
                 let sides = (&studio, &merged);
+                let read = (bridge, &readback_stage);
                 let unkept =
-                    unkept::verified_push(context, bridge, sides, &mut captured, sent, &pending)?;
+                    unkept::verified_push(context, read, sides, &mut captured, sent, &pending)?;
                 unkept::settle(context, bridge, &mut pushed.summary, unkept)?;
                 let mut readback = studio;
                 for path in &changes.studio {
@@ -1754,8 +1761,9 @@ impl Coordinator {
                     });
                     skipped_verified = services.len() < before_len;
                 }
+                let merge = (&readback_paths, &merged);
                 let (readback_stage, mut captured) =
-                    capture_studio_services(context, bridge, &services, false)?;
+                    capture_sent_services(context, bridge, &services, merge)?;
                 if let Some(enforcement) = &link_enforcement {
                     pack_read_only_link_scripts_with(
                         enforcement,
@@ -1770,8 +1778,9 @@ impl Coordinator {
                     .cloned()
                     .collect();
                 let sides = (&studio, &merged);
+                let read = (bridge, &readback_stage);
                 let unkept =
-                    unkept::verified_push(context, bridge, sides, &mut captured, &sent, &pending)?;
+                    unkept::verified_push(context, read, sides, &mut captured, &sent, &pending)?;
                 unkept::settle(context, bridge, &mut pushed.summary, unkept)?;
                 let mut readback = studio;
                 readback
@@ -1931,6 +1940,7 @@ impl Coordinator {
             unsynced_paths: Vec::new(),
             unkept: None,
             moot_decisions: Vec::new(),
+            unheld: None,
         })
     }
 
@@ -2376,6 +2386,7 @@ impl Coordinator {
             bridge,
             StagedPushRequest {
                 plan,
+                studio: &previous,
                 prepared_documents,
                 virtual_files: None,
                 guard,
@@ -3064,6 +3075,7 @@ mod decision_tests {
             unsynced_paths: Vec::new(),
             unkept: None,
             moot_decisions: Vec::new(),
+            unheld: None,
         }
     }
 

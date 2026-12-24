@@ -84,6 +84,8 @@ fn editor_acknowledgment_uses_captured_and_generated_bytes_including_deletions()
 
 pub(crate) struct StagedPushRequest<'a> {
     pub(crate) plan: ReconcilePushPlan,
+    /// What Studio holds, as files.
+    pub(crate) studio: &'a ProjectSnapshot,
     pub(crate) prepared_documents: HashMap<String, Arc<SettingsBytecode>>,
     pub(crate) virtual_files: Option<Arc<crate::editor::types::VirtualStageFiles>>,
     pub(crate) guard: Option<&'a StudioChangeGuard>,
@@ -99,7 +101,8 @@ pub(crate) fn push_staged_project(
     request: StagedPushRequest<'_>,
 ) -> Result<StagedPushResult> {
     let StagedPushRequest {
-        plan,
+        mut plan,
+        studio,
         prepared_documents,
         virtual_files,
         guard,
@@ -107,6 +110,9 @@ pub(crate) fn push_staged_project(
         expected_project,
         kept_stores,
     } = request;
+    let source_relative =
+        project_relative_source_root(&push_args.project.project_root, &push_args.project.src_root)?;
+    append_described_changes(context, (stage, &source_relative), studio, &mut plan)?;
     if plan.is_empty() {
         return Ok(StagedPushResult {
             generated: ProjectSnapshot::default(),
@@ -119,8 +125,6 @@ pub(crate) fn push_staged_project(
     let staged = staged_context(context, stage, &push_args.project.src_root)?;
     let _selection = bound_context::select(&staged);
     pin_edit_runtime(&staged, bridge)?;
-    let source_relative =
-        project_relative_source_root(&push_args.project.project_root, &push_args.project.src_root)?;
     push_args
         .project
         .project_root
@@ -204,6 +208,163 @@ pub(crate) fn push_staged_project(
         }
     });
     Ok(StagedPushResult { generated, summary })
+}
+
+/// Adds to `plan` what its files that describe instances change of those
+/// Studio holds: a value one no longer gives, a class, an instance it no
+/// longer makes. The stage has the files as they are sent and `studio` as
+/// Studio holds them.
+fn append_described_changes(
+    context: &BoundContext,
+    (stage, source): (&ExportProjectStage, &Path),
+    studio: &ProjectSnapshot,
+    plan: &mut ReconcilePushPlan,
+) -> Result<()> {
+    let root = &stage.project_root;
+    let described = described_paths(root, &plan.changed_paths)?;
+    if described.is_empty() {
+        return Ok(());
+    }
+    plan.add(described_changes(
+        context,
+        (stage, source),
+        studio,
+        &described,
+    )?);
+    plan.changed_paths.retain(|path| {
+        !described.contains(path) || root.join(path).is_file() && !config::only_gives_values(path)
+    });
+    plan.changed_paths.sort();
+    plan.changed_paths.dedup();
+    plan.target_settings_ids.sort();
+    plan.target_settings_ids.dedup();
+    Ok(())
+}
+
+/// Those of `paths` that describe instances without being a script or a store.
+pub(super) fn described_paths<'a>(
+    root: &Path,
+    paths: impl IntoIterator<Item = &'a PathBuf>,
+) -> Result<HashSet<PathBuf>> {
+    let mut described = (paths.into_iter())
+        .filter(|path| !crate::snapshot::export::is_store_path(path) && !is_source_path(path))
+        .cloned()
+        .collect::<HashSet<_>>();
+    if !described.is_empty() {
+        let files = config::DescribedFiles::of(root)?;
+        described.retain(|path| files.holds(path));
+    }
+    Ok(described)
+}
+
+/// What the `described` files of the stage change of the instances that the
+/// same files made in `held`.
+pub(super) fn described_changes(
+    context: &BoundContext,
+    (stage, source): (&ExportProjectStage, &Path),
+    held: &ProjectSnapshot,
+    described: &HashSet<PathBuf>,
+) -> Result<ReconcilePushPlan> {
+    let root = &stage.project_root;
+    let mut plan = ReconcilePushPlan::default();
+    let paths = described.iter().cloned().collect::<Vec<_>>();
+    let services = services_for_snapshot_paths(context, described);
+    let sent = capture_snapshot(root, &paths)?;
+    let files = paths.iter().map(|path| root.join(path)).collect::<Vec<_>>();
+    let absent = config::absent_folders(files.iter().map(PathBuf::as_path));
+    apply_snapshot_paths(root, described, held)?;
+    let held = config::composed_services(root, &services);
+    apply_snapshot_paths(root, described, &sent)?;
+    for folder in absent {
+        remove_path(&folder)?;
+    }
+    let (mut held, mut given) = (held?, config::composed_services(root, &services)?);
+    let source = root.join(source);
+    for service in services {
+        let root_alone = |document: Option<&SettingsBytecode>| {
+            let mut document = document?.clone();
+            document.instances.truncate(1);
+            document.instances[0].properties.clear();
+            document.instances[0].attributes.clear();
+            Some(document)
+        };
+        let (given, held) = match (given.remove(&service), held.remove(&service)) {
+            (None, None) => continue,
+            (given, held) => (
+                given.clone().or_else(|| root_alone(held.as_ref())),
+                held.or_else(|| root_alone(given.as_ref())),
+            ),
+        };
+        let (Some(given), Some(held)) = (given, held) else {
+            continue;
+        };
+        let store = crate::project::storage::service_store(&source.join(&service));
+        let store = store.strip_prefix(root)?.to_path_buf();
+        let mut changes = ReconcilePushPlan::default();
+        append_settings_push_plan(&store, &given, &held, &mut changes)?;
+        append_dropped_service_values(&service, &given, &held, &mut changes)?;
+        if !changes.target_settings_ids.is_empty() {
+            plan.changed_paths.push(store);
+        }
+        plan.add(changes);
+    }
+    Ok(plan)
+}
+
+/// A service has no other of its class to read a default from: what a file no
+/// longer gives of it is sent as the default Roblox documents.
+fn append_dropped_service_values(
+    service: &str,
+    given: &SettingsBytecode,
+    held: &SettingsBytecode,
+    plan: &mut ReconcilePushPlan,
+) -> Result<()> {
+    let root = |document: &SettingsBytecode| {
+        (document.instances.iter()).position(|instance| instance.parent_index.is_none())
+    };
+    let (Some(index), Some(held_index)) = (root(given), root(held)) else {
+        return Ok(());
+    };
+    let mut paths = build_editor_instance_paths_for_indices(given, service, &[index]);
+    let place = paths.remove(&index).context("A service has no path")?;
+    let (given, held) = (&given.instances[index], &held.instances[held_index]);
+    let database = rbx_reflection_database::get()?;
+    let defaults =
+        (database.classes.get(given.class_name.as_str())).map(|class| &class.default_properties);
+    let mut change = EditorPropertyChange {
+        service: service.to_string(),
+        settings_id: Some(given.settings_id.clone()),
+        path_segments: place.path_segments,
+        path_ordinals: place.path_ordinals,
+        class_name: given.class_name.clone(),
+        ..EditorPropertyChange::default()
+    };
+    for name in held.properties.keys() {
+        if given.properties.contains_key(name) {
+            continue;
+        }
+        if name == "Tags" {
+            change.reset_properties.push(name.clone());
+            continue;
+        }
+        let descriptor =
+            crate::rbx::encode::rbx_property_descriptor(database, &given.class_name, name);
+        let value = (defaults.and_then(|defaults| defaults.get(name.as_str()))).and_then(|value| {
+            crate::rbx::decode::rbx_variant_to_settings_json(
+                value,
+                descriptor,
+                database,
+                &crate::rbx::model::BytecodeModelImportRefs::default(),
+            )
+        });
+        if let Some(value) = value {
+            change.properties.insert(name.clone(), value);
+        }
+    }
+    if !change.properties.is_empty() || !change.reset_properties.is_empty() {
+        plan.extra_property_changes.push(change);
+    }
+    Ok(())
 }
 
 pub(crate) fn stage_native_bootstrap_services(
@@ -328,6 +489,15 @@ pub(crate) fn amend_reconciled_changes(
         }
     }
     move_escaping_instances_before_deletes(&mut changes.instance_changes);
+    let deleted = (changes.instance_changes.iter())
+        .filter(|change| change.mode == "deleteInstances")
+        .flat_map(|change| change.instances.iter().map(|gone| (&change.service, gone)))
+        .map(|(service, gone)| (service.as_str(), gone.settings_id.as_str()))
+        .collect::<HashSet<_>>();
+    plan.property_removals.retain(|removal| {
+        let id = removal.settings_id.as_deref();
+        !id.is_some_and(|id| deleted.contains(&(removal.service.as_str(), id)))
+    });
     for removal in plan.property_removals {
         if let Some(change) = changes.property_changes.iter_mut().find(|change| {
             change.service == removal.service
@@ -1488,6 +1658,7 @@ fn snapshot_matches_disk_entries(
 ) -> Result<bool> {
     let mut seen: HashSet<PathBuf> = HashSet::with_capacity(expected.entries.len());
     let mut seen_non_file = 0_usize;
+    let mut seen_parts = HashSet::new();
     let mut to_verify: Vec<(PathBuf, &[u8])> = Vec::new();
     let mut check_file =
         |seen: &mut HashSet<PathBuf>, relative: PathBuf, path: PathBuf, len: u64| -> Result<bool> {
@@ -1503,8 +1674,16 @@ fn snapshot_matches_disk_entries(
             to_verify.push((path, expected_bytes.as_slice()));
             Ok(true)
         };
+    let mut parts = config::ProjectParts::default();
     for relative_root in roots {
         if derived_project_path(relative_root) {
+            continue;
+        }
+        if let Some(part) = parts.read(root, relative_root)? {
+            if expected.entries.get(relative_root) != Some(&SnapshotEntry::File(part)) {
+                return Ok(false);
+            }
+            seen_non_file += usize::from(seen_parts.insert(relative_root));
             continue;
         }
         let path = root.join(relative_root);
@@ -1592,8 +1771,13 @@ fn snapshot_matches_disk_entries(
 pub(crate) fn capture_snapshot(root: &Path, roots: &[PathBuf]) -> Result<ProjectSnapshot> {
     let mut entries = BTreeMap::new();
     let mut files = Vec::new();
+    let mut parts = config::ProjectParts::default();
     for relative_root in roots {
         if derived_project_path(relative_root) {
+            continue;
+        }
+        if let Some(part) = parts.read(root, relative_root)? {
+            entries.insert(relative_root.clone(), SnapshotEntry::File(part));
             continue;
         }
         let path = root.join(relative_root);
@@ -1664,6 +1848,24 @@ mod review_threshold_tests {
     use std::thread;
     use tungstenite::{Message, WebSocket, protocol::Role};
 
+    fn context(root: &Path) -> BoundContext {
+        BoundContext {
+            id: 1,
+            initialized: true,
+            project: root.display().to_string(),
+            root: root.display().to_string(),
+            experience: root.display().to_string(),
+            source: root.join("src").display().to_string(),
+            resource_lease: None,
+            place_id: Some(20),
+            game_id: Some(10),
+            selector: String::new(),
+            runtime_id: Some("staged-review".into()),
+            plugin_build: None,
+            fingerprint: String::new(),
+        }
+    }
+
     #[test]
     fn a_staged_push_reviews_against_the_authored_projects_threshold() {
         // Pinning the staged context selects it process-wide; keep this isolated.
@@ -1719,21 +1921,7 @@ mod review_threshold_tests {
                 .exists(),
             "the stage carries no place configuration"
         );
-        let context = BoundContext {
-            id: 1,
-            initialized: true,
-            project: root.display().to_string(),
-            root: root.display().to_string(),
-            experience: root.display().to_string(),
-            source: root.join("src").display().to_string(),
-            resource_lease: None,
-            place_id: Some(20),
-            game_id: Some(10),
-            selector: String::new(),
-            runtime_id: Some("staged-review".into()),
-            plugin_build: None,
-            fingerprint: String::new(),
-        };
+        let context = context(&root);
         let bridge = fixture();
         let stream = connect(&bridge, 0, edit_info("staged-review", 20));
         let reviews = Arc::new(Mutex::new(Vec::new()));
@@ -1781,6 +1969,7 @@ mod review_threshold_tests {
             &bridge,
             StagedPushRequest {
                 plan,
+                studio: &ProjectSnapshot::default(),
                 prepared_documents: HashMap::new(),
                 virtual_files: None,
                 guard: None,
@@ -1816,6 +2005,93 @@ mod review_threshold_tests {
         drop(bridge);
         plugin.join().unwrap();
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// What a push takes out of Studio, each row with a file as the last sync
+    /// had it and as it is now.
+    #[test]
+    fn what_a_file_no_longer_gives_leaves_studio() -> Result<()> {
+        let rows = [
+            (
+                "renium.project.jsonc/Lighting",
+                r#"{"$attributes":{"Mood":"calm"},"$properties":{"ClockTime":3,"FogEnd":9}}"#,
+                Some(r#"{"$properties":{"FogEnd":9}}"#),
+                r#"Lighting -@Mood; Lighting TimeOfDay="14:00:00""#,
+            ),
+            (
+                "src/shared/init.meta.json",
+                r#"{"attributes":{"A":1,"B":2},"tags":["T"]}"#,
+                Some(r#"{"attributes":{"A":1}}"#),
+                "Shared -Tags -@B",
+            ),
+            (
+                "src/shared/Main.meta.json",
+                r#"{"attributes":{"A":1}}"#,
+                None,
+                "Main -@A",
+            ),
+            ("src/shared/Note.txt", "a", None, "delete Note"),
+            ("src/shared/New/Data.json", "[1]", None, "delete New"),
+            (
+                "src/shared/Kit.model.json",
+                r#"{"className":"Folder","children":[{"name":"A","className":"Folder"},{"name":"B","className":"Part","properties":{"Transparency":1}}]}"#,
+                Some(r#"{"className":"Folder","children":[{"name":"B","className":"Part"}]}"#),
+                "delete A; B -Transparency",
+            ),
+        ];
+        for (path, before, now, expected) in rows {
+            let root = crate::tests::support::temp_dir("described-file-changes");
+            let _cleanup = crate::system::files::OnDrop::new(|| {
+                let _ = fs::remove_dir_all(&root);
+            });
+            fs::create_dir_all(config::remembered_files(&root))?;
+            fs::create_dir_all(root.join("src/shared"))?;
+            fs::write(root.join("src/shared/Main.luau"), "return 1")?;
+            fs::write(
+                root.join("renium.project.jsonc"),
+                r#"{"schemaVersion":1,"tree":{"ReplicatedStorage":{"Shared":{"$path":"src/shared"}}},"syncRules":[
+                    {"pattern":"**/*.txt","suffix":".txt","use":"txt"},{"pattern":"**/*.json","suffix":".json","use":"json"},
+                    {"pattern":"**/*.model.json","suffix":".model.json","use":"model-json"}]}"#,
+            )?;
+            let described = HashSet::from([PathBuf::from(path)]);
+            let with = |text: Option<&str>| ProjectSnapshot {
+                entries: (text.iter())
+                    .map(|text| (path.into(), SnapshotEntry::File(text.as_bytes().to_vec())))
+                    .collect(),
+            };
+            apply_snapshot_paths(&root, &described, &with(now))?;
+            let context = context(&root);
+            let services = services_for_snapshot_paths(&context, &described);
+            let source = Path::new("src");
+            let stage = ExportProjectStage::create(&root, source, &services)?;
+            let plan =
+                described_changes(&context, (&stage, source), &with(Some(before)), &described)?;
+            let deleted = (plan
+                .instance_deletes
+                .iter()
+                .flat_map(|change| &change.instances))
+            .map(|gone| format!("delete {}", gone.path_segments.last().unwrap()));
+            let changed = (plan
+                .property_removals
+                .iter()
+                .chain(&plan.extra_property_changes))
+            .map(|change| {
+                let mut said = change.path_segments.last().unwrap().clone();
+                for name in &change.reset_properties {
+                    said.push_str(&format!(" -{name}"));
+                }
+                for name in &change.deleted_attributes {
+                    said.push_str(&format!(" -@{name}"));
+                }
+                for (name, value) in &change.properties {
+                    said.push_str(&format!(" {name}={value}"));
+                }
+                said
+            });
+            let said = deleted.chain(changed).collect::<Vec<_>>().join("; ");
+            assert_eq!(said, expected, "{path}");
+        }
+        Ok(())
     }
 
     #[cfg(any(windows, target_os = "macos"))]

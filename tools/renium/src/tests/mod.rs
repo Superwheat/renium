@@ -1240,6 +1240,55 @@ fn place_export_prevents_legacy_pivot_migration_without_dropping_primary_part_pi
     fs::remove_dir_all(root).unwrap();
 }
 
+/// Studio converts the lighting of an opened place unless the place says that
+/// it is of today, each row with what the store holds and what the place says.
+#[test]
+fn a_built_place_keeps_its_lighting() {
+    let root = temp_dir("place-lighting");
+    fs::create_dir_all(root.join("Lighting")).unwrap();
+    let technology = |name: &str| json!({"_type":"EnumItem","enumType":"Technology","name":name});
+    let style = json!({"_type":"EnumItem","enumType":"LightingStyle","name":"Soft"});
+    for (held, technology, marked) in [
+        (vec![("Brightness", json!(2))], 5, true),
+        (vec![("LightingStyle", style.clone())], 5, true),
+        (
+            vec![
+                ("Technology", technology("Future")),
+                ("LightingStyle", style),
+            ],
+            4,
+            true,
+        ),
+        (vec![("Technology", technology("ShadowMap"))], 3, false),
+    ] {
+        let mut lighting = settings_instance("root", "Lighting", "Lighting", None);
+        for (name, value) in held {
+            lighting.properties.insert(name.into(), value);
+        }
+        settings_document(vec![lighting])
+            .write_file(&service_settings_path(&root.join("Lighting")))
+            .unwrap();
+        let services = vec!["Lighting".into()];
+        let build =
+            crate::rbx::model::build_rbx_place(&root, services, None, false, false, false).unwrap();
+        let built = build.dom.get_by_ref(build.service_roots[0].1).unwrap();
+        let said = match built.properties.get(&"Technology".into()) {
+            Some(RbxVariant::Enum(value)) => value.to_u32(),
+            Some(RbxVariant::EnumItem(item)) => item.value,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(said, technology);
+        let marker = match built.properties.get(&"Attributes".into()) {
+            Some(RbxVariant::Attributes(attributes)) => attributes
+                .get("RBX_LightingTechnologyUnifiedMigration")
+                .cloned(),
+            _ => None,
+        };
+        assert_eq!(marker, marked.then_some(RbxVariant::Bool(true)));
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// A place is built from the script files as they stand: a push would add
 /// the ones the store has no script for, and take out the ones whose file is
 /// gone.

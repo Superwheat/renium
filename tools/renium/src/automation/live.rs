@@ -95,6 +95,9 @@ struct Status {
     /// What the start sent again, until something else is synced.
     #[serde(skip_serializing_if = "Option::is_none")]
     note: Option<String>,
+    /// What Studio changed that no file of the project can say.
+    #[serde(skip)]
+    unheld: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -319,6 +322,10 @@ fn auto_desynced_packages(summary: &serde_json::Map<String, Value>) -> Vec<Strin
         .filter_map(Value::as_str)
         .map(str::to_string)
         .collect()
+}
+
+fn joined(notes: [Option<String>; 2]) -> Option<String> {
+    (notes.into_iter().flatten()).reduce(|said, more| format!("{said} {more}"))
 }
 
 fn record_successful_push(status: &mut Status, auto_desynced_packages: Vec<String>) {
@@ -749,7 +756,9 @@ impl Control {
     }
 
     fn snapshot(&self) -> Value {
-        json!(self.status.lock_recover().clone())
+        let mut status = self.status.lock_recover().clone();
+        status.note = joined([status.note.take(), status.unheld.take()]);
+        json!(status)
     }
 
     fn set_plugin_state(&self, state: Value) {
@@ -1275,9 +1284,11 @@ impl Manager {
         if let Some(error) = setup.error.clone() {
             control.fail_with_review(error, setup.conflicts.clone(), setup.differences.clone());
         }
-        let notes = [sent_again(&context, &setup.identity)?, setup.unkept.take()];
-        let notes = notes.into_iter().flatten().collect::<Vec<_>>();
-        control.status.lock_recover().note = (!notes.is_empty()).then(|| notes.join(" "));
+        {
+            let mut status = control.status.lock_recover();
+            status.note = joined([sent_again(&context, &setup.identity)?, setup.unkept.take()]);
+            status.unheld = setup.unheld.take();
+        }
         #[cfg(any(windows, target_os = "macos"))]
         {
             control.status.lock_recover().terrain_observation = terrain_observer.error.clone();
@@ -1950,6 +1961,11 @@ fn unpushed_edits_guard(
     let (files, roots) = (project.files.clone(), project.roots.clone());
     let baseline = baseline.clone();
     PullGuard::new(move |relative, state| {
+        if let Some((file, _)) = config::project_part(relative) {
+            let file = root.join(file);
+            return !unpushed.contains(&file)
+                && stamp(&file).is_ok_and(|now| now == baseline.get(&file).copied());
+        }
         let path = root.join(relative);
         !unpushed.contains(&path)
             && (!watched((&files, &roots), &path)
@@ -3355,6 +3371,7 @@ impl LiveLoop {
                 self.control.set_mode(setup.mode);
                 self.control
                     .set_resolution_required(setup.resolution_required);
+                self.control.status.lock_recover().unheld = setup.unheld;
                 if let Some(error) = setup.error.clone() {
                     self.control.fail_with_review(
                         error,
@@ -3569,6 +3586,7 @@ impl LiveLoop {
                 self.control.set_mode(setup.mode);
                 self.control
                     .set_resolution_required(setup.resolution_required);
+                self.control.status.lock_recover().unheld = setup.unheld;
                 if let Some(error) = setup.error.clone() {
                     self.control.fail_with_review(
                         error,
@@ -3915,6 +3933,7 @@ impl LiveLoop {
         status.pulls = status.pulls.saturating_add(1);
         status.note = None;
         status.read_only_links_restored = pulled.published.read_only_links_restored.clone();
+        status.unheld.clone_from(&pulled.published.unheld);
         if self.blocked.is_empty() {
             status.error = None;
         }

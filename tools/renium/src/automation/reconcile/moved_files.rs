@@ -689,7 +689,7 @@ impl Stores<'_> {
     fn last(&mut self, service: &str) -> Result<&mut Store> {
         if !self.last.contains_key(service) {
             let file = self.file(service);
-            let kept = self.synced.store(file.strip_prefix(self.root)?);
+            let kept = self.synced.kept(file.strip_prefix(self.root)?);
             let document = match kept {
                 Some(bytes) => SettingsBytecode::decode_structure(&bytes)?,
                 None => self.store(service)?.document.clone(),
@@ -987,7 +987,7 @@ impl Stores<'_> {
         }
         let store = self.file(service);
         let kept = (!lost.is_empty()).then(|| store.strip_prefix(self.root));
-        let Some(kept) = kept.transpose()?.and_then(|path| self.synced.store(path)) else {
+        let Some(kept) = kept.transpose()?.and_then(|path| self.synced.kept(path)) else {
             return Ok(());
         };
         let last = settings_document(Some(&SnapshotEntry::File(kept)))?;

@@ -71,6 +71,10 @@ for _, map in maps do
 	api.cancelExpectedEvent(token)
 	assert(not consume(map, target, "event", nil, nil), "cancelled expectation swallowed an edit")
 	assert(map[target] == nil)
+	local written = expect(map, target, "event", "wanted", false, nil)
+	assert(not consume(map, target, "event", "kept", nil), "another value swallowed an edit")
+	written.writing = true
+	assert(consume(map, target, "event", "kept", nil), "a value Studio changes inside the setter became an edit")
 end
 for _, key in { "propertyFingerprintByInstance", "propertyBaselineByInstance", "connectionServiceByInstance" } do
 	assert(getmetatable(state[key]).__mode == "k", "ordinary observation caches must remain weak")

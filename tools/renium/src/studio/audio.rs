@@ -156,6 +156,20 @@ fn background_command() -> Result<Command> {
     Ok(command)
 }
 
+/// Outside Windows an ended child stays in the process list until its parent
+/// waits for it, and the global worker lives for weeks.
+fn start_in_background(command: &mut Command) -> Result<()> {
+    let child = command.spawn()?;
+    #[cfg(unix)]
+    std::thread::spawn({
+        let mut child = child;
+        move || child.wait()
+    });
+    #[cfg(not(unix))]
+    drop(child);
+    Ok(())
+}
+
 fn validate_studio(pid: u32) -> Result<String> {
     #[cfg(any(windows, target_os = "macos"))]
     {
@@ -240,9 +254,7 @@ pub(crate) fn command(pid: u32, action: Action) -> Result<Value> {
         .open(dir.join("worker.lock"))?;
     if lock.try_lock().is_ok() {
         lock.unlock()?;
-        worker
-            .spawn()
-            .context("Could not start Studio audio control")?;
+        start_in_background(&mut worker).context("Could not start Studio audio control")?;
     }
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
