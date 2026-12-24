@@ -5064,7 +5064,7 @@ fn push_with_reader_platform(
     }
     let phase_started = Instant::now();
     let mut pre_routed_protected_writes =
-        take_pre_routed_protected_writes(&mut changes, binary_import.as_ref());
+        take_pre_routed_protected_writes(&mut changes, binary_import.as_ref(), &missing);
     let mut rerouted_fields = 0;
     let routed = !changes.deferred_native_rows.is_empty() && !root_writes_available(bridge)?;
     log_timing("native editor protected write routing", phase_started);
@@ -9302,16 +9302,33 @@ mod sync_tests {
                 instance.path_segments.clone(),
                 instance.path_ordinals.clone(),
             );
-            let loaded = instance.class_name == "UnionOperation" && missing.contains(&path);
+            let union = instance.class_name == "UnionOperation";
+            let scaled = instance.class_name == "MeshPart";
             let model = (instance.model.as_ref()).map(|model| {
                 let bytes = base64::decode(model).unwrap();
                 let dom = rbx_binary::from_reader(bytes.as_slice()).unwrap();
-                let union = dom.get_by_ref(dom.root().children()[0]).unwrap();
-                union.class == "UnionOperation"
-                    && union.properties.contains_key(&"AssetId".into())
-                    && !union.properties.contains_key(&"Attributes".into())
+                let loaded = dom.get_by_ref(dom.root().children()[0]).unwrap();
+                let attributes = match loaded.properties.get(&"Attributes".into()) {
+                    Some(rbx_dom_weak::types::Variant::Attributes(held)) => {
+                        held.iter().map(|(name, _)| name.clone()).collect()
+                    }
+                    _ => Vec::new(),
+                };
+                (
+                    loaded.class.to_string(),
+                    loaded.properties.contains_key(&"AssetId".into()),
+                    attributes,
+                )
             });
-            if model != loaded.then_some(true) {
+            let want = ((union || scaled) && missing.contains(&path)).then(|| {
+                let attributes = scaled.then(|| "RBXRefinementScale".into());
+                (
+                    instance.class_name.clone(),
+                    union,
+                    attributes.into_iter().collect(),
+                )
+            });
+            if model != want {
                 return Err(format!("{} comes as {model:?}", path.0.join(".")));
             }
         }
@@ -9377,7 +9394,8 @@ mod sync_tests {
                     "Camera",
                     "UnionOperation",
                     "Script",
-                ][rng.below(6)];
+                    "MeshPart",
+                ][rng.below(7)];
                 let mut instance = SettingsBytecodeInstance::new(
                     format!("id{index}"),
                     ["Crate", "Door", "Lamp", "Spawn"][rng.below(4)].into(),
@@ -9403,6 +9421,11 @@ mod sync_tests {
                         instance
                             .properties
                             .insert("Content".into(), json!("rbxassetid://1"));
+                    }
+                    "MeshPart" => {
+                        instance
+                            .attributes
+                            .insert("RBXRefinementScale".into(), json!(0.5));
                     }
                     "ObjectValue" => {
                         instance.properties.insert(
@@ -10395,6 +10418,20 @@ mod sync_tests {
             !sent[0].attributes_complete,
             "the import brought the attributes, which stay"
         );
+
+        for (pack, is_new, writes) in [("", true, 0), ("", false, 1), ("rbxassetid://1", true, 1)] {
+            let decal = row(
+                &["ReplicatedStorage", "Face"],
+                "Decal",
+                &[("TexturePack", json!(pack))],
+            );
+            let place = (decal.path_segments.clone(), decal.path_ordinals.clone());
+            untouched.property_changes = vec![decal];
+            let missing = is_new.then_some(place).into_iter().collect();
+            let rows = take_pre_routed_protected_writes(&mut untouched, None, &missing);
+            assert_eq!(rows.len(), writes, "{pack:?} on a new decal: {is_new}");
+            assert!(untouched.property_changes.is_empty());
+        }
     }
 
     #[test]

@@ -273,18 +273,25 @@ pub(crate) fn editor_instance_descriptor_from_path(
     })
 }
 
-/// The row of an instance that Studio has to load (`loaded_fields`), without
-/// its identity and what the push sets by itself: references and attributes.
+/// The row of an instance that Studio has to load, for a saved field
+/// (`loaded_fields`) or an attribute of Roblox's own that no script can set,
+/// without its identity and what the push sets by itself: references and the
+/// other attributes.
 fn loaded_row(instance: &SettingsBytecodeInstance) -> Option<Box<SettingsBytecodeInstance>> {
+    let set_by_roblox = |name: &str| {
+        name.starts_with("RBX") && !crate::settings::equivalence::is_engine_managed_attribute(name)
+    };
     let fields = crate::rbx::decode::loaded_fields(&instance.class_name);
-    if !(fields.iter()).any(|name| instance.properties.contains_key(*name)) {
+    if !(fields.iter()).any(|name| instance.properties.contains_key(*name))
+        && !(instance.attributes.keys()).any(|name| set_by_roblox(name))
+    {
         return None;
     }
     let mut row = Box::new(SettingsBytecodeInstance {
         parent_index: None,
-        attributes: Map::new(),
         ..instance.clone()
     });
+    row.attributes.retain(|name, _| set_by_roblox(name));
     row.properties.retain(|name, value| {
         !matches!(name.as_str(), "UniqueId" | "HistoryId")
             && !settings_value_contains_reference(value)

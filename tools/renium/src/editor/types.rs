@@ -918,9 +918,12 @@ impl EditorChangeSet {
     }
 }
 
+/// `missing` are the places of the instances that Studio does not have yet: a
+/// new one holds no texture pack, which is then nothing to write.
 pub(crate) fn take_pre_routed_protected_writes(
     changes: &mut EditorChangeSet,
     binary_import: Option<&EditorBinaryImport>,
+    missing: &HashSet<(Vec<String>, Vec<usize>)>,
 ) -> Vec<Value> {
     let mut rows = Vec::new();
     for change in &mut changes.property_changes {
@@ -967,6 +970,10 @@ pub(crate) fn take_pre_routed_protected_writes(
         let Some(value) = change.properties.remove(property_name) else {
             continue;
         };
+        let place = || (change.path_segments.clone(), change.path_ordinals.clone());
+        if value == "" && missing.contains(&place()) {
+            continue;
+        }
         rows.push(json!({
             "kind": "property",
             "service": &change.service,
