@@ -830,8 +830,9 @@ local function overlaps(elements, solids, say, screen)
 		end
 		for _, solid in solids do
 			if solid.order > a.order and not solid.hidden and #solid.kids <= 3 and solid.h <= 2.5 * ink.h and not meant(solid, a) then
-				local across = shared(ink, solid, ACROSS)
-				if across >= 3 and across < 0.9 * ink.w and shared(ink, solid, DOWN) >= 0.5 * lineHeight(a) then
+				local seen = overlap(solid.view, solid)
+				local across = shared(ink, seen, ACROSS)
+				if across >= 3 and across < 0.9 * ink.w and shared(ink, seen, DOWN) >= 0.5 * lineHeight(a) then
 					say(a, 74, `%s covers {px(across)} of its text`, { other = solid })
 				end
 			end
