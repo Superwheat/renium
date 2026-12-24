@@ -513,7 +513,7 @@ pub(crate) fn prepare_editor_settings_changes_from(
             let previous_entry = previous.entries.get(&path);
             let current_entry = current.entries.get(&path);
             if previous_entry.is_some() && current_entry.is_none() {
-                bail!("{}", missing_store_message(&path));
+                bail!("{}", missing_store_message(&[&path]));
             }
             let alone = by_changed
                 .then(|| edited_store_alone(&path, current_entry, previous_entry))

@@ -177,9 +177,9 @@ pub(crate) fn json_alike(left: &Value, right: &Value) -> bool {
     }
 }
 
-/// What a JSON file both sides edited holds: the member of an object that one
-/// side alone changed is that side's. Where both changed one it is the
-/// editor's, and `clashed` says so.
+/// What a JSON file both sides edited holds: the member of an object, or the
+/// named element of an array, that one side alone changed is that side's.
+/// Where both changed one it is the editor's, and `clashed` says so.
 pub(crate) fn merged_json(
     base: Option<&Value>,
     editor: Option<&Value>,
@@ -195,6 +195,25 @@ pub(crate) fn merged_json(
     }
     if alike(editor, base) {
         return studio.cloned();
+    }
+    if let (Some(Value::Array(base)), Some(Value::Array(mine)), Some(Value::Array(theirs))) =
+        (base, editor, studio)
+        && let [Some(was), Some(names), Some(others)] = [base, mine, theirs].map(|of| names_of(of))
+    {
+        let at = |names: &[String], name| names.iter().position(|other| other == name);
+        let mut merged = Vec::new();
+        for name in names
+            .iter()
+            .chain(others.iter().filter(|name| !names.contains(name)))
+        {
+            merged.extend(merged_json(
+                at(&was, name).map(|index| &base[index]),
+                at(&names, name).map(|index| &mine[index]),
+                at(&others, name).map(|index| &theirs[index]),
+                clashed,
+            ));
+        }
+        return Some(Value::Array(merged));
     }
     let members = |value: Option<&Value>| match value {
         None => Some(Map::new()),
@@ -425,22 +444,23 @@ impl JsoncWriter<'_> {
     }
 }
 
+/// The names that tell the elements of an array apart, where they do.
+fn names_of(values: &[Value]) -> Option<Vec<String>> {
+    let name = |value: &Value| {
+        let name = (value.as_str()).or_else(|| value.get("name").or(value.get("Name"))?.as_str());
+        name.map(str::to_string)
+    };
+    let names = values.iter().map(name).collect::<Option<Vec<_>>>()?;
+    let distinct = names.iter().collect::<std::collections::HashSet<_>>().len();
+    (distinct == names.len()).then_some(names)
+}
+
 /// Where each element of `held` stands in `value`, which has those kept first
 /// and in their order; the count of them. Elements are told by their name or,
 /// where the arrays have the same length, by their place.
 fn elements_kept(held: &[Value], value: &[Value]) -> Option<(Vec<Option<usize>>, usize)> {
-    fn name(value: &Value) -> Option<&str> {
-        (value.as_str()).or_else(|| value.get("name").or(value.get("Name"))?.as_str())
-    }
-    let names = |values: &[Value]| {
-        let names = values.iter().map(name).collect::<Option<Vec<_>>>()?;
-        let mut sorted = names.clone();
-        sorted.sort_unstable();
-        sorted.dedup();
-        (sorted.len() == names.len()).then(|| names.into_iter().map(str::to_string).collect())
-    };
     let by_name = || -> Option<(Vec<Option<usize>>, usize)> {
-        let (from, to): (Vec<String>, Vec<String>) = (names(held)?, names(value)?);
+        let (from, to) = (names_of(held)?, names_of(value)?);
         let mut known = 0;
         let kept = (from.iter())
             .map(|name| {

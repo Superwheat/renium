@@ -52,7 +52,7 @@ rbx l --server "rec(me, Shop) stand(me, workspace.Map.Lava) task.wait(3) return 
 ```
 
 These report what the game did and throw only when they cannot run at all, so they need no `pcall` and no check around them.
-A `return` with several values or fields keeps the good ones when one fails: `{"coins":40,"level":"error: attempt to index nil with 'Level'"}`. An unknown child or property names the nearest ones there are, or what the instance holds, and an error about nil names the expression that was nil and what its module has instead.
+A `return` with several values or fields keeps the good ones when one raises an error: `{"coins":40,"level":"error: attempt to index nil with 'Level'"}`. The run still counts as failed, here and in `--server`, `--client` and `--result` of a test or wait. An unknown child or property names the nearest ones there are, or what the instance holds, and an error about nil names the expression that was nil and what its module has instead.
 
 ## Wait and measure
 

@@ -1100,6 +1100,15 @@ pub(crate) fn other_content_uri_name(class_name: &str, name: &str) -> Option<&'s
     }
 }
 
+/// Whether `properties` states a content URI under the other name it has.
+pub(crate) fn states_other_content_uri(
+    class_name: &str,
+    name: &str,
+    properties: &Map<String, Value>,
+) -> bool {
+    other_content_uri_name(class_name, name).is_some_and(|other| properties.contains_key(other))
+}
+
 /// The refusal of an instance that holds two URIs under those names.
 pub(crate) fn content_uri_conflict(
     path: &str,

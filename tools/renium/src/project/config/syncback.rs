@@ -12,6 +12,7 @@ use anyhow::{Context, Result, bail};
 use globset::escape as escape_glob;
 use serde_json::{Map, Value, json};
 
+use crate::automation::reconcile::UnkeptValues;
 use crate::bytecode::apply_file_mutations;
 use crate::bytecode::edit::validate_settings_model_internal_references;
 use crate::editor::paths::{
@@ -767,6 +768,7 @@ pub(crate) fn syncback_project_projection(
     loaded: &LoadedProject,
     stage: &ProjectionStage,
     last_sync: Option<&SyncedFiles>,
+    unkept: &mut UnkeptValues,
 ) -> Result<Vec<Unheld>> {
     if !stage.is_temporary() {
         return Ok(Vec::new());
@@ -798,7 +800,7 @@ pub(crate) fn syncback_project_projection(
     }
     let mut parts = BTreeMap::new();
     if !documents.is_empty() {
-        parts = plan_composed_services(loaded, stage, documents, last_sync, &mut plan)?;
+        parts = plan_composed_services((loaded, stage), documents, (last_sync, unkept), &mut plan)?;
     }
     let unheld = std::mem::take(&mut plan.unheld);
     plan.apply()?;
@@ -1025,16 +1027,23 @@ fn reverse_parts(
 /// Plans the files of the composed services, and gives the parts of the
 /// project file.
 fn plan_composed_services(
-    loaded: &LoadedProject,
-    stage: &ProjectionStage,
+    (loaded, stage): (&LoadedProject, &ProjectionStage),
     mut documents: HashMap<String, SettingsBytecode>,
-    last_sync: Option<&SyncedFiles>,
+    (last_sync, unkept): (Option<&SyncedFiles>, &mut UnkeptValues),
     plan: &mut ReversePlan,
 ) -> Result<BTreeMap<PathBuf, Option<Vec<u8>>>> {
     let services = documents.keys().cloned().collect();
     let made = Composed::of(loaded, &services, Some(stage.root()))?;
     for document in documents.values_mut() {
         canonicalize_projection_references(document)?;
+    }
+    if let UnkeptValues::Known(known) = unkept {
+        for (service, document) in &mut documents {
+            if let Some(made) = made.services.documents.get(service) {
+                known.give(std::slice::from_ref(service), made, document);
+            }
+        }
+        known.save()?;
     }
     let changed = StagedServices::of(stage.root(), documents);
     let mut studio = Studio::of(&changed);
@@ -1045,7 +1054,12 @@ fn plan_composed_services(
     }
     owners.sort_by_key(|owner| owner.target.len());
     let mut apart = settle_owners(loaded, &mut owners, &made.services, &mut studio, plan)?;
-    let (made, files, unsaid) = described_as_held(loaded, &services, made, &studio, last_sync)?;
+    let found = match unkept {
+        UnkeptValues::Sent { sent, found } => Some((&*sent, found)),
+        _ => None,
+    };
+    let (made, files, unsaid) =
+        described_as_held((loaded, &services), made, &studio, last_sync, found)?;
     for unsaid in &unsaid {
         apart.extend(studio.places_of(&made, &unsaid.path));
     }

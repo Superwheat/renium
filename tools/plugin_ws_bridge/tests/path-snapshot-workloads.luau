@@ -82,14 +82,19 @@ do
 			end
 		end },
 		pathCacheKey = Identity.pathCacheKey,
+		includeManagedInstance = function(_, _, instance)
+			return instance.ClassName ~= "TouchTransmitter"
+		end,
 	}, "", "captureSnapshotRoots")
 	local half = count // 2
 	onDescendants[models[half + 1]] = function()
 		yieldPending = true
 	end
+	-- A copy holds everything but what the engine makes for itself.
+	parts[1].ClassName = "TouchTransmitter"
 	local originalByPath, originalRoots, nonArchivable, instanceCount =
 		captureSnapshotRoots({ { target = props, preserved = {} } })
-	assert(yields == 1 and #originalRoots == count and #nonArchivable == 0 and instanceCount == count * 2)
+	assert(yields == 1 and #originalRoots == count and #nonArchivable == 0 and instanceCount == count * 2 - 1)
 	assert(scans[props] == 3, `Expected the capture scan plus one sibling scan per snapshot, got {scans[props]}`)
 	for index = 1, count do
 		local ordinal = if index <= half then index else index + 1

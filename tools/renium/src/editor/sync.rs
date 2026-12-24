@@ -15,6 +15,7 @@ use crate::app::output::{
     global_log_enabled, global_pretty_output, global_yes, log_global, print_json_result,
 };
 use crate::app::timing::{current_millis, elapsed_ms, log_timing};
+use crate::automation::reconcile::note_not_taken;
 use crate::automation::{op, presence::OPENS_STUDIO};
 use crate::bytecode::{
     SettingsFileLock, acquire_settings_file_locks, parse_path_and_ordinals, place_editor_target,
@@ -105,7 +106,6 @@ pub(crate) struct StudioChangeGuard {
     pub(crate) runtime_id: String,
     pub(crate) change_seq: u64,
     pub(crate) tracking_guard_id: Option<String>,
-    pub(crate) runtime_bootstrap_safe: bool,
     pub(crate) service_generations: BTreeMap<String, u64>,
 }
 
@@ -4060,12 +4060,12 @@ pub(crate) fn finish_committed_saved_fields(
     if let Err(error) =
         apply_saved_field_differences(saved, project, bridge, summary, receipt.as_ref())
     {
-        record_unsupported_properties(
+        let reason = format!("{error:#}");
+        note_not_taken(
             summary,
-            saved
-                .fields
-                .iter()
-                .map(|field| format!("{} ({error:#})", field.label())),
+            (saved.fields.iter())
+                .map(|field| field.not_taken(&reason))
+                .collect(),
         );
     }
     warn_unsupported_properties(summary);
@@ -4132,27 +4132,23 @@ fn apply_saved_field_writes(
     let mut unsupported = Vec::new();
     for difference in &saved.fields {
         if difference.ambiguous {
-            unsupported.push(format!(
-                "{} (duplicate sibling names along {})",
-                difference.label(),
-                difference.path_segments.join(".")
-            ));
+            unsupported.push(difference.not_taken("duplicate sibling names along its path"));
             continue;
         }
         match write(runtime, difference) {
             Ok(true) => applied += 1,
             Ok(false) => {}
-            Err(error) => unsupported.push(format!("{} ({error:#})", difference.label())),
+            Err(error) => unsupported.push(difference.not_taken(&format!("{error:#}"))),
         }
     }
     if applied > 0 {
         summary.insert("savedFieldsApplied".to_string(), json!(applied));
     }
-    record_unsupported_properties(summary, unsupported);
+    note_not_taken(summary, unsupported);
     Ok(())
 }
 
-fn record_unsupported_properties(
+pub(crate) fn record_unsupported_properties(
     summary: &mut Map<String, Value>,
     names: impl IntoIterator<Item = String>,
 ) {
@@ -4225,6 +4221,43 @@ fn warn_unsupported_properties(summary: &Map<String, Value>) {
             names.join(", ")
         ),
     );
+}
+
+/// Takes the writes out of a push's summary that Roblox answered with another
+/// value. The push of a value asked for by itself fails with them; another one
+/// goes on and names them.
+fn take_unretained_writes(summary: &mut Map<String, Value>, goes_on: bool) -> Result<()> {
+    let Some(Value::Array(rows)) = summary.get_mut("protectedWrites") else {
+        return Ok(());
+    };
+    let (unretained, protected) = std::mem::take(rows)
+        .into_iter()
+        .partition::<Vec<_>, _>(|row| row.get("notKept").is_some());
+    *rows = protected;
+    if !goes_on && let Some(row) = unretained.first() {
+        bail!("{}", row["notKept"].as_str().unwrap_or_default());
+    }
+    note_not_taken(summary, unretained);
+    Ok(())
+}
+
+fn settle_protected_summary(
+    summary: &mut Map<String, Value>,
+    applied_offline: bool,
+    writes: Vec<Value>,
+) {
+    if applied_offline || !writes.is_empty() {
+        // Protected values still require full readback. An in-process
+        // commit proof fences that readback; it does not assert equality.
+        summary.remove("nativeVerifiedServices");
+        summary.remove("fieldVerifiedServices");
+    }
+    if applied_offline {
+        summary.remove("verifiedPushProof");
+    } else {
+        summary.remove("protectedPending");
+        note_not_taken(summary, writes);
+    }
 }
 
 struct PendingProtectedWrites {
@@ -4359,37 +4392,6 @@ fn prepare_protected_writes(
         writes,
         supplemental,
     } = pending;
-    if args.no_review && !writes.is_empty() {
-        let named = writes
-            .iter()
-            .take(5)
-            .map(|row| {
-                let path = row
-                    .get("pathSegments")
-                    .and_then(Value::as_array)
-                    .map(|segments| {
-                        segments
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .collect::<Vec<_>>()
-                            .join(".")
-                    })
-                    .unwrap_or_default();
-                let name = row.get("name").and_then(Value::as_str).unwrap_or("?");
-                match (row.get("oldValue"), row.get("value")) {
-                    (Some(previous), Some(requested)) => {
-                        format!("{path}.{name} ({previous} -> {requested})")
-                    }
-                    _ => format!("{path}.{name}"),
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        bail!(
-            "Studio could not apply {} protected write(s) ({named}); all changes were rolled back and remain pending",
-            writes.len()
-        );
-    }
     let needs_approval = !args.yes && !global_yes();
     let apply_offline = if offline_route {
         if needs_approval {
@@ -4789,6 +4791,7 @@ fn push_with_reader_platform(
             return Ok(summary);
         }
         ensure_editor_summary_succeeded(&summary)?;
+        take_unretained_writes(&mut summary, args.edited_values.is_empty())?;
         if args.verify_sources || summary.contains_key("nativeVerifiedServices") {
             verify_pushed_sources(
                 bridge,
@@ -4920,15 +4923,7 @@ fn push_with_reader_platform(
                 summary.insert("_inlineReleaseResult".to_string(), release_result);
             }
         }
-        if protected.apply_offline {
-            summary.remove("verifiedPushProof");
-        }
-        if protected.apply_offline || !protected.writes.is_empty() {
-            // Protected values still require full readback. An in-process
-            // commit proof fences that readback; it does not assert equality.
-            summary.remove("nativeVerifiedServices");
-            summary.remove("fieldVerifiedServices");
-        }
+        settle_protected_summary(&mut summary, protected.apply_offline, protected.writes);
         log_timing("native editor transaction commit", phase_started);
         if let Some(settings) = settings_transaction.take() {
             settings.commit();
@@ -7151,7 +7146,7 @@ fn build_native_import(
 
 /// Reads the instances a document left in its store file before the
 /// document is edited: an edited store is written whole.
-fn read_whole_for_edit(
+pub(crate) fn read_whole_for_edit(
     document: Option<&mut Arc<SettingsBytecode>>,
     src_root: &Path,
     service: &str,
@@ -10263,7 +10258,10 @@ mod saved_field_review_tests {
             },
         )
         .unwrap();
-        assert_eq!(result["protectedPending"], 1);
+        assert_eq!(
+            result["unsupportedProperties"],
+            json!(["Workspace.MaterialVariant.TexturePack (scripts cannot set it)"])
+        );
         assert_eq!(
             parses.get(),
             1,
@@ -10544,14 +10542,17 @@ mod saved_field_review_tests {
             &mut summary,
             Some(&receipt),
             |runtime, field| {
-                seen.push((runtime.to_owned(), field.label()));
+                seen.push((runtime.to_owned(), field.property.clone()));
                 Ok(true)
             },
         )
         .unwrap();
         assert_eq!(
             seen,
-            [("saved-field-review".to_owned(), writable.fields[0].label())]
+            [(
+                "saved-field-review".to_owned(),
+                writable.fields[0].property.clone()
+            )]
         );
         assert_eq!(summary["savedFieldsApplied"], 1);
         for (key, wrong) in [

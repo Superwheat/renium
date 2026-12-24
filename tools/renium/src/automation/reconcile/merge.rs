@@ -1,5 +1,7 @@
+use super::kept_scripts::with_kept_scripts;
 use super::unlike_rows::unlike_rows;
 use super::*;
+use crate::snapshot::export::is_store_path;
 
 #[cfg(test)]
 pub(crate) fn merge_snapshots(
@@ -36,6 +38,43 @@ pub(crate) fn merge_snapshots_with_changes(
 }
 
 pub(crate) fn merge_snapshot_sides(
+    sides: &SnapshotSides<'_>,
+    decisions: ConflictDecisions,
+    known_differences: Option<&HashSet<PathBuf>>,
+) -> Result<(ProjectSnapshot, Vec<Conflict>, MergeChanges)> {
+    let merge = merge_sides_deciding(sides, decisions.clone(), known_differences)?;
+    let (merged, _, changes) = &merge;
+    let (files, studio) = (&sides.editor.entries, &sides.studio.entries);
+    let drops_file = (changes.editor.iter()).any(|path| {
+        is_source_path(path)
+            && !merged.entries.contains_key(path)
+            && files.contains_key(path)
+            && studio.contains_key(path)
+    });
+    if !drops_file {
+        return Ok(merge);
+    }
+    let mut prepared = HashMap::new();
+    for path in changes.studio.iter().filter(|path| is_store_path(path)) {
+        let current = settings_document(files.get(path))?;
+        let mut previous = settings_document(studio.get(path))?;
+        align_settings_ids_to_reference(&current, &mut previous);
+        let change = PreparedEditorSettingsChange { previous, current };
+        prepared.insert(path.clone(), change);
+    }
+    let has_file = |path: &Path| files.contains_key(path);
+    let Some(files) = with_kept_scripts(sides.editor, &prepared, &has_file)? else {
+        return Ok(merge);
+    };
+    let sides = SnapshotSides {
+        editor: &files,
+        paired: None,
+        ..*sides
+    };
+    merge_sides_deciding(&sides, decisions, known_differences)
+}
+
+fn merge_sides_deciding(
     sides: &SnapshotSides<'_>,
     decisions: ConflictDecisions,
     known_differences: Option<&HashSet<PathBuf>>,
@@ -1016,16 +1055,26 @@ pub(crate) fn settings_document(entry: Option<&SnapshotEntry>) -> Result<Setting
     Ok(document)
 }
 
-/// A store that the baseline knew and the files no longer hold says nothing
-/// about the service: Live Sync never reads it as "every instance deleted".
-pub(crate) fn missing_store_message(path: &Path) -> String {
-    let service =
-        crate::project::storage::store_service_name(path).unwrap_or_else(|| "SERVICE".into());
+/// Stores that the last sync knew and the files no longer hold say nothing
+/// about their services: they are never read as "every instance deleted".
+pub(crate) fn missing_store_message<P: AsRef<Path>>(paths: &[P]) -> String {
+    let named = super::conflict::named_paths(paths);
+    if let [path] = paths {
+        let service = service_of(path.as_ref()).unwrap_or_else(|| "SERVICE".into());
+        return format!(
+            "{named} is missing. A deleted store never empties its service in Studio. Restore the file and push it with `rbx ps {named} -u`, or write it from Studio again with `rbx pl -s {service}`"
+        );
+    }
     format!(
-        "{} is missing. A deleted store never empties its service in Studio. Restore the file and push it with `rbx ps {} -u`, or write it from Studio again with `rbx pl -s {service}`",
-        path.display(),
-        path.display()
+        "{named} are missing. A deleted store never empties its service in Studio. Restore the files and push them with `rbx ps`, or write them from Studio again with `rbx pl`"
     )
+}
+
+/// The service of the store at `path`, from the project's root.
+pub(super) fn service_of(path: &Path) -> Option<String> {
+    crate::project::storage::store_target(path)?
+        .into_iter()
+        .next()
 }
 
 pub(crate) fn short_reconciliation_value(value: Option<&Value>) -> String {
@@ -1192,7 +1241,7 @@ pub(crate) fn merge_settings_entry(
     if !first_pairing && editor.is_none() && studio.is_some() {
         // Studio's store may stand; the files' deletion may not empty the
         // service, so only Studio can be chosen.
-        let mut conflict = Conflict::new(ConflictKind::Store, path, missing_store_message(path))
+        let mut conflict = Conflict::new(ConflictKind::Store, path, missing_store_message(&[path]))
             .only(ConflictSide::Studio);
         conflict.absent = vec!["files".to_string()];
         conflicts.settle(conflict);

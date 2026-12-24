@@ -1297,6 +1297,8 @@ fn the_project_map_follows_the_stores_and_decodes_only_a_changed_store() {
     };
 
     refresh();
+    let ignored = fs::read_to_string(map_path.with_file_name(".gitignore")).unwrap();
+    assert_eq!(ignored.trim(), "map.md");
     let first = map();
     for service in ["Workspace", "ReplicatedStorage", "ServerScriptService"] {
         assert!(first.contains(&format!("- **{service}** (")), "{first}");

@@ -890,6 +890,7 @@ fn automation_pull_operation(
         &published.preserved,
         &published.settled,
     )?;
+    crate::automation::reconcile::learn_pulled(context, bridge, &published.settled)?;
     let mut result = pull_summary(&parsed_services, &published);
     if let Some((seq, runtime_id)) = pending_ack {
         let confirmed = pulled_services(context, parsed_services, &published.conflicts);
@@ -2364,6 +2365,56 @@ fn luau_operation(
     Ok(answer)
 }
 
+fn push_operation(
+    context: &automation::BoundContext,
+    parameters: &Value,
+    bridge: &BridgeServer,
+    bridge_wait_seconds: f64,
+    reviewed: bool,
+) -> Result<Value> {
+    IMPORT_REPLY_PARAMETERS.with(|slot| *slot.borrow_mut() = Some(parameters.clone()));
+    let _reply = crate::system::files::OnDrop::new(|| {
+        IMPORT_REPLY_PARAMETERS.with(|slot| slot.borrow_mut().take());
+    });
+    bridge.wait_for_all_target(bridge_wait_seconds, BridgeTarget::Main)?;
+    let args = {
+        let _span = crate::app::profile::span("push arguments");
+        automation_push_args(context, parameters, reviewed)?
+    };
+    if args.verify {
+        let summary = push_editor_changes_with_warm_bridge(args, bridge)?;
+        return Ok(Value::Object(compact_push_summary(
+            &summary, parameters, false,
+        )));
+    }
+    let whole = !push_is_filtered(parameters);
+    let delta_services = if whole {
+        None
+    } else {
+        let _span = crate::app::profile::span("push delta services");
+        selected_push_delta_services(context, &args)?
+    };
+    let read_back = whole || delta_services.is_some();
+    let mut summary = crate::automation::reconcile::retry_where_studio_changed(|| {
+        let args = args.clone();
+        if whole {
+            push_project_replacement(context, bridge, &sync_services(), args)
+        } else if let Some(services) = &delta_services {
+            push_project_delta(context, bridge, services, args, None)
+        } else {
+            #[cfg(any(windows, target_os = "macos"))]
+            return crate::automation::reconcile::push_targeted(context, bridge, args);
+            #[cfg(not(any(windows, target_os = "macos")))]
+            push_editor_changes_with_warm_bridge(args, bridge)
+        }
+    })?;
+    crate::automation::reconcile::settle_unkept(context, bridge, &mut summary, Vec::new())?;
+    crate::automation::reconcile::note_sent_again(context, bridge, &mut summary)?;
+    Ok(Value::Object(compact_push_summary(
+        &summary, parameters, read_back,
+    )))
+}
+
 fn automation_dispatch_operation(
     operation: u16,
     context: &automation::BoundContext,
@@ -2464,46 +2515,7 @@ fn automation_dispatch_operation(
         }
         op::PULL => automation_pull_operation(context, parameters, bridge, bridge_wait_seconds)
             .map(|(result, _)| result),
-        op::PUSH => {
-            IMPORT_REPLY_PARAMETERS.with(|slot| *slot.borrow_mut() = Some(parameters.clone()));
-            let _reply = crate::system::files::OnDrop::new(|| {
-                IMPORT_REPLY_PARAMETERS.with(|slot| slot.borrow_mut().take());
-            });
-            bridge.wait_for_all_target(bridge_wait_seconds, BridgeTarget::Main)?;
-            let args = {
-                let _span = crate::app::profile::span("push arguments");
-                automation_push_args(context, parameters, reviewed)?
-            };
-            if args.verify {
-                let summary = push_editor_changes_with_warm_bridge(args, bridge)?;
-                return Ok(Value::Object(compact_push_summary(
-                    &summary, parameters, false,
-                )));
-            }
-            if !push_is_filtered(parameters) {
-                let summary = push_project_replacement(context, bridge, &sync_services(), args)?;
-                return Ok(Value::Object(compact_push_summary(
-                    &summary, parameters, true,
-                )));
-            }
-            let delta_services = {
-                let _span = crate::app::profile::span("push delta services");
-                selected_push_delta_services(context, &args)?
-            };
-            if let Some(services) = delta_services {
-                let summary = push_project_delta(context, bridge, &services, args, None)?;
-                return Ok(Value::Object(compact_push_summary(
-                    &summary, parameters, true,
-                )));
-            }
-            #[cfg(any(windows, target_os = "macos"))]
-            let summary = crate::automation::reconcile::push_targeted(context, bridge, args)?;
-            #[cfg(not(any(windows, target_os = "macos")))]
-            let summary = push_editor_changes_with_warm_bridge(args, bridge)?;
-            Ok(Value::Object(compact_push_summary(
-                &summary, parameters, false,
-            )))
-        }
+        op::PUSH => push_operation(context, parameters, bridge, bridge_wait_seconds, reviewed),
         op::SET_PROPERTY if parameters.get("editor").and_then(Value::as_bool) == Some(true) => {
             bridge.wait_for_target(bridge_wait_seconds, BridgeTarget::Edit)?;
             refuse_direct_edit_during_play(bridge, context, "prop")?;

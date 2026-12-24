@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 
+use crate::automation::reconcile::Unkept;
 use crate::settings::bytecode::{
     SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance,
 };
@@ -192,6 +193,14 @@ struct Held<'a> {
     instance: &'a SettingsBytecodeInstance,
 }
 
+impl<'a> Held<'a> {
+    /// The names of its values, and whether of an attribute.
+    fn names(&self) -> impl Iterator<Item = (bool, &'a String)> + use<'a> {
+        let properties = self.instance.properties.keys().map(|name| (false, name));
+        properties.chain(self.instance.attributes.keys().map(|name| (true, name)))
+    }
+}
+
 impl Held<'_> {
     /// The one value `name`, alone in a record.
     fn alone(&self, name: &str, attribute: bool) -> Map<String, Value> {
@@ -293,6 +302,72 @@ impl Studio<'_> {
     }
 }
 
+/// The values of `given` that Studio holds otherwise than the files, which
+/// it was sent, or nothing where more than values differs.
+fn values_unkept(
+    given: &Given<'_>,
+    (made, places): (&Composed, &Lookups<'_>),
+    studio: &Studio<'_>,
+) -> Option<Vec<Unkept>> {
+    let mut unkept = Vec::new();
+    for owner in &given.fields {
+        let service = owner.target[0].as_str();
+        let (made, held) = (places.get(service)?, studio.lookups.get(service)?);
+        let (made, held) = (
+            made.held(made.at(&owner.target)?),
+            held.held(held.at(&owner.target)?),
+        );
+        if made.instance.class_name != held.instance.class_name {
+            return None;
+        }
+        unkept.extend(owner.unlike(&held, &made).map(|(attribute, name)| {
+            Unkept::of(
+                owner.target.clone(),
+                vec![1; owner.target.len()],
+                (made.instance, held.instance),
+                (attribute, name.to_string()),
+            )
+        }));
+    }
+    for transform in &given.made {
+        let made = with_texts(made.services.held(&transform.target).ok()?);
+        let mut held = with_texts(studio.services.held(&transform.target).ok()?);
+        align_settings_ids_to_reference(&made, &mut held);
+        let (root, above) = transform.target.split_last()?;
+        let paths = crate::editor::paths::build_editor_instance_paths(&made, root);
+        for (row, path) in paths.into_iter().enumerate() {
+            let (instance, path) = (&made.instances[row], path?);
+            let place = (held.instances.iter())
+                .position(|held| held.settings_id == instance.settings_id)?;
+            let [as_made, as_held] = [(&made, row), (&held, place)].map(|(document, row)| Held {
+                document,
+                instance: &document.instances[row],
+            });
+            let found = (as_made.names().chain(as_held.names()))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .filter(|(attribute, name)| !as_held.holds_alike(&as_made, name, *attribute))
+                .map(|(attribute, name)| {
+                    Unkept::of(
+                        [above, &path.path_segments].concat(),
+                        [&vec![1; above.len()][..], &path.path_ordinals].concat(),
+                        (instance, as_held.instance),
+                        (attribute, name.clone()),
+                    )
+                })
+                .collect::<Vec<_>>();
+            for value in &found {
+                value.give(&mut held.instances[place]);
+            }
+            unkept.extend(found);
+        }
+        if !documents_alike(made, held) {
+            return None;
+        }
+    }
+    Some(unkept)
+}
+
 impl ProjectionFieldOwner {
     fn gives(&self) -> bool {
         self.class_name
@@ -304,13 +379,24 @@ impl ProjectionFieldOwner {
 
     fn holds(&self, studio: &Held<'_>, made: &Held<'_>) -> bool {
         (!self.class_name || studio.instance.class_name == made.instance.class_name)
-            && (self.properties.iter()).all(|name| {
-                let class_name = &made.instance.class_name;
-                let saved = crate::bytecode::property_derived_from(class_name, name);
-                studio.holds_alike(made, saved.unwrap_or(name), false)
-            })
-            && (self.attributes.iter()).all(|name| studio.holds_alike(made, name, true))
-            && (!self.tags || studio.holds_alike(made, "Tags", false))
+            && self.unlike(studio, made).next().is_none()
+    }
+
+    /// The names it gives, and whether of an attribute, that `studio` does
+    /// not hold as `made` does.
+    fn unlike<'a>(
+        &'a self,
+        studio: &'a Held<'_>,
+        made: &'a Held<'_>,
+    ) -> impl Iterator<Item = (bool, &'a str)> {
+        let class_name = &made.instance.class_name;
+        let saved = |name: &'a String| {
+            crate::bytecode::property_derived_from(class_name, name).unwrap_or(name)
+        };
+        (self.properties.iter().map(move |name| (false, saved(name))))
+            .chain(self.attributes.iter().map(|name| (true, name.as_str())))
+            .chain(self.tags.then_some((false, "Tags")))
+            .filter(|(attribute, name)| !studio.holds_alike(made, name, *attribute))
     }
 }
 
@@ -329,7 +415,10 @@ fn with_texts((mut document, sources): ProjectedPart<'_>) -> SettingsBytecode {
 /// Whether two parts of staged copies hold the same, as a push compares them:
 /// what Studio alone gives an instance is no difference.
 pub(super) fn projected_parts_alike(left: ProjectedPart<'_>, right: ProjectedPart<'_>) -> bool {
-    let (mut left, mut right) = (with_texts(left), with_texts(right));
+    documents_alike(with_texts(left), with_texts(right))
+}
+
+fn documents_alike(mut left: SettingsBytecode, mut right: SettingsBytecode) -> bool {
     align_settings_ids_to_reference(&left, &mut right);
     let texts = |document: &mut SettingsBytecode| {
         (document.instances.iter_mut())
@@ -454,6 +543,18 @@ fn before_edits<'a>(
     Ok(before)
 }
 
+/// Those of the `sent` files that the project has otherwise.
+fn sent_otherwise(loaded: &LoadedProject, sent: &Files) -> Result<Files> {
+    let mut files = Files::new();
+    for (path, bytes) in sent {
+        let file = loaded.root.join(path);
+        if current(loaded, &file)? != *bytes {
+            files.insert(file, bytes.clone());
+        }
+    }
+    Ok(files)
+}
+
 /// The service a metadata file beside the service folders describes.
 fn metadata_stem(name: &str) -> &str {
     name.split_once(".meta.json").map_or(name, |(stem, _)| stem)
@@ -461,19 +562,21 @@ fn metadata_stem(name: &str) -> &str {
 
 /// The described files as Studio holds their instances, and what the project
 /// makes with them. A file Studio still holds as the last sync left it is the
-/// one of that sync, so what changed in it since is an edit of the files.
+/// one of that sync, so what changed in it since is an edit of the files. In
+/// one just `sent`, a value that Studio holds otherwise is `found`.
 pub(super) fn described_as_held(
-    loaded: &LoadedProject,
-    services: &BTreeSet<String>,
+    (loaded, services): (&LoadedProject, &BTreeSet<String>),
     now: Composed,
     studio: &Studio<'_>,
     last_sync: Option<&SyncedFiles>,
+    mut sent: Option<(&Files, &mut Vec<(PathBuf, Unkept)>)>,
 ) -> Result<(Composed, Files, Vec<Unheld>)> {
     let root = now.stage.root().to_path_buf();
     let own = now.files();
-    let before = match last_sync {
-        Some(files) => before_edits(loaded, services, own.keys().copied(), files)?,
-        None => Files::new(),
+    let before = match (&sent, last_sync) {
+        (Some((sent, _)), _) => sent_otherwise(loaded, sent)?,
+        (None, Some(files)) => before_edits(loaded, services, own.keys().copied(), files)?,
+        (None, None) => Files::new(),
     };
     let places = lookups(&now.services);
     let differing = (own.iter())
@@ -481,7 +584,7 @@ pub(super) fn described_as_held(
         .map(|(path, _)| path.to_path_buf())
         .chain(
             (before.keys())
-                .filter(|path| !own.contains_key(path.as_path()))
+                .filter(|path| sent.is_some() || !own.contains_key(path.as_path()))
                 .cloned(),
         )
         .collect::<BTreeSet<_>>();
@@ -531,6 +634,13 @@ pub(super) fn described_as_held(
             },
             _ => continue,
         };
+        if let Some((_, found)) = &mut sent
+            && let Some(unkept) = values_unkept(given, (made, places), studio)
+        {
+            let file = path.strip_prefix(&loaded.root)?;
+            found.extend((unkept.into_iter()).map(|unkept| (file.to_path_buf(), unkept)));
+            continue;
+        }
         let as_held = if given.made.is_empty() {
             fields_as_held(loaded, &path, &start, given, places, studio)
         } else {

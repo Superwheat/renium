@@ -128,6 +128,9 @@
 - Pushing a value to many instances takes about 1 second instead of 6 on a big game, and to 100,000 parts seconds instead of minutes. The answer shows only the instances that came out different.
 - A small push into a big place takes about half a second, also after instances were added, and about 5 seconds instead of 15 when Studio has changes of its own.
 - Each `rbx l --edit` that changes something is an undo step of its own in Studio.
+- A slow `rbx play -x`, `play -r` or `rbx test` says what it waited for, on Windows with the script whose `BindToClose` held it up.
+- A Luau run in which a returned value raised an error counts as failed and still shows the other values.
+- `rbx docs` takes several classes and members at once.
 - Pushing a moved or scaled model also brings what Studio moved along into the files, listed as `movedAlong`.
 - `rbx go 745,40,510` walks to a position, also between parts.
 
@@ -151,6 +154,10 @@
 - Pulling and pushing a big place no longer takes gigabytes of memory. A place of 200,000 instances with changes on both sides needed 9 GB and a minute, and Live Sync 6 GB. Both now stay under 1.5 GB, and Studio no longer grows by gigabytes instead.
 - Studio never takes the focus while it opens in the background, and neither do the windows of players added to a running test.
 - Edits from several sessions at the same time are all kept.
+- Work that was pushed but not saved before Studio crashed or closed comes back with the next `rbx ps` or `rbx lon`, after every crash. `Sent again:` names the files. It used to be taken for your own deletion in Studio.
+- Live Sync waits while Git moves files and goes on by itself, so `git stash -u`, `git stash pop` and switching branches lose nothing on either side. A store file that is away no longer empties its service in Studio.
+- One value Studio does not keep, or that nothing can set, no longer stops the rest of a push or Live Sync. It is named once and stays in the files.
+- `rbx init` keeps the generated `RENIUM/map.md` out of Git, so it no longer blocks a stash or a branch switch.
 - `rbx test --push` no longer opens several clients because an earlier session had them, and Play started right after a stop no longer fails with a timeout in large games.
 - `rbx pi` over an existing project stops and lists the files changed since the last import or sync instead of overwriting them.
 - Building onto the place you imported keeps its other services and settings, however often you build.

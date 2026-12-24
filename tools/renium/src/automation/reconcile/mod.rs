@@ -76,7 +76,9 @@ mod guards;
 mod identity;
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod import_settle;
+mod kept_scripts;
 mod merge;
+mod open_place;
 mod pairing;
 mod push_flow;
 #[cfg(all(test, any(windows, target_os = "macos")))]
@@ -91,6 +93,7 @@ mod staging;
 mod tests;
 mod text_merge;
 mod types;
+mod unkept;
 mod unlike_rows;
 #[cfg(windows)]
 pub(crate) use types::NativeRelay;
@@ -101,12 +104,17 @@ pub(crate) use coordinator::*;
 pub(crate) use guards::*;
 pub(crate) use identity::*;
 pub(crate) use merge::*;
+pub(crate) use open_place::{learn_pulled, note_sent_again, remember_place, sent_again};
 pub(crate) use pairing::*;
 pub(crate) use push_flow::*;
 pub(crate) use push_plan::*;
 pub(crate) use replacement::*;
 pub(crate) use staging::*;
 pub(crate) use types::*;
+pub(crate) use unkept::{
+    Known as KnownUnkept, Unkept, UnkeptValues, note_not_taken, settle as settle_unkept,
+    unkept_note, unkept_path,
+};
 pub(crate) use verify::*;
 
 use crate::system::LockRecover;
