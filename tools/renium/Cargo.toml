@@ -108,8 +108,11 @@ codegen-units = 16
 [profile.release.package."*"]
 codegen-units = 1
 
+# Renium's own code spends its time in its dependencies, the disk and Studio:
+# built for size it runs as fast and the program is a fifth smaller.
 [profile.release.package.renium]
-codegen-units = 256
+codegen-units = 16
+opt-level = "s"
 
 [profile.fast]
 inherits = "release"
@@ -117,6 +120,10 @@ opt-level = 1
 lto = "off"
 codegen-units = 256
 incremental = true
+
+[profile.fast.package.renium]
+opt-level = 1
+codegen-units = 256
 
 [profile.fast.package."*"]
 opt-level = 2

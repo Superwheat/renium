@@ -597,6 +597,14 @@ fn add_batch_rejects_bad_items_without_writing_any_store() {
             r#"[{"parent":"","name":"A","class":"Folder"}]"#,
             "names no service",
         ),
+        (
+            r##"[{"parent":"Workspace","name":"A","class":"Folder","ref":"a"},{"op":"remove","path":"#a"},{"parent":"#a","name":"B","class":"Part"}]"##,
+            "Batch op 2 (add): parent #a was removed by an earlier op",
+        ),
+        (
+            r##"[{"parent":"Workspace","name":"A","class":"Folder","ref":"a"},{"op":"remove","path":"#a"},{"op":"upsert","parent":"#a.B","name":"C","class":"Part"}]"##,
+            "Batch op 2 (upsert): parent #a.B was removed by an earlier op",
+        ),
     ] {
         let refused = err(ops);
         assert!(refused.contains(said), "{refused}");

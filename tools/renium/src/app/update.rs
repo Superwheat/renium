@@ -172,11 +172,26 @@ struct UpdatePayload {
     components: BTreeMap<String, PlatformArtifacts>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct PlatformArtifacts {
     cli: Option<UpdateArtifact>,
     plugin: Option<UpdateArtifact>,
     extension: Option<UpdateArtifact>,
+}
+
+impl UpdatePayload {
+    /// What a release has for one system. The Studio plugin is one file for all
+    /// of them, and the Linux rows leave it out: Renium 0.7.6 fails where one
+    /// names a plugin.
+    fn artifacts(&self, platform: &str) -> Result<PlatformArtifacts> {
+        let mut artifacts = self
+            .components
+            .get(platform)
+            .with_context(|| format!("Release {} has no {platform} artifacts", self.version))?
+            .clone();
+        artifacts.plugin = self.components.values().find_map(|row| row.plugin.clone());
+        Ok(artifacts)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -214,7 +229,7 @@ impl UpdateComponent {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct UpdateArtifact {
     url: String,
     sha256: String,
@@ -761,7 +776,7 @@ pub fn run_update(args: UpdateArgs) -> Result<()> {
             let latest = Version::parse(&manifest.payload.version)
                 .with_context(|| format!("Invalid release version {}", manifest.payload.version))?;
             let platform = platform_key();
-            let components = manifest.payload.components.get(&platform);
+            let components = manifest.payload.artifacts(&platform).ok();
             let response = json!({
                 "ok": true,
                 "currentVersion": crate::app::build::VERSION,
@@ -1066,7 +1081,7 @@ fn spawn_agent_update_check() {
 }
 
 fn claim_update_notice_slot() -> bool {
-    let Ok(root) = user_data_dir() else {
+    let Ok(root) = lifecycle_state_dir() else {
         return false;
     };
     let stamp = root.join("update-notice.stamp");
@@ -1199,16 +1214,7 @@ fn apply_update(
         auto::refuse_when_busy()?;
     }
     let platform = platform_key();
-    let components = manifest
-        .payload
-        .components
-        .get(&platform)
-        .with_context(|| {
-            format!(
-                "Release {} has no {platform} artifacts",
-                manifest.payload.version
-            )
-        })?;
+    let components = &manifest.payload.artifacts(&platform)?;
     let mut requested = if requested.is_empty() {
         default_update_components(components)?
     } else if requested
@@ -1534,7 +1540,9 @@ fn apply_update(
         plan.phase = "applying".to_string();
         write_pending_update_transaction(&plan)?;
         let result = (|| -> Result<(Vec<UpdateComponent>, Vec<UpdateComponent>)> {
-            apply_staged_update_plan(&plan, _lifecycle_lock)?;
+            for notice in apply_staged_update_plan(&plan, _lifecycle_lock)? {
+                eprintln!("[renium] warning: {notice}");
+            }
             Ok((plan.components.clone(), Vec::new()))
         })();
         let (applied, scheduled) = match result {
@@ -2550,9 +2558,11 @@ fn apply_staged_update_plan(
                 .arg("setup")
                 .arg("--repair")
                 .arg("--file")
-                .arg(&plugin.source)
-                .arg("--dir")
-                .arg(target_dir);
+                .arg(&plugin.source);
+            // An older release only puts its own native helper back in a full setup.
+            if Version::parse(&plan.version)? >= Version::parse(crate::app::build::VERSION)? {
+                command.arg("--dir").arg(target_dir);
+            }
             _lifecycle_lock.apply_to_command(&mut command);
             let status = command
                 .status()
@@ -2622,6 +2632,8 @@ fn apply_staged_update_plan(
         #[cfg(not(windows))]
         install_cli_update(&plan.target, core_root)?;
     }
+    #[cfg(target_os = "macos")]
+    crate::studio::native::serializer::keep_helper_of_update();
     Ok(notices)
 }
 
@@ -3254,7 +3266,9 @@ fn paths_overlap_physically(left: &Path, right: &Path) -> Result<bool> {
     Ok(paths_equal(&left, &right) || left.starts_with(&right) || right.starts_with(&left))
 }
 
-fn lifecycle_state_dir() -> Result<PathBuf> {
+/// Where stands what has to outlive updates: on Linux the data folder is the
+/// install, which an update replaces.
+pub(crate) fn lifecycle_state_dir() -> Result<PathBuf> {
     if cfg!(windows) || cfg!(target_os = "macos") {
         return user_data_dir();
     }
@@ -3886,6 +3900,13 @@ mod minimum_version_tests {
         let manifest: SignedUpdateManifest = serde_json::from_str(text).unwrap();
         assert!(manifest.minimum_version.is_none());
         assert_eq!(serde_json::to_string(&manifest).unwrap(), text);
+        let rows: UpdatePayload = serde_json::from_str(
+            r#"{"schemaVersion":1,"version":"1.4.0","components":{"linux-x86_64":{"cli":null,"plugin":null,"extension":null},"windows-x86_64":{"cli":null,"plugin":{"url":"u","sha256":"h"},"extension":null}}}"#,
+        )
+        .unwrap();
+        let plugin = rows.artifacts("linux-x86_64").unwrap().plugin;
+        assert_eq!(plugin.map(|plugin| plugin.url).as_deref(), Some("u"));
+        assert!(rows.artifacts("linux-riscv64").is_err());
         let with: SignedUpdateManifest = serde_json::from_str(
             r#"{"payload":{"schemaVersion":1,"version":"1.4.0","components":{}},"signature":"s","minimumVersion":"1.3.2","minimumVersionSignature":"m"}"#,
         )

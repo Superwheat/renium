@@ -110,6 +110,65 @@ pub(crate) fn validate_rbxm_version(bytes: &[u8], expected: &str) -> Result<()> 
     Ok(())
 }
 
+/// What the update of Renium 0.7.6 leaves out, done once by the program it installed.
+#[cfg(target_os = "macos")]
+pub(crate) use serializer::replace_older_helper as finish_update;
+
+/// Renium 0.7.6 kept keys inside the installation, which updates replace, and
+/// its update has no plugin for the Studio Vinegar runs: the first run that
+/// finds that one puts the plugin there; `rbx setup` and updates keep it.
+#[cfg(target_os = "linux")]
+pub(crate) fn finish_update() -> Result<()> {
+    let state = update::lifecycle_state_dir()?;
+    move_user_files(&update::user_data_dir()?, &state)?;
+    let Ok(plugins) = roblox_plugins_dir() else {
+        return Ok(());
+    };
+    place_plugin_once(&plugins, &state.join("plugin-placed"), bundled_plugin)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn move_user_files(installation: &Path, state: &Path) -> Result<()> {
+    for name in [
+        crate::cloud::keys::KEYS_FILE,
+        crate::collab::relay::PREFERENCES_FILE,
+    ] {
+        let (before, kept) = (installation.join(name), state.join(name));
+        if before.is_file() && !kept.exists() {
+            fs::create_dir_all(kept.parent().context("No folder for the file")?)?;
+            fs::rename(before, kept)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn place_plugin_once(
+    plugins: &Path,
+    placed: &Path,
+    bundled: impl FnOnce() -> Option<PathBuf>,
+) -> Result<()> {
+    if !placed.exists()
+        && let Some(bundled) = bundled()
+    {
+        update::install_bytes(&plugins.join(PLUGIN_ASSET_NAME), &fs::read(bundled)?)?;
+        update::install_bytes(placed, BUILD_VERSION.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// The plugin this installation brings: beside the program, or among the
+/// assets of the editor extension that carries it.
+fn bundled_plugin() -> Option<PathBuf> {
+    let folder = resolved_current_executable().ok()?.parent()?.to_path_buf();
+    [
+        folder.join(PLUGIN_ASSET_NAME),
+        folder.join("../../assets").join(PLUGIN_ASSET_NAME),
+    ]
+    .into_iter()
+    .find(|path| path.is_file())
+}
+
 struct PluginSource {
     bytes: Vec<u8>,
     label: String,
@@ -179,6 +238,33 @@ fn download_compatible_plugin(destination: &Path) -> Result<String> {
     Ok(url)
 }
 
+/// Takes back what an installation wrote outside Studio and tells the result,
+/// `plugin` being the one that was removed.
+fn finish_uninstall(plugin: Option<(&Path, String)>) -> Result<()> {
+    let agent_hints = crate::app::agent_hints::remove()?;
+    let mcp = register::remove();
+    let mut text = match &plugin {
+        Some((path, _)) => format!("Removed the Studio plugin from {}", path.display()),
+        None => "No Studio plugin was installed".to_string(),
+    };
+    let (removed, version) = plugin.unzip();
+    let mut response = json!({
+        "ok": true,
+        "action": "uninstall",
+        "removed": removed,
+        "removedVersion": version,
+        "agentHintsRemoved": agent_hints,
+        "mcpRemoved": mcp.changed,
+    });
+    if !mcp.failed.is_empty() {
+        response["mcpFailed"] = mcp.failures();
+    }
+    if let Some(note) = mcp.describe("removed from") {
+        text = format!("{text}; {note}");
+    }
+    emit_global_output(&response, &text)
+}
+
 pub(crate) fn setup_command(args: SetupArgs) -> Result<()> {
     let selected_actions =
         usize::from(args.status) + usize::from(args.repair) + usize::from(args.uninstall);
@@ -187,14 +273,17 @@ pub(crate) fn setup_command(args: SetupArgs) -> Result<()> {
     }
     let plugins_dir = match args.dir.as_ref() {
         Some(dir) => PathBuf::from(dir),
-        None => roblox_plugins_dir()?,
+        None => match roblox_plugins_dir() {
+            Err(_) if args.uninstall && !args.dry_run => {
+                let _lifecycle_lock = update::acquire_lifecycle_lock()?;
+                return finish_uninstall(None);
+            }
+            found => found?,
+        },
     };
     let target = plugins_dir.join(PLUGIN_ASSET_NAME);
 
-    let exe_sibling = resolved_current_executable()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join(PLUGIN_ASSET_NAME)))
-        .filter(|path| path.is_file());
+    let bundled = bundled_plugin();
     if args.status {
         let installed = target.is_file();
         let installed_bytes = installed.then(|| fs::read(&target)).transpose()?;
@@ -204,7 +293,7 @@ pub(crate) fn setup_command(args: SetupArgs) -> Result<()> {
             .and_then(|bytes| renium_plugin_version(bytes).ok());
         let identified = installed_version.is_some();
         let compatible = installed_version.as_deref() == Some(BUILD_VERSION);
-        let bundled_hash = exe_sibling
+        let bundled_hash = bundled
             .as_deref()
             .map(fs::read)
             .transpose()?
@@ -323,24 +412,7 @@ pub(crate) fn setup_command(args: SetupArgs) -> Result<()> {
         if let Some(removal) = studio_patch_removal {
             removal.commit()?;
         }
-        let agent_hints = crate::app::agent_hints::remove()?;
-        let mcp = register::remove();
-        let mut response = json!({
-            "ok": true,
-            "action": "uninstall",
-            "removed": target,
-            "removedVersion": installed_version,
-            "agentHintsRemoved": agent_hints,
-            "mcpRemoved": mcp.changed,
-        });
-        if !mcp.failed.is_empty() {
-            response["mcpFailed"] = mcp.failures();
-        }
-        let mut text = format!("Removed the Studio plugin from {}", target.display());
-        if let Some(note) = mcp.describe("removed from") {
-            text = format!("{text}; {note}");
-        }
-        return emit_global_output(&response, &text);
+        return finish_uninstall(installed_version.map(|version| (target.as_path(), version)));
     }
     let PluginSource {
         bytes,
@@ -348,7 +420,7 @@ pub(crate) fn setup_command(args: SetupArgs) -> Result<()> {
         replaces,
     } = plugin_source(
         args.file.as_deref(),
-        exe_sibling.as_deref(),
+        bundled.as_deref(),
         BUILD_VERSION,
         download_compatible_plugin,
     )?;
@@ -532,6 +604,43 @@ mod tests {
         assert_eq!(alone.bytes, plugin_model("0.6.4"));
         assert_eq!(alone.replaces, None);
 
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn keys_leave_the_folder_an_update_replaces() {
+        let folder = std::env::temp_dir().join(format!("renium-kept-keys-{}", std::process::id()));
+        let [installation, state] = ["share/renium", "state/renium"].map(|path| folder.join(path));
+        fs::create_dir_all(installation.join("private")).unwrap();
+        for text in ["first", "second"] {
+            fs::write(installation.join("private/api-keys.json"), text).unwrap();
+            move_user_files(&installation, &state).unwrap();
+            assert_eq!(
+                fs::read_to_string(state.join("private/api-keys.json")).unwrap(),
+                "first"
+            );
+        }
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn the_first_run_places_the_plugin_and_a_removed_one_stays_away() {
+        let folder =
+            std::env::temp_dir().join(format!("renium-first-plugin-{}", std::process::id()));
+        let [bundled, plugins, placed] =
+            ["own/plugin", "Roblox/Plugins", "state/plugin-placed"].map(|path| folder.join(path));
+        let installed = plugins.join(PLUGIN_ASSET_NAME);
+        place_plugin_once(&plugins, &placed, || None).unwrap();
+        assert!(!installed.exists() && !placed.exists());
+        for (path, bytes) in [(&bundled, "new"), (&installed, "old")] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+        place_plugin_once(&plugins, &placed, || Some(bundled.clone())).unwrap();
+        assert_eq!(fs::read(&installed).unwrap(), b"new");
+        fs::remove_file(&installed).unwrap();
+        place_plugin_once(&plugins, &placed, || Some(bundled.clone())).unwrap();
+        assert!(!installed.exists());
         fs::remove_dir_all(&folder).unwrap();
     }
 }

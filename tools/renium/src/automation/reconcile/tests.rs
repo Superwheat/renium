@@ -4273,7 +4273,7 @@ fn copies_apart(
 
 #[test]
 fn a_store_prepared_from_its_changed_instances_is_pushed_as_the_whole_documents_push_it() {
-    use crate::tests::support::{SimRng, run_seeds};
+    use crate::tests::support::{SimRng, run_seeds_and};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let (from_changed, whole, planned, unchanged_stores) = (
@@ -4294,7 +4294,7 @@ fn a_store_prepared_from_its_changed_instances_is_pushed_as_the_whole_documents_
     // The copies of each store this test prepares (`copies_key`).
     let copies = std::sync::Mutex::new(HashSet::new());
     let paired_first_before = super::replacement::PAIRED_FIRST.load(Ordering::Relaxed);
-    run_seeds(300, |seed, _| {
+    run_seeds_and(300, &[596, 2601], |seed, _| {
         use crate::settings::bytecode::blocks::sim::{blocks_of_both, in_blocks};
         let mut rng = SimRng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         // Stores of several blocks: a block both copies hold byte for byte
@@ -4489,6 +4489,8 @@ fn a_store_prepared_from_its_changed_instances_is_pushed_as_the_whole_documents_
                         after.entries.get(&path),
                         verification,
                     )
+                    // Of two instances apart either one may be named.
+                    .map(|mismatch| mismatch.is_some())
                     .map_err(|error| format!("{error:#}"))
                 ));
             }

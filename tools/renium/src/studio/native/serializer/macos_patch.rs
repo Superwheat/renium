@@ -8,6 +8,14 @@ pub(super) fn is_studio_engine(path: &std::path::Path) -> bool {
     )
 }
 
+/// Whether an older release installed the helper that `state` describes, which
+/// names its release last; Renium 0.7.6 names none.
+pub(super) fn helper_is_older(state: &str, running: &str) -> bool {
+    let release = |text: &str| semver::Version::parse(text).ok();
+    let installed = state.trim_end().splitn(3, ':').nth(2).and_then(release);
+    installed.is_none_or(|installed| release(running).is_some_and(|running| installed < running))
+}
+
 pub(super) fn launcher_payload(bytes: &[u8]) -> Option<Vec<u8>> {
     let u32_at = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
     if bytes.len() > 4 * 1024 * 1024 || u32_at(0)? != 0xfeed_facf {
@@ -69,6 +77,18 @@ mod tests {
             "RobloxPlayer",
         ] {
             assert!(!is_studio_engine(std::path::Path::new(name)));
+        }
+    }
+
+    #[test]
+    fn only_the_helper_of_an_older_release_is_replaced() {
+        for (state, older) in [
+            ("aa:bb\n", true),
+            ("aa:bb:0.7.9\n", true),
+            ("aa:bb:0.8.0\n", false),
+            ("aa:bb:0.8.1\n", false),
+        ] {
+            assert_eq!(helper_is_older(state, "0.8.0"), older, "{state}");
         }
     }
 

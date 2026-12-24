@@ -125,6 +125,7 @@ rbx bs Workspace Map.Props --ground --push           # set down what floats
 
 - `bs --where QUERY` changes every match below the target, and `mv`, `rn` and `br` take `--where` too.
 - `-I PARENT` is a path in the same service, one that starts with another service, or a name only one instance has. A parent that only Studio has is brought into the files first, and one that is nowhere is made.
+- The `require` lines of the scripts follow a rename, move or copy (`rewrittenRequires`). `brokenRequires` lead to no module now, and `ambiguousRequires` may mean either of two that share a name (`sameName`): fix those yourself.
 - `--push` sends only this change and needs no review. Without it, and without Live Sync, push the returned `changedPaths`.
 - `verified: true` means that Studio read back every value. `studio` shows what differs, `unverified` names values Studio lets nobody read, `movedAlong` counts joined parts that moved too, and its `notInFiles` those whose files kept their own value.
 - A push finds same-named siblings by their order. If someone added, removed or reordered such siblings in Studio, run `rbx pl -s SERVICE` first.
@@ -157,7 +158,7 @@ rbx bs Workspace Map.Props --ground --push           # set down what floats
 | reference | a path in any service (`Workspace.Lobby.Pad`), or one looked up from the instance outward |
 
 - With `--where is:Model -p PrimaryPart=Body` each Model gets its own Body. A reference follows its instance through renames and moves.
-- `Position`, `Orientation` or `CFrame` of a Model or Folder moves all its parts together. A Model's `Scale` needs `ScaleTo` in Studio.
+- `Position`, `Orientation` or `CFrame` of a Model or Folder moves all its parts together. An Attachment also takes `WorldPosition` and `WorldAxis`. A Model's `Scale` needs `ScaleTo` in Studio.
 - A new attribute takes its type from the text: `@At=1,2,3` Vector3, `@Tint=#ff8800` Color3, `@Code=007` string. JSON quotes keep a text (`@Code="#ff8800"`), a constructor states the type (`@Range=NumberRange.new(1,2)`), and `attributeTypes` in the answer tells what it became.
 - A stored attribute keeps its type; `@At={"String":"near"}` changes it.
 - Old names set what replaced them, such as `Font`, `TextColor`, `BrickColor` or a Sound's `Pitch`.
