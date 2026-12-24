@@ -94,7 +94,7 @@ rbx play -s --saves fresh                           # start over from the real d
 - `AwardBadge` returns true and awards nothing (`saves.badges`), while `UserHasBadge` gives the real answer. Without the copy the badge is really awarded.
 - Messages of a published place still reach its live servers. Purchases in Studio are always mocked.
 - Play does not start, and names the line, when the game uses something without a copy, such as `GetDistributedCounter`, `QueueService`, `SavePlaceAsync`, or HTTP requests that can change data on another site. `--block-http` starts it all the same: only GET requests work then.
-- For 40 s after such a test a Play the user starts by hand in Studio still uses the copy.
+- For 40 s after such a test a Play the user starts in Studio still uses the copy.
 
 `--saves` needs Studio on Windows. Elsewhere test a place that is not published, such as the file from `rbx bep -o test.rbxl`; in a published one ask before you spend or change saved data.
 
@@ -130,7 +130,7 @@ rbx do --keep 'buy item=Dog price=50: buying takes the price'   # stdin: a comma
 rbx do buy item=Cat price=80                 # with other values
 ```
 
-- Steps are kept once all of them worked, with their answers, in `RENIUM/checks/shop.txt`. Commit that file. When the UI changes, correct the step in it by hand and run `rbx do shop --accept`.
+- Steps are kept once all of them worked, with their answers, in `RENIUM/checks/shop.txt`. Commit that file. When the UI changes, correct the step in it and run `rbx do shop --accept`.
 - Edits, pushes, source reads and Luau that builds something in Edit are left out of a check, and the reply names them. `do` pushes nothing itself.
 - `do` answers `same as before`, or only what differs with its step, or the failed step with a picture. `images:"all"` adds the pictures.
 - Values that vary between two sessions become `<varies>` and are no longer checked. When that hits the value you test, let it settle first (`--until`), or start with `--saves fresh` when the check changes saved data.

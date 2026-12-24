@@ -2,8 +2,6 @@
 
 Good: the same scene measures faster and looks and plays the same.
 
-Studio draws one frame in four in a window nobody focuses. On Windows `perf`, recordings and chunks that time frames lift that while they measure. A reply that says `held` measured such a window all the same: do what it names and measure again.
-
 1. Find what limits the game.
    - Worse the longer one plays: a leak. `rbx sg --unkept` prints the connections made again and again that nothing ends, each with what makes it. None: `rbx perf -p 1 --repeat 300 'LUAU'` (or `--server`) runs the trigger and names what every run leaves behind.
    - Always slow: `play -s --at` the place, `perf -p 1 --seconds 5`. `limit` names what takes the frame. Rendering or the GPU: `perf scene -p 1` gives the milliseconds of each model, look and effect in view. Physics: its `physics`. Scripts: `scripts`.
@@ -18,6 +16,6 @@ Studio draws one frame in four in a window nobody focuses. On Windows `perf`, re
 - Time frames of your own on `RenderStepped`, with a clock or a count in the same chunk: that is how Renium knows it. A `task.wait` loop runs on at full speed while the window draws one frame in four. Recordings stop at 60 FPS.
 - Many moving parts: `BulkMoveTo` with `FireCFrameChanged` costs a third of setting each `CFrame`.
 - Runs of the same build differ by up to double. For a small gain let both take turns in one run, `perf -p 1 --seconds 20 --a LUAU --b LUAU`, or measure old, new, old, new for `perf compare`.
-- On a phone only captures from that phone, before and after, prove a frame rate: [how to get them](../performance.md).
+- On a phone only captures from that phone prove a frame rate. How to get them, and how to make a map cheaper, is in [performance](../performance.md).
 
 Done: the number fell under the same load. A promised frame rate has to hold in `p95`; 240, Studio's cap, never does.
