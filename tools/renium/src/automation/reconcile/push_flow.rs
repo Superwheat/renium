@@ -662,12 +662,12 @@ fn bulk_difference(
                 log(format_args!("hybrid rejected, falling back to full diff"));
                 return Ok(None);
             };
-            let has_delta = !settings_documents_equivalent(&prepared.current, &prepared.previous);
             log(format_args!(
-                "hybrid bulk_instances={} delta={has_delta}",
-                patch.as_ref().map_or(0, |patch| patch.instance_count)
+                "hybrid bulk_instances={} delta={}",
+                patch.as_ref().map_or(0, |patch| patch.instance_count),
+                prepared.is_some()
             ));
-            Some((patch, has_delta.then_some(prepared)))
+            Some((patch, prepared))
         }
         BulkDiffOutcome::Fallback => {
             log(format_args!("fallback to full diff"));
@@ -2853,11 +2853,12 @@ fn push_compared_project(
     let phase = Instant::now();
     let mut prepared_settings = HashMap::new();
     let mut bulk_patches = HashMap::new();
+    let aligned = super::unlike_rows::with_the_files_ids(&compared, &studio);
     let (differences, promoted_services, stores_read) = if replace {
         prepare_replace_push_differences(
             context,
             &root,
-            (&compared, &studio),
+            (&compared, &aligned),
             (bulk_eligible, link_enforcement.is_none()),
             &mut prepared_settings,
             &mut bulk_patches,
@@ -2865,7 +2866,7 @@ fn push_compared_project(
     } else {
         prepare_push_differences(
             context,
-            (&compared, &studio),
+            (&compared, &aligned),
             (bulk_eligible, link_enforcement.is_none()),
             &push_args,
             &mut prepared_settings,
@@ -2902,7 +2903,7 @@ fn push_compared_project(
         && let Some(edits) = super::file_edits::edits_over_studio(
             context,
             bridge,
-            (&compared, &studio),
+            (&compared, &studio, &aligned),
             &differences,
             &prepared_settings,
             (!keeps_studio_changes, lost, &left),
@@ -2912,6 +2913,7 @@ fn push_compared_project(
             stage: &stage,
             project: &project,
             studio: &studio,
+            aligned: &aligned,
             left,
             guard: &guard,
             link_enforcement: link_enforcement.as_ref(),
@@ -5742,7 +5744,7 @@ mod stores_read_tests {
             let (beside_studio, documents) =
                 crate::automation::reconcile::coordinator::build_reconcile_push_plan(
                     &context,
-                    (&project, &studio, &merged),
+                    (&project, [&studio; 2], &merged),
                     &mut changes,
                     (None, true),
                     &mut HashMap::new(),

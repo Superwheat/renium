@@ -2220,7 +2220,7 @@ do
 		return scheduled(seconds)
 	end
 	for _, observation in { "native", "local" } do
-		for _, mode in { "stable", "terrain", "document", "wrong-id", "camera-attribute", "refused" } do
+		for _, mode in { "stable", "terrain", "document", "wrong-id", "camera-attribute", "refused", "live" } do
 			if observation == "native" and mode == "camera-attribute" then continue end
 			testGame.ItemChanged = signal()
 			workspace.CurrentCamera = camera
@@ -2247,7 +2247,16 @@ do
 			assert(scheduled(100) == 1, "the retained proof did not take its lifetime")
 			observer.getState({ start = false, verifyPushProof = held, retainSeconds = 200 })
 			assert((scheduled(200) == 1) == (observation == "local"), "a use of a local baseline did not renew its listeners")
-			if mode == "refused" then generation += 1 end
+			if mode == "refused" then generation += 1
+			elseif mode == "live" then
+				observer.getState({ services = watched, reset = true, replaceServices = true })
+				held = assert(observer.getState({ start = false, capturePushProof = true, captureLocalPushProof = true }).verifiedPushProof,
+					`{observation}: a live session gave no proof of its last sync`)
+				local stopped = observer.getState({ stop = true, keepCachedProof = true, retainSeconds = 300 })
+				assert(not stopped.tracking and stopped.trackedServices == 0 and stopped.connectedInstances == 0, "a stopped session still tracks")
+				observer.getState({ services = watched, reset = true, replaceServices = true })
+				assert(observer.getState({ start = false }).tracking, "a session started again does not track")
+			end
 			local lease = observer.getState({ start = true, services = watched, trackingGuardId = "lease", includeGenerations = true,
 				captureLocalPushProof = true, verifyPushProof = held, requirePushProof = true })
 			if mode == "refused" then
@@ -2263,11 +2272,11 @@ do
 				local proof = assert(observer.capturePushProof())
 				local released = observer.getState({ start = false, releaseTrackingGuardId = "lease", retainPushProof = proof,
 					continuesPushProof = if mode == "wrong-id" then held + 1 else held, retainSeconds = 90 })
-				assert(released.retainedPushProof == proof and released.pushProofContinues == (mode == "stable"),
+				assert(released.retainedPushProof == proof and released.pushProofContinues == (mode == "stable" or mode == "live"),
 					`{observation} {mode}: continuation misjudged`)
 				fire(100)
 				assert(observer.getState({ start = false }).tracking, "the replaced proof's guard ended the new one's tracking")
-				assert(fire(90) == 1 and not observer.getState({ start = false }).tracking, "the retained proof outlived its lifetime")
+				assert(fire(90) == 1 and observer.getState({ start = false }).tracking == (mode == "live"), "the retained proof outlived its lifetime")
 			end
 			observer.stop()
 			assert(relay == nil or relay.destroyed)

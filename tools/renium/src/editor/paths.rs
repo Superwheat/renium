@@ -809,13 +809,16 @@ pub(crate) fn build_editor_source_paths_by_index(
     service: &str,
     service_dir: &Path,
 ) -> Vec<Option<PathBuf>> {
-    let children_by_parent = settings_children_by_parent(document);
-    build_editor_source_paths_by_index_with_children(
-        document,
-        service,
-        service_dir,
-        &children_by_parent,
-    )
+    let scripts = (document.instances.iter().enumerate())
+        .filter(|(_, instance)| is_lua_source_class(&instance.class_name))
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    let mut paths = vec![None; document.instances.len()];
+    let of_scripts = selected_editor_source_paths(document, service, service_dir, &scripts);
+    for (index, path) in scripts.into_iter().zip(of_scripts) {
+        paths[index] = path;
+    }
+    paths
 }
 
 pub(crate) fn build_editor_source_paths_by_index_with_children(
