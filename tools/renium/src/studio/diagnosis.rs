@@ -369,7 +369,13 @@ pub(crate) fn studio_signed_out(pid: u32, started_unix: Option<u64>) -> bool {
 
 fn signed_out_in_log(text: &str) -> bool {
     text.lines()
-        .any(|line| line.contains("[FLog::StudioKeyEvents] show login dialog"))
+        .filter_map(|line| {
+            let asks = line.contains("[FLog::StudioKeyEvents] show login dialog")
+                || line.contains("[FLog::QuickSignInUtil] Starting awaitQuickSignIn");
+            (asks || line.contains("[FLog::StudioKeyEvents] login [end][success]")).then_some(asks)
+        })
+        .next_back()
+        .unwrap_or_default()
 }
 
 /// A Studio whose own hang monitor escalated a main-thread hang before it
@@ -1400,7 +1406,15 @@ mod tests {
         let log = "2026-11-02T09:56:58.340Z,1.3,b63c,6 [FLog::StudioTimingLog] Authenticated : NO
                    2026-11-02T09:56:58.401Z,1.4,b63c,6,Info [FLog::StudioKeyEvents] show login dialog [start]
 ";
-        assert!(super::signed_out_in_log(log));
+        let page = "2026-12-24T18:51:19.933Z,4.9,0190,6,Info [FLog::StudioKeyEvents] login (automatic) [start]
+                   2026-12-24T18:51:21.419Z,6.4,0208,6,Info [FLog::QuickSignInUtil] Starting awaitQuickSignIn via polling: code=ABC123
+";
+        for prompt in [log, page] {
+            assert!(super::signed_out_in_log(prompt), "{prompt}");
+            assert!(!super::signed_out_in_log(&format!(
+                "{prompt}2026-12-24T18:52:01.946Z,46.9,0190,6,Info [FLog::StudioKeyEvents] login [end][success]\n"
+            )));
+        }
         assert!(!super::signed_out_in_log(
             "2026-11-02T09:56:58.340Z,1.3,b63c,6 [FLog::StudioTimingLog] Authenticated : NO
 "
