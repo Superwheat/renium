@@ -2479,8 +2479,11 @@ pub(crate) fn refresh_project_map(root: &Path) -> Result<()> {
         });
     }
     let _written = crate::app::profile::span("project map written");
+    let guides = root.join(PROJECT_GUIDES_DIRECTORY);
+    fs::create_dir_all(&guides)?;
+    crate::project::version_control::ensure_project_map_ignored(&guides, PROJECT_MAP_FILE)?;
     write_bytes_if_changed(
-        &root.join(PROJECT_GUIDES_DIRECTORY).join(PROJECT_MAP_FILE),
+        &guides.join(PROJECT_MAP_FILE),
         project_map_markdown(&crate::app::mcp::checks::listing(&root), &sections).as_bytes(),
     )?;
     let cache = json!({ "stores": stores });

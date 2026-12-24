@@ -785,17 +785,18 @@ do
 	end
 	local good = ws.children[1]
 	local call = transaction(sync({ workspace = ws }).api, "tx-mid")
-	local ok, err = pcall(
-		bulk,
+	local result = bulk(
 		call,
 		tree({ "P1", "Part", "P2" }, { { 0, 1, 0, 1 }, { 0, 1, 2, 1 } }),
 		{ column("Transparency", "f32_const", { 1, 2 }, 0.8) }
 	)
-	assert(not ok and string.find(tostring(err), "did not retain", 1, true), "expected retention failure mid-column")
-	assert(near(good.Transparency, 0.8), "P1 was written before P2 failed")
+	local refused = result.protectedWrites
+	assert(#refused == 1 and refused[1].name == "Transparency", "the value P2 does not keep is named")
+	assert(string.find(refused[1].notKept, "Studio did not retain property Transparency on ", 1, true), "and why")
+	assert(result.verified == 1 and near(good.Transparency, 0.8), "P1 is written all the same")
 	local rolled = call("rollbackTransaction")
 	assert(rolled.ok == true and rolled.state == "rolledBack")
-	assert(near(good.Transparency, 0.1), "P1 must be restored by rollback after mid-column error")
+	assert(near(good.Transparency, 0.1), "P1 must be restored by rollback")
 end
 
 do

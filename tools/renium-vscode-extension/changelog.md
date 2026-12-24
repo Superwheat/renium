@@ -151,6 +151,10 @@
 - Pulling and pushing a big place no longer takes gigabytes of memory. A place of 200,000 instances with changes on both sides needed 9 GB and a minute, and Live Sync 6 GB. Both now stay under 1.5 GB, and Studio no longer grows by gigabytes instead.
 - Studio never takes the focus while it opens in the background, and neither do the windows of players added to a running test.
 - Edits from several sessions at the same time are all kept.
+- Work that was pushed but not saved before Studio crashed or closed comes back with the next `rbx ps` or `rbx lon`, after every crash. `Sent again:` names the files. It used to be taken for your own deletion in Studio.
+- Live Sync waits while Git moves files and goes on by itself, so `git stash -u`, `git stash pop` and switching branches lose nothing on either side. A store file that is away no longer empties its service in Studio.
+- One value Studio does not keep, or that nothing can set, no longer stops the rest of a push or Live Sync. It is named once and stays in the files.
+- `rbx init` keeps the generated `RENIUM/map.md` out of Git, so it no longer blocks a stash or a branch switch.
 - `rbx test --push` no longer opens several clients because an earlier session had them, and Play started right after a stop no longer fails with a timeout in large games.
 - `rbx pi` over an existing project stops and lists the files changed since the last import or sync instead of overwriting them.
 - Building onto the place you imported keeps its other services and settings, however often you build.

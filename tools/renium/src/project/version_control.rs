@@ -70,7 +70,6 @@ const VC_GITIGNORE_LINES: &[&str] = &[
     "*.rbxlx.lock",
     "*.renium.lock",
     "/sourcemap.json",
-    "RENIUM/map.md",
     "/snapshots/",
     "/snapshots-profile/",
     "/reports/",
@@ -136,6 +135,26 @@ pub(crate) fn ensure_renium_local_state_ignored(project_root: &Path) -> Result<(
         None,
         RENIUM_DIR_GITIGNORE.lines(),
     )?;
+    Ok(())
+}
+
+/// The file whose presence says that a Git command is changing the files of
+/// the working tree `root` is in.
+pub(crate) fn git_lock_file(root: &Path) -> Option<PathBuf> {
+    let git = (root.ancestors())
+        .map(|directory| directory.join(".git"))
+        .find(|git| git.exists())?;
+    let directory = match fs::read_to_string(&git) {
+        Ok(link) => git.with_file_name(link.trim().strip_prefix("gitdir:")?.trim()),
+        Err(_) => git,
+    };
+    Some(directory.join("index.lock"))
+}
+
+/// Keeps the map in `guides`, which Renium rewrites as the project changes,
+/// out of Git.
+pub(crate) fn ensure_project_map_ignored(guides: &Path, map: &str) -> Result<()> {
+    append_missing_lines(&guides.join(".gitignore"), None, [map])?;
     Ok(())
 }
 

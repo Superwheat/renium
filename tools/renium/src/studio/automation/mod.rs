@@ -2907,6 +2907,7 @@ fn compact_live_daemon_status(value: &Value) -> Value {
         "pulls",
         "autoDesyncedPackages",
         "autoDesyncedAtPush",
+        "note",
         "error",
         "previousError",
         "terrainObservation",

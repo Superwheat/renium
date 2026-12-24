@@ -231,6 +231,19 @@ pub(crate) fn conflict_path(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
+/// The first of `paths` and how many more there are.
+pub(super) fn named_paths<P: AsRef<Path>>(paths: &[P]) -> String {
+    const NAMED: usize = 5;
+    let named = (paths.iter().take(NAMED))
+        .map(|path| conflict_path(path.as_ref()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    match paths.len().saturating_sub(NAMED) {
+        0 => named,
+        more => format!("{named} and {more} more"),
+    }
+}
+
 impl Conflict {
     pub(crate) fn new(kind: ConflictKind, path: &Path, detail: String) -> Self {
         Self {

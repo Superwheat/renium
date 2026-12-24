@@ -9856,7 +9856,8 @@ pub(crate) fn reconciliation_property_value_is_default(
         return true;
     }
     let Some(default) = reflection_default_settings_value(database, class_name, name) else {
-        return false;
+        return typed_scalar(value).as_str() == Some("")
+            && is_asset_reference_property(class_name, name);
     };
     reconciliation_values_equal(
         value,
@@ -9991,8 +9992,13 @@ pub(crate) struct SavedFieldDifference {
 }
 
 impl SavedFieldDifference {
-    pub(crate) fn label(&self) -> String {
-        format!("{}.{}", self.class_name, self.property)
+    /// The field as a write of a push that Studio did not take.
+    pub(crate) fn not_taken(&self, reason: &str) -> Value {
+        serde_json::json!({
+            "pathSegments": self.path_segments, "pathOrdinals": self.path_ordinals,
+            "className": self.class_name, "name": self.property, "value": self.value,
+            "notKept": reason,
+        })
     }
 }
 
