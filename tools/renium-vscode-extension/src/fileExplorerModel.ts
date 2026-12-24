@@ -735,16 +735,13 @@ export class FileExplorerModel {
         loaded.detailsLoaded = true;
       }
       if (!options.skipStudioPush) {
-        const pushed = await vscode.commands.executeCommand<boolean>("renium.pushEditorPathsNow", changedPaths, {
+        await vscode.commands.executeCommand("renium.pushEditorPathsNow", changedPaths, {
           force: true,
           projectRoot: config.projectRoot,
           taskName: "Explorer -> Studio sync",
           targetSettingsId: loaded.settingsId,
           targetProperty: propertyName,
         });
-        if (pushed !== true) {
-          throw new Error("Studio did not apply the Explorer edit.");
-        }
       }
       return changedPaths;
     }, async (changedPaths) => options.skipStudioPush ? changedPaths : []);
@@ -1205,15 +1202,12 @@ export class FileExplorerModel {
         paths.push(extraPath);
       }
     }
-    const pushed = await vscode.commands.executeCommand<boolean>("renium.pushEditorPathsNow", paths, {
+    await vscode.commands.executeCommand("renium.pushEditorPathsNow", paths, {
       force: true,
       projectRoot: getExplorerConfig().projectRoot,
       taskName: "Explorer -> Studio sync",
       targetSettingsIds,
     });
-    if (pushed !== true) {
-      throw new Error("Studio did not apply the Explorer edit.");
-    }
   }
 
   private async pushChangedPathsToStudio(paths: string[], targetSettingsIds?: string[]): Promise<void> {
@@ -1221,15 +1215,12 @@ export class FileExplorerModel {
     if (changedPaths.length === 0) {
       throw new Error("The project mutation returned no changed source paths.");
     }
-    const pushed = await vscode.commands.executeCommand<boolean>("renium.pushEditorPathsNow", changedPaths, {
+    await vscode.commands.executeCommand("renium.pushEditorPathsNow", changedPaths, {
       force: true,
       projectRoot: getExplorerConfig().projectRoot,
       taskName: "Explorer -> Studio sync",
       targetSettingsIds,
     });
-    if (pushed !== true) {
-      throw new Error("Studio did not apply the Explorer edit.");
-    }
   }
 
   public async pushPropertyToStudio(
