@@ -2642,6 +2642,18 @@ fn automation_dispatch_operation(
             }
             shot_result(&parsed, bridge)
         }
+        op::GROUND_MOVES => {
+            wait_for_play_target(bridge, bridge_wait_seconds, BridgeTarget::Edit)?;
+            let measured = bridge.call_for_selector_with_timeout(
+                "groundMoves",
+                parameters.clone(),
+                BridgeTarget::Edit,
+                None,
+                Some(Duration::from_secs(20)),
+            )?;
+            ensure_plugin_api_ok(&measured)?;
+            Ok(measured)
+        }
         op::DEVICE => {
             wait_for_play_target(bridge, bridge_wait_seconds, BridgeTarget::Edit)?;
             crate::studio::automation::device::result(&studio_args::device(parameters)?, bridge)

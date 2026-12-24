@@ -5,8 +5,21 @@ local MOST_LINES = 12
 local MOST_ELEMENTS = 2500
 local MOST_THINGS = 200
 local MOST_NAMED = 12
+local MOST_KINDS = 6
+local MOST_APART = 30
+local MOST_SECONDS = 2
+-- What stands within this far of each other is compared.
+local AROUND = 50
+-- So many make a kind, or a neighborhood, that has a usual gap.
+local MANY = 5
 -- A model wider than this is a place that holds things, not one of them.
 local ONE_THING = 80
+-- What rests on uneven ground and is this wide can hang over it on one side.
+local WIDE = 8
+local SPOTS = { { 0, 0 }, { 0.6, 0.6 }, { -0.6, 0.6 }, { 0.6, -0.6 }, { -0.6, -0.6 } }
+local FLOATS = 80
+-- Has more air below than its kind and only touches something beside it.
+local LEANS = 81
 local MOST_CHANGES = 2000
 -- How far off particles are still looked at for a picture of a running game.
 local SEEN_EFFECT = 100
@@ -28,22 +41,30 @@ local function rounded(studs: number): string
 	return string.format("%.1f", studs)
 end
 
--- What is wrong with a thing in the world, from what was measured around it.
-function BridgeLooks.wrongInWorld(thing, say)
+-- Whether it reaches deeper into the ground than things are let into it.
+local function isBuried(thing): boolean
 	local height = thing.size.Y
 	local deep = if thing.alive then 0.4
 		elseif thing.named then math.max(0.25 * height, 0.4)
 		else math.max(0.6 * height, 2)
+	return thing.depth ~= nil and thing.depth < height and thing.depth >= deep
+end
+
+-- What is wrong with a thing in the world, from what was measured around it.
+function BridgeLooks.wrongInWorld(thing, say)
+	local height = thing.size.Y
 	if thing.inside then
 		say(90, "is completely inside %s, nobody can see it", thing.inside)
-	elseif thing.depth and thing.depth < height and thing.depth >= deep then
+	elseif isBuried(thing) then
 		say(85, `{if thing.alive then "stands" else "is"} {rounded(thing.depth)} studs deep in %s`, thing.ground, thing.depth)
 	elseif thing.ground and thing.anchored and not thing.touches then
 		local most = if thing.listed or thing.named then math.huge elseif thing.alive then 6 else math.clamp(0.5 * height, 1, 6)
 		local tall = if thing.listed then 0 elseif thing.alive then 2 else 4
 		-- What is small and near the ground hovers to be picked up.
 		if (height >= tall or thing.named and thing.gap > 4) and thing.gap >= (if thing.alive then 0.5 elseif thing.solid then 0.2 else 1) and thing.gap <= most then
-			say(80, `floats {rounded(thing.gap)} studs above %s`, thing.ground, thing.gap)
+			say(FLOATS, `floats {rounded(thing.gap)} studs above %s`, thing.ground, thing.gap)
+		elseif thing.hangs then
+			say(79, `rests on %s on one side and hangs {rounded(thing.hangs)} studs above the ground on the other`, thing.ground, thing.hangs)
 		end
 	end
 	if thing.black then
@@ -66,13 +87,17 @@ function BridgeLooks.wrongInWorld(thing, say)
 end
 
 -- `context`: `rules` is BridgeUiFaults and `effects` BridgeEffects,
--- `screenArea` and `pathOf` are the runtime's own, `find(path)` gives an
+-- `screenArea` and `pathOf` are the runtime's own, `resolve(path)` gives an
 -- instance or nil and an error, `rigFaults` is BridgeMotion's and
--- `jointFaults` that of BridgeMachines.
+-- `jointFaults` that of BridgeMachines. `standIn(place, make)` gives the copy
+-- of a stored place that stands in Workspace, what each instance of it is a
+-- copy of, and what removes it.
 function BridgeLooks.create(context)
 	local RunService = game:GetService("RunService")
 	local ContentProvider = game:GetService("ContentProvider")
 	local rests = setmetatable({}, { __mode = "k" })
+	-- How many things of a place the last look got to, if not to all.
+	local reached = setmetatable({}, { __mode = "k" })
 	local images = {}
 	local api = {}
 
@@ -512,6 +537,12 @@ function BridgeLooks.create(context)
 		return parts
 	end
 
+	-- How far a box of `size` at `place` reaches along each axis.
+	local function reachOf(place: CFrame, size: Vector3): Vector3
+		local half = size / 2
+		return (place.XVector * half.X):Abs() + (place.YVector * half.Y):Abs() + (place.ZVector * half.Z):Abs()
+	end
+
 	-- The upright box around the visible parts, turned the way the thing faces.
 	local function boxOf(target, parts)
 		if #parts == 0 then
@@ -523,19 +554,82 @@ function BridgeLooks.create(context)
 		local low, high = Vector3.one * math.huge, Vector3.one * -math.huge
 		for _, part in parts do
 			local place = frame:ToObjectSpace(part.CFrame)
-			local half = part.Size / 2
-			local reach = (place.XVector * half.X):Abs() + (place.YVector * half.Y):Abs() + (place.ZVector * half.Z):Abs()
+			local reach = reachOf(place, part.Size)
 			low, high = low:Min(place.Position - reach), high:Max(place.Position + reach)
 		end
 		return frame * CFrame.new((low + high) / 2), high - low
 	end
 
-	-- With what its effects reach, as far as the thing itself stays easy to see,
-	-- and then the middle and size of the thing alone in that box.
-	function api.box(target)
-		local parts = partsOf(target)
+	-- The box around what of a thing reaches down to its bottom: the trunk of
+	-- a tree, the legs of a table.
+	local function baseOf(target, parts, box: CFrame, size: Vector3)
+		local near = {}
+		for _, part in if #parts > 1 then parts else {} do
+			local place = box:ToObjectSpace(part.CFrame)
+			if place.Position.Y - reachOf(place, part.Size).Y <= math.max(0.5, 0.1 * size.Y) - size.Y / 2 then
+				table.insert(near, part)
+			end
+		end
+		if #near == 0 then
+			return box, size
+		end
+		return boxOf(target, near)
+	end
+
+	-- How wide the ground is that a part gives: the narrower side of its top.
+	local function breadth(part): number
+		local place, size = part.CFrame, part.Size
+		local x, y, z = math.abs(place.XVector.Y), math.abs(place.YVector.Y), math.abs(place.ZVector.Y)
+		return if y >= x and y >= z then math.min(size.X, size.Z)
+			elseif x >= z then math.min(size.Y, size.Z)
+			else math.min(size.X, size.Y)
+	end
+
+	-- Whether a folder or model is one place, whose things stand on a ground
+	-- that one of them is, and not a row of things or of whole places.
+	function api.isPlace(holder): boolean
+		if not (holder:IsA("Folder") or holder:IsA("Model")) then
+			return false
+		end
+		local kids, widest = {}, nil
+		for _, child in holder:GetChildren() do
+			local parts = partsOf(child)
+			local kid = { child = child, broad = 0, box = boxOf(child, parts) }
+			for _, part in parts do
+				local broad = breadth(part)
+				if broad > kid.broad then
+					kid.broad, kid.ground = broad, part
+				end
+			end
+			if kid.ground then
+				table.insert(kids, kid)
+				widest = if widest and widest.broad >= kid.broad then widest else kid
+			end
+		end
+		if widest == nil or widest.broad <= ONE_THING then
+			return false
+		elseif #kids == 1 then
+			return api.isPlace(widest.child)
+		end
+		local places, over = 0, 0
+		local reach = reachOf(widest.ground.CFrame, widest.ground.Size)
+		for _, kid in kids do
+			local away = (kid.box.Position - widest.ground.Position):Abs()
+			if kid ~= widest and away.X <= reach.X and away.Z <= reach.Z then
+				over += 1
+				places += if kid.broad > ONE_THING and api.isPlace(kid.child) then 1 else 0
+			end
+		end
+		return 2 * over >= #kids - 1 and 2 * places <= #kids - 1
+	end
+
+	-- The box of `only`, or of all that shows of `target` with what its effects
+	-- reach, as far as the thing itself stays easy to see, and then the middle
+	-- and size of the thing alone in that box.
+	function api.box(target, only)
+		local parts = only or partsOf(target)
 		local box, size = boxOf(target, parts)
-		local low, high = context.effects.reach(context.effects.of(target))
+		local low, high = context.effects.reach(if only then {} else context.effects.of(target))
 		if low == nil then
 			return box, size
 		elseif #parts == 0 then
@@ -604,21 +698,59 @@ function BridgeLooks.create(context)
 		return left
 	end
 
-	-- The boxes of what is drawn but found by no query, read once for a look.
-	local unqueried
+	-- What one look reads once: the boxes of what is drawn but found by no
+	-- query, the sizes of models, the things it measured, and what the copy of a
+	-- stored place is a copy of.
+	local look
+	local function begin()
+		look = { sizes = {}, things = {} }
+	end
+	begin()
+
+	-- What an instance is a copy of, for the time of a look, else itself.
+	local function realOf(instance)
+		return look.originals and look.originals[instance] or instance
+	end
+
+	local function sizeOf(model): Vector3
+		look.sizes[model] = look.sizes[model] or model:GetExtentsSize()
+		return look.sizes[model]
+	end
+
+	-- What a part is seen as: the outermost model around it that is no place.
+	local function thingOf(part)
+		local thing, over = part, part.Parent
+		while over and over ~= workspace do
+			if over:IsA("Model") then
+				if sizeOf(over).Magnitude > ONE_THING then
+					break
+				end
+				thing = over
+			end
+			over = over.Parent
+		end
+		return thing
+	end
+
+	-- Ground made of parts: a floor as wide as a place, and the triangles that a
+	-- landscape is built of.
+	local function isGround(part): boolean
+		return part:IsA("Terrain") or breadth(part) > ONE_THING or part:IsA("WedgePart") and thingOf(part) == part
+	end
+
 	local function standsOnUnqueried(target, box, size): boolean
+		local unqueried = look.unqueried
 		if unqueried == nil then
 			unqueried = {}
+			look.unqueried = unqueried
 			for _, part in workspace:QueryDescendants("BasePart[CanQuery = false]") do
 				if part.Transparency < 0.95 then
-					local place, half = part.CFrame, part.Size / 2
-					local reach = (place.XVector * half.X):Abs() + (place.YVector * half.Y):Abs() + (place.ZVector * half.Z):Abs()
-					table.insert(unqueried, { part = part, low = place.Position - reach, high = place.Position + reach })
+					local at, reach = part.CFrame.Position, reachOf(part.CFrame, part.Size)
+					table.insert(unqueried, { part = part, low = at - reach, high = at + reach })
 				end
 			end
 		end
-		local half = size / 2
-		local reach = (box.XVector * half.X):Abs() + (box.YVector * half.Y):Abs() + (box.ZVector * half.Z):Abs() + Vector3.one * 0.15
+		local reach = reachOf(box, size) + Vector3.one * 0.15
 		local low, high = box.Position - reach, box.Position + reach
 		for _, other in unqueried do
 			local gap = other.low:Max(low) - other.high:Min(high)
@@ -629,15 +761,122 @@ function BridgeLooks.create(context)
 		return false
 	end
 
-	-- `how` it was asked for: "named" itself, or "listed" by what holds it.
+	local function isUpright(size: Vector3): boolean
+		local wide, narrow = math.max(size.X, size.Z), math.min(size.X, size.Z)
+		return size.Y >= 4 and size.Y >= 0.8 * wide and narrow >= 0.6 * wide
+	end
+
+	-- Trees and posts beside each other do not hold each other up.
+	local function standsBeside(target, size: Vector3, part): boolean
+		if not isUpright(size) then
+			return false
+		end
+		local thing = thingOf(part)
+		local other = if thing == part or target:IsDescendantOf(thing) then part.Size else sizeOf(thing)
+		return isUpright(other) and other.Y > size.Y / 2 and other.Y < size.Y * 2
+	end
+
+	-- Measures how a thing stands: `gap`, the air under it, or `depth` in the
+	-- ground, `ground`, `hangs`, the air under its other side where it rests on
+	-- one, and its `holders`: what it stands on and the parts beside it that can
+	-- hold it. Where the ground is uneven only the spots count at
+	-- which the thing itself reaches down.
+	local function stand(thing, parts, box: CFrame, size: Vector3)
+		local target, bottom, beside = thing.target, thing.bottom, thing.beside
+		local rays = RaycastParams.new()
+		rays.IgnoreWater = true
+		rays.RespectCanCollide = true
+		rays:AddToFilter(target)
+		local base, baseSize = baseOf(target, parts, box, size)
+		local top = box.Position.Y + size.Y / 2
+		local function below(x: number, z: number)
+			local at = base * Vector3.new(x * baseSize.X / 2, 0, z * baseSize.Z / 2)
+			at = Vector3.new(at.X, top, at.Z)
+			local hit = workspace:Raycast(at, Vector3.new(0, -size.Y - 50, 0), rays)
+			return { x = x, z = z, at = at, air = if hit then bottom - hit.Position.Y else math.huge, floor = hit and hit.Instance }
+		end
+		local depth, least, most = math.huge, math.huge, -math.huge
+		local spots = {}
+		for _, spot in SPOTS do
+			local under = below(spot[1], spot[2])
+			local floor = under.floor
+			local wide = floor
+				and floor.Transparency < 0.95
+				and (floor:IsA("Terrain") or math.min(floor.Size.X, floor.Size.Z) >= math.max(size.X, size.Z))
+			depth = math.min(depth, if wide then -under.air else -math.huge)
+			least, most = math.min(least, under.air), math.max(most, under.air)
+			table.insert(spots, under)
+		end
+		local uphill = {}
+		if least < 0.2 and most >= 0.2 and not thing.alive then
+			local own = RaycastParams.new()
+			own.FilterType = Enum.RaycastFilterType.Include
+			own:AddToFilter(target)
+			local feet = {}
+			for _, spot in spots do
+				local from = Vector3.new(spot.at.X, bottom - 0.1, spot.at.Z)
+				if workspace:Raycast(from, Vector3.yAxis * math.max(0.6, 0.1 * size.Y), own) then
+					table.insert(feet, spot)
+				elseif spot.air < 0.2 then
+					uphill[spot.floor] = true
+				end
+			end
+			spots = if #feet > 0 then feet else spots
+		end
+		local gap, ground, hangs = math.huge, nil, nil
+		thing.holders = {}
+		for _, spot in spots do
+			if spot.air < gap then
+				gap, ground = spot.air, spot.floor
+			end
+			if spot.air < 0.2 then
+				table.insert(thing.holders, spot.floor)
+			end
+		end
+		thing.depth, thing.gap, thing.ground = if thing.solid or thing.alive or thing.named then depth else nil, gap, ground
+		for _, other in if ground then beside else {} do
+			if not uphill[other] and not standsBeside(target, size, other) then
+				table.insert(thing.holders, other)
+			end
+		end
+		if gap >= 0.2 then
+			thing.held = thing.held or ground and standsOnUnqueried(target, box, size) or nil
+			return
+		end
+		-- A pillar, a wall or the next piece of a bridge can bear the other side.
+		local wide = math.max(baseSize.X, baseSize.Z)
+		if thing.alive or wide < WIDE or not (ground:IsA("Terrain") or breadth(ground) >= 4) then
+			return
+		end
+		for _, spot in spots do
+			local corner = spot.x ~= 0 and spot.air < math.huge and spot.air >= math.max(1, 0.1 * wide)
+			for _, out in if corner then { { 1.1, 0.6 }, { 0.6, 1.1 }, { 0.9, 0.9 }, { 0.9, 0.3 }, { 0.3, 0.9 } } else {} do
+				corner = corner and below(math.sign(spot.x) * out[1], math.sign(spot.z) * out[2]).air > spot.air / 4
+			end
+			if corner and spot.air > (hangs or 0) then
+				hangs = spot.air
+			end
+		end
+		for _, other in if hangs then beside else {} do
+			local above = other.Position.Y + reachOf(other.CFrame, other.Size).Y
+			hangs = if breadth(other) < 4 and above < bottom + 0.5 then nil else hangs
+		end
+		thing.hangs = hangs
+	end
+
+	-- `how` it was asked for: "named" itself, "listed" by what holds it, or as
+	-- the "whole" whose parts are listed too.
 	local function measure(target, spawn, how: string?)
+		if look.things[target] then
+			return look.things[target]
+		end
 		local named = how == "named"
 		local parts = partsOf(target)
 		local box, size = boxOf(target, parts)
 		if box == nil then
 			return nil
 		end
-		local thing = { size = size, meshes = 0, gray = 0, lost = 0, anchored = true, named = named, listed = how == "listed" }
+		local thing = { target = target, size = size, meshes = 0, gray = 0, lost = 0, anchored = true, named = named, listed = how == "listed" or how == "whole" }
 		local person = target:FindFirstChildWhichIsA("Humanoid", true)
 		thing.alive = person ~= nil or target:FindFirstChildWhichIsA("AnimationController", true) ~= nil
 		local dark, solid, opaque = 0, false, false
@@ -648,7 +887,7 @@ function BridgeLooks.create(context)
 			dark += if math.max(color.R, color.G, color.B) <= 3 / 255 and not textured then 1 else 0
 			opaque = opaque or part.Transparency < 0.5
 			solid = solid or part.CanCollide and part.Transparency < 0.5
-			thing.anchored = thing.anchored and part.Anchored
+			thing.anchored = thing.anchored and realOf(part).Anchored
 			if mesh then
 				thing.meshes += 1
 				thing.lost += if part.MeshId ~= "" and fetchFailure(part.MeshId) then 1 else 0
@@ -662,6 +901,8 @@ function BridgeLooks.create(context)
 			end
 		end
 		thing.black = #parts >= 3 and dark == #parts and target:FindFirstChildWhichIsA("Clothing", true) == nil
+		thing.solid, thing.place = solid, box.Position
+		look.things[target] = thing
 		if not target:IsDescendantOf(workspace) then
 			-- A stored one may get its colors when it is placed.
 			thing.gray = 0
@@ -669,10 +910,6 @@ function BridgeLooks.create(context)
 		end
 		local params = OverlapParams.new()
 		params:AddToFilter(target)
-		local rays = RaycastParams.new()
-		rays.IgnoreWater = true
-		rays.RespectCanCollide = true
-		rays:AddToFilter(target)
 		local half = size / 2
 		-- A character stands on its feet, whatever it holds.
 		local bottom = math.huge
@@ -687,13 +924,13 @@ function BridgeLooks.create(context)
 		if bottom == math.huge then
 			bottom = box.Position.Y - half.Y
 		end
+		thing.beside = {}
 		for _, other in workspace:GetPartBoundsInBox(box, size + Vector3.one * 0.3, params) do
 			if other.Transparency < 0.95 and not other:IsA("Terrain") then
-				thing.touches = true
+				table.insert(thing.beside, other)
 				if fillsItsBox(other) then
 					local place = other.CFrame:ToObjectSpace(box)
-					local reach = (place.XVector * half.X):Abs() + (place.YVector * half.Y):Abs() + (place.ZVector * half.Z):Abs()
-					local room = other.Size / 2 - place.Position:Abs() - reach
+					local room = other.Size / 2 - place.Position:Abs() - reachOf(place, size)
 					if math.min(room.X, room.Y, room.Z) >= -0.01 then
 						thing.inside = other
 					end
@@ -709,29 +946,18 @@ function BridgeLooks.create(context)
 			if half.Y < 8 and filled >= 0.99 and material ~= Enum.Material.Water then
 				thing.inside = thing.inside or workspace.Terrain
 			end
-			thing.touches = thing.touches or voxel(box.Position - Vector3.yAxis * half.Y) == Enum.Material.Water
+			thing.held = voxel(box.Position - Vector3.yAxis * half.Y) == Enum.Material.Water or nil
 		end)
 		if footed and (solid or thing.alive or how and opaque) then
-			local depth, gap, ground = math.huge, math.huge, nil
-			for _, spot in { { 0, 0 }, { 0.6, 0.6 }, { -0.6, 0.6 }, { 0.6, -0.6 }, { -0.6, -0.6 } } do
-				local top = box * Vector3.new(half.X * spot[1], half.Y, half.Z * spot[2])
-				local hit = workspace:Raycast(top, Vector3.new(0, -size.Y - 50, 0), rays)
-				local below = if hit then bottom - hit.Position.Y else math.huge
-				local floor = hit and hit.Instance
-				local wide = floor
-					and floor.Transparency < 0.95
-					and (floor:IsA("Terrain") or math.min(floor.Size.X, floor.Size.Z) >= math.max(size.X, size.Z))
-				depth = math.min(depth, if wide then -below else -math.huge)
-				if below < gap then
-					gap, ground = below, floor
-				end
-			end
-			thing.solid = solid
-			thing.depth, thing.gap, thing.ground = if solid or thing.alive or named then depth else nil, gap, ground
-			thing.touches = thing.touches or ground and gap >= 0.2 and standsOnUnqueried(target, box, size)
+			thing.bottom = bottom
+			stand(thing, parts, box, size)
 			if person and (person.Sit or person.PlatformStand or person.Health <= 0 or person:GetState() == Enum.HumanoidStateType.Swimming) then
 				thing.depth, thing.gap = nil, nil
 			end
+		end
+		if how == "whole" then
+			thing.black, thing.gray, thing.lost, thing.failed, thing.inside = nil, 0, 0, nil, nil
+			return thing
 		end
 		thing.faces = {}
 		local front, signs = box.LookVector, 0
@@ -768,6 +994,41 @@ function BridgeLooks.create(context)
 		return thing
 	end
 
+	-- Whether something that stands holds a thing up that has air below it: what
+	-- it touches, or what that stands on or touches in turn.
+	local function isHeld(thing): boolean
+		local queue, seen, index = { thing }, { [thing] = true }, 1
+		while thing.held == nil and queue[index] do
+			local one = queue[index]
+			for _, part in one.holders do
+				local other = if isGround(part) then nil else measure(thingOf(part), nil, "listed")
+				if other == nil or other.ground == nil or other.held then
+					thing.held = true
+				elseif other.held == nil and not seen[other] then
+					seen[other] = true
+					table.insert(queue, other)
+				end
+			end
+			index += 1
+		end
+		if thing.held == nil then
+			for _, one in queue do
+				one.held = false
+			end
+		end
+		return thing.held
+	end
+
+	-- Measures a thing and tells `say` what is wrong with it.
+	local function judge(target, spawn, how: string?, say)
+		local thing = measure(target, spawn, how)
+		if thing then
+			thing.touches = thing.ground ~= nil and thing.gap >= 0.2 and isHeld(thing)
+			BridgeLooks.wrongInWorld(thing, say)
+		end
+		return thing
+	end
+
 	local function onlySpawn()
 		local found
 		for _, instance in workspace:QueryDescendants("SpawnLocation") do
@@ -785,18 +1046,23 @@ function BridgeLooks.create(context)
 			table.insert(faults, { element = element, weight = weight, text = text, other = other, group = text })
 		end
 		for _, target in targets do
-			local thing = measure(target, spawn, how)
-			if thing then
-				BridgeLooks.wrongInWorld(thing, function(weight, text, other)
-					add(weight, target, text, other)
-				end)
-			end
+			judge(target, spawn, how, function(weight, text, other)
+				add(weight, target, text, other)
+			end)
 			context.jointFaults(target, add)
 		end
 		table.sort(faults, function(a, b)
 			return a.weight > b.weight
 		end)
 		return context.rules.lines(faults, context.pathOf, MOST_LINES)
+	end
+
+	local function holdsThings(target): boolean
+		return target:IsA("Folder") or target == workspace or target:IsA("Model") and sizeOf(target).Magnitude > ONE_THING
+	end
+
+	local function pathOf(instance): string
+		return context.pathOf(realOf(instance))
 	end
 
 	-- The emitters in `emitters` whose particles show as black squares.
@@ -871,81 +1137,452 @@ function BridgeLooks.create(context)
 		return context.rules.lines(faults, context.pathOf, MOST_LINES)
 	end
 
-	-- A folder, a map or a village holds things: the models and parts in it.
+	-- What `holder` holds, the smallest folders first: the models and parts in
+	-- it, without the pieces of its ground, which are counted. A model as wide as
+	-- a place is one of them as a whole, and so is what it holds.
 	local function thingsIn(holder)
-		local things = {}
+		local groups, ground = {}, 0
 		local function walk(parent)
+			local group = {}
 			for _, child in parent:GetChildren() do
 				local model = child:IsA("Model")
-				if child:IsA("BasePart") and not child:IsA("Terrain") or model and child:GetExtentsSize().Magnitude <= ONE_THING then
-					table.insert(things, child)
-				elseif model or child:IsA("Folder") then
+				local holds = (model or child:IsA("Folder")) and holdsThings(child)
+				if child:IsA("Terrain") then
+					continue
+				elseif child:IsA("BasePart") and isGround(child) then
+					ground += 1
+				elseif model or child:IsA("BasePart") then
+					table.insert(group, { target = child, how = if holds then "whole" else "listed" })
+				end
+				if holds then
 					walk(child)
 				end
 			end
+			table.insert(groups, group)
 		end
 		walk(holder)
-		return things
+		if holder:IsA("Model") and holder ~= workspace then
+			table.insert(groups, { { target = holder, how = "whole" } })
+		end
+		table.sort(groups, function(a, b)
+			return #a < #b
+		end)
+		local things = {}
+		for _, group in groups do
+			table.move(group, 1, #group, #things + 1, things)
+		end
+		return things, ground
+	end
+
+	-- A name without its number.
+	local function plainName(target): string
+		local name = string.match(target.Name, "^(.-)[%d_ ]*$")
+		return if name == "" then target.Name else name
+	end
+
+	-- What it is one of: its plain name, or the mesh of what has no name of its
+	-- own.
+	local function kindOf(target): string?
+		local name = plainName(target)
+		if name ~= target.ClassName and name ~= "Union" then
+			return name
+		end
+		return if target:IsA("MeshPart") and target.MeshId ~= "" then target.MeshId else nil
+	end
+
+	-- The gap that is usual for a thing: what four of five of its kind stay
+	-- under, with a word on these. Of what is no one of many, what touches
+	-- something is held against all that do, and what does not against the middle
+	-- one of those within some AROUND studs.
+	local function usualGap(things)
+		local kinds, leaning, cells, usual = {}, {}, {}, {}
+		local function cellOf(thing, x: number, z: number): string
+			return `{thing.place.X // AROUND + x} {thing.place.Z // AROUND + z}`
+		end
+		local function add(groups, key: string, gap: number)
+			groups[key] = groups[key] or {}
+			table.insert(groups[key], gap)
+		end
+		-- What touches something floats as little as what stands, but counts with
+		-- the air below it among those that touch something too.
+		local function kindKey(thing, leans: boolean): string
+			return `{leans} {kindOf(thing.target)}`
+		end
+		for _, thing in things do
+			local gap = if thing.anchored and thing.ground then math.max(thing.gap, 0) else 0
+			if kindOf(thing.target) and (thing.ground or thing.held) then
+				add(kinds, kindKey(thing, true), gap)
+				add(kinds, kindKey(thing, false), if thing.touches then 0 else gap)
+			end
+			if gap > 0 and thing.touches then
+				table.insert(leaning, gap)
+			elseif thing.ground and thing.anchored then
+				add(cells, cellOf(thing, 0, 0), gap)
+			end
+		end
+		table.sort(leaning)
+		for _, gaps in kinds do
+			table.sort(gaps)
+		end
+		return function(thing): (number, string?)
+			local own, who = kinds[kindKey(thing, thing.touches)], "of its kind"
+			if thing.touches and (own == nil or #own < MANY) then
+				own, who = leaning, "that touch something"
+			end
+			if own and #own >= MANY then
+				return own[#own - #own // 5], `{#own} {who}`
+			end
+			local key = cellOf(thing, 0, 0)
+			if usual[key] == nil then
+				local gaps = {}
+				for x = -1, 1 do
+					for z = -1, 1 do
+						local near = cells[cellOf(thing, x, z)] or {}
+						table.move(near, 1, #near, #gaps + 1, gaps)
+					end
+				end
+				table.sort(gaps)
+				usual[key] = if #gaps < MANY then 0 else gaps[math.ceil(#gaps / 2)]
+			end
+			return usual[key]
+		end
+	end
+
+	-- Measures what `holder` holds, as much as MOST_SECONDS allow; the next look
+	-- at it goes on there. Gives the faults by their weight, the worst first,
+	-- the things, how many pieces the ground is made of, and a word about those it
+	-- did not get to. Of what floats comes first what is `odd` for its kind, then
+	-- what else stands out, then what is `alike` its kind or the things around it.
+	local function survey(holder)
+		local deadline = os.clock() + MOST_SECONDS
+		local all, ground = thingsIn(holder)
+		local things, faults, floating = {}, {}, {}
+		local function add(weight, element, text, other, amount)
+			table.insert(faults, { element = element, weight = weight, text = text, other = other, amount = amount or 0 })
+		end
+		local from, looked = reached[realOf(holder)] or 0, 0
+		while looked < #all and os.clock() < deadline do
+			local one = all[(from + looked) % #all + 1]
+			looked += 1
+			table.insert(things, judge(one.target, nil, one.how, function(weight, text, other, amount)
+				add(weight, one.target, text, other, amount)
+				floating[one.target] = one.how == "whole" and weight == FLOATS or nil
+			end))
+			if one.how == "listed" then
+				context.jointFaults(realOf(one.target), add)
+			end
+		end
+		reached[realOf(holder)] = if looked < #all then (from + looked) % #all else nil
+
+		local kinds, usual = {}, usualGap(things)
+		local function compare(fault)
+			local gap, others = usual(look.things[fault.element])
+			fault.alike = fault.amount <= 2 * gap + 0.2
+			fault.odd = others ~= nil and fault.amount > 2 * gap + 1
+			if fault.odd then
+				fault.text ..= `, while most of the {others} {if gap < 0.2 then "stand" else `are {rounded(gap)} up or less`}`
+			end
+			return fault.odd
+		end
+		for _, thing in things do
+			local text = `has {rounded(thing.gap or 0)} studs of air above %s and only touches something beside it`
+			local fault = { element = thing.target, weight = LEANS, text = text, other = thing.ground, amount = thing.gap }
+			if thing.touches and thing.anchored and compare(fault) then
+				table.insert(faults, fault)
+			end
+		end
+		for _, fault in faults do
+			local over = if fault.weight == FLOATS then fault.element.Parent else nil
+			while over and not floating[over] do
+				over = over.Parent
+			end
+			if over then
+				continue
+			end
+			if fault.weight == FLOATS then
+				compare(fault)
+			end
+			kinds[fault.weight] = kinds[fault.weight] or {}
+			table.insert(kinds[fault.weight], fault)
+		end
+		for _, kind in kinds do
+			table.sort(kind, function(a, b)
+				if a.odd ~= b.odd then
+					return a.odd
+				elseif a.alike ~= b.alike then
+					return b.alike
+				end
+				return a.amount > b.amount
+			end)
+		end
+		if looked == #all then
+			return kinds, things, ground, nil
+		end
+		local counts, left = {}, {}
+		for index = looked, #all - 1 do
+			local parent = all[(from + index) % #all + 1].target.Parent
+			if counts[parent] == nil then
+				table.insert(left, parent)
+			end
+			counts[parent] = (counts[parent] or 0) + 1
+		end
+		local places = {}
+		for index = 1, math.min(#left, 5) do
+			table.insert(places, `{counts[left[index]]} in {pathOf(left[index])}`)
+		end
+		return kinds, things, ground, `{#all - looked} more were not looked at in {MOST_SECONDS} seconds ({table.concat(places, ", ")}{if #left > 5 then ", ..." else ""}); the same look again goes on with them`
+	end
+
+	-- Where what is alike begins in the floating `faults`, how many it is, and
+	-- how many of each kind float how far.
+	local function alikeIn(faults)
+		local first, kinds, order = #faults + 1, {}, {}
+		for index = #faults, 1, -1 do
+			local fault = faults[index]
+			if not fault.alike then
+				break
+			end
+			local name = plainName(fault.element)
+			if kinds[name] == nil then
+				kinds[name] = { name = name, count = 0, low = fault.amount }
+				table.insert(order, kinds[name])
+			end
+			kinds[name].count += 1
+			kinds[name].high, first = fault.amount, index
+		end
+		table.sort(order, function(a, b)
+			return a.count > b.count
+		end)
+		local told = {}
+		for index = 1, math.min(#order, MOST_KINDS) do
+			local kind = order[index]
+			local low, high = rounded(kind.low), rounded(kind.high)
+			table.insert(told, `{kind.count} {kind.name} by {if low == high then low else `{low} to {high}`}`)
+		end
+		if #order > MOST_KINDS then
+			table.insert(told, `{#order - MOST_KINDS} other kinds`)
+		end
+		return first, #faults - first + 1, `like others of their kind or what is around them: {table.concat(told, ", ")}`
+	end
+
+	-- The faults from `first` to `last` by their path in `holder`, with how far
+	-- each is off, and how many more there are.
+	local function named(holder, faults, first: number, last: number): string
+		local told, from = {}, #pathOf(holder) + 2
+		for index = first, math.min(last, #faults) do
+			local name, amount = string.sub(pathOf(faults[index].element), from), faults[index].amount
+			table.insert(told, if amount > 0 then `{name} {rounded(amount)}` else name)
+		end
+		if last < #faults then
+			local next = faults[last + 1].amount
+			table.insert(told, `and {#faults - last} more{if next > 0 then ` by {rounded(next)} or less` else ""}`)
+		end
+		return table.concat(told, ", ")
+	end
+
+	-- How the things of a place stand, those too that are not called faults.
+	local function standsInside(holder, things, ground: number): string?
+		local judged, stands, void, loose, held = 0, 0, 0, {}, {}
+		for _, thing in things do
+			if thing.gap == nil then
+				continue
+			end
+			judged += 1
+			if thing.ground == nil then
+				void += 1
+			elseif thing.gap < 0.2 then
+				stands += 1
+			elseif not thing.anchored then
+				table.insert(loose, { element = thing.target, amount = thing.gap })
+			elseif thing.touches then
+				table.insert(held, { element = thing.target, amount = thing.gap })
+			end
+		end
+		for _, up in { loose, held } do
+			table.sort(up, function(a, b)
+				return a.amount > b.amount
+			end)
+		end
+		local told = { `{stands} of {judged} things stand on or in what is below them` }
+		if #held > 0 then
+			table.insert(told, `air below, but touching something: {#held} ({named(holder, held, 1, 5)})`)
+		end
+		if #loose > 0 then
+			table.insert(told, `air below, but not anchored: {#loose} ({named(holder, loose, 1, 5)})`)
+		end
+		if void > 0 then
+			table.insert(told, `nothing within 50 studs below: {void}`)
+		end
+		if ground > 0 then
+			table.insert(told, `wide floors and loose wedges taken for the ground: {ground}`)
+		end
+		return if judged > 0 then table.concat(told, "; ") else nil
 	end
 
 	-- A line for each kind of fault: the thing it is worst for, how many more
-	-- have it, and the next ones with their numbers.
+	-- have it, and the next ones with their numbers. Then how the rest stands.
 	local function linesInside(holder)
-		local kinds, order = {}, {}
-		local function add(weight, element, text, other, amount)
-			if kinds[weight] == nil then
-				kinds[weight] = {}
-				table.insert(order, weight)
-			end
-			table.insert(kinds[weight], { element = element, weight = weight, text = text, other = other, amount = amount or 0 })
-		end
-		local deadline = os.clock() + 2
-		local things = thingsIn(holder)
-		local looked = 0
-		for _, target in things do
-			if os.clock() > deadline then
-				break
-			end
-			looked += 1
-			context.jointFaults(target, add)
-			local thing = measure(target, nil, "listed")
-			if thing == nil then
-				continue
-			end
-			BridgeLooks.wrongInWorld(thing, function(weight, text, other, amount)
-				add(weight, target, text, other, amount)
-			end)
-		end
-		table.sort(order, function(a, b)
-			return a > b
-		end)
+		local kinds, things, ground, later = survey(holder)
 		local lines = {}
-		for _, weight in order do
-			local faults = kinds[weight]
-			table.sort(faults, function(a, b)
-				return a.amount > b.amount
-			end)
-			local line = context.rules.lines({ faults[1] }, context.pathOf, 1)[1]
-			local names = {}
-			for index = 2, math.min(#faults, MOST_NAMED) do
-				local fault = faults[index]
-				local name = string.gsub(context.pathOf(fault.element), "^.*%.", "")
-				table.insert(names, if fault.amount > 0 then `{name} {rounded(fault.amount)}` else name)
-			end
-			if #names > 0 then
-				local left = #faults - #names - 1
-				line.t ..= `; {#faults - 1} more do: {table.concat(names, ", ")}`
-				if left > 0 then
-					local next = faults[MOST_NAMED + 1].amount
-					line.t ..= `, {left} others{if next > 0 then ` by {rounded(next)} or less` else ""}`
+		for weight, faults in kinds do
+			local alike, others, usual = alikeIn(faults)
+			local line = { t = `{pathOf(holder)}: {others} things float {usual}`, w = weight }
+			if alike > 1 then
+				line = context.rules.lines({ faults[1] }, pathOf, 1)[1]
+				local apart = table.move(faults, 1, alike - 1, 1, {})
+				if #apart > 1 then
+					line.t ..= `; {#apart - 1} more: {named(holder, apart, 2, if weight == FLOATS then MOST_APART else MOST_NAMED)}`
+				end
+				if others > 0 then
+					line.t ..= `; {others} further float {usual}`
+				end
+				if weight == FLOATS and not RunService:IsRunning() then
+					line.t ..= `; \`rbx bs "{pathOf(holder)}" --ground --push\` sets down what stands out`
 				end
 			end
 			table.insert(lines, line)
 		end
-		if looked < #things then
-			table.insert(lines, { t = `{context.pathOf(holder)}: only the first {looked} of {#things} things were looked at`, w = 1 })
+		table.sort(lines, function(a, b)
+			return a.w > b.w
+		end)
+		local rest = standsInside(holder, things, ground)
+		if rest and later then
+			rest = `{rest}; {later}`
 		end
-		return lines
+		return lines, rest or later
+	end
+
+	-- The instance at `path`, or where that is stored in a place, its copy.
+	local function standing(path: string)
+		local target, problem = api.find(path)
+		if target == nil then
+			error(problem, 0)
+		elseif target == workspace or target:IsDescendantOf(workspace) then
+			return target
+		end
+		local place = target
+		while place and place ~= look.place and not api.isPlace(place) do
+			place = place.Parent
+		end
+		if place == nil then
+			error(`{context.pathOf(target)} is in no map that has a ground, so there is nothing to stand on`, 0)
+		elseif place ~= look.place then
+			if look.place then
+				error("Things of two stored maps go into two calls", 0)
+			end
+			look.place = place
+			look.copy, look.originals, look.release = context.standIn(place, true)
+		end
+		for copy, original in look.originals do
+			if original == target then
+				return copy
+			end
+		end
+		error(`{context.pathOf(target)} cannot be copied`, 0)
+	end
+
+	-- What a call to set things down is about: the things at `paths`, and of a
+	-- folder or a map those that stand out from the rest. Of what a search `found` only
+	-- the outermost, and what something beside it holds stays where it is.
+	local function toGround(params)
+		local things, left, targets, asked = {}, {}, {}, {}
+		for _, path in params.paths do
+			local target = standing(path)
+			if not asked[target] then
+				asked[target] = true
+				table.insert(targets, target)
+			end
+		end
+		for _, target in targets do
+			local over = target.Parent
+			while over and params.found and not asked[over] do
+				over = over.Parent
+			end
+			if params.found and over then
+				continue
+			elseif target:IsA("Folder") or api.isPlace(target) then
+				local kinds, _, _, later = survey(target)
+				local faults = kinds[FLOATS] or {}
+				local alike, others, usual = alikeIn(faults)
+				for index = 1, alike - 1 do
+					table.insert(things, look.things[faults[index].element])
+				end
+				if others > 0 then
+					table.insert(left, `{pathOf(target)}: {others} further things float {usual}; \`--where 'NAME'\` sets a kind down too`)
+				end
+				for index, fault in kinds[LEANS] or {} do
+					if index <= MOST_NAMED then
+						table.insert(left, `{pathOf(fault.element)}: {rounded(fault.amount)} studs up, but touches something beside it; name it to set it down`)
+					end
+				end
+				table.insert(left, later)
+				continue
+			end
+			local thing = measure(target, nil, "named")
+			local why = if thing == nil then "it has no visible parts"
+				elseif thing.ground == nil then "nothing is within 50 studs below it"
+				elseif params.found and thing.gap >= 0.2 and isHeld(thing) then `{rounded(thing.gap)} studs up, but touches something beside it`
+				elseif params.found and thing.gap >= 0.2 and not thing.anchored then `{rounded(thing.gap)} studs up, but not anchored`
+				else nil
+			if why then
+				table.insert(left, `{pathOf(target)}: {why}`)
+			else
+				table.insert(things, thing)
+			end
+		end
+		return things, left
+	end
+
+	-- How far each thing goes down, or up out of the ground, to stand on what is
+	-- below it. What stands on one of them goes along.
+	local function groundMoves(params)
+		local things, left = toGround(params)
+		local known, index = {}, 1
+		for _, thing in things do
+			known[thing.target] = true
+		end
+		while things[index] do
+			for _, part in things[index].beside do
+				local target = if isGround(part) then nil else thingOf(part)
+				local thing = if target and not known[target] then measure(target, nil, "listed") else nil
+				local under = thing and thing.ground
+				if under and thing.gap < 0.2 and (under == things[index].target or under:IsDescendantOf(things[index].target)) then
+					known[target] = true
+					table.insert(things, thing)
+				end
+			end
+			index += 1
+		end
+		table.sort(things, function(a, b)
+			return a.bottom < b.bottom
+		end)
+		local moves, went, stands = {}, {}, 0
+		for _, thing in things do
+			local under = thing.ground
+			while under and went[under] == nil do
+				under = under.Parent
+			end
+			local by = (if thing.gap >= 0.2 or isBuried(thing) then -thing.gap else 0) + (went[under] or 0)
+			went[thing.target] = by
+			if math.abs(by) < 0.01 then
+				stands += 1
+				continue
+			end
+			local target = realOf(thing.target)
+			local part = if target:IsA("BasePart") then target else target:FindFirstChildWhichIsA("BasePart", true)
+			table.insert(moves, { p = context.pathOf(target), by = by, part = context.pathOf(part), y = part.Position.Y, on = pathOf(thing.ground) })
+		end
+		return { ok = true, moves = moves, stands = stands, left = left }
+	end
+
+	function api.ground(params)
+		begin()
+		local ok, result = pcall(groundMoves, params)
+		if look.release then
+			look.release()
+		end
+		begin()
+		return if ok then result else { ok = false, error = tostring(result) }
 	end
 
 	-- Parts and models added or moved in Edit since the last picture. After
@@ -1022,15 +1659,21 @@ function BridgeLooks.create(context)
 	-- what changed in Edit, or for the characters near the camera of a running
 	-- game.
 	function api.world(target)
-		unqueried = nil
+		begin()
 		if target then
-			local holds = target:IsA("Folder") or target == workspace or target:IsA("Model") and target:GetExtentsSize().Magnitude > ONE_THING
-			local lines = if holds then linesInside(target) else linesFor({ target }, onlySpawn(), "named")
+			local holds, lines, rest = holdsThings(target), nil, nil
+			if holds then
+				local copy, originals = context.standIn(target)
+				look.originals = originals
+				lines, rest = linesInside(copy or target)
+			else
+				lines = linesFor({ target }, onlySpawn(), "named")
+			end
 			table.move(unshown(target), 1, MOST_LINES, #lines + 1, lines)
 			if not holds or target:FindFirstChildOfClass("Humanoid") or target:FindFirstChildOfClass("AnimationController") then
 				table.move(context.rigFaults(target), 1, MOST_LINES, #lines + 1, lines)
 			end
-			return withSquares(lines, emittersIn({ target }), 1)
+			return withSquares(lines, emittersIn({ target }), 1), rest
 		elseif RunService:IsRunning() then
 			local near = {}
 			local eye = workspace.CurrentCamera.CFrame.Position
@@ -1078,12 +1721,12 @@ function BridgeLooks.create(context)
 			end
 		end
 		if params.world then
-			local ok, lines = pcall(function()
+			local ok, lines, rest = pcall(function()
 				return api.world(if params.target then assert(api.find(params.target)) else nil)
 			end)
-			unqueried = nil
+			begin()
 			if ok then
-				result.world = lines
+				result.world, result.looked = lines, rest
 			else
 				result.problem = tostring(lines)
 			end

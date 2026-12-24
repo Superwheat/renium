@@ -230,7 +230,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ),
     (
         "sc",
-        "Examples:\n  rbx sc --studio\n  rbx sc -p 1 docs/menu.png\n  rbx sc --look-at Workspace.Dummy\n  rbx sc -p 1 --look-at Workspace.Shop --from 20,12,20 --no-ui\n  rbx sc --look-at Workspace.Cave --lit\n  rbx sc --look-at R15 --play ServerStorage.Anims.Walk\n  rbx sc --look-at ReplicatedStorage.Effects.Hit --frames-ms 0,60,120,250,500\n  rbx sc -p 1 --run 'VFX.hit(root().Position, 1)' --frames-ms 0,60,120,250,500\n  rbx sc -p 1 --like design/Shop.html",
+        "Examples:\n  rbx sc --studio\n  rbx sc -p 1 docs/menu.png\n  rbx sc --look-at Workspace.Dummy\n  rbx sc -p 1 --look-at Workspace.Shop --from 20,12,20 --no-ui\n  rbx sc --from spawn\n  rbx sc --look-at Workspace.Cave --lit\n  rbx sc --look-at R15 --play ServerStorage.Anims.Walk\n  rbx sc --look-at ReplicatedStorage.Effects.Hit --frames-ms 0,60,120,250,500\n  rbx sc -p 1 --run 'VFX.hit(root().Position, 1)' --frames-ms 0,60,120,250,500\n  rbx sc -p 1 --like design/Shop.html",
     ),
     (
         "inp",
@@ -307,7 +307,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ),
     (
         "bs",
-        "Examples:\n  rbx bs Workspace Lobby.Door Lobby.Gate -p Transparency=0.5 -p @Title=Gate\n  rbx bs Workspace Lobby.Door -p Position.Y=9 -p 'Size=Vector3.new(4,8,1)'\n  rbx bs Workspace Map --where 'is:BasePart Cone' -p Position.Y+=2 -p 'Size*=1.5'\n  rbx bs Workspace Map --where is:Model -p PrimaryPart=Body",
+        "Examples:\n  rbx bs Workspace Lobby.Door Lobby.Gate -p Transparency=0.5 -p @Title=Gate\n  rbx bs Workspace Lobby.Door -p Position.Y=9 -p 'Size=Vector3.new(4,8,1)'\n  rbx bs Workspace Map --where 'is:BasePart Cone' -p Position.Y+=2 -p 'Size*=1.5'\n  rbx bs Workspace Map --where is:Model -p PrimaryPart=Body\n  rbx bs Workspace Map.Props.Bench --ground --push",
     ),
     (
         "bss",
