@@ -75,13 +75,21 @@ export function ensureReniumAgentInstructions(
     write(projectGuide, packagedGuideContents);
     const projectTopics = path.join(projectRoot, "RENIUM");
     fs.mkdirSync(projectTopics, { recursive: true });
-    const topicNames = fs.readdirSync(topicSource).filter((name) => name.endsWith(".md")).sort();
-    for (const name of fs.readdirSync(projectTopics).filter((name) => name.endsWith(".md"))) {
-      if (!topicNames.includes(name)) {
+    const guides = (folder: string): string[] => ["", "best-practices"]
+      .flatMap((part) => fs.existsSync(path.join(folder, part))
+        ? fs.readdirSync(path.join(folder, part)).map((name) => path.join(part, name))
+        : [])
+      .filter((name) => name.endsWith(".md"))
+      .sort();
+    const topicNames = guides(topicSource);
+    for (const name of guides(projectTopics)) {
+      // The project's own map, which `rbx` writes.
+      if (!topicNames.includes(name) && name !== "map.md") {
         fs.rmSync(path.join(projectTopics, name));
         written.push(path.join(projectTopics, name));
       }
     }
+    fs.mkdirSync(path.join(projectTopics, "best-practices"), { recursive: true });
     for (const name of topicNames) {
       write(path.join(projectTopics, name), fs.readFileSync(path.join(topicSource, name)));
     }

@@ -288,6 +288,9 @@ fn handshake(
     let ack = peer.read().ok()?;
     let ack: Value = serde_json::from_str(&ack.into_text().ok()?).ok()?;
     assert_eq!(ack["method"], "bridgeRegistered");
+    // Only the handshake is bounded: on a loaded machine the next request can
+    // take longer than its two seconds.
+    peer.get_ref().set_read_timeout(None).unwrap();
     #[cfg(target_os = "macos")]
     {
         // macOS's real owner lookup deliberately accepts only Studio processes.

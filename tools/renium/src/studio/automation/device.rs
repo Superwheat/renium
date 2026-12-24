@@ -78,9 +78,9 @@ fn call(
 }
 
 fn close_toolbar(bridge: &BridgeServer, target: BridgeTarget, runtime: &str) -> Result<()> {
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(windows)]
     input_inject::close_device_emulator_toolbar(bridge.studio_pid_for_runtime(target, runtime)?)?;
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(windows))]
     let _ = (bridge, target, runtime);
     Ok(())
 }

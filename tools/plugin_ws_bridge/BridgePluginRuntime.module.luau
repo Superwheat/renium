@@ -473,6 +473,9 @@ function BridgePluginRuntime.start(context)
 		lookAt = function(scope)
 			return Config.looks.ui(scope)
 		end,
+		closedIn = function(screen)
+			return Config.looks.closed(screen)
+		end,
 	})
 	Config.looks = requireChildModule("BridgeLooks").create({
 		rules = requireChildModule("BridgeUiFaults"),
@@ -485,9 +488,21 @@ function BridgePluginRuntime.start(context)
 	if RunService:IsEdit() then
 		task.delay(5, Config.looks.watch)
 	end
+	function Config.moveQuietly(instance, parent)
+		if not RunService:IsEdit() then
+			instance.Parent = parent
+			return
+		end
+		BridgePluginRuntime.withSuppression(Config.studioChanges, function()
+			Config.studioChanges.expectParentChange(instance, parent)
+			instance.Parent = parent
+		end)
+	end
 	Config.view = requireChildModule("BridgeView").create({
 		find = Config.looks.find,
 		box = Config.looks.box,
+		load = Config.looks.load,
+		move = Config.moveQuietly,
 		pathOf = RuntimeApi.pathOf,
 		set = function(instance, property, value)
 			if not RunService:IsEdit() then
@@ -504,6 +519,7 @@ function BridgePluginRuntime.start(context)
 		assertRequestLeaseActive = function()
 			editorSync.assertCurrentRequestLeaseActive()
 		end,
+		withoutUndo = requireChildModule("BridgeRun").withoutUndo,
 	})
 	local Publish = requireChildModule("BridgePublish")
 	local networkSimulation = requireChildModule("BridgeNetworkSimulation").create(function()
@@ -4764,12 +4780,7 @@ function BridgePluginRuntime.start(context)
 	Config.bridgeMethodHandlers.cameraCapture = Config.view.cameraCapture
 	local picture = requireChildModule("BridgePicture").create(ChunkingModule, {
 		preview = RuntimeApi.previewOf,
-		move = function(screen, parent)
-			BridgePluginRuntime.withSuppression(Config.studioChanges, function()
-				Config.studioChanges.expectParentChange(screen, parent)
-				screen.Parent = parent
-			end)
-		end,
+		move = Config.moveQuietly,
 	})
 	Config.bridgeMethodHandlers.takePicture = picture.takePicture
 	Config.bridgeMethodHandlers.readPicture = picture.readPicture

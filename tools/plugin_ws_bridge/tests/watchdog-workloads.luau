@@ -393,7 +393,7 @@ do
 		end
 		return luau.load(fs.readFile(`tools/plugin_ws_bridge/{file}.module.luau`), { environment = environment })()
 	end
-	local canRedo, steps, seen = false, 0, {}
+	local canRedo, steps, seen, recording = false, 0, {}, {}
 	local signal = {
 		Connect = function(_, callback)
 			seen[callback] = true
@@ -404,6 +404,7 @@ do
 		ChangeHistoryService = {
 			GetCanRedo = function() return canRedo end,
 			SetWaypoint = function() steps += 1 end,
+			FinishRecording = function(_, token) table.insert(recording, token) end,
 		},
 		HttpService = { GenerateGUID = function() return "watchdog-test" end },
 		LogService = { MessageOut = { Connect = function() end }, GetLogHistory = function() return {} end },
@@ -425,7 +426,10 @@ do
 			Parent = {
 				BridgeValueCodec = codec,
 				BridgeWatchdog = load("BridgeWatchdog"),
-				BridgeRun = require("./bridge-run")(codec, { game = game }),
+				BridgeRun = require("./bridge-run")(codec, {
+					game = game,
+					Enum = { FinishRecordingOperation = { Cancel = "Cancel", Commit = "Commit" } },
+				}),
 			},
 		},
 		require = function(module) return module end,
@@ -472,6 +476,12 @@ do
 		canRedo, steps = case[1], 0
 		api.executeLuau({ code = case[2] })
 		assert(steps == case[3] and next(seen) == nil, `{case[2]} with redo {case[1]} set {steps} undo steps`)
+	end
+	-- Renium's own edits leave Studio's undo alone, also where one fails.
+	for _, code in { "plugin.change()", "error('no')" } do
+		steps, recording = 0, {}
+		api.executeLuau({ code = code, nativeHistorySuppress = true })
+		assert(steps == 0 and table.concat(recording, " ") == "__ReniumPause __ReniumResume", `{code}: {steps} steps`)
 	end
 end
 

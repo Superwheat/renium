@@ -800,12 +800,13 @@ fn head_reflog() -> Option<PathBuf> {
 
 fn emit_instruction_revision() {
     let mut paths = vec![PathBuf::from("renium-agents.md")];
-    let mut guides = std::fs::read_dir("renium-guides")
-        .expect("failed to read agent guides")
+    let mut guides = ["renium-guides", "renium-guides/best-practices"]
+        .into_iter()
+        .flat_map(|folder| std::fs::read_dir(folder).expect("failed to read agent guides"))
         .map(|entry| entry.expect("failed to read an agent guide").path())
         .filter(|path| path.extension().is_some_and(|extension| extension == "md"))
         .collect::<Vec<_>>();
-    guides.sort();
+    guides.sort_by_key(|path| path.to_string_lossy().replace('\\', "/"));
     paths.extend(guides);
 
     let mut hash = Sha256::new();

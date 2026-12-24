@@ -331,12 +331,12 @@ fn a_small_test_window_grows_to_a_desktop_view_on_its_monitor() {
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(windows)]
 pub fn close_device_emulator_toolbar(pid: u32) -> Result<bool> {
     platform::close_device_emulator_toolbar(pid)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(windows)]
 pub fn close_device_emulator_toolbar_when_visible(pid: u32) -> Result<bool> {
     platform::close_device_emulator_toolbar_when_visible(pid)
 }
@@ -789,7 +789,9 @@ mod platform {
     use windows::Win32::System::Variant::VARIANT;
     use windows::Win32::UI::Accessibility::{
         CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
-        TreeScope_Descendants, UIA_AutomationIdPropertyId, UIA_InvokePatternId, UIA_NamePropertyId,
+        TreeScope_Children, TreeScope_Descendants, UIA_AutomationIdPropertyId,
+        UIA_ClassNamePropertyId, UIA_InvokePatternId, UIA_NamePropertyId,
+        UIA_NativeWindowHandlePropertyId, UIA_ProcessIdPropertyId,
     };
     use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
@@ -804,13 +806,13 @@ mod platform {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC, MapVirtualKeyW};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CHILDID_SELF, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EnumChildWindows, EnumWindows,
-        GA_ROOT, GW_OWNER, GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow,
-        GetMessageW, GetWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsChild,
-        IsIconic, IsWindowVisible, IsZoomed, MSG, OBJID_WINDOW, SMTO_ABORTIFHUNG,
-        SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_NOZORDER, SendMessageTimeoutW, SetWindowPos, ShowWindow, WINEVENT_OUTOFCONTEXT,
-        WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-        WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS,
+        GA_PARENT, GA_ROOT, GW_OWNER, GetAncestor, GetClassNameW, GetClientRect,
+        GetForegroundWindow, GetMessageW, GetWindow, GetWindowRect, GetWindowTextW,
+        GetWindowThreadProcessId, IsChild, IsIconic, IsWindowVisible, IsZoomed, MSG, OBJID_WINDOW,
+        SMTO_ABORTIFHUNG, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SetWindowPos, ShowWindow,
+        WINEVENT_OUTOFCONTEXT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS,
     };
 
     #[link(name = "user32")]
@@ -1323,6 +1325,11 @@ mod platform {
         state.candidates
     }
 
+    /// Which windows there are, whatever their sizes are now.
+    fn handles(candidates: &[CaptureCandidate]) -> Vec<isize> {
+        candidates.iter().map(|candidate| candidate.hwnd).collect()
+    }
+
     const ENGINE_WIDGET: &str = "RBX::Studio::QEngineWidget";
 
     // Qt gives every native child the same Win32 class. Its accessibility provider
@@ -1337,20 +1344,31 @@ mod platform {
         let mut matches = Vec::new();
         let mut named = false;
         let candidates = capture_candidates(top);
-        type Verified = (u32, isize, String, Vec<CaptureCandidate>, CaptureCandidate);
+        let tree = handles(&candidates);
+        type Verified = (u32, isize, String, Vec<isize>, isize);
         static LAST: std::sync::Mutex<Option<Verified>> = std::sync::Mutex::new(None);
         let identity = crate::app::update::process_start_identity(pid);
         let known = LAST.lock().ok().and_then(|cached| {
             cached
                 .as_ref()
-                .filter(|(p, root, start, tree, _)| {
-                    *p == pid
-                        && *root == top
-                        && Some(start) == identity.as_ref()
-                        && tree == &candidates
+                .filter(|(p, root, start, known, _)| {
+                    *p == pid && *root == top && Some(start) == identity.as_ref() && *known == tree
                 })
-                .map(|v| v.4)
+                .and_then(|v| candidates.iter().find(|c| c.hwnd == v.4).copied())
         });
+        // Studio answers each question between two frames of a running game,
+        // so all of them go into one.
+        let asked = unsafe { automation.CreateCacheRequest() }
+            .context("Could not prepare a Windows UI Automation request")?;
+        for property in [
+            UIA_ClassNamePropertyId,
+            UIA_AutomationIdPropertyId,
+            UIA_NativeWindowHandlePropertyId,
+            UIA_ProcessIdPropertyId,
+        ] {
+            unsafe { asked.AddProperty(property) }
+                .context("Could not prepare a Windows UI Automation request")?;
+        }
         for candidate in known.into_iter().chain(candidates.iter().copied()) {
             if candidate.hwnd == top {
                 continue;
@@ -1362,13 +1380,15 @@ mod platform {
                 continue;
             }
             let metadata = (|| -> windows::core::Result<_> {
-                let element = unsafe { automation.ElementFromHandle(AutomationHwnd(hwnd)) }?;
+                let element = unsafe {
+                    automation.ElementFromHandleBuildCache(AutomationHwnd(hwnd), &asked)
+                }?;
                 Ok(unsafe {
                     (
-                        element.CurrentClassName()?.to_string(),
-                        element.CurrentAutomationId()?.to_string(),
-                        element.CurrentNativeWindowHandle()?.0 as isize,
-                        element.CurrentProcessId()? as u32,
+                        element.CachedClassName()?.to_string(),
+                        element.CachedAutomationId()?.to_string(),
+                        element.CachedNativeWindowHandle()?.0 as isize,
+                        element.CachedProcessId()? as u32,
                     )
                 })
             })();
@@ -1409,7 +1429,7 @@ mod platform {
                 if let Some(start) = identity
                     && let Ok(mut cache) = LAST.lock()
                 {
-                    *cache = Some((pid, top, start, candidates, *candidate));
+                    *cache = Some((pid, top, start, tree, candidate.hwnd));
                 }
                 Ok(Some(*candidate))
             }
@@ -1898,40 +1918,48 @@ mod platform {
         Ok(StartupNoticeInvoke::Invoked)
     }
 
+    /// The toolbar stands beside the view, so the windows around that are
+    /// searched from the inside out: all of Studio takes seconds beside a
+    /// running game.
     fn device_emulator_close_button(
         automation: &IUIAutomation,
         top: isize,
+        pid: u32,
     ) -> Result<Option<IUIAutomationElement>> {
-        let root =
-            unsafe { automation.ElementFromHandle(AutomationHwnd(top as *mut core::ffi::c_void)) }
-                .context("Could not inspect the Studio window")?;
-        let device_list_condition = unsafe {
-            automation
-                .CreatePropertyCondition(UIA_AutomationIdPropertyId, &VARIANT::from("DeviceList"))
+        let identified = |id: &str| {
+            unsafe {
+                automation.CreatePropertyCondition(UIA_AutomationIdPropertyId, &VARIANT::from(id))
+            }
+            .context("Could not create the device toolbar query")
+        };
+        let device_list_condition = identified("DeviceList")?;
+        let mut size = None;
+        let mut around = Vec::new();
+        let mut window = native_viewport_candidate(top, pid)
+            .ok()
+            .flatten()
+            .map_or(top, |view| view.hwnd);
+        while window != top && window != 0 {
+            let now = client_size(window as HWND);
+            if size.replace(now).is_some_and(|inner| inner != now) {
+                around.push(window);
+            }
+            window = unsafe { GetAncestor(window as HWND, GA_PARENT) } as isize;
         }
-        .context("Could not create the device toolbar query")?;
-        let Ok(device_list) =
-            (unsafe { root.FindFirst(TreeScope_Descendants, &device_list_condition) })
-        else {
+        around.push(top);
+        let Some(device_list) = around.into_iter().find_map(|window| unsafe {
+            automation
+                .ElementFromHandle(AutomationHwnd(window as *mut core::ffi::c_void))
+                .and_then(|root| root.FindFirst(TreeScope_Descendants, &device_list_condition))
+                .ok()
+        }) else {
             return Ok(None);
         };
         let walker = unsafe { automation.ControlViewWalker() }
             .context("Could not inspect the device toolbar")?;
         let toolbar = unsafe { walker.GetParentElement(&device_list) }
             .context("Could not locate the device toolbar")?;
-        let Ok(mut child) = (unsafe { walker.GetFirstChildElement(&toolbar) }) else {
-            return Ok(None);
-        };
-        loop {
-            if unsafe { child.CurrentAutomationId() }.is_ok_and(|id| id == "CloseButton") {
-                return Ok(Some(child));
-            }
-            let Ok(next) = (unsafe { walker.GetNextSiblingElement(&child) }) else {
-                break;
-            };
-            child = next;
-        }
-        Ok(None)
+        Ok(unsafe { toolbar.FindFirst(TreeScope_Children, &identified("CloseButton")?) }.ok())
     }
 
     fn package_changes_ok_button(
@@ -1983,7 +2011,7 @@ mod platform {
         let automation: IUIAutomation =
             unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
                 .context("Could not start Windows UI Automation")?;
-        let Some(button) = device_emulator_close_button(&automation, top)? else {
+        let Some(button) = device_emulator_close_button(&automation, top, pid)? else {
             return Ok(false);
         };
         // SAFETY: the queried element advertises the Invoke pattern for its close action.
@@ -2303,16 +2331,10 @@ mod platform {
             restore_window_at_bottom(hwnd)?;
             std::thread::sleep(std::time::Duration::from_millis(400));
         }
-        type Probe = (
-            String,
-            String,
-            String,
-            Vec<CaptureCandidate>,
-            CaptureCandidate,
-        );
+        type Probe = (String, String, String, Vec<isize>, CaptureCandidate);
         static LAST_PROBE: std::sync::Mutex<Option<Probe>> = std::sync::Mutex::new(None);
         let identity = crate::app::update::process_start_identity(pid);
-        let layout = capture_candidates(hwnd);
+        let layout = handles(&capture_candidates(hwnd));
         let cached = LAST_PROBE.lock().ok().and_then(|entry| {
             entry
                 .as_ref()
@@ -2418,7 +2440,7 @@ mod platform {
         let root = leaves[0];
         let candidate = root.candidate;
         if let Some(start) = identity
-            && layout.contains(&candidate)
+            && layout.contains(&candidate.hwnd)
             && let Ok(mut entry) = LAST_PROBE.lock()
         {
             *entry = Some((start, runtime.to_owned(), title.clone(), layout, candidate));
@@ -2828,10 +2850,6 @@ mod platform {
         (result == 0 && !value.is_null()).then_some(value)
     }
 
-    fn ax_identifier(element: AXUIElementRef) -> Option<String> {
-        ax_string_attribute(element, "AXIdentifier")
-    }
-
     fn ax_string_attribute(element: AXUIElementRef, name: &str) -> Option<String> {
         let value = ax_attribute(element, name)?;
         let string = cf_string_value(value);
@@ -2946,16 +2964,6 @@ mod platform {
         // SAFETY: AXUIElementCopyAttributeValue returned an owned CFArray.
         unsafe { CFRelease(children) };
         None
-    }
-
-    fn find_ax_identifier(
-        element: AXUIElementRef,
-        target: &str,
-        depth: usize,
-    ) -> Option<AXUIElementRef> {
-        find_ax_element(element, depth, &|element| {
-            ax_identifier(element).as_deref() == Some(target)
-        })
     }
 
     fn find_ax_text(element: AXUIElementRef, target: &str, depth: usize) -> Option<AXUIElementRef> {
@@ -3181,73 +3189,6 @@ mod platform {
             bail!("Studio process exposed {} document windows", titles.len());
         }
         Ok(titles.remove(0))
-    }
-
-    fn device_emulator_elements(pid: i32) -> Result<(AXUIElementRef, Option<AXUIElementRef>)> {
-        let application = ax_application(pid)?;
-        let device_list = find_ax_identifier(application, "DeviceList", 32);
-        Ok((application, device_list))
-    }
-
-    pub fn close_device_emulator_toolbar(pid: u32) -> Result<bool> {
-        let pid = i32::try_from(pid).map_err(|_| anyhow::anyhow!("Studio PID is out of range"))?;
-        let (application, device_list) = device_emulator_elements(pid)?;
-        let Some(device_list) = device_list else {
-            // SAFETY: AXUIElementCreateApplication returned an owned accessibility element.
-            unsafe { CFRelease(application) };
-            return Ok(false);
-        };
-        let mut ancestor = ax_attribute(device_list, "AXParent");
-        // SAFETY: find_ax_identifier returned a retained accessibility element.
-        unsafe { CFRelease(device_list) };
-        let mut close_button = None;
-        for _ in 0..4 {
-            let Some(current) = ancestor.take() else {
-                break;
-            };
-            close_button = find_ax_identifier(current, "CloseButton", 12);
-            if close_button.is_none() {
-                ancestor = ax_attribute(current, "AXParent");
-            }
-            // SAFETY: AXUIElementCopyAttributeValue returned an owned accessibility element.
-            unsafe { CFRelease(current) };
-            if close_button.is_some() {
-                break;
-            }
-        }
-        if let Some(ancestor) = ancestor {
-            // SAFETY: AXUIElementCopyAttributeValue returned an owned accessibility element.
-            unsafe { CFRelease(ancestor) };
-        }
-        let Some(close_button) = close_button else {
-            // SAFETY: AXUIElementCreateApplication returned an owned accessibility element.
-            unsafe { CFRelease(application) };
-            bail!("Studio exposed a device emulator toolbar without its close button");
-        };
-        let action = cf_string("AXPress");
-        // SAFETY: close_button and action are valid retained accessibility objects.
-        let result = unsafe { AXUIElementPerformAction(close_button, action) };
-        // SAFETY: these Core Foundation objects are owned by this function.
-        unsafe {
-            CFRelease(action);
-            CFRelease(close_button);
-            CFRelease(application);
-        }
-        if result != 0 {
-            bail!("Could not close the device emulator toolbar (AXError {result})");
-        }
-        Ok(true)
-    }
-
-    pub fn close_device_emulator_toolbar_when_visible(pid: u32) -> Result<bool> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        while std::time::Instant::now() < deadline {
-            if close_device_emulator_toolbar(pid)? {
-                return Ok(true);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        Ok(false)
     }
 
     fn package_changes_message(application: AXUIElementRef) -> Option<AXUIElementRef> {

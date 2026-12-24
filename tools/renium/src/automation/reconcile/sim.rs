@@ -19,18 +19,18 @@ const DEFAULT_SEEDS: u64 = 64;
 const ROUNDS: usize = 5;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Node {
-    name: String,
-    class: String,
-    parent: Option<String>,
-    value: Option<String>,
-    attributes: BTreeMap<String, String>,
-    source: Option<String>,
+pub(super) struct Node {
+    pub(super) name: String,
+    pub(super) class: String,
+    pub(super) parent: Option<String>,
+    pub(super) value: Option<String>,
+    pub(super) attributes: BTreeMap<String, String>,
+    pub(super) source: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct Tree {
-    nodes: BTreeMap<String, Node>,
+pub(super) struct Tree {
+    pub(super) nodes: BTreeMap<String, Node>,
 }
 
 impl Tree {
@@ -42,7 +42,7 @@ impl Tree {
             .collect()
     }
 
-    fn subtree(&self, id: &str) -> Vec<String> {
+    pub(super) fn subtree(&self, id: &str) -> Vec<String> {
         let mut found = vec![id.to_string()];
         let mut index = 0;
         while index < found.len() {
@@ -64,7 +64,7 @@ impl Tree {
     }
 
     /// The service a node is in: the name of its root.
-    fn service_of(&self, id: &str) -> Option<&str> {
+    pub(super) fn service_of(&self, id: &str) -> Option<&str> {
         let root = self
             .ancestors(id)
             .last()
@@ -85,6 +85,15 @@ impl Tree {
         names
     }
 
+    /// The id a store gives `id`: an instance two services hold goes by
+    /// `id~SERVICE` in the second, and by its own id in the store there.
+    fn stored<'a>(&self, id: &'a str) -> &'a str {
+        let own = id.split('~').next().unwrap_or(id);
+        let beside =
+            |own| self.nodes.contains_key(own) && self.service_of(own) == self.service_of(id);
+        if own != id && beside(own) { id } else { own }
+    }
+
     /// An ObjectValue's reference: an id in its own store, or the path and
     /// id of an instance of another service.
     fn reference(&self, holder: &str, target: &str) -> Value {
@@ -92,17 +101,17 @@ impl Tree {
             let segments = self.name_path(target);
             json!({
                 "_type": "Ref",
-                "settingsId": target,
+                "settingsId": self.stored(target),
                 "pathOrdinals": vec![1; segments.len()],
                 "pathSegments": segments,
             })
         } else {
-            json!({"_type": "Ref", "settingsId": target})
+            json!({"_type": "Ref", "settingsId": self.stored(target)})
         }
     }
 
     /// Every service the tree holds: each root is one, with one store.
-    fn snapshot(&self, mut noise: Option<&mut Rng>) -> ProjectSnapshot {
+    pub(super) fn snapshot(&self, mut noise: Option<&mut Rng>) -> ProjectSnapshot {
         let mut entries = BTreeMap::new();
         for (root, root_node) in self.nodes.iter().filter(|(_, node)| node.parent.is_none()) {
             self.service_snapshot(root, &root_node.name, noise.as_deref_mut(), &mut entries);
@@ -137,7 +146,7 @@ impl Tree {
             .map(|id| {
                 let node = &self.nodes[id];
                 let mut instance = SettingsBytecodeInstance::new(
-                    id.clone(),
+                    self.stored(id).to_string(),
                     node.name.clone(),
                     node.class.clone(),
                     node.parent.as_deref().map(|parent| positions[parent]),
@@ -166,17 +175,14 @@ impl Tree {
         let service_dir = Path::new("src").join(service);
         entries.insert(service_dir.clone(), SnapshotEntry::Directory);
         let paths = build_editor_source_paths_by_index(&document, service, &service_dir);
-        for (instance, path) in document.instances.iter().zip(paths) {
+        for (id, path) in order.iter().zip(paths) {
             let Some(path) = path else { continue };
             for ancestor in path.ancestors().skip(1) {
                 if ancestor.starts_with(&service_dir) {
                     entries.insert(ancestor.to_path_buf(), SnapshotEntry::Directory);
                 }
             }
-            let source = self.nodes[&instance.settings_id]
-                .source
-                .clone()
-                .unwrap_or_default();
+            let source = self.nodes[id].source.clone().unwrap_or_default();
             entries.insert(path, SnapshotEntry::File(source.into_bytes()));
         }
         entries.insert(
@@ -289,7 +295,7 @@ impl Tree {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Side {
+pub(super) enum Side {
     Editor,
     Studio,
 }
@@ -308,7 +314,7 @@ impl Side {
 }
 
 #[derive(Clone, Debug)]
-enum Op {
+pub(super) enum Op {
     Value(String, String),
     Attribute(String, String, Option<String>),
     Source(String, String),
@@ -579,7 +585,7 @@ impl Edits {
     }
 }
 
-fn first_tree(rng: &mut Rng, counter: &mut u64) -> Tree {
+pub(super) fn first_tree(rng: &mut Rng, counter: &mut u64) -> Tree {
     let mut tree = Tree::default();
     tree.nodes.insert(
         ROOT.to_string(),
@@ -862,7 +868,7 @@ fn new_node(class: &str, parent: String, fresh: u64, target: Option<String>) -> 
 
 /// A second service whose ObjectValues refer into the first, which gets
 /// some of its own.
-fn add_second_service(tree: &mut Tree, rng: &mut Rng, counter: &mut u64) {
+pub(super) fn add_second_service(tree: &mut Tree, rng: &mut Rng, counter: &mut u64) {
     tree.nodes.insert(
         "root2".to_string(),
         Node {
@@ -891,7 +897,12 @@ fn add_second_service(tree: &mut Tree, rng: &mut Rng, counter: &mut u64) {
 /// Edits one side without regard for the other: a rename, a move or a
 /// removal can meet the other side's edit of the same instance, which is
 /// where the structural conflicts come from.
-fn edit_freely(tree: &mut Tree, rng: &mut Rng, counter: &mut u64, side: Side) -> Option<Op> {
+pub(super) fn edit_freely(
+    tree: &mut Tree,
+    rng: &mut Rng,
+    counter: &mut u64,
+    side: Side,
+) -> Option<Op> {
     *counter += 1;
     let fresh = *counter;
     let movable = tree
@@ -3130,6 +3141,14 @@ pub(super) fn pulled_over(
     Ok(pulled)
 }
 
+/// Whether `entry` is the store of a service with nothing in it, which has no
+/// file.
+#[cfg(any(windows, target_os = "macos"))]
+fn holds_only_its_service(path: &Path, entry: Option<&SnapshotEntry>) -> bool {
+    crate::snapshot::export::is_store_path(path)
+        && settings_document(entry).is_ok_and(|document| document.instances.len() == 1)
+}
+
 /// Why a pull of Studio as `studio` holds it would write over `files`, or a
 /// push of them send anything; `None` where neither does.
 #[cfg(any(windows, target_os = "macos"))]
@@ -3141,7 +3160,7 @@ pub(super) fn unsettled(
     let pulled = pulled_over(files, studio)?;
     let written = (files.entries.keys().chain(pulled.entries.keys())).find(|path| {
         let (held, taken) = (files.entries.get(*path), pulled.entries.get(*path));
-        held != taken && (file(held) || file(taken))
+        held != taken && (file(held) || file(taken) && !holds_only_its_service(path, taken))
     });
     if let Some(path) = written {
         return Ok(Some(format!(
@@ -3151,7 +3170,10 @@ pub(super) fn unsettled(
     }
     let mut sent = super::replacement::snapshot_differences_prepared(files, studio, None, true)?
         .into_iter()
-        .filter(|path| file(files.entries.get(path)) || file(studio.entries.get(path)))
+        .filter(|path| {
+            let taken = studio.entries.get(path);
+            file(files.entries.get(path)) || file(taken) && !holds_only_its_service(path, taken)
+        })
         .collect::<Vec<_>>();
     sent.sort();
     Ok((!sent.is_empty()).then(|| format!("a push after the start sends {sent:?}")))

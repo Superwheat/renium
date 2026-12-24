@@ -1,4 +1,6 @@
 use super::kept_scripts::with_kept_scripts;
+use super::lost_files::LostFiles;
+use super::moves_across::MovedAcross;
 use super::unlike_rows::unlike_rows;
 use super::*;
 use crate::snapshot::export::is_store_path;
@@ -42,7 +44,7 @@ pub(crate) fn merge_snapshot_sides(
     decisions: ConflictDecisions,
     known_differences: Option<&HashSet<PathBuf>>,
 ) -> Result<(ProjectSnapshot, Vec<Conflict>, MergeChanges)> {
-    let merge = merge_sides_deciding(sides, decisions.clone(), known_differences)?;
+    let merge = merge_sides_with_scripts(sides, decisions.clone(), known_differences)?;
     let (merged, _, changes) = &merge;
     let (files, studio) = (&sides.editor.entries, &sides.studio.entries);
     let drops_file = (changes.editor.iter()).any(|path| {
@@ -71,7 +73,43 @@ pub(crate) fn merge_snapshot_sides(
         paired: None,
         ..*sides
     };
-    merge_sides_deciding(&sides, decisions, known_differences)
+    merge_sides_with_scripts(&sides, decisions, known_differences)
+}
+
+fn merge_sides_with_scripts(
+    sides: &SnapshotSides<'_>,
+    decisions: ConflictDecisions,
+    known_differences: Option<&HashSet<PathBuf>>,
+) -> Result<(ProjectSnapshot, Vec<Conflict>, MergeChanges)> {
+    let Some(lost) = LostFiles::find(sides)? else {
+        return merge_sides_across(sides, decisions, known_differences);
+    };
+    let before = SnapshotSides {
+        editor: &lost.files,
+        ..*sides
+    };
+    let (mut merged, conflicts, mut changes) =
+        merge_sides_across(&before, decisions, known_differences)?;
+    lost.settle(sides, &mut merged, &mut changes)?;
+    Ok((merged, conflicts, changes))
+}
+
+fn merge_sides_across(
+    sides: &SnapshotSides<'_>,
+    decisions: ConflictDecisions,
+    known_differences: Option<&HashSet<PathBuf>>,
+) -> Result<(ProjectSnapshot, Vec<Conflict>, MergeChanges)> {
+    let Some(moved) = MovedAcross::find(sides, known_differences)? else {
+        return merge_sides_deciding(sides, decisions, known_differences);
+    };
+    let before = SnapshotSides {
+        editor: &moved.files,
+        ..*sides
+    };
+    let (mut merged, mut conflicts, mut changes) =
+        merge_sides_deciding(&before, decisions, moved.differences.as_ref())?;
+    moved.settle(sides, &mut merged, &mut conflicts, &mut changes)?;
+    Ok((merged, conflicts, changes))
 }
 
 fn merge_sides_deciding(
@@ -227,6 +265,79 @@ fn merge_sides(
     conflicts: &mut ConflictLog,
     known_differences: Option<&HashSet<PathBuf>>,
 ) -> Result<(ProjectSnapshot, MergeChanges)> {
+    let Some((files, given)) = with_lost_stores(sides, conflicts)? else {
+        return merge_each_path(sides, conflicts, known_differences);
+    };
+    let differences = known_differences.map(|paths| paths.union(&given).cloned().collect());
+    let sides = SnapshotSides {
+        editor: &files,
+        paired: None,
+        ..*sides
+    };
+    let (merged, mut changes) = merge_each_path(&sides, conflicts, differences.as_ref())?;
+    for path in given {
+        if merged.entries.contains_key(&path) {
+            changes.editor.insert(path);
+        } else {
+            changes.editor.remove(&path);
+        }
+    }
+    Ok((merged, changes))
+}
+
+/// The files with each store they lost and its missing scripts as the last
+/// sync left them, and the paths of those: they say nothing of the service.
+/// Only Studio's store may stand then, never an empty service, so that is
+/// asked.
+fn with_lost_stores(
+    sides: &SnapshotSides<'_>,
+    conflicts: &mut ConflictLog,
+) -> Result<Option<(ProjectSnapshot, HashSet<PathBuf>)>> {
+    let Some(baseline) = sides.baseline else {
+        return Ok(None);
+    };
+    let files = &sides.editor.entries;
+    let lost = (baseline.entries.keys())
+        .filter(|path| {
+            is_store_path(path)
+                && !files.contains_key(*path)
+                && sides.studio.entries.contains_key(*path)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut given = HashSet::new();
+    for store in lost {
+        let message = missing_store_message(&[&store]);
+        let mut conflict =
+            Conflict::new(ConflictKind::Store, &store, message).only(ConflictSide::Studio);
+        conflict.absent = vec!["files".to_string()];
+        conflicts.settle(conflict);
+        let scripts = script_paths_by_settings_id(&baseline.entries, &store)?;
+        let missing = |path: &PathBuf| {
+            let other = [true, false].map(|holds| script_file_form(path, holds));
+            baseline.entries.contains_key(path)
+                && !(other.iter().flatten().chain([path])).any(|path| files.contains_key(path))
+        };
+        given.extend(scripts.into_values().filter(missing));
+        given.insert(store);
+    }
+    if given.is_empty() {
+        return Ok(None);
+    }
+    let mut files = sides.editor.clone();
+    for path in &given {
+        files
+            .entries
+            .insert(path.clone(), baseline.entries[path].clone());
+    }
+    Ok(Some((files, given)))
+}
+
+fn merge_each_path(
+    sides: &SnapshotSides<'_>,
+    conflicts: &mut ConflictLog,
+    known_differences: Option<&HashSet<PathBuf>>,
+) -> Result<(ProjectSnapshot, MergeChanges)> {
     let SnapshotSides {
         baseline,
         editor,
@@ -367,12 +478,34 @@ pub(crate) fn script_paths_by_settings_id(
     let Some(entry) = entries.get(settings_path) else {
         return Ok(HashMap::new());
     };
-    script_paths_of(&scripts_document(Some(entry))?, settings_path)
+    let paths = script_paths_of(&scripts_document(Some(entry))?, settings_path)?;
+    Ok(paths_as_held(paths, entries))
+}
+
+/// Script files as `entries` holds them: one another tool wrote may stand at
+/// `Name/init.luau` where its script holds nothing, or the other way around.
+pub(super) fn paths_as_held(
+    mut paths: HashMap<String, PathBuf>,
+    entries: &BTreeMap<PathBuf, SnapshotEntry>,
+) -> HashMap<String, PathBuf> {
+    for path in paths.values_mut() {
+        let other = || {
+            [true, false]
+                .into_iter()
+                .find_map(|holds| script_file_form(path, holds))
+        };
+        if !entries.contains_key(path)
+            && let Some(held) = other().filter(|held| entries.contains_key(held))
+        {
+            *path = held;
+        }
+    }
+    paths
 }
 
 /// A store's instances with the values of its scripts alone, which is all
 /// their paths are read from, where it is a store in blocks.
-fn scripts_document(entry: Option<&SnapshotEntry>) -> Result<SettingsBytecode> {
+pub(super) fn scripts_document(entry: Option<&SnapshotEntry>) -> Result<SettingsBytecode> {
     use crate::settings::bytecode::blocks::{RowReader, is_block_store};
     let Some(SnapshotEntry::File(bytes)) = entry else {
         return settings_document(entry);
@@ -411,7 +544,7 @@ pub(crate) fn holds_package_link(entry: Option<&SnapshotEntry>) -> Result<bool> 
     Ok((document.instances.iter()).any(|instance| instance.class_name == CLASS))
 }
 
-fn script_paths_of(
+pub(super) fn script_paths_of(
     document: &SettingsBytecode,
     settings_path: &Path,
 ) -> Result<HashMap<String, PathBuf>> {
@@ -518,8 +651,7 @@ fn source_merged_by_identity(
     paths: (&Path, &Path),
     script: (&str, &SettingsBytecode),
     baseline: Option<&SnapshotEntry>,
-    editor: Option<&SnapshotEntry>,
-    studio: Option<&SnapshotEntry>,
+    (editor, studio): (Option<&SnapshotEntry>, Option<&SnapshotEntry>),
     conflicts: &mut ConflictLog,
     open: &mut Vec<Conflict>,
 ) -> Option<SnapshotEntry> {
@@ -653,6 +785,15 @@ pub(crate) fn settle_script_paths(
             .and_then(|name| name.to_str())
             .is_some_and(is_service_settings_file_name)
     };
+    // A script stands elsewhere without a change of its store too: one side
+    // removed the file, the other gave it its first child or took its last.
+    let gone = |(path, _): (&PathBuf, &SnapshotEntry)| {
+        is_source_path(path)
+            && !editor.entries.contains_key(path)
+            && !studio.entries.contains_key(path)
+    };
+    let gone_from_both = baseline.is_some_and(|baseline| baseline.entries.iter().any(gone));
+    let every_store = merged.keys().filter(|_| gone_from_both).filter(is_store);
     // A store both sides changed from the shared state moved its scripts on
     // both sides too, even where they now hold it alike: a sync that stopped
     // halfway leaves one side holding the result of the other's rename.
@@ -672,6 +813,7 @@ pub(crate) fn settle_script_paths(
         .chain(changes.studio.iter())
         .filter(is_store)
         .chain(changed_on_both_sides)
+        .chain(every_store)
         .filter(|path| merged.contains_key(*path))
         .cloned()
         .collect::<BTreeSet<_>>();
@@ -680,6 +822,7 @@ pub(crate) fn settle_script_paths(
     let mut vacated = Vec::new();
     let mut settled_by_identity = HashSet::new();
     let mut identity_conflicts = Vec::new();
+    let mut removed = Vec::new();
     for settings_path in settings_paths {
         let stores = [
             baseline.and_then(|snapshot| snapshot.entries.get(&settings_path)),
@@ -699,14 +842,18 @@ pub(crate) fn settle_script_paths(
         let [baseline_paths, editor_paths, studio_paths, merged_paths] = <[_; 4]>::try_from(paths)
             .ok()
             .context("Four copies of a store")?;
+        let baseline_paths = match baseline {
+            Some(baseline) => paths_as_held(baseline_paths, &baseline.entries),
+            None => baseline_paths,
+        };
         let merged_store = stores.into_iter().next_back().flatten();
         let merged_store = merged_store.context("The merge holds each store it settles")?;
         // Each side by the identities the merged store uses. Where the merge
         // left a side's store as it was, that store is the merged one.
-        let editor_by_merged_id = changes
-            .editor_script_paths
-            .get(&settings_path)
-            .unwrap_or(&editor_paths);
+        let editor_by_merged_id = match changes.editor_script_paths.get(&settings_path) {
+            Some(paths) => paths_as_held(paths.clone(), &editor.entries),
+            None => editor_paths.clone(),
+        };
         let studio_by_merged_id = match changes.aligned_studio.get(&settings_path) {
             Some(aligned) => script_paths_of(aligned, &settings_path)?,
             None if !changes.studio.contains(&settings_path) => merged_paths.clone(),
@@ -734,18 +881,26 @@ pub(crate) fn settle_script_paths(
             {
                 continue;
             }
-            let Some(source) = source_merged_by_identity(
-                (desired, editor_path),
-                (id, &merged_store),
-                baseline_path
-                    .and_then(|path| baseline.and_then(|snapshot| snapshot.entries.get(path))),
+            let base = baseline_path
+                .and_then(|path| baseline.and_then(|snapshot| snapshot.entries.get(path)));
+            let sources = (
                 editor.entries.get(editor_path),
                 studio.entries.get(studio_path),
+            );
+            let source = source_merged_by_identity(
+                (desired, editor_path),
+                (id, &merged_store),
+                base,
+                sources,
                 conflicts,
                 &mut identity_conflicts,
-            ) else {
+            );
+            // One side removed the file, the other moved the script.
+            let gone =
+                source.is_none() && base.is_some() && sources.0.is_none() != sources.1.is_none();
+            if source.is_none() && !gone {
                 continue;
-            };
+            }
             settled_by_identity.extend(
                 [
                     Some(desired),
@@ -757,9 +912,14 @@ pub(crate) fn settle_script_paths(
                 .flatten()
                 .cloned(),
             );
-            merged.insert(desired.clone(), source);
             touched.insert(desired.clone());
-            placed.push(desired.clone());
+            match source {
+                Some(source) => {
+                    merged.insert(desired.clone(), source);
+                    placed.push(desired.clone());
+                }
+                None => removed.push((desired.clone(), base, sources)),
+            }
         }
         // A script only one side has takes its text from that side: where a
         // preference brought it back against the other side's removal, and
@@ -792,6 +952,25 @@ pub(crate) fn settle_script_paths(
             vacated.push(path);
         }
     }
+    if baseline.is_none() {
+        for path in editor.entries.keys() {
+            let Some(plain) = script_file_form(path, false).filter(|plain| {
+                is_source_path(path)
+                    && studio.entries.contains_key(plain)
+                    && !editor.entries.contains_key(plain)
+                    && !studio.entries.contains_key(path)
+                    && [path, plain].iter().all(|path| merged.contains_key(*path))
+            }) else {
+                continue;
+            };
+            let sources = (editor.entries.get(path), studio.entries.get(&plain));
+            let source = merge_entry(&plain, None, sources.0, sources.1, true, conflicts).value;
+            merged.remove(path);
+            merged.extend(source.map(|source| (plain.clone(), source)));
+            touched.extend([path.clone(), plain]);
+            vacated.push(path.clone());
+        }
+    }
     // What the path by path merge said about those files is void: a file one
     // side moved away and the other edited is no conflict of its own.
     let settled_paths = settled_by_identity
@@ -808,10 +987,38 @@ pub(crate) fn settle_script_paths(
     for conflict in identity_conflicts {
         conflicts.record(conflict);
     }
-    for path in &placed {
+    for (path, base, (editor, studio)) in removed {
+        match merge_entry(&path, base, editor, studio, false, conflicts).value {
+            Some(source) => {
+                merged.insert(path.clone(), source);
+                placed.push(path);
+            }
+            None => {
+                merged.remove(&path);
+                vacated.push(path);
+            }
+        }
+    }
+    settle_placed_scripts(sides, merged, changes, &placed, &vacated, touched);
+    Ok(())
+}
+
+/// Brings the folders of the script files a merge placed and took away, and
+/// what it changed on either side, in line with them.
+pub(super) fn settle_placed_scripts(
+    sides: &SnapshotSides<'_>,
+    merged: &mut BTreeMap<PathBuf, SnapshotEntry>,
+    changes: &mut MergeChanges,
+    placed: &[PathBuf],
+    vacated: &[PathBuf],
+    mut touched: BTreeSet<PathBuf>,
+) {
+    let (editor, studio) = (sides.editor, sides.studio);
+    touched.extend(placed.iter().chain(vacated).cloned());
+    for path in placed {
         place_directories_above(path, merged, sides, &mut touched);
     }
-    for path in &vacated {
+    for path in vacated {
         drop_directories_emptied_above(path, merged, sides, &mut touched);
     }
     for path in touched {
@@ -828,9 +1035,8 @@ pub(crate) fn settle_script_paths(
         }
     }
     for path in placed {
-        keep_directories_implied_by_file(&path, merged, sides, changes);
+        keep_directories_implied_by_file(path, merged, sides, changes);
     }
-    Ok(())
 }
 
 pub(crate) fn merge_entry(
@@ -890,6 +1096,12 @@ pub(crate) fn merge_conflicting_entry(
     {
         return Some(merged);
     }
+    let values = (!first_pairing && config::is_described_json(path))
+        .then(|| merged_values(base, editor, studio))
+        .flatten();
+    if let Some((merged, false)) = values {
+        return Some(merged);
+    }
     let removed_by = match (base, editor, studio) {
         (Some(SnapshotEntry::File(_)), None, Some(_)) => Some("the files"),
         (Some(SnapshotEntry::File(_)), Some(_), None) => Some("Studio"),
@@ -923,8 +1135,30 @@ pub(crate) fn merge_conflicting_entry(
     }
     match conflicts.settle(conflict) {
         Some(ConflictSide::Studio) => studio.cloned(),
-        _ => editor.cloned(),
+        Some(ConflictSide::Editor) => values.map(|(merged, _)| merged).or_else(|| editor.cloned()),
+        None => editor.cloned(),
     }
+}
+
+/// A file of values both sides edited since the last sync, merged value by
+/// value in the layout of the files' side, whose value stands where both
+/// changed one, and whether there is such a value.
+fn merged_values(
+    base: Option<&SnapshotEntry>,
+    editor: Option<&SnapshotEntry>,
+    studio: Option<&SnapshotEntry>,
+) -> Option<(SnapshotEntry, bool)> {
+    let text = |entry: Option<&SnapshotEntry>| match entry {
+        Some(SnapshotEntry::File(bytes)) => String::from_utf8(bytes.clone()).ok(),
+        _ => None,
+    };
+    let (base, editor, studio) = (text(base)?, text(editor)?, text(studio)?);
+    let [base, mine, theirs] =
+        [&base, &editor, &studio].map(|text| config::parse_jsonc_value(text).ok());
+    let mut clashed = false;
+    let merged = config::merged_json(Some(&base?), Some(&mine?), Some(&theirs?), &mut clashed)?;
+    let written = config::jsonc_holding(&editor, &merged).ok()?;
+    Some((SnapshotEntry::File(written.into_bytes()), clashed))
 }
 
 /// A script both sides edited since the last sync, merged line by line (see
@@ -983,6 +1217,15 @@ pub(crate) fn entries_equivalent(
             left == right
                 || crate::system::text::normalized_source_bytes(left)
                     .eq(crate::system::text::normalized_source_bytes(right))
+        }
+        (Some(SnapshotEntry::File(left)), Some(SnapshotEntry::File(right)))
+            if left != right && config::is_described_json(path) =>
+        {
+            let values = |bytes: &[u8]| {
+                let text = std::str::from_utf8(bytes).ok()?;
+                config::parse_jsonc_value(text).ok()
+            };
+            values(left).is_some_and(|left| values(right) == Some(left))
         }
         _ => left == right,
     }
@@ -1201,21 +1444,7 @@ pub(crate) fn merge_settings_entry(
             editor_script_paths: None,
         });
     }
-    if !first_pairing && editor.is_none() && studio.is_some() {
-        // Studio's store may stand; the files' deletion may not empty the
-        // service, so only Studio can be chosen.
-        let mut conflict = Conflict::new(ConflictKind::Store, path, missing_store_message(&[path]))
-            .only(ConflictSide::Studio);
-        conflict.absent = vec!["files".to_string()];
-        conflicts.settle(conflict);
-        return Ok(MergedEntry {
-            value: studio.cloned(),
-            editor_changed: true,
-            studio_changed: false,
-            aligned_studio: None,
-            editor_script_paths: None,
-        });
-    }
+    let open_before = conflicts.open().len();
     let unlike = pass("store merge: instances that differ read", || {
         if first_pairing {
             Ok(None)
@@ -1453,6 +1682,9 @@ pub(crate) fn merge_settings_entry(
     };
     let value = SnapshotEntry::File(
         pass("store merge: merged encoded", || match &rows {
+            // What waits for a decision may leave out an instance that holds
+            // others; nothing of it is applied.
+            Some(rows) if conflicts.open().len() > open_before => Ok(rows.files.store().to_vec()),
             Some(rows) if taken_from_files => rows.files.encoded(merged, None),
             Some(rows) => rows.studio.encoded(merged, aligned_studio.as_ref()),
             None => {
