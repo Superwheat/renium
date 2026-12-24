@@ -134,12 +134,13 @@
 **Pushes and pulls**
 
 - One value Studio does not keep, or that nothing can set, no longer stops the rest of a push or Live Sync. It is named once and stays in the files. A failed push no longer blocks the next one.
-- A missing store file no longer holds back or empties its service. The scripts that have files are sent, and the store is named.
+- A missing store file no longer holds back or empties its service. The scripts that have files are sent, also those you moved or renamed meanwhile, and the store is named.
 - A push that waits for approval no longer reports success. It lists what would change in Studio, each value before and after, and a whole new or removed model as one line. It used to name every instance it looked at.
 - `rbx pl` that leaves conflicts to decide ends with exit code 1.
 - An instance that gets another class in the files changes in Studio where it stands, also among others of its name and after Studio was reopened. A model keeps its `PrimaryPart`.
 - Deleting `X.luau` beside a folder `X` keeps the scripts in it, under a Folder.
 - `rbx ps` sends every edited `.meta.json`, and `"Disabled": false` in one enables its script.
+- `rbx ps PATH` says when nothing is or was at that path. It used to send nothing without a word.
 - On a Mac with Studio 0.751, Live Sync sees terrain edits again.
 
 **Building places**
