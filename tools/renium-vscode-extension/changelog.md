@@ -133,6 +133,7 @@
 
 **Pushes and pulls**
 
+- Live Sync no longer says that Studio does not hold a reference's value when you renamed or moved its target in the files and also changed the instance that refers to it.
 - One value Studio does not keep, or that nothing can set, no longer stops the rest of a push or Live Sync. It is named once and stays in the files. A failed push no longer blocks the next one.
 - A missing store file no longer holds back or empties its service. The scripts that have files are sent, also those you moved or renamed meanwhile, and the store is named.
 - A push that waits for approval no longer reports success. It lists what would change in Studio, each value before and after, and a whole new or removed model as one line. It used to name every instance it looked at.
