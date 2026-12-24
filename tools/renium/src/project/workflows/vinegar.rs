@@ -438,7 +438,7 @@ mod tests {
             fs::write(&ending, "").unwrap();
             let mut earlier = Command::new("/bin/sh")
                 .arg0("vinegar")
-                .args(["-c", "sleep 0.3; rm \"$0\""])
+                .args(["-c", "sleep 0.3; rm \"$0\"; :"])
                 .arg(&ending)
                 .spawn()
                 .unwrap();
