@@ -59,6 +59,13 @@ function syncProjectSchema() {
   }
 }
 
+function syncReflectionDatabase() {
+  fs.copyFileSync(
+    path.join(repoRoot, "tools", "vendor", "rbx-dom", "rbx_dom_lua", "src", "database.json"),
+    path.join(extensionResources, "rbx-dom-database.json"),
+  );
+}
+
 function syncAgentInstructions() {
   const source = path.join(repoRoot, "tools", "renium");
   const guidePath = path.join(source, "renium-agents.md");
@@ -209,5 +216,6 @@ if (!process.argv.includes("--docs-only")) {
   }
   syncStudioPluginBundle();
   syncProjectSchema();
+  syncReflectionDatabase();
   syncInsertableObjectIcons();
 }

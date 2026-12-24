@@ -16,11 +16,16 @@ local EFFECTS = { ParticleEmitter = "particles", Fire = "particles", Smoke = "pa
 local camera = workspace.CurrentCamera
 local started, still, moved = os.clock(), camera.CFrame.Position, 0
 local before = {}
+local drawn, beats = 0, 0
+local beat = RunService.Heartbeat:Connect(function()
+	beats += 1
+end)
 
 local function wait(frames)
 	for _ = 1, frames do
 		RunService.PreRender:Wait()
 	end
+	drawn += frames
 	if os.clock() - started > LONGEST then
 		error(`this view takes more than {LONGEST} s to go through at its frame rate; look at less of it`, 0)
 	end
@@ -194,7 +199,8 @@ local function takeTurns(groups)
 			label(view)
 			show()
 		end
-	until turn >= TURNS and os.clock() - begun >= SECONDS
+		-- No time counts in a window whose frames Studio leaves out: one turn has the draw calls.
+	until drawn < beats * 0.75 or turn >= TURNS and os.clock() - begun >= SECONDS
 end
 
 local function counted(cost)
@@ -272,6 +278,7 @@ end
 local cameraType = camera.CameraType
 camera.CameraType = Enum.CameraType.Scriptable
 local ok, result = pcall(measure)
+beat:Disconnect()
 show()
 camera.CameraType = cameraType
 assert(ok, result)

@@ -118,9 +118,19 @@ fn run_limit_argument(value: &str) -> anyhow::Result<f64> {
 
 /// The commands, built once a process: that takes longer than a parse.
 pub(crate) fn commands() -> MutexGuard<'static, clap::Command> {
-    static COMMANDS: LazyLock<Mutex<clap::Command>> = LazyLock::new(|| Mutex::new(command()));
-    COMMANDS.lock_recover()
+    let mut commands = COMMANDS.lock_recover();
+    if commands.get_name().is_empty() {
+        *commands = command();
+    }
+    commands
 }
+
+/// Frees what `commands` keeps, 10 MB, until it is asked again.
+pub(crate) fn forget_commands() {
+    *COMMANDS.lock_recover() = clap::Command::default();
+}
+
+static COMMANDS: LazyLock<Mutex<clap::Command>> = LazyLock::new(Mutex::default);
 
 /// The arguments that name a service, or a path that begins with one.
 const SERVICE_ARGUMENTS: &[&str] = &[

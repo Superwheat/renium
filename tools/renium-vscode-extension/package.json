@@ -269,7 +269,8 @@
       {
         "command": "renium.fileExplorer.refresh",
         "title": "Refresh File Explorer",
-        "category": "Renium"
+        "category": "Renium",
+        "icon": "$(refresh)"
       },
       {
         "command": "renium.fileExplorer.openScript",
@@ -351,20 +352,24 @@
         {
           "id": "renium.fileExplorer",
           "name": "Explorer",
-          "type": "webview"
+          "type": "webview",
+          "initialSize": 3
         },
         {
           "id": "renium.properties",
           "name": "Properties",
-          "type": "webview"
+          "type": "webview",
+          "initialSize": 2
         },
         {
           "id": "renium.packages",
-          "name": "Packages"
+          "name": "Packages",
+          "visibility": "collapsed"
         },
         {
           "id": "renium.collaboration",
-          "name": "Collaboration"
+          "name": "Collaboration",
+          "visibility": "collapsed"
         }
       ]
     },

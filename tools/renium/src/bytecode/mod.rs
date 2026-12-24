@@ -3103,6 +3103,23 @@ pub(super) fn bytecode_set_property(mut args: BytecodeSetPropertyArgs) -> Result
         }
     }
     let query = args.where_query.take();
+    if targets.len() > 1
+        && query.is_none()
+        && !args.ground
+        && parse_property_scope(&args.scope)? == PropertyScope::Auto
+    {
+        let (assignments, _) = parse_set_assignments(&args)?;
+        let props = assignments.into_iter().collect::<Map<_, _>>();
+        let across = add_batch::run_across_services(
+            args.input.service_or_file.as_deref(),
+            &targets,
+            |path| json!({ "op": "set", "path": path, "props": props }),
+            (args.push, args.override_packages),
+        )?;
+        if let Some(result) = across {
+            return print_json_output(&result, args.pretty);
+        }
+    }
     if targets.len() > 1 || query.is_some() || args.ground {
         return set_property_of_several(args, &targets, query.as_deref());
     }
@@ -6173,7 +6190,7 @@ thread_local! {
 }
 
 /// Writes a store the project lacks, with its root alone in it.
-fn make_store(settings_file: &Path, service: &str) -> Result<()> {
+pub(crate) fn make_store(settings_file: &Path, service: &str) -> Result<()> {
     let bytes = encode_settings_bytecode(&add_batch::new_store_document(settings_file, service)?)?;
     let written = BTreeMap::from([(settings_file.to_path_buf(), bytes.clone())]);
     apply_file_mutations(&written, &[])?;

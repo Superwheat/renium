@@ -1721,7 +1721,8 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		return if #shown > 0 then shown else named
 	end
 
-	-- What `pathText` names, from PlayerGui unless it starts at another root:
+	-- What `pathText` names, from PlayerGui unless it starts at another root
+	-- (StarterGui holds what the player's copy was made of):
 	-- the instances its segments lead to, and the index of the first segment
 	-- that named nothing under them, past the last when all did. A name alone,
 	-- or with one of its properties, is found at any depth of the GUI.
@@ -1737,6 +1738,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 			LocalPlayer = localPlayer,
 			me = localPlayer,
 			PlayerGui = playerGui,
+			StarterGui = playerGui,
 		}
 		local root = roots[first]
 		if root == nil and #sameNameChildren(playerGui, first) == 0 then
@@ -5004,6 +5006,8 @@ updateMouse()
 			end
 			if next(keysObserved) ~= nil then
 				result.keysObserved = keysObserved
+				local box = UserInputService:GetFocusedTextBox()
+				result.keyboardIn = if box then `{pathOf(box)} has the keyboard focus, so the game gets no keys; \`key Return\` leaves it` else nil
 			end
 		end
 		return result
