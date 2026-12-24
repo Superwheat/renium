@@ -2219,7 +2219,7 @@ fn validate_play_waits(args: &StartStopPlayArgs) -> Result<()> {
     if (args.client_result.is_some() || !args.screen.read.is_empty())
         && matches!(args.mode.as_deref(), Some("run" | "server"))
     {
-        bail!("--client-result and --read run on a client, and --mode run and server have none");
+        bail!("--client and --read run on a client, and --mode run and server have none");
     }
     Ok(())
 }
@@ -2254,7 +2254,7 @@ fn await_play_conditions(
             let in_chunk =
                 result_in_wait.is_some() && error.contains("Luau runner timed out after");
             anyhow!(if in_chunk {
-                format!("--result: {}", failed_chunk(&error, false, result, args))
+                format!("--server: {}", failed_chunk(&error, false, result, args))
             } else {
                 format!("--until: {error}")
             })
@@ -2262,7 +2262,7 @@ fn await_play_conditions(
         if wait["conditionMet"] == true {
             let error = wait["error"].as_str().unwrap_or_default();
             let error = failed_chunk(error, false, result, args);
-            fail(result, &format!("--result: {error}"));
+            fail(result, &format!("--server: {error}"));
             wait["ok"] = json!(true);
         }
         attach_play_wait(result, "until", "--until", wait)?;
@@ -2455,11 +2455,16 @@ fn take_play_consoles(result: &mut Value) -> Vec<String> {
             lines.push(text);
         }
     }
-    if let Some(errors) = map.remove("closeErrors") {
-        let mut closing = console::ConsoleLines::default();
-        let side = json!({ "entries": errors });
-        console::append_side(&mut closing, "while the game closed:", &side, usize::MAX);
-        lines.extend(closing.text);
+    if let Some(Value::Array(mut errors)) = map.remove("closeErrors") {
+        // One that comes with every frame came once more.
+        let told = lines.join("\n");
+        errors.retain(|error| !told.contains(error["message"].as_str().unwrap_or_default()));
+        if !errors.is_empty() {
+            let mut closing = console::ConsoleLines::default();
+            let side = json!({ "entries": errors });
+            console::append_side(&mut closing, "while the game closed:", &side, usize::MAX);
+            lines.extend(closing.text);
+        }
     }
     lines
 }
@@ -2497,9 +2502,9 @@ fn evaluate_after_wait(
 ) {
     let client = side == "client";
     let (key, option) = if client {
-        ("clientResult", "--client-result")
+        ("clientResult", "--client")
     } else {
-        ("result", "--result")
+        ("result", "--server")
     };
     let run = wait_result_body(code).and_then(|code| {
         let parameters = result_chunk_parameters(&code, side, timeout, args);
@@ -5868,16 +5873,19 @@ fn wait_condition_body(condition: &str) -> Result<String> {
     returning_body(condition, "condition")
 }
 
-/// A Luau expression or chunk made into a chunk that returns its value, for
-/// callers outside this module that compose a read after another operation.
+/// A Luau expression, several of them or a chunk made into a chunk that
+/// returns what they give, for a read after another operation.
 pub(crate) fn returning_luau_body(code: &str, what: &str) -> Result<String> {
-    returning_body(code, what)
+    returning_body(code, what).or_else(|error| {
+        let several = format!("return {code}\n");
+        validate_luau_syntax(&several).map_or(Err(error), |()| Ok(several))
+    })
 }
 
 /// The body of the one-shot observation a wait evaluates once its condition
-/// holds; it takes the same expression or chunk forms as the condition.
+/// holds.
 fn wait_result_body(result: &str) -> Result<String> {
-    returning_body(result, "result expression")
+    returning_luau_body(result, "result expression")
 }
 
 fn returning_body(source: &str, label: &str) -> Result<String> {
@@ -9494,7 +9502,7 @@ mod wait_condition_tests {
         let met = client_wait(
             &bridge,
             "DataService.get(me) > 3",
-            "-t 1 --no-settle --result return\tDataService.get(me),{door=workspace.Lobby.Dor}",
+            "-t 1 --no-settle --result DataService.get(me),{door=workspace.Lobby.Dor}",
         );
         assert_eq!(
             met["error"],
@@ -9840,6 +9848,19 @@ mod wait_condition_tests {
         let args = StartStopPlayArgs::try_parse_from(["play", "-s"]).unwrap();
         describe_players(&mut covered, &args);
         assert!(covered["screen"].is_null() && covered["ready"].is_array());
+        let mut closed = json!({
+            "stopped": true,
+            "console": [{ "level": "error", "message": "Main:3: no Coins" }],
+            "closeErrors": [{ "level": "error", "message": "Main:3: no Coins" }],
+        });
+        let told = take_play_consoles(&mut closed).join("\n");
+        assert!(!told.contains("while the game closed"), "{told}");
+        closed["closeErrors"] = json!([{ "level": "error", "message": "Data:9: no store" }]);
+        let told = take_play_consoles(&mut closed).join("\n");
+        assert!(
+            told.contains("while the game closed:\n[error] Data:9: no store"),
+            "{told}"
+        );
         for quiet in ["--no-ready", "--client-until met --stop-after"] {
             let (held, _, asked) = check(&format!("play -s {quiet}"));
             assert!(held && !asked.contains(&op::UI), "{quiet}: {asked:?}");
@@ -9858,12 +9879,12 @@ mod wait_condition_tests {
             ("--at Gone --result 1", "--at Gone: ", 1),
             (
                 "--until workspace.Met --result Gone",
-                "--result: no Gone\nHint: the session is still running; ",
+                "--server: no Gone\nHint: the session is still running; ",
                 0,
             ),
             (
                 "--result Gone --client-result 1",
-                "--result: Renium daemon did not accept the command\nHint: the session is still running; ",
+                "--server: Renium daemon did not accept the command\nHint: the session is still running; ",
                 2,
             ),
         ] {
