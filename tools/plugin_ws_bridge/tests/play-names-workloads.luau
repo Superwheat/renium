@@ -712,6 +712,7 @@ for _, line in {
 	"Raiders: 1 of 7 stood inside something solid, Raider #1; at ",
 	"(Workspace.Tower)",
 	"Raiders: 1 of 7 stopped for a moment again and again on the way, Raider #4; at ",
+	",90 (Workspace.Ground)",
 	"Raiders: 1 of 7 floated above the floor, Raider #5 by 6 studs; at 150,9,90 (Workspace.Ground)",
 	"stood within 1 stud of another on average, 2 of ",
 	"unchanged: squad size 5",

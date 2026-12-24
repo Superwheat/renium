@@ -157,7 +157,7 @@ function BridgeUnits.watch(read)
 			if unit.heading and heading:Dot(unit.heading) < -0.2 then
 				unit.flips += 1
 				if unit.flips >= 3 then
-					fault("shook", unit, unit.flips, position)
+					fault("shook", unit, unit.flips, position, unit.on)
 				end
 			end
 			unit.heading = heading
@@ -169,7 +169,7 @@ function BridgeUnits.watch(read)
 			if unit.halted and elapsed - unit.halted < 0.7 then
 				unit.stops += 1
 				if unit.stops >= 3 then
-					fault("jerked", unit, unit.stops, position)
+					fault("jerked", unit, unit.stops, position, unit.on)
 				end
 			end
 			unit.halted, unit.moving = nil, true
@@ -221,16 +221,17 @@ function BridgeUnits.watch(read)
 		local down = Vector3.new(0, -unit.height - 20, 0)
 		local floor = workspace:Raycast(position, down, floors)
 		local gap = if floor then position.Y - floor.Position.Y - unit.height else 0
+		unit.on = if floor then floor.Instance:GetFullName() else nil
 		if gap > 0.6 then
 			local edge = workspace:Spherecast(position, 1, down, floors)
 			gap = math.min(gap, if edge then position.Y - edge.Position.Y - unit.height else gap)
 		end
 		if floor and isBody(floor.Instance) then
 			if math.abs(gap) < 1 then
-				fault("climbed", unit, 1, position, floor.Instance:GetFullName())
+				fault("climbed", unit, 1, position, unit.on)
 			end
 		elseif unit.gap and math.abs(gap - unit.gap) < 0.3 and math.abs(gap) > 0.6 then
-			fault(if gap > 0 then "floats" else "sunk", unit, math.abs(gap), position, floor.Instance:GetFullName())
+			fault(if gap > 0 then "floats" else "sunk", unit, math.abs(gap), position, unit.on)
 		end
 		unit.gap = gap
 		local animator = unit.model:FindFirstChildWhichIsA("Animator", true)
