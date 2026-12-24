@@ -59,6 +59,7 @@ pub(super) fn command(args: &MonitorArgs, runs: &str, code: &str) -> Result<Valu
     }
     validate_luau_syntax(code)?;
     let first = FIRST_RUNS.min(runs / 3);
+    let first = first + (runs - first) % 2;
     let half = (runs - first) / 2;
     let timeout = half as f64 + 30.0;
     let lifetime = (timeout * 3.0).min(MAX_RUN_SECONDS);
@@ -76,7 +77,7 @@ pub(super) fn command(args: &MonitorArgs, runs: &str, code: &str) -> Result<Valu
         looks.push(sides(args, look)?);
     }
     let seconds = (seconds * 10.0).round() / 10.0;
-    let mut result = json!({"runs": first + half * 2, "measured": half * 2, "seconds": seconds});
+    let mut result = json!({"runs": runs, "measured": half * 2, "seconds": seconds});
     for (index, side) in ["server", "client"].iter().enumerate().take(looks[0].len()) {
         let looks = [&looks[0][index], &looks[1][index], &looks[2][index]];
         result[side] = match grown(looks, half, args.top.unwrap_or(5)) {
