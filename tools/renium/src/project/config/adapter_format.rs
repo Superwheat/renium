@@ -500,13 +500,22 @@ fn csv_to_value(text: &str) -> Result<Value> {
     Ok(Value::Array(output))
 }
 
-pub(super) fn localization_csv_to_json(text: &str) -> Result<String> {
+pub(crate) fn localization_csv_to_json(text: &str) -> Result<String> {
     let rows = parse_csv(text)?;
     let Some(headers) = rows.first() else {
         return Ok("[]".to_string());
     };
     let mut entries = Vec::new();
-    for row in rows.iter().skip(1) {
+    for (index, row) in rows.iter().enumerate().skip(1) {
+        if row.len() > headers.len() {
+            bail!(
+                "Row {} of the CSV file, {:?}, has {} columns and the first row {}. A text with a comma stands in quotes",
+                index + 1,
+                row[0],
+                row.len(),
+                headers.len()
+            );
+        }
         let mut entry = Map::new();
         let mut values = Map::new();
         for (index, header) in headers.iter().enumerate() {
@@ -527,6 +536,7 @@ pub(super) fn localization_csv_to_json(text: &str) -> Result<String> {
                 "Example" | "Examples" => {
                     entry.insert("example".to_string(), Value::String(value.to_string()));
                 }
+                "Location" => {}
                 _ => {
                     values.insert(header.clone(), Value::String(value.to_string()));
                 }
@@ -541,7 +551,7 @@ pub(super) fn localization_csv_to_json(text: &str) -> Result<String> {
     serde_json::to_string(&entries).context("Failed to encode LocalizationTable contents")
 }
 
-pub(super) fn localization_json_to_csv(contents: &str) -> Result<Vec<u8>> {
+pub(crate) fn localization_json_to_csv(contents: &str) -> Result<Vec<u8>> {
     let entries = serde_json::from_str::<Vec<Map<String, Value>>>(contents)
         .context("LocalizationTable Contents is not valid JSON")?;
     let mut languages = BTreeSet::new();
