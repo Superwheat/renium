@@ -2162,6 +2162,7 @@ pub(crate) fn push_checked_result(mut args: PushEditorChangesArgs) -> Result<Val
         crate::cli::syntax::ensure_script_files_parse(&args.paths)?;
     }
     let scripts = args.paths.clone();
+    let (project, ids) = (args.project.clone(), args.target_settings_ids.clone());
     std::thread::scope(|scope| {
         let astray = scope.spawn(|| astray_files(&scripts));
         let send = |operation, project: Option<&Path>, mut parameters: Value, approved| {
@@ -2169,9 +2170,35 @@ pub(crate) fn push_checked_result(mut args: PushEditorChangesArgs) -> Result<Val
             daemon_control_request(operation, project, parameters, approved)
         };
         let mut result = push_editor_changes_via(args, send)?;
+        if result["unchanged"] == true
+            && let Some(id) = id_of_no_instance(project, ids)?
+        {
+            bail!(
+                "No instance in the files has the ID `{id}`; `rbx in Workspace.Door --output-mode json` prints the one of Workspace.Door"
+            );
+        }
         note_astray(&mut result, astray.join().unwrap_or_default());
         Ok(result)
     })
+}
+
+/// The first of these settings IDs that no store of the project holds.
+fn id_of_no_instance(
+    mut project: crate::cli::ProjectSourceArgs,
+    mut ids: Vec<String>,
+) -> Result<Option<String>> {
+    if ids.is_empty() {
+        return Ok(None);
+    }
+    apply_configured_project_layout(&mut project.project_root, &mut project.src_root)?;
+    for store in crate::project::structural::store_paths(&project.src_root)?.values() {
+        let document = SettingsBytecode::decode_structure(&fs::read(store)?)?;
+        ids.retain(|id| {
+            let id = id.rsplit('/').next();
+            !(document.instances.iter()).any(|held| Some(held.settings_id.as_str()) == id)
+        });
+    }
+    Ok(ids.into_iter().next())
 }
 
 /// Script files named on the command line are the whole intent of the push,
@@ -2411,7 +2438,8 @@ fn add_service_store_paths(args: &mut PushEditorChangesArgs) -> Result<()> {
             });
     }
     for service in std::mem::take(&mut args.services) {
-        let service = service.trim();
+        let known = crate::snapshot::import::synced_service(service.trim());
+        let service = known.as_ref().map_or(service.trim(), |known| known);
         let within = |key: &str| key.split('/').next() == Some(service);
         let paths = (stores.iter()).filter(|(key, _)| within(key));
         let mut paths = paths.map(|(_, store)| store.clone()).collect::<Vec<_>>();
@@ -2426,6 +2454,7 @@ fn add_service_store_paths(args: &mut PushEditorChangesArgs) -> Result<()> {
             }
         }
         if paths.is_empty() {
+            known?;
             bail!(
                 "{} has nothing of {service}; `rbx pl -s {service}` pulls it first",
                 args.project.src_root.display()
