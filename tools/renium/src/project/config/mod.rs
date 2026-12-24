@@ -4387,10 +4387,16 @@ fn validate_direct_owner_source(source: &Path, field: &str) -> Result<()> {
         return Ok(());
     }
     if !source.exists() {
-        bail!(
-            "{field}: {} does not exist; create it or correct the path",
-            path_word(source)
-        );
+        let beside = |file| source.with_file_name(file).is_file();
+        let way_on = match name {
+            "Packages" | "ServerPackages" | "DevPackages" if beside("wally.toml") => {
+                "`rbx wally` installs it"
+            }
+            "out" | "include" if beside("tsconfig.json") => "`rbx build` compiles it",
+            _ if source.iter().any(|part| part == "node_modules") => "`npm install` makes it",
+            _ => "create it or correct the path",
+        };
+        bail!("{field}: {} does not exist; {way_on}", path_word(source));
     }
     bail!("{field} is not a supported direct owner; use an adapter for this file type")
 }
