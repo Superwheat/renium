@@ -1988,7 +1988,7 @@ class RobloxSyncController {
       menuSeparator("Help"),
       {
         label: "$(book) Show CLI Documentation",
-        description: "Open the Renium command reference",
+        description: "Read the Renium guides",
         action: "docs",
       },
       {
@@ -2058,7 +2058,6 @@ class RobloxSyncController {
       "doctor",
       "--root",
       cfg.projectRoot,
-      "--json",
     ]);
   }
 
@@ -2109,7 +2108,16 @@ class RobloxSyncController {
   }
 
   public async openCliDocumentation(): Promise<void> {
-    await this.runProjectCommand("CLI documentation", "docs", ["docs"]);
+    const folder = path.join(this.context.extensionPath, "resources");
+    const topics = fs.readdirSync(path.join(folder, "RENIUM")).filter((name) => name.endsWith(".md"));
+    const guides = ["RENIUM.md", ...topics.map((name) => path.join("RENIUM", name))].map((name) => {
+      const file = path.join(folder, name);
+      return { label: /^# (.+)$/m.exec(fs.readFileSync(file, "utf8"))?.[1] ?? name, description: path.parse(name).name, file };
+    });
+    const guide = await vscode.window.showQuickPick(guides, { title: "Renium Documentation", placeHolder: "Choose a guide", matchOnDescription: true });
+    if (guide) {
+      await vscode.commands.executeCommand("markdown.showPreview", vscode.Uri.file(guide.file));
+    }
   }
 
   public async followStudioConsole(): Promise<void> {
@@ -4591,7 +4599,7 @@ class RobloxSyncController {
         void terminateProcess(child).finally(() => finish(124));
       }, timeoutMs);
 
-      this.bindProcessOutput(child, command, () => {
+      this.bindProcessOutput(child, path.basename(command), () => {
         sawOutput = true;
         lastOutputAt = Date.now();
       }, (text) => {
