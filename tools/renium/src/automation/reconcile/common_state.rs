@@ -199,6 +199,7 @@ impl<'a> SentPush<'a> {
 /// result what both sides hold once it did. That is worked out meanwhile, so
 /// that nobody waits for it. `None` where that cannot be told: both sides then
 /// hold more than is known, which is no harm.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub(crate) fn settled_while<T>(
     context: &BoundContext,
     files: &SyncedFiles,
@@ -208,6 +209,7 @@ pub(crate) fn settled_while<T>(
     std::thread::scope(|scope| {
         let settled = scope.spawn(move || {
             let _selection = bound_context::select_for_thread(context);
+            let _span = crate::app::profile::span("what both sides hold");
             settled_by_edit(files, Path::new(&context.root), edit, push)
         });
         let sent = send()?;
@@ -216,6 +218,54 @@ pub(crate) fn settled_while<T>(
             |error| log_global(3, format_args!("[renium] what both sides hold: {error:#}"));
         Ok((sent, settled.map_err(unknown).ok()))
     })
+}
+
+/// The threads of `settle_beside` by the last sync each is at.
+static SETTLING: Mutex<BTreeMap<PathBuf, std::thread::JoinHandle<()>>> =
+    Mutex::new(BTreeMap::new());
+
+/// Has `files`, the last sync, know that Studio took `edit`. The answer goes
+/// out meanwhile, and what reads that sync next waits (`wait_until_settled`).
+pub(crate) fn settle_beside(context: &BoundContext, files: SyncedFiles, edit: SentEdit) {
+    let (at, context) = (files.path.clone(), context.clone());
+    let settling = std::thread::spawn(move || {
+        let _selection = bound_context::select_for_thread(&context);
+        let settled = settled_in_still_files(&files, Path::new(&context.root), &edit)
+            .and_then(|settled| files.advance(&[], &[], std::iter::empty(), settled));
+        if let Err(error) = settled {
+            log_global(3, format_args!("[renium] what both sides hold: {error:#}"));
+        }
+    });
+    SETTLING.lock_recover().insert(at, settling);
+}
+
+pub(super) fn wait_until_settled(files: &Path) {
+    let mut settling = SETTLING.lock_recover();
+    if let Some(settling) = settling.remove(files) {
+        _ = settling.join();
+    }
+}
+
+/// `settled_by_edit` from files that nobody wrote while it read them.
+fn settled_in_still_files(
+    files: &SyncedFiles,
+    root: &Path,
+    edit: &SentEdit,
+) -> Result<SettledFiles> {
+    let entry = SyncHistory::of_id(root, &edit.entry)?;
+    let stamps = || {
+        let paths = entry.changed().map(|(path, _)| root.join(path));
+        paths
+            .map(|path| local_file_stamp(path.to_str()))
+            .collect::<Result<Vec<_>>>()
+    };
+    loop {
+        let before = stamps()?;
+        let settled = settled_by_edit(files, root, Some(edit), None)?;
+        if stamps()? == before {
+            return Ok(settled);
+        }
+    }
 }
 
 /// What both sides hold once Studio took `edit`, or of it what a `push` sent.
@@ -243,9 +293,12 @@ pub(crate) fn settled_by_edit(
         }
     }
     let mut versions = Vec::new();
+    let reading = crate::app::profile::span("store versions read");
     for (path, sides) in stores {
         versions.extend(versions_of(files, root, path, sides)?.map(|store| (path, store)));
     }
+    drop(reading);
+    let moving = crate::app::profile::span("store versions compared");
     if let Some(push) = push {
         for (_, store) in &mut versions {
             if store.before.is_none() && push.parts()?.filtered {
@@ -261,6 +314,8 @@ pub(crate) fn settled_by_edit(
     }
     let mut taken_in = edit.map_or(BTreeSet::new(), |edit| edit.taken_in.clone());
     as_studio_moved(&mut versions, &mut taken_in)?;
+    drop(moving);
+    let _span = crate::app::profile::span("store versions settled");
     let moves_scripts =
         changed().any(|(path, sides)| !is_store_path(path) && sides.contains(&None));
     let left = push.map(|push| push.scripts_left(files)).transpose()?;

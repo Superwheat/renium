@@ -943,15 +943,35 @@ pub(super) fn is_process_alive(pid: u32) -> bool {
 }
 
 /// A killed process stays listed until its parent reaps it, and on macOS while
-/// its memory goes (`E`); such a zombie answers signals but runs nothing.
-#[cfg(not(windows))]
+/// its memory goes; such a zombie answers signals but runs nothing.
+#[cfg(target_os = "macos")]
 fn unix_zombie(pid: u32) -> bool {
-    std::process::Command::new("ps")
-        .args(["-o", "stat=", "-p", &pid.to_string()])
-        .output()
-        .ok()
-        .and_then(|output| String::from_utf8(output.stdout).ok())
-        .is_some_and(|state| state.contains(['Z', 'E']))
+    const PROC_FLAG_INEXIT: u32 = 4;
+    let own = unsafe { libc::kill(pid as libc::pid_t, 0) == 0 };
+    process_info(pid).map_or(own, |info| {
+        info.pbi_status == libc::SZOMB || info.pbi_flags & PROC_FLAG_INEXIT != 0
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn unix_zombie(pid: u32) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        stat.rsplit_once(')')
+            .is_some_and(|(_, state)| state.trim_start().starts_with('Z'))
+    })
+}
+
+/// What macOS knows of a process of this user that has not ended.
+#[cfg(target_os = "macos")]
+pub(crate) fn process_info(pid: u32) -> Option<libc::proc_bsdinfo> {
+    // SAFETY: all-zero is a valid proc_bsdinfo, and proc_pidinfo writes no more than `size` into it.
+    unsafe {
+        let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+        let size = size_of_val(&info) as libc::c_int;
+        let out = (&raw mut info).cast();
+        let written = libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDTBSDINFO, 0, out, size);
+        (written == size).then_some(info)
+    }
 }
 
 fn push_daemon_endpoint(

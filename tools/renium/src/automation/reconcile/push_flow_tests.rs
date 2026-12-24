@@ -468,6 +468,7 @@ fn pull_protection_tracks_the_latest_sync_of_each_path() -> Result<()> {
             expires: Instant::now() + Duration::from_secs(60),
             sourcemap: None,
             pushed_from_pull: None,
+            left: LeftAlone::default(),
             #[cfg(windows)]
             relay: None,
         },
@@ -1178,6 +1179,7 @@ fn start_over_seeded_edits(seed: u64, hold: bool) -> Result<(Started, Sent, Vec<
                 expires: Instant::now() + Duration::from_secs(600),
                 sourcemap: Some(Box::default()),
                 pushed_from_pull: None,
+                left: LeftAlone::default(),
                 #[cfg(windows)]
                 relay: None,
             },
@@ -1498,6 +1500,7 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: bool) -> 
                 expires: Instant::now() + Duration::from_secs(600),
                 sourcemap: Some(Box::default()),
                 pushed_from_pull: None,
+                left: LeftAlone::default(),
                 #[cfg(windows)]
                 relay: None,
             },
@@ -2220,6 +2223,7 @@ fn settle_import(
             expires: Instant::now() + Duration::from_secs(60),
             sourcemap: (elsewhere != Elsewhere::Respelled).then(|| Box::new(held_sourcemap)),
             pushed_from_pull: None,
+            left: LeftAlone::default(),
             #[cfg(windows)]
             relay: None,
         };
@@ -3550,7 +3554,7 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
         }
         held.entries
             .insert(theirs.clone(), SnapshotEntry::File(b"return 1".to_vec()));
-        replace_capture(held);
+        replace_capture(held.clone());
         if case.edits_a_script {
             write(&mine, b"return 'mine'")?;
         }
@@ -3574,12 +3578,8 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
         });
         let mut args = fixture.push_args();
         args.replace_studio = false;
-        let answer = push_project_replacement(
-            context,
-            bridge,
-            std::slice::from_ref(&fixture.service),
-            args,
-        )?;
+        let services = std::slice::from_ref(&fixture.service);
+        let answer = push_project_replacement(context, bridge, services, args.clone())?;
         let sent = sent.lock().unwrap().take();
         if let Some(conflict) = case.conflict {
             assert!(sent.is_none(), "{index}");
@@ -3611,7 +3611,49 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
             assert!(!paths.contains(&theirs), "{index}: {paths:?}");
             assert!(!lost || paths == [mine.clone()], "{index}: {paths:?}");
             assert_eq!(deleted, case.deletes, "{index}");
+            continue;
         }
+        if !lost {
+            leaves_the_same_alone_again(&fixture, args, held)?;
+        }
+    }
+    Ok(())
+}
+
+/// A push that left Studio's own changes of `studio` alone has nothing to look
+/// at again: not with the same files, nor where only another service changed.
+fn leaves_the_same_alone_again(
+    fixture: &Fixture,
+    mut args: PushEditorChangesArgs,
+    studio: ProjectSnapshot,
+) -> Result<()> {
+    let (context, services) = (&fixture.context, std::slice::from_ref(&fixture.service));
+    let bridge = fixture.bridge.as_ref().unwrap();
+    args.yes = true;
+    fixture.tracker.lock().unwrap().edits = (sync_services()
+        .into_iter()
+        .map(|service| (service, json!(0))))
+    .collect();
+    replace_capture(studio);
+    push_project_replacement(context, bridge, services, args.clone())?;
+    let mut held = take_verified_full_push(context, bridge, services, &args)?.unwrap();
+    assert!(held.files_unchanged, "the same files again");
+    let root = Path::new(&context.root);
+    let paths = held.cached.paths.clone();
+    let over_studio = |project: &ProjectSnapshot| snapshot_matches_disk(root, &paths, project);
+    assert!(!held.cached.says_nothing_new(true, over_studio)?);
+    let mut files = capture_snapshot(root, &held.cached.paths)?;
+    for (path, stands) in [
+        ("src/Workspace/Other.luau", true),
+        ("src/ReplicatedStorage/Other.luau", false),
+    ] {
+        let script = SnapshotEntry::File(b"return 2".to_vec());
+        files.entries.insert(path.into(), script);
+        let still = held
+            .cached
+            .left
+            .stands(context, (&files, &held.cached.project));
+        assert_eq!(still, stands, "{path}");
     }
     Ok(())
 }
