@@ -128,6 +128,9 @@
 - Pushing a value to many instances takes about 1 second instead of 6 on a big game, and to 100,000 parts seconds instead of minutes. The answer shows only the instances that came out different.
 - A small push into a big place takes about half a second, also after instances were added, and about 5 seconds instead of 15 when Studio has changes of its own.
 - Each `rbx l --edit` that changes something is an undo step of its own in Studio.
+- A slow `rbx play -x`, `play -r` or `rbx test` says what it waited for, on Windows with the script whose `BindToClose` held it up.
+- A Luau run in which a returned value raised an error counts as failed and still shows the other values.
+- `rbx docs` takes several classes and members at once.
 - Pushing a moved or scaled model also brings what Studio moved along into the files, listed as `movedAlong`.
 - `rbx go 745,40,510` walks to a position, also between parts.
 
