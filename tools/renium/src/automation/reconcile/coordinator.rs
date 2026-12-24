@@ -3545,7 +3545,7 @@ mod pushed_alone_tests {
             initialized: true,
             project: "selective-test".into(),
             root: root.to_string_lossy().into_owned(),
-            experience: String::new(),
+            experience: root.to_string_lossy().into_owned(),
             source: root.join("src").to_string_lossy().into_owned(),
             resource_lease: None,
             place_id: None,
