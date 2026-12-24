@@ -1666,20 +1666,17 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		return false
 	end
 
-	-- Everything called `name` at any depth of the GUI that also has `member`,
-	-- a child or a property: what the player sees of it, or all when none shows.
-	local function namedInside(playerGui, name: string, member: string?): { any }
+	-- The windows and controls called `name` at any depth of the GUI that have
+	-- `property`: those the player sees, or all when none shows.
+	local function namedInside(playerGui, name: string, property: string?): { any }
 		local named, shown = {}, {}
 		for _, object in if playerGui:FindFirstChild(name, true) then playerGui:GetDescendants() else {} do
 			if
 				object.Name == name
-				and (
-					member == nil
-					or #sameNameChildren(object, parseGuiSegment(member)) > 0
-					or pcall(function()
-						return object[unescapePathSegment(member)]
-					end)
-				)
+				and (object:IsA("GuiObject") or object:IsA("LayerCollector"))
+				and (property == nil or not object:FindFirstChild(property) and pcall(function()
+					return object[property]
+				end))
 			then
 				table.insert(if isEffectivelyVisible(object) then shown else named, object)
 			end
@@ -1687,10 +1684,10 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		return if #shown > 0 then shown else named
 	end
 
-	-- What `pathText` names, from PlayerGui unless it starts at another root,
-	-- or from wherever in the GUI its first name is: the instances its segments
-	-- lead to, and the index of the first segment that named nothing under them,
-	-- past the last when all did.
+	-- What `pathText` names, from PlayerGui unless it starts at another root:
+	-- the instances its segments lead to, and the index of the first segment
+	-- that named nothing under them, past the last when all did. A name alone,
+	-- or with one of its properties, is found at any depth of the GUI.
 	local function locate(pathText: string)
 		local localPlayer = game:GetService("Players").LocalPlayer
 		local playerGui = localPlayer:FindFirstChildOfClass("PlayerGui")
@@ -1724,7 +1721,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 				end
 				table.move(named, 1, #named, #matches + 1, matches)
 			end
-			if #matches == 0 and found.index == 1 and ordinal == nil then
+			if #matches == 0 and found.index == 1 and ordinal == nil and #segments <= 2 then
 				matches = namedInside(playerGui, name, segments[2])
 			end
 			if #matches == 0 then
