@@ -690,10 +690,7 @@ fn parallel_status_and_edit_profiling_leave_foreground_routing_untouched() {
                     assert_eq!(response.r.unwrap()["runtimeId"], format!("status-{place}"));
                     completed.send(false).unwrap();
                 }
-                for (id, action) in ["snapshot", "micro-start", "micro", "micro-stop"]
-                    .into_iter()
-                    .enumerate()
-                {
+                for (id, action) in ["snapshot", "start", "stop"].into_iter().enumerate() {
                     let response = automation_parse_response_with_lease(
                         &signed_fixture_request(
                             state,

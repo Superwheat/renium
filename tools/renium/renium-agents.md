@@ -12,7 +12,7 @@ Do what was asked and nothing more. See each asked thing work once, then stop: o
 - Behavior: set up the state (money, place, timer, one hit from dying), do it as a player does (`inp`, `go`), read the value it changes. A range, price or cooldown: one value just inside, one just outside. If it must last: the one next moment that could break it (respawn, second round, other tab, rejoin with `--saves copy`).
 - Motion, handling, effects: real client and input, frames (`rs`, `inp`, `re`). Measure what has a number, then hand over: feel and taste are the user's.
 - A second player (`-p 2`) only when they must act or see. A clone of the character can be hit.
-- Lag, leaks: once reading shows the cause, fix it, then count for 15 s what should be gone. `rbx perf -p 1 --seconds 5` (or `--server`) names the frame rate and the slowest scripts, `rbx perf heap --server` what stays in memory.
+- Lag, leaks: once reading shows the cause, fix it, then count for 15 s what should be gone. `rbx perf -p 1 --seconds 5` (or `--server`) names what limits the frame and the slowest scripts, `rbx perf heap --server` what stays in memory; `--a LUAU --b LUAU` tells whether a change is faster.
 - Reported again: first do what the user did, with the same input.
 - A Play the user started: read in it, change nothing, leave it running.
 

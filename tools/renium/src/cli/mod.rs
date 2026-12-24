@@ -734,7 +734,7 @@ pub(super) enum Commands {
     PropertyAccess(crate::studio::automation::property_access::PropertyAccessArgs),
     #[command(
         name = "perf",
-        about = "Read runtime performance or capture frame, memory and network measurements"
+        about = "Say what a frame, drawing, memory and traffic cost, by the game's own names"
     )]
     PerformanceMonitor(crate::studio::automation::monitor::MonitorArgs),
     #[command(

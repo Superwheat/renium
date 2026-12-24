@@ -36,6 +36,7 @@ pub(super) fn probe_operation(
         | NativeOperation::Terrain
         | NativeOperation::TerrainObservation
         | NativeOperation::UndoSelection
+        | NativeOperation::TextureMemory
         | NativeOperation::PackageNotices => {
             let resolved = match title {
                 "" => super::target_name(pid, title).unwrap_or_default(),
@@ -93,6 +94,7 @@ pub(super) fn probe_file(path: &Path, operation: NativeOperation) -> Result<serd
         | NativeOperation::Terrain
         | NativeOperation::TerrainObservation
         | NativeOperation::UndoSelection
+        | NativeOperation::TextureMemory
         | NativeOperation::PackageNotices => {
             let build = lookup::Build::of(path)?;
             let (mut readings, _) =
@@ -187,7 +189,7 @@ mod undo_selection;
 pub(crate) use properties::capture_identities;
 pub(crate) use properties::{
     NativeProperty, NativeTerrain, observe_terrain, prepare_context, prepare_property,
-    prepare_terrain, read_property, register_history,
+    prepare_terrain, read_property, register_history, set_permission,
 };
 pub(crate) use undo_selection::keep_selection_across_undo;
 
@@ -210,7 +212,7 @@ fn native_helper_error(error: &str) -> String {
     }
 }
 const RESPONSE_SIZE: usize = 536;
-const PACKAGE_NOTICE_REQUEST: u32 = 5;
+const SET_BYTE_REQUEST: u32 = 5;
 
 fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_le_bytes(
@@ -229,7 +231,12 @@ fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
 pub(crate) fn suppress_package_notices(pid: u32) -> Result<()> {
     super::probes::run(pid, "", NativeOperation::PackageNotices)?;
     let build = lookup::Build::of(&process_executable_path(pid)?)?;
-    let rva = build.package_flag()? - build.image.base;
+    set_byte(pid, &build, build.package_flag()?, 0)
+}
+
+/// Changes one byte of Studio's own data. `change` holds the new value below
+/// the one it replaces; 0 stands for a flag that is raised.
+fn set_byte(pid: u32, build: &lookup::Build, address: u64, change: u32) -> Result<()> {
     let socket_path = PathBuf::from(format!("/tmp/renium-studio-{pid}.sock"));
     let mut socket = UnixStream::connect(&socket_path).with_context(|| {
         format!(
@@ -239,24 +246,28 @@ pub(crate) fn suppress_package_notices(pid: u32) -> Result<()> {
     socket.set_read_timeout(Some(Duration::from_secs(5)))?;
     socket.set_write_timeout(Some(Duration::from_secs(5)))?;
     let mut request = Vec::with_capacity(48);
-    request.extend_from_slice(&REQUEST_MAGIC.to_le_bytes());
-    request.extend_from_slice(&REQUEST_VERSION.to_le_bytes());
-    request.extend_from_slice(&PACKAGE_NOTICE_REQUEST.to_le_bytes());
-    request.extend_from_slice(&0u32.to_le_bytes());
-    request.extend_from_slice(&0u32.to_le_bytes());
-    request.extend_from_slice(&0u32.to_le_bytes());
+    for value in [
+        REQUEST_MAGIC,
+        REQUEST_VERSION,
+        SET_BYTE_REQUEST,
+        0,
+        0,
+        change,
+    ] {
+        request.extend_from_slice(&value.to_le_bytes());
+    }
     request.extend_from_slice(&0u64.to_le_bytes());
-    request.extend_from_slice(&rva.to_le_bytes());
+    request.extend_from_slice(&(address - build.image.base).to_le_bytes());
     request.extend_from_slice(&build.image.uuid);
     socket
         .write_all(&request)
-        .context("Could not send the package notice request to Studio")?;
+        .context("Could not send Studio's native helper a request")?;
     let mut response = [0u8; RESPONSE_SIZE];
     socket
         .read_exact(&mut response)
-        .context("Studio native helper closed without a package notice response")?;
+        .context("Studio's native helper closed without an answer")?;
     if read_u32(&response, 0) != Some(REQUEST_MAGIC) {
-        bail!("Studio native helper returned an invalid package notice response");
+        bail!("Studio's native helper gave an invalid answer");
     }
     if read_u32(&response, 4).unwrap_or(u32::MAX) != 0 {
         let text_bytes = &response[24..];
@@ -265,8 +276,8 @@ pub(crate) fn suppress_package_notices(pid: u32) -> Result<()> {
             .position(|byte| *byte == 0)
             .unwrap_or(text_bytes.len());
         bail!(
-            "Studio package notice suppression failed: {}",
-            String::from_utf8_lossy(&text_bytes[..end])
+            "Studio's native helper refused: {}",
+            native_helper_error(&String::from_utf8_lossy(&text_bytes[..end]))
         );
     }
     Ok(())
