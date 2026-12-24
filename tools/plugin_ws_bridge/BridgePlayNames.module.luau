@@ -1182,13 +1182,13 @@ local function rewrite(entries, change)
 			for known in byTitle do
 				table.insert(titles, known)
 			end
-			error(`{title} is no key of his, nothing was written; he has {table.concat(titles, ", ")}`, 0)
+			error(`This player has no key {title}, so nothing was written; there are {table.concat(titles, ", ")}`, 0)
 		end
 	end
 	local report, millis = {}, DateTime.now().UnixTimestampMillis
 	together(writes, function(write)
 		local entry, free = write.entry, false
-		entry.open:UpdateAsync(entry.key, function(current, info)
+		entry.open:UpdateAsync(entry.key, function(_, info)
 			free = info ~= nil and info.Version == entry.info.Version
 			if free then
 				return values[write.title], info:GetUserIds(), info:GetMetadata()
@@ -1203,10 +1203,10 @@ local function rewrite(entries, change)
 				before = write.was,
 				after = write.is,
 				note = if millis - write.entry.info.UpdatedTime < AUTOSAVE_MINUTES * 60000
-					then `saved last {savedAt(write.entry.info, millis)}: if he is playing, his server overwrites this when it saves; have him leave, then read it again`
+					then `saved last {savedAt(write.entry.info, millis)}: if the player is in the game, that server overwrites this when it saves; have them leave, then read it again`
 					else nil,
 			}
-			else `not written: {write.problem or "the game saved it in between, so he is playing now; run this again once he has left"}`
+			else `not written: {write.problem or "the game saved it in between, so the player is in it now; run this again once they have left"}`
 	end
 	return if next(report) then report else "nothing was changed, so nothing was written"
 end
@@ -1247,7 +1247,7 @@ function steps.saved(who, change)
 		entries, others, unnamed = liveKeys(id, name)
 	end
 	if change then
-		needsFunction(change, "saved(who, change): change is a function that gets his saves by key and changes them")
+		needsFunction(change, "saved(who, change): change is a function that gets their saves by key and changes them")
 		return rewrite(entries, change)
 	end
 	if not inPlay then

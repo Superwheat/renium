@@ -50,7 +50,7 @@ struct Session {
     saves: Saves,
     began: Event,
     ended: Option<End>,
-    /// The connection `rbx net set` gave each player, by his name.
+    /// The connection `rbx net set` gave each player, by name.
     network: BTreeMap<String, Value>,
     outdated: bool,
     changed: Vec<String>,
@@ -210,7 +210,7 @@ pub(crate) fn has_no_clients(edit_runtime_id: &str) -> bool {
         .is_some_and(|session| session.plan == PlayLaunchPlan::Run && session.ended.is_none())
 }
 
-/// Notes the connection a player has from now on, None for his real one.
+/// Notes the connection a player has from now on, None for the real one.
 pub(super) fn connects(edit_runtime_id: &str, player: String, settings: Option<Value>) {
     if let Some(session) = SESSIONS.lock_recover().get_mut(edit_runtime_id) {
         match settings {
