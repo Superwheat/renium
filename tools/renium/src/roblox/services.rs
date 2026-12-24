@@ -35,7 +35,7 @@ pub(crate) fn explorer_service_order(class_name: &str) -> Option<usize> {
 }
 
 /// The instances Roblox makes in a service itself, each named by its class.
-fn engine_containers(service: &str) -> &'static [&'static str] {
+pub(crate) fn engine_containers(service: &str) -> &'static [&'static str] {
     match service {
         "Workspace" => &["Terrain"],
         "StarterPlayer" => &["StarterPlayerScripts", "StarterCharacterScripts"],

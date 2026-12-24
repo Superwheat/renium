@@ -469,7 +469,7 @@ fn wait_and_arm_thread(
             if let Some((_, window_tid)) = find_process_window(pid)
                 && window_tid != main_thread_id
             {
-                let _ = protect_process(pid);
+                let _ = protect_new_process(pid);
                 if is_process_armed(pid) {
                     return Ok(());
                 }
@@ -483,11 +483,22 @@ fn wait_and_arm_thread(
     result
 }
 
+/// Guards a Studio that starts now: until the user visits it, it stays under
+/// every other window.
+fn protect_new_process(pid: u32) -> Result<()> {
+    arm_process(pid, c"ReniumBootstrapCallWndProc")
+}
+
+/// Guards a Studio that is open already, where the user may have it in view.
 pub(crate) fn protect_process(pid: u32) -> Result<()> {
+    arm_process(pid, c"ReniumBootstrapOpened")
+}
+
+fn arm_process(pid: u32, hook: &std::ffi::CStr) -> Result<()> {
     if is_process_armed(pid) {
         return Ok(());
     }
-    call_on_ui_thread(pid, c"ReniumBootstrapCallWndProc", 0, ANSWER)
+    call_on_ui_thread(pid, hook, 0, ANSWER)
 }
 
 /// Joins a Studio the user opened to the others before it reads its sign-in.
@@ -636,7 +647,7 @@ pub(crate) fn watch_and_protect_children(
                         });
                     }
                 } else {
-                    let _ = protect_process(pid);
+                    let _ = protect_new_process(pid);
                 }
             }
             match stop_rx.recv_timeout(Duration::from_millis(15)) {
@@ -799,6 +810,7 @@ mod tests {
         for symbol in [
             c"ReniumBootstrapCbtHook",
             c"ReniumBootstrapCallWndProc",
+            c"ReniumBootstrapOpened",
             c"ReniumLaunchHook",
             c"ReniumConfigureLaunch",
             c"ReniumKeepLayout",

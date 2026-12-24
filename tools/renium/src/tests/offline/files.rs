@@ -550,6 +550,30 @@ fn every_comma_separated_option_can_be_repeated() {
 }
 
 #[test]
+fn a_built_place_has_the_folders_studio_gives_only_a_new_starter_player() {
+    let fx = Fixture::new("built-starter-player");
+    let look = fx.path("src/StarterPlayer/StarterCharacterScripts/Look.client.luau");
+    fs::create_dir_all(Path::new(&look).parent().unwrap()).unwrap();
+    fs::write(look, "print(1)\n").unwrap();
+    let place = fx.path("build.rbxl");
+    fx.text(&["bep", "-r", &fx.path(""), "-o", &place]).ok();
+    let found = fx.json(&["q", &place, "is:Instance", "--all"]).ok();
+    let paths = found["matches"].as_array().unwrap().iter();
+    let paths = paths.map(|found| found["path"].as_array().unwrap());
+    let paths = paths.map(|names| Vec::from_iter(names.iter().filter_map(Value::as_str)).join("."));
+    let mut paths = Vec::from_iter(paths.filter(|path| path.starts_with("StarterPlayer.")));
+    paths.sort_unstable();
+    assert_eq!(
+        paths,
+        [
+            "StarterPlayer.StarterCharacterScripts",
+            "StarterPlayer.StarterCharacterScripts.Look",
+            "StarterPlayer.StarterPlayerScripts",
+        ]
+    );
+}
+
+#[test]
 fn export_place_builds_the_project_and_queries_read_the_saved_values() {
     let fx = Fixture::new("export-place");
     let root = fx.path("");

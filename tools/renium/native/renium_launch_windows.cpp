@@ -886,6 +886,20 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumBootstrapCallWndProc(
     return CallNextHookEx(nullptr, code, wparam, lparam);
 }
 
+// The user opened this Studio, so its window stays where they left it among the others.
+extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumBootstrapOpened(
+    int code,
+    WPARAM wparam,
+    LPARAM lparam)
+{
+    if (code >= 0 && !localHookInstalled)
+    {
+        InterlockedExchange(&userSelectedStudio, 1);
+        armCurrentThread();
+    }
+    return CallNextHookEx(nullptr, code, wparam, lparam);
+}
+
 extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumKeepLayout(
     int code,
     WPARAM wparam,

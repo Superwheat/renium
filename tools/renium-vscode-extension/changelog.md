@@ -206,6 +206,7 @@
 
 - Opening several Studios at almost the same time no longer signs you out: they renew the sign-in one after the other. On Windows this covers the Studios Renium starts and those you open while Renium runs in the background, on the Mac every Studio with Renium's helper. `rbx native-probe` shows it as `signIn`.
 - A first-person game that runs in a Studio behind another window no longer holds, moves or hides your mouse on Windows, also in Studios you opened yourself, and while Renium records its sound. Switch to Studio and the game has it.
+- `rbx play -s` in a Studio you opened yourself leaves its window where it was instead of moving it behind every other window.
 - `rbx inp move` and `drag` turn the camera of a game that holds the mouse, such as a first-person game, also after you looked at that Studio and left it.
 - Pushes go through while other programs write script files, and what a command did not send stays a change of the files.
 - A value newly added to a project file that Studio changed as well is named as a conflict instead of overwriting Studio's.
@@ -228,7 +229,7 @@
 - With several projects open, a project keeps its connection to Studio after its Renium daemon was stopped and started again.
 - Pulls keep service settings that plugins cannot read, such as `Workspace.SignalBehavior`, and `rbx bs --push` can set them.
 - An edit of the files no longer waits for a Studio that is still starting.
-- In a project that never pulled StarterPlayer, `rbx bep` and `rbx build` put `src/StarterPlayer/StarterPlayerScripts` into a plain Folder, so its scripts never ran.
+- In a project that never pulled StarterPlayer, `rbx bep` and `rbx build` put `src/StarterPlayer/StarterPlayerScripts` into a plain Folder, so its scripts never ran. A project with scripts in only one of the two StarterPlayer folders built a place whose players had no camera and no controls.
 - A push no longer fails because another program writes files in the project at the same moment. What it wrote is kept and goes out with this push or the next.
 - `rbx ps` sends every edited `.meta.json`, `"Disabled": false` in one enables its script, and an empty folder in the project no longer makes a push fail.
 - Editing a service that `rbx pi -s` had left out no longer loses the rest of that service in the built place.
