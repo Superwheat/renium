@@ -277,7 +277,10 @@ mod tests {
         };
         let now = Samples::read(&run(20.));
         let mut before = (Duration::from_secs(90), Samples::read(&run(10.)));
-        before.1.series.retain(|name, _| !["grip", "held"].contains(&name.as_str()));
+        before
+            .1
+            .series
+            .retain(|name, _| !["grip", "held"].contains(&name.as_str()));
         assert_eq!(
             now.told(Some(&before)),
             [

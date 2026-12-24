@@ -927,7 +927,7 @@ fn an_option_nobody_gave_is_not_asked_for() {
         ("userId", json!(7)),
         ("tags", json!(["a", "b"])),
     ] {
-        append_query(&mut url, name, &value).unwrap();
+        assert!(append_query(&mut url, name, &value).is_ok());
     }
     assert_eq!(url.query(), Some("userId=7&tags=a&tags=b"));
 }

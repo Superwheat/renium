@@ -92,14 +92,21 @@ impl ActiveRecording {
         if !bridge.is_connected(&view.runtime) {
             return Some(Err(anyhow!("the window it watched has closed")));
         }
-        Some(view.give_back(bridge, Some((self.started_unix_ms + action_ms, self.max_seconds))))
+        Some(view.give_back(
+            bridge,
+            Some((self.started_unix_ms + action_ms, self.max_seconds)),
+        ))
     }
 }
 
 /// Ends the watching in the runtimes that are about to go with their Play.
 pub(super) fn judge_ending(bridge: &BridgeServer, ending: &[Value]) {
     for active in ACTIVE.lock_recover().iter_mut() {
-        let ends = |view: &View| ending.iter().any(|client| client["runtimeId"] == view.runtime);
+        let ends = |view: &View| {
+            ending
+                .iter()
+                .any(|client| client["runtimeId"] == view.runtime)
+        };
         if active.view.as_ref().is_some_and(ends) {
             active.said = active.judge(bridge, 0);
         }

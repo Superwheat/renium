@@ -9305,7 +9305,12 @@ mod wait_condition_tests {
         let dead = "Ann died 40 s ago and has not respawned";
         for (after, respawned, condition, told) in [
             (6.2, true, "hum(me).Health <= 0", past),
-            (6.2, true, "LocalPlayer.Character.Humanoid.Health == 0", past),
+            (
+                6.2,
+                true,
+                "LocalPlayer.Character.Humanoid.Health == 0",
+                past,
+            ),
             (6.2, true, "p2.Character.Humanoid.Health <= 0", "later"),
             (6.2, true, "workspace.Boss.Humanoid.Health <= 0", "later"),
             (6.2, true, "hum(me).Health > 0", "later"),
