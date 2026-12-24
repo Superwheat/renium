@@ -1,38 +1,54 @@
-# Open Cloud and creator assets
+# Open Cloud
 
-Cloud commands run without Studio. Store a key once with `rbx oc key add NAME` (the key is read from a hidden prompt, never from arguments) and every `rbx oc` command uses it; `--key NAME` picks another stored key, `ROBLOX_API_KEY` or `--key-env ENV` / `--oauth-env ENV` override the store. Keys are kept per user outside every project (DPAPI on Windows, the Keychain on macOS). Never put credentials in arguments, project files or shell profiles.
+`rbx oc` calls Roblox's web APIs with an API key and needs no Studio. This guide holds keys, calls, downloading a game and data stores; bans, messages, servers and logs are in [opencloud-resources](opencloud-resources.md), products, uploads and analytics in [opencloud-assets](opencloud-assets.md). Run writes only when the user asked for them: there is no dry run.
+
+## API key
+
+- The user runs `rbx oc key add NAME` in a terminal, which reads the key from a hidden prompt; through MCP pass it as `stdin`. Never put a key into arguments, project files or the chat.
+- `rbx oc key` shows what the key may do. `--key NAME` takes another stored one, `rbx oc key list` names them, `rbx oc key use NAME` changes the default. `ROBLOX_API_KEY`, `--key-env ENV` and `--oauth-env ENV` take it from the environment.
+- `badge list`, `badge get` and `place list` need no key, nor does any other public address: `rbx oc request get https://games.roblox.com/v1/games?universeIds=ID`. `--anonymous` sends no key.
+
+## Calls
 
 ```powershell
-rbx oc key add studio
-rbx oc key list
-rbx oc key
+rbx oc --help                                # the categories
+rbx oc CATEGORY --help                       # its actions, their values and filters
+rbx oc universe                              # name, playing, visits, votes
+rbx oc --universe 123 --place-id 456 place update --field displayName=Lobby
 ```
 
-`key` alone reports the active key's permissions without exposing the secret. Roblox enforces owner permissions, scopes, and targets; Renium does not widen access or switch credentials.
+- The project gives universe and place. `--universe ID` and `--place-id ID` name others and go before the category.
+- `--field a.b=value` sets JSON fields, `-q NAME=VALUE` query parameters, `--form` and `--file` form fields. USER is an ID or a username.
+- Lists take `-l N`, `--all`, `--filter EXPRESSION` and `--cursor TOKEN`; `"more": true` means there is more.
+- `--wait` waits for an operation that runs on. `rbx oc request METHOD PATH` calls an endpoint without a command of its own, with a large body from stdin.
 
-## Find and pull an experience
+## Find and download a game
 
 ```powershell
-rbx oc games
-rbx oc games "Brainrot Town"
-rbx oc fetch "Brainrot Town" -r ./BrainrotTown
-rbx oc fetch --universe 8108639406 -o brainrot.rbxl
-rbx oc place history
+rbx oc games "Brainrot Town"                         # or none: everything the key reaches
+rbx oc fetch "Brainrot Town" -r ./BrainrotTown       # download and import as a project
+rbx oc fetch 112966546347918 -o other.rbxl           # by place or universe id
+rbx oc place history                                 # versions of this project's place, with author and time
 rbx oc fetch --version 940 -o old.rbxl
-rbx oc fetch 112966546347918 -o other.rbxl     # a place id or universe id; the positional wins over the bound place
 ```
 
-`games` lists what the key can reach: the universes it is scoped to plus the public experiences of the key's user and groups; a name matches ignoring case, emoji and punctuation. The experience's main icon and thumbnails have no API-key route (Open Cloud proxies only the badge icon of the legacy publish API); set them in Creator Hub.
-`fetch` downloads the experience's root place and, with `-r DIR`, imports it into that project (creating it) so the files are ready to open with `rbx so`. Private experiences the key is not scoped to need `--universe ID` or `--place-id ID`.
-Without `--version`, `fetch` downloads the newest published version by number (the result says which) rather than the delivery copy, which can lag a publish. Older versions of the bound place come from Roblox: `place history` lists its saved versions (newest first, with times and authors) and `fetch --version N` downloads one for `q`, `v` or `cmp`. `fetch -r DIR` over a project stops and lists the files that changed there since the last import, as `pi` does.
-Place files found elsewhere on the machine are not versions of the project unless the user says so.
+- `fetch` takes the newest published version. `-r DIR` over a project stops and lists changed files, as `rbx pi` does.
+- A private experience that the key was not made for needs `--universe ID` or `--place-id ID`.
+- Compare an old version with `rbx cmp old.rbxl` ([data-inspect](data-inspect.md)). Place files lying around on the disk are not versions of the project unless the user says so.
+- If a download fails, check which key and identity the answer names.
 
-Explicit fetch names, `--universe`, and `--place-id` override the bound project. Numeric names try a universe first, then a place only when no universe exists; lookup errors are reported. Other commands use the project's universe/place IDs by default. Otherwise put `--universe ID` and `--place-id ID` before the resource.
-Public reads can explicitly use `--anonymous`; authenticated requests never fall back to anonymous access. `badge list`, `badge get` and `place list` need no key, and `rbx oc request get https://games.roblox.com/v1/...` reads any public Roblox address without sending it.
+## Data stores
 
-## Read data in bulk
+```powershell
+rbx oc data stores
+rbx oc data entries PlayerData --filter 'id.startsWith("global/12")' --all
+rbx oc data get PlayerData user-42
+rbx oc data upsert PlayerData user-42 '{"coins":100}'      # update needs an existing entry, upsert does not
+rbx oc data increment Counters visits 1
+rbx oc data get Counters 'day{00..15}' total --select profile.score --sum e,l --group-by 1,2
+```
 
-`rbx oc --key NAME --universe ID data get STORE 'key{00..15}' anotherKey --select profile.score --sum e,l --group-by 1,2` expands ascending inclusive ranges and reads up to 4096 distinct keys, four at a time. `--select` returns dotted fields per key, as they stand under `value`; `notInAnyEntry` names a path that no entry has and the fields that are there. `--sum` adds numeric counters below each named field. `--group-by` selects one-based components of pipe-delimited counter names.
-Use `--sum '*'` for the entire value or `--raw` to keep full entries alongside totals. Check `missing` and `errors`. Entry IDs in prefix filters include the scope. Use `rbx oc data entries STORE --filter 'id.startsWith("global/20261213")' --all`.
-
-For `oc fetch` or `oc place history` check the reported identity and credential source when delivery fails. Override defaults explicitly with `rbx oc --key NAME --universe ID --place-id ID fetch`.
+- One `get` reads up to 4096 keys, ranges included. `--select` returns only these fields, `--sum` adds up numbers below each named field (`'*'` for the whole value), `--group-by` groups keys such as `a|b|c` by their parts, and `--raw` keeps the entries beside the totals. Check `missing`, `errors` and `notInAnyEntry` in the answer.
+- The scope is `global` unless `--scope` names another. IDs in filters start with the scope.
+- `rbx oc data revisions STORE KEY` lists earlier values of an entry.
+- `rbx oc ordered list Wins -l 20` reads ordered stores, `rbx oc memory queue-add Matchmaking '{"userId":42}' --field ttl=60s` memory stores.

@@ -1,168 +1,221 @@
 # Saved data
 
-These commands read project files, not Studio. Select the Roblox service that owns
-the target. Scripts live under the configured source folders; instance stores live
-in `instances/` beside `src`.
+These commands read and write the project files, not Studio: instances live in `instances/`, scripts in `src/`. `rbx l --edit` reads what Studio has not saved, `rbx q` a closed place file ([data-inspect](data-inspect.md)).
 
-## Find and read
+## Name a target
+
+- A target is `SERVICE PATH`, `SERVICE.PATH`, a file, or only a name or the end of a path (`Shop.Buy`), with dots or slashes and in any letter case. Of several that match, a read takes the one nearest its service; an edit refuses and lists them.
+- `Border[4]` is the fourth sibling of that name. Dots and slashes inside a name are written as they are (`Map.Meshes/Tyre.001`).
+- A service without a path is the service itself. `-i ID` picks an instance by the ID that `--output-mode json` prints.
+- `tr`, `in`, `bs`, `br` and `mv` take several targets.
+- Files that Git, an editor or another tool made, renamed or deleted count at once.
+
+## Find instances
 
 ```powershell
-rbx f Workspace -n Door --limit 5
-rbx f ServerScriptService -c Script --limit 5
-rbx f ReplicatedStorage --path Vehicles.Cars -c Model
-rbx tr Workspace Door --depth 2 --limit 100
-rbx in StarterGui.Main.HUD.Timer
-rbx in ReplicatedStorage Cars.Deltor.Engine Cars.Deltor.Wheels
-rbx bg Workspace Lobby.Door Anchored,Transparency,CanCollide
-rbx bg Workspace Lobby.Door -S attribute
-rbx bg Workspace Gravity
-rbx ss DataStoreService UpdateAsync --limit 20
-rbx sg RemoteEvent --limit 100
-rbx sg -E 'Fire(Server|AllClients)' --in src/ServerScriptService --not Admin
-rbx sg DataStoreService -c
-rbx sg --requires DataHandler
-rbx sg --unrequired --not Packages
-rbx sg --remotes --in Trade
-rbx sg --unkept
-rbx sg --untranslated --in StarterGui.Shop
-rbx sg --backdoors
-rbx sr DataHandler:690-760 src/ReplicatedStorage/Config.luau
+rbx f 'is:BasePart Size.Y>50'                      # in every service
+rbx f Workspace Door                               # names with Door in one service, or A,B
+rbx f Workspace.Map --where is:Light -F Brightness # below a path, with values
+rbx f Workspace --count-by Material,Parent.Name    # how many of each
 ```
 
-`f SERVICE QUERY` searches one service, `f A,B QUERY` two and `f QUERY` every saved one; `f PATH --where QUERY` (or `--path PATH`) searches one subtree, and so do a path beside any other condition (`f Lobby.Props -c Part`) and a name beside `-n` (`f Props -n Door`). Every command takes its target as `SERVICE PATH` or `SERVICE.PATH`, with dots or slashes, as a file or folder of the project (`src/ReplicatedStorage/Shared`, `Shop.server.luau`), or as a name or the end of a path (`rbx tr Shop`, `Ui.Shop`), in another letter case too where nothing has that one. Of instances that share a name a read takes the one nearest its service; an edit refuses and lists their paths. `tr` and `in` take several targets.
-One query language serves `f`, `q`, `bb` and every `--where`. Conditions after one another must all hold; `or`, `not` and parentheses combine them.
-- Names: a word is looked for in names (`Border`), a dotted path ends the instance's path (`Lobby.Door[2]`, `Map.**` for everything below), `*` stands for any text (`SM_*`), quotes hold spaces (`"Wood Crate"`). An asset id (`98579817733785`) finds what is named so and every instance with it in a property or attribute.
-- `is:Class` follows inheritance (`is:BasePart`, `is:GuiObject`; `is:Deprecated` is every class Roblox gave up), `tag:Name` is a whole tag.
-- `Prop=value` compares the whole value and works for properties at their default: `Transparency=1`, `Material=Neon`, `Color=#ff0000`, `Color=255,0,0`, `BrickColor="Bright red"`, `Size=4,1,2`, `Text="Play now"`, `Text=*Buy*` for a part of a text. Also `!=`, `<`, `<=`, `>`, `>=`, parts of a value (`Size.Y>50`, `Position.Y<0`, `Size.X.Offset=20`; the Position of a Model is that of its pivot), what a reference or `Parent` leads to (`is:Weld Part0.Anchored=true`, `Parent.Name=Lobby`, `Parent.@Owner=Ada`) and attributes (`Owner=Ada`, `@Owner` for having one).
-A class, enum item or value nothing could have is an error with the nearest one; `no matches` means there is none and names the nearest names. What matches in another letter case alone is shown with a line that says so. A last line `20 of 311 shown` says how many `f` and `q` left out, `20 shown, more match` that `f` stopped there (`--all`, `-l N`).
-The options of `f` are the same conditions: `-c Part` is `is:Part`, `-p Anchored=true`, `-a Owner=Ada`, `-t Tag`, `-n Name` the exact name. `-c`, `-n` and `-t` given again match any of their values, `-p` and `-a` all; `--count-by Material,MeshId,Parent.Name` counts instead of listing: for each of these the values with how many matches have them, most frequent first. `q` takes them too.
-A `Property not found` error lists the nearest stored and class property names; `rbx in SERVICE TARGET -F props` lists the stored ones, as does `rbx bg SERVICE [TARGET]` without a property (`-S attribute` lists the attributes); what the engine computes (cached mesh and physics data, file-local ids) and binary payloads are left out unless named (`-F MeshSize`) or asked for whole (`-o full -F props`).
-`tr` prints an indented tree of `Name Class` lines (` +N`: children not shown, `Crate[1-4]`: four alike siblings, `Wall1-8`: Wall1 to Wall8 alike) and `f` prints `path Class` lines, a shared parent once as `path:`.
-Properties, attributes and tags asked for with `-F` follow on each line: `rbx tr StarterGui Main.Shop -F tree,Size,Visible` prints `Shop Frame Size={1,0},{1,0} Visible=false` (`f`: `-F Size`; `-F Position,Orientation` reads both from a part's CFrame, `-F Position.Y` one part of a value), and `in ... -F props` prints `path Class`, then a line per value and, where the instance has children, the command that shows them too.
-`rbx ui StarterGui.Shop` prints a UI and everything below it in the form of `tr`, each line with the stored values for position, size, layout, text, font, images and color that are not the default (`Title TextLabel FontFace=GothamSSm,Bold Text="Buy pets" TextSize=20`); `Shop` alone is looked up in StarterGui, and `ReplicatedStorage.Card` or `Workspace.Board` work too.
-It stops at 200 instances, the nearest levels first (`--limit N`, `--depth N`), and leaves the models of a ViewportFrame out. Values are short: a number of up to six digits as it is and a longer one to three decimals, `x,y,z`, UDim2 `{xs,xo},{ys,yo}`, `#rrggbb`, CFrame `x,y,z;rx,ry,rz` (position, then Orientation), enum item names, fonts as `Family,Weight`, a gradient as `[#ff0000,#0000ff]` (with uneven times `[[0,#ff0000],[.3,#0000ff],[1,#00ff00]]`), a NumberSequence as `[0,1]`, a Rect as `[8,8,24,24]`, references as paths, `@Attribute=value`, `#tag`.
-`--output-mode json` returns the records with their ids and exact values.
-`ss` finds scripts containing every keyword, case-insensitively, and prints each as `path N lines`; where none holds them all, how many hold each.
-`sg` finds lines by literal text, case-sensitive by default: `-E` reads a regular expression, `-i` ignores case, `-w` matches whole words, `-e TEXT` takes a text that reads like an option and repeats for any of several, `--in src/Folder` searches one folder or file, and several as `A,B` or repeated (a path, or a name one goes by, after the text is the same, and any other word there is another text to find, which the first line says; the name of a script or folder, an instance path such as `ReplicatedStorage.Shared`, a part of a script as `sr` takes it (`Shop:Buy`, `Shop:20-90`) or a file pattern such as `'*.server.luau'` names its scripts too),
-`--not TEXT` leaves out matching lines that hold TEXT and scripts whose path holds it (repeatable), `-C N` adds N lines around each hit as `LINE- text`, `-o` prints only the matched parts, one `LINE: match` row each (`rbx sg -oE 'Remotes\.\w+'` lists the names used), `--offset N` skips the first N hits.
-Of a remote or an event it also finds the lines that use its name through a constant (`local BUY = "Shop:Buy"`, then `Net.Fire(BUY)`), that fire or handle it through a variable (`local buy = Remotes:WaitForChild("Buy")`, then `buy:FireServer()`), and that build a name which may be it (`` `Shop:{kind}:Buy` ``; the first line names those).
-A query written as a pattern (`a|b`, `Data\.Set\(`, `^local`) that matches nothing as text runs again as a regular expression, and a text that stands nowhere in its letter case in any other; the first line says so. `sg` prints each script's path and then its `LINE: text` hits, 50 lines unless `--limit` says otherwise.
-Over the limit the best lines come first: those with most of several texts, then definitions and what fires or handles a remote, last lookups (`WaitForChild`, `require`) and comments. Every script gets its share: `path 5 of 98` shows 5 of its 98 matching lines, and `--offset 50` goes on where the first 50 ended. Where more than 50 scripts have some, 20 lines are shown and the other scripts counted by folder: `src/Server: Shop 12, Pets 3`.
-The hits inside a function, or inside a callback given to a call outside every function (`58-104 Remotes.On("Shop:Buy")`), follow a `FIRST-LAST name` line, its lines and the name `--fn` takes (a hit on its own first line prints as `FIRST-LAST: text` instead), so the next read is `sr FILE --fn NAME` or `sr FILE:FIRST-LAST`; hits outside all of them print as they are, after a function under `top level`. `sg TEXT -c` prints `path COUNT/N lines` per script, `sg -c` alone every script with its length.
-`sg --requires MODULE` prints the lines that require a module, or any of a folder, given by its name, file or instance path, however they write the path (`script.Parent.Shop`, a local that holds a folder, `WaitForChild`, `"./Shop"`); an old name finds the scripts that still ask for it. `sg --unrequired` lists the modules no script requires, then how many more may be loaded from a folder a script passes on whole (`load(script.Modules)`), with those lines, and the lines that require what a variable holds, which may load one of them.
-`sg --remotes` prints every remote that clients can call with its server handler whole, also one connected by its name or through the game's own network module, who fires it with which values, and then the functions of the game those handlers call; a last line names remotes that are fired and handled nowhere. `sg --unkept` prints the event connections made again and again that nothing keeps or ends, each with what makes it (`each "Sell"`, `in a loop`), then those in functions that other scripts call, and counts the harmless ones: made once at the start, or on an instance that ends with the function's own. `--in` keeps both to scripts and folders.
-`sg --backdoors` prints the lines that free models with backdoors are made of, each with the reason: `require` of an asset id, also one a value or arithmetic gives, `loadstring`, `getfenv`, text spelled in codes, in base64 or backwards, code pushed behind spaces, assets inserted by id and web requests with the host they go to. Comments and quoted examples do not count. The ids a game sells and the places it sends players to are listed apart: an ordinary shop has them too, so look only whether they are your own. A line is a reason to look, not proof, and `no indicators in 154 scripts` is no proof of the opposite; scripts that do not parse are named.
-`sg --untranslated` prints every text players read that no LocalizationTable has, of the saved UI, prompts, tools and scripts, each once, as the Source its entry needs: `` `You won {prize.Value} coins` `` is `You won {prize} coins`, and texts that differ in a number alone are one, `Day {1}`. Roblox puts the translation in by itself wherever such a text is shown, so scripts stay as they are. The last lines count what is left out (AutoLocalize off) and name what each language lacks.
-A text that several scripts have whole is printed once: `path (19 more scripts have this text, all in src/Workspace/OldTown)`.
-Limits cap returned results, not totals.
-A script file goes by its path or, where one script alone has it, by its name without folder, role suffix and extension (`DataHandler` for `src/ServerScriptService/DataHandler.server.luau`, an `init` file by its folder's name) in `sr`, `sg --in`, `sg --requires`, `se`, `ck` and `ps`, also with its last folders (`Ui.Shop`, `Ui/Shop`), as its file is named (`Shop.server`, `init.client`) and in any letter case; a name several scripts share is refused with their paths.
-`sr` reads several targets in one call: each a file, a script's instance path (`ServerScriptService.Main`) or its name, with lines as `FILE:A-B`, `FILE:A-` (to the end), `FILE:A` or `FILE:A-B,C-D`; more than one read prints each under a `== path A-B` line. A folder prints the names and lengths of its scripts.
-Without lines a script under 120 lines prints whole and a longer one as its outline, under a first line that says so; `--all` prints it whole, but of scripts that share the name you gave only those under 600 lines. Each target of a call is decided on its own.
-By name: `sr FILE --outline` prints `TOTAL lines`, then one `FIRST-LAST name(params)` line per function (nested ones indented; one in a table by its key path, `Items["Sword"].Use(player)`), per callback given to a call outside every function (`Remotes.On("Shop:Buy")`), and per big table, its keys and big types; rows that are alike share one line (`2-60 Config.Speed, Jump, … +40`). For `FILE:A-B` those lines follow the outline;
-`sr FILE:NAME,NAME` or `sr FILE --fn NAME` (repeatable; any printed name or the end of it, a callback also by its text: `Shop:Buy`) prints those functions, callbacks and table keys under `FIRST-LAST/TOTAL name` lines, and `sr Data.Get` is `sr Data:Get`;
-`sg TEXT --fn` prints each function or such callback that holds a hit once, as a `FIRST-LAST name` line and its source, up to 200 lines unless `--limit` says otherwise (a function longer than what is left prints its `LINE: text` hits instead, and one longer than 60 lines its hits with 3 lines around each, unless its own first line is a hit).
-`--output-mode json` keeps the plain records: a script's whole source, hits without their functions, no line counts.
+The same query language serves `f`, `q`, `bb` and every `--where`. Conditions side by side must all hold; `or`, `not` and parentheses combine them.
 
-Several store edits are one `rbx ba [SERVICE] --batch -` run: pipe `{"ops":[{"op":"upsert","parent":"ServerScriptService.Battle","name":"Abilities","class":"Folder","ref":"abilities"},{"op":"upsert","parent":"#abilities","name":"CarMods","class":"ModuleScript","sourceFile":"src/ServerScriptService/Battle/Abilities/CarMods.luau"},{"op":"set","path":"ServerScriptService.Battle","props":{"@Version":2}}]}`.
-Passing an optional `SERVICE` sets the default service for ops whose `parent`/`path` omits one.
-An op is an `add` (default when `op` is omitted: `parent`, `name`, `class`, optional `ref`, `props`, `attrs`, `tags`, `source` or `sourceFile`), `upsert` (same fields as `add`, but an existing matching `(parent, name, class)` child is updated in place), `set` (`path`, `props`, `attrs`, `tags`, `source` or `sourceFile`),
-`clone` (`path`, `name`, optional `parent`, also in another service, `ref`, `props`, `attrs`, `tags`), `rename` (`path`, `name`), `move` (`path`, `parent`, also in another service) or `remove` (`path`). Parents that `parent` lacks are made, each a `Folder` or right under StarterGui a `ScreenGui`, with an `op` `parent` row in the answer for each.
-Ops apply in order, except that moves count by where an instance ends up: one moved away and back keeps its place, and instances moved under one parent follow its children in the order the store held them. `path` and `parent` take a dotted path from the service, the service name for its root, or `#ref` for an instance an earlier op created (`#ref.Child` for one below it).
-A path means what it led to before the batch, so removing, renaming or moving `Part[1]` leaves `Part[2]` the same instance for the ops after it; where nothing was there, it means what the ops put there. The value of a reference property takes the same paths and the `#ref` of any op of the batch (`"props":{"Part0":"#wheel"}`), and a clone's references inside the copied instance point at the copies.
-`props`, `attrs` and `tags` take every name and value that `bs -p` takes (`"Position.Y":9`, `"@Price":250`, `"Color":"#ff8800"`), and a `sourceFile` is syntax-checked as `ck` does. Every touched store and script file is written together; when an op is refused nothing is written, and the error names every refused op and value by op index.
-A KeyframeSequence takes `keyframes`, by their time in seconds, in `add` and `upsert`: `{"op":"upsert","parent":"ReplicatedStorage.Anims","name":"Walk","class":"KeyframeSequence","props":{"Loop":true,"Priority":"Movement"},"mirror":1,"keyframes":{"0":{"LeftFoot":{"at":[0,0,-0.75,8,0,0]},"RightFoot":{"at":[0,0,0.75,-12,0,0]},"LowerTorso":[0,-0.2,0,0,-8,0],"RightUpperArm":[26,0,5],"markers":{"Step":"Left"}},"0.25":{"RightFoot":{"at":[0,0.45,0.1]}}}}`.
-Each joint, named by the part it moves, takes `[rx,ry,rz]` in degrees, `[x,y,z,rx,ry,rz]` in studs and degrees, a CFrame, or the properties of its Pose (`{"CFrame":[-40,0,0],"EasingStyle":"Bounce"}`); one a time does not name goes on to its next key. Without an easing the joints slow down where they turn around. Positive X lifts an arm or an upper leg forward and bends an elbow, negative X bends a knee.
-`{"at":[x,y,z]}` or with `rx,ry,rz` puts the end of a limb (a hand, a foot, the last part of a leg) that far in studs from where it rests, seen from the root, -Z ahead and Y up: knees and elbows follow, and a foot on the ground moves evenly, so walks do not slide. `outOfReach` in the receipt names a limb that is too short for its place.
-`"mirror":LENGTH` makes the second half of a stride of LENGTH seconds from the first with left and right swapped, and closes the loop. `rig` is what it is for: the path or `#ref` of a model, `R15` or `R6`; without it the character that has all the joints. An `upsert` changes the times and joints it names and leaves the others.
-Look at the result with `rbx sc --look-at R15 --play Walk` (capture-device guide).
-A Motor6D or Weld added without `C0` and `C1` gets those that leave its parts where they stand, so a rig is its parts at their places and joints with `Part0` and `Part1`; a WeldConstraint needs no more either.
-A `parent` that only Studio has joins the project files whole first, with its class, properties, scripts and children, and nothing already in the files changes; the parent of `ba` and `bim` does the same. What Studio cannot give whole (a package, an instance that is not Archivable or that refers outside itself) is refused with the reason and the pull to run.
-Missing-instance errors include `closest:` name suggestions. The result has a receipt per op in `ops`; ops that did the same to alike siblings share one, with their numbers in `path` and a `count` (`Map.Tree[1-40]`, `Map.Wall1-8`), and `applied` counts all ops. It lists 50 receipts at most and says `truncated` when there are more.
-`bg` with several property names prints one object; `in` with several targets prints one array: one decode, one call. Several reads across instances are one `bb` batch, not a `bg` per value: `'{"ops":[{"type":"search","q":"Door","limit":5,"fields":"lookup,prop:Anchored"},{"type":"counts"}]}' | rbx bb Workspace -j -`; `in SERVICE TARGET -F attrs,props` reads every field of one instance.
-Use one lookup on the relevant state: `f` for saved data, `q` for a closed place, `l` for unsaved Studio state. Refine ambiguous results instead of repeating the query through other tools.
+| Query | Finds |
+|---|---|
+| `Door`, `SM_*`, `"Wood Crate"` | names that hold the text; `*` is any text |
+| `Lobby.Door[2]`, `Map.**` | the end of a path; everything below |
+| `is:GuiObject`, `is:Deprecated` | a class and what inherits from it; classes Roblox gave up |
+| `tag:Lava` | instances with the tag |
+| `Transparency=1`, `Color=#ff0000`, `Size=4,1,2` | the whole value, defaults included; also `!=` `<` `<=` `>` `>=` |
+| `Text=*Buy*`, `Text="Play now"` | part of a text; a text with spaces |
+| `Size.Y>50`, `Size.X.Offset=20` | one part of a value |
+| `Owner=Ada`, `@Owner` | an attribute's value; having the attribute |
+| `Parent.Name=Lobby`, `is:Weld Part0.Anchored=true` | what `Parent` or a reference leads to |
+| `98579817733785` | whatever uses this asset ID |
 
-## Edit
+`f` prints 20 matches; `-l N` or `--all` prints more. `-n NAME` asks for the exact name. `-c`, `-t`, `-p A=B` and `-a A=B` write class, tag, property and attribute as options; `-n`, `-c` and `-t` repeated match any of their values. `--contains text=buy` searches inside values and ignores case.
+
+## Read instances
 
 ```powershell
-rbx bs Workspace Lobby.Door -p Transparency --num 0.5
-rbx bs Workspace -p Gravity --num 120
-rbx bs Workspace Lobby.Door Lobby.Gate -p 'CanCollide=false' -p '@Price=250' --push   # several targets, a property and an attribute
-rbx ba Workspace -n NewModel -c Model
-rbx ba Workspace Lobby.Props -n NewPart -c Part -p 'Anchored=true' --push
-rbx bs Workspace Lobby.Door -p 'Transparency=0.5' -p 'CanCollide=false' --push
-rbx bs Workspace Lobby --where 'is:Part Transparency>0.5' -p 'CanCollide=false' --push   # every match under Lobby
-rbx bss Workspace Lobby.Door.Script --str "return 1"
-rbx se src/ServerScriptService/Main.server.luau 'local speed = 16' 'local speed = 24'   # replace, check, push
-rbx se ServerScriptService.Main 'oldCall()' 'newCall()' -f src/ReplicatedStorage/Config.luau 'Rounds = 3' 'Rounds = 5'
-rbx se src/ServerScriptService/Rounds.server.luau --new draft.luau   # new script with the text of draft.luau
-rbx mv Workspace Lobby.Pad Lobby.Sign -I Props --push            # several targets in one call
-rbx mv StarterGui Main.Card -I ReplicatedStorage.Templates --push   # into another service
-rbx mv Workspace Map --where 'SM_Barrier*' -I Map.Barriers --push   # every match under Map
-rbx cp Workspace Lobby.Pad -n Pad2 --push                       # copy beside it, name the copy, push it
-rbx cp Workspace.Lobby.Pad ReplicatedStorage.Models             # copy under another parent
+rbx tr StarterGui.Shop --depth 2 -F Size,Visible   # tree with values
+rbx in Workspace Lobby.Door Lobby.Gate -F props,attrs,tags
+rbx bg Workspace.Lobby.Door Size,Anchored          # some values of one instance, as JSON
+rbx ui StarterGui.Shop                             # a UI with every value that is not the default
+```
+
+- In a tree `+4` counts children not shown and `Crate[1-4]` or `Wall1-8` stands for alike siblings.
+- Numbers are rounded to three decimals. `--output-mode json` prints exact values and IDs.
+- `in -F props` leaves out what the engine computes. Name such a property (`-F MeshSize`) or add `-o full`.
+- `bg ... -S attribute` lists the attributes; `--partial` returns what exists and names the rest.
+- `ui` stops at 200 instances (`--limit N`, `--depth N`) and also reads `ReplicatedStorage.Card` or `Workspace.Board`.
+- To read many instances in one call see [data-properties](data-properties.md).
+
+## Search scripts
+
+```powershell
+rbx sg 'Remotes.Buy' --fn                        # the functions that hold it, whole
+rbx sg -E 'Fire(Server|AllClients)' --in ServerScriptService --not Admin
+rbx sg -oE 'Remotes\.\w+'                        # only the matched text
+rbx ss DataStoreService UpdateAsync              # scripts that hold every word
+```
+
+- `sg` is case-sensitive (`-i` ignores case, `-w` matches whole words). `-e TEXT` repeats for any of several texts and takes one that looks like an option. `-C 3` adds lines around each hit.
+- `--in` takes a file, folder, instance path, `Shop:Buy`, `Shop:20-90` or `'*.server.luau'`, several as `A,B`. `--not TEXT` drops lines and paths that hold TEXT.
+- 50 lines are shown, the most telling first, shared among the scripts; `--offset 50` reads on, `-l N` raises the limit. `-c` counts lines per script; alone it lists every script with its length.
+- `--fn` prints up to 200 lines, and only the hits of a function longer than 60; `--body` prints those whole.
+- `sg --requires MODULE` finds who requires a module, also by its old name.
+- `sg --unrequired` lists modules nobody requires, then the lines that load modules through a variable: check those before you delete one.
+- `sg --remotes` prints each remote with its server handler, who fires it and what the handler calls.
+- `sg --unkept` lists event connections made again and again that nothing ends.
+- `sg --backdoors` lists what malicious free models are made of. A line is a reason to look, not proof, and no lines prove nothing. The IDs of things for sale and of teleports come apart: check that they are the user's own.
+- `sg --untranslated` prints every text players see that no LocalizationTable has, as the `Source` its entry needs. See the CSV import below.
+
+## Read scripts
+
+```powershell
+rbx sr Shop:Buy,Sell Config:20-60 Main.server      # functions, lines, a script
+rbx sr Shop --outline
+```
+
+- A script goes by its file, instance path or name, with its last folders where several share it (`Ui/Shop`).
+- From 120 lines on a script alone prints its outline; `--all` prints it whole. `FILE:A-` reads to the end, `FILE:A-B,C-D` two ranges, a folder lists its scripts.
+- Every name in an outline can be read after `FILE:`, also a table key (`Config:Items.Sword`) and a callback (`Main:Shop:Buy` for `Remotes.On("Shop:Buy")`).
+
+## Change scripts
+
+```powershell
+rbx se Main 'local speed = 16' 'local speed = 24' 'legacy()' '' -f Config 'Rounds = 3' 'Rounds = 5'
+rbx se src/ServerScriptService -w -E 'Coins(\d)' 'Money$1' --all
+rbx se Shop:Buy,Sell,120-310 --to Trade            # move code into another module
+rbx se src/ServerScriptService/Rounds.server.luau --new draft.luau
+```
+
+- `se` replaces, checks the syntax and pushes in one call. Each OLD must occur exactly once (`--all`: at least once); an empty NEW deletes it. Nothing is written unless every pair fits and every file parses. `--no-push` only writes the files.
+- FILE may be a folder or a pattern (`src/**/*Service.luau`). With `-E`, `$1` in NEW is the first group.
+- `not pushed: Live Sync delivers it` needs no push. `not pushed: the place is not open in Studio` means only the files changed.
+- `se --new` takes the source from a file or stdin. The file name gives the class: `.server.luau` Script, `.client.luau` LocalScript, `.luau` ModuleScript. In Windows PowerShell name a file, because its pipe breaks letters outside ASCII.
+- `se --to` takes along what only that code uses, and FILE keeps aliases for what others still call.
+- `se --modernize src` replaces old Roblox names where the new one certainly does the same and lists the rest as `oldApi`: change those with `se` and run it again.
+- `se --strict src` begins every script that has no type error with `--!strict`.
+- `rbx bss SERVICE PATH --source-file FILE` writes a source through the store, for a script that has no file.
+
+## Check scripts
+
+`rbx ck` parses the scripts Git reports as changed, or the files, folders and names you give; `rbx ck -` reads stdin. It fails on a syntax error and lists `brokenRequires` (requires that lead to no module) and `undefinedNames`. `se`, `ps` and `ba --batch` run the same check by themselves.
+
+`rbx ck --types src` adds `typeErrors`, lint `warnings` and `oldApi`, as Studio's Script Analysis would; `--strict` reads every script as `--!strict`. Name one script to see all of its errors. The first run downloads the checker (6 MB).
+
+A script that holds text other than Luau goes to Studio with `rbx ps FILE --no-check`.
+
+## Change instances
+
+```powershell
+rbx bs Workspace Lobby.Door Lobby.Gate -p CanCollide=false -p @Price=250 --push
+rbx bs Workspace Map --where 'is:Part Transparency>0.5' -p Position.Y+=2 --push
+rbx ba Workspace Lobby.Props -n Pad -c Part -p Anchored=true --push
+rbx cp Workspace Lobby.Pad -n Pad2 --push            # beside it; or: cp Lobby.Pad ReplicatedStorage.Models
+rbx mv Workspace Lobby.Pad Lobby.Sign -I Props --push
 rbx rn Workspace Lobby.Pad Goal --push
-rbx br Workspace Lobby.OldPart Lobby.Kiosk.Sign --push          # several targets in one call
-rbx br Workspace Lobby --where 'Trim or is:PointLight' --push   # every match under Lobby
-rbx rn Workspace Lobby --where 'Glass' --replace Glass Window_ --push   # Glass3 becomes Window_3
+rbx rn Workspace Lobby --where Glass --replace Glass Window --push
+rbx br Workspace Lobby.OldPart Lobby.Kiosk --push    # -R keeps what they hold
+rbx bs Workspace Map.Props --ground --push           # set down what floats
 ```
 
-Every store command takes the target the same way: `SERVICE PATH` or `SERVICE.PATH`, or after the service `-i ID|PATH`, `-x INDEX`, `-n NAME` or `-c CLASS`. In place of that a script goes by its file, with or without `src/` (`rbx br src/ServerScriptService/Main.server.luau`), and an instance by a name or the end of a path that no other has in any service (`rbx rn ShopHandler ShopServer`, `rbx mv Shop.Handler -I ServerStorage`).
-Dots and slashes in a name are written as they are (`Map.Tyres.Meshes/Tyre.001`), and siblings that share a name take a number (`Borders.Border[4]`, the form output prints) or `--ords`. A target or parent that does not exist changes nothing; the error names the closest path.
-`bs`, `mv`, `br` and `in` take several targets of one service. `ba` and `bim` take the parent as their target, `rn` and `cp` the new name after it or as `-n NEW`, `mv` the parent as the last word or with `-I`, and so does `cp` where that word starts with a service. `-I PARENT` takes a path in the same service, a path that starts with another service (`cp`, `mv`), an ID, or a name only one instance has; `cp` without it copies beside the original. Folders that the path of a parent lacks are made (`createdFolder`), unless it is nearly the path of something there: then the error names that. A script given a file name (`Shop.server.luau`) is named without its ending.
-`bg` takes the property after the target or as `-p`, also as the end of the path (`rbx bg Workspace.Lobby.Door.Size.Y`), and with a target and no property prints the instance's stored properties as `in -F props` does; `in` reads properties the same way (`rbx in Lobby.Door.Size Lobby.Sign.Text`), and `bs` takes `-p`. `bg`/`bs` with no target address the service itself.
-Use a service name or `-f STORE`, not both.
-Script files that any other tool made, renamed or deleted count at once: these commands and the reads take them in first, and moving or renaming a folder takes every file in it along.
+- `bs --where QUERY` changes every match below the target, and `mv`, `rn` and `br` take `--where` too.
+- `-I PARENT` is a path in the same service, one that starts with another service, or a name only one instance has. A parent that only Studio has is brought into the files first, and one that is nowhere is made.
+- `--push` sends only this change and needs no review. Without it, and without Live Sync, push the returned `changedPaths`.
+- `verified: true` means that Studio read back every value. `studio` shows what differs, `unverified` names values Studio lets nobody read, `movedAlong` counts joined parts that moved too, and its `notInFiles` those whose files kept their own value.
+- A push finds same-named siblings by their order. If someone added, removed or reordered such siblings in Studio, run `rbx pl -s SERVICE` first.
+- `bs --ground` measures in Studio and moves only what floats unlike its kind; `left` says what stayed and why.
+- `--null` removes a stored value. `--scope property` accepts a property the schema does not know, `--scope attribute` reads plain names as attributes.
+- A service whose store file was deleted comes back with `rbx pl -s SERVICE`.
 
-Values: `-p NAME=VALUE`, repeated for several properties at once, or one `-p NAME` with `--str`, `--num`, `--bool`, `--null` or `-j VALUE` (`-j -` reads stdin). A VALUE is JSON, plain text (`Material=Neon`, `Text=Buy now`, with `\n` for a line break) or a Luau constructor with constant arguments (`Size=UDim2.fromScale(.5,.1)`), and each form that `tr`, `in` and `ui` print is taken back.
-NAME is a property, `@NAME` an attribute, and `NAME.PART` one part of either, the rest staying as it is (`Position.Y=9`, `Size.X.Scale=.5`, `Color.R=1`, `MaterialColors.Grass=#6a7f3f` of Terrain, which also takes `MaterialColors={"Grass":"#6a7f3f"}`).
-`NAME+=VALUE`, `-=`, `*=` and `/=` change the value each instance has: `Position.Y+=2`, `Position+=0,2,0`, `Orientation.Y+=90`, `Size*=1.5`, `@Price*=2`, `Tags+=Lava` and `Tags-=Lava` for one tag among others, `CFrame*=CFrame.new(0,0,-4)` along its own axes. With several matches each moves once, what a matched Model or Folder holds along with it. In a batch it is `"props":{"Position.Y+=":2}`, also on a `clone` for a copy beside its original.
-A value of the wrong type is refused with an example that works and an unknown class, property, enum item or font with the nearest one, all of a call or batch in one reply. So is a value Roblox would not keep: a part's `Size` outside 0.001 to 2048, a reference to an instance of the wrong class, a `PrimaryPart` outside its Model.
-`inf` is a number without an end (`MaxTorque=inf`, `MaxAxesForce=inf,0,inf`). Composite values take the property's type: `[x,y,z]` Vector3, `[x,y]` Vector2, `[r,g,b]` (bytes when any channel is above 1) `#ff8800` or `#f80` Color3, `Neon` for enums, `Bright red` for a BrickColor, `[scale,offset]` or a whole number of pixels (`CornerRadius=12`) UDim, `Spawn,Safe` for Tags (the whole list), `[xScale,xOffset,yScale,yOffset]` or `{.5,0},{.5,0}` UDim2, `[min,max]` NumberRange, `[minX,minY,maxX,maxY]` Rect (`SliceCenter`),
-`[[255,0,0],[0,0,255]]` ColorSequence and `[0,1]` NumberSequence at even times, or each value with its time from 0 to 1 (`Color=[[0,#ff0000],[0.3,#00ff00],[1,#0000ff]]`, `Transparency=[[0,1],[0.3,0],[1,1]]`), `[density,friction,elasticity]` PhysicalProperties, `[[0,1],[20,0.5],[80,0]]` the `DistanceAttenuation` (studs, volume) and `AngleAttenuation` (degrees, volume) of an AudioEmitter or AudioListener, `1818`, `rbxassetid://1818` or a store link for an image, sound or mesh (the id of a decal, or of a shirt or pants with the place open in Studio, becomes that of its image), `Montserrat,Bold` or `GothamBold` for a font,
-`x,y,z;rx,ry,rz` or `{"_type":"CFrame","position":[x,y,z],"orientation":[rx,ry,rz]}` CFrame with the orientation in degrees (`Position` and `Orientation` given as properties fold into the CFrame of a part, attachment or camera, since Studio saves only the CFrame, and so do `Axis`, `WorldPosition`, `WorldCFrame` and `WorldAxis` of an attachment; `Position`, `Orientation` or `CFrame` of a Model or a Folder moves all parts it holds together, so that its pivot, or the middle of the parts of one without a pivot, gets that place, and reads answer that place; `Scale` of a Model is refused with the `ScaleTo` line that Studio needs), and an instance path such as `"SoundService.SFX"` for a reference property (PrimaryPart, Attachment0/1, SoundGroup, Part0/Part1, an ObjectValue's Value), in any service, or without the service in the same one (`"Lobby.Pad"`): such a path is looked up from the instance itself outward, so `bs Workspace Map --where is:Model -p PrimaryPart=Body` gives each Model its own Body (`Body[1]` the first of several);
-the path must name an instance of the stores (`Pad[2]` picks the second of two pads; a service without a store is not checked) and the reference then follows that instance through renames and moves and clears when it is removed; the stores keep the canonical form `rbx bg` shows. A binary value (Terrain's `SmoothGrid`, collision data) reads as its type and size and is changed in Studio only.
-A new attribute gets its type from the text: `@At=1,2,3` is a Vector3, `@Tint=#ff8800` a Color3, `@Area={.5,0},{.5,0}` a UDim2, `@Spot=1,2,3;0,90,0` a CFrame, `@Mode=Hard` a string; JSON quotes keep any text a string (`@Code="#ff8800"`), and a constructor states any other type (`@Range=NumberRange.new(1,2)`). Digits that a number would not give back stay text (`@Code=007`, a 20-digit ID), and `attributeTypes` in the answer names the type a new attribute got where the text could be read two ways.
-A stored attribute keeps its type: `@At=4,5,6` stays a Vector3, and a value that does not fit is refused; `@At={"String":"near"}` gives it another type.
-`--push` on `ba`, `bs`, `mv` and `rn` pushes that instance at once, no review; `mv --push` into another service moves the instance in the open place and pushes it there.
-`bs --push` sends only the values it sets; an instance that Studio lacks goes whole, with what it holds. What Studio moves or resizes along with them (parts joined to a moved part) comes into the files too, and `movedAlong` counts and names it; its `notInFiles` names instances whose files held a value of their own and keep it.
-A `--push` edit finds an existing instance in Studio by its path and tells same-named siblings apart by position in the store's order, not by identity: after same-named siblings were added, removed or reordered in Studio, pull first (`rbx pl -s SERVICE`), and give siblings distinct names where an edit must not reach the wrong one.
-A moved instance becomes the last child of its new parent, in the store as in Studio. When an edit renames, moves or copies a script or a folder of scripts, the `require` lines that name them are written anew, as are the moved scripts' own (`script.Parent.Config`); `rewrittenRequires` lists each as `FILE:LINE: text`. `brokenRequires` lists the lines (the first 20, then the `sg` call for the rest) whose `require` (or `pcall(require, PATH)`) finds no module now, also those by a computed name (`Modules[name]`), which may be it. Where a sibling had the new name already, `sameName` says so and `ambiguousRequires` lists the lines that may mean either. `ba --batch --push` renames, moves and removes the existing instances in the open place first, also into parents the same batch creates, then pushes each touched store once and reports one `verified`; if Studio lacks a new parent, nothing changes, in Studio or in the files.
+## Values
 
-`rbx bs SERVICE -p ...` with no target edits the service itself (Lighting, SoundService, StarterPlayer); `ClockTime` on Lighting is stored as `TimeOfDay`, the form Studio saves. A service with no store yet is pulled from the open place, or taken from the place file the project was imported from; without either the edit starts one, for the service itself and for what every place has in it (`StarterPlayer.StarterPlayerScripts`, `Workspace.Terrain`, `TextChatService.BubbleChatConfiguration`). `rbx pl -s SERVICE` pulls one whose store file was deleted.
-An older name that Studio takes and never saves sets the property that replaced it: `Font` sets `FontFace` (`"GothamBold"`, any Enum.Font item; `FontFace` takes one too), `FontSize` `TextSize`, `TextWrap` `TextWrapped`, `TextColor`, `BackgroundColor` and `BorderColor` the Color3 property of that name, a Sound's `Pitch` `PlaybackSpeed` and its `MaxDistance` and `MinDistance` the `RollOff` pair, `BrickColor` a part's `Color`, `Image` `ImageContent`, `CornerRadius` the four corner radii and `IgnoreGuiInset` `ScreenInsets`. Fields (`-F Image`) and searches (`Image=...`) by the older name read what replaced it.
-`Position`, `Orientation` and a part's `Rotation` fold into `CFrame`, a Tool's `GripPos` into `Grip`. Other properties a push cannot set (hidden or engine-managed in Studio's API, such as a TextLabel's `Transparency`) are refused with the replacement named (`--null` still removes a stored one).
-A `--push` result carries `studio`, the live read-back of the pushed instance (of several, only those that differ), and `verified`: `true` when every pushed property and attribute reads back equal and the instance sits at its path with its class, `false` when one differs or the instance is missing (the `studio` row shows which), absent when a live value's shape cannot be compared. `unverified` names the pushed properties that Studio lets no plugin read, so nothing told whether it took them.
-`rn SCOPE --where QUERY --replace FROM TO` renames every match under the scope whose name contains FROM, in one push with `renamed`, `studio` and `verified`.
-`br` takes several targets after the first; `br --push` also destroys the removed instances in the open place (`studio.destroyed`, `studio.missing`; `verified` compares those counts, and with `-R` the kept descendants move to the parent there too); `br --where QUERY` removes every match under the target, and `mv SERVICE SCOPE --where QUERY -I PARENT` moves every match, where what a match holds goes along with it and what PARENT holds already stays.
-`bs --where QUERY` applies the assignments to every instance under the target (the whole service without one) that matches the query (the language of `rbx f`, above; `Text=Buy` is the whole text). `--push` pushes them together.
-`bs TARGET... --ground --push` sets things down on what is below them, or lifts them out of the ground, as measured in the open place; what stands on them goes along, and `moved` names each with its studs. Of a folder or a map, stored ones too, only what floats unlike its kind goes; `--where Cone --ground` takes every match that touches nothing. `left` says what stayed and why: of a folder too large to look at whole in 8 seconds nothing moves. A thing with a part that stands elsewhere in Studio than in the files is refused until you push or pull it.
-The result of a `--where` counts the matches in `matched` and names a few, alike siblings together (`Map.Tree[1-40,52].Leaves`); `rbx f` with the same query lists them all.
-`--null` removes an override; writing the default stores one.
-Unknown properties are refused with the nearest names. `--scope property` explicitly selects a real property absent from the schema; `--scope attribute` reads every plain name of the call as an attribute.
+`-p NAME=VALUE` repeats. `@NAME` is an attribute, `NAME.PART` one part (`Position.Y=9`, `Size.X.Scale=.5`, `MaterialColors.Grass=#6a7f3f`). `bs -p Position.Y+=2` starts from what each instance has, and so do `-=`, `*=` and `/=` (`Size*=1.5`, `Tags+=Lava`, `CFrame*=CFrame.new(0,0,-4)` along its own axes). `--str`, `--num`, `--bool` or `-j JSON` (`-j -` for stdin) give the value of one `-p NAME`. Whatever `tr`, `in` and `ui` print is accepted, and so are JSON and Luau constructors.
 
-References take a path (`-p 'PrimaryPart="Workspace.Lobby.Car.Body"'`) or `{"_type":"Ref","settingsId":"ID"}`; clear with `--null`.
+| Type | Write |
+|---|---|
+| Vector3, Vector2 | `4,1,2` |
+| CFrame | `x,y,z;rx,ry,rz` in degrees |
+| UDim2 | `{.5,0},{.5,0}` or `[xScale,xOffset,yScale,yOffset]` |
+| UDim | `12` pixels or `[scale,offset]` |
+| Color3 | `#ff8800` or `255,136,0` |
+| BrickColor, enum, text | `Bright red`, `Neon`, `Buy now` (`\n` breaks the line) |
+| Font | `GothamBold` or `Montserrat,Bold` |
+| ColorSequence | `[#ff0000,#0000ff]`, with times `[[0,#ff0000],[0.3,#00ff00],[1,#0000ff]]` |
+| NumberSequence | `[0,1]`, with times `[[0,1],[0.3,0],[1,1]]` |
+| NumberRange | `[min,max]` |
+| Rect (`SliceCenter`) | `[minX,minY,maxX,maxY]` |
+| PhysicalProperties | `[density,friction,elasticity]` |
+| `DistanceAttenuation`, `AngleAttenuation` | `[[0,1],[20,0.5],[80,0]]`: studs or degrees, volume |
+| image, sound, mesh | `1818`, `rbxassetid://1818` or a store link; a decal's ID becomes that of its image |
+| no limit (`MaxTorque`) | `inf`, `inf,0,inf` |
+| Tags | `Spawn,Safe` is the whole list |
+| reference | a path in any service (`Workspace.Lobby.Pad`), or one looked up from the instance outward |
 
-Scripts: `rbx se FILE OLD NEW [OLD NEW ...] [-f FILE OLD NEW ...]` changes script text, checks it and pushes it in one call. FILE is a script file, with or without `src/`, its instance path (`ServerScriptService.Main`), or a name only one script has, as `sr` takes it.
-`-E` reads each OLD as a regular expression, NEW takes `$1` for its first group, and `-w` finds whole words only. Each OLD is replaced by its NEW in order and must occur exactly once in the file as the earlier pairs left it (`--all`: every occurrence, at least one); an empty NEW deletes; `-f FILE` goes on in another file. A folder or a pattern (`src/**/*Service.luau`) in place of FILE stands for all of its scripts, and with `--all` the answer lists how often each had OLD. CRLF and LF match each other; an unchanged line keeps its ending and a new line takes that of the line before it.
-Nothing is written unless every pair of every file applies and every changed file passes the `ck` check.
-A refusal says what to fix, so no second read: an OLD that is not there names its pair and prints the closest place with its line numbers and the file's exact text (`closest is lines 120-122 (only indentation or trailing space differs). The file has:`), one that occurs several times lists the line numbers, a syntax error names the file and line.
-The changed files are then pushed as `rbx ps FILES` pushes them.
-Text output is one line per file with its edits and new lines, then one for the push: `src/A.luau: 2 edits, lines 120-134, 201`, then `pushed, verified` (Studio holds the new source), `not pushed: Live Sync delivers it`, or `not pushed: the place is not open in Studio` (the files are written; `rbx ps FILE` opens it and pushes them). `--no-push` only writes.
-`rbx se Shop:Buy,Sell,120-310 --to Trade` moves functions, locals, types and lines of a script into another module, beside it where the name is new. What only they use goes along, the services, requires and plain values they need are made there too, and the script keeps aliases for what it or others still call. Where the rest of the script uses something too, nothing is moved and the error gives the call that takes it along.
-`--output-mode json` returns `files` (`file`, `edits`, `lines`) and `push` (`pushed` with `verified`, or `reason`). Options other than `-f`, `--all` and `--no-push` go before FILE; put `--` before a first OLD that starts with `-f`.
-A new script: `rbx se src/ServerScriptService/Name.server.luau --new draft.luau`, or its source on stdin (the MCP tool's `stdin`) after a bare `--new`, writes the file with its store entry as `ba` creates one, checks it and pushes it. In Windows PowerShell name the file: its pipe can turn letters outside ASCII into `?`.
-The class comes from the file name (`.server.luau` Script, `.client.luau` LocalScript, `.luau` ModuleScript) and a parent the store lacks comes from Studio as for `ba`, or becomes a new `Folder` that the result names when Studio lacks it too; a file that exists is refused. `bss --str` or `--source-file` writes source through the store.
+- With `--where is:Model -p PrimaryPart=Body` each Model gets its own Body. A reference follows its instance through renames and moves.
+- `Position`, `Orientation` or `CFrame` of a Model or Folder moves all its parts together. A Model's `Scale` needs `ScaleTo` in Studio.
+- A new attribute takes its type from the text: `@At=1,2,3` Vector3, `@Tint=#ff8800` Color3, `@Code=007` string. JSON quotes keep a text (`@Code="#ff8800"`), a constructor states the type (`@Range=NumberRange.new(1,2)`), and `attributeTypes` in the answer tells what it became.
+- A stored attribute keeps its type; `@At={"String":"near"}` changes it.
+- Old names set what replaced them, such as `Font`, `TextColor`, `BrickColor` or a Sound's `Pitch`.
+- Terrain voxels come from `rbx terrain`, collision data only from Studio.
 
-Check changed scripts together with `rbx ck`, which takes the `.luau`/`.lua` files git reports as changed in the project (every script where nothing changed, as in CI, or without git); name files, folders, scripts or instance paths (`rbx ck src/ServerScriptService HonkHandler ReplicatedStorage.Shared`) otherwise. It parses Luau offline without executing it; use `rbx ck -` for UTF-8 source on stdin. `brokenRequires` lists the `require` lines that lead to no module and `undefinedNames` the names that neither the script nor Roblox defines, with their lines; `se`, `ps` and `ba --batch` report both for the scripts they write.
-Errors include the file and syntax location, and return a failing exit code. This is not type checking, lint, or a behavior test.
-`rbx ck src --types` adds what Studio's Script Analysis says, without Studio and with the type solver the place is set to (`Workspace.UseNewLuauTypeSolver`): `typeErrors`, lint `warnings` and `oldApi`, the old names of Roblox's API with the newer ones and their places. `--strict` reads every script as if it began with `--!strict`. Many errors are summed: name one script for all of its own. `notChecked` names scripts it says nothing of. The first use downloads the type checker luau-lsp (6 MB) and the types of Roblox's API, both fixed for each release of Renium; from then on it works offline.
-`rbx se src --modernize` writes the newer name only where the game stays the same for certain: `:connect` becomes `:Connect` where the type of the signal is known, `wait(2)` `task.wait(2)`, `wait()` `task.wait(0.029)` and `spawn(f)` `task.delay(0.029, f)`, which keep the old pace of two frames. The rest is listed as `oldApi` with its lines, the newer name and the reason: a second value of `wait` that is used, a time or a function that is not known, a signal that may be the game's own, or members that behave differently (`BodyVelocity`, `LoadAnimation`, `Remove`, `CreateCollisionGroup`). Decide on those and change them with `se`. Run it once more after that: each new name gives the types that tell others. `rbx se src --strict` begins with `--!strict` every script that was checked and has no type error under it; run it again after each round of fixes. Both leave out scripts that were saved while they looked (`changedMeanwhile`), take scripts and folders, check the syntax and push like any `se`; `rbx cmp HEAD` then tells a change made everywhere once (`wait -> task.wait: 418 times in 96 scripts`) and shows what else differs.  `se` and `ps` run this check themselves on the script files they are given and stop on its error, so no `ck` step goes before them. `rbx ps FILE --no-check` pushes a script that holds text other than Luau.
+## Many edits in one batch
 
-`changedPaths` lists actual file changes; empty means no-op. A folder that changed whole is one entry with its number of files (`src/ReplicatedStorage/Shared/ (79 files)`; `--output-mode json` lists each file). Live Sync sends them automatically; without it, push returned paths, not an entire service. Results name instances by path; `--output-mode json` adds their settings IDs.
+`rbx ba --batch - --push` reads the edits from stdin; a file name in place of `-` works too.
+
+```json
+{"ops":[
+ {"op":"upsert","parent":"ServerScriptService.Battle","name":"Abilities","class":"Folder","ref":"a"},
+ {"parent":"#a","name":"Cars","class":"ModuleScript","source":"return {}"},
+ {"op":"set","path":"Workspace.Door","props":{"Anchored":true,"@Price":250,"Position.Y+=":2}},
+ {"op":"clone","path":"Workspace.Pad","name":"Pad2","parent":"Workspace.Pads"}]}
+```
+
+| `op` | Fields |
+|---|---|
+| `add` (the default), `upsert` | `parent`, `name`, `class`; optional `ref`, `props`, `attrs`, `tags`, `source` or `sourceFile`. `upsert` updates a child of that name and class |
+| `set` | `path`, then `props`, `attrs`, `tags`, `source`, `sourceFile` or `class` |
+| `clone` | `path`, `name`; optional `parent`, `ref`, `props`, `attrs`, `tags` |
+| `rename`, `move`, `remove` | `path` and `name`, `path` and `parent`, `path` |
+
+- Every path means the place before the batch, so removing `Part[1]` leaves `Part[2]` the same instance. `#ref` is what another op makes, `#ref.Child` something below it; reference properties take it too.
+- Props take every form of `bs -p`. A service after `ba` is the default for paths without one.
+- Either all ops are written or none, and the error lists every op that is wrong.
+- A Motor6D or Weld without `C0` and `C1` leaves its parts where they stand.
+
+## Animations
+
+An animation is one op of a batch:
+
+```json
+{"op":"upsert","parent":"ReplicatedStorage.Anims","name":"Walk","class":"KeyframeSequence","rig":"R15",
+ "props":{"Loop":true,"Priority":"Movement"},"mirror":1,"keyframes":{
+  "0":{"LeftFoot":{"at":[0,0,-0.75,8,0,0]},"RightFoot":{"at":[0,0,0.75,-12,0,0]},
+       "LowerTorso":[0,-0.2,0,0,-8,0],"RightUpperArm":[26,0,5],"markers":{"Step":"Left"}},
+  "0.25":{"RightFoot":{"at":[0,0.45,0.1]}}}}
+```
+
+- Keys are seconds. A joint goes by the part it moves and takes `[rx,ry,rz]` in degrees, `[x,y,z,rx,ry,rz]` in studs and degrees, or `{"CFrame":[-40,0,0],"EasingStyle":"Bounce"}`. Positive X lifts an arm or upper leg forward and bends an elbow; negative X bends a knee.
+- `{"at":[x,y,z]}`, also with `rx,ry,rz`, puts a hand or foot that many studs from where it rests, -Z ahead and Y up, and the elbow or knee follows. Use it for feet, so that walks do not slide. `outOfReach` names a limb that is too short.
+- `"mirror":LENGTH` makes the second half of a stride of LENGTH seconds from the first, with left and right swapped, and closes the loop.
+- `rig` is a path, a `#ref`, `R15` or `R6`. An `upsert` changes only the times and joints it names.
+- Look at the result with `rbx sc --look-at R15 --play Walk`.
 
 ## UI from HTML, CSS or Figma
 
-`rbx mip StarterGui -m design/Shop.html --push` builds an HTML page as the ScreenGui `Shop`: Chrome, Edge or Chromium lays it out at 1280x720 (or at the size its body sets) with Studio's own fonts, and every box and text becomes an instance in Scale, named after its id or class, with its corners, borders, gradients, shadows and scrolling. `notes` says what Roblox has no form for: pictures to upload with `rbx iu`, fonts and symbols that are missing. A `<button>`, a link and what has `cursor: pointer` become buttons; for others `rbx bs StarterGui Shop.Stage.Close -p ClassName=TextButton`.
-`rbx mip LocalizationService -m Texts.csv --push` puts the rows of a CSV file into the LocalizationTable `Texts`: `Source,de,ar`, then `Shop,Laden,متجر`; codes such as `pt-br` are columns too, and so are `Key`, `Context` and `Example`. A text with a comma stands in quotes, `{names}` stay as they are in each language, `\n` is a line break. Rows that are there already are changed, others stay; `notes` names a `{name}` that a translation lost and the texts a language lacks. `rbx mep LocalizationService.Texts -o Texts.csv` writes the table for a translator.
-`rbx sc -p 1 --like design/Shop.html` (or a picture; in Edit without `-p`, for a closed window with `--preview StarterGui.Shop`) compares: `design.off` names each box and text that is more than 2 px off, too large or of another color, and the picture shows the design under the screen, or beside an upright one.
-From Figma export a picture or HTML, or write the elements as one `rbx ba --batch`.
+```powershell
+rbx mip StarterGui -m design/Shop.html --push
+rbx sc -p 1 --like design/Shop.html
+```
+
+- `mip` builds the page as the ScreenGui `Shop`, laid out at 1280x720 or the size of its body, in Scale, each instance named after its id or class. It needs Chrome, Edge or Chromium. `notes` names what Roblox has no form for, such as pictures to upload with `rbx iu`. A `<button>`, a link and what has `cursor: pointer` become buttons; `rbx bs StarterGui Shop.Close -p ClassName=TextButton` makes another one.
+- `sc --like` compares the screen with the page or a picture of it, a closed window in Edit with `--preview StarterGui.Shop`. `design.off` names what is more than 2 px off, too large or of another color.
+- From Figma export HTML or a picture, or write the elements as one batch.
+
+## Translations from CSV
+
+`rbx mip LocalizationService -m Texts.csv --push` puts the rows into the LocalizationTable `Texts`. The first line is `Source,de,pt-br`, and `Key`, `Context` and `Example` are columns too. `{names}` stay as they are in each language. Rows that exist are changed, the others stay. Roblox translates the texts it shows by itself, so scripts need no change. `rbx mep LocalizationService.Texts -o Texts.csv` writes the table for a translator.
