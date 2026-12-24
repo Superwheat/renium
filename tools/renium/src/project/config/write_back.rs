@@ -23,7 +23,7 @@ use crate::system::files::{
     atomic_write_file, exact_path_key, read_file_if_present, sanitize_name, sha256_hex,
 };
 
-use super::adapter_format::AdapterFormat;
+use super::adapter_format::{AdapterFormat, localization_json_to_csv};
 use super::parts::{DescribedFiles, given_or_empty, part_bytes, project_part, tree_with_part};
 use super::projection::{
     is_metadata_sidecar, normalize_property_map, projection_field_owners, set_stage_properties,
@@ -851,20 +851,22 @@ fn made_as_held(
     held.instances[0].name.clone_from(&target[target.len() - 1]);
     align_settings_ids_to_reference(&made, &mut held);
     let root = std::slice::from_ref(&target[target.len() - 1]);
+    let text = |name| {
+        held.instances[0]
+            .properties
+            .get(name)
+            .and_then(Value::as_str)
+    };
     let bytes = match transform.format {
         None => {
-            let source = held.instances[0]
-                .properties
-                .get("Source")
-                .and_then(Value::as_str);
-            source
-                .context("The instance is no script")?
-                .as_bytes()
-                .to_vec()
+            let source = text("Source").context("The instance is no script")?;
+            source.as_bytes().to_vec()
         }
-        Some(format @ (AdapterFormat::Text | AdapterFormat::Csv)) => {
-            reversible_bytes(path, format, &held, root, None)?
+        Some(AdapterFormat::Csv) => {
+            let contents = text("Contents").context("The instance is no LocalizationTable")?;
+            localization_json_to_csv(contents, std::str::from_utf8(start)?)?
         }
+        Some(format @ AdapterFormat::Text) => reversible_bytes(path, format, &held, root, None)?,
         Some(AdapterFormat::ModelJson) => model_as_held(start, &made, &held, root)?,
         Some(AdapterFormat::Rbxm | AdapterFormat::Rbxmx) => {
             reverse_model_bytes(path, &held, &HashMap::new())?
