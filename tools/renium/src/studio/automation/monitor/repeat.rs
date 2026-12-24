@@ -49,7 +49,7 @@ pub(super) fn command(args: &MonitorArgs, runs: &str, code: &str) -> Result<Valu
     let before = sides(args, None)?;
     let started = Instant::now();
     repeat(args, measured, code)?;
-    let seconds = started.elapsed().as_secs_f64().round();
+    let seconds = (started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
     let after = sides(args, Some(measured))?;
     let mut result = json!({"runs": runs, "measured": measured, "seconds": seconds});
     for (before, after) in before.iter().zip(&after) {
