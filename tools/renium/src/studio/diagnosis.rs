@@ -190,16 +190,21 @@ pub(crate) fn studio_log_directory() -> Option<PathBuf> {
     Some(logs)
 }
 
+/// Wine gives Studio a pid of its own, so its log does not tell whose it is.
+#[cfg(target_os = "linux")]
+pub(crate) fn studio_log_for_process(pid: u32, _started_unix: Option<u64>) -> Option<PathBuf> {
+    vinegar::log_file(pid)
+}
+
 // Studio names its process near the top of each log, for example
 // "Constructing UIThreadNotifier for process '4700' ...".
 /// The process marker sits in a Studio log's first lines.
+#[cfg(not(target_os = "linux"))]
 const LOG_HEAD_BYTES: u64 = 8 * 1024;
 
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn studio_log_for_process(pid: u32, started_unix: Option<u64>) -> Option<PathBuf> {
     let marker = format!("for process '{pid}'");
-    // Wine gives Studio a pid of its own, so there its log is the first one
-    // made after it started.
-    let in_wine = cfg!(target_os = "linux");
     let mut found: Option<(u64, PathBuf)> = None;
     for entry in std::fs::read_dir(studio_log_directory()?).ok()?.flatten() {
         let path = entry.path();
@@ -220,24 +225,16 @@ pub(crate) fn studio_log_for_process(pid: u32, started_unix: Option<u64>) -> Opt
         if started_unix.is_some_and(|started| created + 300 < started || created > started + 120) {
             continue;
         }
-        let names_process = || {
-            let mut head = Vec::new();
-            let file = std::fs::File::open(&path)?;
-            file.take(LOG_HEAD_BYTES).read_to_end(&mut head)?;
-            std::io::Result::Ok(String::from_utf8_lossy(&head).contains(&marker))
+        let mut head = Vec::new();
+        let Ok(file) = std::fs::File::open(&path) else {
+            continue;
         };
-        let (own, better) = if in_wine {
-            (
-                started_unix.is_some_and(|started| created + 1 >= started),
-                found.as_ref().is_none_or(|(time, _)| created < *time),
-            )
-        } else {
-            (
-                names_process().unwrap_or(false),
-                found.as_ref().is_none_or(|(time, _)| created >= *time),
-            )
-        };
-        if own && better {
+        if file.take(LOG_HEAD_BYTES).read_to_end(&mut head).is_err() {
+            continue;
+        }
+        if String::from_utf8_lossy(&head).contains(&marker)
+            && found.as_ref().is_none_or(|(time, _)| created >= *time)
+        {
             found = Some((created, path));
         }
     }
@@ -422,6 +419,18 @@ pub(crate) fn studio_open_failure(pid: u32, started_unix: Option<u64>) -> Option
 /// failure interrupts the sign-in check), and only the user can sign in again.
 pub(crate) fn studio_signed_out(pid: u32, started_unix: Option<u64>) -> bool {
     studio_log_startup(pid, started_unix).is_some_and(|text| signed_out_in_log(&text))
+}
+
+/// Whether a Studio that has just started has yet to log in.
+#[cfg(target_os = "linux")]
+pub(crate) fn is_logging_in(pid: u32) -> bool {
+    const LONGEST_LOGIN: Duration = Duration::from_secs(60);
+    let started = vinegar::started_unix(pid);
+    let age = started.and_then(|at| (UNIX_EPOCH + Duration::from_secs(at)).elapsed().ok());
+    age.is_some_and(|age| age < LONGEST_LOGIN)
+        && !studio_log_startup(pid, started).is_some_and(|log| {
+            log.contains("[FLog::StudioKeyEvents] login [end]") || signed_out_in_log(&log)
+        })
 }
 
 fn signed_out_in_log(text: &str) -> bool {
