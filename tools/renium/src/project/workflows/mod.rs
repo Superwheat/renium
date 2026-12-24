@@ -1599,7 +1599,6 @@ fn launch_studio_inner(
     #[cfg(not(target_os = "macos"))]
     let _ = sweep_orphans;
     refuse_test_launch()?;
-    let executable = studio_executable()?;
     let file = resolve_studio_file(file, project, true)?
         .context("No Studio file exists and one could not be built")?;
     if let Some(pid) = studio_pid_with_file_open(&file) {
@@ -1607,11 +1606,11 @@ fn launch_studio_inner(
             "ok": true,
             "alreadyOpen": true,
             "pid": pid,
-            "executable": executable,
             "file": file,
             "exists": file.is_file(),
         }));
     }
+    let executable = studio_executable()?;
     #[cfg(target_os = "macos")]
     let closed_orphans = if sweep_orphans {
         close_orphaned_test_windows(&file)

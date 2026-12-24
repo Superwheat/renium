@@ -99,6 +99,9 @@ pub(crate) fn wait_for_launched_studio(
         if let Some(held) = crate::studio::diagnosis::held_by_prompt_verdict(&diagnosis, pid) {
             bail!("{held}");
         }
+        if crate::studio::diagnosis::is_signed_out(&diagnosis) {
+            bail!("{verdict}");
+        }
         if Instant::now() >= deadline {
             bail!("Studio (pid {pid}) has not connected within {wait:.0}s. {verdict}");
         }

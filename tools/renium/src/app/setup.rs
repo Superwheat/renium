@@ -48,7 +48,7 @@ pub(crate) fn roblox_plugins_dir() -> Result<PathBuf> {
     #[cfg(target_os = "linux")]
     {
         let roblox = crate::project::workflows::vinegar::roblox_directory().context(
-            "No Roblox folder of Vinegar exists yet. Start Studio through Vinegar once, or pass --dir",
+            "Vinegar has not started Studio yet. `rbx so FILE` does it and brings the plugin, or pass --dir",
         )?;
         Ok(roblox.join("Plugins"))
     }

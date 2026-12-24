@@ -4933,7 +4933,8 @@ updateMouse()
 					end
 				end
 				endMouseHold()
-				if actionType ~= "wait" and actionType ~= "wait-for" then
+				local released = actionType == "key" and not action.down
+				if not released and actionType ~= "wait" and actionType ~= "wait-for" then
 					lastPress.at = os.clock()
 				end
 				if native then
