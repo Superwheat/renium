@@ -229,7 +229,7 @@
 - With several projects open, a project keeps its connection to Studio after its Renium daemon was stopped and started again.
 - Pulls keep service settings that plugins cannot read, such as `Workspace.SignalBehavior`, and `rbx bs --push` can set them.
 - An edit of the files no longer waits for a Studio that is still starting.
-- In a project that never pulled StarterPlayer, `rbx bep` and `rbx build` put `src/StarterPlayer/StarterPlayerScripts` into a plain Folder, so its scripts never ran. A project with scripts in only one of the two StarterPlayer folders built a place whose players had no camera and no controls.
+- In a project that never pulled StarterPlayer, `rbx bep` and `rbx build` put `src/StarterPlayer/StarterPlayerScripts` into a plain Folder, so its scripts never ran. A project with scripts in only one of the two StarterPlayer folders built a place whose players had no camera and no controls, and one without TextChatService got Roblox's removed old chat with its errors.
 - A push no longer fails because another program writes files in the project at the same moment. What it wrote is kept and goes out with this push or the next.
 - `rbx ps` sends every edited `.meta.json`, `"Disabled": false` in one enables its script, and an empty folder in the project no longer makes a push fail.
 - Editing a service that `rbx pi -s` had left out no longer loses the rest of that service in the built place.

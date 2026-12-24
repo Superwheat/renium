@@ -330,10 +330,10 @@ fn built(format: &str, output: &str) -> Value {
         "base": null,
         "baseSource": null,
         "format": format,
-        "instances": 15,
+        "instances": 16,
         "ok": true,
         "output": output,
-        "serviceCount": 4,
+        "serviceCount": 5,
         "services": ["Workspace", "ReplicatedStorage", "ServerScriptService"],
         "warning": null,
     })
@@ -351,7 +351,7 @@ fn assert_place_query_values(fx: &Fixture, file: &str) {
             "input": format!("<root>/{}", Path::new(file).file_name().unwrap().to_str().unwrap()),
             "matches": [{"className": "Part", "name": "Door", "path": ["Workspace", "Lobby", "Door"], "props": {"Anchored": true, "Color": {"_type": "Color3", "b": 0.0, "g": 0.501960813999176, "r": 1.0}}}],
             "ok": true,
-            "searched": 15,
+            "searched": 16,
         })
     );
     assert_eq!(
@@ -621,8 +621,8 @@ fn export_place_builds_the_project_and_queries_read_the_saved_values() {
         fx.text(&[&build[..], &repeated].concat()).ok()["services"],
         partial["services"]
     );
-    assert_eq!(partial["serviceCount"], json!(3));
-    assert_eq!(partial["instances"], json!(14));
+    assert_eq!(partial["serviceCount"], json!(4));
+    assert_eq!(partial["instances"], json!(15));
     assert_eq!(
         fx.text(&["bep", "-r", &root, "-o", &place_text, "-s", "Bogus"])
             .err(),
