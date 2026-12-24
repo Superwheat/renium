@@ -19,6 +19,7 @@ use openh264::formats::{BgraSliceU8, RgbaSliceU8, YUVBuffer, YUVSource};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::frames::MAC_WAY;
 use super::{
     BridgeServer, BridgeTarget, View, client_viewport_size, drawn_viewport_size,
     recover_client_viewport, studio_capture_status, wait_for_player_bridge,
@@ -1431,13 +1432,13 @@ pub(crate) fn start(
     #[cfg(windows)]
     let audio_pid = window.recording_pid();
     #[cfg(windows)]
-    let fps_guard = audio_pid
+    let lift = audio_pid
         .filter(|_| request.fps > BACKGROUND_FPS)
-        .map(crate::studio::fps::RecordingRate::acquire)
+        .map(crate::studio::fps::lift)
         .transpose();
     #[cfg(windows)]
-    let (fps_guard, warning) = match fps_guard {
-        Ok(guard) => (guard, None),
+    let (lift, warning) = match lift {
+        Ok(lift) => (lift, None),
         Err(error) => (
             None,
             Some(format!(
@@ -1500,11 +1501,7 @@ pub(crate) fn start(
         let _heard = heard;
         let outcome = record(window, first, recording_options, thread_stop, ready_tx);
         #[cfg(windows)]
-        let warning = if let Some(mut rate) = fps_guard {
-            rate.restore().err().map(|error| format!("{error:#}"))
-        } else {
-            warning
-        };
+        drop(lift);
         recording_with_cap_status(outcome, warning)
     });
     let started = match ready_rx.recv() {
@@ -1655,8 +1652,13 @@ pub(crate) fn end(parameters: &Value, bridge: &BridgeServer) -> Result<Value> {
         } else if both_slow {
             slow("capturing and encoding", encode_ms + capture_ms)
         } else {
+            let lost_focus = if cfg!(target_os = "macos") {
+                format!(" Studio draws one frame in four of a window that lost focus: {MAC_WAY}.")
+            } else {
+                String::new()
+            };
             format!(
-                "{held}: the window rendered fewer. A minimized or fully covered window is throttled by Windows and Roblox; keep the recorded window restored behind your other windows, never minimized, and record again"
+                "{held}: the window rendered fewer.{lost_focus} A minimized or fully covered window is throttled by Windows and Roblox; keep the recorded window restored behind your other windows, never minimized, and record again"
             )
         });
     }

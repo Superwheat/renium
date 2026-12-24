@@ -83,6 +83,30 @@ local function slowestScripts(report, frames)
 	return result
 end
 
+-- Studio draws one frame in four of a window that lost focus while Heartbeat
+-- keeps its rate. The returned function ends the count and gives the frames a
+-- second when most were not drawn. Edit draws nothing during Play.
+function BridgePerformance.watchDrawing(runService, clock)
+	local drawn, beats, started = 0, 0, clock()
+	local connections = {
+		runService.RenderStepped:Connect(function()
+			drawn += 1
+		end),
+		runService.Heartbeat:Connect(function()
+			beats += 1
+		end),
+	}
+	return function()
+		for _, connection in connections do
+			connection:Disconnect()
+		end
+		local seconds = clock() - started
+		return if beats >= 8 and drawn < beats * 0.75 and (drawn > 0 or runService:IsRunning())
+			then { drawn = math.round(drawn / seconds), fps = math.round(beats / seconds) }
+			else nil
+	end
+end
+
 function BridgePerformance.create(context)
 	local stats = context.stats
 	local runService = context.runService
@@ -163,9 +187,13 @@ function BridgePerformance.create(context)
 
 	function api.snapshot()
 		local frames, counters, unavailable = fields()
+		local timings = readFields(frames, 1000)
+		-- The time between drawn frames, which one reading cannot tell from
+		-- that of a window Studio holds back.
+		timings.FrameTime = nil
 		return {
 			ok = true, runtimeId = context.runtimeId,
-			timingsMs = readFields(frames, 1000), counters = readFields(counters, 1),
+			timingsMs = timings, counters = readFields(counters, 1),
 			memory = memory(), unavailable = unavailable,
 			networkRateUnit = "kilobytes/second",
 		}
@@ -265,6 +293,7 @@ function BridgePerformance.create(context)
 			state = if current.active then "recording" else "complete",
 			seconds = rounded((current.finished or clock()) - current.started),
 			frameCount = #current.frames, stopReason = current.stopReason,
+			viewport = current.viewport, held = current.held,
 		}
 	end
 
@@ -315,6 +344,7 @@ function BridgePerformance.create(context)
 			current.finished = clock()
 			current.stopReason = reason
 			current.connection:Disconnect()
+			current.held = current.drawing and current.drawing()
 			if current.timer then
 				context.cancel(current.timer)
 				current.timer = nil
@@ -347,6 +377,10 @@ function BridgePerformance.create(context)
 			overheadMs = 0, memoryStart = processMemory(), nextCounter = 0,
 			metadata = metadata(),
 		}
+		if context.client or context.edit then
+			current.viewport = context.viewport()
+			current.drawing = BridgePerformance.watchDrawing(runService, clock)
+		end
 		current.connection = runService.Heartbeat:Connect(function(delta)
 			local started = clock()
 			local elapsed = started - current.started

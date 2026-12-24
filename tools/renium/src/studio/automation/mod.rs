@@ -28,11 +28,13 @@ use crate::studio::bridge::{
     BRIDGE_ROLE_EDIT, BRIDGE_ROLE_PLAY_CLIENT, BRIDGE_ROLE_PLAY_SERVER, BridgeServer, BridgeTarget,
     OLDER_PLUGIN, RuntimeGateGuard, is_response_timeout, request_edit_runtime,
 };
+use crate::studio::fps::Lift;
 use crate::studio::input as input_inject;
 use crate::system::captures;
 
 mod console;
 pub(crate) mod device;
+mod frames;
 mod gui_capture;
 mod heap;
 mod input;
@@ -570,15 +572,38 @@ fn call_execute_luau(
     timeout: f64,
     response_padding: f64,
 ) -> Result<Value> {
-    let mut request = luau_request(code, chunk_name, target, timeout)?;
+    let request = luau_request(code, chunk_name, target, timeout)?;
+    let limit = timeout + response_padding;
+    send_luau(bridge, target, player, request, None, limit).map(|(result, _)| result)
+}
+
+/// Runs a chunk. `written` is its code when it is the caller's own and may
+/// time frames: the hold on an unfocused window is then lifted until the
+/// returned `Lift` goes.
+fn send_luau(
+    bridge: &BridgeServer,
+    target: BridgeTarget,
+    player: Option<&str>,
+    mut request: Value,
+    written: Option<&str>,
+    limit: f64,
+) -> Result<(Value, Option<Lift>)> {
     play_names::add_play_names(&mut request, bridge, target, player);
-    bridge.call_for_selector_with_timeout(
-        "executeLuau",
-        request,
-        target,
-        player,
-        Some(Duration::from_secs_f64(timeout + response_padding)),
-    )
+    let mut lift = None;
+    if written.is_some_and(frames::times_frames) && !runs_on_server(bridge, target) {
+        request["timesFrames"] = json!(true);
+        lift = frames::lift(bridge, target, player);
+    }
+    let limit = Some(Duration::from_secs_f64(limit));
+    let mut result =
+        bridge.call_for_selector_with_timeout("executeLuau", request, target, player, limit)?;
+    frames::say_held(&mut result, player);
+    Ok((result, lift))
+}
+
+fn runs_on_server(bridge: &BridgeServer, target: BridgeTarget) -> bool {
+    let server = || bridge.play_runtime_for_selector(BridgeTarget::Server, None);
+    target == BridgeTarget::Server || target == BridgeTarget::Main && server().is_some()
 }
 
 fn runner_name(name: &str) -> Result<&str> {
@@ -591,6 +616,10 @@ fn runner_name(name: &str) -> Result<&str> {
         bail!("Runner names use up to 64 letters, digits, '_' or '-'");
     }
     Ok(name)
+}
+
+fn runner_lift(name: &str) -> String {
+    format!("runner {name}")
 }
 
 pub(crate) const EDIT_WINDOW: &str = "Edit window";
@@ -830,6 +859,9 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
     }
     if let Some(name) = args.runner.collect.as_deref() {
         let payload = json!({ "name": runner_name(name)?, "stop": args.runner.stop });
+        if args.runner.stop {
+            crate::studio::fps::put_back(&runner_lift(name));
+        }
         let mut result = bridge.call_for_selector_with_timeout(
             "collectLuauRunner",
             payload.clone(),
@@ -878,15 +910,9 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
         let file = args.file.as_deref().and_then(Path::file_name);
         request["file"] = json!(file.map(|name| name.to_string_lossy()));
     }
-    play_names::add_play_names(&mut request, bridge, target, player);
     let kept = request.get("keepAliveSeconds").is_some();
-    let mut result = bridge.call_for_selector_with_timeout(
-        "executeLuau",
-        request,
-        target,
-        player,
-        Some(Duration::from_secs_f64(timeout + 10.0)),
-    )?;
+    let limit = timeout + 10.0;
+    let (mut result, lift) = send_luau(bridge, target, player, request, Some(&written), limit)?;
     if result["timedOut"] == true
         && let Some(error) = result["error"].as_str()
         && !error.contains(&format!("after {timeout:.1}s"))
@@ -906,6 +932,15 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
     }
     if kept {
         strip_kept_runner_fields(&mut result);
+    }
+    if let Some(lift) = lift {
+        match args.runner.detach.as_deref() {
+            Some(name) => lift.leave_on(runner_lift(name), args.runner.lifetime),
+            None if kept && frames::goes_on(&written) => {
+                lift.leave_on(runner_lift(""), LUAU_KEEP_ALIVE_SECONDS)
+            }
+            None => {}
+        }
     }
     // Advice goes to the runs a caller wrote, not to chunks Renium composes.
     if args.runner.keep_alive && args.runner.detach.is_none() {
@@ -2149,6 +2184,18 @@ pub(crate) fn returned_value(run: &Value) -> Value {
     }
 }
 
+/// Puts what a chunk returned into `result`, with what it says about its frames.
+pub(crate) fn put_returned(result: &mut Value, key: &str, run: &Value) {
+    result[key] = returned_value(run);
+    add_held(result, &run["held"]);
+}
+
+fn add_held(result: &mut Value, held: &Value) {
+    if held.is_string() {
+        result["held"] = held.clone();
+    }
+}
+
 /// Evaluates `--result` or `--client-result` once the waits hold, on the
 /// server or on the first client, for up to `timeout` seconds, and adds the
 /// value to the start result.
@@ -2170,7 +2217,7 @@ fn evaluate_after_wait(
         daemon_control_request(op::LUAU, None, parameters, false)
     });
     match run {
-        Ok(run) => result[key] = returned_value(&run),
+        Ok(run) => put_returned(result, key, &run),
         Err(error) => {
             let error = failed_chunk(&format!("{error:#}"), client, result, args);
             fail(result, &format!("{option}: {error}"));
@@ -5568,6 +5615,7 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
                     detail: seen["state"].take(),
                     results: Vec::new(),
                     unnamed: Vec::new(),
+                    held: Value::Null,
                 };
                 (outcome, seen)
             })
@@ -5609,6 +5657,7 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
                 }
                 Some(body) => {
                     let read = read_result(body)?;
+                    outcome.held = read.held;
                     Some(observed(body, &read.unnamed, &read.results))
                 }
             };
@@ -5619,6 +5668,7 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
             if seen["note"].is_string() {
                 record["note"] = seen["note"].take();
             }
+            add_held(&mut record, &outcome.held);
             return Ok(record);
         }
         explainer.unnamed = std::mem::take(&mut outcome.unnamed);
@@ -6057,6 +6107,7 @@ struct LuauTaskOutcome {
     detail: Value,
     results: Vec<Value>,
     unnamed: Vec<Value>,
+    held: Value,
 }
 
 fn run_luau_task(
@@ -6066,7 +6117,9 @@ fn run_luau_task(
     code: &str,
     timeout: f64,
 ) -> Result<LuauTaskOutcome> {
-    let mut result = call_execute_luau(bridge, target, player, code, "ReniumTask", timeout, 2.0)?;
+    let request = luau_request(code, "ReniumTask", target, timeout)?;
+    let (mut result, _lift) =
+        send_luau(bridge, target, player, request, Some(code), timeout + 2.0)?;
     ensure_luau_api_ok(&result)?;
     let list = |value: &mut Value| match value.take() {
         Value::Array(items) => Some(items),
@@ -6085,6 +6138,7 @@ fn run_luau_task(
         detail: results.get(1).cloned().unwrap_or(Value::Null),
         results,
         unnamed,
+        held: result["held"].take(),
     })
 }
 

@@ -73,6 +73,7 @@ pub(super) fn save_capture(path: &Path, result: &Value) -> Result<Value> {
             )
         })?;
     let mut saved = json!({"path":path,"metadata":sidecar,"bytes":bytes.len(),"runtimeId":result["runtimeId"],"format":"gprx"});
+    super::add_held(&mut saved, &result["held"]);
     if let Some((frames, covered)) = frame_range(&bytes) {
         saved["frames"] = json!(frames);
         saved["coversMs"] = json!(covered.round());

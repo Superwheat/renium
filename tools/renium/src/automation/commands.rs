@@ -1463,7 +1463,7 @@ pub(crate) fn input(mut args: InputArgs, project: Option<&Path>) -> Result<()> {
                 .context(
                     "Input completed. Retry just the observation with lc on the same player",
                 )?;
-            result["result"] = crate::studio::automation::returned_value(&observed);
+            crate::studio::automation::put_returned(&mut result, "result", &observed);
         }
         if let Some(path) = &args.shot {
             let shot = capture(path)

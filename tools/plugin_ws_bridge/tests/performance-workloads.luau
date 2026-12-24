@@ -24,7 +24,17 @@ local PROFILE = serde.encode("json", {
 })
 
 for side, answers in { server = true, client = false } do
-	local now, beat, deliver, calls = 0, nil, nil, {}
+	local now, deliver, calls = 0, nil, {}
+	local handlers = { Heartbeat = {}, RenderStepped = {} }
+	local function signal(name)
+		return { Connect = function(_, handler)
+			handlers[name][handler] = true
+			return { Disconnect = function() handlers[name][handler] = nil end }
+		end }
+	end
+	local function fire(name, delta)
+		for handler in table.clone(handlers[name]) do handler(delta) end
+	end
 	local later = {}
 	local profiler = setmetatable({
 		OnNewData = { Connect = function(_, handler)
@@ -39,7 +49,7 @@ for side, answers in { server = true, client = false } do
 		end
 	end })
 	local stats = {
-		HeartbeatTime = 0.004, PhysicsStepTime = 0.001, MemoryTrackingEnabled = true,
+		HeartbeatTime = 0.004, PhysicsStepTime = 0.001, FrameTime = 0.01, MemoryTrackingEnabled = true,
 		GetTotalMemoryUsageMb = function() return 3000 end,
 		GetMemoryUsageMbForTag = function(_, tag) return tag.mb end,
 	}
@@ -47,10 +57,11 @@ for side, answers in { server = true, client = false } do
 		client = side == "client", edit = false, runtimeId = side, clock = function() return now end,
 		stats = stats, memoryTags = { { Name = "Script", mb = 5 }, { Name = "LuaHeap", mb = 900 } },
 		scriptMemoryKb = function() return 17 * 1024 end,
-		runService = { Heartbeat = { Connect = function(_, handler)
-			beat = handler
-			return { Disconnect = function() beat = nil end }
-		end } },
+		runService = {
+			Heartbeat = signal("Heartbeat"), RenderStepped = signal("RenderStepped"),
+			IsRunning = function() return true end,
+		},
+		viewport = function() return "1153x520, quality 21" end,
 		scriptProfiler = function() return profiler end,
 		localPlayer = function() return "Ann" end,
 		decode = function(text) return serde.decode("json", text) end,
@@ -65,12 +76,20 @@ for side, answers in { server = true, client = false } do
 	for frame = 1, 31 do
 		local delta = if frame == 20 then 0.2 else 0.01
 		now += delta
-		beat(delta)
+		-- Only the client has a window, and Studio holds this one back.
+		if frame % 4 == 0 then fire("RenderStepped", delta) end
+		fire("Heartbeat", delta)
 	end
 	local wrong, problem = pcall(api.stop, { captureId = "two" })
 	assert(not wrong and string.find(problem, "holds capture one, not two", 1, true), problem)
 	local result = api.stop({})
 	assert(result.state == "complete" and result.frameCount == 31 and result.fps == 62, `{result.fps} fps`)
+	if side == "client" then
+		assert(result.held.drawn == 14 and result.held.fps == 62 and result.viewport == "1153x520, quality 21")
+	else
+		assert(result.held == nil and result.viewport == nil)
+	end
+	assert(next(handlers.Heartbeat) == nil and next(handlers.RenderStepped) == nil, "the count ends with the capture")
 	assert(result.heartbeatMs.p50 == 10 and result.heartbeatMs.max == 200)
 	assert(result.slowestFrames[1].frame == 20 and result.slowestFrames[1].HeartbeatTimeMs == 4)
 	assert(result.memory.luauMb == 17 and result.memory.studioProcess.largestMb.LuaHeap == 900)
@@ -82,6 +101,8 @@ for side, answers in { server = true, client = false } do
 	else
 		assert(result.slowestScripts == nil and string.find(result.scriptsMissing, "did not answer", 1, true))
 	end
-	assert((api.snapshot().unavailable ~= nil), "render numbers a server lacks are named once")
+	local snapshot = api.snapshot()
+	assert(snapshot.timingsMs.HeartbeatTime == 4 and snapshot.timingsMs.FrameTime == nil)
+	assert(snapshot.unavailable ~= nil, "render numbers a server lacks are named once")
 end
 print("Performance: one capture names frames, scripts and memory")

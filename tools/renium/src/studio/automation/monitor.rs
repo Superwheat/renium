@@ -3,6 +3,8 @@ use anyhow::ensure;
 use clap::Args;
 use serde::{Deserialize, Serialize};
 
+use crate::studio::fps;
+
 #[derive(Args)]
 pub(crate) struct MonitorArgs {
     #[arg(default_value = "snapshot", value_parser = ["snapshot", "start", "stop", "read", "export", "micro", "micro-start", "micro-stop", "heap", "analyze"])]
@@ -77,6 +79,11 @@ struct Parameters {
     output_path: Option<PathBuf>,
 }
 
+/// How long the plugin measures when `start` names no `--seconds`.
+const DEFAULT_SECONDS: f64 = 10.0;
+/// How long a `micro-start` nobody stops keeps an unfocused window at its full
+/// frame rate.
+const MICRO_SECONDS: f64 = 600.0;
 /// Studio answers a heap request within HeapProfilerTimeoutSeconds (20 s)
 /// and the plugin gives up at 30 s; the bridge waits a little longer.
 const HEAP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(45);
@@ -296,10 +303,9 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
         object.remove("nextPage");
         object.remove("page");
         crate::system::files::atomic_write_file(&path, &serde_json::to_vec(&result)?)?;
-        return print_json_output(
-            &json!({"path":path,"runtimeId":runtime,"captureId":capture,"frameCount":expected_count}),
-            false,
-        );
+        let mut said = json!({"path":path,"runtimeId":runtime,"captureId":capture,"frameCount":expected_count});
+        add_held(&mut said, &result["held"]);
+        return print_json_output(&said, false);
     }
     print_json_output(&result, false)
 }
@@ -391,7 +397,26 @@ pub(crate) fn result(
         );
         Ok(result)
     };
+    let pid = bridge.studio_pid_for_runtime(target, &runtime_id)?;
+    let lifted = |kind: &str| format!("{kind} {runtime_id}");
+    let starts = match parameters.action.as_str() {
+        "start" => Some(("frames", parameters.seconds.unwrap_or(DEFAULT_SECONDS))),
+        "micro-start" => Some(("micro", MICRO_SECONDS)),
+        _ => None,
+    };
+    let lift = starts
+        .filter(|_| target != BridgeTarget::Server)
+        .and_then(|_| fps::lift(pid).ok());
     let mut result = call(request)?;
+    if let Some((lift, (kind, seconds))) = lift.zip(starts) {
+        lift.leave_on(lifted(kind), seconds);
+    }
+    match parameters.action.as_str() {
+        "stop" => fps::put_back(&lifted("frames")),
+        "micro-stop" => fps::put_back(&lifted("micro")),
+        _ => {}
+    }
+    super::frames::say_held(&mut result, parameters.player.as_deref());
     if micro && result["captureId"].is_string() {
         const CHUNK: u64 = 3 * 1024 * 1024;
         let total = result["bytes"]
@@ -439,7 +464,7 @@ pub(crate) fn result(
         result.as_object_mut().unwrap().remove("page");
         result.as_object_mut().unwrap().remove("nextPage");
     }
-    result["pid"] = json!(bridge.studio_pid_for_runtime(target, &runtime_id)?);
+    result["pid"] = json!(pid);
     if heap && result.get("target").is_none_or(Value::is_null) {
         result["target"] = json!(parameters.target.clone());
     }

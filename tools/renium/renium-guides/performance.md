@@ -5,12 +5,13 @@
 Performance diagnostics need no protected-property mode or per-property approval.
 
 Select the intended place and Edit/server/client runtime. Reuse existing sessions; profiling is not a reason to start Play when the data needed is already captured. Keep raw captures tied to their runtime, build and timestamps. Report measured frame times and supporting scopes, not guessed causes or sums of overlapping work.
-Record the render quality with the numbers (`rbx gfx`, `--player N` for a client): frame times at level 21 and at automatic are different measurements. Change it only when the task names a level, and `rbx gfx restore` afterwards.
+Frame times of two runs compare only at the same picture size and render quality, which `rbx perf` names as `viewport`. Change the quality (`rbx gfx`) only when the task names a level, and `rbx gfx restore` afterwards.
 
 ## Frame rate of an unfocused Studio
 
-Studio renders one frame in four while its window is not the active one (240 FPS becomes 60), so frame rates measured in a window nobody focuses are held there. On Windows, `rbx fps unlock` removes that hold for the selected Studio process: an unfocused or covered Edit, Play solo or local-test window renders at the rate it has when focused.
-Studio's frame cap stays, and a focused window is unchanged. `rbx fps default` restores Studio's behaviour and removes Renium's hook; `rbx fps status` reads mode, focus and throttle state. Target a test process with `--player 1`, `--server` or `--pid PID`. Keep the window restored, not minimized, and say with any frame rate whether the hold was on.
+Studio draws one frame in four while its window is not the active one (240 FPS becomes 60). Scripts, physics and `Heartbeat` keep their rate, so times measured there leave out most of the drawing and `RenderStepped` comes a quarter as often.
+On Windows, whatever times frames lifts that hold from the Edit window or client it measures and puts it back afterwards: `rbx perf --seconds`, `start` and `micro-start`, `inp --profile`, recordings, and a chunk of `l`, `lc`, `wait` or `test` that uses `RenderStepped`, `Heartbeat` or another frame signal with a clock or a count. On macOS nothing lifts it, but a window nobody has clicked since Studio opened is not held. A reply with `held` comes from a window that was held all the same and says what to do; do not take its numbers for the game's.
+`rbx fps unlock` (Windows) keeps the hold off for the selected Studio process, also while nothing measures: an unfocused or covered Edit, Play solo or local-test window renders at the rate it has when focused. Studio's frame cap stays, and a focused window is unchanged. `rbx fps default` restores Studio's behaviour and removes Renium's hook; `rbx fps status` reads mode, focus and throttle state. Target a test process with `--player 1`, `--server` or `--pid PID`. Keep the window restored, not minimized.
 
 `--global` keeps the mode as a user setting for every Studio window and Play process, now and later, without a project or connection: `rbx fps unlock|default|status --global`. The same setting is **Renium: Studio FPS Mode** in the editor and `rbx cfg set studioFpsMode unlock --scope user` (`default`, `unlock`; project overrides are rejected).
 A command for one window overrides the global mode until the next global change. No Studio file is changed; if the controlling Renium process exits, the hold returns within 5 seconds.
@@ -19,7 +20,7 @@ A command for one window overrides the global mode until the next global change.
 
 ```powershell
 rbx perf -p 1 --seconds 5        # a client; --server the play server; neither: Edit
-rbx perf -p 1                    # the counters of this moment
+rbx perf -p 1                    # the counters of this moment, no frame times
 rbx perf start -p 1 --seconds 60 # returns at once; act, then
 rbx perf stop -p 1               # ends it and gives the same answer
 rbx perf export -p 1             # every frame as JSON, returns its path
@@ -28,6 +29,7 @@ rbx perf export -p 1             # every frame as JSON, returns its path
 `--seconds` (0.1 to 120) measures and answers in one call:
 
 - `fps` and `heartbeatMs`: the rate of Heartbeats and the time from one to the next (`mean`, `p50`, `p95`, `max`).
+- `viewport`: the size of the picture, with the render quality when it is not automatic.
 - `slowestFrames`: the five longest, each with when it came and what the engine reported for it.
 - `slowestScripts` (Play): from Roblox's script profiler, CPU milliseconds per frame of each script with the engine calls it made, and its slowest `functions` as `name:line ms`. `scriptsMissing` says why there are none.
 - `memory`: `luauMb` is the Luau memory of the chosen side alone. `studioProcess` covers the whole Studio process, Edit, server and clients in it together, so it is the same whichever side you ask.

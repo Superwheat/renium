@@ -438,7 +438,12 @@ function BridgePluginRuntime.start(context)
 		transactionExpectations[transactionId] = nil
 		task.defer(Config.studioChanges.endSuppress)
 	end
+	local BridgePerformance = requireChildModule("BridgePerformance")
+	local function watchDrawing()
+		return if RunService:IsClient() then BridgePerformance.watchDrawing(RunService, os.clock) else function() end
+	end
 	local RuntimeApi = requireChildModule("BridgeRuntimeApi").create(plugin, {
+		watchDrawing = watchDrawing,
 		runtimeId = Config.bridgeRuntimeId,
 		bridgeRole = Config.bridgeRole,
 		watchdog = Config.watchdog,
@@ -517,7 +522,7 @@ function BridgePluginRuntime.start(context)
 	-- Roblox's version() global is available in Studio but absent from Selene's stdlib.
 	-- selene: allow(undefined_variable)
 	local studioVersion = version()
-	local performance = requireChildModule("BridgePerformance").create({
+	local performance = BridgePerformance.create({
 		stats = game:GetService("Stats"), runService = RunService,
 		studioVersion = studioVersion, bridgeVersion = BRIDGE_VERSION,
 		timestamp = function() return DateTime.now():ToIsoDate() end,
@@ -541,11 +546,28 @@ function BridgePluginRuntime.start(context)
 			return if run.ok then run.results[1] else nil
 		end,
 		localPlayer = function() return game:GetService("Players").LocalPlayer end,
+		viewport = function()
+			local size = workspace.CurrentCamera.ViewportSize
+			local settings = renderQuality.handle({}).settings
+			local level = if Config.bridgeRole == "edit" then settings.edit else settings.play
+			return `{size.X}x{size.Y}{if level > 0 then `, quality {level}` else ""}`
+		end,
 	})
+	local function runWatched(run, params)
+		local drawing, started = watchDrawing(), os.clock()
+		local ok, result = pcall(run, params)
+		-- A chunk that only connects its counters returns at once.
+		local left = 0.2 - (os.clock() - started)
+		if left > 0 then task.wait(left) end
+		local held = drawing()
+		if not ok then error(result, 0) end
+		result.held = held
+		return result
+	end
 	local microProfiler = requireChildModule("BridgeMicroProfiler").create(function()
 		return game:GetService("MicroProfilerService")
 	end, task.wait)
-	local microStart, microFrames = 0, 0
+	local microStart, microFrames, microDrawing = 0, 0, nil
 	function Config.applyBridgeRuntimeSettings(runtimeSettings: { [string]: any })
 		Config.studioChanges.setOptions({
 			syncbackProperties = runtimeSettings.syncbackProperties,
@@ -4742,19 +4764,19 @@ function BridgePluginRuntime.start(context)
 		if p.action == "micro-start" then
 			microFrames = p.frames or 256
 			microProfiler.start(microFrames)
-			microStart = os.clock()
+			microStart, microDrawing = os.clock(), watchDrawing()
 			return { ok = true, runtimeId = Config.bridgeRuntimeId, state = "collecting", frameLimit = microFrames, scope = "studio-process" }
 		elseif p.action == "micro-stop" then
 			local collectedMs = (os.clock() - microStart) * 1000
 			local result = microProfiler.stop(function()
 				return performance.micro(p)
 			end)
-			result.collectedMs, result.frameLimit = collectedMs, microFrames
+			result.collectedMs, result.frameLimit, result.held = collectedMs, microFrames, microDrawing()
 			return result
 		elseif p.action == "micro-read" then
 			return performance.microRead(p)
 		elseif p.action == "micro" then
-			return microProfiler.read(function()
+			return runWatched(microProfiler.read, function()
 				return performance.micro(p)
 			end)
 		elseif p.action == "heap" then
@@ -4764,7 +4786,9 @@ function BridgePluginRuntime.start(context)
 		return performance[p.action](p)
 	end
 	Config.bridgeMethodHandlers.captureViewportProbe = RuntimeApi.captureViewportProbe
-	Config.bridgeMethodHandlers.executeLuau = RuntimeApi.executeLuau
+	Config.bridgeMethodHandlers.executeLuau = function(p)
+		return if p.timesFrames then runWatched(RuntimeApi.executeLuau, p) else RuntimeApi.executeLuau(p)
+	end
 	Config.bridgeMethodHandlers.collectLuauRunner = RuntimeApi.collectLuauRunner
 	Config.bridgeMethodHandlers.startStopPlay = RuntimeApi.startStopPlay
 	Config.bridgeMethodHandlers.getStudioState = RuntimeApi.studioState
