@@ -1918,7 +1918,8 @@ fn run_checks(args: &StartStopPlayArgs, result: &mut Value, has_client: bool, se
 
 /// Adds a line per player of where he stands and what he has (`ready`), and
 /// `screen`: the menu or cover between the first one and the game, or a hidden
-/// HUD. Another player's line says so when his differs.
+/// HUD, unless `notReady` names the cover. Another player's line says so when
+/// his differs.
 fn describe_players(result: &mut Value, args: &StartStopPlayArgs) {
     let clients = result["clients"].as_array().into_iter().flatten();
     let mut players = clients
@@ -1948,7 +1949,9 @@ fn describe_players(result: &mut Value, args: &StartStopPlayArgs) {
             |error| json!({ "player": format!("{player} does not answer: {error:#}") }),
         );
         let screen = listing["screen"].take();
-        if index == 0 && result["screen"].is_null() && screen.is_string() {
+        let named = result["notReady"].as_str();
+        let named = named.is_some_and(|reason| reason.contains("covers the screen"));
+        if index == 0 && !named && result["screen"].is_null() && screen.is_string() {
             result["screen"] = screen;
         } else if index > 0
             && screen != result["screen"]
@@ -9490,6 +9493,10 @@ mod wait_condition_tests {
         assert!(held && output["readAt"].is_null());
         assert_eq!(output["screen"], "Main.Daily is open");
         assert_eq!(output["ready"], json!(["Ann is at 0,3,0"]));
+        let mut covered = json!({ "notReady": "Ann is behind Load, which covers the screen" });
+        let args = StartStopPlayArgs::try_parse_from(["play", "-s"]).unwrap();
+        describe_players(&mut covered, &args);
+        assert!(covered["screen"].is_null() && covered["ready"].is_array());
         for quiet in ["--no-ready", "--client-until met --stop-after"] {
             let (held, _, asked) = check(&format!("play -s {quiet}"));
             assert!(held && !asked.contains(&op::UI), "{quiet}: {asked:?}");

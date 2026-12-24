@@ -2938,6 +2938,27 @@ fn a_store_edit_prepares_studio_for_its_own_renames_and_moves_only() {
     assert_eq!(children_in(&place, "Workspace.Spare"), "Border:second");
 
     assert!(prep(&["-i", "first", "-p", "Archivable", "-j", "false"]).is_empty());
+
+    thread_local! {
+        static SENT: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    crate::daemon::TEST_DAEMON.set(Some(|_, parameters| {
+        let done = run_in(&mock_place(), parameters["code"].as_str().unwrap());
+        SENT.with_borrow_mut(|sent| sent.push(done["renamed"].clone()));
+        json!({"results": [done]})
+    }));
+    fx.text(&[
+        "bs",
+        "-f",
+        &store,
+        "-i",
+        "first",
+        "-p",
+        "Name=Gate",
+        "--push",
+    ]);
+    crate::daemon::TEST_DAEMON.set(None);
+    assert_eq!(SENT.take(), [json!(1.0)]);
 }
 
 #[test]

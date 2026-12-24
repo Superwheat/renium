@@ -648,7 +648,6 @@ pub(crate) fn bytecode_add_instance(mut args: BytecodeAddInstanceArgs) -> Result
             },
             Vec::new(),
             false,
-            None,
         )?;
     }
     let beside = second_of_its_name(&mut result);
@@ -703,7 +702,6 @@ pub(crate) fn push_stored_instance_reading(
     read: &ReadBack,
     edited: Vec<EditedValues>,
     slow_import: bool,
-    previous_path: Option<EditorInstancePath>,
 ) -> Result<()> {
     let settings_file = result
         .get("settingsFile")
@@ -718,14 +716,8 @@ pub(crate) fn push_stored_instance_reading(
     let whole = edited.is_empty().then(|| settings_id.clone());
     let whole = whole.into_iter().collect();
     let mut args = stored_instances_push(settings_file.clone(), whole, edited);
-    if previous_path.is_some() || result.get("studioApplied").is_some() {
+    if result.get("studioApplied").is_some() {
         settles_changed_paths(&mut args, result);
-    }
-    if let Some(path) = previous_path {
-        args.previous_instance_paths.insert(
-            settings_id.clone(),
-            (path.path_segments, path.path_ordinals),
-        );
     }
     result["push"] = push_stored_instances(args, slow_import)?;
     if result["push"]["pushed"] == false {

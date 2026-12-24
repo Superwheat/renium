@@ -393,6 +393,9 @@ fn look(args: &MonitorArgs, top: usize) -> Result<Value> {
                         engine.append(measured);
                     }
                     result["engine"] = json!(engine);
+                } else {
+                    result["toClient"] =
+                        json!("counted where it arrives: `rbx perf network -p 1` has both sides");
                 }
                 Ok(result)
             })
@@ -442,7 +445,7 @@ pub(crate) fn result(
     } else if let Some(player) = &parameters.player {
         wait_for_player_bridge(bridge, player, wait_seconds)?;
     } else {
-        bridge.wait_for_target(wait_seconds, target)?;
+        crate::automation::runtime::wait_for_play_target(bridge, wait_seconds, target)?;
     }
     let runtime_id = match edit_runtime {
         Some(runtime) => runtime.to_owned(),
@@ -452,14 +455,6 @@ pub(crate) fn result(
                 .runtime_id
         }
     };
-    if parameters.server
-        && !bridge.list_bridge_clients().iter().any(|client| {
-            client["runtimeId"].as_str() == Some(&runtime_id)
-                && client["role"].as_str() == Some(BRIDGE_ROLE_PLAY_SERVER)
-        })
-    {
-        bail!("No play server is connected; omit --server to sample Edit mode");
-    }
     let heap = parameters.action == "heap";
     let call = |mut request: Value| -> Result<Value> {
         request["runtimeId"] = json!(runtime_id);

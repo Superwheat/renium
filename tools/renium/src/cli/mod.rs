@@ -4065,9 +4065,6 @@ pub(super) struct PushEditorChangesArgs {
     /// `-i` names an instance whose subtree comes along.
     #[arg(skip)]
     pub(crate) exact_target_ids: bool,
-    #[arg(skip)]
-    pub(crate) previous_instance_paths:
-        std::collections::HashMap<String, (Vec<String>, Vec<usize>)>,
     /// Stores and script paths the live reparent settles with the subtree.
     #[arg(skip)]
     pub(crate) moved_paths: Vec<PathBuf>,
@@ -4188,7 +4185,6 @@ impl PushEditorChangesArgs {
             target_settings_ids: Vec::new(),
             target_settings_id_files: Vec::new(),
             exact_target_ids: false,
-            previous_instance_paths: std::collections::HashMap::new(),
             moved_paths: Vec::new(),
             targets_extend_paths: false,
             link_project_root: None,

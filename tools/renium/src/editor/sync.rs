@@ -2327,7 +2327,6 @@ pub(crate) fn push_request_with_reader_setting(
         "changedPathsFiles": args.changed_paths_files,
         "targetSettingsIds": args.target_settings_ids,
         "exactTargetIds": args.exact_target_ids,
-        "previousInstancePaths": args.previous_instance_paths,
         "movedPaths": args.moved_paths,
         "targetSettingsIdFiles": args.target_settings_id_files,
         "targetProperties": args.target_properties,
@@ -8663,7 +8662,7 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
         property_filter.add_service_ids(&service, [id]);
     }
     log_editor_collection_timing("target subtrees", phase_started);
-    let mut changes = finish_editor_change_collection(
+    let changes = finish_editor_change_collection(
         changes,
         &documents,
         changed_services,
@@ -8672,20 +8671,6 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
         src_root,
         link_enforcement,
     )?;
-    if !args.previous_instance_paths.is_empty() {
-        for change in &mut changes.instance_changes {
-            if change.mode == "upsertInstances" {
-                for descriptor in &mut change.instances {
-                    if let Some((segments, ordinals)) =
-                        args.previous_instance_paths.get(&descriptor.settings_id)
-                    {
-                        descriptor.previous_path_segments.clone_from(segments);
-                        descriptor.previous_path_ordinals.clone_from(ordinals);
-                    }
-                }
-            }
-        }
-    }
     let phase_started = Instant::now();
     for document in documents.into_values().flatten() {
         if let Ok(document) = Arc::try_unwrap(document) {

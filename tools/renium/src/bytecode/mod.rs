@@ -3099,21 +3099,12 @@ pub(super) fn bytecode_set_property(mut args: BytecodeSetPropertyArgs) -> Result
     }
     args.selector.target = targets.pop();
     let (mut result, studio, edits) = set_property_outcome(args.clone())?;
-    let single_store_only = result
-        .get("changedPaths")
-        .and_then(Value::as_array)
-        .is_some_and(|paths| paths.len() == 1);
-    let previous_path = if args.push && single_store_only {
-        studio.single_rename_path().cloned()
-    } else {
-        None
-    };
-    if args.push && previous_path.is_none() && !studio.is_empty() {
+    if args.push && !studio.is_empty() {
         let store = result["settingsFile"].as_str().map(PathBuf::from);
         let pushed = store.iter().map(PathBuf::as_path).collect::<Vec<_>>();
         result["studioApplied"] = studio.apply_in_studio(&pushed)?;
     }
-    finish_set_property(args, result, edits, previous_path)
+    finish_set_property(args, result, edits)
 }
 
 /// The assignments of a `bs` call, each a property name and its value: one
@@ -3220,7 +3211,6 @@ fn finish_set_property(
     args: BytecodeSetPropertyArgs,
     mut result: Value,
     edits: Edits,
-    previous_path: Option<EditorInstancePath>,
 ) -> Result<()> {
     if args.push {
         if result.get("settingsId").is_none() {
@@ -3240,7 +3230,6 @@ fn finish_set_property(
             &read,
             edited,
             args.slow_import,
-            previous_path,
         )?;
     }
     let placed = placed_path(&mut result, false);

@@ -828,7 +828,6 @@ pub(crate) fn clone_instance_command(
             &ReadBack::default(),
             Vec::new(),
             false,
-            None,
         )?;
     }
     let placed = match is_elsewhere {

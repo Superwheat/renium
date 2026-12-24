@@ -52,7 +52,8 @@ pub(super) fn holdings(path: &Path) -> Result<Holdings> {
         .flatten()
         .filter_map(|entry| Some((entry["Name"].as_str()?.into(), entry["Count"].as_u64()?)));
     let scripts = report.graph.children.into_iter().filter_map(|script| {
-        (!of_renium(&script.name)).then(|| (script.label(), script.total_size))
+        let label = script_label(&script.name).filter(|_| !of_renium(&script.name))?;
+        Some((label, script.total_size))
     });
     let unparented = held(refs).0.into_iter().map(|held| {
         let name = format!("{} held by {}", held.name, held.path.join(" > "));
@@ -317,10 +318,7 @@ mod tests {
         assert_eq!(held.objects["Function"], 2.0);
         assert_eq!(
             held.scripts,
-            Amounts::from([
-                ("ServerScriptService.RoundHandler:1".into(), 4000.0),
-                ("_LOADED".into(), 2.0)
-            ])
+            Amounts::from([("ServerScriptService.RoundHandler:1".into(), 4000.0)])
         );
         assert_eq!(
             held.unparented["Event held by Won > ServerScriptService.Core:9"],
