@@ -1537,7 +1537,7 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
                     "Change the loaded data instead, as in --setup 'DataService.get(me).Coins = 5'"
                 }
                 _ => {
-                    "This place is not published and has no real saves to protect: repeat the command without --saves"
+                    "This place is not published: it has no real saves to protect, and its data stores raise errors. Repeat the command without --saves, and test the code that saves in Edit, where stores work: `rbx l \"local a = server() ...\"` (`rbx docs runtime`)"
                 }
             };
             bail!("Separate saves need Studio on Windows; nothing was started. {way}");
