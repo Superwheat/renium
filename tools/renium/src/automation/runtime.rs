@@ -322,6 +322,10 @@ pub(super) fn automation_push_args(
         args.previous_instance_paths = serde_json::from_value(previous.clone())
             .context("previousInstancePaths must map settingsId to [segments, ordinals]")?;
     }
+    if let Some(previous) = object.get("previousClassNames").filter(|v| !v.is_null()) {
+        args.previous_class_names = serde_json::from_value(previous.clone())
+            .context("previousClassNames must map settingsId to a class")?;
+    }
     args.target_settings_id_files = automation_strings(object, "targetSettingsIdFiles")
         .into_iter()
         .map(PathBuf::from)

@@ -2328,6 +2328,7 @@ pub(crate) fn push_request_with_reader_setting(
         "targetSettingsIds": args.target_settings_ids,
         "exactTargetIds": args.exact_target_ids,
         "previousInstancePaths": args.previous_instance_paths,
+        "previousClassNames": args.previous_class_names,
         "movedPaths": args.moved_paths,
         "targetSettingsIdFiles": args.target_settings_id_files,
         "targetProperties": args.target_properties,
@@ -2765,7 +2766,7 @@ pub(crate) fn project_pushes_stores_as_held(args: &PushEditorChangesArgs) -> Res
     project_files_say_all(args)
 }
 
-pub(super) fn collect_project_editor_changes(
+pub(crate) fn collect_project_editor_changes(
     args: &PushEditorChangesArgs,
 ) -> Result<(EditorChangeSet, Option<config::ProjectionStage>)> {
     collect_project_editor_changes_with_documents(args, PreparedEditorDocuments::default())
@@ -8673,17 +8674,18 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
         src_root,
         link_enforcement,
     )?;
-    if !args.previous_instance_paths.is_empty() {
-        for change in &mut changes.instance_changes {
-            if change.mode == "upsertInstances" {
-                for descriptor in &mut change.instances {
-                    if let Some((segments, ordinals)) =
-                        args.previous_instance_paths.get(&descriptor.settings_id)
-                    {
-                        descriptor.previous_path_segments.clone_from(segments);
-                        descriptor.previous_path_ordinals.clone_from(ordinals);
-                    }
-                }
+    if !args.previous_instance_paths.is_empty() || !args.previous_class_names.is_empty() {
+        let upserts = (changes.instance_changes.iter_mut())
+            .filter(|change| change.mode == "upsertInstances")
+            .flat_map(|change| &mut change.instances);
+        for descriptor in upserts {
+            let id = &descriptor.settings_id;
+            if let Some(class) = args.previous_class_names.get(id) {
+                descriptor.previous_class_name = Some(class.clone());
+            }
+            if let Some((segments, ordinals)) = args.previous_instance_paths.get(id) {
+                descriptor.previous_path_segments.clone_from(segments);
+                descriptor.previous_path_ordinals.clone_from(ordinals);
             }
         }
     }

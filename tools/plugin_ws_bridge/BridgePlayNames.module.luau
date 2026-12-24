@@ -509,10 +509,13 @@ local function watchUnits(subject, find)
 	return group.step
 end
 
-local function isUnit(object)
+local function isRig(object)
 	return object:IsA("Model")
 		and (object:FindFirstChildOfClass("Humanoid") or object:FindFirstChildOfClass("AnimationController")) ~= nil
-		and Players:GetPlayerFromCharacter(object) == nil
+end
+
+local function isUnit(object)
+	return isRig(object) and Players:GetPlayerFromCharacter(object) == nil
 end
 
 -- The units in a folder, also those that come while it is recorded.
@@ -736,7 +739,7 @@ local function follow(object)
 		end
 	elseif object.Parent then
 		local parent = object.Parent
-		if isUnit(object) then
+		if isRig(object) then
 			on(RunService.Heartbeat, watchUnits(subject, function()
 				return { object }
 			end))

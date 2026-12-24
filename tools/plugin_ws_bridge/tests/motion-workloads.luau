@@ -61,7 +61,7 @@ local ROOT = CFrame.new(0, 3, 0)
 -- `poses(t)` gives the X angle of a part by its index, or a CFrame.
 local function told(poses, options)
 	options = options or {}
-	local rig = { parts = PARTS, height = 5, inPlace = not options.world, loops = options.loops }
+	local rig = { parts = PARTS, height = 5, inPlace = not options.world, loops = options.loops, paces = options.loops or options.paces }
 	local frames, lines = {}, {}
 	for number = 0, 60 do
 		local t, turned = number / 60, {}
@@ -127,6 +127,11 @@ do
 	holds("a turn within one frame", (told(function(t)
 		return { [10] = if t > 0.5 then 80 else 0 }
 	end)), "RightHand turns 80 degrees within one frame at 0.52 s")
+	clean("a walk with something on it that ends elsewhere", (told(function(t)
+		local turned = walk(1)(t)
+		turned[8] = 40 * t
+		return turned
+	end, { paces = true })))
 	holds("a linear swing", (told(function(t)
 		return { [10] = 60 * math.abs(1 - 4 * math.abs(t - 0.5)) }
 	end, { loops = true })), "RightHand turns back at full speed at 0.25", "EasingStyle Cubic")
@@ -149,6 +154,12 @@ do
 	end, { world = function(t)
 		local after = math.max(t - 0.5, 0)
 		return ROOT * CFrame.new(0, if after > 0 and after < 0.15 then -0.5 else 0, -20 * math.min(after, 0.15))
+	end })))
+	clean("feet that shuffle once a body has stopped", (told(function(t)
+		local shuffles = CFrame.new(0, 0, -8 * math.clamp(t - 0.5, 0, 0.2))
+		return { [2] = shuffles, [5] = shuffles }
+	end, { world = function(t)
+		return ROOT * CFrame.new(0, if t < 0.35 then 0.5 else 0, -10 * math.min(t, 0.5))
 	end })))
 end
 
@@ -198,6 +209,9 @@ do
 	holds("a wall and a tilt", (filmed(function(t, number)
 		return CFrame.new(20 * eased(t / 2), 5, 0) * CFrame.Angles(0, 0, math.rad(20 * t)), if number == 60 then "Workspace.Wall" else nil
 	end)), "the camera goes through Workspace.Wall at 1.00 s", "tilted 40 degrees at 2.00 s")
+	holds("a hedge", (filmed(function(t, number)
+		return CFrame.new(20 * eased(t / 2), 5, 0), if number % 12 == 0 and number > 0 then `Bush{math.min(number // 12, 6)}` else nil
+	end)), "the camera goes through Bush1 at 0.20 s, then Bush2, Bush3, Bush4 and 2 more until 1.20 s")
 	assert(select(2, filmed(function()
 		return CFrame.new()
 	end)) ~= nil, "a still shot is a shot")
@@ -214,4 +228,79 @@ do
 	local _, facts = report(0.4, 5)
 	local said = facts.shake and table.concat(facts.shake, " | ")
 	assert(said == "0.10 to 0.27 s, by up to 0.2 studs and 0.0 degrees", said)
+end
+do
+	local KINDS = { Motor6D = "JointInstance", Part = "BasePart" }
+	local function add(class, parent, name, values)
+		local made = values or {}
+		made.ClassName, made.Name, made.Parent, made.inside = class, name or class, parent, {}
+		local function first(field, value)
+			for _, one in made:GetDescendants() do
+				if one[field] == value then
+					return one
+				end
+			end
+			return nil
+		end
+		function made:GetDescendants()
+			return self.inside
+		end
+		function made:QueryDescendants()
+			return {}
+		end
+		function made:IsDescendantOf()
+			return true
+		end
+		function made:IsA(kind)
+			return kind == class or kind == KINDS[class]
+		end
+		function made:FindFirstChild(wanted)
+			return first("Name", wanted)
+		end
+		function made:FindFirstChildOfClass(wanted)
+			return first("ClassName", wanted)
+		end
+		local above = parent
+		while above do
+			table.insert(above.inside, made)
+			above = above.Parent
+		end
+		return made
+	end
+	local rig = add("Model", nil, "Bot")
+	local function limb(name)
+		return add("Part", rig, name, { Size = Vector3.one, CFrame = CFrame.new(), Position = Vector3.zero })
+	end
+	local tracks
+	add("Motor6D", rig, "Waist", { Part0 = limb("HumanoidRootPart"), Part1 = limb("Body"), C0 = CFrame.new(), C1 = CFrame.new() })
+	add("Animator", add("AnimationController", rig), nil, { GetPlayingAnimationTracks = function()
+		return tracks
+	end })
+	local function track(holder, name, id, length, weight)
+		local animation = add("Animation", holder, name, { AnimationId = id })
+		return { Animation = animation, Length = length, WeightCurrent = weight }
+	end
+	tracks = {
+		track(add("StringValue", nil, "idle"), "Animation1", "rbxassetid://1", 2, 1),
+		track(add("StringValue", nil, "mood"), "Animation1", "rbxassetid://2", 0, 1),
+		track(nil, "Slash", "rbxassetid://3", 0, 0),
+	}
+	services.Workspace.Raycast = function() end
+	services.RunService.Heartbeat = signal()
+	services.ContentProvider = { GetAssetFetchStatus = function(_, id)
+		return roblox.Enum.AssetFetchStatus[if id == "rbxassetid://2" then "Success" else "Failure"]
+	end }
+	local report, stop = Motion.create({}).watch(rig)
+	for _ = 1, 10 do
+		services.RunService.Heartbeat.fire(1 / 60)
+	end
+	stop()
+	local lines, facts = report(0, 5)
+	local wrong = {}
+	for _, line in lines do
+		table.insert(wrong, line.t)
+	end
+	holds("one that did not load", table.concat(wrong, " | "), "plays Slash, whose rbxassetid://3 did not load")
+	assert(#wrong == 2, `a pose that loaded is no fault: {table.concat(wrong, " | ")}`)
+	assert(table.concat(facts.played, " | ") == "idle 0.02 to 0.17 s | mood 0.02 to 0.17 s", table.concat(facts.played, " | "))
 end

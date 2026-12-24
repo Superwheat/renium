@@ -3371,7 +3371,7 @@ pub(super) struct GotoArgs {
     )]
     pub(super) targets: Vec<String>,
     #[arg(
-        help = "A position to walk to after the others, for one that starts with a minus",
+        help = "A position to walk to after the others",
         long,
         value_name = "X,Y,Z|X,Z",
         allow_hyphen_values = true
@@ -3489,7 +3489,7 @@ pub(super) struct ShotArgs {
         help = "Show these moments side by side, in ms from when the effect --look-at names is played or --run starts",
         long,
         value_name = "0,100,250,600",
-        conflicts_with_all = ["preview", "like", "crop", "size", "annotate", "wait_assets", "output", "png"]
+        conflicts_with_all = ["preview", "like", "crop", "size", "annotate", "wait_assets"]
     )]
     pub(super) frames_ms: Option<String>,
     #[arg(
@@ -3537,7 +3537,10 @@ pub(super) struct CameraArgs {
         requires = "look_at"
     )]
     pub(super) play: Vec<String>,
-    #[arg(help = "Hide the interface for the picture and put it back", long)]
+    #[arg(
+        help = "Hide the interface for the picture and put it back; in Edit --look-at does so by itself",
+        long
+    )]
     pub(super) no_ui: bool,
     #[arg(
         help = "Light a dark place for the picture and put its own light back",
@@ -4121,6 +4124,10 @@ pub(super) struct PushEditorChangesArgs {
     #[arg(skip)]
     pub(crate) previous_instance_paths:
         std::collections::HashMap<String, (Vec<String>, Vec<usize>)>,
+    /// The classes that instances had before an edit gave them another, by
+    /// which Studio's are found.
+    #[arg(skip)]
+    pub(crate) previous_class_names: std::collections::HashMap<String, String>,
     /// Stores and script paths the live reparent settles with the subtree.
     #[arg(skip)]
     pub(crate) moved_paths: Vec<PathBuf>,
@@ -4244,6 +4251,7 @@ impl PushEditorChangesArgs {
             target_settings_id_files: Vec::new(),
             exact_target_ids: false,
             previous_instance_paths: std::collections::HashMap::new(),
+            previous_class_names: std::collections::HashMap::new(),
             moved_paths: Vec::new(),
             targets_extend_paths: false,
             link_project_root: None,

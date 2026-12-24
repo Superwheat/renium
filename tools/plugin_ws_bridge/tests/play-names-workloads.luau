@@ -90,6 +90,7 @@ local function new(class, parent, props)
 	end
 	if class == "Humanoid" then
 		fields.MoveDirection, fields.WalkToPoint, fields.WalkSpeed = Vector3.zero, Vector3.zero, 16
+		fields.GetState = function() return { Name = "Running" } end
 	end
 	for key, value in props or {} do
 		fields[key] = value
@@ -806,7 +807,7 @@ during(function()
 			jerks.Position += Vector3.new(16 * FRAME, 0, 0)
 		end
 		if clock > 2 then
-			falls.Position -= Vector3.new(0, 60 * FRAME, 0)
+			falls.Position += Vector3.new(16, -196 * (clock - 2), 0) * FRAME
 		end
 		gap = 10 + math.sin(clock * 9)
 	end
@@ -824,8 +825,8 @@ end)
 log = table.concat(rec(), "\n")
 for _, line in {
 	"Raiders: 7 units in 6 s, 7 at once at 0.1 s, 7 now; each walked ",
-	" studs/s, 8 spawns, 1 died",
-	"Raiders: 1 of 7 fell, Raider #6 237 studs at 5.9 s; at 250,3,60",
+	" studs, at 1", " studs/s while moving, 8 spawns, 1 died",
+	"Raiders: 1 of 7 fell, Raider #6 1534.4 studs at 5.9 s; at 251.6,1.9,60",
 	"Raiders: 3 of 7 walked on the spot for 3 s or more, most Raider #",
 	"x2",
 	"Raiders: 1 of 7 stood inside something solid, Raider #1; at ",
@@ -841,8 +842,37 @@ for _, line in {
 	has(log, line, "how the units moved")
 end
 for _, part in { "children", "changed place" } do
-	assert(not string.find(log, part, 1, true), `a unit that comes back from a pool is a spawn: {log}`)
+	assert(not string.find(log, part, 1, true), `a unit that comes back from a pool or falls did not jump: {log}`)
 end
+studio("client")
+player = join("Ann", 7)
+world.Players.LocalPlayer = player
+rec = select(2, get({ "rec" }))
+raiders = new("Folder", world.Workspace, { Name = "Raiders" })
+during(function()
+	local roots = {}
+	for row = 1, 3 do
+		local root = raider(Vector3.new(0, 3, 40 * row))
+		table.insert(roots, root)
+		new("Animator", root.Parent, { GetPlayingAnimationTracks = function() return if row == 1 then { "Walk" } else {} end })
+	end
+	local falls = raider(Vector3.new(250, 900, 60))
+	table.insert(roots, player.Character:FindFirstChild("HumanoidRootPart"))
+	rec(raiders, player.Character)
+	onFrame = function()
+		for _, root in roots do
+			root.Position += Vector3.new(16 * FRAME, 0, 0)
+		end
+		falls.Position -= Vector3.new(0, if clock * 5 % 1 < 0.5 then 500 else 100, 0) * FRAME
+	end
+	task.wait(0.8)
+	onFrame = nil
+	task.wait(2)
+end)
+log = table.concat(rec(), "\n")
+has(log, "Raiders: 2 of 4 walked with no animation playing, Raider #", "a short walk counts")
+has(log, "Ann: walked 10.9 studs in 2.8 s, at 15.6 studs/s while moving", "a player's character by its own name")
+assert(not string.find(log, "changed place", 1, true), `an uneven fall is no jump: {log}`)
 
 -- What the stores hold for a player.
 studio("server")

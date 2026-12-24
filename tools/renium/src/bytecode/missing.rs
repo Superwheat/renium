@@ -20,50 +20,60 @@ use crate::settings::bytecode::SettingsBytecode;
 use crate::settings::instance::{self as instance_api, AddInstanceSpec};
 
 /// Gives each of `paths` as the base64 text of a model with the instance in
-/// it, or false where Studio has none. A container Studio makes itself is no
-/// part of its model, which holds its children alone.
+/// it, or false where Studio has none, or why it cannot, in `refused`. A
+/// container Studio makes itself is no part of its model, which holds its
+/// children alone.
 const SERIALIZED: &str = r"
+local function hasOwnValues(container)
+	for _, property in game:GetService('ReflectionService'):GetPropertiesOfClass(container.ClassName) do
+		local ok, modified = pcall(container.IsPropertyModified, container, property.Name)
+		if ok and modified and property.Name ~= 'Parent' then return true end
+	end
+	return next(container:GetAttributes()) or container:GetTags()[1] or container:IsA('Terrain') and container:CountCells() > 0
+end
 local out = table.create(#paths, false)
-for index, names in paths do
-	local ok, inst = pcall(game.FindService, game, names[1])
-	if not ok then inst = nil end
-	for depth = 2, #names do
-		local found
-		for _, child in inst and inst:GetChildren() or {} do
-			if child.Name ~= names[depth] then continue end
-			if found then error(`{inst:GetFullName()} has several children named {child.Name}`, 0) end
-			found = child
+local ok, refused = pcall(function()
+	for index, names in paths do
+		local ok, inst = pcall(game.FindService, game, names[1])
+		if not ok then inst = nil end
+		for depth = 2, #names do
+			local found
+			for _, child in inst and inst:GetChildren() or {} do
+				if child.Name ~= names[depth] then continue end
+				if found then error(`{inst:GetFullName()} has several children named {child.Name}`, 0) end
+				found = child
+			end
+			inst = found
 		end
-		inst = found
-	end
-	if not inst then continue end
-	local roots = if containers[index] then inst:GetChildren() else { inst }
-	if containers[index] and (not inst:IsA('StarterPlayerScripts') or next(inst:GetAttributes()) or inst:GetTags()[1]) then
-		error(`{inst:GetFullName()} has values of its own`, 0)
-	end
-	if #roots == 0 then continue end
-	local inside = {}
-	for _, root in roots do
-		inside[root] = true
-		for _, item in root:GetDescendants() do inside[item] = true end
-	end
-	for item in inside do
-		if item.ClassName == 'PackageLink' then error(`{item.Parent:GetFullName()} is a package`, 0) end
-		if not item.Archivable then error(`{item:GetFullName()} is not Archivable`, 0) end
-		for class, properties in references do
-			if not item:IsA(class) then continue end
-			for _, property in properties do
-				local ok, value = pcall(function() return item[property] end)
-				if ok and value and not inside[value] then
-					error(`{item:GetFullName()}.{property} leads outside it`, 0)
+		if not inst then continue end
+		local roots = if containers[index] then inst:GetChildren() else { inst }
+		if containers[index] and hasOwnValues(inst) then
+			error(`{inst:GetFullName()} has values of its own`, 0)
+		end
+		if #roots == 0 then continue end
+		local inside = {}
+		for _, root in roots do
+			inside[root] = true
+			for _, item in root:GetDescendants() do inside[item] = true end
+		end
+		for item in inside do
+			if item.ClassName == 'PackageLink' then error(`{item.Parent:GetFullName()} is a package`, 0) end
+			if not item.Archivable then error(`{item:GetFullName()} is not Archivable`, 0) end
+			for class, properties in references do
+				if not item:IsA(class) then continue end
+				for _, property in properties do
+					local ok, value = pcall(function() return item[property] end)
+					if ok and value and not inside[value] then
+						error(`{item:GetFullName()}.{property} leads outside it`, 0)
+					end
 				end
 			end
 		end
+		local model = game:GetService('SerializationService'):SerializeInstancesAsync(roots)
+		out[index] = buffer.tostring(game:GetService('EncodingService'):Base64Encode(model))
 	end
-	local model = game:GetService('SerializationService'):SerializeInstancesAsync(roots)
-	out[index] = buffer.tostring(game:GetService('EncodingService'):Base64Encode(model))
-end
-return out";
+end)
+return if ok then out else { refused = refused }";
 
 /// `add_missing` of the parents an edit names, which tells what came in.
 pub(crate) fn add_missing_parents(
@@ -320,6 +330,9 @@ fn models_in_studio(
     let Some(answer) = edit_answer(settings_file.parent(), code, pushes)? else {
         return Ok(vec![None; paths.len()]);
     };
+    if let Some(refused) = answer["refused"].as_str() {
+        bail!("{refused}");
+    }
     answer
         .as_array()
         .filter(|models| models.len() == paths.len())

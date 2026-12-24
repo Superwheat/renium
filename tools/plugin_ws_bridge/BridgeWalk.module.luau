@@ -730,6 +730,15 @@ function BridgeWalk.create(context)
 		end
 
 		local function walkTo(target, label)
+			if typeof(target) == "Vector2" and BridgeWalk.ground(target.X, target.Y) == nil then
+				local asked = os.clock()
+				if workspace.StreamingEnabled then
+					player:RequestStreamAroundAsync(Vector3.new(target.X, root.Position.Y, target.Y), PATIENCE_SECONDS)
+				end
+				if BridgeWalk.ground(target.X, target.Y) == nil and os.clock() - asked < PATIENCE_SECONDS then
+					error({ "there is no ground" })
+				end
+			end
 			local traps = {}
 			for _, descendant in workspace:GetDescendants() do
 				local part = if descendant.ClassName == "TouchTransmitter" then descendant.Parent else nil

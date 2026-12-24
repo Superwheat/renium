@@ -118,7 +118,7 @@ local function sweep(center, size, offset)
 			nearest, hit = math.max(enter, 0), part
 		end
 	end
-	return if hit then { Instance = hit, Distance = nearest * offset.Magnitude } else nil
+	return if hit then { Instance = hit, Position = center + offset * nearest, Distance = nearest * offset.Magnitude } else nil
 end
 
 local function overlapping(center, size, parts)
@@ -452,6 +452,9 @@ assert(door.reached[1] == "touched Workspace.Door" and character.feet.Z > 18, do
 arrives(go({ { 15, 3, -25 }, { -15, 25 } }), 2, "positions in order, the second one on the ground")
 assert((character.feet - Vector3.new(-15, 0, 25)).Magnitude < 1.5, tostring(character.feet))
 says(go({ { 15, 60, 25 } }), "the floor under it is at Y=0, and `rbx go 15,25` walks to it", "a point high in the air")
+local from = clock
+says(go({ { 300, 0 } }), "Did not reach 300, 0: there is no ground", "a place beside the map")
+assert(clock - from < 1, "nobody walks to where there is no ground")
 
 scene()
 part(Workspace, "Ground", Vector3.new(0, -0.5, 0), Vector3.new(120, 1, 120))

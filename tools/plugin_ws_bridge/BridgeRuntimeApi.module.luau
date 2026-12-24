@@ -1263,8 +1263,9 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		return false
 	end
 
-	local function screenShare(object, screen: Vector2): number
-		local size = object.AbsoluteSize
+	-- Of the viewport, which ends at the device's cutouts as most guis do.
+	local function screenShare(object): number
+		local size, screen = object.AbsoluteSize, workspace.CurrentCamera.ViewportSize
 		return math.min(size.X, screen.X) * math.min(size.Y, screen.Y) / (screen.X * screen.Y)
 	end
 
@@ -1289,7 +1290,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 			if over == layer then
 				break
 			elseif
-				screenShare(hit, canvas.screen) > COVER_SHARE
+				screenShare(hit) > COVER_SHARE
 				and (standsInWorld(layer) or layer.DisplayOrder < over.DisplayOrder)
 				and hidesScreen(hit)
 			then
@@ -1597,7 +1598,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		local function openMenu(): (string?, any, boolean?)
 			local covered, cover, bare
 			for _, hit in shownAtCenter(playerGui, canvas) do
-				local share = screenShare(hit, canvas.screen)
+				local share = screenShare(hit)
 				if share < 0.05 then
 					continue
 				end
@@ -2889,7 +2890,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 			end
 			local dx, dy, screen = guiScreenArea()
 			local size = screen:Max(workspace.CurrentCamera.ViewportSize)
-			local info = { ok = true, token = token, opened = if #opened > 0 then opened else nil, persistentTouched = false, inset = { dx, dy }, viewportWidth = size.X, viewportHeight = size.Y }
+			local info = { ok = true, token = token, opened = if #opened > 0 then opened else nil, viewportWidth = size.X, viewportHeight = size.Y }
 			local scope = root
 			for _, name in { "annotate", "crop" } do
 				if params[name] then

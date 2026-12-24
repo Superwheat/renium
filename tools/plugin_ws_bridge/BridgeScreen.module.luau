@@ -377,8 +377,11 @@ function BridgeScreen.create(gui, followSounds)
 							note(change.key)
 						end
 					end
+					local character = game:GetService("Players").LocalPlayer.Character
+					local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+					local walks = humanoid ~= nil and humanoid.MoveDirection.Magnitude > 0
 					for name, value in holds do
-						if differs(held[name], value) then
+						if differs(held[name], value) and not (walks and name == "Character") then
 							note(name)
 						end
 					end
