@@ -32,8 +32,8 @@ use crate::bytecode::explorer::watch_parent_and_exit;
 use crate::cli::BridgeDaemonArgs;
 use crate::cli::args::CursorPollArgs;
 use crate::daemon::transport::{
-    DAEMON_CONTROL_IDLE_TIMEOUT, DEFAULT_DAEMON_CONTROL_PORT,
-    MAX_DAEMON_CONTROL_CONNECTIONS, host_port, is_loopback_endpoint, normalize_loopback_host,
+    DAEMON_CONTROL_IDLE_TIMEOUT, DEFAULT_DAEMON_CONTROL_PORT, MAX_DAEMON_CONTROL_CONNECTIONS,
+    host_port, is_loopback_endpoint, normalize_loopback_host,
 };
 use crate::project::config;
 use crate::snapshot::export::parse_bridge_ports;
