@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::cloud::{API_ROOT, read_many};
 
-const ASKED_AT_ONCE: usize = 16;
+pub(super) const ASKED_AT_ONCE: usize = 16;
 
 /// The types the Creator Store searches.
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -89,7 +89,7 @@ fn address(id: u64) -> String {
 /// What `url` answers anyone, an error status included. An edit goes on
 /// without its check when that takes too long.
 #[cfg(not(test))]
-fn public(url: &str) -> Result<Value> {
+pub(super) fn public(url: &str) -> Result<Value> {
     const ANSWER_WITHIN: std::time::Duration = std::time::Duration::from_secs(3);
     let response = match crate::cloud::agent().get(url).timeout(ANSWER_WITHIN).call() {
         Ok(response) | Err(ureq::Error::Status(_, response)) => response,
@@ -100,7 +100,7 @@ fn public(url: &str) -> Result<Value> {
 }
 
 #[cfg(test)]
-use tests::public;
+pub(super) use tests::public;
 
 /// The Creator Store's record of the asset `id`.
 fn store_record(id: u64) -> Result<Value> {
@@ -202,6 +202,13 @@ fn studio_images(assets: impl Iterator<Item = (u64, &'static str)>) -> Vec<Optio
 
 const UNTOLD_IMAGE: &str = "which loads as no picture, and only Studio can read its image: run this again with the place open, or take a decal that `rbx as` lists with a textureId";
 
+/// The assets `text` lists by their ids or links, or None for words to search.
+pub(crate) fn listed_ids(text: &str) -> Option<Vec<u64>> {
+    let words = text.split([',', ' ']).filter(|word| !word.is_empty());
+    let ids = words.map(asset_id).collect::<Option<Vec<_>>>()?;
+    (!ids.is_empty()).then_some(ids)
+}
+
 /// How to come by an asset of the type a property loads.
 fn finds(kind: &str) -> &'static str {
     match kind {
@@ -219,6 +226,25 @@ fn finds(kind: &str) -> &'static str {
 pub(crate) struct Assets(HashMap<u64, Option<Asset>>);
 
 impl Assets {
+    /// What each of `ids` is, for a list of them.
+    pub(crate) fn records(ids: &[u64]) -> Vec<Value> {
+        let Self(told) = Self::asked(ids.iter().copied());
+        let record = |id: &u64| {
+            let Some(asset) = told.get(id) else {
+                return json!({ "id": id, "problem": "Roblox did not answer" });
+            };
+            let Some(asset) = asset else {
+                return json!({ "id": id, "problem": "Roblox has no such asset" });
+            };
+            let mut record = json!({ "id": id, "name": asset.name, "type": asset.kind });
+            if let Some(image) = asset.image {
+                record["textureId"] = json!(image);
+            }
+            record
+        };
+        ids.iter().map(record).collect()
+    }
+
     fn asked(ids: impl IntoIterator<Item = u64>) -> Self {
         let ids = ids.into_iter().collect::<BTreeSet<_>>();
         let ids = ids.into_iter().collect::<Vec<_>>();
@@ -418,7 +444,7 @@ mod tests {
     use super::*;
 
     /// Answers in the form of Roblox's own, for a few ids.
-    pub(super) fn public(url: &str) -> Result<Value> {
+    pub(in crate::cloud::assets) fn public(url: &str) -> Result<Value> {
         let mut ids = url.split('/').filter_map(|part| part.parse::<u64>().ok());
         let id = ids.next_back().unwrap();
         if url.contains("/toolbox-service/") {
@@ -444,6 +470,23 @@ mod tests {
             _ => bail!("no answer"),
         };
         Ok(json!({"AssetId": id, "AssetTypeId": number, "Name": name}))
+    }
+
+    #[test]
+    fn a_list_of_ids_is_told_instead_of_searched() {
+        for words in ["smoke", "smoke 4x4", "901 coin", " "] {
+            assert_eq!(listed_ids(words), None, "{words}");
+        }
+        let ids = listed_ids("rbxassetid://901, 904 999,1").unwrap();
+        assert_eq!(
+            Assets::records(&ids),
+            [
+                json!({ "id": 901, "name": "Coin", "type": "Decal", "textureId": 911 }),
+                json!({ "id": 904, "name": "Punch", "type": "Audio" }),
+                json!({ "id": 999, "problem": "Roblox has no such asset" }),
+                json!({ "id": 1, "problem": "Roblox did not answer" }),
+            ]
+        );
     }
 
     #[test]

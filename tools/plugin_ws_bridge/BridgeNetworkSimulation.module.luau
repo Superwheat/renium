@@ -28,7 +28,8 @@ function NetworkSimulation.create(getSettings)
 		return result
 	end
 
-	function api.restore()
+	-- `waiting` leaves what differs for later: another plugin may put that back.
+	function api.restore(waiting)
 		if next(baseline) == nil then
 			return
 		end
@@ -37,11 +38,14 @@ function NetworkSimulation.create(getSettings)
 			local key, name = property[1], property[2]
 			if baseline[key] ~= nil then
 				-- Do not undo a later manual change or another plugin's setting.
-				if near(service[name], written[key]) then
+				local own = near(service[name], written[key])
+				if own then
 					service[name] = baseline[key]
 					assert(near(service[name], baseline[key]), `Studio did not restore {name}`)
 				end
-				baseline[key], written[key] = nil, nil
+				if own or not waiting then
+					baseline[key], written[key] = nil, nil
+				end
 			end
 		end
 	end
@@ -110,7 +114,7 @@ function NetworkSimulation.create(getSettings)
 		local changedNames = {}
 		for _, property in changed do
 			local key = property[1]
-			if params.client then
+			if params.client or params.test then
 				if baseline[key] == nil then
 					baseline[key] = before[key]
 				end

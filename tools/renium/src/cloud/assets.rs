@@ -15,6 +15,7 @@ use crate::studio::bridge::{BridgeServer, BridgeTarget};
 
 mod batch;
 pub(crate) mod named;
+pub(crate) mod pictures;
 pub(crate) use batch::{BatchOptions, prepare_batch};
 
 const MAX_UPLOAD_BYTES: u64 = 20 * 1024 * 1024;
