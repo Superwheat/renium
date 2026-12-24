@@ -16,6 +16,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <exception>
 #include <functional>
+#include <future>
 #include <limits>
 #include <limits.h>
 #include <mach-o/dyld.h>
@@ -28,6 +29,7 @@
 #include <libkern/OSCacheControl.h>
 #include <memory>
 #include <mutex>
+#include <poll.h>
 #include <pthread.h>
 #include <sstream>
 #include <stdexcept>
@@ -118,7 +120,7 @@ struct DataModelScanStats
 };
 
 static constexpr std::uint32_t Magic = 0x4d4e4552;
-static constexpr std::uint32_t Version = 22;
+static constexpr std::uint32_t Version = 23;
 // Typed deadline verdict; keep in sync with serializer/macos_deadline.rs.
 static constexpr std::uint32_t PropertyDeadlineStatus = 21;
 // Command 3 does not use factoryRva as a function address. Its top bit opts in
@@ -1176,6 +1178,7 @@ struct PropertyPermit
 };
 struct PropertyModelContext;
 #include "renium_studio_functions.h"
+#include "renium_attribute_observation_macos.h"
 
 #include "renium_property_task.h"
 using PropertyDeadlineExceeded = renium_property_task::DeadlineExceeded;
@@ -1190,12 +1193,14 @@ struct PropertyCallTask
     PropertyCallParams params{};
     std::string extraInput;
     std::shared_ptr<renium_functions::Completion> function;
+    std::shared_ptr<renium_attribute_observation::Observation> observation;
     bool prepareOnly = false;
     std::shared_ptr<PropertyModelContext> modelContext;
     std::chrono::steady_clock::time_point deadline;
     std::mutex mutex;
     std::condition_variable completed;
     bool done = false;
+    bool abandoned = false;
     bool deadlineExceeded = false;
     std::string error;
     std::vector<unsigned char> output;
@@ -1256,6 +1261,58 @@ static void FinishPropertyError(const std::shared_ptr<PropertyCallTask>& task, c
     task->completed.notify_all();
 }
 
+// Instance.GetDebugId and where an instance holds its children, both found by
+// the host.
+struct IdentityBinding
+{
+    std::uintptr_t descriptor, table, member, function, children;
+    std::uint64_t count;
+
+    std::string DebugId(void* instance) const
+    {
+        auto id = reinterpret_cast<std::string (*)(void*, int)>(function)(instance, 32);
+        if (id.empty() || id.size() >= 48 || id.find('\0') != std::string::npos)
+            throw std::runtime_error("Native debug identity is invalid");
+        return id;
+    }
+    // The caller holds the place on its write queue.
+    std::pair<const SharedInstance*, std::size_t> Children(std::uintptr_t instance) const
+    {
+        const auto list = *reinterpret_cast<const std::uintptr_t*>(instance + children);
+        if (!list) return {};
+        std::uintptr_t bounds[3]{};
+        std::memcpy(bounds, reinterpret_cast<const void*>(list), sizeof(bounds));
+        if ((!bounds[0] && (bounds[1] || bounds[2])) || bounds[1] < bounds[0] ||
+            bounds[2] < bounds[1] || (bounds[1] - bounds[0]) % sizeof(SharedInstance))
+            throw std::runtime_error("Native identity children vector changed");
+        return {reinterpret_cast<const SharedInstance*>(bounds[0]), (bounds[1] - bounds[0]) / sizeof(SharedInstance)};
+    }
+};
+
+static IdentityBinding TakeIdentityBinding(std::string_view& input)
+{
+    IdentityBinding binding{};
+    if (input.size() < sizeof(binding))
+        throw std::runtime_error("Native identity request is truncated");
+    std::memcpy(&binding, input.data(), sizeof(binding));
+    input.remove_prefix(sizeof(binding));
+    const auto equal = [](std::uintptr_t at, std::uintptr_t expected) {
+        std::uintptr_t value = 0;
+        return ReadValue(at, value) && value == expected;
+    };
+    if (binding.member < 8 || binding.member > 4096 || binding.member % 8 ||
+        binding.children > 2048 || binding.children % 8 || !equal(binding.descriptor, binding.table) ||
+        !equal(binding.descriptor + binding.member, binding.function) || !equal(binding.descriptor + binding.member + 8, 0))
+        throw std::runtime_error("Native identity binding changed");
+    return binding;
+}
+
+static PropertyIdentity ReadIdentity(const PropertyCallParams& p, void* instance)
+{
+    return reinterpret_cast<PropertyIdentity (*)(void*, void*)>(p.identityGetter)(
+        reinterpret_cast<void*>(p.identityBinding), instance);
+}
+
 static void CapturePropertyIdentities(const std::shared_ptr<PropertyCallTask>& task,
     std::vector<unsigned char>& output)
 {
@@ -1263,27 +1320,20 @@ static void CapturePropertyIdentities(const std::shared_ptr<PropertyCallTask>& t
     const bool detailed = timing && timing->detailed;
     if (timing) timing->captureBegin = timing->now();
     const auto& p = task->params;
-    std::uint64_t fields[6]{};
-    if (p.inputSize < sizeof(fields))
-        throw std::runtime_error("Native identity request is truncated");
-    std::memcpy(fields, p.input, sizeof(fields));
-    const auto descriptor = fields[0], table = fields[1], memberOffset = fields[2], function = fields[3];
-    const auto childrenOffset = fields[4], count = fields[5];
+    std::string_view input(p.input, p.inputSize);
+    const auto binding = TakeIdentityBinding(input);
     const auto equal = [](std::uintptr_t at, std::uintptr_t expected) {
         std::uintptr_t value = 0;
         return ReadValue(at, value) && value == expected;
     };
-    if (count < 1 || count > 64 || p.inputSize != sizeof(fields) + count * sizeof(SharedInstance) ||
-        memberOffset < 8 || memberOffset > 4096 || memberOffset % 8 ||
-        childrenOffset > 2048 || childrenOffset % 8 || !equal(descriptor, table) ||
-        !equal(descriptor + memberOffset, function) || !equal(descriptor + memberOffset + 8, 0))
-        throw std::runtime_error("Native identity binding changed");
+    if (binding.count < 1 || binding.count > 64 || input.size() != binding.count * sizeof(SharedInstance))
+        throw std::runtime_error("Native identity services changed");
     struct Entry { SharedInstance value; std::uintptr_t parent; };
     std::vector<Entry> pending;
-    for (std::size_t i = 0; i < count; ++i)
+    for (std::size_t i = 0; i < binding.count; ++i)
     {
         SharedInstance root{};
-        std::memcpy(&root, p.input + sizeof(fields) + i * sizeof(root), sizeof(root));
+        std::memcpy(&root, input.data() + i * sizeof(root), sizeof(root));
         SharedInstance self{};
         const auto instance = reinterpret_cast<std::uintptr_t>(root.instance);
         if (!instance || !root.owner || !ReadMemory(instance + p.selfOffset, &self, sizeof(self)) ||
@@ -1317,33 +1367,21 @@ static void CapturePropertyIdentities(const std::shared_ptr<PropertyCallTask>& t
         // This task holds the DataModel on its write queue; these non-yielding
         // inherited getters cannot release the live hierarchy or run Lua.
         const auto getterBegin = detailed ? timing->now() : 0;
-        const auto identity = reinterpret_cast<PropertyIdentity (*)(void*, void*)>(p.identityGetter)(
-            reinterpret_cast<void*>(p.identityBinding), entry.value.instance);
+        const auto identity = ReadIdentity(p, entry.value.instance);
         const auto debugBegin = detailed ? timing->now() : 0;
-        const auto debug = reinterpret_cast<std::string (*)(void*, int)>(function)(entry.value.instance, 32);
+        const auto debug = binding.DebugId(entry.value.instance);
         if (detailed) {
             timing->identityUs.fetch_add(debugBegin - getterBegin, std::memory_order_relaxed);
             timing->debugUs.fetch_add(timing->now() - debugBegin, std::memory_order_relaxed);
         }
-        if (debug.empty() || debug.size() >= 48 || debug.find('\0') != std::string::npos)
-            throw std::runtime_error("Native debug identity is invalid");
         const auto offset = output.size();
         output.resize(offset + 64, 0);
         std::memcpy(output.data() + offset, &identity, 16);
         std::memcpy(output.data() + offset + 16, debug.data(), debug.size());
-        const auto children = *reinterpret_cast<const std::uintptr_t*>(instance + childrenOffset);
-        if (!children) continue;
-        std::uintptr_t bounds[3]{};
-        std::memcpy(bounds, reinterpret_cast<const void*>(children), sizeof(bounds));
-        if ((!bounds[0] && (bounds[1] || bounds[2])) || bounds[1] < bounds[0] ||
-            bounds[2] < bounds[1] || (bounds[1] - bounds[0]) % sizeof(SharedInstance))
-            throw std::runtime_error("Native identity children vector changed");
-        const auto childCount = (bounds[1] - bounds[0]) / sizeof(SharedInstance);
+        const auto [children, childCount] = binding.Children(instance);
         if (childCount > 1000000 - seen.size() || pending.size() + childCount > 1000000)
             throw std::runtime_error("Native identity graph exceeds its limit");
-        if (!childCount) continue;
-        const auto values = reinterpret_cast<const SharedInstance*>(bounds[0]);
-        for (std::size_t i = 0; i < childCount; ++i) pending.push_back({values[i], instance});
+        for (std::size_t i = 0; i < childCount; ++i) pending.push_back({children[i], instance});
     }
     if (output.size() == initialSize)
         throw std::runtime_error("Native identity capture is empty");
@@ -1351,6 +1389,82 @@ static void CapturePropertyIdentities(const std::shared_ptr<PropertyCallTask>& t
         timing->identityRows = seen.size();
         timing->captureEnd = timing->now();
     }
+}
+
+// The UniqueId of the instance at each path, then all of them with what they
+// hold as the engine writes a file. The first segment of a path is a service.
+static void CaptureInstances(const std::shared_ptr<PropertyCallTask>& task, std::vector<unsigned char>& output)
+{
+    struct Segment { std::uint32_t ordinal; std::string name; };
+    struct Root { std::vector<Segment> path; std::string debugId; SharedInstance at; };
+    const auto& p = task->params;
+    std::string_view input = task->extraInput;
+    const auto binding = TakeIdentityBinding(input);
+    const auto number = [&] {
+        std::uint32_t value = 0;
+        if (input.size() < sizeof(value)) throw std::runtime_error("Native instance request is truncated");
+        std::memcpy(&value, input.data(), sizeof(value));
+        input.remove_prefix(sizeof(value));
+        return value;
+    };
+    const auto text = [&] {
+        const auto size = number();
+        if (input.size() < size) throw std::runtime_error("Native instance request is truncated");
+        const std::string value(input.substr(0, size));
+        input.remove_prefix(size);
+        return value;
+    };
+    const auto writer = std::uint64_t{number()} | std::uint64_t{number()} << 32;
+    if (binding.count < 1 || binding.count > 256) throw std::runtime_error("Invalid native instance count");
+    std::vector<Root> roots(binding.count);
+    std::size_t deepest = 0;
+    for (auto& root : roots) {
+        root.debugId = text();
+        for (auto depth = number(); depth; --depth) { const auto ordinal = number(); root.path.push_back({ordinal, text()}); }
+        root.at.instance = reinterpret_cast<void*>(task->modelContext->instance);
+        deepest = std::max(deepest, root.path.size());
+    }
+    for (std::size_t depth = 0; depth < deepest; ++depth) {
+        std::unordered_map<void*, std::unordered_map<std::string, std::vector<SharedInstance>>> wanted;
+        for (const auto& root : roots)
+            if (depth < root.path.size()) wanted[root.at.instance][root.path[depth].name];
+        for (auto& [parent, names] : wanted) {
+            const auto [children, count] = binding.Children(reinterpret_cast<std::uintptr_t>(parent));
+            for (std::size_t i = 0; i < count; ++i) {
+                if (i % 4096 == 0) renium_property_task::CheckDeadline(task->deadline, "Native instance capture exceeded its deadline");
+                std::string name;
+                if (depth) name = reinterpret_cast<std::string (*)(void*, void*)>(p.getter)(reinterpret_cast<void*>(p.descriptor), children[i].instance);
+                else ReadInstanceClass(reinterpret_cast<std::uintptr_t>(children[i].instance), name);
+                if (const auto found = names.find(name); found != names.end()) found->second.push_back(children[i]);
+            }
+        }
+        for (auto& root : roots) {
+            if (depth >= root.path.size()) continue;
+            const auto& [ordinal, name] = root.path[depth];
+            const auto& found = wanted[root.at.instance][name];
+            if (ordinal ? found.size() < ordinal : found.size() != 1)
+                throw std::runtime_error("A touched instance is gone or stands elsewhere");
+            root.at = found[ordinal ? ordinal - 1 : 0];
+        }
+    }
+    std::vector<SharedInstance> instances;
+    for (const auto& root : roots) {
+        if (root.path.empty() || binding.DebugId(root.at.instance) != root.debugId)
+            throw std::runtime_error("A touched instance is gone or stands elsewhere");
+        const auto identity = ReadIdentity(p, root.at.instance);
+        const auto bytes = reinterpret_cast<const unsigned char*>(&identity);
+        output.insert(output.end(), bytes, bytes + sizeof(identity));
+        instances.push_back(root.at);
+    }
+    std::ostringstream stream(std::ios::binary | std::ios::out);
+    // The stream, a place or null, the instances, a context, flags and seven
+    // more pointers; Studio saves a place with these flags and no context.
+    using Writer = void (*)(std::ostream*, void*, const std::vector<SharedInstance>*, void*, std::uint32_t,
+        void*, void*, void*, void*, void*, void*, void*);
+    reinterpret_cast<Writer>(writer)(&stream, reinterpret_cast<void*>(task->modelContext->instance), &instances, nullptr, 0x40,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+    const auto written = stream.str();
+    output.insert(output.end(), written.begin(), written.end());
 }
 
 static void ExecutePropertyCall(const std::shared_ptr<PropertyCallTask>& task)
@@ -1392,17 +1506,21 @@ static void ExecutePropertyCall(const std::shared_ptr<PropertyCallTask>& task)
             throw std::runtime_error("Protected property identity expired");
         // Only retain the instance after validation on its DataModel queue.
         const auto owner = std::shared_ptr<void>(reinterpret_cast<void*>(p.owner), ReleaseOwner);
-        const auto identity = reinterpret_cast<PropertyIdentity (*)(void*, void*)>(p.identityGetter)(
-            reinterpret_cast<void*>(p.identityBinding), reinterpret_cast<void*>(p.instance));
+        const auto identity = ReadIdentity(p, reinterpret_cast<void*>(p.instance));
         output.resize(sizeof(identity));
         std::memcpy(output.data(), &identity, sizeof(identity));
         if (p.operation != 0)
         {
-            // Operations 3 and 4 atomically identify and read, never write.
-            if (p.operation != 3 && p.operation != 4 &&
+            // These identify their target and read, but never write.
+            if (p.operation != 3 && p.operation != 4 && p.operation < 10 &&
                 std::memcmp(&identity, p.expectedIdentity, sizeof(identity)) != 0)
                 throw std::runtime_error("Protected property instance identity changed");
-            if (p.operation == 9) {
+            if (p.operation == 10) CaptureInstances(task, output);
+            else if (p.operation == 11)
+                renium_attribute_observation::Observation::Begin(task->observation, {p.input, p.inputSize}, p.instance,
+                    reinterpret_cast<void*>(p.owner), p.parentOffset, p.ancestors[p.ancestorCount - 1], ReadMemory,
+                    [](void* held) { return RetainOwner(held) ? std::shared_ptr<void>(held, ReleaseOwner) : std::shared_ptr<void>{}; });
+            else if (p.operation == 9) {
                 task->function = renium_functions::Begin(reinterpret_cast<void*>(p.instance), owner,
                     p.input, p.inputSize, ReadMemory);
             }
@@ -1494,6 +1612,8 @@ static void ExecutePropertyCall(const std::shared_ptr<PropertyCallTask>& task)
     catch (...) { error = "Studio raised an unknown protected-property exception"; }
     {
         std::lock_guard lock(task->mutex);
+        // Nobody waits any more who could end what this began.
+        if (task->observation && (task->abandoned || !error.empty())) task->observation->Finish();
         task->error = std::move(error);
         task->deadlineExceeded = deadlineExceeded;
         task->output = std::move(output);
@@ -1511,11 +1631,31 @@ static void SubmitPropertyCall(void* context, std::uintptr_t submit, const std::
     });
 }
 
+static void EndObservation(const std::shared_ptr<PropertyCallTask>& begun, std::uintptr_t submit)
+{
+    // A place that closed took its signal along.
+    const auto& model = begun->modelContext;
+    const auto owner = RetainModelOwner(model->owner, {});
+    void* context = nullptr;
+    std::string problem;
+    const DataModelLayout layout{static_cast<std::size_t>(model->instance - model->model), model->childrenOffset};
+    if (!owner || !ResolveDataModelTaskContext(reinterpret_cast<void*>(model->model), layout, begun->queue, context, problem)) return;
+    const auto finished = std::make_shared<std::promise<void>>();
+    const auto wait = finished->get_future();
+    renium_tagged::Callback callback{[observation = begun->observation, finished] {
+        observation->Finish();
+        finished->set_value();
+    }};
+    if (reinterpret_cast<bool (*)(void*, renium_tagged::Callback*, std::uint32_t)>(submit)(context, &callback, 1))
+        wait.wait_for(std::chrono::seconds(3));
+}
+
+// `end` is set where the call began something that lasts until it is ended.
 static bool RunPropertyCall(std::string_view payload, const std::string& title,
     const mach_header_64* header, std::intptr_t slide, std::uintptr_t submit,
     std::vector<unsigned char>& output, std::string& error, bool prepareOnly,
     const std::shared_ptr<PropertyPermit>& permit,
-    const std::shared_ptr<PropertyTiming>& timing)
+    const std::shared_ptr<PropertyTiming>& timing, std::function<void()>& end)
 {
     auto task = std::make_shared<PropertyCallTask>();
     const auto queue = payload.substr(0, sizeof(task->queue));
@@ -1543,12 +1683,14 @@ static bool RunPropertyCall(std::string_view payload, const std::string& title,
         task->extraInput.assign(payload.data() + sizeof(PropertyCallParams), payload.size() - sizeof(PropertyCallParams));
     }
     const auto& p = task->params;
-    if (p.operation > 9 || p.inputSize > sizeof(p.input) || p.ancestorCount < 2 || p.ancestorCount > 65 ||
-        (p.operation == 7 ? task->extraInput.empty() : !task->extraInput.empty()) ||
+    if (p.operation > 11 || p.inputSize > sizeof(p.input) || p.ancestorCount < 2 || p.ancestorCount > 65 ||
+        (p.operation == 7 || p.operation == 10 ? task->extraInput.empty() : !task->extraInput.empty()) ||
         p.timeoutMs < 1 || p.ancestors[0] != p.instance)
         throw std::runtime_error("Invalid protected-property request");
     if (p.operation == 9)
         renium_functions::ValidateCallContract(p.input, p.inputSize);
+    if (p.operation == 11)
+        task->observation = std::make_shared<renium_attribute_observation::Observation>();
     task->deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(p.timeoutMs);
     struct Submission
     {
@@ -1644,7 +1786,10 @@ static bool RunPropertyCall(std::string_view payload, const std::string& title,
     }
     std::unique_lock taskLock(task->mutex);
     if (!task->completed.wait_until(taskLock, task->deadline, [&]() { return task->done; }))
+    {
+        task->abandoned = true;
         throw PropertyDeadlineExceeded("Protected property task timed out; inspect the value before repeating a write");
+    }
     if (task->deadlineExceeded)
         throw PropertyDeadlineExceeded(task->error);
     error = task->error;
@@ -1655,6 +1800,10 @@ static bool RunPropertyCall(std::string_view payload, const std::string& title,
         const auto value = task->function->Wait(remaining);
         output.insert(output.end(), value.begin(), value.end());
     }
+    if (error.empty() && task->observation) {
+        task->permit.reset();
+        end = [task, submit] { EndObservation(task, submit); };
+    }
     return error.empty();
 }
 
@@ -1664,7 +1813,7 @@ static Response PropertyTransport(
     const std::string& title,
     std::vector<unsigned char>& output,
     const std::shared_ptr<PropertyPermit>& permit,
-    const std::shared_ptr<PropertyTiming>& timing)
+    const std::shared_ptr<PropertyTiming>& timing, std::function<void()>& end)
 {
     Response response{Magic, 20, 0, 0, {}};
     std::intptr_t slide = 0;
@@ -1765,7 +1914,7 @@ static Response PropertyTransport(
     }
     else if (request.reserved == 2)
     {
-        if (!RunPropertyCall(payload, title, header, slide, submit, output, error, false, permit, timing))
+        if (!RunPropertyCall(payload, title, header, slide, submit, output, error, false, permit, timing, end))
         {
             SetError(response, error);
             return response;
@@ -1773,7 +1922,7 @@ static Response PropertyTransport(
     }
     else if (request.reserved == 4)
     {
-        if (!RunPropertyCall(payload, title, header, slide, submit, output, error, true, permit, timing))
+        if (!RunPropertyCall(payload, title, header, slide, submit, output, error, true, permit, timing, end))
         {
             SetError(response, error);
             return response;
@@ -1820,9 +1969,10 @@ static Response PropertyTransport(
     return response;
 }
 
-static void RespondToClient(int client, const Request& request, const std::string& path,
+static std::function<void()> RespondToClient(int client, const Request& request, const std::string& path,
     const std::string& title, const std::shared_ptr<PropertyPermit>& permit = {})
 {
+    std::function<void()> end;
     Response response{Magic, 7, 0, 0, {}};
     std::vector<unsigned char> propertyOutput;
     std::shared_ptr<PropertyTiming> timing;
@@ -1831,7 +1981,7 @@ static void RespondToClient(int client, const Request& request, const std::strin
         if (request.command == 3 && (request.reserved == 0 || request.reserved == 2 || request.reserved == 4))
             timing = std::make_shared<PropertyTiming>((request.factoryRva & PropertyPhaseTimingFlag) != 0);
         if (request.command == 3)
-            response = PropertyTransport(request, path, title, propertyOutput, permit, timing);
+            response = PropertyTransport(request, path, title, propertyOutput, permit, timing, end);
         else
             response = Serialize(request, path, title);
     }
@@ -1854,6 +2004,7 @@ static void RespondToClient(int client, const Request& request, const std::strin
     WriteExact(client, &response, sizeof(response));
     if (request.command == 3 && response.status == 0 && !propertyOutput.empty())
         WriteExact(client, propertyOutput.data(), propertyOutput.size());
+    return end;
 }
 
 struct ClientSocket
@@ -1880,7 +2031,14 @@ static void* RunPropertyClient(void* raw) noexcept
     const ClientSocket socket(state->client);
     try
     {
-        RespondToClient(socket.fd, state->request, state->path, state->title, state->permit);
+        if (const auto end = RespondToClient(socket.fd, state->request, state->path, state->title, state->permit))
+        {
+            // The connection is the lease. It also ends with a host that crashes.
+            state->permit.reset();
+            pollfd host{socket.fd, POLLIN, 0};
+            while (poll(&host, 1, -1) < 0 && errno == EINTR) {}
+            end();
+        }
     }
     catch (...)
     {

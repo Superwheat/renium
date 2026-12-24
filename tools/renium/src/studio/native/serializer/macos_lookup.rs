@@ -26,13 +26,15 @@ pub(super) struct Build {
     undo_selection: Found<Vec<u64>>,
     playback: Found<u64>,
     terrain_listener: Found<Listener>,
+    stream_writer: Found<u64>,
+    observation: Found<Observation>,
     text: Found<Text>,
     members: OnceLock<Vec<Result<Arc<Member>, String>>>,
     properties: Mutex<HashMap<u64, Result<Property, String>>>,
 }
 
 /// The reflected members Renium uses whatever place is open.
-const MEMBERS: [(&str, &str); 14] = [
+const MEMBERS: [(&str, &str); 16] = [
     ("RBX::Instance", "Name"),
     ("RBX::Instance", "UniqueId"),
     ("RBX::Instance", "GetDebugId"),
@@ -40,6 +42,8 @@ const MEMBERS: [(&str, &str); 14] = [
     ("RBX::ChangeHistoryService", "Undo"),
     ("RBX::ChangeHistoryService", "Redo"),
     ("RBX::ChangeHistoryService", "FinishRecording"),
+    ("RBX::ChangeHistoryService", "SetEnabled"),
+    ("RBX::ObjectValue", "Changed"),
     ("RBX::MegaClusterInstance", "SmoothGrid"),
     ("RBX::MegaClusterInstance", "PhysicsGrid"),
     ("RBX::MegaClusterInstance", "AcquisitionMethod"),
@@ -50,7 +54,7 @@ const MEMBERS: [(&str, &str); 14] = [
 ];
 
 /// The C++ types of the reflected functions Renium calls itself.
-const FUNCTIONS: [(&str, &str); 4] = [
+const FUNCTIONS: [(&str, &str); 5] = [
     (
         "Clear",
         "RBX::Reflection::BoundFuncDesc<RBX::MegaClusterInstance, void (), false, 0>",
@@ -66,6 +70,10 @@ const FUNCTIONS: [(&str, &str); 4] = [
     (
         "GetDocumentationUrl",
         "RBX::Reflection::BoundFuncDesc<RBX::HttpRbxApiService, std::string (std::string), false, 1>",
+    ),
+    (
+        "SetEnabled",
+        "RBX::Reflection::BoundFuncDesc<RBX::ChangeHistoryService, void (bool), false, 1>",
     ),
 ];
 
@@ -105,6 +113,8 @@ impl Build {
             undo_selection: OnceLock::new(),
             playback: OnceLock::new(),
             terrain_listener: OnceLock::new(),
+            stream_writer: OnceLock::new(),
+            observation: OnceLock::new(),
             text: OnceLock::new(),
             members: OnceLock::new(),
             properties: Mutex::default(),
@@ -160,6 +170,12 @@ impl Build {
     pub fn terrain_listener(&self) -> Result<Listener> {
         kept(&self.terrain_listener, || terrain_listener(&self.image))
     }
+    pub fn stream_writer(&self) -> Result<u64> {
+        kept(&self.stream_writer, || stream_writer(&self.image))
+    }
+    pub fn observation(&self) -> Result<Observation> {
+        kept(&self.observation, || observation(self))
+    }
 
     /// What an operation finds in this build, and the functions among it that a
     /// running Studio must still have as they are in its executable. `member`
@@ -198,9 +214,10 @@ impl Build {
             NativeOperation::Capture => {
                 let (_, identity) = self.identity(&*member("RBX::Instance", "UniqueId")?)?;
                 let debug = self.call("GetDebugId", &*member("RBX::Instance", "GetDebugId")?)?;
+                let writer = self.stream_writer()?;
                 (
-                    json!({"identityGetter": rva(identity.function), "debugIdGetter": rva(debug.function)}),
-                    vec![identity.function, debug.function],
+                    json!({"identityGetter": rva(identity.function), "debugIdGetter": rva(debug.function), "streamWriter": rva(writer)}),
+                    vec![identity.function, debug.function, writer],
                 )
             }
             NativeOperation::FunctionCalls => {
@@ -250,6 +267,14 @@ impl Build {
                 (
                     json!({"table": rva(listener.table), "listenerOffset": listener.offset, "slot": listener.slot, "methods": listener.count}),
                     vec![method.function],
+                )
+            }
+            NativeOperation::AttributeObservation => {
+                let found = self.observation()?;
+                let relay = relay(&self.image, &*self.member("RBX::ObjectValue", "Changed")?)?;
+                (
+                    json!({"placeField": found.place, "signalOffset": found.signal, "connect": rva(found.connect), "assign": rva(found.assign), "relayOffset": relay.offset, "fire": rva(relay.fire)}),
+                    [&found.functions[..], &relay.functions()].concat(),
                 )
             }
             NativeOperation::UndoSelection => {
@@ -1110,6 +1135,267 @@ fn terrain_listener(image: &Image) -> Result<Listener> {
     })
 }
 
+/// The function that writes instances as a binary file to a stream. It takes
+/// the stream, an instance or null, the chosen instances, a context, flags
+/// and seven more pointers, each of which may be null.
+fn stream_writer(image: &Image) -> Result<u64> {
+    let mut found = (image.callers(&image.stream_writers).into_iter())
+        .map(|(caller, _, _)| caller)
+        .collect::<BTreeSet<_>>();
+    for chunk in ["INST", "PROP", "PRNT", "END"] {
+        let users = containing(image, &image.strings(chunk));
+        found.retain(|function| users.contains(function));
+    }
+    let writer = one(found, "The function that writes instances to a stream")?;
+    ensure!(
+        (image.callers(&[writer].into()).iter())
+            .any(|(caller, _, _)| hands_kept_arguments(image, *caller, writer)),
+        "The function that writes instances to a stream takes other arguments"
+    );
+    Ok(writer)
+}
+
+/// Whether a queued call hands the writer ten values it kept and two nulls.
+fn hands_kept_arguments(image: &Image, function: u64, writer: u64) -> bool {
+    let mut handed = false;
+    Flow::new(image).run(function, &[], &mut |flow, call, state| {
+        if call.target == Some(Value::constant(writer))
+            && let Some(stack) = state.register(31)
+        {
+            let passed = (0..4).map(|index| flow.load(state, stack.add(index * 8), 8));
+            let arguments = (call.arguments[..8].iter().copied())
+                .chain(passed)
+                .collect::<Vec<_>>();
+            let fields = (arguments[..10].iter().enumerate())
+                .filter_map(|(index, value)| {
+                    let (at, size) = flow.source_of((*value)?)?;
+                    (at.root == THIS.root && size == if index == 4 { 4 } else { 8 })
+                        .then_some(at.offset)
+                })
+                .collect::<BTreeSet<_>>();
+            handed |= fields.len() == 10 && arguments[10..] == [Some(Value::constant(0)); 2];
+        }
+        false
+    });
+    handed
+}
+
+/// How Studio's own history listens to every change in its place.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct Observation {
+    /// Where ChangeHistoryService holds its place, and that one the signal.
+    pub place: u64,
+    pub signal: u64,
+    /// Returns the connection of a signal to a member function and its object.
+    pub connect: u64,
+    /// Sets a connection to another one and ends the one it was.
+    pub assign: u64,
+    functions: Vec<u64>,
+}
+
+fn direct(call: &Call) -> Option<u64> {
+    call.target
+        .filter(|target| target.root == Root::Constant)
+        .map(|target| target.offset as u64)
+}
+
+/// The functions this one calls with this first argument.
+fn called_with(image: &Image, function: u64, first: Value) -> BTreeSet<u64> {
+    (calls(image, function).iter())
+        .filter(|call| call.arguments[0] == Some(first))
+        .filter_map(direct)
+        .collect()
+}
+
+/// ChangeHistoryService listens while it is enabled: one of the functions
+/// behind SetEnabled connects it to its place and another disconnects it.
+fn observation(build: &Build) -> Result<Observation> {
+    let image = &build.image;
+    let member = build.member("RBX::ChangeHistoryService", "SetEnabled")?;
+    let enable = build.call("SetEnabled", &member)?.function;
+    let switched = called_with(image, enable, THIS);
+    let mut found = BTreeSet::new();
+    let mut assigned = BTreeSet::new();
+    for &attach in &switched {
+        Flow::new(image).run(attach, &[], &mut |flow, call, state| {
+            let (Some(target), [Some(object), Some(value), ..]) = (direct(call), call.arguments)
+            else {
+                return false;
+            };
+            if object.root == THIS.root && object.offset > 0 {
+                assigned.insert((value, target, object.offset, attach));
+            } else if let Some(place) = flow.origin(Value {
+                offset: 0,
+                ..object
+            }) && place.root == THIS.root
+                && (0x100..0x2000).contains(&object.offset)
+                && flow.load(state, value.add(16), 8) == Some(THIS)
+                && let Some(connection) = call.arguments[8].filter(|at| at.root == Root::Stack)
+            {
+                found.insert((
+                    place.offset as u64,
+                    object.offset as u64,
+                    target,
+                    connection,
+                    attach,
+                ));
+            }
+            false
+        });
+    }
+    ensure!(
+        found.len() == 1,
+        "Studio's history listens to its place in {} ways",
+        found.len()
+    );
+    let (place, signal, connect, connection, attach) = found.pop_first().unwrap();
+    assigned.retain(|(value, _, _, function)| (*value, *function) == (connection, attach));
+    let assign = one(
+        assigned.iter().map(|(_, assign, _, _)| *assign),
+        "The function that keeps a connection",
+    )?;
+    let ends = called_with(image, assign, THIS);
+    let disconnect = one(
+        (switched.iter())
+            .filter(|function| **function != attach)
+            .flat_map(|detach| {
+                (assigned.iter())
+                    .flat_map(|(_, _, field, _)| called_with(image, *detach, THIS.add(*field)))
+            })
+            .filter(|function| ends.contains(function)),
+        "The function that ends a connection",
+    )?;
+    ensure!(
+        takes_over(image, assign) == Some(true),
+        "Studio keeps a connection in another way"
+    );
+    let invoke = listener_call(image, connect)
+        .context("Studio calls the listeners of its place in another way")?;
+    Ok(Observation {
+        place,
+        signal,
+        connect,
+        assign,
+        functions: vec![connect, assign, disconnect, invoke],
+    })
+}
+
+/// Whether a function stores what its second argument points to in its first.
+fn takes_over(image: &Image, function: u64) -> Option<bool> {
+    let mut flow = Flow::new(image);
+    let outcome = flow.run(function, &[], &mut |_, call, _| {
+        call.arguments[..2] == [Some(THIS), Some(FIRST)]
+    })?;
+    Some(outcome.stores.iter().any(|(at, size, value)| {
+        (*at, *size) == (THIS, 8)
+            && value.and_then(|value| flow.source_of(value)) == Some((FIRST, 8))
+    }))
+}
+
+/// Whether two words lie at one address as they lie at another.
+fn copies(flow: &Flow<'_>, state: &State, copy: Value, of: Value, words: i64) -> bool {
+    (0..words * 8).step_by(8).all(|word| {
+        let value = flow.load(state, copy.add(word), 8);
+        value.and_then(|value| flow.source_of(value)) == Some((of.add(word), 8))
+    })
+}
+
+/// What calls a listener, where that is the member function `connect` was
+/// given, on its object, with an instance it shares and what changed.
+fn listener_call(image: &Image, connect: u64) -> Option<u64> {
+    const CALL: i64 = 8;
+    const FUNCTION: i64 = 0x28;
+    const OBJECT: i64 = 0x38;
+    let mut calls = BTreeSet::new();
+    Flow::new(image).run(connect, &[], &mut |flow, call, state| {
+        if let [Some(signal), Some(listener), ..] = call.arguments
+            && call.arguments[8] == Some(RESULT)
+            && flow.origin(signal) == Some(THIS)
+            && copies(flow, state, listener.add(FUNCTION), FIRST, 3)
+        {
+            let called = flow.load(state, listener.add(CALL), 8);
+            calls.extend(called.and_then(|called| flow.known(called)));
+        }
+        false
+    })?;
+    let invoke = one(calls, "The function that calls a listener").ok()?;
+    let mut called = false;
+    Flow::new(image)
+        .assume(THIS.add(FUNCTION), OPERATIONS)
+        .assume(THIS.add(FUNCTION + 8), 0)
+        .assume(THIS.add(OBJECT), OPERATIONS + 8)
+        .run(invoke, &[], &mut |flow, call, state| {
+            let known = |value: Option<Value>| value.and_then(|value| flow.known(value));
+            if known(call.target) != Some(OPERATIONS) {
+                return call.depth == 0;
+            }
+            called |= known(call.arguments[0]) == Some(OPERATIONS + 8)
+                && call.arguments[2] == Some(SECOND)
+                && call.arguments[1].is_some_and(|shared| {
+                    shared.root == Root::Stack && copies(flow, state, shared, FIRST, 2)
+                });
+            false
+        })?;
+    called.then_some(invoke)
+}
+
+/// How an ObjectValue tells its listeners of a value: `fire` gets the signal
+/// the instance holds at `offset` and a shared instance.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) struct Relay {
+    pub offset: u64,
+    pub fire: u64,
+    method: u64,
+}
+
+impl Relay {
+    pub fn functions(&self) -> [u64; 2] {
+        [self.fire, self.method]
+    }
+}
+
+/// The method of the descriptor of ObjectValue.Changed that fires the event
+/// with the first of the values its second argument lists.
+pub(super) fn relay(image: &Image, changed: &Member) -> Result<Relay> {
+    const EVENT: &str = "RBX::Reflection::EventDesc<RBX::ObjectValue, void (std::shared_ptr<RBX::Instance>), rbx::signal<";
+    let kind = changed.kind(image, changed.descriptor).unwrap_or_default();
+    ensure!(
+        kind.starts_with(EVENT),
+        "ObjectValue.Changed has another signature: {kind}"
+    );
+    let view = View {
+        image,
+        member: changed,
+    };
+    let this = Value::constant(changed.descriptor);
+    let mut found = BTreeSet::new();
+    for method in image.methods(changed.word(image, changed.descriptor).unwrap_or(0)) {
+        Flow::new(&view).run(method, &[(0, this)], &mut |flow, call, state| {
+            if let (Some(fire), [Some(signal), Some(shared), ..]) = (direct(call), call.arguments)
+                && signal.root == FIRST.root
+                && (8..0x1000).contains(&signal.offset)
+                && shared.root == Root::Stack
+                && let Some(owner) = flow.load(state, shared.add(8), 8)
+                && let Some(value) = flow.origin(owner)
+                && flow.origin(Value { offset: 0, ..value }) == Some(SECOND)
+            {
+                found.insert(Relay {
+                    offset: signal.offset as u64,
+                    fire,
+                    method,
+                });
+            }
+            call.depth == 0 && call.arguments[..2] == [Some(this), Some(FIRST)]
+        });
+    }
+    ensure!(
+        found.len() == 1,
+        "ObjectValue.Changed is fired in {} ways",
+        found.len()
+    );
+    Ok(found.pop_first().unwrap())
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::super::arm64_flow::assembly::{set as set_word, *};
@@ -1413,6 +1699,36 @@ mod tests {
         }
     }
 
+    /// What fills in a descriptor of this kind with one method, given it and
+    /// the function it is for.
+    fn constructor(sample: &mut Sample, kind: &str, method: u64) -> u64 {
+        let class = sample.class(&format!("N3RBX10Reflection{kind}"), &[]);
+        let table = sample.table(class, 0, &[method]);
+        sample.function(|at| {
+            let mut code = address(8, at, table).to_vec();
+            code.extend([store(8, 0, 0), store(2, 0, 0xa8), store(ZERO, 0, 0xb0), RET]);
+            code
+        })
+    }
+
+    /// Registers members, each a name, a function and its constructor.
+    fn register(sample: &mut Sample, members: &[(&str, u64, u64)]) {
+        let members = (members.iter())
+            .map(|(name, function, constructor)| (sample.text(name), *function, *constructor))
+            .collect::<Vec<_>>();
+        sample.initializer(|at| {
+            let mut code = Vec::new();
+            for (index, (name, function, constructor)) in (0..).zip(members) {
+                for (register, of) in [(0, DATA + index * 0x100), (1, name), (2, function)] {
+                    code.extend(address(register, at + code.len() as u64 * 4, of));
+                }
+                code.push(call(at + code.len() as u64 * 4, constructor));
+            }
+            code.push(RET);
+            code
+        });
+    }
+
     #[test]
     fn a_registration_shows_its_member_and_what_undo_and_redo_share() {
         let mut sample = Sample::new();
@@ -1444,36 +1760,19 @@ mod tests {
                 RET,
             ]
         });
-        let mut constructor = |class: &str| {
-            let class = format!("N3RBX10Reflection13BoundFuncDescINS_{class}EFvvELb0ELi0EEE");
-            let class = sample.class(&class, &[]);
-            let table = sample.table(class, 0, &[method]);
-            sample.function(|at| {
-                let mut code = address(8, at, table).to_vec();
-                code.extend([store(8, 0, 0), store(2, 0, 0xa8), store(ZERO, 0, 0xb0), RET]);
-                code
-            })
-        };
-        let history = constructor("20ChangeHistoryService");
-        let selection = constructor("9Selection");
-        let members = [
-            ("Undo", undo, history),
-            ("Redo", redo, history),
-            ("FinishRecording", finish, history),
-            ("Set", select, selection),
-        ]
-        .map(|(name, function, constructor)| (sample.text(name), function, constructor));
-        sample.initializer(|at| {
-            let mut code = Vec::new();
-            for (index, (name, function, constructor)) in (0..).zip(members) {
-                for (register, of) in [(0, DATA + index * 0x100), (1, name), (2, function)] {
-                    code.extend(address(register, at + code.len() as u64 * 4, of));
-                }
-                code.push(call(at + code.len() as u64 * 4, constructor));
-            }
-            code.push(RET);
-            code
+        let [history, selection] = ["20ChangeHistoryService", "9Selection"].map(|class| {
+            let kind = format!("13BoundFuncDescINS_{class}EFvvELb0ELi0EEE");
+            constructor(&mut sample, &kind, method)
         });
+        register(
+            &mut sample,
+            &[
+                ("Undo", undo, history),
+                ("Redo", redo, history),
+                ("FinishRecording", finish, history),
+                ("Set", select, selection),
+            ],
+        );
         let build = Build::new(sample.image());
         let member = build.member("RBX::ChangeHistoryService", "Redo").unwrap();
         assert_eq!(member.descriptor, DATA + 0x100);
@@ -1561,6 +1860,181 @@ mod tests {
                 expected,
                 "{form}"
             );
+        }
+    }
+
+    #[test]
+    fn instances_are_written_by_the_function_that_takes_a_stream_and_ten_kept_values() {
+        const CHUNKS: [&str; 4] = ["INST", "PROP", "PRNT", "END"];
+        for (form, chunks, last, works) in [
+            ("a place to a stream", 4, ZERO, true),
+            ("with another argument", 4, 19, false),
+            ("without the end", 3, ZERO, false),
+        ] {
+            let mut sample = Sample::new();
+            let names = CHUNKS.map(|chunk| sample.text(chunk));
+            let write = sample.stream_write();
+            let writer = sample.function(|at| {
+                let mut code = Vec::new();
+                for name in &names[..chunks] {
+                    code.extend(address(1, at + code.len() as u64 * 4, *name));
+                    code.push(call(at + code.len() as u64 * 4, write));
+                }
+                code.push(RET);
+                code
+            });
+            sample.function(|at| {
+                let mut code = vec![sub(SP, SP, 48), mov(19, 0)];
+                for (index, slot) in [(8, 0), (9, 8)] {
+                    code.extend([load(9, 19, 8 + index * 8), store(9, SP, slot)]);
+                }
+                code.extend([store(ZERO, SP, 16), store(last, SP, 24)]);
+                code.extend((0..8).map(|index| match index {
+                    4 => 0xb940_2a64, // ldr w4, [x19, #40]
+                    _ => load(index, 19, 8 + index * 8),
+                }));
+                code.push(call(at + code.len() as u64 * 4, writer));
+                code.extend([add(SP, SP, 48), RET]);
+                code
+            });
+            assert_eq!(
+                stream_writer(&sample.image()).ok(),
+                works.then_some(writer),
+                "{form}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_place_is_listened_to_the_way_its_history_does_while_it_is_enabled() {
+        const PLACE: u32 = 0x108;
+        const SIGNAL: u32 = 0x700;
+        const KEPT: u32 = 0x158;
+        for (form, listens, ends, shares, works) in [
+            ("as Studio does", 19, true, true, true),
+            ("for another object", 9, true, true, false),
+            ("without ending the old connection", 19, false, true, false),
+            ("with an instance it does not share", 19, true, false, false),
+        ] {
+            let mut sample = Sample::new();
+            let nothing = sample.function(|_| vec![RET]);
+            let new = nothing - 0x100;
+            let disconnect = sample.function(|_| vec![RET]);
+            let append = sample.function(|_| vec![RET]);
+            let invoke_listener = sample.function(|_| {
+                let mut code = vec![sub(SP, SP, 48)];
+                code.extend([
+                    load(9, 1, 0),
+                    store(9, SP, 8),
+                    load(9, 1, 8),
+                    store(9, SP, 16),
+                ]);
+                code.extend([load(8, 0, 0x28), load(0, 0, 0x38)]);
+                code.extend([
+                    if shares { add(1, SP, 8) } else { mov(1, 2) },
+                    call_register(8),
+                ]);
+                code.extend([add(SP, SP, 48), RET]);
+                code
+            });
+            let connect = sample.function(|at| {
+                let mut code = vec![mov(19, 0), mov(20, 1), mov(21, 8), set_word(0, 0x40)];
+                code.push(call(at + 16, new));
+                code.extend(address(9, at + 20, invoke_listener));
+                code.push(store(9, 0, 8));
+                for word in [0, 8, 16] {
+                    code.extend([load(9, 20, word), store(9, 0, 0x28 + word)]);
+                }
+                code.extend([mov(1, 0), load(0, 19, 0), mov(8, 21)]);
+                code.extend([call(at + code.len() as u64 * 4, append), RET]);
+                code
+            });
+            let assign = sample.function(|at| {
+                let ended = if ends { disconnect } else { nothing };
+                let mut code = vec![mov(19, 0), mov(20, 1), call(at + 8, ended)];
+                code.extend([load(9, 20, 0), store(9, 19, 0), RET]);
+                code
+            });
+            let listener = sample.function(|_| vec![RET]);
+            let attach = sample.function(|at| {
+                let mut code = vec![sub(SP, SP, 64), mov(19, 0)];
+                code.extend(address(10, at + 8, listener));
+                code.extend([
+                    store(10, SP, 8),
+                    store(ZERO, SP, 16),
+                    store(listens, SP, 24),
+                ]);
+                code.extend([
+                    load(0, 19, PLACE),
+                    add(0, 0, SIGNAL),
+                    add(1, SP, 8),
+                    add(8, SP, 40),
+                ]);
+                code.push(call(at + code.len() as u64 * 4, connect));
+                code.extend([add(0, 19, KEPT), add(1, SP, 40)]);
+                code.push(call(at + code.len() as u64 * 4, assign));
+                code.extend([add(SP, SP, 64), RET]);
+                code
+            });
+            let detach = sample.function(|at| vec![add(0, 0, KEPT), jump(at + 4, disconnect)]);
+            let enable = sample
+                .function(|at| vec![skip_zero(1, 1), jump(at + 4, attach), jump(at + 8, detach)]);
+            let method = sample.function(invoke);
+            let history = constructor(
+                &mut sample,
+                "13BoundFuncDescINS_20ChangeHistoryServiceEFvbELb0ENSt3__112basic_stringIcNS4_11char_traitsIcEENS4_9allocatorIcEEEELi1EEE",
+                method,
+            );
+            register(&mut sample, &[("SetEnabled", enable, history)]);
+            let expected = Observation {
+                place: u64::from(PLACE),
+                signal: u64::from(SIGNAL),
+                connect,
+                assign,
+                functions: vec![connect, assign, disconnect, invoke_listener],
+            };
+            assert_eq!(
+                observation(&Build::new(sample.image())).ok(),
+                works.then_some(expected),
+                "{form}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_object_value_fires_its_event_with_the_shared_instance_it_was_given() {
+        let changed = "9EventDescINS_11ObjectValueEFvNSt3__110shared_ptrINS_8InstanceEEEEN3rbx6signalIS7_EEMS2_SA_EE";
+        for (form, kind, values, works) in [
+            ("of the value", changed.to_owned(), 2, true),
+            ("of something else", changed.to_owned(), 3, false),
+            (
+                "of another class",
+                changed.replace("11ObjectValue", "11StringValue"),
+                2,
+                false,
+            ),
+        ] {
+            let mut sample = Sample::new();
+            let fire = sample.function(|_| vec![RET]);
+            let method = sample.function(|at| {
+                let mut code = vec![sub(SP, SP, 32), load(9, values, 0)];
+                code.extend([load(10, 9, 16), store(10, SP, 8)]);
+                code.extend([load(10, 9, 24), store(10, SP, 16)]);
+                code.extend([add(0, 1, 0xd0), add(1, SP, 8), call(at + 32, fire)]);
+                code.extend([add(SP, SP, 32), RET]);
+                code
+            });
+            let event = constructor(&mut sample, &kind, method);
+            register(&mut sample, &[("Changed", fire, event)]);
+            let build = Build::new(sample.image());
+            let member = (build.image.members(&[("RBX::ObjectValue", "Changed")])).remove(0);
+            let found = member.and_then(|member| relay(&build.image, &member));
+            let expected = Relay {
+                offset: 0xd0,
+                fire,
+                method,
+            };
+            assert_eq!(found.ok(), works.then_some(expected), "{form}");
         }
     }
 

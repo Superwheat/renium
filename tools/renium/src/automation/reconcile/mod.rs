@@ -102,7 +102,7 @@ mod text_merge;
 mod types;
 mod unkept;
 mod unlike_rows;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) use types::NativeRelay;
 pub(crate) mod verify;
 

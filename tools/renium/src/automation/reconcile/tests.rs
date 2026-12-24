@@ -5686,7 +5686,6 @@ fn a_baseline_answers_a_pull_only_while_the_sourcemap_is_as_its_pull_left_it() -
         sourcemap: settled_sourcemap(&published, None),
         pushed_from_pull: None,
         left: LeftAlone::default(),
-        #[cfg(windows)]
         relay: None,
     };
     assert!(held.sourcemap.is_some() && sourcemap_as_left(&root, &held)?);

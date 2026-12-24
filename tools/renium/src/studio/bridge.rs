@@ -763,7 +763,7 @@ struct BridgeAcceptState {
 pub(crate) struct BridgeServer {
     #[cfg(any(windows, target_os = "macos"))]
     pub(crate) verified_full_pushes: crate::automation::reconcile::VerifiedFullPushCache,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) live_attribute_relays:
         Mutex<HashMap<String, crate::automation::reconcile::NativeRelay>>,
     pub(crate) channels: Vec<Arc<BridgeChannel>>,
@@ -2072,7 +2072,7 @@ impl BridgeServer {
             runtime_pins: Mutex::new(HashMap::new()),
             #[cfg(any(windows, target_os = "macos"))]
             verified_full_pushes,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             live_attribute_relays: Mutex::new(HashMap::new()),
             routing: Arc::clone(&accept_state.routing),
             desired_device_request,
@@ -3067,9 +3067,6 @@ impl BridgeServer {
         {
             let cached = self.verified_full_pushes.lock_recover().remove(runtime_id);
             drop(cached);
-        }
-        #[cfg(windows)]
-        {
             let relay = self.live_attribute_relays.lock_recover().remove(runtime_id);
             drop(relay);
         }
@@ -4863,9 +4860,6 @@ impl Drop for BridgeServer {
         {
             let cached = std::mem::take(&mut *self.verified_full_pushes.lock_recover());
             drop(cached);
-        }
-        #[cfg(windows)]
-        {
             let relays = std::mem::take(&mut *self.live_attribute_relays.lock_recover());
             drop(relays);
         }
