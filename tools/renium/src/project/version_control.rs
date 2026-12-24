@@ -1254,7 +1254,7 @@ fn vc_instance_same_identity(
 
 fn vc_render_short(value: Option<&Value>) -> String {
     match value {
-        None => "<absent>".to_string(),
+        None => "none".to_string(),
         Some(value) => {
             let text = value_text(&crate::settings::held::resolve(value), Place::Row);
             if text.len() > 80 {
@@ -1399,21 +1399,16 @@ impl VcMergeContext<'_> {
                     };
                     value.cloned().or_else(default)
                 };
-                let conflict = self.conflict(
-                    kind,
-                    Some(key),
-                    VcConflictValues {
-                        base: known.then(|| held(b)).flatten(),
-                        ours: held(o),
-                        theirs: held(t),
-                    },
-                    format!(
-                        "{label} {key}: ours={} theirs={} (base={})",
-                        vc_render_short(o),
-                        vc_render_short(t),
-                        vc_render_short(b)
-                    ),
+                let base = known.then(|| held(b)).flatten();
+                let (ours, theirs) = (held(o), held(t));
+                let words = format!(
+                    "{label} {key}: ours={} theirs={} (base={})",
+                    vc_render_short(ours.as_ref()),
+                    vc_render_short(theirs.as_ref()),
+                    vc_render_short(base.as_ref())
                 );
+                let values = VcConflictValues { base, ours, theirs };
+                let conflict = self.conflict(kind, Some(key), values, words);
                 match self.settle(conflict) {
                     Some(false) => t.cloned(),
                     _ => o.cloned(),
