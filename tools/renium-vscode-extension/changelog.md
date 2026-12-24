@@ -12,7 +12,11 @@
 - **One search language everywhere.** `rbx f`, `rbx q`, every `--where` and the Explorer search take queries such as `is:BasePart Size.Y>50 not tag:Keep`, `Text=*Buy*`, quotes, `or` and parentheses, for every property, attribute and tag. A misspelled property, class or enum item is an error with the nearest valid name.
 - **Undo the last command.** `rbx rev --sync latest` takes back the newest command whole, whatever it was: script and instance edits, batches, deletions, moves, renames and copies. What you changed afterwards stays, and `rbx rev --service NAME` undoes the newest change of one service.
 - **Every overwritten script can be brought back.** Each command that overwrites, moves or deletes a script keeps its text first. `rbx rev --list` shows them by time and command, `rbx rev --path FILE` brings one back, and running it again takes that back.
-- `rbx sg --requires MODULE` shows who requires a module, and `--unrequired` lists the modules nobody requires. Renaming, moving or removing a script lists the `require` lines that no longer find it.
+- **Moving code no longer breaks it.** When a script or a folder of scripts is renamed, moved or copied, Renium rewrites the `require` lines that lead to it and its own. What it cannot follow is listed, and so are names that are defined nowhere.
+- **Split a big script in one command.** `rbx se Shop:Buy,Sell,120-310 --to Trade` moves functions and lines into another module together with what only they use, and the old script goes on offering what others call.
+- `rbx sg --remotes` prints what clients can call: each remote with its server handler, who fires it and the functions behind it. `rbx sg --unkept` finds event connections that pile up while the game runs.
+- `rbx sg --requires MODULE` shows who requires a module, and `--unrequired` lists the modules nobody requires.
+- `rbx oc server logs --severity error` groups the errors of the servers that run now.
 - `rbx cmp` and `rbx q` read model files, and `rbx cmp` takes a Git revision such as `HEAD` or a project folder on either side.
 - `rbx sc --look-at Workspace.Dummy` fills the picture with one thing from a free side, without moving the player's camera. `--from`, `--fov` and `--no-ui` adjust it, and it works for recordings too.
 - `rbx sc --look-at ReplicatedStorage.Models.Axe` photographs a stored model, and a whole folder of them side by side. It waits up to 5 s for meshes and textures and says when some did not load.
