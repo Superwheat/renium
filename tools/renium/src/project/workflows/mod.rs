@@ -4031,6 +4031,11 @@ mod tests {
                 "## Capture",
             ),
             ("import html as ui", "rbx ba --batch: ", "no HTML import"),
+            (
+                "make a walk animation",
+                "rbx sc --play: ",
+                "rbx ba --batch: ",
+            ),
             ("set property", "rbx bs: ", "rbx docs "),
             ("save the place", "rbx sx --save: ", "rbx bep: "),
             ("rbx inp", "rbx inp: ", "rbx docs "),
