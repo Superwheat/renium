@@ -507,6 +507,11 @@ pub fn capture_window_rgba(
     }
 }
 
+#[cfg(target_os = "linux")]
+pub fn restore_window(window: &StudioWindow) -> Result<()> {
+    platform::restore_window(&window.handle)
+}
+
 /// Refuses where the system lets this process copy no window.
 pub(crate) fn preflight_capture_access() -> Result<()> {
     #[cfg(target_os = "macos")]

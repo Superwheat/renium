@@ -713,11 +713,13 @@ fn library_exports(
             .iter()
             .map(|name| {
                 let rva = image.export(name)?;
-                let code = slice(image.bytes, image.rva_to_offset(rva)?, PREFIX)?;
-                anyhow::ensure!(
-                    memory.read_vec(module.base + rva, PREFIX)? == code,
-                    "The export {name} of {library} was changed"
-                );
+                if image.is_executable(rva) {
+                    let code = slice(image.bytes, image.rva_to_offset(rva)?, PREFIX)?;
+                    anyhow::ensure!(
+                        memory.read_vec(module.base + rva, PREFIX)? == code,
+                        "The export {name} of {library} was changed"
+                    );
+                }
                 Ok(((*name).to_owned(), rva))
             })
             .collect::<Result<_>>()

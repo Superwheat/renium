@@ -894,21 +894,17 @@ fn append_bulk_property_review_entries(
             BulkColumnKind::AssertModelScale | BulkColumnKind::AssertModelPivot => continue,
         };
         for (row, &node_id) in column.rows.iter().enumerate() {
-            let Some(node) = node_id
-                .checked_sub(1)
-                .and_then(|idx| patch.nodes.get(idx as usize))
-            else {
-                continue;
-            };
             let Some((path_segments, path_ordinals)) =
                 paths.get(node_id as usize).and_then(Option::as_ref)
             else {
                 continue;
             };
-            let class_name = patch
-                .strings
-                .get(node.class_idx as usize)
-                .map_or("Instance", String::as_str);
+            // Node 0 is the service itself.
+            let class_name = node_id
+                .checked_sub(1)
+                .and_then(|idx| patch.nodes.get(idx as usize))
+                .and_then(|node| patch.strings.get(node.class_idx as usize))
+                .unwrap_or(&patch.service);
             let target = EditorReviewTarget {
                 service: &patch.service,
                 settings_id: None,
@@ -1952,12 +1948,13 @@ mod review_threshold_tests {
             BulkPropertyColumn, BulkPropertyValues, BulkTreeNode, EditorBulkPropertyPatch,
         };
 
-        let column = |kind, name: &str, values| BulkPropertyColumn {
+        let row_column = |row, kind, name: &str, values| BulkPropertyColumn {
             kind,
             property_name: name.into(),
-            rows: vec![1],
+            rows: vec![row],
             values,
         };
+        let column = |kind, name: &str, values| row_column(1, kind, name, values);
         let changes = EditorChangeSet {
             bulk_property_patches: vec![EditorBulkPropertyPatch {
                 service: "Workspace".into(),
@@ -1984,9 +1981,15 @@ mod review_threshold_tests {
                         "Old",
                         BulkPropertyValues::BoolConst(false),
                     ),
+                    row_column(
+                        0,
+                        BulkColumnKind::Property,
+                        "Gravity",
+                        BulkPropertyValues::F64(vec![90.]),
+                    ),
                 ],
-                field_count: 3,
-                instance_count: 1,
+                field_count: 4,
+                instance_count: 2,
                 expected_terrain_digest: None,
                 return_old_values: false,
                 package_targets: Vec::new(),
@@ -1994,7 +1997,9 @@ mod review_threshold_tests {
             ..Default::default()
         };
         let (count, rows) = editor_review_payload(&changes);
-        assert_eq!((count, rows.len()), (3, 1));
+        assert_eq!((count, rows.len()), (4, 2));
+        assert_eq!(rows[1]["pathSegments"], json!(["Workspace"]));
+        assert_eq!(rows[1]["className"], "Workspace");
         assert_eq!(rows[0]["pathOrdinals"], json!([1, 2]));
         assert_eq!(
             rows[0]["entries"],

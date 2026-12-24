@@ -45,13 +45,14 @@ use crate::settings::bytecode::{
 use crate::settings::equivalence::{
     align_equivalent_values, align_reconciliation_protected_workspace_cameras,
     align_settings_ids_to_reference, canonicalize_settings_property_names, drop_settings_document,
-    drop_settings_documents, is_reconciliation_protected_workspace_camera, persistent_identity,
-    persistent_identity_index, reconciliation_maps_equal, reconciliation_property_is_derived,
-    reconciliation_property_value, reconciliation_property_values_equal,
-    reconciliation_store_maps_equal, reconciliation_store_values_map_equal,
-    reconciliation_values_equal, reconciliation_values_map_equal,
-    remove_reconciliation_derived_properties, settings_documents_equivalent,
-    settings_documents_positionally_equivalent, stabilize_settings_reference_ids,
+    drop_settings_documents, follow_moved_targets, is_reconciliation_protected_workspace_camera,
+    persistent_identity, persistent_identity_index, reconciliation_maps_equal,
+    reconciliation_property_is_derived, reconciliation_property_value,
+    reconciliation_property_values_equal, reconciliation_store_maps_equal,
+    reconciliation_store_values_map_equal, reconciliation_values_equal,
+    reconciliation_values_map_equal, remove_reconciliation_derived_properties,
+    settings_documents_equivalent, settings_documents_positionally_equivalent,
+    stabilize_settings_reference_ids,
 };
 use crate::snapshot::export::{
     ExportProjectStage, PublishEntryState, PullGuard, SyncedFiles, capture_exported_services,

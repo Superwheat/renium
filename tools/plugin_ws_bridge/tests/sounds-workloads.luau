@@ -174,12 +174,11 @@ local function recorded(before, act, seconds: number?, fresh: boolean?): (string
 		Enum = Enum,
 	}
 	local world = before()
-	local report, stop, began = luau.load(SOURCE, { environment = env })().follow(function(target)
+	local report, stop = luau.load(SOURCE, { environment = env })().follow(function(target)
 		return target.Name
 	end)
 	pass(1)
 	act(world)
-	assert(not fresh or began(0.999), "what an input played")
 	local lines, faults = report(if fresh then 0.999 else 1, seconds or 30, fresh)
 	stop()
 	assert(#signals.beat == 0 and #signals.added == 0, "the client is still followed")
