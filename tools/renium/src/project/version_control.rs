@@ -15,6 +15,7 @@ use crate::bytecode::edit::{fresh_id_start, next_editor_settings_id_fast};
 use crate::bytecode::stabilize_reference_output;
 use crate::bytecode::value_text::{Place, value_text};
 use crate::cli::args::{VcInitArgs, VcMergeArgs, VcTextconvArgs, ViewArgs};
+use crate::editor::document::leave_fields_of;
 use crate::editor::paths::{
     build_editor_instance_path_parts, build_editor_source_paths_by_index, path_of_parts,
 };
@@ -2601,12 +2602,17 @@ fn merge_prepared_settings_documents(
                         )
                     },
                 );
-                let properties = merge_context.merge_maps(
+                let mut properties = merge_context.merge_maps(
                     base_inst.map(|instance| &instance.properties),
                     &instance.properties,
                     &theirs_inst.properties,
                     "property",
                 );
+                for side in [instance, theirs_inst] {
+                    if side.class_name != class_name {
+                        leave_fields_of(&side.class_name, &class_name, &mut properties);
+                    }
+                }
                 let attributes = merge_context.merge_maps(
                     base_inst.map(|instance| &instance.attributes),
                     &instance.attributes,

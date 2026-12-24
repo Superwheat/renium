@@ -66,6 +66,7 @@ use crate::project::package_links::{
 use crate::rbx::decode::rbx_reflection_class_is_a;
 use crate::rbx::encode::rbx_model_property_descriptor;
 use crate::roblox::schema::{PropertySchemaMap, load_rbx_dom_property_schema};
+use crate::roblox::services::DEFAULT_SYNC_SERVICES;
 use crate::settings::bytecode::{SettingsBytecode, is_reference_object, settings_reference_index};
 use crate::settings::equivalence::drop_settings_document;
 use crate::settings::instance::remove_instances_at_indices;
@@ -155,15 +156,35 @@ pub(crate) struct PackageCreator {
     pub(crate) asset: String,
 }
 
+/// Packages of other owners that a push would change: the path of each, and
+/// how it is told.
+#[derive(Debug)]
+pub(crate) struct ForeignPackages(pub(crate) Vec<(Vec<String>, String)>);
+
+impl std::fmt::Display for ForeignPackages {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names = self.0.iter().map(|(_, name)| name.as_str());
+        write!(
+            formatter,
+            "The change touches a Roblox package this account does not own: {}. Renium does not push into or desync packages owned by others; revert those files to the package's content, or unlink the package in Studio (right-click the root, Unlink from Package) and push again",
+            names.collect::<Vec<_>>().join(", ")
+        )
+    }
+}
+
+impl std::error::Error for ForeignPackages {}
+
 /// Refuses to touch packages this account does not own: Renium never desyncs
 /// or rewrites someone else's package on the user's behalf.
-pub(crate) fn ensure_packages_owned(packages: &[EditorPackageTarget]) -> Result<()> {
-    let foreign: Vec<String> = packages
-        .iter()
+pub(crate) fn ensure_packages_owned<'a>(
+    packages: impl IntoIterator<Item = &'a EditorPackageTarget>,
+) -> Result<()> {
+    let foreign = packages
+        .into_iter()
         .filter(|package| package.owned == Some(false))
         .map(|package| {
             let path = package.path_segments.join(".");
-            match &package.creator {
+            let name = match &package.creator {
                 Some(creator) if !creator.asset.is_empty() => format!(
                     "{path} (package '{}' by {} {})",
                     creator.asset,
@@ -176,16 +197,14 @@ pub(crate) fn ensure_packages_owned(packages: &[EditorPackageTarget]) -> Result<
                     creator.name
                 ),
                 None => path,
-            }
+            };
+            (package.path_segments.clone(), name)
         })
-        .collect();
+        .collect::<Vec<_>>();
     if foreign.is_empty() {
         return Ok(());
     }
-    bail!(
-        "The change touches a Roblox package this account does not own: {}. Renium does not push into or desync packages owned by others; revert those files to the package's content, or unlink the package in Studio (right-click the root, Unlink from Package) and push again",
-        foreign.join(", ")
-    );
+    Err(ForeignPackages(foreign).into())
 }
 
 #[derive(Deserialize)]
@@ -891,7 +910,6 @@ pub(crate) fn discover_editor_mutation_packages_with_timeout(
         };
         let result: EditorMutationPackages = serde_json::from_value(value)
             .context("Studio returned invalid mutation package targets")?;
-        ensure_packages_owned(&result.packages)?;
         missing.extend(result.missing.iter().map(|number| before + number));
         unsure.extend(result.unsure.iter().map(|number| before + number));
         before += chunk.len();
@@ -907,6 +925,7 @@ pub(crate) fn discover_editor_mutation_packages_with_timeout(
             }
         }
     }
+    ensure_packages_owned(packages.values())?;
     Ok(EditorMutationPackages {
         packages: packages.into_values().collect(),
         missing,
@@ -2181,8 +2200,8 @@ fn only_named_scripts(args: &PushEditorChangesArgs) -> bool {
 
 /// A positional path that is no file or folder becomes the file of the one
 /// script that goes by that name in the project (`HonkHandler` for
-/// `src/ServerScriptService/HonkHandler.server.luau`); a name no script goes
-/// by stays as it is.
+/// `src/ServerScriptService/HonkHandler.server.luau`), and a service's name its
+/// scripts and its store; a name no script goes by stays as it is.
 pub(crate) fn name_script_paths(
     args: &mut PushEditorChangesArgs,
     invocation_root: &Path,
@@ -2196,6 +2215,18 @@ pub(crate) fn name_script_paths(
     let root = absolutize_under(invocation_root, &root);
     let source = absolutize_under(&root, &source);
     let described = config::DescribedFiles::of(&root)?;
+    let mut parts = Vec::new();
+    args.paths.retain(|path| {
+        if !missing(path) || !(DEFAULT_SYNC_SERVICES.iter()).any(|name| path.as_os_str() == *name) {
+            return true;
+        }
+        let scripts = source.join(path);
+        let held = [crate::project::storage::service_store(&scripts), scripts];
+        let before = parts.len();
+        parts.extend(held.into_iter().filter(|part| part.exists()));
+        parts.len() == before
+    });
+    args.paths.append(&mut parts);
     for path in args.paths.iter_mut().filter(|path| missing(path)) {
         let named = absolutize_under(invocation_root, path);
         if described.holds(named.strip_prefix(&root).unwrap_or(&named)) {
@@ -8144,6 +8175,35 @@ fn record_ensured_source_changes(
     }
 }
 
+/// Whether a script below the one at `index` has a file that is not among the
+/// `deleted` ones.
+fn holds_kept_script(
+    document: &SettingsBytecode,
+    children: &[Vec<usize>],
+    index: usize,
+    service_dir: &Path,
+    deleted: &HashSet<String>,
+) -> bool {
+    if children[index].is_empty() {
+        return false;
+    }
+    let mut below = Vec::new();
+    crate::bytecode::edit::collect_settings_subtree_preorder(children, index, &mut below);
+    let service = &document.instances[0].class_name;
+    let files = crate::editor::paths::selected_editor_source_paths(
+        document,
+        service,
+        service_dir,
+        &below[1..],
+    );
+    let is_deleted = |file: &Path| deleted.contains(&path_key(file));
+    (files.into_iter().flatten()).any(|file| {
+        !is_deleted(&file)
+            && !crate::automation::reconcile::other_file_form(&file)
+                .is_some_and(|other| is_deleted(&other))
+    })
+}
+
 fn excluded_by_target_filter(
     args: &PushEditorChangesArgs,
     explicit_targets: &EditorPropertyFilter,
@@ -8304,6 +8364,10 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
         &explicit_targets,
         prepared_documents,
     )?;
+    let deleted = (inspected_paths.iter())
+        .filter(|(_, kind, _)| kind.is_none())
+        .map(|(path, ..)| path_key(path))
+        .collect::<HashSet<_>>();
     let phase_started = Instant::now();
     let mut next = 0;
     while next < inspected_paths.len() {
@@ -8501,11 +8565,20 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
                         .expect("the service's document is loaded above"),
                 );
                 let original_class = document.instances[index].class_name.clone();
-                let init = inferred_spec.as_ref().is_some_and(|spec| spec.is_init);
+                let stays_as_folder = inferred_spec.as_ref().is_some_and(|spec| spec.is_init)
+                    || holds_kept_script(
+                        document,
+                        &(source_children.get(&service))
+                            .expect("the service's index is built above")
+                            .children,
+                        index,
+                        &src_root.join(&service),
+                        &deleted,
+                    );
                 if is_lua_source_class(&original_class) {
                     let snapshot = snapshots.entry(service.clone()).or_default();
                     changed_services.dirty.insert(service.clone());
-                    let settings_before = if init {
+                    let settings_before = if stays_as_folder {
                         let children = &(source_children.get(&service))
                             .expect("the service's index is built above")
                             .children;
@@ -8591,7 +8664,11 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
                         source_key: Some(editor_source_key_from_target(target)),
                         settings_before: Some(settings_before),
                     });
-                    bulk::forget_deleted((&mut source_children, &mut source_stems), &service, init);
+                    bulk::forget_deleted(
+                        (&mut source_children, &mut source_stems),
+                        &service,
+                        stays_as_folder,
+                    );
                 }
             }
             continue;
@@ -9386,6 +9463,69 @@ mod sync_tests {
             "{sources:?}"
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_script_whose_file_goes_stays_as_a_folder_for_the_scripts_below_it() {
+        use crate::cli::ProjectSourceArgs;
+        use crate::tests::support::{settings_document, settings_instance};
+
+        for (file, all, sent) in [
+            ("Main/init.luau", false, "replaceInstances Main Folder"),
+            ("Main.luau", false, "replaceInstances Main Folder"),
+            ("Main.luau", true, "deleteInstances Main ModuleScript"),
+        ] {
+            let root = crate::tests::support::temp_dir("script-file-gone");
+            let service_dir = root.join("src/ReplicatedStorage");
+            fs::create_dir_all(service_dir.join("Main/Sub")).unwrap();
+            fs::write(root.join("renium.project.jsonc"), br#"{"schemaVersion":1}"#).unwrap();
+            let files = [file, "Main/Sub.luau", "Main/Sub/Below.luau"].map(|f| service_dir.join(f));
+            for file in &files {
+                fs::write(file, "return 1\n").unwrap();
+            }
+            settings_document(vec![
+                settings_instance("editor:0", "ReplicatedStorage", "ReplicatedStorage", None),
+                settings_instance("editor:1", "Main", "ModuleScript", Some(0)),
+                settings_instance("editor:2", "Sub", "ModuleScript", Some(1)),
+                settings_instance("editor:3", "Below", "ModuleScript", Some(2)),
+            ])
+            .write_file(&root.join("instances/ReplicatedStorage.renium"))
+            .unwrap();
+            let mut args = PushEditorChangesArgs::new(
+                ProjectSourceArgs {
+                    project_root: root.clone(),
+                    src_root: PathBuf::from("src"),
+                },
+                BridgeConnectionArgs::local(0.1),
+            );
+            for file in files.iter().take(if all { 3 } else { 1 }) {
+                fs::remove_file(file).unwrap();
+                args.changed_paths.push(file.clone());
+            }
+            let (changes, _) = collect_project_editor_changes(&args).unwrap();
+            let told = (changes.instance_changes.iter())
+                .flat_map(|change| {
+                    change
+                        .instances
+                        .iter()
+                        .map(move |instance| (change, instance))
+                })
+                .map(|(change, it)| {
+                    format!(
+                        "{} {} {}",
+                        change.mode,
+                        it.path_segments[1..].join("."),
+                        it.class_name
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                told.last().map(String::as_str),
+                Some(sent),
+                "{file}: {told:?}"
+            );
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]
@@ -10220,7 +10360,6 @@ mod package_ownership_tests {
         assert!(error.contains("Unlink from Package"), "{error}");
         assert!(ensure_packages_owned(&[target(Some(true), Some(group))]).is_ok());
         assert!(ensure_packages_owned(&[target(None, None)]).is_ok());
-        assert!(ensure_packages_owned(&[]).is_ok());
     }
 }
 
@@ -11221,6 +11360,20 @@ mod named_script_tests {
                 && error.contains("nothing was pushed"),
             "{error}"
         );
+        let store = root.join("instances").join("Lighting.renium");
+        fs::create_dir_all(store.parent().unwrap()).unwrap();
+        fs::write(&store, "").unwrap();
+        let project = ProjectSourceArgs {
+            project_root: root.clone(),
+            src_root: PathBuf::from("src"),
+        };
+        let mut args =
+            PushEditorChangesArgs::new(project, BridgeConnectionArgs::default_connection());
+        args.paths = vec![PathBuf::from("Lighting")];
+        name_script_paths(&mut args, &root).unwrap();
+        assert_eq!(args.paths, [store]);
+        args.paths = vec![PathBuf::from("Workspace")];
+        assert!(name_script_paths(&mut args, &root).is_err());
         let marked = root.join("src").join("Server").join("Marked.server.luau");
         fs::write(&marked, "\u{feff}return 1\n").unwrap();
         assert!(crate::cli::syntax::ensure_script_files_parse(&[marked]).is_ok());

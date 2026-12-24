@@ -4758,11 +4758,14 @@ impl BridgeServer {
                         }
                         continue;
                     }
+                    let profile = (parsed.get_mut("result"))
+                        .and_then(Value::as_object_mut)
+                        .and_then(|result| result.remove("nativeProfile"));
                     crate::studio::native::timing::record_reply(
                         method,
                         response_started,
                         received,
-                        &parsed["result"]["nativeProfile"],
+                        &profile.unwrap_or_default(),
                     );
                     let ok = parsed.get("ok").and_then(Value::as_bool).unwrap_or(false);
                     let response = if ok {

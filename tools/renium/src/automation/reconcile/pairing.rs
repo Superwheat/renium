@@ -263,36 +263,74 @@ pub(crate) fn align_observation_ids_to_baseline(
     align_settings_ids_to_reference(baseline, observed);
 }
 
-/// A store can reuse an identity for another instance when a subtree is
-/// replaced, since fresh identities are numbered from the store's size. A
-/// Roblox instance never changes class, so an identity whose class differs
-/// between the files and the baseline denotes a new instance: it gets a fresh
-/// identity before pairing, and the baseline's instance of that identity is
-/// merged as removed instead of as replaced in place by a stranger.
+/// The same for the files, where an instance whose class they changed is still
+/// the one of its identity: what it holds tells it as if it had kept its class.
+pub(super) fn align_editor_ids_to_baseline(
+    baseline: &SettingsBytecode,
+    editor: &mut SettingsBytecode,
+) {
+    let changed = other_classes(baseline, editor)
+        .filter(|(synced, row)| synced.name == editor.instances[*row].name)
+        .map(|(synced, row)| (row, synced.class_name.clone()))
+        .collect::<Vec<_>>();
+    let own = changed
+        .into_iter()
+        .map(|(row, class)| {
+            let own = std::mem::replace(&mut editor.instances[row].class_name, class);
+            (row, own)
+        })
+        .collect::<Vec<_>>();
+    align_settings_ids_to_reference(baseline, editor);
+    for (row, own) in own {
+        editor.instances[row].class_name = own;
+    }
+}
+
+/// The rows of `editor` whose identity the last sync had for another class.
+fn other_classes<'a>(
+    baseline: &'a SettingsBytecode,
+    editor: &'a SettingsBytecode,
+) -> impl Iterator<Item = (&'a SettingsBytecodeInstance, usize)> {
+    let synced = baseline
+        .instances
+        .iter()
+        .map(|instance| (instance.settings_id.as_str(), instance))
+        .collect::<HashMap<_, _>>();
+    (editor.instances.iter().enumerate()).filter_map(move |(row, instance)| {
+        let synced = *synced.get(instance.settings_id.as_str())?;
+        (synced.class_name != instance.class_name).then_some((synced, row))
+    })
+}
+
+/// The identities the files give to another instance than the last sync did: a
+/// store numbers fresh identities from its size, so a replaced subtree can
+/// reuse them. Another name with another class tells them apart; one name with
+/// another class is an instance whose class changed.
+pub(super) fn reassigned_ids<'a>(
+    baseline: &'a SettingsBytecode,
+    editor: &'a SettingsBytecode,
+) -> impl Iterator<Item = &'a str> {
+    other_classes(baseline, editor)
+        .map(|(synced, row)| (synced, &editor.instances[row]))
+        .filter(|(synced, instance)| synced.name != instance.name)
+        .map(|(_, instance)| instance.settings_id.as_str())
+}
+
+/// Gives a reassigned identity's new instance a fresh one before pairing, so
+/// that the baseline's instance is merged as removed instead of as replaced in
+/// place by a stranger.
 pub(crate) fn release_reassigned_editor_ids(
     baseline: &SettingsBytecode,
     editor: &mut SettingsBytecode,
     studio: &SettingsBytecode,
     referenced_elsewhere: &HashSet<String>,
 ) {
-    let baseline_classes = baseline
-        .instances
-        .iter()
-        .map(|instance| (instance.settings_id.as_str(), instance.class_name.as_str()))
-        .collect::<HashMap<_, _>>();
     // A reference from another store names the identity as the files author
     // it; renaming it here would leave that reference behind, so such an
     // identity keeps the alignment it had.
-    let reassigned = editor
-        .instances
-        .iter()
-        .filter(|instance| {
-            baseline_classes
-                .get(instance.settings_id.as_str())
-                .is_some_and(|class_name| *class_name != instance.class_name)
-                && !referenced_elsewhere.contains(&instance.settings_id)
-        })
-        .map(|instance| instance.settings_id.clone())
+    let reassigned = reassigned_ids(baseline, editor)
+        .filter(|id| !referenced_elsewhere.contains(*id))
+        .map(str::to_owned)
         .collect::<Vec<_>>();
     if reassigned.is_empty() {
         return;

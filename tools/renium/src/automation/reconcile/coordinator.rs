@@ -1,4 +1,5 @@
 use super::*;
+use crate::editor::types::EditedValues;
 
 /// A failed push can leave the pair record holding its conflicts; the next
 /// write names the ways out instead of stopping at the state.
@@ -986,6 +987,42 @@ fn log_reconcile_merge_paths(conflict_count: usize, changes: &MergeChanges) {
 /// A store with more changed instances than this is pushed with one patch of
 /// their plain values.
 const SENT_ONE_BY_ONE: usize = if cfg!(test) { 64 } else { 256 };
+
+/// The values two readings of a store give the same instances otherwise. None
+/// where the instances are not the same.
+fn values_edited(change: &PreparedEditorSettingsChange) -> Option<Vec<EditedValues>> {
+    let (now, was) = (&change.current.instances, &change.previous.instances);
+    if now.len() != was.len() {
+        return None;
+    }
+    let differing = |now: &Map<String, Value>, was: &Map<String, Value>| {
+        (now.iter()
+            .filter(|(name, value)| was.get(*name) != Some(value)))
+        .map(|(name, _)| name)
+        .chain(was.keys().filter(|name| !now.contains_key(*name)))
+        .cloned()
+        .collect::<Vec<_>>()
+    };
+    let mut edited = HashMap::<BTreeSet<String>, Vec<String>>::new();
+    for (now, was) in now.iter().zip(was) {
+        if now.settings_id != was.settings_id
+            || now.name != was.name
+            || now.class_name != was.class_name
+            || now.parent_index != was.parent_index
+        {
+            return None;
+        }
+        let attributes = differing(&now.attributes, &was.attributes);
+        let names = (differing(&now.properties, &was.properties).into_iter())
+            .chain(attributes.into_iter().map(|name| format!("@{name}")))
+            .collect::<BTreeSet<_>>();
+        if !names.is_empty() {
+            (edited.entry(names).or_default()).push(now.settings_id.clone());
+        }
+    }
+    let edited = (edited.into_iter()).map(|(names, ids)| EditedValues { names, ids });
+    Some(edited.collect())
+}
 
 fn reads_more_than(document: &SettingsBytecode, instances: usize) -> bool {
     document
@@ -2250,6 +2287,17 @@ impl Coordinator {
             let too = with_moved(context, &synced, followed, &paths)?;
             (paths.to_mut()).extend(too);
         }
+        // A script has one file: the form it was synced as goes with this one.
+        let forms = (paths.iter())
+            .filter_map(|path| other_file_form(&absolutize_under(root, path)))
+            .filter(|form| {
+                let form = form.strip_prefix(root);
+                form.is_ok_and(|form| baseline.holds(form))
+            })
+            .collect::<Vec<_>>();
+        if !forms.is_empty() {
+            (paths.to_mut()).extend(forms);
+        }
         let scopes = baseline_scopes(context, &paths)?;
         if scopes.is_empty() {
             return Ok(AppliedEditorChanges {
@@ -2317,12 +2365,41 @@ impl Coordinator {
             });
         }
         let phase = Instant::now();
+        let mut patches = Vec::new();
+        for path in &changed {
+            if let Some(change) = prepared_settings.get(path)
+                && reads_more_than(&change.current, SENT_ONE_BY_ONE)
+                && let Some(SnapshotEntry::File(bytes)) = current.entries.get(path)
+                && let Some(edited) = values_edited(change)
+                && let Some(patch) = super::push_flow::edited_values_patch(
+                    context,
+                    bridge,
+                    &args,
+                    (path, bytes),
+                    &edited,
+                )?
+            {
+                patches.push((path, patch));
+            }
+        }
+        let mut in_rows = changed.clone();
+        for (path, _) in &patches {
+            in_rows.remove(*path);
+            if let Some(change) = prepared_settings.remove(*path) {
+                drop_settings_documents(change.previous, change.current);
+            }
+        }
         let mut plan = incremental_push_plan(
             (&previous, &current, &scopes),
-            &changed,
+            &in_rows,
             &mut prepared_settings,
             !promoted_services.is_empty(),
         )?;
+        for (path, patch) in patches {
+            let paths = patch.iter().map(|_| path.clone());
+            plan.bulk_property_paths.extend(paths);
+            plan.bulk_property_patches.extend(patch);
+        }
         extend_replaced_service_references(
             &current,
             &prepared_settings,

@@ -564,7 +564,7 @@ end
 
 local function watchUnits(subject, find)
 	local group = BridgeUnits.watch(find)
-	table.insert(recording.groups, { subject = subject, lines = group.lines })
+	table.insert(recording.groups, { subject = subject, isWhole = true, lines = group.lines })
 	return group.step
 end
 
@@ -814,9 +814,9 @@ end
 
 -- Each new thing of the name is measured by itself, a character each time it
 -- goes limp, and the last few are told.
-local function watchMachine(subject, find)
+local function watchMachine(subject, isWhole, find)
 	local machines, target, humanoid, moves = {}, nil, nil, false
-	table.insert(recording.groups, { subject = subject, lines = function()
+	table.insert(recording.groups, { subject = subject, isWhole = isWhole, lines = function()
 		local lines = {}
 		for _, machine in machines do
 			for _, line in machine.lines() do
@@ -844,21 +844,28 @@ local function watchMachine(subject, find)
 	end
 end
 
--- What moves as one: a part or a model, and of a folder each model with joints
--- of its own, or all of it.
+-- What moves as one: a part or a model, and of a folder or the workspace each
+-- model with joints of its own that is no unit, or all of a folder of parts.
 local function machinesIn(object)
-	if object:IsA("PVInstance") then
+	local isPlace, machines = object == workspace, {}
+	if object:IsA("PVInstance") and not isPlace then
 		return { object }
-	elseif object:FindFirstChildWhichIsA("Humanoid", true) then
-		return {}
 	end
-	local machines = {}
-	for _, child in object:GetChildren() do
-		if child:IsA("Model") and #child:QueryDescendants("Constraint") > 0 then
-			table.insert(machines, child)
+	local function find(folder)
+		for _, child in folder:GetChildren() do
+			if child:IsA("Folder") then
+				find(child)
+			elseif child:IsA("Model") and not isRig(child) and #child:QueryDescendants("Constraint") > 0 then
+				table.insert(machines, child)
+			end
 		end
 	end
-	return if #machines == 0 and object:FindFirstChildWhichIsA("BasePart", true) then { object } else machines
+	find(object)
+	local isOne = #machines == 0
+		and not isPlace
+		and object:FindFirstChildWhichIsA("BasePart", true)
+		and not object:FindFirstChildWhichIsA("Humanoid", true)
+	return if isOne then { object } else machines
 end
 
 local function follow(object)
@@ -902,9 +909,12 @@ local function follow(object)
 				return { object }
 			end))
 		end
+		local named = {}
 		for _, machine in machinesIn(object) do
-			local isWhole = machine == object
-			on(RunService.Heartbeat, watchMachine(if isWhole then subject else `{subject}.{machine.Name}`, function()
+			local isWhole, name = machine == object, machine.Name
+			named[name] = (named[name] or 0) + 1
+			local number = if named[name] > 1 then `[{named[name]}]` else ""
+			on(RunService.Heartbeat, watchMachine(if isWhole then subject else `{subject}.{name}{number}`, isWhole, function()
 				return if isWhole then object else machine
 			end))
 		end
@@ -963,6 +973,11 @@ local function spy(module, name)
 	end)
 end
 
+local function firstOf(names)
+	local more = if #names > SINGLE_LINES then ` and {#names - SINGLE_LINES} more` else ""
+	return table.concat(names, ", ", 1, math.min(#names, SINGLE_LINES)) .. more
+end
+
 -- A value that changed on and on is one line, as are many alike changes of
 -- one function's values.
 local function sampledLines(lines)
@@ -979,8 +994,7 @@ local function sampledLines(lines)
 		end
 	end
 	if #unchanged > 0 then
-		local more = if #unchanged > SINGLE_LINES then ` and {#unchanged - SINGLE_LINES} more` else ""
-		table.insert(lines, `unchanged: {table.concat(unchanged, ", ", 1, math.min(#unchanged, SINGLE_LINES))}{more}`)
+		table.insert(lines, `unchanged: {firstOf(unchanged)}`)
 	end
 end
 
@@ -1030,11 +1044,18 @@ end
 
 local function recordedLines()
 	recording.isRead = true
-	local entries, lines = shownEntries(), {}
+	local entries, lines, still = shownEntries(), {}, {}
 	for _, group in recording.groups do
 		for _, line in group.lines() do
-			table.insert(lines, `{group.subject}: {line}`)
+			if group.isWhole or not string.find(line, "^did not move") then
+				table.insert(lines, `{group.subject}: {line}`)
+			else
+				table.insert(still, group.subject)
+			end
 		end
+	end
+	if #still > 0 then
+		table.insert(lines, `did not move: {firstOf(still)}`)
 	end
 	sampledLines(lines)
 	local first = math.max(#entries - LOG_LINES + 1, 1)

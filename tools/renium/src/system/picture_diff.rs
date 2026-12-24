@@ -208,6 +208,21 @@ impl Comparison {
         self.places().is_empty()
     }
 
+    /// The squares that differ.
+    pub(crate) fn differing(&self) -> Vec<bool> {
+        let by = farthest(&self.old, &self.new);
+        by.iter().map(|by| *by > self.tolerance).collect()
+    }
+
+    /// Whether what differs is at or beside the squares `known`.
+    pub(crate) fn differs_only_in(&self, known: &[bool]) -> bool {
+        let is_known = |square| {
+            self.around(square, REACH)
+                .any(|near| known.get(near) == Some(&true))
+        };
+        (self.differing().iter().enumerate()).all(|(square, by)| !by || is_known(square))
+    }
+
     /// What a reply tells, and where they differ a picture of those places in
     /// both, the earlier one above or on the left. `name` tells what stands at
     /// points given as their share of the width and height.
@@ -305,6 +320,27 @@ impl Comparison {
     }
 }
 
+/// How often a view that differs is looked at again, to leave out what moves.
+pub(crate) const LOOKS_AGAIN: usize = 3;
+
+/// What comes into view with the camera loads its textures and details first.
+/// A picture that is kept to be compared with later ones is taken once nothing
+/// changes but what did before, which moves by itself.
+pub(crate) fn still_view(look: impl Fn() -> Result<Picture>) -> Result<Picture> {
+    let mut last = look()?;
+    let mut moving = Vec::new();
+    for _ in 0..LOOKS_AGAIN {
+        let comparison = Comparison::new(last, look()?);
+        let is_still = comparison.differs_only_in(&moving);
+        moving = comparison.differing();
+        last = comparison.after;
+        if is_still {
+            break;
+        }
+    }
+    Ok(last)
+}
+
 #[test]
 fn a_picture_is_the_same_where_nothing_but_what_moves_by_itself_changed() {
     type Spot = (usize, usize, u8);
@@ -357,5 +393,17 @@ fn a_picture_is_the_same_where_nothing_but_what_moves_by_itself_changed() {
         if !expected.is_empty() {
             assert_eq!(told["differs"], json!(expected), "row {row}");
         }
+    }
+    let views: [(&[&[Spot]], usize); 4] = [
+        (&[&[], &[]], 2),
+        (&[&[], &[(0, 0, 200)], &[(0, 0, 200)]], 3),
+        (&FLAME, 3),
+        (&[&[], &[(0, 0, 200)], &[(600, 400, 200)], &[]], 4),
+    ];
+    for (row, (looks, taken)) in views.into_iter().enumerate() {
+        let next = std::cell::Cell::new(0);
+        let look = || Ok(picture(HD, looks[next.replace(next.get() + 1)]));
+        assert!(still_view(look).unwrap().rgba == picture(HD, looks[taken - 1]).rgba);
+        assert_eq!(next.get(), taken, "view {row}");
     }
 }

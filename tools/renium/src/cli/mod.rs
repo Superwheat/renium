@@ -3555,6 +3555,13 @@ pub(super) struct CameraArgs {
         long
     )]
     pub(super) lit: bool,
+    /// The view leaves out the haze and fog of the place.
+    #[arg(skip)]
+    pub(super) clear: bool,
+    /// The shape of the middle that is cut out of the picture.
+    #[arg(skip)]
+    #[serde(skip)]
+    pub(super) aspect: Option<f64>,
 }
 
 #[derive(Parser)]
@@ -4082,7 +4089,7 @@ pub(super) struct PushEditorChangesArgs {
     #[command(flatten)]
     pub(super) bridge: BridgeConnectionArgs,
     #[arg(
-        help = "Files or directories to push; a script also by its unique name (HonkHandler)",
+        help = "Files or directories to push; a script also by its unique name (HonkHandler), a service by its name",
         value_name = "PATH"
     )]
     pub(super) paths: Vec<PathBuf>,

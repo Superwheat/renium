@@ -12,8 +12,10 @@ use std::sync::LazyLock;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Args;
 use regex::{Regex, RegexBuilder};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::DaemonFailure;
 use super::block_move::{Side, move_block};
 use super::luau_types::{Analysis, modern, scripts_of, told_olds};
 use super::requires::{Written, astray, circle_with, stands_at};
@@ -30,7 +32,7 @@ use crate::cli::{BridgeConnectionArgs, ProjectSourceArgs, PushEditorChangesArgs}
 use crate::cloud::assets::named::script_faults;
 use crate::project::config::{self, LoadedProject};
 use crate::project::experience::project_path;
-use crate::project::package_links::refuse_read_only_copy;
+use crate::project::package_links::{instances_of_script, refuse_read_only_copy};
 use crate::roblox::services::{DEFAULT_SYNC_SERVICES, without_game};
 use crate::system::files::write_utf8_file;
 
@@ -1331,6 +1333,69 @@ fn write_changes(changes: &[Change]) -> Result<Vec<PathBuf>> {
     Ok(writes.into_keys().collect())
 }
 
+/// The packages of other owners a push was refused for: their paths, and how
+/// each is told.
+fn foreign_packages(pushed: &Result<Value>) -> Vec<(PathBuf, String)> {
+    let failures = pushed
+        .as_ref()
+        .err()
+        .into_iter()
+        .flat_map(|error| error.chain());
+    let mut failures = failures.filter_map(|cause| cause.downcast_ref::<DaemonFailure>());
+    let packages = failures.find_map(|failure| failure.detail.as_ref()?.get("foreignPackages"));
+    let packages = packages.map(<Vec<(Vec<String>, String)>>::deserialize);
+    let packages = packages.and_then(Result::ok).unwrap_or_default();
+    let packages = packages.into_iter();
+    packages
+        .map(|(path, name)| (path.iter().collect(), name))
+        .collect()
+}
+
+/// Pushes the scripts `written`. Those in a package of another owner get their
+/// text back, and `theirs` tells of them; the others go in without them.
+fn push_own(
+    loaded: &LoadedProject,
+    changes: &[Change],
+    written: &mut Vec<PathBuf>,
+    theirs: &mut Vec<String>,
+    push: Push,
+) -> Result<Value> {
+    let pushed = push(&loaded.root, &PushTarget::Files(written));
+    let mut given_back = BTreeMap::new();
+    for (package, name) in foreign_packages(&pushed) {
+        let before = given_back.len();
+        for change in changes
+            .iter()
+            .filter(|change| written.contains(&change.path))
+        {
+            let instances = instances_of_script(loaded, &change.path)?;
+            if instances
+                .iter()
+                .any(|instance| instance.starts_with(&package))
+            {
+                given_back.insert(change.path.clone(), change.original.clone().into_bytes());
+            }
+        }
+        let scripts = scripts_of(given_back.len() - before);
+        theirs.push(format!(
+            "{name}: {scripts} left as before, only its owner can change them"
+        ));
+    }
+    if given_back.is_empty() {
+        theirs.clear();
+        return push_outcome(pushed);
+    }
+    apply_file_mutations(&given_back, &[])?;
+    written.retain(|file| !given_back.contains_key(file));
+    if written.is_empty() {
+        bail!(
+            "No script was changed. {}; unlink the package in Studio (right-click its root, Unlink from Package) to change your copy",
+            theirs.join("; ")
+        );
+    }
+    push_outcome(push(&loaded.root, &PushTarget::Files(written)))
+}
+
 /// What a push carries: script files by path, or a new script by its store
 /// instance, with the new folders that hold it.
 pub(crate) enum PushTarget<'a> {
@@ -1917,8 +1982,9 @@ pub(crate) fn run(
             Err(refusals) => return refuse(&refusals),
         },
     };
-    let written = write_changes(&changes)?;
+    let mut written = write_changes(&changes)?;
     drop(editing);
+    let mut theirs = Vec::new();
     let texts = changes.iter().map(|change| Written {
         file: &change.path,
         before: Some(&change.original),
@@ -1931,14 +1997,16 @@ pub(crate) fn run(
         } else if request.no_push {
             Ok(json!({ "pushed": false, "reason": "noPush" }))
         } else {
-            push_outcome(push(&loaded.root, &PushTarget::Files(&written)))
+            push_own(&loaded, &changes, &mut written, &mut theirs, push)
         }
     })?;
     let files = changes
         .iter()
+        .filter(|change| !change.changed() || written.contains(&change.path))
         .map(|change| (change.text(), change.json()))
         .collect();
     faults.extend(left);
+    faults.push(("foreignPackages", theirs));
     finish(files, outcome, faults)
 }
 
@@ -2308,6 +2376,41 @@ mod tests {
         assert_eq!(project.read("Kit/A.luau"), A.replace("= 1", "= goalgo"));
         project.text(&["src/Kit", "goalgo", "1", "-w", "--all"]);
         assert_eq!(project.read("Kit/A.luau"), A);
+
+        let files = [("Workspace/Kit/A.luau", A), ("Workspace/Own/B.luau", B)];
+        let project = Project::new("se-foreign", &files);
+        let sent = std::cell::Cell::new(0);
+        let pushed = || {
+            sent.set(sent.get() + 1);
+            if sent.get() == 2 {
+                return Ok(json!({ "ok": true, "verified": true }));
+            }
+            let packages = json!([[
+                ["Workspace", "Kit"],
+                "Workspace.Kit (package 'Kit' by user Ann)"
+            ]]);
+            Err(anyhow::Error::from(DaemonFailure {
+                message: "not owned".into(),
+                detail: Some(json!({ "foreignPackages": packages })),
+            }))
+        };
+        let ran = project.run(CaptureMode::Text, &["src", "= 1", "= 2", "--all"], &pushed);
+        assert_eq!(
+            ran.stdout,
+            "src/Workspace/Own/B.luau: 2 edits, lines 1-2\npushed, verified\nforeignPackages: Workspace.Kit (package 'Kit' by user Ann): 1 script left as before, only its owner can change them\n"
+        );
+        assert_eq!(ran.pushes, [vec!["A.luau", "B.luau"], vec!["B.luau"]]);
+        assert_eq!(
+            project.read("Workspace/Own/B.luau"),
+            B.replace("= 1", "= 2")
+        );
+        let ran = project.run(CaptureMode::Text, &["A", "= 1", "= 2"], &pushed);
+        let error = ran.error.unwrap();
+        assert!(
+            error.starts_with("No script was changed. Workspace.Kit (package"),
+            "{error}"
+        );
+        assert_eq!(project.read("Workspace/Kit/A.luau"), A);
 
         let project = Project::new(
             "se-block",

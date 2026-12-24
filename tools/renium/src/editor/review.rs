@@ -21,7 +21,7 @@ use crate::app::output::global_log_enabled;
 use crate::app::timing::current_millis;
 use crate::cli::PushEditorChangesArgs;
 use crate::editor::paths::{build_editor_instance_paths, build_editor_instance_paths_for_indices};
-use crate::editor::types::{EditorChangeSet, EditorInstancePath};
+use crate::editor::types::{BulkColumnKind, EditorChangeSet, EditorInstancePath};
 use crate::rbx::decode::rbx_variant_to_settings_json;
 #[cfg(any(windows, target_os = "macos", test))]
 use crate::rbx::encode::{
@@ -671,7 +671,7 @@ fn editor_review_value(value: &Value) -> Value {
     let held = crate::settings::held::resolve(value);
     let value: &Value = &held;
     let encoded_len = serde_json::to_vec(value).map_or(0, |encoded| encoded.len());
-    if encoded_len <= 512 {
+    if encoded_len <= 16384 {
         return value.clone();
     }
     let summary = match value {
@@ -711,12 +711,12 @@ struct EditorReviewTarget<'a> {
     class_name: &'a str,
 }
 
-fn append_editor_review_entry(
-    rows: &mut Vec<Value>,
+fn append_editor_review_entry<'a>(
+    rows: &'a mut Vec<Value>,
     row_index_by_key: &mut HashMap<String, usize>,
     target: EditorReviewTarget<'_>,
     entry: Value,
-) {
+) -> &'a mut Value {
     let key = target.settings_id.map_or_else(
         || {
             serde_json::to_string(&(target.service, target.path_segments, target.path_ordinals))
@@ -738,13 +738,11 @@ fn append_editor_review_entry(
         }));
         index
     });
-    if let Some(entries) = rows[row_index]
-        .as_object_mut()
-        .and_then(|row| row.get_mut("entries"))
-        .and_then(Value::as_array_mut)
-    {
+    let row = &mut rows[row_index];
+    if let Some(entries) = row["entries"].as_array_mut() {
         entries.push(entry);
     }
+    row
 }
 
 pub(crate) fn editor_review_payload(changes: &EditorChangeSet) -> (u64, Vec<Value>) {
@@ -776,7 +774,7 @@ pub(crate) fn editor_review_payload(changes: &EditorChangeSet) -> (u64, Vec<Valu
                 continue;
             }
             change_count += 1;
-            append_editor_review_entry(
+            let row = append_editor_review_entry(
                 &mut rows,
                 &mut row_index_by_key,
                 EditorReviewTarget {
@@ -788,6 +786,13 @@ pub(crate) fn editor_review_payload(changes: &EditorChangeSet) -> (u64, Vec<Valu
                 },
                 json!({ "kind": kind, "allowDeletes": change.allow_deletes }),
             );
+            if !instance.previous_path_segments.is_empty() {
+                row["previousPathSegments"] = json!(instance.previous_path_segments);
+                row["previousPathOrdinals"] = json!(instance.previous_path_ordinals);
+            }
+            if instance.recreate {
+                row["recreate"] = json!(true);
+            }
         }
     }
     for change in &changes.source_changes {
@@ -889,7 +894,14 @@ fn append_bulk_property_review_entries(
         paths[idx + 1] = Some((segs, ords));
     }
     for column in &patch.columns {
-        for &node_id in &column.rows {
+        let (kind, name) = match column.kind {
+            BulkColumnKind::Property => ("property", column.property_name.as_str()),
+            BulkColumnKind::Attribute => ("attribute", column.property_name.as_str()),
+            BulkColumnKind::AttributesReplace => ("property", "Attributes"),
+            BulkColumnKind::Tag => ("property", "Tags"),
+            BulkColumnKind::AssertModelScale | BulkColumnKind::AssertModelPivot => continue,
+        };
+        for (row, &node_id) in column.rows.iter().enumerate() {
             let Some(node) = node_id
                 .checked_sub(1)
                 .and_then(|idx| patch.nodes.get(idx as usize))
@@ -917,8 +929,15 @@ fn append_bulk_property_review_entries(
                 row_index_by_key,
                 target,
                 json!({
-                    "kind": "property",
-                    "name": &column.property_name,
+                    "kind": kind,
+                    "name": name,
+                    "value": match (column.kind, column.values.json_at(row)) {
+                        (BulkColumnKind::Tag, on) => {
+                            let sign = if on == true { "+" } else { "-" };
+                            json!(format!("{sign}{}", column.property_name))
+                        }
+                        (_, value) => editor_review_value(&value),
+                    },
                 }),
             );
         }
@@ -969,164 +988,23 @@ impl EditorReviewOutcome {
     }
 }
 
-/// One line per changed instance for the caller to read: its path, class and
-/// the change kinds or property names, capped so a full-place push stays
-/// readable; the count of rows left out comes back with it.
-pub(crate) fn editor_review_digest(rows: &[Value], limit: usize) -> (Vec<Value>, usize) {
-    let mut digest = Vec::with_capacity(rows.len().min(limit));
-    for row in rows.iter().take(limit) {
-        // A row's path starts at its service, which Studio's panel reads
-        // from it; a row that gives the path below the service gets it added.
-        let service = row.get("service").and_then(Value::as_str).unwrap_or("");
-        let mut path = row
-            .get("pathSegments")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::to_string)
-            .collect::<Vec<_>>();
-        if path.first().map(String::as_str) != Some(service) {
-            path.insert(0, service.to_string());
-        }
-        let changes = row
-            .get("entries")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .map(|entry| {
-                let name = entry.get("name").and_then(Value::as_str).unwrap_or("");
-                let flag = |key: &str| entry.get(key).and_then(Value::as_bool) == Some(true);
-                match entry.get("kind").and_then(Value::as_str).unwrap_or("") {
-                    "instanceAdd" => {
-                        "upsert instance (created only where Studio lacks it)".to_string()
-                    }
-                    "instanceRemove" => "-instance".to_string(),
-                    "instanceReplace" => "replace instance".to_string(),
-                    "instanceReconcile" if flag("allowDeletes") => {
-                        "reconcile subtree (deletes allowed)".to_string()
-                    }
-                    "instanceReconcile" => "reconcile subtree".to_string(),
-                    "source" if flag("deleted") => "-Source".to_string(),
-                    "source" => "Source".to_string(),
-                    "attribute" if flag("deleted") => format!("-@{name}"),
-                    "attribute" => format!("@{name}"),
-                    _ if flag("reset") => format!("{name} (reset)"),
-                    _ => name.to_string(),
-                }
-            })
-            .collect::<Vec<_>>();
-        digest.push(json!({
-            "path": path.join("."),
-            "class": row.get("className").and_then(Value::as_str).unwrap_or("Instance"),
-            "changes": changes,
-        }));
-    }
-    (digest, rows.len().saturating_sub(limit))
-}
-
-/// How many review rows a text-mode result prints.
-const COMPACT_REVIEW_ROWS: usize = 20;
-
-/// A digest row as one line: `upsert PATH Class` for an instance sent whole
-/// (Studio keeps the one it has and takes its values, or gets a new one),
-/// `- PATH Class` for a removed one, the kind before the path for a replaced
-/// or reconciled one, and `PATH: Name, Name` for changed values. An upserted
-/// instance brings everything it holds, so its value names are left out.
-fn review_row_text(row: &Value) -> String {
-    let path = row.get("path").and_then(Value::as_str).unwrap_or("");
-    let class = row.get("class").and_then(Value::as_str).unwrap_or("");
-    let changes = row
-        .get("changes")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect::<Vec<_>>();
-    let whole = changes.iter().find_map(|change| {
-        if change.starts_with("upsert instance") {
-            Some("upsert")
-        } else if *change == "-instance" {
-            Some("-")
-        } else if *change == "replace instance" {
-            Some("replace")
-        } else if change.starts_with("reconcile subtree") {
-            Some(*change)
-        } else {
-            None
-        }
-    });
-    match whole {
-        Some(kind) => format!("{kind} {path} {class}"),
-        None => format!("{path}: {}", changes.join(", ")),
-    }
-}
-
-/// The digest as a text-mode result prints it: the first rows, one line
-/// each, and the count of rows left out.
-fn compact_review_digest(digest: &[Value], more_rows: usize) -> (Vec<Value>, usize) {
-    let rows = digest
-        .iter()
-        .take(COMPACT_REVIEW_ROWS)
-        .map(|row| Value::String(review_row_text(row)))
-        .collect::<Vec<_>>();
-    let cut = digest.len().saturating_sub(COMPACT_REVIEW_ROWS);
-    (rows, more_rows + cut)
-}
-
-/// Shortens the review rows of a held result where it is printed as text.
-/// The daemon builds the rows and does not know its caller's output mode, so
-/// the result travels with the full rows and json mode prints them as they
-/// are. A held push nested under `push` is shortened the same way.
-pub(crate) fn compact_held_review(result: &mut Value) {
-    let Some(map) = result.as_object_mut() else {
-        return;
-    };
-    if let Some(push) = map.get_mut("push") {
-        compact_held_review(push);
-    }
-    if map.get("heldForReview") != Some(&Value::Bool(true)) {
-        return;
-    }
-    let Some(digest) = map.get("review").and_then(Value::as_array) else {
-        return;
-    };
-    if !digest.iter().all(Value::is_object) {
-        return;
-    }
-    let more = map
-        .get("moreReviewRows")
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as usize;
-    let (rows, more) = compact_review_digest(digest, more);
-    map.insert("review".to_string(), Value::Array(rows));
-    if more > 0 {
-        map.insert("moreReviewRows".to_string(), json!(more));
-    }
-}
-
-fn held_editor_summary(
-    change_count: u64,
-    digest: Vec<Value>,
-    more_rows: usize,
-    response: &Value,
-) -> Map<String, Value> {
+/// The answer of a push that Studio's plugin holds for approval: `review` has a
+/// line for each instance it would change.
+fn held_editor_summary(response: &mut Value) -> Map<String, Value> {
     let mut summary = Map::new();
     summary.insert("ok".to_string(), Value::Bool(false));
     summary.insert("heldForReview".to_string(), Value::Bool(true));
-    summary.insert("reviewChanges".to_string(), json!(change_count));
     for (key, field) in [
         ("effectiveChanges", "effectiveCount"),
         ("reviewInstances", "instanceCount"),
         ("reviewThreshold", "threshold"),
+        ("review", "lines"),
+        ("moreReviewRows", "moreLines"),
     ] {
-        if let Some(value) = response.get(field).filter(|value| value.is_number()) {
-            summary.insert(key.to_string(), value.clone());
+        let value = response[field].take();
+        if !value.is_null() {
+            summary.insert(key.to_string(), value);
         }
-    }
-    summary.insert("review".to_string(), Value::Array(digest));
-    if more_rows > 0 {
-        summary.insert("moreReviewRows".to_string(), json!(more_rows));
     }
     summary.insert(
         "next".to_string(),
@@ -1185,9 +1063,8 @@ pub(crate) fn request_editor_push_review_payload(
             serde_json::to_string(&rows).unwrap_or_default()
         );
     }
-    let digest = report.then(|| editor_review_digest(&rows, 60));
     let chunks = editor_review_chunks(rows, 1024 * 1024)?;
-    let response = match if chunks.len() == 1 {
+    let mut response = match if chunks.len() == 1 {
         bridge.call(
             "requestEditorPushReview",
             json!({
@@ -1248,19 +1125,13 @@ pub(crate) fn request_editor_push_review_payload(
             return Err(err.context("Editor push review is unavailable"));
         }
     };
-    if let Some((digest, more_rows)) = digest {
-        if response.get("required").and_then(Value::as_bool) != Some(true) {
-            return Ok((EditorReviewOutcome::Proceed, false));
-        }
-        return Ok((
-            EditorReviewOutcome::Held(held_editor_summary(
-                change_count,
-                digest,
-                more_rows,
-                &response,
-            )),
-            false,
-        ));
+    if report {
+        let outcome = if response["required"] == true {
+            EditorReviewOutcome::Held(held_editor_summary(&mut response))
+        } else {
+            EditorReviewOutcome::Proceed
+        };
+        return Ok((outcome, false));
     }
     let shown = response.get("required").and_then(Value::as_bool) == Some(true);
     notify_editor_review_hold(&response, "editor push", change_count);
@@ -2099,10 +1970,14 @@ mod review_threshold_tests {
     fn a_held_change_fails_its_command_and_waits_for_approval() {
         use crate::app::output::{CaptureMode, ReportedFailure, capture_output};
 
-        let held = held_editor_summary(6, Vec::new(), 0, &json!({ "threshold": 5 }));
+        let mut answer =
+            json!({ "threshold": 5, "effectiveCount": 6, "lines": ["+ Workspace.Car Model"] });
+        let held = held_editor_summary(&mut answer);
         let direct = crate::editor::sync::direct_editor_summary(&held);
         for summary in [held, direct] {
             assert_eq!(summary["ok"], false);
+            assert_eq!(summary["review"], json!(["+ Workspace.Car Model"]));
+            assert_eq!(summary["effectiveChanges"], 6);
             let next = summary["next"].as_str().unwrap();
             assert!(next.starts_with("Not applied: waiting for approval."));
             let (printed, ..) = capture_output(CaptureMode::Structured, || {
@@ -2110,6 +1985,66 @@ mod review_threshold_tests {
             });
             assert!(printed.unwrap_err().is::<ReportedFailure>());
         }
+    }
+
+    #[test]
+    fn a_bulk_change_is_reviewed_with_its_values() {
+        use crate::editor::types::{
+            BulkPropertyColumn, BulkPropertyValues, BulkTreeNode, EditorBulkPropertyPatch,
+        };
+
+        let column = |kind, name: &str, values| BulkPropertyColumn {
+            kind,
+            property_name: name.into(),
+            rows: vec![1],
+            values,
+        };
+        let changes = EditorChangeSet {
+            bulk_property_patches: vec![EditorBulkPropertyPatch {
+                service: "Workspace".into(),
+                strings: vec!["Wall".into(), "Part".into()],
+                nodes: vec![BulkTreeNode {
+                    parent: 0,
+                    name_idx: 0,
+                    ordinal: 2,
+                    class_idx: 1,
+                }],
+                columns: vec![
+                    column(
+                        BulkColumnKind::Property,
+                        "CastShadow",
+                        BulkPropertyValues::BoolConst(false),
+                    ),
+                    column(
+                        BulkColumnKind::Attribute,
+                        "Level",
+                        BulkPropertyValues::F64(vec![3.]),
+                    ),
+                    column(
+                        BulkColumnKind::Tag,
+                        "Old",
+                        BulkPropertyValues::BoolConst(false),
+                    ),
+                ],
+                field_count: 3,
+                instance_count: 1,
+                expected_terrain_digest: None,
+                return_old_values: false,
+                package_targets: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        let (count, rows) = editor_review_payload(&changes);
+        assert_eq!((count, rows.len()), (3, 1));
+        assert_eq!(rows[0]["pathOrdinals"], json!([1, 2]));
+        assert_eq!(
+            rows[0]["entries"],
+            json!([
+                { "kind": "property", "name": "CastShadow", "value": false },
+                { "kind": "attribute", "name": "Level", "value": 3.0 },
+                { "kind": "property", "name": "Tags", "value": "-Old" },
+            ])
+        );
     }
 
     #[test]

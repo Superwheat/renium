@@ -4,6 +4,9 @@ local MARGIN = 1.15
 local NEAREST = 2
 local EYES = Vector3.new(0, 5, 0)
 local LONGEST = 75
+-- Farther than this the air of a place hides what is looked at.
+local HAZY = 300
+local NO_FOG = 100000
 local FARTHEST = 5000
 local LOADING_SECONDS = 5
 -- Where a copy of a stored thing stands: beside every map, over the ground.
@@ -30,12 +33,13 @@ local SAMPLES = {
 }
 
 -- How far from the middle of a box a camera looking along `-out` stands so
--- that all of the box is in the picture.
-function BridgeView.distance(half: Vector3, out: Vector3, fov: number, aspect: number): number
+-- that all of the box is in the picture, or in the middle of it that has the
+-- shape `aspect` and the share `kept` of its height.
+function BridgeView.distance(half: Vector3, out: Vector3, fov: number, aspect: number, kept: number?): number
 	local up = Vector3.yAxis
 	local right = up:Cross(out).Unit
 	up = out:Cross(right)
-	local tall = math.tan(math.rad(fov) / 2)
+	local tall = math.tan(math.rad(fov) / 2) * (kept or 1)
 	local far = NEAREST
 	for x = -1, 1, 2 do
 		for y = -1, 1, 2 do
@@ -55,7 +59,7 @@ end
 -- `blocker(from, to)` names what is between two points. `inner` and `solid`
 -- are the middle and size of what has to be seen of it, all of it by default:
 -- effects may reach into the ground.
-function BridgeView.choose(size: Vector3, fov: number?, aspect: number, blocker, inner: Vector3?, solid: Vector3?)
+function BridgeView.choose(size: Vector3, fov: number?, aspect: number, blocker, inner: Vector3?, solid: Vector3?, kept: number?)
 	local half = size / 2
 	local middle, core = inner or Vector3.zero, (solid or size) / 2
 	local heights = if size.Y < 0.25 * math.max(size.X, size.Z) then FLAT else STANDING
@@ -65,7 +69,7 @@ function BridgeView.choose(size: Vector3, fov: number?, aspect: number, blocker,
 			for _, yaw in AROUND do
 				local level = math.cos(math.rad(height))
 				local out = Vector3.new(math.sin(math.rad(yaw)) * level, math.sin(math.rad(height)), -math.cos(math.rad(yaw)) * level)
-				local position = out * BridgeView.distance(half, out, lens, aspect)
+				local position = out * BridgeView.distance(half, out, lens, aspect, kept)
 				local seen, hidden = 0, nil
 				for _, sample in SAMPLES do
 					local by = blocker(middle + core * sample, position)
@@ -82,6 +86,15 @@ function BridgeView.choose(size: Vector3, fov: number?, aspect: number, blocker,
 		end
 	end
 	return best
+end
+
+-- The shape of the picture, or of its middle that is cut out as `wanted`, and
+-- the share of the height that has.
+local function shapeOf(camera, wanted: number?): (number, number)
+	local viewport = camera.ViewportSize
+	local whole = viewport.X / math.max(viewport.Y, 1)
+	local shape = wanted or whole
+	return shape, math.min(1, whole / shape)
 end
 
 local function numbers(value, count: number): boolean
@@ -161,6 +174,18 @@ function BridgeView.create(context)
 		end
 	end
 
+	local function clearAir(undo, camera)
+		local Lighting = game:GetService("Lighting")
+		put(undo, Lighting, "FogEnd", NO_FOG)
+		for _, holder in { Lighting, camera } do
+			for _, air in holder:GetChildren() do
+				if air:IsA("Atmosphere") then
+					put(undo, air, "Density", 0)
+				end
+			end
+		end
+	end
+
 	local function light(undo, camera)
 		local Lighting = game:GetService("Lighting")
 		for property, value in LIGHT do
@@ -170,11 +195,10 @@ function BridgeView.create(context)
 			for _, effect in holder:GetChildren() do
 				if effect:IsA("PostEffect") then
 					put(undo, effect, "Enabled", false)
-				elseif effect:IsA("Atmosphere") then
-					put(undo, effect, "Density", 0)
 				end
 			end
 		end
+		clearAir(undo, camera)
 	end
 
 	-- A copy of `thing` that only stands there, the box of what it shows, and
@@ -404,15 +428,14 @@ function BridgeView.create(context)
 	-- Shows an animation beside every map, as rows of poses or for a recording
 	-- as it runs, with the camera in front of it.
 	local function showStrip(params, view, camera, target)
-		local viewport = camera.ViewportSize
-		local aspect = viewport.X / math.max(viewport.Y, 1)
+		local aspect, kept = shapeOf(camera, params.aspect)
 		local from = if params.position then target:GetPivot():PointToObjectSpace(pointOf(params.position, "--from")) else STRIP_FROM
 		local strip = context.motion.strip(target, params.play, camera, SHELF, math.atan2(from.X, -from.Z), aspect, params.watch)
 		table.insert(view.undo, strip.remove)
 		view.fov = params.fov or STRIP_LENS
 		local height = math.asin(from.Unit.Y)
 		local out = Vector3.new(0, math.sin(height), -math.cos(height))
-		local start = CFrame.lookAt(strip.box * (out * BridgeView.distance(strip.size / 2, out, view.fov, aspect)), strip.box.Position)
+		local start = CFrame.lookAt(strip.box * (out * BridgeView.distance(strip.size / 2, out, view.fov, aspect, kept)), strip.box.Position)
 		return function()
 			view.look = strip.box.Position
 			return start
@@ -491,16 +514,24 @@ function BridgeView.create(context)
 			from, box = stand.Position, box or stand * CFrame.new(0, 0, -20)
 			table.insert(notes, note)
 		end
-		local viewport = camera.ViewportSize
 		local offset
 		if from then
 			view.fov = params.fov or camera.FieldOfView
 			offset = box:PointToObjectSpace(from)
 		else
-			local chosen = BridgeView.choose(size, params.fov, viewport.X / math.max(viewport.Y, 1), blockerFor(shown, box), inner, solid)
+			local aspect, kept = shapeOf(camera, params.aspect)
+			local chosen = BridgeView.choose(size, params.fov, aspect, blockerFor(shown, box), inner, solid, kept)
 			view.fov, offset = chosen.fov, chosen.position
 			if chosen.hidden then
 				table.insert(notes, `{context.pathOf(chosen.hidden)} hides part of it from every side; this is the clearest`)
+			end
+		end
+		local clear = params.clear or from == nil and offset.Magnitude > HAZY
+		if clear then
+			local before = #view.undo
+			clearAir(view.undo, camera)
+			if #view.undo > before then
+				table.insert(notes, `without the haze or fog of the place, which hides what is {math.round(offset.Magnitude)} studs away`)
 			end
 		end
 		local start = CFrame.lookAt(box * offset, box.Position)
@@ -525,6 +556,7 @@ function BridgeView.create(context)
 			from = { place.X, place.Y, place.Z },
 			at = if origin == Vector3.zero then { view.look.X, view.look.Y, view.look.Z } else nil,
 			fov = view.fov,
+			clear = clear or nil,
 			held = (actual.Position - view.goal.Position).Magnitude < 1 and look:Dot(view.goal.LookVector) > 0.999,
 			note = if #notes > 0 then table.concat(notes, "; ") else nil,
 			effect = effect,

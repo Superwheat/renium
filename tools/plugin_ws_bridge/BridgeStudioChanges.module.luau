@@ -4605,8 +4605,18 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		elseif expected ~= nil then
 			table.clear(recentBulkTagExpectations)
 		end
-		bulkExpectedProperties = expected
 		activeBulkWrite = activeWrite
+		if expected ~= nil then
+			bulkExpectedProperties = expected
+			return
+		end
+		-- The deferred signals of the last writes come once this thread is through.
+		local ended = bulkExpectedProperties
+		task.defer(function()
+			if bulkExpectedProperties == ended then
+				bulkExpectedProperties = nil
+			end
+		end)
 	end
 
 	function api.hasBulkSideEffectObserved(): boolean

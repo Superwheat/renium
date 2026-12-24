@@ -14,7 +14,7 @@ use super::super::captured::UNIQUE_ID;
 use super::*;
 use crate::editor::types::{
     BulkColumnKind, BulkPackageTarget, BulkPropertyColumn, BulkPropertyValues, BulkTreeNode,
-    EditorBulkPropertyPatch,
+    EditedValues, EditorBulkPropertyPatch,
 };
 use crate::settings::equivalence::{
     reconciliation_property_is_derived, reconciliation_property_values_equal,
@@ -203,11 +203,38 @@ struct Sides<'a> {
     observed_rows: &'a [SettingsBytecodeInstance],
     obs_to_des: &'a [Option<usize>],
     is_twin: &'a [bool],
+    /// The names of the values to give each desired row, where only those of
+    /// an edit go.
+    edited: Option<Vec<Option<&'a BTreeSet<String>>>>,
     database: &'a ReflectionDatabase<'a>,
     service: &'a str,
 }
 
 impl Sides<'_> {
+    fn gives(&self, desired: usize) -> bool {
+        (self.edited.as_ref()).is_none_or(|edited| edited[desired].is_some())
+    }
+
+    fn gives_value(&self, desired: usize, name: &str) -> bool {
+        let Some(edited) = &self.edited else {
+            return true;
+        };
+        let class = self.desired_rows[desired].class_name.as_str();
+        edited[desired].is_some_and(|names| {
+            names.contains(name)
+                || name == UNIQUE_ID
+                || name == "Attributes" && names.iter().any(|name| name.starts_with('@'))
+                || crate::rbx::encode::other_content_uri_name(class, name)
+                    .is_some_and(|other| names.contains(other))
+        })
+    }
+
+    fn gives_attribute(&self, desired: usize, name: &str) -> bool {
+        (self.edited.as_ref()).is_none_or(|edited| {
+            edited[desired].is_some_and(|names| names.contains(&format!("@{name}")))
+        })
+    }
+
     fn desired_of(&self, observed: usize) -> Option<usize> {
         if self.obs_to_des.is_empty() {
             Some(observed)
@@ -227,16 +254,19 @@ pub(crate) fn diff_v12_bulk_plain_properties(
     observed_bytes: &[u8],
     service: &str,
 ) -> Result<BulkDiffOutcome> {
-    diff_v12_bulk_paired(desired_bytes, observed_bytes, service, None)
+    diff_v12_bulk_paired(desired_bytes, observed_bytes, service, None, &[])
 }
 
 /// `paired` is the observed store's document whose instances have the ids of
-/// their counterparts in the desired one, where a merge paired the two.
+/// their counterparts in the desired one, where a merge paired the two. Where
+/// values were `edited`, the patch gives those alone, and there is none if one
+/// of them needs more than a patch.
 pub(crate) fn diff_v12_bulk_paired(
     desired_bytes: &[u8],
     observed_bytes: &[u8],
     service: &str,
     paired: Option<&SettingsBytecode>,
+    edited: &[EditedValues],
 ) -> Result<BulkDiffOutcome> {
     if !is_block_store(desired_bytes) || !is_block_store(observed_bytes) {
         return Ok(BulkDiffOutcome::Fallback);
@@ -256,6 +286,16 @@ pub(crate) fn diff_v12_bulk_paired(
     let database = rbx_reflection_database::get()?;
     let is_service_root =
         |row: &SettingsBytecodeInstance| row.parent_index.is_none() && row.class_name == service;
+    let edited = (!edited.is_empty()).then(|| EditedValues::names_by_id(edited));
+    let edited_rows = |rows: &[SettingsBytecodeInstance]| {
+        let names = edited.as_ref()?;
+        Some(
+            (rows
+                .iter()
+                .map(|row| names.get(row.settings_id.as_str()).copied()))
+            .collect(),
+        )
+    };
     if desired.structure.decoded == observed.structure.decoded
         && desired.structure.digest == observed.structure.digest
     {
@@ -276,6 +316,7 @@ pub(crate) fn diff_v12_bulk_paired(
             } else {
                 &topology.is_twin
             },
+            edited: edited_rows(&topology.rows),
             database,
             service,
         };
@@ -344,6 +385,7 @@ pub(crate) fn diff_v12_bulk_paired(
         observed_rows: &observed_rows,
         obs_to_des: &obs_to_des,
         is_twin: if paired.is_some() { &[] } else { &is_twin },
+        edited: edited_rows(&desired_rows),
         database,
         service,
     };
@@ -482,18 +524,20 @@ fn diff_paired<'a>(
         let mut paired = vec![false; desired_rows.len()];
         for (o, row) in observed_rows.iter().enumerate() {
             let Some(d) = sides.obs_to_des[o] else {
-                left_observed[o] = true;
+                left_observed[o] = sides.edited.is_none();
                 continue;
             };
             paired[d] = true;
             let parent = row.parent_index.and_then(|parent| sides.obs_to_des[parent]);
-            if o > 0 && (desired_rows[d].name != row.name || desired_rows[d].parent_index != parent)
+            if o > 0
+                && sides.gives(d)
+                && (desired_rows[d].name != row.name || desired_rows[d].parent_index != parent)
             {
                 left_desired.push(d);
                 left_observed[o] = true;
             }
         }
-        left_desired.extend((0..desired_rows.len()).filter(|d| !paired[*d]));
+        left_desired.extend((0..desired_rows.len()).filter(|d| !paired[*d] && sides.gives(*d)));
     }
     let count = |left: &[bool]| left.iter().filter(|left| **left).count();
     let structural = !left_desired.is_empty() || left_observed.contains(&true);
@@ -541,7 +585,7 @@ fn diff_paired<'a>(
             }),
         );
     }
-    if left_desired.len().max(count(&left_observed)) > MAX_EXTRA_ROWS {
+    if sides.edited.is_some() || left_desired.len().max(count(&left_observed)) > MAX_EXTRA_ROWS {
         log_fallback(service, format_args!("extra rows exceed limit"));
         return Ok(BulkDiffOutcome::Fallback);
     }
@@ -1193,7 +1237,7 @@ fn compare(sides: &Sides<'_>, columns: &[Column]) -> Result<Option<Found>> {
             let (d_row, o_row) = (*d_row, *o_row);
             let instance = &sides.desired_rows[d_row];
             let class = instance.class_name.as_str();
-            if class == "PackageLink" {
+            if class == "PackageLink" || !sides.gives_value(d_row, name) {
                 continue;
             }
             if crate::rbx::encode::other_content_uri_name(class, name).is_some() {
@@ -1220,14 +1264,20 @@ fn compare(sides: &Sides<'_>, columns: &[Column]) -> Result<Option<Found>> {
                     }
                     UNIQUE_ID => Cell::Same,
                     "Attributes" if [d, o].into_iter().flatten().all(Value::is_object) => {
+                        let mut given = Vec::new();
                         let Some(extra) = attribute_edits(
                             (instance, sides.service, o_row),
                             d.and_then(Value::as_object),
                             o.and_then(Value::as_object),
-                            &mut edits,
+                            &mut given,
                         ) else {
                             return Ok(None);
                         };
+                        given.retain(|edit| match edit {
+                            BulkEdit::Attribute(_, name, _) => sides.gives_attribute(d_row, name),
+                            _ => true,
+                        });
+                        edits.append(&mut given);
                         extra_if(extra)
                     }
                     "CurrentCamera" if sides.service == "Workspace" && d_row == 0 => {
@@ -1298,6 +1348,7 @@ pub(crate) fn matching_rows_by_column_hash_stores(
         observed_rows,
         obs_to_des: &obs_to_des,
         is_twin: &[],
+        edited: None,
         database: rbx_reflection_database::get()?,
         service: "",
     };
@@ -2359,6 +2410,26 @@ impl ExtractedValue {
             Self::EnumItem(name) => json!({"_type": "EnumItem", "name": name}),
             Self::Json(v) => v,
         }
+    }
+}
+
+impl BulkPropertyValues {
+    /// The value of one row of the column.
+    pub(crate) fn json_at(&self, row: usize) -> Value {
+        match self {
+            Self::F32Const(value) => ExtractedValue::F64(f64::from(*value)),
+            Self::F64Const(value) => ExtractedValue::F64(*value),
+            Self::BoolConst(value) => ExtractedValue::Bool(*value),
+            Self::F32(values) => ExtractedValue::F64(f64::from(values[row])),
+            Self::F64(values) => ExtractedValue::F64(values[row]),
+            Self::Bool(values) => ExtractedValue::Bool(values[row] != 0),
+            Self::I32(values) => ExtractedValue::Int(i64::from(values[row])),
+            Self::Vector3(values) => ExtractedValue::Vec3(values[row]),
+            Self::Color3(values) => ExtractedValue::Color3(values[row]),
+            Self::CFrame(values) => ExtractedValue::CFrame(values[row]),
+            Self::Indexed { palette, indices } => return palette[indices[row] as usize].clone(),
+        }
+        .into_json()
     }
 }
 
@@ -3650,7 +3721,7 @@ mod tests {
 
         let obs_bytes = encode_settings_bytecode(&SettingsBytecode {
             version: SETTINGS_BINARY_VERSION,
-            instances: base,
+            instances: base.clone(),
         })
         .unwrap();
         let des_bytes = encode_settings_bytecode(&SettingsBytecode {
@@ -3715,6 +3786,41 @@ mod tests {
                 .iter()
                 .any(|c| c.kind == BulkColumnKind::Tag && c.property_name == "OldTag")
         );
+
+        let edited = [EditedValues {
+            names: ["Text".into(), "@Mark".into()].into(),
+            ids: (0..10)
+                .flat_map(|i| [format!("t{i}"), format!("l{i}")])
+                .collect(),
+        }];
+        for (elsewhere, renamed) in [(false, false), (true, false), (true, true)] {
+            let mut studio = base.clone();
+            if elsewhere {
+                studio.insert(1, part_instance("new", "New", "Part", Some(0), Map::new()));
+                studio[80].name = "Moved".into();
+            }
+            if renamed {
+                studio[2].name = "Moved".into();
+            }
+            let studio = encode_settings_bytecode(&SettingsBytecode {
+                version: SETTINGS_BINARY_VERSION,
+                instances: studio,
+            })
+            .unwrap();
+            let given =
+                diff_v12_bulk_paired(&des_bytes, &studio, "Workspace", None, &edited).unwrap();
+            match given {
+                BulkDiffOutcome::Patch(patch) => {
+                    let columns = (patch.columns.iter())
+                        .map(|column| (column.property_name.as_str(), column.rows.len()))
+                        .collect::<Vec<_>>();
+                    assert_eq!(columns, [("Text", 10), ("Mark", 10)]);
+                    assert!(!renamed);
+                }
+                BulkDiffOutcome::Fallback => assert!(renamed),
+                _ => panic!("an edit goes as a patch or not at all"),
+            }
+        }
 
         let BulkExtractOutcome::Patch(extracted) = extract_v12_bulk_properties_for_classes(
             &des_bytes,

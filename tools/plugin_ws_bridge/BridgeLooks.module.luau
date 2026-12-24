@@ -1270,7 +1270,10 @@ function BridgeLooks.create(context)
 				floating[one.target] = one.how == "whole" and weight == FLOATS or nil
 			end))
 			if one.how == "listed" then
-				context.jointFaults(realOf(one.target), add)
+				-- What does not work once it runs comes after what looks wrong.
+				context.jointFaults(realOf(one.target), function(weight, ...)
+					add(weight - 50, ...)
+				end)
 			end
 		end
 		reached[realOf(holder)] = if looked < #all then (from + looked) % #all else nil
@@ -1511,10 +1514,8 @@ function BridgeLooks.create(context)
 				if others > 0 then
 					table.insert(left, `{pathOf(target)}: {others} further things float {usual}; \`--where 'NAME'\` sets a kind down too`)
 				end
-				for index, fault in kinds[LEANS] or {} do
-					if index <= MOST_NAMED then
-						table.insert(left, `{pathOf(fault.element)}: {rounded(fault.amount)} studs up, but touches something beside it; name it to set it down`)
-					end
+				if kinds[LEANS] then
+					table.insert(left, `{pathOf(target)}: up, but touching something beside it, so set down only by name: {named(target, kinds[LEANS], 1, MOST_NAMED)}`)
 				end
 				table.insert(left, later)
 				continue

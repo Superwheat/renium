@@ -50,7 +50,7 @@
 - **Games in other languages.** `rbx sg --untranslated` lists every text players read that no LocalizationTable has, `rbx mip LocalizationService -m Texts.csv` and `rbx mep` move tables in and out as CSV, and `rbx sc --preview PATH --language de,ar,long` shows a window in each language and names what only that one makes wrong.
 - **NPCs and values over time.** `rec(workspace.Enemies)` in Play says which NPCs got stuck, fell, stood in walls, shook or turned back and forth, and where. `rec("boss", function() return { phase = boss.Phase } end)` lists how any value changed.
 - **What a game sounds like.** `rbx rf SoundService` and `rbx rf FILE|ASSET_ID` tell length, loudness, hits, loops and faults of sounds without Studio. `rbx re` lists the sounds that played, when, how loud at the player's ear and what was wrong with them, and when the camera shook. On Windows it also hears clicks and crackling in the recording.
-- **Cars, lifts and ragdolls in numbers.** `rec(workspace.Car)` in Play tells top speed, acceleration, stopping distance, turning circle, whether it shakes, tips or stutters on a client, where a lift stops, what broke off and who was left behind.
+- **Cars, lifts and ragdolls in numbers.** `rec(workspace.Car)` in Play tells top speed, acceleration, stopping distance, turning circle, whether it shakes, tips or stutters on a client, where a lift stops, what broke off and who was left behind. `rec(workspace)` measures all of them at once.
 - **Fingers on a phone.** `rbx inp -p 1 touch 1 200,500, touch-move 1 +0,-80 400, touch 2 Hud.Fire` holds the thumbstick while a second finger aims or fires, and `pinch` zooms.
 - **Does the sword hit on time?** `rec` and recordings list each animation with its speed and the moment every marker really came, beside the damage and the remote call. `unheardMarkers` names markers no script listens to.
 - `rec` counts presses of prompts, buttons and tools and says when one press fired a handler twice. `restream(workspace.Chest)` on a client makes a part stream out and in again.
@@ -157,6 +157,7 @@
 - `rbx oc` lists all take `-l`, `--all`, `--pages` and `--cursor` and say when they are cut. Options an operation has no use for are refused, words such as `ban`, `bans`, `datastore`, `gamepass` and `players` lead to the right command, and no read opens Studio.
 - `rbx oc server list` covers the servers of every version in one request, and `rbx oc server find` finds servers that have ended.
 - Script edits no longer count toward the change limit that holds a push for approval.
+- A push that waits for approval lists what would change in Studio, each value before and after, and a whole new or removed model as one line. It used to name every instance the push looked at.
 - MCP calls sent together run in the order they were sent, so an agent can start Play and write its checks at the same time.
 - Captures without a name stay out of the project folder and are removed later.
 - New scripts can go into folders that don't exist yet or that only Studio has, and older property names such as `Font` and `TextColor` work.
@@ -211,6 +212,7 @@
 - A missing store file no longer holds back its service. `rbx ps` and Live Sync send the scripts that have files, leave the rest of the service in Studio as it is and name the missing store. A project made from files alone is no longer told that stores are missing.
 - `git revert` and `git merge` no longer mix up a removed instance with one added later, and copies made on two branches no longer conflict.
 - Build output, place files and Renium's local state of a project with several places stay out of Git.
+- A place built from the files no longer gets hundreds of extra joints when Studio opens it. Studio used to join parts with studs or `Weld` surfaces that touch.
 - A place built with `rbx build` from a project that sets Lighting opens in Studio with exactly those values, without an added ColorGrading or Bloom.
 - A pull that changed the project file can be undone with `rbx rev --sync latest`.
 - A push that changed an instance's class and gave it a value Studio limits, such as a Sound with Volume 50, was refused every time. It goes through and names the value.

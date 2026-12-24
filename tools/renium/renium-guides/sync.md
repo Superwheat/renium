@@ -12,7 +12,7 @@ rbx lof
 ```
 
 `ps` pushes files or directories, a deleted file by the path it had, and `renium.project.jsonc` for what its `tree` gives; for store edits pass the store file with `-i ID` per instance (with its subtree), or `-u` to upsert without deleting; deletions need the store file without `-i`.
-New and edited scripts go straight in, however many. A push, `prop` or `del` with more than `liveSync.changesThreshold` other changes (default 5, 0 = scripts count too) applies nothing and fails with `heldForReview` and the change list in `review`; in a batch the pushes, saves, publishes and Play starts after it are held. Explain the effect in plain language, ask the user and rerun with `--yes` only after approval.
+New and edited scripts go straight in, however many. A push, `prop` or `del` with more than `liveSync.changesThreshold` other changes (default 5, 0 = scripts count too) applies nothing and fails with `heldForReview`; `review` lists what would change in Studio, `Workspace.Door: Transparency 0 -> 0.5` for a value and `+` or `-` before an instance that comes or goes; in a batch the pushes, saves, publishes and Play starts after it are held. Explain the effect in plain language, ask the user and rerun with `--yes` only after approval.
 Script files named on the `ps` command line apply without the hold if they pass syntax checks. Use `ps -s SERVICE` for a service's store file. Editor and Live Sync reviews also accept `rbx rv apply|skip`. `--no-review` also leaves out protected writes, which `unsupportedProperties` then names.
 Work in the place folder, add `--place <alias|placeId>`, or name files from the project root (`places/lobby/src/...`).
 If bulk reader discovery fails, keep the same `ps` arguments and add `--slow-import` to allow individual field writes.
@@ -71,7 +71,7 @@ Live Sync transfers restored files; otherwise add `--apply-studio`. `--details` 
 
 ## Packages owned by others
 
-Pushes into Roblox packages this account does not own are refused. Revert to the package's content, or unlink it in Studio (right-click the root, Unlink from Package).
+Pushes into Roblox packages this account does not own are refused; `rbx se` over a folder leaves their scripts as they are and names the package in `foreignPackages`. Revert to the package's content, or unlink it in Studio (right-click the root, Unlink from Package).
 
 ## Protect local work
 

@@ -221,6 +221,10 @@ impl StoredSnapshot {
         self.load_selected(root, key, |_| true)
     }
 
+    pub(super) fn holds(&self, path: &Path) -> bool {
+        self.entries.contains_key(path)
+    }
+
     pub(super) fn load_scopes(
         &self,
         root: &Path,

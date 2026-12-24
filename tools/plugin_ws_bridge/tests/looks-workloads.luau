@@ -35,6 +35,7 @@ local PARENTS = {
 	Script = { "LuaSourceContainer" },
 	UIListLayout = { "UIGridStyleLayout" },
 	ScreenGui = { "LayerCollector" },
+	HingeConstraint = { "Constraint" },
 }
 
 local Fake = {}
@@ -703,14 +704,16 @@ street.children[17].CFrame += Vector3.yAxis * 10
 for index = 1, 30 do
 	part(street, `Crate{index}`, Vector3.new(index * 5, 6 + index / 10, 1075), BLOCK)
 end
+new("HingeConstraint", street.children[1], { Name = "Hinge", Enabled = true })
 expect("the cars of a street that hang in the air", street, [[
 Workspace.Town.Street.Car9: has 10.0 studs of air above Workspace.Field and only touches something beside it, while most of the 12 of its kind stand
 Workspace.Town.Street.Car7: floats 8.5 studs above Workspace.Field, while most of the 12 of its kind stand; 42 further float like others of their kind or what is around them: 30 Crate by 4.1 to 7.0, 12 Lantern by 13.5
+Workspace.Town.Street.Car1.Hinge: has no Attachment0, so it does nothing
 11 of 55 things stand on or in what is below them; air below, but touching something: 1 (Car9 10.0)]])
 setDown("a street", { "Workspace.Town.Street" }, false, [[
 Workspace.Town.Street.Car7 -8.5 onto Workspace.Field
 Workspace.Town.Street: 42 further things float like others of their kind or what is around them: 30 Crate by 4.1 to 7.0, 12 Lantern by 13.5; `--where 'NAME'` sets a kind down too
-Workspace.Town.Street.Car9: 10.0 studs up, but touches something beside it; name it to set it down]])
+Workspace.Town.Street: up, but touching something beside it, so set down only by name: Car9 10.0]])
 street.Parent = nil
 expect(
 	"a town",
@@ -777,16 +780,19 @@ local function free()
 end
 local good = View.choose(Vector3.new(2, 5, 1), nil, 16 / 9, free)
 assert(good.position.Z < 0 and good.position.Y > 0 and good.fov == 70, "A free thing is seen from its front, a little above")
-for _, size in { Vector3.new(2, 5, 1), Vector3.new(80, 2, 40), Vector3.new(4, 60, 4) } do
-	local chosen = View.choose(size, 70, 16 / 9, free)
+for index, size in { Vector3.new(2, 5, 1), Vector3.new(80, 2, 40), Vector3.new(4, 60, 4), Vector3.new(80, 2, 40), Vector3.new(4, 60, 4) } do
+	-- The last two pictures are cut to a square and to a banner.
+	local shape = if index == 4 then 1 elseif index == 5 then 4 else 16 / 9
+	local kept = math.min(1, 16 / 9 / shape)
+	local chosen = View.choose(size, 70, shape, free, nil, nil, kept)
 	local eye = CFrame.lookAt(chosen.position, Vector3.zero)
 	local most = 0
 	for _, x in { -1, 1 } do
 		for _, y in { -1, 1 } do
 			for _, z in { -1, 1 } do
 				local at = eye:PointToObjectSpace(size / 2 * Vector3.new(x, y, z))
-				local tall = math.tan(math.rad(35)) * -at.Z
-				most = math.max(most, math.abs(at.Y) / tall, math.abs(at.X) / tall / (16 / 9))
+				local tall = math.tan(math.rad(35)) * kept * -at.Z
+				most = math.max(most, math.abs(at.Y) / tall, math.abs(at.X) / tall / shape)
 			end
 		end
 	end
@@ -821,6 +827,24 @@ assert(table.concat(shown.names, " ") == "Workspace.Good.Torso the sky DataModel
 assert(view.cameraCapture({ action = "restore", token = shot.token }, nil, "other").ok == false)
 assert(view.cameraCapture({ action = "restore", token = shot.token }, nil, "lease").ok)
 assert(eye.CFrame == CFrame.new(1, 2, 3) and eye.CameraType == Enum.CameraType.Custom and StarterGui.ShowDevelopmentGui)
+
+-- What fills the picture only from far off is seen without the air of the place.
+local haze = new("Atmosphere", services.Lighting, { Density = 0.4 })
+local ridge = part(Workspace, "Ridge", Vector3.new(0, 0, 9000), Vector3.new(900, 200, 40))
+for _, case in {
+	{ { path = "Workspace.Ridge" }, true, "without the haze or fog of the place, which hides what is %d+ studs away" },
+	{ { path = "Workspace.Ridge", aspect = 1 }, true, "without the haze" },
+	{ { path = "Workspace.Good" }, nil, "" },
+	{ { path = "Workspace.Ridge", position = { 0, 90, 8000 } }, nil, "" },
+	{ { path = "Workspace.Ridge", position = { 0, 90, 8000 }, clear = true }, true, "without the haze" },
+} do
+	local seen = view.cameraCapture(setmetatable(case[1], { __index = { action = "prepare" } }), nil, "lease")
+	assert(seen.ok and seen.clear == case[2] and string.find(seen.note or "", case[3]), seen.error or `{seen.clear} {seen.note}`)
+	assert(haze.Density == (if case[2] then 0 else 0.4), "The air is as the picture needs it")
+	view.release()
+	assert(haze.Density == 0.4, "and is put back")
+end
+ridge.Parent, haze.Parent = nil, nil
 
 local wrong = view.cameraCapture({ action = "prepare", path = "Nobody", hideUi = true }, nil, "lease")
 assert(not wrong.ok and string.find(wrong.error, "Nobody") and StarterGui.ShowDevelopmentGui, "A wrong path leaves nothing hidden")

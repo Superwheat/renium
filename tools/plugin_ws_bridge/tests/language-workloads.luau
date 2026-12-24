@@ -58,3 +58,4 @@ assert(title.Text == "Loja" and other.Text == "Screen" and shown.untranslated ==
 
 Languages.show(screen, "long")
 assert(#title.Text == 8 and #field.PlaceholderText == 18 and field.Text == "", field.PlaceholderText)
+assert(string.find(news.Text, "%(sale%) mmmmmm mmmmmm mm$"), "what is added breaks over lines as words do")

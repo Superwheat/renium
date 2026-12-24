@@ -1531,6 +1531,7 @@ fn read_input(args: &mut InputArgs) -> Result<(TrailingInputOptions, Vec<Value>)
         play: std::mem::take(&mut before.play),
         no_ui: view.no_ui || before.no_ui,
         lit: view.lit || before.lit,
+        ..CameraArgs::default()
     };
     let closing = lift_closing_shot(&mut lifted.actions);
     args.shot = lifted.shot.take().or(args.shot.take()).or(closing);
