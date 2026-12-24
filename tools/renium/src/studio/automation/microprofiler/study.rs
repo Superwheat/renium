@@ -964,7 +964,7 @@ impl Study {
                 .map(|(ms, name)| format!("{name} {}", rounded(*ms)))
                 .collect();
             lines.push(format!(
-                "{} other scripts, of the other side, Roblox and plugins: {}",
+                "{} scripts this side's script profile does not name (the other side's, Roblox's, plugins'): {}",
                 rounded(rest),
                 names.join(", ")
             ));
