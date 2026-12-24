@@ -468,8 +468,8 @@ local function noteChange(subject, from, to, about)
 	return entry
 end
 
-local function watchUnits(subject, read)
-	local group = BridgeUnits.watch(read)
+local function watchUnits(subject, find)
+	local group = BridgeUnits.watch(find)
 	table.insert(recording.groups, { subject = subject, lines = group.lines })
 	return group.step
 end
@@ -554,23 +554,23 @@ local function sample(subject, readIt)
 			step(delta)
 			return
 		end
-		local read = values()
-		if isPlace(select(2, next(read))) then
+		local seen = values()
+		if isPlace(select(2, next(seen))) then
 			step = watchUnits(subject, function()
 				local places = values()
 				return if isPlace(select(2, next(places))) then places else {}
 			end)
 			return
 		end
-		for key, value in read do
+		for key, value in seen do
 			see(key, value)
 		end
 		for key in last do
-			if read[key] == nil then
+			if seen[key] == nil then
 				see(key, nil)
 			end
 		end
-		last = table.clone(read)
+		last = table.clone(seen)
 	end)
 end
 
