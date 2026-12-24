@@ -282,7 +282,7 @@ local function compileWithSandbox(source, chunkName, instrumentSource)
 	return loadedChunk, loadedError
 end
 
-local function createRunRequire(env, baseRequire, instrumentSource)
+local function createRunRequire(env, baseRequire, instrumentSource, changeSource)
 	local loaded = {}
 	local function runRequire(target)
 		if typeof(target) ~= "Instance" or not target:IsA("ModuleScript") then
@@ -295,7 +295,8 @@ local function createRunRequire(env, baseRequire, instrumentSource)
 		if cached ~= nil then
 			return cached.value
 		end
-		local chunk, compileError = compileWithSandbox(target.Source, "=" .. target:GetFullName(), instrumentSource)
+		local source = if changeSource then changeSource(target.Source) else target.Source
+		local chunk, compileError = compileWithSandbox(source, "=" .. target:GetFullName(), instrumentSource)
 		if chunk == nil then
 			error(tostring(compileError), 2)
 		end
@@ -2810,6 +2811,8 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		if params.remove then
 			remove(params.remove)
 			return { ok = true }
+		elseif params.language then
+			return runtimeContext.showLanguage(assert(previews[params.token], "The preview is gone"), params.language)
 		end
 		local token
 		local ok, result = pcall(function()
@@ -3532,8 +3535,12 @@ updateMouse()
 			end
 			throughSystemUi[#throughSystemUi + 1] = { x = position.X, y = position.Y, hid = element }
 		end
-		local function sendMousePosition(position)
+		-- While the game holds the mouse, the engine takes only how far it went.
+		local function sendMousePosition(position, from: Vector2?)
 			awaitPointerFrame()
+			if from and pcall(virtualInput.SendMouseDelta, virtualInput, position - from) then
+				return
+			end
 			sendPointer(position, function()
 				virtualInput:SendMousePosition(position)
 			end)
@@ -4748,12 +4755,15 @@ updateMouse()
 					local seconds = math.clamp((tonumber(action.ms) or 300) / 1000, 0, 10)
 					local started = os.clock()
 					local moves = 0
+					local at = from
 					local alpha
 					repeat
 						moves += 1
 						alpha = if seconds > 0 then math.min((os.clock() - started) / seconds, 1) else 1
 						alpha = math.min(alpha, moves / DRAG_MIN_MOVES)
-						sendMousePosition(from + (to - from) * alpha)
+						local last = at
+						at = from + (to - from) * alpha
+						sendMousePosition(at, last)
 					until alpha >= 1
 					releaseAt(to, button)
 				else
@@ -4785,7 +4795,7 @@ updateMouse()
 						if hotbarSlot then
 							sharedPointerPosition = position
 						else
-							sendMousePosition(position)
+							sendMousePosition(position, UserInputService:GetMouseLocation())
 						end
 					elseif actionType == "button" then
 						local slot = if down then hotbarSlot else held and held.slot
@@ -5759,8 +5769,8 @@ updateMouse()
 				if #names > 0 then
 					local wanted = table.clone(names)
 					wanted.task = trackedTask
-					wanted.apart = function(globals)
-						return createRunRequire(setmetatable(globals, { __index = env }), baseEnv.require, instrumentSource)
+					wanted.apart = function(globals, changeSource)
+						return createRunRequire(setmetatable(globals, { __index = env }), baseEnv.require, instrumentSource, changeSource)
 					end
 					local given = table.create(#names)
 					for index, name in names do

@@ -265,34 +265,43 @@ fn merge_sides(
     conflicts: &mut ConflictLog,
     known_differences: Option<&HashSet<PathBuf>>,
 ) -> Result<(ProjectSnapshot, MergeChanges)> {
-    let Some((files, given)) = with_lost_stores(sides, conflicts)? else {
+    let Some((baseline, files, given)) = with_lost_stores(sides, conflicts)? else {
         return merge_each_path(sides, conflicts, known_differences);
     };
     let differences = known_differences.map(|paths| paths.union(&given).cloned().collect());
-    let sides = SnapshotSides {
+    let with_lost = SnapshotSides {
+        baseline: Some(&baseline),
         editor: &files,
         paired: None,
         ..*sides
     };
-    let (merged, mut changes) = merge_each_path(&sides, conflicts, differences.as_ref())?;
+    let (merged, mut changes) = merge_each_path(&with_lost, conflicts, differences.as_ref())?;
     for path in given {
-        if merged.entries.contains_key(&path) {
-            changes.editor.insert(path);
-        } else {
+        let [is, was] = [&merged, sides.editor].map(|side| side.entries.get(&path));
+        if entries_equivalent(&path, was, is) {
             changes.editor.remove(&path);
+        } else {
+            changes.editor.insert(path);
         }
     }
     Ok((merged, changes))
 }
 
-/// The files with each store they lost and its missing scripts as the last
-/// sync left them, and the paths of those: they say nothing of the service.
-/// Only Studio's store may stand then, never an empty service, so that is
-/// asked.
-fn with_lost_stores(
-    sides: &SnapshotSides<'_>,
+type WithLostStores<'a> = (
+    std::borrow::Cow<'a, ProjectSnapshot>,
+    ProjectSnapshot,
+    HashSet<PathBuf>,
+);
+
+/// The last sync, and the files with each store they lost and what is gone
+/// with it as that sync left them: they say nothing of the service. The other
+/// scripts there go by the form of file that Studio's side has. Also gives
+/// the paths where the files are then not as they are. Only Studio's store may
+/// stand, never an empty service, so that is asked.
+fn with_lost_stores<'a>(
+    sides: &SnapshotSides<'a>,
     conflicts: &mut ConflictLog,
-) -> Result<Option<(ProjectSnapshot, HashSet<PathBuf>)>> {
+) -> Result<Option<WithLostStores<'a>>> {
     let Some(baseline) = sides.baseline else {
         return Ok(None);
     };
@@ -305,32 +314,42 @@ fn with_lost_stores(
         })
         .cloned()
         .collect::<Vec<_>>();
-    let mut given = HashSet::new();
-    for store in lost {
-        let message = missing_store_message(&[&store]);
-        let mut conflict =
-            Conflict::new(ConflictKind::Store, &store, message).only(ConflictSide::Studio);
-        conflict.absent = vec!["files".to_string()];
-        conflicts.settle(conflict);
-        let scripts = script_paths_by_settings_id(&baseline.entries, &store)?;
-        let missing = |path: &PathBuf| {
-            let other = [true, false].map(|holds| script_file_form(path, holds));
-            baseline.entries.contains_key(path)
-                && !(other.iter().flatten().chain([path])).any(|path| files.contains_key(path))
-        };
-        given.extend(scripts.into_values().filter(missing));
-        given.insert(store);
-    }
-    if given.is_empty() {
+    if lost.is_empty() {
         return Ok(None);
     }
+    for store in &lost {
+        let message = missing_store_message(&[store]);
+        let mut conflict =
+            Conflict::new(ConflictKind::Store, store, message).only(ConflictSide::Studio);
+        conflict.absent = vec!["files".to_string()];
+        conflicts.settle(conflict);
+    }
+    let mut baseline = std::borrow::Cow::Borrowed(baseline);
+    for [from, to] in scripts_in_other_form(&baseline, &lost, &[sides.studio], false) {
+        let entries = &mut baseline.to_mut().entries;
+        let text = entries.remove(&from);
+        entries.extend(text.map(|text| (to, text)));
+    }
+    let last = (baseline.entries.iter())
+        .filter(|(_, entry)| !matches!(entry, SnapshotEntry::Directory))
+        .map(|(path, _)| path);
+    let mut given = gone_with_stores(&lost, last, &|path| files.contains_key(path))
+        .cloned()
+        .collect::<HashSet<_>>();
+    given.extend(lost.iter().cloned());
     let mut files = sides.editor.clone();
     for path in &given {
         files
             .entries
             .insert(path.clone(), baseline.entries[path].clone());
     }
-    Ok(Some((files, given)))
+    let known = [sides.studio, &*baseline];
+    for [from, to] in scripts_in_other_form(&files, &lost, &known, true) {
+        let text = files.entries.remove(&from);
+        files.entries.extend(text.map(|text| (to.clone(), text)));
+        given.extend([from, to]);
+    }
+    Ok(Some((baseline, files, given)))
 }
 
 fn merge_each_path(
@@ -489,13 +508,8 @@ pub(super) fn paths_as_held(
     holds: impl Fn(&Path) -> bool,
 ) -> HashMap<String, PathBuf> {
     for path in paths.values_mut() {
-        let other = || {
-            [true, false]
-                .into_iter()
-                .find_map(|holds| script_file_form(path, holds))
-        };
         if !holds(path)
-            && let Some(held) = other().filter(|held| holds(held))
+            && let Some(held) = other_file_form(path).filter(|held| holds(held))
         {
             *path = held;
         }
@@ -854,7 +868,9 @@ pub(crate) fn settle_script_paths(
         // left a side's store as it was, that store is the merged one.
         let editor_by_merged_id = match changes.editor_script_paths.get(&settings_path) {
             Some(paths) => paths_as_held(paths.clone(), |path| editor.entries.contains_key(path)),
-            None => editor_paths.clone(),
+            None => paths_as_held(editor_paths.clone(), |path| {
+                editor.entries.contains_key(path)
+            }),
         };
         let studio_by_merged_id = match changes.aligned_studio.get(&settings_path) {
             Some(aligned) => script_paths_of(aligned, &settings_path)?,

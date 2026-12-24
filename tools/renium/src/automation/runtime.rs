@@ -902,10 +902,10 @@ pub(crate) fn pull_into_files(
         args.guard = Some(synced.guard());
     }
     args.last_sync = Some(synced.clone());
-    let state = synced.path.clone();
     let parsed_services = parse_services(&args.services)?;
     let info = bridge.cached_bridge_info_for_target(BridgeTarget::Main)?;
     let pending_ack = pending_change_ack(bridge, &parsed_services)?;
+    let last = synced.clone();
     let mut published = pull_publication(context, bridge, &info, args)?;
     let known = |path: &PathBuf| synced.hashes.contains_key(path);
     published.synced = published.conflicts.iter().any(known);
@@ -915,8 +915,8 @@ pub(crate) fn pull_into_files(
         &published.settled,
         published.both.clone(),
     )?;
-    forget_told_changes(&state)?;
-    crate::automation::reconcile::learn_pulled(context, bridge, &published.publish_paths)?;
+    forget_told_changes(&last.path, &published.publish_paths)?;
+    crate::automation::reconcile::learn_pulled(context, bridge, &last, &published.publish_paths)?;
     let mut result = pull_summary(&parsed_services, &published);
     if let Some((seq, runtime_id)) = pending_ack {
         let confirmed = pulled_services(context, parsed_services, &published.conflicts);

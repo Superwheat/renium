@@ -404,7 +404,7 @@ pub(super) struct SearchArgs {
     pub(super) limit: usize,
 }
 
-#[derive(Parser)]
+#[derive(Clone, Parser)]
 pub(super) struct ComparePlaceArgs {
     #[arg(
         long,
@@ -448,17 +448,22 @@ pub(super) struct ComparePlaceArgs {
     )]
     pub(super) input: PathBuf,
     #[arg(
-        value_name = "AGAINST",
-        conflicts_with = "against",
-        help = "The after state, in the same forms (default: this project's files), same as --against; or what to compare, same as --path: a script file, or a path that starts with a service"
+        value_name = "AGAINST|PATH",
+        help = "The after state, in the same forms (default: this project's files), same as --against; then what to compare, same as --path: script files, or paths that start with a service"
     )]
-    pub(super) other: Option<PathBuf>,
+    pub(super) other: Vec<PathBuf>,
     #[arg(
         long,
         value_name = "PLACE.rbxl|FOLDER|ALIAS|REVISION|studio",
         help = "Compare against another place, folder or revision instead of the project files"
     )]
     pub(super) against: Option<PathBuf>,
+    #[arg(
+        long,
+        conflicts_with = "scripts",
+        help = "Who changed it, when and what: each commit of a revision's past or of A..B that changed what is compared, the newest first"
+    )]
+    pub(super) log: bool,
     #[arg(
         long,
         help = "Compare all saved instances and values, not only scripts; text output and the options below always do"
@@ -1891,6 +1896,14 @@ pub(super) struct StudioDeviceArgs {
         value_name = "PATH"
     )]
     pub(super) preview: Option<String>,
+    #[arg(
+        long = "language",
+        value_name = "de,ar",
+        value_delimiter = ',',
+        requires = "preview",
+        help = "Check the preview in these languages on each device, as `rbx sc --language` does"
+    )]
+    pub(super) languages: Vec<String>,
     #[command(flatten)]
     pub(super) screen: ScreenReadArgs,
     #[arg(
@@ -2106,7 +2119,7 @@ pub(super) struct ScriptGrepArgs {
         help = "Text to find; with -c alone every script is listed with its length",
         allow_hyphen_values = true,
         value_parser = SearchText,
-        required_unless_present_any = ["count", "texts", "requires", "unrequired", "remotes", "unkept", "backdoors"]
+        required_unless_present_any = ["count", "texts", "requires", "unrequired", "remotes", "unkept", "backdoors", "untranslated"]
     )]
     pub(super) query: Option<String>,
     #[arg(
@@ -2142,6 +2155,12 @@ pub(super) struct ScriptGrepArgs {
         conflicts_with_all = ["query", "texts", "requires", "unrequired", "remotes", "count", "functions", "body", "only_matching", "regex", "word", "offset", "context", "before_context", "after_context"]
     )]
     pub(super) unkept: bool,
+    #[arg(
+        help = "Print every text players read, of the UI, prompts and scripts, that no LocalizationTable has, as the Source its entry needs: what scripts put together with {names} in it",
+        long,
+        conflicts_with_all = ["query", "texts", "requires", "unrequired", "remotes", "unkept", "backdoors", "count", "functions", "body", "only_matching", "regex", "word", "offset", "context", "before_context", "after_context"]
+    )]
+    pub(super) untranslated: bool,
     #[arg(
         help = "Find what backdoors and viruses in free models are made of: code required by an id or a computed value, run from a text, pushed out of sight or spelled in codes, data sent out, sales of a fixed id, teleports away; the same script in many models comes once",
         long,
@@ -2577,6 +2596,14 @@ pub(crate) struct DoArgs {
 
 #[derive(Parser)]
 pub(super) struct TestPlayArgs {
+    #[arg(
+        long,
+        num_args = 0..,
+        value_name = "PATH",
+        conflicts_with_all = ["push", "restart", "keep_open", "players", "mode", "saves", "until", "client_until", "result", "client_result", "shot", "device"],
+        help = "Run test scripts without Studio, as CI does: these files or folders, or every NAME.spec.luau and NAME.test.luau of the project. They have describe, it and expect (TestEZ or Jest style), read the project's instances and wait in no time; what a running game makes needs Studio"
+    )]
+    pub(super) offline: Option<Vec<PathBuf>>,
     #[command(flatten)]
     pub(crate) fixture: FixtureArgs,
     #[command(flatten)]
@@ -3055,7 +3082,7 @@ pub(super) struct ImportModelCommandArgs {
     )]
     pub(super) parent_settings_id: Option<String>,
     #[arg(
-        help = "Model file to import, or an HTML page to build as Roblox UI: a ScreenGui named after the file, with Roblox's fonts, in Scale",
+        help = "Model file to import; an HTML page to build as Roblox UI, a ScreenGui named after the file; or a CSV file with the columns Source,de,pt-br to put into the LocalizationTable named after it",
         short,
         long,
         value_name = "PATH"
@@ -3081,7 +3108,12 @@ pub(super) struct ImportModelCommandArgs {
 pub(super) struct ExportModelCommandArgs {
     #[command(flatten)]
     pub(super) target: ProjectInstanceArgs,
-    #[arg(help = "Model file to write", short, long, value_name = "PATH")]
+    #[arg(
+        help = "Model file to write, or a CSV file for a LocalizationTable",
+        short,
+        long,
+        value_name = "PATH"
+    )]
     pub(super) output: PathBuf,
     #[arg(help = "Output format", long, value_name = "rbxm|rbxmx")]
     pub(super) format: Option<String>,
@@ -3388,6 +3420,14 @@ pub(super) struct ShotArgs {
     )]
     pub(super) preview_set: Vec<String>,
     #[arg(
+        long = "language",
+        value_name = "de,ar",
+        value_delimiter = ',',
+        requires = "preview",
+        help = "Show the screen in these languages too, with the texts of the place's LocalizationTables, and name what only looks wrong there; `long` is every text half as long again. The picture has the last one"
+    )]
+    pub(super) languages: Vec<String>,
+    #[arg(
         long,
         value_name = "DESIGN",
         conflicts_with_all = ["look_at", "no_ui"],
@@ -3396,13 +3436,19 @@ pub(super) struct ShotArgs {
     pub(super) like: Option<PathBuf>,
     #[arg(long, help = "Crop the PNG to a GUI path")]
     pub(super) crop: Option<String>,
+    #[arg(
+        long,
+        value_name = "WIDTHxHEIGHT",
+        help = "Make a PNG of exactly this size from the middle of the picture: 1920x1080 for a thumbnail, 512x512 for an icon"
+    )]
+    pub(super) size: Option<String>,
     #[arg(long, help = "Draw a border around a GUI path")]
     pub(super) annotate: Option<String>,
     #[arg(
         help = "Look again from where this picture was taken and tell whether it still shows the same; the picture is then of what differs, before and after",
         long,
         value_name = "PNG",
-        conflicts_with_all = ["preview", "like", "crop", "annotate", "look_at", "no_ui", "lit"]
+        conflicts_with_all = ["preview", "like", "crop", "size", "annotate", "look_at", "no_ui", "lit"]
     )]
     pub(super) same_as: Option<PathBuf>,
     #[arg(long,value_name="SECONDS",num_args=0..=1,default_missing_value="5",help="Wait up to this long for visible images (default 5 seconds)")]
@@ -3443,7 +3489,7 @@ pub(super) struct ShotArgs {
         help = "Show these moments side by side, in ms from when the effect --look-at names is played or --run starts",
         long,
         value_name = "0,100,250,600",
-        conflicts_with_all = ["preview", "like", "crop", "annotate", "wait_assets", "output", "png"]
+        conflicts_with_all = ["preview", "like", "crop", "size", "annotate", "wait_assets", "output", "png"]
     )]
     pub(super) frames_ms: Option<String>,
     #[arg(
@@ -4157,6 +4203,8 @@ pub(super) struct PushEditorChangesArgs {
     /// What the named files no longer give.
     #[arg(skip)]
     pub(crate) dropped: Option<std::sync::Arc<crate::automation::reconcile::ReconcilePushPlan>>,
+    #[arg(skip)]
+    pub(crate) lost_stores: Vec<PathBuf>,
     #[arg(
         help = "Skip the Studio review and protected property writes (prefer --yes)",
         long
@@ -4216,6 +4264,7 @@ impl PushEditorChangesArgs {
             last_sync: None,
             written_stores: None,
             dropped: None,
+            lost_stores: Vec::new(),
             no_review: false,
             yes: false,
             review_report: false,

@@ -485,6 +485,7 @@ function BridgePluginRuntime.start(context)
 		lookAt = function(scope)
 			return Config.looks.ui(scope)
 		end,
+		showLanguage = requireChildModule("BridgeLanguages").show,
 		closedIn = function(screen, window)
 			return Config.looks.closed(screen, window)
 		end,

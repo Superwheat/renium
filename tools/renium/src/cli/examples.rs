@@ -87,14 +87,14 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
         "Examples:\n  rbx ir --preview\n  rbx ir default.project.json --apply",
     ),
     ("init", "Examples:\n  rbx init ."),
-    ("build", "Examples:\n  rbx build"),
+    ("build", "Examples:\n  rbx build\n  rbx build -o game.rbxl"),
     (
         "q",
         "Examples:\n  rbx q Place.rbxl -n Reward\n  rbx q Place.rbxl 'is:Script Enabled=false'\n  rbx q Place.rbxl --source \"Free car\"\n  rbx q Place.rbxl -c Workspace --props PlayerCharacterDestroyBehavior,Gravity",
     ),
     (
         "cmp",
-        "Examples:\n  rbx cmp Place.rbxl\n  rbx cmp Before.rbxl After.rbxlx --all\n  rbx cmp HEAD\n  rbx cmp lobby arena   # two places of the project\n  rbx cmp studio --path Workspace.Map\n  rbx cmp Car.rbxm --path Workspace.Cars.Car",
+        "Examples:\n  rbx cmp Place.rbxl\n  rbx cmp Before.rbxl After.rbxlx --all\n  rbx cmp HEAD\n  rbx cmp HEAD Workspace.Map.Door --log   # who changed it, when and how\n  rbx cmp lobby arena   # two places of the project\n  rbx cmp studio --path Workspace.Map\n  rbx cmp Car.rbxm --path Workspace.Cars.Car",
     ),
     ("dr", "Examples:\n  rbx dr"),
     (
@@ -148,7 +148,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ("pu", "Examples:\n  rbx pu ReplicatedStorage.testPackage"),
     (
         "mip",
-        "Examples:\n  rbx mip ReplicatedStorage Cars --model car.rbxm\n  rbx mip StarterGui --model design/Shop.html --push",
+        "Examples:\n  rbx mip ReplicatedStorage Cars --model car.rbxm\n  rbx mip StarterGui --model design/Shop.html --push\n  rbx mip LocalizationService --model Texts.csv --push",
     ),
     (
         "mep",
@@ -191,7 +191,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ("ss", "Examples:\n  rbx ss DataStore UpdateAsync"),
     (
         "sg",
-        "Examples:\n  rbx sg \"DailyReward\"\n  rbx sg DailyReward --fn\n  rbx sg -E 'Fire(Server|AllClients)' --in DataHandler --not Admin\n  rbx sg OnServerEvent --in '*.server.luau'\n  rbx sg --requires DataHandler\n  rbx sg --unrequired --not Packages\n  rbx sg --remotes --in ShopHandler\n  rbx sg --unkept --in ServerScriptService\n  rbx sg --backdoors",
+        "Examples:\n  rbx sg \"DailyReward\"\n  rbx sg DailyReward --fn\n  rbx sg -E 'Fire(Server|AllClients)' --in DataHandler --not Admin\n  rbx sg OnServerEvent --in '*.server.luau'\n  rbx sg --requires DataHandler\n  rbx sg --unrequired --not Packages\n  rbx sg --remotes --in ShopHandler\n  rbx sg --unkept --in ServerScriptService\n  rbx sg --untranslated --in StarterGui\n  rbx sg --backdoors",
     ),
     (
         "sr",
@@ -203,7 +203,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ),
     (
         "test",
-        "Examples:\n  rbx test --push Main --until \"shared.Ready\" --server \"return shared.State\" --shot\n  rbx test --saves copy --server \"return Shop.Buy(me, 'Sword')\" --rejoin \"return DataService.get(me).Items\"",
+        "Examples:\n  rbx test --push Main --until \"shared.Ready\" --server \"return shared.State\" --shot\n  rbx test --saves copy --server \"return Shop.Buy(me, 'Sword')\" --rejoin \"return DataService.get(me).Items\"\n  rbx test --offline   # NAME.spec.luau scripts, without Studio",
     ),
     ("cs", "Examples:\n  rbx cs"),
     ("rv", "Examples:\n  rbx rv apply"),
