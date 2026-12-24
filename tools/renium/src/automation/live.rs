@@ -36,7 +36,7 @@ use crate::studio::automation::sessions;
 use crate::studio::bridge::{BridgeRequestLease, BridgeServer, BridgeTarget};
 use crate::system::LockRecover;
 use crate::system::files::{OnDrop, atomic_write_file, fnv1a, unless_gone};
-use crate::system::watch::FileWatcher;
+use crate::system::watch::{FileWatcher, watch_error};
 
 const EVENT_DEBOUNCE: Duration = Duration::from_millis(10);
 const SETTLE_QUIET_PERIOD: Duration = Duration::from_millis(100);
@@ -850,6 +850,14 @@ impl Control {
         status.differences = None;
         drop(status);
         self.notify_sync_state();
+    }
+
+    /// A scan that went through makes up for what the watcher missed.
+    fn clear_watcher_error(&self) {
+        let error = self.status.lock_recover().error.clone();
+        if let Some(error) = error.filter(|error| error.starts_with("Project watcher ")) {
+            self.clear_error_if(&error);
+        }
     }
 
     fn clear_error_if(&self, error: &str) {
@@ -2135,7 +2143,7 @@ fn capture_pending(
 /// of scripts both arrive that way, so the directory's current files and the
 /// baseline entries beneath it are queued from a walk.
 fn directory_event_paths(
-    project: &WatchProject,
+    project: &mut WatchProject,
     baseline: &BTreeMap<PathBuf, FileStamp>,
     event: &notify::Event,
 ) -> Vec<PathBuf> {
@@ -2160,6 +2168,8 @@ fn directory_event_paths(
                     .cloned(),
             );
             if path.is_dir() {
+                // A failure comes as an event of its own.
+                let _ = project.watcher.cover(&path);
                 for entry in WalkDir::new(&path)
                     .into_iter()
                     .filter_entry(|entry| !ignored_under(entry.path(), &path))
@@ -2794,7 +2804,7 @@ struct ProjectEventOutcome {
 }
 
 fn receive_project_event(
-    project: &WatchProject,
+    project: &mut WatchProject,
     baseline: &BTreeMap<PathBuf, FileStamp>,
     pending: &mut BTreeSet<PathBuf>,
     blocked: &mut BTreeMap<PathBuf, Option<FileStamp>>,
@@ -2829,7 +2839,7 @@ fn receive_project_event(
             }
         }
         Ok(Err(error)) => {
-            control.fail(format!("Project watcher failed: {error}"));
+            control.fail(format!("Project watcher failed: {:#}", watch_error(error)));
             outcome.rescan = true;
         }
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -2841,7 +2851,7 @@ fn receive_project_event(
 }
 
 fn rescan_project_if_due(
-    project: &WatchProject,
+    project: &mut WatchProject,
     baseline: &BTreeMap<PathBuf, FileStamp>,
     pending: &mut BTreeSet<PathBuf>,
     blocked: &mut BTreeMap<PathBuf, Option<FileStamp>>,
@@ -2856,8 +2866,9 @@ fn rescan_project_if_due(
         return false;
     }
     *last_rescan = Instant::now();
-    match scan(project) {
+    match project.watcher.renew().and_then(|()| scan(project)) {
         Ok(current) => {
+            control.clear_watcher_error();
             let had_failed = holds_failed(blocked);
             let changed = queue_scan_changes(project, baseline, &current, pending, blocked);
             if changed {
@@ -3218,7 +3229,7 @@ impl LiveLoop {
         )?;
         let receive_timeout = self.receive_timeout();
         let project_event = receive_project_event(
-            &self.project,
+            &mut self.project,
             &self.baseline,
             &mut self.pending,
             &mut self.blocked,
@@ -3232,7 +3243,7 @@ impl LiveLoop {
         }
         self.rescan_pending |= project_event.rescan || self.project.watcher.take_overflowed();
         if rescan_project_if_due(
-            &self.project,
+            &mut self.project,
             &self.baseline,
             &mut self.pending,
             &mut self.blocked,
@@ -4379,6 +4390,57 @@ mod tests {
     }
 
     #[test]
+    fn files_written_into_new_folders_are_all_queued() {
+        let root = crate::tests::support::project_dir("live-new-folders");
+        let source = root.join("src");
+        fs::create_dir_all(&source).unwrap();
+        let mut project = project_at(&root);
+        project.watcher = FileWatcher::new(100_000).unwrap();
+        project
+            .watcher
+            .set_inputs(&BTreeSet::new(), &BTreeSet::from([source.clone()]))
+            .unwrap();
+        let control = Control::new(root.clone(), true, false, PairMode::Reconcile, false);
+        let writer = thread::spawn(move || {
+            let mut written = BTreeSet::new();
+            for folder in 0..400 {
+                for file in 0..20 {
+                    fs::write(source.join(format!("Old{file}.luau")), folder.to_string()).unwrap();
+                }
+                let inner = source.join(format!("D{folder}/In"));
+                fs::create_dir_all(&inner).unwrap();
+                for (index, folder) in [inner.parent().unwrap(), &inner].iter().enumerate() {
+                    let file = folder.join(format!("F{index}.luau"));
+                    fs::write(&file, "return 1\n").unwrap();
+                    written.insert(file);
+                }
+            }
+            written
+        });
+        let (mut pending, mut blocked) = (BTreeSet::new(), BTreeMap::new());
+        let mut quiet = Instant::now();
+        while quiet.elapsed() < Duration::from_secs(1) {
+            let event = receive_project_event(
+                &mut project,
+                &BTreeMap::new(),
+                &mut pending,
+                &mut blocked,
+                &control,
+                Duration::from_millis(50),
+            );
+            if event.unwrap().changed {
+                quiet = Instant::now();
+            }
+        }
+        let written = writer.join().unwrap();
+        assert_eq!(
+            written.difference(&pending).collect::<Vec<_>>(),
+            Vec::<&PathBuf>::new()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn acknowledged_intermediate_state_does_not_erase_a_later_revert() {
         let root = PathBuf::from("test-project");
         let project = project_at(&root);
@@ -4451,7 +4513,7 @@ mod tests {
         fs::create_dir_all(&shared).unwrap();
         let util = shared.join("Util.luau");
         fs::write(&util, "return 1\n").unwrap();
-        let project = project_at(&root);
+        let mut project = project_at(&root);
         // A fresh project has no instances directory until the first pull.
         let baseline = scan(&project).unwrap();
         assert!(!root.join("instances").exists());
@@ -4479,7 +4541,7 @@ mod tests {
             let mut pending = BTreeSet::new();
             let mut blocked = BTreeMap::new();
             for event in events {
-                let paths = directory_event_paths(&project, &baseline, &event);
+                let paths = directory_event_paths(&mut project, &baseline, &event);
                 assert!(
                     queue_changed(&project, &baseline, &mut pending, &mut blocked, paths).unwrap()
                 );

@@ -1,35 +1,115 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 
-use anyhow::{Context, Result};
-use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use anyhow::{Context, Result, anyhow};
+use notify::event::{AccessKind, AccessMode};
+use notify::{ErrorKind, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 pub(crate) struct FileWatcher {
     watcher: RecommendedWatcher,
     receiver: mpsc::Receiver<notify::Result<Event>>,
-    overflowed: Arc<AtomicBool>,
+    lost: Arc<Lost>,
     roots: BTreeMap<PathBuf, bool>,
+}
+
+#[derive(Default)]
+struct Lost {
+    events: AtomicBool,
+    /// Linux watches every folder by itself, and one it did not tell of or
+    /// had no watch left for is not watched.
+    folders: AtomicBool,
+}
+
+/// Linux tells of every file opened for reading too: passed on, each look at a
+/// changed file would be the next event.
+fn pass_on(
+    event: notify::Result<Event>,
+    sender: &mpsc::SyncSender<notify::Result<Event>>,
+    lost: &Lost,
+) {
+    let folders = match &event {
+        Ok(event) if matches!(event.kind, EventKind::Access(access) if access != AccessKind::Close(AccessMode::Write)) =>
+        {
+            return;
+        }
+        Ok(event) => event.need_rescan(),
+        Err(error) => matches!(error.kind, ErrorKind::MaxFilesWatch),
+    };
+    if folders {
+        lost.folders.store(true, Ordering::Release);
+        lost.events.store(true, Ordering::Release);
+    }
+    if let Err(mpsc::TrySendError::Full(_)) = sender.try_send(event) {
+        lost.events.store(true, Ordering::Release);
+    }
+}
+
+/// Names the setting where Linux has no watch left for this user.
+pub(crate) fn watch_error(error: notify::Error) -> anyhow::Error {
+    #[cfg(target_os = "linux")]
+    {
+        let setting = match &error.kind {
+            ErrorKind::MaxFilesWatch => Some(("max_user_watches", 1_048_576, "folders")),
+            ErrorKind::Io(error) if error.raw_os_error() == Some(libc::EMFILE) => {
+                Some(("max_user_instances", 1024, "programs"))
+            }
+            _ => None,
+        };
+        if let Some((setting, enough, what)) = setting {
+            let limit = std::fs::read_to_string(format!("/proc/sys/fs/inotify/{setting}"))
+                .unwrap_or_default();
+            return anyhow!(
+                "Linux lets you watch no more {what} for changes (fs.inotify.{setting} is {}). Raise it: `echo fs.inotify.{setting}={enough} | sudo tee /etc/sysctl.d/90-{setting}.conf && sudo sysctl --system`",
+                limit.trim()
+            );
+        }
+    }
+    anyhow!(error)
 }
 
 impl FileWatcher {
     pub(crate) fn new(capacity: usize) -> Result<Self> {
         let (sender, receiver) = mpsc::sync_channel(capacity);
-        let overflowed = Arc::new(AtomicBool::new(false));
-        let callback_overflowed = Arc::clone(&overflowed);
-        let watcher = notify::recommended_watcher(move |event| match sender.try_send(event) {
-            Ok(()) | Err(mpsc::TrySendError::Disconnected(_)) => {}
-            Err(mpsc::TrySendError::Full(_)) => {
-                callback_overflowed.store(true, Ordering::Release);
-            }
-        })?;
+        let lost = Arc::new(Lost::default());
+        let callback_lost = Arc::clone(&lost);
+        let watcher =
+            notify::recommended_watcher(move |event| pass_on(event, &sender, &callback_lost))
+                .map_err(watch_error)?;
         Ok(Self {
             watcher,
             receiver,
-            overflowed,
+            lost,
             roots: BTreeMap::new(),
         })
+    }
+
+    /// Watches a folder that is new before the caller lists it: on Linux what
+    /// arrives in between would go unseen.
+    pub(crate) fn cover(&mut self, directory: &Path) -> Result<()> {
+        if cfg!(target_os = "linux") {
+            self.watcher
+                .watch(directory, RecursiveMode::Recursive)
+                .map_err(watch_error)?;
+        }
+        Ok(())
+    }
+
+    /// Watches the folders again that the system told nothing of.
+    pub(crate) fn renew(&mut self) -> Result<()> {
+        if !self.lost.folders.swap(false, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let roots = (self.roots.iter())
+            .filter(|(_, recursive)| **recursive)
+            .map(|(root, _)| root.clone())
+            .collect::<Vec<_>>();
+        let renewed = roots.iter().try_for_each(|root| self.cover(root));
+        if renewed.is_err() {
+            self.lost.folders.store(true, Ordering::Release);
+        }
+        renewed
     }
 
     pub(crate) fn set_inputs(
@@ -91,6 +171,7 @@ impl FileWatcher {
                         RecursiveMode::NonRecursive
                     },
                 )
+                .map_err(watch_error)
                 .with_context(|| format!("Failed to watch {}", root.display()))?;
             self.roots.insert(root.clone(), *recursive);
         }
@@ -102,6 +183,61 @@ impl FileWatcher {
     }
 
     pub(crate) fn take_overflowed(&self) -> bool {
-        self.overflowed.swap(false, Ordering::AcqRel)
+        self.lost.events.swap(false, Ordering::AcqRel)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use notify::event::{Flag, ModifyKind};
+    use std::fs;
+    use std::time::Duration;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reading_a_watched_file_is_no_event() {
+        let root = crate::tests::support::temp_dir("watch-reads");
+        let file = root.join("Main.luau");
+        fs::write(&file, "1").unwrap();
+        let mut watcher = FileWatcher::new(64).unwrap();
+        watcher
+            .set_inputs(&BTreeSet::new(), &BTreeSet::from([root.clone()]))
+            .unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"1");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        let event = watcher.receiver().recv_timeout(Duration::from_millis(200));
+        assert!(event.is_err(), "{event:?}");
+        fs::write(&file, "2").unwrap();
+        let event = watcher.receiver().recv_timeout(Duration::from_secs(5));
+        assert_eq!(event.unwrap().unwrap().paths, [file]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn what_the_system_lost_asks_for_a_scan_and_new_watches() {
+        let dropped = || Event::new(EventKind::Other).set_flag(Flag::Rescan);
+        let edit = || Event::new(EventKind::Modify(ModifyKind::Any));
+        for (event, queued, events, folders) in [
+            (Ok(edit()), 0, false, false),
+            (Ok(edit()), 1, true, false),
+            (Ok(dropped()), 0, true, true),
+            (
+                Err(notify::Error::new(ErrorKind::MaxFilesWatch)),
+                0,
+                true,
+                true,
+            ),
+        ] {
+            let (sender, receiver) = mpsc::sync_channel(1);
+            for _ in 0..queued {
+                sender.try_send(Ok(edit())).unwrap();
+            }
+            let lost = Lost::default();
+            pass_on(event, &sender, &lost);
+            assert_eq!(lost.events.load(Ordering::Acquire), events);
+            assert_eq!(lost.folders.load(Ordering::Acquire), folders);
+            assert!(receiver.try_recv().is_ok());
+        }
     }
 }
