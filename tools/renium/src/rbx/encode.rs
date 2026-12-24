@@ -2128,24 +2128,19 @@ pub(crate) fn fill_engine_geometry_from_cache(dom: &mut RbxWeakDom, geometry: &E
     }
 }
 
-/// Gives the parts without a collision hull that `takes` picks the one Studio
-/// stores for a Box part.
-pub(crate) fn fill_box_hulls(dom: &mut RbxWeakDom, takes: fn(&rbx_dom_weak::Instance) -> bool) {
-    let boxed = dom
-        .descendants()
-        .filter(|instance| {
-            carries_collision_hull(instance.class.as_str())
-                && !has_collision_hull(instance)
-                && takes(instance)
-        })
-        .map(|instance| instance.referent())
-        .collect();
-    give_box_hulls(dom, boxed);
+/// Whether a part lacks the collision hull its class carries.
+pub(crate) fn needs_box_hull(instance: &rbx_dom_weak::Instance) -> bool {
+    carries_collision_hull(instance.class.as_str()) && !has_collision_hull(instance)
+}
+
+/// The collision hull Studio stores for a Box part, with its property.
+pub(crate) fn box_hull() -> (rbx_dom_weak::Ustr, RbxSharedString) {
+    let key = rbx_dom_weak::Ustr::from(COLLISION_HULL_PROPERTY);
+    (key, RbxSharedString::new(BOX_COLLISION_HULL.to_vec()))
 }
 
 fn give_box_hulls(dom: &mut RbxWeakDom, parts: Vec<RbxRef>) {
-    let key = rbx_dom_weak::Ustr::from(COLLISION_HULL_PROPERTY);
-    let hull = RbxSharedString::new(BOX_COLLISION_HULL.to_vec());
+    let (key, hull) = box_hull();
     for part in parts {
         if let Some(part) = dom.get_by_ref_mut(part) {
             let hull = RbxVariant::SharedString(hull.clone());

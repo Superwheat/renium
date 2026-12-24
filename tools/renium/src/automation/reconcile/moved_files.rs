@@ -147,11 +147,16 @@ pub(crate) fn follow_moves_offline(settings_file: &Path) -> Result<()> {
     let Some(loaded) = config::try_load_project(None, settings_file.parent())? else {
         return Ok(());
     };
-    if config::project_requires_temporary_stage(&loaded)? {
+    let source = absolutize_under(&loaded.root, &loaded.project.source_root);
+    let (staged, now) = std::thread::scope(|scope| {
+        let staged = scope.spawn(|| config::project_requires_temporary_stage(&loaded));
+        let now = InLine::now(&loaded.root, &source);
+        (staged.join(), now)
+    });
+    if staged.unwrap_or_else(|panic| std::panic::resume_unwind(panic))? {
         return Ok(());
     }
-    let source = absolutize_under(&loaded.root, &loaded.project.source_root);
-    let now = InLine::now(&loaded.root, &source)?;
+    let now = now?;
     if now.is_kept() {
         IN_LINE.set(Some(now));
         return Ok(());

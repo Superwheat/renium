@@ -1843,8 +1843,8 @@ pub(crate) fn clone_stored_instance(
     let names =
         super::references::names_of_moved((&settings_file, &service), &document, &copy_rows);
     let others = project_stores.iter().filter(|file| **file != settings_file);
-    super::references::materialize_for_moves((&mut document, &mut stored), &[], &names)?;
-    let referring = super::references::read_referring_stores(others, &names, &[])?;
+    let referring =
+        super::references::read_with_referring((&mut document, &mut stored), &[], &names, others)?;
     super::reject_owned_instance(&document, root_index)?;
     let copied = document.clone();
     let (root_index, moves) = renamed_copy(

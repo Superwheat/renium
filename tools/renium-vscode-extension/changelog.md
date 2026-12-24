@@ -59,7 +59,7 @@
 **Speed and memory**
 
 - Play starts in about 2 seconds in an empty place and stops in half a second. A small push into a big place takes about half a second, and giving 125,000 parts a value about 5 seconds instead of minutes, also when Live Sync sends it.
-- **Every command that only needs your files is faster, most of them two to three times.** In a place of 200,000 instances on a Mac, `rbx sr` answers in 14 ms where it took 46, `rbx tr` in 49 ms where it took 134, and `rbx mv` in half a second where it took 1.1 s.
+- **Reading, searching and editing your files is faster.** In a place of 200,000 instances on a Mac, `rbx sr` answers in 14 ms where it took 41, `rbx sg` in 22 ms where it took 48, `rbx tr` in 50 ms where it took 116, and `rbx mv` in half a second where it took 1 s.
 - Commands that ask Studio are faster on a Mac: a push of one value takes 0.6 s where it took 1.1 s in that place, `rbx mv --push` 1 s where it took 1.8 s, and `rbx dev list` 0.1 s where it took 0.8 s.
 - Pulling and pushing a big place stays under 1.5 GB of memory. A place of 200,000 instances with changes on both sides needed 9 GB, and Live Sync 6 GB.
 - On a Windows PC with an NVIDIA card Studio no longer holds the driver's shader cache in memory, which could be several gigabytes. `rbx native-probe --pid PID` shows how much Renium gave back as `shaderCache`.
