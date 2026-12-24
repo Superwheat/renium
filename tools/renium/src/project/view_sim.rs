@@ -351,7 +351,7 @@ fn place_comparisons(rng: &mut SimRng, root: &Path, log: &mut Vec<String>) -> Re
     let words = ["cmp", "a.rbxl", "b.rbxl", "--full"].iter().chain(extra);
     let mut args = ComparePlaceArgs::try_parse_from(words).map_err(|e| e.to_string())?;
     if rng.below(2) == 0 {
-        args.against = args.other.take();
+        args.against = args.other.pop();
     }
     let services = ([&before, &after].into_iter())
         .flat_map(|dom| {
@@ -577,7 +577,7 @@ fn managed_comparisons(rng: &mut SimRng, log: &mut Vec<String>) -> Result<(), St
     let words = ["cmp", "a.rbxl", "b.rbxl", "--full"].iter().chain(extra);
     let mut args = ComparePlaceArgs::try_parse_from(words).map_err(|e| e.to_string())?;
     if rng.below(2) == 0 {
-        args.against = args.other.take();
+        args.against = args.other.pop();
     }
     let services = BTreeSet::from(["Workspace".to_string()]);
     // An answer is written with each payload it holds, as it is printed.

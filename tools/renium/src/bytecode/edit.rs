@@ -2243,6 +2243,23 @@ pub(crate) fn unique_editor_child_name(
     candidate
 }
 
+/// Where the numbers of the new ids of an edit start: anywhere. Counted from
+/// the store, the id of a removed instance, or one another branch gave,
+/// would come back on something else, and a merge would take the two for one.
+/// The tests name the ids they expect, so there the count stays.
+pub(crate) fn fresh_id_start(rows: usize) -> usize {
+    if cfg!(test) {
+        return rows;
+    }
+    let mut start = [0; 5];
+    match getrandom::fill(&mut start) {
+        Ok(()) => start
+            .iter()
+            .fold(1, |start, byte| start << 8 | usize::from(*byte)),
+        Err(_) => rows,
+    }
+}
+
 pub(crate) fn next_editor_settings_id_fast(
     existing: &mut HashSet<String>,
     next_seed: &mut usize,

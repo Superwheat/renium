@@ -170,6 +170,7 @@ pub(crate) fn step_kind(args: &[String]) -> StepKind {
     }
     let reads = match cli.command {
         Commands::StartStopPlay(play) => return play_kind(&play),
+        Commands::Test(test) if test.offline.is_some() => return StepKind::Check,
         Commands::Test(test) => return play_kind(&test.into_play_args()),
         Commands::Input(input) if commands::input_only_waits(&input) => return StepKind::Session,
         Commands::Shot(shot) if shot.run.is_some() => return StepKind::Session,
@@ -221,6 +222,7 @@ pub(crate) fn check(command: Commands) -> Result<()> {
         Commands::ExecuteClientLuau(luau) => check_luau(luau.into_luau_args()?),
         Commands::WaitUntil(wait) => check_wait(&wait),
         Commands::StartStopPlay(play) => check_play(&play).map(drop),
+        Commands::Test(test) if test.offline.is_some() => Ok(()),
         Commands::Test(test) => check_play(&test.into_play_args()).map(drop),
         Commands::Input(input) => commands::check_input(input),
         Commands::ScriptEdit(edit) => script_edit::check(edit),
