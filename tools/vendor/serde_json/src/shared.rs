@@ -102,6 +102,11 @@ impl<K: Ord + Clone, V: Clone> SharedMap<K, V> {
         Q: ?Sized + Ord,
     {
         match &**self.entries.as_ref()? {
+            // Keys of another length are told apart without reading them.
+            Entries::Few(few) if few.len() <= 16 => few
+                .iter()
+                .find(|(held, _)| held.borrow() == key)
+                .map(|(held, value)| (held, value)),
             Entries::Few(few) => {
                 let (key, value) = &few[Entries::find(few, key).ok()?];
                 Some((key, value))
