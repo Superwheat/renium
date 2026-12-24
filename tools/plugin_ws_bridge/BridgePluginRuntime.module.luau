@@ -522,6 +522,9 @@ function BridgePluginRuntime.start(context)
 		find = Config.looks.find,
 		box = Config.looks.box,
 		motion = motion,
+		sounds = function()
+			return requireChildModule("BridgeSounds").follow(RuntimeApi.pathOf)
+		end,
 		load = Config.looks.load,
 		effects = requireChildModule("BridgeEffects"),
 		ground = requireChildModule("BridgeWalk").ground,

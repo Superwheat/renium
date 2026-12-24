@@ -27,6 +27,7 @@ pub(crate) mod requires;
 pub(crate) mod runtime;
 pub(crate) mod script_edit;
 mod script_query;
+pub(crate) mod sounds;
 mod stdio_proxy;
 pub(crate) mod studio_args;
 pub(crate) mod tools;

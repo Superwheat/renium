@@ -38,7 +38,7 @@
 - **Large worlds from one file.** `rbx terrain world.luau --push` builds the ground from a height function or a PNG height map, adds water, caves, roads and scattered props, draws a map and names holes, places out of reach and things in the air.
 - **A design becomes Roblox UI.** `rbx mip StarterGui -m Shop.html --push` turns an HTML page into a ScreenGui in Scale, and `rbx sc -p 1 --like Shop.html` names every box and text that is off from the design, or from a picture of it.
 - **NPCs and values over time.** `rec(workspace.Enemies)` in Play says which NPCs got stuck, fell, stood in walls, shook or turned back and forth, and where. `rec("boss", function() return { phase = boss.Phase } end)` lists how any value changed.
-- Recordings tell when each sound started, whether it had loaded, and when and how far the camera shook.
+- **What a game sounds like.** `rbx rf SoundService` and `rbx rf FILE|ASSET_ID` tell length, loudness, hits, loops and faults of sounds without Studio. `rbx re` lists the sounds that played, when, how loud at the player's ear and what was wrong with them, and when the camera shook. On Windows it also hears clicks and crackling in the recording.
 - **Several servers without Play.** `rbx l "local a, b = server(), server() ..."` loads your modules once per server in Edit, with memory stores, data stores and messages the servers share for that run. Test parties, matchmaking, global events and session locks there, with players who join, a server that crashes and time that is skipped.
 - **A client that cheats.** `rbx lc 'return fuzz(REMOTE, GOOD ARGUMENTS)'` sends a remote every kind of wrong argument and 50 calls at once, and returns what the server answered.
 - `rbx lc --times 5 LUAU` runs the same code five times at once and counts the answers, and `--server LUAU` shows a server value before and after it: `server: 500 -> 400`.
@@ -85,6 +85,8 @@
 - `rbx ai` takes store links, finds the type itself and names the price of an asset you haven't bought. What `rbx ai` and `rbx gm` insert is in the project files at once.
 - `rbx as --type` takes everyday words such as `sound`, `image` and `mesh`, and `rbx as --details` shows prices.
 - `rbx as "smoke flipbook" --type Decal --shot` draws the found pictures side by side.
+- `rbx as --type` also takes `Music` and `SoundEffect`, and `--creator NAME` shows only what that user made. Setting a sound that plays only in its owner's games says so.
+- `DistanceAttenuation` and `AngleAttenuation` of an AudioEmitter or AudioListener are read and set as points.
 - Every command that edits instances takes `SERVICE PATH` or `SERVICE.PATH`, also with dots or slashes in names. `rbx mv` and `rbx cp` reach other services, and `rbx tr NAME` and `rbx in NAME` need no service at all.
 - Commands that edit take a script by its file, with or without `src/`, or by a name only one instance has. A script named after its file, such as `Shop.server.luau`, becomes `Shop`.
 - Reading and editing commands find an instance or script the same way: by path, half a path, file or name, in any letter case. An edit refuses a name that several instances share and lists their paths, and a typo is answered with the nearest real path.

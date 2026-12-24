@@ -115,6 +115,9 @@
       "BridgeView": {
         "$path": "BridgeView.module.luau"
       },
+      "BridgeSounds": {
+        "$path": "BridgeSounds.module.luau"
+      },
       "BridgePicture": {
         "$path": "BridgePicture.module.luau"
       },

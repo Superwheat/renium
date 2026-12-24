@@ -1266,8 +1266,10 @@ fn record_action(
         .map(|(sent, start)| sent.saturating_sub(start));
     let mut video = end(at)?.context("Recording ended before review. Use `rbx rf FILE`")?;
     let mut result = outcome?;
-    if !video["motion"].is_null() {
-        result["motion"] = video["motion"].take();
+    for key in ["motion", "sounds", "soundsWrong"] {
+        if !video[key].is_null() {
+            result[key] = video[key].take();
+        }
     }
     add_wrong(&mut result, &mut video);
     let file = video["path"]
@@ -1996,7 +1998,7 @@ mod open_check_tests {
             }
             _ => json!({
                 "path": "missing.mp4",
-                "motion": { "sounds": params["actionMs"] },
+                "sounds": params["actionMs"],
                 "looksWrong": ["slides"],
             }),
         }));
@@ -2009,7 +2011,7 @@ mod open_check_tests {
         );
         assert_eq!(ran["result"], "done");
         assert_eq!(
-            (&played["motion"]["sounds"], &ran["motion"]["sounds"]),
+            (&played["sounds"], &ran["sounds"]),
             (&json!(500), &json!(1000)),
             "times count from the action"
         );

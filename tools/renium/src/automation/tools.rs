@@ -144,6 +144,9 @@ fn one_or_several<'de, D: serde::Deserializer<'de>>(
 /// `details` everything the store says of the asset.
 fn store_result(item: &Value, details: bool) -> Value {
     let (asset, creator) = (&item["asset"], &item["creator"]);
+    let length = &asset["durationSeconds"];
+    // The store tells whole seconds, rounded down.
+    let length = if *length == 0 { &json!("<1") } else { length };
     let mut record = if details { asset.clone() } else { json!({}) };
     let (image, price) = (json!(named::store_image(item)), json!(named::price(item)));
     for (key, value) in [
@@ -151,6 +154,10 @@ fn store_result(item: &Value, details: bool) -> Value {
         ("name", &asset["name"]),
         ("assetTypeId", &asset["assetTypeId"]),
         ("textureId", &image),
+        ("seconds", length),
+        ("audioType", &asset["audioType"]),
+        ("genre", &asset["genre"]),
+        ("artist", &asset["artist"]),
         ("hasScripts", &asset["hasScripts"]),
         ("price", &price),
         ("creator", &creator["name"]),
@@ -199,21 +206,37 @@ pub(crate) fn asset_search_command(args: AssetSearchArgs) -> anyhow::Result<()> 
 fn store_search(args: &AssetSearchArgs) -> anyhow::Result<Value> {
     let asset_type = args.asset_type.to_possible_value();
     let asset_type = asset_type.as_ref().map(PossibleValue::get_name);
+    let (category, kinds) = match asset_type {
+        Some("Music" | "SoundEffect") => (Some("Audio"), asset_type),
+        _ => (asset_type, None),
+    };
+    let creator = args.creator.as_deref().map(crate::cloud::user_id);
+    let creator = creator.transpose()?;
     let mut result = crate::cloud::assets::search(
         &json!({
             "scope": "creator-store",
             "query": args.query,
-            "assetType": asset_type,
+            "assetType": category,
             "maxResults": args.limit,
             "cursor": args.cursor,
+            "options": { "audioTypes": kinds, "userId": creator },
         }),
         None,
     )
     .map_err(|failure| anyhow::anyhow!(failure.0.m))?;
     result["assetType"] = json!(asset_type);
-    let records = (items(&result, "results").iter())
+    let mut records = (items(&result, "results").iter())
         .map(|item| store_result(item, args.details))
         .collect::<Vec<_>>();
+    if args.details && category == Some("Audio") {
+        let id = |record: &Value| record["id"].as_u64();
+        let heard = super::sounds::library(records.iter().filter_map(id));
+        for record in &mut records {
+            if let Some(told) = id(record).and_then(|id| heard.get(&id)?.told(0.0)) {
+                record["heard"] = json!(told);
+            }
+        }
+    }
     result["results"] = json!(records);
     Ok(result)
 }

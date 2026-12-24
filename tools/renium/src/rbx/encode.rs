@@ -2725,12 +2725,79 @@ pub(crate) fn typed_store_property_value(
     if matches!(property_name, "Name" | "Parent") {
         return Ok(value);
     }
+    if crate::settings::equivalence::plugin_accesses_property_natively(
+        database,
+        class_name,
+        property_name,
+    ) {
+        let curve = curve_bytes(&value);
+        return curve
+            .map(|bytes| binary_payload_json("BinaryString", &bytes))
+            .ok_or_else(|| {
+                let (needs, example) = match property_name.starts_with("Angle") {
+                    true => (
+                        "a curve of [degrees,volume] points",
+                        "[[0,1],[60,1],[180,0.3]]",
+                    ),
+                    false => (
+                        "a curve of [studs,volume] points",
+                        "[[0,1],[20,0.5],[80,0]]",
+                    ),
+                };
+                refused_value(property_name, &value, needs, example)
+            });
+    }
     let stored = if value_type == RbxVariantType::Ref {
         stored_reference(&value)
     } else {
         stored_value(&value, value_type, Some(descriptor), database)
     };
     stored.ok_or_else(|| refused_as(property_name, &value, value_type))
+}
+
+/// The bytes of the distance or angle curve of an AudioEmitter or
+/// AudioListener: a version of 0, then each point's distance and volume.
+fn curve_bytes(value: &Value) -> Option<Vec<u8>> {
+    if let Some(bytes) = json_binary_payload(value, "BinaryString") {
+        return Some(bytes);
+    }
+    let points = value
+        .as_array()?
+        .iter()
+        .map(|point| match &point.as_array()?[..] {
+            [at, volume] => Some([json_f32(at)?, json_f32(volume)?]),
+            _ => None,
+        });
+    let mut points = points.collect::<Option<Vec<_>>>()?;
+    points.sort_by(|left, right| left[0].total_cmp(&right[0]));
+    let fits = |[at, volume]: &[f32; 2]| *at >= 0.0 && (0.0..=1.0).contains(volume);
+    (points.iter().all(fits)).then(|| {
+        [
+            vec![0],
+            points
+                .concat()
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect(),
+        ]
+        .concat()
+    })
+}
+
+/// The points of a payload that is such a curve.
+pub(crate) fn curve_points(value: &Value) -> Option<Vec<[f32; 2]>> {
+    let bytes = json_binary_payload(value, "BinaryString")?;
+    let (points, []) = bytes.strip_prefix(&[0])?.as_chunks::<8>() else {
+        return None;
+    };
+    let part = |bytes: &[u8]| Some(f32::from_le_bytes(bytes.try_into().ok()?));
+    let points = points
+        .iter()
+        .map(|point| Some([part(&point[..4])?, part(&point[4..])?]));
+    let points = points.collect::<Option<Vec<_>>>()?;
+    let rises = points.is_sorted_by(|left, right| left[0] < right[0]);
+    let fits = |[at, volume]: &[f32; 2]| *at >= 0.0 && (0.0..=1.0).contains(volume);
+    (!points.is_empty() && rises && points.iter().all(fits)).then_some(points)
 }
 
 /// An attribute as the store keeps it. An attribute has no declared type: one
