@@ -142,8 +142,8 @@ fn chunks_of(bytes: &[u8]) -> Result<Chunks<'_>> {
 
 /// The lowest and the highest ground, or none where there is no ground.
 fn heights(layers: &Layers) -> Option<[f32; 2]> {
-    let columns = 0..layers.wide * layers.deep;
-    let heights = columns.filter_map(|column| Some(layers.ground(column)?.high));
+    let heights = layers.asked();
+    let heights = heights.filter_map(|column| Some(layers.ground(column)?.high));
     heights.fold(None, |ends, high| {
         let [low, top] = ends.unwrap_or([high; 2]);
         Some([low.min(high), top.max(high)])
@@ -154,7 +154,7 @@ fn heights(layers: &Layers) -> Option<[f32; 2]> {
 fn ground(layers: &Layers) -> Value {
     let mut shares = BTreeMap::<&str, usize>::new();
     let mut all = 0;
-    for column in 0..layers.wide * layers.deep {
+    for column in layers.asked() {
         let Some(ground) = layers.ground(column) else {
             continue;
         };

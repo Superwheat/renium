@@ -12,7 +12,8 @@ use super::things::{Bounds, Part, Store, Thing};
 use crate::app::profile::span;
 
 /// What a default character is: how high it jumps, how much room it needs
-/// above its feet, and how much it climbs over 4 studs of ground.
+/// above its feet, and how much it climbs over 4 studs of ground by jumping
+/// (without that 6; at 20 it slides back).
 const JUMP: f32 = 7.;
 const ROOM: f32 = 5.;
 const CLIMB: f32 = 16.;
@@ -285,6 +286,12 @@ fn square([x, z]: [f64; 2], foot: f64) -> impl Iterator<Item = [f64; 2]> {
 }
 
 impl Layers {
+    /// The columns of the area without the ring around it.
+    pub(super) fn asked(&self) -> impl Iterator<Item = usize> {
+        let rows = 1..self.deep - 1;
+        rows.flat_map(move |z| (1..self.wide - 1).map(move |x| z * self.wide + x))
+    }
+
     /// The columns of a square around a point.
     pub(super) fn around(&self, at: [f64; 2], foot: f64) -> impl Iterator<Item = usize> {
         square(at, foot).filter_map(|[x, z]| self.column(x, z))
@@ -619,7 +626,12 @@ impl Judge<'_> {
         }
         let from = match names.as_slice() {
             [] => {
-                self.verdict.wrong.push("no SpawnLocation stands on this ground, so what players can reach was not looked at".into());
+                let elsewhere = self.store.of_class("SpawnLocation").next().is_some();
+                self.verdict.reached = Some(if elsewhere {
+                    "not looked at: every SpawnLocation stands outside this area, and `rbx terrain` judges the whole world".into()
+                } else {
+                    "not looked at: Workspace has no SpawnLocation".into()
+                });
                 return;
             }
             [name] => name.clone(),

@@ -137,6 +137,13 @@ fn a_world_is_built_from_its_file_and_judged() {
             }),
         ),
         (
+            "from = {-200, 100}, to = {-100, 200}, height = function(x, z) return 12, 'Mud' end",
+            json!({
+                "ground": {"area": [-200, 100, -100, 200], "heights": [12., 12.], "surface": "Mud 100%"},
+                "onFoot": "not looked at: every SpawnLocation stands outside this area, and `rbx terrain` judges the whole world",
+            }),
+        ),
+        (
             "height = function(x, z) return 8, 'Gras' end",
             json!("\"Gras\" is no terrain material: Grass, LeafyGrass? (height at -254, -254)"),
         ),

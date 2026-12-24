@@ -1202,8 +1202,9 @@ fn apply_write(
     } else {
         None
     };
+    // Beside new voxels an empty cache means that Studio builds its own.
     let physics = if is_terrain {
-        grid("PhysicsGrid")?
+        grid("PhysicsGrid")?.filter(|grid| smooth.is_none() || !grid.is_empty())
     } else {
         None
     };

@@ -52,7 +52,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
 
 A world file; only its size and what it is to change are needed:
   local hills = image("heights.png")          -- a PNG laid over the world: brightness, r, g, b, a from 0 to 1
-  local road = path({ {0, 0}, {300, 80}, {600, 0} })   -- the distance to its middle, the height it has there, the studs along it
+  local road = path({ {0, 0}, {300, 80}, {600, 0} })   -- {x, z} or {x, y, z}; road(x, z) gives the distance to it, its height there and the studs along it
   return {
       size = 4096,                            -- or {x, z}, or from = {x, z}, to = {x, z}
       water = 0,                              -- the level of the sea
