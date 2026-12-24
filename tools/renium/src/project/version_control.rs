@@ -15,7 +15,7 @@ use crate::bytecode::edit::{fresh_id_start, next_editor_settings_id_fast};
 use crate::bytecode::stabilize_reference_output;
 use crate::bytecode::value_text::{Place, value_text};
 use crate::cli::args::{VcInitArgs, VcMergeArgs, VcTextconvArgs, ViewArgs};
-use crate::editor::document::leave_fields_of;
+use crate::editor::document::keep_fields_of;
 use crate::editor::paths::{
     build_editor_instance_path_parts, build_editor_source_paths_by_index, path_of_parts,
 };
@@ -2230,6 +2230,16 @@ fn settle_references_to_removed_instances(
     }
 }
 
+/// Siblings of one name are told apart by their order, so what came back to
+/// a store stands before what the store as it was, `held`, does not have.
+fn put_new_last(records: &mut [VcMergedInstance], held: &SettingsBytecode) {
+    let held = settings_ids_by_index(held);
+    records.sort_by_key(|record| {
+        let at = held.get(record.settings_id.as_str());
+        at.copied().unwrap_or(usize::MAX)
+    });
+}
+
 /// Puts instances a merge removed from a store back into it, with the
 /// ancestors the merged store lacks. `source` is the store as the merge's
 /// base had it, so the instances return under the ids the merged stores use
@@ -2260,6 +2270,7 @@ pub(crate) fn restore_removed_instances(
     reattach_orphans(&mut records, &sides, &mut Placement::default(), |_| {
         Some((true, None))
     });
+    put_new_last(&mut records, source);
     for record in &mut records {
         if is_lua_source_class(&record.class_name) {
             record
@@ -2630,10 +2641,10 @@ fn merge_prepared_settings_documents(
                     &theirs_inst.properties,
                     "property",
                 );
-                for side in [instance, theirs_inst] {
-                    if side.class_name != class_name {
-                        leave_fields_of(&side.class_name, &class_name, &mut properties);
-                    }
+                if instance.class_name != theirs_inst.class_name {
+                    let mut sides = [instance, theirs_inst].into_iter();
+                    let is = sides.find(|side| side.class_name == class_name);
+                    keep_fields_of(&class_name, &mut properties, is.map(|is| &is.properties));
                 }
                 let attributes = merge_context.merge_maps(
                     base_inst.map(|instance| &instance.attributes),
@@ -2809,6 +2820,9 @@ fn merge_prepared_settings_documents(
         decided: HashMap::new(),
     };
     settle_references_to_removed_instances(&mut merged, &mut settlement, &mut conflicts);
+    if !placement.kept.is_empty() {
+        put_new_last(&mut merged, base);
+    }
     let Placement {
         follows,
         left_out,

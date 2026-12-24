@@ -3,6 +3,7 @@
 
 use super::file_edits::last_sync_of;
 use super::history::{KeptPieces, Sides, SyncHistory, committed_entries, entry_id, held};
+use super::lost_files::LostFiles;
 use super::replacement::rows_as_whole;
 use super::unlike_rows::{instances_apart, instances_at, store_changed};
 use super::*;
@@ -491,7 +492,7 @@ fn versions_of(
     let pieces = KeptPieces::of(&entries);
     let whole = |held: &_| match held {
         held if *held == now_held => Some(now.clone()),
-        held => pieces.whole(held, Some(&now)),
+        held => pieces.whole(held, Some(now.as_slice())),
     };
     let (after, before) = (whole(after), before.filter(|_| worked_on).map(whole));
     let base = Store::of(base);
@@ -1132,13 +1133,13 @@ pub(crate) fn pulled_edits(
         let file = project.entries.entry(store.clone());
         file.or_insert_with(|| held.clone());
     }
+    let sides = SnapshotSides {
+        baseline: Some(&baseline),
+        editor: &project,
+        studio,
+        paired: None,
+    };
     let merge = |preference: ConflictPreference| {
-        let sides = SnapshotSides {
-            baseline: Some(&baseline),
-            editor: &project,
-            studio,
-            paired: None,
-        };
         merge_snapshot_sides(&sides, preference.into(), Some(&differences))
     };
     let (mut files, conflicts, mut changes) = merge(ConflictPreference::None)?;
@@ -1152,11 +1153,21 @@ pub(crate) fn pulled_edits(
     let kept = (project.entries.iter()).filter(|(path, _)| !changes.editor.contains(*path));
     let kept = kept.map(|(path, entry)| (path.clone(), entry.clone()));
     files.entries.extend(kept);
+    let removed = (conflicts.iter())
+        .filter(|conflict| conflict.kind == ConflictKind::Removal)
+        .filter_map(|conflict| Some(conflict.instance.as_ref()?.id.clone()))
+        .collect::<HashSet<_>>();
     let conflicts = (conflicts.into_iter())
         .map(|conflict| PathBuf::from(conflict.path))
         .collect::<BTreeSet<_>>();
-    let sides = [&baseline, studio, &files];
-    let settled = settled_beside(last_sync, sides, (&differences, &conflicts))?;
+    let settled = if conflicts.is_empty() {
+        SettledFiles::new()
+    } else {
+        let lost = LostFiles::find(&sides)?;
+        let own = lost.as_ref().map_or(&project, |lost| &lost.files);
+        let sides = [&baseline, studio, &files, own];
+        settled_beside(last_sync, sides, &differences, (&conflicts, &removed))?
+    };
     let own = (changes.studio.into_iter())
         .filter(|path| !matches!(files.entries.get(path), Some(SnapshotEntry::Directory)))
         .collect();
@@ -1168,13 +1179,16 @@ pub(crate) fn pulled_edits(
     }))
 }
 
-/// What both sides hold after a pull that left the files `merged` at each of
+/// What both sides hold after a pull that left the files' own at each of
 /// `conflicts`: there still what the last sync left, so that each stays to be
-/// decided.
+/// decided. The sides are the last sync, Studio and the files as pulled and as
+/// they were, with the scripts whose file is gone. `removed` has the instances
+/// that one side removed and the other changed.
 fn settled_beside(
     last_sync: &SyncedFiles,
-    sides @ [_, studio, _]: [&ProjectSnapshot; 3],
-    (differences, conflicts): (&HashSet<PathBuf>, &BTreeSet<PathBuf>),
+    sides @ [_, studio, ..]: [&ProjectSnapshot; 4],
+    differences: &HashSet<PathBuf>,
+    (conflicts, removed): (&BTreeSet<PathBuf>, &HashSet<String>),
 ) -> Result<SettledFiles> {
     let synced = |path: &PathBuf| last_sync.hashes.get(path).cloned();
     let mut settled = (conflicts.iter())
@@ -1184,7 +1198,7 @@ fn settled_beside(
     if !conflicts.iter().any(in_a_store) {
         return Ok(settled);
     }
-    let mut scripts = std::array::from_fn::<_, 4, _>(|_| ScriptFiles::new());
+    let mut scripts = std::array::from_fn::<_, 5, _>(|_| ScriptFiles::new());
     for store in differences.iter().filter(|path| is_store_path(path)) {
         let entries = sides.map(|side| side.entries.get(store));
         let mut contested = conflicts.contains(store);
@@ -1201,6 +1215,7 @@ fn settled_beside(
                 Some(SnapshotEntry::File(base)),
                 Some(SnapshotEntry::File(theirs)),
                 Some(SnapshotEntry::File(files)),
+                _,
             ] if contested => {
                 let held = without_own_changes([base, theirs, files])?;
                 let digest = last_sync.keep(store, &held.bytes, None)?;
@@ -1209,14 +1224,14 @@ fn settled_beside(
             }
             _ => None,
         };
-        scripts[3].extend(script_files(held.as_ref().or(entries[1]), store, |_| true)?);
+        scripts[4].extend(script_files(held.as_ref().or(entries[1]), store, |_| true)?);
     }
-    let [was, theirs, files, both] = scripts;
+    let [was, theirs, files, own, both] = scripts;
     settled.extend(theirs.values().map(|[_, script]| (script.clone(), None)));
     for (id, [name, _]) in both {
-        let sides = [&was, &theirs, &files].map(|side| side.get(&id));
+        let sides = [&was, &theirs, &files, &own].map(|side| side.get(&id));
         let mut places = sides.into_iter().flatten().flatten();
-        let contested = places.any(|path| conflicts.contains(path));
+        let contested = removed.contains(&id) || places.any(|path| conflicts.contains(path));
         let text = match theirs.get(&id).filter(|_| !contested) {
             Some([_, script]) => match studio.entries.get(script) {
                 Some(SnapshotEntry::File(text)) => Some(sha256_hex(text)),

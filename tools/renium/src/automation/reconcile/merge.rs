@@ -623,6 +623,16 @@ pub(crate) fn source_paths_by_settings_index(
         .collect()
 }
 
+/// The entry of the script at `path`, which another tool may have written in
+/// the other form of its file.
+pub(super) fn script_entry<'a>(
+    entries: &'a BTreeMap<PathBuf, SnapshotEntry>,
+    path: &Path,
+) -> Option<&'a SnapshotEntry> {
+    let entry = entries.get(path);
+    entry.or_else(|| entries.get(&other_file_form(path)?))
+}
+
 pub(crate) fn changed_script_source_ids(
     settings_path: &Path,
     baseline: &SettingsBytecode,
@@ -647,8 +657,8 @@ pub(crate) fn changed_script_source_ids(
             let baseline_entry = baseline_indices
                 .get(instance.settings_id.as_str())
                 .and_then(|index| baseline_paths[*index].as_ref())
-                .and_then(|path| baseline_entries.get(path));
-            let observed_entry = observed_entries.get(&observed_path);
+                .and_then(|path| script_entry(baseline_entries, path));
+            let observed_entry = script_entry(observed_entries, &observed_path);
             (!entries_equivalent(&observed_path, baseline_entry, observed_entry))
                 .then(|| instance.settings_id.clone())
         })
@@ -901,8 +911,13 @@ pub(crate) fn settle_script_paths(
             }
             let base = baseline_path
                 .and_then(|path| baseline.and_then(|snapshot| snapshot.entries.get(path)));
+            // The files moved it to where Studio did, and lost its store.
+            let moved = || {
+                let file = script_entry(&editor.entries, desired);
+                file.filter(|_| !editor_by_merged_id.values().any(|path| path == desired))
+            };
             let sources = (
-                editor.entries.get(editor_path),
+                moved().or_else(|| editor.entries.get(editor_path)),
                 studio.entries.get(studio_path),
             );
             let source = source_merged_by_identity(

@@ -1040,7 +1040,7 @@ fn plan_composed_services(
     if let UnkeptValues::Known(known) = unkept {
         for (service, document) in &mut documents {
             if let Some(made) = made.services.documents.get(service) {
-                known.give(std::slice::from_ref(service), made, document);
+                known.give(std::slice::from_ref(service), (made, &|| None), document);
             }
         }
         known.save()?;

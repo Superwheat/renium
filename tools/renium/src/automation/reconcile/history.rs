@@ -436,8 +436,8 @@ impl SyncHistory {
         Ok(())
     }
 
-    /// Says what the change came to. A push that imported instances settles
-    /// the files a second time and commits again.
+    /// Says what the change came to: the files `after`, but for the stores
+    /// `generated` that the push wrote over them.
     pub(crate) fn commit(
         &mut self,
         after: &ProjectSnapshot,
@@ -456,11 +456,39 @@ impl SyncHistory {
         for (path, held) in held {
             files.entry(path.clone()).or_default()[1] = held;
         }
-        self.confirm().with_context(|| format!(
+        let kept = self.keep_replaced(after, generated);
+        kept.and_then(|()| self.confirm()).with_context(|| format!(
             "The changes were applied, but undo history could not be finalized; recovery data remains in {}",
             self.directory.display(),
         ))?;
         self.id()
+    }
+
+    /// Commits again once a push that imported instances has settled the
+    /// files, which it left as `was`, to `now`.
+    pub(super) fn commit_settled(
+        &mut self,
+        was: &ProjectSnapshot,
+        now: &ProjectSnapshot,
+    ) -> Result<String> {
+        self.keep_replaced(was, now)?;
+        self.commit(now, &ProjectSnapshot::default())
+    }
+
+    /// Keeps the pieces that only the files `was` hold of those that `now`
+    /// replaces: an entry may have left them so.
+    pub(super) fn keep_replaced(
+        &mut self,
+        was: &ProjectSnapshot,
+        now: &ProjectSnapshot,
+    ) -> Result<()> {
+        let noted = &self.record.files;
+        let replaced = now.entries.iter().filter_map(|(path, now)| {
+            let was = was.entries.get(path)?;
+            (was != now && noted.contains_key(path))
+                .then(|| (path.clone(), [was, now].map(held_entry)))
+        });
+        self.note(replaced.collect())
     }
 
     fn confirm(&mut self) -> Result<()> {
@@ -750,9 +778,13 @@ impl<'a> KeptPieces<'a> {
     }
 
     /// The whole file `held` names, with the pieces its path still has `now`.
-    pub(super) fn whole(&self, held_then: &Held, now: Option<&[u8]>) -> Option<Vec<u8>> {
-        let there = now.map_or_else(Vec::new, |bytes| held(bytes).1);
-        let there = there.into_iter().collect::<HashMap<_, _>>();
+    pub(super) fn whole<'b>(
+        &self,
+        held_then: &Held,
+        now: impl IntoIterator<Item = &'b [u8]>,
+    ) -> Option<Vec<u8>> {
+        let there = now.into_iter().flat_map(|bytes| held(bytes).1);
+        let there = there.collect::<HashMap<_, _>>();
         let piece = |id: PieceId| match there.get(&id) {
             Some(bytes) => Some(bytes.to_vec()),
             None => self.piece(id),
@@ -1158,7 +1190,12 @@ impl<'a> Undo<'a> {
         held: &Held,
         now: Option<&[u8]>,
     ) -> Result<Vec<u8>> {
-        self.kept.whole(held, now).with_context(|| {
+        // What a push left is on the disk, also once the push is taken back.
+        let taken_back = self.state.contains_key(path);
+        let disk = taken_back.then(|| read_file_if_present(&self.root.join(path)));
+        let disk = disk.transpose()?.flatten();
+        let there = now.into_iter().chain(disk.as_deref());
+        self.kept.whole(held, there).with_context(|| {
             let shown = conflict_path(path);
             format!(
                 "{} was not taken back: {shown} was changed outside rbx since, and the history does not hold all of what the command left there. {}",
@@ -1416,7 +1453,7 @@ fn mark_undone(entries: &mut [SyncHistory], id: &str, undone: bool) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::support::temp_dir;
+    use crate::tests::support::{settings_document, settings_instance, temp_dir};
 
     fn snapshot(files: &[(&str, &[u8])]) -> ProjectSnapshot {
         ProjectSnapshot {
@@ -1518,6 +1555,49 @@ mod tests {
         undo_through(&root, &source, &first, true)?;
         assert_eq!(fs::read(root.join(file))?, b"1");
         fs::remove_dir_all(root)?;
+
+        // A pull, then a push of the pulled store over what Studio changed
+        // since, also where the push wrote the store once more.
+        let store = "instances/Workspace.renium";
+        let held = |values: [&str; 2]| {
+            let value = |(at, value): (usize, &str)| {
+                let id = format!("value{at}");
+                let mut row = settings_instance(&id, &id, "StringValue", Some(0));
+                row.properties.insert("Value".into(), json!(value));
+                row
+            };
+            let service = settings_instance("root", "Workspace", "Workspace", None);
+            let values = values.into_iter().enumerate().map(value);
+            let document = settings_document(std::iter::once(service).chain(values).collect());
+            Ok::<_, anyhow::Error>(snapshot(&[(store, &encode_settings_bytecode(&document)?)]))
+        };
+        for written in [None, Some(["pulled", "written"])] {
+            let root = crate::tests::support::project_dir("undo-range-store");
+            let source = root.join("src");
+            let paths = HashSet::from([PathBuf::from(store)]);
+            let mut pull = SyncHistory::begin(&root, &source, &held(["old", "same"])?, &paths)?;
+            let pulled = held(["pulled", "same"])?;
+            let first = pull.commit(&pulled, &ProjectSnapshot::default())?;
+            let studio = held(["pulled", "Studio's"])?;
+            let mut push = SyncHistory::begin(&root, &source, &studio, &paths)?;
+            push.record.operation = "ps".into();
+            let written = written.map(held).transpose()?.unwrap_or_default();
+            push.commit(&pulled, &written)?;
+            apply_snapshot_paths(&root, &paths, &pulled)?;
+            if !written.entries.is_empty() {
+                apply_snapshot_paths(&root, &paths, &written)?;
+            }
+            undo_through(&root, &source, &first, false)?;
+            let undone = undo_through(&root, &source, &first, true)?;
+            assert_eq!(undone["applied"], true, "{undone}");
+            let SnapshotEntry::File(wanted) = &held(["old", "Studio's"])?.entries[Path::new(store)]
+            else {
+                unreachable!()
+            };
+            let now = decode_settings_bytecode(&fs::read(root.join(store))?)?;
+            assert_eq!(now, decode_settings_bytecode(wanted)?);
+            fs::remove_dir_all(root)?;
+        }
         Ok(())
     }
 

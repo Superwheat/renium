@@ -1,7 +1,8 @@
 //! Values of the files that Studio does not hold after a push sent them: it
 //! keeps another one, or nothing can write them. The push that meets one names
-//! it. From then on Studio's value stands for the files' while neither side
-//! changes, so that nothing sends it again or brings it into the files.
+//! it. From then on Studio's value stands for the one the files had, while
+//! Studio does not change, so that nothing sends that again or brings Studio's
+//! into the files.
 
 use super::*;
 use crate::editor::types::PendingImportFields;
@@ -215,9 +216,14 @@ impl Known {
         if target.is_empty() || !self.knows(&target) {
             return Ok(None);
         }
+        let last_sync = self.path.with_extension("pull.rmp");
+        let synced = std::cell::LazyCell::new(|| {
+            let bytes = SyncedFiles::read(last_sync).ok()??.kept(path)?;
+            decoded_settings_document(Some(&SnapshotEntry::File(bytes))).ok()
+        });
         let files = decoded_settings_document(Some(&SnapshotEntry::File(files()?)))?;
         let mut studio = decoded_settings_document(Some(&SnapshotEntry::File(studio()?)))?;
-        let given = self.give(&target, &files, &mut studio);
+        let given = self.give(&target, (&files, &|| synced.as_ref()), &mut studio);
         given.then(|| encode_settings_bytecode(&studio)).transpose()
     }
 
@@ -226,11 +232,12 @@ impl Known {
     }
 
     /// `stand_in` for the instance at `target` and those below it, and
-    /// whether that changed `studio`.
-    pub(crate) fn give(
+    /// whether that changed `studio`. A value that the `files` changed since
+    /// stands as the last sync has it.
+    pub(crate) fn give<'a>(
         &mut self,
         target: &[String],
-        files: &SettingsBytecode,
+        (files, synced): (&SettingsBytecode, &dyn Fn() -> Option<&'a SettingsBytecode>),
         studio: &mut SettingsBytecode,
     ) -> bool {
         let mut given = false;
@@ -242,7 +249,13 @@ impl Known {
             };
             let held = row.held(&studio.instances[place]);
             let wanted = row.held(&files.instances[wanted]);
-            if !row.same(&wanted, &row.files) || row.same(&wanted, &held) {
+            let was_synced = || {
+                let synced = synced()?;
+                let was = row.held(&synced.instances[row.row_in(synced, target)?]);
+                row.same(&was, &row.files).then_some(())
+            };
+            if row.same(&wanted, &held) || !row.same(&wanted, &row.files) && was_synced().is_none()
+            {
                 continue;
             }
             let known = row.studio.get_or_insert_with(|| {

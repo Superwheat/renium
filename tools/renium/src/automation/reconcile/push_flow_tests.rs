@@ -674,7 +674,19 @@ fn committed_deferred_failures_survive_full_push_readback_without_masking_other_
                 wanted.instances[2].properties
             );
             assert!(stood_in(&actual, &actual)?.is_none(), "the files changed");
-            assert!(stood_in(&bytes, &bytes)?.is_none(), "Studio changed");
+            if field == "Transparency" {
+                // Once the files change the value again, Studio stands for the
+                // one that was sent, where the last sync holds that.
+                let mut edited = desired.clone();
+                edited.instances[2].properties[field] = json!(0.25);
+                let edited = encode_settings_bytecode(&edited)?;
+                assert!(stood_in(&edited, &actual)?.is_none(), "{mutation}");
+                let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+                let paths = std::slice::from_ref(&store);
+                remember_pushed(context, bridge, paths, &capture_snapshot(root, paths)?)?;
+                let again = decode_settings_bytecode(&stood_in(&edited, &actual)?.unwrap())?;
+                assert_eq!(again.instances[2].properties, given.instances[2].properties);
+            }
         }
         assert_eq!(
             fs::read(root.join(&store))?,
@@ -3329,6 +3341,11 @@ fn live_sync_sends_a_script_whose_file_changed_its_form_with_a_lost_store() -> R
     );
     push(&[&plain], "return 1", 1)?;
     assert!(!root.join(&store).exists());
+    let mut args = fixture.push_args();
+    args.changed_paths = vec!["src/ReplicatedStorage/Never.luau".into()];
+    let refused = super::moved_files::follow_before_push(context, bridge, &mut args);
+    let refused = refused.err().map(|error| error.to_string());
+    assert!(refused.is_some_and(|error| error.contains("nor was it at the last sync")));
 
     fs::remove_file(root.join(&plain))?;
     write(&store, &bytes)?;

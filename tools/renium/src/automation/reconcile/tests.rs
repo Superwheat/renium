@@ -3578,6 +3578,31 @@ fn both_sides_editing_a_script_one_side_renamed_is_a_conflict_at_the_files_path(
         assert_eq!(script_text(&merged, "B.luau").as_deref(), Some(text));
         assert_eq!(script_text(&merged, "A.luau"), None);
     }
+
+    // Studio can hold a copy of the script at its new name already: the text
+    // goes to the script, whatever stands at the path.
+    let files = scripts_snapshot(
+        &[("a", "B", "ModuleScript"), ("copy", "B", "ModuleScript")],
+        &[("B.luau", "return 'edit'"), ("B_2.luau", "return 'edit'")],
+    );
+    let studio = scripts_snapshot(
+        &[("a", "A", "ModuleScript"), ("copy", "B", "ModuleScript")],
+        &[("A.luau", "return 'base'"), ("B.luau", "return 'edit'")],
+    );
+    let mut prepared = HashMap::new();
+    let found = Some(&mut prepared);
+    let differing =
+        super::replacement::snapshot_differences_prepared(&files, &studio, found, true).unwrap();
+    let plan = reconciliation_push_plan_for_paths_with_prepared_settings(
+        &studio, &files, &differing, &prepared, false, false,
+    )
+    .unwrap();
+    let text = PathBuf::from("src/ReplicatedStorage/B.luau");
+    assert!(
+        plan.changed_paths.contains(&text),
+        "{:?}",
+        plan.changed_paths
+    );
 }
 
 #[test]
