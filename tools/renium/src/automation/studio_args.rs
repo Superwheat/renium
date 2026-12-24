@@ -10,6 +10,7 @@ use crate::cli::{
     PluginConsoleOutputArgs, PressArgs, ProjectSourceArgs, SavesMode, ScreenReadArgs, ShotArgs,
     StartStopPlayArgs, StudioChangeStateArgs, StudioDeviceArgs, TypeArgs, UiArgs, WaitUntilArgs,
 };
+use crate::studio::automation::network::Preset;
 use crate::studio::automation::{DEFAULT_LUAU_TIMEOUT_SECONDS, PushedScripts, run_limit};
 
 fn object(parameters: &Value) -> Result<&Map<String, Value>> {
@@ -153,6 +154,10 @@ pub(super) fn luau(root: &Path, parameters: &Value) -> Result<ExecuteLuauArgs> {
             None | Some(Value::Array(_)) => strings(object, "args")?,
             Some(_) => bail!("p.args must be an array of strings"),
         },
+        at_once: crate::cli::AtOnceArgs {
+            times: optional_number(object, "times")?,
+        },
+        watched: None,
         out: None,
         runner: crate::cli::LuauRunnerArgs {
             detach: string(object, "detach"),
@@ -213,6 +218,11 @@ pub(super) fn play(operation: u16, parameters: &Value) -> Result<StartStopPlayAr
             .transpose()?
             .unwrap_or_default(),
         block_http: boolean(object, "blockHttp")?,
+        net: object
+            .get("net")
+            .map(Option::<Preset>::deserialize)
+            .transpose()?
+            .flatten(),
         until: None,
         client_until: None,
         until_console: None,
@@ -267,6 +277,8 @@ pub(super) fn shot(root: &Path, parameters: &Value) -> Result<ShotArgs> {
         player,
         studio,
         client,
+        frames_ms: None,
+        run: None,
         view: object
             .get("view")
             .map(|view| serde_json::from_value(view.clone()))

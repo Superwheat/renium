@@ -44,6 +44,15 @@ In Play `rs -p 1 --look-at Workspace.Pet`, the action and `re` judge how a rig r
 `--look-at` a rig also names its anchored parts, parts joined to nothing and a wrong `HipHeight`.
 The client of a running game has nothing of ServerStorage: look at animations kept there in Edit.
 
+### Effects, light and hits
+
+`--look-at` takes an effect too: a folder or part with emitters, one ParticleEmitter, Beam or Attachment, also a stored one, which is shown on a part of its own. `effect` in the reply says what runs by itself and how many particles there are at a time, and what waits for a script, with the `--frames-ms` that show it.
+`rbx sc --look-at ReplicatedStorage.VFX.Hit --frames-ms 0,60,120,250,500` plays it and shows those moments side by side, in Edit without Play: it emits by its `EmitCount`, `EmitDelay` and `EmitDuration` attributes, 16 particles without them. Other values of a property: change them and ask again.
+`rbx sc -p 1 --run 'VFX.hit(root().Position)' --frames-ms 0,60,120,250,500` shows what a script starts, counted from its start: a hit, or a change of the light with `0,500,1000,2000`. Without Play it runs in Edit. It films what the player sees, or with `--look-at` a side you choose. For real input use `inp -p 1 key E --frames-ms`.
+`motion` in these replies and in `re` has `sounds`, the start of each in seconds from the same moment and whether it loaded, and, without `--look-at`, `shake`, when and how far the camera shook. No picture shows either.
+`looksWrong` names an effect that draws nothing and why, a texture that did not load, particles that vanish at once, a `Rate` above what Roblox emits, a SurfaceAppearance on something that is no MeshPart, a MaterialVariant that does not fit the part's Material, and a picture that is mostly pure white.
+Low and high quality in one message: `gfx 1`, `sc`, `gfx max`, `sc`, `gfx restore`.
+
 ### What looks wrong
 
 A picture of a running client, `sc --preview`, `dev set` during Play and `rbx ui PATH -p 1` check what is on the screen, and `looksWrong` in the reply names each fault with its path and number, worst first, six lines at most: text cut off, wider than its box or broken inside a word; something off the screen, cut by its parent or, windows too, under Roblox's own buttons and player list; controls or texts on top of each other; a button too small to tap on a touch device or hidden under a box; letters in the color of what is behind them or too small to read; a picture stretched or not loaded; something a few pixels beside its middle, row or column; an uneven gap; letters or an icon drawn beside the middle of their button.

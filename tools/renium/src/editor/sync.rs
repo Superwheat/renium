@@ -9051,10 +9051,8 @@ mod sync_tests {
             }
         }
         for instance in (edit.instance_changes.iter()).flat_map(|change| &change.instances) {
-            if ids.contains(&instance.settings_id) {
-                if !instance.anchor_only {
-                    return Err(format!("{} is not just looked up", instance.settings_id));
-                }
+            if ids.contains(&instance.settings_id) && !instance.anchor_only {
+                return Err(format!("{} is not just looked up", instance.settings_id));
             }
         }
         for row in &changes.property_changes {

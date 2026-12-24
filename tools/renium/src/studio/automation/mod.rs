@@ -64,11 +64,13 @@ mod start_memory;
 pub(crate) mod studio_login;
 pub(crate) mod test_processes;
 mod wait_parts;
+mod watched_value;
 
 pub(crate) use console::{
     attach_step_errors, console_entry_line, get_console_output_command, get_console_output_result,
 };
 pub(crate) use input::input_result;
+use network::Preset;
 pub(crate) use pushed::PushedScripts;
 pub(crate) use recording::{end as record_end_result, start as record_start_result};
 pub(crate) use recording_review::command as record_review_command;
@@ -168,10 +170,18 @@ pub(crate) fn execute_luau_command(mut args: ExecuteLuauArgs) -> Result<()> {
         bail!("--out writes the text form of a result and does not combine with --output-mode");
     }
     let text = args.runner.detach.is_none() && args.runner.collect.is_none() && compact;
-    let mut result = match daemon_result(op::LUAU, None, parameters, false, Some(&args.bridge)) {
+    let watched = args.watched.as_deref();
+    let watched = watched
+        .map(|value| watched_value::Watched::before(value, &args))
+        .transpose()?;
+    let ran = daemon_result(op::LUAU, None, parameters, false, Some(&args.bridge));
+    let watched = watched.map(|value| value.after());
+    let mut result = match ran {
         Err(error) if text => {
             let error = format!("{error:#}");
-            let shown = shown_luau_text(&error, &[], save_luau_overflow);
+            let server = watched.iter().flatten().map(watched_value::line);
+            let server = server.collect::<Vec<_>>();
+            let shown = shown_luau_text(&error, &server, save_luau_overflow);
             crate::app::output::write_stderr(format_args!("error: {shown}"));
             // A child a script removed, or one not replicated, is still saved.
             if let Some(holds) = crate::bytecode::saved_children_line(&error) {
@@ -189,6 +199,9 @@ pub(crate) fn execute_luau_command(mut args: ExecuteLuauArgs) -> Result<()> {
         result["hint"] = json!(
             "Edited scripts? Use `rbx test --push FILE... --until EXPR` or `rbx ps FILE...` to send just those files. For reusable code use `l --edit -f FILE`."
         );
+    }
+    if let Some(watched) = watched {
+        result["server"] = watched?;
     }
     if args.timeout.is_none()
         && timeout > DEFAULT_LUAU_TIMEOUT_SECONDS
@@ -248,6 +261,7 @@ fn luau_command_parameters(args: &ExecuteLuauArgs, timeout: f64) -> Value {
         "edit": args.edit,
         "timeout": timeout,
         "args": args.arg,
+        "times": args.at_once.times,
         "detach": args.runner.detach,
         "collect": args.runner.collect,
         "stop": args.runner.stop,
@@ -308,11 +322,13 @@ fn luau_trailer(result: &Value) -> Vec<String> {
                     | "hint"
                     | "nativeProfile"
                     | "watchdog"
+                    | "server"
             )
         })
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect::<Map<String, Value>>();
     let mut lines = Vec::new();
+    lines.extend(result.get("server").map(watched_value::line));
     if let Some(note) = result["note"].as_str() {
         lines.push(format!("note: {note}"));
     }
@@ -911,8 +927,8 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
     // Checked as written, so a syntax error names the caller's own lines.
     validate_luau_syntax(&written)?;
     let mut code = play_names::keeps_good_values(written.clone());
-    if !args.arg.is_empty() {
-        code = luau_with_arguments(&code, &args.arg)?;
+    if !args.arg.is_empty() || args.at_once.times.is_some() {
+        code = luau_with_arguments(&code, &args.arg, args.at_once.times)?;
     }
     let timeout = args
         .timeout
@@ -938,6 +954,9 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
         ));
     }
     play_names::Explainer::new(bridge, target, player).explain_run(&written, &mut result);
+    if args.at_once.times.is_some() {
+        count_answers(&mut result);
+    }
     if !sent_whole {
         quote_own_line(&mut result, &written);
     }
@@ -990,16 +1009,61 @@ fn luau_argument(value: &str) -> Result<Value> {
     }
 }
 
-/// The chunk with `values` as its `...`. The wrapper opens on the chunk's
-/// first line and closes on a line of its own, so error lines keep their
-/// numbers and a comment on the last line ends before `end`.
-fn luau_with_arguments(code: &str, values: &[String]) -> Result<String> {
-    let literals = values
+/// The chunk with `values` as its `...`, run `times` at once when that is
+/// given. The wrapper opens on the chunk's first line and closes on a line of
+/// its own, so error lines keep their numbers and a comment on the last line
+/// ends before `end`.
+fn luau_with_arguments(code: &str, values: &[String], times: Option<u32>) -> Result<String> {
+    let mut literals = values
         .iter()
         .map(|value| Ok(luau_literal(&luau_argument(value)?)))
-        .collect::<Result<Vec<_>>>()?
-        .join(",");
-    Ok(format!("return (function(...) {code}\nend)({literals})"))
+        .collect::<Result<Vec<_>>>()?;
+    let Some(times) = times else {
+        let literals = literals.join(",");
+        return Ok(format!("return (function(...) {code}\nend)({literals})"));
+    };
+    literals.insert(0, times.to_string());
+    let at_once = include_str!("at_once.luau")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace("SHOWN", &play_names::shown_in_luau("problem"));
+    let literals = literals.join(",");
+    Ok(format!(
+        "return ({at_once})(function(...) {code}\nend,{literals})"
+    ))
+}
+
+/// The answers of a chunk that ran several times at once, as `at_once.luau`
+/// returns them, with equal ones counted.
+fn count_answers(result: &mut Value) {
+    let Some(values) = result["results"].as_array_mut().map(std::mem::take) else {
+        return;
+    };
+    let mut values = values.into_iter();
+    let sizes = values.next().unwrap_or_default();
+    let mut answers: Vec<(Value, u64)> = Vec::new();
+    for size in sizes.as_array().into_iter().flatten() {
+        let size = size.as_u64().unwrap_or(0) as usize;
+        let mut answer = values.by_ref().take(size).collect::<Vec<_>>();
+        let answer = match answer.len() {
+            1 => answer.remove(0),
+            _ => json!(answer),
+        };
+        match answers.iter_mut().find(|(known, _)| *known == answer) {
+            Some((_, times)) => *times += 1,
+            None => answers.push((answer, 1)),
+        }
+    }
+    answers.sort_by_key(|(_, times)| std::cmp::Reverse(*times));
+    result["results"] = match answers.as_slice() {
+        [(Value::Array(nothing), _)] if nothing.is_empty() => json!([]),
+        [] => json!([]),
+        _ => json!([answers
+            .iter()
+            .map(|(answer, times)| json!({"answer": answer, "times": times}))
+            .collect::<Vec<_>>()]),
+    };
 }
 
 /// A JSON value written as Luau.
@@ -1366,6 +1430,8 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
             args.restart && !args.start && !args.plain && !args.no_ready && args.mode.is_none()
         })
         .map(LastStart::read);
+    // One given anew is for every client, also those `rbx net set` changed.
+    let forget_connections = args.plain || args.net.is_some();
     let repeated = last.as_ref().and_then(|last| last.repeat_in(&mut args));
     let fixture = check_play(&args)?;
     if !args.seed.is_empty() {
@@ -1410,11 +1476,12 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         "seed": args.seed,
         "coverSeconds": args.cover_seconds,
         "blockHttp": args.block_http,
+        "net": args.net,
         "device": args.device,
         "orientation": args.orientation,
         "scalingMode": args.scaling_mode,
         "restart": args.restart,
-        "plain": args.plain,
+        "plain": forget_connections,
         "noReady": args.no_ready,
         "bridgeWaitSeconds": args.bridge.wait_seconds,
         "bridgePorts": args.bridge.ports,
@@ -1679,6 +1746,7 @@ fn rejoin(
     let start = json!({
         "restart": true,
         "blockHttp": args.block_http,
+        "net": args.net,
         "coverSeconds": args.cover_seconds,
         "sessionDevice": stopped["sessionDevice"],
         "bridgeWaitSeconds": args.bridge.wait_seconds,
@@ -3224,6 +3292,17 @@ fn validate_play_args(args: &StartStopPlayArgs) -> Result<()> {
     if args.block_http && args.saves.is_none_or(|saves| saves == SavesMode::Real) {
         bail!("--block-http goes with --saves copy or --saves fresh");
     }
+    if let Some(net) = args.net {
+        if !args.start && !args.restart && args.players.is_none() {
+            bail!(
+                "--net goes with a start: `rbx play -s --net {0}`. A client that runs takes `rbx net set -p 1 --preset {0}`",
+                net.name()
+            );
+        }
+        if mode != "play" {
+            bail!("--net delays a client, and --mode {mode} starts none; leave out one of them");
+        }
+    }
     Ok(())
 }
 
@@ -3749,6 +3828,7 @@ fn new_play_launch(
     bridge: &BridgeServer,
     label: &str,
     edit_runtime_id: &str,
+    net: Option<Preset>,
 ) -> Result<TestLaunch> {
     #[cfg(windows)]
     crate::project::workflows::windows_launch::protect_process(
@@ -3768,6 +3848,7 @@ fn new_play_launch(
             current_millis()
         ),
         edit_runtime_id: edit_runtime_id.to_string(),
+        net,
     })
 }
 
@@ -4025,15 +4106,16 @@ impl PlayLaunchPlan {
         }
     }
 
-    fn request(self, launch_nonce: &str) -> Value {
+    fn request(self, launch: &TestLaunch) -> Value {
+        let mut request = json!({ "start": true, "launchNonce": launch.nonce });
         match self {
-            Self::Multi(players) => {
-                json!({ "start": true, "players": players, "launchNonce": launch_nonce })
-            }
-            Self::Play | Self::Run => {
-                json!({ "start": true, "mode": self.plugin_mode(), "launchNonce": launch_nonce })
-            }
+            Self::Multi(players) => request["players"] = json!(players),
+            Self::Play | Self::Run => request["mode"] = json!(self.plugin_mode()),
         }
+        if let Some(net) = launch.net {
+            request["network"] = json!(net.values());
+        }
+        request
     }
 
     fn start_deadline(self, started: Instant, last_progress: Instant) -> Instant {
@@ -4120,7 +4202,7 @@ fn start_play_with_retries(
     let mut attempts = 0;
     loop {
         attempts += 1;
-        let outcome = new_play_launch(bridge, plan.label(), &edit_runtime_id)
+        let outcome = new_play_launch(bridge, plan.label(), &edit_runtime_id, args.net)
             .and_then(|launch| start_attempt(bridge, &launch, plan, args, saves, device, wait))?;
         let mut result = match outcome {
             AttemptOutcome::AlreadyRunning(existing) => {
@@ -4166,12 +4248,18 @@ fn start_play_with_retries(
         if !orphan_errors.is_empty() {
             result["orphanErrors"] = json!(orphan_errors);
         }
-        if !connections.is_empty()
-            && let Some(clients) = result["clients"].as_array()
-        {
-            result["network"] = network::repeat(bridge, connections, clients);
+        if let Some(clients) = result["clients"].as_array() {
+            // Windows of their own do not share the Edit window's network.
+            let every = args.net.filter(|_| plan.players().is_some());
+            let connected = network::connect(bridge, &connections, every, clients);
+            if !connected.is_empty() {
+                result["network"] = json!(connected);
+            }
         }
         attach_play_readiness(bridge, &edit_runtime_id, plan, args, wait, &mut result);
+        if let Some(net) = args.net {
+            result["net"] = json!(net);
+        }
         return Ok(result);
     }
 }
@@ -4217,6 +4305,18 @@ fn ensure_same_players(running: &Value, players: Option<u32>) -> Result<()> {
     )
 }
 
+/// Refuses a start whose players or network the running session does not have.
+fn ensure_same_session(running: &Value, args: &StartStopPlayArgs) -> Result<()> {
+    ensure_same_players(running, args.players)?;
+    if let Some(net) = args.net {
+        bail!(
+            "--net goes with a start, and a session is running: `rbx play -r --net {0}` restarts it with that network, and `rbx net set -p 1 --preset {0}` changes client 1 without a restart",
+            net.name()
+        );
+    }
+    Ok(())
+}
+
 /// One start of `launch` in its Edit window, addressed by the launch's
 /// runtime id throughout.
 fn start_attempt(
@@ -4230,7 +4330,7 @@ fn start_attempt(
 ) -> Result<AttemptOutcome> {
     let waited = Instant::now();
     if let Some(mut running) = wait_for_studio_play_ready(bridge, &launch.edit_runtime_id, wait)? {
-        ensure_same_players(&running, args.players)?;
+        ensure_same_session(&running, args)?;
         #[cfg(windows)]
         saves::ensure_running(bridge, &launch.edit_runtime_id, saves.mode, &args.seed)?;
         if let Some(device) = device {
@@ -4312,7 +4412,7 @@ fn start_attempt(
                 let state = PlayState::read(bridge, &launch.edit_runtime_id, None)?;
                 if state.is_running() {
                     let running = state.into_status(bridge);
-                    ensure_same_players(&running, args.players)?;
+                    ensure_same_session(&running, args)?;
                     #[cfg(windows)]
                     saves::ensure_running(bridge, &launch.edit_runtime_id, saves.mode, &args.seed)?;
                     return Ok(AttemptOutcome::AlreadyRunning(running));
@@ -4505,7 +4605,7 @@ fn launch_play_session(
     let _child_guard = matches!(plan, PlayLaunchPlan::Multi(_)).then(|| watch.protect_children());
     let start_result = bridge.call_for_runtime_with_timeout(
         "startStopPlay",
-        plan.request(&launch.nonce),
+        plan.request(launch),
         BridgeTarget::Edit,
         &launch.edit_runtime_id,
         None,
@@ -4612,12 +4712,13 @@ fn restart_plan(
         return (plan, None);
     }
     match previous {
-        // Device checks need a client. Keep an existing multiplayer count.
+        // Device and network checks need a client. Keep an existing multiplayer count.
         Some(PlayLaunchPlan::Run)
-            if args
-                .device
-                .as_deref()
-                .is_some_and(|device| !device::ends_simulation(device)) =>
+            if args.net.is_some()
+                || args
+                    .device
+                    .as_deref()
+                    .is_some_and(|device| !device::ends_simulation(device)) =>
         {
             (PlayLaunchPlan::Play, None)
         }
@@ -6731,6 +6832,28 @@ impl View {
         }))
     }
 
+    /// Plays the effects it shows, and tells when that began and what they do.
+    pub(super) fn play(&self, bridge: &BridgeServer) -> Result<Value> {
+        let answer = bridge.call_for_selector_runtime_with_timeout(
+            "cameraCapture",
+            json!({ "action": "play", "token": self.token }),
+            self.target,
+            self.player.as_deref(),
+            Some(&self.runtime),
+            None,
+        )?;
+        ensure_plugin_api_ok(&answer)?;
+        Ok(answer)
+    }
+
+    /// What is wrong with the thing it shows.
+    pub(super) fn faults(&self, bridge: &BridgeServer) -> Option<Vec<String>> {
+        let thing = self.said["lookAt"].as_str()?;
+        let look = json!({ "world": true, "target": thing });
+        let seen = looks::ask(bridge, self.target, self.player.as_deref(), look);
+        looks::told(bridge, looks::lines(&seen, None), true)
+    }
+
     /// Puts the camera and the interface back and tells where it looked from,
     /// and how what it watched moved in the seconds since the video started.
     pub(super) fn give_back(
@@ -7061,6 +7184,9 @@ pub(crate) fn absolute_from_cwd(path: PathBuf) -> PathBuf {
 }
 
 pub(crate) fn shot_command(args: ShotArgs) -> Result<()> {
+    if let Some(times) = &args.frames_ms {
+        return crate::automation::commands::shot_frames(&args, times);
+    }
     let output = args.path.or(args.output).map(absolute_from_cwd);
     run_input_command(
         op::SHOT,
@@ -7080,7 +7206,7 @@ pub(crate) fn shot_command(args: ShotArgs) -> Result<()> {
 }
 
 pub(crate) fn record_start_command(args: RecordStartArgs) -> Result<()> {
-    let result = daemon_result(
+    let mut result = daemon_result(
         op::RECORD_START,
         None,
         json!({
@@ -7097,6 +7223,8 @@ pub(crate) fn record_start_command(args: RecordStartArgs) -> Result<()> {
         false,
         None,
     )?;
+    result["client"].take();
+    let result = compact_json(result);
     print_json_output(&result, false)
 }
 
@@ -7711,6 +7839,7 @@ fn wait_for_studio_play_ready(
 pub(crate) struct TestLaunch {
     pub(crate) nonce: String,
     pub(crate) edit_runtime_id: String,
+    pub(crate) net: Option<Preset>,
 }
 
 #[cfg(test)]
@@ -7937,11 +8066,19 @@ mod play_state_tests {
 
     #[test]
     fn a_start_for_other_players_names_the_command_that_gets_them() {
+        use clap::Parser;
         let session = |mode: &str, players: usize| json!({ "mode": mode, "clients": vec![json!({ "role": BRIDGE_ROLE_PLAY_CLIENT }); players] });
         let start = |running: Value, players| {
             ensure_same_players(&running, Some(players)).map_err(|error| error.to_string())
         };
         assert!(ensure_same_players(&session("multi", 2), None).is_ok());
+        let slow = StartStopPlayArgs::try_parse_from(["play", "-s", "--net", "high"]).unwrap();
+        assert_eq!(
+            ensure_same_session(&session("play", 1), &slow)
+                .unwrap_err()
+                .to_string(),
+            "--net goes with a start, and a session is running: `rbx play -r --net high` restarts it with that network, and `rbx net set -p 1 --preset high` changes client 1 without a restart"
+        );
         assert!(start(session("multi", 2), 2).is_ok());
         assert!(start(session("play", 1), 1).is_ok());
         for (running, players, error) in [
@@ -7984,6 +8121,15 @@ mod play_state_tests {
         let real = play(&["play", "-p", "2", "--saves", "real"]).unwrap();
         assert!(validate_play_args(&real).is_ok());
         assert_eq!(play(&["play", "-s"]).unwrap().saves, None);
+        for (words, starts) in [
+            (&["play", "-s", "--net", "high"][..], true),
+            (&["play", "-r", "-p", "2", "--net", "off"], true),
+            (&["play", "--net", "high"], false),
+            (&["play", "-s", "--mode", "run", "--net", "high"], false),
+        ] {
+            let checked = validate_play_args(&play(words).unwrap());
+            assert_eq!(checked.is_ok(), starts, "{words:?}");
+        }
         for saves in [&["--saves", "real"][..], &[]] {
             let blocked = play(&[&["play", "-s", "--block-http"][..], saves].concat()).unwrap();
             assert!(validate_play_args(&blocked).is_err());
@@ -8315,6 +8461,7 @@ mod play_state_tests {
         let launch = TestLaunch {
             nonce: "launch".into(),
             edit_runtime_id: "edit".into(),
+            net: None,
         };
         let outcome = |status: Value, begun| {
             launch_status_outcome(&status, &launch, PlayLaunchPlan::Play, begun)
@@ -8558,7 +8705,7 @@ mod compact_result_tests {
             .iter()
             .map(|value| value.to_string())
             .collect::<Vec<_>>();
-        let wrapped = luau_with_arguments(code, &values).unwrap();
+        let wrapped = luau_with_arguments(code, &values, None).unwrap();
         let lua = mlua::Lua::new();
         let returned: mlua::MultiValue = lua.load(wrapped).eval().unwrap();
         Value::Array(
@@ -8567,6 +8714,74 @@ mod compact_result_tests {
                 .map(|value| lua.from_value(value).unwrap())
                 .collect(),
         )
+    }
+
+    #[test]
+    fn equal_answers_of_runs_at_once_are_counted() {
+        let answers = |code: &str| {
+            let wrapped = luau_with_arguments(code, &["2".to_string()], Some(3)).unwrap();
+            let lua = mlua::Lua::new();
+            lua.load(
+                "left, waiting = 2, {} task = {
+                    spawn = function(run, ...)
+                        local thread = coroutine.create(run)
+                        coroutine.resume(thread, ...)
+                        table.insert(waiting, 1, thread)
+                    end,
+                    wait = function() for _, thread in waiting do coroutine.resume(thread) end end,
+                }
+                function buy(price)
+                    local had = left
+                    coroutine.yield()
+                    if had < price then error('too late', 0) end
+                    left -= price
+                    return true, left
+                end",
+            )
+            .exec()
+            .unwrap();
+            let returned: mlua::MultiValue = lua.load(wrapped).eval().unwrap();
+            let returned = returned.into_iter().map(|value| {
+                use mlua::LuaSerdeExt;
+                lua.from_value::<Value>(value).unwrap()
+            });
+            let mut result = json!({"results": returned.collect::<Vec<_>>()});
+            count_answers(&mut result);
+            result["results"].take()
+        };
+        assert_eq!(answers("buy(...)"), json!([]));
+        assert_eq!(
+            answers("return ... -- all"),
+            json!([[{"answer": 2, "times": 3}]])
+        );
+        assert_eq!(
+            answers("local ok, now = buy(...) return ok, now // 2"),
+            json!([[
+                {"answer": [true, -2], "times": 1},
+                {"answer": [true, -1], "times": 1},
+                {"answer": [true, 0], "times": 1},
+            ]])
+        );
+        assert_eq!(
+            answers("left -= 1 return buy(...)"),
+            json!([[{"answer": "\u{1}error: too late", "times": 3}]])
+        );
+    }
+
+    #[test]
+    fn a_value_on_the_server_is_told_by_what_changed() {
+        for (before, after, line) in [
+            (json!(500), json!(400), "server: 500 -> 400"),
+            (json!(500), json!(500), "server: 500 (unchanged)"),
+            (
+                json!({"Coins": 5, "Level": 2, "Items": ["Dog"]}),
+                json!({"Coins": 4, "Level": 2, "Items": ["Dog", "Cat"]}),
+                "server: Coins 5 -> 4, Items.2 nil -> Cat",
+            ),
+        ] {
+            let watched = json!({"before": before, "after": after});
+            assert_eq!(luau_trailer(&json!({"server": watched})), [line]);
+        }
     }
 
     #[test]
@@ -8597,9 +8812,12 @@ mod compact_result_tests {
             json!(["1e400", "nil", "Car 2"])
         );
         // An error keeps the line of the chunk as it was written.
-        let wrapped =
-            luau_with_arguments("local a = ...\nerror(\"boom \" .. a)", &["x".to_string()])
-                .unwrap();
+        let wrapped = luau_with_arguments(
+            "local a = ...\nerror(\"boom \" .. a)",
+            &["x".to_string()],
+            None,
+        )
+        .unwrap();
         let error = mlua::Lua::new()
             .load(wrapped)
             .set_name("Renium")
@@ -8609,7 +8827,7 @@ mod compact_result_tests {
         assert!(error.contains(":2: boom x"), "{error}");
         // Text that opens like a table or a string must be one.
         for broken in ["{y:2.5}", "{\"y\":2.5", "[1,", "\"open"] {
-            let error = luau_with_arguments("return ...", &[broken.to_string()])
+            let error = luau_with_arguments("return ...", &[broken.to_string()], None)
                 .unwrap_err()
                 .to_string();
             assert!(
