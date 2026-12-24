@@ -3902,6 +3902,13 @@ fn set_store_properties(
         .map(|(index, _)| *index)
         .collect::<Vec<_>>();
     let mut rows = indices.clone();
+    for (index, (_, assignments)) in indices.iter().zip(edits) {
+        let class_name = &document.instances[*index].class_name;
+        let in_world = |name: &str| assign::place_in_world(class_name, name).is_some();
+        if (assignments.iter()).any(|(name, _)| in_world(name)) {
+            rows.extend(assign::carriers(&document, Some(*index)));
+        }
+    }
     if !placed.is_empty() {
         let children = settings_children_by_parent(&document);
         for index in placed {

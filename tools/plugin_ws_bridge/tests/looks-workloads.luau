@@ -383,6 +383,7 @@ end
 local Looks, View, Effects = load("BridgeLooks"), load("BridgeView"), load("BridgeEffects")
 local cutout = 0
 local looks = Looks.create({
+	jointFaults = load("BridgeMachines").faults,
 	rigFaults = function(target)
 		return if target.Name == "Beast" then { { t = "its Head is anchored", w = 83 } } else {}
 	end,

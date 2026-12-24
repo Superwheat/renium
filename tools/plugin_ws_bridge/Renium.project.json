@@ -91,6 +91,9 @@
       "BridgePlayNames": {
         "$path": "BridgePlayNames.module.luau"
       },
+      "BridgeMachines": {
+        "$path": "BridgeMachines.module.luau"
+      },
       "BridgeAssets": {
         "$path": "BridgeAssets.module.luau"
       },

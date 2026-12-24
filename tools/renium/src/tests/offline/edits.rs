@@ -1129,6 +1129,26 @@ fn an_older_property_name_sets_the_property_studio_saves() {
             json!({"Position": [1, 2, 3], "Orientation": [90, 90, 0]}),
             json!({"CFrame": {"components": [1, 2, 3, 0, 1, 0, 0, 0, -1, -1, 0, 0]}}),
         ),
+        (
+            "Attachment",
+            json!({"Position": [1, 0, 0], "Axis": [0, 2, 0]}),
+            json!({"CFrame": {"components": [1, 0, 0, 0, -1, 0, 1, 0, 0, 0, 0, 1]}}),
+        ),
+        (
+            "Bone",
+            json!({"Axis": [0, 0, 1], "SecondaryAxis": [1, 0, 1]}),
+            json!({"CFrame": {"components": [0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0]}}),
+        ),
+        (
+            "AlignPosition",
+            json!({"MaxAxesForce": ["inf", 0, "inf"]}),
+            json!({"MaxAxesForce": {"_type": "Vector3", "x": {"_type": "Float", "value": "inf"}, "y": 0, "z": {"_type": "Float", "value": "inf"}}}),
+        ),
+        (
+            "HingeConstraint",
+            json!({"MotorMaxTorque": "inf", "ServoMaxTorque": "math.huge", "AngularVelocity": "-inf"}),
+            json!({"MotorMaxTorque": {"_type": "Float", "value": "inf"}, "ServoMaxTorque": {"_type": "Float", "value": "inf"}, "AngularVelocity": {"_type": "Float", "value": "-inf"}}),
+        ),
     ] {
         let named = |kind: &str| format!("{class}{kind}");
         let set = format!("Workspace.{}", named("Set"));
@@ -1157,6 +1177,10 @@ fn an_older_property_name_sets_the_property_studio_saves() {
             json!({"Transparency": 1}),
             "set BackgroundTransparency, TextTransparency or ImageTransparency",
         ),
+        (
+            json!({"FontSize": "big"}),
+            "TextSize needs a number, got \"big\"; for example `-p TextSize=0.5`",
+        ),
     ] {
         let unknown = json!([{"op": "set", "path": "Workspace.TextLabelSet", "props": props}]);
         let refused = run_batch(&fx, &unknown.to_string()).unwrap_err();
@@ -1171,6 +1195,48 @@ fn an_older_property_name_sets_the_property_studio_saves() {
     fx.text(&[&edit[..], &["Position", "--str", "left"]].concat())
         .ok();
     assert_eq!(stored("PartSet").attributes["Position"], "left");
+
+    // An Attachment takes its place in the world, also below another one.
+    let ops = json!([
+        {"parent": "Workspace", "name": "Car", "class": "Part", "ref": "car", "props": {"CFrame": "10,5,0;0,90,0"}},
+        {"parent": "#car", "name": "Hub", "class": "Attachment", "ref": "hub", "props": {"WorldPosition": [10, 5, -3], "WorldAxis": [1, 0, 0]}},
+        {"parent": "#hub", "name": "Tip", "class": "Attachment", "props": {"WorldCFrame": "10,6,-3"}},
+    ]);
+    run_batch(&fx, &ops.to_string()).unwrap();
+    for given in ["WorldPosition.Y+=2", "WorldSecondaryAxis=0,1,0"] {
+        fx.text(&["bs", "-f", &store, "Car.Hub", "-p", given]).ok();
+    }
+    let numbers = |name: &str| {
+        let place = stored(name).properties["CFrame"]["components"].clone();
+        let place = place.as_array().unwrap().iter();
+        place
+            .map(|number| number.as_f64().unwrap().round() as i64)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(numbers("Hub"), [3, 2, 0, 0, 0, -1, 0, 1, 0, 1, 0, 0]);
+    assert_eq!(numbers("Tip"), [0, 1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]);
+    let loose = [
+        "bs",
+        "-f",
+        &store,
+        "AttachmentSet",
+        "-p",
+        "WorldPosition=1,2,3",
+    ];
+    assert_eq!(
+        fx.text(&loose).err(),
+        "WorldPosition needs a part above the Attachment; set Position, or put it in a part"
+    );
+    for given in [
+        "Friction=1",
+        "Density=1",
+        "CustomPhysicalProperties.Friction=1",
+    ] {
+        let refused = fx.text(&["bs", "-f", &store, "Car", "-p", given]).err();
+        let hint =
+            "set density, friction and elasticity: `-p CustomPhysicalProperties=0.7,0.3,0.5`";
+        assert!(refused.contains(hint), "{refused}");
+    }
 }
 
 #[test]

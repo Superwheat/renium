@@ -5,6 +5,7 @@ local HttpService = game:GetService("HttpService")
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 
+local BridgeMachines = require(script.Parent.BridgeMachines)
 local BridgeUnits = require(script.Parent.BridgeUnits)
 
 local SPAWN_SECONDS = 5
@@ -19,6 +20,8 @@ local AWAY = 8
 local STORE_PAGES = 5
 local STORE_COUNT = 10
 local AUTOSAVE_MINUTES = 10
+local MOST_MACHINES = 3
+local LIMP = { Dead = true, Physics = true, Ragdoll = true, FallingDown = true }
 local onServer = RunService:IsServer()
 local inPlay = RunService:IsRunning()
 local steps = {}
@@ -647,6 +650,38 @@ local function watch(object, subject)
 	end
 end
 
+-- Each new thing of the name is measured by itself, a character each time it
+-- goes limp, and the last few are told.
+local function watchMachine(subject, find)
+	local machines, target, humanoid, moves = {}, nil, nil, false
+	table.insert(recording.groups, { subject = subject, lines = function()
+		local lines = {}
+		for _, machine in machines do
+			for _, line in machine.lines() do
+				table.insert(lines, line)
+			end
+		end
+		return lines
+	end })
+	return function(delta)
+		local found, moved = find(), moves
+		if found ~= target then
+			target, moved = found, false
+			humanoid = found and found:FindFirstChildOfClass("Humanoid")
+		end
+		moves = found ~= nil and (humanoid == nil or humanoid.PlatformStand or LIMP[humanoid:GetState().Name] ~= nil)
+		if moves and not moved then
+			table.insert(machines, BridgeMachines.watch(found))
+			if #machines > MOST_MACHINES then
+				table.remove(machines, 1)
+			end
+		end
+		if moves then
+			machines[#machines].step(delta)
+		end
+	end
+end
+
 local function follow(object)
 	if recording.followed[object] then
 		return
@@ -676,6 +711,11 @@ local function follow(object)
 		if isUnit(object) then
 			on(RunService.Heartbeat, watchUnits(subject, function()
 				return { object }
+			end))
+		end
+		if object:IsA("PVInstance") then
+			on(RunService.Heartbeat, watchMachine(subject, function()
+				return object
 			end))
 		end
 		local function replace(child)
