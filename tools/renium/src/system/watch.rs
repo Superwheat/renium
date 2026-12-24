@@ -4,7 +4,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 
 use anyhow::{Context, Result};
-use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::event::{AccessKind, AccessMode};
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+
+/// Linux also reports files that were only opened. A watcher that reads the
+/// files it is told about would wake itself with that forever.
+fn only_read(event: &notify::Result<Event>) -> bool {
+    event.as_ref().is_ok_and(|event| {
+        matches!(event.kind, EventKind::Access(kind) if kind != AccessKind::Close(AccessMode::Write))
+    })
+}
 
 pub(crate) struct FileWatcher {
     watcher: RecommendedWatcher,
@@ -18,10 +27,15 @@ impl FileWatcher {
         let (sender, receiver) = mpsc::sync_channel(capacity);
         let overflowed = Arc::new(AtomicBool::new(false));
         let callback_overflowed = Arc::clone(&overflowed);
-        let watcher = notify::recommended_watcher(move |event| match sender.try_send(event) {
-            Ok(()) | Err(mpsc::TrySendError::Disconnected(_)) => {}
-            Err(mpsc::TrySendError::Full(_)) => {
-                callback_overflowed.store(true, Ordering::Release);
+        let watcher = notify::recommended_watcher(move |event| {
+            if only_read(&event) {
+                return;
+            }
+            match sender.try_send(event) {
+                Ok(()) | Err(mpsc::TrySendError::Disconnected(_)) => {}
+                Err(mpsc::TrySendError::Full(_)) => {
+                    callback_overflowed.store(true, Ordering::Release);
+                }
             }
         })?;
         Ok(Self {
@@ -103,5 +117,37 @@ impl FileWatcher {
 
     pub(crate) fn take_overflowed(&self) -> bool {
         self.overflowed.swap(false, Ordering::AcqRel)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn reading_a_watched_file_wakes_nobody() {
+        let folder = crate::tests::support::temp_dir("watch-reads");
+        let file = folder.join("a.luau");
+        std::fs::write(&file, "return 1").unwrap();
+        let mut watcher = FileWatcher::new(64).unwrap();
+        watcher
+            .set_inputs(&BTreeSet::new(), &BTreeSet::from([folder.clone()]))
+            .unwrap();
+        while watcher
+            .receiver()
+            .recv_timeout(Duration::from_millis(300))
+            .is_ok()
+        {}
+        std::fs::read(&file).unwrap();
+        let woken = watcher.receiver().recv_timeout(Duration::from_millis(300));
+        assert!(woken.is_err(), "{woken:?}");
+        std::fs::write(&file, "return 2").unwrap();
+        watcher
+            .receiver()
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        std::fs::remove_dir_all(folder).unwrap();
     }
 }
