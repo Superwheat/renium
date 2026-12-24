@@ -2275,9 +2275,11 @@ class RobloxSyncController {
     const appRoot = vscode.env.appRoot;
     const product = JSON.parse(fs.readFileSync(path.join(appRoot, "product.json"), "utf8")) as {
       applicationName: string;
-      serverApplicationName?: string;
+      serverApplicationName: string;
     };
-    const name = vscode.env.remoteName ? product.serverApplicationName ?? product.applicationName : product.applicationName;
+    // The server behind a remote folder brings its own Node and has another command.
+    const server = ["node", "node.exe"].some((name) => fs.existsSync(path.join(appRoot, name)));
+    const name = server ? product.serverApplicationName : product.applicationName;
     const fileNames = process.platform === "win32" ? [`${name}.cmd`, `${name}.exe`] : [name];
     // A Linux package keeps the command two folders above the program's files.
     const directories = [
