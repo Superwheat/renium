@@ -57,7 +57,7 @@ use crate::settings::bytecode::{
 use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
 use crate::snapshot::export::PublishFiles;
 use crate::system::files::{
-    absolutize_under, canonical_path, create_output_writer, exact_path_key,
+    absolutize_under, canonical_path, check_utf8_name, create_output_writer, exact_path_key,
     is_service_settings_file_name, resolve_existing_project_root, service_settings_path,
     validate_filesystem_instance_name, write_bytes_if_changed, write_json_file,
 };
@@ -1180,6 +1180,7 @@ fn append_source_only_children(
     entries.sort_by_cached_key(|entry| entry.file_name().to_string_lossy().to_ascii_lowercase());
     for entry in entries {
         let path = entry.path();
+        check_utf8_name(&path)?;
         let physical_key = exact_path_key(&path);
         let physical_key = if cfg!(windows) || cfg!(target_os = "macos") {
             physical_key.to_ascii_lowercase()
