@@ -279,7 +279,7 @@ fn follow_moves(
         followed: Vec::new(),
         went: Vec::new(),
     };
-    let (mut moves, left, gone) = stores.moved_scripts(&gone, &files, &edited, bridge)?;
+    let (mut moves, left, gone) = stores.moved_scripts(&gone, &files, &edited, whole, bridge)?;
     let mut tried = HashSet::new();
     while !moves.is_empty() && stores.follow(&mut moves, &mut tried)? {}
     if whole {
@@ -789,6 +789,7 @@ impl Stores<'_> {
         gone: &[(&PathBuf, &String)],
         on_disk: &[PathBuf],
         edited: &BTreeSet<String>,
+        whole: bool,
         bridge: Option<&BridgeServer>,
     ) -> Result<(Vec<Move>, Vec<NewFile>, Vec<Script>)> {
         let mut places = HashMap::new();
@@ -800,10 +801,10 @@ impl Stores<'_> {
             let Some(at) = script_place(self.source, path) else {
                 continue;
             };
-            if self.is_away(&at[0]) {
+            let synced = self.is_synced(path);
+            if synced && self.is_away(&at[0]) {
                 continue;
             }
-            let synced = self.is_synced(path);
             let store = self.store(&at[0])?;
             let row = store.at(&at);
             let script = row.is_some_and(|row| store.is_script(row));
@@ -894,6 +895,18 @@ impl Stores<'_> {
         paired.by_folder_left(&known);
         let mut moves = Vec::new();
         for (script, file) in paired.found() {
+            if self.is_away(&file.at[0]) {
+                if whole {
+                    let shown = |path: &Path| path.strip_prefix(self.root).map(conflict_path);
+                    let store = self.file(&file.at[0]);
+                    bail!(
+                        "{} moved into a service whose store is gone: {}",
+                        shown(&file.path)?,
+                        missing_store_message(&[store.strip_prefix(self.root)?])
+                    );
+                }
+                continue;
+            }
             self.followed.push(Followed {
                 from: script.from.clone(),
                 to: file.at.clone(),
@@ -1125,6 +1138,7 @@ impl Stores<'_> {
     /// first whose place no other move makes. Whether anything moved.
     fn follow(&mut self, moves: &mut Vec<Move>, tried: &mut HashSet<[String; 3]>) -> Result<bool> {
         let mut ways = BTreeMap::<[String; 2], (usize, Step)>::new();
+        let scripts = (moves.iter().map(|moving| place_key(&moving.to))).collect::<HashSet<_>>();
         for moving in std::mem::take(moves) {
             let from = self.gone_to(&moving.at);
             let store = self.store(&from[0])?;
@@ -1135,7 +1149,7 @@ impl Stores<'_> {
             if self.store(&moving.to[0])?.at(&moving.to).is_some() {
                 continue;
             }
-            let step = match self.moved_folder(row, &from, &moving.to)? {
+            let step = match self.moved_folder(row, (&from, &moving.to), &scripts)? {
                 Some(folder) => folder,
                 None => Step {
                     id,
@@ -1172,11 +1186,17 @@ impl Stores<'_> {
     /// The highest folder above the script at `row` that went as a whole:
     /// its directory is gone, nothing stands at its new place and the names
     /// below are the same.
-    fn moved_folder(&mut self, row: usize, from: &Place, to: &Place) -> Result<Option<Step>> {
+    fn moved_folder(
+        &mut self,
+        row: usize,
+        (from, to): (&Place, &Place),
+        scripts: &HashSet<String>,
+    ) -> Result<Option<Step>> {
         let most = same_ends(from, to).0.min(from.len().min(to.len()) - 2);
         for levels in (1..=most).rev() {
             let (from, to) = (&from[..from.len() - levels], &to[..to.len() - levels]);
             if self.source.join(from.iter().collect::<PathBuf>()).is_dir()
+                || scripts.contains(&place_key(to))
                 || self.store(&to[0])?.at(to).is_some()
             {
                 continue;

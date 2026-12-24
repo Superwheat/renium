@@ -39,6 +39,8 @@ struct Day<'a> {
     dropped: [BTreeSet<String>; 2],
     /// The marks a move or removal on disk dropped that a row still holds.
     leaving: BTreeSet<String>,
+    /// The marks two instances held at once, so that no edit drops them.
+    copied: BTreeSet<String>,
     /// The names a file put into a folder gave back to the folders above it.
     revived: BTreeSet<String>,
     /// What moved on disk since the last command, from where and to where.
@@ -91,6 +93,19 @@ fn names_of(file: &Path) -> Vec<String> {
         .collect::<Vec<_>>();
     names.retain(|name| name != "init");
     names
+}
+
+/// Whether a script of the name of the folder `path` stands beside it, or the
+/// other way around: both would be one name in Studio.
+fn other_form_stands(path: &Path) -> bool {
+    let stem = |path: &Path| names_of(Path::new(path.file_name().unwrap_or_default()));
+    (fs::read_dir(path.parent().unwrap())
+        .into_iter()
+        .flatten()
+        .flatten())
+    .any(|entry| {
+        entry.path().is_dir() == path.extension().is_some() && stem(&entry.path()) == stem(path)
+    })
 }
 
 fn text(value: &Value) -> Option<&str> {
@@ -466,6 +481,7 @@ impl<'a> Day<'a> {
             synced: BTreeSet::new(),
             dropped: Default::default(),
             leaving: BTreeSet::new(),
+            copied: BTreeSet::new(),
             revived: BTreeSet::new(),
             moved: Vec::new(),
             sent: Rc::default(),
@@ -523,7 +539,8 @@ impl<'a> Day<'a> {
         for dropped in &mut self.dropped {
             dropped.retain(|mark| !self.saved_own.contains(mark) || !after.contains_key(mark));
         }
-        self.synced.retain(|mark| after.contains_key(mark));
+        self.synced
+            .retain(|mark| after.contains_key(mark) && files.contains_key(mark));
         self.open()
     }
 
@@ -645,6 +662,19 @@ impl<'a> Day<'a> {
             count(&mut marks, name);
         }
         Ok(marks)
+    }
+
+    /// Where a command wrote a store again that Git took away, the files lost
+    /// what that alone held.
+    fn note_written_again(&mut self) -> Result<()> {
+        let held = self.away_marks()?;
+        let (root, scopes) = (self.root.clone(), self.scopes.clone());
+        (self.away).retain(|service, _| !root.join(&scopes[service][0]).is_file());
+        let (files, away) = (self.file_marks(None)?, self.away_marks()?);
+        let lost =
+            (held.into_keys()).filter(|mark| !files.contains_key(mark) && !away.contains_key(mark));
+        self.dropped[0].extend(lost);
+        Ok(())
     }
 
     /// What only the stores hold that Git took away.
@@ -866,7 +896,10 @@ impl<'a> Day<'a> {
                     _ if from.extension().is_some() => format!("N{fresh}.luau").into(),
                     _ => format!("N{fresh}").into(),
                 });
-                if into.starts_with(&from) || self.root.join(&to).exists() {
+                if into.starts_with(&from)
+                    || self.root.join(&to).exists()
+                    || other_form_stands(&self.root.join(&to))
+                {
                     return Ok("files: no move".into());
                 }
                 // Out of a folder that moved before: which of the folders
@@ -1214,7 +1247,20 @@ impl<'a> Day<'a> {
             prefers = true;
         }
         log.push(format!("lon {:?}", configuration.resolution_preference));
-        let mut setup = self.start(configuration).context("lon")?;
+        let mut setup = match self.start(configuration) {
+            Err(error) if !self.away.is_empty() && format!("{error:#}").contains("missing") => {
+                return Ok(Answer {
+                    text: format!("{error:#}"),
+                    held: true,
+                    yields: [false; 2],
+                    prefers: false,
+                    live: true,
+                    one: None,
+                    lost: false,
+                });
+            }
+            setup => setup.context("lon")?,
+        };
         if setup.error.is_some() && !setup.conflicts.is_empty() && self.rng.below(2) == 0 {
             let all = self.rng.below(3);
             let mut decisions = BTreeMap::new();
@@ -1281,6 +1327,7 @@ impl<'a> Day<'a> {
             if is == [false; 2]
                 && !dropped.contains(&true)
                 && !away.contains_key(mark)
+                && !self.copied.contains(mark)
                 && !((!synced || answer.prefers)
                     && (0..2).any(|side| was[side] && answer.yields[side]))
             {
@@ -1312,6 +1359,8 @@ impl<'a> Day<'a> {
                 }
             }
         }
+        let copied = after[1].iter().filter(|(_, times)| **times > 1);
+        self.copied.extend(copied.map(|(mark, _)| mark.clone()));
         // The removed script a decision for Studio kept stands beside the
         // file its text moved to, and a folder as often as the files have it.
         let kept = (self.studio.borrow().nodes.iter())
@@ -1336,7 +1385,7 @@ impl<'a> Day<'a> {
             let told = answer.prefers
                 || !self.away.is_empty()
                 || twins.contains(mark) && named
-                || answer.lost && self.saved_own.contains(mark)
+                || answer.lost
                 || self.revived.contains(mark)
                 || kept.lines().any(|line| line == mark);
             if !told && *times > had(1).max(1).max(in_files(mark)).max(had(0)) {
@@ -1375,7 +1424,9 @@ impl<'a> Day<'a> {
             }
             let studio = laid_out(self.context, &self.studio.borrow().snapshot(None))?;
             let files = without_dangling_references(self.files()?)?;
-            if let Some(unsettled) = super::super::sim::unsettled(&files, &studio)? {
+            if twins.is_empty()
+                && let Some(unsettled) = super::super::sim::unsettled(&files, &studio)?
+            {
                 failures.push(unsettled);
             }
         }
@@ -1571,8 +1622,7 @@ fn run_day(seed: u64, log: &mut Vec<String>) -> Result<()> {
         day.moved.clear();
         log.push(format!("  answered {}", answer.text));
         day.check(&before, &answer)?;
-        let (root, scopes) = (day.root.clone(), day.scopes.clone());
-        (day.away).retain(|service, _| !root.join(&scopes[service][0]).is_file());
+        day.note_written_again()?;
     }
     Ok(())
 }

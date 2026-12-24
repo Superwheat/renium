@@ -1156,7 +1156,6 @@ fn start_over_seeded_edits(seed: u64, hold: bool) -> Result<(Started, Sent, Vec<
     record.baseline = Some(StoredSnapshot::write(root, &setup.key, &pulled)?);
     write_record(context, &setup.key, &record)?;
     let edits = seeded_script_edits(seed, root, &store)?;
-    let after_push = capture_snapshot(root, &paths)?;
     if hold {
         bridge.verified_full_pushes.lock_recover().insert(
             "push-fixture".into(),
@@ -1179,8 +1178,10 @@ fn start_over_seeded_edits(seed: u64, hold: bool) -> Result<(Started, Sent, Vec<
     let seen = sent.clone();
     let checked = std::rc::Rc::new(std::cell::Cell::new(0));
     let compared = checked.clone();
+    let project = (root.to_path_buf(), paths.clone());
     MUTATION.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(move |_, input| {
+            let after_push = capture_snapshot(&project.0, &project.1)?;
             let changed = input.plan.changed_paths.clone();
             let mut staged = capture_snapshot(&input.args.project.project_root, &changed)?;
             let sorted = |ids: Vec<String>| ids.into_iter().collect::<BTreeSet<_>>();
@@ -3368,7 +3369,9 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
             synced: None,
             studio: another_class,
             deletes: &[],
-            sends: Err("Kept: ClassName: the files have \"Folder\", Studio has \"Model\""),
+            sends: Err(
+                "different classes for ReplicatedStorage.Kept: Studio has \"Model\", the files have \"Folder\"",
+            ),
             ..first
         },
         Case {
