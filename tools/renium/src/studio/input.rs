@@ -2720,6 +2720,12 @@ mod platform {
             buffer_length: isize,
             is_directory: bool,
         ) -> CFTypeRef;
+        fn CFArrayCreate(
+            allocator: *const c_void,
+            values: *const CFTypeRef,
+            count: isize,
+            callbacks: *const c_void,
+        ) -> CFArrayRef;
         fn CFArrayGetCount(array: CFArrayRef) -> isize;
         fn CFArrayGetValueAtIndex(array: CFArrayRef, index: isize) -> CFTypeRef;
         fn CFDictionaryGetValue(dict: CFDictionaryRef, key: CFStringRef) -> CFTypeRef;
@@ -2753,6 +2759,12 @@ mod platform {
             element: AXUIElementRef,
             attribute: CFStringRef,
             value: *mut CFTypeRef,
+        ) -> i32;
+        fn AXUIElementCopyMultipleAttributeValues(
+            element: AXUIElementRef,
+            attributes: CFArrayRef,
+            options: u32,
+            values: *mut CFArrayRef,
         ) -> i32;
         fn AXUIElementSetAttributeValue(
             element: AXUIElementRef,
@@ -2983,6 +2995,8 @@ mod platform {
         })
     }
 
+    const AX_ANSWER_SECONDS: f32 = 1.0;
+
     fn ax_application(pid: i32) -> Result<AXUIElementRef> {
         // SAFETY: this read-only system query has no preconditions.
         if !unsafe { AXIsProcessTrusted() } {
@@ -2999,23 +3013,133 @@ mod platform {
         // accessibility messages for seconds; without a timeout every status
         // that lists windows waits that long per Studio.
         // SAFETY: application is the owned element created above.
-        unsafe { AXUIElementSetMessagingTimeout(application, 1.0) };
+        unsafe { AXUIElementSetMessagingTimeout(application, AX_ANSWER_SECONDS) };
         Ok(application)
     }
 
-    fn accessibility_document_path(pid: i32) -> Result<PathBuf> {
+    /// What one window of a Studio is called and which file it shows.
+    #[derive(Clone, Default)]
+    struct ShownWindow {
+        title: Option<String>,
+        file: Option<String>,
+        standard: bool,
+    }
+
+    impl ShownWindow {
+        fn title(&self) -> Option<&String> {
+            let studio = |title: &&String| self.standard && title.contains("Roblox Studio");
+            self.title.as_ref().filter(studio)
+        }
+    }
+
+    /// The document window of a Studio, held by its accessibility element.
+    struct DocumentWindow {
+        element: usize,
+        shown: ShownWindow,
+        read: std::time::Instant,
+    }
+
+    impl Drop for DocumentWindow {
+        fn drop(&mut self) {
+            // SAFETY: the element was retained for this value.
+            unsafe { CFRelease(self.element as AXUIElementRef) };
+        }
+    }
+
+    type DocumentWindows = std::collections::HashMap<i32, std::sync::Arc<DocumentWindow>>;
+    static DOCUMENT_WINDOWS: std::sync::LazyLock<std::sync::Mutex<DocumentWindows>> =
+        std::sync::LazyLock::new(Default::default);
+    /// Studio answers accessibility between two of its frames, so each question
+    /// can take 30 ms. Those one command asks within this time get one answer.
+    const SAME_LOOK: std::time::Duration = std::time::Duration::from_millis(250);
+
+    fn ax_shown_window(window: AXUIElementRef) -> Option<ShownWindow> {
+        let names = ["AXTitle", "AXDocument", "AXSubrole"].map(cf_string);
+        let mut values = std::ptr::null();
+        // SAFETY: the names outlive the array that lists them, and window is a
+        // retained accessibility element.
+        let result = unsafe {
+            let list = CFArrayCreate(std::ptr::null(), names.as_ptr(), 3, std::ptr::null());
+            let result = AXUIElementCopyMultipleAttributeValues(window, list, 0, &raw mut values);
+            CFRelease(list);
+            names.map(|name| CFRelease(name));
+            result
+        };
+        if result != 0 || values.is_null() {
+            return None;
+        }
+        // SAFETY: values is an owned array with an entry for each name.
+        let value = |at| cf_string_value(unsafe { CFArrayGetValueAtIndex(values, at) });
+        let shown = ShownWindow {
+            title: value(0),
+            file: value(1),
+            standard: value(2).as_deref() == Some("AXStandardWindow"),
+        };
+        // SAFETY: the array was returned owned.
+        unsafe { CFRelease(values) };
+        Some(shown)
+    }
+
+    fn known_document_window(pid: i32) -> Option<ShownWindow> {
+        let known = DOCUMENT_WINDOWS.lock_recover().get(&pid)?.clone();
+        if known.read.elapsed() < SAME_LOOK {
+            return Some(known.shown.clone());
+        }
+        let shown = ax_shown_window(known.element as AXUIElementRef)
+            .filter(|shown| shown.title().is_some())?;
+        // SAFETY: known holds the element while it is retained again.
+        keep_document_window(
+            pid,
+            unsafe { CFRetain(known.element as AXUIElementRef) },
+            &shown,
+        );
+        Some(shown)
+    }
+
+    fn keep_document_window(pid: i32, element: AXUIElementRef, shown: &ShownWindow) {
+        let window = DocumentWindow {
+            element: element as usize,
+            shown: shown.clone(),
+            read: std::time::Instant::now(),
+        };
+        (DOCUMENT_WINDOWS.lock_recover()).insert(pid, std::sync::Arc::new(window));
+    }
+
+    fn shown_windows(pid: i32) -> Result<Vec<ShownWindow>> {
         let application = ax_application(pid)?;
-        let window = ax_attribute(application, "AXMainWindow")
-            .or_else(|| ax_attribute(application, "AXFocusedWindow"));
-        let document = window.and_then(|window| {
-            let document = ax_string_attribute(window, "AXDocument");
-            // SAFETY: AXUIElementCopyAttributeValue returned an owned accessibility element.
-            unsafe { CFRelease(window) };
-            document
-        });
+        if let Some(known) = known_document_window(pid) {
+            // SAFETY: AXUIElementCreateApplication returned an owned accessibility element.
+            unsafe { CFRelease(application) };
+            return Ok(vec![known]);
+        }
+        let windows = ax_attribute(application, "AXWindows");
         // SAFETY: AXUIElementCreateApplication returned an owned accessibility element.
         unsafe { CFRelease(application) };
-        let document = document.context("Studio did not expose its local document path")?;
+        let windows = windows.context("Studio exposed no accessibility windows")?;
+        // SAFETY: AXWindows is an owned CFArray whose entries remain valid while it is retained.
+        let count = unsafe { CFArrayGetCount(windows) };
+        let mut shown = Vec::new();
+        for index in 0..count {
+            // SAFETY: index is within the CFArray count read above.
+            let window = unsafe { CFArrayGetValueAtIndex(windows, index) };
+            // SAFETY: window is an accessibility element that windows holds.
+            unsafe { AXUIElementSetMessagingTimeout(window, AX_ANSWER_SECONDS) };
+            shown.extend(ax_shown_window(window).map(|shown| (window, shown)));
+        }
+        let mut documents = shown.iter().filter(|(_, shown)| shown.title().is_some());
+        if let (Some((window, document)), None) = (documents.next(), documents.next()) {
+            // SAFETY: windows still holds the element.
+            keep_document_window(pid, unsafe { CFRetain(*window) }, document);
+        }
+        // SAFETY: AXUIElementCopyAttributeValue returned an owned CFArray.
+        unsafe { CFRelease(windows) };
+        Ok(shown.into_iter().map(|(_, shown)| shown).collect())
+    }
+
+    fn accessibility_document_path(pid: i32) -> Result<PathBuf> {
+        let document = (shown_windows(pid)?.into_iter())
+            .find_map(|window| window.file)
+            .context("Studio did not expose its local document path")?;
         let url = url::Url::parse(&document).context("Studio returned an invalid document URL")?;
         url.to_file_path()
             .map_err(|_| anyhow::anyhow!("Studio document is not a local file: {document}"))
@@ -3156,31 +3280,9 @@ mod platform {
 
     pub fn studio_window_title(pid: u32) -> Result<String> {
         let pid = i32::try_from(pid).map_err(|_| anyhow::anyhow!("Studio PID is out of range"))?;
-        let application = ax_application(pid)?;
-        let Some(windows) = ax_attribute(application, "AXWindows") else {
-            // SAFETY: AXUIElementCreateApplication returned an owned accessibility element.
-            unsafe { CFRelease(application) };
-            bail!("Studio exposed no accessibility windows");
-        };
-        let windows = windows as CFArrayRef;
-        // SAFETY: AXWindows is an owned CFArray whose entries remain valid while it is retained.
-        let count = unsafe { CFArrayGetCount(windows) };
-        let mut titles = Vec::new();
-        for index in 0..count {
-            // SAFETY: index is within the CFArray count read above.
-            let window = unsafe { CFArrayGetValueAtIndex(windows, index) };
-            if let Some(title) = ax_string_attribute(window, "AXTitle")
-                && title.contains("Roblox Studio")
-                && ax_string_attribute(window, "AXSubrole").as_deref() == Some("AXStandardWindow")
-            {
-                titles.push(title);
-            }
-        }
-        // SAFETY: these Core Foundation objects are owned by this function.
-        unsafe {
-            CFRelease(windows);
-            CFRelease(application);
-        }
+        let mut titles = (shown_windows(pid)?.iter())
+            .filter_map(|window| window.title().cloned())
+            .collect::<Vec<_>>();
         titles.sort();
         titles.dedup();
         if titles.len() != 1 {

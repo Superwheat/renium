@@ -144,8 +144,73 @@ pub(crate) struct VerifiedFullPush {
     /// its file's final line break.
     pub(crate) sourcemap: Option<Box<SourcemapState>>,
     pub(crate) pushed_from_pull: Option<Box<PushedFromPull>>,
+    pub(crate) left: LeftAlone,
     #[cfg(windows)]
     pub(crate) relay: Option<NativeRelay>,
+}
+
+/// Studio's own changes that a push left alone, for the next push while
+/// Studio holds the same.
+#[derive(Clone, Default)]
+pub(crate) struct LeftAlone {
+    /// The files with these changes.
+    pub(crate) changed: HashSet<PathBuf>,
+    /// What the files held wherever Studio's copy is not the same to the byte.
+    pub(crate) files: BTreeMap<PathBuf, Option<SnapshotEntry>>,
+    /// What tells these changes (`own_changes`).
+    pub(crate) told: BTreeMap<PathBuf, String>,
+}
+
+impl LeftAlone {
+    pub(crate) fn of(
+        files: &ProjectSnapshot,
+        studio: &ProjectSnapshot,
+        changed: HashSet<PathBuf>,
+    ) -> Self {
+        let paths = project_replacement_paths(files, studio).into_iter();
+        let files = paths
+            .filter(|path| files.entries.get(path) != studio.entries.get(path))
+            .map(|path| (path.clone(), files.entries.get(&path).cloned()))
+            .collect();
+        Self {
+            changed,
+            files,
+            ..Default::default()
+        }
+    }
+
+    /// Whether `project` still leaves all of it alone: nothing moved in the
+    /// files of its services, so a push has no more to say there than before.
+    pub(super) fn stands(
+        &self,
+        context: &BoundContext,
+        (project, studio): (&ProjectSnapshot, &ProjectSnapshot),
+    ) -> bool {
+        let mut moved = project_replacement_paths(project, studio);
+        moved.retain(|path| match self.files.get(path) {
+            Some(entry) => entry.as_ref() != project.entries.get(path),
+            None => project.entries.get(path) != studio.entries.get(path),
+        });
+        let services = services_for_snapshot_paths(context, &self.changed);
+        let moved = services_for_snapshot_paths(context, &moved);
+        !moved.iter().any(|service| services.contains(service))
+    }
+
+    /// `project` with what Studio holds of its own.
+    pub(super) fn taken_into(
+        &self,
+        project: &ProjectSnapshot,
+        studio: &ProjectSnapshot,
+    ) -> ProjectSnapshot {
+        let mut project = project.clone();
+        for path in &self.changed {
+            match studio.entries.get(path) {
+                Some(entry) => project.entries.insert(path.clone(), entry.clone()),
+                None => project.entries.remove(path),
+            };
+        }
+        project
+    }
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -160,6 +225,34 @@ impl VerifiedFullPush {
             #[cfg(windows)]
             self.relay.as_ref(),
         );
+    }
+
+    /// Whether the files say nothing that a push would send: `held` tells
+    /// whether they are a project, which is the one Studio holds, with what
+    /// the push before left alone unless this one `replaces` it.
+    pub(super) fn says_nothing_new(
+        &mut self,
+        replaces: bool,
+        held: impl FnOnce(&ProjectSnapshot) -> Result<bool>,
+    ) -> Result<bool> {
+        if replaces {
+            return held(&self.project);
+        }
+        self.exchange_left();
+        let same = held(&self.project);
+        self.exchange_left();
+        same
+    }
+
+    /// Has `project` be what the files held, and `left` what Studio does in
+    /// place of it, or the other way round.
+    pub(super) fn exchange_left(&mut self) {
+        for (path, entry) in &mut self.left.files {
+            *entry = match entry.take() {
+                Some(entry) => self.project.entries.insert(path.clone(), entry),
+                None => self.project.entries.remove(path),
+            };
+        }
     }
 }
 
@@ -255,7 +348,9 @@ pub(super) fn pull_state_path(root: &Path, key: &str) -> PathBuf {
 }
 
 pub(super) fn saved_synced_files(root: &Path, key: &str) -> Result<Option<SyncedFiles>> {
-    SyncedFiles::read(pull_state_path(root, key))
+    let path = pull_state_path(root, key);
+    super::common_state::wait_until_settled(&path);
+    SyncedFiles::read(path)
 }
 
 pub(crate) fn place_state_path(root: &Path, place: &Path) -> Result<PathBuf> {
@@ -428,11 +523,15 @@ pub(crate) fn take_verified_full_push(
     args: &PushEditorChangesArgs,
 ) -> Result<Option<VerifiedFullPushCandidate>> {
     let input = full_push_cache_input(args, services)?;
-    let Some(cached) = take_baseline(context, bridge, &input) else {
+    let Some(mut cached) = take_baseline(context, bridge, &input) else {
         return Ok(None);
     };
-    let files_unchanged =
-        snapshot_matches_disk(&args.project.project_root, &cached.paths, &cached.project)?;
+    let paths = std::mem::take(&mut cached.paths);
+    let files_unchanged = cached.says_nothing_new(args.replace_studio, |project| {
+        snapshot_matches_disk(&args.project.project_root, &paths, project)
+    });
+    cached.paths = paths;
+    let files_unchanged = files_unchanged?;
     Ok(Some(VerifiedFullPushCandidate {
         cached,
         files_unchanged,
@@ -594,6 +693,7 @@ pub(crate) struct RetainedPushScope {
     pub(crate) project: ProjectSnapshot,
     pub(crate) sourcemap: Option<Box<SourcemapState>>,
     pub(crate) pushed_from_pull: Option<Box<PushedFromPull>>,
+    pub(crate) left: LeftAlone,
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -613,6 +713,7 @@ pub(crate) fn retain_full_push(
             project,
             sourcemap,
             pushed_from_pull: None,
+            left: LeftAlone::default(),
         },
         release,
         #[cfg(windows)]
@@ -669,6 +770,7 @@ pub(crate) fn retain_full_push_scoped(
         ),
         sourcemap: retained.sourcemap,
         pushed_from_pull: retained.pushed_from_pull,
+        left: retained.left,
         #[cfg(windows)]
         relay,
     };
@@ -1018,6 +1120,7 @@ impl PullLease<'_> {
             ),
             sourcemap: settled_sourcemap(published, None),
             pushed_from_pull: None,
+            left: LeftAlone::default(),
             #[cfg(windows)]
             relay: self.relay,
         };
@@ -2060,6 +2163,7 @@ impl ScopedPull {
             expires,
             sourcemap: settled_sourcemap(published, prior_sourcemap),
             pushed_from_pull: None,
+            left: LeftAlone::default(),
             #[cfg(windows)]
             relay: self.held.relay,
         };
@@ -2362,6 +2466,7 @@ mod structural_diff_tests {
             proof: json!({"id": "proof-1"}),
             expires: Instant::now() + Duration::from_secs(60),
             sourcemap: None,
+            left: LeftAlone::default(),
             pushed_from_pull: Some(Box::new(PushedFromPull {
                 sourcemap: BTreeMap::new(),
                 services: BTreeSet::from(["Workspace".into()]),

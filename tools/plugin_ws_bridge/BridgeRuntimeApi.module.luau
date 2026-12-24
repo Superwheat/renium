@@ -5476,7 +5476,7 @@ updateMouse()
 						and shownShort <= short + 2 and shownShort >= short * 0.7
 						and (wanted == nil or wanted == shownAxis(size))
 				end
-			until now - changed >= 0.3 and moved and hasSize or now - started >= limit
+			until now - changed >= (if width then 0.3 else 0.1) and moved and hasSize or now - started >= limit
 		end
 
 		local function report(configured, info)
@@ -5526,7 +5526,7 @@ updateMouse()
 
 		if action == "status" or action == "capture-status" then
 			local configured, info = configuration()
-			if action == "status" then
+			if action == "status" and params.includeSettle == true then
 				settleViewport(configured, configured, viewportSize(), 1)
 			end
 			local result = report(configured, info)

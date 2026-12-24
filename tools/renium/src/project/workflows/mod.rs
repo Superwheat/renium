@@ -2404,9 +2404,13 @@ const PROJECT_MAP_INSTANCE_CHARS: usize = 4_000;
 /// the size and modification time of the store it came from, so only a store
 /// that changed is decoded again. A line read from a store modified in the
 /// moments before the read is not trusted the next time: a coarse file clock
-/// can give a second write of the same size the same stamp.
+/// can give a second write of the same size the same stamp. How coarse, its
+/// stamps tell: those in whole seconds are a FAT drive's.
 pub(crate) fn refresh_project_map(root: &Path) -> Result<()> {
-    const CLOCK_GRAIN_NANOS: u128 = 2_500_000_000;
+    let clock_grain = |modified: u128| match modified % 1_000_000_000 {
+        0 => 2_500_000_000,
+        _ => 50_000_000,
+    };
     let reading = crate::app::profile::span("project map cache read");
     let (root, places) = match load_experience(root)? {
         Some(layout) => (
@@ -2474,7 +2478,7 @@ pub(crate) fn refresh_project_map(root: &Path) -> Result<()> {
                     let read = nanos(std::time::SystemTime::now());
                     (
                         project_map_store_line(&store, &label)?,
-                        read.saturating_sub(modified) > CLOCK_GRAIN_NANOS,
+                        read.saturating_sub(modified) > clock_grain(modified),
                     )
                 }
             };

@@ -136,16 +136,19 @@ pub(super) fn reuse_verified_subset_push(
     let Some(mut cached) = take_baseline(context, bridge, &plain_input) else {
         return Ok(None);
     };
-    let check = (|| -> Result<bool> {
+    let mut check = || -> Result<bool> {
         let root = &push_args.project.project_root;
         let paths = crate::snapshot::export::service_publish_paths(
             root,
             &push_args.project.src_root,
             services,
         )?;
-        let files_unchanged = snapshot_matches_disk_subset(root, &paths, &cached.project)?;
+        let files_unchanged = cached.says_nothing_new(push_args.replace_studio, |project| {
+            snapshot_matches_disk_subset(root, &paths, project)
+        })?;
         Ok(files_unchanged && verified_full_push_proof_matches(context, bridge, &cached.proof)?)
-    })();
+    };
+    let check = check();
     let reinsert_baseline = |cached: VerifiedFullPush| {
         if let Some(runtime) = context.runtime_id.as_deref() {
             bridge
@@ -1686,6 +1689,7 @@ pub(super) fn try_zero_capture_bulk_restore(
             project: retained_project,
             sourcemap: preserved_sourcemap,
             pushed_from_pull: retained_pushed_from_pull,
+            left: LeftAlone::default(),
         },
         tracking_release,
         #[cfg(windows)]
@@ -2284,6 +2288,7 @@ fn retain_push_project_scope(
             project,
             sourcemap: kept_sourcemap,
             pushed_from_pull: kept_pushed,
+            left: LeftAlone::default(),
         },
         tracking_release,
         #[cfg(windows)]
@@ -2339,7 +2344,7 @@ fn push_edits_over_studio(
     let guard = push.guard;
     let (mut summary, held) = edits.push(context, bridge, push, tracking_release)?;
     let proof = summary.remove("verifiedPushProof");
-    if let Some(project) = held {
+    if let Some((left, project)) = held {
         hold_studio(
             (bridge, guard),
             tracking_release,
@@ -2349,6 +2354,7 @@ fn push_edits_over_studio(
                 project,
                 sourcemap: None,
                 pushed_from_pull: None,
+                left,
             },
             #[cfg(windows)]
             native_relay,
@@ -2544,6 +2550,23 @@ pub(crate) fn push_project(
     Ok(summary)
 }
 
+/// What the push before `left` alone where that still stands, and the project
+/// to compare with Studio: the files with that as Studio holds it.
+fn still_left<'a>(
+    context: &BoundContext,
+    (project, studio): (&'a ProjectSnapshot, &ProjectSnapshot),
+    left: Option<LeftAlone>,
+) -> (LeftAlone, std::borrow::Cow<'a, ProjectSnapshot>) {
+    let changes = |left: &LeftAlone| !left.changed.is_empty();
+    match left.filter(|left| changes(left) && left.stands(context, (project, studio))) {
+        Some(left) => {
+            let compared = left.taken_into(project, studio);
+            (left, std::borrow::Cow::Owned(compared))
+        }
+        None => (LeftAlone::default(), std::borrow::Cow::Borrowed(project)),
+    }
+}
+
 /// Pushes what differs. `unheld` says what Studio changed and keeps, as no
 /// file of the project can say it.
 fn push_compared_project(
@@ -2581,6 +2604,11 @@ fn push_compared_project(
     #[cfg(any(windows, target_os = "macos"))]
     let (held_sourcemap, held_pushed_from_pull) =
         take_candidate_pull_scope(verified_candidate.as_mut());
+    #[cfg(any(windows, target_os = "macos"))]
+    let left =
+        (verified_candidate.as_mut()).map(|candidate| std::mem::take(&mut candidate.cached.left));
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let left = None::<LeftAlone>;
     let phase = Instant::now();
     // The previous push's native attribute observer must outlive the proof
     // check inside the lease request, yet stop before the new lease arms its
@@ -2757,6 +2785,7 @@ fn push_compared_project(
         held_sourcemap_fallback,
         replace && verified_baseline.is_none() && scoped_baseline.is_some(),
     );
+    let left_counts = verified_baseline.is_some() && keeps_studio_changes && lost.is_empty();
     // Source capture is read-only and independent of the private Studio stage.
     // Keep Studio calls on this thread, with its selected runtime and lease.
     let (captured, project) = if let Some(baseline) = verified_baseline {
@@ -2819,6 +2848,7 @@ fn push_compared_project(
     let sends_all = !keeps_studio_changes || held;
     unkept::stand_in_for_push(context, bridge, sends_all, &project, &mut studio)?;
     super::open_place::learn_studio(context, bridge, &studio, &project)?;
+    let (left, compared) = still_left(context, (&project, &studio), left.filter(|_| left_counts));
     log_reconcile_timing("full push capture", phase);
     let phase = Instant::now();
     let mut prepared_settings = HashMap::new();
@@ -2827,7 +2857,7 @@ fn push_compared_project(
         prepare_replace_push_differences(
             context,
             &root,
-            (&project, &studio),
+            (&compared, &studio),
             (bulk_eligible, link_enforcement.is_none()),
             &mut prepared_settings,
             &mut bulk_patches,
@@ -2835,7 +2865,7 @@ fn push_compared_project(
     } else {
         prepare_push_differences(
             context,
-            (&project, &studio),
+            (&compared, &studio),
             (bulk_eligible, link_enforcement.is_none()),
             &push_args,
             &mut prepared_settings,
@@ -2856,7 +2886,7 @@ fn push_compared_project(
     let differences = differences
         .into_iter()
         .filter(|path| bulk_patches.contains_key(path) || !externally_managed_only.contains(path))
-        .filter(|path| !super::verify::only_a_folder(&project, &studio, path))
+        .filter(|path| !super::verify::only_a_folder(&compared, &studio, path))
         .collect::<HashSet<_>>();
     prepared_settings.retain(|path, _| differences.contains(path));
     log_reconcile_timing(
@@ -2868,20 +2898,21 @@ fn push_compared_project(
         phase,
     );
     log_full_push_differences(&differences);
-    if !(differences.is_empty() && lost.is_empty())
+    if !(differences.is_empty() && lost.is_empty() && left.changed.is_empty())
         && let Some(edits) = super::file_edits::edits_over_studio(
             context,
             bridge,
-            (&project, &studio),
+            (&compared, &studio),
             &differences,
             &prepared_settings,
-            (!keeps_studio_changes, lost),
+            (!keeps_studio_changes, lost, &left),
         )?
     {
         let push = super::file_edits::EditsPush {
             stage: &stage,
             project: &project,
             studio: &studio,
+            left,
             guard: &guard,
             link_enforcement: link_enforcement.as_ref(),
             bulk_eligible,
@@ -3074,6 +3105,7 @@ fn push_compared_project(
                     project: studio,
                     sourcemap: held_pull.map(|((sm, _), _)| sm).filter(|_| as_pulled),
                     pushed_from_pull: held_pushed_from_pull.filter(|_| as_pulled),
+                    left: LeftAlone::default(),
                 },
                 #[cfg(windows)]
                 &mut native_relay,
@@ -3965,13 +3997,30 @@ fn push_targeted_inner(
                 &Path::new(&context.root).join(path),
             )
         };
-        let project = match targeted_baseline(
+        held.exchange_left();
+        let project = targeted_baseline(
             &held.project,
             (&before, &after),
             summary,
             &pushed,
             service_of,
-        ) {
+        );
+        held.exchange_left();
+        let left = std::mem::take(&mut held.left);
+        let project = project.and_then(|mut project| {
+            for (path, file) in &left.files {
+                if project.entries.get(path) != file.as_ref() {
+                    let path = path.display();
+                    return Err(format!("{path}: Studio has changes of its own there"));
+                }
+                match held.project.entries.get(path) {
+                    Some(entry) => project.entries.insert(path.clone(), entry.clone()),
+                    None => project.entries.remove(path),
+                };
+            }
+            Ok(project)
+        });
+        let project = match project {
             Ok(project) => project,
             Err(reason) => {
                 log_global(
@@ -3990,6 +4039,7 @@ fn push_targeted_inner(
             input: std::mem::take(&mut held.input),
             sourcemap: kept_sm,
             pushed_from_pull: kept_pushed,
+            left,
             project,
             paths: std::mem::take(&mut held.paths),
             proof,
