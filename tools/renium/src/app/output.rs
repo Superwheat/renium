@@ -275,7 +275,9 @@ pub(crate) fn project_fields(value: &Value, fields: &[String]) -> Value {
         }
     }
     if out.is_empty() {
-        let none = map.iter().filter(|(_, held)| **held == Value::Array(Vec::new()));
+        let none = map
+            .iter()
+            .filter(|(_, held)| **held == Value::Array(Vec::new()));
         out.extend(none.map(|(key, held)| (key.clone(), held.clone())));
     }
     if out.is_empty() && !map.is_empty() {

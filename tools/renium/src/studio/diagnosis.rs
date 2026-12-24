@@ -314,7 +314,9 @@ pub(crate) fn closing(pids: impl IntoIterator<Item = u32>, began: SystemTime) ->
 const CLOSE_ERROR: &str = "[FLog::CloseDataModel] onBoundCloseFunctionError - ";
 
 fn close_errors_in_log(text: &str, began: &str) -> Vec<Value> {
-    let mut lines = (text.lines()).skip_while(|line| line.get(..began.len()) < Some(began));
+    // A message of several lines goes on without a stamp.
+    let since = |line: &str| line.get(10..11) == Some("T") && line >= began;
+    let mut lines = text.lines().skip_while(|line| !since(line));
     let mut errors = Vec::<Value>::new();
     while let Some(line) = lines.next() {
         let error = if let Some((_, message)) = line.split_once(CLOSE_ERROR) {
@@ -322,15 +324,15 @@ fn close_errors_in_log(text: &str, began: &str) -> Vec<Value> {
             errors.retain(|error| error["message"] != message);
             json!({ "level": "error", "message": message, "where": "in BindToClose" })
         } else if let Some((_, message)) = line.split_once("[FLog::CreatorError] Error: ") {
-            let mut said = (lines.clone())
-                .filter_map(|line| Some(line.split_once("[FLog::CreatorOutput] Info: ")?.1));
-            if said.next() != Some("Stack Begin") {
+            let stack = (lines.clone())
+                .take_while(|line| !line.contains("[FLog::CreatorError]"))
+                .filter_map(|line| Some(line.split_once("[FLog::CreatorOutput] Info: ")?.1))
+                .take_while(|said| *said != "Stack End")
+                .filter(|said| said.starts_with("Script '"))
+                .collect::<Vec<_>>();
+            if stack.is_empty() {
                 continue;
             }
-            let stack = said
-                .take_while(|line| *line != "Stack End")
-                .filter(|line| line.starts_with("Script '"))
-                .collect::<Vec<_>>();
             json!({ "level": "error", "message": message, "where": stack.join("\n") })
         } else {
             continue;
@@ -1725,14 +1727,15 @@ mod tests {
         };
         let saves = "ServerScriptService.Saves";
         let log = [
+            "goes on\n".to_owned(),
             error(10, saves, "told while it ran"),
             line(
                 11,
                 &format!("CloseDataModel] Drain: waiting on BindToClose in {saves}"),
             ),
             error(11, saves, "Coins is not a valid member of Player"),
-            error(12, "user_Tool.rbxm.Tool.Main", "a plugin"),
             line(12, "CreatorError] Error: HTTP 404 (Not Found)"),
+            error(12, "user_Tool.rbxm.Tool.Main", "a plugin"),
             error(19, saves, &format!("{saves}:4: no store")),
             line(
                 19,
