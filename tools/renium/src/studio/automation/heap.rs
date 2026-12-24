@@ -31,6 +31,7 @@ pub(super) fn save_report(
 pub(super) type Amounts = BTreeMap<String, f64>;
 
 /// What a saved report holds, to be set against another one.
+#[derive(Default)]
 pub(super) struct Holdings {
     pub(super) objects: Amounts,
     pub(super) scripts: Amounts,

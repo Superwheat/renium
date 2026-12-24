@@ -422,7 +422,7 @@ function BridgePerformance.create(context)
 				fps = rounded(#intervals * 1000 / total), p50Ms = rounded(intervals[math.ceil(#intervals * 0.5)]),
 				p95Ms = rounded(intervals[math.ceil(#intervals * 0.95)]), maxMs = rounded(intervals[#intervals]),
 			} else nil,
-			counters = readFields(counters, 1), unavailable = unavailable, luauMb = luauMb(),
+			counters = readFields(counters, 1), unavailable = unavailable, luauMb = luauMb(), totalMb = rounded(stats:GetTotalMemoryUsageMb()),
 			pingMs = if context.edit then nil else context.pings(),
 			earlierFrames = current.earlierFrames, scripts = current.scripts, scriptsMissing = current.scriptsMissing, traceMissing = current.traceMissing,
 		}
