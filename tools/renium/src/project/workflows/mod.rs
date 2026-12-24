@@ -3457,12 +3457,16 @@ fn docs_topic(topic: &str, roblox: impl FnOnce(&str) -> Result<String>) -> Resul
 fn docs_for_job(topic: &str) -> (String, bool) {
     let root = crate::cli::commands();
     let (lines, whole) = crate::cli::jobs::asked(&root, topic);
+    let kind = crate::cli::jobs::kind_of_work(topic)
+        .filter(|_| topic.split_whitespace().nth(1).is_some())
+        .map(|kind| format!("rbx docs best-practices/{kind}: how to do this kind of work well\n"));
     if lines.is_empty() {
-        return (String::new(), false);
+        return (kind.map(|kind| kind + "\n").unwrap_or_default(), false);
     }
     let mut told = lines
         .iter()
         .map(|line| format!("rbx {line}: {}\n", crate::cli::jobs::about(&root, line)))
+        .chain(kind)
         .collect::<String>();
     told.push('\n');
     if whole {
@@ -4051,6 +4055,19 @@ mod tests {
             ("click a button", "rbx inp: ", "Roblox: click a button"),
             ("list players", "rbx cs: ", "Roblox: list players"),
             ("import a model", "rbx mip: ", "Roblox: import a model"),
+            ("turn a place file into files", "rbx pi: ", "rbx docs "),
+            ("git merge conflict", "rbx vcm: ", "rbx docs "),
+            ("why does studio not connect", "rbx status: ", "Roblox: why"),
+            (
+                "save player data",
+                "rbx docs best-practices/saves: ",
+                "Roblox: save player data",
+            ),
+            (
+                "lag on phones",
+                "rbx docs best-practices/performance: ",
+                "Roblox: lag",
+            ),
             ("test with two players", "rbx play -p 2: ", "Roblox: "),
             (
                 "change many buttons at once",
@@ -4071,8 +4088,6 @@ mod tests {
             "Focus",
             "Humanoid.MoveTo",
             "string.find",
-            "data stores retry",
-            "save player data",
             "touch a part to give coins",
             "walk speed",
             "point light",

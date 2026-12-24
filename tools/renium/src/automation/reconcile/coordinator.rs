@@ -3237,11 +3237,8 @@ mod decision_tests {
         };
         let coordinator = Coordinator::default();
         let decided = configuration(&[("0a1b2c3d", ConflictSide::Studio)]);
-        let refused = Coordinator::refuse_stale_decisions(
-            &context,
-            &identity.pair_key(),
-            &decided.decisions,
-        );
+        let refused =
+            Coordinator::refuse_stale_decisions(&context, &identity.pair_key(), &decided.decisions);
         let prepare = |configuration| {
             coordinator
                 .prepare_pair(&context, identity.clone(), configuration)

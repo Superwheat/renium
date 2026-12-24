@@ -5935,7 +5935,10 @@ mod tests {
             result
         };
         assert_eq!(told(0, true), json!({"ok": true}));
-        for (synced, reason) in [(true, "since the last sync"), (false, "no sync of these yet")] {
+        for (synced, reason) in [
+            (true, "since the last sync"),
+            (false, "no sync of these yet"),
+        ] {
             let result = told(2, synced);
             assert_eq!(result["ok"], false);
             assert!(result["error"].as_str().unwrap().contains(reason));
