@@ -7,8 +7,9 @@
 //! only where an edit dropped it before or a decision chose against it, may
 //! give back none an edit dropped, and names what it leaves on one side.
 //!
-//! Git takes the store of a service away for a while, and Studio saves its
-//! place now and then and opens it again without what came after.
+//! Git takes the store of a service away for a while, also with the scripts
+//! below others, and Studio saves its place now and then and opens it again
+//! without what came after.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -22,6 +23,13 @@ type Marks = BTreeMap<String, usize>;
 
 const STEPS: usize = 14;
 const PLAIN: &str = "-- same";
+
+struct Away {
+    store: Vec<u8>,
+    /// The scripts below others, which then went by the other form.
+    below: BTreeMap<PathBuf, String>,
+    above: Vec<PathBuf>,
+}
 
 struct Day<'a> {
     context: &'a BoundContext,
@@ -46,8 +54,8 @@ struct Day<'a> {
     /// What moved on disk since the last command, from where and to where.
     moved: Vec<[PathBuf; 2]>,
     sent: Rc<Cell<bool>>,
-    /// The stores Git took away, by their services.
-    away: BTreeMap<String, Vec<u8>>,
+    /// What Git took away of a service.
+    away: BTreeMap<String, Away>,
     identity: PairIdentity,
     place: PathBuf,
     /// The seconds the place file was saved and Studio was started at.
@@ -547,19 +555,72 @@ impl<'a> Day<'a> {
     /// Git takes the store of `service` away, or brings it back.
     fn take_store(&mut self, service: &str) -> Result<String> {
         let store = self.root.join(&self.scopes[service][0]);
-        if let Some(bytes) = self.away.remove(service) {
+        if let Some(away) = self.away.remove(service) {
             if !store.is_file() {
-                fs::write(&store, bytes)?;
+                fs::write(&store, away.store)?;
+                for script in away.above {
+                    let script = self.root.join(script);
+                    let plain = script_file_form(&script, false).context("a script above")?;
+                    fs::create_dir_all(script.parent().context("a script has a folder")?)?;
+                    fs::rename(plain, script)?;
+                }
+                for (script, text) in away.below {
+                    crate::system::files::atomic_write_file(
+                        &self.root.join(script),
+                        text.as_bytes(),
+                    )?;
+                }
                 self.leaving.extend(self.fileless_marks()?);
                 self.dropped[0].extend(self.leaving.iter().cloned());
             }
             return Ok(format!("Git: {service} is back"));
         }
         if store.is_file() {
-            self.away.insert(service.to_string(), fs::read(&store)?);
+            let mut away = Away {
+                store: fs::read(&store)?,
+                below: BTreeMap::new(),
+                above: Vec::new(),
+            };
             fs::remove_file(&store)?;
+            if self.rng.below(2) == 0 {
+                self.take_scripts_below(&self.scopes[service][1], &mut away)?;
+            }
+            self.away.insert(service.to_string(), away);
         }
         Ok(format!("Git: {service} is away"))
+    }
+
+    fn take_scripts_below(&self, folder: &Path, away: &mut Away) -> Result<()> {
+        let mut scripts = self.scripts()?;
+        scripts.retain(|script| script.starts_with(folder));
+        let above = scripts.iter().filter_map(|script| {
+            let plain = script_file_form(&self.root.join(script), false)?;
+            (!plain.exists()).then(|| (script.clone(), plain))
+        });
+        let mut above = above.collect::<Vec<_>>();
+        above.sort_by_key(|(script, _)| script.components().count());
+        for (script, plain) in above {
+            let folder = script.parent().context("a script has a folder")?;
+            if away
+                .above
+                .iter()
+                .filter_map(|above| above.parent())
+                .any(|above| folder.starts_with(above))
+            {
+                continue;
+            }
+            for below in scripts
+                .iter()
+                .filter(|below| below.starts_with(folder) && **below != script)
+            {
+                let text = fs::read_to_string(self.root.join(below))?;
+                away.below.insert(below.clone(), text);
+            }
+            fs::rename(self.root.join(&script), plain)?;
+            fs::remove_dir_all(self.root.join(folder))?;
+            away.above.push(script);
+        }
+        Ok(())
     }
 
     fn fresh(&mut self) -> u64 {
@@ -680,8 +741,14 @@ impl<'a> Day<'a> {
     /// What only the stores hold that Git took away.
     fn away_marks(&self) -> Result<Marks> {
         let mut marks = Marks::new();
-        for bytes in self.away.values() {
-            for row in &decode_settings_bytecode(bytes)?.instances {
+        for away in self.away.values() {
+            for (script, source) in &away.below {
+                count_lines(&mut marks, source);
+                for name in names_of(script) {
+                    count(&mut marks, name);
+                }
+            }
+            for row in &decode_settings_bytecode(&away.store)?.instances {
                 let values = row.properties.values().chain(row.attributes.values());
                 let values = values.filter_map(text).map(str::to_string);
                 for mark in values.chain([row.name.clone()]) {
@@ -1217,9 +1284,7 @@ impl<'a> Day<'a> {
                 let held = answer["ok"] == false;
                 (held, Value::Object(answer).to_string())
             }
-            Err(error) if !self.away.is_empty() && format!("{error:#}").contains("missing") => {
-                (true, format!("{error:#}"))
-            }
+            Err(error) if self.refuses_a_move(&error) => (true, format!("{error:#}")),
             Err(error) => return Err(error.context("ps")),
         };
         Ok(Answer {
@@ -1231,6 +1296,12 @@ impl<'a> Day<'a> {
             one,
             lost,
         })
+    }
+
+    /// Whether a script moved into a service before Git took its store away.
+    fn refuses_a_move(&self, error: &anyhow::Error) -> bool {
+        let refused = "moved into a service whose store is gone";
+        !self.away.is_empty() && format!("{error:#}").contains(refused)
     }
 
     fn start(&self, configuration: PairConfiguration) -> Result<PairSetup> {
@@ -1257,7 +1328,7 @@ impl<'a> Day<'a> {
         }
         log.push(format!("lon {:?}", configuration.resolution_preference));
         let mut setup = match self.start(configuration) {
-            Err(error) if !self.away.is_empty() && format!("{error:#}").contains("missing") => {
+            Err(error) if self.refuses_a_move(&error) => {
                 return Ok(Answer {
                     text: format!("{error:#}"),
                     held: true,
@@ -1460,12 +1531,6 @@ impl<'a> Day<'a> {
                 }
             }
         }
-        if !self.away.is_empty() {
-            // What a push leaves out for a missing store, it says so.
-            let only_there =
-                |mark: &String| after[0].contains_key(mark) && !after[1].contains_key(mark);
-            self.synced.retain(|mark| !only_there(mark));
-        }
         self.leaving.extend(self.fileless_marks()?);
         self.leaving
             .retain(|mark| after[0].contains_key(mark) || away.contains_key(mark));
@@ -1518,19 +1583,6 @@ impl<'a> Day<'a> {
         let answer = answer.replace("\\\\", "/").replace("\\\"", "\"");
         if answer.contains(&format!("the files have \"{mark}\"")) {
             return Ok(true);
-        }
-        for service in self.away.keys() {
-            let [store, folder] = &self.scopes[service];
-            let scripts = self.scripts()?.into_iter();
-            for script in scripts.filter(|script| script.starts_with(folder)) {
-                let text = fs::read_to_string(self.root.join(&script))?;
-                if answer.contains(&conflict_path(store))
-                    && (names_of(&script).iter().any(|name| name == mark)
-                        || text.lines().any(|line| line == mark))
-                {
-                    return Ok(true);
-                }
-            }
         }
         for path in self.scripts()? {
             let shown = conflict_path(&path);

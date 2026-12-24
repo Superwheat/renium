@@ -63,7 +63,7 @@ pub use projection::{
     staged_target_is_declarative, unbuilt_sources_note,
 };
 pub(crate) use projection::{
-    maps_into_service, projection_source_owner_paths, rewrite_staged_stores,
+    files_of_service, maps_into_service, projection_source_owner_paths, rewrite_staged_stores,
 };
 use syncback::{
     build_adapters, is_nested_project_path, plan_adapter_syncback, projection_instance_paths,

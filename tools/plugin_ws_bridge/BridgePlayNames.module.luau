@@ -1,6 +1,7 @@
 -- The names a chunk may use without declaring them. In Play the bridge clones
 -- this module next to its runners, so it runs in the game's own Luau: `require`
 -- gives the running game's modules, and a recording outlives the chunk.
+local AnimationClipProvider = game:GetService("AnimationClipProvider")
 local HttpService = game:GetService("HttpService")
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -10,6 +11,7 @@ local BridgeUnits = require(script.Parent.BridgeUnits)
 
 local SPAWN_SECONDS = 5
 local REST_SECONDS = 0.2
+local AT_ONCE = 0.005
 local ACT_SECONDS = 30
 local LOG_LINES = 200
 local SINGLE_LINES = 12
@@ -21,6 +23,10 @@ local STORE_PAGES = 5
 local STORE_COUNT = 10
 local AUTOSAVE_MINUTES = 10
 local MOST_MACHINES = 3
+local FAR = Vector3.new(0, 0, 20000)
+local STREAM_SECONDS = 15
+-- What a press is of a thing that is no remote.
+local PRESSES = { ProximityPrompt = "Triggered", ClickDetector = "MouseClick", GuiButton = "Activated", Tool = "Activated" }
 local LIMP = { Dead = true, Physics = true, Ragdoll = true, FallingDown = true }
 local onServer = RunService:IsServer()
 local inPlay = RunService:IsRunning()
@@ -277,6 +283,59 @@ function steps.stand(who, where)
 	return report
 end
 
+-- Takes the own character so far away that the client lets go of a thing, and
+-- back again. Nothing here holds the thing meanwhile: what Luau holds would
+-- come back as the same instance.
+function steps.restream(thing)
+	if onServer then
+		error("restream plays the client that walks away: rbx lc 'return restream(workspace.Chest)'", 0)
+	elseif typeof(thing) ~= "Instance" or not thing:IsDescendantOf(workspace) then
+		error("restream(thing): thing is a part or model in Workspace", 0)
+	elseif not workspace.StreamingEnabled then
+		error("nothing streams in this place: Workspace.StreamingEnabled is off", 0)
+	end
+	local names, title = {}, thing.Name
+	while thing ~= workspace do
+		if thing:IsA("Model") and string.find(thing.ModelStreamingMode.Name, "Persistent", 1, true) then
+			error(`{thing.Name} never leaves a client: its ModelStreamingMode is {thing.ModelStreamingMode.Name}`, 0)
+		end
+		table.insert(names, 1, thing.Name)
+		thing = thing.Parent
+	end
+	-- Of a model only the parts leave, unless it is atomic.
+	local function isHere(): boolean
+		local found = workspace
+		for _, name in names do
+			found = found and found:FindFirstChild(name)
+		end
+		return found ~= nil and (found:IsA("BasePart") or found:FindFirstChildWhichIsA("BasePart", true) ~= nil)
+	end
+	if not isHere() then
+		error(`{title} has no part, and only parts stream`, 0)
+	end
+	local _, _, root = living(Players.LocalPlayer)
+	local home = root.CFrame
+	local function stayAt(place, isDone)
+		local started = os.clock()
+		repeat
+			root.CFrame, root.AssemblyLinearVelocity = place, Vector3.zero
+			RunService.Heartbeat:Wait()
+		until isDone() or os.clock() - started > STREAM_SECONDS
+		return isDone(), rounded(os.clock() - started)
+	end
+	local isGone, away = stayAt(home + FAR, function()
+		return not isHere()
+	end)
+	local isBack, back = stayAt(home, isHere)
+	if not isGone then
+		error(
+			`{title} did not leave this client within {STREAM_SECONDS} s. A client lets go of what is far away when Workspace.StreamOutBehavior is Opportunistic as Play starts: rbx play -x, rbx l --edit 'workspace.StreamOutBehavior = Enum.StreamOutBehavior.Opportunistic', rbx play -s`,
+			0
+		)
+	end
+	return { gone = `after {away} s`, back = if isBack then `after {back} s` else `not within {STREAM_SECONDS} s` }
+end
+
 -- A copy of a player's character to hit: nothing shields, heals or moves it.
 function steps.dummy(who, where)
 	if not onServer then
@@ -509,10 +568,13 @@ local function watchUnits(subject, find)
 	return group.step
 end
 
-local function isUnit(object)
+local function isRig(object)
 	return object:IsA("Model")
 		and (object:FindFirstChildOfClass("Humanoid") or object:FindFirstChildOfClass("AnimationController")) ~= nil
-		and Players:GetPlayerFromCharacter(object) == nil
+end
+
+local function isUnit(object)
+	return isRig(object) and Players:GetPlayerFromCharacter(object) == nil
 end
 
 -- The units in a folder, also those that come while it is recorded.
@@ -609,10 +671,71 @@ local function sample(subject, readIt)
 	end)
 end
 
+-- The animations somebody plays and when their markers really come. What the
+-- Animate script of a character plays stays untold.
+local function watchTracks(controller, subject)
+	local own = recording
+	local animator = controller:WaitForChild("Animator", SPAWN_SECONDS)
+	if animator == nil or recording ~= own then
+		return
+	end
+	local began, reached = {}, {}
+	local function hear(track, name)
+		local found, clip = pcall(AnimationClipProvider.GetAnimationClipAsync, AnimationClipProvider, track.Animation.AnimationId)
+		if not found or recording ~= own then
+			return
+		end
+		local markers = BridgeUnits.markersOf(clip)
+		for _, marker in markers do
+			local called = marker[1]
+			if reached[track][called] == nil then
+				reached[track][called] = false
+				on(track:GetMarkerReachedSignal(called), function()
+					reached[track][called] = true
+					note(subject, `{name} marker "{called}" {rounded(os.clock() - began[track])} s after it began, {rounded(track.TimePosition)} s into the clip`)
+				end)
+			end
+		end
+		on(track.Stopped, function()
+			for _, marker in markers do
+				if not reached[track][marker[1]] then
+					note(subject, `{name} stopped before its marker "{marker[1]}" at {rounded(marker[2])} s of the clip`)
+					break
+				end
+			end
+		end)
+	end
+	on(animator.AnimationPlayed, function(track)
+		local animation, animate = track.Animation, controller.Parent:FindFirstChild("Animate")
+		for _, usual in if animate then animate:QueryDescendants("Animation") else {} do
+			if usual.AnimationId == animation.AnimationId then
+				return
+			end
+		end
+		-- What another computer plays comes without the name.
+		local name = if animation.Name ~= "Animation" then animation.Name else animation.AnimationId
+		began[track] = os.clock()
+		local entry = note(subject, `plays {name}`)
+		if reached[track] then
+			for called in reached[track] do
+				reached[track][called] = false
+			end
+		else
+			reached[track] = {}
+			task.spawn(hear, track, name)
+		end
+		-- The game sets the speed after it plays the track.
+		task.defer(function()
+			entry.text ..= if track.Speed ~= 1 then ` at speed {rounded(track.Speed)}` else ""
+		end)
+	end)
+end
+
 local function watchHumanoid(humanoid, subject)
 	if not isNew(humanoid) then
 		return
 	end
+	task.spawn(watchTracks, humanoid, subject)
 	local last = humanoid.Health
 	on(humanoid.HealthChanged, function(health)
 		noteChange(`{subject} health`, last, health)
@@ -639,9 +762,16 @@ local function watch(object, subject)
 		elseif not (object:IsA("RemoteEvent") or object:IsA("UnreliableRemoteEvent")) then nil
 		elseif onServer then object.OnServerEvent
 		else object.OnClientEvent
+	for class, event in PRESSES do
+		if object:IsA(class) then
+			on(object[event], function()
+				note(subject, "pressed")
+			end)
+		end
+	end
 	if fired then
 		on(fired, function(...)
-			note(subject, `({list(...)})`)
+			note(subject, `({list(...)})`).atOnce = 1
 		end)
 	elseif object:IsA("ValueBase") then
 		local last = object.Value
@@ -652,6 +782,10 @@ local function watch(object, subject)
 	elseif humanoid then
 		watchHumanoid(humanoid, subject)
 	elseif not object:IsA("Player") then
+		local controller = object:FindFirstChildOfClass("AnimationController")
+		if controller then
+			task.spawn(watchTracks, controller, subject)
+		end
 		followUnits(object, subject)
 		local children = object:GetChildren()
 		for _, child in children do
@@ -710,11 +844,38 @@ local function watchMachine(subject, find)
 	end
 end
 
+-- What moves as one: a part or a model, and of a folder each model with joints
+-- of its own, or all of it.
+local function machinesIn(object)
+	if object:IsA("PVInstance") then
+		return { object }
+	elseif object:FindFirstChildWhichIsA("Humanoid", true) then
+		return {}
+	end
+	local machines = {}
+	for _, child in object:GetChildren() do
+		if child:IsA("Model") and #child:QueryDescendants("Constraint") > 0 then
+			table.insert(machines, child)
+		end
+	end
+	return if #machines == 0 and object:FindFirstChildWhichIsA("BasePart", true) then { object } else machines
+end
+
 local function follow(object)
+	object = if object:IsA("Humanoid") then object.Parent else object
 	if recording.followed[object] then
 		return
 	end
 	local subject, own = object.Name, recording
+	local isCamera = object:IsA("Camera")
+	if (isCamera or object == Players.LocalPlayer) and isNew("camera") then
+		sample("the camera follows", function()
+			return (BridgeUnits.followed(workspace.CurrentCamera))
+		end)
+	end
+	if isCamera then
+		return
+	end
 	watch(object, subject)
 	if object:IsA("Player") then
 		local function spawned(character)
@@ -736,14 +897,15 @@ local function follow(object)
 		end
 	elseif object.Parent then
 		local parent = object.Parent
-		if isUnit(object) then
+		if isRig(object) then
 			on(RunService.Heartbeat, watchUnits(subject, function()
 				return { object }
 			end))
 		end
-		if object:IsA("PVInstance") then
-			on(RunService.Heartbeat, watchMachine(subject, function()
-				return object
+		for _, machine in machinesIn(object) do
+			local isWhole = machine == object
+			on(RunService.Heartbeat, watchMachine(if isWhole then subject else `{subject}.{machine.Name}`, function()
+				return if isWhole then object else machine
 			end))
 		end
 		local function replace(child)
@@ -833,8 +995,22 @@ local function shownEntries()
 			counts[entry.source] = (counts[entry.source] or 0) + 1
 		end
 	end
+	-- The same event more than once in a moment is one line.
+	local function isRepeated(entry): boolean
+		for index = #entries, 1, -1 do
+			local before = entries[index]
+			if entry.at - before.at > AT_ONCE then
+				break
+			elseif before.atOnce and before.subject == entry.subject and before.text == entry.text then
+				before.atOnce += 1
+				return true
+			end
+		end
+		entry.atOnce = 1
+		return false
+	end
 	for _, entry in recording.entries do
-		if isRange(entry) then
+		if isRange(entry) or entry.atOnce and isRepeated(entry) then
 			continue
 		elseif (counts[entry.source] or 0) > ALIKE_LINES then
 			local text = `{shown(entry.from)} -> {shown(entry.to)}`
@@ -877,6 +1053,9 @@ local function recordedLines()
 		end
 		if entry.times and entry.times > 1 then
 			text ..= ` and {entry.times - 1} more alike until {rounded(entry.till)} s`
+		end
+		if entry.atOnce and entry.atOnce > 1 then
+			text ..= ` {entry.atOnce} times at once, as from a handler connected {entry.atOnce} times`
 		end
 		table.insert(lines, `{at} {entry.subject} {text}{if entry.open then " (did not return)" else ""}`)
 	end

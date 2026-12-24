@@ -892,7 +892,8 @@ do
 		local position, size = at(200 * i, 100, 150, 50)
 		local button = new("ImageButton", hud, { Name = "Action", Active = true, AbsolutePosition = position, AbsoluteSize = size })
 		if i == 1 then moving = button end
-		new("TextLabel", button, { Name = "Caption", Text = text, AbsolutePosition = position, AbsoluteSize = size })
+		local caption = new("TextLabel", button, { Name = "Caption", Text = `<b>{text}</b>`, AbsolutePosition = position, AbsoluteSize = size })
+		caption.ContentText = text
 	end
 	local heartbeat = services.RunService.Heartbeat
 	local ticks = 0
@@ -975,6 +976,11 @@ do
 	local cover = gui("Frame", loading, "Cover", 0, -58, 1280, 720, { BackgroundTransparency = 0, Active = true })
 	local gone = "Loading.Cover covers the screen; `rbx wait -p 1 'not Loading.Cover'` waits for the end of it"
 	assert(screen() == gone, screen())
+	local camera, uncut = services.Workspace.CurrentCamera, services.Workspace.CurrentCamera.ViewportSize
+	camera.ViewportSize, cover.AbsoluteSize = Vector2.new(749, 389), Vector2.new(749, 389)
+	guiService.GetInsetArea = function() return roblox.Rect.new(-47, -58, 796, 331) end
+	assert(screen() == gone, `on a phone a cover ends at the cutouts: {screen()}`)
+	camera.ViewportSize, cover.AbsoluteSize, guiService.GetInsetArea = uncut, uncut, nil
 	gui("TextButton", cover, "Play", 600, 500, 80, 40, { Text = "Play" })
 	assert(screen() == "Loading.Cover is open; its buttons: Loading.Cover.Play", screen())
 	assert(api.coveredBy() == nil, "a menu with a button does not go by itself")
@@ -1004,6 +1010,7 @@ end
 do
 	local sampler
 	local played, wrong = {}, {}
+	local followed = "Player1"
 	local readScreen, follow = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeScreen.module.luau"), {
 		environment = {
 			game = runtimeGame,
@@ -1024,6 +1031,8 @@ do
 		end, function() end, function()
 			return #played > 0
 		end
+	end, function()
+		return followed
 	end)
 	local heartbeat = services.RunService.Heartbeat
 	local onFrame, sampledAt
@@ -1180,6 +1189,13 @@ do
 	end)
 	result = input(click)
 	assert(result.changed == "nothing but the look of Main.HUD.Shop", lines(result))
+	stage()
+	buy.MouseButton1Click:Connect(function()
+		hud:FindFirstChild("Coins").AbsolutePosition += Vector2.new(0.3, 0)
+		hud:FindFirstChild("Coins").AbsoluteSize -= Vector2.new(0.4, 0)
+	end)
+	result = input(click)
+	assert(result.changed == NOTHING, `a place that reads the same: {lines(result)}`)
 	assert(lines(input({ type = "move", path = "Main.HUD.Timer" })) == NOTHING)
 	local userInput, camera = services.UserInputService, services.Workspace.CurrentCamera
 	userInput.MouseBehavior, engine.turned = Enum.MouseBehavior.LockCenter, Vector2.new(0, 0)
@@ -1302,7 +1318,7 @@ do
 
 	stage()
 	local body = new("Model", services.Workspace, { Name = "Player1" })
-	local humanoid = new("Humanoid", body, { Health = 100 })
+	local humanoid = new("Humanoid", body, { Health = 100, MoveDirection = roblox.Vector3.zero })
 	local x = 0
 	function body:GetPivot()
 		return roblox.CFrame.new(x, 3, 0)
@@ -1315,11 +1331,18 @@ do
 	buy.MouseButton1Click:Connect(function()
 		x += 20
 		humanoid.Health = 60
+		followed = "Player2"
 		new("Tool", body, { Name = "Sword" })
 	end)
 	result, waited = input(click)
-	assert(lines(result) == "Character 1,3,0 -> 21,3,0|Character tool nil -> 'Sword'|Character.Humanoid.Health 100 -> 60", lines(result))
+	assert(lines(result) == "Character 1,3,0 -> 21,3,0|Character tool nil -> 'Sword'|Character.Humanoid.Health 100 -> 60|the camera follows 'Player1' -> 'Player2'", lines(result))
 	assert(waited < 0.4)
+	humanoid.MoveDirection = roblox.Vector3.new(1, 0, 0)
+	onFrame = function() x += 0.3 end
+	idle(4)
+	onFrame, humanoid.MoveDirection = nil, roblox.Vector3.zero
+	result = input(click)
+	assert(string.find(lines(result), "^Character %d+,3,0 %-> %d+,3,0"), `a walk before an input is not the character's own way: {lines(result)}`)
 	rawget(localPlayer, "props").Character = nil
 	body:Destroy()
 
@@ -1559,7 +1582,7 @@ do
 	services.RunService.IsRunning = function() return false end
 	local prepared = api.captureGui({ preview = "StarterGui.Menu", overrides = { "Panel.Visible=true" }, crop = "Panel", waitAssets = 0 })
 	assert(prepared.ok, prepared.error)
-	assert(not prepared.persistentTouched and not original.Visible and not source.Enabled)
+	assert(not original.Visible and not source.Enabled)
 	assert(prepared.assets.loaded == 1 and prepared.assets.pending == 1 and prepared.assets.failed == 1 and prepared.assets.warning)
 	assert(prepared.crop.x == 120 and prepared.crop.y == 153)
 	assert(cloned.Parent == coreGui and api.captureGui({ remove = prepared.token }).ok and cloned.Parent == nil)
@@ -2799,4 +2822,66 @@ assert(message == "Workspace.Props is not a BasePart, Model or GUI element", mes
 message = failure({ clickPath("workspace.Gone") })
 assert(message == "Path segment 'Gone' not found under Workspace", message)
 
-print("Renium CoreGui purchase-prompt guard, Roblox key, hotbar, world and GUI click tests passed")
+-- Fingers go their own ways at once: the moves run beside the actions after them.
+local main, waiting, fingers, touched = coroutine.running(), {}, {}, {}
+local frame = services.RunService.Heartbeat.Wait
+services.RunService.Heartbeat = {
+	Wait = function(...)
+		if coroutine.running() ~= main then
+			table.insert(waiting, coroutine.running())
+			return coroutine.yield()
+		end
+		frame(...)
+		local ready = waiting
+		waiting = {}
+		for _, thread in ready do
+			coroutine.resume(thread)
+		end
+	end,
+}
+virtualTask.wait = function(seconds)
+	local from = virtualClock
+	repeat
+		services.RunService.Heartbeat:Wait()
+	until virtualClock - from >= (seconds or 0)
+end
+Enum.UserInputState = { Begin = "Begin", Change = "Change", End = "End" }
+function virtualInput:SendTouch(finger, state, position)
+	assert((fingers[finger] == nil) == (state == "Begin"), `finger {finger} {state}`)
+	fingers[finger] = if state == "End" then nil else position
+	if touched[#touched] ~= `{finger} {state}` then
+		table.insert(touched, `{finger} {state}`)
+	end
+end
+local function finger(number, kind, rest)
+	local action = { type = kind, finger = number }
+	for key, value in rest or {} do
+		action[key] = value
+	end
+	return action
+end
+guiStage()
+element("TextButton", new("ScreenGui", playerGui, { Name = "Gun" }), "Fire", 900, 400, 100, 50)
+local strafe = {
+	finger(1, "touch", { down = true, x = 200, y = 600 }),
+	finger(1, "touch-move", { byX = 0, byY = -80, ms = 1000 }),
+	finger(2, "touch", { down = true, x = 700, y = 300 }),
+	finger(2, "touch-move", { x = 900, y = 300, ms = 500 }),
+	finger(3, "touch", { down = true, path = "Gun.Fire" }),
+	finger(3, "touch", { down = false }),
+	finger(2, "touch", { down = false }),
+}
+assert(string.find(failure(strafe), "`rbx play -r --device", 1, true), "a client without a touch screen")
+userInput.TouchEnabled = true
+elapsed, result = seconds(strafe)
+assert(math.abs(elapsed - 1) < 0.1, `the list ends once every finger has arrived: {elapsed}`)
+assert(fingers[1] == Vector2.new(200, 520) and next(fingers, 1) == nil, "one finger stays down")
+assert(#result.heldTouches == 1 and result.heldTouches[1] == 1)
+local order = table.concat(touched, ",")
+assert(string.find(order, "1 Change,2 Change,3 Begin,1 Change,2 Change,3 End", 1, true), order)
+message = failure({ finger(1, "touch", { down = true, x = 5, y = 5 }) })
+assert(message == "Finger 1 is already down: `touch-up 1` lifts it" and next(fingers) == nil, message)
+message = failure({ finger(1, "touch-move", { byX = 5, byY = 0, ms = 0 }) })
+assert(message == "Finger 1 is not down: `touch 1 X,Y` puts it down", message)
+
+print("Renium CoreGui purchase-prompt guard, Roblox key, hotbar, world, GUI click and touch tests passed")

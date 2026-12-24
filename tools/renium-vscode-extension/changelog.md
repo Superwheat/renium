@@ -51,6 +51,10 @@
 - **NPCs and values over time.** `rec(workspace.Enemies)` in Play says which NPCs got stuck, fell, stood in walls, shook or turned back and forth, and where. `rec("boss", function() return { phase = boss.Phase } end)` lists how any value changed.
 - **What a game sounds like.** `rbx rf SoundService` and `rbx rf FILE|ASSET_ID` tell length, loudness, hits, loops and faults of sounds without Studio. `rbx re` lists the sounds that played, when, how loud at the player's ear and what was wrong with them, and when the camera shook. On Windows it also hears clicks and crackling in the recording.
 - **Cars, lifts and ragdolls in numbers.** `rec(workspace.Car)` in Play tells top speed, acceleration, stopping distance, turning circle, whether it shakes, tips or stutters on a client, where a lift stops, what broke off and who was left behind.
+- **Fingers on a phone.** `rbx inp -p 1 touch 1 200,500, touch-move 1 +0,-80 400, touch 2 Hud.Fire` holds the thumbstick while a second finger aims or fires, and `pinch` zooms.
+- **Does the sword hit on time?** `rec` and recordings list each animation with its speed and the moment every marker really came, beside the damage and the remote call. `unheardMarkers` names markers no script listens to.
+- `rec` counts presses of prompts, buttons and tools and says when one press fired a handler twice. `restream(workspace.Chest)` on a client makes a part stream out and in again.
+- `rec(me)`, recordings and pictures of a player say whom the camera follows, and when that player left, died or fell.
 - **Several servers without Play.** `rbx l "local a, b = server(), server() ..."` loads your modules once per server in Edit, with memory stores, data stores and messages the servers share for that run. Test parties, teleports, matchmaking, receipts, badges, leaderboards, global events and session locks there, with players who join, a teleport that fails for one of them, a write whose answer is lost, a server that crashes and time that is skipped.
 - **A client that cheats.** `rbx lc 'return fuzz(REMOTE, GOOD ARGUMENTS)'` sends a remote every kind of wrong argument and 50 calls at once, and returns what the server answered.
 - `rbx lc --times 5 LUAU` runs the same code five times at once and counts the answers, and `--server LUAU` shows a server value before and after it: `server: 500 -> 400`.
@@ -58,6 +62,8 @@
 - `rbx play -s --net high` plays a whole test under lag, loading included, and Studio's own network settings return when it ends.
 - `rbx init --with baseplate` starts a new game in an empty folder with the floor, spawn, sky, light, chat and settings of a new place in Studio.
 - `rbx cmp main..feature` compares two Git revisions, `rbx cmp lobby arena` two places of a project, and `rbx cmp MODEL --path SERVICE.PATH` a model file with an instance.
+- **Tests without Studio.** `rbx test --offline` runs `NAME.spec.luau` and `NAME.test.luau` scripts with describe, it and expect as in TestEZ or Jest. They read the project's instances, and waits take no time, so they run in CI with nothing but `rbx`.
+- **Who changed this door?** `rbx cmp HEAD Workspace.Map.Door --log` lists the commits that changed an instance or script, with author, date and what changed.
 - `rbx oc place list`, `rbx oc badge list` and `rbx oc badge get` need no API key. Users can be named by username or ID, and `rbx oc restriction logs USER` shows one user's bans.
 - `rbx dev set NAME... --shot` switches the device of a running Play session, with the open screen kept, and captures each one.
 - **Studio on Linux.** `rbx so`, `rbx ro` and every command that opens the place start Studio through Vinegar, and `rbx setup` installs the plugin there once Studio has run. `rbx gfx` and `rbx net` work too.
@@ -183,6 +189,12 @@
 - A slow `rbx play -x`, `play -r` or `rbx test` says what it waited for, on Windows with the script whose `BindToClose` held it up.
 - A Luau run in which a returned value raised an error counts as failed and still shows the other values.
 - `rbx docs` takes several classes and members at once.
+- `rbx go X,Z` loads far ground of a streaming map first and says at once when there is none, and places that start with a minus work without `--pos`.
+- `rbx ui -p 1` and names such as `Hud::Buy` use the text a player reads, without rich text markup.
+- Merge conflicts in stores are told in short: alike ones share a line, and a value one side does not set shows the class's default. `git diff` of a store names the instance above each change; run `rbx vci` again in an existing clone for it.
+- `rbx cmp` tells a move once for everything that moved together, and takes several scripts or paths after a revision.
+- `rbx build` and `rbx wally` download Wally when a project uses it and it is not installed. A roblox-ts project without its packages is told to run `npm install`.
+- `rbx ck` checks every script in a fresh Git clone, leaves out packages, and knows describe, it and expect in test scripts.
 - Pushing a moved or scaled model also brings what Studio moved along into the files, listed as `movedAlong`.
 - `rbx go 745,40,510` walks to a position, also between parts.
 
@@ -196,7 +208,9 @@
 - Pushing an edit no longer fails because a sibling of the same name was deleted in Studio.
 - Setting `Friction`, `Density` or `Mass` of a part is refused with the `CustomPhysicalProperties` form that works, and places built from the files hold welded parts where they stand.
 - Opening a project in the editor no longer deletes `RENIUM/map.md`.
-- When a service's store file is gone, its edited scripts are still merged and keep their instances once Studio's copy of the store is taken. A push whose stores are all missing is refused and changes no file.
+- A missing store file no longer holds back its service. `rbx ps` and Live Sync send the scripts that have files, leave the rest of the service in Studio as it is and name the missing store. A project made from files alone is no longer told that stores are missing.
+- `git revert` and `git merge` no longer mix up a removed instance with one added later, and copies made on two branches no longer conflict.
+- Build output, place files and Renium's local state of a project with several places stay out of Git.
 - A place built with `rbx build` from a project that sets Lighting opens in Studio with exactly those values, without an added ColorGrading or Bloom.
 - A pull that changed the project file can be undone with `rbx rev --sync latest`.
 - A push that changed an instance's class and gave it a value Studio limits, such as a Sound with Volume 50, was refused every time. It goes through and names the value.

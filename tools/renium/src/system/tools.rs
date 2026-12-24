@@ -1,9 +1,13 @@
-use std::io;
-use std::path::Path;
+use std::fs;
+use std::io::{self, Cursor, Read};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
+
+use super::files::{atomic_write_file, sha256_hex};
 
 pub(crate) fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let command = Command::new(program);
@@ -15,6 +19,54 @@ pub(crate) fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
         command
     };
     command
+}
+
+pub(crate) fn download(url: &str) -> Result<Vec<u8>> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(120))
+        .build();
+    let response = agent
+        .get(url)
+        .set("User-Agent", "Renium")
+        .call()
+        .with_context(|| format!("Could not download {url}"))?;
+    let mut bytes = Vec::new();
+    let mut body = response.into_reader().take(64 * 1024 * 1024);
+    body.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// A program Renium runs and does not hold, downloaded where it is not here:
+/// the one in the zip file at `url` if that has this digest.
+pub(crate) fn fetched_program(
+    name: &str,
+    version: &str,
+    url: &str,
+    digest: &str,
+) -> Result<PathBuf> {
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let folder = crate::app::update::user_data_dir()?
+        .join("cache")
+        .join(name);
+    let program = folder.join(format!("{version}-{file}"));
+    if program.is_file() {
+        return Ok(program);
+    }
+    fs::create_dir_all(&folder)?;
+    let bytes = download(url)?;
+    if sha256_hex(&bytes) != digest {
+        bail!("{url} is not the {name} Renium knows; nothing of it was run");
+    }
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
+    let mut unpacked = Vec::new();
+    archive.by_name(&file)?.read_to_end(&mut unpacked)?;
+    atomic_write_file(&program, &unpacked)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(program)
 }
 
 pub(crate) fn download_to_file(url: &str, destination: &Path) -> Result<()> {

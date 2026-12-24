@@ -403,6 +403,9 @@ local cutout = 0
 local view
 local looks = Looks.create({
 	jointFaults = load("BridgeMachines").faults,
+	followed = function(camera)
+		return camera.follows or "Ann", camera.follows ~= nil
+	end,
 	rigFaults = function(target)
 		return if target.Name == "Beast" then { { t = "its Head is anchored", w = 83 } } else {}
 	end,
@@ -916,6 +919,9 @@ Run.running = true
 eye.CFrame = CFrame.new(0, 10, -300)
 local beast = dummy("Beast", Vector3.new(0, -1.5, -240), 180)
 expect("a rig of its own kind, whose box may reach lower than what is drawn", nil, "")
+eye.follows = "Ann (removed)"
+expect("a camera that follows somebody who is gone", nil, "the camera follows Ann (removed)")
+eye.follows = nil
 expect("the same one asked about", beast, "Workspace.Beast: stands 1.5 studs deep in Workspace.Baseplate\nits Head is anchored")
 beast:FindFirstChild("Legs").Name = "Left Leg"
 expect("a character whose feet are known", nil, "Workspace.Beast: stands 1.5 studs deep in Workspace.Baseplate")

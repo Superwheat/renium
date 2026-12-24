@@ -1598,9 +1598,8 @@ fn ask_daemon(
                     }
                 } else {
                     absent_since = None;
-                    if let Presence::Starting = found {
-                        deadline = deadline.max(started + presence::STUDIO_CONNECT_WAIT);
-                    }
+                    deadline = deadline
+                        .max(started + presence::starting_wait(&found, bridge_wait_seconds));
                     let limit = deadline.duration_since(started).as_secs_f64();
                     note.tell(|| crate::studio::diagnosis::awaited(&diagnosis, limit));
                 }

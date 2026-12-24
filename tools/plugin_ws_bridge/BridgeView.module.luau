@@ -324,6 +324,12 @@ function BridgeView.create(context)
 		return failed
 	end
 
+	-- Waits for what `shown` is drawn with, and says so where some is not here.
+	local function loading(shown): string?
+		local left = context.load(shown, LOADING_SECONDS)
+		return if left > 0 then `{left} of its meshes and textures are still loading, so take the picture again` else nil
+	end
+
 	local function finish(token)
 		local view = views[token]
 		views[token] = nil
@@ -410,7 +416,7 @@ function BridgeView.create(context)
 		return function()
 			view.look = strip.box.Position
 			return start
-		end, { ok = true, lookAt = context.motion.nameOf(target), lines = strip.lines, motion = strip.facts }
+		end, { ok = true, lookAt = context.motion.nameOf(target), lines = strip.lines, motion = strip.facts, note = loading(strip.model) }
 	end
 
 	local function show(view, camera, goal)
@@ -427,7 +433,8 @@ function BridgeView.create(context)
 
 	local function prepare(params, view)
 		local camera = assert(workspace.CurrentCamera, "No CurrentCamera is available")
-		if params.hideUi or params.play then
+		-- In Edit nobody plays with the interface over what is looked at.
+		if params.hideUi or params.play or not RunService:IsRunning() and (params.path or params.lookAt or params.stand) then
 			hideInterface(view.undo)
 		end
 		if params.light then
@@ -474,10 +481,7 @@ function BridgeView.create(context)
 			elseif box == nil then
 				error(`{path} has no visible parts or effects {if RunService:IsRunning() then "on this client " else ""}to look at`, 0)
 			end
-			local left = context.load(shown, LOADING_SECONDS)
-			if left > 0 then
-				table.insert(notes, `{left} of its meshes and textures are still loading, so take the picture again`)
-			end
+			table.insert(notes, loading(shown))
 		elseif params.lookAt then
 			box, size = CFrame.new(pointOf(params.lookAt, "--look-at")), Vector3.one * 12
 		end
