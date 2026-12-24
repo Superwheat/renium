@@ -2,11 +2,11 @@
 
 ## Decide before starting
 
-Use saved files, offline queries, and focused tests first. A rename, constant change, source edit, or sync check does not require Play when its result can be verified programmatically.
+Use saved files, offline queries, and focused tests first. A constant change, source edit, or sync check does not require Play when its result can be verified programmatically.
 
-Start Play for a concrete runtime question that those checks cannot answer: replication between clients, input handling, physics, initialization, or an observed runtime failure. Choose the assertion or visual evidence before starting. A script that drives the character stops at its first failure and returns where and why. Batch related checks and reuse a suitable running session; don't restart it for each edit.
+Start Play for a concrete runtime question that those checks cannot answer: replication between clients, input handling, physics, initialization, or an observed runtime failure. Choose the assertion or visual evidence before starting. Batch related checks and reuse a suitable running session; don't restart it for each edit.
 
-A Play test is yours to set up. Put the game in the state the check needs instead of waiting for its own flow to reach it: set the value or attribute, call the function, disable the script that runs the round or timer loop, reset or move the character, open the menu directly. Wait only for what cannot be set: loading, replication, an animation that has to finish. Never wait out a round, a countdown, a cooldown or a daily reset unless that flow itself is what you are testing.
+A Play test is yours to set up. Put the game in the state the check needs instead of waiting for its own flow to reach it: set the value or attribute, call the function, hold the round or timer loop (`play -s --setup 'RoundService.start = function() end'`), reset or move the character, open the menu directly. Wait only for what cannot be set: loading, replication, an animation that has to finish. Never wait out a round, a countdown, a cooldown or a daily reset unless that flow itself is what you are testing.
 
 ## Sessions
 

@@ -72,6 +72,7 @@ type ExpectedValue = {
 type ExpectedValueQueue = { ExpectedValue }
 type ExpectedInstanceEvent = {
 	active: boolean,
+	writing: boolean?,
 	fingerprint: string?,
 	cameraFovProperty: string?,
 	cameraFovValue: number?,
@@ -1346,7 +1347,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 					then BridgeValueEquality.valuesEqual((instance :: any)[event.cameraFovProperty], event.cameraFovValue)
 					elseif event.tolerantProperty
 					then BridgeValueEquality.valuesEqual((instance :: any)[event.tolerantProperty], event.tolerantValue)
-					else event.fingerprint == nil or event.fingerprint == fingerprint)
+					else event.writing or event.fingerprint == nil or event.fingerprint == fingerprint)
 				and (not event.matchParent or event.parent == parent)
 			then
 				event.active = false

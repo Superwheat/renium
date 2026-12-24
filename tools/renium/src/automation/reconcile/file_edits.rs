@@ -4,11 +4,17 @@ use crate::project::package_links::LinkEnforcement;
 use crate::snapshot::export::is_store_path;
 use crate::system::files::sha256_hex;
 
-pub(super) struct FileEdits {
+pub(super) enum FileEdits {
+    Merged(Box<MergedEdits>),
+    /// Nothing is sent: a decision may concern more than its own instance.
+    Held(Vec<Conflict>),
+}
+
+pub(super) struct MergedEdits {
     merged: ProjectSnapshot,
     changes: MergeChanges,
     unsent: Vec<PathBuf>,
-    note: String,
+    note: Option<String>,
 }
 
 pub(super) struct EditsPush<'a> {
@@ -23,7 +29,7 @@ pub(super) struct EditsPush<'a> {
 
 /// The digests a file may have been remembered by: a script's text is the
 /// same with either line ending.
-fn digests_of(path: &Path, bytes: &[u8]) -> impl Iterator<Item = String> {
+pub(super) fn digests_of(path: &Path, bytes: &[u8]) -> impl Iterator<Item = String> {
     let text = is_source_path(path).then_some(bytes).into_iter();
     std::iter::once_with(|| sha256_hex(bytes)).chain(text.flat_map(|bytes| {
         let bytes = crate::system::text::normalized_source_bytes(bytes).collect::<Vec<u8>>();
@@ -35,11 +41,15 @@ fn digests_of(path: &Path, bytes: &[u8]) -> impl Iterator<Item = String> {
     }))
 }
 
-fn holds_digest(path: &Path, bytes: &[u8], digest: &str) -> bool {
+pub(crate) fn holds_digest(path: &Path, bytes: &[u8], digest: &str) -> bool {
     digests_of(path, bytes).any(|held| held == digest)
 }
 
-fn held_at_last_sync(files: &SyncedFiles, path: &Path, entry: Option<&SnapshotEntry>) -> bool {
+pub(super) fn held_at_last_sync(
+    files: &SyncedFiles,
+    path: &Path,
+    entry: Option<&SnapshotEntry>,
+) -> bool {
     use std::ops::Bound;
     let synced = || {
         files
@@ -56,8 +66,7 @@ fn held_at_last_sync(files: &SyncedFiles, path: &Path, entry: Option<&SnapshotEn
             .get(path)
             .is_some_and(|digest| digest == "link"),
         Some(SnapshotEntry::File(bytes)) => files
-            .hashes
-            .get(path)
+            .digest(path)
             .is_some_and(|digest| holds_digest(path, bytes, digest)),
     }
 }
@@ -94,9 +103,9 @@ fn gone_from_both(
 }
 
 /// The project as the last sync left it, and whether Studio holds it at
-/// every path of `differences`: at each of those the content its digest
-/// names, out of whichever side or copy still has it, and elsewhere what
-/// both sides hold.
+/// every path of `differences` and in every store: at each of those the
+/// content its digest names, out of whichever side or copy still has it, and
+/// elsewhere what both sides hold.
 pub(super) fn last_sync(
     context: &BoundContext,
     files: &SyncedFiles,
@@ -115,11 +124,11 @@ pub(super) fn last_sync(
             held.cloned()
         } else if held_at_last_sync(files, path, file) {
             continue;
+        } else if let Some(synced) = (!is_source_path(path)).then(|| files.kept(path)).flatten() {
+            Some(SnapshotEntry::File(synced))
         } else if !is_store_path(path) {
             lost.extend(files.hashes.contains_key(path).then(|| path.clone()));
             None
-        } else if let Some(synced) = files.store(path) {
-            Some(SnapshotEntry::File(synced))
         } else if held.is_some() && service_has_only_native_containers(&settings_document(held)?) {
             held.cloned()
         } else {
@@ -129,6 +138,20 @@ pub(super) fn last_sync(
             Some(entry) => last.entries.insert(path.clone(), entry),
             None => last.entries.remove(path),
         };
+    }
+    // Studio removed what the files moved to another store.
+    let any_store = differences.iter().any(|path| is_store_path(path));
+    let stores = (project.entries.iter().filter(|_| any_store)).filter(|(path, entry)| {
+        is_store_path(path)
+            && !differences.contains(*path)
+            && !held_at_last_sync(files, path, Some(entry))
+    });
+    for (path, _) in stores {
+        if let Some(synced) = files.kept(path) {
+            studio_unchanged = false;
+            last.entries
+                .insert(path.clone(), SnapshotEntry::File(synced));
+        }
     }
     if !lost.is_empty() {
         let recorded = recorded_files(&files.path, &lost).unwrap_or_default();
@@ -153,6 +176,10 @@ pub(super) fn last_sync(
     Ok((last, studio_unchanged))
 }
 
+/// What a push of the file edits sends where Studio changed too: the merge
+/// from the last sync, or nothing where both changed the same thing. One that
+/// `replace`s all of Studio leaves it the scripts that have files. `None`
+/// where Studio keeps nothing of its own.
 pub(super) fn edits_over_studio(
     context: &BoundContext,
     bridge: &BridgeServer,
@@ -185,24 +212,10 @@ pub(super) fn edits_over_studio(
         studio,
         paired: Some(prepared),
     };
-    let (mut merged, open, mut changes) =
-        merge_snapshot_sides(&sides, ConflictPreference::Editor.into(), Some(differences))?;
-    let unsettled = differences
-        .iter()
-        .filter(|path| {
-            open.iter()
-                .any(|conflict| conflict.path == conflict_path(path))
-        })
-        .cloned()
-        .collect::<HashSet<_>>();
-    let left = left_to_studio(context, &unsettled, &merged, &changes);
-    for path in &left {
-        match studio.entries.get(path) {
-            Some(entry) => merged.entries.insert(path.clone(), entry.clone()),
-            None => merged.entries.remove(path),
-        };
-        changes.studio.remove(path);
-        changes.editor.insert(path.clone());
+    let (merged, conflicts, mut changes) =
+        merge_snapshot_sides(&sides, ConflictPreference::None.into(), Some(differences))?;
+    if !conflicts.is_empty() {
+        return Ok(Some(FileEdits::Held(conflicts)));
     }
     changes.editor.extend(kept.iter().cloned());
     changes.editor.retain(|path| {
@@ -213,82 +226,67 @@ pub(super) fn edits_over_studio(
         return Ok(None);
     }
     let removed_here = changes.editor.iter().filter(|path| {
-        !left.contains(*path)
-            && !project.entries.contains_key(*path)
-            && !held_at_last_sync(&files, path, None)
+        !project.entries.contains_key(*path) && !held_at_last_sync(&files, path, None)
     });
-    let unsent = (left.iter().chain(removed_here).chain(&kept))
-        .cloned()
-        .collect();
-    let note = left_alone_note(context, &changes.editor, &unsettled);
-    Ok(Some(FileEdits {
+    let own = (changes
+        .editor
+        .difference(&removed_here.clone().cloned().collect()))
+    .cloned()
+    .collect::<HashSet<_>>();
+    let unsent = removed_here.chain(&kept).cloned().collect();
+    let note = (!own.is_empty()).then(|| left_alone_note(context, &own));
+    Ok(Some(FileEdits::Merged(Box::new(MergedEdits {
         merged,
         changes,
         unsent,
         note,
-    }))
+    }))))
 }
 
-fn left_to_studio(
-    context: &BoundContext,
-    unsettled: &HashSet<PathBuf>,
-    merged: &ProjectSnapshot,
-    changes: &MergeChanges,
-) -> HashSet<PathBuf> {
-    if unsettled.is_empty() {
-        return HashSet::new();
-    }
-    let services = services_for_snapshot_paths(context, unsettled);
-    let removed = changes.studio.iter().filter(|path| {
-        !merged.entries.contains_key(*path)
-            && services_for_snapshot_paths(context, &HashSet::from([(*path).clone()]))
-                .iter()
-                .any(|service| services.contains(service))
-    });
-    unsettled.iter().chain(removed).cloned().collect()
-}
-
-fn left_alone_note(
-    context: &BoundContext,
-    studio_own: &HashSet<PathBuf>,
-    unsettled: &HashSet<PathBuf>,
-) -> String {
+fn left_alone_note(context: &BoundContext, studio_own: &HashSet<PathBuf>) -> String {
     let services = services_for_snapshot_paths(context, studio_own);
-    let mut note = format!(
+    format!(
         "Studio has changes of its own in {}, which this push left alone. `rbx pl -s {}` brings them into the files.",
         services.join(", "),
         services.join(",")
-    );
-    if !unsettled.is_empty() {
-        let mut paths = unsettled
-            .iter()
-            .map(|path| conflict_path(path))
-            .collect::<Vec<_>>();
-        paths.sort();
-        let services = services_for_snapshot_paths(context, unsettled);
-        note.push_str(&format!(
-            " Not sent, because it could not be matched with Studio's version: {}. Choose one with `rbx pl -s {} --replace-local` (Studio's) or `rbx ps -s {} --replace-studio` (the files').",
-            paths.join(", "),
-            services.join(","),
-            services.join(" -s ")
-        ));
-    }
-    note
+    )
 }
 
 impl FileEdits {
     /// Sends the edits and answers, with the push's summary, what Studio holds
     /// after it where the push says so.
     pub(super) fn push(
+        self,
+        context: &BoundContext,
+        bridge: &BridgeServer,
+        push: EditsPush<'_>,
+        tracking: &mut StudioTrackingGuardRelease<'_>,
+    ) -> Result<(Map<String, Value>, Option<ProjectSnapshot>)> {
+        match self {
+            Self::Merged(edits) => edits.push(context, bridge, push, tracking),
+            Self::Held(conflicts) => {
+                let paths = conflicts
+                    .iter()
+                    .map(|conflict| conflict.path.clone().into());
+                let services = services_for_snapshot_paths(context, &paths.collect());
+                let answer = unsent_answer(&conflicts, &services);
+                Ok((answer, Some(push.studio.clone())))
+            }
+        }
+    }
+}
+
+impl MergedEdits {
+    fn push(
         mut self,
         context: &BoundContext,
         bridge: &BridgeServer,
         push: EditsPush<'_>,
         tracking: &mut StudioTrackingGuardRelease<'_>,
     ) -> Result<(Map<String, Value>, Option<ProjectSnapshot>)> {
-        let note = std::mem::take(&mut self.note);
+        let note = self.note.take();
         let (mut summary, held) = self.send(context, bridge, push, tracking)?;
-        summary.insert("note".into(), json!(note));
+        summary.extend(note.map(|note| ("note".into(), json!(note))));
         Ok((summary, held))
     }
 
@@ -348,6 +346,7 @@ impl FileEdits {
             bridge,
             StagedPushRequest {
                 plan,
+                studio,
                 prepared_documents,
                 virtual_files: None,
                 guard: Some(guard),
@@ -393,7 +392,7 @@ impl FileEdits {
         let sent = changes
             .studio
             .into_iter()
-            .filter(|path| !matches!(merged.entries.get(path), Some(SnapshotEntry::Directory)))
+            .filter(|path| !verify::only_a_folder(studio, &merged, path))
             .collect::<HashSet<_>>();
         let written = generated.entries.keys().cloned().collect();
         let unverified = push_flow::zero_capture_verification_paths(
@@ -409,14 +408,14 @@ impl FileEdits {
         if !unverified.is_empty() {
             let services = services_for_snapshot_paths(context, &unverified);
             let pushed = push_flow::requires_temporary_stage(root)?.then_some(stage);
-            let (_, mut captured, _) =
+            let (readback, mut captured, _) =
                 capture_push_readback(context, bridge, &services, &source, pushed, None, false)?;
             if let Some(enforcement) = link_enforcement {
                 pack_read_only_link_scripts_with(enforcement, root, &merged, &mut captured)?;
             }
             let unkept = unkept::verified_push(
                 context,
-                bridge,
+                (bridge, &readback),
                 (studio, &merged),
                 &mut captured,
                 &unverified,

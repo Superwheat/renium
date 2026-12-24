@@ -645,17 +645,21 @@ fn verify_snapshot_delta(
                       observed_doc: Option<SettingsBytecode>| {
         let desired_entry = desired.entries.get(path);
         let result = if settings_path(path) {
-            settings_delta_verification(
-                path,
-                (
-                    before.entries.get(path),
-                    desired_entry,
-                    observed.entries.get(path),
-                ),
-                prepared,
-                observed_doc,
-                policy,
-            )?
+            let (before, observed) = (before.entries.get(path), observed.entries.get(path));
+            let sides = (before, desired_entry, observed);
+            let result = settings_delta_verification(path, sides, prepared, observed_doc, policy)?;
+            let reachable = match &result.mismatch {
+                Some(_) if observed.is_some() => {
+                    super::reference_settlement::without_lost_references(desired, path)?
+                }
+                _ => None,
+            };
+            if reachable.is_some() {
+                let sides = (before, reachable.as_ref(), observed);
+                settings_delta_verification(path, sides, None, None, policy)?
+            } else {
+                result
+            }
         } else if entries_equivalent(path, observed.entries.get(path), desired_entry) {
             SettingsVerification::default()
         } else {

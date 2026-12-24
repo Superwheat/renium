@@ -1,0 +1,264 @@
+//! What the tree of a project file gives to the instances of one service. A
+//! snapshot of the project has it as a file of its own, such as
+//! `renium.project.jsonc/Lighting`, so each service syncs with its values.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde_json::{Map, Value};
+
+use super::projection::{
+    is_metadata_sidecar, makes_an_instance, matching_sync_rule, project_tree_requires_stage,
+};
+use super::syncback::is_nested_project_path;
+use super::{
+    LoadedProject, ProjectNode, absolute_path, convert_rojo_project, jsonc_holding,
+    load_project_schema, mapped_sources, parse_jsonc_value, try_load_project,
+};
+use crate::system::files::{atomic_write_file, ends_with_ignore_ascii_case};
+
+const GIVEN: [&str; 5] = ["$attributes", "$className", "$id", "$properties", "$tags"];
+
+/// The project file and the service of `path`, where it names such a part.
+pub(crate) fn project_part(path: &Path) -> Option<(&Path, &str)> {
+    let file = path.parent()?;
+    is_nested_project_path(file).then_some((file, path.file_name()?.to_str()?))
+}
+
+/// Whether the project's tree gives values, or a file did at the last sync,
+/// so that its services sync with their parts of the project file.
+pub(crate) fn syncs_parts(loaded: &LoadedProject) -> bool {
+    project_tree_requires_stage(loaded) || remembers_files(&loaded.root)
+}
+
+/// The services the tree of the project gives values.
+pub(crate) fn services_given_values(loaded: &LoadedProject) -> Vec<String> {
+    let tree = loaded.project.tree.iter();
+    tree.filter(|(_, node)| part_bytes(Some(node)).is_ok_and(|part| part != b"{}"))
+        .map(|(service, _)| service.clone())
+        .collect()
+}
+
+/// The copies of the files that described instances at the last sync.
+pub(crate) fn remembered_files(root: &Path) -> PathBuf {
+    root.join(".renium").join("reconcile").join("files")
+}
+
+pub(super) fn remembers_files(root: &Path) -> bool {
+    remembered_files(root).is_dir()
+}
+
+/// Reads the parts of a project file, which it parses once.
+#[derive(Default)]
+pub(crate) struct ProjectParts {
+    file: PathBuf,
+    tree: BTreeMap<String, ProjectNode>,
+}
+
+impl ProjectParts {
+    /// The bytes of the part at `path` under `root`, or nothing where `path`
+    /// is a file.
+    pub(crate) fn read(&mut self, root: &Path, path: &Path) -> Result<Option<Vec<u8>>> {
+        let Some((file, service)) = project_part(path) else {
+            return Ok(None);
+        };
+        let file = root.join(file);
+        if self.file != file {
+            self.tree = match file.is_file() {
+                true => load_project_schema(&file, convert_rojo_project)?.tree,
+                false => BTreeMap::new(),
+            };
+            self.file = file;
+        }
+        Ok(Some(part_bytes(self.tree.get(service))?))
+    }
+}
+
+pub(super) fn part_bytes(node: Option<&ProjectNode>) -> Result<Vec<u8>> {
+    let node = node.map(serde_json::to_value).transpose()?;
+    Ok(serde_json::to_vec(
+        &node.as_ref().map_or_else(empty, given_or_empty),
+    )?)
+}
+
+/// What `node` and those below it give, as a part says it.
+pub(super) fn given_or_empty(node: &Value) -> Value {
+    given(node).unwrap_or_else(empty)
+}
+
+fn empty() -> Value {
+    Value::Object(Map::new())
+}
+
+/// What `node` and those below it give, without what they map.
+fn given(node: &Value) -> Option<Value> {
+    let given = (node.as_object()?.iter())
+        .filter_map(|(name, value)| {
+            let given = match name.as_str() {
+                name if GIVEN.contains(&name) => {
+                    let holds = value.as_object().is_none_or(|values| !values.is_empty());
+                    holds.then(|| value.clone())
+                }
+                name if name.starts_with('$') => None,
+                _ => given(value),
+            };
+            Some((name.clone(), given?))
+        })
+        .collect::<Map<_, _>>();
+    (!given.is_empty()).then_some(Value::Object(given))
+}
+
+/// `node` giving what `part` does. A node that only gave values goes with
+/// the last of them.
+fn node_giving(node: Option<&Value>, part: Option<&Value>) -> Option<Value> {
+    let nothing = Map::new();
+    let members = |value: Option<&Value>| -> Map<String, Value> {
+        value.and_then(Value::as_object).unwrap_or(&nothing).clone()
+    };
+    let part = members(part);
+    let mut held = members(node);
+    let gave = node.and_then(given).is_some();
+    for name in GIVEN {
+        if held.get(name).is_some_and(|value| *value != empty()) {
+            held.remove(name);
+        }
+    }
+    for name in held.keys().cloned().collect::<Vec<_>>() {
+        if name.starts_with('$') || !held[&name].is_object() {
+            continue;
+        }
+        match node_giving(held.get(&name), part.get(&name)) {
+            Some(child) => held.insert(name, child),
+            None => held.remove(&name),
+        };
+    }
+    for (name, value) in part {
+        if name.starts_with('$') || !held.contains_key(&name) {
+            held.insert(name, value);
+        }
+    }
+    (!held.is_empty() || !gave).then_some(Value::Object(held))
+}
+
+/// `tree` with the node of `service` giving what `part` does.
+pub(super) fn tree_with_part(
+    tree: &mut BTreeMap<String, ProjectNode>,
+    service: &str,
+    part: Option<&[u8]>,
+) -> Result<()> {
+    let node = (tree.get(service)).map(serde_json::to_value).transpose()?;
+    let part = part.map(serde_json::from_slice).transpose()?;
+    match node_giving(node.as_ref(), part.as_ref()).filter(|node| *node != empty()) {
+        Some(node) => tree.insert(service.to_string(), serde_json::from_value(node)?),
+        None => tree.remove(service),
+    };
+    Ok(())
+}
+
+/// Brings the project files under `root` to `parts`, their layout and
+/// comments kept.
+pub(crate) fn write_project_parts<'a>(
+    root: &Path,
+    parts: impl IntoIterator<Item = (&'a Path, Option<&'a [u8]>)>,
+) -> Result<Vec<PathBuf>> {
+    let mut files = BTreeMap::<&Path, Vec<(&str, Option<Value>)>>::new();
+    for (path, bytes) in parts {
+        let (file, service) = project_part(path).context("Not a part of a project file")?;
+        let part = bytes.map(serde_json::from_slice).transpose()?;
+        files.entry(file).or_default().push((service, part));
+    }
+    for (file, parts) in &files {
+        let path = root.join(file);
+        let text = fs::read_to_string(&path)
+            .with_context(|| format!("Failed to read {}", path.display()))?;
+        let mut project = parse_jsonc_value(&text)?;
+        let tree = (project.as_object_mut())
+            .with_context(|| format!("{} is no JSON object", path.display()))?
+            .entry("tree")
+            .or_insert_with(empty)
+            .as_object_mut()
+            .with_context(|| format!("The tree of {} is no JSON object", path.display()))?;
+        for (service, part) in parts {
+            match node_giving(tree.get(*service), part.as_ref()) {
+                Some(node) if tree.contains_key(*service) || node != empty() => {
+                    tree.insert((*service).to_string(), node);
+                }
+                _ => {
+                    tree.remove(*service);
+                }
+            }
+        }
+        if tree.is_empty() && !text.contains("\"tree\"") {
+            continue;
+        }
+        let written = jsonc_holding(&text, &project)?;
+        if written != text {
+            atomic_write_file(&path, written.as_bytes())?;
+        }
+    }
+    Ok(files.into_keys().map(Path::to_path_buf).collect())
+}
+
+/// Whether `path` is a file of values in JSON, which both sides can change
+/// apart: a metadata file, a model, a project file or a part of one.
+pub(crate) fn is_described_json(path: &Path) -> bool {
+    let name = path.file_name().and_then(|name| name.to_str());
+    only_gives_values(path)
+        || name.is_some_and(|name| {
+            [".model.json", ".model.renium.jsonc"]
+                .iter()
+                .any(|suffix| ends_with_ignore_ascii_case(name, suffix))
+        })
+}
+
+/// Whether the file at `path` gives instances values and makes none by its
+/// name.
+pub(crate) fn only_gives_values(path: &Path) -> bool {
+    is_metadata_sidecar(path) || is_nested_project_path(path) || project_part(path).is_some()
+}
+
+/// Tells the files of a project that make or describe instances without
+/// being a script or a store.
+pub(crate) struct DescribedFiles {
+    project: Option<(LoadedProject, Vec<PathBuf>)>,
+}
+
+impl DescribedFiles {
+    pub(crate) fn of(root: &Path) -> Result<Self> {
+        let project = try_load_project(None, Some(root))?.filter(|loaded| loaded.root == root);
+        Ok(Self::of_project(project))
+    }
+
+    pub(super) fn of_project(project: Option<LoadedProject>) -> Self {
+        let project = project.map(|loaded| {
+            let sources = mapped_sources(&loaded);
+            (loaded, sources)
+        });
+        Self { project }
+    }
+
+    pub(crate) fn holds(&self, path: &Path) -> bool {
+        if project_part(path).is_some() {
+            return true;
+        }
+        let Some((loaded, sources)) = &self.project else {
+            return false;
+        };
+        if is_metadata_sidecar(path) {
+            return true;
+        }
+        if loaded.project.sync_rules.is_empty() {
+            return false;
+        }
+        let path = absolute_path(&loaded.root.join(path));
+        let below = sources
+            .iter()
+            .find_map(|source| path.strip_prefix(source).ok());
+        below
+            .filter(|below| !below.as_os_str().is_empty())
+            .and_then(|below| matching_sync_rule(loaded, below).ok()?)
+            .is_some_and(makes_an_instance)
+    }
+}
