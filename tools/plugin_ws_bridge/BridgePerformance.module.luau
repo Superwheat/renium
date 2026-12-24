@@ -25,12 +25,12 @@ local function rounded(value)
 	return math.round(value * 100) / 100
 end
 
--- The game's scripts in a report of Roblox's script profiler, slowest first.
--- Every function counts with its own lines and the engine calls it made; what
--- plugins and Roblox's own scripts ran is left out.
-local function slowestScripts(report, frames, isGame)
+-- The time of the game's functions, by script, in a report of Roblox's script
+-- profiler. Every function counts with its own lines and the engine calls it
+-- made; what plugins and Roblox's own scripts ran is left out.
+local function functionTimes(report, isGame)
 	local functions, nodes = report.Functions or {}, report.Nodes or {}
-	local scripts, bySource = {}, {}
+	local bySource = {}
 	local function walk(nodeId, owner)
 		local node = nodes[nodeId]
 		local own = node.TotalDuration
@@ -42,18 +42,33 @@ local function slowestScripts(report, frames, isGame)
 		if own <= 0 or not owner or bit32.btest(owner.Flags or 0, PLUGIN_FUNCTION) or not isGame(owner.Source) then
 			return
 		end
-		local entry = bySource[owner.Source]
-		if not entry then
-			entry = { script = owner.Source, total = 0, functions = {} }
-			bySource[owner.Source] = entry
-			scripts[#scripts + 1] = entry
-		end
+		local times = bySource[owner.Source] or {}
+		bySource[owner.Source] = times
 		local label = `{owner.Name or "anonymous"}:{owner.Line or 0}`
-		entry.total += own
-		entry.functions[label] = (entry.functions[label] or 0) + own
+		times[label] = (times[label] or 0) + own
 	end
 	for _, category in report.Categories or {} do
 		walk(category.NodeId, nil)
+	end
+	return bySource
+end
+
+-- What the scripts took between two reports, slowest first. The profiler may
+-- go on from an earlier session, whose time is in both.
+local function slowestScripts(before, after, frames)
+	local scripts = {}
+	for source, times in after do
+		local entry = { script = source, total = 0, functions = {} }
+		for label, time in times do
+			local own = time - (before[source] and before[source][label] or 0)
+			if own > 0 then
+				entry.total += own
+				entry.functions[label] = own
+			end
+		end
+		if entry.total > 0 then
+			scripts[#scripts + 1] = entry
+		end
 	end
 	local function msPerFrame(microseconds)
 		return math.round(microseconds / frames) / 1000
@@ -245,34 +260,36 @@ function BridgePerformance.create(context)
 		end
 	end
 
+	local function startScripts(current)
+		current.reports = {}
+		current.reported = context.scriptProfiler().OnNewData:Connect(function(player, report)
+			if (player ~= nil) == context.client then
+				table.insert(current.reports, report)
+			end
+		end)
+		profileScripts("Start")
+		profileScripts("RequestData")
+	end
+
+	local function stopScripts(current)
+		current.profiling = false
+		current.reported:Disconnect()
+		pcall(profileScripts, "Stop")
+	end
+
 	-- The report is asked for while the profiler still runs: a server drops it
 	-- when the profiler stops.
 	local function collectScripts(current)
-		local waiting = true
-		local connection
-		connection = context.scriptProfiler().OnNewData:Connect(function(player, report)
-			if waiting and (player ~= nil) == context.client then
-				waiting = false
-				local ok, result = pcall(function()
-					return slowestScripts(context.decode(report), math.max(#current.intervals, 1), context.isGame)
-				end)
-				if ok then
-					current.scripts = result
-				else
-					current.scriptsMissing = `Studio's script profile could not be read: {result}`
-				end
-			end
-		end)
-		profileScripts("RequestData")
+		local reports = current.reports
 		local deadline = clock() + SCRIPT_WAIT_SECONDS
-		while waiting and clock() < deadline do
+		while #reports < 2 and clock() < deadline do
 			context.wait()
 		end
-		if waiting then
-			current.scriptsMissing = "Studio's script profiler did not answer"
+		assert(#reports > current.known, "it did not answer")
+		local function times(report)
+			return functionTimes(context.decode(report), context.isGame)
 		end
-		connection:Disconnect()
-		pcall(profileScripts, "Stop")
+		current.scripts = slowestScripts(if #reports > 1 then times(reports[1]) else {}, times(reports[#reports]), math.max(#current.intervals, 1))
 	end
 
 	local function finish(current)
@@ -289,13 +306,18 @@ function BridgePerformance.create(context)
 			context.cancel(current.timer)
 			current.timer = nil
 		end
+		if current.profiling then
+			current.known = #current.reports
+			pcall(profileScripts, "RequestData")
+		end
 		if current.tracing then
 			local ok, bytes = pcall(context.trace.stop)
 			current.bytes, current.traceMissing = if ok then bytes else nil, if ok then nil else bytes
 		end
 		if current.profiling then
 			local ok, problem = pcall(collectScripts, current)
-			current.scriptsMissing = if ok then current.scriptsMissing else `Studio's script profiler failed: {problem}`
+			current.scriptsMissing = if ok then nil else `Studio's script profiler failed: {problem}`
+			stopScripts(current)
 		end
 		current.done = true
 	end
@@ -312,8 +334,13 @@ function BridgePerformance.create(context)
 		local ok, problem = pcall(context.trace.start)
 		current.tracing, current.traceMissing = ok, if ok then nil else problem
 		if not context.edit then
-			ok, problem = pcall(profileScripts, "Start")
-			current.profiling, current.scriptsMissing = ok, if ok then nil else `Studio's script profiler did not start: {problem}`
+			ok, problem = pcall(startScripts, current)
+			if ok then
+				current.profiling = true
+			else
+				pcall(stopScripts, current)
+				current.scriptsMissing = `Studio's script profiler did not start: {problem}`
+			end
 		end
 		current.started = clock()
 		current.connection = runService.Heartbeat:Connect(function(delta)
@@ -369,7 +396,7 @@ function BridgePerformance.create(context)
 				context.cancel(capture.timer)
 			end
 			if capture.profiling then
-				pcall(profileScripts, "Stop")
+				stopScripts(capture)
 			end
 		end
 		pcall(context.trace.release)

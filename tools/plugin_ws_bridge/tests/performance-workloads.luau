@@ -50,26 +50,33 @@ local function studioProfiler(sent)
 end
 
 -- 30 frames of 10 ms and one of 200 ms, in which Core.step took 90 ms, 60 of
--- them in an engine call, and a plugin took 50 ms.
-local PROFILE = serde.encode("json", {
-	Categories = { { Name = "Heartbeat", NodeId = 1 } },
-	Nodes = {
-		{ TotalDuration = 143100, FunctionIds = { 1, 4 }, NodeIds = { 2, 5 } },
-		{ TotalDuration = 93100, FunctionIds = { 2 }, NodeIds = { 3 } },
-		{ TotalDuration = 90000, FunctionIds = { 3 }, NodeIds = { 4 } },
-		{ TotalDuration = 60000 },
-		{ TotalDuration = 50000 },
-	},
-	Functions = {
-		{ Source = "ServerScriptService.Main", Line = 4, TotalDuration = 93100 },
-		{ Source = "ServerScriptService.Core", Name = "step", Line = 21, TotalDuration = 90000 },
-		{ Source = "[C]", Name = "Raycast", TotalDuration = 60000 },
-		{ Source = "user_Tool.rbxm.Tool", Line = 1, Flags = 2, TotalDuration = 50000 },
-	},
-})
+-- them in an engine call, and a plugin took 50 ms. The profiler goes on from an
+-- earlier session, in which Core.step took 10 ms and Old 2 s.
+local function profile(main, step, raycast, tool)
+	return serde.encode("json", {
+		Categories = { { Name = "Heartbeat", NodeId = 1 } },
+		Nodes = {
+			{ TotalDuration = main + step + tool + 2000000, FunctionIds = { 1, 4, 5 }, NodeIds = { 2, 5, 6 } },
+			{ TotalDuration = main + step, FunctionIds = { 2 }, NodeIds = { 3 } },
+			{ TotalDuration = step, FunctionIds = { 3 }, NodeIds = { 4 } },
+			{ TotalDuration = raycast },
+			{ TotalDuration = tool },
+			{ TotalDuration = 2000000 },
+		},
+		Functions = {
+			{ Source = "ServerScriptService.Main", Line = 4 },
+			{ Source = "ServerScriptService.Core", Name = "step", Line = 21 },
+			{ Source = "[C]", Name = "Raycast" },
+			{ Source = "user_Tool.rbxm.Tool", Line = 1, Flags = 2 },
+			{ Source = "ServerScriptService.Old", Line = 1 },
+		},
+	})
+end
+local REPORTS = { profile(0, 10000, 0, 0), profile(3100, 100000, 60000, 50000) }
 
 for side, answers in { server = true, client = false } do
 	local now, beat, deliver, calls, sent = 0, nil, nil, {}, {}
+	local reports = table.clone(REPORTS)
 	local later = {}
 	local profiler = setmetatable({
 		OnNewData = { Connect = function(_, handler)
@@ -80,7 +87,7 @@ for side, answers in { server = true, client = false } do
 		return function(_, player)
 			table.insert(calls, method)
 			assert((player ~= nil) == (side == "client"), `{method} names its player`)
-			if answers and method == "ServerRequestData" then deliver(player, PROFILE) end
+			if answers and method == "ServerRequestData" then deliver(player, table.remove(reports, 1)) end
 		end
 	end })
 	local stats = {
