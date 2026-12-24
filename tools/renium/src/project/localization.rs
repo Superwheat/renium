@@ -12,7 +12,7 @@ use super::config::localization_csv_to_json;
 /// As many texts as an answer names of those that lack a language.
 const NAMED: usize = 5;
 
-type Entry = Map<String, Value>;
+pub(crate) type Entry = Map<String, Value>;
 
 pub(crate) fn is_table(file: &Path) -> bool {
     file.extension()

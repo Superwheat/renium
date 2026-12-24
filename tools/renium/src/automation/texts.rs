@@ -469,7 +469,7 @@ fn texts_of(source: &str) -> Vec<(usize, String)> {
 fn of_store(
     store: &Path,
     scope: &[String],
-) -> Result<(Vec<Found>, Vec<serde_json::Map<String, Value>>, usize)> {
+) -> Result<(Vec<Found>, Vec<localization::Entry>, usize)> {
     let (mut document, rows) = SettingsBytecode::read_by_rows(store)?;
     if let Some(mut rows) = rows {
         let mut read = vec![false; document.instances.len()];

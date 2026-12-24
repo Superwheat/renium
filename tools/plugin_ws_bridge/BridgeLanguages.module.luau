@@ -162,20 +162,20 @@ function BridgeLanguages.show(screen, language: string)
 		shown[screen] = texts
 	end
 	local translate = if language == "long" then lengthened else BridgeLanguages.translator(entriesFor(screen), language)
-	local missing, count = {}, 0
+	local missing, named, count = {}, {}, 0
 	for _, text in texts do
 		local said = translate(text.source, text.path)
 		if said == nil and not missing[text.source] then
 			missing[text.source] = true
 			count += 1
 			if count <= NAMED then
-				table.insert(missing, text.source)
+				table.insert(named, text.source)
 			end
 		end
 		text.gui[text.property] = said or text.source
 	end
 	settle(texts)
-	return { ok = true, texts = #texts, untranslated = count, named = missing }
+	return { ok = true, texts = #texts, untranslated = count, named = named }
 end
 
 return BridgeLanguages
