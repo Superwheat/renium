@@ -7,6 +7,7 @@
 //! decisions for every conflict it meets before it records one.
 
 use super::*;
+use crate::bytecode::value_text::{Place, value_text};
 
 /// The lines a text excerpt or diff keeps.
 const EXCERPT_LINES: usize = 60;
@@ -245,6 +246,51 @@ pub(super) fn named_paths<P: AsRef<Path>>(paths: &[P]) -> String {
 }
 
 impl Conflict {
+    /// Names what stands at the path `was` by the path `now`.
+    pub(super) fn stands_at(&mut self, was: &[String], now: &[String]) {
+        let [slashes, dots] = ["/", "."].map(|between| (was.join(between), now.join(between)));
+        let named = |text: &mut String| {
+            *text = (text.replace(&slashes.0, &slashes.1)).replace(&dots.0, &dots.1);
+        };
+        fn in_value(
+            value: &mut Value,
+            was: &[String],
+            now: &[String],
+            named: &dyn Fn(&mut String),
+        ) {
+            match value {
+                Value::String(text) => named(text),
+                Value::Array(values) => {
+                    if values.len() >= was.len()
+                        && was.iter().zip(&*values).all(|(was, part)| part == was)
+                    {
+                        values.splice(..was.len(), now.iter().map(|part| json!(part)));
+                    }
+                    values
+                        .iter_mut()
+                        .for_each(|value| in_value(value, was, now, named));
+                }
+                Value::Object(fields) => {
+                    fields
+                        .values_mut()
+                        .for_each(|value| in_value(value, was, now, named));
+                }
+                _ => {}
+            }
+        }
+        named(&mut self.path);
+        named(&mut self.detail);
+        self.instance
+            .iter_mut()
+            .for_each(|instance| named(&mut instance.path));
+        for value in [&mut self.base, &mut self.files, &mut self.studio]
+            .into_iter()
+            .flatten()
+        {
+            in_value(value, was, now, &named);
+        }
+    }
+
     pub(crate) fn new(kind: ConflictKind, path: &Path, detail: String) -> Self {
         Self {
             id: String::new(),
@@ -456,7 +502,7 @@ fn digest_of(values: [Option<Vec<u8>>; 3]) -> String {
     format!("{:x}", digest.finalize())
 }
 
-fn short_hash(input: &str) -> String {
+pub(super) fn short_hash(input: &str) -> String {
     let digest = Sha256::digest(input.as_bytes());
     digest[..4]
         .iter()
@@ -539,7 +585,13 @@ pub(crate) fn quoted_value(value: Option<&Value>) -> String {
     };
     let text = match value {
         Value::String(text) => format!("{text:?}"),
-        other => crate::settings::held::resolve(other).to_string(),
+        Value::Object(reference)
+            if reference.contains_key("settingsId") && !reference.contains_key("pathSegments") =>
+        {
+            let id = reference["settingsId"].as_str().unwrap_or_default();
+            format!("an instance that is gone (id {id})")
+        }
+        other => value_text(&crate::settings::held::resolve(other), Place::Line),
     };
     if text.chars().count() > 60 {
         format!("{}…", text.chars().take(59).collect::<String>())
@@ -892,20 +944,15 @@ pub(crate) fn unknown_decisions_message(ids: &[&str]) -> String {
     )
 }
 
-/// The text Live Sync reports for open conflicts: the first three, then a
-/// count of the rest by kind and field.
+/// The text Live Sync reports for open conflicts, whose records stand
+/// beside it: how many there are, by kind and field.
 pub(crate) fn conflict_message(conflicts: &[Conflict]) -> String {
-    let shown = conflicts
-        .iter()
-        .take(3)
-        .map(|conflict| conflict.detail.as_str())
-        .collect::<Vec<_>>();
-    let remainder = &conflicts[shown.len()..];
-    if remainder.is_empty() {
-        return format!("Sync needs review: {}", shown.join("; "));
-    }
+    format!("Sync needs review: {}", conflict_counts(conflicts))
+}
+
+fn conflict_counts(conflicts: &[Conflict]) -> String {
     let mut counts = Vec::<(String, usize)>::new();
-    for conflict in remainder {
+    for conflict in conflicts {
         let subject = match &conflict.field {
             Some(field) => format!("{} {field}", conflict.kind.name()),
             None => conflict.kind.name().to_string(),
@@ -920,11 +967,59 @@ pub(crate) fn conflict_message(conflicts: &[Conflict]) -> String {
         .map(|(name, count)| format!("{name} x{count}"))
         .collect::<Vec<_>>()
         .join(", ");
-    format!(
-        "Sync needs review: {}; and {} more ({breakdown})",
-        shown.join("; "),
-        remainder.len()
-    )
+    let plural = if conflicts.len() == 1 { "" } else { "s" };
+    format!("{} conflict{plural} ({breakdown})", conflicts.len())
+}
+
+/// How many conflicts an answer shows without `--details`.
+pub(crate) const SHOWN_CONFLICTS: usize = 20;
+
+/// A conflict as an answer shows it: one line with its id, what it is about
+/// and what both sides hold; a script's with the lines each side changed.
+pub(crate) fn conflict_line(record: &Value) -> Value {
+    let text = |key: &str| record[key].as_str().unwrap_or_default();
+    let line = json!(format!("{} {}", text("id"), text("detail")));
+    let diffs = ["filesDiff", "studioDiff"]
+        .into_iter()
+        .filter_map(|key| Some((key.to_string(), record.get(key)?.clone())))
+        .collect::<Map<_, _>>();
+    if diffs.is_empty() {
+        return line;
+    }
+    let mut shown = Map::from_iter([("conflict".to_string(), line)]);
+    shown.extend(diffs);
+    Value::Object(shown)
+}
+
+/// What a push answers that sent nothing because Studio changed the same
+/// thing since the last sync, or differs where no sync came before.
+pub(super) fn unsent_answer(conflicts: &[Conflict], services: &[String]) -> Map<String, Value> {
+    let shown = (conflicts.iter().take(SHOWN_CONFLICTS))
+        .map(|conflict| conflict_line(&json!(conflict)))
+        .collect::<Vec<_>>();
+    let list = services.join(",");
+    let known = |conflict: &Conflict| !conflict.absent.iter().any(|place| place == "base");
+    let why = if conflicts.iter().any(known) {
+        "Studio changed the same thing since the last sync"
+    } else {
+        "Studio differs, and no sync of these yet tells which side is newer"
+    };
+    let counts = conflict_counts(conflicts);
+    Map::from_iter([
+        ("ok".into(), json!(false)),
+        (
+            "error".into(),
+            json!(format!("Nothing was sent: {why}, {counts}")),
+        ),
+        ("conflicts".into(), json!(shown)),
+        ("conflictCount".into(), json!(conflicts.len())),
+        (
+            "next".into(),
+            json!(format!(
+                "`rbx lon --resolve ID=studio|editor` (files = editor) decides each conflict and syncs, `--prefer studio|editor` all of them; `rbx cmp studio` shows the differences; `rbx ps FILE` sends another file by itself; `rbx pl -s {list} --replace-local` takes Studio's whole service, `rbx ps -s {list} --replace-studio` the files'."
+            )),
+        ),
+    ])
 }
 
 /// The conflicts of a pair record. Each is kept as a map, so a record

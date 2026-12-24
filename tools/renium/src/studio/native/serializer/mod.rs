@@ -16,6 +16,8 @@ mod macos_patch;
 mod macos_write;
 #[cfg(any(windows, target_os = "macos", test))]
 pub(crate) mod probes;
+mod texture_memory;
+pub(crate) use texture_memory::with_texture_memory;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]

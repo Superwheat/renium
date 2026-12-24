@@ -204,7 +204,8 @@ local function setRunnerSource(runner, code)
 	runner.Enabled = true
 end
 
--- What an Edit chunk changed becomes one step of Studio's undo. A waypoint also
+-- What an Edit chunk of the user changed becomes one step of Studio's undo.
+-- What Renium's own changes stays out of it, as its pushes do. A waypoint also
 -- drops the steps the user can still redo, so while there are some it takes a
 -- change that was seen; reading then costs the user nothing.
 local function beginUndoStep(history: ChangeHistoryService): () -> ()
@@ -606,7 +607,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		if folder == nil then
 			folder = Instance.new("Folder")
 			folder.Name = RUN_MODULES_NAME
-			for _, module in { "BridgeRun", "BridgePlayNames", "BridgeValueCodec" } do
+			for _, module in { "BridgeRun", "BridgePlayNames", "BridgeUnits", "BridgeValueCodec" } do
 				script.Parent[module]:Clone().Parent = folder
 			end
 			folder.Parent = parent
@@ -1541,8 +1542,8 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 	end
 
 	-- The menu that is open over the game with what closes it, a hidden HUD, and
-	-- after that the element the menu stands in and whether it is a mere cover:
-	-- nothing on it can be pressed, so it goes by itself, as a loading screen does.
+	-- as further results the element the menu stands in and whether that is a
+	-- cover without a button.
 	local function guiScreenNote(playerGui): (string?, any, boolean?)
 		local canvas = canvasOf(nil)
 		local shown, buttons, closers, backs, hud, hudShown = {}, {}, {}, {}, nil, false
@@ -1587,7 +1588,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 			return paths
 		end
 		local function openMenu(): (string?, any, boolean?)
-			local covered, cover, isMere
+			local covered, cover, bare
 			for _, hit in shownAtCenter(playerGui, canvas) do
 				local share = screenShare(hit, canvas.screen)
 				if share < 0.05 then
@@ -1613,20 +1614,32 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 					scope = scope.Parent
 				end
 				if #inside > 0 and (covered == nil or share < COVER_SHARE and cover:IsDescendantOf(window)) then
-					covered, cover, isMere = `{guiOrdinalPath(playerGui, window)} is open; its buttons: {table.concat(inside, ", ")}`, window, false
+					covered, cover, bare = `{guiOrdinalPath(playerGui, window)} is open; its buttons: {table.concat(inside, ", ")}`, window, false
 				elseif covered == nil and hiding then
 					local path = guiOrdinalPath(playerGui, hit)
-					covered, cover, isMere = `{path} covers the screen; wait 'not {path}' returns when it is gone`, hit, true
+					covered, cover = `{path} covers the screen`, hit
+					bare = #reachable(shown, layerOf(hit), 1) == 0
+					if bare then
+						covered ..= `; \`rbx wait -p 1 'not {path}'\` waits for the end of it`
+						break
+					end
 				end
 			end
-			return covered, cover, isMere
+			return covered, cover, bare
 		end
-		local menu, scope, isMere = openMenu()
+		local menu, scope, bare = openMenu()
 		local notes = { menu }
 		if hud ~= nil and not hudShown then
 			notes[#notes + 1] = `{guiOrdinalPath(playerGui, hud)} is hidden`
 		end
-		return if #notes > 0 then table.concat(notes, "; ") else nil, scope, isMere
+		return if #notes > 0 then table.concat(notes, "; ") else nil, scope, bare
+	end
+
+	-- The path of what lies over the whole screen with no button on it.
+	function api.coveredBy(): string?
+		local playerGui = api.gui.root()
+		local _, cover, bare = guiScreenNote(playerGui)
+		return if bare then guiOrdinalPath(playerGui, cover) else nil
 	end
 
 	local function guiElements(playerGui)
@@ -1655,9 +1668,31 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		return false
 	end
 
-	-- What `pathText` names, from PlayerGui unless it starts at another root:
-	-- the instances its segments lead to, and the index of the first segment
-	-- that named nothing under them, past the last when all did.
+	-- Everything called `name` at any depth of the GUI that also has `member`,
+	-- a child or a property: what the player sees of it, or all when none shows.
+	local function namedInside(playerGui, name: string, member: string?): { any }
+		local named, shown = {}, {}
+		for _, object in if playerGui:FindFirstChild(name, true) then playerGui:GetDescendants() else {} do
+			if
+				object.Name == name
+				and (
+					member == nil
+					or #sameNameChildren(object, parseGuiSegment(member)) > 0
+					or pcall(function()
+						return object[unescapePathSegment(member)]
+					end)
+				)
+			then
+				table.insert(if isEffectivelyVisible(object) then shown else named, object)
+			end
+		end
+		return if #shown > 0 then shown else named
+	end
+
+	-- What `pathText` names, from PlayerGui unless it starts at another root,
+	-- or from wherever in the GUI its first name is: the instances its segments
+	-- lead to, and the index of the first segment that named nothing under them,
+	-- past the last when all did.
 	local function locate(pathText: string)
 		local localPlayer = game:GetService("Players").LocalPlayer
 		local playerGui = localPlayer:FindFirstChildOfClass("PlayerGui")
@@ -1690,6 +1725,9 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 					named = { named[ordinal] }
 				end
 				table.move(named, 1, #named, #matches + 1, matches)
+			end
+			if #matches == 0 and found.index == 1 and ordinal == nil then
+				matches = namedInside(playerGui, name, segments[2])
 			end
 			if #matches == 0 then
 				break
@@ -2752,14 +2790,27 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		end
 		local token
 		local ok, result = pcall(function()
-			local player = game:GetService("Players").LocalPlayer
+			local player = if RunService:IsRunning() then game:GetService("Players").LocalPlayer else nil
 			local root = if player then player:FindFirstChildOfClass("PlayerGui") else game:GetService("StarterGui")
 			local opened = {}
 			if params.preview then
-				assert(not RunService:IsRunning(), "Stop Play with rbx play -x before previewing")
-				local source = resolveGui(game:GetService("StarterGui"), params.preview)
-				assert(source:IsA("ScreenGui"), "Use rbx sc --preview StarterGui.SCREEN")
+				local asked = if player then (string.gsub(params.preview, "^StarterGui%.", "")) else params.preview
+				local found, target = pcall(resolveGui, root, asked)
+				if not found then
+					error(if player then target else `{target}. What scripts build is there in Play only: \`rbx play -s\`, then \`rbx sc -p 1 --preview {asked}\``, 0)
+				end
+				local source = if target:IsA("ScreenGui") then target else target:FindFirstAncestorOfClass("ScreenGui")
+				assert(source, "Use rbx sc --preview StarterGui.SCREEN, or .SCREEN.WINDOW for one of its windows")
+				local way = {}
+				while target ~= source do
+					table.insert(way, 1, table.find(target.Parent:GetChildren(), target))
+					target = target.Parent
+				end
 				local clone = assert(source:Clone(), "The preview source cannot be cloned. Check rbx tr StarterGui")
+				local window = clone
+				for _, index in way do
+					window = window:GetChildren()[index]
+				end
 				token = game:GetService("HttpService"):GenerateGUID(false)
 				previews[token] = clone
 				task.delay(75, function()
@@ -2771,7 +2822,9 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 					end
 				end
 				clone.Enabled = true
-				clone.DisplayOrder = 1000000
+				if not player then
+					clone.DisplayOrder = 1000000
+				end
 				local function assign(assignment)
 					local path, key, value = string.match(string.gsub(assignment, "^StarterGui%.", ""), "^([^=]-)%.?(%w+)=(.*)$")
 					assert(path, "Use rbx sc --preview-set Enabled=true or Frame.Visible=true")
@@ -2791,20 +2844,27 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 				root = clone
 				RunService.Heartbeat:Wait()
 				RunService.Heartbeat:Wait()
-				local closed = runtimeContext.closedIn(clone)
+				local closed, named = runtimeContext.closedIn(clone, window)
 				while closed do
 					local path = pathOf(source)
-					if #closed == 0 or #opened == 5 then
-						error(`{path} shows nothing in Edit. What scripts put there is seen with \`rbx play -s\`, then \`rbx sc -p 1\``, 0)
-					elseif #closed > 1 then
-						local windows = (string.gsub(table.concat(closed, ", ", 1, math.min(#closed, 8)), "%.%w+=%w+", ""))
-						error(`{path} shows nothing, its windows are closed: {windows}. Name the one to open: \`rbx sc --preview {path} --preview-set {closed[1]}\``, 0)
+					if #closed == 0 or #opened > 8 then
+						error(if player
+							then `{path} draws nothing on the screen now. Open it as a player does: \`rbx inp -p 1 click BUTTON --shot\``
+							else `{path} shows nothing in Edit. What scripts put there is seen with \`rbx play -s\`, then \`rbx sc -p 1 --preview {path}\``, 0)
+					elseif #closed > 1 and not named then
+						local windows = {}
+						for index = 1, math.min(#closed, 8) do
+							windows[index] = string.gsub(closed[index], "%.%w+=%w+$", "")
+						end
+						error(`{path} shows nothing, its windows are closed: {table.concat(windows, ", ")}. Name the one to open: \`rbx sc {if player then "-p 1 " else ""}--preview {path}.{windows[1]}\``, 0)
 					end
-					table.insert(opened, closed[1])
-					assign(closed[1])
+					for _, setting in closed do
+						table.insert(opened, setting)
+						assign(setting)
+					end
 					RunService.Heartbeat:Wait()
 					RunService.Heartbeat:Wait()
-					closed = runtimeContext.closedIn(clone)
+					closed, named = runtimeContext.closedIn(clone, window)
 				end
 			end
 			local dx, dy, screen = guiScreenArea()
@@ -3035,10 +3095,6 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		inWorld = standsInWorld,
 		layerOf = layerOf,
 		pathOf = pathOf,
-		cover = function(): string?
-			local _, scope, isMere = guiScreenNote(api.gui.root())
-			return if isMere then pathOf(scope) else nil
-		end,
 		label = guiLabel,
 		imageState = imageState,
 		find = findTarget,
@@ -3047,6 +3103,24 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		lastPress = lastPress,
 		menuOpen = function(): boolean
 			return game:GetService("GuiService").MenuIsOpen
+		end,
+		selected = function(): string
+			local button = game:GetService("GuiService").SelectedObject
+			return if button then pathOf(button) else "nothing"
+		end,
+		onSelected = function(heard)
+			return game:GetService("GuiService"):GetPropertyChangedSignal("SelectedObject"):Connect(heard)
+		end,
+		-- What a gamepad in use points at, nil where it has no pointer.
+		padPointsAt = function(): string?
+			if not game:GetService("GamepadService").GamepadCursorEnabled then
+				return nil
+			end
+			local under = underPointer(game:GetService("UserInputService"):GetMouseLocation())
+			return if under.gui then pathOf(under.gui) else "no button"
+		end,
+		padInUse = function(): boolean
+			return string.find(game:GetService("UserInputService"):GetLastInputType().Name, "^Gamepad") ~= nil
 		end,
 	}
 
@@ -3160,6 +3234,7 @@ updateMouse()
 		seconds = math.clamp(seconds, 0.25, 10)
 		local baseline, action, steady = {}, {}, {}
 		local phase = baseline
+		local drawing = runtimeContext.watchDrawing()
 		local connection = RunService.RenderStepped:Connect(function(dt)
 			table.insert(phase, dt * 1000)
 		end)
@@ -3198,7 +3273,7 @@ updateMouse()
 				task.wait(untilTime - os.clock())
 			end
 			connection:Disconnect()
-			return { baseline = stats(baseline), action = stats(action), steady = stats(steady), graphics = quality }
+			return { baseline = stats(baseline), action = stats(action), steady = stats(steady), graphics = quality, held = drawing() }
 		end
 	end
 
@@ -3458,18 +3533,20 @@ updateMouse()
 		end
 		-- Returns false, with nothing sent, for a key the daemon has to send:
 		-- the engine refuses it here while it takes other keys, or it opens and
-		-- closes the Roblox menu, or it lets go of a key under that menu. A text
-		-- box of Roblox, such as the chat that Slash opens, gives the keyboard
-		-- away for as long as a key goes up.
+		-- closes the Roblox menu, or it lets go of a key under that menu. While a
+		-- text box of Roblox, such as the chat that Slash opens, has the
+		-- keyboard, a key goes up once the box gives it back.
 		local function sendKey(down, keyCode, sent): boolean
 			if not sent then
 				restoreCoreGui()
 				local okSend, sendError = pcall(virtualInput.SendKey, virtualInput, down, keyCode, false)
 				local box = if okSend or down then nil else robloxTextBox()
 				if box then
-					box:ReleaseFocus()
-					okSend = pcall(virtualInput.SendKey, virtualInput, down, keyCode, false)
-					box:CaptureFocus()
+					box.FocusLost:Once(function()
+						pcall(virtualInput.SendKey, virtualInput, false, keyCode, false)
+					end)
+					heldKeys[keyCode] = nil
+					return true
 				end
 				if not okSend then
 					if down and keyCode ~= Enum.KeyCode.Escape and tostring(sendError) == keyboardProbe() then
@@ -5551,7 +5628,15 @@ updateMouse()
 		local finishedAt = nil
 		local deadline = os.clock() + timeoutSeconds
 		local cancelDeadline = if executionGuard ~= nil then deadline + 0.05 else deadline
-		local finishUndoStep = beginUndoStep(game:GetService("ChangeHistoryService"))
+		local finishUndoStep = function() end
+		if params.nativeHistorySuppress == true then
+			local ownEdit = chunk
+			chunk = function()
+				return BridgeRun.withoutUndo(ownEdit)
+			end
+		else
+			finishUndoStep = beginUndoStep(game:GetService("ChangeHistoryService"))
+		end
 		local executionThread = task.defer(function()
 			packed = table.pack(xpcall(function()
 				local names = params.names or {}

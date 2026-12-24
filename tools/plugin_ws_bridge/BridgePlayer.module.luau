@@ -57,9 +57,8 @@ end
 -- What a play client's player has got so far, watched from the client's first
 -- frame: by the time a start asks, the quiet moment that says he is complete
 -- has usually passed. A name counts once, so a respawn or a notice that comes
--- and goes does not keep a start waiting. `coverOf` names what hides the game
--- from him and has nothing to press, a loading screen.
-function BridgePlayer.create(coverOf)
+-- and goes does not keep a start waiting. `coveredBy` names a loading screen.
+function BridgePlayer.create(coveredBy: () -> string?)
 	local Players = game:GetService("Players")
 	local player
 	local seen = {}
@@ -150,10 +149,11 @@ function BridgePlayer.create(coverOf)
 		end
 		if waiting == nil and params.cover then
 			if os.clock() - lookedAt >= LOOK_SECONDS then
-				cover, lookedAt = coverOf(), os.clock()
+				cover, lookedAt = coveredBy(), os.clock()
 			end
 			if cover then
-				return { ok = true, waiting = `is behind {cover}`, isCovered = true }
+				waiting = `is behind {cover}, which covers the screen; \`rbx wait -p 1 'not {cover}'\` waits for the end of it`
+				return { ok = true, waiting = waiting, isCovered = true }
 			end
 		end
 		return { ok = true, waiting = waiting }

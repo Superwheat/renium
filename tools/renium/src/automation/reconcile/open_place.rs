@@ -188,7 +188,7 @@ fn last_synced(context: &BoundContext, key: &str) -> Result<Option<SyncedFiles>>
     Ok(read_record(context, key)?.and_then(|record| recorded_sync(root, key, &record)))
 }
 
-fn recorded_sync(root: &Path, key: &str, record: &PairRecord) -> Option<SyncedFiles> {
+pub(super) fn recorded_sync(root: &Path, key: &str, record: &PairRecord) -> Option<SyncedFiles> {
     let baseline = record.baseline.as_ref()?;
     Some(SyncedFiles {
         path: pull_state_path(root, key),

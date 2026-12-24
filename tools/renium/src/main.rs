@@ -84,6 +84,7 @@ mod settings;
 mod snapshot;
 mod studio;
 mod system;
+mod terrain;
 #[cfg(test)]
 mod tests;
 

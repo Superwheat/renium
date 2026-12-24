@@ -11,7 +11,7 @@ Good: the game does what it did before. Never stop halfway: Studio's scripts the
 
 - Move long blocks by line range with a script that also prints which top-level locals of the old file they use. A syntax check misses those. Then `rbx ps NEW OLD` in one call.
 - Many files: `se --all A OLD NEW -f B OLD NEW`. Python and `sed` trip over Windows line ends.
-- Moving files in the shell loses attributes, tags and children.
+- Files moved in the shell keep their attributes, tags and children too, but only `mv` and `rn` name the `require` lines that break.
 - DataStore names stay: a new key resets every player.
 
 Done: no new errors, and after a split or a reuse one action of a player ran the new code. After a reuse search the old form again and name what kept it.

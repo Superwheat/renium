@@ -343,6 +343,7 @@ struct Control {
     observer_thread: Mutex<Option<thread::JoinHandle<()>>>,
     retry: AtomicBool,
     retry_pull: AtomicBool,
+    review_settled: AtomicBool,
     reset: AtomicBool,
     pull_changes: AtomicBool,
     writes_enabled: AtomicBool,
@@ -411,6 +412,7 @@ impl Control {
             observer_thread: Mutex::new(None),
             retry: AtomicBool::new(false),
             retry_pull: AtomicBool::new(false),
+            review_settled: AtomicBool::new(false),
             reset: AtomicBool::new(false),
             pull_changes: AtomicBool::new(pull_changes),
             writes_enabled: AtomicBool::new(mode.writes()),
@@ -555,6 +557,26 @@ impl Control {
         self.notify_sync_state();
     }
 
+    /// What came of recording a push or pull as the last sync: where that
+    /// decided the last open conflict, the session compares both sides and
+    /// goes on.
+    fn note_recorded(&self, settled: &Result<bool>) {
+        match settled {
+            Ok(true) => {
+                self.review_settled.store(true, Ordering::Release);
+                self.set_resolution_required(false);
+                self.clear_error();
+            }
+            Ok(false) => {}
+            Err(error) => {
+                self.set_mode(PairMode::Verify);
+                self.fail(format!(
+                    "Live sync could not record the shared state: {error:#}"
+                ));
+            }
+        }
+    }
+
     fn set_pull_changes(&self, pull_changes: bool) {
         let changed = self.pull_changes.swap(pull_changes, Ordering::AcqRel) != pull_changes;
         self.status.lock_recover().pull_changes = pull_changes;
@@ -673,8 +695,11 @@ impl Control {
             let status = self.status.lock_recover();
             let plugin = self.plugin_state.lock_recover();
             let plugin_pending = studio_has_pending_changes(&plugin);
-            let settled =
-                !*active && !status.paused && status.pending_paths.is_empty() && !plugin_pending;
+            let settled = !*active
+                && !status.paused
+                && status.pending_paths.is_empty()
+                && !plugin_pending
+                && !self.review_settled.load(Ordering::Acquire);
             let cannot_progress = !status.running
                 || status.paused
                 || status.error.is_some()
@@ -1127,6 +1152,10 @@ impl Manager {
         configuration: PairConfiguration,
     ) -> Result<StartResult> {
         let phase = Instant::now();
+        if !configuration.decisions.is_empty() && self.attach(&context, &bridge)? {
+            let key = self.coordinator.pair_key(&context, &bridge)?;
+            Coordinator::refuse_stale_decisions(&context, &key, &configuration.decisions)?;
+        }
         let setup = self.coordinator.prepare(&context, &bridge, configuration)?;
         log_live_timing("startup pair preparation", phase);
         let pair_key = setup.key.clone();
@@ -1637,19 +1666,15 @@ impl Manager {
                         .session_key(context.id)
                         .context("Live sync has no reconciliation context")?;
                     self.coordinator
-                        .record_full_editor_push_with_gate_held(context, &key, bridge)?;
+                        .record_full_editor_push_with_gate_held(context, &key, bridge)
                 } else if let Some(key) = self.session_key(context.id) {
                     self.coordinator
-                        .advance_baseline(context, &key, &paths, side)?;
+                        .advance_baseline(context, &key, &paths, side)
+                } else {
+                    Ok(false)
                 }
-                Ok(())
             })();
-            if let Err(error) = &result {
-                control.set_mode(PairMode::Verify);
-                control.fail(format!(
-                    "Live sync could not record the shared state: {error:#}"
-                ));
-            }
+            control.note_recorded(&result);
             control.release_pause();
             result?;
         }
@@ -1681,14 +1706,9 @@ impl Manager {
                 self.coordinator
                     .advance_pulled_baseline(context, &key, &paths, &studio_overrides)
             } else {
-                Ok(())
+                Ok(false)
             };
-            if let Err(error) = &result {
-                control.set_mode(PairMode::Verify);
-                control.fail(format!(
-                    "Live sync could not record the shared state: {error:#}"
-                ));
-            }
+            control.note_recorded(&result);
             control.release_pause();
             result?;
         }
@@ -3226,6 +3246,10 @@ impl LiveLoop {
     }
 
     fn apply_retry_requests(&mut self) {
+        if self.control.review_settled.swap(false, Ordering::AcqRel) {
+            self.reconcile_retry = Some(Instant::now());
+            self.reconcile_retry_delay = Duration::ZERO;
+        }
         if self.control.retry.swap(false, Ordering::AcqRel) {
             if self.reconcile_retry.is_some() {
                 self.reconcile_retry = Some(Instant::now());

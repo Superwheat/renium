@@ -234,6 +234,7 @@ function Fake:ReleaseFocus(submitted)
 	if engine.focusedTextBox == self then
 		engine.focusedTextBox = nil
 		self.Submitted = submitted
+		self.FocusLost:Fire()
 	end
 end
 function Fake:CaptureFocus()
@@ -316,6 +317,14 @@ local function newSignal()
 				end,
 			}
 		end,
+		Once = function(self, handler)
+			local connection
+			connection = self:Connect(function(...)
+				connection.Disconnect()
+				handler(...)
+			end)
+			return connection
+		end,
 		Fire = function(_, ...)
 			for _, handler in table.clone(handlers) do
 				handler(...)
@@ -348,6 +357,9 @@ local function new(className, parent, props)
 		raw.Text = ""
 		raw.AbsolutePosition = Vector2.new(0, 0)
 		raw.AbsoluteSize = Vector2.new(0, 0)
+	end
+	if className == "TextBox" then
+		raw.FocusLost = newSignal()
 	end
 	if instance:IsA("GuiButton") then
 		raw.Active, raw.Interactable = true, true
@@ -494,6 +506,13 @@ local guiService = setmetatable({
 	GetGuiInset = function()
 		return INSET, Vector2.new(0, 0)
 	end,
+	GetPropertyChangedSignal = function(_, name)
+		assert(name == "SelectedObject")
+		return { Connect = function(_, heard)
+			engine.reselected = heard
+			return { Disconnect = function() engine.reselected = nil end }
+		end }
+	end,
 }, {
 	__index = function(_, key)
 		if key == "MenuIsOpen" then
@@ -531,6 +550,12 @@ services = {
 		GetFocusedTextBox = function()
 			return engine.focusedTextBox
 		end,
+		GetLastInputType = function()
+			return engine.pad or Enum.UserInputType.MouseMovement
+		end,
+		GetMouseLocation = function()
+			return engine.lastMove
+		end,
 		IsMouseButtonPressed = function(_, button)
 			local change = engine.buttonChanges[button.Name]
 			if change ~= nil and engine.frame - change.frame < 2 then
@@ -553,6 +578,7 @@ services = {
 	StudioTestService = { EditModeActive = false, CanLeaveTest = function() return false end },
 	Players = players,
 	GuiService = guiService,
+	GamepadService = {},
 	Workspace = new("Workspace", nil, { CurrentCamera = { ViewportSize = Vector2.new(1280, 720) } }),
 }
 players.LocalPlayer = localPlayer
@@ -602,12 +628,16 @@ local RuntimeApi = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeRuntimeAp
 local api = RuntimeApi.create({}, {
 	runtimeId = "test-runtime",
 	bridgeRole = "play-client",
+	watchDrawing = function() return function() return { drawn = 15, fps = 60 } end end,
 	assertRequestLeaseActive = function() end,
 	assertSessionOwnership = function() end,
 	lookAt = function(scope)
 		return { lines = { { t = `{scope.Name}: 9 px off`, w = 40 } } }
 	end,
-	closedIn = function(screen)
+	closedIn = function(screen, window)
+		if window ~= screen and not window.Visible then
+			return { `{window.Name}.Visible=true` }, true
+		end
 		local closed = {}
 		for _, window in screen:GetChildren() do
 			if window.Visible then
@@ -935,19 +965,29 @@ do
 
 	local loading = new("ScreenGui", playerGui, { Name = "Loading", DisplayOrder = 9 })
 	local cover = gui("Frame", loading, "Cover", 0, -58, 1280, 720, { BackgroundTransparency = 0, Active = true })
-	local gone = "Loading.Cover covers the screen; wait 'not Loading.Cover' returns when it is gone"
-	assert(screen() == gone and api.gui.cover() == "Loading.Cover", screen())
+	local gone = "Loading.Cover covers the screen; `rbx wait -p 1 'not Loading.Cover'` waits for the end of it"
+	assert(screen() == gone, screen())
 	gui("TextButton", cover, "Play", 600, 500, 80, 40, { Text = "Play" })
-	assert(screen() == "Loading.Cover is open; its buttons: Loading.Cover.Play" and api.gui.cover() == nil, screen())
+	assert(screen() == "Loading.Cover is open; its buttons: Loading.Cover.Play", screen())
+	assert(api.coveredBy() == nil, "a menu with a button does not go by itself")
 	cover:Destroy()
 	local poster = gui("ImageLabel", loading, "Poster", 0, -58, 1280, 720, { Image = "poster" })
-	assert(screen() == string.gsub(gone, "Cover", "Poster"), screen())
+	gone = string.gsub(gone, "Cover", "Poster")
+	assert(screen() == gone and api.coveredBy() == "Loading.Poster", screen())
+	daily.Visible = true
+	local leave = gui("TextButton", body, "Leave", 350, 440, 80, 40, { Text = "Back" })
+	assert(screen() == gone, "a window under a loading screen is not seen: " .. screen())
+	leave:Destroy()
+	daily.Visible = false
+	local play = gui("TextButton", loading, "Play", 600, 600, 80, 40, { Text = "Play" })
+	assert(screen() == "Loading.Poster covers the screen" and api.coveredBy() == nil, "a menu with a button beside its picture does not go by itself")
+	play:Destroy()
 	assert(api.gui.read("Main") == "shown, behind Loading.Poster, which covers the screen", api.gui.read("Main"))
 	assert(api.gui.read("Loading") == "shown" and string.find(api.gui.read("Main.HUD.Shop"), "@50,378, behind Loading.Poster", 1, true))
 	loading.Name = "Effects"
 	assert(screen() == nil and api.gui.read("Main") == "shown", "a picture by itself may be a vignette")
 	local progress = gui("TextLabel", poster, "Progress", 600, 500, 80, 40, { Text = "30%" })
-	assert(api.gui.cover() == "Effects.Poster", screen())
+	assert(api.coveredBy() == "Effects.Poster", screen())
 	poster.ImageTransparency = 0.8
 	assert(screen() == nil, "it is fading out")
 	progress:Destroy()
@@ -1031,6 +1071,34 @@ do
 	local result, waited = input(click)
 	assert(result.changed == NOTHING and result.stillMoving == nil, lines(result))
 	assert(waited > 0.6 and waited < 0.8, "a dead button is given time for the server's answer")
+
+	-- What a gamepad selects and points at is told, also where nothing moved.
+	stage()
+	local function select(button)
+		guiService.SelectedObject = button
+		if engine.reselected then
+			engine.reselected()
+		end
+	end
+	select(buy)
+	readScreen({ watch = {} })
+	select(shop:FindFirstChild("Close"))
+	select(shop:FindFirstChild("Buy"))
+	result = readScreen({ settle = true, changed = true })
+	assert(lines(result) == "selected Main.HUD.Shop -> Main.Window.Close -> Main.Window.Buy", lines(result))
+	assert(engine.reselected == nil, "the selection is followed for one input")
+	engine.pad = Enum.UserInputType.Gamepad1
+	readScreen({ watch = {} })
+	result = readScreen({ settle = true, changed = true })
+	assert(result.changed == NOTHING .. "; selected Main.Window.Buy, as before", lines(result))
+	select(nil)
+	services.GamepadService.GamepadCursorEnabled = true
+	engine.lastMove = Vector2.new(50, 378)
+	readScreen({ watch = {} })
+	buy.Text = "Store"
+	result = readScreen({ settle = true, changed = true })
+	assert(lines(result) == "Main.HUD.Shop.Text: 'Shop' -> 'Store'|the gamepad's pointer is on Main.HUD.Shop", lines(result))
+	engine.pad, services.GamepadService.GamepadCursorEnabled = nil, nil
 
 	stage()
 	local RULES = "The classic. Beat the 15:00 boss to win. Gives "
@@ -1275,6 +1343,16 @@ do
 			== "missing: Path segment 'Close' matched nothing under Main.HUD. Nearby: Main.HUD.Shop, Main.HUD.Timer, Main.HUD.Coins. Elsewhere: Main.Window.Close",
 		read("Main.HUD.Close.Text")
 	)
+	assert(read("Buy") == read("Main.Window.Buy") and read("Shop.Text") == "Shop" and read("HUD.Shop") == read("Main.HUD.Shop"))
+	assert(string.find(read("Shop.IsOpen"), "Path segment 'Shop' matched nothing under PlayerGui", 1, true), read("Shop.IsOpen"))
+	assert(string.find(read("PlayerGui.Buy"), "Path segment 'Buy' matched nothing under PlayerGui", 1, true), read("PlayerGui.Buy"))
+	assert(readScreen({ wait = "Shop", seconds = 0 }).state == "Main.HUD.Shop is there")
+	local second = gui("TextButton", shop, "Shop", 0, 0, 10, 10, { Text = "inner" })
+	assert(read("Shop.Text") == "Shop", "the one on the screen is meant")
+	shop.Visible = true
+	assert(read("Shop.Text")["Main.Window.Shop.Text"] == "inner")
+	shop.Visible = false
+	second:Destroy()
 	gui("TextLabel", hud, "Row", 0, 0, 10, 10, { Text = "a" })
 	gui("TextLabel", hud, "Row", 0, 0, 10, 10, { Text = "b" })
 	local rows = read("Main.HUD.Row.Text")
@@ -1407,7 +1485,7 @@ do
 	assert(sample.ok and sample.profile.action.samples == 2 and sample.profile.baseline.samples == 1, sample.error)
 	virtualTask.wait, virtualTask.delay = wait, delay
 	local stats = result.profile
-	assert(stats.baseline.p50Ms == 16 and stats.steady.maxMs == 18)
+	assert(stats.baseline.p50Ms == 16 and stats.steady.maxMs == 18 and stats.held.drawn == 15)
 	assert(stats.action.p95Ms == 90 and stats.action.samples == 2 and stats.action.fps < stats.steady.fps)
 end
 
@@ -1468,8 +1546,13 @@ do
 		return cloned
 	end
 	local several = api.captureGui({ preview = "Menu" })
-	assert(not several.ok and string.find(several.error, "closed: Panel, Help%. .*%-%-preview%-set Panel%.Visible=true") and cloned.Destroyed, several.error)
+	assert(not several.ok and string.find(several.error, "closed: Panel, Help%. .*%-%-preview Menu%.Panel`") and cloned.Destroyed, several.error)
 	source.Clone = clone
+	prepared = api.captureGui({ preview = "StarterGui.Menu.Panel", overrides = { "Panel.Ok.Visible=false" } })
+	assert(prepared.ok and prepared.opened[1] == "Panel.Visible=true" and #prepared.opened == 1, "a named window is opened")
+	assert(api.captureGui({ remove = prepared.token }).ok)
+	local missing = api.captureGui({ preview = "StarterGui.Quests.Panel" })
+	assert(not missing.ok and string.find(missing.error, "then `rbx sc -p 1 --preview StarterGui.Quests.Panel`", 1, true), missing.error)
 	for assignment, said in { ["Enabled=yes"] = "Use Enabled=true or Enabled=false", ["DisplayOrder=top"] = "takes a number", ["Enabled"] = "Enabled=true or Frame.Visible=true" } do
 		local refused = api.captureGui({ preview = "Menu", overrides = { assignment } })
 		assert(not refused.ok and string.find(refused.error, said, 1, true) and cloned.Destroyed, refused.error)
@@ -1768,8 +1851,9 @@ do
 	chat:CaptureFocus()
 	result = daemon({ slashUp, { type = "text", text = "!" } })
 	assert(result.ok and result.heldKeys == nil and engine.focusedTextBox == chat and chat.Text == "hello team!", result.error)
-	assert(delivered() == "Slash down,Slash up" and played() == "", "the key that opened the chat goes up")
+	assert(delivered() == "Slash down" and played() == "", "the chat keeps the keyboard")
 	chat:ReleaseFocus()
+	assert(delivered() == "Slash down,Slash up", "the key that opened the chat goes up once the chat gives the keyboard back")
 end
 for _, unavailable in { false, true } do
 	reset()

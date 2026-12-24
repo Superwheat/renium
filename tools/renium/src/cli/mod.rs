@@ -787,7 +787,7 @@ pub(super) enum Commands {
     PropertyAccess(crate::studio::automation::property_access::PropertyAccessArgs),
     #[command(
         name = "perf",
-        about = "Read runtime performance or capture frame, memory and network measurements"
+        about = "Say what limits the frame rate, and what drawing, memory and traffic cost, by name"
     )]
     PerformanceMonitor(crate::studio::automation::monitor::MonitorArgs),
     #[command(
@@ -1091,6 +1091,11 @@ pub(super) enum Commands {
         about = "Import a model file into a store"
     )]
     BytecodeImportModel(BytecodeImportModelArgs),
+    #[command(
+        name = "terrain",
+        about = "Build terrain from code or height maps, scatter props on it, and judge and draw the saved world from above: holes, places out of reach, things in the air"
+    )]
+    Terrain(crate::terrain::TerrainArgs),
     #[command(
         name = "wally",
         alias = "sync-wally-packages",
@@ -1593,6 +1598,9 @@ pub(super) struct ExecuteLuauArgs {
         conflicts_with_all = ["client", "player"]
     )]
     pub(super) edit: bool,
+    /// An edit of Renium's own, which stays out of Studio's undo.
+    #[arg(skip)]
+    pub(super) own_edit: bool,
     #[arg(
         help = "Seconds before the run is cancelled, up to 3600; what it printed so far comes back [default: 10, more for code that sleeps or waits in a loop]",
         short,
@@ -1765,6 +1773,7 @@ impl ExecuteClientLuauArgs {
             player: self.player,
             server: false,
             edit: false,
+            own_edit: false,
             timeout: self.timeout,
             arg: self.arg,
             out: self.out,
@@ -1845,6 +1854,12 @@ pub(super) struct StudioDeviceArgs {
         value_name = "FILE.png"
     )]
     pub(super) shot: Option<Option<PathBuf>>,
+    #[arg(
+        help = "Capture this closed screen or window on each device, as `rbx sc --preview` does",
+        long,
+        value_name = "PATH"
+    )]
+    pub(super) preview: Option<String>,
     #[command(flatten)]
     pub(super) screen: ScreenReadArgs,
     #[arg(
@@ -2340,7 +2355,7 @@ pub(super) struct StartStopPlayArgs {
     )]
     pub(super) client_result: Option<Chunk>,
     #[arg(
-        help = "Return as soon as the session runs. Without this a start waits until every player has joined, stands in the game and has his leaderstats, tools, attributes and UI; one whose game spawns nobody by itself is not waited for",
+        help = "Return as soon as the session runs. Without this a start waits until every player has joined, stands in the game and has his leaderstats, tools, attributes and UI, for up to 10 s, and no loading screen is in front, for up to 30 s; one whose game spawns nobody by itself is not waited for",
         long,
         conflicts_with_all = ["until", "stop", "kill_orphans"]
     )]
@@ -2434,9 +2449,9 @@ pub(super) struct StartStopPlayArgs {
     pub(super) probe: bool,
     #[arg(skip)]
     pub(super) rejoin: Option<Chunk>,
-    /// Whether the start also waits until no loading screen hides the game.
+    /// How long the start also waits until no loading screen hides the game.
     #[arg(skip)]
-    pub(super) past_cover: bool,
+    pub(super) cover_seconds: u64,
     #[arg(skip)]
     pub(super) stop_on_failure: bool,
     #[arg(skip)]
@@ -2661,7 +2676,7 @@ impl TestPlayArgs {
             shot: self.shot,
             screen: self.screen,
             probe: false,
-            past_cover: false,
+            cover_seconds: 0,
             stop_on_failure: !self.keep_open,
             session_device: None,
         }
@@ -2965,7 +2980,12 @@ pub(super) struct ImportModelCommandArgs {
         value_name = "ID|PATH"
     )]
     pub(super) parent_settings_id: Option<String>,
-    #[arg(help = "Model file to import", short, long, value_name = "PATH")]
+    #[arg(
+        help = "Model file to import, or an HTML page to build as Roblox UI: a ScreenGui named after the file, with Roblox's fonts, in Scale",
+        short,
+        long,
+        value_name = "PATH"
+    )]
     pub(super) model: PathBuf,
     #[arg(
         help = "Project root directory",
@@ -3239,7 +3259,7 @@ pub(super) struct GotoArgs {
     #[command(flatten)]
     pub(super) bridge: BridgeConnectionArgs,
     #[arg(
-        help = "Parts, models or positions (X,Y,Z) to reach in this order",
+        help = "Parts, models or positions (X,Y,Z, or X,Z for the ground there) to reach in this order",
         value_name = "PART_PATH",
         required_unless_present = "pos"
     )]
@@ -3247,7 +3267,7 @@ pub(super) struct GotoArgs {
     #[arg(
         help = "A position to walk to after the others, for one that starts with a minus",
         long,
-        value_name = "X,Y,Z",
+        value_name = "X,Y,Z|X,Z",
         allow_hyphen_values = true
     )]
     pub(super) pos: Vec<String>,
@@ -3281,7 +3301,11 @@ pub(super) struct GotoArgs {
 
 #[derive(Parser)]
 pub(super) struct ShotArgs {
-    #[arg(long,conflicts_with_all=["client","player"],help="Show a closed StarterGui screen or window, on a clone, for this Edit capture only")]
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Show this closed screen or window, on a clone, for this capture only: of StarterGui in Edit, of the player in Play"
+    )]
     pub(super) preview: Option<String>,
     #[arg(
         long,
@@ -3289,6 +3313,12 @@ pub(super) struct ShotArgs {
         help = "Set PATH.PROPERTY=VALUE on the clone, or PROPERTY=VALUE on the screen itself"
     )]
     pub(super) preview_set: Vec<String>,
+    #[arg(
+        long,
+        value_name = "DESIGN",
+        help = "Compare the screen with its design, an HTML file or a picture: names what is more than 2 px off and puts the design under the screen in the PNG"
+    )]
+    pub(super) like: Option<PathBuf>,
     #[arg(long, help = "Crop the PNG to a GUI path")]
     pub(super) crop: Option<String>,
     #[arg(long, help = "Draw a border around a GUI path")]
@@ -3337,17 +3367,17 @@ pub(super) struct ShotArgs {
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub(super) struct CameraArgs {
     #[arg(
-        help = "Fill the picture with this path or point, from a side where nothing is in front of it; of what is not in Workspace a copy is shown",
+        help = "Fill the picture with this path or point, from a side where nothing is in front of it; of what is not in Workspace a copy is shown. X,Z is a player's eyes on the ground there",
         long,
-        value_name = "PATH|X,Y,Z",
+        value_name = "PATH|X,Y,Z|X,Z",
         allow_hyphen_values = true
     )]
     pub(super) look_at: Option<String>,
     #[arg(
-        help = "Look from here instead of the chosen side",
+        help = "Look from here instead of the chosen side; X,Z is from a player's eyes on the ground there",
         long,
         alias = "camera-position",
-        value_name = "X,Y,Z",
+        value_name = "X,Y,Z|X,Z",
         allow_hyphen_values = true,
         requires = "look_at"
     )]
@@ -3359,6 +3389,13 @@ pub(super) struct CameraArgs {
         requires = "look_at"
     )]
     pub(super) fov: Option<f64>,
+    #[arg(
+        help = "Show this animation on the rig --look-at names, as poses side by side or for `rs` as it runs, and judge its motion; a KeyframeSequence, a CurveAnimation, an Animation or an asset id, several at once to blend them",
+        long,
+        value_name = "ANIMATION",
+        requires = "look_at"
+    )]
+    pub(super) play: Vec<String>,
     #[arg(help = "Hide the interface for the picture and put it back", long)]
     pub(super) no_ui: bool,
     #[arg(
@@ -4009,6 +4046,10 @@ pub(super) struct PushEditorChangesArgs {
     pub(crate) saved_fields: Option<std::sync::Arc<crate::editor::types::PushSavedFields>>,
     #[arg(skip)]
     pub(crate) inline_release_tracking: Option<serde_json::Value>,
+    /// What the last sync left in the files, for a push that must not
+    /// overwrite what Studio changed since.
+    #[arg(skip)]
+    pub(crate) last_sync: Option<std::sync::Arc<std::collections::BTreeMap<PathBuf, String>>>,
     #[arg(skip)]
     pub(crate) written_stores:
         Option<std::sync::Arc<std::sync::Mutex<Vec<crate::editor::types::StoreWrite>>>>,
@@ -4070,6 +4111,7 @@ impl PushEditorChangesArgs {
             mutation_started: None,
             saved_fields: None,
             inline_release_tracking: None,
+            last_sync: None,
             written_stores: None,
             dropped: None,
             no_review: false,

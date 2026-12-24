@@ -1237,6 +1237,14 @@ fn record_input(
     let id = recording["recordingId"]
         .as_str()
         .context("Missing recording ID. Run `rbx re`")?;
+    let end =
+        || crate::daemon::try_daemon_control_request(op::RECORD_END, json!({"recordingId":id}));
+    if let Some(no_video) = recording["note"].as_str() {
+        end()?;
+        bail!(
+            "Nothing was done: {no_video}. Take pictures instead, as `rbx inp click PATH shot A.png`"
+        );
+    }
     let action = Instant::now();
     let outcome = dispatch();
     if let Ok(result) = &outcome
@@ -1248,10 +1256,8 @@ fn record_input(
             .saturating_sub(Duration::from_millis(sent));
         thread::sleep(Duration::from_millis(last + 50).saturating_sub(elapsed));
     }
-    let end = Instant::now();
-    let video =
-        crate::daemon::try_daemon_control_request(op::RECORD_END, json!({"recordingId":id}))?
-            .context("Recording ended before review. Use `rbx rf FILE`")?;
+    let ended = Instant::now();
+    let video = end()?.context("Recording ended before review. Use `rbx rf FILE`")?;
     let mut result = outcome?;
     let file = video["path"]
         .as_str()
@@ -1289,7 +1295,7 @@ fn record_input(
     }
     sheet["actionMs"] = json!(at);
     sheet["requestedMs"] = json!(offsets);
-    sheet["phasesMs"] = json!({"start":action.duration_since(started).as_millis(),"actionsAndCapture":end.duration_since(action).as_millis(),"encode":review.duration_since(end).as_millis(),"review":review.elapsed().as_millis()});
+    sheet["phasesMs"] = json!({"start":action.duration_since(started).as_millis(),"actionsAndCapture":ended.duration_since(action).as_millis(),"encode":review.duration_since(ended).as_millis(),"review":review.elapsed().as_millis()});
     if let Some(warning) = video.get("frameCapWarning") {
         result["frameCapWarning"] = warning.clone();
     }
@@ -1463,7 +1469,7 @@ pub(crate) fn input(mut args: InputArgs, project: Option<&Path>) -> Result<()> {
                 .context(
                     "Input completed. Retry just the observation with lc on the same player",
                 )?;
-            result["result"] = crate::studio::automation::returned_value(&observed);
+            crate::studio::automation::put_returned(&mut result, "result", &observed);
         }
         if let Some(path) = &args.shot {
             let shot = capture(path)

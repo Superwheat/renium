@@ -204,13 +204,20 @@ pub(crate) fn started_unix(pid: u32) -> Option<u64> {
 
 /// What is `%LOCALAPPDATA%\Roblox` to the Studio that ran last.
 pub(crate) fn roblox_directory() -> Option<PathBuf> {
-    let home = PathBuf::from(env::var_os("HOME")?);
-    let data =
-        env::var_os("XDG_DATA_HOME").map_or_else(|| home.join(".local/share"), PathBuf::from);
-    roblox_directory_in(&[
-        data.join("vinegar"),
-        home.join(".var/app").join(FLATPAK_APP).join("data/vinegar"),
-    ])
+    roblox_directory_in(&folders().collect::<Vec<_>>())
+}
+
+/// Where Vinegar keeps its things, as a command of its own and as the Flatpak.
+pub(super) fn folders() -> impl Iterator<Item = PathBuf> {
+    let home = env::var_os("HOME").map(PathBuf::from);
+    home.into_iter().flat_map(|home| {
+        let data =
+            env::var_os("XDG_DATA_HOME").map_or_else(|| home.join(".local/share"), PathBuf::from);
+        [
+            data.join("vinegar"),
+            home.join(".var/app").join(FLATPAK_APP).join("data/vinegar"),
+        ]
+    })
 }
 
 /// Vinegar keeps the folder in its own; a prefix from before it did so holds

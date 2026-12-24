@@ -189,10 +189,10 @@ do
 	local game = client()
 	game.spawn(0)
 	game.shown.cover = "Loading.Back"
-	assert(game.ready(10) < 1, "a start with a condition of its own does not wait for a loading screen")
+	assert(game.ready(10) < 1, "a start with a condition on the screen does not wait for a loading screen")
 	game.shown.asked = true
 	local after, waiting = game.ready(3)
-	assert(after > 3 and waiting == "is behind Loading.Back", waiting)
+	assert(after > 3 and waiting == "is behind Loading.Back, which covers the screen; `rbx wait -p 1 'not Loading.Back'` waits for the end of it", waiting)
 	after, waiting = game.ready(10, { [4] = function() game.shown.cover = nil end })
 	assert(after > 4 and after < 4.3 and waiting == nil, `the screen is clear at 4 s, got {after}`)
 end

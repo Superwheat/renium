@@ -9,6 +9,7 @@ pub(super) fn from_report(
         operation,
         NativeOperation::UndoSelection
             | NativeOperation::PackageNotices
+            | NativeOperation::TextureMemory
             | NativeOperation::AudioGate
             | NativeOperation::FpsUnlock
             | NativeOperation::SeparateSaves
