@@ -38,6 +38,8 @@ impl Scratch {
             .env("APPDATA", &self.0)
             .env_remove("XDG_DATA_HOME")
             .env_remove("XDG_CONFIG_HOME")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CODEX_HOME")
             .env("RENIUM_NO_AUDIO_HELPERS", "1")
             .env_remove("RENIUM_AGENT_CLI");
         command
@@ -379,6 +381,26 @@ fn install_registers_claude_code_and_codex_once_and_uninstall_restores_them() {
     );
     assert_eq!(fs::read_to_string(&claude_path).unwrap(), claude);
     assert_eq!(fs::read_to_string(&codex_path).unwrap(), codex);
+
+    let moved = ["c", "x", "g"].map(|name| home.0.join("moved").join(name));
+    fs::create_dir_all(moved[2].join("opencode")).unwrap();
+    moved[..2].iter().for_each(|m| fs::create_dir(m).unwrap());
+    let variables = ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME"];
+    let output = home
+        .command(&["--output-mode", "json", "mcp", "--install"])
+        .envs(variables.iter().zip(&moved))
+        .output()
+        .unwrap();
+    let installed: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        installed["changed"],
+        json!([
+            moved[0].join(".claude.json"),
+            moved[1].join("config.toml"),
+            moved[2].join("opencode").join("opencode.json"),
+        ]),
+        "{installed}"
+    );
 }
 
 /// A publish that only says what it would do, held like any other.
