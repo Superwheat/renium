@@ -1297,6 +1297,33 @@ fn an_older_property_name_replaces_the_values_studio_saved_for_it() {
 }
 
 #[test]
+fn targets_in_several_services_change_in_one_call() {
+    let fx = Fixture::new("across-services");
+    let project = fx.path(".");
+    let run = |args: &[&str]| fx.text(&[args, &["--project", &project]].concat()).ok();
+    run(&["bs", "Door", "Helper", "Config", "-p", "@Price=5"]);
+    let price =
+        |service: &str, at: usize| fx.read_store(service).instances[at].attributes["Price"].clone();
+    assert_eq!(
+        [
+            price("Workspace", 2),
+            price("Workspace", 8),
+            price("ReplicatedStorage", 2)
+        ],
+        [json!(5), json!(5), json!(5)]
+    );
+    run(&["mv", "Helper", "Config", "-I", "ServerScriptService.Kept"]);
+    let held = fx.names("ServerScriptService");
+    assert_eq!(held, ["ServerScriptService", "Kept", "Helper", "Config"]);
+    run(&["br", "Helper", "Spawner"]);
+    assert!(
+        !fx.names("ServerScriptService")
+            .contains(&"Helper".to_string())
+    );
+    assert!(!fx.names("Workspace").contains(&"Spawner".to_string()));
+}
+
+#[test]
 fn every_font_item_names_a_font() {
     let database = rbx_reflection_database::get().unwrap();
     for name in database.enums["Font"].items.keys() {

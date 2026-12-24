@@ -7,7 +7,7 @@ These commands read and write the project files, not Studio: instances live in `
 - A target is `SERVICE PATH`, `SERVICE.PATH`, a file, or only a name or the end of a path (`Shop.Buy`), with dots or slashes and in any letter case. Of several that match, a read takes the one nearest its service; an edit refuses and lists them.
 - `Border[4]` is the fourth sibling of that name. Dots and slashes inside a name are written as they are (`Map.Meshes/Tyre.001`).
 - A service without a path is the service itself. `-i ID` picks an instance by the ID that `--output-mode json` prints.
-- `tr`, `in`, `bs`, `br` and `mv` take several targets.
+- `tr`, `in`, `bs`, `br` and `mv` take several targets, also in several services.
 - Files that Git, an editor or another tool made, renamed or deleted count at once.
 
 ## Find instances

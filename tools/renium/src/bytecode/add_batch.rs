@@ -31,8 +31,8 @@ use crate::bytecode::references::{
 };
 use crate::bytecode::store_index::{Located, StoreIndex};
 use crate::bytecode::target::{
-    MappedStores, Route, SEPARATORS, Target, check_service, leading_service, reject_mapped_root,
-    split_number,
+    MappedStores, Route, SEPARATORS, Target, check_service, known_here, leading_service,
+    reject_mapped_root, split_number,
 };
 use crate::bytecode::{
     FolderSpellings, ScriptFiles, SettingsFileLock, SourcePathsBefore, acquire_settings_file_locks,
@@ -440,6 +440,25 @@ pub(crate) fn moves_between(
         })
     });
     ops.collect()
+}
+
+/// Runs what `op` makes of each of the `targets` of a command as one batch
+/// where they are paths in several services, the first in `service`.
+pub(crate) fn run_across_services(
+    service: Option<&str>,
+    targets: &[String],
+    op: impl Fn(&str) -> Value,
+    (push, override_packages): (bool, bool),
+) -> Result<Option<Value>> {
+    let services = targets.iter().map(|path| leading_service(path, known_here));
+    let services = services.collect::<Option<Vec<_>>>().unwrap_or_default();
+    if services.first().copied() != service || services.iter().all(|other| Some(*other) == service)
+    {
+        return Ok(None);
+    }
+    let ops = targets.iter().map(|path| BatchOp::read(op(path)));
+    let ops = ops.collect();
+    run_batch(ops, None, Path::new("."), push, override_packages).map(Some)
 }
 
 /// Runs a batch in the project at `root` and answers what it did.
