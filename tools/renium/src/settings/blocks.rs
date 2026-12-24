@@ -2270,11 +2270,11 @@ impl<'a> BlockStore<'a> {
     /// reference, a marker in place of each pool entry: of the blocks whose
     /// table holds one of `strings`, or of every block where there are none.
     /// Blocks are read a few at a time, each batch on a budget of its own.
-    fn rows_where(
+    fn rows_where<T: Send>(
         &self,
         strings: Option<&AHashSet<&str>>,
-        wanted: impl Fn(&DecodedRowValues) -> bool + Sync,
-    ) -> Result<Vec<usize>> {
+        wanted: impl Fn(&DecodedRowValues) -> Option<T> + Sync,
+    ) -> Result<Vec<(usize, T)>> {
         let long = (strings.into_iter().flatten())
             .filter(|text| text.len() >= POOL_MIN_BYTES)
             .map(|text| digest(&[text.as_bytes()]))
@@ -2302,8 +2302,8 @@ impl<'a> BlockStore<'a> {
                     let referring = |_: &str, kind: u8| REFERRING_KINDS.contains(&kind);
                     self.values(&open, &mut values, |_| true, referring, Texts::Marked)?;
                     let rows = block.rows().zip(&values);
-                    Ok((rows.filter(|(_, values)| wanted(values)))
-                        .map(|(row, _)| row)
+                    Ok(rows
+                        .filter_map(|(row, values)| Some((row, wanted(values)?)))
                         .collect::<Vec<_>>())
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -4964,12 +4964,25 @@ impl EditedStore {
         let _span = crate::app::profile::span("store rows found by values");
         let rows = self.store.rows_where(strings, |row| {
             let mut values = row.properties.values().chain(row.attributes.values());
-            values.any(&wanted)
+            values.any(&wanted).then_some(())
         })?;
         let rows = (rows.into_iter())
+            .map(|(row, ())| row)
             .filter(|row| !self.complete[*row])
             .collect::<Vec<_>>();
         self.materialize(document, &rows)
+    }
+
+    /// Each instance not made complete that refers to others by position,
+    /// with the rows it names.
+    pub(crate) fn positions_held(&self) -> Result<Vec<(usize, Vec<usize>)>> {
+        let _span = crate::app::profile::span("references by position found");
+        let mut held = self.store.rows_where(None, |row| {
+            let named = positions_named(row.properties.values().chain(row.attributes.values()));
+            (!named.is_empty()).then_some(named)
+        })?;
+        held.retain(|(row, _)| !self.complete[*row]);
+        Ok(held)
     }
 
     /// Refuses a read into a document whose rows are no more the store's.

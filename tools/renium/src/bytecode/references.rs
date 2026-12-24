@@ -24,7 +24,7 @@ use crate::settings::bytecode::property_edit::{
     RetainedPropertyColumns, read_for_structural_edit_if_contains,
 };
 use crate::settings::bytecode::{
-    SETTINGS_REFERENCE_SELECTOR_KEYS, SettingsBytecode, SettingsBytecodeInstance,
+    SETTINGS_REFERENCE_SELECTOR_KEYS, SettingsBytecode, SettingsBytecodeInstance, positions_named,
     settings_reference_index, strict_reference_path, visit_reference_objects_mut,
 };
 use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
@@ -1052,37 +1052,73 @@ fn names_by_selector(value: &Value) -> bool {
     }
 }
 
-/// Gives each reference by position in a store the id and the path of its
-/// target, before an edit takes instances out of the store. Returns the
-/// instances that held one.
+/// The references by position in a store: the row each names and the row that
+/// holds it.
+pub(crate) struct Positions {
+    held: Vec<(usize, usize)>,
+    /// How many rows of the document were looked at.
+    seen: usize,
+}
+
+impl Positions {
+    /// Those the store at `stored` holds, and those of the rows its document
+    /// holds whole.
+    pub(crate) fn of(
+        document: &SettingsBytecode,
+        stored: &RetainedPropertyColumns,
+    ) -> Result<Self> {
+        let held = stored.positions_held()?.into_iter();
+        let held = held.flat_map(|(row, named)| named.into_iter().map(move |at| (at, row)));
+        let mut positions = Self {
+            held: held.collect(),
+            seen: 0,
+        };
+        positions.look_further(document);
+        Ok(positions)
+    }
+
+    /// Takes those of the instances added since.
+    fn look_further(&mut self, document: &SettingsBytecode) {
+        let rows = (document.instances.iter().enumerate()).skip(self.seen);
+        let held = rows.flat_map(|(row, instance)| {
+            let values = (instance.properties.values()).chain(instance.attributes.values());
+            let named = positions_named(values);
+            named.into_iter().map(move |at| (at, row))
+        });
+        self.held.extend(held);
+        self.held.sort_unstable();
+        self.held.dedup();
+        self.seen = document.instances.len();
+    }
+
+    /// The instances that refer to one at `rows` by its position.
+    pub(crate) fn holders_of(&mut self, document: &SettingsBytecode, rows: &[usize]) -> Vec<usize> {
+        if self.seen < document.instances.len() {
+            self.look_further(document);
+        }
+        let holders = rows.iter().flat_map(|row| {
+            let from = self.held.partition_point(|(named, _)| named < row);
+            let named = self.held[from..].iter();
+            named
+                .take_while(move |(named, _)| named == row)
+                .map(|(_, holder)| *holder)
+        });
+        holders.collect()
+    }
+}
+
+/// Gives the references by position to and from the instances at `leaving`,
+/// which an edit takes out of the store, the id and the path of their target.
+/// `holders` are the instances that hold one, whole in the document.
 pub(crate) fn name_positions(
     (document, index): (&mut SettingsBytecode, &mut StoreIndex),
-    stored: &mut RetainedPropertyColumns,
+    holders: impl IntoIterator<Item = usize>,
+    leaving: &HashSet<usize>,
     above: &[String],
-) -> Result<Vec<usize>> {
-    fn has_position(value: &Value) -> bool {
-        match value {
-            Value::Array(values) => values.iter().any(has_position),
-            Value::Object(object) => {
-                object.contains_key("instanceIndex") || object.values().any(has_position)
-            }
-            _ => false,
-        }
-    }
-    stored.materialize_where(document, None, has_position)?;
-    let holds = |instance: &SettingsBytecodeInstance| {
-        let mut values = instance
-            .properties
-            .values()
-            .chain(instance.attributes.values());
-        values.any(has_position)
-    };
-    let rows = (document.instances.iter().enumerate())
-        .filter(|(_, instance)| holds(instance))
-        .map(|(row, _)| row)
-        .collect::<Vec<_>>();
-    for row in &rows {
-        let instance = &mut document.instances[*row];
+) {
+    for row in holders {
+        let leaves = leaving.contains(&row);
+        let instance = &mut document.instances[row];
         let mut records = [
             std::mem::take(&mut instance.properties),
             std::mem::take(&mut instance.attributes),
@@ -1091,7 +1127,8 @@ pub(crate) fn name_positions(
             visit_reference_objects_mut(record, |reference| {
                 let at = reference.get("instanceIndex");
                 let at = at.and_then(settings_reference_index);
-                let Some(at) = at.filter(|at| *at < document.instances.len()) else {
+                let named = |at: &usize| leaves || leaving.contains(at);
+                let Some(at) = at.filter(|at| *at < document.instances.len() && named(at)) else {
                     return;
                 };
                 if !reference.contains_key("pathSegments") {
@@ -1102,10 +1139,9 @@ pub(crate) fn name_positions(
             });
         }
         let [properties, attributes] = records;
-        let instance = &mut document.instances[*row];
+        let instance = &mut document.instances[row];
         (instance.properties, instance.attributes) = (properties, attributes);
     }
-    Ok(rows)
 }
 
 /// Gives their values to the instances of a store read by its instances

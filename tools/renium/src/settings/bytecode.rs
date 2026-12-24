@@ -6472,6 +6472,18 @@ pub(crate) fn for_each_reference(value: &Value, visit: &mut impl FnMut(&Map<Stri
     }
 }
 
+/// The rows the references inside `values` name by position.
+pub(crate) fn positions_named<'v>(values: impl Iterator<Item = &'v Value>) -> Vec<usize> {
+    let mut named = Vec::new();
+    for value in values {
+        for_each_reference(value, &mut |reference| {
+            let at = reference.get("instanceIndex");
+            named.extend(at.and_then(settings_reference_index));
+        });
+    }
+    named
+}
+
 fn holds_reference(value: &Value) -> bool {
     match value {
         Value::Array(values) => values.iter().any(holds_reference),

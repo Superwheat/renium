@@ -911,6 +911,13 @@ impl RetainedPropertyColumns {
         }
     }
 
+    /// The instances of a store read by its instances that refer to others by
+    /// position, each with the rows it names, but those the document holds
+    /// whole.
+    pub(crate) fn positions_held(&self) -> Result<Vec<(usize, Vec<usize>)>> {
+        (self.blocks.as_ref()).map_or_else(|| Ok(Vec::new()), |store| store.positions_held())
+    }
+
     /// `encode` after an edit of `read_for_structural_edit` that added,
     /// removed or moved instances, each one known by its id.
     pub(crate) fn encode_restructured(&self, document: &SettingsBytecode) -> Result<Vec<u8>> {
