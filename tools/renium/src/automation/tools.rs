@@ -176,9 +176,9 @@ pub(crate) fn asset_search_command(args: AssetSearchArgs) -> anyhow::Result<()> 
     };
     if let Some(shot) = args.shot {
         let shown = |record: &Value| record["textureId"].as_u64().or(record["id"].as_u64());
-        let ids = items(&result, "results")
-            .iter()
-            .filter_map(shown)
+        let ids = (items(&result, "results").iter().enumerate())
+            .filter(|(_, record)| record["problem"].is_null())
+            .filter_map(|(index, record)| Some((index + 1, shown(record)?)))
             .collect::<Vec<_>>();
         anyhow::ensure!(!ids.is_empty(), "Nothing was found for {:?}", args.query);
         let output = match shot {

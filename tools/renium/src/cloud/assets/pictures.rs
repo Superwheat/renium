@@ -18,8 +18,9 @@ const MOST_BYTES: u64 = 4 * 1024 * 1024;
 
 /// The addresses of Roblox's own pictures of `ids`; one it still draws is
 /// waited for.
-fn addresses(ids: &[u64]) -> Result<Vec<Option<String>>> {
-    let asked = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+fn addresses(ids: &[(usize, u64)]) -> Result<Vec<Option<String>>> {
+    let asked = ids.iter().map(|(_, id)| id.to_string());
+    let asked = asked.collect::<Vec<_>>().join(",");
     let url = format!(
         "https://thumbnails.roblox.com/v1/assets?assetIds={asked}&returnPolicy=PlaceHolder&size={SIDE}x{SIDE}&format=Png"
     );
@@ -32,7 +33,7 @@ fn addresses(ids: &[u64]) -> Result<Vec<Option<String>>> {
             thread::sleep(Duration::from_millis(700));
             continue;
         }
-        let address = |id: &u64| {
+        let address = |(_, id): &(usize, u64)| {
             let mut found = pictures.iter().filter(|picture| picture["targetId"] == *id);
             let picture = found.find(|picture| picture["state"] == "Completed")?;
             picture["imageUrl"].as_str().map(str::to_string)
@@ -91,16 +92,16 @@ fn on_ground(png: &[u8]) -> Result<Vec<u8>> {
 
 /// Writes Roblox's pictures of `ids` to `output`, each over its place in the
 /// list and its id. Returns the ids it has no picture of.
-pub(crate) fn sheet(ids: &[u64], output: &Path) -> Result<Vec<u64>> {
+pub(crate) fn sheet(ids: &[(usize, u64)], output: &Path) -> Result<Vec<u64>> {
     let addresses = addresses(ids)?;
     let drawn = read_many(ASKED_AT_ONCE, &addresses, |address| {
         on_ground(&fetch(address.as_deref().context("No picture")?)?)
     });
     let mut sheet = Sheet::new((SIDE, SIDE), ids.len(), true);
     let mut missing = Vec::new();
-    for (index, (id, (_, pixels))) in ids.iter().zip(drawn).enumerate() {
+    for (index, ((place, id), (_, pixels))) in ids.iter().zip(drawn).enumerate() {
         match pixels {
-            Ok(pixels) => sheet.add(index, &pixels, &format!("#{} {id}", index + 1)),
+            Ok(pixels) => sheet.add(index, &pixels, &format!("#{place} {id}")),
             Err(_) => missing.push(*id),
         }
     }

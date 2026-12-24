@@ -1235,19 +1235,21 @@ fn record_action(
     let id = recording["recordingId"]
         .as_str()
         .context("Missing recording ID. Run `rbx re`")?;
-    let end =
-        || crate::daemon::try_daemon_control_request(op::RECORD_END, json!({"recordingId":id}));
+    let end = |action_ms: Option<u64>| {
+        let which = json!({ "recordingId": id, "actionMs": action_ms });
+        crate::daemon::try_daemon_control_request(op::RECORD_END, which)
+    };
     if let Some(no_video) = recording["note"].as_str() {
-        end()?;
+        end(None)?;
         bail!(
             "Nothing was done: {no_video}. Take pictures instead, as `rbx inp click PATH shot A.png`"
         );
     }
     let action = Instant::now();
-    let outcome = dispatch(&recording);
-    if let Ok(result) = &outcome
-        && let Some(sent) = result["actionUnixMs"].as_u64()
-    {
+    let mut outcome = dispatch(&recording);
+    let sent = (outcome.as_mut().ok())
+        .and_then(|result| result.as_object_mut()?.remove("actionUnixMs")?.as_u64());
+    if let Some(sent) = sent {
         let elapsed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -1255,23 +1257,23 @@ fn record_action(
         thread::sleep(Duration::from_millis(last + 50).saturating_sub(elapsed));
     }
     let ended = Instant::now();
-    let video = end()?.context("Recording ended before review. Use `rbx rf FILE`")?;
+    let start = recording["startedUnixMs"].as_u64();
+    let at = sent
+        .zip(start)
+        .map(|(sent, start)| sent.saturating_sub(start));
+    let mut video = end(at)?.context("Recording ended before review. Use `rbx rf FILE`")?;
     let mut result = outcome?;
+    if !video["motion"].is_null() {
+        result["motion"] = video["motion"].take();
+    }
+    add_wrong(&mut result, &mut video);
     let file = video["path"]
         .as_str()
         .context("Recording has no path. Check `rbx rf --help`")?;
     let review = Instant::now();
-    let start = recording["startedUnixMs"]
-        .as_u64()
-        .context("Missing start time. Use `rbx rf FILE`")?;
-    let at = result
-        .as_object_mut()
-        .and_then(|r| r.remove("actionUnixMs"))
-        .and_then(|t| t.as_u64())
-        .with_context(|| {
-            format!("No input was sent. Review the recording with `rbx rf \"{file}\"`")
-        })?
-        .saturating_sub(start);
+    let at = at.with_context(|| {
+        format!("No input was sent. Review the recording with `rbx rf \"{file}\"`")
+    })?;
     let sample = offsets.iter().map(|delay| at + delay).collect::<Vec<_>>();
     let mut sheet = match crate::studio::automation::recording_review::review_selected(
         Path::new(file),
@@ -1300,6 +1302,20 @@ fn record_action(
     sheet["video"] = json!(file);
     result["framesReview"] = sheet;
     Ok(result)
+}
+
+fn add_wrong(result: &mut Value, more: &mut Value) {
+    let mut wrong = more["looksWrong"].take();
+    if let Some(lines) = wrong.as_array_mut() {
+        lines.extend(
+            result["looksWrong"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .cloned(),
+        );
+        result["looksWrong"] = wrong;
+    }
 }
 
 /// `sc --frames-ms`: the moments after an effect is played, or after the Luau
@@ -1516,15 +1532,13 @@ pub(crate) fn input(mut args: InputArgs, project: Option<&Path>) -> Result<()> {
             crate::studio::automation::put_returned(&mut result, "result", &observed);
         }
         if let Some(path) = &args.shot {
-            let shot = capture(path)
+            let mut shot = capture(path)
                 .context("Input completed. Retry just the capture with sc on the same player")?;
             result["shot"] = shot["path"].clone();
             if !shot["stillMoving"].is_null() {
                 result["stillMoving"] = shot["stillMoving"].clone();
             }
-            if !shot["looksWrong"].is_null() {
-                result["looksWrong"] = shot["looksWrong"].clone();
-            }
+            add_wrong(&mut result, &mut shot);
             if let Some(point) = shot.get("clickAs") {
                 result["clickAs"] = point.clone();
             }
@@ -1951,6 +1965,7 @@ mod open_check_tests {
                     "recordingId": "r", "startedUnixMs": 1000, "client": !plays,
                     "actionUnixMs": plays.then_some(1500),
                     "effect": plays.then_some("1 burst of 30 particles, gone after 0.5 s"),
+                    "looksWrong": plays.then_some(["a texture did not load"]),
                 })
             }
             op::LUAU => {
@@ -1963,7 +1978,11 @@ mod open_check_tests {
                 assert!(code.contains("VFX.hit(root(), 1)"));
                 json!({ "results": [2000.0, "done"] })
             }
-            _ => json!({ "path": "missing.mp4" }),
+            _ => json!({
+                "path": "missing.mp4",
+                "motion": { "sounds": params["actionMs"] },
+                "looksWrong": ["slides"],
+            }),
         }));
         let played = ask(&["--look-at", "ReplicatedStorage.Hit", "--frames-ms", "0,1"]).unwrap();
         let ran = ask(&["-p", "1", "--run", "VFX.hit(root(), 1)", "--frames-ms", "0"]).unwrap();
@@ -1973,6 +1992,15 @@ mod open_check_tests {
             "1 burst of 30 particles, gone after 0.5 s"
         );
         assert_eq!(ran["result"], "done");
+        assert_eq!(
+            (&played["motion"]["sounds"], &ran["motion"]["sounds"]),
+            (&json!(500), &json!(1000)),
+            "times count from the action"
+        );
+        assert_eq!(
+            played["looksWrong"],
+            json!(["slides", "a texture did not load"])
+        );
         for (answer, action) in [(&played, "played"), (&ran, "ran")] {
             assert!(
                 answer["framesReviewError"].is_string(),

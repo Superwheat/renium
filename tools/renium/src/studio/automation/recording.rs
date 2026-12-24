@@ -62,6 +62,8 @@ struct StartRequest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct EndRequest {
     recording_id: Option<String>,
+    /// When what it was made for happened: the times it tells count from there.
+    action_ms: Option<u64>,
 }
 
 struct ActiveRecording {
@@ -1633,7 +1635,8 @@ pub(crate) fn end(parameters: &Value, bridge: &BridgeServer) -> Result<Value> {
     };
     active.stop.store(true, Ordering::Relaxed);
     // Gone with its Play when that has stopped.
-    let video_of = Some((active.started, active.max_seconds));
+    let action = active.started + Duration::from_millis(request.action_ms.unwrap_or_default());
+    let video_of = Some((action, active.max_seconds));
     let said = (active.view.take()).and_then(|view| view.give_back(bridge, video_of).ok());
     let mut result = match active.worker.take() {
         Some(worker) => {

@@ -3288,7 +3288,7 @@ pub(super) struct ShotArgs {
         help = "Show these moments side by side, in ms from when the effect --look-at names is played or --run starts",
         long,
         value_name = "0,100,250,600",
-        conflicts_with_all = ["preview", "crop", "annotate", "wait_assets", "output", "png"]
+        conflicts_with_all = ["preview", "like", "crop", "annotate", "wait_assets", "output", "png"]
     )]
     pub(super) frames_ms: Option<String>,
     #[arg(
