@@ -126,11 +126,15 @@ end
 -- What a recording tells of the sounds that `act` plays, the client having
 -- run for a second before with those that `before` left playing. The video
 -- ends after `seconds`.
-local function recorded(before, act, seconds: number?): (string, string)
+local function recorded(before, act, seconds: number?, fresh: boolean?): (string, string)
 	clock, due, all, signals = 100, {}, {}, { added = {}, beat = {} }
+	local beat = signal(signals.beat)
+	function beat:Wait()
+		pass(1 / 60)
+	end
 	local services = {
 		CoreGui = "CoreGui",
-		RunService = { Heartbeat = signal(signals.beat) },
+		RunService = { Heartbeat = beat },
 		SoundService = { RolloffScale = 1, GetListener = function()
 			return Enum.ListenerType.Camera, nil
 		end },
@@ -167,14 +171,15 @@ local function recorded(before, act, seconds: number?): (string, string)
 		Enum = Enum,
 	}
 	local world = before()
-	local report, stop = luau.load(SOURCE, { environment = env })().follow(function(target)
+	local report, stop, began = luau.load(SOURCE, { environment = env })().follow(function(target)
 		return target.Name
 	end)
 	pass(1)
 	act(world)
+	assert(not fresh or began(0.999), "what an input played")
+	local lines, faults = report(if fresh then 0.999 else 1, seconds or 30, fresh)
 	stop()
 	assert(#signals.beat == 0 and #signals.added == 0, "the client is still followed")
-	local lines, faults = report(1, seconds or 30)
 	return table.concat(lines, "\n"), table.concat(faults, "\n")
 end
 local function same(got: string, want: string)
@@ -252,6 +257,24 @@ do -- what a player hears wrong
 		.. "2: set in 0.35 s late, still loading; preload it with ContentProvider:PreloadAsync (at 0 s)\n"
 		.. "4: cut off at volume 1 in its loop; fade it out first (at 0.5 s)\n"
 		.. "5: cut off at volume 1 after 0.52 of 2 s; fade it out first (at 0.52 s)")
+end
+
+do -- what an input played, beside music and steps, one sound still loading
+	local late
+	local lines, faults = recorded(function()
+		play(sound("1", { Looped = true }))
+		late = sound("4", { IsLoaded = false })
+		return { sound("2"), sound("3", { SoundId = "rbxasset://sounds/step.mp3" }), late }
+	end, function(world)
+		for _, each in world do
+			play(each)
+		end
+		table.insert(due, { at = clock + 0.15, callback = function()
+			late.IsLoaded = true
+		end })
+	end, nil, true)
+	same(lines, "2: 0, 2 s long, volume 1\n4: 0, 2 s long, volume 1")
+	same(faults, "4: set in 0.25 s late, still loading; preload it with ContentProvider:PreloadAsync (at 0 s)")
 end
 
 do -- what goes on after the video ended

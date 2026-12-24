@@ -52,7 +52,7 @@ Creator Store search and Studio insertion/generation:
 ```powershell
 rbx as "wooden crate" --limit 5
 rbx as "smoke flipbook" --type Decal --limit 12 --shot
-rbx as "sword hit" --type SoundEffect --creator ProSoundEffects --details --fields id,name,heard
+rbx as "sword hit" 123456789 --type SoundEffect --creator ProSoundEffects --details --fields id,name,heard   # beside one you have
 rbx ai ASSET_ID --parent Workspace --name Crate
 rbx gm "small wooden crate" --parent Workspace --name GeneratedCrate --wait-job
 rbx js JOB_ID --wait-seconds 30
@@ -60,8 +60,8 @@ rbx js JOB_ID --wait-seconds 30
 
 `--wait-job [SECONDS]` returns the result as soon as the job finishes (default and maximum 120 seconds). For parallel work omit the flag, then batch `js JOB_ID --wait-seconds 120` for running jobs. A failed or cancelled job reports a failure. If only the status check fails, the result keeps the job ID with `waitError`; continue with `js JOB_ID`. Never submit the same generation again just to check progress.
 
-`as --type` takes Model, Decal (also image), Audio (sound), Music, SoundEffect (sfx), MeshPart (mesh), Plugin, Video and FontFamily. A result shows `hasScripts`, the `price` of one that costs money, the `textureId` of a picture and the `seconds` and `genre` of a sound; check them before inserting. `--shot` draws the results side by side on gray with their number and id, so that you choose a texture, decal or model by its look: a name says little, and a texture on black or white shows its ground. Ids instead of a search (`as 446111271,243660364 --shot`) tell and show what those are. `--details` gives everything the store says of each result, also for `--fields id,name,description`. `--creator NAME` shows only what that user made.
-Sounds by name alone are mostly uploads of players, often taken from other games. `--creator ProSoundEffects` (effects) and `--creator APMOfficial` (music) search the licensed library, which every game may play, and with `--details` each result has `heard`: length, loudness, the seconds of its hits, silence before it sets in and whether it loops evenly.
+`as --type` takes Model, Decal (also image), Audio (sound), Music, SoundEffect (sfx), MeshPart (mesh), Plugin, Video and FontFamily. A result shows `hasScripts`, the `price` of one that costs money, the `textureId` of a picture and the `seconds` and `genre` of a sound; check them before inserting. `--shot` draws the results side by side on gray with their number and id, so that you choose a texture, decal or model by its look: a name says little, and a texture on black or white shows its ground. Ids instead of a search (`as 446111271,243660364 --shot`) tell and show what those are, alone or beside a search. `--details` gives everything the store says of each result, also for `--fields id,name,description`. `--creator NAME` shows only what that user made.
+Sounds by name alone are mostly uploads of players, often taken from other games. `--creator ProSoundEffects` (effects) and `--creator APMOfficial` (music) search the licensed library, which every game may play, and with `--details` each result and each id you name has `heard`: length, loudness, the seconds of its hits, silence before it sets in and whether it loops evenly.
 
 `ai` takes an ID, `rbxassetid://ID` or a store link, and finds the type itself. What `ai`, or `gm` once its job is done, made is in the project files too (`filesPulled`), so its path works in `bs`, `in` and `rm` at once; `filesError` says why not. Delete what you inserted only to look at.
 

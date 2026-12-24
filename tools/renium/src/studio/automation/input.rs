@@ -20,8 +20,8 @@ use super::{
 };
 use super::{
     VirtualInputFailure, add_screen, client_viewport_size, frames, input_target,
-    merge_virtual_input_results, note_system_ui, put_returned, read_screen, send_virtual_input,
-    virtual_wait_actions, wait_for_player_bridge,
+    merge_virtual_input_results, note_system_ui, put_returned, read_screen, samples,
+    send_virtual_input, virtual_wait_actions, wait_for_player_bridge,
 };
 use crate::cli::ScreenReadArgs;
 use crate::studio::bridge::{BridgeServer, BridgeTarget};
@@ -46,6 +46,9 @@ pub(super) struct InputRequest {
     no_settle: bool,
     #[serde(default)]
     read: Vec<String>,
+    /// What is read every frame while the actions run.
+    #[serde(default)]
+    sample: Vec<String>,
     /// The Luau run that a list which ends in a hold makes before it lets go.
     result: Option<Value>,
     #[serde(rename = "bridgePorts")]
@@ -1277,6 +1280,7 @@ fn flush_non_gamepad_actions(
         profile_seconds: ctx.request.profile_seconds.filter(|_| measure),
         time_action: measure && ctx.request.time_action,
         no_settle: true,
+        sample: Vec::new(),
         read: Vec::new(),
         result: None,
         _bridge_ports: None,
@@ -1739,12 +1743,25 @@ pub(crate) fn input_result(
         .and_then(|_| frames::lift(bridge, BridgeTarget::Client, player));
     let actions = request.actions.clone();
     let asks = request.result.is_some() || !request.read.is_empty();
+    let sampled = !request.sample.is_empty();
+    if sampled {
+        samples::start(run, player, &request.sample)?;
+    }
     let sent = match closing_release(&actions).filter(|_| asks) {
         Some(at) => read_while_held(&mut request, at, bridge, run),
         None => sent_input_result(&request, bridge),
     };
-    let mut result = sent.map_err(|error| stopped_chain_error(error, &actions))?;
     let player = request.player.as_deref();
+    let samples = sampled.then(|| {
+        let call = json!([player, parameters["actions"], request.sample]);
+        samples::finish(run, bridge, player, &call)
+    });
+    let mut result = sent.map_err(|error| stopped_chain_error(error, &actions))?;
+    match samples {
+        Some(Ok(lines)) => result["samples"] = json!(lines),
+        Some(Err(error)) => result["samples"] = json!(format!("could not be read: {error:#}")),
+        None => {}
+    }
     if let Some(profile) = result.get_mut("profile") {
         frames::say_held(profile, player);
     }

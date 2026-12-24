@@ -67,6 +67,7 @@ function BridgePlayer.create(coveredBy: () -> string?)
 	local shieldedAt = 0
 	local restsAt, restsSince = Vector3.zero, 0
 	local spawns = true
+	local diedAt = nil
 	local cover, lookedAt = nil, -LOOK_SECONDS
 
 	local function arrived(name)
@@ -96,6 +97,10 @@ function BridgePlayer.create(coveredBy: () -> string?)
 				arrived(name)
 			elseif child:IsA("ForceField") then
 				shieldedAt = os.clock()
+			elseif child:IsA("Humanoid") then
+				child.Died:Connect(function()
+					diedAt = os.clock()
+				end)
 			end
 		end)
 	end
@@ -111,6 +116,13 @@ function BridgePlayer.create(coveredBy: () -> string?)
 			end
 		end)
 		player.CharacterAdded:Connect(characterAdded)
+		player:GetAttributeChangedSignal("_ReniumFacing"):Connect(function()
+			local facing, camera = player:GetAttribute("_ReniumFacing"), workspace.CurrentCamera
+			if facing and camera.CameraType == Enum.CameraType.Custom then
+				local place = camera.CFrame.Position
+				camera.CFrame = CFrame.lookAt(place, place + facing - Vector3.yAxis * 0.25)
+			end
+		end)
 		if player.Character then
 			characterAdded(player.Character)
 		end
@@ -129,7 +141,9 @@ function BridgePlayer.create(coveredBy: () -> string?)
 	local api = {}
 
 	function api.playerState(params)
-		spawns = params.spawns ~= false
+		if params.spawns ~= nil then
+			spawns = params.spawns
+		end
 		local quiet = os.clock() - latestAt
 		local character = present()
 		local waiting
@@ -148,16 +162,22 @@ function BridgePlayer.create(coveredBy: () -> string?)
 		if waiting == nil and quiet < QUIET_SECONDS then
 			waiting = `is still being set up ({latest} just appeared)`
 		end
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		local state = {
+			ok = true,
+			waiting = waiting,
+			respawned = if diedAt and humanoid and humanoid.Health > 0 then { name = player.Name, after = os.clock() - diedAt } else nil,
+		}
 		if waiting == nil and params.cover then
 			if os.clock() - lookedAt >= LOOK_SECONDS then
 				cover, lookedAt = coveredBy(), os.clock()
 			end
 			if cover then
-				waiting = `is behind {cover}, which covers the screen; \`rbx wait -p 1 'not {cover}'\` waits for the end of it`
-				return { ok = true, waiting = waiting, isCovered = true }
+				state.waiting = `is behind {cover}, which covers the screen; \`rbx wait -p 1 'not {cover}'\` waits for the end of it`
+				state.isCovered = true
 			end
 		end
-		return { ok = true, waiting = waiting }
+		return state
 	end
 
 	function api.line(): string?

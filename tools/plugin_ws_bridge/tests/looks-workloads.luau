@@ -118,6 +118,13 @@ function Fake:FindFirstAncestor(name)
 	end
 	return parent
 end
+function Fake:FindFirstAncestorWhichIsA(class)
+	local parent = self.Parent
+	while parent and not parent:IsA(class) do
+		parent = parent.Parent
+	end
+	return parent
+end
 function Fake:FindFirstAncestorOfClass(class)
 	local parent = self.Parent
 	while parent and parent.ClassName ~= class do
@@ -320,8 +327,11 @@ local services = {
 		end,
 	},
 	AssetService = {
-		CreateEditableImageAsync = function()
-			return { Size = Vector2.new(512, 512), Destroy = function() end }
+		CreateEditableImageAsync = function(_, content)
+			local corner = buffer.fromstring(if content == "rbxassetid://boxed" then "\0\0\0\255" else "\0\0\0\0")
+			return { Size = Vector2.new(512, 512), Destroy = function() end, ReadPixelsBuffer = function()
+				return corner
+			end }
 		end,
 	},
 	HttpService = {
@@ -540,7 +550,7 @@ end }
 local function emitter(parent, name, props)
 	local fields = {
 		Name = name, Enabled = true, Rate = 20, Lifetime = NumberRange.new(1, 1), Speed = NumberRange.new(10, 10), Drag = 0, Acceleration = Vector3.zero,
-		SpreadAngle = Vector2.new(), EmissionDirection = Enum.NormalId.Top, Texture = "", FlipbookLayout = Enum.ParticleFlipbookLayout.None,
+		SpreadAngle = Vector2.new(), EmissionDirection = Enum.NormalId.Top, Texture = "", LightEmission = 0, FlipbookLayout = Enum.ParticleFlipbookLayout.None,
 		Size = NumberSequence.new(2, 0), Transparency = NumberSequence.new(0, 1), emitted = 0,
 		Emit = function(self, count)
 			self.emitted += count
@@ -562,8 +572,9 @@ local core = attachment(gate, "Core", Vector3.new(400, 1, 100))
 emitter(core, "Glow")
 beam(gate, "Ray", core, attachment(gate, "Top", Vector3.new(400, 1.5, 100)))
 expect("a gate whose effects all show", gate, "")
-local box, size = looks.box(gate)
+local box, size, inner, solid = looks.box(gate)
 assert(box.Position == Vector3.new(400, 2, 100) and size == Vector3.new(2, 4, 2), "The glow above it is in the picture, as far as the gate stays large")
+assert(inner == Vector3.new(0, -1, 0) and solid == Vector3.new(2, 2, 2), "and what has to be seen is the gate")
 box, size = looks.box(core)
 assert(box.Position == Vector3.new(400, 6, 100) and size == Vector3.new(2, 12, 2), "An attachment is as large as what it emits")
 gate.Material = Enum.Material.Wood
@@ -588,6 +599,18 @@ expect(
 		.. "Workspace.Gate.Core.Popping: Rate 900: Roblox emits at most 400 a second from one emitter, 100 on phones\n"
 		.. "Workspace.Gate.Core.Flat: its particles vanish at once when their time is over; end Transparency at 1 or Size at 0"
 )
+
+-- Particles that show as black squares.
+local squares = emitter(core, "Smoke", { Texture = "rbxassetid://boxed", LightEmission = 0.2 })
+expect(
+	"black squares",
+	squares,
+	"Workspace.Gate.Core.Smoke: each particle shows as a black square: its texture has a black background instead of a clear one, which LightEmission 0.2 does not hide; LightEmission=1 does, or take a texture with a clear background"
+)
+squares.LightEmission = 1
+expect("the same in the light of its own", squares, "")
+squares.LightEmission, squares.Texture = 0.2, "rbxassetid://clear"
+expect("a texture with a clear background", squares, "")
 
 -- A folder is asked about for the things in it.
 local props = new("Folder", Workspace, { Name = "Props" })

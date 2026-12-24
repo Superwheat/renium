@@ -8,6 +8,8 @@ local MOST_NAMED = 12
 -- A model wider than this is a place that holds things, not one of them.
 local ONE_THING = 80
 local MOST_CHANGES = 2000
+-- How far off particles are still looked at for a picture of a running game.
+local SEEN_EFFECT = 100
 local MOST_LOADED = 300
 -- What of a thing the picture has to wait for.
 local CONTENTS = {
@@ -71,7 +73,7 @@ function BridgeLooks.create(context)
 	local RunService = game:GetService("RunService")
 	local ContentProvider = game:GetService("ContentProvider")
 	local rests = setmetatable({}, { __mode = "k" })
-	local ratios = {}
+	local images = {}
 	local api = {}
 
 	local function clearness(gui, transparency: number): number
@@ -100,22 +102,26 @@ function BridgeLooks.create(context)
 		return if status == "Failure" or status == "TimedOut" then status else nil
 	end
 
-	-- Width to height of the whole image. Nothing gives a plugin the size of
-	-- an image but its pixels, so each image is decoded once.
-	local function askRatio(image, element, jobs)
-		local part, content = image.ImageRectSize, image.Image
-		if part.X > 0 and part.Y > 0 then
-			element.ratio = part.X / part.Y
-		elseif ratios[content] == nil and #jobs < 6 then
+	-- Gives `use` the `ratio` of width to height of the whole image, and whether
+	-- it is `boxed`: opaque and black in every corner. Nothing gives a plugin
+	-- these but the pixels, so each image is decoded once.
+	local function ask(content, jobs, use)
+		if images[content] then
+			use(images[content])
+		elseif images[content] == nil and #jobs < 6 then
 			table.insert(jobs, function()
-				ratios[content] = false
+				images[content] = false
 				local pixels = game:GetService("AssetService"):CreateEditableImageAsync(Content.fromUri(content))
-				ratios[content] = pixels.Size.X / pixels.Size.Y
+				local last, boxed = pixels.Size - Vector2.one, true
+				for _, corner in { Vector2.zero, Vector2.xAxis, Vector2.yAxis, Vector2.one } do
+					local color = pixels:ReadPixelsBuffer(corner * last, Vector2.one)
+					boxed = boxed and buffer.readu8(color, 3) > 250
+						and math.max(buffer.readu8(color, 0), buffer.readu8(color, 1), buffer.readu8(color, 2)) < 40
+				end
+				images[content] = { ratio = pixels.Size.X / pixels.Size.Y, boxed = boxed }
 				pixels:Destroy()
-				element.ratio = ratios[content]
+				use(images[content])
 			end)
-		else
-			element.ratio = ratios[content] or nil
 		end
 	end
 
@@ -193,7 +199,14 @@ function BridgeLooks.create(context)
 				element.failed = not gui.IsLoaded and fetchFailure(gui.Image) or nil
 				element.stretch = gui.ScaleType == Enum.ScaleType.Stretch
 				if element.stretch and element.art >= 0.35 and element.h > 0 and math.abs(element.w / element.h - 1) > 0.05 then
-					askRatio(gui, element, jobs)
+					local part = gui.ImageRectSize
+					if part.X > 0 and part.Y > 0 then
+						element.ratio = part.X / part.Y
+					else
+						ask(gui.Image, jobs, function(image)
+							element.ratio = image.ratio
+						end)
+					end
 				end
 			end
 		elseif gui:IsA("ViewportFrame") or gui:IsA("VideoFrame") and gui.Video ~= "" then
@@ -286,7 +299,7 @@ function BridgeLooks.create(context)
 		end
 	end
 
-	local function run(jobs)
+	local function run(jobs, seconds: number?)
 		local open = #jobs
 		for _, job in jobs do
 			task.spawn(function()
@@ -294,7 +307,7 @@ function BridgeLooks.create(context)
 				open -= 1
 			end)
 		end
-		local deadline = os.clock() + 0.3
+		local deadline = os.clock() + (seconds or 0.3)
 		while open > 0 and os.clock() < deadline do
 			task.wait()
 		end
@@ -501,9 +514,7 @@ function BridgeLooks.create(context)
 
 	-- The upright box around the visible parts, turned the way the thing faces.
 	local function boxOf(target, parts)
-		if target:IsA("Attachment") then
-			return CFrame.new(target.WorldPosition), Vector3.one * 4
-		elseif #parts == 0 then
+		if #parts == 0 then
 			return nil
 		end
 		local facing = if target:IsA("PVInstance") then target:GetPivot().LookVector else -Vector3.zAxis
@@ -519,7 +530,8 @@ function BridgeLooks.create(context)
 		return frame * CFrame.new((low + high) / 2), high - low
 	end
 
-	-- With what its effects reach, as far as the thing itself stays easy to see.
+	-- With what its effects reach, as far as the thing itself stays easy to see,
+	-- and then the middle and size of the thing alone in that box.
 	function api.box(target)
 		local parts = partsOf(target)
 		local box, size = boxOf(target, parts)
@@ -527,7 +539,7 @@ function BridgeLooks.create(context)
 		if low == nil then
 			return box, size
 		elseif #parts == 0 then
-			return CFrame.new((low + high) / 2), high - low
+			return CFrame.new((low + high) / 2), high - low, Vector3.zero, Vector3.one
 		end
 		local half = size / 2
 		local most = half + Vector3.one * math.max(size.X, size.Y, size.Z)
@@ -541,7 +553,8 @@ function BridgeLooks.create(context)
 			at = at:Max(-most):Min(most)
 			least, greatest = least:Min(at), greatest:Max(at)
 		end
-		return box * CFrame.new((least + greatest) / 2), greatest - least
+		local middle = (least + greatest) / 2
+		return box * CFrame.new(middle), greatest - least, -middle, size
 	end
 
 	-- Waits up to `seconds` for what `target` is drawn with. Returns how much of
@@ -621,7 +634,7 @@ function BridgeLooks.create(context)
 		local named = how == "named"
 		local parts = partsOf(target)
 		local box, size = boxOf(target, parts)
-		if box == nil or target:IsA("Attachment") then
+		if box == nil then
 			return nil
 		end
 		local thing = { size = size, meshes = 0, gray = 0, lost = 0, anchored = true, named = named, listed = how == "listed" }
@@ -786,6 +799,42 @@ function BridgeLooks.create(context)
 		return context.rules.lines(faults, context.pathOf, MOST_LINES)
 	end
 
+	-- The emitters in `emitters` whose particles show as black squares.
+	local function squares(emitters, seconds: number?)
+		local jobs, faults = {}, {}
+		for _, emitter in emitters do
+			if emitter.LightEmission < 0.9 then
+				ask(emitter.Texture, jobs, function(image)
+					if image.boxed then
+						table.insert(faults, {
+							element = emitter, weight = 76, group = "squares",
+							text = `each particle shows as a black square: its texture has a black background instead of a clear one, which LightEmission {rounded(emitter.LightEmission)} does not hide; LightEmission=1 does, or take a texture with a clear background`,
+						})
+					end
+				end)
+			end
+		end
+		run(jobs, seconds)
+		return context.rules.lines(faults, context.pathOf, MOST_LINES)
+	end
+
+	local function withSquares(lines, emitters, seconds: number?)
+		local more = squares(emitters, seconds)
+		return table.move(more, 1, #more, #lines + 1, lines)
+	end
+
+	local function emittersIn(things)
+		local found = {}
+		for _, thing in things do
+			for _, effect in context.effects.of(thing) do
+				if effect:IsA("ParticleEmitter") then
+					table.insert(found, effect)
+				end
+			end
+		end
+		return found
+	end
+
 	-- What an effect or a material of `target` was meant to show and does not.
 	local function unshown(target)
 		local faults = {}
@@ -923,7 +972,7 @@ function BridgeLooks.create(context)
 		end
 		watching = {
 			workspace.DescendantAdded:Connect(function(instance)
-				if instance:IsA("PVInstance") and not instance:IsA("Camera") then
+				if instance:IsA("PVInstance") and not instance:IsA("Camera") or instance:IsA("ParticleEmitter") then
 					note("added", instance)
 				end
 			end),
@@ -981,7 +1030,7 @@ function BridgeLooks.create(context)
 			if not holds or target:FindFirstChildOfClass("Humanoid") or target:FindFirstChildOfClass("AnimationController") then
 				table.move(context.rigFaults(target), 1, MOST_LINES, #lines + 1, lines)
 			end
-			return lines
+			return withSquares(lines, emittersIn({ target }), 1)
 		elseif RunService:IsRunning() then
 			local near = {}
 			local eye = workspace.CurrentCamera.CFrame.Position
@@ -996,11 +1045,18 @@ function BridgeLooks.create(context)
 					table.insert(near, model)
 				end
 			end
-			return linesFor(near, nil)
+			local emitters = {}
+			for _, emitter in workspace:QueryDescendants("ParticleEmitter") do
+				local holder = emitter:FindFirstAncestorWhichIsA("BasePart")
+				if emitter.Enabled and holder and (holder.Position - eye).Magnitude < SEEN_EFFECT then
+					table.insert(emitters, emitter)
+				end
+			end
+			return withSquares(linesFor(near, nil), emitters)
 		end
-		local lines = if changes and changes.count > 0 then linesFor(changedThings(), onlySpawn()) else {}
+		local things = if changes and changes.count > 0 then changedThings() else {}
 		api.watch()
-		return lines
+		return withSquares(linesFor(things, onlySpawn()), emittersIn(things), 1)
 	end
 
 	-- Both halves for a picture that was just taken, with the size of the screen

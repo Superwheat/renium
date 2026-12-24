@@ -52,9 +52,12 @@ end
 -- A place to look at a box from, in the box's own space (its front is -Z):
 -- the first from its front around that nothing stands in front of, nearer with
 -- a wider lens in a tight room, else the one that shows the most.
--- `blocker(from, to)` names what is between two points.
-function BridgeView.choose(size: Vector3, fov: number?, aspect: number, blocker)
+-- `blocker(from, to)` names what is between two points. `inner` and `solid`
+-- are the middle and size of what has to be seen of it, all of it by default:
+-- effects may reach into the ground.
+function BridgeView.choose(size: Vector3, fov: number?, aspect: number, blocker, inner: Vector3?, solid: Vector3?)
 	local half = size / 2
+	local middle, core = inner or Vector3.zero, (solid or size) / 2
 	local heights = if size.Y < 0.25 * math.max(size.X, size.Z) then FLAT else STANDING
 	local best
 	for _, lens in if fov then { fov } else { 70, 100 } do
@@ -65,7 +68,7 @@ function BridgeView.choose(size: Vector3, fov: number?, aspect: number, blocker)
 				local position = out * BridgeView.distance(half, out, lens, aspect)
 				local seen, hidden = 0, nil
 				for _, sample in SAMPLES do
-					local by = blocker(half * sample, position)
+					local by = blocker(middle + core * sample, position)
 					seen += if by then 0 else 1
 					hidden = hidden or by
 				end
@@ -94,12 +97,13 @@ local function numbers(value, count: number): boolean
 end
 
 -- `context`: `find(path)` gives an instance or nil and an error, `box(target)`
--- the place and size of its visible parts, `ground(x, z)` a place on the ground,
+-- the place and size of its visible parts with what their effects reach and then
+-- the middle and size of the parts alone, `ground(x, z)` a place on the ground,
 -- `element(x, y)` what the interface draws at a point of the screen,
--- `load(target, seconds)` waits for its
--- meshes and says how many are missing, `set` writes a property and `move` a
--- parent without a Live Sync change, `effects` is BridgeEffects, `motion`
--- BridgeMotion, and `sounds` follows what plays as BridgeSounds does.
+-- `load(target, seconds)` waits for its meshes and says how many are missing,
+-- `set` writes a property and `move` a parent without a Live Sync change,
+-- `effects` is BridgeEffects, `motion` BridgeMotion, and `sounds` follows what
+-- plays as BridgeSounds does.
 function BridgeView.create(context)
 	local RunService = game:GetService("RunService")
 	local HttpService = game:GetService("HttpService")
@@ -392,7 +396,7 @@ function BridgeView.create(context)
 			return { ok = true }
 		end
 		local from = if params.position then pointOf(params.position, "--from") else nil
-		local target, shown, box, size
+		local target, shown, box, size, inner, solid
 		local origin, notes = Vector3.zero, {}
 		if params.path then
 			local problem
@@ -417,7 +421,7 @@ function BridgeView.create(context)
 				origin = SHELF.Position
 			end
 			if shown then
-				box, size = context.box(shown)
+				box, size, inner, solid = context.box(shown)
 			end
 			view.effects = if shown then context.effects.of(shown) else {}
 			if target:IsA("Terrain") then
@@ -438,7 +442,7 @@ function BridgeView.create(context)
 			view.fov = params.fov or camera.FieldOfView
 			offset = box:PointToObjectSpace(origin + from)
 		else
-			local chosen = BridgeView.choose(size, params.fov, viewport.X / math.max(viewport.Y, 1), blockerFor(shown, box))
+			local chosen = BridgeView.choose(size, params.fov, viewport.X / math.max(viewport.Y, 1), blockerFor(shown, box), inner, solid)
 			view.fov, offset = chosen.fov, chosen.position
 			if chosen.hidden then
 				table.insert(notes, `{context.pathOf(chosen.hidden)} hides part of it from every side; this is the clearest`)
