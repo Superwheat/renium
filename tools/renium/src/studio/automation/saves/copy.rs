@@ -67,6 +67,8 @@ struct State {
     objects: HashMap<ObjectKey, Object>,
     numbers: HashMap<NumberKey, Number>,
     memory: MemoryStores,
+    /// The awards held back, as `user/badge`.
+    badges: BTreeSet<String>,
     listings: HashMap<String, Listing>,
     used: BTreeSet<UsedKey>,
     /// The keys asked for since the test started.
@@ -254,6 +256,10 @@ impl Stores {
         state.objects.len() + state.numbers.len() + state.memory.len()
     }
 
+    pub(super) fn badges(&self) -> BTreeSet<String> {
+        self.state.lock_recover().badges.clone()
+    }
+
     pub(super) fn answer(&self, request: &Request, real: Option<&dyn Real>) -> Result<Reply> {
         let url = url::Url::parse(&format!("https://{}", request.target))?;
         let path = url.path().trim_matches('/');
@@ -320,6 +326,14 @@ impl Stores {
                     &request.body,
                 )?;
                 Ok(answer.map_or(Reply::Refused, Reply::Answer))
+            }
+            ("POST", ["v1", "users", user, "badges", badge, "award-badge"]) => {
+                let badges = &mut self.state.lock_recover().badges;
+                let is_new = badges.insert(format!("{user}/{badge}"));
+                Ok(Reply::Answer(Answer::json(
+                    if is_new { 200 } else { 409 },
+                    &json!({"creatorType": "User", "creatorId": user.parse::<u64>()?}),
+                )))
             }
             ("GET", ["v1", "universes", _, "configuration"]) => Ok(Reply::Answer(Answer::json(
                 200,
@@ -1197,7 +1211,7 @@ mod tests {
     }
 
     #[test]
-    fn every_key_the_game_touches_is_known() {
+    fn every_key_and_badge_the_game_touches_is_known() {
         let (stores, live) = (Stores::default(), live());
         let real: Option<&dyn Real> = Some(&live);
         for (method, target) in [
@@ -1220,6 +1234,13 @@ mod tests {
         assert_eq!(stores.unread(&players), ["71"]);
         stores.play_as(None);
         assert!(stores.unread(&players).is_empty());
+
+        let award = "badges.roblox.com/v1/users/7/badges/50/award-badge";
+        for expected in [200, 409] {
+            let answer = send(&stores, real, ("POST", award), &[], "").unwrap();
+            assert_eq!(answer.unwrap().0, expected);
+        }
+        assert!(stores.badges().iter().eq(["7/50"]));
     }
 
     #[test]
