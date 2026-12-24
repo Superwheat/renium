@@ -588,6 +588,9 @@ class RobloxSyncController {
       return;
     }
     try {
+      if (!fs.existsSync(path.join(projectRoot, "sourcemap.json"))) {
+        await this.runCommand(cfg.cliPath, ["sm"], projectRoot, "Sourcemap", 0, { quietLog: true });
+      }
       await setWorkspaceDefault(luau, "enabled", true, inspectSetting(luau, "enabled"));
       await setWorkspaceDefault(luau, "autogenerate", false, autogenerate);
       await setWorkspaceDefault(
