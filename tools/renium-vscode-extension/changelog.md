@@ -59,6 +59,8 @@
 **Speed and memory**
 
 - Play starts in about 2 seconds in an empty place and stops in half a second. A small push into a big place takes about half a second, and giving 125,000 parts a value about 5 seconds instead of minutes, also when Live Sync sends it.
+- **Every command that only needs your files is faster, most of them two to three times.** In a place of 200,000 instances on a Mac, `rbx sr` answers in 14 ms where it took 46, `rbx tr` in 49 ms where it took 134, and `rbx mv` in half a second where it took 1.1 s.
+- Commands that ask Studio are faster on a Mac: a push of one value takes 0.6 s where it took 1.1 s in that place, `rbx mv --push` 1 s where it took 1.8 s, and `rbx dev list` 0.1 s where it took 0.8 s.
 - Pulling and pushing a big place stays under 1.5 GB of memory. A place of 200,000 instances with changes on both sides needed 9 GB, and Live Sync 6 GB.
 - On a Windows PC with an NVIDIA card Studio no longer holds the driver's shader cache in memory, which could be several gigabytes. `rbx native-probe --pid PID` shows how much Renium gave back as `shaderCache`.
 - Renium's change watcher no longer runs in Play, where it cost a big game up to 0.8 ms a frame.
@@ -158,9 +160,12 @@
 - A `place`, path or service that doesn't exist is refused instead of falling back to a similar one.
 - `BrickColor` sets the color of a part in the files, and `Friction`, `Density`, `Mass` and the `Scale` of a Model, which changed nothing, are refused with the form that works.
 - Script text piped in from Windows PowerShell keeps its accents and emoji, and unchanged lines keep their line endings.
+- `rbx ck` without a name checks every script of the project. It used to answer that it checked none.
+- `rbx cmp FILE` names changed values too, where it only named changed scripts without `--full`.
 - `rbx wally` no longer replaces folders it did not install.
 - `rbx inp dismiss` closes the Roblox menu. It used to hide it only, so the menu kept the keyboard.
 - Screenshots and recordings of the game no longer pick up Studio's panels while they open, close or resize.
+- A recording keeps its sound when you switch to another window, and `rbx rs` and `rbx re` say in `audioError` why when there is none.
 
 ## 0.7.6 - 2026-12-21
 
