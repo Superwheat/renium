@@ -1075,7 +1075,8 @@ fn bytecode_export_script_source_raw(
 
 /// Studio takes a place without these flags for one saved before they were
 /// made: it migrates pivots throughout the DataModel, including ServerStorage,
-/// and joins studded parts that touch. What Renium captured is past both.
+/// and joins studded parts that touch. What Renium captured is past both. A
+/// union whose center of mass a store leaves out as zero would have none.
 fn add_format_flags(builder: &mut RbxInstanceBuilder, class_name: &str, is_model: bool) {
     let is_workspace = class_name == "Workspace";
     if (is_workspace || is_model && builder.has_property("WorldPivotData"))
@@ -1085,6 +1086,13 @@ fn add_format_flags(builder: &mut RbxInstanceBuilder, class_name: &str, is_model
     }
     if is_workspace && !builder.has_property("ExplicitAutoJoints") {
         builder.add_property("ExplicitAutoJoints", RbxVariant::Bool(true));
+    }
+    if builder.has_property("UnscaledVolume") {
+        for name in ["UnscaledCofm", "UnscaledVolInertiaOffDiags"] {
+            if !builder.has_property(name) {
+                builder.add_property(name, RbxVariant::Vector3(RbxVector3::new(0.0, 0.0, 0.0)));
+            }
+        }
     }
 }
 

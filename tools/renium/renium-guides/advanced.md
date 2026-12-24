@@ -14,6 +14,18 @@ rbx ro                             # the place this project belongs to; --check 
 - On macOS a permission prompt can stop the launch. Renium quotes it. Only the user may answer it, so tell them. Finding a window by its title also needs the Accessibility permission for the app that runs Renium, over SSH `sshd-keygen-wrapper`.
 - On Linux Studio runs through Vinegar. The first `rbx so` also downloads Wine and Studio and brings the plugin, which takes a minute or two. Then the user signs in to Studio.
 
+## An agent in a container or on another computer
+
+Renium drives Studio only from the computer and the account Studio runs in. Let the agent start its MCP server there over SSH, with a key that asks nothing. Commands, `stdin` and pictures come through as usual:
+
+```json
+{"mcpServers": {"renium": {"command": "ssh", "args": ["-T", "USER@HOST", "cd /path/to/game && ~/.local/share/renium/renium mcp"]}}}
+```
+
+- `rbx mcp --install` prints the path of the program on that computer as `command`.
+- Out of Docker on Linux the computer is `host.docker.internal` when the container was started with `--add-host host.docker.internal:host-gateway`.
+- Renium inside a container that has the project folder edits, checks and builds files. Start the container with `--user $(id -u):$(id -g) -e HOME=/tmp`, or what it writes belongs to root.
+
 ## Studio is busy, frozen or not connected
 
 - `rbx status` shows connection, Play state, `busy` (the command that holds the window) and in `diagnosis.verdict` why nothing connects.
