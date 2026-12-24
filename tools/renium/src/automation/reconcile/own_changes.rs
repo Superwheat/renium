@@ -23,24 +23,17 @@ pub(super) fn own_changes(
     Ok(changes)
 }
 
-/// Names the services of Studio's own changes, `now`, that no push named with
-/// these changes yet. Studio changes some values itself where it opens a
+/// Names the services of Studio's own changes under `paths`, `now`, that no push
+/// named with these changes yet. Studio changes some values itself where it opens a
 /// place: those of a place as Renium made it, where nobody did anything
 /// since, are never named.
 pub(super) fn untold_changes(
     context: &BoundContext,
     bridge: &BridgeServer,
+    paths: &[PathBuf],
     now: &BTreeMap<PathBuf, String>,
 ) -> Result<Option<String>> {
-    let path = told_path(&synced_files(context, bridge)?.path);
-    let told = fs::read(&path).ok();
-    let told = told
-        .and_then(|told| rmp_serde::from_slice::<BTreeMap<PathBuf, String>>(&told).ok())
-        .unwrap_or_default();
-    if *now == told {
-        return Ok(None);
-    }
-    atomic_write_file(&path, &rmp_serde::to_vec(now)?)?;
+    let told = tell_instead(&synced_files(context, bridge)?.path, paths, now)?;
     let new = (now.iter())
         .filter(|(path, digest)| told.get(*path) != Some(*digest))
         .map(|(path, _)| path.clone())
@@ -54,13 +47,30 @@ pub(super) fn untold_changes(
     )))
 }
 
-/// Forgets what pushes told where a pull took it.
-pub(crate) fn forget_told_changes(synced: &Path) -> Result<()> {
-    remove_path(&told_path(synced))
+/// Forgets what pushes told under the `paths` that a pull took.
+pub(crate) fn forget_told_changes(synced: &Path, paths: &[PathBuf]) -> Result<()> {
+    tell_instead(synced, paths, &BTreeMap::new()).map(drop)
 }
 
-fn told_path(synced: &Path) -> PathBuf {
-    synced.with_extension("told")
+/// Has `now` be the changes told under `paths`, and gives all told before.
+fn tell_instead(
+    synced: &Path,
+    paths: &[PathBuf],
+    now: &BTreeMap<PathBuf, String>,
+) -> Result<BTreeMap<PathBuf, String>> {
+    let path = synced.with_extension("told");
+    let told = fs::read(&path).ok();
+    let told = told
+        .and_then(|told| rmp_serde::from_slice::<BTreeMap<PathBuf, String>>(&told).ok())
+        .unwrap_or_default();
+    let paths = ScopeSet::new(paths);
+    let mut all = told.clone();
+    all.retain(|path, _| !paths.contains(path));
+    all.extend(now.clone());
+    if all != told {
+        atomic_write_file(&path, &rmp_serde::to_vec(&all)?)?;
+    }
+    Ok(told)
 }
 
 /// What tells the changes at a path that `merged` holds and the `files` lack.
@@ -213,4 +223,19 @@ fn a_store_has_changes_of_studio_where_its_values_really_differ() {
     }
     let [one, other] = ["a", "b"].map(|id| without_ids(link(id)));
     assert_eq!(one, other);
+    // A push or a pull of one service leaves what was told of the others.
+    let folder = crate::tests::support::temp_dir("told-changes");
+    let state = folder.join("pair.pull.rmp");
+    let [lighting, workspace] = ["Lighting", "Workspace"].map(PathBuf::from);
+    let of = |paths: &[&PathBuf]| {
+        let changes = paths.iter().map(|path| ((*path).clone(), "changed".into()));
+        changes.collect::<BTreeMap<PathBuf, String>>()
+    };
+    let one = std::slice::from_ref(&workspace);
+    let every = [lighting.clone(), workspace.clone()];
+    tell_instead(&state, &every, &of(&[&lighting])).unwrap();
+    tell_instead(&state, one, &of(&[&workspace])).unwrap();
+    forget_told_changes(&state, one).unwrap();
+    let told = tell_instead(&state, &[], &BTreeMap::new()).unwrap();
+    assert_eq!(told, of(&[&lighting]));
 }

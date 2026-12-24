@@ -8,6 +8,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::network::Preset;
 use super::validate_luau_syntax;
 use crate::cli::StartStopPlayArgs;
 use crate::system::files::{atomic_write_file, write_bytes_if_changed};
@@ -82,6 +83,7 @@ pub(super) struct LastStart {
     setup: Option<String>,
     teardown: Option<String>,
     at: Option<String>,
+    net: Option<Preset>,
     device: Option<String>,
     orientation: Option<String>,
     scaling_mode: Option<String>,
@@ -106,6 +108,7 @@ impl LastStart {
             setup: args.fixture.setup.clone(),
             teardown: args.fixture.teardown.clone(),
             at: args.at.clone(),
+            net: args.net,
             device: args.device.clone(),
             orientation: args.orientation.clone(),
             scaling_mode: args.scaling_mode.clone(),
@@ -162,6 +165,10 @@ impl LastStart {
             args.at.clone_from(&self.at);
             name("at", self.at.clone());
         }
+        if args.net.is_none() {
+            args.net = self.net;
+            name("net", self.net.map(|net| net.name().to_string()));
+        }
         (!named.is_empty()).then(|| format!("{} (--plain starts without)", named.join(" ")))
     }
 
@@ -197,6 +204,8 @@ mod tests {
             "shared.x = 1",
             "--at",
             "Workspace.Shop",
+            "--net",
+            "high",
             "--device",
             "iPhone 7",
         ]);
@@ -208,21 +217,32 @@ mod tests {
         assert_eq!(plain.until_timeout, 30.0);
         assert_eq!(plain.fixture.setup.as_deref(), Some("shared.x = 1"));
         assert_eq!(plain.at.as_deref(), Some("Workspace.Shop"));
+        assert_eq!(plain.net, Some(Preset::High));
         assert_eq!(
             said,
-            "--until workspace.Ready --setup shared.x = 1 --at Workspace.Shop (--plain starts without)"
+            "--until workspace.Ready --setup shared.x = 1 --at Workspace.Shop --net high (--plain starts without)"
         );
         let mut parameters = serde_json::json!({});
         LastStart::read(&root).give_device(&mut parameters);
         assert_eq!(parameters["device"], "iPhone 7");
 
-        let mut changed = play(&["play", "-r", "--until-console", "go", "--at", "0,5,0"]);
+        let mut changed = play(&[
+            "play",
+            "-r",
+            "--until-console",
+            "go",
+            "--at",
+            "0,5,0",
+            "--net",
+            "off",
+        ]);
         LastStart::read(&root).repeat_in(&mut changed).unwrap();
         assert_eq!(
             (changed.until, changed.until_console.as_deref()),
             (None, Some("go"))
         );
         assert_eq!(changed.at.as_deref(), Some("0,5,0"));
+        assert_eq!(changed.net, Some(Preset::Off));
         assert_eq!(changed.fixture.setup.as_deref(), Some("shared.x = 1"));
 
         LastStart::of(&play(&["play", "-s"])).save(&root).unwrap();

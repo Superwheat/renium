@@ -50,6 +50,7 @@ fn bulk_instance_reconcile_checks_ownership_after_yielding() -> mlua::Result<()>
     let lua = Lua::new();
     lua.load(r#"
         now, yields, writes, owned = 0, 0, 0, true
+        BridgeIdentity = {newChildIndex = function() return {} end}
         os.clock = function() return now end
         task = {wait = function() yields += 1; owned = false end}
         local entries = {}
@@ -71,19 +72,23 @@ fn bulk_instance_reconcile_checks_ownership_after_yielding() -> mlua::Result<()>
             "../../plugin_ws_bridge/BridgeParallel.module.luau"
         ))
         .eval()?;
-    lua.globals().set("ParallelModule", parallel)?;
+    lua.globals().set("BridgeParallel", parallel)?;
     let source = include_str!("../../plugin_ws_bridge/BridgeEditorSync.module.luau");
     let body = source
-        .split("local function applyInstanceUpserts(")
+        .split("local TransactionState = {}")
         .nth(1)
         .unwrap()
         .split("local function applyInstanceDeletes(")
         .next()
-        .unwrap();
-    lua.load(format!("function applyInstanceUpserts({body}"))
+        .unwrap()
+        .replace(
+            "local function applyInstanceUpserts(",
+            "function applyInstanceUpserts(",
+        );
+    lua.load(format!("local TransactionState = {{}}{body}"))
         .exec()?;
     lua.load(r#"
-        local budget = ParallelModule.newWorkBudget()
+        local budget = BridgeParallel.newWorkBudget()
         local ctx = {yieldForBudget = function()
             if budget() then assert(owned, "ownership lost after yielding") end
         end}

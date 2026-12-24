@@ -56,6 +56,10 @@ for serviceName, service in services do
 		{ [serviceName] = { [selected] = true } }, { [serviceName] = true })
 	assert(#scoped == 2 and #scopedRoots == 1 and scopedRoots[1] == selected.children[1])
 end
+local TransactionState = extract("local TransactionState = {}", "local function applyInstanceUpserts(", {
+	BridgeParallel = { newWorkBudget = function() return function() return false end end },
+	BridgeIdentity = { newChildIndex = function() return {} end },
+}, "TransactionState")
 local deleted = {}
 local function remove(instance)
 	deleted[instance] = true
@@ -74,6 +78,7 @@ local deletionEnvironment = {
 	sortedInstanceEntries = function(change) return change.instances end,
 	resolveEntryInstance = function(entry) return entry.instance end,
 	rememberEntryResolution = function() end,
+	TransactionState = TransactionState,
 }
 local prune = extract("local function removeUnknownInstances(", "local function applyInstanceReconcile(",
 	deletionEnvironment, "removeUnknownInstances")
@@ -119,6 +124,7 @@ do
 		liveHydrateEnabled = function() return true end,
 		syncDesiredEntry = function(entry) return entry.instance end,
 		resolveEntryParent = function() return parent end,
+		TransactionState = TransactionState,
 	}, "applyInstanceUpserts")
 	for _, mismatch in { "none", "class", "name", "parent", "missing" } do
 		for _ = 1, 20 do
@@ -138,9 +144,9 @@ end
 print("Structural receipts: 100 class/name/parent/presence checks reject incomplete upserts; skipped containers remain unverified")
 
 do
-	-- The children listed for the previous-place pass are stale after a yield
-	-- and belong to that pass alone.
-	local outer, seen, yields = {}, {}, 0
+	-- The children listed for what is looked up are stale after a yield and
+	-- after a change, and belong to that pass alone.
+	local outer, seen, yields, lists = {}, {}, 0, {}
 	local ctx = { resolveChildIndex = outer }
 	ctx.yieldForBudget = function()
 		assert(ctx.resolveChildIndex == outer, "A yield must not show the pass's child index to other work")
@@ -152,8 +158,16 @@ do
 			validatedChangeService = function() return "Workspace", services.Workspace end,
 			sortedInstanceEntries = function(change) return change.instances end,
 			liveHydrateEnabled = function() return false end,
-			syncDesiredEntry = function() assert(ctx.resolveChildIndex == outer, "The pass kept its child index") end,
+			syncDesiredEntry = function(entry)
+				if not entry.anchorOnly then
+					assert(ctx.resolveChildIndex == outer, "What changes the hierarchy sees no list of it")
+					return
+				end
+				lists[#lists + 1] = ctx.resolveChildIndex.listed == true
+				ctx.resolveChildIndex.listed = true
+			end,
 			resolveEntryParent = function() return nil end,
+			TransactionState = TransactionState,
 			rememberEntryResolution = function() end,
 			describeUnresolvedPrevious = function() return "gone" end,
 			resolveEntryInstance = resolve,
@@ -172,10 +186,14 @@ do
 	end)({ instances = entries }, ctx, stats, {})
 	assert(not seen[1] and seen[2] and not seen[3], "A yield must drop the children listed before it")
 	assert(ctx.resolveChildIndex == outer, "The caller's child index must be back after the pass")
+	local looked = { previousPathSegments = {}, pathSegments = { "Workspace", "Rail" }, anchorOnly = true }
+	upsert(function() return node("Part") end)({ instances = { looked, looked, entries[1], looked } }, ctx, stats, {})
+	assert(table.concat({ tostring(lists[1]), tostring(lists[2]), tostring(lists[3]) }, " ") == "false true false",
+		"Lookups share what was listed until an instance changes")
 	local ok = pcall(upsert(function() return nil end), { instances = entries }, ctx, stats, {})
 	assert(not ok and ctx.resolveChildIndex == outer, "A failed pass must give the caller's child index back")
 end
-print("Previous-place pass: its child index is dropped at a yield and never outlives the pass")
+print("Lookups: their child index is dropped at a yield and a change, and never outlives the pass")
 
 do
 	local Identity = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeIdentity.module.luau"), {
@@ -185,6 +203,7 @@ do
 	local sortedInstanceEntries = extract("local function entryApplyOrder(", "local function syncDesiredEntry(", {
 		cloneArray = cloneArray, pathKey = Identity.pathKey, pathCacheKey = Identity.pathCacheKey,
 		settingsIdText = function(raw) return if type(raw) == "string" then raw else nil end,
+		BridgeEditorSync = {},
 	}, "sortedInstanceEntries")
 	local renamed = node("ServerStorage")
 	renamed.Name = "Vault"
@@ -197,6 +216,7 @@ do
 		sortedInstanceEntries = sortedInstanceEntries,
 		resolveEntryInstance = function(_, serviceName) seen.resolve = serviceName return nil end,
 		rememberEntryResolution = function() end,
+		TransactionState = TransactionState,
 	}
 	local function with(extra)
 		local environment = table.clone(shared)

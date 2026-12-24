@@ -7,7 +7,11 @@ use crate::system::files::sha256_hex;
 pub(super) enum FileEdits {
     Merged(Box<MergedEdits>),
     /// Nothing is sent: a decision may concern more than its own instance.
-    Held(Vec<Conflict>),
+    /// Whether some of the files were `synced` before.
+    Held {
+        conflicts: Vec<Conflict>,
+        synced: bool,
+    },
 }
 
 pub(super) struct MergedEdits {
@@ -221,7 +225,9 @@ pub(super) fn edits_over_studio(
     // Only Studio's side of a lost store can stand, so a push does not ask.
     conflicts.retain(|conflict| conflict.kind != ConflictKind::Store);
     if !conflicts.is_empty() {
-        return Ok(Some(FileEdits::Held(conflicts)));
+        let known = |held: &Conflict| files.hashes.contains_key(Path::new(&held.path));
+        let synced = conflicts.iter().any(known);
+        return Ok(Some(FileEdits::Held { conflicts, synced }));
     }
     changes.editor.extend(kept.iter().cloned());
     changes.editor.retain(|path| {
@@ -236,15 +242,15 @@ pub(super) fn edits_over_studio(
     });
     // The same script in the other form of its file is no change of Studio's.
     let as_here = |path: &PathBuf| {
-        let forms = other_file_form(path).map(|other| [path.clone(), other]);
-        forms.is_some_and(|[one, other]| {
-            [[&one, &other], [&other, &one]]
-                .iter()
-                .any(|[here, there]| {
-                    let here = project.entries.get(*here);
-                    here.is_some() && here == merged.entries.get(*there)
-                })
-        })
+        let Some(other) = other_file_form(path) else {
+            return false;
+        };
+        [[path, &other], [&other, path]]
+            .iter()
+            .any(|[here, there]| {
+                let here = project.entries.get(*here);
+                here.is_some() && here == merged.entries.get(*there)
+            })
     };
     let own = (changes
         .editor
@@ -273,12 +279,12 @@ impl FileEdits {
     ) -> Result<(Map<String, Value>, Option<ProjectSnapshot>)> {
         match self {
             Self::Merged(edits) => edits.push(context, bridge, push, tracking),
-            Self::Held(conflicts) => {
+            Self::Held { conflicts, synced } => {
                 let paths = conflicts
                     .iter()
                     .map(|conflict| conflict.path.clone().into());
                 let services = services_for_snapshot_paths(context, &paths.collect());
-                let answer = unsent_answer(&conflicts, &services);
+                let answer = unsent_answer((&conflicts, synced), &services);
                 Ok((answer, Some(push.studio.clone())))
             }
         }
@@ -294,8 +300,9 @@ impl MergedEdits {
         tracking: &mut StudioTrackingGuardRelease<'_>,
     ) -> Result<(Map<String, Value>, Option<ProjectSnapshot>)> {
         let own = own_changes(push.project, &self.merged, &self.own)?;
+        let paths = push.stage.publish_paths().to_vec();
         let (mut summary, held) = self.send(context, bridge, push, tracking)?;
-        let note = untold_changes(context, bridge, &own)?;
+        let note = untold_changes(context, bridge, &paths, &own)?;
         summary.extend(note.map(|note| ("note".into(), json!(note))));
         Ok((summary, held))
     }

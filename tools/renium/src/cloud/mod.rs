@@ -15,13 +15,14 @@ pub(crate) use discovery::{
     FetchRequest, LIVE_WAIT_DEFAULT_SECONDS, fetch_command, place_history_page, place_versions,
     report_live, team_create_members,
 };
+pub(crate) use routes::user_id;
 pub(crate) use transport::{
     API_ROOT, CloudAuth, CloudIdentity, DEFAULT_KEY_ENV, agent, execute_one, execute_with_identity,
     introspect_key, read_response,
 };
 
 /// Reads `items`, so many at once, and gives their answers in their order.
-fn read_many<T: Sync, R: Send>(
+pub(crate) fn read_many<T: Sync, R: Send>(
     at_once: usize,
     items: &[T],
     read: impl Fn(&T) -> anyhow::Result<R> + Sync,

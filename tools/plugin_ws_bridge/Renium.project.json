@@ -91,6 +91,9 @@
       "BridgePlayNames": {
         "$path": "BridgePlayNames.module.luau"
       },
+      "BridgeMachines": {
+        "$path": "BridgeMachines.module.luau"
+      },
       "BridgeAssets": {
         "$path": "BridgeAssets.module.luau"
       },
@@ -106,11 +109,20 @@
       "BridgeUiFaults": {
         "$path": "BridgeUiFaults.module.luau"
       },
+      "BridgeLanguages": {
+        "$path": "BridgeLanguages.module.luau"
+      },
       "BridgeLooks": {
         "$path": "BridgeLooks.module.luau"
       },
+      "BridgeEffects": {
+        "$path": "BridgeEffects.module.luau"
+      },
       "BridgeView": {
         "$path": "BridgeView.module.luau"
+      },
+      "BridgeSounds": {
+        "$path": "BridgeSounds.module.luau"
       },
       "BridgePicture": {
         "$path": "BridgePicture.module.luau"

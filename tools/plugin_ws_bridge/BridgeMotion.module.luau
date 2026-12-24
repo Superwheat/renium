@@ -283,6 +283,46 @@ function BridgeMotion.judge(rig, frames, say)
 	return facts
 end
 
+-- When and how far a camera shakes: it turns back again and again within
+-- moments, as no path and no player moves it.
+local function shakes(frames)
+	local runs, run, ways, since = {}, nil, {}, {}
+	for number = 2, #frames do
+		local here, there = frames[number - 1].place, frames[number].place
+		local gone, _, spin = there.Position - here.Position, turn(here, there)
+		for way, step in { gone.X, gone.Y, gone.Z, spin.X * 20, spin.Y * 20, spin.Z * 20 } do
+			if math.abs(step) < 0.02 then
+				continue
+			elseif step * (ways[way] or 0) < 0 then
+				if run == nil or frames[number].t - frames[run.last].t > 0.15 then
+					local early = frames[since[way]].t > frames[number].t - 0.15
+					run = { first = if early then since[way] else number - 1, backs = 0 }
+					table.insert(runs, run)
+				end
+				run.last, run.backs = number, run.backs + 1
+			end
+			if step * (ways[way] or 0) <= 0 then
+				ways[way], since[way] = step, number - 1
+			end
+		end
+	end
+	local told = {}
+	for _, one in runs do
+		local from, to = frames[one.first], frames[one.last]
+		local studs, degrees = 0, 0
+		for number = one.first, one.last do
+			local frame = frames[number]
+			local even = from.place:Lerp(to.place, (frame.t - from.t) / (to.t - from.t))
+			studs = math.max(studs, (frame.place.Position - even.Position).Magnitude)
+			degrees = math.max(degrees, (turn(even, frame.place)))
+		end
+		if one.backs > 2 and (studs > 0.05 or degrees > 0.2) then
+			table.insert(told, string.format("%.2f to %.2f s, by up to %.1f studs and %.1f degrees", from.t, to.t, studs, degrees))
+		end
+	end
+	return if #told > 0 then told else nil
+end
+
 -- What is wrong with how a scripted camera moves. Every frame has its time
 -- `t`, the `place` of the camera, whether it is `scripted` and what it went
 -- `through` since the frame before.
@@ -348,7 +388,7 @@ function BridgeMotion.camera(frames, say)
 	if holds > 5 then
 		say(72, `the camera stands still in {holds} single frames of a move, which stutters; set it in RunService:BindToRenderStep`)
 	end
-	return if #spans > 0 then { shots = spans } else nil
+	return if #spans > 0 then spans else nil, shakes(frames)
 end
 
 -- `context`: `find(path)` gives an instance or nil and an error, `pathOf` its
@@ -762,7 +802,7 @@ function BridgeMotion.create(context)
 		if rig and rig.joints == 0 then
 			rig = nil
 		end
-		if rig == nil and (target or not RunService:IsRunning()) then
+		if rig == nil and not RunService:IsRunning() then
 			return nil
 		end
 		local camera = workspace.CurrentCamera
@@ -801,7 +841,7 @@ function BridgeMotion.create(context)
 					end
 					run.to, run.weight, run.loaded = t, math.max(run.weight, track.WeightCurrent), track.Length > 0
 				end
-			else
+			elseif target == nil then
 				local place, before = camera.CFrame, frames[#frames]
 				local scripted, through = camera.CameraType == Enum.CameraType.Scriptable, nil
 				local way = if before then place.Position - before.place.Position else Vector3.zero
@@ -812,7 +852,7 @@ function BridgeMotion.create(context)
 				table.insert(frames, { t = t, place = place, scripted = scripted, through = through })
 			end
 		end
-		local connection = if rig then RunService.Heartbeat:Connect(look) else RunService.PreAnimation:Connect(look)
+		local looking = if rig then RunService.Heartbeat:Connect(look) else RunService.PreAnimation:Connect(look)
 		return function(start: number, seconds: number)
 			local first = 1
 			while frames[first] and frames[first].t < start do
@@ -827,11 +867,12 @@ function BridgeMotion.create(context)
 				end
 			end
 			local lines, say = linesOf(target)
-			if #kept < 5 then
-				return lines, nil
+			local facts = {}
+			if #kept >= 5 and rig == nil then
+				facts.shots, facts.shake = BridgeMotion.camera(kept, say)
 			end
-			if rig == nil then
-				return lines, BridgeMotion.camera(kept, say)
+			if #kept < 5 or rig == nil then
+				return lines, if next(facts) then facts else nil
 			end
 			BridgeMotion.judge(rig, kept, say)
 			local runs, told, tracks = {}, {}, {}
@@ -859,9 +900,10 @@ function BridgeMotion.create(context)
 				local weight = if run.weight < 0.95 then string.format(", weight at most %.2f", run.weight) else ""
 				tracks[index] = string.format("%s %.2f to %.2f s%s%s", run.name, run.from, run.to, weight, if run.more > 0 then ` (x{run.more + 1})` else "")
 			end
-			return lines, { played = tracks }
+			facts.played = tracks
+			return lines, facts
 		end, function()
-			connection:Disconnect()
+			looking:Disconnect()
 		end
 	end
 

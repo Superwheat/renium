@@ -5435,15 +5435,23 @@ impl RowReader {
         rows: &[usize],
         name: &str,
     ) -> Result<()> {
-        self.store.read(
-            rows,
-            READ_AHEAD_BLOCKS,
-            |held| held == name,
-            |row, values| {
-                document.instances[row].properties.extend(values.properties);
+        self.give_all(document, rows, |held| held == name)
+    }
+
+    /// `give` for every property that `names` takes, and for `attributes`.
+    pub(crate) fn give_all(
+        &self,
+        document: &mut SettingsBytecode,
+        rows: &[usize],
+        names: impl Fn(&str) -> bool + Sync,
+    ) -> Result<()> {
+        self.store
+            .read(rows, READ_AHEAD_BLOCKS, names, |row, values| {
+                let instance = &mut document.instances[row];
+                instance.properties.extend(values.properties);
+                instance.attributes.extend(values.attributes);
                 Ok(true)
-            },
-        )
+            })
     }
 
     /// Calls `visit` on the rows at `rows` in rising order until it gives

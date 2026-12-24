@@ -5746,6 +5746,7 @@ mod publication_tests {
                     ("src/kit/Note.txt", None),
                     ("src/kit/Data.json", None),
                     ("src/kit/Added.txt", Some("mine")),
+                    ("src/kit/Plain.meta.json", Some(META)),
                 ],
                 &[
                     ("renium.project.jsonc", Some("\"Reach\": 5 }, // meters")),
@@ -5755,6 +5756,28 @@ mod publication_tests {
                     ("src/kit/Added.txt", Some("mine")),
                     ("src/kit/Data.luau", None),
                     ("src/kit/Added.luau", None),
+                ],
+                None,
+            ),
+            (
+                "values both sides gave since",
+                |studio, _| {
+                    for instance in &mut studio.instances {
+                        let name = match instance.name.as_str() {
+                            "ServerScriptService" => "Reach",
+                            "Plain" => "Speed",
+                            _ => continue,
+                        };
+                        instance.attributes.insert(name.into(), json!(3.0));
+                    }
+                },
+                &[
+                    ("renium.project.jsonc", Some(&beside)),
+                    ("src/kit/Plain.meta.json", Some(META)),
+                ],
+                &[
+                    ("renium.project.jsonc", Some("\"Range\": 1, \"Reach\": 5 }")),
+                    ("src/kit/Plain.meta.json", Some(META)),
                 ],
                 None,
             ),
@@ -5819,6 +5842,8 @@ mod publication_tests {
                 ("src/kit/Main.luau", "return 1\n"),
                 ("src/kit/Main.meta.json", META),
                 ("src/kit/init.meta.json", META),
+                ("src/kit/Plain.luau", "return 2\n"),
+                ("src/kit/Plain.meta.json", "{}"),
                 ("src/kit/Note.txt", "old"),
                 ("src/kit/Data.json", "[1]"),
                 ("src/kit/Lights.model.json", MODEL),
@@ -5915,16 +5940,24 @@ mod publication_tests {
             }
             let stage = capture(Mutex::new(UnkeptValues::Changed), Some(&files))?;
             assert_eq!(stage.unheld_note().as_deref(), *note, "{case}");
+            if *case == "edited files, Studio unchanged" {
+                let side = fs::read(stage.project_root.join("src/kit/Plain.meta.json"))?;
+                assert_eq!(side, b"{}", "{case}");
+            }
             let published = stage.publish(root, false)?;
-            assert!(
-                published.conflicts.is_empty(),
-                "{case}: {:?}",
-                published.conflicts
-            );
+            let contested = match *case {
+                "values both sides gave since" => vec![
+                    PathBuf::from("renium.project.jsonc/ServerScriptService"),
+                    PathBuf::from("src/kit/Plain.meta.json"),
+                ],
+                _ => Vec::new(),
+            };
+            assert_eq!(published.conflicts, contested, "{case}");
             let undo = crate::automation::reconcile::history::record_published_files(
                 root, source, &published,
             )?;
-            assert!(undo.is_some() || expected.is_empty(), "{case}");
+            let changed = !expected.is_empty() && contested.is_empty();
+            assert!(undo.is_some() || !changed, "{case}");
             for (path, text) in *expected {
                 let held = fs::read_to_string(root.join(path)).ok();
                 match (text, &held) {

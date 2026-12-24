@@ -10,7 +10,9 @@ use clap::Args;
 use rayon::prelude::*;
 use serde_json::{Value, json};
 
+use crate::app::mcp::checks::quoted;
 use crate::app::output::{ReportedFailure, print_json_output};
+use crate::automation::luau_types::Analysis;
 use crate::automation::requires::{astray_files, note_astray};
 use crate::project::config;
 use crate::studio::automation::validate_luau_syntax;
@@ -20,10 +22,23 @@ pub(crate) struct CheckArgs {
     /// Script files, folders, scripts' unique names (HonkHandler) or instance paths (ReplicatedStorage.Shared) to parse (- reads stdin); with no paths, the Luau files git reports as changed in the project, or every Luau file of a project that is not in git
     #[arg(value_name = "PATH")]
     files: Vec<PathBuf>,
+    /// Also find type errors as Studio's Script Analysis does, and the old names of Roblox's API with the newer ones (the first use downloads the type checker, 6 MB)
+    #[arg(long)]
+    types: bool,
+    /// Find the type errors each script would have under --!strict
+    #[arg(long)]
+    strict: bool,
 }
 
 pub(crate) fn run(args: CheckArgs, project: Option<&Path>) -> Result<()> {
     let mut whole_project = false;
+    let named = args.files.clone();
+    let of_project = args.types || args.strict;
+    if of_project && named.iter().any(|file| file == Path::new("-")) {
+        bail!(
+            "Types come from the whole project, so --types and --strict take no stdin: write the script into the project (rbx se FILE --new) and give its path"
+        );
+    }
     let files = if args.files.is_empty() {
         let (files, in_git) = default_luau_files(project)?;
         if files.is_empty() {
@@ -53,6 +68,20 @@ pub(crate) fn run(args: CheckArgs, project: Option<&Path>) -> Result<()> {
     });
     let mut result = result?;
     note_astray(&mut result, astray.unwrap_or_default());
+    if of_project {
+        let files = files.iter().map(std::path::absolute);
+        let files = files.collect::<std::io::Result<Vec<_>>>()?;
+        let folder = files.first().and_then(|file| file.parent());
+        let loaded = config::load_project(project, folder)
+            .context("--types and --strict check the scripts of a project")?;
+        let analysis = Analysis::of(&loaded, &files, args.strict)?;
+        let named = match named.is_empty() {
+            true => vec![loaded.project.source_root.clone()],
+            false => named,
+        };
+        let named = named.iter().map(|path| quoted(&path.display().to_string()));
+        analysis.tell(&mut result, &named.collect::<Vec<_>>().join(" "));
+    }
     let mut printed = result.clone();
     if crate::app::output::compact_text_output() {
         compact_check_result(&mut printed);

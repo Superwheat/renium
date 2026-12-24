@@ -1,6 +1,7 @@
-local BridgeCandidateMatch = {}
-
-local MAX_CANDIDATES_TO_SCORE = 32
+local BridgeCandidateMatch = {
+	-- More candidates than this are not told apart by their values.
+	MOST_CANDIDATES = 32,
+}
 
 local function containsReference(value: any, seen: { [any]: boolean }?): boolean
 	if type(value) ~= "table" then
@@ -59,7 +60,7 @@ function BridgeCandidateMatch.choose(
 	if #candidates == 0 then
 		return nil
 	end
-	if #candidates > MAX_CANDIDATES_TO_SCORE then
+	if #candidates > BridgeCandidateMatch.MOST_CANDIDATES then
 		return nil
 	end
 

@@ -1129,6 +1129,26 @@ fn an_older_property_name_sets_the_property_studio_saves() {
             json!({"Position": [1, 2, 3], "Orientation": [90, 90, 0]}),
             json!({"CFrame": {"components": [1, 2, 3, 0, 1, 0, 0, 0, -1, -1, 0, 0]}}),
         ),
+        (
+            "Attachment",
+            json!({"Position": [1, 0, 0], "Axis": [0, 2, 0]}),
+            json!({"CFrame": {"components": [1, 0, 0, 0, -1, 0, 1, 0, 0, 0, 0, 1]}}),
+        ),
+        (
+            "Bone",
+            json!({"Axis": [0, 0, 1], "SecondaryAxis": [1, 0, 1]}),
+            json!({"CFrame": {"components": [0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0]}}),
+        ),
+        (
+            "AlignPosition",
+            json!({"MaxAxesForce": ["inf", 0, "inf"]}),
+            json!({"MaxAxesForce": {"_type": "Vector3", "x": {"_type": "Float", "value": "inf"}, "y": 0, "z": {"_type": "Float", "value": "inf"}}}),
+        ),
+        (
+            "HingeConstraint",
+            json!({"MotorMaxTorque": "inf", "ServoMaxTorque": "math.huge", "AngularVelocity": "-inf"}),
+            json!({"MotorMaxTorque": {"_type": "Float", "value": "inf"}, "ServoMaxTorque": {"_type": "Float", "value": "inf"}, "AngularVelocity": {"_type": "Float", "value": "-inf"}}),
+        ),
     ] {
         let named = |kind: &str| format!("{class}{kind}");
         let set = format!("Workspace.{}", named("Set"));
@@ -1157,6 +1177,10 @@ fn an_older_property_name_sets_the_property_studio_saves() {
             json!({"Transparency": 1}),
             "set BackgroundTransparency, TextTransparency or ImageTransparency",
         ),
+        (
+            json!({"FontSize": "big"}),
+            "TextSize needs a number, got \"big\"; for example `-p TextSize=0.5`",
+        ),
     ] {
         let unknown = json!([{"op": "set", "path": "Workspace.TextLabelSet", "props": props}]);
         let refused = run_batch(&fx, &unknown.to_string()).unwrap_err();
@@ -1171,6 +1195,48 @@ fn an_older_property_name_sets_the_property_studio_saves() {
     fx.text(&[&edit[..], &["Position", "--str", "left"]].concat())
         .ok();
     assert_eq!(stored("PartSet").attributes["Position"], "left");
+
+    // An Attachment takes its place in the world, also below another one.
+    let ops = json!([
+        {"parent": "Workspace", "name": "Car", "class": "Part", "ref": "car", "props": {"CFrame": "10,5,0;0,90,0"}},
+        {"parent": "#car", "name": "Hub", "class": "Attachment", "ref": "hub", "props": {"WorldPosition": [10, 5, -3], "WorldAxis": [1, 0, 0]}},
+        {"parent": "#hub", "name": "Tip", "class": "Attachment", "props": {"WorldCFrame": "10,6,-3"}},
+    ]);
+    run_batch(&fx, &ops.to_string()).unwrap();
+    for given in ["WorldPosition.Y+=2", "WorldSecondaryAxis=0,1,0"] {
+        fx.text(&["bs", "-f", &store, "Car.Hub", "-p", given]).ok();
+    }
+    let numbers = |name: &str| {
+        let place = stored(name).properties["CFrame"]["components"].clone();
+        let place = place.as_array().unwrap().iter();
+        place
+            .map(|number| number.as_f64().unwrap().round() as i64)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(numbers("Hub"), [3, 2, 0, 0, 0, -1, 0, 1, 0, 1, 0, 0]);
+    assert_eq!(numbers("Tip"), [0, 1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]);
+    let loose = [
+        "bs",
+        "-f",
+        &store,
+        "AttachmentSet",
+        "-p",
+        "WorldPosition=1,2,3",
+    ];
+    assert_eq!(
+        fx.text(&loose).err(),
+        "WorldPosition needs a part above the Attachment; set Position, or put it in a part"
+    );
+    for given in [
+        "Friction=1",
+        "Density=1",
+        "CustomPhysicalProperties.Friction=1",
+    ] {
+        let refused = fx.text(&["bs", "-f", &store, "Car", "-p", given]).err();
+        let hint =
+            "set density, friction and elasticity: `-p CustomPhysicalProperties=0.7,0.3,0.5`";
+        assert!(refused.contains(hint), "{refused}");
+    }
 }
 
 #[test]
@@ -2342,6 +2408,71 @@ fn an_imported_model_is_edited_under_one_name_per_value() {
 }
 
 #[test]
+fn a_csv_file_fills_a_localization_table_and_the_rest_is_listed() {
+    let fx = Fixture::new("localization");
+    let (root, project) = (fx.path(""), fx.path("renium.project.jsonc"));
+    let shown = |id: &str, class: &str, parent, text: &str| {
+        let instance = settings_instance(id, id, class, Some(parent));
+        with_values(instance, &[("Text", json!(text))], &[])
+    };
+    let off = settings_instance("Names", "Names", "Frame", Some(1));
+    fx.write_store(
+        "StarterGui",
+        &settings_document(vec![
+            settings_instance("gui", "StarterGui", "StarterGui", None),
+            settings_instance("menu", "Menu", "ScreenGui", Some(0)),
+            shown("Title", "TextLabel", 1, "Shop"),
+            shown("Day1", "TextLabel", 1, "Day 1"),
+            shown("Day2", "TextLabel", 1, "Day 2"),
+            shown("Search", "TextBox", 1, "typed by the player"),
+            with_values(off, &[("AutoLocalize", json!(false))], &[]),
+            shown("Owner", "TextLabel", 6, "Wheat Farm"),
+        ]),
+    );
+    let source = "label.Text = `You won {prize.Value} coins\\nand more`\n";
+    fx.write_source("ReplicatedStorage", 2, source);
+    let untranslated = || {
+        let found = fx
+            .json(&["sg", "--untranslated", "--project", &project])
+            .ok();
+        let hits = found["results"].as_array().unwrap().iter();
+        let hits = hits.flat_map(|result| result["hits"].as_array().unwrap());
+        let texts = hits.map(|hit| hit["text"].as_str().unwrap().to_string());
+        let texts = texts.collect::<Vec<_>>();
+        (texts, found["note"].as_str().unwrap().to_string())
+    };
+    let (texts, note) = untranslated();
+    assert_eq!(
+        texts,
+        ["Shop", "Day {1}", "You won {prize} coins\\nand more"]
+    );
+    assert!(note.contains("1 left out: AutoLocalize is off"), "{note}");
+
+    let file = fx.root.join("Texts.csv");
+    let import = |csv: &str| {
+        fs::write(&file, csv).unwrap();
+        let file = file.to_string_lossy();
+        fx.json(&["mip", "LocalizationService", "-m", &file, "-r", &root])
+    };
+    let first = import("Source,de,ar\nShop,Laden,متجر\nDay {n},Tag {n},\n").ok();
+    assert_eq!(first["path"], "LocalizationService.Texts");
+    assert_eq!(first["notes"], json!(["ar lacks 1: Day {n}"]));
+    let second = import("Source,ar\nDay {n},اليوم {n}\n").ok();
+    assert_eq!(
+        (&second["texts"], &second["notes"]),
+        (&json!(2), &json!([]))
+    );
+    assert_eq!(untranslated().0, ["You won {prize} coins\\nand more"]);
+    let out = fx.path("out.csv");
+    fx.json(&["mep", "LocalizationService.Texts", "-o", &out, "-r", &root])
+        .ok();
+    assert_eq!(
+        fs::read_to_string(&out).unwrap(),
+        "Key,Source,Context,Example,ar,de\n,Shop,,,متجر,Laden\n,Day {n},,,اليوم {n},Tag {n}\n"
+    );
+}
+
+#[test]
 fn model_import_and_export_commands_use_project_targets() {
     let fx = Fixture::new("model-commands");
     let root = fx.path("");
@@ -2518,7 +2649,9 @@ fn model_import_and_export_commands_use_project_targets() {
 
 #[test]
 fn pushed_edits_reach_the_same_named_sibling_the_store_names() {
-    use crate::bytecode::edit::{ReadBack, destroy_luau, read_back_luau, read_back_verifies};
+    use crate::bytecode::edit::{
+        LUAU_AT, ReadBack, destroy_luau, read_back_luau, read_back_verifies,
+    };
 
     let which = ReadBack {
         attributes: vec!["Which".to_string()],
@@ -2536,6 +2669,17 @@ fn pushed_edits_reach_the_same_named_sibling_the_store_names() {
     let place = mock_place();
     run_in(&place, &destroy_luau(&[border(1), border(2)], None));
     assert_eq!(children_in(&place, "Workspace.Borders"), "Border:third");
+
+    let place = mock_place();
+    let known = r#"function storedInstance(service, id) if id == "b1" then return at({{"Workspace", "Borders", "Border"}, {1, 1, 3}}) end end"#;
+    place.load(format!("{LUAU_AT} {known}")).exec().unwrap();
+    let mut first = border(1);
+    first.settings_id = Some("b1".to_string());
+    run_in(&place, &destroy_luau(&[first], None));
+    assert_eq!(
+        children_in(&place, "Workspace.Borders"),
+        "Border:first,Border:second"
+    );
 
     let place = mock_place();
     let renames = crate::bytecode::add_batch::StudioPrep {
@@ -2942,8 +3086,12 @@ fn pushed_batch_finds_renamed_moved_and_removed_instances_by_their_old_paths() {
     assert_eq!(studio.moves, [(1, 2)]);
     assert_eq!(studio.destroys, [3]);
     let luau = studio.luau();
+    let targets = (studio.paths.iter())
+        .map(crate::bytecode::edit::luau_target)
+        .collect::<Vec<_>>();
     assert!(
-        luau.contains(r#"in {{ {"Workspace", "Lobby"}, {1, 1} }, { {"Workspace", "Lobby", "Door"}, {1, 1, 1} }, { {"Workspace", "Café ☕"}, {1, 1} }, { {"Workspace", "Target"}, {1, 1} }} do"#)
+        targets[2].starts_with(r#"{ {"Workspace", "Café ☕"}, {1, 1}, ""#)
+            && luau.contains(&format!("in {{{}}} do", targets.join(", ")))
             && luau.contains(r#"{ 1, "Hall" }"#)
             && luau.contains("{ 2, 3 }")
             && luau.contains("in {4} do"),
@@ -3895,6 +4043,7 @@ fn store_path(segments: &[&str], ordinals: &[usize]) -> crate::editor::types::Ed
     crate::editor::types::EditorInstancePath {
         path_segments: segments.iter().map(|segment| segment.to_string()).collect(),
         path_ordinals: ordinals.to_vec(),
+        ..Default::default()
     }
 }
 

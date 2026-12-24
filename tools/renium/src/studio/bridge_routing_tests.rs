@@ -424,6 +424,11 @@ fn a_client_keeps_its_number_when_another_one_leaves() {
         let found = found.unwrap_or_else(|| bridge.no_client(&known, selector));
         assert_eq!(found, told, "{selector:?}");
     }
+    let lift = |player| {
+        crate::studio::automation::runner_lift(&bridge, BridgeTarget::Client, Some(player), "run")
+    };
+    assert_eq!(lift("3"), lift("Player3"));
+    assert_ne!(lift("3"), lift("1"));
 }
 
 #[test]

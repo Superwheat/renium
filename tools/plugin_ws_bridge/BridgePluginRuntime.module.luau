@@ -118,7 +118,7 @@ function BridgePluginRuntime.start(context)
 	Config.editorReviewUploads = {}
 	local EDITOR_REVIEW_UPLOAD_TTL_SECONDS = 120
 	local MAX_EDITOR_REVIEW_UPLOADS = 4
-	local MAX_EDITOR_REVIEW_CHANGES = 100000
+	local MAX_EDITOR_REVIEW_CHANGES = 1000000
 	local nextEditorReviewExpiryToken = 0
 
 	local function pruneEditorReviewUploads()
@@ -438,14 +438,21 @@ function BridgePluginRuntime.start(context)
 		transactionExpectations[transactionId] = nil
 		task.defer(Config.studioChanges.endSuppress)
 	end
+	local networkSimulation = requireChildModule("BridgeNetworkSimulation").create(function()
+		return settings():GetService("NetworkSettings")
+	end)
 	local BridgePerformance = requireChildModule("BridgePerformance")
 	local function watchDrawing()
 		return if RunService:IsClient() then BridgePerformance.watchDrawing(RunService, os.clock) else function() end
 	end
 	local RuntimeApi = requireChildModule("BridgeRuntimeApi").create(plugin, {
+		networkSimulation = networkSimulation,
 		watchDrawing = watchDrawing,
 		runtimeId = Config.bridgeRuntimeId,
 		bridgeRole = Config.bridgeRole,
+		storedInstance = function(serviceName, settingsId)
+			return editorSync.storedInstance(serviceName, settingsId)
+		end,
 		watchdog = Config.watchdog,
 		watchdogModule = WatchdogModule,
 		bridgePorts = function()
@@ -478,6 +485,7 @@ function BridgePluginRuntime.start(context)
 		lookAt = function(scope)
 			return Config.looks.ui(scope)
 		end,
+		showLanguage = requireChildModule("BridgeLanguages").show,
 		closedIn = function(screen, window)
 			return Config.looks.closed(screen, window)
 		end,
@@ -492,13 +500,18 @@ function BridgePluginRuntime.start(context)
 		end,
 	})
 	Config.looks = requireChildModule("BridgeLooks").create({
+		effects = requireChildModule("BridgeEffects"),
 		rigFaults = motion.rigFaults,
+		jointFaults = requireChildModule("BridgeMachines").faults,
 		rules = requireChildModule("BridgeUiFaults"),
 		screenArea = RuntimeApi.guiScreenArea,
 		pathOf = RuntimeApi.pathOf,
 		resolve = RuntimeApi.resolveWorldInstance,
 		element = RuntimeApi.resolveGui,
 		preview = RuntimeApi.previewOf,
+		standIn = function(place, make)
+			return Config.view.standIn(place, make)
+		end,
 	})
 	if RunService:IsEdit() then
 		task.delay(5, Config.looks.watch)
@@ -513,11 +526,18 @@ function BridgePluginRuntime.start(context)
 			instance.Parent = parent
 		end)
 	end
+	function Config.followSounds()
+		return requireChildModule("BridgeSounds").follow(RuntimeApi.pathOf)
+	end
 	Config.view = requireChildModule("BridgeView").create({
 		find = Config.looks.find,
 		box = Config.looks.box,
+		isPlace = Config.looks.isPlace,
+		element = RuntimeApi.elementAt,
 		motion = motion,
+		sounds = Config.followSounds,
 		load = Config.looks.load,
+		effects = requireChildModule("BridgeEffects"),
 		ground = requireChildModule("BridgeWalk").ground,
 		move = Config.moveQuietly,
 		pathOf = RuntimeApi.pathOf,
@@ -539,9 +559,6 @@ function BridgePluginRuntime.start(context)
 		withoutUndo = requireChildModule("BridgeRun").withoutUndo,
 	})
 	local Publish = requireChildModule("BridgePublish")
-	local networkSimulation = requireChildModule("BridgeNetworkSimulation").create(function()
-		return settings():GetService("NetworkSettings")
-	end)
 	local renderQuality = requireChildModule("BridgeRenderQuality").create(function()
 		return settings():GetService("RenderSettings")
 	end, function()
@@ -4751,7 +4768,7 @@ function BridgePluginRuntime.start(context)
 	Config.bridgeMethodHandlers.findModules = RuntimeApi.findModules
 	if Config.bridgeRole == "play-client" then
 		local ownPlayer = requireChildModule("BridgePlayer").create(RuntimeApi.coveredBy)
-		local readScreen, followScreen = requireChildModule("BridgeScreen").create(RuntimeApi.gui)
+		local readScreen, followScreen = requireChildModule("BridgeScreen").create(RuntimeApi.gui, Config.followSounds)
 		Config.bridgeMethodHandlers.playerState = ownPlayer.playerState
 		Config.bridgeMethodHandlers.readScreen = readScreen
 		Config.bridgeMethodHandlers.getGuiInventory = function(p)
@@ -4763,10 +4780,12 @@ function BridgePluginRuntime.start(context)
 			return listing
 		end
 	end
-	Config.bridgeMethodHandlers.walkCharacter = requireChildModule("BridgeWalk").create({
+	local walker = requireChildModule("BridgeWalk").create({
 		guard = RuntimeApi.operationGuard,
 		resolve = RuntimeApi.resolveWorldInstance,
-	}).walkCharacter
+	})
+	Config.bridgeMethodHandlers.walkCharacter = walker.walkCharacter
+	Config.bridgeMethodHandlers.planCourse = walker.planCourse
 	Config.bridgeMethodHandlers.getMouseLocation = RuntimeApi.getMouseLocation
 	Config.bridgeMethodHandlers.sendVirtualInput = RuntimeApi.sendVirtualInput
 	Config.bridgeMethodHandlers.deviceSimulator = RuntimeApi.deviceSimulator
@@ -4835,6 +4854,7 @@ function BridgePluginRuntime.start(context)
 	Config.bridgeMethodHandlers.takePicture = picture.takePicture
 	Config.bridgeMethodHandlers.readPicture = picture.readPicture
 	Config.bridgeMethodHandlers.looks = Config.looks.looks
+	Config.bridgeMethodHandlers.groundMoves = Config.looks.ground
 	Config.bridgeMethodHandlers.insertAsset = Config.creatorApi.insertAsset
 	Config.bridgeMethodHandlers.generateModel = Config.creatorApi.generateModel
 	Config.bridgeMethodHandlers.creatorJob = Config.creatorApi.creatorJob

@@ -404,6 +404,14 @@ fn a_member_older_stores_lack_is_no_difference() {
     }
     let edited = compare(place(&[], 5.0), place(&[1], 9.0), &services, &args(&[])).unwrap();
     assert_eq!(edited["changed"], 6, "{edited}");
+    let mut tagged = place(&[1], 5.0);
+    let smoke = (tagged.descendants().find(|node| node.name == "Smoke")).unwrap();
+    let smoke = smoke.referent();
+    let tags = rbx_dom_weak::types::Tags::from(vec!["Hot".to_string()]);
+    let properties = &mut tagged.get_by_ref_mut(smoke).unwrap().properties;
+    properties.insert(rbx_dom_weak::ustr("Tags"), tags.into());
+    let tagged = compare(place(&[], 5.0), tagged, &services, &args(&[])).unwrap();
+    assert_eq!(tagged["changed"], 1, "{tagged}");
 }
 
 #[test]
@@ -540,6 +548,18 @@ fn modern_content_uri_aliases_match_legacy_and_dual_serialized_properties() {
         obj_diff["changed"].as_u64().unwrap_or(0) >= 1,
         "object-backed Content must remain distinct from AssetId: {obj_diff}"
     );
+    let mut without = with_object_content("TargetA");
+    let union = (without.descendants())
+        .find(|node| node.name == "ObjUnion")
+        .map(|node| node.referent())
+        .unwrap();
+    let properties = &mut without.get_by_ref_mut(union).unwrap().properties;
+    properties.remove(&rbx_dom_weak::ustr("Content")).unwrap();
+    let against = args(&["--against", "Other.rbxl"]);
+    let by_rows = compare_by_rows(&obj_a, &without, &services, &against).unwrap();
+    let whole = compare_whole(&obj_a, &without, &services, &against).unwrap();
+    assert_eq!(by_rows.as_ref(), Some(&whole));
+    assert_eq!(whole["changed"], 1, "a reference taken away: {whole}");
 }
 
 /// The answer in words names every difference on a line and prints the
@@ -680,6 +700,38 @@ Workspace.Shop (Model): PrimaryPart none -> Workspace.Shop.Counter
     assert_eq!(
         words(place(true), place(true), None),
         "Live.rbxl and Mine.rbxl hold the same"
+    );
+    let swept = |source: fn(usize) -> String| {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let scripts = (1..=7).map(|number| {
+            let script = InstanceBuilder::new("Script").with_name(format!("Old{number}"));
+            script.with_property("Source", Variant::String(source(number)))
+        });
+        let service = InstanceBuilder::new("ServerScriptService").with_children(scripts);
+        dom.insert(dom.root_ref(), service);
+        dom
+    };
+    let before = swept(|number| format!("local n = {number}\nwhile wait() do\n\tspawn(n)\nend"));
+    let after = swept(|number| {
+        let own = if number == 7 { "own" } else { "n" };
+        format!("--!strict\nlocal n = {number}\nwhile task.wait(1/30) do\n\ttask.defer({own})\nend")
+    });
+    assert_eq!(
+        words(before, after, Some(50)),
+        "- Live.rbxl  + Mine.rbxl
++--!strict: 6 times in 6 scripts
+spawn -> task.defer: 6 times in 6 scripts
+wait() -> task.wait(1/30): 6 times in 6 scripts
+ServerScriptService.Old7 (Script)
+@@ -1,4 +1,5 @@
++--!strict
+ local n = 7
+-while wait() do
+-\tspawn(n)
++while task.wait(1/30) do
++\ttask.defer(own)
+ end
+Everything else is the same"
     );
     let asked = |extra: &[&str]| {
         let mut args = self::args(extra);

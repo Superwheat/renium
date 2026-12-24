@@ -2,7 +2,7 @@
 //! and one line for each other instance.
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 use serde_json::{Map, Value, json};
@@ -15,6 +15,8 @@ use crate::settings::equivalence::reflection_default_settings_value;
 /// The lines of scripts one answer prints before it only counts them.
 const SCRIPT_LINES: usize = 500;
 const VALUE_CHARACTERS: usize = 120;
+/// A change of words made this often is told once.
+const REPEATED: usize = 6;
 /// How far apart two placements may lie and still be the same move.
 const SAME_MOVE_STUDS: f64 = 0.05;
 const SAME_MOVE_TURN: f64 = 1e-3;
@@ -111,6 +113,8 @@ struct Script {
     title: String,
     lines: Vec<String>,
     indent: &'static str,
+    /// Whether the title tells of more than changed lines.
+    has_news: bool,
 }
 
 /// A rigid move: where it takes a point, as a turn and what is added after.
@@ -439,6 +443,7 @@ impl Parts {
             title: line.text(&format!("only in {only_in}: "), true),
             lines: strings(lines),
             indent: "  ",
+            has_news: true,
         });
         true
     }
@@ -516,6 +521,7 @@ impl Parts {
                 title: line.text("", true),
                 lines,
                 indent: "",
+                has_news: !line.change.is_empty(),
             }),
             None => self.instances.push(line),
         }
@@ -548,6 +554,129 @@ fn strings(values: &[Value]) -> Vec<String> {
     (values.iter())
         .filter_map(|value| value.as_str().map(str::to_string))
         .collect()
+}
+
+/// The names and signs a changed line has others of, each with those in their
+/// place: `wait` and `task.wait`.
+fn changed_words(before: &str, after: &str) -> Vec<(String, String)> {
+    let words = |line: &str| {
+        let starts = line.char_indices().scan(' ', |last, (at, letter)| {
+            let is_word = |letter: char| letter.is_alphanumeric() || letter == '_';
+            let goes_on = is_word(*last) && is_word(letter);
+            *last = letter;
+            Some((at, goes_on))
+        });
+        let starts = starts.filter(|(_, goes_on)| !goes_on).map(|(at, _)| at);
+        let ends = starts
+            .clone()
+            .skip(1)
+            .chain([line.len()])
+            .collect::<Vec<_>>();
+        let words = starts
+            .zip(ends)
+            .map(|(start, end)| line[start..end].to_string());
+        words.collect::<Vec<_>>()
+    };
+    let (before, after) = (words(before), words(after));
+    let changes = similar::capture_diff_slices(similar::Algorithm::Myers, &before, &after);
+    let mut found = Vec::<(std::ops::Range<usize>, std::ops::Range<usize>)>::new();
+    for change in changes {
+        let (mut old, mut new) = (change.old_range(), change.new_range());
+        if change.tag() == similar::DiffTag::Equal {
+            continue;
+        }
+        if old.is_empty() || new.is_empty() {
+            (old.end, new.end) = (old.end + 1, new.end + 1);
+        }
+        match found.last_mut() {
+            // One word between two changes belongs to both.
+            Some(last) if old.start <= last.0.end + 1 && new.start <= last.1.end + 1 => {
+                (last.0.end, last.1.end) = (old.end, new.end);
+            }
+            _ => found.push((old, new)),
+        }
+    }
+    let text = |words: &[String], range: std::ops::Range<usize>| {
+        words[range.start..range.end.min(words.len())].concat()
+    };
+    let found = found.into_iter();
+    let found = found.map(|(old, new)| (text(&before, old), text(&after, new)));
+    found.collect()
+}
+
+/// The lines of a hunk and the words it changes, or the lines it only adds or
+/// removes, beside an empty text; none where it does both.
+type HunkWords = (std::ops::Range<usize>, Vec<(String, String)>);
+
+fn hunks_words(lines: &[String]) -> Vec<HunkWords> {
+    let starts = (0..lines.len()).filter(|&at| lines[at].starts_with("@@"));
+    let starts = starts.collect::<Vec<_>>();
+    let ends = starts.iter().skip(1).copied().chain([lines.len()]);
+    let hunks = starts.iter().zip(ends).map(|(&start, end)| {
+        let mut words = Vec::new();
+        let changed = lines[start + 1..end]
+            .iter()
+            .filter(|line| !line.starts_with(' '));
+        let changed = changed.map(String::as_str).collect::<Vec<_>>();
+        for run in changed.chunk_by(|one, other| !(one.starts_with('+') && other.starts_with('-')))
+        {
+            let removed = run.iter().take_while(|line| line.starts_with('-')).count();
+            let (before, after) = run.split_at(removed);
+            if before.is_empty() || after.is_empty() {
+                words.extend((before.iter()).map(|line| (line[1..].to_string(), String::new())));
+                words.extend((after.iter()).map(|line| (String::new(), line[1..].to_string())));
+                continue;
+            }
+            if before.len() != after.len() {
+                return (start..end, Vec::new());
+            }
+            for (before, after) in before.iter().zip(after) {
+                words.extend(changed_words(&before[1..], &after[1..]));
+            }
+        }
+        (start..end, words)
+    });
+    hunks.collect()
+}
+
+/// Takes out of the scripts the hunks that only make a change of words made in
+/// many places, and writes a line for each such change.
+fn take_repeated(scripts: &mut Vec<Script>, text: &mut String) {
+    let found = scripts.iter().map(|script| hunks_words(&script.lines));
+    let found = found.collect::<Vec<_>>();
+    let mut counts = HashMap::<_, usize>::new();
+    for change in found.iter().flatten().flat_map(|(_, words)| words) {
+        *counts.entry(change).or_insert(0) += 1;
+    }
+    let mut taken = BTreeMap::<_, (usize, usize)>::new();
+    for (index, hunks) in found.iter().enumerate() {
+        let repeated = |words: &[_]| {
+            !words.is_empty() && words.iter().all(|change| counts[change] >= REPEATED)
+        };
+        for (lines, words) in hunks.iter().rev().filter(|(_, words)| repeated(words)) {
+            scripts[index].lines.drain(lines.clone());
+            for change in words {
+                let (count, _) = taken.entry(change).or_insert((0, 0));
+                *count += 1;
+            }
+        }
+        let hunks = hunks.iter().filter(|(_, words)| repeated(words));
+        for change in hunks.flat_map(|(_, words)| words).collect::<BTreeSet<_>>() {
+            taken.entry(change).or_insert((0, 0)).1 += 1;
+        }
+    }
+    let mut taken = Vec::from_iter(taken);
+    taken.sort_by_key(|(_, (count, _))| std::cmp::Reverse(*count));
+    for ((before, after), (count, scripts)) in taken {
+        let change = match (before.is_empty(), after.is_empty()) {
+            (true, _) => format!("+{after}"),
+            (_, true) => format!("-{before}"),
+            _ => format!("{before} -> {after}"),
+        };
+        let scripts = crate::automation::luau_types::scripts_of(scripts);
+        let _ = writeln!(text, "{change}: {count} times in {scripts}");
+    }
+    scripts.retain(|script| !script.lines.is_empty() || script.has_news);
 }
 
 /// The scripts with their lines, the shortest first to get theirs where not
@@ -593,6 +722,9 @@ pub(super) fn text(result: &Value, sides: &Sides<'_>, limit: Option<usize>) -> S
         }
     }
     let mut text = format!("- {before}  + {after}\n");
+    if limit.is_some() {
+        take_repeated(&mut parts.scripts, &mut text);
+    }
     let changed = parts.scripts.len();
     parts.scripts.truncate(limit.unwrap_or(usize::MAX));
     let more = changed - parts.scripts.len();

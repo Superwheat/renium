@@ -27,7 +27,7 @@ use crate::cli::{
 use crate::daemon::daemon_control_request;
 use crate::editor::diff::{
     EditorPropertyScope, EditorTargetChangeOptions, append_editor_instance_reconcile,
-    append_editor_target_changes, editor_instance_descriptor_for_known_path,
+    append_editor_target_changes, editor_instance_descriptor_for_known_path, editor_match_values,
 };
 use crate::editor::document::{
     EditorDocumentIndex, change_class, document_instance_index_by_settings_id,
@@ -73,7 +73,7 @@ use crate::settings::tree::settings_children_by_parent;
 use crate::studio::bridge::BridgeTarget;
 use crate::studio::bridge::{BridgeServer, MAX_BRIDGE_CHUNK_BYTES, MAX_BRIDGE_REQUEST_BYTES};
 use crate::studio::native::editor::{
-    property_change_needs_post_native_apply, send_editor_change_batches,
+    INSTANCE_BATCH_SIZE, property_change_needs_post_native_apply, send_editor_change_batches,
 };
 use crate::studio::native::import::{
     BinaryImportSelection, build_editor_binary_import, build_editor_binary_import_with_documents,
@@ -195,6 +195,9 @@ pub(crate) struct EditorMutationPackages {
     /// The numbers, counted from 1, of the targets that Studio lacks.
     #[serde(default)]
     missing: Vec<usize>,
+    /// Those that several instances could be.
+    #[serde(default)]
+    unsure: Vec<usize>,
 }
 
 pub(crate) fn package_root_property_is_override(class_name: &str, property_name: &str) -> bool {
@@ -441,6 +444,90 @@ mod transaction_recovery_tests {
     }
 
     #[test]
+    fn an_edited_instance_of_unknown_identity_is_told_by_its_values_before_the_edit() {
+        use crate::settings::bytecode::SettingsBytecodeInstance;
+
+        for held in [true, false] {
+            let (bridge, peer) = scripted_bridge(vec![
+                (
+                    "getEditorMutationPackages",
+                    json!({"ok": true, "result": {"packages": [], "unsure": [1, 2]}}),
+                ),
+                (
+                    "getEditorMutationPackages",
+                    json!({"ok": true, "result": {"packages": [], "unsure": [1]}}),
+                ),
+            ]);
+            let root = crate::tests::support::temp_dir("edited-and-unknown");
+            let store = root.join("instances/Workspace.renium");
+            fs::create_dir_all(root.join("src")).unwrap();
+            fs::write(root.join("renium.project.jsonc"), r#"{"schemaVersion":1}"#).unwrap();
+            crate::project::config::load_project(None, Some(&root)).unwrap();
+            let place = |x: f64| json!({"_type": "CFrame", "components": [x, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]});
+            let document = |xs: [f64; 2]| {
+                let service = SettingsBytecodeInstance::new(
+                    "Workspace".into(),
+                    "Workspace".into(),
+                    "Workspace".into(),
+                    None,
+                );
+                let twins = (1..).zip(xs).map(|(number, x)| {
+                    let mut twin = SettingsBytecodeInstance::new(
+                        format!("twin{number}"),
+                        "Twin".into(),
+                        "Part".into(),
+                        Some(0),
+                    );
+                    twin.properties.insert("CFrame".into(), place(x));
+                    twin
+                });
+                SettingsBytecode {
+                    version: crate::settings::bytecode::SETTINGS_BINARY_VERSION,
+                    instances: std::iter::once(service).chain(twins).collect(),
+                }
+            };
+            document([1.0, 2.0]).write_file(&store).unwrap();
+            let before = fs::read(&store).unwrap();
+            let after = crate::settings::bytecode::encode_settings_bytecode(&document([9.0, 2.0]));
+            let after = after.unwrap();
+            let _command = crate::app::context::run_as("bs");
+            if held {
+                let sides = [Some(before.as_slice()), Some(after.as_slice())];
+                crate::automation::reconcile::history::keep_files([(store.as_path(), sides)])
+                    .unwrap();
+            }
+            fs::write(&store, &after).unwrap();
+            let edited = EditedValues {
+                names: ["CFrame".to_string()].into(),
+                ids: vec!["twin1".to_string()],
+            };
+            let mut args =
+                crate::bytecode::edit::stored_instances_push(store, Vec::new(), vec![edited]);
+            args.project.project_root = root.clone();
+            assert_eq!(args.sent_edit.is_some(), held);
+            let error = push_editor_changes_with_warm_bridge(args, &bridge).unwrap_err();
+            let error = format!("{error:#}");
+            assert!(error.contains("several Workspace.Twin"), "{error}");
+            let asked = peer.join().unwrap();
+            let told = asked.iter().map(|asked| {
+                let targets = asked["targets"].as_array().unwrap().iter();
+                targets
+                    .map(|target| {
+                        let place = &target["matchProperties"]["CFrame"]["components"][0];
+                        (place.as_f64(), target["edited"].is_array())
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let first = (held.then_some(1.0), true);
+            assert_eq!(
+                told.collect::<Vec<_>>(),
+                [vec![(None, false); 2], vec![first, (Some(2.0), false)]]
+            );
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
     fn unconfirmed_rollback_never_restores_package_state() {
         for state in [
             "notFound",
@@ -474,7 +561,7 @@ fn editor_mutation_package_targets(
         .collect::<BTreeSet<_>>();
     let mut keys = BTreeSet::new();
     let mut targets = Vec::new();
-    let mut add = |(service, class): (&str, &str),
+    let mut add = |(service, class, id): (&str, &str, Option<&str>),
                    path: &[String],
                    ordinals: &[usize],
                    include_self: bool,
@@ -508,6 +595,7 @@ fn editor_mutation_package_targets(
                 "pathSegments": path,
                 "pathOrdinals": ordinals,
                 "className": (!class.is_empty()).then_some(class),
+                "settingsId": id,
                 "includeSelf": include_self,
                 "kind": kind,
             }));
@@ -517,7 +605,11 @@ fn editor_mutation_package_targets(
         if change.class_name != "PackageLink" && !native_services.contains(change.service.as_str())
         {
             add(
-                (&change.service, &change.class_name),
+                (
+                    &change.service,
+                    &change.class_name,
+                    change.settings_id.as_deref(),
+                ),
                 &change.path_segments,
                 &change.path_ordinals,
                 true,
@@ -529,7 +621,11 @@ fn editor_mutation_package_targets(
         if change.class_name != "PackageLink" && !native_services.contains(change.service.as_str())
         {
             add(
-                (&change.service, &change.class_name),
+                (
+                    &change.service,
+                    &change.class_name,
+                    change.settings_id.as_deref(),
+                ),
                 &change.path_segments,
                 &change.path_ordinals,
                 property_change_can_modify_package_root(change),
@@ -546,7 +642,11 @@ fn editor_mutation_package_targets(
                 continue;
             }
             add(
-                (&change.service, &instance.class_name),
+                (
+                    &change.service,
+                    &instance.class_name,
+                    Some(&instance.settings_id),
+                ),
                 &instance.path_segments,
                 &instance.path_ordinals,
                 false,
@@ -554,7 +654,7 @@ fn editor_mutation_package_targets(
             );
             if !instance.previous_path_segments.is_empty() {
                 add(
-                    (&change.service, ""),
+                    (&change.service, "", None),
                     &instance.previous_path_segments,
                     &instance.previous_path_ordinals,
                     false,
@@ -570,7 +670,7 @@ fn editor_mutation_package_targets(
         for group in &binary_import.groups {
             for package_root in &group.mutation_package_roots {
                 add(
-                    (&group.service, ""),
+                    (&group.service, "", None),
                     &package_root.path_segments,
                     &package_root.path_ordinals,
                     true,
@@ -585,7 +685,7 @@ fn editor_mutation_package_targets(
         }
         for package_root in &patch.package_targets {
             add(
-                (&patch.service, ""),
+                (&patch.service, "", None),
                 &package_root.path_segments,
                 &package_root.path_ordinals,
                 true,
@@ -596,6 +696,170 @@ fn editor_mutation_package_targets(
     targets
 }
 
+/// Lets Studio find the instances of a push of edits by their identities, and
+/// those it does not know so by their values, since a sibling of the same name
+/// can stand at another ordinal there. It knows them by their identities from
+/// then on, so the push itself sends the values alone. Returns the paths of
+/// new instances that Studio lacks.
+fn look_up_edited_instances(
+    changes: &mut EditorChangeSet,
+    args: &PushEditorChangesArgs,
+    bridge: &BridgeServer,
+) -> Result<HashSet<(Vec<String>, Vec<usize>)>> {
+    changes.look_up_edited(&args.edited_values);
+    let edited = EditedValues::names_by_id(&args.edited_values);
+    let own_packages = (changes.property_changes.iter())
+        .filter(|change| property_change_can_modify_package_root(change))
+        .filter_map(|change| change.settings_id.as_deref())
+        .collect::<HashSet<_>>();
+    let mut lacking = Vec::new();
+    let mut created = HashSet::new();
+    let mut unplaced = None;
+    for change in &mut changes.instance_changes {
+        let rows = &mut change.instances;
+        let targets = rows
+            .iter()
+            .map(|row| {
+                let id = row.settings_id.as_str();
+                let mut target = serde_json::to_value(row)?;
+                let fields = target.as_object_mut().expect("a row is an object");
+                fields.retain(|name, _| {
+                    !matches!(name.as_str(), "matchProperties" | "matchAttributes")
+                });
+                fields.insert("service".into(), json!(change.service));
+                fields.insert("lookUp".into(), json!(true));
+                if edited.contains_key(id) || !row.anchor_only {
+                    fields.insert("includeSelf".into(), json!(own_packages.contains(id)));
+                }
+                Ok(target)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let (missing, unsure) = tell_apart(rows, targets, &change.service, args, bridge)?;
+        let unsure_anchors = (unsure.iter())
+            .map(|at| &rows[*at])
+            .filter(|row| row.anchor_only)
+            .map(|row| row.settings_id.clone())
+            .collect::<HashSet<_>>();
+        let holders = (rows.iter())
+            .filter_map(|row| row.parent_settings_id.clone())
+            .collect::<HashSet<_>>();
+        for at in unsure {
+            let row = &mut rows[at];
+            let is_new = !row.anchor_only;
+            let below_unsure =
+                (row.parent_settings_id.as_ref()).is_some_and(|id| unsure_anchors.contains(id));
+            if edited.contains_key(row.settings_id.as_str()) || is_new && below_unsure {
+                bail!(
+                    "Studio has several {} with other values than the files had, so nothing tells which of them this edit means. The files have the edit, Studio was not changed; \"rbx ps\" compares both and sends it",
+                    row.path_segments.join(".")
+                );
+            }
+            if is_new {
+                row.recreate = true;
+                created.insert((row.path_segments.clone(), row.path_ordinals.clone()));
+            }
+        }
+        for row in missing.iter().map(|at| &rows[*at]) {
+            if edited.contains_key(row.settings_id.as_str()) {
+                lacking.push(row.settings_id.clone());
+            } else if !row.anchor_only {
+                created.insert((row.path_segments.clone(), row.path_ordinals.clone()));
+            } else if holders.contains(&row.settings_id) {
+                unplaced.get_or_insert_with(|| row.path_segments.join("."));
+            }
+        }
+    }
+    if !lacking.is_empty() {
+        return Err(EditedAreMissing(lacking).into());
+    }
+    if let Some(path) = unplaced {
+        bail!(
+            "Studio does not have {path}, which holds what this push sends; \"rbx ps\" sends both"
+        );
+    }
+    changes
+        .instance_changes
+        .retain(|change| change.instances.iter().any(|row| !row.anchor_only));
+    Ok(created)
+}
+
+/// Asks Studio for the instances of `rows` by their `targets`, then for those
+/// whose identity it does not know once more, with all their namesakes and
+/// what tells these apart: the values from before the edit, or else those the
+/// edit did not change. Returns the places of the rows that Studio lacks, and
+/// of those that several instances could be or that are new.
+fn tell_apart(
+    rows: &[EditorInstanceDescriptor],
+    mut targets: Vec<Value>,
+    service: &str,
+    args: &PushEditorChangesArgs,
+    bridge: &BridgeServer,
+) -> Result<(BTreeSet<usize>, BTreeSet<usize>)> {
+    let places = |numbers: Vec<usize>| numbers.into_iter().map(|number| number - 1);
+    let timeout = Some(Duration::from_secs(20));
+    let found = discover_editor_mutation_packages_with_timeout(bridge, &targets, None, timeout)?;
+    let mut missing = places(found.missing).collect::<BTreeSet<_>>();
+    if found.unsure.is_empty() {
+        return Ok((missing, BTreeSet::new()));
+    }
+    let namesakes = |at: usize| {
+        let ordinals = &rows[at].path_ordinals;
+        (
+            &rows[at].path_segments,
+            &ordinals[..ordinals.len().saturating_sub(1)],
+        )
+    };
+    let unsure = places(found.unsure).map(namesakes).collect::<HashSet<_>>();
+    let asked = (0..rows.len())
+        .filter(|at| unsure.contains(&namesakes(*at)))
+        .collect::<Vec<_>>();
+    let ids = (asked.iter())
+        .map(|at| rows[*at].settings_id.as_str())
+        .collect::<HashSet<_>>();
+    let (project_root, src_root) = editor_project_roots(args)?;
+    let store = service_settings_path(&src_root.join(service));
+    let before = (args.sent_edit.as_ref())
+        .and_then(|edit| edit.before(&project_root, &store).ok())
+        .flatten();
+    let is_before = before.is_some();
+    let bytes = before.map_or_else(|| fs::read(&store), Ok)?;
+    let chosen = |row: &crate::settings::bytecode::SettingsBytecodeInstance| {
+        ids.contains(row.settings_id.as_str())
+    };
+    let document = match document_of_targets(&bytes, chosen, true)? {
+        Some(document) => document,
+        None => crate::settings::bytecode::decode_settings_bytecode(&bytes)?,
+    };
+    let mut values = editor_match_values(&document, &ids);
+    let edited = EditedValues::names_by_id(&args.edited_values);
+    let (asked, new) = (asked.into_iter()).partition::<Vec<_>, _>(|at| {
+        rows[*at].anchor_only || values.contains_key(rows[*at].settings_id.as_str())
+    });
+    let targets = (asked.iter())
+        .map(|at| {
+            let id = rows[*at].settings_id.as_str();
+            let (mut properties, mut attributes) = values.remove(id).unwrap_or_default();
+            let mut target = targets[*at].take();
+            if let Some(names) = edited.get(id) {
+                target["edited"] = json!(names);
+                for name in names.iter().filter(|_| !is_before) {
+                    match name.strip_prefix('@') {
+                        Some(name) => attributes.remove(name),
+                        None => properties.remove(name),
+                    };
+                }
+            }
+            target["matchProperties"] = properties.into();
+            target["matchAttributes"] = attributes.into();
+            target
+        })
+        .collect::<Vec<_>>();
+    let found = discover_editor_mutation_packages_with_timeout(bridge, &targets, None, timeout)?;
+    missing.extend(places(found.missing).map(|at| asked[at]));
+    let unsure = places(found.unsure).map(|at| asked[at]).chain(new);
+    Ok((missing, unsure.collect()))
+}
+
 pub(crate) fn discover_editor_mutation_packages_with_timeout(
     bridge: &BridgeServer,
     targets: &[Value],
@@ -603,8 +867,10 @@ pub(crate) fn discover_editor_mutation_packages_with_timeout(
     timeout: Option<Duration>,
 ) -> Result<EditorMutationPackages> {
     let mut packages = BTreeMap::new();
-    let mut missing = Vec::new();
-    for (chunk, before) in targets.chunks(256).zip((0..).step_by(256)) {
+    let (mut missing, mut unsure) = (Vec::new(), Vec::new());
+    let mut before = 0;
+    while before < targets.len() {
+        let chunk = batch_of_whole_groups(&targets[before..]);
         let params = json!({ "targets": chunk });
         let value = if let Some(runtime_id) = runtime_id {
             bridge.call_for_runtime_with_timeout(
@@ -627,6 +893,8 @@ pub(crate) fn discover_editor_mutation_packages_with_timeout(
             .context("Studio returned invalid mutation package targets")?;
         ensure_packages_owned(&result.packages)?;
         missing.extend(result.missing.iter().map(|number| before + number));
+        unsure.extend(result.unsure.iter().map(|number| before + number));
+        before += chunk.len();
         for package in result.packages {
             if package.expected_version <= 0 {
                 bail!("Studio returned an invalid package version");
@@ -642,7 +910,24 @@ pub(crate) fn discover_editor_mutation_packages_with_timeout(
     Ok(EditorMutationPackages {
         packages: packages.into_values().collect(),
         missing,
+        unsure,
     })
+}
+
+/// As many `targets` as one request takes, without parting namesakes that
+/// stand together, unless they fill a request by themselves.
+fn batch_of_whole_groups(targets: &[Value]) -> &[Value] {
+    let place = |at: usize| {
+        let ordinals = targets[at]["pathOrdinals"].as_array();
+        let parent = ordinals
+            .and_then(|all| all.split_last())
+            .map(|(_, parent)| parent);
+        (&targets[at]["pathSegments"], parent)
+    };
+    let most = targets.len().min(INSTANCE_BATCH_SIZE);
+    let parts = |end: &usize| *end == targets.len() || place(end - 1) != place(*end);
+    let end = (1..=most).rev().find(parts).unwrap_or(most);
+    &targets[..end]
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -4563,8 +4848,13 @@ fn push_with_reader_platform(
     log_timing("native editor unchanged source filter", phase_started);
     let phase_started = Instant::now();
     changes.keep_edited(&args.edited_values);
-    let ownership_targets = editor_mutation_package_targets(&changes, None);
     let mut missing = HashSet::new();
+    let ownership_targets = if args.edited_values.is_empty() {
+        editor_mutation_package_targets(&changes, None)
+    } else {
+        missing = look_up_edited_instances(&mut changes, &args, bridge)?;
+        Vec::new()
+    };
     if !ownership_targets.is_empty() {
         let found = discover_editor_mutation_packages_with_timeout(
             bridge,
@@ -4578,10 +4868,6 @@ fn push_with_reader_platform(
                 Ok((path.path_segments, path.path_ordinals))
             })
             .collect::<Result<_>>()?;
-        let lacking = changes.look_up_edited(&args.edited_values, &missing);
-        if !lacking.is_empty() {
-            return Err(EditedAreMissing(lacking).into());
-        }
     }
     let edited_saved_fields = if args.edited_values.is_empty() {
         None
@@ -7959,6 +8245,7 @@ fn collect_directory_target_change(
             EditorInstancePath {
                 path_segments: target.path_segments.clone(),
                 path_ordinals: target.path_ordinals.clone(),
+                ..Default::default()
             },
         ));
     }
@@ -8742,10 +9029,7 @@ mod sync_tests {
                 )
             })
             .collect::<HashSet<_>>();
-        let lacking = edit.look_up_edited(&edited, &missing);
-        if lacking.iter().any(|id| *id != ids[0]) || lacking.is_empty() != missing.is_empty() {
-            return Err(format!("{lacking:?} are told as missing"));
-        }
+        edit.look_up_edited(&edited);
         whole
             .model_loaded(&missing, None)
             .map_err(|error| format!("{error:#}"))?;
@@ -8768,12 +9052,8 @@ mod sync_tests {
             }
         }
         for instance in (edit.instance_changes.iter()).flat_map(|change| &change.instances) {
-            if ids.contains(&instance.settings_id) {
-                let told_by = instance.match_properties.contains_key("Transparency")
-                    || instance.match_attributes.contains_key("Tier");
-                if !instance.anchor_only || told_by {
-                    return Err(format!("{} is not just looked up", instance.settings_id));
-                }
+            if ids.contains(&instance.settings_id) && !instance.anchor_only {
+                return Err(format!("{} is not just looked up", instance.settings_id));
             }
         }
         for row in &changes.property_changes {
@@ -8806,8 +9086,7 @@ mod sync_tests {
     /// A push of chosen instances reads its store for those instances and
     /// what tells them from their siblings. Whatever the store holds and
     /// whichever instances are chosen, it sends what the push that reads the
-    /// whole store sends. For an edit of their values it sends those alone,
-    /// and tells which of them Studio lacks.
+    /// whole store sends. For an edit of their values it sends those alone.
     #[test]
     fn a_push_of_chosen_instances_reads_them_alone_and_sends_what_the_whole_store_sends() {
         use crate::cli::ProjectSourceArgs;
