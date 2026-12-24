@@ -373,6 +373,14 @@
         }
       ]
     },
+    "configurationDefaults": {
+      "remote.portsAttributes": {
+        "renium(\\.exe)?\\W+(bd|bridge-daemon)\\W": {
+          "label": "Renium",
+          "onAutoForward": "ignore"
+        }
+      }
+    },
     "viewsWelcome": [
       {
         "view": "renium.collaboration",
