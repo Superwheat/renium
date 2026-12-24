@@ -178,7 +178,7 @@ pub(crate) enum BatchOp {
 
 impl BatchOp {
     /// The op `item` describes, or why it is none.
-    fn read(item: Value) -> Self {
+    pub(crate) fn read(item: Value) -> Self {
         let reference = item["ref"].as_str().map(str::to_string);
         Self::parse(item).unwrap_or_else(|error| Self::Refused(format!("{error:#}"), reference))
     }
@@ -394,7 +394,18 @@ pub(crate) fn bytecode_add_batch(
     push: bool,
     override_packages: bool,
 ) -> Result<()> {
-    let mut ops = parse_batch_ops(&read_batch_input(input)?)?;
+    let ops = parse_batch_ops(&read_batch_input(input)?)?;
+    let result = run_batch(ops, default_service, push, override_packages)?;
+    print_json_output(&result, pretty)
+}
+
+/// Applies the ops to the project's stores, and with `push` to Studio.
+pub(crate) fn run_batch(
+    mut ops: Vec<BatchOp>,
+    default_service: Option<&str>,
+    push: bool,
+    override_packages: bool,
+) -> Result<Value> {
     let service = default_service.map(str::trim).filter(|s| !s.is_empty());
     let mapped = MappedStores::of(Path::new("."));
     for op in &mut ops {
@@ -447,7 +458,7 @@ pub(crate) fn bytecode_add_batch(
         result["verified"] = json!(verified);
     }
     crate::automation::requires::note_requires(&mut result, &placed);
-    print_json_output(&result, pretty)
+    Ok(result)
 }
 
 pub(crate) fn read_batch_input(input: &Path) -> Result<String> {

@@ -2399,7 +2399,7 @@ pub(crate) fn binary_payload_json(kind: &str, bytes: &[u8]) -> Value {
     json!({ "_type": kind, "base64": base64::encode(bytes) })
 }
 
-fn json_binary_payload(value: &Value, kind: &str) -> Option<Vec<u8>> {
+pub(crate) fn json_binary_payload(value: &Value, kind: &str) -> Option<Vec<u8>> {
     let held = crate::settings::held::resolve(value);
     let object = held.as_object()?;
     if object.get("_type").and_then(Value::as_str) != Some(kind) {

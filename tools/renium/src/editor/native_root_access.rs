@@ -131,12 +131,9 @@ impl Terrain {
             Self::Test { state, queried, .. } => {
                 let _ = token;
                 *queried = true;
-                if smooth.is_some() || physics.is_some() {
-                    state.borrow_mut().writes += 1;
-                    Ok(true)
-                } else {
-                    Ok(false)
-                }
+                let grids = [smooth, physics].into_iter().flatten().count();
+                state.borrow_mut().writes += grids;
+                Ok(grids > 0)
             }
         }
     }
@@ -153,12 +150,9 @@ impl Terrain {
             Self::Test { state, queried, .. } => {
                 let _ = token;
                 *queried = true;
-                if smooth.is_some() || physics.is_some() {
-                    state.borrow_mut().writes += 1;
-                    Ok(true)
-                } else {
-                    Ok(false)
-                }
+                let grids = [smooth, physics].into_iter().flatten().count();
+                state.borrow_mut().writes += grids;
+                Ok(grids > 0)
             }
         }
     }

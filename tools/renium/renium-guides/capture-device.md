@@ -30,7 +30,10 @@ Render quality decides what a capture shows. `rbx gfx` reports Studio's edit and
 These are Studio-wide settings that persist after Studio closes (on Windows, not when set for one `--player`), so run `rbx gfx restore` (with the same `--player`) once the capture is done; never leave an override behind. Leave quality alone when measuring performance unless the task asks for a specific level.
 
 `rbx sc --look-at Workspace.Dummy` (in Edit, with `-p 1` in Play, and on `rs`) fills the picture with that part, model or folder, from the first side around its front where nothing stands in front of it; in a tight room it goes nearer with a wider lens. The player's camera and controls stay as they are, so never move the camera yourself. A name that exists once needs no path. Meshes and textures get up to 5 s to load first. Of what is stored elsewhere (`ReplicatedStorage.Models.Axe`) a copy is shown for the moment of the picture, of a folder of models all of them side by side. `view` in the reply says where it looked from and, in a `note`, what hides a thing from every side.
-`--from X,Y,Z` and `--fov N` choose the place and the lens instead, `--look-at X,Y,Z` takes a point, `--no-ui` hides the interface for the picture, and `--lit` lights a dark place for it and leaves the game's own light as it was. A recording follows a thing that moves until `re`.
+`--from X,Y,Z` and `--fov N` choose the place and the lens instead, `--look-at X,Y,Z` takes a point, X,Z alone is for both a player's eyes on the ground there (`--from 0,60 --look-at -300,-300`), `--no-ui` hides the interface for the picture, and `--lit` lights a dark place for it and leaves the game's own light as it was. A recording follows a thing that moves until `re`.
+Inspect the image itself — through `rbx mcp`, screenshot steps (`sc`, `inp --shot`, `play --shot`, `test --shot`, `wait --shot`) return the captured image inline as an MCP image block after the text, so no separate file read is needed.
+A capture larger than about 1,000 tokens (1391x560, 1148x646) is shown at that size, in which text of size 9 is still read; the file keeps every pixel. `--crop PATH` shows one element at full size, `images:"full"` the whole picture.
+For a sequence, use `images:"last"` to see only the final capture or `images:"none"` to get only the paths. `--studio` captures the Studio window, including its play view during ordinary Play. `clickAs` shows how to write a point read off the picture (see the input guide).
 
 ### Animations, rigs and camera moves
 
@@ -39,9 +42,6 @@ These are Studio-wide settings that persist after Studio closes (on Windows, not
 In Play `rs -p 1 --look-at Workspace.Pet`, the action and `re` judge how a rig really moved, scripts, IK and physics included, and `motion.played` lists its animations with their times, among them one that did not load. `rs -p 1 --no-ui` without `--look-at` judges a camera a script moves: its shots and cuts, walls it goes through, starts and stops without easing, stutter, a tilt.
 `--look-at` a rig also names its anchored parts, parts joined to nothing and a wrong `HipHeight`.
 The client of a running game has nothing of ServerStorage: look at animations kept there in Edit.
-Inspect the image itself — through `rbx mcp`, screenshot steps (`sc`, `inp --shot`, `play --shot`, `test --shot`, `wait --shot`) return the captured image inline as an MCP image block after the text, so no separate file read is needed.
-A capture larger than about 1,000 tokens (1391x560, 1148x646) is shown at that size, in which text of size 9 is still read; the file keeps every pixel. `--crop PATH` shows one element at full size, `images:"full"` the whole picture.
-For a sequence, use `images:"last"` to see only the final capture or `images:"none"` to get only the paths. `--studio` captures the Studio window, including its play view during ordinary Play. `clickAs` shows how to write a point read off the picture (see the input guide).
 
 ### What looks wrong
 

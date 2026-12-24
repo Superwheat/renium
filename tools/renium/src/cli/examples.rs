@@ -43,6 +43,37 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
         "ck",
         "Examples:\n  rbx ck\n  rbx ck src/ServerScriptService\n  rbx ck src/ServerScriptService/Main.server.luau src/ReplicatedStorage/Config.luau\n  Get-Content -Raw script.luau | rbx ck -",
     ),
+    (
+        "terrain",
+        r#"Examples:
+  rbx terrain                                 judge and draw the saved world
+  rbx terrain --area -500,-500,500,500 -o map.png
+  rbx terrain world.luau --push               build this world, then judge and draw it
+
+A world file; only its size and what it is to change are needed:
+  local hills = image("heights.png")          -- a PNG laid over the world: brightness, r, g, b, a from 0 to 1
+  local road = path({ {0, 0}, {300, 80}, {600, 0} })   -- {x, z} or {x, y, z}; road(x, z) gives the distance to it, its height there and the studs along it
+  return {
+      size = 4096,                            -- or {x, z}, or from = {x, z}, to = {x, z}
+      water = 0,                              -- the level of the sea
+      height = function(x, z)                 -- the height, and maybe a material and a water level; nil: no ground
+          return hills(x, z) * 200 - 30 + math.noise(x / 90, z / 90, 7) * 8, road(x, z) < 8 and "Asphalt" or nil
+      end,
+      surface = function(x, z, y, slope)      -- the material where height names none; slope in degrees
+          return if slope > 40 then "Rock" elseif y < 4 then "Sand" else "Grass"
+      end,
+      carve = { { {0, 20, 0, 12}, {90, 10, 40, 16} } },   -- caves: ways of {x, y, z, radius}; fill adds such ways as ground
+      place = { ["Workspace.SpawnLocation"] = {0, 0} },   -- things that are there go onto the ground at x, z
+      walls = "Workspace.Walls",              -- a folder of invisible walls around the world
+      props = { {
+          copy = "ServerStorage.Props.Pine",  -- or a list; underwater = true puts them under water
+          into = "Workspace.Trees",           -- a folder that every run fills anew
+          every = 24,
+          where = function(x, z, y, slope, material) return material == "Grass" and slope < 30 and 0.6 end,   -- true, false or a chance
+      } },
+  }
+A height that takes (x, z, y, material) changes the ground there is and leaves it where it gives nil; with x, z alone it makes the area anew. under = "Rock" and floor = -80 say what lies below the surface and how deep."#,
+    ),
     ("fmt", "Examples:\n  rbx fmt ."),
     ("pv", "Examples:\n  rbx pv"),
     ("xp", "Examples:\n  rbx xp src/Workspace/Door"),

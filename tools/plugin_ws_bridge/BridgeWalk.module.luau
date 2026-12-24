@@ -19,6 +19,7 @@ local DEEPEST_DROP = 60
 local AIR_BRAKING = 144
 local TOUCH_REACH = 1.6
 local MOVE_TO_STOP = 1
+local HIGHEST = 7000
 local JUMP_POWER_SPEED = math.sqrt(2 * 196.2 * 7.2) / 50
 local FOOTPRINT = Vector3.new(1, 0.2, 1)
 local SHOULDERS = Vector3.new(1.6, 0.2, 1.6)
@@ -39,6 +40,22 @@ end
 
 local function place(position)
 	return string.format("%.1f,%.1f,%.1f", position.X, position.Y, position.Z)
+end
+
+-- The ground at X, Z: the highest of the terrain and its water, else of what
+-- a player stands on.
+function BridgeWalk.ground(x: number, z: number): Vector3?
+	local cast = RaycastParams.new()
+	cast.FilterType = Enum.RaycastFilterType.Include
+	cast.FilterDescendantsInstances = { workspace.Terrain }
+	local from, down = Vector3.new(x, HIGHEST, z), up(-2 * HIGHEST)
+	local hit = workspace:Raycast(from, down, cast)
+	if hit == nil then
+		cast = RaycastParams.new()
+		cast.RespectCanCollide = true
+		hit = workspace:Raycast(from, down, cast)
+	end
+	return hit and hit.Position
 end
 
 local function priorityQueue()
@@ -179,6 +196,8 @@ local function goalOf(target, body, near)
 	local parts, box
 	if typeof(target) == "Vector3" then
 		parts = { { CFrame = CFrame.new(target), Size = up(6) } }
+	elseif typeof(target) == "Vector2" then
+		parts = { { CFrame = CFrame.new(target.X, 0, target.Y), Size = up(2 * HIGHEST) } }
 	elseif target:IsA("BasePart") then
 		parts = { target }
 	else
@@ -482,7 +501,7 @@ function BridgeWalk.create(context)
 
 	local function find(target)
 		if type(target) == "table" then
-			return Vector3.new(target[1], target[2], target[3])
+			return if #target == 2 then Vector2.new(target[1], target[2]) else Vector3.new(target[1], target[2], target[3])
 		end
 		local instance, problem = context.resolve(target)
 		if instance and not instance:IsA("BasePart") and not instance:IsA("Model") then
@@ -581,6 +600,10 @@ function BridgeWalk.create(context)
 
 			body = measure(model, humanoid, root)
 			local world = surroundings(body, root, characters, traps)
+			local below = if typeof(target) == "Vector3" then world.floor(target, body.step, 1000) else nil
+			if below and target.Y - below > body.rise + near + 4 then
+				error({ string.format("nothing to stand on is there; the floor under it is at Y=%.0f, and `rbx go %g,%g` walks to it", below, target.X, target.Z) })
+			end
 			local goal = goalOf(target, body, near)
 			local lastGap = math.huge
 			local seconds = STEP_SECONDS
@@ -823,7 +846,7 @@ function BridgeWalk.create(context)
 
 			local floor = floorAt(feetNow())
 			local on = floor and typeof(target) == "Instance" and (floor == target or floor:IsDescendantOf(target))
-			local manner = if on then "on" elseif typeof(target) == "Vector3" or lastGap > TOUCH_REACH then "near" else "touched"
+			local manner = if on then "on" elseif typeof(target) ~= "Instance" or lastGap > TOUCH_REACH then "near" else "touched"
 			table.insert(reached, `{manner} {label}`)
 			humanoid:MoveTo(root.Position + (if on then inward(floor, root.Position, 1) else Vector3.zero))
 		end
@@ -837,6 +860,8 @@ function BridgeWalk.create(context)
 					box.CFrame, box.Size = target:GetBoundingBox()
 				end
 				position = root.Position + nearestOffset({ box }, root.Position, 0)
+			elseif typeof(target) == "Vector2" then
+				position = BridgeWalk.ground(target.X, target.Y) or error({ "there is no ground" })
 			end
 			model:PivotTo(CFrame.new(position + up(4)))
 			table.insert(reached, `teleported to {label}`)
@@ -845,7 +870,7 @@ function BridgeWalk.create(context)
 		local label
 		local ok, problem = pcall(function()
 			for _, target in targets do
-				label = if typeof(target) == "Vector3" then place(target) elseif type(target) == "string" then target else target:GetFullName()
+				label = if typeof(target) == "Vector3" then place(target) elseif typeof(target) == "Vector2" then `{target.X}, {target.Y}` elseif type(target) == "string" then target else target:GetFullName()
 				if type(target) == "string" then
 					local found, missing = find(target)
 					target = found or error({ missing })

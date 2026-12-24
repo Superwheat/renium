@@ -513,6 +513,7 @@ function BridgePluginRuntime.start(context)
 		box = Config.looks.box,
 		motion = motion,
 		load = Config.looks.load,
+		ground = requireChildModule("BridgeWalk").ground,
 		move = Config.moveQuietly,
 		pathOf = RuntimeApi.pathOf,
 		set = function(instance, property, value)

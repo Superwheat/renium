@@ -87,6 +87,10 @@ const JOBS: &[(&str, &str)] = &[
     ("bep", "export save"),
     ("mep", "export"),
     ("fmt", "format"),
+    (
+        "terrain",
+        "heightmap height map world landscape ground voxel biome cave island mountain hill river scatter hole unreachable",
+    ),
     ("--version", "version"),
 ];
 
