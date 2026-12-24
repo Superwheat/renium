@@ -84,6 +84,8 @@ pub(super) struct Picture {
     /// screen, at one scale both ways.
     pub(super) shows_the_screen: bool,
     pub(super) wrong: Vec<(f64, String)>,
+    /// What `--like` measured.
+    pub(super) likeness: Option<Value>,
 }
 
 /// `see` tells what the captured runtime sees, in the preview a token names;
@@ -102,6 +104,7 @@ pub(super) fn capture(
         && args.crop.is_none()
         && args.annotate.is_none()
         && args.wait_assets.is_none()
+        && args.like.is_none()
     {
         #[cfg(target_os = "macos")]
         if let (Source::Window(window), None) = (source, view) {
@@ -112,6 +115,7 @@ pub(super) fn capture(
                 gui: None,
                 shows_the_screen: false,
                 wrong: looks::lines(&see(None), None),
+                likeness: None,
             });
         }
         let (width, height, pixels) = source.pixels(bridge, target, player, &Value::Null)?;
@@ -128,6 +132,7 @@ pub(super) fn capture(
             gui: None,
             shows_the_screen: has_its_shape(&seen, (width, height)),
             wrong: looks::lines(&seen, Some((width, height, &pixels))),
+            likeness: None,
         });
     }
     let wait = args.wait_assets.unwrap_or_default();
@@ -164,15 +169,29 @@ pub(super) fn capture(
     let (width, height, mut pixels) = pixels?;
     let alone = source.is_the_view_alone();
     let wrong = looks::lines(&seen, alone.then_some((width, height, &pixels[..])));
-    let (w, h) = crop(&mut info, width, height, &mut pixels)?;
+    let drawn = (args.like.as_ref())
+        .map(|file| crate::rbx::design::picture(file, (width, height)))
+        .transpose()?;
+    let screen = (width, height, &pixels[..]);
+    let likeness =
+        (drawn.as_ref()).map(|design| likeness::off(&seen, screen, (width, height, design)));
+    let (mut w, mut h) = crop(&mut info, width, height, &mut pixels)?;
+    if let Some(mut design) = drawn {
+        crop(&mut info, width, height, &mut design)?;
+        (pixels, (w, h)) = likeness::together((w, h, &pixels), &design);
+    }
     input_inject::write_png(output, w, h, &pixels, view)?;
     info["phasesMs"] = json!({"prepare":prepared.duration_since(started).as_millis(),"capture":captured.duration_since(prepared).as_millis(),"finish":captured.elapsed().as_millis()});
     Ok(Picture {
         width: w,
         height: h,
-        shows_the_screen: alone && args.crop.is_none() && has_its_shape(&info, (width, height)),
+        shows_the_screen: alone
+            && args.crop.is_none()
+            && w == width
+            && has_its_shape(&info, (width, height)),
         gui: Some(info),
         wrong,
+        likeness,
     })
 }
 

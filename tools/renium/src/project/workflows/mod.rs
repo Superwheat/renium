@@ -460,7 +460,14 @@ pub fn run_init(args: InitArgs) -> Result<()> {
         };
         let ops = parse_batch_ops(include_str!("new_place.json"))?;
         let mapped = crate::bytecode::target::MappedStores::default();
-        apply_store_batch(ops, &resolve, &mapped, false, false)?;
+        apply_store_batch(
+            ops,
+            &resolve,
+            crate::bytecode::ScriptFiles::TakenIn,
+            &mapped,
+            false,
+            false,
+        )?;
     }
     if !holds_places {
         let maps = plan.converted.is_none() && plan.create.iter().any(|p| p == PROJECT_FILE_NAME);
@@ -2346,18 +2353,23 @@ pub(crate) fn refresh_agent_instructions(root: &Path) -> Result<()> {
     fs::create_dir_all(&destination)
         .with_context(|| format!("Failed to create {}", destination.display()))?;
     let guides = agent_guides()?;
+    let practices = destination.join(BEST_PRACTICES_DIRECTORY);
+    fs::create_dir_all(&practices)
+        .with_context(|| format!("Failed to create {}", practices.display()))?;
     let expected = guides
         .iter()
-        .map(|(name, _)| name.as_os_str())
+        .map(|(name, _)| destination.join(name))
+        .chain([destination.join(PROJECT_MAP_FILE)])
         .collect::<BTreeSet<_>>();
-    for entry in fs::read_dir(&destination)? {
-        let entry = entry?;
-        if entry.file_type()?.is_file()
-            && entry.path().extension().and_then(OsStr::to_str) == Some("md")
-            && !expected.contains(entry.file_name().as_os_str())
-            && entry.file_name() != PROJECT_MAP_FILE
-        {
-            fs::remove_file(entry.path())?;
+    for directory in [&destination, &practices] {
+        for entry in fs::read_dir(directory)? {
+            let path = entry?.path();
+            if path.is_file()
+                && path.extension().and_then(OsStr::to_str) == Some("md")
+                && !expected.contains(&path)
+            {
+                fs::remove_file(path)?;
+            }
         }
     }
     for (name, content) in guides {
@@ -2368,6 +2380,7 @@ pub(crate) fn refresh_agent_instructions(root: &Path) -> Result<()> {
     Ok(())
 }
 
+const BEST_PRACTICES_DIRECTORY: &str = "best-practices";
 const PROJECT_MAP_FILE: &str = "map.md";
 const PROJECT_MAP_CACHE_FILE: &str = "map-cache.json";
 const PROJECT_MAP_MAX_CHARS: usize = 16_000;
@@ -2889,6 +2902,42 @@ fn without_carriage_returns(bytes: &[u8]) -> Vec<u8> {
 const EMBEDDED_AGENT_INSTRUCTIONS: &str = include_str!("../../../renium-agents.md");
 const EMBEDDED_AGENT_GUIDES: &[(&str, &str)] = &[
     (
+        "best-practices/debugging.md",
+        include_str!("../../../renium-guides/best-practices/debugging.md"),
+    ),
+    (
+        "best-practices/effects.md",
+        include_str!("../../../renium-guides/best-practices/effects.md"),
+    ),
+    (
+        "best-practices/gameplay.md",
+        include_str!("../../../renium-guides/best-practices/gameplay.md"),
+    ),
+    (
+        "best-practices/performance.md",
+        include_str!("../../../renium-guides/best-practices/performance.md"),
+    ),
+    (
+        "best-practices/refactoring.md",
+        include_str!("../../../renium-guides/best-practices/refactoring.md"),
+    ),
+    (
+        "best-practices/saves.md",
+        include_str!("../../../renium-guides/best-practices/saves.md"),
+    ),
+    (
+        "best-practices/security.md",
+        include_str!("../../../renium-guides/best-practices/security.md"),
+    ),
+    (
+        "best-practices/ui.md",
+        include_str!("../../../renium-guides/best-practices/ui.md"),
+    ),
+    (
+        "best-practices/world.md",
+        include_str!("../../../renium-guides/best-practices/world.md"),
+    ),
+    (
         "native-compatibility.md",
         include_str!("../../../renium-guides/native-compatibility.md"),
     ),
@@ -3408,12 +3457,16 @@ fn docs_topic(topic: &str, roblox: impl FnOnce(&str) -> Result<String>) -> Resul
 fn docs_for_job(topic: &str) -> (String, bool) {
     let root = crate::cli::commands();
     let (lines, whole) = crate::cli::jobs::asked(&root, topic);
+    let kind = crate::cli::jobs::kind_of_work(topic)
+        .filter(|_| topic.split_whitespace().nth(1).is_some())
+        .map(|kind| format!("rbx docs best-practices/{kind}: how to do this kind of work well\n"));
     if lines.is_empty() {
-        return (String::new(), false);
+        return (kind.map(|kind| kind + "\n").unwrap_or_default(), false);
     }
     let mut told = lines
         .iter()
         .map(|line| format!("rbx {line}: {}\n", crate::cli::jobs::about(&root, line)))
+        .chain(kind)
         .collect::<String>();
     told.push('\n');
     if whole {
@@ -3823,12 +3876,7 @@ pub(crate) fn resolve_studio_file(
 pub(crate) fn studio_executable() -> Result<PathBuf> {
     #[cfg(windows)]
     {
-        newest_studio_executable(
-            ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"]
-                .into_iter()
-                .filter_map(env::var_os)
-                .map(|root| PathBuf::from(root).join("Roblox/Versions")),
-        )
+        installed_studio()
     }
     #[cfg(target_os = "macos")]
     {
@@ -3839,7 +3887,20 @@ pub(crate) fn studio_executable() -> Result<PathBuf> {
     vinegar::launcher(&env::var_os("PATH").unwrap_or_default())
 }
 
-#[cfg(windows)]
+/// The Studio program itself, also where another one starts it.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn installed_studio() -> Result<PathBuf> {
+    #[cfg(windows)]
+    let folders = ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"]
+        .into_iter()
+        .filter_map(env::var_os)
+        .map(|root| PathBuf::from(root).join("Roblox/Versions"));
+    #[cfg(target_os = "linux")]
+    let folders = vinegar::folders().map(|vinegar| vinegar.join("versions"));
+    newest_studio_executable(folders)
+}
+
+#[cfg(not(target_os = "macos"))]
 fn newest_studio_executable(versions: impl IntoIterator<Item = PathBuf>) -> Result<PathBuf> {
     let mut newest = None;
     for root in versions {
@@ -3981,7 +4042,13 @@ mod tests {
                 "rbx sc --preview: ",
                 "## Capture",
             ),
-            ("import html as ui", "rbx ba --batch: ", "no HTML import"),
+            (
+                "make a walk animation",
+                "rbx sc --play: ",
+                "rbx ba --batch: ",
+            ),
+            ("import html as ui", "rbx mip: ", "## UI from HTML"),
+            ("compare with a design", "rbx sc --like: ", "rbx docs "),
             ("set property", "rbx bs: ", "rbx docs "),
             ("save the place", "rbx sx --save: ", "rbx bep: "),
             ("rbx inp", "rbx inp: ", "rbx docs "),
@@ -4002,6 +4069,19 @@ mod tests {
             ("click a button", "rbx inp: ", "Roblox: click a button"),
             ("list players", "rbx cs: ", "Roblox: list players"),
             ("import a model", "rbx mip: ", "Roblox: import a model"),
+            ("turn a place file into files", "rbx pi: ", "rbx docs "),
+            ("git merge conflict", "rbx vcm: ", "rbx docs "),
+            ("why does studio not connect", "rbx status: ", "Roblox: why"),
+            (
+                "save player data",
+                "rbx docs best-practices/saves: ",
+                "Roblox: save player data",
+            ),
+            (
+                "lag on phones",
+                "rbx docs best-practices/performance: ",
+                "Roblox: lag",
+            ),
             ("test with two players", "rbx play -p 2: ", "Roblox: "),
             (
                 "change many buttons at once",
@@ -4022,8 +4102,6 @@ mod tests {
             "Focus",
             "Humanoid.MoveTo",
             "string.find",
-            "data stores retry",
-            "save player data",
             "touch a part to give coins",
             "walk speed",
             "point light",
@@ -4176,8 +4254,11 @@ mod tests {
             "outdated",
         )
         .unwrap();
-        let removed = root.join(PROJECT_GUIDES_DIRECTORY).join("removed.md");
-        fs::write(&removed, "old guide").unwrap();
+        let removed = ["removed.md", "best-practices/removed.md"]
+            .map(|name| root.join(PROJECT_GUIDES_DIRECTORY).join(name));
+        for path in &removed {
+            fs::write(path, "old guide").unwrap();
+        }
         let refreshed =
             || refresh_outdated_agent_instructions(Some(&root.join(PROJECT_FILE_NAME))).unwrap();
         assert_eq!(
@@ -4197,7 +4278,7 @@ mod tests {
                 *content
             );
         }
-        assert!(!removed.exists());
+        assert!(!removed.iter().any(|path| path.exists()));
         assert_eq!(refreshed(), None);
         let crlf = String::from_utf8(agent_instructions().unwrap())
             .unwrap()

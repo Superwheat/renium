@@ -15,6 +15,7 @@ const JOBS: &[(&str, &str)] = &[
     ("play -r", "restart rerun game"),
     ("play -p 2", "two second several players multiplayer"),
     ("cs", "players"),
+    ("status", "connect connection disconnect"),
     ("so", "open launch"),
     ("ro", "restart"),
     ("rs", "record recording video clip"),
@@ -39,6 +40,8 @@ const JOBS: &[(&str, &str)] = &[
         "screenshot capture cap ca snap snapshot picture photo",
     ),
     ("sc --preview", "preview"),
+    ("sc --play", "animate animation walk cycle pose motion"),
+    ("sc --like", "design mockup compare"),
     ("l", "run ex exec eval e"),
     ("lon", "sync live conflict"),
     ("ps", "sync conflict"),
@@ -56,7 +59,7 @@ const JOBS: &[(&str, &str)] = &[
     ),
     ("bg", "property attribute"),
     ("ba", "new insert add mkdir"),
-    ("ba --batch", "html css figma convert import ui"),
+    ("ba --batch", "figma animate animation walk cycle keyframe"),
     ("cp", "duplicate copy"),
     ("mv", "reparent"),
     ("rn", "rename"),
@@ -75,14 +78,71 @@ const JOBS: &[(&str, &str)] = &[
     ("cfg", "settings"),
     ("docs", "guide manual api documentation"),
     ("report", "feedback"),
-    ("pi", "import"),
-    ("mip", "import"),
+    ("pi", "import turn unpack rbxl"),
+    ("vcm", "git merge conflict"),
+    ("mip", "import html css convert ui"),
     ("ip", "import"),
     ("bep", "export save"),
     ("mep", "export"),
     ("fmt", "format"),
+    (
+        "terrain",
+        "heightmap height map world landscape ground voxel biome cave island mountain hill river scatter hole unreachable",
+    ),
     ("--version", "version"),
 ];
+
+/// The guides on how to do a kind of work well, and the words it goes by.
+const KINDS: &[(&str, &str)] = &[
+    (
+        "performance",
+        "performance optimize optimise fast faster slow slower lag laggy lags stutter fps heavy",
+    ),
+    (
+        "saves",
+        "save saves saved saving datastore data progress profile wipe lost lose loses \
+         receipt purchase refund",
+    ),
+    (
+        "security",
+        "security secure exploit exploiter cheat cheater hack hacker anticheat dupe validate",
+    ),
+    (
+        "ui",
+        "ui gui screen menu hud button popup shop layout mobile phone",
+    ),
+    (
+        "world",
+        "world map build building terrain decorate lobby props scenery",
+    ),
+    (
+        "effects",
+        "effect effects vfx particle particles glow sound sounds music animation animate tween",
+    ),
+    (
+        "gameplay",
+        "gameplay mechanic round npc enemy boss weapon combat pet quest ability feel",
+    ),
+    (
+        "refactoring",
+        "refactor split reorganize restructure clean cleanup rename extract",
+    ),
+    (
+        "debugging",
+        "debug bug broken error errors crash fix fails wrong",
+    ),
+];
+
+/// The guide on the kind of work `text` is about, by the most of its words.
+pub(crate) fn kind_of_work(text: &str) -> Option<&'static str> {
+    let kinds = KINDS.iter().map(|(kind, asks)| {
+        let said = words(text).filter(|word| holds(asks, word)).count();
+        (said, *kind)
+    });
+    let most = kinds.clone().map(|(said, _)| said).max()?;
+    let mut of_most = kinds.filter(|(said, _)| *said == most && most > 0);
+    of_most.next().map(|(_, kind)| kind)
+}
 
 /// Words that say nothing about the job.
 const PLAIN: &str = "something a an the all my of in into to from for on at with and or how do does can i \
@@ -93,7 +153,7 @@ const PLAIN: &str = "something a an the all my of in into to from for on at with
 /// Words for a job that Roblox's documentation has pages on as well.
 const SHARED: &str = "start end run history property attribute click tap press button drag key \
     keyboard mouse walk jump phone tablet mobile memory lag profile marketplace share settings \
-    new create import export players color text point";
+    new create import export players color text point animation cycle motion";
 
 /// The most commands a misspelled name or a job is answered with.
 const SHOWN: usize = 4;

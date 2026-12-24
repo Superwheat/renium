@@ -147,7 +147,11 @@ fn apply_write_checks_batch_identity_before_property_or_terrain_fences() -> Resu
             if terrain {
                 write.class_name = "Terrain".into();
                 write.name = "SmoothGrid".into();
-                write.value = json!({"SmoothGrid":{"_type":"BinaryString","base64":"AA=="}});
+                // Studio takes no empty cache beside voxels, so only these are written.
+                write.value = json!({
+                    "SmoothGrid":{"_type":"BinaryString","base64":"AA=="},
+                    "PhysicsGrid":{"_type":"BinaryString","base64":""},
+                });
             }
             let mut row = target();
             row["className"] = json!(write.class_name);

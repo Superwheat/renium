@@ -330,10 +330,10 @@ fn built(format: &str, output: &str) -> Value {
         "base": null,
         "baseSource": null,
         "format": format,
-        "instances": 14,
+        "instances": 15,
         "ok": true,
         "output": output,
-        "serviceCount": 3,
+        "serviceCount": 4,
         "services": ["Workspace", "ReplicatedStorage", "ServerScriptService"],
         "warning": null,
     })
@@ -351,7 +351,7 @@ fn assert_place_query_values(fx: &Fixture, file: &str) {
             "input": format!("<root>/{}", Path::new(file).file_name().unwrap().to_str().unwrap()),
             "matches": [{"className": "Part", "name": "Door", "path": ["Workspace", "Lobby", "Door"], "props": {"Anchored": true, "Color": {"_type": "Color3", "b": 0.0, "g": 0.501960813999176, "r": 1.0}}}],
             "ok": true,
-            "searched": 14,
+            "searched": 15,
         })
     );
     assert_eq!(
@@ -596,8 +596,8 @@ fn export_place_builds_the_project_and_queries_read_the_saved_values() {
         fx.text(&[&build[..], &repeated].concat()).ok()["services"],
         partial["services"]
     );
-    assert_eq!(partial["serviceCount"], json!(2));
-    assert_eq!(partial["instances"], json!(13));
+    assert_eq!(partial["serviceCount"], json!(3));
+    assert_eq!(partial["instances"], json!(14));
     assert_eq!(
         fx.text(&["bep", "-r", &root, "-o", &place_text, "-s", "Bogus"])
             .err(),
@@ -637,13 +637,22 @@ fn export_place_builds_the_project_and_queries_read_the_saved_values() {
         .ok();
     assert_eq!(with_base["base"], json!("<root>/saved.rbxl"));
     assert_eq!(with_base["baseSource"], json!("argument"));
-    assert_eq!(with_base["instances"], json!(14));
+    assert_eq!(with_base["instances"], json!(15));
     assert_eq!(
         fx.both(&["bep", "-r", &root, "-o", &place_text]),
         built("rbxl", "<root>/build.rbxl")
     );
 
     for file in [&place_text, &xml_text] {
+        let lighting = ["-c", "Lighting", "--props", "all"];
+        assert_eq!(
+            place_query(&fx, file, &lighting, CaptureMode::Json).ok()["matches"][0]["props"],
+            json!({
+                "Attributes": {"RBX_LightingTechnologyUnifiedMigration": true},
+                "Technology": "Enum.Technology.Unified",
+            }),
+            "a place without a Lighting in its files is not converted as it opens"
+        );
         assert_place_query_values(&fx, file);
         assert_place_query_text(&fx, file);
     }

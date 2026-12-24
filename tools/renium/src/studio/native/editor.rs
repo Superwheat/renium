@@ -5322,12 +5322,8 @@ fn apply_pre_import_root_changes(
             }),
         )?;
         merge_editor_summary_checked(summary, &result)?;
-        pre_import_verification = crate::editor::native_roots::apply(
-            bridge,
-            summary,
-            transaction_id,
-            changes.known_before_terrain(),
-        )?;
+        pre_import_verification =
+            crate::editor::native_roots::apply(bridge, summary, transaction_id, changes)?;
         if native_import {
             pre_import_verification =
                 crate::editor::native_roots::NativeRootVerification::default();
@@ -5492,12 +5488,8 @@ pub(crate) fn send_editor_change_batches_with_options(
             "propertySent".to_string(),
             json!(changes.property_changes.len()),
         );
-        let native_root_verification = crate::editor::native_roots::apply(
-            bridge,
-            &mut summary,
-            transaction_id,
-            changes.known_before_terrain(),
-        )?;
+        let native_root_verification =
+            crate::editor::native_roots::apply(bridge, &mut summary, transaction_id, changes)?;
         if changes.capture_before_terrain
             && let Some(grids) = native_root_verification.before_terrain_grids.clone()
         {
@@ -5715,12 +5707,8 @@ pub(crate) fn send_editor_change_batches_with_options(
         );
     }
     let started = Instant::now();
-    let mut native_root_verification = crate::editor::native_roots::apply(
-        bridge,
-        &mut summary,
-        transaction_id,
-        changes.known_before_terrain(),
-    )?;
+    let mut native_root_verification =
+        crate::editor::native_roots::apply(bridge, &mut summary, transaction_id, changes)?;
     native_root_verification.extend(pre_import_verification);
     if changes.capture_before_terrain
         && let Some(grids) = native_root_verification.before_terrain_grids.clone()

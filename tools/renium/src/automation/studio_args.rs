@@ -143,6 +143,7 @@ pub(super) fn luau(root: &Path, parameters: &Value) -> Result<ExecuteLuauArgs> {
         player: string(object, "player"),
         server: boolean(object, "server")?,
         edit: boolean(object, "edit")?,
+        own_edit: boolean(object, "changesPlace")?,
         timeout: Some(run_limit(number(
             object,
             "timeout",
@@ -252,6 +253,7 @@ pub(super) fn shot(root: &Path, parameters: &Value) -> Result<ShotArgs> {
         same_as: string(object, "sameAs").map(|picture| root.join(picture)),
         wait_assets: optional_number(object, "waitAssets")?,
         no_settle: boolean(object, "noSettle")?,
+        like: string(object, "like").map(PathBuf::from),
         bridge: bridge(object)?,
         output: string(object, "output").map(|output| root.join(output)),
         path: None,
@@ -276,6 +278,7 @@ pub(super) fn device(parameters: &Value) -> Result<StudioDeviceArgs> {
         result: None,
         screen: Default::default(),
         shot: None,
+        preview: None,
         orientation: string(object, "orientation"),
         scaling_mode: string(object, "scalingMode"),
         resolution: string(object, "resolution"),
@@ -400,14 +403,17 @@ mod tests {
     fn a_shot_and_a_recording_take_the_same_view() {
         use crate::cli::RecordStartArgs;
         use clap::Parser;
-        let line = "sc --look-at -1,2,3 --from -4,5,6 --fov 30 --no-ui";
+        let line = "sc --look-at -1,2,3 --from -4,5,6 --fov 30 --no-ui --lit";
         let typed = ShotArgs::try_parse_from(line.split(' ')).unwrap().view;
         let received = shot(Path::new("."), &json!({ "view": typed }))
             .unwrap()
             .view;
         assert_eq!(received.look_at.as_deref(), Some("-1,2,3"));
         assert_eq!(received.from.as_deref(), Some("-4,5,6"));
-        assert_eq!((received.fov, received.no_ui), (Some(30.), true));
+        assert_eq!(
+            (received.fov, received.no_ui, received.lit),
+            (Some(30.), true, true)
+        );
         assert_eq!(
             json!(
                 RecordStartArgs::try_parse_from(line.split(' '))

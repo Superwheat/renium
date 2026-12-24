@@ -25,7 +25,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "perf",
-        "Examples:\n  rbx perf --player 1 --seconds 5   frame rate, slowest frames and scripts, memory\n  rbx perf --server --seconds 5\n  rbx perf heap --server --top 10   what stays in memory, and which script holds it\n\nTo act meanwhile:\n  rbx perf start --player 1 --seconds 60\n  rbx perf stop --player 1   the same answer; export writes every frame to a file\n\nOne frame in detail:\n  rbx perf micro-start --player 1\n  rbx perf micro-stop --player 1\n  rbx perf analyze PATH.gprx --scope ShopGlow",
+        "Examples:\n  rbx perf --player 1 --seconds 5    what limits the frame, slowest frames, scopes and scripts, memory\n  rbx perf --server --seconds 5\n  rbx perf scene --player 1          what of the view costs drawing, and what physics moves\n  rbx perf assets --player 1         textures, meshes, sounds and animations in memory, by asset\n  rbx perf network --player 1        remotes and replicated changes by name\n  rbx perf heap --server --top 10    what stays in memory, and which script holds it\n\nTo act meanwhile:\n  rbx perf start --player 1 --seconds 60\n  rbx perf stop --player 1           the same answer\n\nIs it faster:\n  rbx perf --player 1 --seconds 20 --a 'game.Lighting.GlobalShadows = true' --b 'game.Lighting.GlobalShadows = false'\n  rbx perf compare a1.gprx b1.gprx a2.gprx b2.gprx\n\nMore of a recording, by the capture path it answered:\n  rbx perf analyze FILE.gprx --scope ShopGlow\n  rbx perf analyze FILE.gprx --frame 84",
     ),
     (
         "gfx",
@@ -42,6 +42,37 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     (
         "ck",
         "Examples:\n  rbx ck\n  rbx ck src/ServerScriptService\n  rbx ck src/ServerScriptService/Main.server.luau src/ReplicatedStorage/Config.luau\n  Get-Content -Raw script.luau | rbx ck -",
+    ),
+    (
+        "terrain",
+        r#"Examples:
+  rbx terrain                                 judge and draw the saved world
+  rbx terrain --area -500,-500,500,500 -o map.png
+  rbx terrain world.luau --push               build this world, then judge and draw it
+
+A world file; only its size and what it is to change are needed:
+  local hills = image("heights.png")          -- a PNG laid over the world: brightness, r, g, b, a from 0 to 1
+  local road = path({ {0, 0}, {300, 80}, {600, 0} })   -- {x, z} or {x, y, z}; road(x, z) gives the distance to it, its height there and the studs along it
+  return {
+      size = 4096,                            -- or {x, z}, or from = {x, z}, to = {x, z}
+      water = 0,                              -- the level of the sea
+      height = function(x, z)                 -- the height, and maybe a material and a water level; nil: no ground
+          return hills(x, z) * 200 - 30 + math.noise(x / 90, z / 90, 7) * 8, road(x, z) < 8 and "Asphalt" or nil
+      end,
+      surface = function(x, z, y, slope)      -- the material where height names none; slope in degrees
+          return if slope > 40 then "Rock" elseif y < 4 then "Sand" else "Grass"
+      end,
+      carve = { { {0, 20, 0, 12}, {90, 10, 40, 16} } },   -- caves: ways of {x, y, z, radius}; fill adds such ways as ground
+      place = { ["Workspace.SpawnLocation"] = {0, 0} },   -- things that are there go onto the ground at x, z
+      walls = "Workspace.Walls",              -- a folder of invisible walls around the world
+      props = { {
+          copy = "ServerStorage.Props.Pine",  -- or a list; underwater = true puts them under water
+          into = "Workspace.Trees",           -- a folder that every run fills anew
+          every = 24,
+          where = function(x, z, y, slope, material) return material == "Grass" and slope < 30 and 0.6 end,   -- true, false or a chance
+      } },
+  }
+A height that takes (x, z, y, material) changes the ground there is and leaves it where it gives nil; with x, z alone it makes the area anew. under = "Rock" and floor = -80 say what lies below the surface and how deep."#,
     ),
     ("fmt", "Examples:\n  rbx fmt ."),
     ("pv", "Examples:\n  rbx pv"),
@@ -117,7 +148,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ("pu", "Examples:\n  rbx pu ReplicatedStorage.testPackage"),
     (
         "mip",
-        "Examples:\n  rbx mip ReplicatedStorage Cars --model car.rbxm",
+        "Examples:\n  rbx mip ReplicatedStorage Cars --model car.rbxm\n  rbx mip StarterGui --model design/Shop.html --push",
     ),
     (
         "mep",
@@ -129,7 +160,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ("co", "Examples:\n  rbx co --player 1 --limit 20"),
     (
         "l",
-        "Examples:\n  rbx l \"return game.PlaceId\"\n  rbx l --server \"return DataService.get(me).Coins, stand(me, workspace.Lobby.Pad)\"\n\nNames in every Play chunk (also lc, wait and the chunks of play and test); your own locals win:\n  me, p1, p2 ...                    players, by the number that -p takes\n  char(p) root(p) hum(p)            of the living character, after a respawn if need be\n  Name                              the ModuleScript of that name, required\n  stand(who, where)                 put a character on a part, position or player; what happened next\n  change(what, act, seconds)        before, after and the seconds an act took to show\n  till(condition, seconds)          its value once it holds, or false and why not\n  rec(thing, ...) then rec()        record health, values, children, remotes, rec(Module, \"Fn\"); the lines\n  saved(who)                        what the stores hold for a player (with --saves copy)\n\nNote: Edit-mode chunks run in the plugin thread (auto-yielded by Renium's sandbox); yield with task.wait() in long loops.",
+        "Examples:\n  rbx l \"return game.PlaceId\"\n  rbx l --server \"return DataService.get(me).Coins, stand(me, workspace.Lobby.Pad)\"\n\nNames in every Play chunk (also lc, wait and the chunks of play and test); your own locals win:\n  me, p1, p2 ...                    players, by the number that -p takes\n  char(p) root(p) hum(p)            of the living character, after a respawn if need be\n  Name                              the ModuleScript of that name, required\n  stand(who, where)                 put a character on a part, position or player; what happened next\n  change(what, act, seconds)        before, after and the seconds an act took to show\n  till(condition, seconds)          its value once it holds, or false and why not\n  rec(thing, ...) then rec()        record health, values, children, remotes, rec(Module, \"Fn\"); the lines\n  rec(folder of NPCs), rec(\"name\", function)   how units moved and got stuck; how a value went\n  saved(who)                        what the stores hold for a player (with --saves copy)\n\nNote: Edit-mode chunks run in the plugin thread (auto-yielded by Renium's sandbox); yield with task.wait() in long loops.",
     ),
     (
         "lc",
@@ -199,7 +230,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "sc",
-        "Examples:\n  rbx sc --studio\n  rbx sc -p 1 docs/menu.png\n  rbx sc --look-at Workspace.Dummy\n  rbx sc -p 1 --look-at Workspace.Shop --from 20,12,20 --no-ui",
+        "Examples:\n  rbx sc --studio\n  rbx sc -p 1 docs/menu.png\n  rbx sc --look-at Workspace.Dummy\n  rbx sc -p 1 --look-at Workspace.Shop --from 20,12,20 --no-ui\n  rbx sc --look-at Workspace.Cave --lit\n  rbx sc --look-at R15 --play ServerStorage.Anims.Walk\n  rbx sc -p 1 --like design/Shop.html",
     ),
     (
         "inp",
@@ -207,7 +238,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "rs",
-        "Examples:\n  rbx rs -p 1\n  rbx rs -p 1 --look-at Workspace.Pet --no-ui",
+        "Examples:\n  rbx rs -p 1\n  rbx rs -p 1 --look-at Workspace.Pet --no-ui\n  rbx rs --studio --look-at Workspace.Pet --play Walk",
     ),
     ("re", "Examples:\n  rbx re"),
     (

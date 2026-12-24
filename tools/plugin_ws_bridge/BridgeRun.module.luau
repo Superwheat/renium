@@ -10,6 +10,22 @@ local OUTPUT_BYTES = 1024 * 1024
 local LINE_BYTES = 40
 local BridgeRun = {}
 
+-- Runs `callback`, which may not yield, without a trace in Studio's undo. The
+-- native helper acts on the two tokens; without it the changes are recorded.
+function BridgeRun.withoutUndo(callback)
+	local history = game:GetService("ChangeHistoryService")
+	local paused =
+		pcall(history.FinishRecording, history, "__ReniumPause", Enum.FinishRecordingOperation.Cancel)
+	local results = table.pack(pcall(callback))
+	if paused then
+		pcall(history.FinishRecording, history, "__ReniumResume", Enum.FinishRecordingOperation.Commit)
+	end
+	if not results[1] then
+		error(results[2], 0)
+	end
+	return table.unpack(results, 2, results.n)
+end
+
 function BridgeRun.escapeSegment(name)
 	if name == "" then
 		return "\\0"

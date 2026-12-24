@@ -1,9 +1,8 @@
 //! Whether two pictures of one view show the same, and where they do not.
-use std::io::BufReader;
 use std::ops::Range;
 use std::path::Path;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
 use super::picture::area_average;
@@ -31,24 +30,16 @@ impl Picture {
                 path.display()
             )
         };
-        let file = std::fs::File::open(path).with_context(unread)?;
-        let mut reader = png::Decoder::new(BufReader::new(file))
-            .read_info()
-            .with_context(unread)?;
-        let mut rgba = vec![0; reader.output_buffer_size()];
-        let frame = reader.next_frame(&mut rgba).with_context(unread)?;
-        ensure!(
-            frame.color_type == png::ColorType::Rgba && frame.bit_depth == png::BitDepth::Eight,
-            "{} is not a picture of `rbx sc`",
-            path.display()
-        );
+        let png = std::fs::read(path).with_context(unread)?;
+        let (rgba, (width, height)) = super::picture::rgba(&png).with_context(unread)?;
+        let reader = png::Decoder::new(&png[..]).read_info()?;
         let mut texts = reader.info().uncompressed_latin1_text.iter();
         let view = texts
             .find(|text| text.keyword == VIEW)
             .and_then(|text| serde_json::from_str(&text.text).ok());
         let picture = Self {
-            width: frame.width as usize,
-            height: frame.height as usize,
+            width,
+            height,
             rgba,
         };
         Ok((picture, view))

@@ -2,11 +2,11 @@
 
 ## Decide before starting
 
-Use saved files, offline queries, and focused tests first. A rename, constant change, source edit, or sync check does not require Play when its result can be verified programmatically.
+Use saved files, offline queries, and focused tests first. A constant change, source edit, or sync check does not require Play when its result can be verified programmatically.
 
-Start Play for a concrete runtime question that those checks cannot answer: replication between clients, input handling, physics, initialization, or an observed runtime failure. Choose the assertion or visual evidence before starting. A script that drives the character stops at its first failure and returns where and why. Batch related checks and reuse a suitable running session; don't restart it for each edit.
+Start Play for a concrete runtime question that those checks cannot answer: replication between clients, input handling, physics, initialization, or an observed runtime failure. Choose the assertion or visual evidence before starting. Batch related checks and reuse a suitable running session; don't restart it for each edit.
 
-A Play test is yours to set up. Put the game in the state the check needs instead of waiting for its own flow to reach it: set the value or attribute, call the function, disable the script that runs the round or timer loop, reset or move the character, open the menu directly. Wait only for what cannot be set: loading, replication, an animation that has to finish. Never wait out a round, a countdown, a cooldown or a daily reset unless that flow itself is what you are testing.
+A Play test is yours to set up. Put the game in the state the check needs instead of waiting for its own flow to reach it: set the value or attribute, call the function, hold the round or timer loop (`play -s --setup 'RoundService.start = function() end'`), reset or move the character, open the menu directly. Wait only for what cannot be set: loading, replication, an animation that has to finish. Never wait out a round, a countdown, a cooldown or a daily reset unless that flow itself is what you are testing.
 
 ## Sessions
 
@@ -47,7 +47,7 @@ In a session that ran before the call, `play -s`, `play -x` and `test` report on
 Joins and leaves in a running several-client test: `rbx play --add-players 1` adds a client (8 at most) and returns its name, `rbx play --leave -p 2` has the server kick client 2's player (`PlayerRemoving` fires) and closes its window. A player keeps the number for the whole session: `-p 3` and `p3` stay Player3 after Player2 has left, and a client added later gets a new one. Ordinary Play (also what `-p 1` starts) has one player and takes neither: `rbx play -r -p 2` restarts it with two. A client window with a game view below 960x540 is enlarged once when it opens, without coming to the front.
 Across such cycles the play server's `Stats.InstanceCount` grows by about 300 per cycle while `#game:GetDescendants()` and memory stay flat (measured over three cycles): those are engine-side objects outside the DataModel that Studio's test server keeps per client that ever connected, not a game leak. Judge leaks by DataModel counts and `rbx perf heap`, not by InstanceCount.
 
-`play -s`, `play -r` and `test` return when the players can be used, so no wait for the character, `leaderstats`, a tool or `PlayerGui` belongs after them: every client's character is alive and stands on something, and nothing new has appeared among its stats, attributes, tools and UI for 0.3 s.
+`play -s`, `play -r` and `test` return when the players can be used, so no wait for the character, `leaderstats`, a tool or `PlayerGui` belongs after them: every client's character is alive and stands on something, nothing new has appeared among its stats, attributes, tools and UI for 0.3 s, and no loading screen covers the game.
 After 10 s they return anyway and `notReady` names what still changes. A game with `CharacterAutoLoads` off, or one that spawns nobody within 5 s (a menu first), is not waited for. Data a game loads after that (a slow profile) needs `--until`. A server or player that does not come up within 60 s fails the start (`playersReady: false`); `--no-ready` skips the players.
 `ready` has one line per player: `Player1 stands on Workspace.SpawnLocation at 0,3,0; spawn shield for 9 s; leaderstats Coins 0; tools Sword (held); attributes Team Red`, with his health when he is hurt.
 
