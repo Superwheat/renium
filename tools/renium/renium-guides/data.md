@@ -66,7 +66,7 @@ rbx ss DataStoreService UpdateAsync              # scripts that hold every word
 - 50 lines are shown, the most telling first, shared among the scripts; `--offset 50` reads on, `-l N` raises the limit. `-c` counts lines per script; alone it lists every script with its length.
 - `--fn` prints up to 200 lines, and only the hits of a function longer than 60; `--body` prints those whole.
 - `sg --requires MODULE` finds who requires a module, also by its old name.
-- `sg --unrequired` lists modules nobody requires, then the lines that load modules through a variable: check those before you delete one.
+- `sg --unrequired` lists modules nobody requires, also one that only `require(Folder[name])` could reach while no script has its name, then the lines that load modules through a variable: check those before you delete one.
 - `sg --remotes` prints each remote with its server handler, who fires it and what the handler calls.
 - `sg --unkept` lists event connections made again and again that nothing ends.
 - `sg --backdoors` lists what malicious free models are made of. A line is a reason to look, not proof, and no lines prove nothing. The IDs of things for sale and of teleports come apart: check that they are the user's own.
