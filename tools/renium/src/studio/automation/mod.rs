@@ -6097,10 +6097,10 @@ pub(crate) fn goto_result(args: &GotoArgs, bridge: &BridgeServer) -> Result<Valu
         bail!("--timeout, --near and --speed-multiplier must be finite numbers");
     }
     let mut targets = (args.targets.iter())
-        .map(|target| parse_vector3(target, "").map_or_else(|_| json!(target), |at| json!(at)))
+        .map(|target| parse_point(target, "").map_or_else(|_| json!(target), |at| json!(at)))
         .collect::<Vec<_>>();
     for position in &args.pos {
-        targets.push(json!(parse_vector3(position, "--pos X,Y,Z")?));
+        targets.push(json!(parse_point(position, "--pos")?));
     }
     let timeout = args.timeout.max(1.0);
     let result = bridge.call_for_selector_with_timeout(
@@ -6303,11 +6303,11 @@ impl View {
         let point = args
             .look_at
             .as_deref()
-            .and_then(|text| parse_vector3(text, "--look-at").ok());
+            .and_then(|text| parse_point(text, "--look-at").ok());
         let from = args
             .from
             .as_deref()
-            .map(|text| parse_vector3(text, "--from"))
+            .map(|text| parse_point(text, "--from"))
             .transpose()?;
         if let Some(fov) = args.fov {
             anyhow::ensure!((1.0..=120.).contains(&fov), "Use --fov 1 to 120");
@@ -6403,19 +6403,16 @@ fn missing_step(error: &str) -> Option<(&str, &str)> {
     Some((parent, name))
 }
 
-fn parse_vector3(text: &str, label: &str) -> Result<[f64; 3]> {
+/// A point `X,Y,Z`, or `X,Z` for the ground there.
+fn parse_point(text: &str, label: &str) -> Result<Vec<f64>> {
     let values = text
         .split(',')
-        .map(|value| value.trim().parse::<f64>())
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .with_context(|| format!("{label} must contain three comma-separated numbers"))?;
-    let [x, y, z] = values.as_slice() else {
-        bail!("{label} must contain exactly three numbers");
-    };
-    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
-        bail!("{label} values must be finite");
+        .map(|value| value.trim().parse::<f64>().ok());
+    let values = values.collect::<Option<Vec<_>>>().unwrap_or_default();
+    if !matches!(values.len(), 2 | 3) || !values.iter().all(|value| value.is_finite()) {
+        bail!("{label} takes X,Y,Z, or X,Z for the ground there, got {text}");
     }
-    Ok([*x, *y, *z])
+    Ok(values)
 }
 
 fn compact_json(mut value: Value) -> Value {

@@ -1039,6 +1039,11 @@ pub(super) enum Commands {
     )]
     BytecodeImportModel(BytecodeImportModelArgs),
     #[command(
+        name = "terrain",
+        about = "Build terrain from code or height maps, scatter props on it, and judge and draw the saved world from above: holes, places out of reach, things in the air"
+    )]
+    Terrain(crate::terrain::TerrainArgs),
+    #[command(
         name = "wally",
         alias = "sync-wally-packages",
         about = "Install Wally packages into the project"
@@ -3160,7 +3165,7 @@ pub(super) struct GotoArgs {
     #[command(flatten)]
     pub(super) bridge: BridgeConnectionArgs,
     #[arg(
-        help = "Parts, models or positions (X,Y,Z) to reach in this order",
+        help = "Parts, models or positions (X,Y,Z, or X,Z for the ground there) to reach in this order",
         value_name = "PART_PATH",
         required_unless_present = "pos"
     )]
@@ -3168,7 +3173,7 @@ pub(super) struct GotoArgs {
     #[arg(
         help = "A position to walk to after the others, for one that starts with a minus",
         long,
-        value_name = "X,Y,Z",
+        value_name = "X,Y,Z|X,Z",
         allow_hyphen_values = true
     )]
     pub(super) pos: Vec<String>,
@@ -3258,17 +3263,17 @@ pub(super) struct ShotArgs {
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub(super) struct CameraArgs {
     #[arg(
-        help = "Fill the picture with this path or point, from a side where nothing is in front of it; of what is not in Workspace a copy is shown",
+        help = "Fill the picture with this path or point, from a side where nothing is in front of it; of what is not in Workspace a copy is shown. X,Z is a player's eyes on the ground there",
         long,
-        value_name = "PATH|X,Y,Z",
+        value_name = "PATH|X,Y,Z|X,Z",
         allow_hyphen_values = true
     )]
     pub(super) look_at: Option<String>,
     #[arg(
-        help = "Look from here instead of the chosen side",
+        help = "Look from here instead of the chosen side; X,Z is from a player's eyes on the ground there",
         long,
         alias = "camera-position",
-        value_name = "X,Y,Z",
+        value_name = "X,Y,Z|X,Z",
         allow_hyphen_values = true,
         requires = "look_at"
     )]

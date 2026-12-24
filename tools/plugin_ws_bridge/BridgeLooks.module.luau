@@ -4,7 +4,6 @@ local BridgeLooks = {}
 local MOST_LINES = 12
 local MOST_ELEMENTS = 2500
 local MOST_THINGS = 200
-local MOST_INSIDE = 3000
 local MOST_NAMED = 12
 -- A model wider than this is a place that holds things, not one of them.
 local ONE_THING = 80
@@ -715,9 +714,7 @@ function BridgeLooks.create(context)
 		local function walk(parent)
 			for _, child in parent:GetChildren() do
 				local model = child:IsA("Model")
-				if #things >= MOST_INSIDE then
-					return
-				elseif child:IsA("BasePart") and not child:IsA("Terrain") or model and child:GetExtentsSize().Magnitude <= ONE_THING then
+				if child:IsA("BasePart") and not child:IsA("Terrain") or model and child:GetExtentsSize().Magnitude <= ONE_THING then
 					table.insert(things, child)
 				elseif model or child:IsA("Folder") then
 					walk(child)
@@ -732,7 +729,8 @@ function BridgeLooks.create(context)
 	-- have it, and the next ones with their numbers.
 	local function linesInside(holder)
 		local kinds, order = {}, {}
-		local things, deadline = thingsIn(holder), os.clock() + 2
+		local deadline = os.clock() + 2
+		local things = thingsIn(holder)
 		local looked = 0
 		for _, target in things do
 			if os.clock() > deadline then

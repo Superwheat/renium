@@ -1249,6 +1249,7 @@ fn step_captures_screenshot(args: &[String]) -> bool {
         Some(
             "sc" | "shot"
                 | "screenshot"
+                | "terrain"
                 | "re"
                 | "record-end"
                 | "rf"

@@ -14,6 +14,7 @@ rbx inp -p 1 drag "Settings.Volume.Knob" 315,430
 rbx go "Workspace.Shop.Door" -p 1
 rbx go Obby.Stage1 Obby.Stage2 Obby.Finish -p 1   # a course, in order
 rbx go 745,40,510 -p 1             # a position; --pos=-745,40,510 when it starts with a minus
+rbx go 1500,900 -p 1               # X,Z: onto the ground there, however high it is
 rbx wait "workspace:GetAttribute('Ready') ~= nil" -c -t 20
 ```
 

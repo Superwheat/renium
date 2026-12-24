@@ -502,6 +502,7 @@ function BridgePluginRuntime.start(context)
 		find = Config.looks.find,
 		box = Config.looks.box,
 		load = Config.looks.load,
+		ground = requireChildModule("BridgeWalk").ground,
 		move = Config.moveQuietly,
 		pathOf = RuntimeApi.pathOf,
 		set = function(instance, property, value)

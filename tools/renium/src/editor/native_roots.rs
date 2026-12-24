@@ -3,6 +3,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 
+use crate::editor::types::EditorChangeSet;
 use crate::studio::bridge::BridgeServer;
 
 #[cfg(any(windows, target_os = "macos", test))]
@@ -944,8 +945,9 @@ pub(crate) fn apply(
     bridge: &BridgeServer,
     summary: &mut Map<String, Value>,
     transaction_id: Option<&str>,
-    known_before_terrain: Option<&[u8]>,
+    changes: &EditorChangeSet,
 ) -> Result<NativeRootVerification> {
+    changes.give_grids_back(summary);
     let mut verified = NativeRootVerification::default();
     let Some(rows) = summary.remove("nativeRootWrites") else {
         return Ok(verified);
@@ -969,7 +971,7 @@ pub(crate) fn apply(
         Some(PreparedRootWrites::new(bridge, transaction_id, &writes)?)
     };
     #[cfg(not(any(windows, target_os = "macos")))]
-    let _ = (mocked, known_before_terrain);
+    let _ = (mocked, changes.known_before_terrain());
     for (write, text) in writes.into_iter().zip(texts) {
         #[cfg(test)]
         if record_test_write(&write) {
@@ -985,7 +987,7 @@ pub(crate) fn apply(
             prepared
                 .as_mut()
                 .context("Native target batch is unavailable; retry the push")?,
-            known_before_terrain,
+            changes.known_before_terrain(),
         )? {
             verified.before_terrain_grids = Some(before);
         }

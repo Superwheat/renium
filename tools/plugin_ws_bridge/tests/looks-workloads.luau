@@ -400,6 +400,9 @@ local view = View.create({
 		instance.Parent = parent
 	end,
 	pathOf = pathOf,
+	ground = function(x, z)
+		return if x < 1000 then Vector3.new(x, 7, z) else nil
+	end,
 	set = function(instance, property, value)
 		instance[property] = value
 	end,
@@ -589,6 +592,10 @@ part(crate, "Crate", Vector3.new(0, 2, -40), Vector3.new(4, 4, 4))
 local nested = view.cameraCapture({ action = "prepare", path = "Workspace.Crate", position = { 0, 10, -60 }, fov = 30 }, nil, nil)
 assert(nested.ok and nested.lookAt == "Workspace.Map.Crate" and nested.fov == 30 and math.abs(nested.from[3] + 60) < 1e-3, "The only Crate in the place, from the given point")
 assert(view.release() == 1 and eye.FieldOfView == 70)
+local eyes = view.cameraCapture({ action = "prepare", position = { 40, 60 }, lookAt = { 40, 20 } }, nil, nil)
+assert(eyes.ok and table.concat(eyes.from, " ") == "40 12 60", "From the eyes of a player on the ground")
+view.release()
+assert(string.find(view.cameraCapture({ action = "prepare", lookAt = { 2000, 20 } }, nil, nil).error, "there is no ground at 2000,20", 1, true))
 
 -- What is stored outside Workspace is copied beside the map for the picture.
 local models = new("Folder", ReplicatedStorage, { Name = "Models" })
