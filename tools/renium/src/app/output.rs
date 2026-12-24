@@ -274,6 +274,10 @@ pub(crate) fn project_fields(value: &Value, fields: &[String]) -> Value {
             }
         }
     }
+    if out.is_empty() {
+        let none = map.iter().filter(|(_, held)| **held == Value::Array(Vec::new()));
+        out.extend(none.map(|(key, held)| (key.clone(), held.clone())));
+    }
     if out.is_empty() && !map.is_empty() {
         let records = map.values().filter_map(Value::as_array).flatten();
         let records = records.filter_map(Value::as_object);
