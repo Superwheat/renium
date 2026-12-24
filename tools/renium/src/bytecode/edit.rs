@@ -21,7 +21,7 @@ use crate::bytecode::target::{
 };
 use crate::bytecode::value_text::rounded_degrees;
 use crate::bytecode::{
-    FolderSpellings, SettingsFileLock, SourcePathsBefore, collect_source_path_updates,
+    FolderSpellings, ScriptFiles, SettingsFileLock, SourcePathsBefore, collect_source_path_updates,
     lock_existing_service_store, lock_or_create_service_store, preserve_source_path_extension,
     resolve_bytecode_cli_settings_file,
 };
@@ -1351,7 +1351,8 @@ fn add_store_instance(_lock: SettingsFileLock, request: StoreInstanceRequest) ->
                 .map(|(name, value)| (format!("@{name}"), value)),
         ),
     )?;
-    let (mut document, mut stored) = super::read_store_for_structure(&settings_file)?;
+    let (mut document, mut stored) =
+        super::read_store_for_structure(&settings_file, ScriptFiles::TakenIn)?;
     let service = bytecode_service_name(&document, &settings_file, &service_hint);
     let service_directory = crate::project::storage::source_directory(&settings_file);
     let service_dir = service_directory.as_path();
@@ -1569,7 +1570,8 @@ pub(crate) fn clone_stored_instance(
         project_stores.insert(source_file.to_path_buf());
     }
     let locks = super::lock_existing_service_stores(project_stores.iter().map(PathBuf::as_path))?;
-    let (mut document, mut stored) = super::read_store_for_structure(&settings_file)?;
+    let (mut document, mut stored) =
+        super::read_store_for_structure(&settings_file, ScriptFiles::TakenIn)?;
     let service = bytecode_service_name(&document, &settings_file, &service_hint);
     let index_of = |document: &SettingsBytecode, settings_id: &str| {
         let mut instances = document.instances.iter();
@@ -1580,7 +1582,8 @@ pub(crate) fn clone_stored_instance(
     let mut index = StoreIndex::new(&document);
     let mut original = match across {
         true => {
-            let (document, stored) = super::read_store_for_structure(source_file)?;
+            let (document, stored) =
+                super::read_store_for_structure(source_file, ScriptFiles::TakenIn)?;
             let index = StoreIndex::new(&document);
             Some((document, stored, index))
         }
@@ -2551,7 +2554,8 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
     )?;
     let store_files = super::project_store_files(&settings_file)?;
     let locks = super::lock_existing_service_stores(store_files.iter().map(PathBuf::as_path))?;
-    let (mut document, mut stored) = super::read_store_for_structure(&settings_file)?;
+    let (mut document, mut stored) =
+        super::read_store_for_structure(&settings_file, ScriptFiles::TakenIn)?;
     let keeping = crate::app::profile::span("removal before kept");
     let before_document = document.clone();
     drop(keeping);

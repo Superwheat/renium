@@ -87,7 +87,7 @@ rbx dp                         # discard pending edits
 
 Live Sync mirrors the whole place both ways. In a new folder it pulls every service; in an existing project it reconciles against the last common sync baseline. Unsaved editor buffers do not sync, and file edits made during Play wait for Edit mode.
 
-- **First-connection conflicts**: independent edits merge automatically. If both sides changed the same value differently, Live Sync pauses without overwriting either side and lists each conflict with its id, `base`, `files`, and `studio` values. Decide individually with `rbx lon --resolve ID=studio|editor` (repeatable) or resolve all at once with `rbx lon --prefer studio|editor`.
+- **First-connection conflicts**: independent edits merge automatically. If both sides changed the same value differently, Live Sync pauses without overwriting either side and lists each conflict on one line with its ID and what Studio, the files and the last sync hold. Decide individually with `rbx lon --resolve ID=studio|editor` (repeatable) or resolve all at once with `rbx lon --prefer studio|editor`.
 - **Verify before applying**: start with `rbx lon --initial-sync-priority verify --wait 120` (or `rbx cfg set liveSync.initialSyncPriority verify`) to list differences in `rbx lst --details` without writing to either side until you choose.
 - **Team Create**: every collaborator can stay connected and pull, push, run Luau, and playtest, while one Renium at a time runs Live Sync (`liveSyncHolder`). `rbx lon --take-over` moves Live Sync to your session and stops the other holder's.
 
@@ -100,7 +100,7 @@ rbx ps --verify                # compare script sources against Studio without p
 ```
 
 - **`pl` (pull)**: brings Studio changes into files and keeps every local file, edit, and deletion it has not synced (`keptFiles`, `conflicts`); files it removes because Studio no longer has them are listed in `removedPaths`. Use `rbx pl -s SERVICE --replace-local` to take Studio's copy of an entire service.
-- **`ps` (push)**: pass specific scripts, folders, or stores (`-s SERVICE`, `-i ID` for scoped store edits, `-u` to upsert without deleting). Pushing with no paths sends every file edit and leaves Studio's own changes and content alone; `--replace-studio` makes Studio hold exactly what the files hold. Every script push checks Luau syntax (`--no-check` to skip) and automatically verifies all pushed script sources against Studio.
+- **`ps` (push)**: pass specific scripts, folders, or stores (`-s SERVICE`, `-i ID` for scoped store edits, `-u` to upsert without deleting). Pushing with no paths sends every file edit and leaves Studio's own changes and content alone; if both changed the same thing differently, nothing is sent and the answer lists the `conflicts`. `--replace-studio` makes Studio hold exactly what the files hold. Every script push checks Luau syntax (`--no-check` to skip) and automatically verifies all pushed script sources against Studio.
 - **Push review holds**: pushes above `liveSync.changesThreshold` (default `5`; `0` holds all) fail with `heldForReview` without applying; rerun with `--yes` or decide with `rbx rv apply|skip`. Script files named explicitly on `rbx ps` bypass the hold once they pass syntax checks.
 
 ### File-backed undo

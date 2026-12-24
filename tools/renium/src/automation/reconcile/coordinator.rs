@@ -177,6 +177,39 @@ impl HeldStart {
     }
 }
 
+fn settle_script_files(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    mode: PairMode,
+) -> Result<()> {
+    if !mode.writes() {
+        return Ok(());
+    }
+    place_script_files(context, bridge, &synced_files(context, bridge)?, false)
+}
+
+/// What both sides held at the last sync: at the last Live Sync, or at a push
+/// or pull since.
+fn synced_before(
+    (context, bridge): (&BoundContext, &BridgeServer),
+    (key, record): (&str, &PairRecord),
+    sides: (&ProjectSnapshot, &ProjectSnapshot),
+    differences: &HashSet<PathBuf>,
+) -> Result<Option<ProjectSnapshot>> {
+    let root = Path::new(&context.root);
+    if let Some(baseline) = &record.baseline
+        && saved_synced_files(root, key)?.is_none()
+    {
+        return Ok(Some(baseline.load(root, key)?));
+    }
+    let files = synced_files(context, bridge)?;
+    if files.hashes.is_empty() {
+        return Ok(None);
+    }
+    let (last, _) = super::file_edits::last_sync(context, &files, sides, differences)?;
+    Ok(Some(last))
+}
+
 /// Whether a start may take one side where only it moved since a held
 /// baseline: it writes, and no decision or open review asks for a comparison.
 fn takes_one_side(setup: &PairSetup, record: &PairRecord) -> bool {
@@ -1466,6 +1499,7 @@ impl Coordinator {
         let mut record = load_record(context, &setup.key)?
             .context("Reconciliation state disappeared while starting Live Sync")?;
         let _selection = bound_context::select(context);
+        settle_script_files(context, bridge, setup.mode)?;
         let one_side = takes_one_side(setup, &record);
         let (studio_guard, studio_state, start) =
             studio_lease(context, bridge, (one_side.then_some(&record), false))?;
@@ -1526,22 +1560,14 @@ impl Coordinator {
             &side_differences,
             || {
                 let phase = Instant::now();
-                let root = Path::new(&context.root);
-                let baseline = if loaded_baseline.is_some() {
-                    loaded_baseline
-                } else if let Some(baseline) = &record.baseline
-                    && saved_synced_files(root, &setup.key)?.is_none()
-                {
-                    Some(baseline.load(root, &setup.key)?)
-                } else {
-                    let files = synced_files(context, bridge)?;
-                    let sides = (&editor, &studio);
-                    (!files.hashes.is_empty())
-                        .then(|| {
-                            super::file_edits::last_sync(context, &files, sides, &side_differences)
-                        })
-                        .transpose()?
-                        .map(|(last, _)| last)
+                let baseline = match loaded_baseline {
+                    Some(baseline) => Some(baseline),
+                    None => synced_before(
+                        (context, bridge),
+                        (&setup.key, &record),
+                        (&editor, &studio),
+                        &side_differences,
+                    )?,
                 };
                 log_reconcile_timing("baseline load", phase);
                 Ok(baseline)
@@ -1641,7 +1667,7 @@ impl Coordinator {
                     guard: Some(&studio_guard),
                     args,
                     expected_project: Some(&editor),
-                    kept_stores: HashSet::new(),
+                    kept_stores: changes.editor.clone(),
                 },
             )?;
             crate::editor::sync::finish_committed_saved_fields(
@@ -1924,7 +1950,7 @@ impl Coordinator {
         key: &str,
         paths: &[PathBuf],
         side: BaselineSide,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         self.advance_baseline_inner(context, key, paths, side, &BTreeMap::new())
     }
 
@@ -1934,10 +1960,11 @@ impl Coordinator {
         key: &str,
         paths: &[PathBuf],
         studio_overrides: &crate::project::package_links::StudioOverrides,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         self.advance_baseline_inner(context, key, paths, BaselineSide::Studio, studio_overrides)
     }
 
+    /// Whether this settled the last open conflict or difference.
     fn advance_baseline_inner(
         &self,
         context: &BoundContext,
@@ -1945,34 +1972,39 @@ impl Coordinator {
         paths: &[PathBuf],
         side: BaselineSide,
         studio_overrides: &crate::project::package_links::StudioOverrides,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if paths.is_empty() && studio_overrides.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let pair_lock = self.pair_lock(key);
         let _pair = pair_lock.lock_recover();
         let mut record = load_record(context, key)?.context("Reconciliation state is missing")?;
         if record.mode != PairMode::Reconcile {
-            return Ok(());
+            return Ok(false);
         }
         let paths = paths
             .iter()
             .cloned()
             .chain(studio_overrides.keys().cloned())
             .collect::<Vec<_>>();
+        let scopes = baseline_scopes(context, &paths)?;
         // The advanced paths now agree on both sides, so their recorded
         // conflicts are resolved; the others stay for the next `lon`.
-        Arc::make_mut(&mut record.conflicts).retain(|conflict| !conflict.covered_by_paths(&paths));
-        record
-            .differences
-            .retain(|line| !conflict_covered_by_paths(line, &paths));
-        let baseline = record
-            .baseline
-            .as_mut()
-            .context("Reconciliation baseline is missing")?;
-        let scopes = baseline_scopes(context, &paths)?;
+        let settled = record.settle_review(|record| {
+            Arc::make_mut(&mut record.conflicts)
+                .retain(|conflict| !conflict.covered_by_paths(&scopes));
+            record
+                .differences
+                .retain(|line| !conflict_covered_by_paths(line, &scopes));
+        });
+        // Without a last Live Sync the push or pull that got here recorded
+        // what it synced itself.
+        let Some(baseline) = record.baseline.as_mut() else {
+            write_record(context, key, &record)?;
+            return Ok(settled);
+        };
         if scopes.is_empty() {
-            return Ok(());
+            return Ok(settled);
         }
         let root = Path::new(&context.root);
         let mut current = capture_snapshot(root, &scopes)?;
@@ -1995,7 +2027,8 @@ impl Coordinator {
             validate_editor_package_links(&previous, &current, &scopes)?;
         }
         baseline.replace_scopes(root, key, &scopes, &current)?;
-        write_record(context, key, &record)
+        write_record(context, key, &record)?;
+        Ok(settled)
     }
 
     /// A session about to stop, with no review open and Studio at its last
@@ -2094,16 +2127,14 @@ impl Coordinator {
         context: &BoundContext,
         key: &str,
         bridge: &BridgeServer,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let pair_lock = self.pair_lock(key);
         let _pair = pair_lock.lock_recover();
         let mut record = load_record(context, key)?.context("Reconciliation state is missing")?;
         if record.mode != PairMode::Reconcile {
             bail!("Live Sync is not allowed to write in verify mode");
         }
-        if record.has_open_review() {
-            bail!("{UNRESOLVED_CHANGES}");
-        }
+        let settled = record.settle_review(PairRecord::clear_review);
         let root = Path::new(&context.root);
         let stage = project_comparison_stage(context, &sync_services())?;
         let current = capture_snapshot(root, stage.publish_paths())?;
@@ -2116,7 +2147,8 @@ impl Coordinator {
             record.baseline = Some(StoredSnapshot::write(root, key, &current)?);
         }
         record.studio_checkpoint = current_studio_checkpoint(context, bridge);
-        write_full_record(context, key, &record)
+        write_full_record(context, key, &record)?;
+        Ok(settled)
     }
 
     pub(crate) fn validate_editor_changes(
@@ -2192,7 +2224,15 @@ impl Coordinator {
         }
         let baseline = record.baseline.as_ref().context(NO_SHARED_STATE)?;
         let _selection = bound_context::select(context);
-        let scopes = baseline_scopes(context, paths)?;
+        let root = Path::new(&context.root);
+        let mut paths = std::borrow::Cow::Borrowed(paths);
+        if (paths.iter()).any(|path| !absolutize_under(root, path).exists()) {
+            let synced = synced_files(context, bridge)?;
+            let followed = follow_moved_files(context, bridge, &synced)?;
+            let too = with_moved(context, &synced, followed, &paths);
+            (paths.to_mut()).extend(too);
+        }
+        let scopes = baseline_scopes(context, &paths)?;
         if scopes.is_empty() {
             return Ok(AppliedEditorChanges {
                 summary: Map::from_iter([
@@ -2202,7 +2242,6 @@ impl Coordinator {
                 ..AppliedEditorChanges::default()
             });
         }
-        let root = Path::new(&context.root);
         let mut args = automation_push_args(context, &json!({ "yes": true }), false)?;
         // The stores are read as a push from the files reads them to compare
         // (`stores_compared_of`).
@@ -3545,7 +3584,7 @@ mod pushed_alone_tests {
             initialized: true,
             project: "selective-test".into(),
             root: root.to_string_lossy().into_owned(),
-            experience: String::new(),
+            experience: root.to_string_lossy().into_owned(),
             source: root.join("src").to_string_lossy().into_owned(),
             resource_lease: None,
             place_id: None,

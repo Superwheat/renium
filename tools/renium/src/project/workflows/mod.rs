@@ -460,7 +460,14 @@ pub fn run_init(args: InitArgs) -> Result<()> {
         };
         let ops = parse_batch_ops(include_str!("new_place.json"))?;
         let mapped = crate::bytecode::target::MappedStores::default();
-        apply_store_batch(ops, &resolve, &mapped, false, false)?;
+        apply_store_batch(
+            ops,
+            &resolve,
+            crate::bytecode::ScriptFiles::TakenIn,
+            &mapped,
+            false,
+            false,
+        )?;
     }
     if !holds_places {
         let maps = plan.converted.is_none() && plan.create.iter().any(|p| p == PROJECT_FILE_NAME);

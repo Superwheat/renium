@@ -2284,7 +2284,7 @@ pub(super) struct StartStopPlayArgs {
     )]
     pub(super) client_result: Option<String>,
     #[arg(
-        help = "Return as soon as the session runs. Without this a start waits until every player has joined, stands in the game and has his leaderstats, tools, attributes and UI; one whose game spawns nobody by itself is not waited for",
+        help = "Return as soon as the session runs. Without this a start waits until every player has joined, stands in the game and has his leaderstats, tools, attributes and UI, with no loading screen in front, for up to 10 s; one whose game spawns nobody by itself is not waited for",
         long,
         conflicts_with_all = ["until", "stop", "kill_orphans"]
     )]
@@ -3951,6 +3951,10 @@ pub(super) struct PushEditorChangesArgs {
     pub(crate) saved_fields: Option<std::sync::Arc<crate::editor::types::PushSavedFields>>,
     #[arg(skip)]
     pub(crate) inline_release_tracking: Option<serde_json::Value>,
+    /// What the last sync left in the files, for a push that must not
+    /// overwrite what Studio changed since.
+    #[arg(skip)]
+    pub(crate) last_sync: Option<std::sync::Arc<std::collections::BTreeMap<PathBuf, String>>>,
     #[arg(skip)]
     pub(crate) written_stores:
         Option<std::sync::Arc<std::sync::Mutex<Vec<crate::editor::types::StoreWrite>>>>,
@@ -4012,6 +4016,7 @@ impl PushEditorChangesArgs {
             mutation_started: None,
             saved_fields: None,
             inline_release_tracking: None,
+            last_sync: None,
             written_stores: None,
             dropped: None,
             no_review: false,

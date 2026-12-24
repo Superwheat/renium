@@ -1129,16 +1129,19 @@ impl ExportProjectStage {
             let (changed, _) = guard.changes(&current, &staged);
             ensure_no_local_work(&changed)?;
         }
-        let (kept, conflicts) = match guard {
-            Some(guard) => self.unsynced_paths(&guard, project_root, &current, &mut staged),
+        let (kept, conflicts, gone) = match guard {
+            Some(guard) => self.unsynced_paths(&guard, project_root, &current, &mut staged)?,
             None => Default::default(),
         };
-        let (operation_paths, preserved) = split_preserved_paths(
+        let (operation_paths, mut preserved) = split_preserved_paths(
             publish_operation_paths(&current, &staged),
             &kept,
             &current,
             &staged,
         );
+        preserved.extend(conflicts.iter().cloned());
+        preserved.sort_unstable();
+        preserved.dedup();
         let operation_paths =
             self.stage_project_files(project_root, operation_paths, &mut current, &mut staged)?;
         let mut directory_swaps = publish_directory_swaps(
@@ -1297,7 +1300,9 @@ impl ExportProjectStage {
             read_only_links_restored: std::mem::take(&mut self.restored_links),
             studio_overrides,
             preserved,
+            gone,
             conflicts,
+            synced: false,
             unheld: None,
             history_id: None,
             previous: Some(PublishBackups {
@@ -1357,7 +1362,7 @@ impl ExportProjectStage {
         project_root: &Path,
         current: &BTreeMap<PathBuf, PublishEntryState>,
         staged: &mut BTreeMap<PathBuf, PublishEntryState>,
-    ) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    ) -> Result<(Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>)> {
         let (mut kept, mut conflicts) = guard.changes(current, staged);
         if let Some(files) = &guard.last_sync {
             for path in conflicts.clone() {
@@ -1382,14 +1387,46 @@ impl ExportProjectStage {
             .as_ref()
             .map(|loaded| config::project_script_naming(&loaded.project))
             .unwrap_or_default();
-        for (local, studio) in scripts_in_another_form(&kept, current, staged, &naming) {
+        let synced = guard.last_sync.iter().flat_map(|files| files.hashes.keys());
+        let removed = synced.filter(|path| !current.contains_key(*path));
+        let own = (kept.iter().chain(removed)).cloned().collect::<Vec<_>>();
+        let mut gone = Vec::new();
+        for (local, studio) in scripts_in_another_form(&own, current, staged, &naming) {
+            let here = current.contains_key(&studio);
+            if here && !kept.contains(&studio) {
+                continue;
+            }
+            let forms = [&local, &studio].into_iter();
+            gone.extend(forms.filter(|path| !current.contains_key(*path)).cloned());
+            if here {
+                continue;
+            }
             if !conflicts.contains(&local) {
                 conflicts.push(local);
             }
             staged.remove(&studio);
             kept.push(studio);
         }
-        (kept, conflicts)
+        let roots = self.source_roots(project_root)?;
+        if let Some(files) = &guard.last_sync {
+            for store in stores_of_kept_scripts(files, project_root, &roots, &kept, staged) {
+                if current.get(&store) != staged.get(&store) && !kept.contains(&store) {
+                    conflicts.push(store.clone());
+                    kept.push(store);
+                }
+            }
+        }
+        let synced = guard.last_sync.iter().flat_map(|files| files.hashes.keys());
+        gone.extend(keep_scripts_of_kept_stores(
+            (project_root, &roots),
+            &kept,
+            current,
+            staged,
+            synced.filter(|path| crate::automation::reconcile::is_source_path(path)),
+        ));
+        gone.sort_unstable();
+        gone.dedup();
+        Ok((kept, conflicts, gone))
     }
 
     /// Undoes `swaps`, the latest first, and says what it could not undo.
@@ -1477,6 +1514,64 @@ impl ExportProjectStage {
     }
 }
 
+/// The stores that hold the instance of a script the files keep, where Studio
+/// removed or moved it: Studio's store would leave the kept file without one.
+fn stores_of_kept_scripts(
+    files: &SyncedFiles,
+    project_root: &Path,
+    source_roots: &[PathBuf],
+    kept: &[PathBuf],
+    staged: &BTreeMap<PathBuf, PublishEntryState>,
+) -> BTreeSet<PathBuf> {
+    let gone = kept.iter().filter(|path| {
+        crate::automation::reconcile::is_source_path(path)
+            && !staged.contains_key(*path)
+            && files.hashes.contains_key(*path)
+            && project_root.join(path).is_file()
+    });
+    gone.filter_map(|path| {
+        let path = project_root.join(path);
+        let root = source_roots.iter().find(|root| path.starts_with(root))?;
+        let service = crate::editor::paths::service_from_changed_path(root, &path)?;
+        let store = crate::system::files::service_settings_path(&root.join(service));
+        Some(store.strip_prefix(project_root).ok()?.to_path_buf())
+    })
+    .collect()
+}
+
+/// Leaves the script files of a store the files keep as they are where Studio
+/// added, removed or moved some: that store holds the instances of the old
+/// ones. Returns the scripts of `synced` neither side has there any more.
+fn keep_scripts_of_kept_stores<'a>(
+    (project_root, source_roots): (&Path, &[PathBuf]),
+    kept: &[PathBuf],
+    current: &BTreeMap<PathBuf, PublishEntryState>,
+    staged: &mut BTreeMap<PathBuf, PublishEntryState>,
+    synced: impl Iterator<Item = &'a PathBuf>,
+) -> Vec<PathBuf> {
+    let kept = kept.iter().map(PathBuf::as_path).collect::<HashSet<_>>();
+    if !kept.iter().any(|path| is_store_path(path)) {
+        return Vec::new();
+    }
+    let of_kept_store = |path: &Path| {
+        let path = project_root.join(path);
+        let root = source_roots.iter().find(|root| path.starts_with(root))?;
+        let service = crate::editor::paths::service_from_changed_path(root, &path)?;
+        let store = crate::system::files::service_settings_path(&root.join(service));
+        Some(kept.contains(store.strip_prefix(project_root).ok()?))
+    };
+    let held = |path: &Path| !kept.contains(path) && of_kept_store(path) == Some(true);
+    staged.retain(|path, _| current.contains_key(path) || !held(path));
+    for (path, state) in current {
+        if !staged.contains_key(path) && held(path) {
+            staged.insert(path.clone(), state.clone());
+        }
+    }
+    let gone = synced
+        .filter(|path| !current.contains_key(*path) && !staged.contains_key(*path) && held(path));
+    gone.cloned().collect()
+}
+
 /// The folder a script file's instance sits in and the name it goes by, both
 /// lowercased: the file name without role suffix and extension, and for an
 /// `init` file the folder above its own with that folder's name.
@@ -1512,7 +1607,7 @@ fn scripts_in_another_form(
         .collect::<HashMap<_, _>>();
     unsynced
         .iter()
-        .filter(|path| current.contains_key(*path) && !staged.contains_key(*path))
+        .filter(|path| !staged.contains_key(*path))
         .filter_map(|path| {
             let studio = studio_scripts.get(&script_instance(path, naming)?)?;
             Some((path.clone(), (*studio).clone()))
@@ -1719,7 +1814,12 @@ pub(crate) struct PublishedProjectChanges {
     pub(crate) studio_overrides: StudioOverrides,
     /// Project paths the publish left alone because their edits are unsynced.
     pub(crate) preserved: Vec<PathBuf>,
+    /// Script files the last sync still tells of that the files do not have,
+    /// or not in that form.
+    pub(crate) gone: Vec<PathBuf>,
     pub(crate) conflicts: Vec<PathBuf>,
+    /// Whether the project had synced with this place before.
+    pub(crate) synced: bool,
     /// What Studio changed that no file of the project can say.
     pub(crate) unheld: Option<String>,
     pub(crate) previous: Option<PublishBackups>,
@@ -1984,7 +2084,9 @@ impl SyncedFiles {
         kept: &[PathBuf],
         hashes: impl Iterator<Item = (PathBuf, String)>,
     ) -> Result<()> {
-        use crate::automation::reconcile::{ScopeSet, derived_project_path};
+        use crate::automation::reconcile::{
+            ScopeSet, derived_project_path, is_source_path, script_file_form,
+        };
         if scopes.is_empty() {
             return Ok(());
         }
@@ -2000,6 +2102,12 @@ impl SyncedFiles {
             .iter()
             .map(|(path, digest)| (path.clone(), digest.clone()))
             .partition::<Vec<_>, _>(|(path, _)| is_store_path(path));
+        // A script has one file, whatever form it had before.
+        for script in synced.keys().filter(|path| is_source_path(path)) {
+            for form in [true, false].map(|holds| script_file_form(script, holds)) {
+                form.and_then(|form| files.remove(&form));
+            }
+        }
         files.extend(synced);
         crate::system::files::atomic_write_file(&self.path, &rmp_serde::to_vec(&files)?)?;
         keep_synced_stores(&self.path, &stores)?;

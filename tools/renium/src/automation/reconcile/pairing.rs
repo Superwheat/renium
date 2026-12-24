@@ -783,19 +783,25 @@ pub(crate) fn align_first_pairing(
                 != studio.instances[studio_index].class_name
         {
             let at = render_pairing_key(&pairing_interner, *key);
+            let [files, live] = [
+                &editor.instances[editor_index],
+                &studio.instances[studio_index],
+            ]
+            .map(|instance| json!(instance.class_name));
             conflicts.settle(
                 Conflict::new(
                     ConflictKind::Pairing,
                     path,
-                    format!("{shown} has different classes for {at}"),
+                    values_sentence(
+                        &format!("{shown} has different classes for {at}"),
+                        None,
+                        Some(&files),
+                        Some(&live),
+                    ),
                 )
                 .instance(&editor.instances[editor_index].settings_id, at)
                 .field("ClassName")
-                .values(
-                    None,
-                    Some(&json!(editor.instances[editor_index].class_name)),
-                    Some(&json!(studio.instances[studio_index].class_name)),
-                )
+                .values(None, Some(&files), Some(&live))
                 .undecidable(),
             );
         }

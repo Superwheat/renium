@@ -24,9 +24,9 @@ use crate::bytecode::target::{
     place_project_target, place_project_words,
 };
 use crate::bytecode::{
-    PushedMatches, UnknownName, apply_file_mutations, bytecode_set_property, find_service_store,
-    matched_to_move, missing_service_store_error, parse_path_segments, place_names, read_store,
-    take_in_script_files,
+    PushedMatches, ScriptFiles, UnknownName, apply_file_mutations, bytecode_set_property,
+    find_service_store, matched_to_move, missing_service_store_error, parse_path_segments,
+    place_names, read_store, take_in_script_files,
 };
 use crate::cli::syntax::is_luau_source;
 use crate::cli::{
@@ -861,8 +861,13 @@ pub(crate) fn move_instances_command(args: MoveInstanceArgs, project: Option<&Pa
     if let Some(query) = query {
         ids = matched_to_move(&source_file, &ids[0], query, args.override_packages)?;
     }
-    let (mut result, ids, studio) =
-        move_instances_between_service_stores(&source_file, &ids, &target_file, &parent_id)?;
+    let (mut result, ids, studio) = move_instances_between_service_stores(
+        &source_file,
+        &ids,
+        &target_file,
+        &parent_id,
+        ScriptFiles::TakenIn,
+    )?;
     if let Some(query) = query {
         result["where"] = json!(query);
         result["matched"] = json!(ids.len());

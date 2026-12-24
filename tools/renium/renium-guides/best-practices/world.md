@@ -7,7 +7,7 @@ First find where the map lives. `rbx sg -i -E 'map.*:Clone\('` shows rounds that
 **Floating or sunk things**
 1. `rbx sc --look-at Workspace.Harbor.Props` with `"images":"none"`, one look per folder of props, lists the worst first. Not the whole map: a look ends after 3000 pieces, and a ground made of parts uses them up.
 2. Before you move anything, find the break in the list: a few large gaps, then many small ones of similar size. Only the large ones are faults.
-3. Move those straight down in one batch (`"Position.Y-=":4.2`), look again (what stood on them now floats) and take one picture. No Play. Leave what hangs from something, and name it.
+3. In one batch lower what floats and raise what is buried by its gap (`"Position.Y-=":4.2`), look again (what stood on them now floats) and take one picture. No Play. Leave what hangs from something, and name it.
 
 The list skips whatever touches something, so most trees in a forest. For those one `rbx l` with a ray per tree, from high above onto the ground alone: a bottom at or below the hit is planted, however the leaves look.
 

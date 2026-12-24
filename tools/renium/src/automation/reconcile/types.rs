@@ -307,6 +307,35 @@ pub(crate) fn import_guard(root: &Path) -> Result<PullGuard> {
     }))
 }
 
+/// What the latest sync of the project left, with whichever place that was.
+/// What a place file holds counts only where there was no sync.
+pub(super) fn latest_sync(root: &Path) -> Result<Option<SyncedFiles>> {
+    let states = fs::read_dir(root.join(".renium").join(RECORD_DIR));
+    let latest = (states.into_iter().flatten().flatten())
+        .filter(|entry| entry.path().extension().is_some_and(|kind| kind == "rmp"))
+        .max_by_key(|entry| {
+            let of_place = entry
+                .path()
+                .with_extension("")
+                .with_extension("open")
+                .exists();
+            (
+                !of_place,
+                entry.metadata().and_then(|state| state.modified()).ok(),
+            )
+        });
+    let Some(name) = latest.map(|state| state.file_name().to_string_lossy().into_owned()) else {
+        return Ok(None);
+    };
+    let key = name.split('.').next().unwrap_or_default();
+    if let Some(files) = saved_synced_files(root, key)? {
+        return Ok(Some(files));
+    }
+    let record = fs::read(root.join(".renium").join(RECORD_DIR).join(&name))?;
+    let record = rmp_serde::from_slice::<PairRecord>(&record).ok();
+    Ok(record.and_then(|record| super::open_place::recorded_sync(root, key, &record)))
+}
+
 pub(crate) fn synced_files(context: &BoundContext, bridge: &BridgeServer) -> Result<SyncedFiles> {
     let identity = PairIdentity::from_context(context, bridge)?;
     let last = super::open_place::follow_place(context, bridge, &identity)?;

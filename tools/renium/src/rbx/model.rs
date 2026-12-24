@@ -3302,7 +3302,10 @@ pub(crate) fn bytecode_import_model(mut args: BytecodeImportModelArgs) -> Result
         crate::bytecode::missing::add_missing_parents(&settings_file, &[parent], args.push)?;
     }
     let lock = lock_or_create_service_store(&settings_file, &service_hint)?;
-    let (mut document, mut stored) = crate::bytecode::read_store_for_structure(&settings_file)?;
+    let (mut document, mut stored) = crate::bytecode::read_store_for_structure(
+        &settings_file,
+        crate::bytecode::ScriptFiles::TakenIn,
+    )?;
     let instances_before = document.instances.len();
     let every = (0..instances_before).collect::<Vec<_>>();
     stored.give(&mut document, &every, "UniqueId")?;

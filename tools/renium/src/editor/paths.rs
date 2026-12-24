@@ -8,7 +8,9 @@ use rayon::prelude::*;
 use serde_json::{Map, Value, json};
 use walkdir::WalkDir;
 
-use crate::editor::document::{EditorDocumentIndex, ensure_editor_source_target_with_index};
+use crate::editor::document::{
+    EditorDocumentIndex, change_class, ensure_editor_source_target_with_index,
+};
 use crate::editor::sync::is_lua_source_class;
 use crate::editor::types::{EditorInstancePath, EditorSourcePathSpec, EditorSourceTarget};
 use crate::project::config;
@@ -571,7 +573,7 @@ impl ServiceScripts {
 /// error, never "nothing is packed", so a fileless packed script is not
 /// demoted to a Folder. The lookup stops at the nearest project root, so a
 /// manifest of an enclosing folder never applies to a project inside it.
-fn packed_link_enforcement(src_root: &Path) -> Result<Option<LinkEnforcement>> {
+pub(crate) fn packed_link_enforcement(src_root: &Path) -> Result<Option<LinkEnforcement>> {
     let Some(project_root) = src_root
         .ancestors()
         .find(|ancestor| ancestor.join("renium.project.jsonc").is_file())
@@ -756,14 +758,10 @@ fn remove_scripts_without_files(
     }
     let left = left.into_iter().collect::<Vec<_>>();
     let left = crate::bytecode::target::path_texts(document, &left);
-    let database = rbx_reflection_database::get().context("Failed to load Roblox reflection DB")?;
     gone.retain(|index| {
         let instance = &mut document.instances[*index];
         if stays[*index] {
-            instance.class_name = "Folder".to_string();
-            (instance.properties).retain(|name, _| {
-                crate::rbx::encode::rbx_property_descriptor(database, "Folder", name).is_some()
-            });
+            change_class(instance, "Folder");
         }
         !stays[*index]
     });
@@ -776,7 +774,7 @@ fn remove_scripts_without_files(
 /// Scripts inside a read-only link package keep their text in the store
 /// (`rbx lkp` inlines it and removes the file), so a missing file is not a
 /// deletion for them.
-fn packed_link_scripts(
+pub(crate) fn packed_link_scripts(
     document: &SettingsBytecode,
     service: &str,
     link_enforcement: Option<&LinkEnforcement>,
@@ -1272,6 +1270,22 @@ pub(crate) fn document_instance_path_matches(
 
 pub(crate) fn path_ordinals_match(candidate: &[usize], path_ordinals: &[usize]) -> bool {
     candidate == path_ordinals || candidate.ends_with(path_ordinals)
+}
+
+/// Where the instance of a script file stands: its service and the file names
+/// from there to it. `Name.luau` and `Name/init.luau` stand at one place.
+pub(crate) fn script_place(src_root: &Path, path: &Path) -> Option<Vec<String>> {
+    let service = service_from_changed_path(src_root, path)?;
+    let spec = infer_editor_source_path_spec(src_root, &service, path)?;
+    let mut place = spec.parent_components;
+    place.insert(0, service);
+    place.push(spec.instance_stem);
+    Some(place)
+}
+
+pub(crate) fn place_key(place: &[String]) -> String {
+    let stems = place.iter().map(|stem| normalized_child_stem_key(stem));
+    stems.collect::<Vec<_>>().join("\0")
 }
 
 pub(crate) fn infer_editor_source_path_spec(
