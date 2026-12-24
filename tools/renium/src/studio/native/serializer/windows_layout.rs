@@ -1,7 +1,8 @@
 //! What the launch library takes over in a Studio to save its layout, to keep
-//! its windows in the background and to leave the user's mouse alone there:
-//! functions named in the library's own source, which Studio imports and its Qt
-//! libraries export.
+//! its windows in the background, to leave the user's mouse alone there and to
+//! keep the user signed in: functions named in the library's own source, which
+//! Studio imports and its Qt libraries export.
+use super::super::probes::SIGN_IN_NAMES;
 use super::*;
 use crate::project::workflows::windows_launch;
 use serde_json::{Value, json};
@@ -105,6 +106,49 @@ pub(super) fn windows_and_libraries(complete: bool) -> &'static str {
     }
 }
 
+/// The name of the module a slot leads to.
+fn holder(memory: &ProcessMemory, loaded: &[ModuleEntry], slot: usize) -> Result<String> {
+    let target = memory.read_u64(slot)? as usize;
+    Ok(loaded
+        .iter()
+        .find(|module| (module.base..module.base + module.size).contains(&target))
+        .map(|module| module.name.to_ascii_lowercase())
+        .unwrap_or_default())
+}
+
+/// Studio's only way to read its stored sign-in, where Studios that start
+/// together take turns in the launch library.
+pub(super) fn probe_sign_in(
+    memory: &ProcessMemory,
+    loaded: &[ModuleEntry],
+    studio: &ModuleEntry,
+) -> Result<Value> {
+    static SLOTS: PerBuild<usize> = PerBuild::new();
+    let slot = SLOTS.get(&studio.path, |image| {
+        for name in SIGN_IN_NAMES {
+            anyhow::ensure!(
+                !image.text(name).is_empty(),
+                "This Studio build no longer uses {name} for its sign-in"
+            );
+        }
+        let slots = imported(image, &["CredReadW"])?;
+        Ok(slots
+            .first()
+            .context("This Studio build no longer imports CredReadW")?
+            .1)
+    })?;
+    let mut report = json!({"slotRva": slot, "contract": "Windows credential store and named mutexes; no engine offsets"});
+    if memory.file.is_some() {
+        report["runningOnly"] = json!("whether it waits for another Studio");
+    } else {
+        anyhow::ensure!(
+            holder(memory, loaded, studio.base + slot)?.starts_with("renium-launch"),
+            "This Studio started without Renium's part for the sign-in; restart it while Renium runs"
+        );
+    }
+    Ok(report)
+}
+
 /// The calls that could take the user's focus or mouse, in Studio and in the libraries
 /// that make them for it: each goes to Windows or to the launch library.
 pub(super) fn probe_launch(
@@ -113,12 +157,6 @@ pub(super) fn probe_launch(
     studio: &ModuleEntry,
 ) -> Result<Value> {
     let calls = quoted_after("guard(module, ").collect::<Vec<_>>();
-    let owner = |address: usize| {
-        loaded
-            .iter()
-            .find(|module| (module.base..module.base + module.size).contains(&address))
-            .map(|module| module.name.to_ascii_lowercase())
-    };
     let (mut guarded, mut complete) = (Vec::new(), true);
     let helpers = quoted_after("OwnCalls<").map(|library| library as &str);
     for library in std::iter::once(studio.name.as_str()).chain(helpers) {
@@ -131,8 +169,7 @@ pub(super) fn probe_launch(
             imported(image, &calls)
         })?;
         for (name, slot) in slots {
-            let target = memory.read_u64(module.base + slot)? as usize;
-            let holder = owner(target).unwrap_or_default();
+            let holder = holder(memory, loaded, module.base + slot)?;
             let renium = holder.starts_with("renium-launch");
             anyhow::ensure!(
                 memory.file.is_some() || renium || holder == "user32.dll",

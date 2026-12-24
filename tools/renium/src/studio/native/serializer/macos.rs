@@ -70,6 +70,11 @@ pub(super) fn probe_operation(
             launch_guard(pid, LaunchGuard::Check)?;
             Ok(json!({"contract":"process-local AppKit activation methods"}))
         }
+        NativeOperation::SignIn => {
+            sign_in_names(&process_executable_path(pid)?)?;
+            launch_guard(pid, LaunchGuard::SignIn)?;
+            Ok(json!({"contract":"process-local cookie store methods and Studio's lock files"}))
+        }
         _ => Err(unsupported(operation).into()),
     }
 }
@@ -83,6 +88,10 @@ pub(super) fn probe_file(path: &Path, operation: NativeOperation) -> Result<serd
         NativeOperation::ViewportCapture => Err(Unjudged::RunningOnly("its windows").into()),
         NativeOperation::BackgroundLaunch => {
             Err(Unjudged::RunningOnly("whether it stays in the background").into())
+        }
+        NativeOperation::SignIn => {
+            sign_in_names(path)?;
+            Ok(serde_json::json!({"runningOnly": "whether it shares its sign-in at once"}))
         }
         NativeOperation::StudioActions => studio_symbols(path),
         NativeOperation::TaskQueue
@@ -106,6 +115,17 @@ pub(super) fn probe_file(path: &Path, operation: NativeOperation) -> Result<serd
         }
         _ => Err(unsupported(operation).into()),
     }
+}
+
+fn sign_in_names(path: &Path) -> Result<()> {
+    let build = lookup::Build::of(path)?;
+    for name in super::probes::SIGN_IN_NAMES {
+        anyhow::ensure!(
+            !build.image.strings(name).is_empty(),
+            "This Studio build no longer uses {name} for its sign-in"
+        );
+    }
+    Ok(())
 }
 
 /// The Qt functions the helper calls by name, in the libraries this Studio
@@ -357,9 +377,11 @@ pub(crate) fn studio_audio(
     })
 }
 
+#[derive(Clone, Copy)]
 enum LaunchGuard {
     Arm = 0,
     Check = 1,
+    SignIn = 2,
 }
 
 /// Protect an existing Edit process before it starts or closes Play children.
@@ -375,7 +397,7 @@ fn launch_guard(pid: u32, action: LaunchGuard) -> Result<()> {
     socket.set_write_timeout(Some(Duration::from_secs(2)))?;
     let version = match action {
         LaunchGuard::Arm => REQUEST_VERSION,
-        LaunchGuard::Check => PLAYTEST_REQUEST_VERSION,
+        LaunchGuard::Check | LaunchGuard::SignIn => PLAYTEST_REQUEST_VERSION,
     };
     let mut request = [0u8; 56];
     request[..4].copy_from_slice(&REQUEST_MAGIC.to_le_bytes());
@@ -386,7 +408,13 @@ fn launch_guard(pid: u32, action: LaunchGuard) -> Result<()> {
     let mut response = [0u8; RESPONSE_SIZE];
     socket.read_exact(&mut response)?;
     if read_u32(&response, 0) != Some(REQUEST_MAGIC) || read_u32(&response, 4) != Some(0) {
-        bail!("Studio could not protect background launching; update Renium and restart Studio");
+        bail!(
+            "Studio could not {}; update Renium and restart Studio",
+            match action {
+                LaunchGuard::Arm | LaunchGuard::Check => "protect background launching",
+                LaunchGuard::SignIn => "share its sign-in with other Studios at once",
+            }
+        );
     }
     Ok(())
 }

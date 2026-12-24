@@ -5,6 +5,7 @@
 #include <cwchar>
 
 #include "renium_layout_windows.h"
+#include "renium_sign_in_windows.h"
 
 static DWORD rootPid = 0;
 static wchar_t tracePath[32768] = {};
@@ -857,6 +858,7 @@ static void armCurrentThread()
     ReniumConfigureLaunch(pid);
     if (pinModule())
     {
+        renium_sign_in::install();
         SetWindowsHookExW(WH_CBT, ReniumLaunchHook, nullptr, GetCurrentThreadId());
         SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
@@ -926,6 +928,16 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumKeepLayout(
         guardOwnCalls();
         renium_layout::attach(message->hwnd);
     }
+    return CallNextHookEx(nullptr, code, wparam, lparam);
+}
+
+extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumKeepSignIn(
+    int code,
+    WPARAM wparam,
+    LPARAM lparam)
+{
+    if (code >= 0 && !renium_sign_in::mainThread && pinModule())
+        renium_sign_in::install();
     return CallNextHookEx(nullptr, code, wparam, lparam);
 }
 
