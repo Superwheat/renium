@@ -44,6 +44,7 @@ pub(crate) enum NativeOperation {
     BackgroundLaunch,
     InstanceLimit,
     SignIn,
+    ShaderCache,
 }
 
 /// What Studio calls the parts of its sign-in, in both of its builds.
@@ -56,7 +57,7 @@ pub(super) const SIGN_IN_NAMES: [&str; 5] = [
 ];
 
 impl NativeOperation {
-    pub(crate) const ALL: [Self; 26] = [
+    pub(crate) const ALL: [Self; 27] = [
         Self::TaskQueue,
         Self::Snapshot,
         Self::Capture,
@@ -83,6 +84,7 @@ impl NativeOperation {
         Self::BackgroundLaunch,
         Self::InstanceLimit,
         Self::SignIn,
+        Self::ShaderCache,
     ];
 
     fn fallback(self) -> &'static str {
@@ -124,6 +126,7 @@ impl NativeOperation {
             Self::SignIn => {
                 "Studio's own lock; Studios that start together can still sign the user out"
             }
+            Self::ShaderCache => "the graphics driver's shader cache stays in Studio's memory",
         }
     }
 }
@@ -133,8 +136,7 @@ impl NativeOperation {
 pub(crate) enum Unjudged {
     /// The name of what only a running Studio shows.
     RunningOnly(&'static str),
-    /// Renium has no such operation on this platform.
-    #[cfg_attr(windows, allow(dead_code))]
+    /// Renium has no such operation on this platform, or not in this Studio.
     Unsupported(&'static str),
 }
 

@@ -25,7 +25,7 @@ use crate::bytecode::missing::{
     add_missing_parents, reject_second_container, stands_in_every_place,
 };
 use crate::bytecode::references::{
-    Holder, LeftStore, PlacedStores, ReferenceStores, Start, StoreView, Unresolved,
+    Holder, LeftStore, PlacedStores, Positions, ReferenceStores, Start, StoreView, Unresolved,
     WrittenReferences, follow_edits_of_steps, materialize_referrers, name_positions,
     names_of_moved, qualify, read_referring_stores,
 };
@@ -786,6 +786,8 @@ struct StoreState {
     came: HashMap<usize, Place>,
     /// Where the instances went that a move took into another store.
     crossed: HashMap<usize, Place>,
+    /// The references by position, once a move takes instances out.
+    positions: Option<Positions>,
     /// The values the ops gave instances the store held before.
     edits: Edits,
     /// The renamed and moved instances, for `read_references` and from then on
@@ -1336,6 +1338,7 @@ impl BatchState<'_> {
     /// Moves the instance at `at`, with what is below it, to `parent` in
     /// another store. Returns where it is now and where it stood.
     fn cross(&mut self, at: Place, parent: Place) -> Result<(Place, EditorInstancePath)> {
+        let _span = crate::app::profile::span("batch instances crossed");
         let op = self.running();
         let Ok([state, target]) = self.stores.get_disjoint_mut([at.0, parent.0]) else {
             bail!("The parent is in the same store");
@@ -1351,12 +1354,7 @@ impl BatchState<'_> {
         let subtree = state.index.subtree(at.1);
         reject_package_link_subtree_mutation(&state.document, &subtree, "moved between services")?;
         let from = state.place(at.1);
-        if state.crossed.is_empty() {
-            let above = crate::project::storage::names_above(&state.settings_file);
-            let store = (&mut state.document, &mut state.index);
-            (state.read).extend(name_positions(store, &mut state.stored, &above)?);
-        }
-        state.read_values(&subtree)?;
+        state.name_leaving(&subtree)?;
         let ids = subtree.iter().map(|row| state.id(*row));
         let ids = ids.collect::<HashSet<_>>();
         let mut rows = HashMap::with_capacity(subtree.len());
@@ -1689,6 +1687,7 @@ impl BatchState<'_> {
             pushed: Vec::new(),
             came: HashMap::new(),
             crossed: HashMap::new(),
+            positions: None,
             edits: Edits::new(self.push),
             moved: HashSet::new(),
             restructured: false,
@@ -1914,6 +1913,7 @@ impl BatchState<'_> {
     /// any path below it, so every store is read; removals alone concern only
     /// the stores that hold a removed path.
     fn read_references(&mut self) -> Result<()> {
+        let _span = crate::app::profile::span("batch references read");
         let mut names = HashSet::new();
         let mut source_roots = BTreeSet::new();
         for store in self.stores.iter_mut().filter(|store| store.restructured) {
@@ -1954,6 +1954,7 @@ impl BatchState<'_> {
 
     /// Brings the references up to date with what the batch did.
     fn update_references(&mut self, left: &BTreeMap<String, LeftStore>) {
+        let _span = crate::app::profile::span("batch references updated");
         let placed = (self.stores.first()).map(|store| PlacedStores::beside(&store.settings_file));
         let placed = placed.unwrap_or_default();
         let mut documents = BTreeMap::new();
@@ -2484,6 +2485,29 @@ impl StoreState {
         Ok(())
     }
 
+    /// Reads the instances at `subtree`, which a move takes into another
+    /// store, and those that refer to them by position. The references by
+    /// position between the two and out of the subtree take the paths of
+    /// their targets.
+    fn name_leaving(&mut self, subtree: &[usize]) -> Result<()> {
+        if self.positions.is_none() {
+            self.positions = Some(Positions::of(&self.document, &self.stored)?);
+        }
+        let positions = self.positions.iter_mut();
+        let mut rows = positions
+            .flat_map(|positions| positions.holders_of(&self.document, subtree))
+            .chain(subtree.iter().copied())
+            .collect::<Vec<_>>();
+        rows.sort_unstable();
+        rows.dedup();
+        self.read_values(&rows)?;
+        let leaving = subtree.iter().copied().collect();
+        let above = crate::project::storage::names_above(&self.settings_file);
+        let store = (&mut self.document, &mut self.index);
+        name_positions(store, rows, &leaving, &above);
+        Ok(())
+    }
+
     fn set_source(&mut self, row: usize, source: String) -> Result<()> {
         let class_name = &self.document.instances[row].class_name;
         if script_file_names(class_name).is_none() {
@@ -2555,6 +2579,7 @@ impl StoreState {
     /// has them, once the last op has run. Returns the row each instance has
     /// from then on.
     fn settle(&mut self) -> Result<Vec<Option<usize>>> {
+        let _span = crate::app::profile::span("batch store settled");
         let removed = self.index.removed();
         let mut kept = 0..;
         let mut rows = (0..self.document.instances.len())

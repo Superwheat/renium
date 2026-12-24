@@ -800,6 +800,11 @@ mod tests {
     }
 
     #[test]
+    fn a_large_shader_cache_leaves_the_working_set_and_still_reads_right() {
+        native_test_passes("renium-shader-cache-test.exe");
+    }
+
+    #[test]
     fn launch_guard_dll_uses_stable_filename_and_has_no_remote_injection_imports() {
         let scratch = std::env::temp_dir().join(format!(
             "renium-launch-test-{}-{}",
@@ -848,6 +853,7 @@ mod tests {
             c"ReniumKeepLayout",
             c"ReniumRecordingChanged",
             c"ReniumLayoutNeed",
+            c"ReniumShaderCache",
         ] {
             let address = unsafe { GetProcAddress(module, symbol.as_ptr().cast()) };
             assert!(

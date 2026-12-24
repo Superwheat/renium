@@ -5,6 +5,7 @@
 #include <cwchar>
 
 #include "renium_layout_windows.h"
+#include "renium_shader_cache_windows.h"
 #include "renium_sign_in_windows.h"
 
 static DWORD rootPid = 0;
@@ -814,6 +815,7 @@ static void armCurrentThread()
     ReniumConfigureLaunch(pid);
     if (pinModule())
     {
+        renium_shader_cache::start();
         renium_sign_in::install();
         guardOwnCalls();
         SetWindowsHookExW(WH_CBT, ReniumLaunchHook, nullptr, GetCurrentThreadId());
@@ -897,6 +899,7 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumKeepLayout(
     const auto* message = reinterpret_cast<const CWPSTRUCT*>(lparam);
     if (code >= 0 && message->message == WM_NULL && pinModule())
     {
+        renium_shader_cache::start();
         guardOwnCalls();
         renium_layout::attach(message->hwnd);
     }
@@ -910,6 +913,7 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumKeepSignIn(
 {
     if (code >= 0 && !renium_sign_in::mainThread && pinModule())
     {
+        renium_shader_cache::start();
         renium_layout::repairSavedFrame();
         renium_sign_in::install();
     }

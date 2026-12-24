@@ -10,7 +10,7 @@ use rayon::prelude::*;
 use serde_json::{Value, json};
 
 use super::Failure;
-use super::luau_names::undefined;
+use super::luau_names::{Globals, undefined, undefined_among};
 use super::tools::{
     Scopes, ScriptMapping, failure, first_reading, has_script_extension, in_scope, named_places,
     path_names, read_script, relative, script_files,
@@ -1422,6 +1422,8 @@ pub(crate) struct Written<'a> {
     pub(crate) file: &'a Path,
     pub(crate) before: Option<&'a str>,
     pub(crate) now: &'a str,
+    /// Its globals, where they are known.
+    pub(crate) globals: Option<&'a Globals>,
 }
 
 /// What scripts name that is not there, by the key an answer lists it under:
@@ -1462,7 +1464,8 @@ pub(crate) fn astray(
             .before
             .map(|before| undefined(&script.file.to_string_lossy(), before));
         let before = before.unwrap_or_default();
-        let mut names = undefined(&script.file.to_string_lossy(), script.now);
+        let path = script.file.to_string_lossy();
+        let mut names = undefined_among(&path, script.now, script.globals);
         names.retain(|(name, _)| before.iter().all(|(before, _)| before != name));
         (found, names)
     });
@@ -1508,26 +1511,38 @@ pub(crate) fn note_astray(result: &mut Value, astray: Vec<(&'static str, Vec<Str
 
 /// `astray` of script files as they are.
 pub(crate) fn astray_files(files: &[PathBuf]) -> Vec<(&'static str, Vec<String>)> {
-    let files = files
-        .iter()
-        .filter_map(|file| std::path::absolute(file).ok());
-    let files = files.filter(|file| has_script_extension(file));
-    let files = files.collect::<Vec<_>>();
-    let folder = files.first().and_then(|file| file.parent());
+    let read = files.par_iter().filter_map(|file| {
+        let script = has_script_extension(file);
+        let source = script.then(|| read_script(file, "ck").ok()).flatten()?;
+        Some((&**file, source))
+    });
+    let read = read.collect::<Vec<_>>();
+    let read = read.iter().map(|(file, source)| (*file, &**source, None));
+    astray_sources(&read.collect::<Vec<_>>())
+}
+
+/// A file with its text and, where they are known, its globals.
+type Read<'a> = (&'a Path, &'a str, Option<&'a Globals>);
+
+/// `astray` of files as they were read; only scripts count.
+pub(crate) fn astray_sources(read: &[Read]) -> Vec<(&'static str, Vec<String>)> {
+    let scripts = read.iter().filter(|(file, ..)| has_script_extension(file));
+    let scripts = scripts.filter_map(|(file, source, globals)| {
+        let file = std::path::absolute(file).ok()?;
+        Some((file, *source, *globals))
+    });
+    let scripts = scripts.collect::<Vec<_>>();
+    let folder = scripts.first().and_then(|(file, ..)| file.parent());
     let Some(loaded) =
         folder.and_then(|folder| config::try_load_project(None, Some(folder)).ok()?)
     else {
         return Vec::new();
     };
-    let read = files.par_iter().filter_map(|file| {
-        let source = read_script(file, "ck").ok()?;
-        Some((file, source))
-    });
-    let read = read.collect::<Vec<_>>();
-    let scripts = read.iter().map(|(file, source)| Written {
+    let scripts = scripts.iter().map(|(file, source, globals)| Written {
         file,
         before: None,
         now: source,
+        globals: *globals,
     });
     astray(&loaded, &scripts.collect::<Vec<_>>())
 }
