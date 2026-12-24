@@ -314,6 +314,12 @@ impl<'a> Line<'a> {
             again[at] = "--output-mode=json".into();
             return Some(again);
         }
+        // `se` pushes unless told not to; the others push only with `--push`.
+        let pushes = |arg: &Arg| arg.get_long() == Some("push");
+        if word == "no-push" && self.command.get_arguments().any(pushes) {
+            again.remove(at);
+            return Some(again);
+        }
         let counts = |arg: &Arg| arg.get_long() == Some("count-by");
         if again[at] == "--count"
             && !self.is_number(at + 1)
@@ -685,6 +691,10 @@ mod tests {
             (
                 &["bs", "Lobby", "-props", "A=1", "--set", "B=2"],
                 &["bs", "Lobby", "--property", "A=1", "--property", "B=2"],
+            ),
+            (
+                &["bs", "Lobby", "--no-push", "A=1"],
+                &["bs", "Lobby", "--property", "A=1"],
             ),
             (
                 &["-place", "Shop", "f", "Door", "-yes"],

@@ -1596,9 +1596,7 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         let mut result = launch(parameters)?;
         if result.get("ok") != Some(&Value::Bool(false)) {
             result["restarted"] = json!(stopped);
-            if let Some(waited) = answer.get("waitedFor") {
-                result["waitedFor"] = waited.clone();
-            }
+            take_closing(&mut result, &answer);
             if let Some(settled) = settled {
                 result["appliedPending"] = settled;
             }
@@ -2105,6 +2103,15 @@ fn play_errors_to_report(args: &StartStopPlayArgs, result: &mut Value) -> Option
     (args.errors || console_errors_has_entries(&errors)).then_some(errors)
 }
 
+/// Puts how the session of `stop` closed into the `result` of what stopped it.
+fn take_closing(result: &mut Value, stop: &Value) {
+    for field in ["waitedFor", "closeErrors"] {
+        if let Some(value) = stop.get(field) {
+            result[field] = value.clone();
+        }
+    }
+}
+
 fn stop_play_with_errors(result: &mut Value, args: &StartStopPlayArgs, mut stop_parameters: Value) {
     if result["alreadyRunning"] == true {
         result["stopped"] = json!(false);
@@ -2126,11 +2133,12 @@ fn stop_play_with_errors(result: &mut Value, args: &StartStopPlayArgs, mut stop_
     }
     result["stopped"] = match daemon_control_request(op::PLAY_STOP, None, stop_parameters, false) {
         Ok(stop) => {
-            for field in ["deviceError", "saves", "waitedFor"] {
+            for field in ["deviceError", "saves"] {
                 if let Some(value) = stop.get(field).filter(|value| !value.is_null()) {
                     result[field] = value.clone();
                 }
             }
+            take_closing(result, &stop);
             json!(stop.get("ok") == Some(&Value::Bool(true)))
         }
         Err(error) => json!({ "error": format!("{error:#}") }),
@@ -2446,6 +2454,12 @@ fn take_play_consoles(result: &mut Value) -> Vec<String> {
         if !text.is_empty() {
             lines.push(text);
         }
+    }
+    if let Some(errors) = map.remove("closeErrors") {
+        let mut closing = console::ConsoleLines::default();
+        let side = json!({ "entries": errors });
+        console::append_side(&mut closing, "while the game closed:", &side, usize::MAX);
+        lines.extend(closing.text);
     }
     lines
 }
@@ -4861,9 +4875,7 @@ fn restart_play_result(
     });
     let mut result = start_play_with_retries(bridge, plan, saves, &args, device.as_ref(), wait)?;
     result["restarted"] = json!(restarted);
-    if let Some(waited) = stopped.get("waitedFor") {
-        result["waitedFor"] = waited.clone();
-    }
+    take_closing(&mut result, &stopped);
     if let Some(note) = note {
         result["restartNote"] = json!(note);
     }
@@ -7825,11 +7837,7 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(40);
 /// A stop that takes this long says what it waited for.
 const SLOW_STOP: Duration = Duration::from_secs(3);
 
-fn stop_waited_for(processes: &HashSet<u32>, began: SystemTime) -> String {
-    let waits = processes
-        .iter()
-        .flat_map(|pid| crate::studio::diagnosis::close_waits(*pid, began))
-        .collect::<Vec<_>>();
+fn stop_waited_for(waits: &[String], began: SystemTime) -> String {
     if waits.is_empty() {
         let seconds = began.elapsed().unwrap_or_default().as_secs();
         return format!(
@@ -7915,10 +7923,11 @@ pub(crate) fn stop_play_session(
                 break json!({ "ok": true, "action": "stop", "status": state.status });
             }
             if out_of_time {
+                let closing = crate::studio::diagnosis::closing(connected, began);
                 bail!(
                     "Studio did not finish stopping within {} s: {}; last status: {}{}",
                     STOP_TIMEOUT.as_secs(),
-                    stop_waited_for(&connected, began),
+                    stop_waited_for(&closing.waits, began),
                     state.status,
                     last_error.map_or_else(String::new, |error| format!("; last error: {error:#}"))
                 );
@@ -7926,8 +7935,12 @@ pub(crate) fn stop_play_session(
             wait(PLAY_POLL);
         }
     };
+    let closing = crate::studio::diagnosis::closing(connected.iter().copied(), began);
     if began.elapsed().unwrap_or_default() >= SLOW_STOP {
-        result["waitedFor"] = json!(stop_waited_for(&connected, began));
+        result["waitedFor"] = json!(stop_waited_for(&closing.waits, began));
+    }
+    if !closing.errors.is_empty() {
+        result["closeErrors"] = json!(closing.errors);
     }
     let closed = close_leftover_test_processes(
         bridge,

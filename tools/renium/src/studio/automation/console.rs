@@ -150,7 +150,7 @@ pub(super) fn format_all_console_text(result: &Value, rest: Rest) -> String {
     let names = rest.names();
     let mut lines = ConsoleLines::default();
     if let Some(server) = result.get("server") {
-        append_side_console_lines(&mut lines, "server console:", server, names);
+        append_side(&mut lines, "server console:", server, names);
     }
     if let Some(clients) = result.get("clients").and_then(Value::as_array) {
         for (index, client) in clients.iter().enumerate() {
@@ -159,7 +159,7 @@ pub(super) fn format_all_console_text(result: &Value, rest: Rest) -> String {
                 .and_then(Value::as_u64)
                 .unwrap_or((index + 1) as u64);
             let label = format!("client {player} console:");
-            append_side_console_lines(&mut lines, &label, client, names);
+            append_side(&mut lines, &label, client, names);
         }
     }
     if lines.cut {
@@ -168,7 +168,7 @@ pub(super) fn format_all_console_text(result: &Value, rest: Rest) -> String {
     lines.text.join("\n")
 }
 
-fn append_side_console_lines(lines: &mut ConsoleLines, label: &str, side: &Value, names: usize) {
+pub(super) fn append_side(lines: &mut ConsoleLines, label: &str, side: &Value, names: usize) {
     if let Some(error) = side.get("error").and_then(Value::as_str) {
         lines.text.push(format!("{label} error: {error}"));
         return;

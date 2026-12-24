@@ -3417,6 +3417,20 @@ fn live_sync_sends_a_script_whose_file_changed_its_form_with_a_lost_store() -> R
     let paths = [plain, init, below, store];
     let pushed = coordinator.push_editor_changes(context, &setup.key, bridge, &paths, None)?;
     assert_eq!(pushed.summary["unchanged"], true);
+
+    // An editor that has the file open from before saves it there again.
+    let [plain, init, ..] = &paths;
+    let synced = capture_snapshot(root, &scopes)?;
+    remember_pushed(context, bridge, &scopes, &synced)?;
+    write(plain, b"return 4")?;
+    push(&[plain], "return 4", 0)?;
+    assert!(!root.join(plain).exists());
+    assert_eq!(fs::read(root.join(init))?, b"return 4");
+    write(plain, b"return 5")?;
+    write(init, b"return 6")?;
+    let refused = coordinator.push_editor_changes(context, &setup.key, bridge, &paths[..2], None);
+    let refused = refused.err().map(|error| error.to_string());
+    assert!(refused.is_some_and(|error| error.contains("both were edited")));
     Ok(())
 }
 
