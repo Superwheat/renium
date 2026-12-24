@@ -3040,7 +3040,7 @@ pub(crate) fn merge_build_into_base_dom(
 /// Studio adds the containers of a service only together with the service: a
 /// StarterPlayer saved without StarterPlayerScripts gives no player a camera
 /// or controls.
-fn add_engine_containers(dom: &mut RbxWeakDom, service: RbxRef) {
+pub(crate) fn add_engine_containers(dom: &mut RbxWeakDom, service: RbxRef) {
     let Some(instance) = dom.get_by_ref(service) else {
         return;
     };
