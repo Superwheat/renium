@@ -5,6 +5,7 @@ import * as vscode from "vscode";
 import {
   AutomationClient,
   editorBridgeWaitSeconds,
+  NoStudioError,
   type CommandRunResult,
 } from "./automationClient";
 import {
@@ -430,7 +431,7 @@ class RobloxSyncController {
       canUseStudioPushPipeline: () => this.canUseStudioPushPipeline(),
       noteStudioPushSkipped: (reason) => this.noteStudioPushSkipped(reason),
       pushEditorPathsNow: (paths, options) => this.pushEditorPathsNow(paths, options),
-      pushEditorDeleteNow: (request) => this.pushEditorDeleteNow(request),
+      pushEditorDeleteNow: (request) => this.pushEditorDeleteNow(request).catch(this.keepEditForStudio),
       noteProgrammaticEditorWrite: (request) => this.noteProgrammaticEditorWrite(request),
       isEditorLiveSyncActive: () => this.isEditorLiveSyncActive(),
       executeCommandBestEffort,
@@ -963,6 +964,14 @@ class RobloxSyncController {
   private noteStudioPushSkipped(reason: string): void {
     this.output.appendLine(`[renium] Studio push skipped: ${reason}`);
   }
+
+  public keepEditForStudio = (error: unknown): "skipped" => {
+    if (!(error instanceof NoStudioError)) {
+      throw error;
+    }
+    this.noteStudioPushSkipped(error.message);
+    return "skipped";
+  };
 
   public async openMenu(): Promise<void> {
     const cfg = this.getConfig();
@@ -3810,7 +3819,7 @@ class RobloxSyncController {
           return;
         }
         this.logEditorChangedPaths("Editor -> Studio", pathsToPush, runCfg);
-        const outcome = await this.runEditorPush(pathsToPush, runCfg, options);
+        const outcome = await this.runEditorPush(pathsToPush, runCfg, options).catch(this.keepEditForStudio);
         if (outcome === "skipped") {
           await this.controlDaemonFileWrites(runCfg, "queue", pathsToPush);
         }
@@ -3935,7 +3944,7 @@ class RobloxSyncController {
       "editor-property",
       AUTOMATION_OP.setProperty,
       automationParameters,
-      { quietWait: true },
+      { quietWait: true, edit: true },
     );
     if (
       result.automationError?.c === "rejected"
@@ -3991,7 +4000,7 @@ class RobloxSyncController {
         ...(settingsId.length > 0 ? { settingsId } : {}),
         overridePackages: this.effectiveLiveSyncConfig(cfg).overridePackages,
       },
-      { quietWait: true },
+      { quietWait: true, edit: true },
     );
     return this.finishDirectEditorPush("delete", result, context);
   }
@@ -4116,7 +4125,7 @@ class RobloxSyncController {
         "editor-push",
         AUTOMATION_OP.push,
         parameters,
-        { quietWait: true },
+        { quietWait: true, edit: true },
       );
 
     if (result.code !== 0) {
@@ -4471,7 +4480,7 @@ class RobloxSyncController {
     label: string,
     op: number,
     parameters: Record<string, unknown>,
-    options: { quietWait?: boolean; timeoutMs?: number } = {},
+    options: { quietWait?: boolean; timeoutMs?: number; edit?: boolean } = {},
   ): Promise<CommandRunResult> {
     return this.automationClient.runOperation(command, cfg, label, op, parameters, options);
   }
@@ -5205,10 +5214,10 @@ export function activate(context: vscode.ExtensionContext): void {
       controller.pushEditorPathsNow(paths, options),
     ),
     vscode.commands.registerCommand("renium.pushEditorPropertyNow", (request: EditorPropertyPushRequest) =>
-      controller.pushEditorPropertyNow(request),
+      controller.pushEditorPropertyNow(request).catch(controller.keepEditForStudio),
     ),
     vscode.commands.registerCommand("renium.pushEditorDeleteNow", (request: EditorDeletePushRequest) =>
-      controller.pushEditorDeleteNow(request),
+      controller.pushEditorDeleteNow(request).catch(controller.keepEditForStudio),
     ),
     vscode.commands.registerCommand("renium.noteProgrammaticEditorWrite", (request: ProgrammaticEditorWriteRequest) =>
       controller.noteProgrammaticEditorWrite(request),

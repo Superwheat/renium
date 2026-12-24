@@ -531,7 +531,7 @@ export class PackageSyncController<TConfig extends PackageSyncControllerConfig> 
     }
     if (!this.host.canUseStudioPushPipeline()) {
       this.host.noteStudioPushSkipped("serve/live sync is not active");
-      vscode.window.showInformationMessage(`Synced Wally packages locally (${summaryTarget}). Start Serve or live sync before applying to Studio.`);
+      vscode.window.showInformationMessage(`Synced Wally packages in the project (${summaryTarget}). Open the place in Studio, then run Push to Studio.`);
       return changedPaths;
     }
 
@@ -557,7 +557,7 @@ export class PackageSyncController<TConfig extends PackageSyncControllerConfig> 
           targetSettingsIds,
         });
         if (!pushed) {
-          vscode.window.showInformationMessage(`Synced Wally packages locally (${summaryTarget}). Start Serve or live sync before applying to Studio.`);
+          vscode.window.showInformationMessage(`Synced Wally packages in the project (${summaryTarget}). Open the place in Studio, then run Push to Studio.`);
           return changedPaths;
         }
       }

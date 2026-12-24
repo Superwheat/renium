@@ -803,7 +803,7 @@ export class GitController<TConfig extends GitControllerConfig> {
     }
     const pushed = await this.host.pushEditorPathsNow(srcPaths, { force: true, taskName: "Git pull -> Studio sync" });
     if (!pushed) {
-      vscode.window.showInformationMessage("Pulled changes stayed local. Start Serve or live sync before applying to Studio.");
+      vscode.window.showInformationMessage("The pulled changes are in the project. Open the place in Studio, then run Push to Studio.");
       return [];
     }
     return srcPaths;
