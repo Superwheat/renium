@@ -334,6 +334,9 @@ impl Manager {
         let mut inner = self.inner.lock_recover();
         self.ensure_loaded(&inner)?;
         self.prune_exited(&mut inner.state)?;
+        if !cfg!(windows) && !matches!(action, "show" | "off") {
+            bail!(WINDOWS_ONLY);
+        }
         match action {
             "list" => self.list(&inner.state),
             "show" => Ok(self.status(&inner.state)),
@@ -497,9 +500,7 @@ impl Manager {
             }));
         }
         for name in state.saved_profiles.keys() {
-            profiles.push(
-                json!({ "name": name, "saved": true, "available": platform::supports_profiles() }),
-            );
+            profiles.push(json!({ "name": name, "saved": true, "available": true }));
         }
         Ok(json!({
             "profiles": profiles,
@@ -514,9 +515,6 @@ impl Manager {
         state: &StoredState,
         profile: &BuiltinProfile,
     ) -> Option<String> {
-        if !platform::supports_profiles() {
-            return Some(platform::unsupported_reason().to_string());
-        }
         if platform::logical_processors() < usize::from(profile.plan.cores) {
             return Some(format!(
                 "Host has fewer than {} logical processors",
@@ -552,9 +550,6 @@ impl Manager {
     }
 
     fn calibrate(&self, state: &mut StoredState) -> Result<()> {
-        if !platform::supports_profiles() {
-            bail!("{}", platform::unsupported_reason());
-        }
         let had_profile = !matches!(state.desired, DesiredProfile::Off);
         if had_profile {
             state.phase = TransitionPhase::Applying;
@@ -629,9 +624,6 @@ impl Manager {
     }
 
     fn use_advanced(&self, state: &mut StoredState, parameters: &Value) -> Result<()> {
-        if !platform::supports_profiles() {
-            bail!("{}", platform::unsupported_reason());
-        }
         let cpu_percent = parse_number(parameters, "cpu")?.unwrap_or(100.0);
         if !(0.01..=100.0).contains(&cpu_percent) {
             bail!("cpu must be from 0.01 to 100");
@@ -1008,6 +1000,7 @@ impl Manager {
     }
 }
 
+const WINDOWS_ONLY: &str = "Performance profiles limit Studio on Windows only. To play at about 20 frames a second here: `rbx lc \"game:GetService('RunService').Heartbeat:Connect(function() local t = os.clock() while os.clock() - t < 0.05 do end end)\"`; `rbx gfx 1` shows the look of a weak graphics card";
 const LIMITS: &str = "A profile limits the CPU, cores and memory of Studio's processes, not the GPU, memory speed, storage or screen: judge the GPU by gpuMs of `rbx perf -p 1 --seconds 5` at the level `rbx gfx` sets";
 
 fn phase_name(phase: TransitionPhase) -> &'static str {

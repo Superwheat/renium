@@ -777,6 +777,7 @@ during(function()
 	clone.Parent = world.Workspace
 	cloneHumanoid.Health = 90
 	humanoid.Health = 0
+	fire(humanoid, "HealthChanged", 1)
 	spawnCharacter(player)
 	player.Character:FindFirstChildOfClass("Humanoid").Health = 80
 	new("Part", box, { Name = "Coin" })
@@ -822,8 +823,8 @@ for _, line in {
 } do
 	has(log, line, "a recorded line")
 end
-for _, line in { "Guard: moved", "Workspace: moved" } do
-	assert(not string.find(log, line, 1, true), `a unit or the whole Workspace is no machine: {log}`)
+for _, line in { "Guard: moved", "Workspace: moved", "Ann health 0 -> 1" } do
+	assert(not string.find(log, line, 1, true), `a unit or the whole Workspace is no machine, and the dead do not heal: {log}`)
 end
 equal(#rec(), #lines, "a log can be read again")
 refused(function() rec(player, "Health") end, 'rec takes "Health" only after the module', "a property of a player")

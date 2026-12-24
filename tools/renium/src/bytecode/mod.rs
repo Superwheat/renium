@@ -6153,7 +6153,10 @@ fn pull_service_from_studio(settings_file: &Path, loaded: &config::LoadedProject
                 });
             eprintln!("[renium] {service} had no store; pulled it from Studio first{kept}");
         }
-        Err(error) if !crate::automation::script_edit::no_studio(&error) => {
+        // A command beside this one may have brought the store.
+        Err(error)
+            if !settings_file.exists() && !crate::automation::script_edit::no_studio(&error) =>
+        {
             let error = format!("{error:#}");
             let reason = error.split(';').next().unwrap_or_default();
             eprintln!("[renium] {service} has no store and the pull from Studio failed: {reason}");

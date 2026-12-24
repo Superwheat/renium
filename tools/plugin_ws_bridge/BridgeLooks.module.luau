@@ -961,7 +961,7 @@ function BridgeLooks.create(context)
 			thing.bottom = bottom
 			stand(thing, parts, box, size)
 			if person and (person.Sit or person.PlatformStand or person.Health <= 0 or person:GetState() == Enum.HumanoidStateType.Swimming) then
-				thing.depth, thing.gap = nil, nil
+				thing.depth, thing.gap, thing.ground = nil, nil, nil
 			end
 		end
 		if how == "whole" then
