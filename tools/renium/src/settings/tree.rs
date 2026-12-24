@@ -19,6 +19,7 @@ pub(crate) fn assign_editor_instance_paths(
         *slot = Some(EditorInstancePath {
             path_segments: path_segments.clone(),
             path_ordinals: path_ordinals.clone(),
+            ..Default::default()
         });
     }
     let mut seen_names: HashMap<String, usize> = HashMap::new();

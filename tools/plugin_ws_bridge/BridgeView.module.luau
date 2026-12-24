@@ -4,6 +4,7 @@ local MARGIN = 1.15
 local NEAREST = 2
 local EYES = Vector3.new(0, 5, 0)
 local LONGEST = 75
+local FARTHEST = 5000
 local LOADING_SECONDS = 5
 -- Where a copy of a stored thing stands: beside every map, over the ground.
 local SHELF = CFrame.new(20000, 500, 20000)
@@ -51,9 +52,12 @@ end
 -- A place to look at a box from, in the box's own space (its front is -Z):
 -- the first from its front around that nothing stands in front of, nearer with
 -- a wider lens in a tight room, else the one that shows the most.
--- `blocker(from, to)` names what is between two points.
-function BridgeView.choose(size: Vector3, fov: number?, aspect: number, blocker)
+-- `blocker(from, to)` names what is between two points. `inner` and `solid`
+-- are the middle and size of what has to be seen of it, all of it by default:
+-- effects may reach into the ground.
+function BridgeView.choose(size: Vector3, fov: number?, aspect: number, blocker, inner: Vector3?, solid: Vector3?)
 	local half = size / 2
+	local middle, core = inner or Vector3.zero, (solid or size) / 2
 	local heights = if size.Y < 0.25 * math.max(size.X, size.Z) then FLAT else STANDING
 	local best
 	for _, lens in if fov then { fov } else { 70, 100 } do
@@ -64,7 +68,7 @@ function BridgeView.choose(size: Vector3, fov: number?, aspect: number, blocker)
 				local position = out * BridgeView.distance(half, out, lens, aspect)
 				local seen, hidden = 0, nil
 				for _, sample in SAMPLES do
-					local by = blocker(half * sample, position)
+					local by = blocker(middle + core * sample, position)
 					seen += if by then 0 else 1
 					hidden = hidden or by
 				end
@@ -92,12 +96,15 @@ local function numbers(value, count: number): boolean
 	return true
 end
 
--- `context`: `find(path)` gives an instance or nil and an error, `box(target)`
--- the place and size of its visible parts, `ground(x, z)` a place on the ground,
--- `load(target, seconds)` waits for its
--- meshes and says how many are missing, `set` writes a property and `move` a
--- parent without a Live Sync change, `effects` is BridgeEffects and `motion`
--- BridgeMotion.
+-- `context`: `find(path)` gives an instance or nil and an error,
+-- `box(target, parts)` the place and size of `parts`, or of its visible parts
+-- with what their effects reach and then the middle and size of the parts alone,
+-- `isPlace(folder)` whether it is one place, `ground(x, z)` a place on the
+-- ground, `element(x, y)` what the interface draws at a point of the screen,
+-- `load(target, seconds)` waits for its meshes and says how many are missing,
+-- `set` writes a property and `move` a parent without a Live Sync change,
+-- `effects` is BridgeEffects, `motion` BridgeMotion, and `sounds` follows what
+-- plays as BridgeSounds does.
 function BridgeView.create(context)
 	local RunService = game:GetService("RunService")
 	local HttpService = game:GetService("HttpService")
@@ -170,14 +177,19 @@ function BridgeView.create(context)
 		end
 	end
 
-	-- A copy of `thing` that only stands there, and the box of what it shows.
-	-- Effects without a part of their own get one.
+	-- A copy of `thing` that only stands there, the box of what it shows, and
+	-- what each instance of it is a copy of. Effects without a part of their own
+	-- get one.
 	local function standIn(thing)
 		local slot, copy = Instance.new("Model"), thing:Clone()
 		if copy == nil then
 			return nil
 		end
 		copy.Parent = slot
+		local originals, from = { [copy] = thing }, thing:GetDescendants()
+		for index, object in copy:GetDescendants() do
+			originals[object] = from[index]
+		end
 		if slot:FindFirstChildWhichIsA("PVInstance", true) == nil then
 			local holder = Instance.new("Part")
 			holder.Size, holder.Transparency, holder.CanCollide = Vector3.one, 1, false
@@ -188,13 +200,15 @@ function BridgeView.create(context)
 		end
 		context.motion.still(slot)
 		local box, size = context.box(if copy:IsA("PVInstance") then copy else slot)
-		return if box then { model = slot, box = box, size = size, name = thing.Name } else nil
+		return if box then { model = slot, copy = copy, originals = originals, box = box, size = size, name = thing.Name } else nil
 	end
 
-	-- Shows what is stored outside Workspace for the time of a picture. The
-	-- things of a folder stand side by side in rows, the tallest first.
+	-- Shows what is stored outside Workspace for the time of a picture. A place
+	-- stands as it is stored; the things of another folder stand side by side in
+	-- rows, the tallest first.
 	local function shelve(target, view, camera)
-		local things = if target:IsA("PVInstance") or context.effects.isOne(target) then { target } else target:GetChildren()
+		local whole = target:IsA("PVInstance") or context.effects.isOne(target) or context.isPlace(target)
+		local things = if whole then { target } else target:GetChildren()
 		local slots, room, note = {}, 0, nil
 		for index, thing in things do
 			if #slots == MOST_STORED then
@@ -232,6 +246,9 @@ function BridgeView.create(context)
 			shelf:Destroy()
 		end)
 		context.move(shelf, camera)
+		if whole then
+			view.place, view.copy, view.originals = target, slots[1].copy, slots[1].originals
+		end
 		if #slots > 1 then
 			note = `{if note then `{note}, ` else ""}from the top left: {table.concat(names, ", ")}`
 		end
@@ -298,15 +315,50 @@ function BridgeView.create(context)
 		end
 	end
 
-	local function finish(token)
-		local view = views[token]
-		views[token] = nil
+	local function undo(view)
 		local failed
 		for index = #view.undo, 1, -1 do
 			local ok, reason = pcall(view.undo[index])
 			failed = failed or not ok and tostring(reason) or nil
 		end
 		return failed
+	end
+
+	local function finish(token)
+		local view = views[token]
+		views[token] = nil
+		return undo(view)
+	end
+
+	-- The eyes of a player who stands on `path`, or on the `spawn` nearest to
+	-- `near`, looking the way it faces, and a word on which spawn that is.
+	local function eyesOn(path: string, near: Vector3?): (CFrame, string?)
+		local on, problem, note = nil, nil, nil
+		if string.lower(path) == "spawn" then
+			local spawns = {}
+			for _, spawn in workspace:QueryDescendants("SpawnLocation") do
+				if spawn.Enabled then
+					table.insert(spawns, spawn)
+				end
+			end
+			if near then
+				table.sort(spawns, function(a, b)
+					return (a.Position - near).Magnitude < (b.Position - near).Magnitude
+				end)
+			end
+			on, problem = spawns[1], "Workspace has no enabled SpawnLocation; --from takes the path of what a player stands on, or X,Z"
+			note = if #spawns > 1 then `from {context.pathOf(on)}, {if near then "the nearest" else "the first"} of {#spawns} spawns` else nil
+		else
+			on, problem = context.find(path)
+		end
+		if on == nil then
+			error(problem, 0)
+		end
+		local box, size = context.box(on, if on:IsA("BasePart") then { on } else nil)
+		if box == nil then
+			error(`{context.pathOf(on)} has no visible parts to stand on`, 0)
+		end
+		return CFrame.new(Vector3.yAxis * size.Y / 2 + EYES) * box, note
 	end
 
 	-- X, Z is where the eyes of a player are who stands there.
@@ -319,11 +371,27 @@ function BridgeView.create(context)
 		return Vector3.new(value[1], value[2], value[3])
 	end
 
-	local function watch(view, target)
-		local report, stop = context.motion.watch(target)
-		if report then
-			view.report = report
-			table.insert(view.undo, stop)
+	-- Follows for a recording how the target or the camera moves and, if asked,
+	-- the sounds, and tells both for the seconds of its video.
+	local function watch(view, params, target)
+		local from = DateTime.now().UnixTimestampMillis
+		local function follow(report, stop)
+			if report then
+				table.insert(view.undo, stop)
+			end
+			return report
+		end
+		local motion = if target or params.lookAt == nil then follow(context.motion.watch(target)) else nil
+		local sounds = if params.sounds then follow(context.sounds()) else nil
+		function view.report(startedUnixMs: number?, seconds: number?)
+			local start, said = ((startedUnixMs or from) - from) / 1000, {}
+			if motion then
+				said.lines, said.motion = motion(start, seconds or math.huge)
+			end
+			if sounds then
+				said.sounds, said.soundsWrong = sounds(start, seconds or math.huge)
+			end
+			return said
 		end
 	end
 
@@ -365,16 +433,15 @@ function BridgeView.create(context)
 		if params.light then
 			light(view.undo, camera)
 		end
-		if params.path == nil and params.lookAt == nil then
+		if params.path == nil and params.lookAt == nil and params.stand == nil then
 			if params.watch then
-				watch(view, nil)
+				watch(view, params, nil)
 			end
 			RunService.Heartbeat:Wait()
 			RunService.Heartbeat:Wait()
 			return { ok = true }
 		end
-		local from = if params.position then pointOf(params.position, "--from") else nil
-		local target, shown, box, size
+		local target, shown, box, size, inner, solid
 		local origin, notes = Vector3.zero, {}
 		if params.path then
 			local problem
@@ -399,7 +466,7 @@ function BridgeView.create(context)
 				origin = SHELF.Position
 			end
 			if shown then
-				box, size = context.box(shown)
+				box, size, inner, solid = context.box(shown)
 			end
 			view.effects = if shown then context.effects.of(shown) else {}
 			if target:IsA("Terrain") then
@@ -411,16 +478,22 @@ function BridgeView.create(context)
 			if left > 0 then
 				table.insert(notes, `{left} of its meshes and textures are still loading, so take the picture again`)
 			end
-		else
+		elseif params.lookAt then
 			box, size = CFrame.new(pointOf(params.lookAt, "--look-at")), Vector3.one * 12
+		end
+		local from = if params.position then origin + pointOf(params.position, "--from") else nil
+		if params.stand then
+			local stand, note = eyesOn(params.stand, box and box.Position)
+			from, box = stand.Position, box or stand * CFrame.new(0, 0, -20)
+			table.insert(notes, note)
 		end
 		local viewport = camera.ViewportSize
 		local offset
 		if from then
 			view.fov = params.fov or camera.FieldOfView
-			offset = box:PointToObjectSpace(origin + from)
+			offset = box:PointToObjectSpace(from)
 		else
-			local chosen = BridgeView.choose(size, params.fov, viewport.X / math.max(viewport.Y, 1), blockerFor(shown, box))
+			local chosen = BridgeView.choose(size, params.fov, viewport.X / math.max(viewport.Y, 1), blockerFor(shown, box), inner, solid)
 			view.fov, offset = chosen.fov, chosen.position
 			if chosen.hidden then
 				table.insert(notes, `{context.pathOf(chosen.hidden)} hides part of it from every side; this is the clearest`)
@@ -435,8 +508,8 @@ function BridgeView.create(context)
 		end
 		local actual = show(view, camera, goal)
 		local look, place = actual.LookVector, actual.Position - origin
-		if params.watch and target then
-			watch(view, target)
+		if params.watch then
+			watch(view, params, target)
 		end
 		local effect, full = context.effects.tell(view.effects, false)
 		if shown ~= target then
@@ -446,6 +519,7 @@ function BridgeView.create(context)
 			ok = true,
 			lookAt = if target then context.pathOf(target) else nil,
 			from = { place.X, place.Y, place.Z },
+			at = if origin == Vector3.zero then { view.look.X, view.look.Y, view.look.Z } else nil,
 			fov = view.fov,
 			held = (actual.Position - view.goal.Position).Magnitude < 1 and look:Dot(view.goal.LookVector) > 0.999,
 			note = if #notes > 0 then table.concat(notes, "; ") else nil,
@@ -453,10 +527,28 @@ function BridgeView.create(context)
 		}
 	end
 
+	-- What the picture shows at `points`, each its share of the width and height.
+	local function shownAt(points, view)
+		local camera = workspace.CurrentCamera
+		local tall = math.tan(math.rad(view.fov or camera.FieldOfView) / 2)
+		local wide = tall * camera.ViewportSize.X / camera.ViewportSize.Y
+		local blocker = blockerFor(nil, view.actual or camera.CFrame)
+		local names = {}
+		for index, point in points do
+			local across, down = point[1], point[2]
+			local shown = context.element(across, down)
+				or blocker(Vector3.zero, Vector3.new((2 * across - 1) * wide, (1 - 2 * down) * tall, -1) * FARTHEST)
+			names[index] = if shown then context.pathOf(shown) else "the sky"
+		end
+		return { ok = true, names = names }
+	end
+
 	local api = {}
 
 	function api.cameraCapture(params, _sessionGeneration, leaseId)
-		if params.action == "restore" then
+		if params.action == "name" then
+			return shownAt(params.points, views[params.token] or {})
+		elseif params.action == "restore" then
 			local view = views[params.token]
 			local report = if view then view.report else ended[params.token]
 			if view == nil and report == nil then
@@ -466,11 +558,9 @@ function BridgeView.create(context)
 			end
 			ended[params.token] = nil
 			local failed = if view then finish(params.token) else nil
-			local lines, motion
-			if report then
-				lines, motion = report(params.start or 0, params.seconds or math.huge)
-			end
-			return { ok = failed == nil, error = failed, lines = lines, motion = motion }
+			local said = if report then report(params.startedUnixMs, params.seconds) else {}
+			said.ok, said.error = failed == nil, failed
+			return said
 		elseif params.action == "play" then
 			local view = views[params.token]
 			if view == nil then
@@ -484,7 +574,7 @@ function BridgeView.create(context)
 			local at = DateTime.now().UnixTimestampMillis
 			return { ok = true, actionUnixMs = at, effect = context.effects.tell(view.effects, true) }
 		elseif params.action ~= "prepare" then
-			return { ok = false, error = "cameraCapture action must be prepare, play or restore" }
+			return { ok = false, error = "cameraCapture action must be prepare, name, play or restore" }
 		end
 		local active = 0
 		for _ in views do
@@ -509,6 +599,24 @@ function BridgeView.create(context)
 		end)
 		result.token = token
 		return result
+	end
+
+	-- The copy of a stored place that a view shows, or with `make` a new one,
+	-- what each instance of it is a copy of, and what removes a new one.
+	function api.standIn(place, make: boolean?)
+		for _, view in views do
+			if view.place == place then
+				return view.copy, view.originals
+			end
+		end
+		if not make then
+			return nil
+		end
+		local view = { undo = {} }
+		shelve(place, view, assert(workspace.CurrentCamera, "No CurrentCamera is available"))
+		return view.copy, view.originals, function()
+			undo(view)
+		end
 	end
 
 	function api.release(leaseId: string?): number

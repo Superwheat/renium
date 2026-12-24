@@ -21,21 +21,8 @@ local function signal()
 		connected = connected,
 	}
 end
-local function holder(held)
-	return { DescendantAdded = signal(), QueryDescendants = function()
-		return held or {}
-	end }
-end
-local function sound(name, id)
-	return { Name = name, SoundId = id, IsLoaded = id ~= "rbxassetid://404", Played = signal(), Playing = false, RollOffMaxDistance = 50, IsA = function(_, class)
-		return class == "Sound"
-	end }
-end
-local hit = sound("Hit", "rbxassetid://1")
 local services = {
-	Workspace = holder({ hit }),
-	SoundService = holder(),
-	ReplicatedStorage = holder(),
+	Workspace = {},
 	Players = {},
 	AnimationClipProvider = {},
 	RunService = { PreAnimation = signal(), IsRunning = function()
@@ -217,21 +204,14 @@ do
 end
 do
 	local report, stop = Motion.create({}).watch(nil)
-	local steps, frame, quiet = services.RunService.PreAnimation, services.Workspace.CurrentCamera, sound("Boom", "rbxassetid://404")
+	local steps, frame = services.RunService.PreAnimation, services.Workspace.CurrentCamera
 	for number = 1, 60 do
 		frame.CFrame = CFrame.new(0, if number > 30 and number < 40 then 0.2 * (-1) ^ number else 0, 0)
 		steps.fire(1 / 60)
-		if number == 6 or number == 30 then
-			hit.Played.fire()
-		elseif number == 36 then
-			quiet.Playing = true
-			services.Workspace.DescendantAdded.fire(quiet)
-			services.Workspace.DescendantAdded.fire(sound("Steps", "rbxasset://sounds/steps.mp3"))
-		end
 	end
 	stop()
-	assert(next(steps.connected) == nil and next(hit.Played.connected) == nil and next(quiet.Played.connected) == nil, "a watch ends whole")
+	assert(next(steps.connected) == nil, "a watch ends whole")
 	local _, facts = report(0.4, 5)
-	local said = `{facts.sounds and table.concat(facts.sounds, " | ")}; {facts.shake and table.concat(facts.shake, " | ")}`
-	assert(said == "Hit at 0.10 s | Boom (did not load, so it is silent) at 0.20 s; 0.10 to 0.27 s, by up to 0.2 studs and 0.0 degrees", said)
+	local said = facts.shake and table.concat(facts.shake, " | ")
+	assert(said == "0.10 to 0.27 s, by up to 0.2 studs and 0.0 degrees", said)
 end

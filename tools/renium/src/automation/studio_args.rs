@@ -267,6 +267,7 @@ pub(super) fn shot(root: &Path, parameters: &Value) -> Result<ShotArgs> {
         preview_set: strings(object, "previewSet")?,
         crop: string(object, "crop"),
         annotate: string(object, "annotate"),
+        same_as: string(object, "sameAs").map(|picture| root.join(picture)),
         wait_assets: optional_number(object, "waitAssets")?,
         no_settle: boolean(object, "noSettle")?,
         like: string(object, "like").map(PathBuf::from),
@@ -443,7 +444,7 @@ mod tests {
         let old = "sc --camera-position -4,5,6 --look-at 0,5,0";
         let old = ShotArgs::try_parse_from(old.split(' ')).unwrap().view;
         assert_eq!(old.from.as_deref(), Some("-4,5,6"));
-        assert!(ShotArgs::try_parse_from(["sc", "--from", "1,2,3"]).is_err());
+        assert!(ShotArgs::try_parse_from(["sc", "--from", "spawn"]).is_ok());
         assert!(shot(Path::new("."), &json!({ "view": { "look": 1 } })).is_err());
     }
 

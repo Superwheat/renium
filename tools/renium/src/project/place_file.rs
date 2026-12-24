@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 use crate::app::output::print_json_output;
 use crate::bytecode::edit::{PLACED_BY, container_place, place_name};
 use crate::bytecode::search::{
-    self, ClassProperty, Field, FieldScope, Search, Searched, Test, names_asset, part_at,
+    self, ClassProperty, Counts, Search, Searched, Test, names_asset, part_at,
 };
 use crate::bytecode::target::{leading_service, path_of_file};
 use crate::bytecode::tree_text::{MatchLine, match_lines};
@@ -426,6 +426,22 @@ impl Searched for PlaceInstance<'_> {
                 .any(|value| names_asset(&value, id))
     }
 
+    fn referred(&self, name: &str) -> Option<Self> {
+        let referent = match name.eq_ignore_ascii_case("Parent") {
+            true => self.instance.parent(),
+            false => match saved_property(self.instance, name)?.1 {
+                RbxVariant::Ref(target) => *target,
+                _ => return None,
+            },
+        };
+        let instance = self.dom.get_by_ref(referent)?;
+        (referent != self.dom.root_ref()).then_some(Self {
+            referent,
+            instance,
+            ..*self
+        })
+    }
+
     fn source(&self) -> Option<&str> {
         script_source(self.dom, self.referent)
     }
@@ -530,10 +546,8 @@ pub(crate) fn query_place(args: QueryPlaceArgs) -> Result<()> {
         .transpose()?
         .flatten();
     let is_words = !filtered && query.as_ref().is_some_and(Test::is_words);
-    let count_by = (args.search.count_by.as_deref())
-        .map(|field| Field::new(field, FieldScope::Any))
-        .transpose()?;
-    if query.is_none() && !filtered && count_by.is_none() {
+    let counts = Counts::asked(&args.search)?;
+    if query.is_none() && !filtered && counts.is_none() {
         let input = args.input.display();
         ensure!(
             args.input.exists(),
@@ -563,7 +577,7 @@ pub(crate) fn query_place(args: QueryPlaceArgs) -> Result<()> {
     match query {
         Some(place)
             if filtered
-                && (args.search.matching.is_some()
+                && (args.search.matching.is_some() && place.is_words()
                     || place.is_place(!args.search.name.is_empty())) =>
         {
             let place = Search::new(vec![place]);
@@ -585,7 +599,6 @@ pub(crate) fn query_place(args: QueryPlaceArgs) -> Result<()> {
     let searched = within.len();
     let mut matches = Vec::new();
     let mut shown = Vec::new();
-    let mut counts = BTreeMap::<String, usize>::new();
     let mut matched = 0usize;
     loop {
         for candidate in within.iter().filter_map(|referent| instance_at(*referent)) {
@@ -593,10 +606,8 @@ pub(crate) fn query_place(args: QueryPlaceArgs) -> Result<()> {
                 continue;
             }
             matched += 1;
-            if let Some(field) = &count_by {
-                if let Some(text) = field.text(&candidate) {
-                    *counts.entry(text).or_default() += 1;
-                }
+            if let Some(counts) = &counts {
+                counts.add(&candidate);
                 continue;
             }
             if matched > limit {
@@ -623,11 +634,8 @@ pub(crate) fn query_place(args: QueryPlaceArgs) -> Result<()> {
     });
     let hint = hint.flatten();
     let hint = hint.or_else(|| search.case_note().map(str::to_string));
-    if let Some(field) = &count_by {
-        if let Some(missing) = field.missing().filter(|_| matched > 0 && counts.is_empty()) {
-            bail!("{missing}");
-        }
-        print_json_output(&json!(counts), args.pretty)?;
+    if let Some(counts) = &counts {
+        counts.print(&args.search, args.pretty, matched > 0)?;
         hint.into_iter().for_each(|hint| eprintln!("{hint}"));
         return Ok(());
     }

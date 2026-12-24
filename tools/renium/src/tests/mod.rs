@@ -762,6 +762,7 @@ fn ordinary_remove_rejects_package_bearing_instances_and_links() {
 
     let error = bytecode_set_property(BytecodeSetPropertyArgs {
         more_targets: Vec::new(),
+        ground: false,
         slow_import: false,
         where_query: None,
         input: BytecodeFileArgs::settings_file(settings_path.clone()),
@@ -1020,18 +1021,22 @@ fn editor_ref_transport_preserves_duplicate_path_ordinals() {
         Some(EditorInstancePath {
             path_segments: vec!["Workspace".to_string()],
             path_ordinals: vec![1],
+            ..Default::default()
         }),
         Some(EditorInstancePath {
             path_segments: vec!["Workspace".to_string(), "Ads".to_string()],
             path_ordinals: vec![1, 1],
+            ..Default::default()
         }),
         Some(EditorInstancePath {
             path_segments: vec!["Workspace".to_string(), "Ads".to_string(), "Ad".to_string()],
             path_ordinals: vec![1, 1, 1],
+            ..Default::default()
         }),
         Some(EditorInstancePath {
             path_segments: vec!["Workspace".to_string(), "Ads".to_string(), "Ad".to_string()],
             path_ordinals: vec![1, 1, 2],
+            ..Default::default()
         }),
     ];
     for reference in [

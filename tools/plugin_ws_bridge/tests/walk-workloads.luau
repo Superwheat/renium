@@ -23,7 +23,7 @@ local function new(class, parent, props)
 	return instance
 end
 function Fake:IsA(class)
-	return self.ClassName == class or class == "BasePart" and self.ClassName == "Part"
+	return self.ClassName == class or class == "BasePart" and (self.ClassName == "Part" or self.ClassName == "SpawnLocation")
 end
 function Fake:GetChildren()
 	return table.clone(self.children)
@@ -53,6 +53,18 @@ function Fake:FindFirstChildOfClass(class)
 		end
 	end
 	return nil
+end
+function Fake:QueryDescendants(class)
+	local found = {}
+	for _, instance in self:GetDescendants() do
+		if instance:IsA(class) then
+			table.insert(found, instance)
+		end
+	end
+	return found
+end
+function Fake:GetTags()
+	return self.tags or {}
 end
 function Fake:IsDescendantOf(ancestor)
 	local parent = self.Parent
@@ -128,7 +140,7 @@ local function survey()
 	local previous = world.bounds or {}
 	world.parts, world.solid, world.bounds = {}, {}, {}
 	for _, instance in Workspace:GetDescendants() do
-		if instance.ClassName == "Part" and not instance.limb then
+		if instance:IsA("BasePart") and not instance.limb then
 			local bounds = boundsOf(instance)
 			table.insert(world.parts, instance)
 			world.bounds[instance] = bounds
@@ -241,6 +253,10 @@ local environment = {
 			return assert(({
 				Players = players,
 				RunService = { Heartbeat = { Wait = step } },
+				StarterPlayer = {
+					CharacterWalkSpeed = 16, CharacterUseJumpPower = false, CharacterJumpPower = 50, CharacterJumpHeight = 7.2,
+					FindFirstChild = function() end,
+				},
 			})[name], name)
 		end,
 	},
@@ -252,15 +268,13 @@ local environment = {
 	RaycastParams = { new = function() return {} end },
 	OverlapParams = { new = function() return {} end },
 	os = { clock = function() return clock end },
+	task = { wait = function() clock += FRAME end },
 	typeof = function(value)
 		return if getmetatable(value) == Fake then "Instance" else typeof(value)
 	end,
 }
 
-local function scene(limit)
-	clock = 0
-	world = { limit = limit or 60 }
-	table.clear(Workspace.children)
+local function spawnCharacter()
 	local model = new("Model", Workspace, { Name = "Player" })
 	character.root = new("Part", model, { Name = "HumanoidRootPart", limb = true, Size = Vector3.new(2, 2, 1), CollisionGroup = "Default", Anchored = false })
 	character.head = new("Part", model, { Name = "Head", limb = true, Size = Vector3.new(1.2, 1.2, 1.2) })
@@ -288,6 +302,17 @@ local function scene(limit)
 	character.touched = function() end
 	character.humanoid = humanoid
 	players.LocalPlayer.Character = model
+	function model:PivotTo(frame)
+		character.feet, character.goal = frame.Position - Vector3.new(0, STAND, 0), nil
+		character.pose()
+	end
+end
+
+local function scene(limit)
+	clock = 0
+	world = { limit = limit or 60 }
+	table.clear(Workspace.children)
+	spawnCharacter()
 end
 
 local function part(parent, name, position, size, onTouch)
@@ -531,10 +556,42 @@ says(go({ { 0, 3, -20 } }), "touching Workspace.Laser", "a killer found by its t
 
 scene()
 part(Workspace, "Shelf", Vector3.new(30, 19.5, 0), Vector3.new(20, 1, 20))
-players.LocalPlayer.Character.PivotTo = function(_, frame)
-	character.feet = frame.Position - Vector3.new(0, STAND, 0)
-	character.pose()
-end
 local moved = go({ "Shelf", { 5, 40, 5 } }, { tp = true })
 assert(table.concat(moved.reached, ", ") == "teleported to Workspace.Shelf, teleported to 5.0,40.0,5.0", table.concat(moved.reached, ", "))
 assert((character.root.Position - Vector3.new(5, 44, 5)).Magnitude < 0.01, tostring(character.root.Position))
+
+-- One course walked to its end over what it cannot pass, and looked at in Edit.
+scene(120)
+new("SpawnLocation", Workspace, { Name = "Spawn", CFrame = CFrame.new(0, -0.5, 0), Position = Vector3.new(0, -0.5, 0), Size = Vector3.new(12, 1, 12), CanCollide = true })
+for index, z in { -16, -36, -50, -66, -80 } do
+	part(Workspace, `Pad{index}`, Vector3.new(0, -0.5, z), Vector3.new(8, 1, 8))
+end
+part(Workspace, "KillFloor", Vector3.new(0, 0.1, -50), Vector3.new(8, 0.2, 8), kill)
+local diedAt
+world.onFrame = function()
+	diedAt = if character.humanoid.Health <= 0 then diedAt or clock else nil
+	if diedAt and clock - diedAt > 5 then
+		players.LocalPlayer.Character:Destroy()
+		spawnCharacter()
+		character.feet = Vector3.new(0, 0, 0)
+		character.pose()
+	end
+end
+survey()
+local planned = walker.planCourse({ targets = { "Pad1", "Pad2", "Pad3", "Pad4" }, near = 0, speedMultiplier = 1 })
+assert(planned.ok and planned.problems == 3, planned.error or `{planned.problems}: {table.concat(planned.planned, "\n")}`)
+local function reads(index, start, holds)
+	local line = planned.planned[index]
+	assert(string.sub(line, 1, #start) == start and string.find(line, holds, 1, true), line)
+end
+reads(1, "Workspace.Spawn to Workspace.Pad1: a jump of ", "studs across, 76% of what a jump reaches there")
+reads(2, "Workspace.Pad1 to Workspace.Pad2: no way: ", "a jump reaches 8.7 across on the level and 7.2 up")
+reads(3, "Workspace.Pad2 to Workspace.Pad3: a jump of ", "; touches Workspace.KillFloor")
+reads(4, "Workspace.Pad3 to Workspace.Pad4: ", "a jump of ")
+local through = go({ "Pad1", "Pad2", "Pad3", "Pad4", "Pad5" })
+says(through, "Did not reach 3 of 5 targets, and went on from each one missed:\nWorkspace.Pad2: the character got stuck at", "a gap in the middle")
+says(through, "\nWorkspace.Pad3: the character died at", "a deadly pad after it")
+says(through, "\nReached 2, last on Workspace.Pad5", "the end of the course")
+Workspace:FindFirstChild("Spawn"):Destroy()
+local alone = walker.planCourse({ targets = { "Pad1" }, near = 0, speedMultiplier = 1 })
+says(alone, "There is no SpawnLocation to start from; name the part before Workspace.Pad1 too", "nowhere to start")

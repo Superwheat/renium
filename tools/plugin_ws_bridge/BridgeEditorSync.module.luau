@@ -1219,15 +1219,26 @@ local function entryParentKey(entry: { [string]: any }): string
 	return pathCacheKey(parentPathSegments(entry.pathSegments), parentPathOrdinals(entry.pathOrdinals))
 end
 
-local function resolveEntryParent(entry: { [string]: any }, resolvedEntries: { [string]: any }?): Instance?
+local function resolveEntryParent(
+	entry: { [string]: any },
+	resolvedEntries: { [string]: any }?,
+	ctx: { [string]: any }
+): Instance?
 	local parentKey = entryParentKey(entry)
 	if type(resolvedEntries) == "table" then
+		-- The parent can have come with an earlier batch of the same rows.
 		local parent = liveInstance(resolvedEntries[parentKey])
+			or matchedSettingsInstance(tostring(entry.pathSegments[1]), entry.parentSettingsId, ctx)
 		if parent ~= nil then
 			return parent
 		end
 	end
-	return resolvePathSegments(parentPathSegments(entry.pathSegments), nil, parentPathOrdinals(entry.pathOrdinals))
+	return resolvePathSegments(
+		parentPathSegments(entry.pathSegments),
+		nil,
+		parentPathOrdinals(entry.pathOrdinals),
+		ctx.resolveChildIndex
+	)
 end
 
 local function syncEntryPlacement(
@@ -1237,7 +1248,7 @@ local function syncEntryPlacement(
 	resolvedEntries: { [string]: any }?,
 	ctx: { [string]: any }
 )
-	local parent = resolveEntryParent(entry, resolvedEntries)
+	local parent = resolveEntryParent(entry, resolvedEntries, ctx)
 	if parent == nil then
 		error("Cannot place instance; parent path was not found: " .. tostring(entry.key))
 	end
@@ -1759,7 +1770,7 @@ local function candidateBucketsForParent(parent: Instance, ctx: { [string]: any 
 		end
 		local candidates = byClass[className]
 		if candidates == nil then
-			candidates = {}
+			candidates = { unclaimed = 1 }
 			byClass[className] = candidates
 		end
 		candidates[#candidates + 1] = child
@@ -1844,7 +1855,7 @@ local function resolveEntryInstance(
 		-- so this one is created rather than matched.
 		return nil
 	end
-	local parent = resolveEntryParent(entry, resolvedEntries)
+	local parent = resolveEntryParent(entry, resolvedEntries, ctx)
 	-- A matched duplicate ancestor can have a different live ordinal. Resolve
 	-- its child inside that actual parent, not the old absolute ancestor path.
 	-- Read only where no identity names the instance: finding the Nth of many
@@ -1934,8 +1945,15 @@ local function resolveEntryInstance(
 			for _, candidateClass in ipairs({ entry.className, previousClassName }) do
 				local bucket = byClass[candidateClass]
 				if candidateClass ~= "" and type(bucket) == "table" then
-					for _, candidate in ipairs(bucket) do
-						include(candidate)
+					-- Entries claim same-named siblings from the first on.
+					while claimedInstances[bucket[bucket.unclaimed]] do
+						bucket.unclaimed += 1
+					end
+					for index = bucket.unclaimed, #bucket do
+						if #candidates > BridgeCandidateMatch.MOST_CANDIDATES then
+							break
+						end
+						include(bucket[index])
 					end
 				end
 			end
@@ -1984,7 +2002,7 @@ local function resolveEntryInstance(
 		local details = {}
 		for index, candidate in ipairs(candidates) do
 			if index > 3 then
-				details[#details + 1] = `and {#candidates - 3} more`
+				details[#details + 1] = "and more"
 				break
 			end
 			local parts = {}
@@ -2006,7 +2024,7 @@ local function resolveEntryInstance(
 			details[#details + 1] = `#{index} {candidate:GetFullName()}: {table.concat(parts, ", ")}`
 		end
 		error(
-			`Could not uniquely identify {table.concat(entry.pathSegments, ".")} ({#candidates} unmatched siblings: {table.concat(details, "; ")}); reconcile before retrying`
+			`Could not uniquely identify {table.concat(entry.pathSegments, ".")} ({if #candidates > BridgeCandidateMatch.MOST_CANDIDATES then `over {BridgeCandidateMatch.MOST_CANDIDATES}` else #candidates} unmatched siblings: {table.concat(details, "; ")}); reconcile before retrying`
 		)
 	end
 	if chosen == nil and instanceAtPath() ~= nil and not classCompatible(instanceAtPath()) then
@@ -2626,6 +2644,29 @@ local function entryApplyOrder(a: { [string]: any }, b: { [string]: any }): bool
 	return a.key < b.key
 end
 
+function BridgeEditorSync._instanceEntry(raw: { [string]: any }, exactPathIdentity: boolean): { [string]: any }
+	local pathSegments = cloneArray(raw.pathSegments)
+	return {
+		pathSegments = pathSegments,
+		pathOrdinals = cloneArray(raw.pathOrdinals),
+		previousPathSegments = cloneArray(raw.previousPathSegments),
+		previousPathOrdinals = cloneArray(raw.previousPathOrdinals),
+		key = pathCacheKey(pathSegments, raw.pathOrdinals),
+		className = tostring(raw.className or "Folder"),
+		previousClassName = if type(raw.previousClassName) == "string" then raw.previousClassName else nil,
+		previousSettingsId = settingsIdText(raw.previousSettingsId),
+		settingsId = settingsIdText(raw.settingsId),
+		parentSettingsId = settingsIdText(raw.parentSettingsId),
+		ambiguousSiblings = raw.ambiguousSiblings == true,
+		exactPathIdentity = exactPathIdentity,
+		anchorOnly = raw.anchorOnly == true,
+		recreate = raw.recreate == true,
+		model = raw.model,
+		matchProperties = if type(raw.matchProperties) == "table" then raw.matchProperties else {},
+		matchAttributes = if type(raw.matchAttributes) == "table" then raw.matchAttributes else {},
+	}
+end
+
 local function sortedInstanceEntries(
 	change: { [string]: any },
 	serviceName: string,
@@ -2643,35 +2684,17 @@ local function sortedInstanceEntries(
 
 	for _, raw in ipairs(rawInstances) do
 		if type(raw) == "table" then
-			local pathSegments = cloneArray(raw.pathSegments)
-			local className = tostring(raw.className or "Folder")
-			if #pathSegments > 0 then
-				if tostring(pathSegments[1]) ~= serviceName then
-					error("Instance path root does not match service: " .. pathKey(pathSegments))
+			local entry = BridgeEditorSync._instanceEntry(raw, change.mode == "deleteInstances")
+			if #entry.pathSegments > 0 then
+				if tostring(entry.pathSegments[1]) ~= serviceName then
+					error("Instance path root does not match service: " .. pathKey(entry.pathSegments))
 				end
 				if
-					#pathSegments > 1
-					and className ~= serviceName
-					and (className ~= "PackageLink" or change.mode == "deleteInstances")
+					#entry.pathSegments > 1
+					and entry.className ~= serviceName
+					and (entry.className ~= "PackageLink" or change.mode == "deleteInstances")
 				then
-					entries[#entries + 1] = {
-						pathSegments = pathSegments,
-						pathOrdinals = cloneArray(raw.pathOrdinals),
-						previousPathSegments = cloneArray(raw.previousPathSegments),
-						previousPathOrdinals = cloneArray(raw.previousPathOrdinals),
-						key = pathCacheKey(pathSegments, raw.pathOrdinals),
-						className = className,
-						previousClassName = if type(raw.previousClassName) == "string" then raw.previousClassName else nil,
-						previousSettingsId = settingsIdText(raw.previousSettingsId),
-						settingsId = settingsIdText(raw.settingsId),
-						ambiguousSiblings = raw.ambiguousSiblings == true,
-						exactPathIdentity = change.mode == "deleteInstances",
-						anchorOnly = raw.anchorOnly == true,
-						recreate = raw.recreate == true,
-						model = raw.model,
-						matchProperties = if type(raw.matchProperties) == "table" then raw.matchProperties else {},
-						matchAttributes = if type(raw.matchAttributes) == "table" then raw.matchAttributes else {},
-					}
+					entries[#entries + 1] = entry
 				end
 			end
 		end
@@ -2704,7 +2727,7 @@ local function syncDesiredEntry(
 		stats.noops += 1
 		return nil
 	elseif instance == nil then
-		local parent = resolveEntryParent(entry, resolvedEntries)
+		local parent = resolveEntryParent(entry, resolvedEntries, ctx)
 		if parent == nil then
 			error("Cannot create instance; parent path was not found: " .. entry.key)
 		end
@@ -2729,7 +2752,7 @@ local function syncDesiredEntry(
 		instance = created
 		stats.instanceCreated += 1
 	else
-		local parent = resolveEntryParent(entry, resolvedEntries)
+		local parent = resolveEntryParent(entry, resolvedEntries, ctx)
 		if parent == nil then
 			error("Cannot place instance; parent path was not found: " .. tostring(entry.key))
 		end
@@ -3007,6 +3030,39 @@ local function applyInstanceReconcileChunk(
 	end
 end
 
+local TransactionState = {}
+
+-- Calls `visit` for each item, with a pause between items when a frame's
+-- share of work is spent. The paths `visit` resolves list the children of a
+-- parent once between two pauses, and whatever runs during such a pause sees
+-- the caller's index, not this one. An item that `changes` the hierarchy
+-- resolves without it, and what was listed before is forgotten.
+function TransactionState.eachResolving(
+	items: { any },
+	ctx: { [string]: any },
+	visit: (any, number) -> (),
+	changes: ((any) -> boolean)?
+)
+	local budget = ctx.yieldForBudget or BridgeParallel.newWorkBudget()
+	local childIndex = BridgeIdentity.newChildIndex()
+	local outerChildIndex = ctx.resolveChildIndex
+	local ok, visitError = pcall(function()
+		for index, item in ipairs(items) do
+			local changed = changes ~= nil and changes(item)
+			if budget() or changed then
+				table.clear(childIndex)
+			end
+			ctx.resolveChildIndex = if changed then outerChildIndex else childIndex
+			visit(item, index)
+			ctx.resolveChildIndex = outerChildIndex
+		end
+	end)
+	ctx.resolveChildIndex = outerChildIndex
+	if not ok then
+		error(visitError, 0)
+	end
+end
+
 local function applyInstanceUpserts(
 	change: { [string]: any },
 	ctx: { [string]: any },
@@ -3022,51 +3078,31 @@ local function applyInstanceUpserts(
 	local entries = sortedInstanceEntries(change, serviceName)
 	local resolvedEntries = {}
 	local claimedInstances = {}
+	ctx.matchCandidateBuckets = {}
 	local createMissing = liveHydrateEnabled(ctx)
 	local verified = 0
-	-- This pass changes nothing in the hierarchy, so the children of a parent
-	-- are listed once between two yields, not once for each of its entries.
-	-- Whatever runs during a yield sees the caller's index, not this one.
-	local childIndex = {}
-	local outerChildIndex = ctx.resolveChildIndex
-	ctx.resolveChildIndex = childIndex
-	local okResolve, resolveError = pcall(function()
-		for _, entry in ipairs(entries) do
-			if ctx.yieldForBudget then
-				ctx.resolveChildIndex = outerChildIndex
-				local yielded = ctx.yieldForBudget()
-				ctx.resolveChildIndex = childIndex
-				if yielded then
-					table.clear(childIndex)
-				end
+	TransactionState.eachResolving(entries, ctx, function(entry)
+		if #entry.previousPathSegments > 0 then
+			local instance = resolveEntryInstance(entry, serviceName, ctx, resolvedEntries, claimedInstances)
+			if instance == nil then
+				error(
+					`Could not identify the previous instance at {entry.key} ({describeUnresolvedPrevious(entry, claimedInstances)}); Studio was not changed`
+				)
 			end
-			if #entry.previousPathSegments > 0 then
-				local instance = resolveEntryInstance(entry, serviceName, ctx, resolvedEntries, claimedInstances)
-				if instance == nil then
-					error(
-						`Could not identify the previous instance at {entry.key} ({describeUnresolvedPrevious(entry, claimedInstances)}); Studio was not changed`
-					)
-				end
-				resolvedEntries[entry.key] = instance
-				rememberEntryResolution(entry, serviceName, instance, claimedInstances, ctx)
-			end
+			resolvedEntries[entry.key] = instance
+			rememberEntryResolution(entry, serviceName, instance, claimedInstances, ctx)
 		end
 	end)
-	ctx.resolveChildIndex = outerChildIndex
-	if not okResolve then
-		error(resolveError, 0)
-	end
-	for _, entry in ipairs(entries) do
-		if ctx.yieldForBudget then
-			ctx.yieldForBudget()
-		end
+	TransactionState.eachResolving(entries, ctx, function(entry)
 		local instance = syncDesiredEntry(entry, serviceName, ctx, stats, resolvedEntries, claimedInstances, createMissing)
 		if instance ~= nil and instance.ClassName == entry.className
 			and instance.Name == entry.pathSegments[#entry.pathSegments]
-			and instance.Parent == resolveEntryParent(entry, resolvedEntries) then
+			and instance.Parent == resolveEntryParent(entry, resolvedEntries, ctx) then
 			verified += 1
 		end
-	end
+	end, function(entry)
+		return not entry.anchorOnly
+	end)
 	stats.instancesVerified = stats.instancesVerified or {}
 	stats.instancesVerified[serviceName] = (stats.instancesVerified[serviceName] or 0) + verified
 
@@ -3094,10 +3130,7 @@ local function applyInstanceDeletes(
 	local seenTargets = {}
 	local resolvedEntries = {}
 	local claimedInstances = {}
-	for _, entry in ipairs(sortedInstanceEntries(change, serviceName)) do
-		if ctx.yieldForBudget then
-			ctx.yieldForBudget()
-		end
+	TransactionState.eachResolving(sortedInstanceEntries(change, serviceName), ctx, function(entry)
 		if #entry.pathSegments <= 1 then
 			error("Refusing to delete service root: " .. entry.key)
 		end
@@ -3105,7 +3138,7 @@ local function applyInstanceDeletes(
 		if instance == nil then
 			stats.noops += 1
 			verified += 1
-			continue
+			return
 		end
 		if isProtectedWorkspaceCameraInstance(instance)
 			or isEngineManagedContainerInstance(serviceName, instance)
@@ -3119,7 +3152,7 @@ local function applyInstanceDeletes(
 			seenTargets[instance] = true
 			targets[#targets + 1] = instance
 		end
-	end
+	end)
 	for _, instance in ipairs(targets) do
 		if ctx.yieldForBudget then
 			ctx.yieldForBudget()
@@ -3298,7 +3331,7 @@ end
 local function queueNativeRootWrite(instance, propertyName, rawValue, change, ctx, stats)
 	local session = ctx.editorTransaction
 	if session == nil or session.historyRecording == nil then
-		error("Native root sync requires an active undo recording")
+		error(`Studio's undo history did not answer in time, and writing {propertyName} on {instance:GetFullName()} needs it. Run the command again`)
 	end
 	if propertyName == "Scale" and not (session.createdInstances and session.createdInstances[instance]) then
 		error("Native initialization requires an instance created by this transaction")
@@ -4308,30 +4341,258 @@ local function serializeSnapshotRoots(roots: { Instance }, nonArchivable: { Inst
 	return payload
 end
 
-local TransactionState = {}
+-- A value to look instances up by. Studio returns some numbers a hair off.
+function BridgeEditorSync._valueKey(value: any): string
+	if type(value) == "string" then
+		return value
+	elseif typeof(value) == "Color3" then
+		return value:ToHex()
+	end
+	return (string.gsub(tostring(value), "%-?%d[%d%.]*e?%-?%d*", function(number)
+		return tostring(math.round((tonumber(number) or 0) * 1000) / 1000 + 0)
+	end))
+end
 
--- Calls `visit` for each item, with a pause between items when a frame's
--- share of work is spent. The paths `visit` resolves list the children of a
--- parent once between two pauses, and whatever runs during such a pause sees
--- the caller's index, not this one. `visit` changes nothing in the hierarchy.
-function TransactionState.eachResolving(items: { any }, ctx: { [string]: any }, visit: (any, number) -> ())
-	local budget = BridgeParallel.newWorkBudget()
-	local childIndex = BridgeIdentity.newChildIndex()
-	local outerChildIndex = ctx.resolveChildIndex
-	local ok, visitError = pcall(function()
-		for index, item in ipairs(items) do
-			if budget() then
-				table.clear(childIndex)
+-- Tells `rows` of one class and name below one parent apart among the
+-- `instances` that could be theirs: by each value that one row and one
+-- instance alone have, the most telling first, and what is left by the most
+-- values. Instances that are the same in all of these are as good as each
+-- other. Gives a row false where no instance is left for it, and nothing where
+-- several could be it.
+function BridgeEditorSync._tellApart(
+	rows: { any },
+	instances: { any },
+	serviceName: string,
+	ctx: { [string]: any }
+): { [any]: any }
+	local found, keys, fields = {}, {}, {}
+	for _, row in ipairs(rows) do
+		local held = {}
+		keys[row] = held
+		for name, raw in pairs(row.matchProperties) do
+			if classHasProperty(instances[1], name) then
+				local ok, value = decodePropertyValue(instances[1], name, raw, ctx, serviceName)
+				held[name] = if ok then BridgeEditorSync._valueKey(value) else nil
 			end
-			ctx.resolveChildIndex = childIndex
-			visit(item, index)
-			ctx.resolveChildIndex = outerChildIndex
+		end
+		for name, raw in pairs(row.matchAttributes) do
+			local ok, value = decodeValue(raw, nil, ctx, serviceName)
+			held["@" .. name] = if ok then BridgeEditorSync._valueKey(value) else nil
+		end
+		for name in pairs(held) do
+			fields[name] = 0
+		end
+		for _, name in ipairs(row.edited) do
+			fields[name] = 0
+		end
+	end
+	for _, instance in ipairs(instances) do
+		local held = {}
+		keys[instance] = held
+		for name in pairs(fields) do
+			local value
+			if string.sub(name, 1, 1) == "@" then
+				value = instance:GetAttribute(string.sub(name, 2))
+			else
+				local _, read = readProperty(instance, name)
+				value = read
+			end
+			held[name] = BridgeEditorSync._valueKey(value)
+		end
+	end
+
+	-- The one of `list` with each value of a field, false where several have it.
+	local function only(list: { any }, name: string): ({ [string]: any }, number)
+		local by, count = {}, 0
+		for _, one in ipairs(list) do
+			local key = keys[one][name]
+			if key ~= nil and found[one] == nil then
+				count += if by[key] == nil then 1 else 0
+				by[key] = if by[key] == nil then one else false
+			end
+		end
+		return by, count
+	end
+	local order = {}
+	for name in pairs(fields) do
+		local _, count = only(rows, name)
+		fields[name] = count
+		order[#order + 1] = name
+	end
+	table.sort(order, function(a, b)
+		return if fields[a] == fields[b] then a < b else fields[a] > fields[b]
+	end)
+	for _, name in ipairs(order) do
+		local byRow, byInstance = only(rows, name), only(instances, name)
+		for key, row in pairs(byRow) do
+			local instance = byInstance[key]
+			if row and instance then
+				found[row], found[instance] = instance, row
+			end
+		end
+	end
+
+	-- What is left of `list`, in lists of those that are the same.
+	local function kinds(list: { any }): { { any } }
+		local by, all = {}, {}
+		for _, one in ipairs(list) do
+			if found[one] == nil then
+				local parts = {}
+				for index, name in ipairs(order) do
+					parts[index] = tostring(keys[one][name])
+				end
+				local key = table.concat(parts, "\0")
+				if by[key] == nil then
+					by[key] = {}
+					all[#all + 1] = by[key]
+				end
+				table.insert(by[key], one)
+			end
+		end
+		return all
+	end
+	local rowKinds, instanceKinds = kinds(rows), kinds(instances)
+	if #rowKinds * #instanceKinds > 100000 then
+		return found
+	end
+	local function best(row: any): ({ any }?, number)
+		local most, kind = -1, nil
+		for _, candidates in ipairs(instanceKinds) do
+			if #candidates > 0 then
+				local same = 0
+				for name, key in pairs(keys[row]) do
+					same += if keys[candidates[1]][name] == key then 1 else 0
+				end
+				if same > most then
+					most, kind = same, candidates
+				elseif same == most then
+					kind = nil
+				end
+			end
+		end
+		return kind, most
+	end
+	local unlike = {}
+	for _, kind in ipairs(rowKinds) do
+		local _, same = best(kind[1])
+		unlike[kind] = -same
+		for _ in pairs(keys[kind[1]]) do
+			unlike[kind] += 1
+		end
+	end
+	table.sort(rowKinds, function(a, b)
+		return if unlike[a] == unlike[b] then a[1].number < b[1].number else unlike[a] < unlike[b]
+	end)
+	for _, kind in ipairs(rowKinds) do
+		local candidates = nil
+		for _, row in ipairs(kind) do
+			if candidates == nil or #candidates == 0 then
+				candidates = best(row)
+			end
+			if candidates == nil then
+				break
+			end
+			local atPath = resolveOrdinalChild(
+				candidates[1].Parent,
+				row.pathSegments[#row.pathSegments],
+				row.pathOrdinals[#row.pathOrdinals] or 1,
+				ctx.resolveChildIndex
+			)
+			local instance = table.remove(candidates, table.find(candidates, atPath) or 1)
+			found[row], found[instance] = instance, row
+		end
+	end
+	for _, kind in ipairs(instanceKinds) do
+		if #kind > 0 then
+			return found
+		end
+	end
+	for _, row in ipairs(rows) do
+		found[row] = found[row] or false
+	end
+	return found
+end
+
+-- The instance of each row to `lookUp` among `targets` by its number, false
+-- where Studio has none: by its identity, or with its namesakes by its values.
+-- One that several could be, or whose values are not given, is left out and
+-- so is what stands below it. The others are known by their identities from
+-- then on.
+function BridgeEditorSync._lookUp(targets: { any }, ctx: { [string]: any }): { [number]: any }
+	local groups, byKey = {}, {}
+	for number, raw in ipairs(targets) do
+		if raw.lookUp == true then
+			local entry = BridgeEditorSync._instanceEntry(raw, false)
+			entry.number = number
+			entry.edited = cloneArray(raw.edited)
+			entry.told = raw.matchProperties ~= nil
+			entry.parentKey = entryParentKey(entry)
+			entry.alone = not entry.ambiguousSiblings
+				or entry.previousSettingsId ~= nil
+				or #entry.previousPathSegments > 0
+			local key = if entry.alone
+				then number
+				else table.concat({ entry.parentKey, entry.pathSegments[#entry.pathSegments], entry.className }, "\0")
+			if byKey[key] == nil then
+				byKey[key] = {}
+				groups[#groups + 1] = byKey[key]
+			end
+			table.insert(byKey[key], entry)
+		end
+	end
+	local found, resolved, claimed, unsure = {}, {}, {}, {}
+	ctx.matchCandidateBuckets = {}
+	TransactionState.eachResolving(groups, ctx, function(rows)
+		local first = rows[1]
+		local serviceName = first.pathSegments[1]
+		local function take(row: any, instance: any)
+			if instance then
+				resolved[row.key] = instance
+				rememberEntryResolution(row, serviceName, instance, claimed, ctx)
+			elseif instance == nil then
+				unsure[row.key] = true
+			end
+			found[row.number] = instance
+		end
+		local left = {}
+		for _, row in ipairs(rows) do
+			local known = matchedSettingsInstance(serviceName, row.settingsId, ctx)
+			if known ~= nil and not claimed[known] and (not row.anchorOnly or known.ClassName == row.className) then
+				take(row, known)
+			else
+				left[#left + 1] = row
+			end
+		end
+		if #left == 0 then
+			return
+		end
+		local told: { [any]: any } = {}
+		if first.alone and not unsure[first.parentKey] then
+			told[first] = resolveEntryInstance(first, serviceName, ctx, resolved, claimed) or false
+		elseif not unsure[first.parentKey] then
+			local parent = resolveEntryParent(first, resolved, ctx)
+			local named = if parent ~= nil
+				then candidateBucketsForParent(parent, ctx)[first.pathSegments[#first.pathSegments]]
+				else nil
+			local instances = {}
+			for _, instance in ipairs(named and named[first.className] or {}) do
+				if not claimed[instance] then
+					instances[#instances + 1] = instance
+				end
+			end
+			if #instances == 0 then
+				for _, row in ipairs(left) do
+					told[row] = false
+				end
+			elseif first.told then
+				told = BridgeEditorSync._tellApart(left, instances, serviceName, ctx)
+			end
+		end
+		for _, row in ipairs(left) do
+			take(row, told[row])
 		end
 	end)
-	ctx.resolveChildIndex = outerChildIndex
-	if not ok then
-		error(visitError, 0)
-	end
+	return found
 end
 
 -- The instance each change names, or false where Studio holds none.
@@ -7891,9 +8152,10 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		return targets
 	end
 
-	-- The packages the targets stand in, and the numbers of the targets that do
-	-- not stand in Studio.
-	local function mutationPackages(rawTargets: any, maxTargets: number): ({ any }, { number })
+	-- The packages that hold the targets, the numbers of the targets that Studio
+	-- lacks and of those that several instances could be. A target to `lookUp` is
+	-- an instance row; without `includeSelf` it only leads to others.
+	local function mutationPackages(rawTargets: any, maxTargets: number): ({ any }, { number }, { number })
 		local targetsAreArray, targetCount = denseArrayLength(rawTargets)
 		if
 			not targetsAreArray
@@ -7901,28 +8163,51 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		then
 			error("Invalid editor mutation package request")
 		end
-		local packages, missing = {}, {}
-		local packageKeys = {}
-		local childIndex = BridgeIdentity.newChildIndex()
-		for index, descriptor in ipairs(rawTargets) do
+		local packages, missing, unsure = {}, {}, {}
+		local packageKeys, services = {}, {}
+		TransactionState.eachResolving(rawTargets, ctx, function(descriptor, index)
 			if type(descriptor) ~= "table" then
 				error(`Editor mutation package target {index} must be an object`)
 			end
 			local serviceName = tostring(descriptor.service or "")
-			local isService, service = pcall(game.FindService, game, serviceName)
-			if not isService or service == nil then
-				error(`Editor mutation package target {index} has an invalid service`)
+			if services[serviceName] == nil then
+				local isService, service = pcall(game.FindService, game, serviceName)
+				if not isService or service == nil then
+					error(`Editor mutation package target {index} has an invalid service`)
+				end
+				services[serviceName] = service
 			end
 			validateMutationPath(descriptor, serviceName, `Editor mutation package target {index}`, ctx)
+		end)
+		local lookedUp = BridgeEditorSync._lookUp(rawTargets, ctx)
+		TransactionState.eachResolving(rawTargets, ctx, function(descriptor, index)
+			local serviceName = descriptor.service
+			local service = services[serviceName]
 			local pathSegments = table.clone(descriptor.pathSegments)
 			local pathOrdinals = cloneArray(descriptor.pathOrdinals)
+			local instance
+			if descriptor.lookUp == true then
+				if lookedUp[index] == nil then
+					unsure[#unsure + 1] = index
+					return
+				end
+				instance = lookedUp[index] or nil
+				if descriptor.includeSelf == nil then
+					if instance == nil then
+						missing[#missing + 1] = index
+					end
+					return
+				end
+			else
+				instance = matchedSettingsInstance(serviceName, descriptor.settingsId, ctx)
+					or resolvePathSegments(pathSegments, nil, pathOrdinals, ctx.resolveChildIndex)
+			end
 			local exact = true
-			local instance = resolvePathSegments(pathSegments, nil, pathOrdinals, childIndex)
 			while instance == nil and #pathSegments > 1 do
 				exact = false
 				table.remove(pathSegments)
 				table.remove(pathOrdinals)
-				instance = resolvePathSegments(pathSegments, nil, pathOrdinals, childIndex)
+				instance = resolvePathSegments(pathSegments, nil, pathOrdinals, ctx.resolveChildIndex)
 			end
 			if exact and instance ~= nil and instance:IsA("PackageLink") then
 				error("PackageLink instances are read-only")
@@ -7942,34 +8227,36 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					local key = pathCacheKey(packageSegments, packageOrdinals)
 					if not packageKeys[key] then
 						packageKeys[key] = true
-						local creator, owned = packageOwnership(instance:FindFirstChildWhichIsA("PackageLink") :: Instance)
-						-- Reading an owner can yield, and Studio may change meanwhile.
-						childIndex = BridgeIdentity.newChildIndex()
 						packages[#packages + 1] = {
 							pathSegments = packageSegments,
 							pathOrdinals = packageOrdinals,
 							expectedVersion = directPackageVersion(instance),
-							creator = creator,
-							owned = owned,
 							_key = key,
+							_link = instance:FindFirstChildWhichIsA("PackageLink"),
 						}
 					end
 				end
 				instance = instance.Parent
 			end
-		end
+		end)
 		table.sort(packages, function(left, right)
 			return left._key < right._key
 		end)
 		for _, package in ipairs(packages) do
-			package._key = nil
+			-- Reading an owner can yield.
+			package.creator, package.owned = packageOwnership(package._link)
+			package._key, package._link = nil, nil
 		end
-		return packages, missing
+		return packages, missing, unsure
 	end
 
 	function api.getMutationPackages(params: { [string]: any }): { [string]: any }
-		local packages, missing = mutationPackages(params.targets, 256)
-		return { packages = packages, missing = missing }
+		local packages, missing, unsure = mutationPackages(params.targets, 5000)
+		return { packages = packages, missing = missing, unsure = unsure }
+	end
+
+	function api.storedInstance(serviceName: string, settingsId: string): Instance?
+		return matchedSettingsInstance(serviceName, settingsId, ctx)
 	end
 
 	local function validatedTransactionServices(params: { [string]: any }): (string, { string }, { [string]: boolean })

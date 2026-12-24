@@ -203,5 +203,5 @@ pub(super) fn draw(layers: &Layers, colors: &Colors, verdict: &Verdict, path: &P
     for (x, y, number) in numbers {
         write_number(&mut pixels, (wide, 4), (x, y), &number.to_string());
     }
-    write_png(path, wide as u32, deep as u32, &pixels)
+    write_png(path, wide as u32, deep as u32, &pixels, None)
 }
