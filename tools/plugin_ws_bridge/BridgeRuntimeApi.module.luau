@@ -454,6 +454,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 	local retainedRunners = {}
 	local detachedRunners = {}
 	local sharedVirtualInput = nil
+	local sharedMouse: InputObject? = nil
 	local sharedHeldKeys = {}
 	local sharedHeldButtons = {}
 	local sharedTouches = {}
@@ -3359,6 +3360,13 @@ updateMouse()
 		end
 		if sharedVirtualInput == nil then
 			sharedVirtualInput = UserInputService:CreateVirtualInput()
+			local hears
+			hears = UserInputService.InputChanged:Connect(function(input)
+				if input.UserInputType == Enum.UserInputType.MouseMovement then
+					sharedMouse = input
+					hears:Disconnect()
+				end
+			end)
 		end
 		local virtualInput = sharedVirtualInput
 		local verifiedClicks = 0
@@ -3584,21 +3592,25 @@ updateMouse()
 			end
 			RunService.RenderStepped:Wait()
 		end
-		-- The engine drops the first way it is given after the user has left, so
-		-- the hold stands once a way of nothing has come through.
-		local function beginMouseHold(): boolean
-			local stands = false
-			local arrival = UserInputService.InputChanged:Connect(function(input)
-				stands = stands or input.UserInputType == Enum.UserInputType.MouseMovement
+		-- Once the mouse has left the view, its next way comes as InputBegan, and
+		-- cameras turn by InputChanged. So a way of nothing brings it back first.
+		local function takeMouse(): boolean
+			if not turnBy(Vector2.zero) then
+				if
+					mouseHold ~= nil
+					or UserInputService.MouseBehavior ~= Enum.MouseBehavior.LockCenter
+					or modalButtonShown()
+				then
+					return false
+				end
+				holdUnfocused()
+				mouseHold = RunService.Heartbeat:Connect(holdUnfocused)
+			end
+			return observed(POINTER_OBSERVE_SECONDS, function()
+				return turnBy(Vector2.zero)
+					and sharedMouse ~= nil
+					and sharedMouse.UserInputState ~= Enum.UserInputState.End
 			end)
-			holdUnfocused()
-			mouseHold = RunService.Heartbeat:Connect(holdUnfocused)
-			observed(POINTER_OBSERVE_SECONDS, function()
-				turnBy(Vector2.zero)
-				return stands
-			end)
-			arrival:Disconnect()
-			return stands
 		end
 		local function viewportCenter(): Vector2
 			local camera = game:GetService("Workspace").CurrentCamera
@@ -3609,18 +3621,8 @@ updateMouse()
 		-- Returns whether it did.
 		local function sendMousePosition(position, from: Vector2?): boolean
 			awaitPointerFrame()
-			if from then
-				local way = position - from
-				if
-					turnBy(way)
-					or UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter
-						and mouseHold == nil
-						and not modalButtonShown()
-						and beginMouseHold()
-						and turnBy(way)
-				then
-					return true
-				end
+			if from and takeMouse() and turnBy(position - from) then
+				return true
 			end
 			sendPointer(position, function()
 				virtualInput:SendMousePosition(position)
