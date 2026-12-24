@@ -3628,32 +3628,45 @@ fn leave_test_result(bridge: &BridgeServer, index: u32, wait_seconds: f64) -> Re
         );
     }
     let selector = index.to_string();
-    wait_for_player_bridge(bridge, &selector, wait_seconds)?;
-    let runtime_id = bridge
-        .runtime_pin_for_selector(BridgeTarget::Client, Some(&selector))?
-        .runtime_id;
-    #[cfg(windows)]
-    crate::studio::native::serializer::disconnect_gamepad_runtimes(std::slice::from_ref(
-        &runtime_id,
-    ));
+    let window = wait_for_player_bridge(bridge, &selector, wait_seconds)
+        .and_then(|()| bridge.runtime_pin_for_selector(BridgeTarget::Client, Some(&selector)))
+        .map(|pin| pin.runtime_id);
     let Some(server) = bridge.play_runtime_for_selector(BridgeTarget::Server, None) else {
         bail!("No play server is connected; --leave needs a running test (rbx play -s -p N)");
     };
-    let player = client_player_name(bridge, &runtime_id).with_context(|| {
-        format!("Client {index} has not reported its player name yet; retry in a moment")
-    })?;
+    let player = match &window {
+        Ok(runtime_id) => client_player_name(bridge, runtime_id).with_context(|| {
+            format!("Client {index} has not reported its player name yet; retry in a moment")
+        })?,
+        // The server keeps the player of a window that crashed until the
+        // connection times out.
+        Err(_) => format!("Player{index}"),
+    };
+    let window = match window {
+        Err(gone) if !server_player_names(bridge, &server)?.contains(&player) => return Err(gone),
+        window => window.ok(),
+    };
+    #[cfg(windows)]
+    if let Some(runtime_id) = &window {
+        crate::studio::native::serializer::disconnect_gamepad_runtimes(std::slice::from_ref(
+            runtime_id,
+        ));
+    }
     let request = json!({ "kickPlayer": player, "reason": "rbx play --leave" });
     let kick = ask_test_server(bridge, &server, request, "kick")?;
     let kicked = kick.is_null() || kick["kicked"] == true;
-    let leave_requested = bridge
-        .call_for_runtime_with_timeout(
-            "startStopPlay",
-            json!({ "leave": true }),
-            BridgeTarget::Client,
-            &runtime_id,
-            Some(Duration::from_secs(2)),
-        )
-        .is_ok_and(|reply| reply["ok"] == true && reply["action"] == "leave");
+    let leaves = |runtime_id: &String| {
+        bridge
+            .call_for_runtime_with_timeout(
+                "startStopPlay",
+                json!({ "leave": true }),
+                BridgeTarget::Client,
+                runtime_id,
+                Some(Duration::from_secs(2)),
+            )
+            .is_ok_and(|reply| reply["ok"] == true && reply["action"] == "leave")
+    };
+    let leave_requested = window.as_ref().is_some_and(leaves);
     let remaining =
         wait_for_server_to_drop(bridge, &server, &player).map_err(
             |error| match kick["kickError"].as_str() {
@@ -3661,7 +3674,8 @@ fn leave_test_result(bridge: &BridgeServer, index: u32, wait_seconds: f64) -> Re
                 None => error,
             },
         )?;
-    let window_closed = leave_requested && wait_for_channel_to_close(bridge, &runtime_id);
+    let window_closed = window
+        .is_none_or(|runtime_id| leave_requested && wait_for_channel_to_close(bridge, &runtime_id));
     Ok(json!({
         "ok": true,
         "action": "leave",
