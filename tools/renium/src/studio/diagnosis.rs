@@ -287,11 +287,61 @@ fn studio_log_end(pid: u32) -> Option<String> {
     Some(String::from_utf8_lossy(&end).into_owned())
 }
 
-/// What held up the end of a test that was stopped at `began`, such as a
-/// script's `BindToClose`. The log of a Studio on a Mac does not say it.
-pub(crate) fn close_waits(pid: u32, began: SystemTime) -> Vec<String> {
-    let began = crate::app::report::utc_stamp(began);
-    studio_log_end(pid).map_or_else(Vec::new, |text| close_waits_in_log(&text, &began))
+/// How a test closed that was stopped at some moment.
+#[derive(Default)]
+pub(crate) struct Closing {
+    /// What held it up, such as a script's `BindToClose`. The log of a Studio
+    /// on a Mac does not say it.
+    pub(crate) waits: Vec<String>,
+    /// The game's errors from then on, as entries of a console. The test's own
+    /// console is gone by then, and Studio shows none of `BindToClose`.
+    pub(crate) errors: Vec<Value>,
+}
+
+pub(crate) fn closing(pids: impl IntoIterator<Item = u32>, began: SystemTime) -> Closing {
+    let millis = (began.duration_since(UNIX_EPOCH)).map_or(0, |since| since.subsec_millis());
+    let stamp = crate::app::report::utc_stamp(began);
+    let began = format!("{}.{millis:03}", stamp.trim_end_matches('Z'));
+    let mut closing = Closing::default();
+    for log in pids.into_iter().filter_map(studio_log_end) {
+        closing.waits.extend(close_waits_in_log(&log, &began));
+        closing.errors.extend(close_errors_in_log(&log, &began));
+    }
+    closing
+}
+
+/// What Studio logs of a handler of `BindToClose` that raised an error.
+const CLOSE_ERROR: &str = "[FLog::CloseDataModel] onBoundCloseFunctionError - ";
+
+fn close_errors_in_log(text: &str, began: &str) -> Vec<Value> {
+    let mut lines = (text.lines()).skip_while(|line| line.get(..began.len()) < Some(began));
+    let mut errors = Vec::<Value>::new();
+    while let Some(line) = lines.next() {
+        let error = if let Some((_, message)) = line.split_once(CLOSE_ERROR) {
+            // One raised before the handler waited was logged as any other too.
+            errors.retain(|error| error["message"] != message);
+            json!({ "level": "error", "message": message, "where": "in BindToClose" })
+        } else if let Some((_, message)) = line.split_once("[FLog::CreatorError] Error: ") {
+            let mut said = (lines.clone())
+                .filter_map(|line| Some(line.split_once("[FLog::CreatorOutput] Info: ")?.1));
+            if said.next() != Some("Stack Begin") {
+                continue;
+            }
+            let stack = said
+                .take_while(|line| *line != "Stack End")
+                .filter(|line| line.starts_with("Script '"))
+                .collect::<Vec<_>>();
+            json!({ "level": "error", "message": message, "where": stack.join("\n") })
+        } else {
+            continue;
+        };
+        // Plugins end with the test as well.
+        let text = error.to_string();
+        if !text.contains(".rbxm") && !text.contains("cloud_") {
+            errors.push(error);
+        }
+    }
+    errors
 }
 
 struct CloseWait<'a> {
@@ -306,6 +356,7 @@ const LONGEST_CLOSE_SECONDS: f64 = 60.0;
 fn close_waits_in_log(text: &str, began: &str) -> Vec<String> {
     let mut waits = Vec::<CloseWait>::new();
     let mut now = 0.0;
+    let mut raised = false;
     for line in text.lines() {
         let mut columns = line.splitn(3, ',');
         let (Some(stamp), Some(clock), Some(rest)) =
@@ -317,6 +368,10 @@ fn close_waits_in_log(text: &str, began: &str) -> Vec<String> {
             continue;
         };
         now = clock;
+        let failed = match std::mem::replace(&mut raised, line.contains(CLOSE_ERROR)) {
+            true => "failed after",
+            false => "was cut off after",
+        };
         let Some((_, event)) = rest.split_once("[FLog::CloseDataModel] Drain: ") else {
             continue;
         };
@@ -329,13 +384,13 @@ fn close_waits_in_log(text: &str, began: &str) -> Vec<String> {
             continue;
         }
         let ended = event.strip_prefix("completed ").map(|what| (what, "took"));
-        let cut = event.strip_prefix("failed ");
-        if let Some((what, how)) = ended.or(cut.map(|what| (what, "was cut off after")))
+        let failed = event.strip_prefix("failed ").map(|what| (what, failed));
+        if let Some((what, how)) = ended.or(failed)
             && let Some(at) = waits
                 .iter()
                 .position(|wait| wait.what == what && wait.ended.is_none())
         {
-            if stamp.get(..19) < began.get(..19) {
+            if stamp < began {
                 waits.remove(at);
             } else {
                 waits[at].ended = Some((clock, how));
@@ -1586,12 +1641,74 @@ mod tests {
         ]
         .concat();
         assert_eq!(
-            super::close_waits_in_log(&log, "2026-12-24T00:01:19Z"),
+            super::close_waits_in_log(&log, "2026-12-24T00:01:19.900"),
             [
                 "DataStoreService took 4 s",
                 "BindToClose in ServerScriptService.Saves was cut off after 30 s",
                 "BindToClose in ServerScriptService.Stats was still running after 30 s",
             ]
+        );
+    }
+
+    #[test]
+    fn a_stop_tells_the_errors_no_console_had_time_for() {
+        let line = |second: u32, event: &str| {
+            format!(
+                "2026-12-24T00:01:{second:02}.400Z,{second}.400957,448c,6,Warning [FLog::{event}\n"
+            )
+        };
+        let error = |second, script: &str, message: &str| {
+            [
+                line(second, &format!("CreatorError] Error: {message}")),
+                line(second, "CreatorOutput] Info: Stack Begin"),
+                line(
+                    second,
+                    &format!("CreatorOutput] Info: Script '{script}', Line 7"),
+                ),
+                line(second, "CreatorOutput] Info: Stack End"),
+            ]
+            .concat()
+        };
+        let saves = "ServerScriptService.Saves";
+        let log = [
+            error(10, saves, "told while it ran"),
+            line(
+                11,
+                &format!("CloseDataModel] Drain: waiting on BindToClose in {saves}"),
+            ),
+            error(11, saves, "Coins is not a valid member of Player"),
+            error(12, "user_Tool.rbxm.Tool.Main", "a plugin"),
+            line(12, "CreatorError] Error: HTTP 404 (Not Found)"),
+            error(19, saves, &format!("{saves}:4: no store")),
+            line(
+                19,
+                &format!("CloseDataModel] onBoundCloseFunctionError - {saves}:4: no store"),
+            ),
+            line(
+                19,
+                &format!("CloseDataModel] Drain: failed BindToClose in {saves}"),
+            ),
+        ]
+        .concat();
+        let began = "2026-12-24T00:01:10.900";
+        assert_eq!(
+            super::close_errors_in_log(&log, began),
+            [
+                serde_json::json!({
+                    "level": "error",
+                    "message": "Coins is not a valid member of Player",
+                    "where": "Script 'ServerScriptService.Saves', Line 7",
+                }),
+                serde_json::json!({
+                    "level": "error",
+                    "message": "ServerScriptService.Saves:4: no store",
+                    "where": "in BindToClose",
+                }),
+            ]
+        );
+        assert_eq!(
+            super::close_waits_in_log(&log, began),
+            ["BindToClose in ServerScriptService.Saves failed after 8 s"]
         );
     }
 
