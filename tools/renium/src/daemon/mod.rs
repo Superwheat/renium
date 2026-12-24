@@ -31,7 +31,7 @@ use crate::bytecode::explorer::watch_parent_and_exit;
 use crate::cli::BridgeDaemonArgs;
 use crate::cli::args::CursorPollArgs;
 use crate::daemon::transport::{
-    DAEMON_CONTROL_IDLE_TIMEOUT, DAEMON_DISCOVERY_MAX_FUTURE_SKEW_MS, DEFAULT_DAEMON_CONTROL_PORT,
+    DAEMON_CONTROL_IDLE_TIMEOUT, DEFAULT_DAEMON_CONTROL_PORT,
     MAX_DAEMON_CONTROL_CONNECTIONS, host_port, is_loopback_endpoint, normalize_loopback_host,
 };
 use crate::project::config;
@@ -738,13 +738,6 @@ fn write_daemon_discovery_file(
     Ok(())
 }
 
-/// The control port a named daemon published in its discovery file.
-pub(crate) fn named_daemon_control_port(name: &str) -> Option<u16> {
-    daemon_discovery_write_paths(name)
-        .iter()
-        .find_map(|path| recorded_control_port(path, 0))
-}
-
 /// The control port in a daemon's record at `path` when the record is from
 /// `oldest`, in Unix milliseconds, or later.
 fn recorded_control_port(path: &Path, oldest: u128) -> Option<u16> {
@@ -894,11 +887,8 @@ fn daemon_discovery_endpoint(value: &Value) -> Option<std::net::SocketAddr> {
         .and_then(|value| u32::try_from(value).ok())?;
     let process_start_identity = value.get("processStartIdentity")?.as_str()?;
     // The record is written once, when the daemon starts, and holds for as
-    // long as that process runs, so its age says nothing about it.
-    let updated_ms = value.get("updatedUnixMs").and_then(Value::as_u64)? as u128;
-    if updated_ms > current_millis().saturating_add(DAEMON_DISCOVERY_MAX_FUTURE_SKEW_MS)
-        || !is_recorded_process(pid, process_start_identity)
-    {
+    // long as that process runs, whatever the clock says of its time.
+    if !is_recorded_process(pid, process_start_identity) {
         return None;
     }
     host_port(&host, port)
@@ -1359,31 +1349,14 @@ fn ensure_shared_daemon_on(ports: &str, wait_seconds: f64, control_port: u16) ->
     let executable = std::env::current_exe().context("Cannot locate the Renium executable")?;
     spawn_shared_daemon(&executable, ports, wait_seconds, control_port)
         .context("Could not start the Renium daemon")?;
-    // A named daemon is ready only once its own discovery record names this
-    // control port: another daemon that won the same block answers on it
-    // too, and that answer must not pass for this one.
-    let name = std::env::var("RENIUM_DAEMON_NAME")
-        .ok()
-        .map(|name| name.trim().to_string())
-        .filter(|name| !name.is_empty() && name != "default");
-    let ready = || match &name {
-        None => shared_daemon_available(),
-        Some(name) => {
-            named_daemon_control_port(name) == Some(control_port)
-                && crate::automation::client::daemon_endpoint_available(
-                    std::net::SocketAddr::from(([127, 0, 0, 1], control_port)),
-                    Duration::from_millis(500),
-                )
-        }
-    };
     let deadline = Instant::now() + SHARED_DAEMON_START_TIMEOUT;
     while Instant::now() < deadline {
-        if ready() {
+        if shared_daemon_available() {
             return Ok(());
         }
         thread::sleep(Duration::from_millis(25));
     }
-    if ready() {
+    if shared_daemon_available() {
         Ok(())
     } else {
         bail!("Renium daemon did not become ready within 15s on control port {control_port}")
