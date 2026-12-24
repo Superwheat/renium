@@ -1,114 +1,75 @@
-# Configuration and adapters
+# Configuration
 
-## Project layout
+`renium.project.jsonc` says which files become which instances. After a change run `rbx pv`: it checks the file and names what is not built, with the text to add. `rbx xp PATH` explains one path: `owned` means mapped, `ignored` blocked, and `selectedSyncRule` is the rule that won. `rbx fmt` formats the file.
 
-Scripts live in `src/` by default. Instance data lives in project-level
-`instances/<Service>.renium`; commit both. Renium automatically migrates old
-stores from source folders, preserving their bytes and refusing conflicting
-copies. Each place owns its stores independently of its configured `sourceRoot`.
+## Convert a Rojo project
 
-Optional client/server mappings in `renium.project.jsonc`:
+`rbx init` in the folder converts `default.project.json` and adds the agent guides. `rbx ir --preview` only prints the result. With several project files name one: `rbx ir game.project.json --apply` (`--force` replaces a file that differs). Both name the fields Renium has no setting for, such as `servePort`. A library project becomes `ReplicatedStorage.NAME`, and `rbx build -o lib.rbxm` builds it alone.
+
+## Map folders to instances
+
+Without a mapping, folders in `src/` are named like services (`sourceRoot` names another folder than `src`). `client`, `server` and `shared` folders need a `tree`; `rbx init` writes it when the folders exist before.
 
 ```jsonc
 {
   "schemaVersion": 1,
   "tree": {
     "ServerScriptService": { "$path": "src/server" },
-    "StarterPlayer": {
-      "StarterPlayerScripts": {
-        "$className": "StarterPlayerScripts",
-        "$path": "src/client"
-      }
-    },
-    "ReplicatedStorage": { "$path": "src/shared" }
-  }
-}
-```
-
-Mappings choose parents; `.server.luau`, `.client.luau` and `.luau` choose script
-types. Mapped stores remain under `instances/` at their Roblox target path, and
-commands name what they hold by its path in the place
-(`rbx ba ServerScriptService.Server -n Kit -c Folder`).
-These folders are opt-in; the default service-based script layout still works.
-A folder directly in `src/` must be named as a service or be mapped. `rbx init` in a folder that holds scripts already maps them itself and prints where each goes: `client`, `server` and `shared` folders, service folders beside `src/`, loose `*.server.luau` files, with `syncRules` for the data and model files among them. What you add later and nothing covers is named by builds and `pv`, with the `tree` or `syncRules` text to put into the project file.
-
-## Metadata and model files
-
-```jsonc
-// src/Lighting/init.meta.json: the service itself; Main.meta.json is for Main.server.luau
-{ "properties": { "ClockTime": 18, "Brightness": 3 } }
-// src/StarterGui/Menu/init.meta.json: the folder becomes this instance
-{ "className": "ScreenGui", "properties": { "ResetOnSpawn": false }, "attributes": { "Page": 1 }, "tags": ["Menu"] }
-// src/Workspace/Gate.model.json, once a sync rule covers **/*.model.json
-{ "className": "Model", "properties": { "PrimaryPart": "Door" }, "children": [
-  { "name": "Door", "className": "Part", "properties": { "Size": [1, 10, 10], "Position": [0, 5, 0], "Anchored": true, "Color": "#ffaa00" } }
-] }
-```
-
-Values take the forms `rbx bs -p` takes (RENIUM/data.md), a reference the path of its instance, below a service or from the instance itself outward. These files and the `tree` win over the stores: `bs` and `ba` on what they define are refused and name the file to change.
-They sync like every other file. A pull writes what Studio changed of such an instance into the file that gives it, its comments and layout kept, and `changedPaths` names it. A value taken out of one, or the whole file deleted, leaves Studio with the next push. What a file cannot say (an edit of the script a `.json` file makes, a mapped folder renamed in Studio) stays in Studio, and `note` names the file and the command that settles it; everything else goes through.
-
-## Settings and validation
-
-```powershell
-rbx cfg list
-rbx cfg get liveSync.initialSyncPriority
-rbx cfg set liveSync.initialSyncPriority reconcile
-rbx fmt --check
-rbx fmt
-rbx pv
-rbx xp data/config.json
-```
-
-`cfg list` includes current and allowed values. `cfg set` takes `KEY VALUE` or a `KEY=VALUE` from that list, a list as `services Workspace,Lighting`; `cfg unset KEY` removes one. Writes affect the place you stand in or name with `--place`; use `--scope user`, `workspace`, or `experience` only for wider changes.
-`studioAudioMode` is user-only: `rbx cfg set studioAudioMode auto --scope user`
-enables background muting for every Studio window; `off` restores prior audio.
-`studioFpsMode` is user-only: `rbx cfg set studioFpsMode unlock --scope user`
-removes the frame-rate hold on unfocused Studio windows; `default` restores it (performance guide).
-`pv` validates project configuration, mappings and metadata files offline, not script syntax; use `ck` for Luau syntax. `xp` explains how a path maps to instances, including nested projects.
-
-## Adapters and imports
-
-```powershell
-rbx ad build --check
-rbx ad build
-rbx ad syncback --preview
-rbx ad syncback
-rbx ir --preview
-rbx ir default.project.json --apply
-rbx ip ./Shared.server.luau --path-json ServerScriptService.Shared --dry-run
-rbx ip ./Shared.server.luau --path-json ServerScriptService.Shared
-rbx ip ./SharedFolder --destination src/ReplicatedStorage/Shared --dry-run
-```
-
-`ad build` maps source files to instances; `syncback` writes supported instance edits to adapter sources. Use checks/previews for validation, not a persistent watcher.
-`ir` converts one Rojo project to `renium.project.jsonc`: give it the file or the folder, `--preview` prints the result, `--apply` writes it beside the Rojo file together with the agent guides, and `--force` replaces a differing file. `rbx init` in a folder that holds a Rojo project performs the same conversion. With several `*.project.json` files and no `default.project.json`, name one: `rbx ir game.project.json --apply`. Both name the fields Renium has no setting for, such as `gameId`, `servePlaceIds` and `servePort`, with their values.
-A converted project builds the instances Rojo builds: a folder with its own `default.project.json` is the instance that project describes, and files Rojo does not map (Markdown) stay out. A library project (a `tree` that is no DataModel) becomes `ReplicatedStorage.<name>` with a `buildTarget`, so `rbx build -o lib.rbxm` gives the library alone.
-`ip` imports a script file (`--path-json` Roblox path) or a directory (`--destination` project path) into the project. It does not take `.rbxl`/`.rbxm` files: `pi` imports a place into the project, `bim`/`mip` import a model into the project files, with `--push` into Studio as well, `so` opens a place in Studio. Preview with `--dry-run`; drop it to apply.
-
-## Mounts and rules
-
-Mount example: `{"source":"shared","target":"ReplicatedStorage.Shared","ownership":"read-only","optional":true}`.
-Ownership defaults to `exclusive`; optional missing sources project nothing. Reads include mounts; `bss` supports writable mounted scripts.
-
-```jsonc
-{
+    "StarterPlayer": { "StarterPlayerScripts": { "$className": "StarterPlayerScripts", "$path": "src/client" } },
+    "ReplicatedStorage": { "Shared": { "$path": "src/shared" } }
+  },
+  "mounts": [{ "source": "../shared", "target": "ReplicatedStorage.Common", "ownership": "read-only", "optional": true }],
   "syncRules": [
-    { "pattern": "**/*.server.txt", "use": "serverScript", "suffix": ".server.txt" },
+    { "pattern": "**/*.model.json", "use": "model-json", "suffix": ".model.json" },
+    { "pattern": "**/*.csv", "use": "csv", "suffix": ".csv" },
     { "pattern": "**/draft/**", "use": "ignore" }
-  ],
-  "globIgnorePaths": ["src/generated/**"],
-  "filters": [
-    { "action": "ignore", "direction": "files-to-studio", "class": "ModuleScript" },
-    { "action": "include", "direction": "files-to-studio", "name": "Shared" },
-    { "action": "ignore", "direction": "both", "glob": "Workspace/Generated/**", "property": "Source" }
   ]
 }
 ```
 
-`syncRules` map extra file types: last match wins, `suffix` strips a suffix, `exclude` rejects a rule, `use: "ignore"` suppresses a file. `globIgnorePaths` blocks paths before projection.
+- `.server.luau`, `.client.luau` and `.luau` choose the script class. All other instances stay in `instances/<Service>.renium`.
+- Commands name a mapped instance by its path in the place (`ReplicatedStorage.Shared`), not by its folder.
+- `mounts` add a folder from elsewhere. `ownership` is `exclusive` unless it says `overlay` or `read-only`; an `optional` source may be missing.
+- `syncRules` say what other files become; the last match wins and `exclude` takes files out of a rule. `use` is `serverScript`, `clientScript`, `moduleScript`, `json`, `toml`, `yaml`, `csv` (a LocalizationTable), `txt`, `markdown`, `model-json`, `rbxm`, `rbxmx`, `nested-project` or `ignore`.
 
-Filters apply `include`/`ignore` in `files-to-studio`, `studio-to-files`, or `both`.
-Selectors: `glob`, `name`, `class`, `tag`, `attribute`, `property`, `id`.
-Last match wins; field selectors affect only that field.
-In `xp`, `owned` means mapped, `ignored` means blocked, and `selectedSyncRule` identifies the winning rule.
+## Leave something out of the sync
+
+```jsonc
+"globIgnorePaths": ["src/generated/**"],
+"filters": [
+  { "action": "ignore", "direction": "files-to-studio", "class": "ModuleScript" },
+  { "action": "include", "direction": "files-to-studio", "name": "Shared" },
+  { "action": "ignore", "glob": "Workspace/Generated/**", "property": "Source" }
+]
+```
+
+`globIgnorePaths` blocks files. `filters` select instances by `glob`, `name`, `class`, `tag`, `attribute`, `property` or `id`; the last match wins. One with `property` or `attribute` concerns that field only. `direction` is `files-to-studio`, `studio-to-files` or `both` (the default).
+
+## Properties and models as JSON files
+
+```jsonc
+// src/Lighting/init.meta.json: the service itself. Main.meta.json is for Main.server.luau
+{ "properties": { "ClockTime": 18, "Brightness": 3 } }
+// src/StarterGui/Menu/init.meta.json: the folder becomes this instance
+{ "className": "ScreenGui", "properties": { "ResetOnSpawn": false }, "attributes": { "Page": 1 }, "tags": ["Menu"] }
+// src/Workspace/Gate.model.json, with the sync rule above
+{ "className": "Model", "properties": { "PrimaryPart": "Door" }, "children": [
+  { "name": "Door", "className": "Part", "properties": { "Size": [1, 10, 10], "Position": [0, 5, 0], "Color": "#ffaa00" } } ] }
+```
+
+Values take the forms of `rbx bs -p` ([data](data.md)). These files and the `tree` win over the stores: `bs` and `ba` refuse to change what they define and name the file to edit. A pull writes Studio's changes into them. A value or file you delete leaves Studio with the next push.
+
+## Settings
+
+```powershell
+rbx cfg list                                   # every setting, its value and what it allows
+rbx cfg set liveSync.changesThreshold 10
+rbx cfg unset liveSync.changesThreshold
+```
+
+A setting goes to the place you stand in or name with `--place`; `--scope user`, `workspace` or `experience` reaches further. A list is written `services Workspace,Lighting`. `studioAudioMode` and `studioFpsMode` exist with `--scope user` only ([advanced](advanced.md), [performance](performance.md)).
+
+## Import files, build adapters
+
+- `rbx ip ./Shared.server.luau --path-json ServerScriptService.Shared` brings a script from elsewhere into the project, `rbx ip ./Folder --destination src/ReplicatedStorage/Folder` a folder. `--dry-run` shows it first. Place and model files go through `pi` and `mip` ([projects](projects.md)).
+- `rbx ad build` generates the output of `adapters` in the project file and `--check` tells whether it is stale. `rbx ad syncback` writes instance edits back into their sources; look at `--preview` first.
