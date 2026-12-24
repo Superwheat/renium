@@ -1011,6 +1011,10 @@ fn a_converted_rojo_project_builds_what_rojo_builds() {
         built_instance(&library, "B", "Source")["path"],
         json!(["ReplicatedStorage", "lib", "B"])
     );
+    let answer = library.text(&["pi", &place, "-r", &library.path("")]);
+    answer.ok();
+    assert!(library.exists("services/ServerScriptService/Server"));
+    assert!(!library.exists("src/ServerScriptService"));
 
     let several = empty_folder("rojo-several");
     write_files(

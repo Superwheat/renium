@@ -316,6 +316,25 @@ pub struct ReniumProject {
     pub settings: Value,
 }
 
+impl ReniumProject {
+    /// Moves the folders of the services out of a source root that the tree or
+    /// a mount maps to an instance, which would get their scripts too.
+    fn keep_services_apart(&mut self) {
+        let nodes = project_tree_nodes(&self.tree).into_iter();
+        let covers = |source: &Path| {
+            let source = source.strip_prefix(".").unwrap_or(source);
+            !source.as_os_str().is_empty() && self.source_root.starts_with(source)
+        };
+        if nodes
+            .filter_map(|(_, node)| node.path)
+            .any(|path| covers(&path))
+            || self.mounts.iter().any(|mount| covers(&mount.source))
+        {
+            self.source_root = PathBuf::from("services");
+        }
+    }
+}
+
 impl Default for ReniumProject {
     fn default() -> Self {
         Self {
@@ -2964,7 +2983,8 @@ pub fn try_load_project(
         return Ok(None);
     };
     let path = absolute_path(&path);
-    let project = load_project_schema(&path, convert_rojo_project)?;
+    let mut project = load_project_schema(&path, convert_rojo_project)?;
+    project.keep_services_apart();
     let root = path
         .parent()
         .unwrap_or_else(|| Path::new("."))
@@ -3605,7 +3625,9 @@ pub(crate) fn convert_rojo_project(path: &Path) -> Result<ReniumProject> {
         |name| name == "DataModel",
     );
     if describes_a_game {
-        return convert_rojo_value(path, &value);
+        let mut project = convert_rojo_value(path, &value)?;
+        project.keep_services_apart();
+        return Ok(project);
     }
     let name = match value.get("name").and_then(Value::as_str) {
         Some(name) => name.to_string(),
@@ -3613,6 +3635,7 @@ pub(crate) fn convert_rojo_project(path: &Path) -> Result<ReniumProject> {
     };
     value["tree"] = json!({ "ReplicatedStorage": { name.as_str(): value["tree"].take() } });
     let mut project = convert_rojo_value(path, &value)?;
+    project.keep_services_apart();
     project.build_target = Some(rojo_target(&["ReplicatedStorage".to_string(), name]));
     Ok(project)
 }
