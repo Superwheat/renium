@@ -1955,7 +1955,10 @@ fn script_read_with(
             if let Some(folder) = read_folder(mapping, &request.path)? {
                 return Ok(folder);
             }
-            let whole = !ranged && !request.outline && request.functions.is_empty();
+            let whole = !ranged
+                && !request.outline
+                && request.functions.is_empty()
+                && mapping.scripts_named(&request.path).is_empty();
             let dotted = whole.then(|| resolve_dotted(mapping, &request.path));
             let (path, name) = dotted.flatten().ok_or(error)?;
             request.functions.push(name);
@@ -3381,6 +3384,12 @@ mod tests {
         )
         .unwrap();
         assert!(read("shared").unwrap_err().contains("rbx sr A/Shop.luau"));
+        for dir in ["A", "B"] {
+            std::fs::write(source.join(dir).join("Main.server.luau"), "print(1)").unwrap();
+        }
+        let main = super::script_read_at(&root, &source, &json!({ "path": "Main.server" }));
+        let main = main.map_err(|e| e.0.m).unwrap_err();
+        assert!(main.starts_with("Main.server names 2 scripts"), "{main}");
         for command in ["ck", "ps"] {
             let error = super::script_by_name(&root, &source, "Shop", command).unwrap_err();
             assert!(
