@@ -532,6 +532,9 @@ local guard = dummy("Guard", Vector3.new(-80, 0, 0), 180)
 guard:FindFirstChild("Legs").Name = "Left Leg"
 part(guard, "Sword", Vector3.new(-78.5, 2, 0), Vector3.new(0.2, 5, 0.2))
 expect("a guard whose sword reaches into the ground", guard, "")
+local fallen = dummy("Fallen", Vector3.new(-100, 0, 0), 180)
+fallen:FindFirstChildOfClass("Humanoid").Health = 0
+expect("a dead one, wherever it fell", fallen, "")
 expect("a coin over the ground", part(Workspace, "Coin", Vector3.new(130, 2, 100), Vector3.new(1, 1, 0.2)), "")
 expect("a gem that hovers to be picked up", part(Workspace, "Gem", Vector3.new(135, 2.5, 100), Vector3.new(3, 3, 3)), "")
 local ninja = dummy("Ninja", Vector3.new(-60, 0, 0), 180, Color3.new())
