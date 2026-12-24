@@ -280,7 +280,7 @@ pub(crate) fn remember_import(
         path,
         ..Default::default()
     });
-    state.remember(scopes, &[], files)
+    state.remember(scopes, &[], files, BTreeMap::new())
 }
 
 /// Tells the files that hold what an import or a sync of the project left in
@@ -372,7 +372,8 @@ pub(super) fn remember_sent(
     unsent: &[PathBuf],
     project: &ProjectSnapshot,
 ) -> Result<()> {
-    synced_files(context, bridge)?.advance(paths, unsent, file_digests(project).into_iter())
+    let digests = file_digests(project).into_iter();
+    synced_files(context, bridge)?.advance(paths, unsent, digests, BTreeMap::new())
 }
 
 pub(super) fn file_digests(project: &ProjectSnapshot) -> Vec<(PathBuf, String)> {

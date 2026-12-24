@@ -132,6 +132,7 @@ for _, name in names do corner[name] = roblox.UDim.new(0, 8) end
 local nextRelay = 0
 local services = {
 	ReplicatedStorage = storage, Workspace = workspace, EncodingService = {},
+	ChangeHistoryService = { GetCanUndo = function() return false end, GetCanRedo = function() return false end },
 	CollectionService = { GetTags = function() return {} end, GetAllTags = function() return {} end,
 		GetTagged = function() return {} end, GetInstanceAddedSignal = function() return signal() end,
 		GetInstanceRemovedSignal = function() return signal() end,

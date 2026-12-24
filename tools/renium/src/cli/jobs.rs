@@ -14,6 +14,8 @@ const JOBS: &[(&str, &str)] = &[
     ("play -s", "start game"),
     ("play -r", "restart rerun game"),
     ("play -p 2", "two second several players multiplayer"),
+    ("play --seed", "seed"),
+    ("test --rejoin", "rejoin"),
     ("cs", "players"),
     ("status", "connect connection disconnect"),
     ("so", "open launch"),

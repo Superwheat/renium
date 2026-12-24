@@ -35,7 +35,7 @@ What a run costs is its code plus its result, so:
 
 ## Names and steps
 
-Every chunk (`l`, `lc`, `wait`, `--until`, `--setup`, `--server`, `--client`, `--result`) has these names, with no `require`, `GetPlayers()` or `WaitForChild` before them. A local, a global or a Luau name of your own wins. Edit has the modules, the services, `change` and `till`, and alone has `server` and `skip`; the rest needs Play, and an error says so.
+Every chunk (`l`, `lc`, `wait`, `--until`, `--setup`, `--server`, `--client`, `--result`) has these names, with no `require`, `GetPlayers()` or `WaitForChild` before them. A local, a global or a Luau name of your own wins. Edit has the modules, the services, `change`, `till` and `saved`, and alone has `server` and `skip`; the rest needs Play, and an error says so.
 
 - `me` is the client's own player, on the server the first one or the one `-p` names; `p1`, `p2` and so on are the players by the number that `-p` takes, which each keeps when another leaves. A chunk that names one waits up to 5 s for the first player to join.
 - `char(p)`, `root(p)`, `hum(p)` (`me` without an argument) give the living character: the first use in a chunk waits until a dead player has respawned, and when he does not the error says why (`Ann is dead and did not respawn within 5 s; CharacterAutoLoads is off, ...`). After that they give what the player has now, so a chunk that kills `me` can wait for `hum(me).Health <= 0` and then for another `char(me)`.
@@ -48,7 +48,9 @@ Every chunk (`l`, `lc`, `wait`, `--until`, `--setup`, `--server`, `--client`, `-
   - A function is read every frame: `rec("boss", function() return { phase = boss.Phase, state = boss.State } end, "gap", function() return (root(me).Position - dog:GetPivot().Position).Magnitude end)`. Each change is a line, a number that never rests one line with its lowest, highest and average, and many alike changes one line with their count. Positions, parts or models it returns are units, for a game that keeps them in tables: `function() local at = {} for _, e in Enemies.Active do at[e.Id] = Vector3.new(e.X, 3, e.Z) end return at end`.
 - `fuzz(remote, ...)` on a client is the player who cheats: `...` is what an honest client sends. It sends no arguments, then the good ones with one of them wrong at a time (nil, NaN, infinities, huge and negative numbers, other types, long text), then 50 good calls at once, and returns how many it sent and what a RemoteFunction answered. What the server's handlers raised is under `stepErrors`; whether something was granted, ask the server.
 - `server()` makes a game server inside an Edit chunk, for parties, matchmaking, global events and locks: see below.
-- `saved(who)` returns every key with the player's id or name that the game has read or written, as `Store/key`, from a Play started with `--saves copy`. It never writes.
+- `saved(who)` returns every key with the player's id or name that the game has read or written, as `Store/key`, from a Play started with `--saves copy`.
+  In Edit of the published place it takes any player's name or id and reads his real saves, with no Open Cloud key: `rbx l --edit 'return saved("Ann")'` finds every key with his id in the stores the code names, also under spellings that only other players' keys have. Each has `now`, `savedAt` and `was`: by time, the fields that were different then.
+  `rbx l --edit 'return saved("Ann", function(saves) local save = saves["Main/Player_7"] assert(save.Coins == 5) save.Coins = 500 end)'` repairs them; an error in the function writes nothing. It writes only the keys the function changed, refuses one that the game has saved since the read, and returns `before` and `after`, with a `note` when the last save is so new that he may be playing: his server would overwrite the repair.
 
 ```powershell
 rbx l --server "return stand(me, workspace.Lobby.Coin), change(function() return DataService.get(me).Coins end, function() Shop.Buy(me, 'Sword') end)"

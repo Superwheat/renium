@@ -113,7 +113,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ("upd", "Examples:\n  rbx upd"),
     (
         "oc",
-        "Categories from data to server take ACTION [VALUE]...; `rbx oc CATEGORY --help` lists each action with its values, method and path.\n\nExamples:\n  rbx oc key add studio\n  rbx oc games \"Brainrot Town\"\n  rbx oc fetch \"Brainrot Town\" -r ./BrainrotTown\n  rbx oc key\n  rbx oc universe\n  rbx oc server list\n  rbx oc server find 61146e49-9b1a-496d-ab0e-acb8122eba02\n  rbx oc server logs 2797 61146e49-9b1a-496d-ab0e-acb8122eba02 -l 1000 --severity error --grep DataStore\n  rbx oc data entries Players --all\n  rbx oc analytics metrics --field metric=DailyActiveUsers --field granularity=OneDay --field startTime=2026-01-01T00:00:00Z --field endTime=2026-02-01T00:00:00Z\n  rbx oc event list --limit 10",
+        "Categories from data to server take ACTION [VALUE]...; `rbx oc CATEGORY --help` lists each action with its values, method and path.\n\nExamples:\n  rbx oc key add studio\n  rbx oc games \"Brainrot Town\"\n  rbx oc fetch \"Brainrot Town\" -r ./BrainrotTown\n  rbx oc key\n  rbx oc universe\n  rbx oc server list\n  rbx oc server find 61146e49-9b1a-496d-ab0e-acb8122eba02\n  rbx oc server logs 2797 61146e49-9b1a-496d-ab0e-acb8122eba02 -l 1000 --severity error --grep DataStore\n  rbx oc server logs --severity error\n  rbx oc data entries Players --all\n  rbx oc analytics metrics --field metric=DailyActiveUsers --field granularity=OneDay --field startTime=2026-01-01T00:00:00Z --field endTime=2026-02-01T00:00:00Z\n  rbx oc event list --limit 10",
     ),
     (
         "ip",
@@ -160,7 +160,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ("co", "Examples:\n  rbx co --player 1 --limit 20"),
     (
         "l",
-        "Examples:\n  rbx l \"return game.PlaceId\"\n  rbx l --server \"return DataService.get(me).Coins, stand(me, workspace.Lobby.Pad)\"\n\nNames in every Play chunk (also lc, wait and the chunks of play and test); your own locals win:\n  me, p1, p2 ...                    players, by the number that -p takes\n  char(p) root(p) hum(p)            of the living character, after a respawn if need be\n  Name                              the ModuleScript of that name, required\n  stand(who, where)                 put a character on a part, position or player; what happened next\n  change(what, act, seconds)        before, after and the seconds an act took to show\n  till(condition, seconds)          its value once it holds, or false and why not\n  rec(thing, ...) then rec()        record health, values, children, remotes, rec(Module, \"Fn\"); the lines\n  rec(folder of NPCs), rec(\"name\", function)   how units moved and got stuck; how a value went\n  saved(who)                        what the stores hold for a player (with --saves copy)\n\nNote: Edit-mode chunks run in the plugin thread (auto-yielded by Renium's sandbox); yield with task.wait() in long loops.",
+        "Examples:\n  rbx l \"return game.PlaceId\"\n  rbx l --server \"return DataService.get(me).Coins, stand(me, workspace.Lobby.Pad)\"\n\nNames in every Play chunk (also lc, wait and the chunks of play and test); your own locals win:\n  me, p1, p2 ...                    players, by the number that -p takes\n  char(p) root(p) hum(p)            of the living character, after a respawn if need be\n  Name                              the ModuleScript of that name, required\n  stand(who, where)                 put a character on a part, position or player; what happened next\n  change(what, act, seconds)        before, after and the seconds an act took to show\n  till(condition, seconds)          its value once it holds, or false and why not\n  rec(thing, ...) then rec()        record health, values, children, remotes, rec(Module, \"Fn\"); the lines\n  rec(folder of NPCs), rec(\"name\", function)   how units moved and got stuck; how a value went\n  fuzz(remote, ...)                 on a client: wrong arguments one at a time, then a flood\n  server()                          in Edit: one of several servers that share stores and messages\n  saved(who)                        what the stores hold for a player (with --saves copy; in Edit the real saves)\n\nNote: Edit-mode chunks run in the plugin thread (auto-yielded by Renium's sandbox); yield with task.wait() in long loops.",
     ),
     (
         "lc",
@@ -191,7 +191,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ("ss", "Examples:\n  rbx ss DataStore UpdateAsync"),
     (
         "sg",
-        "Examples:\n  rbx sg \"DailyReward\"\n  rbx sg DailyReward --fn\n  rbx sg -E 'Fire(Server|AllClients)' --in DataHandler --not Admin\n  rbx sg OnServerEvent --in '*.server.luau'\n  rbx sg --requires DataHandler\n  rbx sg --unrequired --not Packages",
+        "Examples:\n  rbx sg \"DailyReward\"\n  rbx sg DailyReward --fn\n  rbx sg -E 'Fire(Server|AllClients)' --in DataHandler --not Admin\n  rbx sg OnServerEvent --in '*.server.luau'\n  rbx sg --requires DataHandler\n  rbx sg --unrequired --not Packages\n  rbx sg --remotes --in ShopHandler\n  rbx sg --unkept --in ServerScriptService",
     ),
     (
         "sr",
@@ -203,7 +203,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ),
     (
         "test",
-        "Examples:\n  rbx test --push Main --until \"shared.Ready\" --server \"return shared.State\" --shot\n  rbx test --saves copy --server \"return shared.Buy('Sword')\"",
+        "Examples:\n  rbx test --push Main --until \"shared.Ready\" --server \"return shared.State\" --shot\n  rbx test --saves copy --server \"return Shop.Buy(me, 'Sword')\" --rejoin \"return DataService.get(me).Items\"",
     ),
     ("cs", "Examples:\n  rbx cs"),
     ("rv", "Examples:\n  rbx rv apply"),
@@ -270,7 +270,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ("dp", "Examples:\n  rbx dp"),
     (
         "se",
-        "Examples:\n  rbx se src/ServerScriptService/Main.server.luau 'local speed = 16' 'local speed = 24'\n  rbx se ServerScriptService.Main 'oldCall()' 'newCall()' 'legacy = true' '' -f src/ReplicatedStorage/Config.luau 'Rounds = 3' 'Rounds = 5'\n  rbx se src/ReplicatedStorage/Config.luau oldName newName --all --no-push\n  rbx se src/ServerScriptService/Rounds.server.luau --new draft.luau",
+        "Examples:\n  rbx se src/ServerScriptService/Main.server.luau 'local speed = 16' 'local speed = 24'\n  rbx se ServerScriptService.Main 'oldCall()' 'newCall()' 'legacy = true' '' -f src/ReplicatedStorage/Config.luau 'Rounds = 3' 'Rounds = 5'\n  rbx se src/ReplicatedStorage/Config.luau oldName newName --all --no-push\n  rbx se src/ServerScriptService 'GetCoins(' 'GetMoney(' --all\n  rbx se Shop:Buy,Sell,120-310 --to Trade\n  rbx se src/ServerScriptService/Rounds.server.luau --new draft.luau",
     ),
     ("ps", "Examples:\n  rbx ps src/StarterGui/Menu.client.luau"),
     (

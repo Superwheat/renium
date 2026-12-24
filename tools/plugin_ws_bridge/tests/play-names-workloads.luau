@@ -14,12 +14,14 @@ local SUPER = {
 	Model = "PVInstance",
 	Workspace = "Model",
 	IntValue = "ValueBase",
+	ModuleScript = "LuaSourceContainer",
 }
 local EVENTS = {
 	"ChildAdded", "ChildRemoved", "AttributeChanged", "HealthChanged", "Died", "Touched", "Changed", "CharacterAdded",
 	"OnServerEvent", "DescendantAdded", "DescendantRemoving",
 }
 
+local NOW = 1_800_000_000_000
 local clock, waiting, onFrame, onHeartbeat
 local world
 
@@ -69,7 +71,7 @@ end
 
 local Fake = {}
 local function new(class, parent, props)
-	local fields = { ClassName = class, Name = class }
+	local fields = { ClassName = class, Name = class, Source = "" }
 	local instance = setmetatable({ fields = fields, children = {}, attributes = {}, signals = {} }, Fake)
 	for _, event in EVENTS do
 		local handlers = {}
@@ -335,8 +337,79 @@ local function studio(role)
 			end,
 		}
 	end
+	local function pages(list)
+		return { IsFinished = true, GetCurrentPage = function() return list end }
+	end
+	-- Every version of a live key, the newest last.
+	local function liveStore(name)
+		local keys = world.live[name]
+		local function told(version)
+			if version then
+				return version.value, {
+					Version = version.id,
+					UpdatedTime = version.at,
+					GetUserIds = function() return { 7 } end,
+					GetMetadata = function() return {} end,
+				}
+			end
+			return nil
+		end
+		local function newest(key, at)
+			local versions = keys[key] or {}
+			for index = #versions, 1, -1 do
+				if versions[index].at <= (at or math.huge) then
+					return versions[index]
+				end
+			end
+			return nil
+		end
+		return {
+			ListKeysAsync = function()
+				local list = {}
+				for key in keys or error("404: DataStoreNotFound") do
+					table.insert(list, { KeyName = key })
+				end
+				return pages(list)
+			end,
+			GetAsync = function(_, key) return told(newest(key)) end,
+			ListVersionsAsync = function(_, key)
+				local list = {}
+				for index = #keys[key], math.max(#keys[key] - 1, 1), -1 do
+					table.insert(list, { Version = keys[key][index].id })
+				end
+				return pages(list)
+			end,
+			GetVersionAsync = function(_, key, id)
+				for _, version in keys[key] do
+					if version.id == id then
+						return told(version)
+					end
+				end
+				return nil
+			end,
+			GetVersionAtTimeAsync = function(_, key, at) return told(newest(key, at)) end,
+			UpdateAsync = function(_, key, change)
+				if world.meanwhile then
+					world.meanwhile()
+				end
+				local value = change(told(newest(key)))
+				if value ~= nil then
+					table.insert(keys[key], { id = `v{#keys[key] + 1}`, at = NOW, value = value })
+				end
+			end,
+		}
+	end
 	world.services.DataStoreService = {
-		GetDataStore = function(_, name, scope) return store(name, scope) end,
+		ListDataStoresAsync = function()
+			local list = {}
+			for name in world.live do
+				table.insert(list, { DataStoreName = name })
+			end
+			return pages(list)
+		end,
+		GetDataStore = function(_, name, scope, options)
+			return if options then liveStore(name) else store(name, scope)
+		end,
 		GetOrderedDataStore = function(_, name, scope) return store("ordered", name, scope) end,
 	}
 	game.GetService = function(_, name)
@@ -353,6 +426,12 @@ local function studio(role)
 		script = world.script,
 		task = task,
 		os = { clock = function() return clock end },
+		DateTime = {
+			now = function() return { UnixTimestampMillis = NOW } end,
+			fromUnixTimestampMillis = function(millis)
+				return { ToIsoDate = function() return `{(NOW - millis) / 3600000} h ago.000Z` end }
+			end,
+		},
 		Enum = Enum,
 		Vector3 = Vector3,
 		CFrame = CFrame,
@@ -784,4 +863,56 @@ notes, me, menu, till, stand, lighting = get({ "me", "MenuController", "till", "
 assert(me == nil and stand == nil and menu == "menu" and till and lighting == world.Lighting, "Edit has the names that need no Play")
 has(whyOf(notes, "me").why, "works only in Play", "a player in Edit")
 assert(whyOf(notes, "stand").lasting and #notes == 2, "which does not change")
+
+-- The live saves of a player, from the Edit window.
+_, saved = get({ "saved" })
+local HOUR = 3600000
+local function v(id, hours, value)
+	return { id = id, at = NOW - hours * HOUR, value = value }
+end
+world.game.GameId = 0
+refused(function() saved("Ann") end, "this place is not published", "an unpublished place")
+world.game.GameId = 5
+world.Players.GetUserIdFromNameAsync = function(_, name) return if name == "Ann" then 7 else error("no") end
+world.Players.GetNameFromUserIdAsync = function() return "Ann" end
+refused(function() saved("Nobody") end, "Roblox has no user called Nobody", "a player who does not exist")
+world.live = {
+	Main_v2 = {
+		["global/player_7"] = { v("v1", 800, { coins = 1 }), v("v2", 30, { coins = 5200, hat = "Party" }), v("v3", 0.5, { coins = 140, hat = "Party" }) },
+		["global/Player7"] = { v("v1", 900, { coins = 5200 }) },
+		["global/Player7123456"] = { v("v1", 1, { coins = 2 }) },
+	},
+	Old = { ["global/Player7"] = { v("v1", 1, 3) } },
+}
+new("ModuleScript", world.ServerScriptService, {
+	Name = "Data",
+	Source = 'local store = DataStoreService:GetDataStore(Config.Name) local Config = { Name = "Main_v2" } DataStoreService:GetDataStore("Codes") local key = "player_" .. player.UserId',
+})
+local found = held("Ann")
+local now = found["Main_v2/player_7"]
+assert(now.now.coins == 140 and now.savedAt == "0.5 h agoZ, 30 min ago", now.savedAt)
+local was = now.was["30 h agoZ"]
+assert(was.coins == 5200 and was.hat == nil, "an earlier value has only what differs")
+assert(now.was["800 h agoZ"].coins == 1, "the value of last week is asked for by its time")
+assert(found["Main_v2/Player7"].now.coins == 5200 and found["Main_v2/Player7"].was == nil, "a spelling only other keys have")
+assert(found["Old/Player7"] == nil and found.Codes == nil and found["Main_v2/Player7123456"] == nil, "only the stores the scripts name")
+has(held(12345), "no key with Ann or 12345 in ", "a player without a save")
+
+local function give(saves)
+	saves["Main_v2/player_7"].coins += saves["Main_v2/Player7"].coins
+end
+local ran, report = during(function() return saved("7", give) end)
+assert(ran and report["Main_v2/player_7"].before.coins == 140 and report["Main_v2/player_7"].after.coins == 5340, report)
+assert(report["Main_v2/player_7"].note == nil, "half an hour without a save")
+ran, report = during(function() return saved("Ann", give) end)
+has(report["Main_v2/player_7"].note, "0 min ago: if he is playing, his server overwrites this", "a save of right now")
+assert(held("Ann")["Main_v2/player_7"].now.coins == 10540 and report["Main_v2/Player7"] == nil, "only what changed is written")
+world.meanwhile = function()
+	table.insert(world.live.Main_v2["global/player_7"], v("v9", 0, { coins = 1 }))
+end
+ran, report = during(function() return saved("Ann", give) end)
+has(report["Main_v2/player_7"], "not written: the game saved it in between", "a save that changed")
+world.meanwhile = nil
+refused(function() saved("Ann", function(saves) saves["Main_v2/player_7"] = nil end) end, "is nil after the change", "a key without a value")
+refused(function() saved("Ann", function(saves) saves.coins = 5 end) end, "coins is no key of his, nothing was written; he has Main_v2/", "a key he does not have")
 print("Play chunks find players, modules and what happened by name")

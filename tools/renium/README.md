@@ -122,18 +122,21 @@ Commands keep what they change in scripts and instances under `.renium/editor-hi
 ```powershell
 rbx sg -E 'Fire(Server|AllClients)' --in src/ServerScriptService --fn
 rbx sg --requires DataHandler    # who requires a module; --unrequired lists those nobody does
+rbx sg --remotes --in Shop       # each remote with its handler, what it calls and who fires it
+rbx sg --unkept                  # event connections that pile up
 rbx ss DataStoreService UpdateAsync
 rbx sr DataHandler:GetProfile,Save
 rbx sr ServerScriptService.Main:1-60 src/ReplicatedStorage/Config.luau --all
 rbx se src/ServerScriptService/Main.server.luau 'local speed = 16' 'local speed = 24'
 rbx se src/ServerScriptService/Rounds.server.luau --new draft.luau
+rbx se Shop:Buy,Sell --to Trade   # move functions into another module with what they need
 rbx ck                         # offline Luau syntax check (defaults to Git-changed scripts)
 ```
 
 - **`sg` / `ss`**: `sg` greps script source with enclosing function ranges (`-E` regex, `-i` ignore case, `-w` whole words, `--in PATH|NAME|PATTERN`, `--not TEXT`, `-c` counts, `-o` matches only, `--fn` full matching functions and handlers); `ss` lists scripts containing all keywords.
 - **`sr`**: reads one or more scripts by file path, unique script name, or instance path (`ServerScriptService.Main`), with line ranges (`FILE:1-60,200-`), functions, handlers, constants and table keys (`FILE:NAME,NAME`), `--outline` (automatic for scripts of 120+ lines), or `--all`; a folder lists its scripts.
-- **`se`**: atomic search-and-replace across one or more scripts (`-f OTHER_FILE ...`), with automatic Luau syntax verification and push (`--all`, `--no-push`, `--new` from a file or stdin).
-- **`ck`**: checks Luau syntax offline without executing code (`rbx ck -` reads stdin).
+- **`se`**: atomic search-and-replace across one or more scripts (`-f OTHER_FILE ...`), with automatic Luau syntax verification and push (`--all`, also over a folder, `--no-push`, `--new` from a file or stdin); `--to MODULE` moves functions or lines into another module.
+- **`ck`**: checks Luau syntax offline without executing code (`rbx ck -` reads stdin) and names requires that lead to no module and names defined nowhere.
 
 ### Saved instances and stores
 
@@ -312,7 +315,7 @@ rbx oc games "My Game"
 rbx oc fetch "My Game" -r ./MyGame
 rbx oc place history
 rbx oc data get PlayerData 'user-{00..15}' --sum coins
-rbx oc server logs 2797 --active --severity error
+rbx oc server logs --severity error
 rbx iu icon.png --group 42     # upload via Open Cloud key, or open Studio login (--login on Windows)
 rbx as "wooden crate" --limit 5
 rbx ai ASSET_ID --parent Workspace
