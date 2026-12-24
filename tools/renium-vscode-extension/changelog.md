@@ -41,6 +41,7 @@
 - Starting Play returns when every player stands in the game with stats, tools and UI. `rbx play -r` repeats the last start's options, and `--remember` keeps a start condition for the project.
 - Commands open the project's place by themselves, or wait while Studio starts. `-w 60` waits for a turn when another session uses Studio.
 - `rbx wait` and `--until` take plain paths and values, such as `'Main.Shop and me@Coins>=50'` or `'RoundService.State == "Playing"'`.
+- `rbx wait` and `rbx inp` find a control by its name alone, however deep it is in the GUI: `rbx inp click ClaimBtn`.
 - Captures cost an agent about half the tokens and stay readable. A point read off a picture is clicked as `click X,Y@WIDTH`.
 - Common spellings such as `co --tail`, `play stop` and `sr FILE:NAME` work, and a refused call says in one line what to type.
 - The agent guide is half as long, and `RENIUM/best-practices/` has nine short guides for the kind of work: performance, UI, worlds, gameplay, saves, security, debugging, refactoring and effects.

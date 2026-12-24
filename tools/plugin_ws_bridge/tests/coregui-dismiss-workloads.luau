@@ -1274,6 +1274,16 @@ do
 			== "missing: Path segment 'Close' matched nothing under Main.HUD. Nearby: Main.HUD.Shop, Main.HUD.Timer, Main.HUD.Coins. Elsewhere: Main.Window.Close",
 		read("Main.HUD.Close.Text")
 	)
+	assert(read("Buy") == read("Main.Window.Buy") and read("Shop.Text") == "Shop" and read("HUD.Shop") == read("Main.HUD.Shop"))
+	assert(string.find(read("Shop.IsOpen"), "Path segment 'Shop' matched nothing under PlayerGui", 1, true), read("Shop.IsOpen"))
+	assert(string.find(read("PlayerGui.Buy"), "Path segment 'Buy' matched nothing under PlayerGui", 1, true), read("PlayerGui.Buy"))
+	assert(readScreen({ wait = "Shop", seconds = 0 }).state == "Main.HUD.Shop is there")
+	local second = gui("TextButton", shop, "Shop", 0, 0, 10, 10, { Text = "inner" })
+	assert(read("Shop.Text") == "Shop", "the one on the screen is meant")
+	shop.Visible = true
+	assert(read("Shop.Text")["Main.Window.Shop.Text"] == "inner")
+	shop.Visible = false
+	second:Destroy()
 	gui("TextLabel", hud, "Row", 0, 0, 10, 10, { Text = "a" })
 	gui("TextLabel", hud, "Row", 0, 0, 10, 10, { Text = "b" })
 	local rows = read("Main.HUD.Row.Text")
