@@ -20,6 +20,9 @@ const ROOT: &str = "root";
 const DEFAULT_SEEDS: u64 = 64;
 const ROUNDS: usize = 5;
 
+/// A property of folders that the reflection database does not know.
+pub(super) const FOLDER_ONLY: &str = "ExplorerIconContent";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Node {
     pub(super) name: String,
@@ -161,6 +164,10 @@ impl Tree {
                     }
                     (Some(value), _) => {
                         instance.properties.insert("Value".into(), json!(value));
+                    }
+                    (None, "Folder") => {
+                        let icon = json!({"_type": "Content", "value": ""});
+                        instance.properties.insert(FOLDER_ONLY.into(), icon);
                     }
                     (None, _) => {}
                 }
@@ -3155,6 +3162,17 @@ pub(super) fn unsettled(
     studio: &ProjectSnapshot,
 ) -> Result<Option<String>> {
     let file = |entry: Option<&SnapshotEntry>| matches!(entry, Some(SnapshotEntry::File(_)));
+    // A script that holds nothing may stand in the files as `Name/init.luau`.
+    let mut studio = studio.clone();
+    for path in files.entries.keys() {
+        if let Some(other) = other_file_form(path).filter(|_| !studio.entries.contains_key(path))
+            && !files.entries.contains_key(&other)
+            && let Some(text) = studio.entries.remove(&other)
+        {
+            studio.entries.insert(path.clone(), text);
+        }
+    }
+    let studio = &studio;
     let pulled = pulled_over(files, studio)?;
     let written = (files.entries.keys().chain(pulled.entries.keys())).find(|path| {
         let (held, taken) = (files.entries.get(*path), pulled.entries.get(*path));

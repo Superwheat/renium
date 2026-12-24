@@ -5361,8 +5361,8 @@ impl SourcePathsBefore {
         }
     }
 
-    /// Plans the moves of the files that are no scripts of the store along
-    /// with the folders they are in, `moved` from the settings id of its
+    /// Plans the moves of the files that are no scripts along with the folders
+    /// they are in, `moved` from the settings id of its
     /// instance to its new place. One whose name is taken there stays.
     pub(crate) fn collect_other_file_moves<'a>(
         &self,
@@ -5377,8 +5377,6 @@ impl SourcePathsBefore {
         if moved.is_empty() {
             return Ok(());
         }
-        let scripts = (self.files.values()).map(|path| path_key(path));
-        let scripts = scripts.collect::<HashSet<_>>();
         let folders = (self.folders.values()).map(|path| path_key(path));
         let folders = folders.collect::<HashSet<_>>();
         let mut pairs = Vec::new();
@@ -5388,7 +5386,7 @@ impl SourcePathsBefore {
                 let Ok(entry) = entry else { continue };
                 let place = to.join(entry.path().strip_prefix(from)?);
                 if !entry.file_type().is_dir()
-                    && !scripts.contains(&path_key(entry.path()))
+                    && !has_script_extension(entry.path())
                     && (path_key(entry.path()) == path_key(&place) || !place.exists())
                 {
                     pairs.push((entry.into_path(), place));
@@ -6164,7 +6162,7 @@ pub(crate) fn missing_service_store_error(settings_file: &Path) -> anyhow::Error
     }
 }
 
-fn write_store(path: &Path, document: &SettingsBytecode) -> Result<()> {
+pub(crate) fn write_store(path: &Path, document: &SettingsBytecode) -> Result<()> {
     let bytes = encode_settings_bytecode(document)?;
     apply_file_mutations(&BTreeMap::from([(path.to_path_buf(), bytes)]), &[])
 }

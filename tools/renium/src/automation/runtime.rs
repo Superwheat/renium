@@ -834,7 +834,11 @@ fn pull_publication(
             None
         })
     };
-    let mut baseline = baseline_of(&args);
+    // Without a last sync on disk every file is read and recorded again.
+    let synced = args.last_sync.as_ref();
+    let synced = synced.is_some_and(|last| !last.hashes.is_empty());
+    let mut baseline = baseline_of(&args)
+        .filter(|baseline| synced || matches!(baseline, PullBaseline::Capture(_)));
     if let Some(PullBaseline::Unchanged) = baseline {
         crate::snapshot::export::record_bridge_sync_completion(bridge)?;
         return Ok(PublishedProjectChanges::default());
@@ -896,8 +900,9 @@ pub(crate) fn pull_into_files(
 ) -> Result<(Value, PublishedProjectChanges)> {
     let mut args = automation_pull_args(context, parameters)?;
     let synced = crate::automation::reconcile::synced_files(context, bridge)?;
+    let mut followed = Vec::new();
     if !args.replace_local {
-        crate::automation::reconcile::follow_moved_files(context, bridge, &synced)?;
+        followed = crate::automation::reconcile::follow_moved_files(context, bridge, &synced)?;
         args.guard = Some(synced.guard());
     }
     args.last_sync = Some(synced.clone());
@@ -908,6 +913,7 @@ pub(crate) fn pull_into_files(
     let mut published = pull_publication(context, bridge, &info, args)?;
     let known = |path: &PathBuf| synced.hashes.contains_key(path);
     published.synced = published.conflicts.iter().any(known);
+    crate::automation::reconcile::list_where_moved(context, &followed, &mut published);
     synced.remember(
         &published.publish_paths,
         &[&published.preserved[..], &published.gone].concat(),

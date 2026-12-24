@@ -710,7 +710,7 @@ pub(super) fn settle(
             };
         }
     };
-    let id = work.history.commit(&current, &ProjectSnapshot::default())?;
+    let id = work.history.commit_settled(&work.expected, &current)?;
     work.summary.insert("historyId".into(), json!(id));
     let sourcemap = if narrowed
         .as_ref()

@@ -20,7 +20,8 @@ use crate::app::timing::{
 };
 use crate::automation::reconcile::{
     KnownUnkept, ProjectSnapshot, PulledEdits, ScopeSet, SnapshotEntry, Unkept, UnkeptValues,
-    apply_snapshot_paths, entry_publish_state, pulled_edits, script_folders,
+    apply_snapshot_paths, entry_publish_state, is_source_path, other_file_form, pulled_edits,
+    script_folders,
 };
 use crate::automation::{op, presence::OPENS_STUDIO};
 use crate::bytecode::acquire_settings_file_locks;
@@ -1110,7 +1111,7 @@ impl ExportProjectStage {
                     && staged.get(*path).is_some_and(|other| {
                         other != *state && matches!(other, PublishEntryState::File { .. })
                     })
-                    && crate::automation::reconcile::is_source_path(path)
+                    && is_source_path(path)
                     && same_source_text(&project_root.join(path), &self.project_root.join(path))
             })
             .map(|(path, _)| path.clone())
@@ -1432,7 +1433,7 @@ impl ExportProjectStage {
             &kept,
             current,
             staged,
-            synced.filter(|path| crate::automation::reconcile::is_source_path(path)),
+            synced.filter(|path| is_source_path(path)),
         ));
         found.gone.sort_unstable();
         found.gone.dedup();
@@ -1442,7 +1443,8 @@ impl ExportProjectStage {
 
     /// Merges the files under `scope` into what the stage holds of them: what
     /// Studio changed since the last sync beside what the files did. A script
-    /// that both have in another of the `forms` stays in the files' one.
+    /// that Studio has in another form, as one of `forms` or since it moved in
+    /// the files, stays in the files' one.
     fn merge_edits(
         &self,
         files: &SyncedFiles,
@@ -1477,6 +1479,18 @@ impl ExportProjectStage {
             }
         }
         pulled.settled = both;
+        let merged = &mut pulled.files.entries;
+        let moved = (current.keys())
+            .filter(|local| is_source_path(local) && merged.contains_key(*local))
+            .filter_map(|local| Some((local, other_file_form(local)?)))
+            .filter(|(_, other)| !current.contains_key(other))
+            .collect::<Vec<_>>();
+        for (local, other) in moved {
+            if let Some(text) = merged.remove(&other) {
+                merged.insert(local.clone(), text);
+                pulled.own.retain(|path| *path != other);
+            }
+        }
         let merged = &pulled.files.entries;
         let unlike = (studio.entries.keys().chain(merged.keys()))
             .filter(|path| studio.entries.get(*path) != merged.get(*path))
@@ -1484,7 +1498,7 @@ impl ExportProjectStage {
             .collect::<HashSet<_>>();
         for path in &unlike {
             if let Some(SnapshotEntry::File(bytes)) = studio.entries.get(path)
-                && !crate::automation::reconcile::is_source_path(path)
+                && !is_source_path(path)
             {
                 files.keep(path, bytes, None)?;
             }
@@ -2218,7 +2232,7 @@ impl SyncedFiles {
         hashes: impl Iterator<Item = (PathBuf, String)>,
         settled: SettledFiles,
     ) -> Result<()> {
-        use crate::automation::reconcile::{derived_project_path, is_source_path, other_file_form};
+        use crate::automation::reconcile::derived_project_path;
         if scopes.is_empty() && settled.is_empty() {
             return Ok(());
         }

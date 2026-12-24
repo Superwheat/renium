@@ -4586,8 +4586,8 @@ fn settle_native_import_files(
 ) -> Result<Option<crate::snapshot::export::PublishedProjectChanges>> {
     match publish_native_import_readback(stage, root, (paths, current)) {
         Ok((files, published)) => {
+            let id = history.commit_settled(current, &files)?;
             *current = files;
-            let id = history.commit(current, &ProjectSnapshot::default())?;
             summary.insert("historyId".into(), Value::String(id));
             Ok(Some(published))
         }

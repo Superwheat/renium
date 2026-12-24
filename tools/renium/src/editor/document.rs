@@ -2,10 +2,12 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
+use serde_json::{Map, Value};
 
 use crate::editor::diff::{EditorSiblingGroupCounts, editor_instance_descriptor_from_path};
 use crate::editor::paths::{editor_run_context_value, run_context_name};
+use crate::editor::sync::is_lua_source_class;
 use crate::editor::types::{EditorSourceEnsureResult, EditorSourcePathSpec, EditorSourceTarget};
 use crate::roblox::services::container_class;
 use crate::settings::bytecode::{SettingsBytecode, SettingsBytecodeInstance};
@@ -50,15 +52,27 @@ pub(crate) fn ensure_editor_source_target_in_bytecode(
     ensure_editor_source_target_with_index(document, spec, &HashSet::new(), &mut index)
 }
 
-/// Gives an instance another class, without the properties only its old one
-/// has.
+/// Gives an instance another class, with only the properties that one has.
+/// A property the database does not know yet is taken for one of the old
+/// class.
 pub(crate) fn change_class(instance: &mut SettingsBytecodeInstance, class_name: &str) {
-    let old = std::mem::replace(&mut instance.class_name, class_name.to_string());
+    instance.class_name = class_name.to_string();
+    keep_properties_of(class_name, &mut instance.properties, None);
+}
+
+/// Leaves of `properties` those a `class_name` has, as the database says or
+/// an instance that `is` one.
+pub(crate) fn keep_properties_of(
+    class_name: &str,
+    properties: &mut Map<String, Value>,
+    is: Option<&Map<String, Value>>,
+) {
     if let Ok(database) = rbx_reflection_database::get() {
-        let has = |class: &str, name: &str| {
-            crate::rbx::encode::rbx_logical_property_name(database, class, name).is_some()
-        };
-        (instance.properties).retain(|name, _| has(class_name, name) || !has(&old, name));
+        properties.retain(|name, _| {
+            is.is_some_and(|is| is.contains_key(name))
+                || crate::rbx::encode::rbx_logical_property_name(database, class_name, name)
+                    .is_some()
+        });
     }
 }
 
@@ -70,12 +84,12 @@ pub(crate) fn restore_script(
 ) {
     let mut folder = was.clone();
     change_class(&mut folder, "Folder");
+    change_class(instance, &was.class_name);
     let of_script = was.properties.iter();
     let of_script = of_script.filter(|(name, _)| !folder.properties.contains_key(*name));
     instance
         .properties
         .extend(of_script.map(|(name, value)| (name.clone(), value.clone())));
-    instance.class_name.clone_from(&was.class_name);
 }
 
 /// The children and settings ids of a document, kept up to date with the
@@ -264,8 +278,17 @@ pub(crate) fn ensure_editor_source_target_with_index(
     let target_index = if let Some(child_index) =
         index.child_by_stem(document, current_index, &spec.instance_stem)
     {
-        if document.instances[child_index].class_name != spec.class_name {
-            target_previous_class_name = Some(document.instances[child_index].class_name.clone());
+        let held = &document.instances[child_index].class_name;
+        if *held != spec.class_name {
+            if held != "Folder" && !is_lua_source_class(held) {
+                path_segments.push(document.instances[child_index].name.clone());
+                bail!(
+                    "A script file has the place of the {held} `{}` and would replace it. Name the file differently, or `{}/NAME.luau` for a script inside the {held}",
+                    path_segments.join("."),
+                    spec.instance_stem,
+                );
+            }
+            target_previous_class_name = Some(held.clone());
             change_class(&mut document.instances[child_index], &spec.class_name);
             changed = true;
             target_class_replaced = true;

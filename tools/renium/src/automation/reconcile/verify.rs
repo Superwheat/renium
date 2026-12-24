@@ -640,6 +640,14 @@ fn verify_snapshot_delta(
             (path, prep, obs_doc)
         })
         .collect::<Vec<_>>();
+    // A script the files have in another form than Studio's is there too.
+    let observed_script = |path: &Path| {
+        let other = other_file_form(path).filter(|other| desired.entries.contains_key(other));
+        match desired.entries.contains_key(path) && other.is_none() {
+            true => script_entry(&observed.entries, path),
+            false => observed.entries.get(path),
+        }
+    };
     let verify_job = |path: &Path,
                       prepared: Option<PreparedPushVerification>,
                       observed_doc: Option<SettingsBytecode>| {
@@ -660,7 +668,7 @@ fn verify_snapshot_delta(
             } else {
                 result
             }
-        } else if entries_equivalent(path, observed.entries.get(path), desired_entry) {
+        } else if entries_equivalent(path, observed_script(path), desired_entry) {
             SettingsVerification::default()
         } else {
             SettingsVerification {

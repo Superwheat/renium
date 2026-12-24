@@ -1888,11 +1888,12 @@ impl Coordinator {
 
         let phase = Instant::now();
         overlay_snapshot_paths(&mut merged, &readback, &changes.editor);
-        let (baseline, unsynced) = synchronized_baseline(context, &publish_paths, &merged)?;
-        setup.unsynced_paths = unsynced;
+        let (baseline, edited) = synchronized_baseline(context, &publish_paths, &merged)?;
+        setup.unsynced_paths = edited.0;
         if let Some(mut history) = sync_history {
             // Readback publication can normalize generated settings. Guard undo
             // against those accepted file bytes, not the earlier staged bytes.
+            history.keep_replaced(&baseline, &edited.1)?;
             history.commit(&baseline, &ProjectSnapshot::default())?;
         }
         record.baseline = Some(StoredSnapshot::write(
@@ -2628,19 +2629,19 @@ fn synchronized_baseline(
     context: &BoundContext,
     publish_paths: &[PathBuf],
     synchronized: &ProjectSnapshot,
-) -> Result<(ProjectSnapshot, Vec<PathBuf>)> {
+) -> Result<(ProjectSnapshot, (Vec<PathBuf>, ProjectSnapshot))> {
     let (unsynced, mut baseline) = unsynced_project_paths(context, publish_paths, synchronized)?;
+    let mut files = ProjectSnapshot::default();
     for path in &unsynced {
-        match synchronized.entries.get(path) {
-            Some(entry) => {
-                baseline.entries.insert(path.clone(), entry.clone());
-            }
-            None => {
-                baseline.entries.remove(path);
-            }
-        }
+        let held = match synchronized.entries.get(path) {
+            Some(entry) => baseline.entries.insert(path.clone(), entry.clone()),
+            None => baseline.entries.remove(path),
+        };
+        files
+            .entries
+            .extend(held.map(|entry| (path.clone(), entry)));
     }
-    Ok((baseline, unsynced))
+    Ok((baseline, (unsynced, files)))
 }
 
 fn record_pushed_baseline(

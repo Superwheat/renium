@@ -15,6 +15,7 @@ use crate::bytecode::edit::{fresh_id_start, next_editor_settings_id_fast};
 use crate::bytecode::stabilize_reference_output;
 use crate::bytecode::value_text::{Place, value_text};
 use crate::cli::args::{VcInitArgs, VcMergeArgs, VcTextconvArgs, ViewArgs};
+use crate::editor::document::keep_properties_of;
 use crate::editor::paths::{
     build_editor_instance_path_parts, build_editor_source_paths_by_index, path_of_parts,
 };
@@ -2229,6 +2230,16 @@ fn settle_references_to_removed_instances(
     }
 }
 
+/// Siblings of one name are told apart by their order, so what came back to
+/// a store stands before what the store as it was, `held`, does not have.
+fn put_new_last(records: &mut [VcMergedInstance], held: &SettingsBytecode) {
+    let held = settings_ids_by_index(held);
+    records.sort_by_key(|record| {
+        let at = held.get(record.settings_id.as_str());
+        at.copied().unwrap_or(usize::MAX)
+    });
+}
+
 /// Puts instances a merge removed from a store back into it, with the
 /// ancestors the merged store lacks. `source` is the store as the merge's
 /// base had it, so the instances return under the ids the merged stores use
@@ -2259,6 +2270,7 @@ pub(crate) fn restore_removed_instances(
     reattach_orphans(&mut records, &sides, &mut Placement::default(), |_| {
         Some((true, None))
     });
+    put_new_last(&mut records, source);
     for record in &mut records {
         if is_lua_source_class(&record.class_name) {
             record
@@ -2623,12 +2635,21 @@ fn merge_prepared_settings_documents(
                         )
                     },
                 );
-                let properties = merge_context.merge_maps(
+                let mut properties = merge_context.merge_maps(
                     base_inst.map(|instance| &instance.properties),
                     &instance.properties,
                     &theirs_inst.properties,
                     "property",
                 );
+                // One side made the folder a script or the script a folder.
+                if instance.class_name != theirs_inst.class_name
+                    && (class_name == "Folder" || is_lua_source_class(&class_name))
+                {
+                    let is = [instance, theirs_inst];
+                    let is = is.into_iter().find(|side| side.class_name == class_name);
+                    let is = is.map(|side| &side.properties);
+                    keep_properties_of(&class_name, &mut properties, is);
+                }
                 let attributes = merge_context.merge_maps(
                     base_inst.map(|instance| &instance.attributes),
                     &instance.attributes,
@@ -2803,6 +2824,9 @@ fn merge_prepared_settings_documents(
         decided: HashMap::new(),
     };
     settle_references_to_removed_instances(&mut merged, &mut settlement, &mut conflicts);
+    if !placement.kept.is_empty() {
+        put_new_last(&mut merged, base);
+    }
     let Placement {
         follows,
         left_out,
