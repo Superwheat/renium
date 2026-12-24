@@ -4245,8 +4245,7 @@ fn is_concurrent_edit_message(message: &str) -> bool {
     retryable
         && (message.contains("changed while")
             || message.contains("changed during")
-            || message.contains("Studio changed")
-            || message.contains("Studio structure changed"))
+            || message.contains("Studio changed"))
 }
 
 #[cfg(test)]
@@ -4263,7 +4262,7 @@ mod tests {
             "Studio changed Workspace while native import was staged; retry the sync",
             "Bridge method getEditorBinaryOverlayChunk failed: Studio changed Workspace while native sync was staged: Workspace.Car.Body (property CFrame); retry the sync",
             "Bridge method finishEditorBinaryExport failed: Studio changed Workspace during native export; retry the sync",
-            "Studio structure changed during native export; retry the sync",
+            "Bridge method readEditorBinaryExport failed: Studio changed the place during native export; retry the sync",
             "Studio native Workspace snapshot contains 14632 instances; expected 14633: Studio changed Workspace during native export; retry the sync",
         ] {
             assert!(

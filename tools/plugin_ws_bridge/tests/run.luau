@@ -357,6 +357,20 @@ do
 	equal(#session.serializationJobs, jobs + 1, "Terrain voxels require fresh export without property events")
 	assert(session.cachedPayloadProofs.Workspace == nil)
 
+	local groupsFirst = assert(editorSyncSource:find("function NativeSerialization.appendServiceJob(", 1, true))
+	local groupsLast = assert(editorSyncSource:find("function NativeSerialization.finishSchedule(", groupsFirst, true))
+	luau.load(editorSyncSource:sub(groupsFirst, groupsLast - 1), { environment = { NativeSerialization = native } })()
+	session.nonArchivableByService = {}
+	local function batchOf(first: string, second: string): string
+		session.serializationBatches, session.serializationBatchIds = {}, {}
+		table.clear(session.cachedPayloadProofs)
+		native.appendGroups(session, { { service = first }, { service = second } }, { [first] = {}, [second] = {} })
+		return session.serializationBatches[1].id
+	end
+	proofs[batchOf("Teams", "TestService")] =
+		{ generations = native.captureGenerations(session, { "Teams", "TestService" }), payloadHash = "hash", totalBytes = 42 }
+	assert(session.cachedPayloadProofs[batchOf("Teams", "TestService")], "the same batch reuses its bytes")
+	equal(session.cachedPayloadProofs[batchOf("TestService", "Teams")], nil, "another order needs other bytes")
 end
 
 do
