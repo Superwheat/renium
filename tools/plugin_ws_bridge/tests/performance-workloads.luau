@@ -102,7 +102,7 @@ for side, answers in { server = true, client = false } do
 		end
 	end })
 	local stats = {
-		HeartbeatTime = 0.004, PhysicsStepTime = 0.001, FrameTime = 0.01, MemoryTrackingEnabled = true,
+		HeartbeatTime = 0.004, PhysicsStepTime = 0.001, DataReceiveKbps = 0, PhysicsReceiveKbps = 0, DataSendKbps = 2, FrameTime = 0.01, MemoryTrackingEnabled = true,
 		GetTotalMemoryUsageMb = function() return 3000 end,
 		GetMemoryUsageMbForTag = function(_, tag) return tag.mb end,
 	}
@@ -168,7 +168,9 @@ for side, answers in { server = true, client = false } do
 	assert(sent[#sent] == 60 and table.find(sent, 20) and table.find(sent, 10), "the slot is free again")
 	local snapshot = api.snapshot()
 	assert(snapshot.timingsMs.HeartbeatTime == 4 and snapshot.timingsMs.FrameTime == nil)
-	assert(snapshot.unavailable ~= nil, "render numbers a server lacks are named once")
+	local received = string.find(serde.encode("json", snapshot.unavailable), "does not measure here what this client receives", 1, true)
+	assert(snapshot.counters.DataSendKbps == 2 and (snapshot.counters.DataReceiveKbps == nil) == (side == "client"))
+	assert((received ~= nil) == (side == "client"), "render numbers a server lacks are named once")
 end
 print("Performance: one capture brings the recording, the heartbeat and the scripts")
 
@@ -297,9 +299,38 @@ for side, server in { server = true, client = false } do
 	if server then
 		assert(#traffic.changes.list == 2 and traffic.changes.list[1] == "Workspace.Zombie.CFrame: 120.0 a second, 24 bytes each, 2.81 KB a second", traffic.changes.list[1])
 		assert(traffic.changes.list[2] == "Workspace.Zombie attribute State: 1.0 a second, 20 bytes each, 0.02 KB a second", traffic.changes.list[2])
-		assert(traffic.pingMs.Ann == 120)
+		assert(traffic.pingMs.Ann == 120 and traffic.framesPerSecond == 60)
 	else
 		assert(traffic.changes == nil and traffic.pingMs == nil)
 	end
 end
 print("Traffic: remotes and changes by name, with the connection's own rates and pings")
+
+do
+	local shared, parts, look = {}, {}, nil
+	local function standing(count, home)
+		local parent = { GetFullName = function() return home end }
+		for _ = 1, count do
+			parts[#parts + 1] = { ClassName = "Part", Parent = parent }
+		end
+	end
+	local function counted(after)
+		return luau.load(`local AFTER, LEAST = {after}, 25 {look}`, { environment = {
+			shared = shared,
+			game = { GetService = function(_, name)
+				return { GetDescendants = function() return if name == "Workspace" then parts else {} end }
+			end },
+		} })()
+	end
+	look = fs.readFile("tools/renium/src/studio/automation/monitor/instances.luau")
+	standing(9, "Workspace.Slow")
+	standing(400, "Workspace.Map")
+	assert(counted(false) == nil)
+	standing(21, "Workspace.Slow")
+	standing(25, "Workspace.Shots")
+	local grown = counted(true)
+	assert(grown.now["Part in Workspace.Shots"] == 25 and grown.was["Part in Workspace.Shots"] == 0)
+	assert(grown.now["Part in Workspace.Slow"] == nil and grown.now["Part in Workspace.Map"] == nil, "9 to 30 is 21 more, not 30")
+	assert(next(shared) == nil, "nothing stays in the game")
+end
+print("Instances: what grew is counted before it is left out")

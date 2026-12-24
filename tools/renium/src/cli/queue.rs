@@ -172,6 +172,7 @@ pub(crate) fn step_kind(args: &[String]) -> StepKind {
         Commands::StartStopPlay(play) => return play_kind(&play),
         Commands::Test(test) => return play_kind(&test.into_play_args()),
         Commands::Input(input) if commands::input_only_waits(&input) => return StepKind::Session,
+        Commands::Shot(shot) if shot.run.is_some() => return StepKind::Session,
         Commands::ScriptEdit(edit) => return if edit.stays_local() { Edit } else { Push },
         Commands::PushEditorChanges(push) if push.verify => return StepKind::Check,
         Commands::ComparePlace(cmp) if !cmp.copy => return StepKind::Check,

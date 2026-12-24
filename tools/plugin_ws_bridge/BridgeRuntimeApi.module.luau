@@ -5823,6 +5823,16 @@ updateMouse()
 		end)
 	end
 
+	-- What a client changed in this process comes back later than its own plugin.
+	local function endNetworkSession()
+		runtimeContext.networkSimulation.restore(true)
+		task.delay(DEVICE_RESTORE_DELAY_SECONDS, function()
+			if not playSession.active then
+				runtimeContext.networkSimulation.restore()
+			end
+		end)
+	end
+
 	local function markPlayStopped()
 		playSession.active = false
 		playSession.starting = false
@@ -5831,6 +5841,7 @@ updateMouse()
 		playSession.endedLaunchNonce = playSession.launchNonce or playSession.endedLaunchNonce
 		releasePlayOwnership()
 		endDeviceSession()
+		endNetworkSession()
 	end
 
 	local function matchingOwnedPlayLaunch(ownerGeneration): boolean
@@ -6044,6 +6055,10 @@ updateMouse()
 				local numPlayers = tonumber(params.players)
 				if numPlayers and (numPlayers % 1 ~= 0 or numPlayers < 1 or numPlayers > 8) then
 					return { ok = false, error = "Multiplayer tests require an integer from 1 through 8" }
+				end
+				runtimeContext.networkSimulation.restore()
+				if params.network then
+					runtimeContext.networkSimulation.handle({ action = "set", values = params.network, test = true })
 				end
 				playSession.token += 1
 				playSession.executionPending = true

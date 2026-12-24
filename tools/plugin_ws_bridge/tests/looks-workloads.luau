@@ -8,7 +8,7 @@ local Vector2, Color3, Enum = roblox.Vector2, roblox.Color3, roblox.Enum
 -- Lune has no FromNormalId, and its lookAt gives no turn for a look along +Z.
 local Vector3 = setmetatable({
 	FromNormalId = function(side)
-		return if side == Enum.NormalId.Front then -roblox.Vector3.zAxis else error(side.Name)
+		return if side == Enum.NormalId.Front then -roblox.Vector3.zAxis elseif side == Enum.NormalId.Top then roblox.Vector3.yAxis else error(side.Name)
 	end,
 }, { __index = roblox.Vector3 })
 local CFrame = setmetatable({
@@ -149,6 +149,9 @@ function Fake:PivotTo(place)
 end
 function Fake:GetTags()
 	return {}
+end
+function Fake:GetAttribute(name)
+	return self.attributes and self.attributes[name]
 end
 function Fake:Destroy()
 	self.Parent = nil
@@ -302,13 +305,18 @@ local services = {
 		end,
 		PreloadAsync = function(_, objects)
 			for _, object in objects do
-				arriving[object.MeshId] = nil
+				arriving[object.MeshId or object.Texture] = nil
 			end
 		end,
 	},
 	TextService = {
 		GetTextBoundsAsync = function(_, ask)
 			return Vector2.new(ask.Width, ask.Size * math.ceil(#ask.Text * ask.Size / 2 / ask.Width))
+		end,
+	},
+	MaterialService = {
+		GetMaterialVariant = function(_, material, name)
+			return if material == Enum.Material.Slate and name == "Storm" then {} else nil
 		end,
 	},
 	AssetService = {
@@ -340,7 +348,10 @@ local environment = {
 		return uri
 	end },
 	Instance = { new = function(class)
-		return new(class, nil)
+		return new(class, nil, if class == "Part" then { CFrame = CFrame.new(), Position = Vector3.zero, Transparency = 0 } else nil)
+	end },
+	DateTime = { now = function()
+		return { UnixTimestampMillis = 5000 }
 	end },
 	task = {
 		spawn = function(job)
@@ -349,8 +360,11 @@ local environment = {
 		defer = function(job)
 			table.insert(deferred, job)
 		end,
-		delay = function(_, job)
-			table.insert(delayed, job)
+		delay = function(_, job, ...)
+			local with = table.pack(...)
+			table.insert(delayed, function()
+				job(table.unpack(with, 1, with.n))
+			end)
 		end,
 		wait = function() end,
 	},
@@ -366,7 +380,7 @@ local function pathOf(instance)
 	end
 	return table.concat(names, ".")
 end
-local Looks, View = load("BridgeLooks"), load("BridgeView")
+local Looks, View, Effects = load("BridgeLooks"), load("BridgeView"), load("BridgeEffects")
 local cutout = 0
 local looks = Looks.create({
 	jointFaults = load("BridgeMachines").faults,
@@ -374,6 +388,7 @@ local looks = Looks.create({
 		return if target.Name == "Beast" then { { t = "its Head is anchored", w = 83 } } else {}
 	end,
 	rules = load("BridgeUiFaults"),
+	effects = Effects,
 	screenArea = function()
 		return cutout, 58, Vector2.new(1920, 1080)
 	end,
@@ -411,6 +426,7 @@ local view = View.create({
 	box = looks.box,
 	motion = motion,
 	load = looks.load,
+	effects = Effects,
 	move = function(instance, parent)
 		instance.Parent = parent
 	end,
@@ -505,6 +521,65 @@ local framed = part(Workspace, "Framed", Vector3.new(300, 2, 100), Vector3.new(6
 new("Frame", new("SurfaceGui", framed, { Enabled = true, Face = Enum.NormalId.Front }))
 part(Workspace, "Frame", Vector3.new(300, 2.5, 100), Vector3.new(8, 5, 2), { class = "UnionOperation" })
 expect("a board in a union that is open in front of it", framed, "")
+
+-- Effects: what of them shows nothing, and how far what shows reaches.
+local NumberRange = roblox.NumberRange
+-- Lune's own reads a second number as 0.
+local NumberSequence = { new = function(from, to)
+	local point = roblox.NumberSequenceKeypoint.new
+	return roblox.NumberSequence.new({ point(0, from), point(1, to or from) })
+end }
+local function emitter(parent, name, props)
+	local fields = {
+		Name = name, Enabled = true, Rate = 20, Lifetime = NumberRange.new(1, 1), Speed = NumberRange.new(10, 10), Drag = 0, Acceleration = Vector3.zero,
+		SpreadAngle = Vector2.new(), EmissionDirection = Enum.NormalId.Top, Texture = "", FlipbookLayout = Enum.ParticleFlipbookLayout.None,
+		Size = NumberSequence.new(2, 0), Transparency = NumberSequence.new(0, 1), emitted = 0,
+		Emit = function(self, count)
+			self.emitted += count
+		end,
+	}
+	for key, value in props or {} do
+		fields[key] = value
+	end
+	return new("ParticleEmitter", parent, fields)
+end
+local function attachment(parent, name, position)
+	return new("Attachment", parent, { Name = name, WorldPosition = position, WorldCFrame = CFrame.new(position) })
+end
+local function beam(parent, name, from, to)
+	return new("Beam", parent, { Name = name, Enabled = true, Attachment0 = from, Attachment1 = to, Width0 = 2, Width1 = 2, CurveSize0 = 0, CurveSize1 = 0, Texture = "" })
+end
+local gate = part(Workspace, "Gate", Vector3.new(400, 1, 100), Vector3.new(2, 2, 2), { Material = Enum.Material.Slate, MaterialVariant = "Storm" })
+local core = attachment(gate, "Core", Vector3.new(400, 1, 100))
+emitter(core, "Glow")
+beam(gate, "Ray", core, attachment(gate, "Top", Vector3.new(400, 1.5, 100)))
+expect("a gate whose effects all show", gate, "")
+local box, size = looks.box(gate)
+assert(box.Position == Vector3.new(400, 2, 100) and size == Vector3.new(2, 4, 2), "The glow above it is in the picture, as far as the gate stays large")
+box, size = looks.box(core)
+assert(box.Position == Vector3.new(400, 6, 100) and size == Vector3.new(2, 12, 2), "An attachment is as large as what it emits")
+gate.Material = Enum.Material.Wood
+beam(gate, "Broken", core, nil)
+emitter(core, "Square", { Texture = "rbxassetid://404" })
+emitter(core, "Hidden", { Transparency = NumberSequence.new(1) })
+emitter(core, "Popping", { Rate = 900 })
+emitter(core, "Puff", { Size = NumberSequence.new(2), Transparency = NumberSequence.new(0), FlipbookLayout = Enum.ParticleFlipbookLayout.Grid4x4 })
+emitter(core, "Nitro", { Size = NumberSequence.new(2), Transparency = NumberSequence.new(0), Lifetime = NumberRange.new(0.1, 0.2) })
+emitter(core, "Flat", { Size = NumberSequence.new(2), Transparency = NumberSequence.new(0) })
+emitter(new("Folder", gate), "Lost")
+new("SurfaceAppearance", gate)
+expect(
+	"effects that show nothing or look cheap",
+	gate,
+	"Workspace.Gate.Folder.Lost: draws nothing: its parent is a Folder, not a part or an attachment\n"
+		.. "Workspace.Gate.SurfaceAppearance: draws nothing: only a MeshPart takes a SurfaceAppearance, and its parent is a Part\n"
+		.. "Workspace.Gate.Broken: draws nothing: Attachment1 not set\n"
+		.. "Workspace.Gate.Core.Hidden: draws nothing: Transparency is 1 all its life\n"
+		.. "Workspace.Gate.Core.Square: texture did not load (Failure)\n"
+		.. "Workspace.Gate: MaterialVariant Storm does not show: MaterialService has none of that name for Wood\n"
+		.. "Workspace.Gate.Core.Popping: Rate 900: Roblox emits at most 400 a second from one emitter, 100 on phones\n"
+		.. "Workspace.Gate.Core.Flat: its particles vanish at once when their time is over; end Transparency at 1 or Size at 0"
+)
 
 -- A folder is asked about for the things in it.
 local props = new("Folder", Workspace, { Name = "Props" })
@@ -632,6 +707,34 @@ assert(left.Position.X - right.Position.X >= 1 and math.abs(left.Position.Y - ri
 view.release()
 local lost = view.cameraCapture({ action = "prepare", path = "ReplicatedStorage.Models.Bow" }, nil, "lease")
 assert(lost.error == "Path segment 'Bow' not found", lost.error)
+
+-- A stored effect gets a part to be drawn at, and is played.
+local hit = new("Folder", new("Folder", ReplicatedStorage, { Name = "Fx" }), { Name = "Hit" })
+emitter(hit, "Sparks", { Enabled = false, Texture = "spark", attributes = { EmitCount = 30 } })
+emitter(hit, "Smoke", { Rate = 0, attributes = { EmitDelay = 0.1 } })
+emitter(hit, "Dust")
+arriving.spark = true
+shot = view.cameraCapture({ action = "prepare", path = "ReplicatedStorage.Fx.Hit" }, nil, "lease")
+assert(shot.ok and not arriving.spark, shot.error)
+assert(shot.effect == "1 emitter running, about 20 particles at a time; 2 emitters waiting for a script to emit; --frames-ms 0,90,220,440,720,1100 shows the burst", shot.effect)
+local holder = eye.children[1].children[1].children[2]
+assert(holder.ClassName == "Part" and holder.Anchored and #holder.children == 3, "Its emitters stand at one part")
+local played = view.cameraCapture({ action = "play", token = shot.token }, nil, "lease")
+assert(played.ok and played.actionUnixMs == 5000)
+assert(played.effect == "1 emitter running, about 20 particles at a time; 2 bursts of 46 particles, gone after 1.1 s; no EmitCount attribute on Smoke, so 16 each", played.effect)
+assert(holder.children[1].emitted == 30 and holder.children[2].emitted == 0 and holder.children[3].emitted == 0)
+delayed[#delayed]()
+assert(holder.children[2].emitted == 16 and hit.children[1].emitted == 0, "Later, as its EmitDelay says")
+assert(view.cameraCapture({ action = "restore", token = shot.token }, nil, "lease").ok and #eye.children == 0)
+assert(not view.cameraCapture({ action = "play", token = shot.token }, nil, "lease").ok)
+local flash = beam(gate, "Flash", core, core)
+flash.Enabled, flash.attributes = false, { EmitDuration = 0.2 }
+shot = view.cameraCapture({ action = "prepare", path = "Workspace.Gate.Flash" }, nil, "lease")
+view.cameraCapture({ action = "play", token = shot.token }, nil, "lease")
+assert(flash.Enabled, "A beam that is off is turned on")
+view.release()
+delayed[#delayed]()
+assert(not flash.Enabled, "and is as it was afterwards")
 
 Run.running = true
 eye.CFrame = CFrame.new(0, 10, -300)

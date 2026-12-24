@@ -4,9 +4,15 @@ local roblox = require("@lune/roblox")
 
 local PREVIOUS = "Failed to start the test because a previous one is still in progress"
 local moduleSource = fs.readFile("tools/plugin_ws_bridge/BridgeRuntimeApi.module.luau")
+local NetworkSimulation = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeNetworkSimulation.module.luau"))()
 
 local function studio(role)
-	local self = { calls = {}, executions = 0, running = role ~= "edit", endTestWorks = true, refusals = 0 }
+	local network = {}
+	for _, direction in { "Inbound", "Outbound" } do
+		network[`{direction}NetworkMinDelayMs`], network[`{direction}NetworkJitterMs`] = 0, 0
+		network[`{direction}NetworkLossPercent`] = 0
+	end
+	local self = { network = network, later = {}, calls = {}, executions = 0, running = role ~= "edit", endTestWorks = true, refusals = 0 }
 	local now, waiting = 0, {}
 	local executor
 	local function resume(thread, ...)
@@ -92,7 +98,7 @@ local function studio(role)
 					coroutine.yield()
 					return 1 / 60
 				end,
-				delay = function() end,
+				delay = function(_, callback) table.insert(self.later, callback) end,
 				cancel = function(thread)
 					coroutine.close(thread)
 					executor = if executor == thread then nil else executor
@@ -104,6 +110,7 @@ local function studio(role)
 	self.api = RuntimeApi.create({}, {
 		runtimeId = `test-{role}`,
 		bridgeRole = role,
+		networkSimulation = NetworkSimulation.create(function() return network end),
 		assertRequestLeaseActive = function() end,
 		assertSessionOwnership = function() end,
 	})
@@ -153,6 +160,32 @@ do
 	assert(not ended.running and not ended.executing and ended.lastResult == true)
 	local second = edit.play({ start = true, launchNonce = "second" })
 	assert(second.launchNonce == "second" and edit.executions == 2, "the next test starts the moment the last one ended")
+
+	edit = studio("edit")
+	edit.network.OutboundNetworkMinDelayMs = 5
+	edit.play({ start = true, launchNonce = "delayed", network = { inDelay = 100, outDelay = 90 } })
+	local function delays()
+		return `{edit.network.InboundNetworkMinDelayMs} {edit.network.OutboundNetworkMinDelayMs}`
+	end
+	assert(delays() == "100 90", "the delay stands before Studio starts the test")
+	edit.finishTest()
+	edit.play({ start = true, launchNonce = "undelayed" })
+	assert(delays() == "0 5", "a start without one runs on Studio's own values")
+	edit.finishTest()
+	edit.play({ start = true, launchNonce = "delayed-again", network = { inDelay = 100 } })
+	for _, callback in edit.later do
+		callback()
+	end
+	assert(delays() == "100 5", "the end of an earlier test leaves a running one alone")
+	edit.finishTest()
+	assert(delays() == "0 5", "the end of the test brings Studio's own values back")
+	edit.play({ start = true, launchNonce = "changed", network = { inDelay = 100, outDelay = 90 } })
+	edit.network.InboundNetworkMinDelayMs = 400
+	edit.finishTest()
+	assert(delays() == "400 5", "what a client changed waits for its own plugin")
+	edit.network.InboundNetworkMinDelayMs = 100
+	edit.later[#edit.later]()
+	assert(delays() == "0 5", "and comes back after it")
 
 	edit = studio("edit")
 	edit.play({ start = true, players = 2, launchNonce = "windows" })
