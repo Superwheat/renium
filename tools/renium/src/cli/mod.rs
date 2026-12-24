@@ -4190,6 +4190,8 @@ pub(super) struct PushEditorChangesArgs {
     /// What the named files no longer give.
     #[arg(skip)]
     pub(crate) dropped: Option<std::sync::Arc<crate::automation::reconcile::ReconcilePushPlan>>,
+    #[arg(skip)]
+    pub(crate) lost_stores: Vec<PathBuf>,
     #[arg(
         help = "Skip the Studio review and protected property writes (prefer --yes)",
         long
@@ -4249,6 +4251,7 @@ impl PushEditorChangesArgs {
             last_sync: None,
             written_stores: None,
             dropped: None,
+            lost_stores: Vec::new(),
             no_review: false,
             yes: false,
             review_report: false,
