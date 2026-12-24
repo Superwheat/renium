@@ -2133,7 +2133,7 @@ fn capture_pending(
         {
             captured.entry(descendant.clone()).or_insert(None);
         }
-        if !path.is_dir() {
+        if !path.is_dir() || path.is_symlink() {
             continue;
         }
         for entry in WalkDir::new(path)
@@ -2178,7 +2178,8 @@ fn directory_event_paths(
     let mut paths = BTreeSet::new();
     for path in &event.paths {
         let path = absolute(path.clone(), &project.root);
-        let directory = path.is_dir() || baseline.get(&path).is_some_and(|stamp| stamp.directory);
+        let folder = path.is_dir() && !path.is_symlink();
+        let directory = folder || baseline.get(&path).is_some_and(|stamp| stamp.directory);
         if structural && directory && relevant(project, &path) {
             paths.extend(
                 baseline
@@ -2186,7 +2187,7 @@ fn directory_event_paths(
                     .filter(|candidate| candidate.starts_with(&path))
                     .cloned(),
             );
-            if path.is_dir() {
+            if folder {
                 // A failure comes as an event of its own.
                 let _ = project.watcher.cover(&path);
                 for entry in WalkDir::new(&path)
@@ -2246,6 +2247,12 @@ fn queue_path(
     pending: &mut BTreeSet<PathBuf>,
     blocked: &mut BTreeMap<PathBuf, Option<FileStamp>>,
 ) -> bool {
+    let edited_after_failure = (blocked.get(path)).is_some_and(|attempted| *attempted != current);
+    if edited_after_failure {
+        // What failed with it goes with it again.
+        blocked.retain(|path, attempted| attempted.is_none() && is_store_path(path));
+        blocked.remove(path);
+    }
     let synced = baseline.get(path).copied() == current;
     if synced || current.is_none() && project.lost_with_a_store(baseline, path) {
         blocked.remove(path);
@@ -2254,12 +2261,7 @@ fn queue_path(
         }
         return pending.remove(path);
     }
-    let added = pending.insert(path.to_path_buf());
-    let edited_after_failure = (blocked.get(path)).is_some_and(|attempted| *attempted != current);
-    if edited_after_failure {
-        blocked.remove(path);
-    }
-    added || edited_after_failure
+    pending.insert(path.to_path_buf()) || edited_after_failure
 }
 
 fn missing_stores(
@@ -4464,6 +4466,35 @@ mod tests {
             Vec::<&PathBuf>::new()
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn files_that_failed_together_go_again_once_one_of_them_changed() {
+        let root = PathBuf::from("test-project");
+        let project = project_at(&root);
+        let [bad, good, lost] =
+            ["src/bad.luau", "src/good.luau", "src/Gone.renium"].map(|path| root.join(path));
+        let attempted = FileStamp {
+            directory: false,
+            link: false,
+            length: 8,
+            hash: 1,
+        };
+        let edited = FileStamp {
+            hash: 2,
+            ..attempted
+        };
+        for (now, left) in [(Some(attempted), 3), (Some(edited), 1), (None, 1)] {
+            let mut pending = BTreeSet::from([bad.clone(), good.clone()]);
+            let mut blocked = BTreeMap::from([
+                (bad.clone(), Some(attempted)),
+                (good.clone(), Some(attempted)),
+                (lost.clone(), None),
+            ]);
+            let baseline = BTreeMap::new();
+            let again = queue_path(&project, &baseline, (&bad, now), &mut pending, &mut blocked);
+            assert_eq!((again, blocked.len()), (left == 1, left));
+        }
     }
 
     #[test]
