@@ -1,11 +1,14 @@
 use std::cell::OnceCell;
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use clap::ValueEnum;
 use clap::builder::PossibleValue;
 use rayon::prelude::*;
+use regex::Regex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use walkdir::WalkDir;
@@ -144,6 +147,9 @@ fn one_or_several<'de, D: serde::Deserializer<'de>>(
 /// `details` everything the store says of the asset.
 fn store_result(item: &Value, details: bool) -> Value {
     let (asset, creator) = (&item["asset"], &item["creator"]);
+    let length = &asset["durationSeconds"];
+    // The store tells whole seconds, rounded down.
+    let length = if *length == 0 { &json!("<1") } else { length };
     let mut record = if details { asset.clone() } else { json!({}) };
     let (image, price) = (json!(named::store_image(item)), json!(named::price(item)));
     for (key, value) in [
@@ -151,6 +157,10 @@ fn store_result(item: &Value, details: bool) -> Value {
         ("name", &asset["name"]),
         ("assetTypeId", &asset["assetTypeId"]),
         ("textureId", &image),
+        ("seconds", length),
+        ("audioType", &asset["audioType"]),
+        ("genre", &asset["genre"]),
+        ("artist", &asset["artist"]),
         ("hasScripts", &asset["hasScripts"]),
         ("price", &price),
         ("creator", &creator["name"]),
@@ -169,14 +179,42 @@ fn store_result(item: &Value, details: bool) -> Value {
     record
 }
 
+/// Says of each sound among `records` how it sounds.
+fn add_heard<'a>(records: impl Iterator<Item = &'a mut Value>) {
+    let records = Vec::from_iter(records);
+    let id = |record: &Value| record["id"].as_u64();
+    let heard = super::sounds::library(records.iter().filter_map(|record| id(record)));
+    for record in records {
+        if let Some(told) = id(record).and_then(|id| heard.get(&id)?.told(0.0)) {
+            record["heard"] = json!(told);
+        }
+    }
+}
+
 pub(crate) fn asset_search_command(args: AssetSearchArgs) -> anyhow::Result<()> {
-    let mut result = match named::listed_ids(&args.query) {
-        Some(ids) => json!({ "results": named::Assets::records(&ids) }),
-        None => store_search(&args)?,
+    let (mut ids, mut words) = (Vec::new(), Vec::new());
+    for text in &args.query {
+        match named::listed_ids(text) {
+            Some(listed) => ids.extend(listed),
+            None => words.push(text.as_str()),
+        }
+    }
+    let mut result = match words.is_empty() {
+        true => json!({}),
+        false => store_search(&args, &words.join(" "))?,
     };
+    let mut records = named::Assets::records(&ids);
+    if args.details {
+        add_heard(
+            records
+                .iter_mut()
+                .filter(|record| record["type"] == "Audio"),
+        );
+    }
+    records.extend(items(&result, "results").iter().cloned());
     if let Some(shot) = args.shot {
         let shown = |record: &Value| record["textureId"].as_u64().or(record["id"].as_u64());
-        let ids = (items(&result, "results").iter().enumerate())
+        let ids = (records.iter().enumerate())
             .filter(|(_, record)| record["problem"].is_null())
             .filter_map(|(index, record)| Some((index + 1, shown(record)?)))
             .collect::<Vec<_>>();
@@ -193,27 +231,38 @@ pub(crate) fn asset_search_command(args: AssetSearchArgs) -> anyhow::Result<()> 
             result["noPicture"] = json!(missing);
         }
     }
+    result["results"] = json!(records);
     print_json_output(&result, false)
 }
 
-fn store_search(args: &AssetSearchArgs) -> anyhow::Result<Value> {
+fn store_search(args: &AssetSearchArgs, words: &str) -> anyhow::Result<Value> {
     let asset_type = args.asset_type.to_possible_value();
     let asset_type = asset_type.as_ref().map(PossibleValue::get_name);
+    let (category, kinds) = match asset_type {
+        Some("Music" | "SoundEffect") => (Some("Audio"), asset_type),
+        _ => (asset_type, None),
+    };
+    let creator = args.creator.as_deref().map(crate::cloud::user_id);
+    let creator = creator.transpose()?;
     let mut result = crate::cloud::assets::search(
         &json!({
             "scope": "creator-store",
-            "query": args.query,
-            "assetType": asset_type,
+            "query": words,
+            "assetType": category,
             "maxResults": args.limit,
             "cursor": args.cursor,
+            "options": { "audioTypes": kinds, "userId": creator },
         }),
         None,
     )
     .map_err(|failure| anyhow::anyhow!(failure.0.m))?;
     result["assetType"] = json!(asset_type);
-    let records = (items(&result, "results").iter())
+    let mut records = (items(&result, "results").iter())
         .map(|item| store_result(item, args.details))
         .collect::<Vec<_>>();
+    if args.details && category == Some("Audio") {
+        add_heard(records.iter_mut());
+    }
     result["results"] = json!(records);
     Ok(result)
 }
@@ -406,12 +455,37 @@ fn lines_of(entry: &Value) -> String {
     }
 }
 
+/// A long line cut short to what is around the byte `at`; a gap that pushes
+/// code out of sight is given by its length.
+fn excerpt(line: &str, at: usize) -> String {
+    static GAP: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\s{16,}").expect("a pattern of this file"));
+    let before = line[..line.floor_char_boundary(at)].char_indices().rev();
+    let start = match at < HIT_TEXT_LIMIT / 2 {
+        true => 0,
+        false => before
+            .take(HIT_TEXT_LIMIT / 4)
+            .last()
+            .map_or(0, |(from, _)| from),
+    };
+    let start = line[..start].trim_end().len();
+    let text = GAP.replace_all(&line[start..], |gap: &regex::Captures| {
+        format!(" [{} spaces] ", gap[0].len())
+    });
+    let mark = if start > 0 { "\u{2026}" } else { "" };
+    match text.char_indices().nth(HIT_TEXT_LIMIT) {
+        Some((cut, _)) => format!("{mark}{}\u{2026}", &text[..cut]),
+        None => format!("{mark}{text}"),
+    }
+}
+
 /// One hit as a `LINE: text` line, or a context line around a hit as
 /// `LINE- text`, without the indentation and with a long line cut short.
 /// `range` stands in for the line number of a hit on the first line of the
 /// function it gives the lines of: `FIRST-LAST: text`.
 fn push_hit_line(text: &mut String, hit: &Value, range: Option<&str>) {
-    let line = hit["text"].as_str().unwrap_or_default().trim();
+    let whole = hit["text"].as_str().unwrap_or_default();
+    let line = whole.trim();
     let mark = if hit["context"] == json!(true) {
         '-'
     } else {
@@ -426,9 +500,10 @@ fn push_hit_line(text: &mut String, hit: &Value, range: Option<&str>) {
         }
     }
     match line.char_indices().nth(HIT_TEXT_LIMIT) {
-        Some((cut, _)) if hit["whole"] != json!(true) => {
-            text.push_str(&line[..cut]);
-            text.push('\u{2026}');
+        Some(_) if hit["whole"] != json!(true) => {
+            let indentation = whole.len() - whole.trim_start().len();
+            let at = hit["at"].as_u64().unwrap_or(0) as usize;
+            text.push_str(&excerpt(line, at.saturating_sub(indentation)));
         }
         _ => text.push_str(line),
     }
@@ -529,7 +604,9 @@ fn push_script_lines(text: &mut String, result: &Value) -> u64 {
 fn push_script_row(text: &mut String, result: &Value) {
     text.push_str(result["path"].as_str().unwrap_or_default());
     if let Some(shown) = result.get("shown") {
-        text.push_str(&format!(" {shown} of {}\n", result["count"]));
+        text.push_str(&format!(" {shown} of {}", result["count"]));
+        push_mark(text, result);
+        text.push('\n');
         return;
     }
     match (result.get("count"), result.get("lines")) {
@@ -711,6 +788,9 @@ pub(crate) fn script_grep_command(
     }
     if args.untranslated {
         return print_script_hits(super::texts::untranslated(&root, &source, &args));
+    }
+    if args.backdoors {
+        return print_script_hits(super::backdoors::backdoors(&root, &source, &args));
     }
     let mut texts = args.texts;
     let mut words = args.paths;
@@ -1631,6 +1711,19 @@ impl<'a> ScriptMapping<'a> {
         mapped_script(self.built()?, requested)
     }
 
+    /// The scripts whose path `is_asked` for, with their texts.
+    pub(super) fn texts(
+        &self,
+        is_asked: impl Fn(&str) -> bool,
+    ) -> Result<Vec<(String, String)>, Failure> {
+        let files = self.tree().0.iter();
+        let files = files.map(|file| (relative(self.root, file), file));
+        files
+            .filter(|(path, _)| is_asked(path))
+            .map(|(path, file)| Ok((path, read_script(file, "script-grep")?)))
+            .collect()
+    }
+
     pub(super) fn built(&self) -> Result<&SourcemapNode, Failure> {
         loaded_once(&self.built, || {
             let loaded = config::try_load_project(None, Some(self.root))?
@@ -2204,8 +2297,17 @@ fn script_grep_shaped(
     }
     let matched = searched.scripts.iter().zip(hits);
     let matched = matched.filter(|(_, hits)| !hits.is_empty());
-    let matched = matched.map(|((path, source), hits)| MatchedScript { path, source, hits });
-    let mut result = grep_result(&matched.collect::<Vec<_>>(), &request, &query, text);
+    let matched = matched.map(|((path, source), hits)| MatchedScript {
+        path,
+        source,
+        hits,
+        copies: Vec::new(),
+    });
+    let mut matched = matched.collect::<Vec<_>>();
+    if text && !request.query.is_empty() {
+        matched = without_copies(matched);
+    }
+    let mut result = grep_result(&matched, &request, &query, text);
     if !notes.is_empty() {
         result["note"] = json!(notes.join("\n"));
     }
@@ -2289,12 +2391,7 @@ fn searched_scripts(
     request: &ScriptGrep,
 ) -> Result<Vec<(String, String)>, Failure> {
     let excluded = excluded_text(request);
-    let files = mapping.tree().0.iter();
-    let files = files.map(|file| (relative(mapping.root, file), file));
-    let files = files.filter(|(path, _)| scopes.holds(path) && !excluded(path));
-    files
-        .map(|(path, file)| Ok((path, read_script(file, "script-grep")?)))
-        .collect()
+    mapping.texts(|path| scopes.holds(path) && !excluded(path))
 }
 
 /// The numbers of the matching lines of each script a grep searches.
@@ -2474,6 +2571,49 @@ struct MatchedScript<'a> {
     path: &'a str,
     source: &'a str,
     hits: Vec<usize>,
+    /// The other scripts with the same text.
+    copies: Vec<&'a str>,
+}
+
+/// Tells of each text that several scripts have once, with the first of them.
+fn without_copies(scripts: Vec<MatchedScript>) -> Vec<MatchedScript> {
+    let mut first = HashMap::<_, usize>::new();
+    let mut kept = Vec::<MatchedScript>::with_capacity(scripts.len());
+    for script in scripts {
+        match first.entry(script.source) {
+            Entry::Occupied(at) => kept[*at.get()].copies.push(script.path),
+            Entry::Vacant(at) => {
+                at.insert(kept.len());
+                kept.push(script);
+            }
+        }
+    }
+    kept
+}
+
+/// The mark of a script whose text `copies` have too: how many they are and
+/// the folder they are all in.
+pub(super) fn copies_mark(path: &str, copies: &[&str]) -> Option<String> {
+    let shared = |one: &str, other: &str| {
+        let same = one.split_inclusive('/').zip(other.split_inclusive('/'));
+        let same = same.take_while(|(one, other)| one == other && one.ends_with('/'));
+        same.map(|(part, _)| part.len()).sum::<usize>()
+    };
+    let folder = copies.iter().map(|copy| shared(path, copy)).min()?;
+    let (count, scripts) = match copies.len() {
+        1 => (1, "script has"),
+        count => (count, "scripts have"),
+    };
+    let folder = path[..folder].trim_end_matches('/');
+    Some(format!("{count} more {scripts} this text, all in {folder}"))
+}
+
+fn script_result(script: &MatchedScript) -> Value {
+    let mut result = json!({ "path": script.path });
+    if let Some(mark) = copies_mark(script.path, &script.copies) {
+        result["mark"] = json!(mark);
+    }
+    result
 }
 
 fn total_matches(scripts: &[MatchedScript]) -> usize {
@@ -2484,7 +2624,8 @@ fn total_matches(scripts: &[MatchedScript]) -> usize {
 /// scripts.
 fn script_grep_counts(scripts: &[MatchedScript], limit: usize, text: bool) -> Value {
     let counted = scripts.iter().take(limit).map(|script| {
-        let mut result = json!({ "path": script.path, "count": script.hits.len() });
+        let mut result = script_result(script);
+        result["count"] = json!(script.hits.len());
         if text {
             result["lines"] = json!(script.source.lines().count());
         }
@@ -2596,10 +2737,16 @@ fn script_grep_lines(
     }
     let listed = (0..scripts.len()).filter(|&index| later[index] || !shown[index].is_empty());
     let listed = listed.collect::<Vec<_>>();
+    let place = |hit: &mut Value| {
+        let line = hit["text"].as_str().unwrap_or_default();
+        if line.len() > HIT_TEXT_LIMIT {
+            hit["at"] = json!(ranking.at(line));
+        }
+    };
     let result = |&index: &usize| {
         let (script, shown) = (&scripts[index], &shown[index]);
         let lines = script.source.lines().collect::<Vec<_>>();
-        let hits = match only {
+        let mut hits = match only {
             Some(query) => shown
                 .iter()
                 .flat_map(|&line| {
@@ -2612,7 +2759,11 @@ fn script_grep_lines(
                 hits_in_context(shown, around, (1, lines.len()), &lines)
             }
         };
-        let mut result = json!({ "path": script.path, "hits": hits });
+        if text {
+            hits.iter_mut().for_each(place);
+        }
+        let mut result = script_result(script);
+        result["hits"] = json!(hits);
         mark_shown(&mut result, shown.len(), script);
         result
     };
@@ -2813,7 +2964,7 @@ fn script_grep_functions(scripts: &[MatchedScript], limit: usize, text: bool) ->
         let after = scripts.len().min(limit).saturating_sub(index + 1);
         let spent = spend_lines(groups, &lines, &mut left, after, text);
         total_lines += spent.lines;
-        let mut result = json!({ "path": script.path });
+        let mut result = script_result(script);
         if let Some(error) = parse_error {
             result["parseError"] = json!(error);
         }
@@ -3723,11 +3874,20 @@ mode = other
         }
         std::fs::create_dir_all(source.join("Many")).unwrap();
         for number in 10..61 {
-            std::fs::write(source.join(format!("Many/Grab{number}.luau")), "Grab()\n").unwrap();
+            let text = format!("Grab({number})\n");
+            std::fs::write(source.join(format!("Many/Grab{number}.luau")), text).unwrap();
+            let gap = " ".repeat(400);
+            let text = format!("local kept = 1{gap}Hide()\n");
+            std::fs::write(source.join(format!("Many/Weld{number}.luau")), text).unwrap();
         }
+        assert_eq!(
+            texts("Hide", json!({})),
+            "src/Many/Weld10.luau (50 more scripts have this text, all in src/Many)\n\
+             1: \u{2026} [400 spaces] Hide()"
+        );
         let told = texts("Grab", json!({}));
         assert!(
-            told.starts_with("src/Many/Grab10.luau\n1: Grab()\n"),
+            told.starts_with("src/Many/Grab10.luau\n1: Grab(10)\n"),
             "{told}"
         );
         assert!(told.contains("\nsrc/Many: Grab30 1, Grab31 1, "), "{told}");

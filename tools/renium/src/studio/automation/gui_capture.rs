@@ -22,7 +22,7 @@ impl Source {
         cfg!(windows) || matches!(self, Self::View)
     }
 
-    fn pixels(
+    pub(super) fn pixels(
         &self,
         bridge: &BridgeServer,
         target: BridgeTarget,
@@ -90,13 +90,15 @@ pub(super) struct Picture {
     pub(super) languages: Option<Value>,
 }
 
-/// `see` tells what the captured runtime sees, in the preview a token names.
+/// `see` tells what the captured runtime sees, in the preview a token names;
+/// `view` is kept in the picture.
 pub(super) fn capture(
     args: &ShotArgs,
     bridge: &BridgeServer,
     target: BridgeTarget,
     source: &Source,
     output: &Path,
+    view: Option<&str>,
     see: impl Fn(Option<&Value>) -> Value,
 ) -> Result<Picture> {
     let player = args.player.as_deref();
@@ -108,7 +110,7 @@ pub(super) fn capture(
         && args.size.is_none()
     {
         #[cfg(target_os = "macos")]
-        if let Source::Window(window) = source {
+        if let (Source::Window(window), None) = (source, view) {
             let (width, height) = input_inject::capture_window_png(window, output)?;
             return Ok(Picture {
                 width,
@@ -122,7 +124,8 @@ pub(super) fn capture(
         }
         let (width, height, pixels) = source.pixels(bridge, target, player, &Value::Null)?;
         let (written, seen) = thread::scope(|scope| {
-            let writing = scope.spawn(|| input_inject::write_png(output, width, height, &pixels));
+            let writing =
+                scope.spawn(|| input_inject::write_png(output, width, height, &pixels, view));
             let seen = see(None);
             (writing.join(), seen)
         });
@@ -200,7 +203,7 @@ pub(super) fn capture(
         }
         (pixels, (w, h)) = (cut, size);
     }
-    input_inject::write_png(output, w, h, &pixels)?;
+    input_inject::write_png(output, w, h, &pixels, view.filter(|_| size.is_none()))?;
     info["phasesMs"] = json!({"prepare":prepared.duration_since(started).as_millis(),"capture":captured.duration_since(prepared).as_millis(),"finish":captured.elapsed().as_millis()});
     Ok(Picture {
         width: w,

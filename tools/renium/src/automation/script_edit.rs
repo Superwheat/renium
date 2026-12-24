@@ -3,21 +3,25 @@
 //! every replacement of every file applies and every changed file parses.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
+use std::sync::LazyLock;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Args;
+use regex::{Regex, RegexBuilder};
 use serde_json::{Value, json};
 
 use super::block_move::{Side, move_block};
+use super::luau_types::{Analysis, modern, scripts_of, told_olds};
 use super::requires::{Written, astray, circle_with, stands_at};
 use super::tools::{
     ScriptMapping, has_script_extension, read_script, relative, resolve_read_target,
     scripts_of_folder, split_target,
 };
+use crate::app::mcp::checks::quoted;
 use crate::app::output::{ReportedFailure, emit_global_output};
 use crate::bytecode::apply_file_mutations;
 use crate::bytecode::edit::{ScriptFileEntry, register_script_file};
@@ -66,6 +70,31 @@ pub(crate) struct ScriptEditArgs {
         long
     )]
     all: bool,
+    #[arg(
+        help = "Read each OLD as a regular expression, in which ^ and $ are the ends of a line; NEW takes $1 for what its first group matched",
+        short = 'E',
+        long
+    )]
+    regex: bool,
+    #[arg(
+        help = "Find whole words only: -w wait leaves waitForMap and await alone",
+        short = 'w',
+        long = "word-regexp",
+        alias = "word"
+    )]
+    word: bool,
+    #[arg(
+        help = "Write the newer name of Roblox's API for every old one that does the same (wait -> task.wait, :connect -> :Connect) in the script or folder, and list the others; takes no OLD NEW",
+        long,
+        conflicts_with_all = ["new", "to", "strict"]
+    )]
+    modernize: bool,
+    #[arg(
+        help = "Begin with --!strict every script of the script or folder that has no type error under it; takes no OLD NEW",
+        long,
+        conflicts_with_all = ["new", "to"]
+    )]
+    strict: bool,
     #[arg(help = "Write the files and push nothing", long)]
     no_push: bool,
     #[arg(
@@ -93,6 +122,15 @@ impl ScriptEditArgs {
 struct Pair {
     old: String,
     new: String,
+    /// What OLD means where it is not taken as text.
+    pattern: Option<Regex>,
+}
+
+/// What a call does to scripts without a text of its own.
+#[derive(Clone, Copy, PartialEq)]
+enum Rewrite {
+    Modernize,
+    Strict,
 }
 
 struct Target {
@@ -106,12 +144,42 @@ struct Request {
     /// of stdin.
     new: bool,
     draft: Option<String>,
+    rewrite: Option<Rewrite>,
     /// The module the parts named after the first target move into.
     to: Option<String>,
     all: bool,
     no_push: bool,
     place: Option<String>,
     project: Option<PathBuf>,
+}
+
+impl Pair {
+    /// Reads OLD as a regular expression, or as text that is a whole word, and
+    /// NEW as what replaces it: `$1` or `\1` for a group.
+    fn read_as_pattern(&mut self, regex: bool, word: bool) -> Result<()> {
+        static GROUP: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"[$\\](\d+)").expect("a pattern of this file"));
+        let old = lf(&self.old).into_owned();
+        let text = match regex {
+            true => old,
+            false => regex::escape(&old),
+        };
+        let text = match word {
+            true => format!(r"\b{{start-half}}(?:{text})\b{{end-half}}"),
+            false => text,
+        };
+        let read = RegexBuilder::new(&text).multi_line(true).build();
+        let read = read.map_err(|error| {
+            let reason = super::script_query::refusal(&self.old, &error.to_string());
+            anyhow!(reason.replace("use rbx sg -E", "use -E"))
+        })?;
+        self.new = match regex {
+            true => GROUP.replace_all(&self.new, "$${$1}").into_owned(),
+            false => self.new.replace('$', "$$"),
+        };
+        self.pattern = Some(read);
+        Ok(())
+    }
 }
 
 /// The option a value is, as `--no-push` or `--place=NAME`.
@@ -147,10 +215,19 @@ fn edit_request(mut args: ScriptEditArgs) -> Result<Request> {
             "-f FILE comes after the pairs of the file before it (rbx se FILE OLD NEW -f FILE OLD NEW); put -- before an OLD that starts with -f"
         );
     }
+    let asks = |given: bool, flag: &str| given || args.edits.iter().any(|value| value == flag);
     let mut request = Request {
         targets: Vec::new(),
         new: args.new,
         draft: None,
+        rewrite: match (
+            asks(args.modernize, "--modernize"),
+            asks(args.strict, "--strict"),
+        ) {
+            (true, _) => Some(Rewrite::Modernize),
+            (_, true) => Some(Rewrite::Strict),
+            _ => None,
+        },
         to: args.to,
         all: args.all,
         no_push: args.no_push,
@@ -166,6 +243,10 @@ fn edit_request(mut args: ScriptEditArgs) -> Result<Request> {
         match value.as_str() {
             "--all" => request.all = true,
             "--no-push" => request.no_push = true,
+            "-E" | "--regex" => args.regex = true,
+            "-w" | "--word-regexp" => args.word = true,
+            "-Ew" | "-wE" => (args.regex, args.word) = (true, true),
+            "--modernize" | "--strict" => {}
             "--to" if request.to.is_none() && target.pairs.is_empty() => {
                 request.to = Some(values.next().context("--to needs a MODULE after it")?);
             }
@@ -201,6 +282,11 @@ fn edit_request(mut args: ScriptEditArgs) -> Result<Request> {
                 );
                 request.targets.push(finished);
             }
+            _ if request.rewrite.is_some() => {
+                let file = std::mem::replace(&mut target.file, value);
+                let pairs = Vec::new();
+                request.targets.push(Target { file, pairs });
+            }
             _ if request.to.is_some() => bail!(
                 "--to takes one FILE with its lines or parts and the module they go to (rbx se Shop:120-310 --to ShopPrices), no OLD NEW pairs"
             ),
@@ -218,15 +304,24 @@ fn edit_request(mut args: ScriptEditArgs) -> Result<Request> {
                         option_hint(&value)
                     );
                 };
-                target.pairs.push(Pair { old: value, new });
+                target.pairs.push(Pair {
+                    old: value,
+                    new,
+                    pattern: None,
+                });
             }
         }
     }
     request.targets.push(target);
+    if args.regex || args.word {
+        let targets = request.targets.iter_mut();
+        for pair in targets.flat_map(|target| &mut target.pairs) {
+            pair.read_as_pattern(args.regex, args.word)?;
+        }
+    }
     let mut targets = request.targets.iter();
-    if let Some(empty) =
-        targets.find(|target| target.pairs.is_empty() && !request.new && request.to.is_none())
-    {
+    let takes_pairs = !request.new && request.to.is_none() && request.rewrite.is_none();
+    if let Some(empty) = targets.find(|target| takes_pairs && target.pairs.is_empty()) {
         bail!(
             "{} has no OLD NEW pair (rbx se FILE OLD NEW; rbx se FILE --new DRAFT creates a script)",
             empty.file
@@ -348,41 +443,52 @@ fn with_line_breaks(text: &str, range: &Range<usize>, new: &str) -> String {
     out
 }
 
-/// Replaces `old` in `text` by `new`, both given with LF line breaks: its one
-/// occurrence, or every one with `all`. The lines that stay and the text
+/// Replaces the OLD of a pair in `text` by its NEW: its one occurrence, or
+/// every one with `all`. The lines that stay and the text
 /// around a replacement are kept byte for byte (`with_line_breaks`). An OLD
 /// that ends in a line break also means the last line of a file that has none
 /// there.
-fn replace(text: &str, old: &str, new: &str, all: bool) -> Result<Replaced, Miss> {
+fn replace(text: &str, pair: &Pair, all: bool) -> Result<Replaced, Miss> {
     let view = LfView::new(text);
-    let mut starts = view
-        .text
-        .match_indices(old)
-        .map(|(at, _)| at)
-        .collect::<Vec<_>>();
-    let (mut old, mut new) = (old, new);
-    if starts.is_empty() {
+    let (old, new) = (lf(&pair.old), lf(&pair.new));
+    let mut found = match &pair.pattern {
+        Some(pattern) => {
+            let found = pattern.captures_iter(&view.text).map(|groups| {
+                let mut written = String::new();
+                groups.expand(&new, &mut written);
+                (groups.get_match().range(), Cow::Owned(written))
+            });
+            found.collect::<Vec<_>>()
+        }
+        None => {
+            let found = view.text.match_indices(&*old);
+            let found = found.map(|(at, old)| (at..at + old.len(), Cow::Borrowed(&*new)));
+            found.collect()
+        }
+    };
+    if found.is_empty() {
         let last = old.strip_suffix('\n').filter(|last| !last.is_empty());
-        let Some(last) = last.filter(|last| view.text.ends_with(last)) else {
+        let last = last.filter(|last| pair.pattern.is_none() && view.text.ends_with(last));
+        let Some(last) = last else {
             return Err(Miss::Absent);
         };
-        starts.push(view.text.len() - last.len());
-        (old, new) = (last, new.strip_suffix('\n').unwrap_or(new));
+        let place = view.text.len() - last.len()..view.text.len();
+        found.push((place, Cow::Borrowed(new.strip_suffix('\n').unwrap_or(&new))));
     }
-    if starts.len() > 1 && !all {
+    if found.len() > 1 && !all {
         let lines = Lines::of(&view.text);
         return Err(Miss::Several(
-            starts.iter().map(|&at| lines.at(at)).collect(),
+            found.iter().map(|(at, _)| lines.at(at.start)).collect(),
         ));
     }
-    let mut out = String::with_capacity(text.len() + new.len() * starts.len());
-    let mut removed = Vec::with_capacity(starts.len());
-    let mut spans = Vec::with_capacity(starts.len());
+    let mut out = String::with_capacity(text.len() + new.len() * found.len());
+    let mut removed = Vec::with_capacity(found.len());
+    let mut spans = Vec::with_capacity(found.len());
     let mut cursor = 0;
-    for start in starts {
-        let range = view.original(start)..view.original(start + old.len());
+    for (place, new) in found {
+        let range = view.original(place.start)..view.original(place.end);
         out.push_str(&text[cursor..range.start]);
-        let inserted = with_line_breaks(text, &range, new);
+        let inserted = with_line_breaks(text, &range, &new);
         spans.push(out.len()..out.len() + inserted.len());
         out.push_str(&inserted);
         cursor = range.end;
@@ -914,9 +1020,10 @@ fn miss_refusal(
     pair: usize,
     original: &str,
     current: &str,
-    old: &str,
+    asked: &Pair,
     miss: Miss,
 ) -> Refusal {
+    let old = &*lf(&asked.old);
     let view = LfView::new(current);
     let renumbered = Lines::of(&view.text).count() != Lines::of(&lf(original)).count();
     if let Miss::Several(lines) = miss {
@@ -928,7 +1035,11 @@ fn miss_refusal(
         };
     }
     let taken_by_earlier_pair = current != original && lf(original).contains(old);
-    let closest = closest_place(&view.text, old).map(|closest| {
+    let closest = match asked.pattern {
+        Some(_) => None,
+        None => closest_place(&view.text, old),
+    };
+    let closest = closest.map(|closest| {
         let (shown, hidden) = shown_runs(&view.text, &closest.differing);
         (closest, shown, hidden)
     });
@@ -970,8 +1081,7 @@ fn edit_text(
     let mut spans: Vec<Range<usize>> = Vec::new();
     let mut found = vec![0; pairs.len()];
     for (index, (pair, folder)) in pairs.iter().enumerate() {
-        let old = lf(&pair.old);
-        match replace(&text, &old, &lf(&pair.new), all || folder.is_some()) {
+        match replace(&text, pair, all || folder.is_some()) {
             Ok(replaced) => {
                 found[index] = replaced.spans.len();
                 for span in &mut spans {
@@ -982,7 +1092,7 @@ fn edit_text(
             }
             Err(Miss::Absent) if folder.is_some() => {}
             Err(miss) => {
-                refusals.push(miss_refusal(file, index + 1, original, &text, &old, miss));
+                refusals.push(miss_refusal(file, index + 1, original, &text, pair, miss));
             }
         }
     }
@@ -1047,6 +1157,96 @@ fn failed(failure: crate::automation::Failure) -> anyhow::Error {
     anyhow!(failure.0.m)
 }
 
+/// The scripts a target names, and whether it is a folder or a pattern.
+fn scripts_asked(mapping: &ScriptMapping, target: &str) -> Result<(Vec<PathBuf>, bool)> {
+    let failure = match resolve_read_target(mapping, target) {
+        Ok(path) => return Ok((vec![path], false)),
+        Err(failure) => failure,
+    };
+    let paths = scripts_of_folder(mapping, target).map_err(failed)?;
+    if paths.is_empty() {
+        return Err(failed(failure));
+    }
+    Ok((paths, true))
+}
+
+/// The scripts of the request that `--modernize` or `--strict` changes, and
+/// what is left to do by hand.
+fn rewritten(
+    loaded: &LoadedProject,
+    request: &Request,
+    rewrite: Rewrite,
+) -> Result<(Vec<Change>, Faults)> {
+    static MODE: LazyLock<Regex> = LazyLock::new(|| {
+        let mode = r"(?m)^--!(?:nonstrict|nocheck|strict)\b[^\r\n]*";
+        Regex::new(mode).expect("a pattern of this file")
+    });
+    let root = loaded.root.as_path();
+    let source = root.join(&loaded.project.source_root);
+    let mapping = ScriptMapping::new(root, &source);
+    let mut files = BTreeSet::new();
+    for target in &request.targets {
+        files.extend(scripts_asked(&mapping, &target.file)?.0);
+    }
+    files.retain(|file| refuse_read_only_copy(loaded, file).is_ok());
+    let files = Vec::from_iter(files);
+    let analysis = Analysis::of(loaded, &files, true)?;
+    let mistyped = analysis.mistyped();
+    let mut changes = Vec::new();
+    let mut left = Vec::new();
+    for (index, (path, script)) in files.into_iter().zip(&analysis.scripts).enumerate() {
+        let original = &script.text;
+        const STRICT: &str = "--!strict";
+        let (text, spans) = match rewrite {
+            Rewrite::Modernize => {
+                let olds = analysis.olds.iter().filter(|old| old.script == index);
+                modern(original, olds)
+            }
+            Rewrite::Strict if mistyped.contains(&index) => continue,
+            Rewrite::Strict => {
+                let (text, at) = match MODE.find(original) {
+                    Some(mode) => (MODE.replace(original, STRICT).into_owned(), mode.start()),
+                    None => (format!("{STRICT}\n{original}"), 0),
+                };
+                (text, std::iter::once(at..at + STRICT.len()).collect())
+            }
+        };
+        if text == *original {
+            continue;
+        }
+        let file = relative(root, &path);
+        if let Some(refusal) = syntax_refusal(&file, &text, Some(original)) {
+            left.push(refusal.text());
+            continue;
+        }
+        changes.push(Change {
+            path,
+            file,
+            original: original.clone(),
+            edited: Edited {
+                lines: line_ranges(&text, &spans),
+                edits: spans.len(),
+                text,
+                found: Vec::new(),
+            },
+        });
+    }
+    if rewrite == Rewrite::Modernize {
+        let by_hand = analysis.olds.iter().filter(|old| old.edit.is_none());
+        left.extend(told_olds(by_hand, &analysis.scripts));
+        return Ok((changes, vec![("oldApi", left)]));
+    }
+    if !mistyped.is_empty() {
+        let names = request.targets.iter().map(|target| quoted(&target.file));
+        left.push(format!(
+            "left in {}; `rbx ck --strict {}` lists them",
+            scripts_of(mistyped.len()),
+            names.collect::<Vec<_>>().join(" ")
+        ));
+    }
+    Ok((changes, vec![("typeErrors", left)]))
+}
+
 /// Every file of the request with its pairs applied, or every reason one of
 /// them cannot be. A file named twice gets its pairs in the order given.
 fn plan(loaded: &LoadedProject, request: &Request) -> Result<Result<Vec<Change>, Vec<Refusal>>> {
@@ -1056,17 +1256,11 @@ fn plan(loaded: &LoadedProject, request: &Request) -> Result<Result<Vec<Change>,
     let mut files: Vec<(PathBuf, Vec<Asked>)> = Vec::new();
     let mut folders = BTreeMap::new();
     for (position, target) in request.targets.iter().enumerate() {
-        let (paths, folder) = match resolve_read_target(&mapping, &target.file) {
-            Ok(path) => (vec![path], None),
-            Err(failure) => {
-                let paths = scripts_of_folder(&mapping, &target.file).map_err(failed)?;
-                if paths.is_empty() {
-                    return Err(failed(failure));
-                }
-                folders.insert(position, paths.len());
-                (paths, Some(position))
-            }
-        };
+        let (paths, is_folder) = scripts_asked(&mapping, &target.file)?;
+        let folder = is_folder.then_some(position);
+        if is_folder {
+            folders.insert(position, paths.len());
+        }
         for path in paths {
             let pairs = target.pairs.iter().map(|pair| (pair, folder));
             match files.iter_mut().find(|(known, _)| *known == path) {
@@ -1716,9 +1910,12 @@ pub(crate) fn run(
         return move_to_module(&loaded, &request, module, push);
     }
     let editing = crate::system::project_access::edit_scripts(&loaded.root)?;
-    let changes = match plan(&loaded, &request)? {
-        Ok(changes) => changes,
-        Err(refusals) => return refuse(&refusals),
+    let (changes, left) = match request.rewrite {
+        Some(rewrite) => rewritten(&loaded, &request, rewrite)?,
+        None => match plan(&loaded, &request)? {
+            Ok(changes) => (changes, Vec::new()),
+            Err(refusals) => return refuse(&refusals),
+        },
     };
     let written = write_changes(&changes)?;
     drop(editing);
@@ -1728,7 +1925,7 @@ pub(crate) fn run(
         now: &change.edited.text,
     });
     let texts = texts.collect::<Vec<_>>();
-    let (outcome, faults) = push_and_faults(&loaded, &texts, || {
+    let (outcome, mut faults) = push_and_faults(&loaded, &texts, || {
         if written.is_empty() {
             Ok(json!({ "pushed": false, "reason": "noChange" }))
         } else if request.no_push {
@@ -1741,6 +1938,7 @@ pub(crate) fn run(
         .iter()
         .map(|change| (change.text(), change.json()))
         .collect();
+    faults.extend(left);
     finish(files, outcome, faults)
 }
 
@@ -1769,6 +1967,7 @@ mod tests {
             .map(|(old, new)| Pair {
                 old: (*old).to_string(),
                 new: (*new).to_string(),
+                pattern: None,
             })
             .collect::<Vec<_>>();
         let mut refusals = Vec::new();
@@ -2103,6 +2302,12 @@ mod tests {
         );
         assert_eq!(project.read("Kit/B.luau"), B.replace("= 1", "= gone"));
         assert_eq!(ran.pushes.len(), 1);
+        project.text(&["src/Kit", "-E", "(\\w+)ne$", "$1al\\1", "--all"]);
+        assert_eq!(project.read("Kit/B.luau"), B.replace("= 1", "= goalgo"));
+        project.text(&["src/Kit/A.luau", "-w", "goal", "1"]);
+        assert_eq!(project.read("Kit/A.luau"), A.replace("= 1", "= goalgo"));
+        project.text(&["src/Kit", "goalgo", "1", "-w", "--all"]);
+        assert_eq!(project.read("Kit/A.luau"), A);
 
         let project = Project::new(
             "se-block",

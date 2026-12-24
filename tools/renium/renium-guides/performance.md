@@ -70,6 +70,14 @@ These look at everything in the place and disturb the game for a moment: do not 
 `perf -p 1 --repeat N LUAU` (`--server` runs it there) runs the code N times, 20 to 2000, one a frame, and compares client and server after the first five, which fill what the game keeps once, and after the last: `instances` by class and parent, `unparentedInstances` with who holds them, `luauObjects` such as connections and tables, `scriptMemory` by function and `scriptMsPerFrame`. It lists only what grew with the runs, as `Frame in Players.Ann.PlayerGui.Shop.List: 1 a run, 310 now`. The look after them comes 2 seconds late, so effects that end sooner do not count.
 Use the call that is suspected, a remote or `require(Shop).open()`, not a copy of what it does.
 
+## What a map costs
+
+`rbx f Workspace is:BasePart --count-by CanTouch,CastShadow,MeshId,Parent.Name -l 10` says in one call what a map is made of and where most of it is. Then change all of it at once, 25,000 parts in some seconds, and prove that it looks the same (`rbx sc --same-as`, see [capture-device](capture-device.md)):
+
+- Joints between anchored parts hold nothing, and each is an instance that the server and every client keep: `rbx br Workspace --where 'is:Weld Part0.Anchored=true Part1.Anchored=true' --push` (also WeldConstraint and Motor6D). First `rbx sg -E 'Weld|Joint|Anchored = false'`: a script that lets the parts fall needs them.
+- `CanTouch` and `CanQuery` cost where characters move through many parts. `rbx sg Touched` and `rbx sg -E 'Raycast|GetPartBounds'` tell which parts need them; the rest `rbx bs Workspace Map --where 'is:BasePart' -p CanTouch=false --push`.
+- A table for each of 200,000 records takes 1 KB each: `rbx perf heap --server` names the script. One array per value (`positions[id]`, `kinds[id]`) and a table only for records that changed take a seventh of it.
+
 ## Luau heap snapshots
 
 ```powershell

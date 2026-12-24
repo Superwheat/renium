@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use crate::app::output::{automation_token, print_json_output};
 use crate::cli::{RecordReviewArgs, ReviewSelection};
+use crate::studio::sound;
 use crate::system::captures;
 use crate::system::files::{canonical_path, replace_file_with_backup, sibling_temp_path};
 use crate::system::picture::write_number;
@@ -522,7 +523,29 @@ pub(super) fn attach_review(recording: &mut Value, selection: &ReviewSelection) 
 }
 
 pub(crate) fn command(args: RecordReviewArgs) -> Result<()> {
-    print_json_output(&args.review.render(&args.file)?, false)
+    let is_video = |file: &String| file.to_ascii_lowercase().ends_with(".mp4");
+    let video = match &args.files[..] {
+        [video] if is_video(video) => Path::new(video),
+        files if files.iter().any(is_video) => {
+            bail!("rf takes one video at a time: `rbx rf A.mp4`, and again for the next")
+        }
+        sounds if args.review == ReviewSelection::default() => {
+            return crate::automation::sounds::command(sounds);
+        }
+        _ => bail!(
+            "--page, --frame, --frames, --at-ms and -o are for a video: `rbx rf A.mp4 --page 1`"
+        ),
+    };
+    let mut result = args.review.render(video)?;
+    match File::open(video)
+        .map_err(Into::into)
+        .and_then(sound::of_video)
+    {
+        Ok(Some(heard)) => sound::tell(&mut result, "heard", heard),
+        Ok(None) => {}
+        Err(error) => result["soundError"] = json!(format!("{error:#}")),
+    }
+    print_json_output(&result, false)
 }
 
 #[cfg(test)]

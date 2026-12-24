@@ -637,6 +637,7 @@ fn metadata_property_change(
     };
     BytecodeSetPropertyArgs {
         more_targets: settings_ids,
+        ground: false,
         slow_import: false,
         where_query: None,
         input: BytecodeFileArgs::settings_file(settings_file),
@@ -1200,6 +1201,7 @@ fn stored_service_path(
     let service_root = EditorInstancePath {
         path_segments: vec![service.to_string()],
         path_ordinals: vec![1],
+        ..Default::default()
     };
     let Some(settings_id) = settings_id else {
         return Ok(service_root);

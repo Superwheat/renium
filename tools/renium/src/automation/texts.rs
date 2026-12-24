@@ -602,7 +602,7 @@ pub(super) fn untranslated(
     let mut notes = scopes.map_or_else(Vec::new, |scopes| scopes.unknown);
     notes.push(match total {
         0 => format!("every text found is in a table, {in_tables} in all"),
-        _ => format!("{total} texts are in no LocalizationTable, {in_tables} are"),
+        _ => format!("in no LocalizationTable: {total}, in one: {in_tables}"),
     });
     if total > lines.len() {
         notes.push(format!(

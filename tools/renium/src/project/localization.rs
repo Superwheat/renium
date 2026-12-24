@@ -82,7 +82,7 @@ pub(crate) fn lacking(entries: &[Entry]) -> Vec<String> {
         format!(
             "{language} lacks {}: {}{more}",
             texts.len(),
-            named.join(", ")
+            named.join(", ").replace('\n', "\\n")
         )
     };
     lacking.map(line).collect()
@@ -222,7 +222,7 @@ mod tests {
             Some(&held),
         )
         .unwrap();
-        assert_eq!(again.notes, ["de lacks 2: Buy\nnow, Close"]);
+        assert_eq!(again.notes, ["de lacks 2: Buy\\nnow, Close"]);
         let entries = entries(&json!(again.contents)).unwrap();
         assert_eq!(
             entries[1]["values"],

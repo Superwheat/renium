@@ -36,7 +36,7 @@ struct Sequence {
 
 fn stored(class_name: &str, props: Map<String, Value>) -> Result<Map<String, Value>> {
     let mut refused = Vec::new();
-    let values = prepare_new_instance_values(class_name, props, Map::new(), &mut refused)?;
+    let values = prepare_new_instance_values(class_name, None, props, Map::new(), &mut refused)?;
     refused.pop().map_or(Ok(values.properties), Err)
 }
 

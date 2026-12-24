@@ -2,9 +2,10 @@ local fs = require("@lune/fs")
 local luau = require("@lune/luau")
 
 -- A large upsert reaches the plugin in 5,000-entry batches that share no
--- resolved-entry map: the later batches find their parents live, by name and
--- sibling ordinal. The sorted order must therefore create same-named siblings
--- in ordinal order, so the live order matches the ordinals the store assigned.
+-- resolved-entry map: the later batches find their parents live, by identity
+-- or, without one, by name and sibling ordinal. The sorted order must therefore
+-- create same-named siblings in ordinal order, so the live order matches the
+-- ordinals the store assigned.
 local mockGame = {}
 local Identity = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeIdentity.module.luau"), {
 	environment = { game = mockGame },
@@ -21,6 +22,7 @@ local sortedInstanceEntries = extract("local function entryApplyOrder(", "local 
 	pathKey = Identity.pathKey,
 	pathCacheKey = Identity.pathCacheKey,
 	settingsIdText = function(raw) return if type(raw) == "string" then raw else nil end,
+	BridgeEditorSync = {},
 }, "sortedInstanceEntries")
 
 local function node(name)

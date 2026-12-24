@@ -613,7 +613,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		if folder == nil then
 			folder = Instance.new("Folder")
 			folder.Name = RUN_MODULES_NAME
-			for _, module in { "BridgeRun", "BridgePlayNames", "BridgeUnits", "BridgeValueCodec" } do
+			for _, module in { "BridgeRun", "BridgePlayNames", "BridgeUnits", "BridgeMachines", "BridgeValueCodec" } do
 				script.Parent[module]:Clone().Parent = folder
 			end
 			folder.Parent = parent
@@ -2535,6 +2535,20 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 	end
 	api.resolveGui = resolveGui
 
+	-- The topmost element that is drawn at a point of the screen, given as its
+	-- share of the width and height.
+	function api.elementAt(across: number, down: number): Instance?
+		local player = game:GetService("Players").LocalPlayer
+		local shown = player and player:FindFirstChildOfClass("PlayerGui") or game:GetService("StarterGui")
+		local insetX, insetY, screen = guiScreenArea()
+		for _, hit in shown:GetGuiObjectsAtPosition(across * screen.X - insetX, down * screen.Y - insetY) do
+			if draws(hit) and isEffectivelyVisible(hit) then
+				return hit
+			end
+		end
+		return nil
+	end
+
 	-- A child that scripts only wait for is in none of what makes it when
 	-- `awaited` leaves out the names their `WaitForChild` calls give.
 	local function placeText(awaited: boolean?)
@@ -2958,7 +2972,21 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		return under
 	end
 
-	local function aimAtWorld(target, at: Vector2?)
+	-- Turns the camera to a place as the player would with the mouse. One the
+	-- game moves itself stays as it is.
+	local function turnCamera(camera, place: Vector3): boolean
+		local way = place - camera.Focus.Position
+		if camera.CameraType ~= Enum.CameraType.Custom or way.Magnitude < 1 then
+			return false
+		end
+		camera.CFrame = CFrame.lookAt(camera.CFrame.Position, camera.CFrame.Position + way)
+		for _ = 1, 2 do
+			RunService.RenderStepped:Wait()
+		end
+		return true
+	end
+
+	local function aimAtWorld(target, at: Vector2?, turned: boolean?)
 		local camera = workspace.CurrentCamera
 		local viewport, cutout = camera.ViewportSize, viewportCutout()
 		local scope = clickScope(target)
@@ -3022,8 +3050,12 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		if best ~= nil then
 			return best
 		end
+		if center == nil and not turned and turnCamera(camera, cframe.Position) then
+			return aimAtWorld(target, nil, true)
+		end
 		local name = pathOf(target)
-		local problem = `{name} is not on screen; turn the camera or go there first (rbx go)`
+		local held = if turned then "" else "the game holds the camera, so "
+		local problem = `{name} is not on screen; {held}go there first (rbx go)`
 		if center then
 			local under, eye = center.under, camera.CFrame.Position
 			local inTheWay = under.gui or under.part
@@ -5584,6 +5616,7 @@ updateMouse()
 		local baseSetfenv = setfenv
 		local env = setmetatable({}, { __index = baseEnv })
 		env.plugin = plugin
+		env.storedInstance = runtimeContext.storedInstance
 		env.task = trackedTask
 		env.coroutine = trackedCoroutine
 		env.spawn = trackedTask.spawn

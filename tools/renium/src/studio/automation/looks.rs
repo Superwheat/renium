@@ -105,10 +105,7 @@ pub(super) fn told(
         return None;
     }
     lines.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let studio = bridge
-        .runtime_pin_for_selector(BridgeTarget::Edit, None)
-        .map(|pin| pin.runtime_id)
-        .unwrap_or_default();
+    let studio = edit_runtime(bridge);
     let mut memory = TOLD.lock_recover();
     memory.retain(|(at, _, _)| at.elapsed() < REMEMBERED);
     let (mut full, mut again) = (Vec::new(), Vec::new());
@@ -466,12 +463,24 @@ mod tests {
                     "lookAt": "Workspace.Pet", "from": [1.234, 5, -9.87],
                 }),
                 Some("prepare") => json!({ "ok": true, "token": "t", "held": false }),
-                _ => json!({ "ok": params["token"] == "t" }),
+                _ => json!({
+                    "ok": params["token"] == "t", "sounds": params["startedUnixMs"],
+                }),
             },
             &["Ann"],
         );
         let look = |args: CameraArgs| {
-            View::take(&bridge, BridgeTarget::Client, Some("Ann"), &args, Some(65.))
+            let watched = Watched {
+                seconds: 65.,
+                sounds: false,
+            };
+            View::take(
+                &bridge,
+                BridgeTarget::Client,
+                Some("Ann"),
+                &args,
+                Some(watched),
+            )
         };
         let view = look(CameraArgs {
             look_at: Some("Workspace.Pet".into()),
@@ -479,8 +488,11 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(
-            view.unwrap().unwrap().give_back(&bridge, None).unwrap(),
-            json!({ "lookAt": "Workspace.Pet", "from": [1.2, 5.0, -9.9], "fov": 70 })
+            view.unwrap()
+                .unwrap()
+                .give_back(&bridge, Some((9, 60.)))
+                .unwrap(),
+            json!({ "lookAt": "Workspace.Pet", "from": [1.2, 5.0, -9.9], "fov": 70, "sounds": 9 })
         );
         let point = |from: &str| CameraArgs {
             look_at: Some("1,2,3".into()),
@@ -494,6 +506,19 @@ mod tests {
         let lost = look(point("-4,5,6")).unwrap().unwrap();
         assert!(lost.said["note"].as_str().unwrap().contains("did not hold"));
         assert!(look(point("1,2,3")).is_err());
+        let from = |from: Option<&str>, fov: Option<f64>| CameraArgs {
+            from: from.map(str::to_owned),
+            fov,
+            ..Default::default()
+        };
+        look(from(Some("spawn"), None)).unwrap().unwrap();
+        for (args, refusal) in [
+            (from(Some("1,2,3"), None), "--from X,Z needs --look-at"),
+            (from(None, Some(50.)), "--fov goes with --look-at or --from"),
+        ] {
+            let error = look(args).err().unwrap().to_string();
+            assert!(error.starts_with(refusal), "{error}");
+        }
         let calls = calls.lock().unwrap();
         assert!(calls.iter().all(|(runtime, _)| runtime == "ann"));
         let sent = &calls[0].1;
@@ -501,10 +526,14 @@ mod tests {
             (&sent["hideUi"], &sent["seconds"]),
             (&json!(true), &json!(65.))
         );
-        assert_eq!(calls[1].1, json!({ "action": "restore", "token": "t" }));
+        assert_eq!(
+            calls[1].1,
+            json!({ "action": "restore", "token": "t", "startedUnixMs": 9, "seconds": 60. })
+        );
         assert_eq!(calls[2].1["lookAt"], json!([1., 2., 3.]));
         assert_eq!(calls[2].1["position"], json!([-4., 5., 6.]));
-        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[3].1["stand"], "spawn");
+        assert_eq!(calls.len(), 4);
     }
 
     #[test]
