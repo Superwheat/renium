@@ -71,6 +71,21 @@ impl SentEdit {
         let now = read_file_if_present(path)?;
         Ok(KeptPieces::of(&entry).whole(before, now.as_deref()))
     }
+
+    /// The class that each of the instances `ids` of `store` had before the
+    /// command.
+    pub(crate) fn classes(&self, store: &Path, ids: &[String]) -> Result<HashMap<String, String>> {
+        let place = storage::project_of(store).filter(|_| !ids.is_empty());
+        let before = place.map(|(root, _, store)| self.before(&root, &root.join(store)));
+        let Some(before) = before.transpose()?.flatten() else {
+            return Ok(HashMap::new());
+        };
+        let rows = SettingsBytecode::decode_structure(&before)?.instances;
+        let rows = rows
+            .into_iter()
+            .filter(|row| ids.contains(&row.settings_id));
+        Ok(rows.map(|row| (row.settings_id, row.class_name)).collect())
+    }
 }
 
 /// What a push sends of the instances of a store, by their ids, as

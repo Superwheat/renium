@@ -1,6 +1,8 @@
-//! What the launch library takes over in a Studio to save its layout and to
-//! keep its windows in the background: functions named in the library's own
-//! source, which Studio imports and its Qt libraries export.
+//! What the launch library takes over in a Studio to save its layout, to keep
+//! its windows in the background, to leave the user's mouse alone there and to
+//! keep the user signed in: functions named in the library's own source, which
+//! Studio imports and its Qt libraries export.
+use super::super::probes::SIGN_IN_NAMES;
 use super::*;
 use crate::project::workflows::windows_launch;
 use serde_json::{Value, json};
@@ -79,7 +81,12 @@ pub(super) fn probe(
 ) -> Result<Value> {
     check(&studio.path)?;
     let mut complete = true;
-    for library in ["Qt5Core.dll", "Qt5Widgets.dll", "QtitanDocking.dll"] {
+    for library in [
+        "Qt5Core.dll",
+        "Qt5Gui.dll",
+        "Qt5Widgets.dll",
+        "QtitanDocking.dll",
+    ] {
         let names = needs()
             .filter(|need| need.library == library)
             .map(|need| need.name)
@@ -104,21 +111,58 @@ pub(super) fn windows_and_libraries(complete: bool) -> &'static str {
     }
 }
 
-/// The calls that could take the user's focus, in Studio and in the libraries
-/// that make them for it: each goes to Windows or to the launch library.
+/// The name of the module a slot leads to.
+fn holder(memory: &ProcessMemory, loaded: &[ModuleEntry], slot: usize) -> Result<String> {
+    let target = memory.read_u64(slot)? as usize;
+    Ok(loaded
+        .iter()
+        .find(|module| (module.base..module.base + module.size).contains(&target))
+        .map(|module| module.name.to_ascii_lowercase())
+        .unwrap_or_default())
+}
+
+/// Studio's only way to read its stored sign-in, where Studios that start
+/// together take turns in the launch library.
+pub(super) fn probe_sign_in(
+    memory: &ProcessMemory,
+    loaded: &[ModuleEntry],
+    studio: &ModuleEntry,
+) -> Result<Value> {
+    static SLOTS: PerBuild<usize> = PerBuild::new();
+    let slot = SLOTS.get(&studio.path, |image| {
+        for name in SIGN_IN_NAMES {
+            anyhow::ensure!(
+                !image.text(name).is_empty(),
+                "This Studio build no longer uses {name} for its sign-in"
+            );
+        }
+        let slots = imported(image, &["CredReadW"])?;
+        Ok(slots
+            .first()
+            .context("This Studio build no longer imports CredReadW")?
+            .1)
+    })?;
+    let mut report = json!({"slotRva": slot, "contract": "Windows credential store and named mutexes; no engine offsets"});
+    if memory.file.is_some() {
+        report["runningOnly"] = json!("whether it waits for another Studio");
+    } else {
+        anyhow::ensure!(
+            holder(memory, loaded, studio.base + slot)?.starts_with("renium-launch"),
+            "This Studio started without Renium's part for the sign-in; restart it while Renium runs"
+        );
+    }
+    Ok(report)
+}
+
+/// The calls that could take the user's focus or mouse, in Studio and in the libraries
+/// that make them for it: in a running Studio each goes to the launch library.
 pub(super) fn probe_launch(
     memory: &ProcessMemory,
     loaded: &[ModuleEntry],
     studio: &ModuleEntry,
 ) -> Result<Value> {
     let calls = quoted_after("guard(module, ").collect::<Vec<_>>();
-    let owner = |address: usize| {
-        loaded
-            .iter()
-            .find(|module| (module.base..module.base + module.size).contains(&address))
-            .map(|module| module.name.to_ascii_lowercase())
-    };
-    let (mut guarded, mut complete) = (Vec::new(), true);
+    let (mut found, mut complete) = (Vec::new(), true);
     let helpers = quoted_after("OwnCalls<").map(|library| library as &str);
     for library in std::iter::once(studio.name.as_str()).chain(helpers) {
         let Some(module) = find_module(loaded, library) else {
@@ -130,40 +174,38 @@ pub(super) fn probe_launch(
             imported(image, &calls)
         })?;
         for (name, slot) in slots {
-            let target = memory.read_u64(module.base + slot)? as usize;
-            let holder = owner(target).unwrap_or_default();
-            let renium = holder.starts_with("renium-launch");
+            let holder = holder(memory, loaded, module.base + slot)?;
             anyhow::ensure!(
-                memory.file.is_some() || renium || holder == "user32.dll",
-                "{library}'s call of {name} goes to {holder:?}"
+                memory.file.is_some() || holder.starts_with("renium-launch"),
+                "{library}'s call of {name} goes to {holder:?}, not to Renium. Open this Studio anew"
             );
-            guarded
-                .push(json!({"module": library, "name": name, "slotRva": slot, "guarded": renium}));
+            found.push(json!({"module": library, "name": name, "slotRva": slot}));
         }
     }
     let missing = calls
         .iter()
-        .filter(|call| !guarded.iter().any(|row| row["name"] == **call))
+        .filter(|call| !found.iter().any(|row| row["name"] == **call))
         .collect::<Vec<_>>();
     anyhow::ensure!(
-        guarded.iter().any(|row| row["module"] == studio.name) && (missing.is_empty() || !complete),
-        "This Studio build no longer imports {missing:?}; its windows may take the focus another way"
+        found.iter().any(|row| row["module"] == studio.name) && (missing.is_empty() || !complete),
+        "This Studio build no longer imports {missing:?}; it may take the focus or the mouse another way"
     );
-    let mut report = json!({"calls": guarded});
+    let mut report = json!({"calls": found});
     if memory.file.is_some() {
         report["runningOnly"] = json!(windows_and_libraries(complete));
     }
     Ok(report)
 }
 
+/// Attaches the launch library to a Studio the user opened, and records what it took over.
 pub(crate) fn keep_layout(pid: u32) {
-    let result = modules(pid).and_then(|loaded| {
-        let studio = studio_module(&loaded)?;
-        check(&studio.path)?;
-        windows_launch::keep_layout(pid)?;
-        probe(&ProcessMemory::open_read_only(pid)?, &loaded, studio)
-    });
-    super::super::probes::record(pid, NativeOperation::LayoutSaving, &result);
+    let _ = windows_launch::keep_layout(pid);
+    for operation in [
+        NativeOperation::LayoutSaving,
+        NativeOperation::BackgroundLaunch,
+    ] {
+        let _ = super::super::probes::run(pid, "", operation);
+    }
 }
 
 #[cfg(test)]
@@ -193,7 +235,10 @@ mod tests {
                 "SetWindowPlacement",
                 "SetWindowPos",
                 "SetForegroundWindow",
-                "SetFocus"
+                "SetFocus",
+                "ClipCursor",
+                "SetCursorPos",
+                "SetCursor"
             ]
         );
         assert_eq!(

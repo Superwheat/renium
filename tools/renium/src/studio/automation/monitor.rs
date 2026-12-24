@@ -16,7 +16,7 @@ pub(crate) struct MonitorArgs {
     action: String,
     #[arg(
         value_name = "FILE",
-        help = "Saved .gprx captures: one for analyze; for compare two or more, in turns of A and B"
+        help = "Saved captures, .gprx or the .x.html of a phone or server: one for analyze; for compare two or more, in turns of A and B"
     )]
     files: Vec<PathBuf>,
     #[arg(
@@ -34,6 +34,13 @@ pub(crate) struct MonitorArgs {
     a: Option<String>,
     #[arg(long, value_name = "LUAU", requires = "a")]
     b: Option<String>,
+    #[arg(
+        long,
+        value_name = "MS",
+        default_value_t = 16.7,
+        help = "How long a frame may take: 16.7 is 60 a second"
+    )]
+    budget: f64,
     #[arg(
         long,
         num_args = 2,
@@ -176,6 +183,7 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
         scope: args.scope.as_deref(),
         thread: args.thread.as_deref(),
         counter: args.counter.as_deref(),
+        budget: args.budget,
         ..Default::default()
     };
     if matches!(args.action.as_str(), "analyze" | "compare") {
@@ -187,7 +195,7 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
             );
         }
         let result = if args.action == "compare" {
-            super::microprofiler::compare(&args.files)?
+            super::microprofiler::compare(&args.files, args.budget)?
         } else {
             let [path] = args.files.as_slice() else {
                 bail!("analyze takes one capture, as in `rbx perf analyze FILE.gprx`");
@@ -227,8 +235,14 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
     }
     let out = match args.out.clone() {
         Some(path) => Some(std::path::absolute(path)?),
-        None if heap => Some(captures::new_file("heap.json")?),
-        None if stops => Some(captures::new_file("perf.gprx")?),
+        None if heap => Some(captures::new_file(&format!(
+            "{}.json",
+            automation_token("heap")
+        ))?),
+        None if stops => Some(captures::new_file(&format!(
+            "{}.gprx",
+            automation_token("perf")
+        ))?),
         None => None,
     };
     let mut parameters = Parameters {
@@ -266,7 +280,7 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
     if stops && let Some(path) = result["path"].as_str() {
         let path = Path::new(path);
         result = match args.a {
-            Some(_) => super::microprofiler::compare_variants(path)?,
+            Some(_) => super::microprofiler::compare_variants(path, args.budget)?,
             None => super::microprofiler::analyze(path, question, None)?,
         };
         if args.server
@@ -314,18 +328,32 @@ fn run_with(args: &MonitorArgs, server: bool, mut parameters: Value) -> Result<V
     daemon_result(op::LUAU, None, parameters, false, Some(&args.bridge))
 }
 
-/// Switches between two variants while a capture runs, each switch marked by
-/// a scope, and leaves the first.
+/// The frames in which the engine still does what a switch asked for.
+const SETTLING_FRAMES: usize = 3;
+
+/// Ends what the variant before connected and started. In Edit, `script` is the
+/// plugin itself.
+const REPLACE: &str = "local before = shared.reniumVariant shared.reniumVariant = script if before then before:Destroy() end";
+
+/// Switches between two variants while a capture runs and leaves the first. Two
+/// scopes mark each switch: where it begins, and where it has taken effect.
 fn take_turns(args: &MonitorArgs, seconds: f64, variants: [&str; 2]) -> Result<()> {
     let pairs = (seconds / 2.0).clamp(2.0, 10.0) as usize;
     let turn = Duration::from_secs_f64(seconds / (pairs * 2) as f64);
+    let replace = match args.server || args.player.is_some() {
+        true => REPLACE,
+        false => "",
+    };
     let switch = |variant: usize| {
-        let scope = super::microprofiler::VARIANTS[variant];
+        let mark = |scope| format!("debug.profilebegin(\"{scope}\") debug.profileend()");
         let code = format!(
-            "debug.profilebegin(\"{scope}\") debug.profileend() {}",
-            variants[variant]
+            "{} {replace}; (function() {}\nend)() for _ = 1, {SETTLING_FRAMES} do task.wait() end {}",
+            mark(super::microprofiler::SWITCH),
+            variants[variant],
+            mark(super::microprofiler::VARIANTS[variant])
         );
-        run(args, args.server, &code, 10.0)
+        let parameters = json!({"code": code, "timeout": 10, "keepAlive": true});
+        run_with(args, args.server, parameters)
     };
     for index in 0..pairs * 2 {
         // A B, B A, A B: a trend over the whole capture evens out.
@@ -379,6 +407,7 @@ fn look(args: &MonitorArgs, top: usize) -> Result<Value> {
                 let sent =
                     |side: &mut Value| side.as_object_mut().and_then(|side| side.remove("remotes"));
                 result["toServer"] = sent(&mut result).into();
+                let mut engine = json!({"server": result["engine"].take()});
                 let rate = result["framesPerSecond"].as_f64().and_then(fast_server);
                 if let Some(rate) = rate {
                     result["framesPerSecond"] = json!(rate);
@@ -386,14 +415,12 @@ fn look(args: &MonitorArgs, top: usize) -> Result<Value> {
                 if let Some(mut to_client) = to_client {
                     result["toClient"] = sent(&mut to_client).into();
                     add_held(&mut result, &to_client["held"]);
-                    // Studio on Windows does not measure what a client
-                    // receives, so there the server's number stays.
-                    let mut engine = result["engine"].as_object().cloned().unwrap_or_default();
-                    if let Some(measured) = to_client["engine"].as_object_mut() {
-                        engine.append(measured);
-                    }
-                    result["engine"] = json!(engine);
+                    engine["client"] = to_client["engine"].take();
+                } else {
+                    result["toClient"] =
+                        json!("counted where it arrives: `rbx perf network -p 1` has both sides");
                 }
+                result["engine"] = engine;
                 Ok(result)
             })
         }
@@ -442,7 +469,7 @@ pub(crate) fn result(
     } else if let Some(player) = &parameters.player {
         wait_for_player_bridge(bridge, player, wait_seconds)?;
     } else {
-        bridge.wait_for_target(wait_seconds, target)?;
+        crate::automation::runtime::wait_for_play_target(bridge, wait_seconds, target)?;
     }
     let runtime_id = match edit_runtime {
         Some(runtime) => runtime.to_owned(),
@@ -452,14 +479,6 @@ pub(crate) fn result(
                 .runtime_id
         }
     };
-    if parameters.server
-        && !bridge.list_bridge_clients().iter().any(|client| {
-            client["runtimeId"].as_str() == Some(&runtime_id)
-                && client["role"].as_str() == Some(BRIDGE_ROLE_PLAY_SERVER)
-        })
-    {
-        bail!("No play server is connected; omit --server to sample Edit mode");
-    }
     let heap = parameters.action == "heap";
     let call = |mut request: Value| -> Result<Value> {
         request["runtimeId"] = json!(runtime_id);
@@ -620,7 +639,7 @@ mod tests {
             ),
             (&["assets", "--server"], "give --player N"),
             (&["scene"], "`rbx perf scene -p 1`"),
-            (&["--repeat", "5", "x()"], "20 to 2000"),
+            (&["--repeat", "1", "x()"], "2 to 2000"),
             (
                 &["--repeat", "50", "x()"],
                 "`rbx perf -p 1 --repeat 50 'LUAU'`",
@@ -643,6 +662,7 @@ mod tests {
         };
         let here = std::env::current_dir().unwrap();
         let [unnamed, named] = [saved(&[]), saved(&["--out", "heap.json"])];
+        assert_ne!(unnamed, saved(&[]), "the next one leaves it alone");
         crate::daemon::TEST_DAEMON.set(None);
         assert_eq!(unnamed.extension(), Some("json".as_ref()));
         assert!(unnamed.is_absolute() && !unnamed.starts_with(&here));

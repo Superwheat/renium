@@ -124,7 +124,13 @@ for side, answers in { server = true, client = false } do
 		localPlayer = function() return "Ann" end,
 		decode = function(text) return serde.decode("json", text) end,
 		newId = function() return "one" end, timestamp = function() return "now" end,
-		delay = function(_, callback) table.insert(later, callback) end, cancel = function() end,
+		delay = function(_, callback)
+			local timer = coroutine.create(callback)
+			table.insert(later, timer)
+			return timer
+		end,
+		cancel = function(timer) assert(timer ~= coroutine.running(), "cannot cancel thread") end,
+		heapProfiler = function() return { ServerRequestDataAsync = function() return "{}" end } end,
 		spawn = function(callback, ...) callback(...) end,
 		wait = function() now += 0.5 end,
 	})
@@ -150,7 +156,7 @@ for side, answers in { server = true, client = false } do
 	end
 	assert(not listening(), "the count ends with the capture")
 	assert(measured.heartbeat.fps == 62 and measured.heartbeat.p50Ms == 10 and measured.heartbeat.maxMs == 200)
-	assert(measured.luauMb == 17 and measured.pingMs.Ann == 120 and measured.traceMissing == nil and measured.earlierFrames == 20, measured.traceMissing)
+	assert(measured.luauMb == 17 and measured.totalMb == 3000 and measured.pingMs.Ann == 120 and measured.traceMissing == nil and measured.earlierFrames == 20, measured.traceMissing)
 	assert(result.bytes == 4 * 1024 * 1024 and buffer.len(result.data) == 3 * 1024 * 1024 and result.nextPage == 2)
 	local last = api.page({ captureId = "one", page = 2 })
 	assert(buffer.len(last.data) == 1024 * 1024 and last.nextPage == nil and not pcall(api.page, { captureId = "one", page = 3 }))
@@ -166,6 +172,9 @@ for side, answers in { server = true, client = false } do
 	api.cleanup()
 	assert(not listening(), "a capture that is dropped stops counting")
 	assert(sent[#sent] == 60 and table.find(sent, 20) and table.find(sent, 10), "the slot is free again")
+	assert(api.heap({ target = "server" }).bytes == 2 and api.page({ captureId = "one", page = 1 }).ok)
+	assert(coroutine.resume(later[#later]))
+	assert(not pcall(api.page, { captureId = "one", page = 1 }), "a report is dropped after a minute")
 	local snapshot = api.snapshot()
 	assert(snapshot.timingsMs.HeartbeatTime == 4 and snapshot.timingsMs.FrameTime == nil)
 	local received = string.find(serde.encode("json", snapshot.unavailable), "does not measure here what this client receives", 1, true)
@@ -227,7 +236,8 @@ assert(listed.meshes.perhapsOneMesh[1] == "2 IDs for size 1.000, 2.000, 3.000: r
 assert(listed.sounds.largest[1] == "2.0 KB rbxassetid://30: Horn and 1 more" and listed.animations.count == 0)
 print("Assets: each is named once, with its memory and its users")
 
--- A second in which a remote arrives 60 times and two parts of one name move.
+-- A second in which a remote arrives 60 times and two parts of one name move,
+-- after what the remote had kept for its first listener.
 for side, server in { server = true, client = false } do
 	local now, connected = 0, {}
 	local function signal(name)
@@ -256,6 +266,7 @@ for side, server in { server = true, client = false } do
 		GetService = function(self, name) return self[name] end,
 		ItemChanged = signal("changed"), DescendantAdded = signal("added"),
 		RunService = { IsServer = function() return server end, Heartbeat = signal("beat") },
+		EncodingService = { CompressBuffer = function(_, sent) return buffer.create(math.ceil(buffer.len(sent) / 4)) end },
 		Stats = { DataReceiveKbps = 0, DataSendKbps = 12.5, PhysicsReceiveKbps = 0, PhysicsSendKbps = 3 },
 		ReflectionService = { GetPropertiesOfClass = function()
 			return { { Name = "CFrame", Permits = { Write = 1 } }, { Name = "Position", Permits = { Write = 1 } }, { Name = "Mass", Permits = {} } }
@@ -272,15 +283,22 @@ for side, server in { server = true, client = false } do
 	local kinds = { CFrame = true, Vector3 = true }
 	local traffic = luau.load("local TOP, SECONDS = 5, 1 " .. fs.readFile("tools/renium/src/studio/automation/monitor/traffic.luau"), {
 		environment = {
-			game = place, os = { clock = function() return now end },
+			game = place, os = { clock = function() return now end }, Enum = { CompressionAlgorithm = {} },
 			typeof = function(value) return if kinds[value] then value elseif type(value) == "table" and value.ClassName then "Instance" else type(value) end,
 			task = { wait = function(seconds)
+				local function arrive()
+					local sent = { buffer.create(388), "Vector3", { 1, 2 } }
+					if server then connected.arrives("Ann", table.unpack(sent)) else connected.arrives(table.unpack(sent)) end
+				end
+				if not seconds then
+					for _ = 1, 40 do arrive() end
+					return
+				end
 				for beat = 1, 60 do
 					now += seconds / 60
 					if beat > 48 then place.Stats.DataSendKbps = 40 end
 					connected.beat()
-					local sent = { buffer.create(97), "Vector3", { 1, 2 } }
-					if server then connected.arrives("Ann", table.unpack(sent)) else connected.arrives(table.unpack(sent)) end
+					arrive()
 					for _, item in if server then { zombies[1], zombies[2], stored } else {} do
 						connected.changed(item, "CFrame")
 						connected.changed(item, "Position")
@@ -308,14 +326,14 @@ print("Traffic: remotes and changes by name, with the connection's own rates and
 
 do
 	local shared, parts, look = {}, {}, nil
-	local function standing(count, home)
+	local function standing(count, home, name)
 		local parent = { GetFullName = function() return home end }
 		for _ = 1, count do
-			parts[#parts + 1] = { ClassName = "Part", Parent = parent }
+			parts[#parts + 1] = { ClassName = "Part", Name = name or "Part", Parent = parent }
 		end
 	end
-	local function counted(after)
-		return luau.load(`local AFTER, LEAST = {after}, 25 {look}`, { environment = {
+	local function counted(number)
+		return luau.load(`local LOOK = {number} {look}`, { environment = {
 			shared = shared,
 			game = { GetService = function(_, name)
 				return { GetDescendants = function() return if name == "Workspace" then parts else {} end }
@@ -325,12 +343,19 @@ do
 	look = fs.readFile("tools/renium/src/studio/automation/monitor/instances.luau")
 	standing(9, "Workspace.Slow")
 	standing(400, "Workspace.Map")
-	assert(counted(false) == nil)
+	assert(counted(1) == nil)
 	standing(21, "Workspace.Slow")
-	standing(25, "Workspace.Shots")
-	local grown = counted(true)
-	assert(grown.now["Part in Workspace.Shots"] == 25 and grown.was["Part in Workspace.Shots"] == 0)
-	assert(grown.now["Part in Workspace.Slow"] == nil and grown.now["Part in Workspace.Map"] == nil, "9 to 30 is 21 more, not 30")
+	standing(15, "Workspace.Shots")
+	assert(counted(2) == nil)
+	standing(10, "Workspace.Shots")
+	standing(30, "Workspace.Late")
+	standing(30, "Workspace.Runs", "__ReniumClientRunner_9")
+	standing(30, "Workspace.Runs.__ReniumClientRunner_9")
+	local grown = counted(3)
+	assert(grown.was["Part in Workspace.Shots"] == 0 and grown.half["Part in Workspace.Shots"] == 15 and grown.now["Part in Workspace.Shots"] == 25)
+	assert(grown.half["Part in Workspace.Late"] == 0 and grown.now["Part in Workspace.Late"] == 30)
+	assert(grown.was["Part in Workspace.Slow"] == 9 and grown.now["Part in Workspace.Slow"] == 30 and grown.now["Part in Workspace.Map"] == nil)
+	assert(grown.now["Part in Workspace.Runs"] == nil and grown.now["Part in Workspace.Runs.__ReniumClientRunner_9"] == nil, "what runs the chunk is not the game's")
 	assert(next(shared) == nil, "nothing stays in the game")
 end
 print("Instances: what grew is counted before it is left out")

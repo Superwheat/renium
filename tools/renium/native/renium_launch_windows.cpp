@@ -5,6 +5,7 @@
 #include <cwchar>
 
 #include "renium_layout_windows.h"
+#include "renium_sign_in_windows.h"
 
 static DWORD rootPid = 0;
 static wchar_t tracePath[32768] = {};
@@ -594,7 +595,7 @@ static UINT backgroundCommand(UINT command)
     }
 }
 
-// The calls by which a module of Studio takes the user's focus.
+// The calls by which a module of Studio takes the user's focus or mouse.
 // WH_CBT can refuse an activation only after Windows has taken the focus from
 // the user's window, and lets Studio's next one pass as an Explorer handoff,
 // so a Studio in the background must never ask. A user's click activates its
@@ -607,6 +608,9 @@ struct OwnCalls
     static inline decltype(&SetWindowPos) move;
     static inline decltype(&SetForegroundWindow) raise;
     static inline decltype(&SetFocus) focus;
+    static inline decltype(&ClipCursor) hold;
+    static inline decltype(&SetCursorPos) point;
+    static inline decltype(&SetCursor) draw;
 
     static BOOL WINAPI onShow(HWND window, int command)
     {
@@ -642,9 +646,29 @@ struct OwnCalls
         return mayTakeFocus("SetForegroundWindow", window) && raise(window);
     }
 
+    // A game asks for the mouse once, when its view has the focus. No view
+    // gets that in the background, in a Studio the user opened neither, so
+    // each asks anew when the user comes to it.
     static HWND WINAPI onFocus(HWND window)
     {
-        return mayTakeFocus("SetFocus", window) ? focus(window) : nullptr;
+        const bool allowed = belongsToLaunch() ? mayTakeFocus("SetFocus", window) : holdsForeground();
+        return allowed ? focus(window) : nullptr;
+    }
+
+    static BOOL WINAPI onHold(const RECT* area)
+    {
+        return !holdsForeground() || hold(area);
+    }
+
+    static BOOL WINAPI onPoint(int x, int y)
+    {
+        return !holdsForeground() || point(x, y);
+    }
+
+    // A running game hides the pointer over its view.
+    static HCURSOR WINAPI onDraw(HCURSOR cursor)
+    {
+        return draw(holdsForeground() ? cursor : LoadCursorW(nullptr, IDC_ARROW));
     }
 
     template <class Call>
@@ -669,6 +693,9 @@ struct OwnCalls
         guard(module, "SetWindowPos", move, onMove);
         guard(module, "SetForegroundWindow", raise, onRaise);
         guard(module, "SetFocus", focus, onFocus);
+        guard(module, "ClipCursor", hold, onHold);
+        guard(module, "SetCursorPos", point, onPoint);
+        guard(module, "SetCursor", draw, onDraw);
     }
 };
 
@@ -799,6 +826,8 @@ static void armCurrentThread()
     ReniumConfigureLaunch(pid);
     if (pinModule())
     {
+        renium_sign_in::install();
+        guardOwnCalls();
         SetWindowsHookExW(WH_CBT, ReniumLaunchHook, nullptr, GetCurrentThreadId());
         SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
@@ -864,7 +893,34 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumKeepLayout(
 {
     const auto* message = reinterpret_cast<const CWPSTRUCT*>(lparam);
     if (code >= 0 && message->message == WM_NULL && pinModule())
+    {
+        guardOwnCalls();
         renium_layout::attach(message->hwnd);
+    }
+    return CallNextHookEx(nullptr, code, wparam, lparam);
+}
+
+extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumKeepSignIn(
+    int code,
+    WPARAM wparam,
+    LPARAM lparam)
+{
+    if (code >= 0 && !renium_sign_in::mainThread && pinModule())
+        renium_sign_in::install();
+    return CallNextHookEx(nullptr, code, wparam, lparam);
+}
+
+// Studio plays its sound only while Qt calls the application active. Telling
+// it so leaves the focus of the game view alone, which decides over the mouse.
+extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumSayActive(
+    int code,
+    WPARAM wparam,
+    LPARAM lparam)
+{
+    const auto* message = reinterpret_cast<const CWPSTRUCT*>(lparam);
+    if (code >= 0 && message->message == WM_NULL && message->wParam
+        && renium_layout::load() == renium_layout::kKept)
+        renium_layout::qt.stateChanged(renium_layout::qt.application(), static_cast<int>(message->wParam));
     return CallNextHookEx(nullptr, code, wparam, lparam);
 }
 

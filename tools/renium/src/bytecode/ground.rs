@@ -7,11 +7,14 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
 use crate::automation::op;
+use crate::bytecode::edit::collect_settings_subtree_preorder;
 use crate::bytecode::fill_rows;
 use crate::bytecode::target::Target;
 use crate::daemon::daemon_control_request;
 use crate::project::package_links::instance_link_cframe;
+use crate::rbx::decode::rbx_reflection_class_is_a;
 use crate::settings::bytecode::SettingsBytecode;
+use crate::settings::tree::settings_children_by_parent;
 
 const LISTED: usize = 30;
 
@@ -54,22 +57,50 @@ pub(super) fn moves(
     Ok(moves)
 }
 
-/// What Studio measured counts for the files only where a thing stands at the
-/// same height in both.
+/// What Studio measured counts for the files only where every part of a thing
+/// stands in the same place in both.
 fn check_places(store: &Path, moved: &[Value]) -> Result<()> {
+    let database = rbx_reflection_database::get().context("Failed to load Roblox reflection DB")?;
     let (mut document, mut rows) = SettingsBytecode::read_by_rows(store)?;
-    let parts = (moved.iter())
-        .map(|one| Target::path(one["part"].as_str().unwrap_or_default()).find(&document, store))
+    let children = settings_children_by_parent(&document);
+    let parts_of = |one: &Value| {
+        let thing = Target::path(one["p"].as_str().unwrap_or_default()).find(&document, store)?;
+        let mut parts = Vec::new();
+        collect_settings_subtree_preorder(&children, thing, &mut parts);
+        parts.retain(|part| {
+            rbx_reflection_class_is_a(database, &document.instances[*part].class_name, "BasePart")
+        });
+        Ok(parts)
+    };
+    let parts = (moved.iter().map(parts_of))
         .collect::<Result<Vec<_>>>()
         .context("Studio has a thing that the files do not; `rbx pl` takes it over")?;
-    fill_rows(&mut document, rows.as_mut(), &parts)?;
-    for (one, row) in moved.iter().zip(parts) {
-        let saved = instance_link_cframe(&document.instances[row])?;
-        let saved = saved.map_or(0., |place| place.position[1]);
-        let studio = one["y"].as_f64().unwrap_or(saved);
+    fill_rows(&mut document, rows.as_mut(), &parts.concat())?;
+    // Parts of one name have no order, so each axis is compared by itself.
+    let by_axis = |places: Vec<[f64; 3]>| {
+        [0, 1, 2].map(|axis| {
+            let mut along = places.iter().map(|place| place[axis]).collect::<Vec<_>>();
+            along.sort_by(f64::total_cmp);
+            along
+        })
+    };
+    for (one, parts) in moved.iter().zip(parts) {
+        let saved = parts.into_iter().map(|part| {
+            let place = instance_link_cframe(&document.instances[part])?;
+            Ok(place.map_or([0.; 3], |place| place.position))
+        });
+        let saved = by_axis(saved.collect::<Result<_>>()?);
+        let studio = by_axis(
+            serde_json::from_value(one["parts"].clone())
+                .context("Studio's answer to --ground has no parts")?,
+        );
+        let is_same = saved.iter().zip(&studio).all(|(saved, studio)| {
+            let mut pairs = saved.iter().zip(studio);
+            saved.len() == studio.len() && pairs.all(|(one, other)| (one - other).abs() < 0.05)
+        });
         ensure!(
-            (saved - studio).abs() < 0.05,
-            "{} is at Y {saved:.1} in the files and at Y {studio:.1} in Studio; push or pull that first, then set it down",
+            is_same,
+            "{} has parts that stand elsewhere in the files than in Studio; push or pull that first, then set it down",
             one["p"].as_str().unwrap_or_default()
         );
     }

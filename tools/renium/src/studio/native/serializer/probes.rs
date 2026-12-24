@@ -43,10 +43,20 @@ pub(crate) enum NativeOperation {
     LayoutSaving,
     BackgroundLaunch,
     InstanceLimit,
+    SignIn,
 }
 
+/// What Studio calls the parts of its sign-in, in both of its builds.
+pub(super) const SIGN_IN_NAMES: [&str; 5] = [
+    "RobloxStudioAuth",
+    "accessToken",
+    "expiresAtSecSinceEpoch",
+    "oauth2RefreshToken",
+    "RefreshingAccessTokenMutex",
+];
+
 impl NativeOperation {
-    pub(crate) const ALL: [Self; 25] = [
+    pub(crate) const ALL: [Self; 26] = [
         Self::TaskQueue,
         Self::Snapshot,
         Self::Capture,
@@ -72,6 +82,7 @@ impl NativeOperation {
         Self::LayoutSaving,
         Self::BackgroundLaunch,
         Self::InstanceLimit,
+        Self::SignIn,
     ];
 
     fn fallback(self) -> &'static str {
@@ -106,8 +117,13 @@ impl NativeOperation {
             }
             Self::ViewportCapture => "bridge capture",
             Self::LayoutSaving => "Studio saves its layout when a window closes normally",
-            Self::BackgroundLaunch => "Studio may take the focus when it starts",
+            Self::BackgroundLaunch => {
+                "Studio may take the focus when it starts, and the mouse for a game in the background"
+            }
             Self::InstanceLimit => "Studio refuses another window once enough are open",
+            Self::SignIn => {
+                "Studio's own lock; Studios that start together can still sign the user out"
+            }
         }
     }
 }

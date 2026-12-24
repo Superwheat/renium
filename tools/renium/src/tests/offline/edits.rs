@@ -1439,6 +1439,8 @@ fn studio_gives_an_instance_whole_or_says_why_not() {
         game.GetService = function(_, name)
             return if name == 'EncodingService'
                 then { Base64Encode = function(_, model) return buffer.fromstring(model) end }
+                elseif name == 'ReflectionService'
+                then { GetPropertiesOfClass = function() return { { Name = 'Parent' }, { Name = 'Value' } } end }
                 else { SerializeInstancesAsync = function(_, roots)
                     local names = {}
                     for _, root in roots do table.insert(names, root:GetFullName()) end
@@ -1448,12 +1450,12 @@ fn studio_gives_an_instance_whole_or_says_why_not() {
         vault = game:FindService('ServerStorage')
         item = vault:FindFirstChild('Item')
         part = new('Part', item)
-        attributes = {}
+        attributes, cells, item.ClassName = {}, 0, 'Terrain'
         for _, inst in { vault, item, part } do
             inst.Archivable = true
-            inst.IsA = function(self, class)
-                return self.ClassName == class or class == 'StarterPlayerScripts'
-            end
+            inst.IsA = function(self, class) return self.ClassName == class end
+            inst.IsPropertyModified = function(self, name) return self[name] ~= nil end
+            inst.CountCells = function() return cells end
             inst.GetDescendants = function(self) return self:GetChildren() end
             inst.GetAttributes = function() return attributes end
             inst.GetTags = function() return {} end
@@ -1471,6 +1473,10 @@ fn studio_gives_an_instance_whole_or_says_why_not() {
                 place.from_value::<Value>(value).unwrap()
             })
             .map_err(|error| error.to_string())
+            .and_then(|answer| match answer["refused"].as_str() {
+                Some(refused) => Err(refused.to_string()),
+                None => Ok(answer),
+            })
     };
     let item: &[&str] = &["ServerStorage", "Item"];
     let several = [item, &["ServerStorage", "Nope"], &["Nowhere", "Item"]];
@@ -1487,6 +1493,16 @@ fn studio_gives_an_instance_whole_or_says_why_not() {
         ("part.Value = vault", false, whole),
         (
             "part.Value = nil attributes.Size = 4",
+            true,
+            "Vault.Item has values of its own",
+        ),
+        (
+            "attributes.Size = nil cells = 9",
+            true,
+            "Vault.Item has values of its own",
+        ),
+        (
+            "cells = 0 item.Value = 2",
             true,
             "Vault.Item has values of its own",
         ),
@@ -2408,6 +2424,71 @@ fn an_imported_model_is_edited_under_one_name_per_value() {
 }
 
 #[test]
+fn a_csv_file_fills_a_localization_table_and_the_rest_is_listed() {
+    let fx = Fixture::new("localization");
+    let (root, project) = (fx.path(""), fx.path("renium.project.jsonc"));
+    let shown = |id: &str, class: &str, parent, text: &str| {
+        let instance = settings_instance(id, id, class, Some(parent));
+        with_values(instance, &[("Text", json!(text))], &[])
+    };
+    let off = settings_instance("Names", "Names", "Frame", Some(1));
+    fx.write_store(
+        "StarterGui",
+        &settings_document(vec![
+            settings_instance("gui", "StarterGui", "StarterGui", None),
+            settings_instance("menu", "Menu", "ScreenGui", Some(0)),
+            shown("Title", "TextLabel", 1, "Shop"),
+            shown("Day1", "TextLabel", 1, "Day 1"),
+            shown("Day2", "TextLabel", 1, "Day 2"),
+            shown("Search", "TextBox", 1, "typed by the player"),
+            with_values(off, &[("AutoLocalize", json!(false))], &[]),
+            shown("Owner", "TextLabel", 6, "Wheat Farm"),
+        ]),
+    );
+    let source = "label.Text = `You won {prize.Value} coins\\nand more`\n";
+    fx.write_source("ReplicatedStorage", 2, source);
+    let untranslated = || {
+        let found = fx
+            .json(&["sg", "--untranslated", "--project", &project])
+            .ok();
+        let hits = found["results"].as_array().unwrap().iter();
+        let hits = hits.flat_map(|result| result["hits"].as_array().unwrap());
+        let texts = hits.map(|hit| hit["text"].as_str().unwrap().to_string());
+        let texts = texts.collect::<Vec<_>>();
+        (texts, found["note"].as_str().unwrap().to_string())
+    };
+    let (texts, note) = untranslated();
+    assert_eq!(
+        texts,
+        ["Shop", "Day {1}", "You won {prize} coins\\nand more"]
+    );
+    assert!(note.contains("1 left out: AutoLocalize is off"), "{note}");
+
+    let file = fx.root.join("Texts.csv");
+    let import = |csv: &str| {
+        fs::write(&file, csv).unwrap();
+        let file = file.to_string_lossy();
+        fx.json(&["mip", "LocalizationService", "-m", &file, "-r", &root])
+    };
+    let first = import("Source,de,ar\nShop,Laden,متجر\nDay {n},Tag {n},\n").ok();
+    assert_eq!(first["path"], "LocalizationService.Texts");
+    assert_eq!(first["notes"], json!(["ar lacks 1: Day {n}"]));
+    let second = import("Source,ar\nDay {n},اليوم {n}\n").ok();
+    assert_eq!(
+        (&second["texts"], &second["notes"]),
+        (&json!(2), &json!([]))
+    );
+    assert_eq!(untranslated().0, ["You won {prize} coins\\nand more"]);
+    let out = fx.path("out.csv");
+    fx.json(&["mep", "LocalizationService.Texts", "-o", &out, "-r", &root])
+        .ok();
+    assert_eq!(
+        fs::read_to_string(&out).unwrap(),
+        "Key,Source,Context,Example,ar,de\n,Shop,,,متجر,Laden\n,Day {n},,,اليوم {n},Tag {n}\n"
+    );
+}
+
+#[test]
 fn model_import_and_export_commands_use_project_targets() {
     let fx = Fixture::new("model-commands");
     let root = fx.path("");
@@ -2938,6 +3019,27 @@ fn a_store_edit_prepares_studio_for_its_own_renames_and_moves_only() {
     assert_eq!(children_in(&place, "Workspace.Spare"), "Border:second");
 
     assert!(prep(&["-i", "first", "-p", "Archivable", "-j", "false"]).is_empty());
+
+    thread_local! {
+        static SENT: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    crate::daemon::TEST_DAEMON.set(Some(|_, parameters| {
+        let done = run_in(&mock_place(), parameters["code"].as_str().unwrap());
+        SENT.with_borrow_mut(|sent| sent.push(done["renamed"].clone()));
+        json!({"results": [done]})
+    }));
+    fx.text(&[
+        "bs",
+        "-f",
+        &store,
+        "-i",
+        "first",
+        "-p",
+        "Name=Gate",
+        "--push",
+    ]);
+    crate::daemon::TEST_DAEMON.set(None);
+    assert_eq!(SENT.take(), [json!(1)]);
 }
 
 #[test]
@@ -2971,6 +3073,21 @@ fn a_store_edit_notes_the_values_its_push_sends_and_reads_back() {
         edited,
         json!([{"names": ["ClassName", "Disabled"], "ids": ["pad"]}])
     );
+    {
+        let _running = crate::app::context::run_as("bs");
+        let (edited, _) = edit("pad", &["ClassName=TrussPart"]);
+        let edited = serde_json::from_value(edited).unwrap();
+        let mut push =
+            crate::bytecode::edit::stored_instances_push(fx.store("Workspace"), vec![], edited);
+        push.project.project_root.clone_from(&fx.root);
+        let sent = crate::editor::sync::collect_project_editor_changes(&push)
+            .unwrap()
+            .0;
+        let rows = (sent.instance_changes.iter()).flat_map(|change| &change.instances);
+        let rows = rows.filter(|row| row.settings_id == "pad");
+        let classes = rows.map(|row| (row.previous_class_name.as_deref(), &*row.class_name));
+        assert_eq!(classes.collect::<Vec<_>>(), [(Some("Seat"), "TrussPart")]);
+    }
     let (edited, read) = edit("spare", &["Position=[1,2,3]"]);
     assert_eq!(
         edited,

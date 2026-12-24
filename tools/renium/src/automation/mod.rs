@@ -17,6 +17,7 @@ pub(crate) mod commands;
 pub(crate) mod context;
 pub(crate) mod live;
 pub(crate) mod local;
+mod luau_constants;
 mod luau_names;
 pub(crate) mod luau_outline;
 pub(crate) mod luau_types;
@@ -32,6 +33,7 @@ mod script_query;
 pub(crate) mod sounds;
 mod stdio_proxy;
 pub(crate) mod studio_args;
+mod texts;
 pub(crate) mod tools;
 
 pub mod op {

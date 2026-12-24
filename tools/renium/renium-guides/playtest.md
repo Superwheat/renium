@@ -8,6 +8,11 @@ Start Play for a concrete runtime question that those checks cannot answer: repl
 
 A Play test is yours to set up. Put the game in the state the check needs instead of waiting for its own flow to reach it: set the value or attribute, call the function, hold the round or timer loop (`play -s --setup 'RoundService.start = function() end'`), reset or move the character, open the menu directly. Wait only for what cannot be set: loading, replication, an animation that has to finish. Never wait out a round, a countdown, a cooldown or a daily reset unless that flow itself is what you are testing.
 
+## Tests without Studio
+
+`rbx test --offline` runs every `NAME.spec.luau` and `NAME.test.luau` of the project, or the files and folders you name, inside `rbx`: for formulas, tables and rules, and for CI. `describe`, `it`, `expect` work as in TestEZ and Jest, and so do `require`, services, value types, `task`, signals and the project's instances with their properties, attributes and tags. Waits take no time.
+What only a running game has (`Instance.new`, players, data stores, physics) fails with a sentence that says so: hand such things to the function as arguments, or test them in Play.
+
 ## Sessions
 
 One-client checks (UI, HUD, menus, a single car) use ordinary Play: `rbx play -s`.
@@ -114,7 +119,7 @@ The result carries `saves`: `separate: true`, `startedFrom` (the real data, an e
 
 Play does not start, and names the script and line, when the game uses something without a copy: `MemoryStoreService:GetDistributedCounter`, `QueueService`, `PlayerDataService`, `AssetService:SavePlaceAsync` or `CreatePlaceAsync`, or, with HTTP requests enabled, `PostAsync`, `RequestAsync` or `CreateWebStreamClient`, which can change data on another site. `--block-http` starts a game with such web requests anyway: requests that only read (GET) still work and all others fail.
 
-Without the Renium daemon the test's saves fail; they never reach the live stores. Studio returns to the real stores 40 seconds after the last such Play closed, so a Play you start by hand before that still uses the copy, and `rbx play -s` with real saves waits for it (`waitedForSavesMs`). Purchases, badges and the `MessagingService` messages of a published place are not saves and go out as usual. The option needs Studio on Windows. Elsewhere test a place that is not published, such as a file from `rbx bep -o test.rbxl`: it has no real saves. In a published one don't spend or alter saved data without asking.
+Without the Renium daemon the test's saves fail; they never reach the live stores. Studio returns to the real stores 40 seconds after the last such Play closed, so a Play you start by hand before that still uses the copy, and `rbx play -s` with real saves waits for it (`waitedForSavesMs`). Badge awards are held back too: `AwardBadge` returns true as if it had worked, once per player and badge, `saves.badges` lists them as `user/badge`, and `UserHasBadge` goes on giving the real answer. Without the copy Studio sends the award to Roblox, as a game server does, so count on a real badge. The `MessagingService` messages of a published place go out as usual. A purchase in Studio is only mocked and costs nothing. The option needs Studio on Windows. Elsewhere test a place that is not published, such as a file from `rbx bep -o test.rbxl`: it has no real saves. In a published one don't spend or alter saved data without asking.
 
 ## Start from a known state
 

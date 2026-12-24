@@ -11,8 +11,11 @@ Fake.__index = function(self, key)
 	return Fake[key] or rawget(self, "fields")[key]
 end
 Fake.__newindex = function(self, key, value)
-	rawget(self, "fields")[key] = value
-	self:fire(key)
+	local fields = rawget(self, "fields")
+	if fields[key] ~= value then
+		fields[key] = value
+		self:fire(key)
+	end
 end
 local function signal(list)
 	return {
@@ -27,7 +30,6 @@ end
 local function new(class, fields)
 	local self = setmetatable({ fields = fields, lists = {} }, Fake)
 	fields.ClassName, fields.Wires = class, {}
-	fields.Played = signal(self:list("Played"))
 	table.insert(all, self)
 	for _, callback in table.clone(signals.added) do
 		callback(self)
@@ -92,7 +94,6 @@ local function play(target)
 	target.TimePosition = 0
 	if target.ClassName == "Sound" then
 		target.Playing = true
-		target:fire("Played")
 	else
 		target.IsPlaying = true
 	end
@@ -101,14 +102,16 @@ local function halt(target)
 	target.TimePosition = 0
 	target[if target.ClassName == "Sound" then "Playing" else "IsPlaying"] = false
 end
+-- As in Roblox, nothing is fired when a sound comes to its end.
 local function pass(seconds)
 	for _ = 1, math.round(seconds * 60) do
 		clock += 1 / 60
 		for _, target in all do
 			if target.Playing or target.IsPlaying then
-				rawget(target, "fields").TimePosition += 1 / 60
+				local fields = rawget(target, "fields")
+				fields.TimePosition += 1 / 60
 				if not target.Looped and target.TimePosition >= target.TimeLength then
-					halt(target)
+					fields.TimePosition, fields.Playing, fields.IsPlaying = 0, false, false
 				end
 			end
 		end
@@ -138,8 +141,8 @@ local function recorded(before, act, seconds: number?, fresh: boolean?): (string
 		SoundService = { RolloffScale = 1, GetListener = function()
 			return Enum.ListenerType.Camera, nil
 		end },
-		ContentProvider = { GetAssetFetchStatus = function()
-			return Enum.AssetFetchStatus.Failure
+		ContentProvider = { GetAssetFetchStatus = function(_, id)
+			return if string.find(id, "^rbxasset:") then Enum.AssetFetchStatus.None else Enum.AssetFetchStatus.Failure
 		end },
 	}
 	local env = {
@@ -190,11 +193,13 @@ do -- a crossfade, and a track that goes on from before the recording
 	local lines, faults = recorded(function()
 		local old = sound("1", { Looped = true, TimeLength = 90 })
 		play(old)
-		return { old, sound("2", { Looped = true, TimeLength = 60, Volume = 0 }) }
+		return { old, sound("2", { Looped = true, TimeLength = 60, Volume = 0 }), sound("3", { Looped = true, Volume = 0 }) }
 	end, function(world)
 		pass(1)
 		play(world[2])
+		play(world[3])
 		for step = 1, 10 do
+			world[3].Volume = step / 5000
 			world[1].Volume, world[2].Volume = 1 - step / 10, step / 10
 			pass(0.1)
 		end
@@ -204,6 +209,7 @@ do -- a crossfade, and a track that goes on from before the recording
 	same(faults, "")
 	assert(string.find(lines, "1: from before-2, 90 s long, looped, volume every 0.2 s: 1 1 1 1 1 0.", 1, true), lines)
 	assert(string.find(lines, "2: 1, 60 s long, looped, volume every 0.2 s: 0 ", 1, true), lines)
+	assert(string.find(lines, "3: 1, 2 s long, looped, volume 0", 1, true), lines)
 end
 
 do -- steps, one of them far off, one through a group, one restarted at once
@@ -238,6 +244,7 @@ do -- what a player hears wrong
 			sound("5"),
 			sound("6", { SoundId = "" }),
 			sound("7", { SoundId = "rbxasset://sounds/step.mp3", Looped = true }),
+			sound("8", { SoundId = "rbxasset://sounds/run.mp3", IsLoaded = false }),
 		}
 	end, function(world)
 		for _, each in world do
@@ -245,6 +252,7 @@ do -- what a player hears wrong
 		end
 		pass(0.25)
 		world[2].IsLoaded = true
+		world[9].Parent = nil
 		pass(0.25)
 		halt(world[5])
 		halt(world[8])
@@ -275,6 +283,21 @@ do -- what an input played, beside music and steps, one sound still loading
 	end, nil, true)
 	same(lines, "2: 0, 2 s long, volume 1\n4: 0, 2 s long, volume 1")
 	same(faults, "4: set in 0.23 s late, still loading; preload it with ContentProvider:PreloadAsync (at 0 s)")
+end
+
+do -- a button that clicks when it is pressed and when it is let go
+	local lines, faults = recorded(function()
+		return { sound("1", { TimeLength = 0.4 }) }
+	end, function(world)
+		for _ = 1, 2 do
+			play(world[1])
+			pass(0.035)
+			play(world[1])
+			pass(0.965)
+		end
+	end, nil, true)
+	same(lines, "1: 0 0.05 1 1.05, 4 times, 0.4 s long, volume 1")
+	same(faults, "1: plays twice at once (at 0.05 s, 2 times)")
 end
 
 do -- what goes on after the video ended

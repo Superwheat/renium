@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cwchar>
+#include <utility>
 
 static DWORD observedForegroundPid = 0;
 static const wchar_t* observedForegroundClass = L"Chrome_WidgetWin_1";
@@ -216,6 +217,17 @@ int main()
     REQUIRE(shownAs == SW_HIDE);
     observedForegroundPid = selfPid;
     REQUIRE(asks() && shownAs == SW_SHOW && movedWith == SWP_NOSIZE && ownCalls == 1);
+
+    // Nor does one the user opened give a view the focus, with which its game holds the mouse.
+    rootPid = 0;
+    for (DWORD front : {selfPid + 1, DWORD{0}})
+    {
+        observedForegroundPid = front;
+        REQUIRE(!Own::onFocus(mainWindow) && Own::onRaise(mainWindow));
+    }
+    observedForegroundPid = selfPid;
+    REQUIRE(Own::onFocus(mainWindow) == mainWindow);
+    rootPid = selfPid;
     observedForegroundPid = selfPid + 1;
 
     CREATESTRUCTW cs{};
@@ -523,6 +535,31 @@ int main()
     observedForegroundPid = selfPid + 1;
     observedTime += 15001;
     REQUIRE(ReniumLaunchHook(HCBT_ACTIVATE, reinterpret_cast<WPARAM>(replacementWindow), reinterpret_cast<LPARAM>(&activation)) == 1);
+
+    // A game in the background neither holds, moves nor hides the mouse, nor
+    // frees it for the game in front; nothing in front counts as the background.
+    using Mouse = OwnCalls<0>;
+    static bool holds = false;
+    static int pointed = 0;
+    static HCURSOR drawn = nullptr;
+    Mouse::hold = [](const RECT* area) -> BOOL { holds = area; return TRUE; };
+    Mouse::point = [](int, int) -> BOOL { return ++pointed; };
+    Mouse::draw = [](HCURSOR cursor) -> HCURSOR { return std::exchange(drawn, cursor); };
+    const HCURSOR arrow = LoadCursorW(nullptr, IDC_ARROW), blank = LoadCursorW(nullptr, IDC_CROSS);
+    const RECT middle{300, 250, 301, 251};
+    for (DWORD front : {selfPid + 1, DWORD{0}, selfPid})
+    {
+        const bool own = front == selfPid;
+        observedForegroundPid = front;
+        holds = false;
+        pointed = 0;
+        REQUIRE(Mouse::onHold(&middle) && holds == own);
+        holds = true;
+        REQUIRE(Mouse::onHold(nullptr) && holds == !own);
+        REQUIRE(Mouse::onPoint(300, 250) && pointed == own);
+        Mouse::onDraw(blank);
+        REQUIRE(drawn == (own ? blank : arrow));
+    }
 
     // WM_NCDESTROY removes the window subclass cleanly.
     launchWindowProc(mainWindow, WM_NCDESTROY, 0, 0, 1, 0);

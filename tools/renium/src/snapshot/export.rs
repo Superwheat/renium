@@ -1388,7 +1388,12 @@ impl ExportProjectStage {
             let forms = scripts_in_another_form(&kept, current, staged, &naming);
             let studio = forms.iter().map(|(_, studio)| studio);
             let edited = kept.iter().chain(studio).cloned().collect();
-            let scope = edited_services(project_root, edited, current, staged);
+            let left = |store: &Path| {
+                guard.leaves_missing_stores
+                    && files.hashes.contains_key(store)
+                    && !current.contains_key(store)
+            };
+            let scope = edited_services(project_root, edited, (current, staged), left);
             if let Some(pulled) =
                 self.merge_edits(files, (&scope, &forms), (project_root, current), staged)?
             {
@@ -1595,20 +1600,27 @@ struct Unsynced {
     both: SettledFiles,
 }
 
-/// The files `edited` with all else of the services they belong to.
+/// The files `edited` with all else of the services they belong to, without
+/// those of a service whose store is to be `left`.
 fn edited_services(
     project_root: &Path,
     mut edited: Vec<PathBuf>,
-    current: &BTreeMap<PathBuf, PublishEntryState>,
-    staged: &BTreeMap<PathBuf, PublishEntryState>,
+    (current, staged): (
+        &BTreeMap<PathBuf, PublishEntryState>,
+        &BTreeMap<PathBuf, PublishEntryState>,
+    ),
+    left: impl Fn(&Path) -> bool,
 ) -> ScopeSet {
     let stores = script_folders(project_root, current.keys().chain(staged.keys()));
     let mut services = BTreeSet::new();
-    for path in &edited {
+    edited.retain(|path| {
         let holds =
             |(store, folder): &&(&PathBuf, PathBuf)| *store == path || path.starts_with(folder);
-        services.extend(stores.iter().find(holds));
-    }
+        let service = stores.iter().find(holds);
+        let left = service.is_some_and(|(store, _)| left(store));
+        services.extend(service.filter(|_| !left));
+        !left
+    });
     for (store, folder) in services {
         edited.extend([(*store).clone(), folder.clone()]);
     }
@@ -2206,21 +2218,16 @@ impl SyncedFiles {
         hashes: impl Iterator<Item = (PathBuf, String)>,
         settled: SettledFiles,
     ) -> Result<()> {
-        use crate::automation::reconcile::{
-            derived_project_path, is_source_path, script_file_form,
-        };
+        use crate::automation::reconcile::{derived_project_path, is_source_path, other_file_form};
         if scopes.is_empty() && settled.is_empty() {
             return Ok(());
         }
         let mut files = Arc::unwrap_or_clone(self.hashes);
         let selected = ScopeSet::new(scopes);
-        let forms = |script: &PathBuf| [true, false].map(|holds| script_file_form(script, holds));
         // The files may have a script in another form than both sides held.
-        let other_forms = kept
-            .iter()
-            .filter(|path| is_source_path(path))
-            .flat_map(forms);
-        let kept = (kept.iter().cloned().chain(other_forms.flatten())).collect::<Vec<_>>();
+        let scripts = kept.iter().filter(|path| is_source_path(path));
+        let other_forms = scripts.filter_map(|path| other_file_form(path));
+        let kept = (kept.iter().cloned().chain(other_forms)).collect::<Vec<_>>();
         let kept = ScopeSet::new(&kept);
         let covers = |path: &Path| selected.contains(path) && !kept.contains(path);
         files.retain(|p, _| !covers(p));
@@ -2238,9 +2245,7 @@ impl SyncedFiles {
             .partition::<Vec<_>, _>(|(path, _)| is_store_path(path));
         // A script has one file, whatever form it had before.
         for script in synced.keys().filter(|path| is_source_path(path)) {
-            for form in forms(script) {
-                form.and_then(|form| files.remove(&form));
-            }
+            other_file_form(script).and_then(|form| files.remove(&form));
         }
         files.extend(synced);
         crate::system::files::atomic_write_file(&self.path, &rmp_serde::to_vec(&files)?)?;

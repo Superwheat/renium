@@ -2526,7 +2526,7 @@ pub(crate) fn push_project(
     services: &[String],
     push_args: PushEditorChangesArgs,
     guard: Option<&StudioChangeGuard>,
-    replace: bool,
+    (replace, lost): (bool, &[PathBuf]),
 ) -> Result<Map<String, Value>> {
     let mut unheld = None;
     let pushed = push_compared_project(
@@ -2534,7 +2534,7 @@ pub(crate) fn push_project(
         services,
         push_args,
         guard,
-        replace,
+        (replace, lost),
         &mut unheld,
     );
     let mut summary = pushed?;
@@ -2551,7 +2551,7 @@ fn push_compared_project(
     services: &[String],
     mut push_args: PushEditorChangesArgs,
     guard: Option<&StudioChangeGuard>,
-    replace: bool,
+    (replace, lost): (bool, &[PathBuf]),
     unheld: &mut Option<String>,
 ) -> Result<Map<String, Value>> {
     let keeps_studio_changes = guard.is_none() && !push_args.replace_studio;
@@ -2818,6 +2818,7 @@ fn push_compared_project(
     let held = initial_state["pushProofMatches"] == true;
     let sends_all = !keeps_studio_changes || held;
     unkept::stand_in_for_push(context, bridge, sends_all, &project, &mut studio)?;
+    super::open_place::learn_studio(context, bridge, &studio, &project)?;
     log_reconcile_timing("full push capture", phase);
     let phase = Instant::now();
     let mut prepared_settings = HashMap::new();
@@ -2867,15 +2868,14 @@ fn push_compared_project(
         phase,
     );
     log_full_push_differences(&differences);
-    super::open_place::learn_studio(context, bridge, &studio, &differences)?;
-    if !differences.is_empty()
+    if !(differences.is_empty() && lost.is_empty())
         && let Some(edits) = super::file_edits::edits_over_studio(
             context,
             bridge,
             (&project, &studio),
             &differences,
             &prepared_settings,
-            !keeps_studio_changes,
+            (!keeps_studio_changes, lost),
         )?
     {
         let push = super::file_edits::EditsPush {
@@ -3698,6 +3698,10 @@ pub(crate) fn push_targeted(
     let synced = synced_files(context, bridge)?;
     let written = Arc::default();
     args.written_stores = Some(Arc::clone(&written));
+    let services = services_for_snapshot_paths(context, &paths.iter().cloned().collect());
+    args.lost_stores = (lost_stores::lost_stores(context, bridge, &services)?.iter())
+        .map(|store| root.join(store))
+        .collect();
     if !args.replace_studio {
         args.last_sync = Some(Arc::clone(&synced.hashes));
     }
@@ -3993,7 +3997,6 @@ fn baseline_lease<'a>(
 pub(crate) struct TargetedPush {
     pub(crate) paths: HashSet<PathBuf>,
     pub(crate) ids: HashSet<String>,
-    pub(crate) previous_ids: HashSet<String>,
     /// Whether what stands under the chosen instances went with them.
     pub(crate) exact: bool,
     /// Whether each instance went whole, or with the values of `edited`: no
@@ -4019,7 +4022,6 @@ impl TargetedPush {
                 })
                 .collect(),
             ids: args.target_settings_ids.iter().cloned().collect(),
-            previous_ids: args.previous_instance_paths.keys().cloned().collect(),
             exact: args.exact_target_ids,
             whole_rows: args.target_properties.is_empty()
                 && args.target_settings_id_files.is_empty()
@@ -4112,7 +4114,6 @@ pub(crate) fn targeted_baseline(
                     now,
                     &pushed.ids,
                     pushed.exact,
-                    &pushed.previous_ids,
                     &pushed.edited,
                 )
                 .unwrap_or(false)
@@ -4169,7 +4170,6 @@ pub(crate) fn store_rows_differ_only_at(
     files: &[u8],
     ids: &HashSet<String>,
     exact: bool,
-    previous_ids: &HashSet<String>,
     edited: &[crate::editor::types::EditedValues],
 ) -> Result<bool> {
     use crate::settings::bytecode::property_edit::{decode_rows, whole_row_digests_of_both};
@@ -4235,66 +4235,12 @@ pub(crate) fn store_rows_differ_only_at(
         && was.instances.iter().zip(&now.instances).all(|(was, now)| {
             was.settings_id == now.settings_id
                 && was.class_name == now.class_name
-                && ((was.name == now.name && was.parent_index == now.parent_index)
-                    || (previous_ids.contains(&was.settings_id)
-                        && ids.contains(&was.settings_id)
-                        && !matches!(now.class_name.as_str(), "PackageLink" | "Camera")
-                        && crate::editor::paths::script_file_names(&now.class_name).is_none()))
+                && was.name == now.name
+                && was.parent_index == now.parent_index
         });
-    let was_of: Option<Vec<usize>> = if same_places {
-        None
-    } else if !previous_ids.is_empty()
-        && now.instances.len() == count
-        && was.digests.len() == count
-        && now.digests.len() == count
-    {
-        let was_by_id: AHashMap<&str, usize> = was
-            .instances
-            .iter()
-            .enumerate()
-            .map(|(index, inst)| (inst.settings_id.as_str(), index))
-            .collect();
-        let mut mapping = Vec::with_capacity(count);
-        let mut seen = vec![false; count];
-        let mut ok = true;
-        for (now_idx, now_inst) in now.instances.iter().enumerate() {
-            let Some(&was_idx) = was_by_id.get(now_inst.settings_id.as_str()) else {
-                ok = false;
-                break;
-            };
-            if std::mem::replace(&mut seen[was_idx], true) {
-                ok = false;
-                break;
-            }
-            let was_inst = &was.instances[was_idx];
-            let was_parent = was_inst
-                .parent_index
-                .and_then(|p| was.instances.get(p))
-                .map(|i| i.settings_id.as_str());
-            let now_parent = now_inst
-                .parent_index
-                .and_then(|p| now.instances.get(p))
-                .map(|i| i.settings_id.as_str());
-            let moved_ok = previous_ids.contains(&now_inst.settings_id)
-                && ids.contains(&now_inst.settings_id)
-                && !matches!(now_inst.class_name.as_str(), "PackageLink" | "Camera")
-                && crate::editor::paths::script_file_names(&now_inst.class_name).is_none();
-            if was_inst.class_name != now_inst.class_name
-                || was.unique_ids[was_idx] != now.unique_ids[now_idx]
-                || ((was_inst.name != now_inst.name || was_parent != now_parent) && !moved_ok)
-            {
-                ok = false;
-                break;
-            }
-            mapping.push(was_idx);
-        }
-        if !ok {
-            return Ok(false);
-        }
-        Some(mapping)
-    } else {
+    if !same_places {
         return Ok(false);
-    };
+    }
     let mut chosen = now
         .instances
         .iter()
@@ -4316,9 +4262,8 @@ pub(crate) fn store_rows_differ_only_at(
             }
         }
     }
-    let was_idx_of = |now_idx: usize| was_of.as_ref().map_or(now_idx, |m| m[now_idx]);
     let differing = (0..count)
-        .filter(|&index| was.digests[was_idx_of(index)] != now.digests[index])
+        .filter(|&index| was.digests[index] != now.digests[index])
         .collect::<Vec<_>>();
     if differing.iter().any(|&index| !chosen[index]) {
         return Ok(false);
@@ -4329,8 +4274,7 @@ pub(crate) fn store_rows_differ_only_at(
     let Ok(database) = rbx_reflection_database::get() else {
         return Ok(false);
     };
-    let was_indices: Vec<usize> = differing.iter().map(|&index| was_idx_of(index)).collect();
-    let (was_rows, _) = decode_rows(held, &was_indices)?;
+    let (was_rows, _) = decode_rows(held, &differing)?;
     let (now_rows, _) = decode_rows(files, &differing)?;
     Ok(was_rows.iter().zip(&now_rows).all(|(was, now)| {
         let written = edited.get(now.settings_id.as_str()).is_none_or(|names| {

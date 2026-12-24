@@ -15,8 +15,8 @@ use walkdir::WalkDir;
 use super::context as bound_context;
 use super::reconcile::{
     AppliedEditorChanges, BaselineSide, Conflict, Coordinator, PairConfiguration, PairMode,
-    PairSetup, deferred_fields_error, push_project_delta, retry_where_studio_changed, sent_again,
-    studio_change_guard_from_state, unkept_note,
+    PairSetup, deferred_fields_error, lost_with_a_store, push_project_delta,
+    retry_where_studio_changed, sent_again, studio_change_guard_from_state, unkept_note,
 };
 use super::runtime::{
     acknowledge_pulled_changes, automation_failure_ref, automation_pull_args, automation_push_args,
@@ -95,6 +95,9 @@ struct Status {
     /// What the start sent again, until something else is synced.
     #[serde(skip_serializing_if = "Option::is_none")]
     note: Option<String>,
+    /// Which stores the project lost, as long as they are missing.
+    #[serde(skip)]
+    missing_stores: Option<String>,
     /// What Studio changed that no file of the project can say.
     #[serde(skip)]
     unheld: Option<String>,
@@ -324,7 +327,7 @@ fn auto_desynced_packages(summary: &serde_json::Map<String, Value>) -> Vec<Strin
         .collect()
 }
 
-fn joined(notes: [Option<String>; 2]) -> Option<String> {
+fn joined<const N: usize>(notes: [Option<String>; N]) -> Option<String> {
     (notes.into_iter().flatten()).reduce(|said, more| format!("{said} {more}"))
 }
 
@@ -759,7 +762,12 @@ impl Control {
 
     fn snapshot(&self) -> Value {
         let mut status = self.status.lock_recover().clone();
-        status.note = joined([status.note.take(), status.unheld.take()]);
+        let notes = [
+            &mut status.note,
+            &mut status.missing_stores,
+            &mut status.unheld,
+        ];
+        status.note = joined(notes.map(Option::take));
         json!(status)
     }
 
@@ -982,7 +990,9 @@ pub(crate) fn unsettled_reason(daemon: &Value, studio: &Value) -> Option<String>
         if daemon["pullChanges"].as_bool() == Some(false) {
             "Studio has changes that Live Sync does not pull into files".to_string()
         } else {
-            "Studio changes are still being pulled into files".to_string()
+            let reason = "Studio changes are still being pulled into files";
+            (daemon["note"].as_str())
+                .map_or_else(|| reason.into(), |note| format!("{reason}. {note}"))
         }
     } else {
         return None;
@@ -1886,6 +1896,7 @@ fn saved_studio_target(bytes: &[u8]) -> Option<StudioReopenTarget> {
 struct WatchProject {
     watcher: FileWatcher,
     root: PathBuf,
+    source: PathBuf,
     git_lock: Option<PathBuf>,
     roots: BTreeSet<PathBuf>,
     files: BTreeSet<PathBuf>,
@@ -1916,11 +1927,20 @@ fn open_watch_project(context: &BoundContext) -> Result<WatchProject> {
     Ok(WatchProject {
         watcher,
         root: PathBuf::from(&context.root),
+        source: PathBuf::from(&context.source),
         git_lock: crate::project::version_control::git_lock_file(Path::new(&context.root)),
         roots,
         files,
         full_push,
     })
+}
+
+impl WatchProject {
+    fn lost_with_a_store(&self, synced: &BTreeMap<PathBuf, FileStamp>, path: &Path) -> bool {
+        lost_with_a_store([&self.root, &self.source], path, |store| {
+            synced.contains_key(&self.root.join(store))
+        })
+    }
 }
 
 fn absolute(path: PathBuf, root: &Path) -> PathBuf {
@@ -2168,24 +2188,13 @@ fn queue_changed(
             continue;
         }
         let current = stamp(&path)?;
-        if baseline.get(&path).copied() != current {
-            let added = pending.insert(path.clone());
-            let edited_after_failure = blocked
-                .get(&path)
-                .is_some_and(|attempted| *attempted != current);
-            if edited_after_failure {
-                blocked.remove(&path);
-            }
-            changed |= added || edited_after_failure;
-        } else {
-            changed |= pending.remove(&path);
-            blocked.remove(&path);
-        }
+        changed |= queue_path(project, baseline, (&path, current), pending, blocked);
     }
     Ok(changed)
 }
 
 fn queue_scan_changes(
+    project: &WatchProject,
     baseline: &BTreeMap<PathBuf, FileStamp>,
     current: &BTreeMap<PathBuf, FileStamp>,
     pending: &mut BTreeSet<PathBuf>,
@@ -2193,22 +2202,35 @@ fn queue_scan_changes(
 ) -> bool {
     let mut changed = false;
     for path in baseline.keys().chain(current.keys()) {
-        let current_stamp = current.get(path).copied();
-        if baseline.get(path).copied() != current_stamp {
-            let added = pending.insert(path.clone());
-            let edited_after_failure = blocked
-                .get(path)
-                .is_some_and(|attempted| *attempted != current_stamp);
-            if edited_after_failure {
-                blocked.remove(path);
-            }
-            changed |= added || edited_after_failure;
-        } else {
-            changed |= pending.remove(path);
-            blocked.remove(path);
-        }
+        let current = current.get(path).copied();
+        changed |= queue_path(project, baseline, (path, current), pending, blocked);
     }
     changed
+}
+
+/// Queues `path` for a push where it is not as it was synced last. A store the
+/// project lost is held instead, and what was lost with one is left alone.
+fn queue_path(
+    project: &WatchProject,
+    baseline: &BTreeMap<PathBuf, FileStamp>,
+    (path, current): (&Path, Option<FileStamp>),
+    pending: &mut BTreeSet<PathBuf>,
+    blocked: &mut BTreeMap<PathBuf, Option<FileStamp>>,
+) -> bool {
+    let synced = baseline.get(path).copied() == current;
+    if synced || current.is_none() && project.lost_with_a_store(baseline, path) {
+        blocked.remove(path);
+        if !synced && is_store_path(path) {
+            blocked.insert(path.to_path_buf(), None);
+        }
+        return pending.remove(path);
+    }
+    let added = pending.insert(path.to_path_buf());
+    let edited_after_failure = (blocked.get(path)).is_some_and(|attempted| *attempted != current);
+    if edited_after_failure {
+        blocked.remove(path);
+    }
+    added || edited_after_failure
 }
 
 fn missing_stores(
@@ -2219,23 +2241,22 @@ fn missing_stores(
         .map(|(path, _)| path)
 }
 
-/// The pending files that nothing holds back. A script of a service whose
-/// store is missing waits for it: its push would write the store anew. So
-/// does a file of no service, which is pushed with the whole project.
+/// Whether files that failed to go to Studio are held, beside missing stores.
+fn holds_failed(blocked: &BTreeMap<PathBuf, Option<FileStamp>>) -> bool {
+    blocked.len() > missing_stores(blocked).count()
+}
+
+/// The pending files that nothing holds back. A file of no service waits while
+/// a store is missing: it is pushed with the whole project.
 fn paths_to_push(
     source: &Path,
     pending: &BTreeSet<PathBuf>,
     blocked: &BTreeMap<PathBuf, Option<FileStamp>>,
 ) -> Vec<PathBuf> {
-    let held = missing_stores(blocked)
-        .map(|store| crate::project::storage::service_of_store(store))
-        .collect::<BTreeSet<_>>();
-    let waits = |path: &PathBuf| {
-        service_from_changed_path(source, path).is_none_or(|service| held.contains(&Some(service)))
-    };
+    let whole = missing_stores(blocked).next().is_none();
     (pending.iter())
         .filter(|path| !blocked.contains_key(*path))
-        .filter(|path| held.is_empty() || !waits(path))
+        .filter(|path| whole || service_from_changed_path(source, path).is_some())
         .cloned()
         .collect()
 }
@@ -2510,6 +2531,8 @@ struct StudioEventState {
     pull_ready: bool,
     retry_delay: Duration,
     pending_payload: Option<Value>,
+    /// Where Studio's changes stood at a pull that could not take all of them.
+    pulled_seq: Option<u64>,
 }
 
 fn poll_studio_event(
@@ -2540,7 +2563,9 @@ fn poll_studio_event(
                 .as_array()
                 .is_some_and(|services| !services.is_empty());
             let enabled = payload["twoWaySyncEnabled"].as_bool() != Some(false);
-            if has_changes && enabled {
+            let seen = has_changes
+                && (state.pulled_seq).is_some_and(|seq| payload["seq"].as_u64() == Some(seq));
+            if has_changes && enabled && !seen {
                 state.pending_payload = Some(payload);
                 state.wait_paused = true;
                 state.pull_ready = true;
@@ -2548,7 +2573,7 @@ fn poll_studio_event(
                 return Ok(());
             }
             state.pending_payload = None;
-            if enabled {
+            if enabled && !seen {
                 let _ = resume.try_send(());
             } else {
                 state.wait_paused = true;
@@ -2782,7 +2807,7 @@ fn receive_project_event(
             outcome.rescan = true;
         }
         Ok(Ok(event)) => {
-            let had_blocked_changes = !blocked.is_empty();
+            let had_failed = holds_failed(blocked);
             let paths = directory_event_paths(project, baseline, &event);
             match queue_changed(project, baseline, pending, blocked, paths) {
                 Ok(changed) => {
@@ -2799,7 +2824,7 @@ fn receive_project_event(
                     outcome.rescan = true;
                 }
             }
-            if had_blocked_changes && blocked.is_empty() {
+            if had_failed && !holds_failed(blocked) {
                 control.clear_error();
             }
         }
@@ -2833,13 +2858,13 @@ fn rescan_project_if_due(
     *last_rescan = Instant::now();
     match scan(project) {
         Ok(current) => {
-            let had_blocked_changes = !blocked.is_empty();
-            let changed = queue_scan_changes(baseline, &current, pending, blocked);
+            let had_failed = holds_failed(blocked);
+            let changed = queue_scan_changes(project, baseline, &current, pending, blocked);
             if changed {
                 unblock_full_push(project, blocked);
                 control.update_pending(pending);
             }
-            if had_blocked_changes && blocked.is_empty() {
+            if had_failed && !holds_failed(blocked) {
                 control.clear_error();
             }
             *rescan_pending = false;
@@ -2889,7 +2914,7 @@ fn apply_captured_rebase(
     }
     blocked.clear();
     pending.clear();
-    queue_scan_changes(baseline, snapshot, pending, blocked);
+    queue_scan_changes(project, baseline, snapshot, pending, blocked);
 }
 
 fn apply_rebase_request(
@@ -3062,6 +3087,8 @@ struct LiveLoop {
     reconcile_retry_delay: Duration,
     concurrent_edit_retries: u32,
     git_works: Option<(Instant, String)>,
+    /// The stores last said to be missing.
+    missing: BTreeSet<PathBuf>,
     // Files a pull kept back while Studio also changed them: their next
     // push goes through the three-way comparison instead of overwriting.
     studio_conflicts: BTreeSet<PathBuf>,
@@ -3083,7 +3110,8 @@ impl LiveLoop {
         } = worker;
         let mut pending = BTreeSet::new();
         let mut blocked = BTreeMap::new();
-        let push_ready = queue_scan_changes(&baseline, &current, &mut pending, &mut blocked);
+        let push_ready =
+            queue_scan_changes(&project, &baseline, &current, &mut pending, &mut blocked);
         let last_event = if push_ready {
             Instant::now() - EVENT_DEBOUNCE
         } else {
@@ -3115,6 +3143,7 @@ impl LiveLoop {
             reconcile_retry_delay: Duration::ZERO,
             concurrent_edit_retries: 0,
             git_works: None,
+            missing: BTreeSet::new(),
             studio_conflicts: BTreeSet::new(),
             shared_links_due: None,
             shared_links_error: None,
@@ -3230,7 +3259,6 @@ impl LiveLoop {
             // (a discard, a CLI push) must bring those changes in now, or
             // they stay unsynced until the next full comparison.
             if !self.studio_conflicts.is_empty() {
-                self.studio_conflicts.clear();
                 let _guard = self.reconcile_concurrent_changes()?;
             }
         }
@@ -3291,7 +3319,9 @@ impl LiveLoop {
 
     fn push_guard(&mut self) -> Result<Option<StudioChangeGuard>> {
         match studio_push_state(&self.context, &self.bridge) {
-            Ok(state) if state.pending => self.reconcile_concurrent_changes(),
+            Ok(state) if state.pending && !self.pulled_around(&state.guard) => {
+                self.reconcile_concurrent_changes()
+            }
             Ok(state) => Ok(Some(state.guard)),
             Err(error) if automation_failure_ref(&error).0.c == "no_studio" => Err(error),
             Err(error) => {
@@ -3303,6 +3333,12 @@ impl LiveLoop {
                 Ok(None)
             }
         }
+    }
+
+    /// Whether what Studio changed is only what a pull left for the stores the
+    /// project lost: it wrote the rest around the edited files.
+    fn pulled_around(&self, guard: &StudioChangeGuard) -> bool {
+        !self.missing.is_empty() && self.studio.pulled_seq == Some(guard.change_seq)
     }
 
     /// Whether a Git command is moving files, which are then neither read nor
@@ -3329,35 +3365,69 @@ impl LiveLoop {
         self.git_works.is_some()
     }
 
-    /// Holds the stores the project lost until their files are back, and says
-    /// so. The other services go on. The files are looked for here, as the
-    /// news of a removed one can come after that of a script beside it.
-    fn hold_missing_stores(&mut self) {
-        let missing = (self.baseline.keys())
+    /// Looks for the stores the project lost: the news of a removed one can
+    /// come after that of a file beside it.
+    fn look_for_stores(&mut self) {
+        let gone = (self.baseline.keys())
             .filter(|path| is_store_path(path) && !path.exists())
-            .cloned()
+            .map(|path| (path.clone(), None))
             .collect::<Vec<_>>();
-        if missing.is_empty() {
+        self.blocked.extend(gone);
+        self.hold_missing_stores();
+    }
+
+    /// Holds the stores the project lost until their files are back, with what
+    /// was lost beside them, and says which they are. The rest goes on.
+    fn hold_missing_stores(&mut self) {
+        let unheld = (self.pending.iter())
+            .filter(|path| is_store_path(path) && !path.exists())
+            .map(|path| (path.clone(), None))
+            .collect::<Vec<_>>();
+        let held = unheld.is_empty();
+        self.blocked.extend(unheld);
+        let missing = missing_stores(&self.blocked).cloned().collect();
+        if held && missing == self.missing {
             return;
         }
+        if !self.missing.is_subset(&missing) {
+            // What waited for a store that is back is looked at again.
+            self.blocked.retain(|path, _| missing.contains(path));
+            self.studio.pulled_seq = None;
+            self.rescan_pending = true;
+            self.push_ready = true;
+            self.last_event = Instant::now();
+        }
+        let (project, baseline) = (&self.project, &self.baseline);
+        (self.pending).retain(|path| path.exists() || !project.lost_with_a_store(baseline, path));
         let shown = (missing.iter())
-            .map(|path| path.strip_prefix(&self.project.root).unwrap_or(path))
+            .map(|path| path.strip_prefix(&project.root).unwrap_or(path))
             .collect::<Vec<_>>();
-        let message = super::reconcile::missing_store_message(&shown);
-        if self.control.status.lock_recover().error.as_ref() != Some(&message) {
-            self.control.fail(message);
-        }
-        for path in missing {
-            self.pending.insert(path.clone());
-            self.blocked.insert(path, None);
-        }
+        self.control.status.lock_recover().missing_stores = (!shown.is_empty())
+            .then(|| format!("{}.", super::reconcile::missing_store_message(&shown)));
+        self.control.update_pending(&self.pending);
+        self.missing = missing;
     }
 
     fn reconcile_concurrent_changes(&mut self) -> Result<Option<StudioChangeGuard>> {
-        self.hold_missing_stores();
-        if self.git_works() || missing_stores(&self.blocked).next().is_some() {
+        let both = std::mem::take(&mut self.studio_conflicts);
+        self.look_for_stores();
+        if self.git_works() {
             self.push_ready = false;
             self.reconcile_retry = Some(Instant::now() + RESCAN_RETRY);
+            return Ok(None);
+        }
+        if !self.missing.is_empty() {
+            // Nothing says what a lost store held, so the sides are not
+            // compared: a pull goes around the edited files, which are sent
+            // after it. One that Studio changed too waits for the stores.
+            for path in both.into_iter().filter(|path| self.pending.contains(path)) {
+                let held = stamp(&path).unwrap_or(None);
+                self.blocked.insert(path, held);
+            }
+            let waits = !self.pending_push_paths().is_empty();
+            self.reconcile_retry = waits.then(|| Instant::now() + RESCAN_RETRY);
+            self.studio.pull_ready |= waits;
+            self.push_ready = false;
             return Ok(None);
         }
         log_global(
@@ -3627,6 +3697,7 @@ impl LiveLoop {
         self.blocked.clear();
         self.pending.clear();
         queue_scan_changes(
+            &self.project,
             &self.baseline,
             &current,
             &mut self.pending,
@@ -3716,7 +3787,7 @@ impl LiveLoop {
             record_successful_push(&mut status, auto_desynced_packages);
             status.note = unkept;
         }
-        if self.blocked.is_empty() {
+        if !holds_failed(&self.blocked) {
             status.error = None;
         }
         drop(status);
@@ -3772,7 +3843,7 @@ impl LiveLoop {
         if !self.push_due() {
             return Ok(false);
         }
-        self.hold_missing_stores();
+        self.look_for_stores();
         let paths = self.pending_push_paths();
         if paths.is_empty() {
             self.push_ready = false;
@@ -3782,7 +3853,6 @@ impl LiveLoop {
             .iter()
             .any(|path| self.studio_conflicts.contains(path))
         {
-            self.studio_conflicts.clear();
             self.reconcile_concurrent_changes()?
         } else {
             self.push_guard()?
@@ -3813,10 +3883,8 @@ impl LiveLoop {
             && self.control.writes_enabled.load(Ordering::Acquire)
             && self.control.pull_changes.load(Ordering::Acquire)
             && self.control.file_pause_count.load(Ordering::Acquire) == 0
-            && self
-                .pending
-                .iter()
-                .all(|path| self.blocked.contains_key(path))
+            && (!self.push_ready && !self.missing.is_empty()
+                || (self.pending.iter()).all(|path| self.blocked.contains_key(path)))
             && self.last_pull_attempt.elapsed() >= self.studio.retry_delay
     }
 
@@ -3945,13 +4013,14 @@ impl LiveLoop {
         status.note = None;
         status.read_only_links_restored = pulled.published.read_only_links_restored.clone();
         status.unheld.clone_from(&pulled.published.unheld);
-        if self.blocked.is_empty() {
+        if !holds_failed(&self.blocked) {
             status.error = None;
         }
         drop(status);
         self.control.update_pending(&self.pending);
-        self.push_ready = !self.pending.is_empty();
+        self.push_ready = !self.pending_push_paths().is_empty();
         let preserved_any = !pulled.published.preserved.is_empty();
+        self.studio.pulled_seq = preserved_any.then_some(pulled.seq);
         self.studio.retry_delay = if preserved_any {
             PRESERVED_PULL_RETRY_DELAY
         } else {
@@ -3976,9 +4045,10 @@ impl LiveLoop {
     }
 
     fn record_empty_pull(&mut self) {
-        if !self.studio.retry_delay.is_zero() && self.blocked.is_empty() {
+        if !self.studio.retry_delay.is_zero() && !holds_failed(&self.blocked) {
             self.control.clear_error();
         }
+        self.push_ready = !self.pending_push_paths().is_empty();
         self.studio.retry_delay = Duration::ZERO;
         self.finish_studio_wait();
     }
@@ -4017,6 +4087,7 @@ impl LiveLoop {
         }
         let current = scan(&self.project)?;
         if queue_scan_changes(
+            &self.project,
             &self.baseline,
             &current,
             &mut self.pending,
@@ -4075,6 +4146,7 @@ impl LiveLoop {
                 thread::sleep(EVENT_DEBOUNCE);
                 continue;
             }
+            self.hold_missing_stores();
             if self.maybe_push()? {
                 continue;
             }
@@ -4294,9 +4366,22 @@ mod tests {
         assert_eq!(saved_studio_target(b"{}"), None);
     }
 
+    fn project_at(root: &Path) -> WatchProject {
+        WatchProject {
+            watcher: FileWatcher::new(8).unwrap(),
+            root: root.to_path_buf(),
+            source: root.join("src"),
+            git_lock: None,
+            roots: BTreeSet::from([root.join("src"), root.join("instances")]),
+            files: BTreeSet::new(),
+            full_push: BTreeSet::new(),
+        }
+    }
+
     #[test]
     fn acknowledged_intermediate_state_does_not_erase_a_later_revert() {
         let root = PathBuf::from("test-project");
+        let project = project_at(&root);
         let path = root.join("src/changed.luau");
         let old = FileStamp {
             directory: false,
@@ -4336,7 +4421,13 @@ mod tests {
                 &mut pending,
             );
             assert!(baseline.get(&path).copied() == accepted);
-            queue_scan_changes(&baseline, &current, &mut pending, &mut BTreeMap::new());
+            queue_scan_changes(
+                &project,
+                &baseline,
+                &current,
+                &mut pending,
+                &mut BTreeMap::new(),
+            );
             assert_eq!(pending, BTreeSet::from([path.clone()]));
             record_accepted_stamp(
                 &root,
@@ -4352,21 +4443,15 @@ mod tests {
 
     #[test]
     fn a_renamed_directory_queues_its_old_entries_and_its_new_files() {
-        let root = crate::tests::support::temp_dir("live-directory-rename");
+        let root = crate::tests::support::project_dir("live-directory-rename");
+        fs::remove_dir(root.join("instances")).unwrap();
         let source_root = root.join("src");
         let service = source_root.join("ReplicatedStorage");
         let shared = service.join("Shared");
         fs::create_dir_all(&shared).unwrap();
         let util = shared.join("Util.luau");
         fs::write(&util, "return 1\n").unwrap();
-        let project = WatchProject {
-            watcher: FileWatcher::new(8).unwrap(),
-            root: root.clone(),
-            git_lock: None,
-            roots: BTreeSet::from([source_root.clone(), root.join("instances")]),
-            files: BTreeSet::new(),
-            full_push: BTreeSet::new(),
-        };
+        let project = project_at(&root);
         // A fresh project has no instances directory until the first pull.
         let baseline = scan(&project).unwrap();
         assert!(!root.join("instances").exists());
@@ -4409,6 +4494,18 @@ mod tests {
                 ])
             );
         }
+        // A store that is gone is held, and what is gone with it left alone.
+        let store = root.join("instances/ReplicatedStorage.renium");
+        fs::create_dir(root.join("instances")).unwrap();
+        fs::write(&store, "1").unwrap();
+        let baseline = scan(&project).unwrap();
+        fs::remove_file(&store).unwrap();
+        fs::remove_dir_all(&renamed).unwrap();
+        let current = scan(&project).unwrap();
+        let (mut pending, mut blocked) = (BTreeSet::new(), BTreeMap::new());
+        queue_scan_changes(&project, &baseline, &current, &mut pending, &mut blocked);
+        assert_eq!(pending, BTreeSet::new());
+        assert!(blocked == BTreeMap::from([(store, None)]));
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -4420,14 +4517,7 @@ mod tests {
         for name in ["Synced.luau", "Queued.luau"] {
             fs::write(service.join(name), "1").unwrap();
         }
-        let project = WatchProject {
-            watcher: FileWatcher::new(8).unwrap(),
-            root: root.clone(),
-            git_lock: None,
-            roots: BTreeSet::from([root.join("src")]),
-            files: BTreeSet::new(),
-            full_push: BTreeSet::new(),
-        };
+        let project = project_at(&root);
         let queued = BTreeSet::from([service.join("Queued.luau")]);
         let guard = unpushed_edits_guard(&project, &scan(&project).unwrap(), queued, "pair");
         let synced = |name: &str, text: Option<&str>| {
@@ -4486,14 +4576,7 @@ mod tests {
         .unwrap();
         fs::write(&source, "return 'before'").unwrap();
         fs::write(root.join("renium-link.json"), r#"{"version":1,"links":[{"id":"pkg","source":{"type":"local","path":"links/pkg.renium"},"targets":[{"service":"ReplicatedStorage","path":["Pkg"]}]}],"broken":[]}"#).unwrap();
-        let project = WatchProject {
-            watcher: FileWatcher::new(8).unwrap(),
-            root: root.clone(),
-            git_lock: None,
-            roots: BTreeSet::from([root.join("src"), root.join("instances")]),
-            files: BTreeSet::new(),
-            full_push: BTreeSet::new(),
-        };
+        let project = project_at(&root);
         let mut baseline = scan(&project).unwrap();
         let mut stage =
             ExportProjectStage::create(&root, Path::new("src"), &["ReplicatedStorage".into()])
@@ -4594,7 +4677,7 @@ mod tests {
         blocked.insert(lost, None);
         assert_eq!(
             paths_to_push(Path::new("game/src"), &pending, &blocked),
-            [script("Teams")]
+            [script("Lighting"), script("Teams")]
         );
     }
 }

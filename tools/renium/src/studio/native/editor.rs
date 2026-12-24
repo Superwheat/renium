@@ -5061,7 +5061,6 @@ fn send_editor_service_replacement(
 
 pub(crate) const INSTANCE_BATCH_SIZE: usize = 5000;
 const SOURCE_BATCH_SIZE: usize = 16;
-const PROPERTY_BATCH_MAX_ITEMS: usize = 512;
 
 /// `instances` in requests the bridge takes: a model can be of any size.
 fn instance_batches(instances: &[EditorInstanceDescriptor]) -> Vec<&[EditorInstanceDescriptor]> {
@@ -5093,7 +5092,7 @@ fn combined_editor_change_batch(
     if categories < 2
         || changes.instance_changes.len() > INSTANCE_BATCH_SIZE
         || changes.source_changes.len() > SOURCE_BATCH_SIZE
-        || changes.property_changes.len() > PROPERTY_BATCH_MAX_ITEMS
+        || changes.property_changes.len() > INSTANCE_BATCH_SIZE
         || changes.instance_changes.iter().any(|change| {
             change.instances.len() > INSTANCE_BATCH_SIZE
                 || change.preserve_instances.len() > INSTANCE_BATCH_SIZE
@@ -6584,7 +6583,7 @@ fn verify_native_property_rows(
                 || !row.deleted_attributes.is_empty()
         })
         .collect::<Vec<_>>();
-    for batch in rows.chunks(PROPERTY_BATCH_MAX_ITEMS) {
+    for batch in property_batches(&rows)? {
         let result = bridge.call(
             "applyEditorChanges",
             json!({
@@ -7031,6 +7030,33 @@ mod source_change_tests {
     use super::*;
 
     #[test]
+    fn property_rows_fill_the_requests_the_plugin_takes() {
+        let row = |value: &str| EditorPropertyChange {
+            service: "Workspace".into(),
+            settings_id: None,
+            path_segments: vec!["Workspace".into()],
+            path_ordinals: vec![1],
+            class_name: "StringValue".into(),
+            properties: Map::from_iter([("Value".into(), json!(value))]),
+            reset_properties: Vec::new(),
+            attributes: Map::new(),
+            deleted_attributes: Vec::new(),
+            attributes_complete: false,
+        };
+        let long = "x".repeat(MAX_BRIDGE_CHUNK_BYTES / 2);
+        for (values, sizes) in [
+            (vec![""; 5001], vec![5000, 1]),
+            (vec!["", &long, &long, ""], vec![2, 2]),
+            (Vec::new(), Vec::new()),
+        ] {
+            let rows = values.into_iter().map(row).collect::<Vec<_>>();
+            let batches = property_batches(&rows).unwrap();
+            let batches = batches.into_iter().map(<[_]>::len);
+            assert_eq!(batches.collect::<Vec<_>>(), sizes);
+        }
+    }
+
+    #[test]
     fn native_payload_cache_hit_survives_in_flight_eviction() {
         let slot = "native-in-flight-cache-test";
         let expected = b"native binary payload";
@@ -7072,29 +7098,31 @@ mod source_change_tests {
     }
 }
 
+/// `rows` in requests the plugin and the bridge take.
+fn property_batches(rows: &[EditorPropertyChange]) -> Result<Vec<&[EditorPropertyChange]>> {
+    let (mut batches, mut start, mut bytes) = (Vec::new(), 0, 0);
+    for (at, row) in rows.iter().enumerate() {
+        let size = serde_json::to_vec(row)?.len() + 1;
+        if at - start == INSTANCE_BATCH_SIZE || at > start && bytes + size > MAX_BRIDGE_CHUNK_BYTES
+        {
+            batches.push(&rows[start..at]);
+            (start, bytes) = (at, 0);
+        }
+        bytes += size;
+    }
+    if start < rows.len() {
+        batches.push(&rows[start..]);
+    }
+    Ok(batches)
+}
+
 fn send_property_batches(
     bridge: &BridgeServer,
     property_changes: &[EditorPropertyChange],
     transaction_id: Option<&str>,
     summary: &mut Map<String, Value>,
 ) -> Result<()> {
-    let mut property_start = 0;
-    while property_start < property_changes.len() {
-        let mut property_end = property_start;
-        let mut estimated_bytes = 256usize;
-        while property_end < property_changes.len()
-            && property_end - property_start < PROPERTY_BATCH_MAX_ITEMS
-        {
-            let change_bytes = serde_json::to_vec(&property_changes[property_end])?.len() + 1;
-            if property_end > property_start
-                && estimated_bytes.saturating_add(change_bytes) > MAX_BRIDGE_CHUNK_BYTES
-            {
-                break;
-            }
-            estimated_bytes = estimated_bytes.saturating_add(change_bytes);
-            property_end += 1;
-        }
-        let property_batch = &property_changes[property_start..property_end];
+    for property_batch in property_batches(property_changes)? {
         let result = bridge.call(
             "applyEditorChanges",
             json!({
@@ -7105,7 +7133,6 @@ fn send_property_batches(
             }),
         )?;
         merge_editor_summary_checked(summary, &result)?;
-        property_start = property_end;
     }
 
     Ok(())

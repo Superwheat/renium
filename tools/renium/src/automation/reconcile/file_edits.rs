@@ -129,7 +129,10 @@ pub(super) fn last_sync_of(
         } else if !is_store_path(path) {
             lost.extend(files.hashes.contains_key(path).then(|| path.clone()));
             None
-        } else if held.is_some() && service_has_only_native_containers(&settings_document(held)?) {
+        } else if held.is_some()
+            && (file.is_none() && files.hashes.contains_key(path)
+                || service_has_only_native_containers(&settings_document(held)?))
+        {
             held.cloned()
         } else {
             None
@@ -178,26 +181,31 @@ pub(super) fn last_sync_of(
 
 /// What a push of the file edits sends where Studio changed too: the merge
 /// from the last sync, or nothing where both changed the same thing. One that
-/// `replace`s all of Studio leaves it the scripts that have files. `None`
-/// where Studio keeps nothing of its own.
+/// `replace`s all of Studio leaves it the scripts that have files, and each
+/// push leaves it what stands in the stores the files `lost`. `None` where
+/// Studio keeps nothing of its own.
 pub(super) fn edits_over_studio(
     context: &BoundContext,
     bridge: &BridgeServer,
     (project, studio): (&ProjectSnapshot, &ProjectSnapshot),
     differences: &HashSet<PathBuf>,
     prepared: &HashMap<PathBuf, PreparedEditorSettingsChange>,
-    replace: bool,
+    (replace, lost): (bool, &[PathBuf]),
 ) -> Result<Option<FileEdits>> {
     let has_file = |path: &Path| project.entries.contains_key(path);
     let whole = with_kept_scripts(project, prepared, &has_file)?;
     let kept = |path: &&PathBuf| {
         (whole.as_ref()).is_some_and(|whole| whole.entries.get(*path) != project.entries.get(*path))
     };
-    let kept = differences.iter().filter(kept).cloned().collect::<Vec<_>>();
+    let mut kept = (differences.iter().filter(kept))
+        .chain(lost)
+        .cloned()
+        .collect::<Vec<_>>();
     if replace && kept.is_empty() {
         return Ok(None);
     }
     let files = synced_files(context, bridge)?;
+    kept.extend(gone_with_stores(lost, files.hashes.keys(), &has_file).cloned());
     let (baseline, studio_unchanged) = if replace {
         (studio.clone(), true)
     } else {
@@ -212,8 +220,10 @@ pub(super) fn edits_over_studio(
         studio,
         paired: Some(prepared),
     };
-    let (merged, conflicts, mut changes) =
+    let (merged, mut conflicts, mut changes) =
         merge_snapshot_sides(&sides, ConflictPreference::None.into(), Some(differences))?;
+    // Only Studio's side of a lost store can stand, so a push does not ask.
+    conflicts.retain(|conflict| conflict.kind != ConflictKind::Store);
     if !conflicts.is_empty() {
         let known = |held: &Conflict| files.hashes.contains_key(Path::new(&held.path));
         let synced = conflicts.iter().any(known);
@@ -230,9 +240,22 @@ pub(super) fn edits_over_studio(
     let removed_here = changes.editor.iter().filter(|path| {
         !project.entries.contains_key(*path) && !held_at_last_sync(&files, path, None)
     });
+    // The same script in the other form of its file is no change of Studio's.
+    let as_here = |path: &PathBuf| {
+        let Some(other) = other_file_form(path) else {
+            return false;
+        };
+        [[path, &other], [&other, path]]
+            .iter()
+            .any(|[here, there]| {
+                let here = project.entries.get(*here);
+                here.is_some() && here == merged.entries.get(*there)
+            })
+    };
     let own = (changes
         .editor
         .difference(&removed_here.clone().cloned().collect()))
+    .filter(|path| !as_here(path))
     .cloned()
     .collect::<HashSet<_>>();
     let unsent = removed_here.chain(&kept).cloned().collect();
