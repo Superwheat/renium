@@ -2379,8 +2379,8 @@ local function replaceInstanceClass(
 	if selectionReplacements ~= nil then
 		selectionReplacements[instance] = replacement
 	end
-	BridgeInstanceSwap.restorePrimaryParts(primaryParts, { [instance] = replacement }, function(model, name, part)
-		writePropertyForSync(model, name, part, ctx)
+	BridgeInstanceSwap.restorePrimaryParts(primaryParts, { [instance] = replacement }, function(owner, name, part)
+		writePropertyForSync(owner, name, part, ctx)
 	end)
 	stats.instanceReplaced += 1
 	return replacement

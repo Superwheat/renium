@@ -956,8 +956,8 @@ end
 -- What moves as one: a part or a model, and of a folder or the workspace each
 -- model with joints of its own that is no unit, or all of a folder of parts.
 local function machinesIn(object)
-	local isPlace, machines = object == workspace, {}
-	if object:IsA("PVInstance") and not isPlace then
+	local isWorkspace, machines = object == workspace, {}
+	if object:IsA("PVInstance") and not isWorkspace then
 		return { object }
 	end
 	local function find(folder)
@@ -971,7 +971,7 @@ local function machinesIn(object)
 	end
 	find(object)
 	local isOne = #machines == 0
-		and not isPlace
+		and not isWorkspace
 		and object:FindFirstChildWhichIsA("BasePart", true)
 		and not object:FindFirstChildWhichIsA("Humanoid", true)
 	return if isOne then { object } else machines
