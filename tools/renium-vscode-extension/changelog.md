@@ -73,6 +73,7 @@
 - Setting `Position`, `Orientation` or `CFrame` of a Model or Folder in the files moves its parts together.
 - `rbx sg` shows where a word is used across the whole project, not only the first scripts, and names the remote handler a line is in. It takes `-e TEXT`, file patterns such as `--in '*.server.luau'`, and patterns without `-E`.
 - The outline of a long script lists its remote handlers, big tables and types too, and `rbx sr FILE:NAME` reads any of them.
+- `rbx sr NAME --all` prints a script of 600 lines or more as its outline when several share the name, so a screen script no longer comes along with the config it is named after.
 - Script files that another tool creates, renames or deletes are picked up at once by every command.
 - **Scripts and folders moved outside Renium stay the same instances.** Move or rename them in your editor, the shell or Git, also into another service, and they keep their attributes, tags, children and the references to them.
 - A conflict between two instances of different classes names both classes and the instance.
