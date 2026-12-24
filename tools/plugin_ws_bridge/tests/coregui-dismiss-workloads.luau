@@ -628,6 +628,7 @@ local RuntimeApi = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeRuntimeAp
 local api = RuntimeApi.create({}, {
 	runtimeId = "test-runtime",
 	bridgeRole = "play-client",
+	watchDrawing = function() return function() return { drawn = 15, fps = 60 } end end,
 	assertRequestLeaseActive = function() end,
 	assertSessionOwnership = function() end,
 	lookAt = function(scope)
@@ -1482,7 +1483,7 @@ do
 	assert(sample.ok and sample.profile.action.samples == 2 and sample.profile.baseline.samples == 1, sample.error)
 	virtualTask.wait, virtualTask.delay = wait, delay
 	local stats = result.profile
-	assert(stats.baseline.p50Ms == 16 and stats.steady.maxMs == 18)
+	assert(stats.baseline.p50Ms == 16 and stats.steady.maxMs == 18 and stats.held.drawn == 15)
 	assert(stats.action.p95Ms == 90 and stats.action.samples == 2 and stats.action.fps < stats.steady.fps)
 end
 

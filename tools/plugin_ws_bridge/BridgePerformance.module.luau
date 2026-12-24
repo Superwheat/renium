@@ -3,7 +3,9 @@ local BridgePerformance = {}
 -- Engine timings overlap and can describe different pipeline frames. They are
 -- measurements, not additive slices of Heartbeat or proof of a lag cause.
 local FRAME_FIELDS = { "HeartbeatTime", "PhysicsStepTime" }
-local RENDER_FIELDS = { "FrameTime", "RenderCPUFrameTime", "RenderGPUFrameTime" }
+-- FrameTime is left out: the time between drawn frames, which one reading cannot
+-- tell from that of a window Studio holds back.
+local RENDER_FIELDS = { "RenderCPUFrameTime", "RenderGPUFrameTime" }
 local COUNTER_FIELDS = {
 	"InstanceCount", "PrimitivesCount", "MovingPrimitivesCount", "ContactsCount",
 	"DataReceiveKbps", "DataSendKbps", "PhysicsReceiveKbps", "PhysicsSendKbps",
@@ -94,6 +96,30 @@ local function slowestScripts(before, after, frames)
 		result[index] = { script = entry.script, ms = msPerFrame(entry.total), functions = slowest }
 	end
 	return result
+end
+
+-- Studio draws one frame in four of a window that lost focus while Heartbeat
+-- keeps its rate. The returned function ends the count and gives the frames a
+-- second when most were not drawn. Edit draws nothing during Play.
+function BridgePerformance.watchDrawing(runService, clock)
+	local drawn, beats, started = 0, 0, clock()
+	local connections = {
+		runService.RenderStepped:Connect(function()
+			drawn += 1
+		end),
+		runService.Heartbeat:Connect(function()
+			beats += 1
+		end),
+	}
+	return function()
+		for _, connection in connections do
+			connection:Disconnect()
+		end
+		local seconds = clock() - started
+		return if beats >= 8 and drawn < beats * 0.75 and (drawn > 0 or runService:IsRunning())
+			then { drawn = math.round(drawn / seconds), fps = math.round(beats / seconds) }
+			else nil
+	end
 end
 
 function BridgePerformance.create(context)
@@ -302,6 +328,7 @@ function BridgePerformance.create(context)
 		current.active = false
 		current.seconds = rounded(clock() - current.started)
 		current.connection:Disconnect()
+		current.held = current.drawing and current.drawing()
 		if current.timer then
 			context.cancel(current.timer)
 			current.timer = nil
@@ -343,6 +370,10 @@ function BridgePerformance.create(context)
 			end
 		end
 		current.started = clock()
+		if context.client or context.edit then
+			current.viewport = context.viewport()
+			current.drawing = BridgePerformance.watchDrawing(runService, clock)
+		end
 		current.connection = runService.Heartbeat:Connect(function(delta)
 			current.intervals[#current.intervals + 1] = delta * 1000
 			if current.tracing and not current.earlierFrames then
@@ -377,6 +408,7 @@ function BridgePerformance.create(context)
 		local _, counters, unavailable = fields()
 		result.measured = {
 			seconds = current.seconds, side = if context.edit then "edit" elseif context.client then "client" else "server",
+			viewport = current.viewport, held = current.held,
 			heartbeat = if #intervals > 0 then {
 				fps = rounded(#intervals * 1000 / total), p50Ms = rounded(intervals[math.ceil(#intervals * 0.5)]),
 				p95Ms = rounded(intervals[math.ceil(#intervals * 0.95)]), maxMs = rounded(intervals[#intervals]),
@@ -392,6 +424,9 @@ function BridgePerformance.create(context)
 		if capture and capture.active then
 			capture.active = false
 			capture.connection:Disconnect()
+			if capture.drawing then
+				capture.drawing()
+			end
 			if capture.timer then
 				context.cancel(capture.timer)
 			end

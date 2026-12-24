@@ -3232,6 +3232,7 @@ updateMouse()
 		seconds = math.clamp(seconds, 0.25, 10)
 		local baseline, action, steady = {}, {}, {}
 		local phase = baseline
+		local drawing = runtimeContext.watchDrawing()
 		local connection = RunService.RenderStepped:Connect(function(dt)
 			table.insert(phase, dt * 1000)
 		end)
@@ -3270,7 +3271,7 @@ updateMouse()
 				task.wait(untilTime - os.clock())
 			end
 			connection:Disconnect()
-			return { baseline = stats(baseline), action = stats(action), steady = stats(steady), graphics = quality }
+			return { baseline = stats(baseline), action = stats(action), steady = stats(steady), graphics = quality, held = drawing() }
 		end
 	end
 
