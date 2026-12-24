@@ -15,6 +15,9 @@
 - `rbx sg --requires MODULE` shows who requires a module, and `--unrequired` lists the modules nobody requires. Renaming, moving or removing a script lists the `require` lines that no longer find it.
 - `rbx cmp` and `rbx q` read model files, and `rbx cmp` takes a Git revision such as `HEAD` or a project folder on either side.
 - `rbx sc --look-at Workspace.Dummy` fills the picture with one thing from a free side, without moving the player's camera. `--from`, `--fov` and `--no-ui` adjust it, and it works for recordings too.
+- `rbx sc --look-at ReplicatedStorage.Models.Axe` photographs a stored model, and a whole folder of them side by side. It waits up to 5 s for meshes and textures and says when some did not load.
+- `--lit` on `rbx sc` and `rbx rs` lights a dark place for the picture, and a picture that is almost black says so.
+- `rbx sc --preview` opens the closed window of a screen by itself, or names the windows to choose from.
 - `rbx inp` waits for a still screen and answers with what the input changed: opened and closed windows, texts, stats, attributes, health and position. `--read PATH` reads values without Luau.
 - Luau in Play knows the players and your modules by name: `DataService.get(me).Coins` needs no `require` or `GetPlayers`. `stand`, `change`, `till`, `rec` and `saved` cover the usual test steps.
 - `rbx docs Humanoid.MoveTo` prints Roblox's current documentation for a class, member, enum or datatype, and `rbx docs data stores retry` the matching part of a creator guide.
@@ -38,7 +41,7 @@
 - `rbx wait` and `--until` take plain paths and values, such as `'Main.Shop and me@Coins>=50'` or `'RoundService.State == "Playing"'`.
 - Captures cost an agent about half the tokens and stay readable. A point read off a picture is clicked as `click X,Y@WIDTH`.
 - Common spellings such as `co --tail`, `play stop` and `sr FILE:NAME` work, and a refused call says in one line what to type.
-- The agent guide is half as long.
+- The agent guide is half as long, and `RENIUM/best-practices/` has nine short guides for the kind of work: performance, UI, worlds, gameplay, saves, security, debugging, refactoring and effects.
 - Luau runs, waits and walks last as long as their `-t`, up to an hour. A run that times out still prints what it had logged.
 - A Luau run returns everything it returned and printed. Long output shows its first and last lines and names the file with the rest, and `print` shows what is in a table.
 - Errors and timeouts of Luau runs name your own line, what was nil or still waited for, and the nearest name that exists. In Edit, an error in `task.spawn` now fails the run.
@@ -74,6 +77,8 @@
 - Editing files never opens Studio or waits for it. With the place closed, an edit that asks for a push is kept and the reply says at once that it was not pushed.
 - `rbx docs undo a change` finds the Renium command for a job, and an unknown command names the one that does it.
 - `rbx docs` alone lists the guides, and `rbx docs readme` prints the full reference.
+- **Rojo projects sync both ways.** A change made in Studio lands in the project file, `.meta.json`, `.model.json` or text file that gives the value, with its comments kept, and a change in that file lands in Studio. Live Sync merges such a file value by value when both sides edited it, and one value a file cannot hold is named instead of stopping everything else.
+- Deleting a `.txt`, `.json` or `.model.json` file removes its instance from Studio with the next push, and a value taken out of a `.meta.json` or the project file goes back to its default there.
 - A Rojo project converted with `rbx init` builds the same instances as Rojo, packages with their own project file included.
 - In such a project, and in any that maps folders one by one, `rbx ba`, `bs`, `rn`, `mv`, `cp`, `br` and `mip` reach the scripts and instances in a mapped folder by their path in the place, such as `ServerScriptService.Server.Main`. Pushes and pulls there take a few seconds at most, however big the place is.
 - `-r DIR` means exactly that folder, never a project above it, and file arguments always start from the folder you type the command in.
@@ -136,6 +141,11 @@
 
 ### Bug fixes
 
+- Opening a project in the editor no longer deletes `RENIUM/map.md`.
+- A place built with `rbx build` from a project that sets Lighting opens in Studio with exactly those values, without an added ColorGrading or Bloom.
+- A pull that changed the project file can be undone with `rbx rev --sync latest`.
+- A push that changed an instance's class and gave it a value Studio limits, such as a Sound with Volume 50, was refused every time. It goes through and names the value.
+- On a Mac the background audio worker no longer leaves an ended process behind for every Studio it handled.
 - `rbx play --leave` and `--add-players` no longer fail when the test server is slow although the player left or joined.
 - A condition of `rbx wait` that still had quotes around it was true at once.
 - Copying a model into the open place keeps the data of its unions, curves and 2D paths and the text of its scripts.
@@ -181,6 +191,9 @@
 - `rbx inp dismiss` closes the Roblox menu. It used to hide it only, so the menu kept the keyboard.
 - Devices set for a test no longer stay on in the Edit window afterwards.
 - `rbx sc --preview-set Enabled=true` works on the screen itself.
+- `looksWrong` also finds text in the color of its background, text too small to read, buttons hidden under a box, meshes that did not load and floating models that nothing can touch. New faults come first, and letters that look centered or boards inside an open frame no longer count.
+- A failed picture or recording no longer holds back later pushes or a Play start.
+- On the Mac, `rbx dev set` and `rbx dev off` no longer stall for up to 15 seconds.
 - Screenshots and recordings of the game no longer pick up Studio's panels while they open, close or resize. If a script tab covers the game, the capture says so right away.
 
 ## 0.7.6 - 2026-12-21

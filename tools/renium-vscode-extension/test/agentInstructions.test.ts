@@ -46,10 +46,17 @@ test("Renium guide uses one marked pointer in project instructions", () => {
   const removedGuide = path.join(project, "RENIUM", "removed.md");
   fs.writeFileSync(path.join(extension, "resources", "RENIUM", "data.md"), "# Updated data guide\n");
   fs.writeFileSync(removedGuide, "# Removed guide\n");
+  const map = path.join(project, "RENIUM", "map.md");
+  fs.writeFileSync(map, "# Map\n");
+  const practice = path.join("RENIUM", "best-practices", "ui.md");
+  fs.mkdirSync(path.join(extension, "resources", "RENIUM", "best-practices"));
+  fs.writeFileSync(path.join(extension, "resources", practice), "# UI\n");
   assert.deepEqual(new Set(ensureReniumAgentInstructions(extension, project)), new Set([
     removedGuide,
     dataGuide,
+    path.join(project, practice),
   ]));
+  assert.equal(fs.readFileSync(map, "utf8"), "# Map\n");
   assert.equal(fs.readFileSync(dataGuide, "utf8"), "# Updated data guide\n");
   assert.equal(fs.existsSync(removedGuide), false);
 

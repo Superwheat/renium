@@ -112,7 +112,8 @@ pub(crate) use replacement::*;
 pub(crate) use staging::*;
 pub(crate) use types::*;
 pub(crate) use unkept::{
-    Known as KnownUnkept, note_not_taken, settle as settle_unkept, unkept_note, unkept_path,
+    Known as KnownUnkept, Unkept, UnkeptValues, note_not_taken, settle as settle_unkept,
+    unkept_note, unkept_path,
 };
 pub(crate) use verify::*;
 

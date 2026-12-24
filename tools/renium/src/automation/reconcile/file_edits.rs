@@ -39,7 +39,11 @@ fn holds_digest(path: &Path, bytes: &[u8], digest: &str) -> bool {
     digests_of(path, bytes).any(|held| held == digest)
 }
 
-fn held_at_last_sync(files: &SyncedFiles, path: &Path, entry: Option<&SnapshotEntry>) -> bool {
+pub(super) fn held_at_last_sync(
+    files: &SyncedFiles,
+    path: &Path,
+    entry: Option<&SnapshotEntry>,
+) -> bool {
     use std::ops::Bound;
     let synced = || {
         files
@@ -56,8 +60,7 @@ fn held_at_last_sync(files: &SyncedFiles, path: &Path, entry: Option<&SnapshotEn
             .get(path)
             .is_some_and(|digest| digest == "link"),
         Some(SnapshotEntry::File(bytes)) => files
-            .hashes
-            .get(path)
+            .digest(path)
             .is_some_and(|digest| holds_digest(path, bytes, digest)),
     }
 }
@@ -115,11 +118,11 @@ pub(super) fn last_sync(
             held.cloned()
         } else if held_at_last_sync(files, path, file) {
             continue;
+        } else if let Some(synced) = (!is_source_path(path)).then(|| files.kept(path)).flatten() {
+            Some(SnapshotEntry::File(synced))
         } else if !is_store_path(path) {
             lost.extend(files.hashes.contains_key(path).then(|| path.clone()));
             None
-        } else if let Some(synced) = files.store(path) {
-            Some(SnapshotEntry::File(synced))
         } else if held.is_some() && service_has_only_native_containers(&settings_document(held)?) {
             held.cloned()
         } else {
@@ -348,6 +351,7 @@ impl FileEdits {
             bridge,
             StagedPushRequest {
                 plan,
+                studio,
                 prepared_documents,
                 virtual_files: None,
                 guard: Some(guard),
@@ -409,14 +413,14 @@ impl FileEdits {
         if !unverified.is_empty() {
             let services = services_for_snapshot_paths(context, &unverified);
             let pushed = push_flow::requires_temporary_stage(root)?.then_some(stage);
-            let (_, mut captured, _) =
+            let (readback, mut captured, _) =
                 capture_push_readback(context, bridge, &services, &source, pushed, None, false)?;
             if let Some(enforcement) = link_enforcement {
                 pack_read_only_link_scripts_with(enforcement, root, &merged, &mut captured)?;
             }
             let unkept = unkept::verified_push(
                 context,
-                bridge,
+                (bridge, &readback),
                 (studio, &merged),
                 &mut captured,
                 &unverified,

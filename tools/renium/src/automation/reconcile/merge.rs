@@ -890,6 +890,12 @@ pub(crate) fn merge_conflicting_entry(
     {
         return Some(merged);
     }
+    let values = (!first_pairing && config::is_described_json(path))
+        .then(|| merged_values(base, editor, studio))
+        .flatten();
+    if let Some((merged, false)) = values {
+        return Some(merged);
+    }
     let removed_by = match (base, editor, studio) {
         (Some(SnapshotEntry::File(_)), None, Some(_)) => Some("the files"),
         (Some(SnapshotEntry::File(_)), Some(_), None) => Some("Studio"),
@@ -923,8 +929,30 @@ pub(crate) fn merge_conflicting_entry(
     }
     match conflicts.settle(conflict) {
         Some(ConflictSide::Studio) => studio.cloned(),
-        _ => editor.cloned(),
+        Some(ConflictSide::Editor) => values.map(|(merged, _)| merged).or_else(|| editor.cloned()),
+        None => editor.cloned(),
     }
+}
+
+/// A file of values both sides edited since the last sync, merged value by
+/// value in the layout of the files' side, whose value stands where both
+/// changed one, and whether there is such a value.
+fn merged_values(
+    base: Option<&SnapshotEntry>,
+    editor: Option<&SnapshotEntry>,
+    studio: Option<&SnapshotEntry>,
+) -> Option<(SnapshotEntry, bool)> {
+    let text = |entry: Option<&SnapshotEntry>| match entry {
+        Some(SnapshotEntry::File(bytes)) => String::from_utf8(bytes.clone()).ok(),
+        _ => None,
+    };
+    let (base, editor, studio) = (text(base)?, text(editor)?, text(studio)?);
+    let [base, mine, theirs] =
+        [&base, &editor, &studio].map(|text| config::parse_jsonc_value(text).ok());
+    let mut clashed = false;
+    let merged = config::merged_json(Some(&base?), Some(&mine?), Some(&theirs?), &mut clashed)?;
+    let written = config::jsonc_holding(&editor, &merged).ok()?;
+    Some((SnapshotEntry::File(written.into_bytes()), clashed))
 }
 
 /// A script both sides edited since the last sync, merged line by line (see
@@ -983,6 +1011,15 @@ pub(crate) fn entries_equivalent(
             left == right
                 || crate::system::text::normalized_source_bytes(left)
                     .eq(crate::system::text::normalized_source_bytes(right))
+        }
+        (Some(SnapshotEntry::File(left)), Some(SnapshotEntry::File(right)))
+            if left != right && config::is_described_json(path) =>
+        {
+            let values = |bytes: &[u8]| {
+                let text = std::str::from_utf8(bytes).ok()?;
+                config::parse_jsonc_value(text).ok()
+            };
+            values(left).is_some_and(|left| values(right) == Some(left))
         }
         _ => left == right,
     }
