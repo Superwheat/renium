@@ -1537,7 +1537,7 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
                     "Change the loaded data instead, as in --setup 'DataService.get(me).Coins = 5'"
                 }
                 _ => {
-                    "This place is not published and has no real saves to protect: repeat the command without --saves"
+                    "This place is not published: it has no real saves to protect, and its data stores raise errors. Repeat the command without --saves, and test the code that saves in Edit, where stores work: `rbx l \"local a = server() ...\"` (`rbx docs runtime`)"
                 }
             };
             bail!("Separate saves need Studio on Windows; nothing was started. {way}");
@@ -6680,6 +6680,9 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
             use_studio || client_is_in_studio(),
             "{refused}. A test client in a window of its own needs that; in `rbx play -s`, which has one player in Studio's window, `rbx sc` works without it"
         );
+        #[cfg(target_os = "linux")]
+        let _ =
+            (bridge.studio_pid_for_selector(probe_target, None)).and_then(input_inject::bring_back);
         gui_capture::Source::View
     } else if cfg!(target_os = "macos")
         && (wanted.look_at.is_some() || before.is_some())

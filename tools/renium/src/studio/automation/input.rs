@@ -2196,6 +2196,7 @@ fn virtual_input_result_at(
         "heldButtons",
         "heldTouches",
         "keysObserved",
+        "keyboardIn",
         "verifiedClicks",
         "unconfirmedClicks",
         "matches",

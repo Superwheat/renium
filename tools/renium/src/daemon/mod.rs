@@ -122,14 +122,8 @@ pub(super) fn bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
     let editor_stdio = args.editor_stdio;
     crate::app::context::set_automation_stdio(editor_stdio);
     if editor_stdio {
-        if !shared_daemon_available()
-            && !start_shared_daemon_on(
-                &args.bridge.ports,
-                args.bridge.wait_seconds,
-                args.control_port,
-            )
-        {
-            bail!("Renium could not start the shared daemon");
+        if !shared_daemon_available() {
+            ensure_shared_daemon(&args.bridge.ports, args.bridge.wait_seconds)?;
         }
         if let Some(parent_pid) = args.parent_pid {
             watch_parent_and_exit(parent_pid);
@@ -738,13 +732,6 @@ fn write_daemon_discovery_file(
     Ok(())
 }
 
-/// The control port a named daemon published in its discovery file.
-pub(crate) fn named_daemon_control_port(name: &str) -> Option<u16> {
-    daemon_discovery_write_paths(name)
-        .iter()
-        .find_map(|path| recorded_control_port(path, 0))
-}
-
 /// The control port in a daemon's record at `path` when the record is from
 /// `oldest`, in Unix milliseconds, or later.
 fn recorded_control_port(path: &Path, oldest: u128) -> Option<u16> {
@@ -1351,30 +1338,20 @@ fn named_daemon_block_taken<Bound>(
     (control_port..=control_port + 2).any(|port| bind(port).is_err())
 }
 
-fn start_shared_daemon_on(ports: &str, wait_seconds: f64, control_port: u16) -> bool {
-    ensure_shared_daemon_on(ports, wait_seconds, control_port).is_ok()
-}
-
 fn ensure_shared_daemon_on(ports: &str, wait_seconds: f64, control_port: u16) -> Result<()> {
     let executable = std::env::current_exe().context("Cannot locate the Renium executable")?;
     spawn_shared_daemon(&executable, ports, wait_seconds, control_port)
         .context("Could not start the Renium daemon")?;
-    // A named daemon is ready only once its own discovery record names this
-    // control port: another daemon that won the same block answers on it
-    // too, and that answer must not pass for this one.
-    let name = std::env::var("RENIUM_DAEMON_NAME")
-        .ok()
-        .map(|name| name.trim().to_string())
-        .filter(|name| !name.is_empty() && name != "default");
-    let ready = || match &name {
-        None => shared_daemon_available(),
-        Some(name) => {
-            named_daemon_control_port(name) == Some(control_port)
+    // Another daemon that won the block answers on it too, and the record of
+    // one that was killed names it still: only what commands will ask counts.
+    let ready = || {
+        daemon_control_endpoints().into_iter().any(|address| {
+            address.port() == control_port
                 && crate::automation::client::daemon_endpoint_available(
-                    std::net::SocketAddr::from(([127, 0, 0, 1], control_port)),
+                    address,
                     Duration::from_millis(500),
                 )
-        }
+        })
     };
     let deadline = Instant::now() + SHARED_DAEMON_START_TIMEOUT;
     while Instant::now() < deadline {

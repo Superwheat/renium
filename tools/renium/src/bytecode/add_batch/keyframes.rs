@@ -1,6 +1,7 @@
 use super::limbs::{Joint, Joints, Spot, across, chain, character, reach, sampled};
 use super::*;
 use crate::bytecode::edit::{place_of, rotation_rows, seat_joint};
+use crate::bytecode::explorer::numbered_name;
 use crate::project::package_links::{LinkCFrame, orthonormalized};
 use crate::rbx::encode::json_number_list;
 use crate::settings::bytecode::settings_reference_index;
@@ -445,10 +446,13 @@ impl BatchState<'_> {
                 let names: Vec<String> = names;
                 let numbers = list("pathOrdinals");
                 let numbers = numbers.and_then(|numbers| serde_json::from_value(numbers).ok());
-                let numbers: Option<Vec<usize>> = numbers;
-                let path = compact_path_string(&names, numbers.as_deref());
-                let found = path.map(|path| self.find(&path, None, "part", false));
-                match found.transpose()?.flatten() {
+                let numbers: Vec<usize> = numbers.unwrap_or_default();
+                let numbered = names.iter().enumerate().map(|(level, name)| {
+                    let number = numbers.get(level).filter(|_| level > 0);
+                    numbered_name((name, number.copied()))
+                });
+                let path = numbered.collect::<Vec<_>>().join(".");
+                match self.find(&path, None, "part", false)? {
                     Some((store, Located::At(row))) => Some((store, row)),
                     _ => None,
                 }

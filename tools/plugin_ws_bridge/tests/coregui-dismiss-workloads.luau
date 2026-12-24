@@ -1216,7 +1216,7 @@ do
 	close.MouseButton1Click:Connect(function()
 		shop:Destroy()
 	end)
-	result = input({ type = "click", path = "Main.Window.Close" })
+	result = input({ type = "click", path = "StarterGui.Main.Window.Close" })
 	assert(lines(result) == "closed Main.Window", lines(result))
 
 	stage()
@@ -1996,6 +1996,17 @@ do
 	new("Frame", playerGui:FindFirstChildOfClass("ScreenGui"), { Name = "Thumbstick", AbsolutePosition = position, AbsoluteSize = size, ZIndex = 3 })
 	result = send({ { type = "button", button = "left", x = 600, y = 400, down = true }, { type = "button", button = "left", down = false } })
 	assert(result.ok and result.hits[1].path == "Hud.Fire", `the button that takes the press is named, not the frame over it: {result.hits[1].path}`)
+end
+do
+	reset()
+	local nick = new("TextBox", new("ScreenGui", playerGui, { Name = "Form" }), { Name = "Nick", Text = "" })
+	nick:CaptureFocus()
+	result = daemon({ press("W") })
+	assert(result.ok and string.find(result.keyboardIn, "Form.Nick has the keyboard focus", 1, true), "a key that the game does not get is told")
+	nick:ReleaseFocus()
+	result = daemon({ press("W") })
+	assert(result.ok and result.keyboardIn == nil, result.keyboardIn)
+	nick.Parent:Destroy()
 end
 for _, unavailable in { false, true } do
 	reset()

@@ -708,11 +708,16 @@ function BridgeWalk.create(context)
 				end
 				RunService.Heartbeat:Wait()
 				assertActive()
-			until os.clock() - since > RESPAWN_SECONDS
+			until os.clock() - since > RESPAWN_SECONDS or humanoid and humanoid.Health ~= humanoid.Health
 			return false
 		end
 		if not enter() then
-			return { ok = false, error = "The player has no living character with a Humanoid" }
+			return {
+				ok = false,
+				error = if humanoid and humanoid.Health ~= humanoid.Health
+					then "The player's Health is nan, so they neither die nor heal: the game took or gave an amount that is not a number"
+					else `The player has no living character with a Humanoid, also after {RESPAWN_SECONDS} s`,
+			}
 		end
 
 		local body

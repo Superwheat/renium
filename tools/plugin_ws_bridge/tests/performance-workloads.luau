@@ -299,7 +299,10 @@ for _, breaks in { false, true } do
 		Workspace = thing("Workspace", "Workspace", { thing("Folder", "Rocks", rocks), part("Pane", 0.5, "Glass") }, { CurrentCamera = camera }),
 		Lighting = thing("Lighting", "Lighting", { blur }, { GlobalShadows = false }),
 		Players = { LocalPlayer = { PlayerGui = thing("PlayerGui", "PlayerGui") } },
-		RunService = { PreRender = { Wait = function() now += if breaks and #labels > 40 then 60 else 1 / 60 end } },
+		RunService = {
+			PreRender = { Wait = function() now += if breaks and #labels > 40 then 60 else 1 / 60 end },
+			Heartbeat = { Connect = function() return { Disconnect = function() end } end },
+		},
 	}
 	local function hidden()
 		local count = 0

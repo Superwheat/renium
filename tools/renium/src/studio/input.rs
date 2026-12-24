@@ -157,6 +157,10 @@ mod background_dialog;
 #[path = "input/macos_shield.rs"]
 mod macos_shield;
 
+#[cfg(target_os = "linux")]
+#[path = "input/linux.rs"]
+mod platform;
+
 #[cfg(windows)]
 pub(crate) struct ThreadDpiAwareness {
     previous: isize,
@@ -210,6 +214,9 @@ pub fn input_shield(window: &StudioWindow) -> Result<InputShield> {
 pub fn window_for_pid(pid: u32, viewport: Option<(i32, i32)>) -> Result<StudioWindow> {
     platform::window_for_pid(pid, viewport)
 }
+
+#[cfg(target_os = "linux")]
+pub use platform::bring_back;
 
 #[cfg(windows)]
 pub fn verified_studio_window_for_pid<F>(
@@ -3962,29 +3969,6 @@ mod platform {
             }
             Ok((width as u32, height as u32, pixels))
         }
-    }
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-mod platform {
-    use super::StudioWindow;
-    use anyhow::{Result, bail};
-
-    pub struct WindowHandle;
-
-    pub fn window_for_pid(pid: u32, _viewport: Option<(i32, i32)>) -> Result<StudioWindow> {
-        Ok(StudioWindow {
-            label: format!("Studio PID {pid}"),
-            handle: WindowHandle,
-        })
-    }
-
-    pub fn capture_window_rgba(_handle: &WindowHandle) -> Result<(u32, u32, Vec<u8>)> {
-        bail!("Window capture is only supported on Windows and macOS")
-    }
-
-    pub fn studio_window_title(_pid: u32) -> Result<String> {
-        bail!("Studio's window title is only read on Windows and macOS")
     }
 }
 

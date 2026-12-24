@@ -250,6 +250,10 @@ fn browse(page: &str, shown: &str, (width, height): (u32, u32), wanted: &str) ->
                 "--disable-extensions",
                 "--edge-skip-compat-layer-relaunch",
                 "--mute-audio",
+                // Else it opens the wallet of KDE or GNOME or the Mac's
+                // keychain, which may ask for its password.
+                "--password-store=basic",
+                "--use-mock-keychain",
                 "--hide-scrollbars",
                 "--force-device-scale-factor=1",
                 "--force-color-profile=srgb",

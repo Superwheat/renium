@@ -140,7 +140,6 @@ pub(crate) fn push_staged_project(
     push_args.exact_target_ids = true;
     push_args.targets_extend_paths = true;
     push_args.link_project_root = Some(PathBuf::from(&context.root));
-    push_args.target_settings_id_files.clear();
     push_args.target_properties.clear();
     push_args.verify_sources = true;
     push_args.upsert_instances_only = false;
