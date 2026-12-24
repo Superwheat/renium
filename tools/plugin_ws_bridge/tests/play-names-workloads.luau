@@ -280,14 +280,10 @@ local function studio(role)
 	world.Workspace.Spherecast = function(self, from, _, direction, cast)
 		return self:Raycast(from, direction, cast)
 	end
-	world.Workspace.GetPartBoundsInRadius = function(_, point, _, filter)
+	world.Workspace.GetPartBoundsInRadius = function(_, point)
 		local found = {}
 		for _, item in world.Workspace:GetDescendants() do
-			local ignored = not item:IsA("BasePart") or not item.CanCollide
-			for _, listed in filter.FilterDescendantsInstances do
-				ignored = ignored or item:IsDescendantOf(listed)
-			end
-			local away = if ignored then nil else item.Position - point
+			local away = if item:IsA("BasePart") and item.CanCollide then item.Position - point else nil
 			if away and math.abs(away.X) < item.Size.X / 2 and math.abs(away.Y) < item.Size.Y / 2 and math.abs(away.Z) < item.Size.Z / 2 then
 				table.insert(found, item)
 			end

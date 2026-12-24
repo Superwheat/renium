@@ -468,8 +468,8 @@ local function noteChange(subject, from, to, about)
 	return entry
 end
 
-local function watchUnits(subject, read, ignored)
-	local group = BridgeUnits.watch(read, ignored)
+local function watchUnits(subject, read)
+	local group = BridgeUnits.watch(read)
 	table.insert(recording.groups, { subject = subject, lines = group.lines })
 	return group.step
 end
@@ -490,7 +490,7 @@ local function followUnits(object, subject)
 			if step == nil then
 				step = watchUnits(subject, function()
 					return units
-				end, { object })
+				end)
 				on(RunService.Heartbeat, step)
 			end
 		end
@@ -559,7 +559,7 @@ local function sample(subject, readIt)
 			step = watchUnits(subject, function()
 				local places = values()
 				return if isPlace(select(2, next(places))) then places else {}
-			end, {})
+			end)
 			return
 		end
 		for key, value in read do
@@ -672,7 +672,7 @@ local function follow(object)
 		if isUnit(object) then
 			on(RunService.Heartbeat, watchUnits(subject, function()
 				return { object }
-			end, { object }))
+			end))
 		end
 		local function replace(child)
 			if object == nil and child and child.Name == subject then

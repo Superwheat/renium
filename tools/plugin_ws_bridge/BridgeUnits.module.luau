@@ -47,17 +47,21 @@ local function isInside(part, point)
 	return workspace:Raycast(point + Vector3.yAxis * reach, -Vector3.yAxis * reach, only) ~= nil
 end
 
+local function isBody(part)
+	local model = part:FindFirstAncestorWhichIsA("Model")
+	return model ~= nil and model:FindFirstChildOfClass("Humanoid") ~= nil
+end
+
 -- `read()` gives the units of this moment by a key of their own: models, parts,
--- positions or CFrames. `ignored` are instances that belong to the units.
-function BridgeUnits.watch(read, ignored)
+-- positions or CFrames.
+function BridgeUnits.watch(read)
 	local units, numbers, order = {}, {}, {}
 	local faults = {}
 	local elapsed, sinceStep, steps = 0, 0, 0
 	local most, mostAt, now, came, died = 0, 0, 0, 0, 0
 	local crowd = { sum = 0, looks = 0, most = 0, of = 0, at = 0, nextLook = 0 }
-	local solid, overlap = RaycastParams.new(), OverlapParams.new()
-	solid.FilterDescendantsInstances, solid.RespectCanCollide = ignored, true
-	overlap.FilterDescendantsInstances, overlap.RespectCanCollide = ignored, true
+	local overlap = OverlapParams.new()
+	overlap.RespectCanCollide = true
 
 	-- Each unit counts once in a fault, with its worst case.
 	local function fault(kind, unit, amount, position, by)
@@ -65,9 +69,8 @@ function BridgeUnits.watch(read, ignored)
 		faults[kind] = cases
 		local case = cases[unit]
 		if case == nil or amount > case.amount then
-			cases[unit] = { amount = amount, at = elapsed, position = position, by = by, times = if case then case.times else 0 }
+			cases[unit] = { amount = amount, at = elapsed, position = position, by = by }
 		end
-		cases[unit].times += 1
 	end
 
 	local function join(key, thing)
@@ -75,7 +78,7 @@ function BridgeUnits.watch(read, ignored)
 		local model = if isInstance and thing:IsA("Model") then thing else nil
 		local name = if isInstance then thing.Name elseif type(key) == "number" then `#{key}` else tostring(key)
 		numbers[name] = (numbers[name] or 0) + 1
-		local unit = { name = name, number = numbers[name], model = model, walked = 0, seconds = 0, flips = 0, stops = 0, slides = 0, nextLook = elapsed + #order % 10 * STEP_SECONDS }
+		local unit = { name = name, number = numbers[name], model = model, own = if isInstance then thing else nil, walked = 0, seconds = 0, flips = 0, stops = 0, slides = 0, nextLook = elapsed + #order % 10 * STEP_SECONDS }
 		units[key] = unit
 		table.insert(order, unit)
 		return unit
@@ -96,6 +99,18 @@ function BridgeUnits.watch(read, ignored)
 		end
 		unit.root = humanoid and humanoid.RootPart or unit.model.PrimaryPart
 		return if unit.root then unit.root.Position else unit.model:GetPivot().Position
+	end
+
+	-- What the unit bumps into and stands on: anything it collides with but itself.
+	local function solidFor(unit)
+		if unit.solid == nil then
+			unit.solid = RaycastParams.new()
+			unit.solid.FilterDescendantsInstances, unit.solid.RespectCanCollide = { unit.own }, true
+		end
+		if unit.root then
+			unit.solid.CollisionGroup = unit.root.CollisionGroup
+		end
+		return unit.solid
 	end
 
 	-- A Humanoid that `MoveTo` sends has no MoveDirection on the server.
@@ -178,8 +193,8 @@ function BridgeUnits.watch(read, ignored)
 			unit.from, unit.fromAt, unit.by = position, elapsed, nil
 		elseif elapsed - unit.fromAt >= STILL_SECONDS then
 			if humanoid and unit.by == nil then
-				local ahead = workspace:Raycast(position, way * 5, solid)
-					or workspace:Raycast(position - Vector3.new(0, 1.5, 0), way * 5, solid)
+				local ahead = workspace:Raycast(position, way * 5, solidFor(unit))
+					or workspace:Raycast(position - Vector3.new(0, 1.5, 0), way * 5, solidFor(unit))
 				unit.by = if ahead then ahead.Instance:GetFullName() else ""
 			end
 			fault(if humanoid then "stuck" else "still", unit, elapsed - unit.fromAt, position, if unit.by ~= "" then unit.by else nil)
@@ -190,8 +205,7 @@ function BridgeUnits.watch(read, ignored)
 	local function look(unit)
 		local position, humanoid = unit.position, unit.humanoid
 		for _, part in workspace:GetPartBoundsInRadius(position, 0.05, overlap) do
-			local model = part:FindFirstAncestorWhichIsA("Model")
-			if not (model and model:FindFirstChildOfClass("Humanoid")) and isInside(part, position) then
+			if not isBody(part) and part ~= unit.own and not (unit.own and part:IsDescendantOf(unit.own)) and isInside(part, position) then
 				fault("inside", unit, 1, position, part:GetFullName())
 				break
 			end
@@ -203,9 +217,7 @@ function BridgeUnits.watch(read, ignored)
 			unit.height = if humanoid then BridgeUnits.standing(unit.model, humanoid, unit.root) else position.Y - box.Position.Y + size.Y / 2
 		end
 		-- What holds the unit up can be another one, or an edge beside its middle.
-		local floors = RaycastParams.new()
-		floors.FilterDescendantsInstances, floors.RespectCanCollide = { unit.model }, true
-		floors.CollisionGroup = unit.root.CollisionGroup
+		local floors = solidFor(unit)
 		local down = Vector3.new(0, -unit.height - 20, 0)
 		local floor = workspace:Raycast(position, down, floors)
 		local gap = if floor then position.Y - floor.Position.Y - unit.height else 0
@@ -213,10 +225,9 @@ function BridgeUnits.watch(read, ignored)
 			local edge = workspace:Spherecast(position, 1, down, floors)
 			gap = math.min(gap, if edge then position.Y - edge.Position.Y - unit.height else gap)
 		end
-		local body = floor and floor.Instance:FindFirstAncestorWhichIsA("Model")
-		if body and body:FindFirstChildOfClass("Humanoid") then
+		if floor and isBody(floor.Instance) then
 			if math.abs(gap) < 1 then
-				fault("climbed", unit, 1, position, body.Name)
+				fault("climbed", unit, 1, position, floor.Instance:GetFullName())
 			end
 		elseif unit.gap and math.abs(gap - unit.gap) < 0.3 and math.abs(gap) > 0.6 then
 			fault(if gap > 0 then "floats" else "sunk", unit, math.abs(gap), position, floor.Instance:GetFullName())
