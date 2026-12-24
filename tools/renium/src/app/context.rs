@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, Cursor, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static CLI_PROJECT: Mutex<Option<PathBuf>> = Mutex::new(None);
 static PERSISTENT_PLACE: Mutex<Option<String>> = Mutex::new(None);
@@ -25,6 +25,22 @@ static SELECTED: Mutex<SelectedContext> = Mutex::new(SelectedContext {
     place: None,
 });
 static AUTOMATION_STDIO: AtomicBool = AtomicBool::new(false);
+static COMMANDS: AtomicU64 = AtomicU64::new(0);
+
+/// Counts the commands of this process, but for one that serves others and
+/// lives on.
+pub(crate) fn begin_command(serves: bool) {
+    if serves {
+        COMMANDS.store(0, Ordering::Relaxed);
+    } else {
+        COMMANDS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The number of the command this process runs, or none in one that serves.
+pub(crate) fn command() -> Option<u64> {
+    Some(COMMANDS.load(Ordering::Relaxed)).filter(|command| *command > 0)
+}
 
 thread_local! {
     static THREAD_SELECTED: RefCell<Option<SelectedContext>> = const { RefCell::new(None) };

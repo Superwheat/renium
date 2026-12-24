@@ -16,7 +16,7 @@ use serde_json::{Map, Value, json};
 use walkdir::WalkDir;
 
 use crate::automation::StudioReopenTarget;
-use crate::automation::tools::{relative, script_files};
+use crate::automation::tools::{relative, script_files_below};
 use crate::bytecode::add_batch::{apply_store_batch, parse_batch_ops};
 use crate::bytecode::target::{follows_in_run, run_name};
 use crate::cli::{ProjectSourceArgs, SyncWallyPackagesArgs};
@@ -2550,10 +2550,9 @@ pub(crate) fn project_scripts(place: &Path) -> BTreeSet<String> {
         let _ = config::try_load_project(Some(&place), None);
         folders = source_folders(&place);
     }
-    folders
+    script_files_below(&folders)
         .iter()
-        .flat_map(|folder| script_files(folder))
-        .map(|file| relative(&place, &file))
+        .map(|file| relative(&place, file))
         .collect()
 }
 
@@ -2654,48 +2653,95 @@ fn project_map_store_line(store: &Path, service: &str) -> Result<(Option<String>
     let Some(root) = outline.root(service) else {
         return Ok((None, None));
     };
-    let ground = place_facts::ground(&outline, &of_ground(&outline), &values, root)?;
-    const LEVELS: usize = 2;
-    let children = outline.children(root, LEVELS);
-    fn below(
-        outline: &Outline,
-        children: &ahash::AHashMap<usize, Vec<usize>>,
-        index: usize,
-        depth: usize,
-    ) -> String {
-        let is_script = |row: &usize| is_lua_source_class(outline.class(*row));
-        let of = |row: usize| children.get(&row).map_or(&[][..], Vec::as_slice);
-        let mut named = Vec::new();
-        for kid in of(index).iter().filter(|_| depth < LEVELS) {
-            if is_script(kid) && of(*kid).iter().all(is_script) {
-                continue;
-            }
-            let mut text = format!("{} {}", outline.name(*kid), outline.class(*kid));
-            let inside = below(outline, children, *kid, depth + 1);
-            if !inside.is_empty() {
-                text.push_str(&format!("{{{inside}}}"));
-            }
-            named.push(text);
-        }
-        let left_out = of(index).len() - named.len();
-        let mut entries = fold_sibling_runs(&named);
-        if left_out > 0 {
-            entries.push(format!("+{left_out}"));
-        }
-        entries.join(", ")
-    }
+    let ground = place_facts::ground(&outline, &of_ground(&outline), &values, root);
+    let map = InstanceMap {
+        outline: &outline,
+        children: outline.children(root, MAP_LEVELS),
+    };
     let mut line = format!(
         "- **{service}** ({} instances): {}",
         outline.len().saturating_sub(1),
-        below(&outline, &children, root, 0)
+        map.below(root, 0)
     );
-    if !children.contains_key(&root) {
+    if !map.children.contains_key(&root) {
         line.push_str("empty");
     }
     if let Some((cut, _)) = line.char_indices().nth(PROJECT_MAP_INSTANCE_CHARS) {
         line.truncate(cut);
     }
     Ok((Some(line), ground))
+}
+
+const MAP_LEVELS: usize = 2;
+
+/// The instances of a store as its line of the map lists them.
+struct InstanceMap<'a> {
+    outline: &'a crate::settings::bytecode::outline::Outline,
+    children: ahash::AHashMap<usize, Vec<usize>>,
+}
+
+impl InstanceMap<'_> {
+    fn of(&self, row: usize) -> &[usize] {
+        self.children.get(&row).map_or(&[], Vec::as_slice)
+    }
+
+    fn is_script(&self, row: usize) -> bool {
+        is_lua_source_class(self.outline.class(row))
+    }
+
+    /// Whether `next` goes on a run of numbered names, `Wall1 Part, Wall2
+    /// Part`: they have one class and hold nothing.
+    fn follows(&self, next: usize, row: usize) -> bool {
+        let holds_nothing = |row: usize| self.of(row).is_empty();
+        let (name, before) = (self.outline.name(next), self.outline.name(row));
+        self.outline.class(next) == self.outline.class(row)
+            && holds_nothing(next)
+            && holds_nothing(row)
+            && !name.contains('{')
+            && follows_in_run(name, before)
+    }
+
+    /// The instances below `row`, those of a run as one (`Wall1-3 Part`), up
+    /// to where the line is cut.
+    fn below(&self, row: usize, depth: usize) -> String {
+        const CUT: usize = PROJECT_MAP_INSTANCE_CHARS * 4;
+        let kids = self.of(row);
+        let listed = |kid: &&usize| {
+            depth < MAP_LEVELS
+                && !(self.is_script(**kid) && self.of(**kid).iter().all(|row| self.is_script(*row)))
+        };
+        let listed = kids.iter().filter(listed).copied().collect::<Vec<_>>();
+        let mut text = String::new();
+        for run in listed.chunk_by(|row, next| self.follows(*next, *row)) {
+            let (one_by_one, whole) = match run {
+                [first, _, .., last] => (&[][..], Some((*first, *last))),
+                _ => (run, None),
+            };
+            for kid in one_by_one {
+                let separator = if text.is_empty() { "" } else { ", " };
+                let (name, class) = (self.outline.name(*kid), self.outline.class(*kid));
+                text.extend([separator, name, " ", class]);
+                let inside = self.below(*kid, depth + 1);
+                if !inside.is_empty() {
+                    text.extend(["{", &inside, "}"]);
+                }
+            }
+            if let Some((first, last)) = whole {
+                let separator = if text.is_empty() { "" } else { ", " };
+                let name = run_name(self.outline.name(first), self.outline.name(last));
+                text.extend([separator, &name, " ", self.outline.class(first)]);
+            }
+            if text.len() > CUT {
+                return text;
+            }
+        }
+        let left_out = kids.len() - listed.len();
+        if left_out > 0 {
+            let separator = if text.is_empty() { "" } else { ", " };
+            text.push_str(&format!("{separator}+{left_out}"));
+        }
+        text
+    }
 }
 
 /// One place's part of the map: its alias and folder in an experience, what
@@ -2808,28 +2854,6 @@ fn widest_map_line(mut lengths: Vec<usize>, mut room: usize) -> usize {
         room = room.saturating_sub(*length);
     }
     usize::MAX
-}
-
-/// `Wall1 Part, Wall2 Part, Wall3 Part` becomes `Wall1-3 Part` when the
-/// entries share a prefix, a class and have no children of their own.
-fn fold_sibling_runs(entries: &[String]) -> Vec<String> {
-    fn split(entry: &str) -> Option<(&str, &str)> {
-        entry.rsplit_once(' ').filter(|_| !entry.contains('{'))
-    }
-    let run = |entry: &String, next: &String| match (split(entry), split(next)) {
-        (Some((name, class)), Some((next, other))) => class == other && follows_in_run(next, name),
-        _ => false,
-    };
-    (entries.chunk_by(run))
-        .flat_map(|run| match run {
-            [first, _, .., last] => {
-                let (last, class) = split(last).unwrap_or_default();
-                let first = split(first).unwrap_or_default().0;
-                vec![format!("{} {class}", run_name(first, last))]
-            }
-            _ => run.to_vec(),
-        })
-        .collect()
 }
 
 pub(crate) fn ensure_agent_instructions(root: &Path) -> Result<()> {

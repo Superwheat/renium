@@ -5,6 +5,7 @@ use std::fs;
 use std::io::{Cursor, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -18,6 +19,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::app::timing::current_millis;
+use crate::system::LockRecover;
 use crate::system::files::{read_file_if_present, resolved_current_executable};
 
 const DEFAULT_UPDATE_MANIFEST: &str =
@@ -3288,12 +3290,22 @@ pub(crate) fn lifecycle_state_dir() -> Result<PathBuf> {
     } else {
         PathBuf::from(env::var_os("HOME").context("HOME is not set")?).join(".local/state/renium")
     };
+    static FOUND: Mutex<Option<[PathBuf; 3]>> = Mutex::new(None);
     let data = user_data_dir()?;
-    if paths_overlap_physically(&state, &data)? {
-        let name = data.file_name().and_then(OsStr::to_str).unwrap_or("renium");
-        return Ok(data.with_file_name(format!("{name}.lifecycle")));
+    let mut found = FOUND.lock_recover();
+    if let Some([for_state, for_data, place]) = &*found
+        && (for_state, for_data) == (&state, &data)
+    {
+        return Ok(place.clone());
     }
-    Ok(state)
+    let place = if paths_overlap_physically(&state, &data)? {
+        let name = data.file_name().and_then(OsStr::to_str).unwrap_or("renium");
+        data.with_file_name(format!("{name}.lifecycle"))
+    } else {
+        state.clone()
+    };
+    *found = Some([state, data, place.clone()]);
+    Ok(place)
 }
 
 fn lifecycle_lock_dir() -> Result<PathBuf> {

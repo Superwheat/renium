@@ -890,6 +890,10 @@ fn run_cli_from_args(
     else {
         return Ok(());
     };
+    context::begin_command(matches!(
+        cli.command,
+        Commands::BridgeDaemon(_) | Commands::ExplorerDaemon(_) | Commands::Mcp(_)
+    ));
     if let Some(root) = &root {
         enter_leading_root(root, &cli.command)?;
     }
@@ -942,7 +946,14 @@ fn run_cli_from_args(
     let keeps_agent_files = !is_plugin_child() && checks_agent_instructions(&cli.command);
     let running = matches.subcommand_name().unwrap_or_default();
     let only_reads = cli::queue::only_looks(running, &words);
-    run_startup_hooks(&cli, keeps_agent_files, only_reads, session);
+    let (alone, names_classes) = (session.is_none(), cli::queue::names_classes(running));
+    if alone && names_classes {
+        std::thread::spawn(rbx_reflection_database::get);
+    }
+    let beside = (keeps_agent_files && alone && (only_reads || names_classes))
+        .then(|| agent_files_beside(cli.project.clone(), only_reads));
+    let keeps_them_first = keeps_agent_files && beside.is_none();
+    run_startup_hooks(&cli, keeps_them_first, only_reads, session);
     if !runs_on_an_unsupported_version(&cli.command)
         && let Some(minimum) = update::unsupported_below()
     {
@@ -962,16 +973,40 @@ fn run_cli_from_args(
     let result = cli::dispatch::dispatch(cli.command, project.as_deref());
     drop(running);
     drop(dispatched);
+    if keeps_agent_files {
+        refresh_maps(project.as_deref(), beside, only_reads);
+    }
+    result
+}
+
+type AgentFiles = std::thread::JoinHandle<Result<()>>;
+
+/// Brings the agent files of a project up to date while its command runs, and
+/// its map too where that command only reads.
+fn agent_files_beside(project: Option<std::path::PathBuf>, only_reads: bool) -> AgentFiles {
+    std::thread::spawn(move || {
+        refresh_agent_instructions(project.as_deref(), only_reads);
+        if only_reads {
+            project::workflows::refresh_project_maps(project.as_deref())?;
+        }
+        Ok(())
+    })
+}
+
+/// Ends `agent_files_beside`, then maps what the command changed.
+fn refresh_maps(project: Option<&Path>, beside: Option<AgentFiles>, only_reads: bool) {
     let _span = app::profile::span("project map refresh");
-    if keeps_agent_files
-        && let Err(error) = project::workflows::refresh_project_maps(project.as_deref())
-    {
+    let mapped = beside.is_some() && only_reads;
+    let mut maps = beside.map_or(Ok(()), |beside| beside.join().unwrap_or(Ok(())));
+    if !mapped {
+        maps = project::workflows::refresh_project_maps(project);
+    }
+    if let Err(error) = maps {
         log_global(
             4,
             format_args!("[renium] the project map was not refreshed: {error:#}"),
         );
     }
-    result
 }
 
 /// `so FILE` and `ro FILE` bring their place with them.
@@ -1230,7 +1265,8 @@ fn checks_agent_instructions(command: &Commands) -> bool {
 /// the global option's id, so clap propagates its value, presets included, into
 /// the global projection; such a command renders its own fields instead.
 fn command_projects_its_own_fields(matches: &clap::ArgMatches) -> bool {
-    let mut command = cli::command();
+    let commands = cli::commands();
+    let mut command: &clap::Command = &commands;
     let mut matches = matches;
     while let Some((name, sub_matches)) = matches.subcommand() {
         let Some(sub_command) = command.find_subcommand(name) else {
@@ -1242,7 +1278,7 @@ fn command_projects_its_own_fields(matches: &clap::ArgMatches) -> bool {
         {
             return true;
         }
-        command = sub_command.clone();
+        command = sub_command;
         matches = sub_matches;
     }
     false

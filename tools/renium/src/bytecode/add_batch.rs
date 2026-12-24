@@ -2049,13 +2049,16 @@ impl BatchState<'_> {
         let mut removals = Vec::new();
         let mut changed_paths = Vec::new();
         let mut folders = FolderSpellings::default();
-        for (position, store) in self.stores.iter().enumerate() {
-            if !store.touched {
-                continue;
-            }
+        let written = (self.stores.iter().enumerate()).filter(|(_, store)| store.touched);
+        let encoded = (written.clone())
+            .map(|(_, store)| (&store.stored, &store.document))
+            .collect::<Vec<_>>()
+            .into_par_iter()
+            .map(|(stored, document)| stored.encode_restructured(document))
+            .collect::<Vec<_>>();
+        for ((position, store), encoded) in written.zip(encoded) {
             let (mut store_writes, store_removals) = planned.remove(&position).unwrap_or_default();
-            let encoded = store.stored.encode_restructured(&store.document)?;
-            store_writes.insert(store.settings_file.clone(), encoded);
+            store_writes.insert(store.settings_file.clone(), encoded?);
             let adopted = (script_files[position].values())
                 .filter(|(_, adopted)| *adopted)
                 .map(|(path, _)| path.as_path())

@@ -24,6 +24,8 @@ struct StoreLayout {
     project: PathBuf,
     source: PathBuf,
     mapped: Vec<(PathBuf, PathBuf)>,
+    /// The command that searched its folders for stores at their old places.
+    searched: Option<u64>,
 }
 
 static LAYOUTS: OnceLock<RwLock<HashMap<String, StoreLayout>>> = OnceLock::new();
@@ -35,6 +37,7 @@ pub(crate) fn prepare(loaded: &LoadedProject) -> Result<()> {
         project: absolutize_for_daemon(&loaded.root),
         source: absolutize_for_daemon(&loaded.root.join(&loaded.project.source_root)),
         mapped: Vec::new(),
+        searched: crate::app::context::command(),
     };
     let instances = layout.project.join("instances");
     if layout.source.starts_with(&instances) || instances.starts_with(&layout.source) {
@@ -73,7 +76,15 @@ pub(crate) fn prepare(loaded: &LoadedProject) -> Result<()> {
             layout.mapped.push((source, store));
         }
     }
-    migrate_legacy_stores(&layout)?;
+    // A command loads its project a dozen times, and searches it once.
+    let known = layout_for_source(&layout.source).filter(|known| {
+        (&known.project, &known.mapped) == (&layout.project, &layout.mapped)
+            && known.searched.is_some()
+            && known.searched == layout.searched
+    });
+    if known.is_none() {
+        migrate_legacy_stores(&layout)?;
+    }
     let mut layouts = LAYOUTS
         .get_or_init(Default::default)
         .write()
@@ -417,9 +428,8 @@ pub(crate) fn service_store(folder: &Path) -> PathBuf {
 /// Whether a folder of the source root stands for a service.
 pub(crate) fn holds_service(folder: &Path) -> bool {
     let name = folder.file_name();
-    name.and_then(|name| name.to_str())
-        .is_some_and(crate::rbx::model::is_service_class)
-        || service_store(folder).is_file()
+    service_store(folder).is_file()
+        || (name.and_then(|name| name.to_str())).is_some_and(crate::rbx::model::is_service_class)
 }
 
 /// Include services with instance data but no script directory (also after clone).

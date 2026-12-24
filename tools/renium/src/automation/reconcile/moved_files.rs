@@ -183,14 +183,14 @@ thread_local! {
 impl InLine {
     fn now(root: &Path, source: &Path) -> Result<Self> {
         let source = absolutize_for_daemon(source);
-        let scripts = script_files(&source)?;
+        let folders = crate::project::storage::service_directories(&source)?;
+        let scripts = crate::automation::tools::script_files_below(&folders);
         let mut now = Self {
             state: root.join(".renium").join(RECORD_DIR).join("in-line"),
             scripts: scripts.iter().map(|path| path_key(path)).collect(),
             stores: BTreeMap::new(),
         };
-        let stores = services(&source)?.into_iter();
-        now.look(stores.map(|service| service_settings_path(&source.join(service))));
+        now.look(folders.iter().map(|folder| service_settings_path(folder)));
         Ok(now)
     }
 
@@ -436,10 +436,7 @@ pub(crate) fn other_file_form(path: &Path) -> Option<PathBuf> {
 
 fn script_files(source: &Path) -> Result<Vec<PathBuf>> {
     let services = crate::project::storage::service_directories(source)?;
-    Ok(services
-        .iter()
-        .flat_map(|folder| crate::automation::tools::script_files(folder))
-        .collect())
+    Ok(crate::automation::tools::script_files_below(&services))
 }
 
 fn services(source: &Path) -> Result<Vec<String>> {

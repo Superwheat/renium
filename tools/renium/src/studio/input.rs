@@ -3062,7 +3062,9 @@ mod platform {
             let list = CFArrayCreate(std::ptr::null(), names.as_ptr(), 3, std::ptr::null());
             let result = AXUIElementCopyMultipleAttributeValues(window, list, 0, &raw mut values);
             CFRelease(list);
-            names.map(|name| CFRelease(name));
+            for name in names {
+                CFRelease(name);
+            }
             result
         };
         if result != 0 || values.is_null() {

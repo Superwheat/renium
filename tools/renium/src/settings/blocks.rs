@@ -123,11 +123,14 @@ const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 const RESTRUCTURED_BATCH: usize = 4;
 /// The blocks an edit reads at once to learn whether they stand as they are,
 /// each read to its table and references alone.
-const STANDING_BATCH: usize = 16;
-/// The kinds of the property groups whose values may hold a reference by
-/// position: arrays and objects, which nest values of any kind, and the two
-/// kinds of reference.
-const REFERRING_KINDS: [u8; 4] = [7, 8, 10, 17];
+const STANDING_BATCH: usize = 48;
+
+/// Whether the values of a property group may hold a reference by position:
+/// arrays and objects nest values of any kind, and two kinds are references.
+/// The object of a UniqueId, which every instance has, holds none.
+fn may_refer(name: &str, kind: u8) -> bool {
+    matches!(kind, 7 | 8 | 10 | 17) && name != "UniqueId"
+}
 /// The content bytes the frames read in this process hold.
 #[cfg(test)]
 static DECOMPRESSED: AtomicUsize = AtomicUsize::new(0);
@@ -2457,8 +2460,7 @@ impl<'a> BlockStore<'a> {
                     let mut values = (0..block.count)
                         .map(|_| DecodedRowValues::default())
                         .collect::<Vec<_>>();
-                    let referring = |_: &str, kind: u8| REFERRING_KINDS.contains(&kind);
-                    self.values(&open, &mut values, |_| true, referring, Texts::Marked)?;
+                    self.values(&open, &mut values, |_| true, may_refer, Texts::Marked)?;
                     let rows = block.rows().zip(&values);
                     Ok((rows.filter(|(_, values)| wanted(values)))
                         .map(|(row, _)| row)
@@ -3837,8 +3839,7 @@ impl<'a> BlockStore<'a> {
         let mut rows = (0..self.blocks[index].count)
             .map(|_| DecodedRowValues::default())
             .collect::<Vec<_>>();
-        let referring = |_: &str, kind: u8| REFERRING_KINDS.contains(&kind);
-        self.values(open, &mut rows, |_| true, referring, Texts::Marked)?;
+        self.values(open, &mut rows, |_| true, may_refer, Texts::Marked)?;
         Ok(rows)
     }
 

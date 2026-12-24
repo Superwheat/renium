@@ -74,12 +74,12 @@ pub(super) fn ground(
     rows: &GroundRows,
     values: &HashMap<usize, Map<String, Value>>,
     workspace: usize,
-) -> Result<Option<String>> {
-    let database = rbx_reflection_database::get()?;
+) -> Option<String> {
     let measured = |row: usize| {
         let text = |property: &str| {
             let held = values.get(&row).and_then(|values| values.get(property));
             let value = held.cloned().or_else(|| {
+                let database = rbx_reflection_database::get().ok()?;
                 reflection_default_settings_value(database, outline.class(row), property)
             })?;
             let text = value_text(&value, Place::Row);
@@ -98,7 +98,7 @@ pub(super) fn ground(
     if rows.left_out > 0 {
         facts.push(format!("+{} spawns", rows.left_out));
     }
-    Ok((!facts.is_empty()).then(|| facts.join("; ")))
+    (!facts.is_empty()).then(|| facts.join("; "))
 }
 
 /// The baseplates and the first spawns of a place, and how many more spawns

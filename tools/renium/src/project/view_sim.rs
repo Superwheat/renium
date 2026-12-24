@@ -378,14 +378,15 @@ fn place_comparisons(rng: &mut SimRng, root: &Path, log: &mut Vec<String>) -> Re
         told(RbxPlaceFormat::Binary.write(&edited, &after, after.root().children()))?;
         edited
     };
-    let reads = std::cell::Cell::new(0);
+    let reads = std::sync::atomic::AtomicUsize::new(0);
     let turn = |file: &Path| {
-        reads.set(reads.get() + 1);
+        reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         RbxPlaceFormat::Binary.read_for_comparison(file)
     };
     let scope = (rng.below(2) == 0).then_some(&services);
-    let in_turn = place_diff::compare(&mut || turn(&file), &mut || turn(&second), scope, &args);
-    if edits == 0 && reads.get() != 2 {
+    let at_once = edits % 2 == 0;
+    let in_turn = place_diff::compare(&|| turn(&file), &|| turn(&second), scope, &args, at_once);
+    if edits == 0 && reads.load(std::sync::atomic::Ordering::Relaxed) != 2 {
         return Err("an unchanged place is read more than once on a side".into());
     }
     let at_hand = place_diff::compare_whole(&read()?, &told(turn(&second))?, &services, &args);
@@ -629,10 +630,11 @@ fn managed_comparisons(rng: &mut SimRng, log: &mut Vec<String>) -> Result<(), St
         }
     }
     let given = answer(place_diff::compare(
-        &mut || Ok(managed_place(seed, count)),
-        &mut || Ok(after(&mut Vec::new())),
+        &|| Ok(managed_place(seed, count)),
+        &|| Ok(after(&mut Vec::new())),
         Some(&services),
         &args,
+        seed % 2 == 0,
     ));
     // Of two places that are both refused either one may be named.
     if given != expected && (given.is_ok() || expected.is_ok()) {
