@@ -118,7 +118,7 @@ function BridgePluginRuntime.start(context)
 	Config.editorReviewUploads = {}
 	local EDITOR_REVIEW_UPLOAD_TTL_SECONDS = 120
 	local MAX_EDITOR_REVIEW_UPLOADS = 4
-	local MAX_EDITOR_REVIEW_CHANGES = 100000
+	local MAX_EDITOR_REVIEW_CHANGES = 1000000
 	local nextEditorReviewExpiryToken = 0
 
 	local function pruneEditorReviewUploads()
@@ -441,6 +441,9 @@ function BridgePluginRuntime.start(context)
 	local RuntimeApi = requireChildModule("BridgeRuntimeApi").create(plugin, {
 		runtimeId = Config.bridgeRuntimeId,
 		bridgeRole = Config.bridgeRole,
+		storedInstance = function(serviceName, settingsId)
+			return editorSync.storedInstance(serviceName, settingsId)
+		end,
 		watchdog = Config.watchdog,
 		watchdogModule = WatchdogModule,
 		bridgePorts = function()
@@ -488,6 +491,7 @@ function BridgePluginRuntime.start(context)
 	Config.view = requireChildModule("BridgeView").create({
 		find = Config.looks.find,
 		box = Config.looks.box,
+		element = RuntimeApi.elementAt,
 		pathOf = RuntimeApi.pathOf,
 		set = function(instance, property, value)
 			if not RunService:IsEdit() then

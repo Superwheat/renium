@@ -2366,7 +2366,9 @@ fn model_import_and_export_commands_use_project_targets() {
 
 #[test]
 fn pushed_edits_reach_the_same_named_sibling_the_store_names() {
-    use crate::bytecode::edit::{ReadBack, destroy_luau, read_back_luau, read_back_verifies};
+    use crate::bytecode::edit::{
+        LUAU_AT, ReadBack, destroy_luau, read_back_luau, read_back_verifies,
+    };
 
     let which = ReadBack {
         attributes: vec!["Which".to_string()],
@@ -2384,6 +2386,17 @@ fn pushed_edits_reach_the_same_named_sibling_the_store_names() {
     let place = mock_place();
     run_in(&place, &destroy_luau(&[border(1), border(2)], None));
     assert_eq!(children_in(&place, "Workspace.Borders"), "Border:third");
+
+    let place = mock_place();
+    let known = r#"function storedInstance(service, id) if id == "b1" then return at({{"Workspace", "Borders", "Border"}, {1, 1, 3}}) end end"#;
+    place.load(format!("{LUAU_AT} {known}")).exec().unwrap();
+    let mut first = border(1);
+    first.settings_id = Some("b1".to_string());
+    run_in(&place, &destroy_luau(&[first], None));
+    assert_eq!(
+        children_in(&place, "Workspace.Borders"),
+        "Border:first,Border:second"
+    );
 
     let place = mock_place();
     let renames = crate::bytecode::add_batch::StudioPrep {
@@ -2781,8 +2794,12 @@ fn pushed_batch_finds_renamed_moved_and_removed_instances_by_their_old_paths() {
     assert_eq!(studio.moves, [(1, 2)]);
     assert_eq!(studio.destroys, [3]);
     let luau = studio.luau();
+    let targets = (studio.paths.iter())
+        .map(crate::bytecode::edit::luau_target)
+        .collect::<Vec<_>>();
     assert!(
-        luau.contains(r#"in {{ {"Workspace", "Lobby"}, {1, 1} }, { {"Workspace", "Lobby", "Door"}, {1, 1, 1} }, { {"Workspace", "Café ☕"}, {1, 1} }, { {"Workspace", "Target"}, {1, 1} }} do"#)
+        targets[2].starts_with(r#"{ {"Workspace", "Café ☕"}, {1, 1}, ""#)
+            && luau.contains(&format!("in {{{}}} do", targets.join(", ")))
             && luau.contains(r#"{ 1, "Hall" }"#)
             && luau.contains("{ 2, 3 }")
             && luau.contains("in {4} do"),
@@ -3617,6 +3634,7 @@ fn store_path(segments: &[&str], ordinals: &[usize]) -> crate::editor::types::Ed
     crate::editor::types::EditorInstancePath {
         path_segments: segments.iter().map(|segment| segment.to_string()).collect(),
         path_ordinals: ordinals.to_vec(),
+        ..Default::default()
     }
 }
 

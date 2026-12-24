@@ -338,6 +338,9 @@ local looks = Looks.create({
 local view = View.create({
 	find = looks.find,
 	box = looks.box,
+	element = function(across)
+		return if across > 0.9 then StarterGui else nil
+	end,
 	pathOf = pathOf,
 	set = function(instance, property, value)
 		instance[property] = value
@@ -505,6 +508,8 @@ Workspace.CurrentCamera = eye
 local shot = view.cameraCapture({ action = "prepare", path = "Good", hideUi = true }, nil, "lease")
 assert(shot.ok and shot.held and shot.lookAt == "Workspace.Good" and shot.note == nil, shot.error or "The camera holds in Edit")
 assert(eye.CameraType == Enum.CameraType.Scriptable and not StarterGui.ShowDevelopmentGui)
+local shown = view.cameraCapture({ action = "name", token = shot.token, points = { { 0.5, 0.5 }, { 0.5, 0.01 }, { 0.95, 0.5 } } })
+assert(table.concat(shown.names, " ") == "Workspace.Good.Torso the sky DataModel.StarterGui", table.concat(shown.names, " "))
 assert(view.cameraCapture({ action = "restore", token = shot.token }, nil, "other").ok == false)
 assert(view.cameraCapture({ action = "restore", token = shot.token }, nil, "lease").ok)
 assert(eye.CFrame == CFrame.new(1, 2, 3) and eye.CameraType == Enum.CameraType.Custom and StarterGui.ShowDevelopmentGui)

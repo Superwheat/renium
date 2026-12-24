@@ -1336,6 +1336,60 @@ do
 	tracker.stop()
 end
 
+-- The rows of an edit are found by their values where siblings of one name
+-- stand in another order here than in the store, what stands below them in a
+-- later request too, and all of them by their identities from then on.
+do
+	local ws, twins, faces = root({}), {}, {}
+	ws.IsDescendantOf = always
+	for i = 3, 1, -1 do
+		twins[i] = fake({ Name = "Twin", ClassName = "Part", Parent = ws, CFrame = roblox.CFrame.new(i, 0, 0), Transparency = 0 }, {
+			IsDescendantOf = always,
+			GetAttributes = empty,
+			GetChildren = function() return { faces[i] } end,
+			FindFirstChild = function() return faces[i] end,
+			FindFirstChildWhichIsA = noop,
+		})
+		faces[i] = fake({ Name = "Face", ClassName = "Decal", Parent = twins[i] }, { IsDescendantOf = always, FindFirstChildWhichIsA = noop })
+		table.insert(ws.children, twins[i])
+	end
+	local w = world({ roots = { Workspace = ws }, isInstance = function(value)
+		return type(value) == "table" and value.ClassName ~= nil
+	end })
+	local api = editorSync(w, {})
+	local function row(id: number, depth: number, extra: { [string]: any })
+		local target: { [string]: any } = {
+			service = "Workspace", lookUp = true, anchorOnly = true, settingsId = `{depth}-{id}`,
+			pathSegments = { "Workspace", "Twin", if depth == 3 then "Face" else nil },
+			pathOrdinals = { 1, id, if depth == 3 then 1 else nil },
+			className = if depth == 3 then "Decal" else "Part",
+		}
+		for key, value in extra do
+			target[key] = value
+		end
+		return target
+	end
+	local asked = {}
+	for i = 1, 4 do
+		asked[i] = row(i, 2, {
+			ambiguousSiblings = true,
+			matchProperties = { CFrame = { _type = "CFrame", components = { i, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1 } } },
+		})
+	end
+	assert(table.concat(api.getMutationPackages({ targets = asked }).missing, " ") == "4")
+	assert(#api.getMutationPackages({ targets = { row(1, 3, { parentSettingsId = "2-1", includeSelf = true }) } }).missing == 0)
+	for i, twin in twins do
+		assert(api.storedInstance("Workspace", `2-{i}`) == twin, `Twin {i} is another one`)
+	end
+	assert(api.storedInstance("Workspace", "3-1") == faces[1])
+	local call = transaction(api, "tx-look-up", nil, true)
+	local edit = change("Twin", "Part", { Transparency = 0.5 })
+	edit.settingsId = "2-1"
+	assert(call("applyChanges", { services = { "Workspace" }, propertyChanges = { edit } }).ok)
+	assert(near(twins[1].Transparency, 0.5) and twins[3].Transparency == 0)
+	assert(call("commitTransaction").ok)
+end
+
 -- Parts joined to a pushed part move along in Studio without an event. The push
 -- says which, a part with a place of its own takes that alone, and a rollback
 -- puts all of them back.

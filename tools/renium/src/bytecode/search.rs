@@ -5,16 +5,17 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use ahash::AHashSet;
 use anyhow::{Context, Result, bail, ensure};
-use rbx_dom_weak::types::{Color3uint8, TerrainMaterials};
+use rbx_dom_weak::types::{Color3uint8, TerrainMaterials, VariantType};
 use rbx_reflection::DataType;
 use regex::{Regex, RegexBuilder};
 use serde_json::{Map, Value, json};
 
+use crate::app::output::{compact_text_output, print_json_output};
 use crate::bytecode::edit::{
     cframe_with_part, is_whole_place, part_of_property, part_of_value, place_name,
 };
@@ -35,6 +36,7 @@ use crate::rbx::encode::{
     rbx_serialized_property_name_for_logical, saved_property, strip_enum_prefix,
 };
 use crate::rbx::given::{Reads, given};
+use crate::settings::bytecode::blocks::RowReader;
 use crate::settings::bytecode::{SettingsBytecode, settings_reference_index};
 use crate::settings::equivalence::legacy_property_migration;
 
@@ -58,6 +60,11 @@ pub(crate) trait Searched {
     fn attribute_names(&self) -> Vec<String>;
     /// Whether a property or an attribute holds the asset `id`.
     fn uses(&self, id: &str) -> bool;
+    /// The instance that the reference held under this name leads to, or its
+    /// parent.
+    fn referred(&self, name: &str) -> Option<Self>
+    where
+        Self: Sized;
     /// The text of a script, where a search reads it.
     fn source(&self) -> Option<&str> {
         None
@@ -135,19 +142,22 @@ impl<'a> StoreInstance<'a> {
         }
     }
 
-    fn reference(&self, object: &Map<String, Value>) -> Value {
-        if object.contains_key("pathSegments") {
-            return Value::Object(object.clone());
-        }
+    fn target(&self, object: &Map<String, Value>) -> Option<usize> {
         let instances = &self.document.instances;
         let by_index = object
             .get("instanceIndex")
             .and_then(settings_reference_index);
-        let target = by_index.or_else(|| {
+        by_index.or_else(|| {
             let id = object.get("settingsId")?.as_str()?;
             instances.iter().position(|other| other.settings_id == id)
-        });
-        target.map_or(Value::Null, |target| {
+        })
+    }
+
+    fn reference(&self, object: &Map<String, Value>) -> Value {
+        if object.contains_key("pathSegments") {
+            return Value::Object(object.clone());
+        }
+        self.target(object).map_or(Value::Null, |target| {
             let path = self.paths.of(self.document, target);
             reference_to(&path.path_segments, &path.path_ordinals)
         })
@@ -207,6 +217,20 @@ impl Searched for StoreInstance<'_> {
         let instance = &self.document.instances[self.index];
         let mut values = (instance.properties.values()).chain(instance.attributes.values());
         values.any(|value| names_asset(value, id))
+    }
+
+    fn referred(&self, name: &str) -> Option<Self> {
+        let instance = &self.document.instances[self.index];
+        let index = if name.eq_ignore_ascii_case("Parent") {
+            instance.parent_index?
+        } else {
+            let reference = entry(&instance.properties, name)?.as_object()?;
+            let service = &self.paths.of(self.document, 0).path_segments[0];
+            let elsewhere =
+                (reference.get("pathSegments")).is_some_and(|path| path[0] != **service);
+            self.target(reference).filter(|_| !elsewhere)?
+        };
+        Some(Self::new(self.document, index, self.paths, None))
     }
 }
 
@@ -316,6 +340,9 @@ impl ClassProperty {
     }
 }
 
+/// A row with the properties and attributes it held.
+pub(crate) type HeldValues = (usize, Map<String, Value>, Map<String, Value>);
+
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum FieldScope {
     Any,
@@ -328,6 +355,9 @@ pub(crate) enum FieldScope {
 pub(crate) struct Field {
     name: String,
     scope: FieldScope,
+    /// Of a name that begins with a reference (`Part0.Anchored`), what is read
+    /// of the instance it leads to.
+    beyond: Option<Box<Field>>,
     classes: RefCell<HashMap<String, Rc<ClassProperty>>>,
     asked: Cell<bool>,
     answered: Cell<bool>,
@@ -352,9 +382,15 @@ impl Field {
                 "Script source is searched with `rbx sg TEXT`, in a place file with `rbx q PLACE -s TEXT`"
             );
         }
+        let beyond = name
+            .split_once('.')
+            .filter(|(base, _)| scope != FieldScope::Attribute && is_reference(base))
+            .map(|(_, name)| Self::new(name, FieldScope::Any).map(Box::new))
+            .transpose()?;
         Ok(Self {
             name: name.to_string(),
             scope,
+            beyond,
             classes: RefCell::default(),
             asked: Cell::new(false),
             answered: Cell::new(false),
@@ -380,6 +416,11 @@ impl Field {
         let mut classes = self.classes.borrow_mut();
         classes.insert(class_name.to_string(), Rc::clone(&property));
         property
+    }
+
+    fn referred<Instance: Searched>(&self, instance: &Instance) -> Option<Instance> {
+        let property = self.of_class(instance.class_name());
+        (property.held.iter()).find_map(|name| instance.referred(name))
     }
 
     fn metadata(&self, instance: &impl Searched) -> Option<Value> {
@@ -417,6 +458,17 @@ impl Field {
             None => of_property().or_else(|| of_attribute(&self.name)),
             Some((base, parts)) => of_attribute(&self.name).or_else(|| {
                 let mut value = of_property().or_else(|| of_attribute(base))?;
+                if let Some(beyond) = &self.beyond
+                    && (value.is_null() || value["_type"] == "Ref")
+                {
+                    let Some(target) = self.referred(instance) else {
+                        // A reference to nothing is no misspelled name.
+                        self.answered.set(true);
+                        return None;
+                    };
+                    let value = beyond.value(&target)?.into_owned();
+                    return Some(Cow::Owned(value));
+                }
                 for name in parts.split('.') {
                     let Some(part) = part_of(&value, name) else {
                         self.no_part
@@ -493,6 +545,9 @@ impl Field {
         if self.answered.get() || !self.asked.get() {
             return None;
         }
+        if let Some(problem) = self.beyond.as_ref().and_then(|beyond| beyond.missing()) {
+            return Some(problem);
+        }
         if let Some(problem) = self.no_part.get() {
             return Some(problem.clone());
         }
@@ -522,9 +577,48 @@ impl Field {
     /// Whether some class has a property of this name, so that no instance
     /// having it is an answer and not a mistake.
     fn is_known(&self) -> bool {
+        let mut beyond = self.beyond.iter().filter(|beyond| beyond.asked.get());
         self.scope != FieldScope::Attribute
             && self.no_part.get().is_none()
             && known_property(self.base()).is_some()
+            && beyond.all(|beyond| beyond.is_known())
+    }
+
+    /// Gives the instances this field's reference leads to from `indices` the
+    /// stored values it reads of them; `held` keeps what they held before.
+    pub(crate) fn give_referred(
+        &self,
+        document: &mut SettingsBytecode,
+        rows: &RowReader,
+        paths: &StorePaths,
+        indices: &[usize],
+        held: &mut Vec<HeldValues>,
+    ) -> Result<()> {
+        let Some(beyond) = &self.beyond else {
+            return Ok(());
+        };
+        let class_names = document.instances.iter().map(|row| row.class_name.clone());
+        let class_names = class_names.collect::<HashSet<_>>();
+        let classes = class_names.iter().map(String::as_str).collect();
+        let read_by = |field: &Self| {
+            let mut names = HashSet::new();
+            field.reads(&classes, &mut names);
+            move |name: &str| names.contains(&name.to_ascii_lowercase())
+        };
+        let mut targets = BTreeSet::new();
+        rows.walk(document, indices, read_by(self), |document, index| {
+            let instance = StoreInstance::new(document, index, paths, None);
+            targets.extend(self.referred(&instance).map(|target| target.index));
+            true
+        })?;
+        let targets = Vec::from_iter(targets);
+        held.extend(targets.iter().map(|row| {
+            let instance = &document.instances[*row];
+            let (properties, attributes) = (&instance.properties, &instance.attributes);
+            (*row, properties.clone(), attributes.clone())
+        }));
+        rows.give_all(document, &targets, read_by(beyond))?;
+        beyond.give_referred(document, rows, paths, &targets, held)
     }
 
     fn reads(&self, classes: &HashSet<&str>, names: &mut HashSet<String>) {
@@ -540,7 +634,86 @@ impl Field {
             let held = property.held.iter().map(String::as_str);
             names.extend(held.chain(others).map(str::to_ascii_lowercase));
         }
+        if let Some(beyond) = &self.beyond {
+            beyond.reads(classes, names);
+        }
     }
+}
+
+/// How many matches have each value of the fields `--count-by` names.
+pub(crate) struct Counts {
+    pub(crate) fields: Vec<Field>,
+    held: RefCell<Vec<HashMap<String, usize>>>,
+}
+
+impl Counts {
+    pub(crate) fn asked(args: &SearchArgs) -> Result<Option<Self>> {
+        let fields = (args.count_by.iter())
+            .map(|name| Field::new(name, FieldScope::Any))
+            .collect::<Result<Vec<_>>>()?;
+        let held = RefCell::new(vec![HashMap::new(); fields.len()]);
+        Ok((!fields.is_empty()).then_some(Self { fields, held }))
+    }
+
+    pub(crate) fn add(&self, instance: &impl Searched) {
+        for (field, held) in self.fields.iter().zip(self.held.borrow_mut().iter_mut()) {
+            if let Some(text) = field.text(instance) {
+                *held.entry(text).or_default() += 1;
+            }
+        }
+    }
+
+    /// Prints them for the matches that were `found`: the most frequent values
+    /// first, or as JSON all of them.
+    pub(crate) fn print(&self, args: &SearchArgs, pretty: bool, found: bool) -> Result<()> {
+        let held = self.held.borrow();
+        for (field, _) in (self.fields.iter().zip(&*held)).filter(|(_, held)| held.is_empty()) {
+            if let Some(missing) = field.missing().filter(|_| found)
+                && (self.fields.len() == 1 || !field.is_known())
+            {
+                bail!("{missing}");
+            }
+        }
+        if !compact_text_output() {
+            let counts = held.iter().map(|held| json!(BTreeMap::from_iter(held)));
+            let counts = match self.fields.len() {
+                1 => counts.collect::<Value>()[0].take(),
+                _ => (self.fields.iter().map(|field| field.name.clone()))
+                    .zip(counts)
+                    .collect::<Value>(),
+            };
+            return print_json_output(&counts, pretty);
+        }
+        let limit = match args.all || args.limit == 0 {
+            true => usize::MAX,
+            false => args.limit,
+        };
+        for (field, held) in self.fields.iter().zip(&*held) {
+            let mut counts = held.iter().collect::<Vec<_>>();
+            counts.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+            println!("{}: {} different", field.name, counts.len());
+            for (value, count) in counts.iter().take(limit) {
+                println!("{count} {value}");
+            }
+            if counts.len() > limit {
+                println!("{} more; --all or -l N shows more", counts.len() - limit);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether a class has a reference of this name, or it is the parent.
+fn is_reference(name: &str) -> bool {
+    let classes = rbx_reflection_database::get().map(|database| &database.classes);
+    let mut properties = classes
+        .into_iter()
+        .flat_map(|classes| classes.values().flat_map(|class| class.properties.iter()));
+    name.eq_ignore_ascii_case("Parent")
+        || properties.any(|(known, property)| {
+            known.eq_ignore_ascii_case(name)
+                && matches!(property.data_type, DataType::Value(VariantType::Ref))
+        })
 }
 
 /// The property of this name, in any case, that some class has.
@@ -1489,6 +1662,15 @@ impl Test {
         }
     }
 
+    fn fields(&self) -> Vec<&Field> {
+        match self {
+            Self::All(tests) | Self::Any(tests) => tests.iter().flat_map(Self::fields).collect(),
+            Self::Not(test) => test.fields(),
+            Self::Compare(comparison) => vec![&comparison.field],
+            _ => Vec::new(),
+        }
+    }
+
     fn reads(&self, classes: &HashSet<&str>, names: &mut HashSet<String>) {
         match self {
             Self::All(tests) | Self::Any(tests) => {
@@ -1755,16 +1937,25 @@ impl Search {
     pub(crate) fn reads(
         &self,
         document: &SettingsBytecode,
-        counted: Option<&Field>,
+        counted: &[Field],
     ) -> Option<HashSet<String>> {
         let mut names = HashSet::new();
         let classes = document.instances.iter().map(|row| row.class_name.as_str());
         let classes = classes.collect::<HashSet<_>>();
         self.test.reads(&classes, &mut names);
-        if let Some(field) = counted {
+        for field in counted {
             field.reads(&classes, &mut names);
         }
         (!names.is_empty()).then_some(names)
+    }
+
+    /// Of what the search and `counted` read, the fields that begin with a
+    /// reference.
+    pub(crate) fn beyond<'a>(&'a self, counted: &'a [Field]) -> Vec<&'a Field> {
+        let mut fields = self.test.fields();
+        fields.extend(counted);
+        fields.retain(|field| field.beyond.is_some());
+        fields
     }
 
     /// Where nothing matched: the property that nothing here has, the names

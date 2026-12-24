@@ -129,6 +129,10 @@ fn serialize_bridge_properties<S: serde::Serializer>(
 #[serde(rename_all = "camelCase")]
 pub(crate) struct EditorInstanceDescriptor {
     pub(crate) settings_id: String,
+    /// Studio finds the parent by it, wherever the parent stands there among
+    /// its siblings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) parent_settings_id: Option<String>,
     pub(crate) path_segments: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) path_ordinals: Vec<usize>,
@@ -192,11 +196,15 @@ pub(crate) struct EditorSourceTarget {
     pub(crate) path_ordinals: Vec<usize>,
     pub(crate) class_name: String,
 }
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct EditorInstancePath {
     pub(crate) path_segments: Vec<String>,
     pub(crate) path_ordinals: Vec<usize>,
+    /// The id of a stored instance to find in Studio: siblings of one name
+    /// can stand in another order there.
+    #[serde(default)]
+    pub(crate) settings_id: Option<String>,
 }
 
 impl EditorInstancePath {
@@ -708,14 +716,9 @@ impl EditorChangeSet {
     }
 
     /// Makes each `edited` instance a mere lookup, by values other than the
-    /// edited ones, and returns those at a path of `missing`.
-    pub(crate) fn look_up_edited(
-        &mut self,
-        edited: &[EditedValues],
-        missing: &HashSet<(Vec<String>, Vec<usize>)>,
-    ) -> Vec<String> {
+    /// edited ones.
+    pub(crate) fn look_up_edited(&mut self, edited: &[EditedValues]) {
         let edited = EditedValues::names_by_id(edited);
-        let mut lacking = Vec::new();
         for instance in self
             .instance_changes
             .iter_mut()
@@ -724,13 +727,6 @@ impl EditorChangeSet {
             let Some(names) = edited.get(instance.settings_id.as_str()) else {
                 continue;
             };
-            let path = (
-                instance.path_segments.clone(),
-                instance.path_ordinals.clone(),
-            );
-            if missing.contains(&path) {
-                lacking.push(instance.settings_id.clone());
-            }
             instance.anchor_only = true;
             for name in *names {
                 match name.strip_prefix('@') {
@@ -739,7 +735,6 @@ impl EditorChangeSet {
                 };
             }
         }
-        lacking
     }
 
     /// Takes out of the rows the values no plugin API sets, for the native

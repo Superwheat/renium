@@ -41,6 +41,14 @@ Engine timings overlap and may keep their last value during a stall. Do not add 
 
 To time a piece of code, use `os.clock` in `rbx lc` or `rbx l --server` (see [runtime](runtime.md)). To see what a lag does to the game, a `Heartbeat` handler connected by a chunk holds the frame as a game script does.
 
+## What a map costs
+
+`rbx f Workspace is:BasePart --count-by CanTouch,CastShadow,MeshId,Parent.Name -l 10` says in one call what a map is made of and where most of it is. Then change all of it at once, 25,000 parts in some seconds, and prove that it looks the same (`rbx sc --same-as`, see [capture-device](capture-device.md)):
+
+- Joints between anchored parts hold nothing, and each is an instance that the server and every client keep: `rbx br Workspace --where 'is:Weld Part0.Anchored=true Part1.Anchored=true' --push` (also WeldConstraint and Motor6D). First `rbx sg -E 'Weld|Joint|Anchored = false'`: a script that lets the parts fall needs them.
+- `CanTouch` and `CanQuery` cost where characters move through many parts. `rbx sg Touched` and `rbx sg -E 'Raycast|GetPartBounds'` tell which parts need them; the rest `rbx bs Workspace Map --where 'is:BasePart' -p CanTouch=false --push`.
+- A table for each of 200,000 records takes 1 KB each: `rbx perf heap --server` names the script. One array per value (`positions[id]`, `kinds[id]`) and a table only for records that changed take a seventh of it.
+
 ## Luau heap snapshots
 
 ```powershell

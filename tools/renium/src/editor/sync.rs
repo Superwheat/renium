@@ -71,7 +71,7 @@ use crate::settings::tree::settings_children_by_parent;
 use crate::studio::bridge::BridgeTarget;
 use crate::studio::bridge::{BridgeServer, MAX_BRIDGE_CHUNK_BYTES, MAX_BRIDGE_REQUEST_BYTES};
 use crate::studio::native::editor::{
-    property_change_needs_post_native_apply, send_editor_change_batches,
+    INSTANCE_BATCH_SIZE, property_change_needs_post_native_apply, send_editor_change_batches,
 };
 use crate::studio::native::import::{
     BinaryImportSelection, build_editor_binary_import, build_editor_binary_import_with_documents,
@@ -472,7 +472,7 @@ fn editor_mutation_package_targets(
         .collect::<BTreeSet<_>>();
     let mut keys = BTreeSet::new();
     let mut targets = Vec::new();
-    let mut add = |(service, class): (&str, &str),
+    let mut add = |(service, class, id): (&str, &str, Option<&str>),
                    path: &[String],
                    ordinals: &[usize],
                    include_self: bool,
@@ -506,6 +506,7 @@ fn editor_mutation_package_targets(
                 "pathSegments": path,
                 "pathOrdinals": ordinals,
                 "className": (!class.is_empty()).then_some(class),
+                "settingsId": id,
                 "includeSelf": include_self,
                 "kind": kind,
             }));
@@ -515,7 +516,11 @@ fn editor_mutation_package_targets(
         if change.class_name != "PackageLink" && !native_services.contains(change.service.as_str())
         {
             add(
-                (&change.service, &change.class_name),
+                (
+                    &change.service,
+                    &change.class_name,
+                    change.settings_id.as_deref(),
+                ),
                 &change.path_segments,
                 &change.path_ordinals,
                 true,
@@ -527,7 +532,11 @@ fn editor_mutation_package_targets(
         if change.class_name != "PackageLink" && !native_services.contains(change.service.as_str())
         {
             add(
-                (&change.service, &change.class_name),
+                (
+                    &change.service,
+                    &change.class_name,
+                    change.settings_id.as_deref(),
+                ),
                 &change.path_segments,
                 &change.path_ordinals,
                 property_change_can_modify_package_root(change),
@@ -544,7 +553,11 @@ fn editor_mutation_package_targets(
                 continue;
             }
             add(
-                (&change.service, &instance.class_name),
+                (
+                    &change.service,
+                    &instance.class_name,
+                    Some(&instance.settings_id),
+                ),
                 &instance.path_segments,
                 &instance.path_ordinals,
                 false,
@@ -552,7 +565,7 @@ fn editor_mutation_package_targets(
             );
             if !instance.previous_path_segments.is_empty() {
                 add(
-                    (&change.service, ""),
+                    (&change.service, "", None),
                     &instance.previous_path_segments,
                     &instance.previous_path_ordinals,
                     false,
@@ -568,7 +581,7 @@ fn editor_mutation_package_targets(
         for group in &binary_import.groups {
             for package_root in &group.mutation_package_roots {
                 add(
-                    (&group.service, ""),
+                    (&group.service, "", None),
                     &package_root.path_segments,
                     &package_root.path_ordinals,
                     true,
@@ -583,7 +596,7 @@ fn editor_mutation_package_targets(
         }
         for package_root in &patch.package_targets {
             add(
-                (&patch.service, ""),
+                (&patch.service, "", None),
                 &package_root.path_segments,
                 &package_root.path_ordinals,
                 true,
@@ -594,6 +607,71 @@ fn editor_mutation_package_targets(
     targets
 }
 
+/// Lets Studio find the instances of a push of edits: by their identities,
+/// or else by their values, since a sibling of the same name can stand at
+/// another ordinal there. It knows them by their identities from then on, so
+/// the push itself sends the values alone. Returns the paths of new instances
+/// that Studio lacks.
+fn look_up_edited_instances(
+    changes: &mut EditorChangeSet,
+    edited: &[EditedValues],
+    bridge: &BridgeServer,
+) -> Result<HashSet<(Vec<String>, Vec<usize>)>> {
+    changes.look_up_edited(edited);
+    let names = EditedValues::names_by_id(edited);
+    let own_packages = (changes.property_changes.iter())
+        .filter(|change| property_change_can_modify_package_root(change))
+        .filter_map(|change| change.settings_id.as_deref())
+        .collect::<HashSet<_>>();
+    let mut lacking = Vec::new();
+    let mut created = HashSet::new();
+    let mut unplaced = None;
+    for change in &changes.instance_changes {
+        for rows in change.instances.chunks(INSTANCE_BATCH_SIZE) {
+            let targets = rows
+                .iter()
+                .map(|row| {
+                    let id = row.settings_id.as_str();
+                    let mut target = serde_json::to_value(row)?;
+                    target["service"] = json!(change.service);
+                    target["lookUp"] = json!(true);
+                    if names.contains_key(id) || !row.anchor_only {
+                        target["includeSelf"] = json!(own_packages.contains(id));
+                    }
+                    Ok(target)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let found = discover_editor_mutation_packages_with_timeout(
+                bridge,
+                &targets,
+                None,
+                Some(Duration::from_secs(20)),
+            )?;
+            for row in found.missing.iter().map(|number| &rows[number - 1]) {
+                if names.contains_key(row.settings_id.as_str()) {
+                    lacking.push(row.settings_id.clone());
+                } else if row.anchor_only {
+                    unplaced.get_or_insert_with(|| row.path_segments.join("."));
+                } else {
+                    created.insert((row.path_segments.clone(), row.path_ordinals.clone()));
+                }
+            }
+        }
+    }
+    if !lacking.is_empty() {
+        return Err(EditedAreMissing(lacking).into());
+    }
+    if let Some(path) = unplaced {
+        bail!(
+            "Studio does not have {path}, which holds what this push sends; \"rbx ps\" sends both"
+        );
+    }
+    changes
+        .instance_changes
+        .retain(|change| change.instances.iter().any(|row| !row.anchor_only));
+    Ok(created)
+}
+
 pub(crate) fn discover_editor_mutation_packages_with_timeout(
     bridge: &BridgeServer,
     targets: &[Value],
@@ -602,7 +680,8 @@ pub(crate) fn discover_editor_mutation_packages_with_timeout(
 ) -> Result<EditorMutationPackages> {
     let mut packages = BTreeMap::new();
     let mut missing = Vec::new();
-    for (chunk, before) in targets.chunks(256).zip((0..).step_by(256)) {
+    let batches = targets.chunks(INSTANCE_BATCH_SIZE);
+    for (chunk, before) in batches.zip((0..).step_by(INSTANCE_BATCH_SIZE)) {
         let params = json!({ "targets": chunk });
         let value = if let Some(runtime_id) = runtime_id {
             bridge.call_for_runtime_with_timeout(
@@ -4500,8 +4579,13 @@ fn push_with_reader_platform(
     log_timing("native editor unchanged source filter", phase_started);
     let phase_started = Instant::now();
     changes.keep_edited(&args.edited_values);
-    let ownership_targets = editor_mutation_package_targets(&changes, None);
     let mut missing = HashSet::new();
+    let ownership_targets = if args.edited_values.is_empty() {
+        editor_mutation_package_targets(&changes, None)
+    } else {
+        missing = look_up_edited_instances(&mut changes, &args.edited_values, bridge)?;
+        Vec::new()
+    };
     if !ownership_targets.is_empty() {
         let found = discover_editor_mutation_packages_with_timeout(
             bridge,
@@ -4515,10 +4599,6 @@ fn push_with_reader_platform(
                 Ok((path.path_segments, path.path_ordinals))
             })
             .collect::<Result<_>>()?;
-        let lacking = changes.look_up_edited(&args.edited_values, &missing);
-        if !lacking.is_empty() {
-            return Err(EditedAreMissing(lacking).into());
-        }
     }
     let edited_saved_fields = if args.edited_values.is_empty() {
         None
@@ -7767,6 +7847,7 @@ fn collect_directory_target_change(
             EditorInstancePath {
                 path_segments: target.path_segments.clone(),
                 path_ordinals: target.path_ordinals.clone(),
+                ..Default::default()
             },
         ));
     }
@@ -8549,10 +8630,7 @@ mod sync_tests {
                 )
             })
             .collect::<HashSet<_>>();
-        let lacking = edit.look_up_edited(&edited, &missing);
-        if lacking.iter().any(|id| *id != ids[0]) || lacking.is_empty() != missing.is_empty() {
-            return Err(format!("{lacking:?} are told as missing"));
-        }
+        edit.look_up_edited(&edited);
         whole
             .model_loaded(&missing, None)
             .map_err(|error| format!("{error:#}"))?;
@@ -8613,8 +8691,7 @@ mod sync_tests {
     /// A push of chosen instances reads its store for those instances and
     /// what tells them from their siblings. Whatever the store holds and
     /// whichever instances are chosen, it sends what the push that reads the
-    /// whole store sends. For an edit of their values it sends those alone,
-    /// and tells which of them Studio lacks.
+    /// whole store sends. For an edit of their values it sends those alone.
     #[test]
     fn a_push_of_chosen_instances_reads_them_alone_and_sends_what_the_whole_store_sends() {
         use crate::cli::ProjectSourceArgs;

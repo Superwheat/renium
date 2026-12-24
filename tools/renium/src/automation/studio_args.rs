@@ -249,6 +249,7 @@ pub(super) fn shot(root: &Path, parameters: &Value) -> Result<ShotArgs> {
         preview_set: strings(object, "previewSet")?,
         crop: string(object, "crop"),
         annotate: string(object, "annotate"),
+        same_as: string(object, "sameAs").map(|picture| root.join(picture)),
         wait_assets: optional_number(object, "waitAssets")?,
         no_settle: boolean(object, "noSettle")?,
         bridge: bridge(object)?,

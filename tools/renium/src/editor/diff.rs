@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use rayon::prelude::*;
 use rbx_reflection::ReflectionDatabase;
 use serde_json::{Map, Value};
 
@@ -21,7 +22,6 @@ use crate::settings::equivalence::is_reconciliation_protected_workspace_camera;
 use crate::settings::tree::editor_service_root_index;
 
 const MAX_EDITOR_MATCH_FIELDS: usize = 64;
-const MAX_EDITOR_MATCH_VALUE_BYTES: usize = 256;
 const MAX_EDITOR_MATCH_TOTAL_BYTES: usize = 512;
 const MAX_EDITOR_MATCH_CANDIDATES_TO_SCORE: usize = 32;
 
@@ -53,6 +53,7 @@ fn editor_match_field_priority(attribute: bool, name: &str) -> usize {
         "Value"
             | "Text"
             | "CFrame"
+            | "WorldPivot"
             | "Position"
             | "Orientation"
             | "Size"
@@ -164,9 +165,6 @@ fn editor_match_records(
                 continue;
             };
             let encoded_bytes = name.len().saturating_add(value_bytes.len());
-            if encoded_bytes > MAX_EDITOR_MATCH_VALUE_BYTES {
-                continue;
-            }
             candidates.push((
                 editor_match_field_priority(attribute, name),
                 encoded_bytes,
@@ -223,8 +221,12 @@ pub(crate) fn editor_instance_descriptor_from_path(
         } else {
             (Map::new(), Map::new())
         };
+    let parent_settings_id = (instance.parent_index)
+        .filter(|_| path_segments.len() > 2)
+        .map(|parent| document.instances[parent].settings_id.clone());
     Some(EditorInstanceDescriptor {
         settings_id: instance.settings_id.clone(),
+        parent_settings_id,
         path_segments,
         path_ordinals,
         previous_path_segments: Vec::new(),
@@ -470,7 +472,7 @@ fn append_editor_target_instance_upserts_for_indices(
     selected_indices: &HashSet<usize>,
 ) {
     let instances = selected_indices
-        .iter()
+        .par_iter()
         .copied()
         .filter_map(|index| {
             let mut descriptor = editor_instance_descriptor(
@@ -1317,6 +1319,38 @@ mod native_property_tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Studio can list same-named siblings in another order than the store, so
+    /// a push looks for each by its values: where it stands first of all.
+    #[test]
+    fn a_push_tells_same_named_siblings_apart_by_where_they_stand() {
+        let turned = json!({ "_type": "CFrame", "components": [
+            -432.8838195800781, 315.58221435546875, 1534.07373046875,
+            -0.9594420194625854, 0.23679086565971375, 0.15296611189842224,
+            0.24954324960708618, 0.9658222198486328, 0.07011086493730545,
+            -0.1311403512954712, 0.10544037073850632, -0.9857407808303833,
+        ] });
+        for (class, place) in [("Model", "WorldPivot"), ("MeshPart", "CFrame")] {
+            let mut document = target_first_fixture(1);
+            let template = document.instances[1].clone();
+            for at in [1, 2] {
+                let mut twin = template.clone();
+                twin.name = "Twin".into();
+                twin.class_name = class.into();
+                twin.settings_id = format!("twin-{at}");
+                twin.properties = Map::from_iter([(place.to_string(), turned.clone())]);
+                document.instances.push(twin);
+            }
+            let twin = editor_instance_descriptor_for_known_path(
+                &document,
+                document.instances.len() - 1,
+                vec!["Workspace".into(), "Twin".into()],
+                vec![1, 2],
+            )
+            .unwrap();
+            assert!(twin.match_properties.contains_key(place), "{class}");
         }
     }
 

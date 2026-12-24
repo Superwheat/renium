@@ -1075,6 +1075,7 @@ impl StorePaths {
             path_ordinals: (line.iter())
                 .map(|index| self.number(document, *index).0)
                 .collect(),
+            ..Default::default()
         }
     }
 
@@ -1137,6 +1138,7 @@ pub(crate) fn path_of_parts(
         Some(EditorInstancePath {
             path_segments: segments.get(index)?.clone()?,
             path_ordinals: ordinals.get(index)?.clone()?,
+            ..Default::default()
         })
     }
 }
@@ -1211,6 +1213,7 @@ pub(crate) fn build_editor_instance_paths_for_indices(
             .map(|index| instances[*index].name.clone())
             .collect(),
         path_ordinals: hierarchy.iter().map(|index| ordinals[*index]).collect(),
+        ..Default::default()
     };
     (hierarchies.into_par_iter().with_min_len(PATHS_PER_TASK))
         .map(|(index, hierarchy)| (index, path(hierarchy)))

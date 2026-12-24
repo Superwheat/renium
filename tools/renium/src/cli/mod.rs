@@ -302,10 +302,11 @@ pub(super) struct SearchArgs {
     pub(super) contains: Option<String>,
     #[arg(
         long,
-        value_name = "FIELD",
-        help = "Group matches by property or @attribute and count each value"
+        value_name = "FIELD,FIELD",
+        value_delimiter = ',',
+        help = "Count the matches for each value of these properties, @attributes, Parent or ClassName, most frequent first"
     )]
-    pub(super) count_by: Option<String>,
+    pub(super) count_by: Vec<String>,
     #[arg(help = "Match exact name (repeatable: any of them)", short, long)]
     pub(super) name: Vec<String>,
     #[arg(
@@ -3214,6 +3215,13 @@ pub(super) struct ShotArgs {
     pub(super) crop: Option<String>,
     #[arg(long, help = "Draw a border around a GUI path")]
     pub(super) annotate: Option<String>,
+    #[arg(
+        help = "Look again from where this picture was taken and tell whether it still shows the same; the picture is then of what differs, before and after",
+        long,
+        value_name = "PNG",
+        conflicts_with_all = ["preview", "crop", "annotate", "look_at", "no_ui"]
+    )]
+    pub(super) same_as: Option<PathBuf>,
     #[arg(long,value_name="SECONDS",num_args=0..=1,default_missing_value="5",help="Wait up to this long for visible images (default 5 seconds)")]
     pub(super) wait_assets: Option<f64>,
     #[arg(
@@ -3254,7 +3262,7 @@ pub(super) struct ShotArgs {
 
 // Not a doc comment: clap would take it for the help of each command that
 // flattens this.
-#[derive(Args, Default, Deserialize, serde::Serialize)]
+#[derive(Args, Clone, Default, Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub(super) struct CameraArgs {
     #[arg(

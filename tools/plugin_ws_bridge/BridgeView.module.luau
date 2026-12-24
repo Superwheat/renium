@@ -3,6 +3,7 @@ local BridgeView = {}
 local MARGIN = 1.15
 local NEAREST = 2
 local LONGEST = 75
+local FARTHEST = 5000
 local AROUND = { 25, -25, 60, -60, 0, 120, -120, 155, -155 }
 local STANDING = { 15, 35, 60 }
 local FLAT = { 40, 65, 15 }
@@ -78,8 +79,9 @@ local function numbers(value, count: number): boolean
 end
 
 -- `context`: `find(path)` gives an instance or nil and an error, `box(target)`
--- the place and size of its visible parts, `set` writes a property without a
--- Live Sync change.
+-- the place and size of its visible parts, `element(x, y)` what the interface
+-- draws at a point of the screen, `set` writes a property without a Live Sync
+-- change.
 function BridgeView.create(context)
 	local RunService = game:GetService("RunService")
 	local HttpService = game:GetService("HttpService")
@@ -260,16 +262,35 @@ function BridgeView.create(context)
 			ok = true,
 			lookAt = if target then context.pathOf(target) else nil,
 			from = { actual.X, actual.Y, actual.Z },
+			at = { view.look.X, view.look.Y, view.look.Z },
 			fov = view.fov,
 			held = (actual.Position - view.goal.Position).Magnitude < 1 and look:Dot(view.goal.LookVector) > 0.999,
 			note = note,
 		}
 	end
 
+	-- What the picture shows at `points`, each its share of the width and height.
+	local function shownAt(points, view)
+		local camera = workspace.CurrentCamera
+		local tall = math.tan(math.rad(view.fov or camera.FieldOfView) / 2)
+		local wide = tall * camera.ViewportSize.X / camera.ViewportSize.Y
+		local blocker = blockerFor(nil, view.actual or camera.CFrame)
+		local names = {}
+		for index, point in points do
+			local across, down = point[1], point[2]
+			local shown = context.element(across, down)
+				or blocker(Vector3.zero, Vector3.new((2 * across - 1) * wide, (1 - 2 * down) * tall, -1) * FARTHEST)
+			names[index] = if shown then context.pathOf(shown) else "the sky"
+		end
+		return { ok = true, names = names }
+	end
+
 	local api = {}
 
 	function api.cameraCapture(params, _sessionGeneration, leaseId)
-		if params.action == "restore" then
+		if params.action == "name" then
+			return shownAt(params.points, views[params.token] or {})
+		elseif params.action == "restore" then
 			local view = views[params.token]
 			if view == nil then
 				return { ok = false, error = "Camera capture token is stale" }
@@ -279,7 +300,7 @@ function BridgeView.create(context)
 			local failed = finish(params.token)
 			return { ok = failed == nil, error = failed }
 		elseif params.action ~= "prepare" then
-			return { ok = false, error = "cameraCapture action must be prepare or restore" }
+			return { ok = false, error = "cameraCapture action must be prepare, name or restore" }
 		end
 		local active = 0
 		for _ in views do
