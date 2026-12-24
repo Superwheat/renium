@@ -21,6 +21,9 @@ local STORE_PAGES = 5
 local STORE_COUNT = 10
 local AUTOSAVE_MINUTES = 10
 local MOST_MACHINES = 3
+local MOST_MORE_PLAYERS = 100
+local WALK_SECONDS = 3
+local WALK_STUDS = 20
 local LIMP = { Dead = true, Physics = true, Ragdoll = true, FallingDown = true }
 local onServer = RunService:IsServer()
 local inPlay = RunService:IsRunning()
@@ -277,11 +280,8 @@ function steps.stand(who, where)
 	return report
 end
 
--- A copy of a player's character to hit: nothing shields, heals or moves it.
-function steps.dummy(who, where)
-	if not onServer then
-		error("dummy() stands only on the server, where every client sees it: rbx l --server 'return dummy(me)'", 0)
-	end
+-- A player's character without what drives, arms or shields it.
+local function bodyOf(who)
 	local model = living(who)
 	model.Archivable = true
 	local copy = model:Clone()
@@ -290,9 +290,18 @@ function steps.dummy(who, where)
 			item:Destroy()
 		end
 	end
-	copy.Name = "Dummy"
 	local humanoid = copy:FindFirstChildOfClass("Humanoid")
 	humanoid.Health = humanoid.MaxHealth
+	return copy
+end
+
+-- A copy of a player's character to hit: nothing shields, heals or moves it.
+function steps.dummy(who, where)
+	if not onServer then
+		error("dummy() stands only on the server, where every client sees it: rbx l --server 'return dummy(me)'", 0)
+	end
+	local copy = bodyOf(who)
+	copy.Name = "Dummy"
 	copy.Parent = workspace
 	steps.stand(copy, where or who)
 	return copy
@@ -440,6 +449,106 @@ local function hosted(job)
 	if not ok then
 		error(problem, 0)
 	end
+end
+
+local crowd = nil
+
+-- The work of `count` more players until crowd(0) or the end of Play. On the
+-- server a character walks about for each, moved by the client of `who` as real
+-- ones are by theirs. `act` runs for each `perSecond` times a second: on a
+-- client it sends what that client would, on the server it calls the game.
+function steps.crowd(who, count, act, perSecond)
+	if type(count) ~= "number" or count % 1 ~= 0 or count < 0 or count > MOST_MORE_PLAYERS then
+		error(`crowd(count, act, perSecond): count is how many more players there are, 0 to {MOST_MORE_PLAYERS}; 0 ends it`, 0)
+	elseif act ~= nil then
+		needsFunction(act, "crowd(count, act, perSecond): act is a function of the number of the player and its character")
+	elseif count > 0 and not onServer then
+		error("on a client crowd(count, act, perSecond) needs act, which sends what a player sends; characters come with it on the server", 0)
+	end
+	for _, model in if crowd then crowd.models else {} do
+		model:Destroy()
+	end
+	perSecond = perSecond or 1
+	local now = { models = {} }
+	crowd = now
+	if count == 0 then
+		return "no more players than there are"
+	end
+	local body, home, height, reach
+	local function spot(around, within)
+		local bodies = table.clone(now.models)
+		for _, player in Players:GetPlayers() do
+			table.insert(bodies, player.Character)
+		end
+		local place = around + Vector3.new(math.random(-within, within), 10, math.random(-within, within))
+		local floor = floorUnder(place, 30, Enum.RaycastFilterType.Exclude, bodies)
+		return if floor then floor.Position + Vector3.yAxis * height else nil
+	end
+	local function walker(index)
+		local model, humanoid, root = nil, nil, nil
+		if now.models[index] then
+			model, humanoid, root = alive(now.models[index])
+		end
+		if model == nil then
+			if now.models[index] then
+				now.models[index]:Destroy()
+			end
+			model = body:Clone()
+			model.Name = `Crowd{index}`
+			model:PivotTo(CFrame.new(spot(home, reach) or home))
+			model.Parent = workspace
+			now.models[index] = model
+			model, humanoid, root = alive(model)
+			if root:CanSetNetworkOwnership() then
+				root:SetNetworkOwner(who)
+			end
+		end
+		local to = spot(root.Position, WALK_STUDS)
+		if to then
+			humanoid:MoveTo(to)
+		end
+	end
+	if onServer then
+		local _, humanoid, root = living(who)
+		body, home, height = bodyOf(who), root.Position, BridgeUnits.standing(who.Character, humanoid, root)
+		reach = math.ceil(4 * math.sqrt(count))
+		for index = 1, count do
+			walker(index)
+		end
+	end
+	if act then
+		act(1, now.models[1])
+	end
+	hosted(function()
+		if onServer then
+			task.spawn(function()
+				local index = 0
+				while crowd == now do
+					index = index % count + 1
+					walker(index)
+					task.wait(WALK_SECONDS / count)
+				end
+			end)
+		end
+		if act then
+			task.spawn(function()
+				local index, due = 0, 0
+				while crowd == now do
+					due += task.wait() * count * perSecond
+					while due >= 1 do
+						index, due = index % count + 1, due - 1
+						task.spawn(act, index, now.models[index])
+					end
+				end
+			end)
+		end
+	end)
+	return {
+		players = count,
+		characters = if onServer then `{count} in Workspace, Crowd1 to Crowd{count}` else nil,
+		calls = if act then `{rounded(count * perSecond)} a second{if onServer then "" else `, all from {Players.LocalPlayer.Name}`}` else nil,
+		missing = `Players:GetPlayers() still gives {#Players:GetPlayers()}: loops over players, their data and what goes out to each client cost no more than before`,
+	}
 end
 
 local recording = nil
@@ -1480,8 +1589,8 @@ return function(load, wanted, ...)
 					local who, change = ...
 					return steps.saved(if type(who) == "string" then who else person(wanted.me, ...), change)
 				end
-				elseif name == "dummy" then function(where)
-					return steps.dummy(mePlayer(wanted.me), where)
+				elseif name == "dummy" or name == "crowd" then function(...)
+					return steps[name](mePlayer(wanted.me), ...)
 				end
 				else steps[name]
 			continue

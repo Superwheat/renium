@@ -3,6 +3,7 @@ local BridgePlayer = {}
 local QUIET_SECONDS = 0.3
 local LOOK_SECONDS = 0.25
 local SPAWN_SECONDS = 5
+local JOIN_SECONDS = 60
 local FLOOR_REACH = Vector3.new(0, -20, 0)
 local MAX_ENTRIES = 6
 local MAX_TEXT = 24
@@ -70,6 +71,29 @@ function BridgePlayer.create(coveredBy: () -> string?)
 	local diedAt = nil
 	local cover, lookedAt = nil, -LOOK_SECONDS
 
+	-- When this client got what a player waits for, in Unix milliseconds.
+	local function now()
+		return DateTime.now().UnixTimestampMillis
+	end
+	local joined = { attached = now(), loadedBefore = game:IsLoaded() or nil, mostAssets = 0 }
+	game.Loaded:Once(function()
+		joined.loaded = now()
+	end)
+	task.spawn(function()
+		local ContentProvider, Stats = game:GetService("ContentProvider"), game:GetService("Stats")
+		local instances = 0
+		while now() - joined.attached < JOIN_SECONDS * 1000 do
+			local queued, count = ContentProvider.RequestQueueSize, Stats.InstanceCount
+			if queued > 0 then
+				joined.assets, joined.mostAssets = now(), math.max(joined.mostAssets, queued)
+			end
+			if count > instances * 1.01 then
+				joined.instances, instances = now(), count
+			end
+			task.wait(0.1)
+		end
+	end)
+
 	local function arrived(name)
 		if not seen[name] then
 			seen[name] = true
@@ -92,6 +116,7 @@ function BridgePlayer.create(coveredBy: () -> string?)
 
 	local function characterAdded(character)
 		arrived("the character")
+		joined.character = joined.character or now()
 		watch(character, "the character's ", function(child, name)
 			if child:IsA("Tool") then
 				arrived(name)
@@ -166,6 +191,7 @@ function BridgePlayer.create(coveredBy: () -> string?)
 		local state = {
 			ok = true,
 			waiting = waiting,
+			joined = if params.joined then joined else nil,
 			respawned = if diedAt and humanoid and humanoid.Health > 0 then { name = player.Name, after = os.clock() - diedAt } else nil,
 		}
 		if waiting == nil and params.cover then

@@ -571,6 +571,7 @@ function BridgePluginRuntime.start(context)
 		stats = game:GetService("Stats"), runService = RunService,
 		studioVersion = studioVersion, bridgeVersion = BRIDGE_VERSION,
 		timestamp = function() return DateTime.now():ToIsoDate() end,
+		unixMs = function() return DateTime.now().UnixTimestampMillis end,
 		memoryTags = Enum.DeveloperMemoryTag:GetEnumItems(),
 		trace = requireChildModule("BridgeMicroProfiler").create(function()
 			return game:GetService("MicroProfilerService")
@@ -4815,7 +4816,7 @@ function BridgePluginRuntime.start(context)
 		local action = ({ snapshot = performance.snapshot, start = performance.start, stop = performance.stop,
 			heap = performance.heap, page = performance.page,
 			assets = function()
-				return { ok = true, runtimeId = Config.bridgeRuntimeId, assets = requireChildModule("BridgeAssets").list(game, p.top) }
+				return { ok = true, runtimeId = Config.bridgeRuntimeId, assets = requireChildModule("BridgeAssets").list(game, p.top, p.server) }
 			end })[p.action]
 		assert(action, "Unknown performance action")
 		return action(p)

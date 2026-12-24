@@ -86,20 +86,18 @@ fn sides(args: &MonitorArgs, after: Option<u64>) -> Result<Vec<Side>> {
 fn side(args: &MonitorArgs, server: bool, after: Option<u64>) -> Result<Side> {
     let mut parameters = Parameters {
         action: "start".into(),
-        capture_id: None,
         seconds: Some(MEASURED_SECONDS),
         top: args.top,
         player: args.player.clone().filter(|_| !server),
         server,
-        target: None,
-        output_path: None,
+        ..Default::default()
     };
-    let started = ask(args, &parameters)?;
+    let started = ask(&args.bridge, &parameters)?;
     thread::sleep(Duration::from_secs_f64(MEASURED_SECONDS));
     parameters.action = "stop".into();
     parameters.seconds = None;
     parameters.capture_id = started["captureId"].as_str().map(str::to_owned);
-    let measured = ask(args, &parameters)?;
+    let measured = ask(&args.bridge, &parameters)?;
     let times = measured["scripts"].as_array().into_iter().flatten();
     let count = || -> Result<[Amounts; 2]> {
         let least = after.unwrap_or(0) as f64 * LEAST_A_RUN;
@@ -115,7 +113,7 @@ fn side(args: &MonitorArgs, server: bool, after: Option<u64>) -> Result<Side> {
     let first = after.is_none().then(count).transpose()?;
     let heap = captures::new_file("heap.json")?;
     ask(
-        args,
+        &args.bridge,
         &Parameters {
             action: "heap".into(),
             capture_id: None,

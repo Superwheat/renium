@@ -760,7 +760,7 @@ const SAVED_SECONDS: f64 = 60.0;
 /// or a loop bounded by `os.clock() - started < 40` is not stopped at 10 s.
 fn default_luau_run_timeout(code: &str) -> f64 {
     static STEP: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?:^|[^\w.:])(?:char|root|hum|stand|dummy|change|till)\s*\(")
+        regex::Regex::new(r"(?:^|[^\w.:])(?:char|root|hum|stand|dummy|crowd|change|till)\s*\(")
             .expect("valid step pattern")
     });
     static SAVES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -1499,7 +1499,8 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         "scalingMode": args.scaling_mode,
         "restart": args.restart,
         "plain": forget_connections,
-        "noReady": args.no_ready,
+        // The game's own condition says when a recorded join is over.
+        "noReady": args.no_ready || args.join && (args.until.is_some() || args.client_until.is_some()),
         "bridgeWaitSeconds": args.bridge.wait_seconds,
         "bridgePorts": args.bridge.ports,
     });
@@ -1541,6 +1542,12 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         finish_fixture(fixture.as_ref(), &args, &mut before_stop);
     }
     let fixture = fixture.filter(|_| !args.stop);
+    let launch = |parameters| {
+        if args.join {
+            monitor::record_join(&args.bridge).context("--join")?;
+        }
+        daemon_control_request(operation, None, parameters, false)
+    };
     let mut result = if args.restart {
         // Edits saved during Play wait for Edit mode; stopping first and
         // letting Live Sync settle makes the restarted session run them.
@@ -1562,7 +1569,7 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         }
         push_summary = push_before_play(&args)?;
         let settled = settle_live_sync_before_restart(&args);
-        let mut result = daemon_control_request(operation, None, parameters, false)?;
+        let mut result = launch(parameters)?;
         if result.get("ok") != Some(&Value::Bool(false)) {
             result["restarted"] = json!(stopped);
             if let Some(waited) = answer.get("waitedFor") {
@@ -1579,7 +1586,7 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         presence::wait_for_play_to_end(None, seconds)?;
         push_summary = push_before_play(&args)?;
         loop {
-            let result = daemon_control_request(operation, None, parameters.clone(), false)?;
+            let result = launch(parameters.clone())?;
             if result["alreadyRunning"] != true {
                 break result;
             }
@@ -1591,7 +1598,7 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         }
     } else {
         push_summary = push_before_play(&args)?;
-        daemon_control_request(operation, None, parameters, false)?
+        launch(parameters)?
     };
     if let Some(push) = push_summary {
         result["push"] = push;
@@ -1811,6 +1818,19 @@ fn check_play_start(
     let unmet = await_play(&args, &mut result, fixture, place, has_client).err();
     if let Some(unmet) = &unmet {
         fail(&mut result, &unmet.error);
+    }
+    if args.join {
+        let join = monitor::end_join(&args.bridge, unmet.is_none());
+        result["join"] = match join {
+            _ if result["alreadyRunning"] == true => {
+                json!("This Play ran before, so nobody joined: `rbx play -r --join`")
+            }
+            _ if !matches!(result["mode"].as_str(), None | Some("play")) => {
+                json!(JOINS_ORDINARY_PLAY)
+            }
+            Ok(join) => join,
+            Err(error) => json!(format!("not measured: {error:#}")),
+        };
     }
     if !args.no_ready
         && result["device"].is_object()
@@ -3260,6 +3280,8 @@ pub(crate) fn trim_quiet_live_status(result: &mut Value) {
     }
 }
 
+const JOINS_ORDINARY_PLAY: &str = "--join records ordinary Play, which runs in the Edit window; a server and clients of their own start before anything can record them. `rbx play -r -p 1 --join` starts that one";
+
 fn validate_play_args(args: &StartStopPlayArgs) -> Result<()> {
     if args.start && args.stop {
         bail!("Use either --start or --stop, not both");
@@ -3304,6 +3326,14 @@ fn validate_play_args(args: &StartStopPlayArgs) -> Result<()> {
             bail!(
                 "--seed never writes real saves; drop --saves real, or give --saves copy or fresh"
             );
+        }
+    }
+    if args.join {
+        if !args.start && !args.restart && args.players.is_none() {
+            bail!("--join goes with a start: rbx play -s --join");
+        }
+        if args.players.is_some_and(|players| players > 1) || args.mode.is_some() {
+            bail!("{JOINS_ORDINARY_PLAY}");
         }
     }
     if args.block_http && args.saves.is_none_or(|saves| saves == SavesMode::Real) {
@@ -8232,6 +8262,10 @@ mod play_state_tests {
             (&["play", "-r", "-p", "2", "--net", "off"], true),
             (&["play", "--net", "high"], false),
             (&["play", "-s", "--mode", "run", "--net", "high"], false),
+            (&["play", "-s", "--join", "--net", "high"], true),
+            (&["play", "-r", "-p", "1", "--join"], true),
+            (&["play", "-s", "-p", "2", "--join"], false),
+            (&["play", "--join"], false),
         ] {
             let checked = validate_play_args(&play(words).unwrap());
             assert_eq!(checked.is_ok(), starts, "{words:?}");
@@ -9612,6 +9646,13 @@ mod wait_condition_tests {
             let (held, _, asked) = check(&format!("play -s {quiet}"));
             assert!(held && !asked.contains(&op::UI), "{quiet}: {asked:?}");
         }
+        let (held, output, asked) = check("play -s --join --client-until met");
+        assert!(held && asked.contains(&op::PERFORMANCE_MONITOR));
+        let join = output["join"].as_str().unwrap();
+        assert!(
+            join.starts_with("not measured: Studio recorded no frames"),
+            "{join}"
+        );
         for target in ["Workspace.Lobby.Old Pad", "0,5,0"] {
             validate_luau_syntax(&stand_player_code(target).unwrap()).unwrap();
         }

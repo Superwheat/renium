@@ -1,7 +1,7 @@
 //! What a capture says about its frames: where the time of each went, what the
 //! slow ones did more, and the scopes, scripts, draw calls and traffic behind it.
-use super::Question;
 use super::gprx::{Capture, Counter, Segment, Span, ThreadFrame, Timer, Walk};
+use super::{Question, Whose};
 use ahash::HashMap;
 use anyhow::{Result, ensure};
 use serde_json::{Map, Value, json};
@@ -12,6 +12,10 @@ const SCRIPT: &str = "Script_";
 const SCRIPTS: u32 = 1;
 /// The scopes that mark a switch to one of two variants.
 pub(in crate::studio::automation) const VARIANTS: [&str; 2] = ["renium a", "renium b"];
+/// Begins the label of a frame that shows a scene without one thing.
+const VIEW: &str = "'renium:";
+/// What a live server has for one of its heartbeats, 60 a second.
+const LIVE_HEARTBEAT_MS: f64 = 1000.0 / 60.0;
 const GPU_TIME: &str = "frame_stats/basic/gpu_device_time_microsec";
 const MAX_LABELS: usize = 64;
 
@@ -58,14 +62,22 @@ impl Part {
                 Part::Studio
             }
             ("Render", "PrepareBound" | "Perform") => Part::Render,
+            ("Jobs", name) if name.starts_with("RenderJob") => Part::Render,
             ("Script", "GC") | ("Jobs", "LuaGc") => Part::LuauGc,
             ("Script" | "LuaBridge", _) => Part::Scripts,
+            // How Renium's plugin talks to Renium; no game has web sockets.
+            ("Network", name) if name.starts_with("WsClient") => Part::Studio,
             ("Physics" | "Simulation", _) | ("Jobs", "Simulation") => Part::Physics,
             ("Render" | "GPU", _) if outer != Part::Studio => Part::Render,
             ("Network", _) => Part::Network,
             ("Sound", _) | ("Jobs", "Sound") => Part::Sound,
             _ => outer,
         }
+    }
+
+    /// What the window does that a server has only in Studio.
+    fn draws(self) -> bool {
+        matches!(self, Part::Render | Part::Studio)
     }
 
     fn works(self) -> bool {
@@ -136,12 +148,14 @@ struct Study {
     name_ids: HashMap<String, u32>,
     children: HashMap<(u32, u32), u32>,
     rows: Vec<Row>,
-    /// The whole capture's frames before this one belong to the time before it.
-    earlier: u64,
-    previous: Option<u32>,
     walk: Walk,
+    whose: Whose,
+    /// How many frames were not recorded whole, all their time and the longest.
+    lost: (u32, f64, f64),
     /// Where the frames of each variant begin, and whether it is B.
     turns: Vec<(bool, usize)>,
+    /// The view of a scene that a frame shows.
+    views: Vec<(usize, usize)>,
     slow: Vec<(usize, f64, HashMap<u32, f64>)>,
     traffic: HashMap<(bool, u8), (u64, u64)>,
     counters: HashMap<String, Vec<f64>>,
@@ -219,11 +233,8 @@ impl Study {
     }
 
     /// A study with its two roots: the threads', and the scripts'.
-    fn new(earlier: u64) -> Self {
-        let mut study = Self {
-            earlier,
-            ..Default::default()
-        };
+    fn new() -> Self {
+        let mut study = Self::default();
         let name = study.name("");
         for _ in 0..=SCRIPTS {
             study.nodes.push(Node {
@@ -235,10 +246,14 @@ impl Study {
     }
 
     fn of(bytes: &[u8], question: &Question) -> Result<Self> {
-        let mut study = Self::new(question.earlier);
+        let mut study = Self::new();
+        study.whose = question.whose;
         let capture = Capture::open(bytes)?;
+        let mut earlier = question.earlier;
         for index in 0..capture.segments.len() {
-            study.segment(capture.segment(index)?, question);
+            let mut segment = capture.segment(index)?;
+            segment.leave_out(&mut earlier);
+            study.segment(segment, question);
         }
         Ok(study)
     }
@@ -270,24 +285,18 @@ impl Study {
             .map(|(frame, time)| (*frame, time / 1000.0))
             .collect();
         for frame in &segment.frames {
-            if self.earlier > 0 {
-                self.earlier -= 1;
-                continue;
-            }
             self.first.get_or_insert(frame.id);
             self.last = frame.id;
             let threads = self.walk.frame(&segment, frame);
-            // Scopes entered before the capture, or before a gap in it, are
-            // unknown in the frame after it.
-            let follows = self.previous == Some(frame.absolute.wrapping_sub(1));
-            self.previous = Some(frame.absolute);
-            if question
-                .frame
-                .map_or(!follows || !frame.whole, |id| id != frame.id)
-            {
+            let ms = frame.end.saturating_sub(frame.begin) as f64 * segment.cpu_ms;
+            if !self.walk.whole {
+                let (frames, all, longest) = self.lost;
+                self.lost = (frames + 1, all + ms, longest.max(ms));
+            }
+            let known = self.walk.follows && self.walk.whole;
+            if question.frame.map_or(!known, |id| id != frame.id) {
                 continue;
             }
-            let ms = frame.end.saturating_sub(frame.begin) as f64 * segment.cpu_ms;
             if ms > 0.0 {
                 let gpu = gpu.get(&frame.id).copied().unwrap_or(0.0);
                 self.frame(&segment, &scopes, (frame.id, ms, gpu), &threads, question);
@@ -323,14 +332,21 @@ impl Study {
             let counted = question
                 .thread
                 .is_none_or(|mask| matches(mask, shown) || matches(mask, &known.name));
+            let place = shown;
             let shown = self.name(shown);
             let root = self.node(0, shown, Part::Other);
+            // A server's heartbeat does not wait for the threads beside its jobs,
+            // such as those of files and connections.
+            let timed =
+                !thread.gpu && (self.whose != Whose::Server || matches!(place, "main" | "workers"));
             let scale = match thread.gpu {
                 true => segment.gpu_ms,
                 false => segment.cpu_ms,
             };
             let mut places = Vec::with_capacity(thread.spans.len());
             let mut open: Vec<usize> = Vec::new();
+            // When each job ended, and what it did outside of the scopes in it.
+            let mut jobs: Vec<(u32, i64, f64)> = Vec::new();
             for (index, span) in thread.spans.iter().enumerate() {
                 let (outer, outer_part) = match span.parent {
                     Some(parent) => places[parent as usize],
@@ -341,7 +357,7 @@ impl Study {
                     continue;
                 };
                 let part = Part::of(&scope.timer, outer_part);
-                if !thread.gpu {
+                if timed {
                     while open.last().map(|top| *top as u32) != span.parent
                         && let Some(top) = open.pop()
                     {
@@ -352,7 +368,11 @@ impl Study {
                     open.push(index);
                 }
                 let again = scope.script && self.nodes[outer as usize].name == scope.name;
+                let length = (span.end - span.begin).max(0) as f64 * scale;
                 if scope.carrier || again {
+                    if scope.timer.group == "Jobs" && scope.timer.name.contains('(') {
+                        jobs.push((scope.name, span.end, length));
+                    }
                     let outer = match part {
                         Part::Background if outer_part != part => {
                             let name = self.name("background");
@@ -363,7 +383,12 @@ impl Study {
                     places.push((outer, part));
                     continue;
                 }
-                let length = (span.end - span.begin).max(0) as f64 * scale;
+                if outer == root
+                    && let Some((_, end, own)) = jobs.last_mut()
+                    && span.begin < *end
+                {
+                    *own -= length;
+                }
                 if thread.gpu && span.parent.is_none() {
                     gpu += length;
                 }
@@ -389,6 +414,15 @@ impl Study {
                 let below = open.last().map_or(Part::Idle, |index| places[*index].1);
                 changes.push((thread.spans[top].end, slot, below));
             }
+            for (name, _, own) in jobs.into_iter().filter(|job| counted && job.2 > 0.0) {
+                let place = self.node(root, name, Part::Other);
+                let node = &mut self.nodes[place as usize];
+                if node.now == 0.0 {
+                    touched.push(place);
+                }
+                node.now += own;
+                node.times += 1;
+            }
             for event in &thread.events {
                 match event.kind {
                     3 | 4 => {
@@ -405,6 +439,13 @@ impl Study {
                         }
                     }
                     _ => {}
+                }
+            }
+        }
+        if self.whose == Whose::Server {
+            for (.., part) in &mut changes {
+                if part.draws() {
+                    *part = Part::Waiting;
                 }
             }
         }
@@ -425,17 +466,26 @@ impl Study {
                 let b = self.names[node.name as usize].trim_matches('\'') == VARIANTS[1];
                 self.turns.push((b, self.rows.len()));
             }
+            if let Some(view) = self.names[node.name as usize].strip_prefix(VIEW)
+                && let Ok(view) = view.trim_end_matches('\'').parse()
+            {
+                self.views.push((view, self.rows.len()));
+            }
             node.ms += node.now;
             if node.now > node.worst {
                 (node.worst, node.worst_frame) = (node.now, row.id);
             }
         }
-        if self.slow.len() < SLOW_FRAMES || self.slow.last().is_some_and(|last| last.1 < row.ms) {
+        let length = match self.whose {
+            Whose::Server => row.cpu(),
+            _ => row.ms,
+        };
+        if self.slow.len() < SLOW_FRAMES || self.slow.last().is_some_and(|last| last.1 < length) {
             let scopes = touched
                 .iter()
                 .map(|node| (*node, self.nodes[*node as usize].now))
                 .collect();
-            self.slow.push((self.rows.len(), row.ms, scopes));
+            self.slow.push((self.rows.len(), length, scopes));
             self.slow.sort_by(|a, b| b.1.total_cmp(&a.1));
             self.slow.truncate(SLOW_FRAMES);
         }
@@ -511,6 +561,19 @@ fn split(changes: &[(i64, usize, Part)], threads: usize, length: i64) -> [f64; P
     split
 }
 
+/// What took longest of a frame, waiting aside.
+fn longest(split: &[f64; PARTS.len()]) -> (&'static str, f64) {
+    PARTS
+        .iter()
+        .zip(split)
+        .filter(|((part, _), _)| *part != Part::Waiting)
+        .map(|((_, name), ms)| (*name, *ms))
+        .fold(
+            ("nothing", 0.0),
+            |most, part| if part.1 > most.1 { part } else { most },
+        )
+}
+
 fn mean(values: impl ExactSizeIterator<Item = f64>) -> f64 {
     let count = values.len().max(1) as f64;
     values.sum::<f64>() / count
@@ -564,7 +627,8 @@ impl Study {
     fn tree(&self) -> Vec<Vec<u32>> {
         let mut tree = vec![Vec::new(); self.nodes.len()];
         for (index, node) in self.nodes.iter().enumerate().skip(2) {
-            if node.times > 0 || node.parent == 0 {
+            let shown = self.whose != Whose::Server || !node.part.draws();
+            if shown && node.times > 0 || node.parent == 0 {
                 tree[node.parent as usize].push(index as u32);
             }
         }
@@ -783,16 +847,8 @@ impl Study {
                 rounded(cpu)
             );
         }
-        let (name, most) = PARTS
-            .iter()
-            .zip(split)
-            .filter(|((part, _), _)| *part != Part::Waiting)
-            .map(|((_, name), ms)| (*name, *ms))
-            .fold(
-                ("nothing", 0.0),
-                |most, part| if part.1 > most.1 { part } else { most },
-            );
         if waiting <= ms * 0.1 {
+            let (name, most) = longest(split);
             return format!(
                 "The CPU: it works {} of the {} ms of a frame, {} of them for {name}",
                 rounded(cpu),
@@ -957,7 +1013,7 @@ impl Study {
             lines.extend(inside);
         }
         let rest: f64 = others.iter().map(|(ms, _)| ms).sum();
-        if rest >= 0.005 {
+        if rest >= 0.005 && self.whose != Whose::SharedServer {
             let names: Vec<_> = others
                 .iter()
                 .take(4)
@@ -983,7 +1039,8 @@ impl Study {
                 ..
             } = self.nodes[index];
             if parent > SCRIPTS {
-                let thread = self.nodes[parent as usize].parent == 0;
+                let hidden = self.whose == Whose::Server && self.nodes[index].part.draws();
+                let thread = self.nodes[parent as usize].parent == 0 && !hidden;
                 let caller = &mut self.nodes[parent as usize];
                 caller.allocated += allocated;
                 if thread {
@@ -1007,17 +1064,52 @@ impl Study {
                 *sum += part / self.frames();
             }
         }
-        let gpu = mean(self.rows.iter().map(|row| row.gpu));
-        let mut sorted: Vec<f64> = self.rows.iter().map(|row| row.ms).collect();
-        sorted.sort_by(f64::total_cmp);
-        let at = |share: f64| rounded(sorted[(sorted.len() as f64 * share).ceil() as usize - 1]);
         let mut answer = json!({
             "frames": self.rows.len(),
             "seconds": rounded(ms * self.frames() / 1000.0),
-            "limit": self.limit(ms, &split, gpu),
-            "frameMs": {"mean": rounded(ms), "p50": at(0.5), "p95": at(0.95), "max": at(1.0)},
-            "splitMs": shown_split(&split),
         });
+        if let (frames @ 1.., all, longest) = self.lost {
+            answer["leftOut"] = json!({
+                "frames": frames,
+                "seconds": rounded(all / 1000.0),
+                "longestMs": rounded(longest),
+                "why": "they did more than the recorder keeps of one frame, so no other number here counts them",
+            });
+        }
+        if self.whose == Whose::SharedServer {
+            answer["limit"] = json!(
+                "Unknown: server, client and Edit share one process in this Play, and their frames cannot be told apart. Only what is the server's own is here. `rbx play -r -p 1 --mode play` gives the server a process of its own, where this measures all its work in each heartbeat"
+            );
+            answer["scripts"] = json!(self.scripts(&tree, profile, question.top));
+            return Ok(answer);
+        }
+        let gpu = match self.whose {
+            Whose::Server => 0.0,
+            _ => mean(self.rows.iter().map(|row| row.gpu)),
+        };
+        let spread = |value: fn(&Row) -> f64| {
+            let mut sorted: Vec<f64> = self.rows.iter().map(value).collect();
+            sorted.sort_by(f64::total_cmp);
+            let at =
+                |share: f64| rounded(sorted[(sorted.len() as f64 * share).ceil() as usize - 1]);
+            let mean = rounded(mean(sorted.iter().copied()));
+            json!({"mean": mean, "p50": at(0.5), "p95": at(0.95), "max": at(1.0)})
+        };
+        answer["frameMs"] = spread(|row| row.ms);
+        answer["splitMs"] = shown_split(&split);
+        answer["limit"] = json!(self.limit(ms, &split, gpu));
+        if self.whose == Whose::Server {
+            let work = spread(Row::cpu);
+            let share = 100.0 - split[Part::Waiting as usize] / ms * 100.0;
+            answer["limit"] = json!(format!(
+                "The server works {} ms of a heartbeat, {} in the longest 5%, and {share:.0}% of the time, most for {}. A live one has {} ms, 60 times a second",
+                work["p50"],
+                work["p95"],
+                longest(&split).0,
+                rounded(LIVE_HEARTBEAT_MS)
+            ));
+            answer["workMs"] = work;
+        }
         if gpu > 0.0 {
             answer["gpuMs"] = json!(rounded(gpu));
         }
@@ -1035,9 +1127,12 @@ impl Study {
         let roots = &tree[0];
         answer["scopes"] = json!(self.lines(&tree, roots, question.top * 2));
         answer["scripts"] = json!(self.scripts(&tree, profile, question.top));
-        answer["render"] = json!(self.passes(question.top));
         answer["network"] = self.traffic(ms * self.frames() / 1000.0);
-        answer["memoryMb"] = json!({"cpu": self.largest("memory/", question.top / 2 + 1), "gpu": self.largest("memorygpu/", question.top / 2 + 1)});
+        answer["memoryMb"] = json!({"cpu": self.largest("memory/", question.top / 2 + 1)});
+        if self.whose != Whose::Server {
+            answer["render"] = json!(self.passes(question.top));
+            answer["memoryMb"]["gpu"] = self.largest("memorygpu/", question.top / 2 + 1);
+        }
         answer["slowestFrames"] = self
             .slow
             .iter()
@@ -1052,7 +1147,7 @@ impl Study {
                     .collect();
                 let waiting = Part::Waiting as usize;
                 let longer = self.excess(&tree, taken, row.split[waiting] - split[waiting]);
-                json!({"frame": row.id, "ms": rounded(*ms), "gpuMs": rounded(row.gpu), "split": parts.join(", "), "longer": longer})
+                json!({"frame": row.id, "ms": rounded(*ms), "gpuMs": (self.whose != Whose::Server).then(|| rounded(row.gpu)), "split": parts.join(", "), "longer": longer})
             })
             .collect();
         Ok(answer)
@@ -1093,6 +1188,28 @@ pub(super) fn turns(bytes: &[u8], earlier: u64) -> Result<Vec<(Vec<Row>, Vec<Row
         .collect())
 }
 
+/// The frames of a turn of a scene by view, 0 with everything.
+pub(super) type Turn = HashMap<usize, Vec<Row>>;
+
+fn scene_turns(study: &Study) -> Vec<Turn> {
+    let mut turns: Vec<Turn> = Vec::new();
+    for (view, row) in &study.views {
+        if *view == 0 && turns.last().is_none_or(|turn| turn.len() > 1) {
+            turns.push(Turn::default());
+        }
+        if let Some(turn) = turns.last_mut() {
+            let row = study.rows[*row].clone();
+            turn.entry(*view).or_default().push(row);
+        }
+    }
+    turns
+}
+
+/// The turns of a recorded scene.
+pub(super) fn views(bytes: &[u8], earlier: u64) -> Result<Vec<Turn>> {
+    Ok(scene_turns(&frames_of(bytes, earlier)?))
+}
+
 pub(super) fn study(
     bytes: &[u8],
     question: &Question,
@@ -1131,6 +1248,13 @@ mod tests {
     /// Frames of 10 ms, the last of 20: the main thread renders and runs a
     /// script, then sleeps, and physics goes on beside it.
     fn studied(scope: Option<&str>, profile: Option<Vec<Value>>) -> Result<Value> {
+        let question = question(scope);
+        let mut study = Study::new();
+        study.segment(recorded(&mut question.earlier.clone()), &question);
+        study.summed().answer(&question, profile.as_ref())
+    }
+
+    fn recorded(earlier: &mut u64) -> Segment {
         const TIMERS: [(&str, &str); 5] = [
             ("Render", "Prepare"),
             ("Script", "Script_Pets"),
@@ -1157,13 +1281,143 @@ mod tests {
         // The first two are older than the measurement and the one that shows
         // which scopes were open.
         let frames: Vec<_> = [0, 0, 0, 0, 0, 1000].map(frame).into_iter().collect();
-        let question = question(scope);
-        let mut study = Study::new(question.earlier);
-        study.segment(
-            sample(&TIMERS, &["RBX Main", "RBX Worker 1"], &frames),
-            &question,
+        let mut segment = sample(&TIMERS, &["RBX Main", "RBX Worker 1"], &frames);
+        segment.leave_out(earlier);
+        segment
+    }
+
+    #[test]
+    fn a_server_answers_for_its_own_work_and_not_for_its_window() {
+        let answer = |whose| {
+            let question = Question {
+                whose,
+                every: false,
+                ..question(None)
+            };
+            let mut study = Study::new();
+            study.whose = whose;
+            study.segment(recorded(&mut 1), &question);
+            study.summed().answer(&question, None).unwrap()
+        };
+        let own = answer(Whose::Server);
+        assert_eq!(
+            own["splitMs"],
+            json!({"scripts": 3.5, "physics": 3.0, "waiting": 6.0})
         );
-        study.summed().answer(&question, profile.as_ref())
+        assert_eq!(
+            own["workMs"],
+            json!({"mean": 6.5, "p50": 5.0, "p95": 11.0, "max": 11.0})
+        );
+        let limit = own["limit"].as_str().unwrap();
+        assert!(
+            limit.starts_with("The server works 5.0 ms of a heartbeat, 11.0 in the longest 5%, and 52% of the time, most for scripts"),
+            "{limit}"
+        );
+        for name in ["gpuMs", "render"] {
+            assert!(own[name].is_null() && own["memoryMb"]["gpu"].is_null());
+        }
+        let shared = answer(Whose::SharedServer);
+        let limit = shared["limit"].as_str().unwrap();
+        assert!(limit.contains("`rbx play -r -p 1 --mode play`"), "{limit}");
+        assert!(shared["scripts"][0].as_str().unwrap().contains("Pets"));
+        for name in ["frameMs", "splitMs", "scopes", "slowestFrames", "memoryMb"] {
+            assert!(shared[name].is_null(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_job_is_named_with_what_none_of_its_scopes_explains() {
+        use Did::{Enter, Leave};
+        let timers = [("Jobs", "Ticker(Default;Game)"), ("Physics", "worldStep")];
+        let worker = || {
+            vec![
+                Enter(100, 0),
+                Enter(100, 1),
+                Leave(300, 1),
+                Leave(700, 0),
+                Enter(700, 1),
+                Leave(800, 1),
+            ]
+        };
+        let frames: Vec<_> = (0..3).map(|_| (1000, vec![worker()])).collect();
+        let mut study = Study::new();
+        study.segment(sample(&timers, &["RBX Worker 1"], &frames), &question(None));
+        let answer = study.summed().answer(&question(None), None).unwrap();
+        assert_eq!(
+            answer["scopes"],
+            json!([
+                "7 workers",
+                "  4 Jobs/Ticker(Default;Game)",
+                "  3 Physics/worldStep x2"
+            ])
+        );
+    }
+
+    #[test]
+    fn frames_from_before_and_frames_not_recorded_whole_are_told_apart() {
+        let question = question(None);
+        let mut study = Study::new();
+        let mut segment = recorded(&mut 0);
+        // The profiler was off before the third frame, and lost one after it.
+        for frame in &mut segment.frames[2..] {
+            frame.absolute += 500;
+        }
+        segment.leave_out(&mut 0);
+        assert_eq!(segment.frames.len(), 4);
+        segment.frames[1].whole = false;
+        study.segment(segment, &question);
+        let study = study.summed().answer(&question, None).unwrap();
+        // The one after a lost frame does not know what was open.
+        assert_eq!(study["frames"], 1);
+        assert_eq!(study["leftOut"]["frames"], 1);
+        assert_eq!(study["leftOut"]["longestMs"], 10.0);
+
+        // In the third, a later run is written over what the thread did.
+        let ran = |at| {
+            let did = vec![Did::Enter(at, 0), Did::Leave(at + 100, 0)];
+            (1000, vec![did])
+        };
+        let mut study = Study::new();
+        let frames: Vec<_> = [10, 10, 5000, 10, 10].map(ran).into_iter().collect();
+        let timers = [("Script", "Script_Pets")];
+        study.segment(sample(&timers, &["RBX Worker 1"], &frames), &question);
+        let study = study.summed().answer(&question, None).unwrap();
+        assert_eq!(study["frames"], 2);
+        assert_eq!(study["leftOut"]["frames"], 1);
+        assert_eq!(study["splitMs"]["scripts"], 1.0);
+    }
+
+    #[test]
+    fn a_scene_puts_each_view_beside_the_frames_with_everything() {
+        let timers = [
+            ("Render", "Perform"),
+            ("User", "renium:0"),
+            ("User", "renium:1"),
+        ];
+        let shown = |view: usize| {
+            use Did::{Enter, Leave};
+            let work = if view == 1 { 200 } else { 500 };
+            let main = vec![
+                Enter(0, 0),
+                Enter(10, view + 1),
+                Leave(11, view + 1),
+                Leave(work, 0),
+            ];
+            (1000, vec![main])
+        };
+        // A last turn that the recording ended in has no other view.
+        let frames: Vec<_> = [0, 0, 0, 1, 1, 0, 0, 1, 0, 0].map(shown).into();
+        let mut study = Study::new();
+        study.segment(sample(&timers, &["RBX Main"], &frames), &question(None));
+        let turns = scene_turns(&study);
+        assert_eq!(turns.len(), 3);
+        let beside: Vec<_> = turns
+            .iter()
+            .filter_map(|turn| Some((turn.get(&0)?.clone(), turn.get(&1)?.clone())))
+            .collect();
+        assert_eq!(beside.len(), 2);
+        let (sure, words) = super::super::compare::cost(&beside);
+        assert_eq!((sure, words.as_str()), (3.0, "GPU 0 ±0 ms, CPU 3 ±0 ms"));
     }
 
     #[test]

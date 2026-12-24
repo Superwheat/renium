@@ -544,6 +544,17 @@ impl Segment {
         })
     }
 
+    /// Leaves out the frames the profiler still had when the recording began: as
+    /// many as were counted, and all up to the pause in which it was off, whose
+    /// time counts to the frame before it.
+    pub fn leave_out(&mut self, earlier: &mut u64) {
+        let pause = (self.frames.windows(2))
+            .rposition(|pair| pair[1].absolute != pair[0].absolute.wrapping_add(1));
+        let old = pause.map_or(0, |at| at as u64 + 1).max(*earlier);
+        self.frames.drain(..self.frames.len().min(old as usize));
+        *earlier = earlier.saturating_sub(old);
+    }
+
     pub fn label(&self, offset: u64) -> Option<&str> {
         let after = self.labels.partition_point(|(begin, ..)| *begin <= offset);
         let (begin, end, block, at) = self.labels.get(after.checked_sub(1)?)?;
@@ -607,17 +618,26 @@ fn frame(id: u32, table: &Table) -> Result<Frame> {
 #[derive(Default)]
 pub(super) struct Walk {
     open: HashMap<u32, Vec<(u32, Vec<u64>)>>,
-    previous: u32,
+    /// The last frame, if all of it was recorded.
+    previous: Option<u32>,
+    /// Whether the scopes open when this frame began are known.
+    pub follows: bool,
+    /// Whether all of this frame was recorded.
+    pub whole: bool,
 }
+
+/// A thread can log something this long after the frame it still counts to.
+const LATE_MS: f64 = 1.0;
 
 impl Walk {
     /// What each thread did in a frame. Scopes still open when it ends go on in
     /// the next one.
     pub fn frame(&mut self, segment: &Segment, frame: &Frame) -> Vec<ThreadFrame> {
-        if frame.absolute != self.previous.wrapping_add(1) {
+        self.follows = self.previous == Some(frame.absolute.wrapping_sub(1));
+        if !self.follows {
             self.open.clear();
         }
-        self.previous = frame.absolute;
+        self.whole = frame.whole;
         let mut threads = Vec::with_capacity(frame.logs.len());
         for log in &frame.logs {
             let gpu = segment
@@ -642,26 +662,29 @@ impl Walk {
                 gpu,
                 ..Default::default()
             };
-            thread_frame(
-                entries,
-                begin,
-                end.saturating_sub(begin) as i64,
-                open,
-                &mut state,
-            );
+            let length = end.saturating_sub(begin) as i64;
+            let last = thread_frame(entries, begin, length, open, &mut state);
+            // What a thread did later was written over its part of this frame.
+            if !gpu && last > length + (LATE_MS / segment.cpu_ms) as i64 {
+                open.clear();
+                self.whole = false;
+                continue;
+            }
             threads.push(state);
         }
+        self.previous = self.whole.then_some(frame.absolute);
         threads
     }
 }
 
+/// Gives when the last scope was entered or left.
 fn thread_frame(
     entries: &[u8],
     begin: u64,
     length: i64,
     open: &mut Vec<(u32, Vec<u64>)>,
     state: &mut ThreadFrame,
-) {
+) -> i64 {
     let mut stack: Vec<u32> = Vec::new();
     let spans = &mut state.spans;
     let enter = |spans: &mut Vec<Span>, stack: &mut Vec<u32>, timer, at, labels| {
@@ -681,8 +704,12 @@ fn thread_frame(
     let mut entries = entries
         .chunks_exact(8)
         .map(|entry| u64::from_le_bytes(entry.try_into().expect("eight bytes")));
+    let mut last = 0;
     while let Some(entry) = entries.next() {
         let since = ((entry & 0xffff_ffff_ffff).wrapping_sub(begin) << 16) as i64 >> 16;
+        if entry >> 61 < 2 {
+            last = last.max(since);
+        }
         let at = since.clamp(0, length);
         let timer = (entry >> 48) as u32 & 0x1fff;
         match entry >> 61 {
@@ -734,6 +761,7 @@ fn thread_frame(
         let span = &spans[index as usize];
         open.push((span.timer, span.labels.clone()));
     }
+    last
 }
 
 /// One thing a thread did: when, in ticks since the frame began, and what.
@@ -743,6 +771,8 @@ pub(super) enum Did {
     Leave(u64, usize),
     /// Memory a script took.
     Took(u32),
+    /// A label of the scope the thread is in.
+    Says(&'static str),
 }
 
 /// A segment for tests, 100 ticks in a millisecond: the group and name of each
@@ -779,6 +809,7 @@ pub(super) fn sample(
         segment.threads.insert(id as u32, thread);
     }
     let (mut log, mut begin) = (Vec::<u64>::new(), 1000);
+    let mut texts = Vec::new();
     for (index, (length, did)) in frames.iter().enumerate() {
         let mut logs = Vec::new();
         for (thread, did) in did.iter().enumerate() {
@@ -789,6 +820,10 @@ pub(super) fn sample(
                         log.push(1 << 61 | (*timer as u64) << 48 | (begin + at));
                     }
                     Did::Leave(at, timer) => log.push((*timer as u64) << 48 | (begin + at)),
+                    Did::Says(text) => {
+                        log.push(3 << 61 | texts.len() as u64);
+                        texts.extend(text.bytes().chain([0]));
+                    }
                     Did::Took(bytes) => {
                         let extra = u64::from(*bytes) << 32;
                         log.push(6 << 61 | 1 << 58 | 20 << 50);
@@ -817,5 +852,7 @@ pub(super) fn sample(
     }
     let bytes = log.iter().flat_map(|entry| entry.to_le_bytes()).collect();
     segment.payloads.insert(1, (0, bytes));
+    segment.labels.push((0, texts.len() as u64, 2, 0));
+    segment.payloads.insert(2, (0, texts));
     segment
 }

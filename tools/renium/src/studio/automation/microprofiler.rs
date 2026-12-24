@@ -5,14 +5,37 @@ use std::collections::BTreeSet;
 
 mod compare;
 mod gprx;
+mod join;
 mod study;
 pub(super) use study::VARIANTS;
 
 /// Studio ends a recording at 128 MiB, after the frame that filled it.
 pub(super) const MAX_CAPTURE_BYTES: u64 = 160 * 1024 * 1024;
 
+/// Whose work a whole answer is about.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Whose {
+    #[default]
+    Process,
+    /// A server in a process of its own, which has a window as well.
+    Server,
+    /// A server in the process of its client and of Edit.
+    SharedServer,
+}
+
+impl Whose {
+    fn of(measured: &Value) -> Self {
+        match (&measured["side"], &measured["shared"]) {
+            (side, _) if side != "server" => Self::Process,
+            (_, Value::Bool(true)) => Self::SharedServer,
+            _ => Self::Server,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct Question<'a> {
+    pub whose: Whose,
     pub frame: Option<u32>,
     pub top: usize,
     pub scope: Option<&'a str>,
@@ -206,6 +229,64 @@ pub(super) fn compare_variants(path: &Path) -> Result<Value> {
     Ok(result)
 }
 
+/// Puts beside each thing of a scene what the frames took less without it.
+pub(super) fn add_costs(path: &Path, drawing: &mut Value) -> Result<()> {
+    let (bytes, measured) = read_capture(path)?;
+    let turns = study::views(&bytes, earlier(&measured))?;
+    for list in ["models", "looks", "kinds"] {
+        let lines = drawing[list].as_array().into_iter().flatten();
+        let mut lines: Vec<_> = lines
+            .map(|line| {
+                let view = line["view"].as_u64().unwrap_or(0) as usize;
+                let beside: Vec<_> = turns
+                    .iter()
+                    .filter(|_| view > 0)
+                    .filter_map(|turn| Some((turn.get(&0)?.clone(), turn.get(&view)?.clone())))
+                    .collect();
+                let (sure, cost) = match beside.len() {
+                    0 | 1 => (f64::MIN, String::new()),
+                    _ => compare::cost(&beside),
+                };
+                let [name, counts] =
+                    ["name", "cost"].map(|key| line[key].as_str().unwrap_or_default());
+                let between = if cost.is_empty() { "" } else { ", " };
+                (sure, format!("{name}: {cost}{between}{counts}"))
+            })
+            .collect();
+        lines.sort_by(|a, b| b.0.total_cmp(&a.0));
+        drawing[list] = lines.into_iter().map(|(_, line)| line).collect();
+    }
+    let whole = turns.iter().filter_map(|turn| turn.get(&0)).flatten();
+    let [gpu, cpu] = compare::middle(whole);
+    let view = drawing["view"].as_str().unwrap_or_default();
+    drawing["view"] = json!(format!("GPU {gpu} ms, CPU {cpu} ms a frame, {view}"));
+    drawing["turns"] = json!(turns.len());
+    drawing["capture"] = json!(path);
+    if measured["held"].is_string() {
+        drawing["held"] = measured["held"].clone();
+    }
+    Ok(())
+}
+
+/// What a join waited for up to `ready`, in Unix milliseconds. `find` gives the
+/// paths of the scripts of these names that are the game's.
+pub(super) fn join(
+    path: &Path,
+    ready: Option<f64>,
+    find: impl FnOnce(&[String]) -> Result<Value>,
+) -> Result<Value> {
+    let (bytes, measured) = read_capture(path)?;
+    let join = join::Join::of(&bytes, earlier(&measured))?;
+    let paths = find(&join.scripts())?;
+    let started = measured["startedAt"].as_f64();
+    let ready = ready
+        .zip(started)
+        .map(|(at, started)| (at - started) / 1000.0);
+    let mut answer = join.answer(&measured, ready, &paths);
+    answer["capture"] = json!(path);
+    Ok(answer)
+}
+
 /// A held window waits because Studio holds it, not for a frame cap or the
 /// display, and what its frames lack hides what the CPU and the GPU would do.
 fn limit_by_hold(result: &mut Value, measured: &Value) {
@@ -234,13 +315,17 @@ pub(super) fn analyze(path: &Path, mut question: Question, output: Option<&Path>
     let (bytes, measured) = read_capture(path)?;
     question.earlier = earlier(&measured);
     question.every = output.is_some();
+    if question.asks_all() {
+        question.whose = Whose::of(&measured);
+    }
     let mut result = study::study(&bytes, &question, measured["scripts"].as_array())?;
     result["capture"] = json!(std::path::absolute(path)?);
     limit_by_hold(&mut result, &measured);
     if question.asks_all()
         && let Value::Object(measured) = measured
     {
-        let covered = result["seconds"].as_f64().unwrap_or(0.0);
+        let seconds = |part: &Value| part["seconds"].as_f64().unwrap_or(0.0);
+        let covered = seconds(&result) + seconds(&result["leftOut"]);
         if measured["seconds"]
             .as_f64()
             .is_some_and(|seconds| covered < seconds * 0.8)
@@ -251,7 +336,10 @@ pub(super) fn analyze(path: &Path, mut question: Question, output: Option<&Path>
             ));
         }
         for (key, value) in measured {
-            if !matches!(key.as_str(), "scripts" | "seconds" | "earlierFrames") {
+            if !matches!(
+                key.as_str(),
+                "scripts" | "seconds" | "earlierFrames" | "startedAt" | "joined" | "shared"
+            ) {
                 result[key] = value;
             }
         }

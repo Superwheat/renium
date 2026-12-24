@@ -6,6 +6,10 @@ local MAGIC = 0x46423041
 local HEADER = 32
 local START_SECONDS = 1
 local FINISH_SECONDS = 5
+-- A frame is in the recording so many frames later. Those that would be cut off
+-- are waited for when they took this long together.
+local BEHIND = 8
+local LONG_MS = 300
 
 function BridgeMicroProfiler.create(getService, clock, wait)
 	local serial = 0
@@ -97,12 +101,21 @@ function BridgeMicroProfiler.create(getService, clock, wait)
 		slot = free
 	end
 
-	-- Ends the recording and says how many bytes its slot holds.
-	function api.stop()
+	-- Ends the recording of frames that took `intervals` and says how many bytes
+	-- its slot holds.
+	function api.stop(intervals)
+		local last, cut = recording(), 0
+		for index = math.max(#intervals - BEHIND + 1, 1), #intervals do
+			cut += intervals[index]
+		end
+		local deadline = clock() + FINISH_SECONDS
+		while last and cut > LONG_MS and (recording() or math.huge) < last + BEHIND and clock() < deadline do
+			wait()
+		end
 		if recording() then
 			control(10002, 1, 0)
 		end
-		local deadline = clock() + FINISH_SECONDS
+		deadline = clock() + FINISH_SECONDS
 		while size(slot) <= 0 and clock() < deadline do
 			wait()
 		end

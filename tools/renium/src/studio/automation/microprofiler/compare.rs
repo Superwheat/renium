@@ -47,6 +47,25 @@ fn difference(turns: &[(Vec<Row>, Vec<Row>)], value: impl Fn(&Row) -> f64) -> Di
     }
 }
 
+/// What the frames take less without a thing, by turns of all and without it:
+/// the milliseconds it surely takes, and the words for it.
+pub(super) fn cost(turns: &[(Vec<Row>, Vec<Row>)]) -> (f64, String) {
+    let rounded = |ms: f64| (ms * 100.0).round() / 100.0;
+    let [gpu, cpu] = [|row: &Row| row.gpu, Row::cpu].map(|value| {
+        let by = difference(turns, value);
+        let less = by.a - by.b;
+        let text = format!("{} ±{} ms", rounded(less), rounded(by.noise));
+        (less - by.noise, text)
+    });
+    (gpu.0.max(cpu.0), format!("GPU {}, CPU {}", gpu.1, cpu.1))
+}
+
+/// The middle of what these frames took the GPU and the CPU.
+pub(super) fn middle<'a>(rows: impl Iterator<Item = &'a Row> + Clone) -> [f64; 2] {
+    [|row: &Row| row.gpu, Row::cpu]
+        .map(|value| super::study::rounded(median(rows.clone().map(value).collect())))
+}
+
 /// Answers for A and B by turns; frames of a turn are in order.
 pub(super) fn answer(mut turns: Vec<(Vec<Row>, Vec<Row>)>) -> Value {
     let one = turns.len() == 1;
