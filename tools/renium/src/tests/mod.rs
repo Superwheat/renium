@@ -1201,7 +1201,9 @@ fn place_export_prevents_legacy_pivot_migration_without_dropping_primary_part_pi
             json!({"_type":"CFrame","components":[1,2,3,1,0,0,0,1,0,0,0,1]}),
         );
         let part = settings_instance("part", "Primary", "Part", Some(1));
-        settings_document(vec![workspace, model, part])
+        let mut solid = settings_instance("solid", "Solid", "IntersectOperation", Some(0));
+        (solid.properties).insert("UnscaledVolume".into(), json!(8.0));
+        settings_document(vec![workspace, model, part, solid])
             .write_file(&service_settings_path(&root.join("Workspace")))
             .unwrap();
         let build = crate::rbx::model::build_rbx_place(
@@ -1247,6 +1249,12 @@ fn place_export_prevents_legacy_pivot_migration_without_dropping_primary_part_pi
                 panic!("{extension} dropped the saved model pivot");
             };
             assert_eq!(pivot.position, RbxVector3::new(1.0, 2.0, 3.0));
+            let solid = decoded.get_by_ref(workspace.children()[1]).unwrap();
+            assert_eq!(
+                solid.properties.get(&"UnscaledCofm".into()),
+                Some(&RbxVariant::Vector3(RbxVector3::new(0.0, 0.0, 0.0))),
+                "{extension} must not leave a union without a center of mass"
+            );
         }
     }
     fs::remove_dir_all(root).unwrap();

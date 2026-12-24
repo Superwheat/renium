@@ -481,9 +481,25 @@ pub(super) fn is_update_command(args: &[String]) -> bool {
     )
 }
 
+/// Ends this worker with its server, also in the middle of a command. On
+/// Windows the server's job does that.
+#[cfg(unix)]
+fn end_with_server() {
+    let mut server = libc::pollfd {
+        fd: libc::STDIN_FILENO,
+        events: libc::POLLHUP,
+        revents: 0,
+    };
+    // SAFETY: poll writes only `revents` of the one entry it is given.
+    while unsafe { libc::poll(&raw mut server, 1, -1) } < 1 {}
+    std::process::exit(1);
+}
+
 pub(crate) fn run_worker() -> Result<()> {
     #[cfg(windows)]
     crate::studio::audio::keep_standard_handles_private();
+    #[cfg(unix)]
+    thread::spawn(end_with_server);
     let token =
         std::env::var(WORKER_TOKEN_ENV).context("mcp-worker must be started by `rbx mcp`")?;
     let version = if std::env::var_os("RENIUM_MCP_VERSION_FRAME").is_some() {
@@ -542,15 +558,25 @@ pub(crate) fn run_worker() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::system::LockRecover;
 
     #[cfg(unix)]
     #[test]
-    fn a_worker_ends_with_the_program_it_runs() {
+    fn a_worker_ends_after_a_rest_and_with_the_program_it_runs() {
         use std::os::unix::fs::PermissionsExt;
         let program = crate::tests::support::temp_dir("replaced-worker").join("renium");
         std::fs::write(&program, "#!/bin/sh\ncat\n").unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let worker = Worker::spawn(&program, Path::new("/")).unwrap();
+        let rest = Duration::from_secs(60);
+        let server = super::super::Server::with_workers(program.clone(), "/".into(), true).unwrap();
+        for used in [Instant::now() - rest, Instant::now()] {
+            let worker = Worker::spawn(&program, Path::new("/")).unwrap();
+            server.workers.lock_recover().push((worker, used));
+        }
+        server.end_rested_workers(rest);
+        assert_eq!(server.workers.lock_recover().len(), 1);
+        let worker = server.take_worker().unwrap();
         assert!(worker.is_alive());
         let update = std::fs::File::options()
             .append(true)

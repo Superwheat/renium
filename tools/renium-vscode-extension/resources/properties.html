@@ -3549,6 +3549,10 @@
                     activePropertyEdit = null;
                     applyDeferredPropertiesIfIdle();
                 }
+            } else if (message && message.type === "clear") {
+                activePropertyEdit = null;
+                deferredPropertiesMessage = null;
+                updateProperties({ properties: [] });
             } else if (message && message.type === "soundPlaybackUpdate") {
                 handleSoundPlaybackUpdate(message);
             }

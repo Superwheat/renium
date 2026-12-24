@@ -1,9 +1,9 @@
 import * as fs from "fs";
 import * as path from "path";
 
-import type { ExplorerConfig, FileExplorerNode } from "./fileExplorerCore";
-import { MODEL_PIVOT_CLASSES, WORKSPACE_HIDDEN_STUDIO_PROPERTIES, WORKSPACE_VISIBLE_NON_SERIALIZED_PROPERTIES, WORKSPACE_VISIBLE_SERVICE_REF_PROPERTIES, WORKSPACE_SERVER_AUTHORITY_PROPERTIES, normalizeApiDump } from "./propertyMetadata";
-import { recordValue, safeObject } from "./utils";
+import type { FileExplorerNode } from "./fileExplorerCore";
+import { MODEL_PIVOT_CLASSES, WORKSPACE_HIDDEN_STUDIO_PROPERTIES, WORKSPACE_VISIBLE_NON_SERIALIZED_PROPERTIES, WORKSPACE_VISIBLE_SERVICE_REF_PROPERTIES, WORKSPACE_SERVER_AUTHORITY_PROPERTIES } from "./propertyMetadata";
+import { recordValue } from "./utils";
 
 const PROTECTED_STARTER_PLAYER_CONTAINERS = new Set(["StarterCharacterScripts", "StarterPlayerScripts"]);
 const LIGHTING_APPEARANCE_PROPERTY_TERMS = [
@@ -149,15 +149,8 @@ export type VerdePropertiesData = {
   tags: string[];
   attributes: VerdeAttributeInfo[];
 };
-type MetadataCacheEntry<T> = {
-  sourceKey: string;
-  value: T;
-};
-
-const rbxDomDatabaseCache = new Map<string, MetadataCacheEntry<RbxDomDatabase>>();
-const generatedRobloxPropertiesCache = new Map<string, MetadataCacheEntry<GeneratedRobloxProperties>>();
+const bundledJsonCache = new Map<string, { sourceKey: string; value: unknown }>();
 const propertyTemplateCache = new Map<string, PropertyTemplate[]>();
-let activePropertyProjectKey: string | undefined;
 const scriptDisabledClasses = new Set(["Script", "LocalScript"]);
 const valueInstanceFallbackTypes: Record<string, string> = {
   BinaryStringValue: "BinaryString",
@@ -169,83 +162,22 @@ export function isProtectedStarterPlayerContainer(node: FileExplorerNode): boole
     PROTECTED_STARTER_PLAYER_CONTAINERS.has(node.name);
 }
 
-function propertyProjectKey(projectRoot: string): string {
-  const resolved = path.resolve(projectRoot);
-  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
-}
-
-function activatePropertyProject(projectKey: string): void {
-  if (activePropertyProjectKey !== projectKey) {
-    activePropertyProjectKey = projectKey;
-    propertyTemplateCache.clear();
-  }
-}
-
-function metadataSourceKey(filePath: string | undefined): string {
-  if (!filePath) {
-    return "missing";
-  }
-  try {
-    const stats = fs.statSync(filePath);
-    return `${path.resolve(filePath)}\0${stats.size}\0${stats.mtimeMs}`;
-  } catch {
-    return `${path.resolve(filePath)}\0unreadable`;
-  }
-}
-
-function loadRbxDomDatabase(config: ExplorerConfig): RbxDomDatabase | undefined {
-  const projectKey = propertyProjectKey(config.projectRoot);
-  activatePropertyProject(projectKey);
-  const databasePath = [
-    path.join(config.projectRoot, "API-Dump.json"),
-    path.join(config.projectRoot, "Full-API-Dump.json"),
-    path.join(config.projectRoot, "tools", "vendor", "rbx-dom", "rbx_dom_lua", "src", "database.json"),
-  ].find((candidate) => fs.existsSync(candidate));
-  const sourceKey = metadataSourceKey(databasePath);
-  const cacheKey = databasePath ?? "missing";
-  const cached = rbxDomDatabaseCache.get(cacheKey);
+function bundledJson<T>(fileName: string): T {
+  const filePath = path.resolve(__dirname, "..", "resources", fileName);
+  const stats = fs.statSync(filePath);
+  const sourceKey = `${stats.size}\0${stats.mtimeMs}`;
+  const cached = bundledJsonCache.get(fileName);
   if (cached?.sourceKey === sourceKey) {
-    return cached.value;
+    return cached.value as T;
   }
-  let value: RbxDomDatabase = {};
-  try {
-    if (databasePath) {
-      value = normalizeRbxDomDatabase(JSON.parse(fs.readFileSync(databasePath, "utf8")));
-    }
-  } catch {
-    value = {};
-  }
-  rbxDomDatabaseCache.set(cacheKey, { sourceKey, value });
+  const value = JSON.parse(fs.readFileSync(filePath, "utf8")) as T;
+  bundledJsonCache.set(fileName, { sourceKey, value });
   propertyTemplateCache.clear();
   return value;
 }
 
-function loadGeneratedRobloxProperties(config: ExplorerConfig): GeneratedRobloxProperties | undefined {
-  const projectKey = propertyProjectKey(config.projectRoot);
-  activatePropertyProject(projectKey);
-  const extensionRoot = path.resolve(__dirname, "..");
-  const metadataPath = [
-    path.join(extensionRoot, "resources", "roblox-properties.generated.json"),
-    path.join(config.projectRoot, "tools", "renium-vscode-extension", "resources", "roblox-properties.generated.json"),
-  ].find((candidate) => fs.existsSync(candidate));
-  const sourceKey = metadataSourceKey(metadataPath);
-  const cacheKey = metadataPath ?? "missing";
-  const cached = generatedRobloxPropertiesCache.get(cacheKey);
-  if (cached?.sourceKey === sourceKey) {
-    return cached.value;
-  }
-  let value: GeneratedRobloxProperties = {};
-  try {
-    if (metadataPath) {
-      value = JSON.parse(fs.readFileSync(metadataPath, "utf8")) as GeneratedRobloxProperties;
-    }
-  } catch {
-    value = {};
-  }
-  generatedRobloxPropertiesCache.set(cacheKey, { sourceKey, value });
-  propertyTemplateCache.clear();
-  return value;
-}
+const loadRbxDomDatabase = (): RbxDomDatabase => bundledJson("rbx-dom-database.json");
+const loadGeneratedRobloxProperties = (): GeneratedRobloxProperties => bundledJson("roblox-properties.generated.json");
 
 function generatedPropertyInfo(
   metadata: GeneratedRobloxProperties | undefined,
@@ -267,10 +199,6 @@ function isGeneratedPropertyVisible(
 ): boolean {
   const byClass = metadata?.classes?.[className];
   return !byClass || !!byClass[propertyName];
-}
-
-function normalizeRbxDomDatabase(raw: unknown): RbxDomDatabase {
-  return Array.isArray(safeObject(raw).Classes) ? normalizeApiDump(raw, true) as RbxDomDatabase : safeObject(raw) as RbxDomDatabase;
 }
 
 function findRbxDomProperty(classes: Record<string, RbxDomClass>, className: string, propertyName: string): RbxDomProperty | undefined {
@@ -1029,9 +957,9 @@ function applyMigratedPropertyValue(
   return true;
 }
 
-export function propertyRowsForNode(node: FileExplorerNode, config: ExplorerConfig): PropertyRow[] {
-  const database = loadRbxDomDatabase(config) ?? {};
-  const generatedMetadata = loadGeneratedRobloxProperties(config);
+export function propertyRowsForNode(node: FileExplorerNode): PropertyRow[] {
+  const database = loadRbxDomDatabase();
+  const generatedMetadata = loadGeneratedRobloxProperties();
   const classes = database.Classes ?? {};
   const rows = new Map<string, PropertyRow>();
   let nextOrder = 0;
@@ -1578,8 +1506,8 @@ function valueToVerde(value: unknown, type: string, database: RbxDomDatabase, en
   }
 }
 
-export function verdePropertyRowsForNode(node: FileExplorerNode, parentName: string, config: ExplorerConfig, resolveReference?: (value: unknown) => FileExplorerNode | undefined): VerdePropertiesData {
-  const database = loadRbxDomDatabase(config) ?? {};
+export function verdePropertyRowsForNode(node: FileExplorerNode, parentName: string, resolveReference?: (value: unknown) => FileExplorerNode | undefined): VerdePropertiesData {
+  const database = loadRbxDomDatabase();
   const metadataLocked = node.kind === "service" || isProtectedStarterPlayerContainer(node);
   const properties: VerdePropertyInfo[] = [
     { name: "Name", type: "string", value: node.name, category: "Data", layoutOrder: -3, isReadOnly: metadataLocked },
@@ -1595,7 +1523,7 @@ export function verdePropertyRowsForNode(node: FileExplorerNode, parentName: str
       referencedInstanceName: parentName || "game",
     },
   ];
-  for (const row of propertyRowsForNode(node, config)) {
+  for (const row of propertyRowsForNode(node)) {
     const type = verdeTypeForValue(row.value, row.dataType);
     const enumValues = enumValuesForDataType(row.dataType, database, row.enumItems);
     const value = valueToVerde(row.value, type, database, row.enumItems);
