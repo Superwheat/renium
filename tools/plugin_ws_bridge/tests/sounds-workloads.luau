@@ -124,8 +124,9 @@ local function pass(seconds)
 end
 
 -- What a recording tells of the sounds that `act` plays, the client having
--- run for a second before with those that `before` left playing.
-local function recorded(before, act): (string, string)
+-- run for a second before with those that `before` left playing. The video
+-- ends after `seconds`.
+local function recorded(before, act, seconds: number?): (string, string)
 	clock, due, all, signals = 100, {}, {}, { added = {}, beat = {} }
 	local services = {
 		CoreGui = "CoreGui",
@@ -165,17 +166,16 @@ local function recorded(before, act): (string, string)
 		end },
 		Enum = Enum,
 	}
-	local api = luau.load(SOURCE, { environment = env })().create(function(target)
+	local world = before()
+	local report, stop = luau.load(SOURCE, { environment = env })().follow(function(target)
 		return target.Name
 	end)
-	local world = before()
-	assert(api.sounds({ follow = "a", seconds = 30 }).ok)
 	pass(1)
 	act(world)
-	local told = api.sounds({ token = "a", startedUnixMs = 101000 })
-	assert(told.ok and #signals.beat == 0 and #signals.added == 0, "the client is still followed")
-	assert(not api.sounds({ token = "a", startedUnixMs = 101000 }).ok)
-	return table.concat(told.sounds, "\n"), table.concat(told.soundsWrong, "\n")
+	stop()
+	assert(#signals.beat == 0 and #signals.added == 0, "the client is still followed")
+	local lines, faults = report(1, seconds or 30)
+	return table.concat(lines, "\n"), table.concat(faults, "\n")
 end
 local function same(got: string, want: string)
 	assert(got == want, `got\n{got}\ninstead of\n{want}`)
@@ -197,7 +197,7 @@ do -- a crossfade, and a track that goes on from before the recording
 		pass(1)
 	end)
 	same(faults, "")
-	assert(string.find(lines, "1: from before-2, 90 s long, looped, volume every 0.2 s: 1 1 1", 1, true), lines)
+	assert(string.find(lines, "1: from before-2, 90 s long, looped, volume every 0.2 s: 1 1 1 1 1 0.", 1, true), lines)
 	assert(string.find(lines, "2: 1, 60 s long, looped, volume every 0.2 s: 0 ", 1, true), lines)
 end
 
@@ -252,6 +252,21 @@ do -- what a player hears wrong
 		.. "2: set in 0.35 s late, still loading; preload it with ContentProvider:PreloadAsync (at 0 s)\n"
 		.. "4: cut off at volume 1 in its loop; fade it out first (at 0.5 s)\n"
 		.. "5: cut off at volume 1 after 0.52 of 2 s; fade it out first (at 0.52 s)")
+end
+
+do -- what goes on after the video ended
+	local lines, faults = recorded(function()
+		return { sound("1", { Looped = true }), sound("2") }
+	end, function(world)
+		play(world[1])
+		pass(1)
+		halt(world[1])
+		play(world[2])
+		pass(0.2)
+		halt(world[2])
+	end, 0.5)
+	same(faults, "")
+	same(lines, "1: 0, 2 s long, looped, volume 1")
 end
 
 do -- the Audio API, wired and not

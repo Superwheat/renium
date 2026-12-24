@@ -6,7 +6,10 @@ local luau = require("@lune/luau")
 local Faults = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeUiFaults.module.luau"), { debugName = "BridgeUiFaults" })()
 
 local PC = { x = 0, y = 0, w = 1920, h = 1080 }
-local PHONE = { x = 0, y = 0, w = 874, h = 402, touch = true, taken = { { x = 0, y = 0, w = 164, h = 58, name = "Roblox's top bar buttons" } } }
+local MENU = { x = 0, y = 0, w = 164, h = 58, name = "Roblox's top bar buttons" }
+local PHONE = { x = 0, y = 0, w = 874, h = 402, touch = true, taken = { MENU } }
+local WITH_JUMP = table.clone(PHONE)
+WITH_JUMP.taken = { MENU, { x = 779, y = 312, w = 70, h = 70, name = "Roblox's jump button", order = 0 } }
 local LAYER = { order = 0, index = 1 }
 
 local function elementsOf(boxes)
@@ -109,6 +112,16 @@ local wrong = {
 		PHONE,
 		{ { "Coins", 20, 14, 120, 30, { back = 1, text = "1,250", size = 24 } } },
 		{ "Coins: under Roblox's top bar buttons" },
+	},
+	{
+		"a window with its corner under Roblox's menu, and one under the jump button of its own layer",
+		WITH_JUMP,
+		{
+			{ "Dim", 0, 0, 874, 402, { back = 0.5 }, { "Shop", 100, 20, 560, 360, PANEL, { "Close", 500, 60, 50, 50, button({}) } } },
+			{ "Bag", 690, 250, 100, 70, button({}) },
+			{ "Over", 800, 330, 60, 60, button({ layer = { order = 5, index = 2 } }) },
+		},
+		{ "Bag: under Roblox's jump button", "Dim.Shop: its corner is under Roblox's top bar buttons" },
 	},
 	{
 		"a button cut by the panel around it",
@@ -246,6 +259,24 @@ local wrong = {
 		{ "Key: its text is 5 px right of the middle" },
 	},
 	{
+		"white letters on a white card",
+		PC,
+		{ { "Card", 600, 300, 400, 200, { back = 1, ground = { 240, 240, 240 } }, { "Coins", 20, 20, 250, 30, { text = "You have 500 coins", color = { 240, 240, 240 } } } } },
+		{ "Card.Coins: text and background are both 240,240,240, nobody can read it" },
+	},
+	{
+		"a line of specks",
+		PC,
+		{ { "Card", 600, 300, 400, 200, PANEL, { "Note", 20, 20, 250, 20, { text = "Offer ends at midnight", size = 5, color = { 20, 20, 20 } } } } },
+		{ "Card.Note: its text is 5 px high, too small to read" },
+	},
+	{
+		"a button under a bare box",
+		PC,
+		{ { "Win", 600, 300, 600, 300, PANEL, { "Claim", 320, 20, 160, 50, button({ text = "Claim" }) }, { "Cover", 310, 10, 180, 70, { back = 1, z = 5 } } } },
+		{ "Win.Claim: is completely under Win.Cover, nobody can see it" },
+	},
+	{
 		"a dim layer that leaves the top of the screen bright",
 		PC,
 		{ { "Dim", 0, 58, 1920, 1022, { back = 0.5 } } },
@@ -259,7 +290,32 @@ local wrong = {
 	},
 }
 
+local WHITE = { 255, 255, 255 }
 local good = {
+	{ "white letters over a picture, with an outline or with a shade between", PC, {
+		{
+			"Card", 600, 300, 400, 200, { back = 1, ground = WHITE },
+			{ "Art", 0, 0, 400, 60, { art = 1 } },
+			{ "Name", 20, 10, 200, 30, { text = "Sword", color = WHITE } },
+			{ "Price", 20, 70, 200, 30, { text = "500", color = WHITE, outlined = true } },
+			{ "Shade", 0, 110, 400, 60, { back = 0.5, ground = { 0, 0, 0 } } },
+			{ "Hint", 20, 120, 200, 30, { text = "Tap to buy", color = WHITE } },
+		},
+	} },
+	{ "a caption under the face of its button, a locked button and a page over a page", PC, {
+		{
+			"Shop", 600, 300, 700, 400, PANEL,
+			{ "Buy", 20, 20, 160, 50, button({ text = "Button" }) },
+			{ "Face", 20, 20, 160, 50, PANEL, { "Text", 0, 10, 160, 30, { text = "BUY" } } },
+			{ "Ride", 220, 20, 160, 50, button({ text = "Ride" }) },
+			{ "Lock", 220, 20, 160, 50, { back = 1, art = 1 } },
+			{ "Page", 20, 100, 660, 280, nil, { "Old", 20, 20, 160, 50, button({ text = "Old" }) } },
+			{ "Loading", 20, 100, 660, 280, PANEL },
+		},
+	} },
+	{ "capitals whose line leaves room below them", PC, {
+		{ "Claim", 600, 300, 245, 55, button({ text = "CLAIM", size = 28, th = 28, pad = { l = 0, r = 0, t = 8, b = 0 } }) },
+	} },
 	{ "a window over the game's screen", PC, {
 		{ "Shop", 40, 500, 160, 60, button({}) },
 		{ "Coins", 900, 20, 120, 40, { back = 1, text = "1,250" } },

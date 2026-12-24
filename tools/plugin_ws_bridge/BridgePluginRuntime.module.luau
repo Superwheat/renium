@@ -438,7 +438,12 @@ function BridgePluginRuntime.start(context)
 		transactionExpectations[transactionId] = nil
 		task.defer(Config.studioChanges.endSuppress)
 	end
+	local BridgePerformance = requireChildModule("BridgePerformance")
+	local function watchDrawing()
+		return if RunService:IsClient() then BridgePerformance.watchDrawing(RunService, os.clock) else function() end
+	end
 	local RuntimeApi = requireChildModule("BridgeRuntimeApi").create(plugin, {
+		watchDrawing = watchDrawing,
 		runtimeId = Config.bridgeRuntimeId,
 		bridgeRole = Config.bridgeRole,
 		watchdog = Config.watchdog,
@@ -473,8 +478,21 @@ function BridgePluginRuntime.start(context)
 		lookAt = function(scope)
 			return Config.looks.ui(scope)
 		end,
+		closedIn = function(screen, window)
+			return Config.looks.closed(screen, window)
+		end,
+	})
+	local motion = requireChildModule("BridgeMotion").create({
+		find = function(path)
+			return Config.looks.find(path)
+		end,
+		pathOf = RuntimeApi.pathOf,
+		move = function(instance, parent)
+			Config.moveQuietly(instance, parent)
+		end,
 	})
 	Config.looks = requireChildModule("BridgeLooks").create({
+		rigFaults = motion.rigFaults,
 		rules = requireChildModule("BridgeUiFaults"),
 		screenArea = RuntimeApi.guiScreenArea,
 		pathOf = RuntimeApi.pathOf,
@@ -485,9 +503,26 @@ function BridgePluginRuntime.start(context)
 	if RunService:IsEdit() then
 		task.delay(5, Config.looks.watch)
 	end
+	function Config.moveQuietly(instance, parent)
+		if not RunService:IsEdit() then
+			instance.Parent = parent
+			return
+		end
+		BridgePluginRuntime.withSuppression(Config.studioChanges, function()
+			Config.studioChanges.expectParentChange(instance, parent)
+			instance.Parent = parent
+		end)
+	end
 	Config.view = requireChildModule("BridgeView").create({
 		find = Config.looks.find,
 		box = Config.looks.box,
+		motion = motion,
+		sounds = function()
+			return requireChildModule("BridgeSounds").follow(RuntimeApi.pathOf)
+		end,
+		load = Config.looks.load,
+		ground = requireChildModule("BridgeWalk").ground,
+		move = Config.moveQuietly,
 		pathOf = RuntimeApi.pathOf,
 		set = function(instance, property, value)
 			if not RunService:IsEdit() then
@@ -500,11 +535,11 @@ function BridgePluginRuntime.start(context)
 			end)
 		end,
 	})
-	Config.sounds = requireChildModule("BridgeSounds").create(RuntimeApi.pathOf)
 	Config.creatorApi = requireChildModule("BridgeCreatorApi").create({
 		assertRequestLeaseActive = function()
 			editorSync.assertCurrentRequestLeaseActive()
 		end,
+		withoutUndo = requireChildModule("BridgeRun").withoutUndo,
 	})
 	local Publish = requireChildModule("BridgePublish")
 	local networkSimulation = requireChildModule("BridgeNetworkSimulation").create(function()
@@ -518,17 +553,24 @@ function BridgePluginRuntime.start(context)
 	-- Roblox's version() global is available in Studio but absent from Selene's stdlib.
 	-- selene: allow(undefined_variable)
 	local studioVersion = version()
-	local performance = requireChildModule("BridgePerformance").create({
+	local performance = BridgePerformance.create({
 		stats = game:GetService("Stats"), runService = RunService,
 		studioVersion = studioVersion, bridgeVersion = BRIDGE_VERSION,
 		timestamp = function() return DateTime.now():ToIsoDate() end,
 		memoryTags = Enum.DeveloperMemoryTag:GetEnumItems(),
-		microProfiler = function() return game:GetService("MicroProfilerService") end,
+		trace = requireChildModule("BridgeMicroProfiler").create(function()
+			return game:GetService("MicroProfilerService")
+		end, os.clock, task.wait),
 		encodeBuffer = function(data) return buffer.tostring(EncodingService:Base64Encode(data)) end,
 		runtimeId = Config.bridgeRuntimeId, client = Config.bridgeRole == "play-client",
 		edit = Config.bridgeRole == "edit",
 		newId = function() return HttpService:GenerateGUID(false) end,
 		delay = task.delay, cancel = task.cancel, spawn = task.spawn, wait = task.wait,
+		-- Plugin and Roblox scripts have sources outside the place's services.
+		isGame = function(source)
+			local root = string.match(source, "^[^.]+")
+			return root ~= "CoreGui" and root ~= "CorePackages" and game:FindFirstChild(root) ~= nil
+		end,
 		heapProfiler = function() return game:GetService("HeapProfilerService") end,
 		scriptProfiler = function() return game:GetService("ScriptProfilerService") end,
 		decode = function(text) return HttpService:JSONDecode(text) end,
@@ -542,11 +584,21 @@ function BridgePluginRuntime.start(context)
 			return if run.ok then run.results[1] else nil
 		end,
 		localPlayer = function() return game:GetService("Players").LocalPlayer end,
+		pings = function()
+			local Players = game:GetService("Players")
+			local pings = {}
+			for _, player in if Players.LocalPlayer then { Players.LocalPlayer } else Players:GetPlayers() do
+				pings[player.Name] = math.round(player:GetNetworkPing() * 1000)
+			end
+			return pings
+		end,
+		viewport = function()
+			local size = workspace.CurrentCamera.ViewportSize
+			local settings = renderQuality.handle({}).settings
+			local level = if Config.bridgeRole == "edit" then settings.edit else settings.play
+			return `{size.X}x{size.Y}{if level > 0 then `, quality {level}` else ""}`
+		end,
 	})
-	local microProfiler = requireChildModule("BridgeMicroProfiler").create(function()
-		return game:GetService("MicroProfilerService")
-	end, task.wait)
-	local microStart, microFrames = 0, 0
 	function Config.applyBridgeRuntimeSettings(runtimeSettings: { [string]: any })
 		Config.studioChanges.setOptions({
 			syncbackProperties = runtimeSettings.syncbackProperties,
@@ -959,32 +1011,36 @@ function BridgePluginRuntime.start(context)
 	end
 	-- Export includes camera objects even though Live Sync deliberately ignores
 	-- their edits. Its bytes therefore need a separate invalidation generation.
-	Config.studioChanges.observeExports(markStructureChanged, function(instance, propertyName)
-		-- Archivable is restored from the overlay; serialization temporarily sets it.
-		if typeof(instance) == "Instance" and exportPropertyRelevant(instance.ClassName, tostring(propertyName)) then
-			local root = Config.studioChanges.trackedServiceRoot(instance)
-			if root == nil then
-				root = instance
-				while root.Parent ~= nil and root.Parent ~= game do
-					root = root.Parent
+	-- Nothing exports a play session, and watching every property a running game
+	-- writes would take part of each frame.
+	if not Config.startedInPlayMode then
+		Config.studioChanges.observeExports(markStructureChanged, function(instance, propertyName)
+			-- Archivable is restored from the overlay; serialization temporarily sets it.
+			if typeof(instance) == "Instance" and exportPropertyRelevant(instance.ClassName, tostring(propertyName)) then
+				local root = Config.studioChanges.trackedServiceRoot(instance)
+				if root == nil then
+					root = instance
+					while root.Parent ~= nil and root.Parent ~= game do
+						root = root.Parent
+					end
 				end
-			end
-			local serviceName = nativeServiceNames[root]
-			if serviceName ~= nil and includeExportInstance(serviceName, instance) then
-				Config.studioChanges.noteExportChange(serviceName, instance, propertyName)
-				nativeLastChangeByService[serviceName] = tostring(propertyName)
-				if string.lower(tostring(propertyName)) == "archivable" then
-					nativeArchivableGenerationByService[serviceName] = (nativeArchivableGenerationByService[serviceName] or 0) + 1
-				else
-					nativeContentGenerationByService[serviceName] += 1
-					if propertyName == "Parent" or propertyName == "Name" then
-						nativeStructureGenerationByService[serviceName] += 1
-						Config.studioChanges.invalidateExportCache(serviceName)
+				local serviceName = nativeServiceNames[root]
+				if serviceName ~= nil and includeExportInstance(serviceName, instance) then
+					Config.studioChanges.noteExportChange(serviceName, instance, propertyName)
+					nativeLastChangeByService[serviceName] = tostring(propertyName)
+					if string.lower(tostring(propertyName)) == "archivable" then
+						nativeArchivableGenerationByService[serviceName] = (nativeArchivableGenerationByService[serviceName] or 0) + 1
+					else
+						nativeContentGenerationByService[serviceName] += 1
+						if propertyName == "Parent" or propertyName == "Name" then
+							nativeStructureGenerationByService[serviceName] += 1
+							Config.studioChanges.invalidateExportCache(serviceName)
+						end
 					end
 				end
 			end
-		end
-	end, exportPropertyRelevant)
+		end, exportPropertyRelevant)
+	end
 
 	function Config.updateStatusText()
 		if not ui.updateStatus then return end
@@ -4697,7 +4753,7 @@ function BridgePluginRuntime.start(context)
 	Config.bridgeMethodHandlers.explainMissing = RuntimeApi.explainMissing
 	Config.bridgeMethodHandlers.findModules = RuntimeApi.findModules
 	if Config.bridgeRole == "play-client" then
-		local ownPlayer = requireChildModule("BridgePlayer").create()
+		local ownPlayer = requireChildModule("BridgePlayer").create(RuntimeApi.coveredBy)
 		local readScreen, followScreen = requireChildModule("BridgeScreen").create(RuntimeApi.gui)
 		Config.bridgeMethodHandlers.playerState = ownPlayer.playerState
 		Config.bridgeMethodHandlers.readScreen = readScreen
@@ -4740,32 +4796,33 @@ function BridgePluginRuntime.start(context)
 	end
 	Config.bridgeMethodHandlers.performance = function(p)
 		assert(p.runtimeId == Config.bridgeRuntimeId, "Performance target changed; select the current runtime")
-		if p.action == "micro-start" then
-			microFrames = p.frames or 256
-			microProfiler.start(microFrames)
-			microStart = os.clock()
-			return { ok = true, runtimeId = Config.bridgeRuntimeId, state = "collecting", frameLimit = microFrames, scope = "studio-process" }
-		elseif p.action == "micro-stop" then
-			local collectedMs = (os.clock() - microStart) * 1000
-			local result = microProfiler.stop(function()
-				return performance.micro(p)
-			end)
-			result.collectedMs, result.frameLimit = collectedMs, microFrames
-			return result
-		elseif p.action == "micro-read" then
-			return performance.microRead(p)
-		elseif p.action == "micro" then
-			return microProfiler.read(function()
-				return performance.micro(p)
-			end)
-		elseif p.action == "heap" then
-			return performance.heap(p)
-		end
-		assert(p.action == "snapshot" or p.action == "start" or p.action == "stop" or p.action == "read", "Unknown performance action")
-		return performance[p.action](p)
+		local action = ({ snapshot = performance.snapshot, start = performance.start, stop = performance.stop,
+			heap = performance.heap, page = performance.page,
+			assets = function()
+				return { ok = true, runtimeId = Config.bridgeRuntimeId, assets = requireChildModule("BridgeAssets").list(game, p.top) }
+			end })[p.action]
+		assert(action, "Unknown performance action")
+		return action(p)
 	end
 	Config.bridgeMethodHandlers.captureViewportProbe = RuntimeApi.captureViewportProbe
-	Config.bridgeMethodHandlers.executeLuau = RuntimeApi.executeLuau
+	Config.bridgeMethodHandlers.executeLuau = function(p)
+		if not p.timesFrames then
+			return RuntimeApi.executeLuau(p)
+		end
+		local drawing, started = watchDrawing(), os.clock()
+		local ok, result = pcall(RuntimeApi.executeLuau, p)
+		-- A chunk that only connects its counters returns at once.
+		local left = 0.2 - (os.clock() - started)
+		if left > 0 then
+			task.wait(left)
+		end
+		local held = drawing()
+		if not ok then
+			error(result, 0)
+		end
+		result.held = held
+		return result
+	end
 	Config.bridgeMethodHandlers.collectLuauRunner = RuntimeApi.collectLuauRunner
 	Config.bridgeMethodHandlers.startStopPlay = RuntimeApi.startStopPlay
 	Config.bridgeMethodHandlers.getStudioState = RuntimeApi.studioState
@@ -4776,17 +4833,11 @@ function BridgePluginRuntime.start(context)
 	Config.bridgeMethodHandlers.cameraCapture = Config.view.cameraCapture
 	local picture = requireChildModule("BridgePicture").create(ChunkingModule, {
 		preview = RuntimeApi.previewOf,
-		move = function(screen, parent)
-			BridgePluginRuntime.withSuppression(Config.studioChanges, function()
-				Config.studioChanges.expectParentChange(screen, parent)
-				screen.Parent = parent
-			end)
-		end,
+		move = Config.moveQuietly,
 	})
 	Config.bridgeMethodHandlers.takePicture = picture.takePicture
 	Config.bridgeMethodHandlers.readPicture = picture.readPicture
 	Config.bridgeMethodHandlers.looks = Config.looks.looks
-	Config.bridgeMethodHandlers.sounds = Config.sounds.sounds
 	Config.bridgeMethodHandlers.insertAsset = Config.creatorApi.insertAsset
 	Config.bridgeMethodHandlers.generateModel = Config.creatorApi.generateModel
 	Config.bridgeMethodHandlers.creatorJob = Config.creatorApi.creatorJob
@@ -4974,7 +5025,6 @@ function BridgePluginRuntime.start(context)
 		getCreatorContext = true,
 		cameraCapture = true,
 		captureGui = true,
-		sounds = true,
 		insertAsset = true,
 		generateModel = true,
 		creatorJob = true,
@@ -5071,13 +5121,11 @@ function BridgePluginRuntime.start(context)
 				Config.creatorApi.cleanup()
 				Config.view.release()
 				Config.looks.unwatch()
-				Config.sounds.release()
 				performance.cleanup()
 				if unloading then
 					networkSimulation.restore()
 					renderQuality.restore()
 				end
-				microProfiler.cleanup()
 			end
 		end,
 	})

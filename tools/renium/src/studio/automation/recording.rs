@@ -19,12 +19,14 @@ use openh264::formats::{BgraSliceU8, RgbaSliceU8, YUVBuffer, YUVSource};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::frames::MAC_WAY;
 use super::{
-    BridgeServer, BridgeTarget, View, client_viewport_size, drawn_viewport_size,
-    ensure_plugin_api_ok, recover_client_viewport, studio_capture_status, wait_for_player_bridge,
+    BridgeServer, BridgeTarget, View, Watched, client_viewport_size, drawn_viewport_size, looks,
+    recover_client_viewport, studio_capture_status, wait_for_player_bridge,
 };
 use crate::app::output::automation_token;
 use crate::cli::CameraArgs;
+use crate::studio::performance::now_ms;
 use crate::studio::{input as input_inject, sound};
 use crate::system::files::{
     cleanup_stale_sibling_temps, replace_file_with_backup, sibling_temp_path,
@@ -66,63 +68,13 @@ struct ActiveRecording {
     target: &'static str,
     window: String,
     fps: f64,
-    stop: Arc<AtomicBool>,
-    worker: JoinHandle<Result<FinishedRecording>>,
-    view: Option<View>,
-    sounds: Option<Result<FollowedSounds>>,
-}
-
-/// The sounds of a Play client, whose plugin notes what plays while it is
-/// recorded.
-struct FollowedSounds {
-    runtime: String,
-    player: Option<String>,
-    token: String,
     started_unix_ms: u64,
-}
-
-impl FollowedSounds {
-    fn ask(&self, bridge: &BridgeServer, parameters: Value) -> Result<Value> {
-        let answer = bridge.call_for_selector_runtime_with_timeout(
-            "sounds",
-            parameters,
-            BridgeTarget::Client,
-            self.player.as_deref(),
-            Some(&self.runtime),
-            None,
-        )?;
-        ensure_plugin_api_ok(&answer)?;
-        Ok(answer)
-    }
-
-    fn follow(
-        bridge: &BridgeServer,
-        player: Option<&str>,
-        token: &str,
-        seconds: f64,
-    ) -> Result<Self> {
-        let runtime = bridge
-            .runtime_pin_for_selector(BridgeTarget::Client, player)?
-            .runtime_id;
-        let sounds = Self {
-            runtime,
-            player: player.map(str::to_string),
-            token: token.to_string(),
-            started_unix_ms: 0,
-        };
-        sounds.ask(bridge, json!({ "follow": token, "seconds": seconds }))?;
-        Ok(sounds)
-    }
-
-    /// What played, and what was wrong with it.
-    fn told(&self, bridge: &BridgeServer) -> Result<sound::Recorded> {
-        let mut told = self.ask(
-            bridge,
-            json!({ "token": self.token, "startedUnixMs": self.started_unix_ms }),
-        )?;
-        let faults = serde_json::from_value(told["soundsWrong"].take())?;
-        Ok((told["sounds"].take(), faults))
-    }
+    max_seconds: f64,
+    stop: Arc<AtomicBool>,
+    /// None where the system lets Renium copy no window: then only the motion
+    /// is watched.
+    worker: Option<JoinHandle<Result<FinishedRecording>>>,
+    view: Option<View>,
 }
 
 /// Frames per second the file actually holds, and whether the recording fell
@@ -1431,11 +1383,7 @@ pub(crate) fn start(
     if !request.quality.is_finite() || !(0.0..=100.0).contains(&request.quality) {
         bail!("Invalid record-start quality; expected a number from 0 through 100");
     }
-    input_inject::preflight_capture_access().map_err(|refused| {
-        anyhow!(
-            "{refused}, so nothing was recorded. Take pictures instead: `rbx sc A.png`, or `rbx inp click PATH shot A.png` after an action"
-        )
-    })?;
+    let refused = input_inject::preflight_capture_access().err();
     let mut active = ACTIVE.lock_recover();
     let player = request.player.as_deref();
     if let Some(player) = player {
@@ -1460,10 +1408,44 @@ pub(crate) fn start(
     } else {
         BridgeTarget::Edit
     };
-    let (window, target) = if use_studio {
-        (edit_window(bridge, probe_target)?, "studio")
-    } else {
-        (client_window(bridge, player)?, "play-client")
+    let (view_target, target) = match use_studio {
+        true => (probe_target, "studio"),
+        false => (BridgeTarget::Client, "play-client"),
+    };
+    // Longer than the recording, which ends by itself without a word.
+    let watched = Some(Watched {
+        seconds: request.max_seconds + 5.,
+        sounds: request.audio && view_target == BridgeTarget::Client,
+    });
+    let id = automation_token("recording");
+    if let Some(refused) = refused {
+        if use_studio && !simulated && request.view.look_at.is_none() {
+            bail!(
+                "{refused}, so nothing was recorded. Take pictures instead: `rbx sc A.png`, or `rbx inp click PATH shot A.png` after an action"
+            );
+        }
+        active.push(ActiveRecording {
+            id: id.clone(),
+            output: PathBuf::new(),
+            target,
+            window: id.clone(),
+            fps: request.fps,
+            started_unix_ms: now_ms(),
+            max_seconds: request.max_seconds,
+            stop: Arc::default(),
+            worker: None,
+            view: View::take(bridge, view_target, player, &request.view, watched)?,
+        });
+        return Ok(json!({
+            "recordingId": id,
+            "target": target,
+            "maxSeconds": request.max_seconds,
+            "note": format!("{refused}, so there is no video; `rbx re` tells what is wrong with the motion and the sounds"),
+        }));
+    }
+    let window = match use_studio {
+        true => edit_window(bridge, probe_target)?,
+        false => client_window(bridge, player)?,
     };
     if let Some(current) = active
         .iter()
@@ -1471,7 +1453,6 @@ pub(crate) fn start(
     {
         bail!("Recording conflict: {} is still active", current.id);
     }
-    let id = automation_token("recording");
     let output = match request.output {
         Some(output) => root.join(output),
         None => captures::new_file(&format!("{id}.mp4"))?,
@@ -1484,13 +1465,13 @@ pub(crate) fn start(
     #[cfg(windows)]
     let audio_pid = window.recording_pid();
     #[cfg(windows)]
-    let fps_guard = audio_pid
+    let lift = audio_pid
         .filter(|_| request.fps > BACKGROUND_FPS)
-        .map(crate::studio::fps::RecordingRate::acquire)
+        .map(crate::studio::fps::lift)
         .transpose();
     #[cfg(windows)]
-    let (fps_guard, warning) = match fps_guard {
-        Ok(guard) => (guard, None),
+    let (lift, warning) = match lift {
+        Ok(lift) => (lift, None),
         Err(error) => (
             None,
             Some(format!(
@@ -1512,25 +1493,16 @@ pub(crate) fn start(
     } else {
         None
     };
-    let view_target = if use_studio {
-        probe_target
-    } else {
-        BridgeTarget::Client
-    };
-    // Longer than the recording, which ends by itself without a word.
-    let held = Some(request.max_seconds + 5.);
-    let mut view = View::take(bridge, view_target, player, &request.view, held)?;
+    let mut view = View::take(bridge, view_target, player, &request.view, watched)?;
     let give_back = |view: &mut Option<View>| {
         if let Some(view) = view.take() {
-            let _ = view.give_back(bridge);
+            let _ = view.give_back(bridge, None);
         }
     };
     let first = input_inject::capture_window_rgba(&window, &|| {
         drawn_viewport_size(bridge, BridgeTarget::Client, player)
     })
     .inspect_err(|_| give_back(&mut view))?;
-    let mut sounds = (request.audio && !use_studio)
-        .then(|| FollowedSounds::follow(bridge, player, &id, request.max_seconds));
     let window_label = window.label.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = Arc::clone(&stop);
@@ -1555,11 +1527,7 @@ pub(crate) fn start(
         let _heard = heard;
         let outcome = record(window, first, recording_options, thread_stop, ready_tx);
         #[cfg(windows)]
-        let warning = if let Some(mut rate) = fps_guard {
-            rate.restore().err().map(|error| format!("{error:#}"))
-        } else {
-            warning
-        };
+        drop(lift);
         recording_with_cap_status(outcome, warning)
     });
     let started = match ready_rx.recv() {
@@ -1578,25 +1546,19 @@ pub(crate) fn start(
             bail!("Recording worker stopped before it was ready");
         }
     };
-    let started_unix_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .saturating_sub(started.elapsed())
-        .as_millis() as u64;
-    if let Some(Ok(sounds)) = &mut sounds {
-        sounds.started_unix_ms = started_unix_ms;
-    }
-    let said = view.as_ref().map(|view| view.said.clone());
+    let started_unix_ms = now_ms() - millis_u64(started.elapsed());
+    let said = (view.as_ref().map(|view| view.said.clone())).filter(|said| *said != json!({}));
     active.push(ActiveRecording {
         id: id.clone(),
         output: output.clone(),
         target,
         window: window_label,
         fps: request.fps,
+        started_unix_ms,
+        max_seconds: request.max_seconds,
         stop,
-        worker,
+        worker: Some(worker),
         view,
-        sounds,
     });
     let mut result = json!({
         "recordingId": id,
@@ -1619,7 +1581,7 @@ pub(crate) fn start(
 pub(crate) fn end(parameters: &Value, bridge: &BridgeServer) -> Result<Value> {
     let request: EndRequest =
         serde_json::from_value(parameters.clone()).context("Invalid record-end payload")?;
-    let active = {
+    let mut active = {
         let mut slot = ACTIVE.lock_recover();
         let ids = || {
             slot.iter()
@@ -1645,15 +1607,44 @@ pub(crate) fn end(parameters: &Value, bridge: &BridgeServer) -> Result<Value> {
         slot.remove(index)
     };
     active.stop.store(true, Ordering::Relaxed);
-    let sounds = (active.sounds).map(|sounds| sounds.and_then(|sounds| sounds.told(bridge)));
-    if let Some(view) = active.view {
-        // Gone with its Play when that has stopped.
-        let _ = view.give_back(bridge);
+    // Gone with its Play when that has stopped.
+    let video_of = Some((active.started_unix_ms, active.max_seconds));
+    let said = active.view.take();
+    let said = said.map(|view| view.give_back(bridge, video_of));
+    let mut result = match active.worker.take() {
+        Some(worker) => {
+            let finished = worker
+                .join()
+                .map_err(|_| anyhow!("Recording worker panicked"))??;
+            video(&active, finished)
+        }
+        None => json!({ "recordingId": active.id, "target": active.target, "video": false }),
+    };
+    if let Some(Err(error)) = &said {
+        let key = match result["video"] == false {
+            true => "error",
+            false => "notJudged",
+        };
+        result[key] = json!(format!("neither motion nor sounds were judged: {error:#}"));
     }
-    let finished = active
-        .worker
-        .join()
-        .map_err(|_| anyhow!("Recording worker panicked"))??;
+    if let Some(Ok(mut said)) = said {
+        if !said["sounds"].is_null() {
+            let wrong = serde_json::from_value(said["soundsWrong"].take())?;
+            sound::tell(&mut result, "sounds", (said["sounds"].take(), wrong));
+        }
+        let (wrong, motion) = looks::judged(&mut said);
+        if !motion.is_null() {
+            result["motion"] = motion;
+        }
+        if let Some(wrong) = looks::told(bridge, wrong, true) {
+            result["looksWrong"] = json!(wrong);
+        }
+    }
+    Ok(result)
+}
+
+/// What `active` recorded, and what was slow about it.
+fn video(active: &ActiveRecording, finished: FinishedRecording) -> Value {
     let (achieved_fps, throttled) = capture_rate(active.fps, finished.frames, finished.duration_ms);
     let mut result = json!({
         "recordingId": active.id,
@@ -1674,21 +1665,8 @@ pub(crate) fn end(parameters: &Value, bridge: &BridgeServer) -> Result<Value> {
         result["frameCapWarning"] = json!(warning);
     }
     result["encoder"] = json!(finished.encoder);
-    let mut faults = Vec::new();
-    match sounds {
-        Some(Ok((sounds, seen))) => {
-            result["sounds"] = sounds;
-            faults.extend(seen);
-        }
-        Some(Err(error)) => result["soundsError"] = json!(format!("{error:#}")),
-        None => {}
-    }
-    if let Some((heard, seen)) = finished.heard {
-        result["heard"] = heard;
-        faults.extend(seen);
-    }
-    if !faults.is_empty() {
-        result["soundsWrong"] = json!(faults);
+    if let Some(heard) = finished.heard {
+        sound::tell(&mut result, "heard", heard);
     }
     if let Some(reason) = finished.audio_error {
         result["audioError"] = json!(reason);
@@ -1728,15 +1706,20 @@ pub(crate) fn end(parameters: &Value, bridge: &BridgeServer) -> Result<Value> {
         } else if both_slow {
             slow("capturing and encoding", encode_ms + capture_ms)
         } else {
+            let lost_focus = if cfg!(target_os = "macos") {
+                format!(" Studio draws one frame in four of a window that lost focus: {MAC_WAY}.")
+            } else {
+                String::new()
+            };
             format!(
-                "{held}: the window rendered fewer. A minimized or fully covered window is throttled by Windows and Roblox; keep the recorded window restored behind your other windows, never minimized, and record again"
+                "{held}: the window rendered fewer.{lost_focus} A minimized or fully covered window is throttled by Windows and Roblox; keep the recorded window restored behind your other windows, never minimized, and record again"
             )
         });
     }
     if let Some(reason) = finished.capture_fallback {
         result["captureFallback"] = json!(reason);
     }
-    Ok(result)
+    result
 }
 
 #[cfg(test)]
@@ -1890,10 +1873,11 @@ mod tests {
                 target: "test",
                 window: "synthetic capture".into(),
                 fps: 30.0,
+                started_unix_ms: 0,
+                max_seconds: 5.0,
                 stop,
-                worker,
+                worker: Some(worker),
                 view: None,
-                sounds: None,
             });
             assert!(end(&json!({"recordingId":"wrong"}), &bridge).is_err());
             done_rx.recv().unwrap();

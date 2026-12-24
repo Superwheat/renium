@@ -102,7 +102,8 @@ fn decibels(energy: f64) -> f64 {
 }
 
 fn tenth(value: f64) -> f64 {
-    (value * 10.0).round() / 10.0
+    // Without the sign of a rounded -0.04.
+    (value * 10.0).round() / 10.0 + 0.0
 }
 
 fn seconds(step: usize) -> f64 {
@@ -429,11 +430,19 @@ pub(crate) fn of_video(file: std::fs::File) -> Result<Option<Recorded>> {
     Ok(decode(Box::new(file))?.map(|(ear, _)| ear.recording()))
 }
 
-/// Adds to a reply what was heard and what is wrong with it.
-pub(crate) fn tell(result: &mut Value, heard: Value, faults: Vec<String>) {
-    result["heard"] = heard;
+/// Adds to a reply what was heard, as `key`, and what is wrong with it.
+pub(crate) fn tell(result: &mut Value, key: &str, (heard, faults): Recorded) {
+    result[key] = heard;
     if !faults.is_empty() {
-        result["soundsWrong"] = json!(faults);
+        let mut wrong = faults;
+        if let Some(Value::Array(known)) = result.get_mut("soundsWrong").map(Value::take) {
+            wrong.extend(
+                known
+                    .into_iter()
+                    .filter_map(|line| line.as_str().map(str::to_string)),
+            );
+        }
+        result["soundsWrong"] = json!(wrong);
     }
 }
 

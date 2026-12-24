@@ -11,7 +11,7 @@ rbx lst
 rbx lof
 ```
 
-`ps` pushes files or directories; for store edits pass the store file with `-i ID` per instance (with its subtree), or `-u` to upsert without deleting; deletions need the store file without `-i`.
+`ps` pushes files or directories, a deleted file by the path it had, and `renium.project.jsonc` for what its `tree` gives; for store edits pass the store file with `-i ID` per instance (with its subtree), or `-u` to upsert without deleting; deletions need the store file without `-i`.
 New and edited scripts go straight in, however many. A push, `prop` or `del` with more than `liveSync.changesThreshold` other changes (default 5, 0 = scripts count too) applies nothing and fails with `heldForReview` and the change list in `review`; in a batch the pushes, saves, publishes and Play starts after it are held. Explain the effect in plain language, ask the user and rerun with `--yes` only after approval.
 Script files named on the `ps` command line apply without the hold if they pass syntax checks. Use `ps -s SERVICE` for a service's store file. Editor and Live Sync reviews also accept `rbx rv apply|skip`. `--no-review` also leaves out protected writes, which `unsupportedProperties` then names.
 Work in the place folder, add `--place <alias|placeId>`, or name files from the project root (`places/lobby/src/...`).
@@ -38,7 +38,7 @@ Live Sync compares each side with their last common Renium state: one-sided chan
 
 A place that opens without work Studio had taken, after a crash or a close without saving, gets it again as soon as Renium opens it (`so`, `ro` or a command that needs Studio), else from the next `rbx ps` (also of one file or service) or `rbx lon`. The answer names what was sent again, or what is still missing there. What was changed in Studio since it opened stays.
 
-`rbx lon`/`rbx lst` list open conflicts as records: `id`, `kind`, `path`, `instance`, `field`, values `base` (last sync), `files`, `studio` (scripts: `filesDiff`/`studioDiff`), `absent`, evidence `filesChangedAt`/`studioChanged`.
+`rbx lon`/`rbx lst` list each open conflict as one line: ID, file, instance, field, and what Studio, the files and the last sync hold (scripts: `filesDiff`/`studioDiff`). `rbx lst --details` has the records with whole values and evidence (`filesChangedAt`/`studioChanged`, `decidable`).
 Decide each from its values: `rbx lon --resolve ID=studio|editor`, repeated, all in one run (any conflict left open: nothing applies); `--prefer studio|editor` decides all. Compare both edits to the base and propose a merge for the user to confirm. For example, “In the shop script, Studio added a purchase limit and the file fixes a price. I’d keep both.
 Apply that?” If both changed the same script, combine the compatible edits in the file before choosing `editor`. `decidable: false` (PackageLink edits, ambiguous pairings): fix by hand. Decisions settle only what both sides changed; one-sided changes go over.
 Files you cannot account for (older copies, foreign folders): ask, or take Studio's service with `rbx lof`, `rbx pl -s SERVICE --replace-local`, `rbx lon`. That pull removes scripts Studio lacks, and `rbx rev --sync ID` (IDs from `rbx rev --list`) restores them.
@@ -49,9 +49,10 @@ Files you cannot account for (older copies, foreign folders): ask, or take Studi
 
 Without Live Sync, pass files or directories to `ps`; Renium batches them by service.
 A store edit pushes what it changed with `--push`. Later, pass its changed paths and settings IDs (`-i Service/ID`, since IDs repeat per store; `--output-mode json` shows them) to keep the push scoped.
-`rbx ps` without paths sends every file edit since the last sync; with a store file or `-s SERVICE`, every edit in that service. Studio's own changes and content the files never had stay in Studio, and `note` names their services: `rbx pl -s SERVICE` brings them into the files. A deleted store file never empties its service: the push leaves that service out and names it.
+`rbx ps` without paths sends every file edit since the last sync; with a store file or `-s SERVICE`, every edit in that service. Studio's own changes and content the files never had stay in Studio, and `note` names their services once: `rbx pl -s SERVICE` brings them into the files. A deleted store file never empties its service: the push leaves that service out and names it.
 `unsupportedProperties` names, once, each value that Studio does not keep as sent or that nothing can set there; the files keep it and everything else is synced.
-A file that could not be matched with Studio's version is not sent; `note` names it with the command for each side. Only `--replace-studio` makes Studio hold exactly what the files hold; it undoes Studio's changes and deletes content the files lack.
+What both sides changed merges, in a script Live Sync synced also by lines; where both changed the same thing differently, nothing is sent, and the answer is `ok:false` with the `conflicts` and their IDs for `rbx lon --resolve`. `rbx ps FILE` sends nothing if Studio changed that script since the last sync. Only `--replace-studio` makes Studio hold exactly what the files hold; it undoes Studio's changes and deletes content the files lack, with a FILE only that script's.
+A script file or folder you move or rename on disk keeps its instance with attributes, tags and children, as `rbx mv` does; one you also rewrote for the most part under another name counts as a new script. Without its `init` file a script that holds instances becomes a Folder with them.
 
 Pulls restore read-only `.renium` link mirrors from their saved packages (`readOnlyLinksRestored` lists them; a difference does not tell which copy is newer). Push the link path to apply the package in Studio, or edit the source and run `lk`. Restores are not user edits in Live Sync. `ps --override-packages` bypasses push protection; a later pull restores the package again. See [links](links.md) for stray files.
 
@@ -76,10 +77,10 @@ Pushes into Roblox packages this account does not own are refused. Revert to the
 
 `rbx pl -s StarterGui --wait 30` (several services: `-s StarterGui,Workspace` or `-s StarterGui -s Workspace`) checks each script, store and adapter source against its latest pull, push or Live Sync; a place file that `pi` read or `bep -o` wrote counts as a sync once Studio opens it.
 `rbx pi PLACE` over a project stops and lists the files that changed since the last import or sync; `rbx pi PLACE --replace-local` overwrites and deletes them, and `rbx rev` brings them back.
-Local additions, edits, deletions, restored files and files that were never synced stay, listed in `keptFiles`, and `next` gives the `rbx ps` that sends them. When Studio's copy differs too, `conflicts` lists the file and its service stays dirty. `removedPaths` lists synced files that went away because Studio no longer has them.
+Local additions, edits, deletions, restored files and files that were never synced stay, listed in `keptFiles`, and `next` gives the `rbx ps` that sends them. What Studio changed in the same files comes in beside them. Where both changed one value or script, the files' stays, `conflicts` lists the file, `ok` is false and its service stays dirty; `rbx ps` lists what is to be decided. `removedPaths` lists synced files that went away because Studio no longer has them.
 The result shows the first 20 paths in each list and totals in `changedPathCount`, `removedPathCount`, `keptFileCount` and `conflictCount`.
 
-Inspect the differences before choosing a side. Use `rbx ps PATH` to send local edits. To take Studio's copy of the entire selected service, use `rbx pl -s StarterGui --replace-local`. A deleted store file is written again by a plain `rbx pl`. `--wait 30` means `--wait-seconds 30` wherever the command has no other `--wait` option.
+Inspect the differences before choosing a side. Use `rbx ps` to send local edits. To take Studio's copy of the entire selected service, use `rbx pl -s StarterGui --replace-local`. A deleted store file is written again by a plain `rbx pl`. `--wait 30` means `--wait-seconds 30` wherever the command has no other `--wait` option.
 
 If `mv --push` loses its connection during the move or the following push, reconnect and run the returned MCP check. If only the source exists, run the returned reparent command, then check again. If only the destination exists, finish with the returned scoped `ps` command. Inspect both paths before proceeding in any other state.
 

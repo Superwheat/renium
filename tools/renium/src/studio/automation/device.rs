@@ -78,9 +78,9 @@ fn call(
 }
 
 fn close_toolbar(bridge: &BridgeServer, target: BridgeTarget, runtime: &str) -> Result<()> {
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(windows)]
     input_inject::close_device_emulator_toolbar(bridge.studio_pid_for_runtime(target, runtime)?)?;
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(windows))]
     let _ = (bridge, target, runtime);
     Ok(())
 }
@@ -536,7 +536,7 @@ fn look(
     if let Some(code) = &args.result {
         entry["result"] = measure(args, code, client, player).unwrap_or_else(&mut failed);
     }
-    if let Some(path) = shot {
+    if let Some(path) = shot.or_else(|| args.preview.as_ref().map(|_| None)) {
         entry["shot"] = daemon_result(
             op::SHOT,
             None,
@@ -546,6 +546,7 @@ fn look(
                 "studio": !client,
                 "player": player,
                 "noSettle": still,
+                "preview": args.preview,
             }),
             false,
             Some(&args.bridge),
@@ -932,6 +933,7 @@ pub(super) mod tests {
             }
             op::SHOT => {
                 assert_eq!(params["client"], true);
+                assert_eq!(params["preview"], "Shop");
                 let tablet = params["output"].as_str().unwrap().contains("galaxy");
                 let wrong = tablet.then_some(["Shop: 9 px off the left of the screen"]);
                 json!({ "ok": true, "path": params["output"], "looksWrong": wrong })
@@ -941,7 +943,14 @@ pub(super) mod tests {
         let sweep = |devices: &[&str]| {
             let mut line = vec!["dev", "set"];
             line.extend(devices);
-            line.extend(["--result", "shared.Size", "--shot", "shop.png"]);
+            line.extend([
+                "--result",
+                "shared.Size",
+                "--shot",
+                "shop.png",
+                "--preview",
+                "Shop",
+            ]);
             let args = StudioDeviceArgs::try_parse_from(line).unwrap();
             capture_output(CaptureMode::Structured, || command(args))
         };

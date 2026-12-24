@@ -698,9 +698,23 @@ pub(super) fn sparse_document(
 pub(super) fn rows_read(
     mut document: SettingsBytecode,
     read: &[usize],
-    mut rows: Vec<SettingsBytecodeInstance>,
+    rows: Vec<SettingsBytecodeInstance>,
     as_stored: bool,
 ) -> Result<SettingsBytecode> {
+    let rows = rows_as_whole(&document.instances, rows, as_stored)?;
+    for (index, row) in read.iter().zip(rows) {
+        document.instances[*index] = row;
+    }
+    Ok(document)
+}
+
+/// `rows` of the store that holds `instances`, each as a whole document holds
+/// it.
+pub(super) fn rows_as_whole(
+    instances: &[SettingsBytecodeInstance],
+    mut rows: Vec<SettingsBytecodeInstance>,
+    as_stored: bool,
+) -> Result<Vec<SettingsBytecodeInstance>> {
     fn has_ref(value: &Value) -> bool {
         match value {
             Value::Object(map) => {
@@ -713,7 +727,7 @@ pub(super) fn rows_read(
     let ids = (rows.par_iter())
         .any(|row| (row.properties.values().chain(row.attributes.values())).any(has_ref))
         .then(|| {
-            (document.instances.iter())
+            (instances.iter())
                 .map(|instance| instance.settings_id.clone())
                 .collect::<Vec<_>>()
         });
@@ -734,10 +748,7 @@ pub(super) fn rows_read(
         }
         anyhow::Ok(())
     })?;
-    for (index, row) in read.iter().zip(rows) {
-        document.instances[*index] = row;
-    }
-    Ok(document)
+    Ok(rows)
 }
 
 /// The instances of a copy that stand under their parent beside a namesake,
@@ -2759,7 +2770,18 @@ pub(crate) fn apply_snapshot_paths(
     paths: &HashSet<PathBuf>,
     snapshot: &ProjectSnapshot,
 ) -> Result<()> {
-    let mut paths = paths.iter().collect::<Vec<_>>();
+    let (parts, mut paths) =
+        (paths.iter()).partition::<Vec<_>, _>(|path| config::project_part(path).is_some());
+    config::write_project_parts(
+        root,
+        parts.into_iter().map(|part| {
+            let bytes = match snapshot.entries.get(part) {
+                Some(SnapshotEntry::File(bytes)) => Some(bytes.as_slice()),
+                _ => None,
+            };
+            (part.as_path(), bytes)
+        }),
+    )?;
     paths.sort();
     let mut file_writes: Vec<(PathBuf, &[u8])> = Vec::new();
     let mut parents_created = HashSet::<PathBuf>::new();

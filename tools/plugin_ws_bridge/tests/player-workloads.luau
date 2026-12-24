@@ -5,7 +5,7 @@ local roblox = require("@lune/roblox")
 local Vector3, CFrame, Enum = roblox.Vector3, roblox.CFrame, roblox.Enum
 local State = Enum.HumanoidStateType
 local source = fs.readFile("tools/plugin_ws_bridge/BridgePlayer.module.luau")
-local clock, workspace, floor
+local clock, ping, workspace, floor
 
 local function signal()
 	local handlers = {}
@@ -82,13 +82,13 @@ function Fake:GetPivot()
 end
 
 local function client()
-	clock = 0
+	clock, ping = 0, 0.004
 	workspace = new("Workspace")
 	function workspace:Raycast()
 		return if floor then { Instance = floor } else nil
 	end
 	floor = new("SpawnLocation", nil, "SpawnLocation", { Duration = 10 })
-	local player = new("Player", nil, "Player1", { CharacterAdded = signal() })
+	local player = new("Player", nil, "Player1", { CharacterAdded = signal(), GetNetworkPing = function() return ping end })
 	new("PlayerGui", player)
 	local backpack = new("Backpack", player)
 	local module = luau.load(source, {
@@ -105,7 +105,8 @@ local function client()
 			RaycastParams = { new = function() return {} end },
 		},
 	})()
-	local watcher = module.create()
+	local shown = {}
+	local watcher = module.create(function() return shown.cover end)
 	local function spawn(height)
 		local character = new("Model", nil, "Player1", { position = Vector3.new(0, 3, 0) })
 		local root = new("Part", character, "HumanoidRootPart", { Position = Vector3.new(0, 3, 0), Anchored = false })
@@ -133,14 +134,14 @@ local function client()
 					event()
 				end
 			end
-			waiting = watcher.playerState({ spawns = spawns }).waiting
+			waiting = watcher.playerState({ spawns = spawns, cover = shown.asked }).waiting
 			if waiting == nil then
 				return clock, nil
 			end
 		end
 		return clock, waiting
 	end
-	return { player = player, backpack = backpack, watcher = watcher, spawn = spawn, ready = ready }
+	return { player = player, backpack = backpack, watcher = watcher, spawn = spawn, ready = ready, shown = shown }
 end
 
 do
@@ -182,6 +183,18 @@ do
 		new("Tool", game.backpack, "Sword")
 	end
 	assert(game.watcher.playerState({}).waiting == nil, "a notice that comes back and a respawn are nothing new")
+end
+
+do
+	local game = client()
+	game.spawn(0)
+	game.shown.cover = "Loading.Back"
+	assert(game.ready(10) < 1, "a start with a condition on the screen does not wait for a loading screen")
+	game.shown.asked = true
+	local after, waiting = game.ready(3)
+	assert(after > 3 and waiting == "is behind Loading.Back, which covers the screen; `rbx wait -p 1 'not Loading.Back'` waits for the end of it", waiting)
+	after, waiting = game.ready(10, { [4] = function() game.shown.cover = nil end })
+	assert(after > 4 and after < 4.3 and waiting == nil, `the screen is clear at 4 s, got {after}`)
 end
 
 do
@@ -263,4 +276,6 @@ do
 	)
 	floor = nil
 	assert(string.find(game.watcher.line(), "Player1 is at 0,3,0;", 1, true), game.watcher.line())
+	ping = 0.2421
+	assert(string.find(game.watcher.line(), "spawn shield; ping 242 ms; leaderstats", 1, true), game.watcher.line())
 end

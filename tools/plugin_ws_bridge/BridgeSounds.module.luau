@@ -108,15 +108,13 @@ local function heardAt(sound): (number, Vector3?, string?)
 	return loudest or 0, place, if loudest then nil else "no AudioListener that is wired to an AudioDeviceOutput hears its AudioEmitter; set SoundService.DefaultListenerLocation or add one"
 end
 
--- `pathOf` names an instance.
-function BridgeSounds.create(pathOf)
-	local runs = {}
+-- Follows every sound of this client until stopped. Gives what tells of the
+-- seconds after `start`, and what stops it; `pathOf` names an instance.
+function BridgeSounds.follow(pathOf)
+	local from, plays, playing, connections = os.clock(), {}, {}, {}
 
-	local function stop(run)
-		for _, connection in run.connections do
-			connection:Disconnect()
-		end
-		table.clear(run.connections)
+	local function on(signal, callback)
+		table.insert(connections, signal:Connect(callback))
 	end
 
 	local function sample(play)
@@ -136,22 +134,22 @@ function BridgeSounds.create(pathOf)
 		end
 	end
 
-	local function ended(run, sound)
-		local play = run.playing[sound]
+	local function ended(sound)
+		local play = playing[sound]
 		if play then
-			run.playing[sound] = nil
+			playing[sound] = nil
 			play.till = os.clock()
 			play.cut = play.ready and play.volume > AUDIBLE and not string.find(play.id, "^rbxasset://")
 				and (play.looped or play.length - play.position - (play.till - play.sampled) > CUT)
 		end
 	end
 
-	local function started(run, sound, loaded: string, before: boolean?)
-		local now, last = os.clock(), run.playing[sound]
+	local function started(sound, loaded: string, before: boolean?)
+		local now, last = os.clock(), playing[sound]
 		if last and now - last.at < AT_ONCE then
 			return
 		end
-		ended(run, sound)
+		ended(sound)
 		if last then
 			last.cut = false
 		end
@@ -168,90 +166,85 @@ function BridgeSounds.create(pathOf)
 			far = 0,
 			volumes = {},
 		}
-		run.playing[sound] = play
-		table.insert(run.plays, play)
+		playing[sound] = play
+		table.insert(plays, play)
 		sample(play)
 	end
 
-	local function follow(token: string)
-		local run = { from = os.clock(), unix = DateTime.now().UnixTimestampMillis, plays = {}, playing = {}, connections = {} }
-		runs[token] = run
-		local function on(signal, callback)
-			table.insert(run.connections, signal:Connect(callback))
+	local function add(sound, before: boolean?)
+		local plain = sound:IsA("Sound")
+		if not plain and not sound:IsA("AudioPlayer") or sound:IsDescendantOf(CoreGui) then
+			return
 		end
-		local function add(sound, before: boolean?)
-			local plain = sound:IsA("Sound")
-			if not plain and not sound:IsA("AudioPlayer") or sound:IsDescendantOf(CoreGui) then
-				return
-			end
-			local playing, loaded = if plain then "Playing" else "IsPlaying", if plain then "IsLoaded" else "IsReady"
-			local function look()
-				if not sound[playing] then
-					ended(run, sound)
-				elseif run.playing[sound] == nil then
-					started(run, sound, loaded, before)
-				end
-			end
-			on(sound:GetPropertyChangedSignal(playing), look)
-			if plain then
-				on(sound.Played, function()
-					started(run, sound, loaded)
-				end)
-			end
-			look()
-			before = nil
-		end
-		for _, class in { "Sound", "AudioPlayer" } do
-			for _, sound in game:QueryDescendants(class) do
-				add(sound, true)
+		local runs, loaded = if plain then "Playing" else "IsPlaying", if plain then "IsLoaded" else "IsReady"
+		local function look()
+			if not sound[runs] then
+				ended(sound)
+			elseif playing[sound] == nil then
+				started(sound, loaded, before)
 			end
 		end
-		on(game.DescendantAdded, add)
-		on(RunService.Heartbeat, function()
-			for sound, play in run.playing do
-				if sound.Parent == nil then
-					ended(run, sound)
-				elseif not play.looped and sound.TimePosition < play.position then
-					started(run, sound, play.loaded)
-				elseif os.clock() - play.sampled >= EVERY then
-					play.sampled = os.clock()
-					sample(play)
-				end
-			end
-		end)
+		on(sound:GetPropertyChangedSignal(runs), look)
+		if plain then
+			on(sound.Played, function()
+				started(sound, loaded)
+			end)
+		end
+		look()
+		before = nil
 	end
+	for _, class in { "Sound", "AudioPlayer" } do
+		for _, sound in game:QueryDescendants(class) do
+			add(sound, true)
+		end
+	end
+	on(game.DescendantAdded, add)
+	on(RunService.Heartbeat, function()
+		for sound, play in playing do
+			if sound.Parent == nil then
+				ended(sound)
+			elseif not play.looped and sound.TimePosition < play.position then
+				started(sound, play.loaded)
+			elseif os.clock() - play.sampled >= EVERY then
+				play.sampled = os.clock()
+				sample(play)
+			end
+		end
+	end)
 
-	-- The line of the plays of one asset.
-	local function told(plays, at): string
-		local first, times, paths = plays[1], {}, {}
+	-- The line of the plays of one asset, between `zero` and `last`.
+	local function told(group, zero: number, last: number): string
+		local first, times, paths = group[1], {}, {}
 		local near, far, loudest = math.huge, 0, 0
-		for _, play in plays do
+		for _, play in group do
 			near, far, loudest = math.min(near, play.near), math.max(far, play.far), math.max(loudest, play.loudest)
 			paths[play.path] = true
 			if #times < TIMES_TOLD then
-				table.insert(times, if play.before then "from before" else at(play.at))
+				table.insert(times, if play.at < zero - 0.01 then "from before" else short(math.max(play.at - zero, 0)))
 			end
 		end
 		local others = -1
 		for _ in paths do
 			others += 1
 		end
-		local parts = { table.concat(times, " ") .. if #plays > #times then ` and {#plays - #times} more` else "" }
-		if #plays > 1 then
-			table.insert(parts, `{#plays} times`)
-		elseif first.till then
-			parts[1] ..= `-{at(first.till)}`
+		local parts = { table.concat(times, " ") .. if #group > #times then ` and {#group - #times} more` else "" }
+		if #group > 1 then
+			table.insert(parts, `{#group} times`)
+		elseif first.till and first.till <= last then
+			parts[1] ..= `-{short(first.till - zero)}`
 		end
 		if first.length > 0 then
 			table.insert(parts, `{short(first.length)} s long{if first.looped then ", looped" else ""}`)
 		end
-		local volumes, every = {}, math.max(math.ceil(#first.volumes / VOLUMES_TOLD), 1)
+		local lead = math.max(math.round((zero - first.at) / EVERY), 0)
+		local count = math.min(#first.volumes, math.floor((last - first.at) / EVERY) + 1)
+		local volumes, every = {}, math.max(math.ceil((count - lead) / VOLUMES_TOLD), 1)
 		local least = math.huge
-		for index = 1, #first.volumes, every do
+		for index = lead + 1, count, every do
 			least = math.min(least, first.volumes[index])
 			table.insert(volumes, short(first.volumes[index]))
 		end
-		table.insert(parts, if #plays == 1 and loudest - least > 0.1 * loudest
+		table.insert(parts, if #group == 1 and #volumes > 1 and loudest - least > 0.1 * loudest
 			then `volume every {short(every * EVERY)} s: {table.concat(volumes, " ")}`
 			else `volume {short(loudest)}`)
 		if far > 0 then
@@ -262,25 +255,23 @@ function BridgeSounds.create(pathOf)
 		return `{first.path}{if others > 0 then ` and {others} more` else ""}: {table.concat(parts, ", ")}`
 	end
 
-	local function tell(run, unix: number)
-		local zero = run.from + (unix - run.unix) / 1000
-		local function at(clock: number): string
-			return short(math.max(clock - zero, 0))
-		end
+	return function(start: number, seconds: number)
+		local zero = from + start
+		local last = zero + seconds
 		local faults, byText = {}, {}
 		local function wrong(rank: number, play, text: string, clock: number?)
 			local whole = `{play.path}: {text}`
 			local fault = byText[whole]
 			if fault == nil then
-				fault = { rank = rank + #faults / 1000, text = whole, at = clock and at(clock), more = -1 }
+				fault = { rank = rank + #faults / 1000, text = whole, at = clock and short(math.max(clock - zero, 0)), more = -1 }
 				byText[whole] = fault
 				table.insert(faults, fault)
 			end
 			fault.more += 1
 		end
 		local byAsset, groups, latest = {}, {}, {}
-		for _, play in run.plays do
-			if play.till and play.till < zero then
+		for _, play in plays do
+			if play.at > last or play.till and play.till < zero then
 				continue
 			end
 			local key = if play.id == "" then play.path else play.id
@@ -306,7 +297,7 @@ function BridgeSounds.create(pathOf)
 				wrong(3, play, `plays twice at once{if same.path == play.path then "" else `, also as {same.path}`}`, play.at)
 			end
 			latest[key] = play
-			if play.cut then
+			if play.cut and play.till <= last then
 				wrong(5, play, `cut off at volume {short(play.volume)} {if play.looped
 					then "in its loop" else `after {short(play.till - play.at)} of {short(play.length)} s`}; fade it out first`, play.till)
 			end
@@ -316,7 +307,7 @@ function BridgeSounds.create(pathOf)
 		end)
 		local lines, texts = {}, {}
 		for index = 1, math.min(#groups, SOUNDS_TOLD) do
-			lines[index] = told(groups[index], at)
+			lines[index] = told(groups[index], zero, last)
 		end
 		if #groups > SOUNDS_TOLD then
 			table.insert(lines, `and {#groups - SOUNDS_TOLD} more`)
@@ -328,39 +319,12 @@ function BridgeSounds.create(pathOf)
 		if #faults > FAULTS_TOLD then
 			table.insert(texts, `and {#faults - FAULTS_TOLD} more`)
 		end
-		return { ok = true, sounds = lines, soundsWrong = texts }
-	end
-
-	local api = {}
-
-	function api.sounds(params)
-		if params.follow then
-			local token = params.follow
-			follow(token)
-			task.delay(params.seconds, function()
-				if runs[token] then
-					stop(runs[token])
-				end
-			end)
-			return { ok = true }
+		return lines, texts
+	end, function()
+		for _, connection in connections do
+			connection:Disconnect()
 		end
-		local run = runs[params.token]
-		if run == nil then
-			return { ok = false, error = "The plugin was reloaded while it followed the sounds" }
-		end
-		stop(run)
-		runs[params.token] = nil
-		return tell(run, params.startedUnixMs)
 	end
-
-	function api.release()
-		for _, run in runs do
-			stop(run)
-		end
-		table.clear(runs)
-	end
-
-	return api
 end
 
 return BridgeSounds

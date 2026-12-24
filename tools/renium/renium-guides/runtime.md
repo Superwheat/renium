@@ -35,16 +35,22 @@ What a run costs is its code plus its result, so:
 
 ## Names and steps
 
-Every chunk (`l`, `lc`, `wait`, `--until`, `--setup`, `--server`, `--client`, `--result`) has these names, with no `require`, `GetPlayers()` or `WaitForChild` before them. A local, a global or a Luau name of your own wins. Edit has the modules, the services, `change` and `till`; the rest needs Play, and an error says so.
+Every chunk (`l`, `lc`, `wait`, `--until`, `--setup`, `--server`, `--client`, `--result`) has these names, with no `require`, `GetPlayers()` or `WaitForChild` before them. A local, a global or a Luau name of your own wins. Edit has the modules, the services, `change`, `till` and `saved`, and alone has `server` and `skip`; the rest needs Play, and an error says so.
 
 - `me` is the client's own player, on the server the first one or the one `-p` names; `p1`, `p2` and so on are the players by the number that `-p` takes, which each keeps when another leaves. A chunk that names one waits up to 5 s for the first player to join.
-- `char(p)`, `root(p)`, `hum(p)` (`me` without an argument) give the living character: the first use in a chunk waits until a dead player has respawned, and when he does not the error says why (`Ann is dead and did not respawn within 5 s; CharacterAutoLoads is off, ...`). After that they give what the player has now, so a chunk that kills `me` can wait for `hum(me).Health <= 0` and then for another `char(me)`.
+- `char(p)`, `root(p)`, `hum(p)` (`me` without an argument) give the living character: the first use in a chunk waits until a dead player has respawned, and otherwise the error says why (`Ann is dead and did not respawn within 5 s; CharacterAutoLoads is off, ...`). After that they give what the player has now, so a chunk that kills `me` can wait for `hum(me).Health <= 0` and then for another `char(me)`.
 - The name of any ModuleScript is what `require` returns for it in the running game: `DataService.get(me).Coins`. Two modules of one name are an error with both paths. A service goes by its name too (`Players`, `Lighting`), and on a client `PlayerGui` and `LocalPlayer`.
-- `stand(who, where)` puts a character on a part, model, attachment, position or CFrame, or beside a player or NPC, at the right height and with no speed, and watches until he rests. It returns `on` (what is under his feet), `at` and `touched`, and only when it happened `died`, `moved` (the game took him elsewhere), `falling` (nothing under him holds him, and why) or `gone` (the part was removed, such as a pickup).
+- `stand(who, where)` puts a character on a part, model, attachment, position or CFrame, or beside a player or NPC, at the right height and with no speed, and watches until it rests. It returns `on` (what is under its feet), `at` and `touched`, and only when it happened `died`, `moved` (the game took it elsewhere), `falling` (nothing under it holds it, and why) or `gone` (the part was removed, such as a pickup).
 - `change(what, act, seconds)` reads `what` (a function, a value object, or a table of them), runs `act` and returns `before`, `after` and `seconds` as soon as the value has changed and rests, for a table only the fields that changed. `note` says `unchanged for 5 s` when nothing did; `act` holds what the act returned or its error.
 - `till(condition, seconds)` returns the condition's value and the seconds it took, or `false` and what it was at the end (10 s).
 - `rec(thing, ...)` records from now on, across chunks: health, deaths and respawns of a player or NPC, attributes, value objects, `leaderstats`, children that come and go, what a remote or bindable receives, and the calls of a module with what they returned (`rec(Shop, "Buy")`, or `rec(Shop)` for all of its functions). `rec()` returns the lines with their times. It follows a respawned character and a replaced object of the same name. The next `rec(thing)` after a read starts over and puts recorded functions back.
-- `saved(who)` returns every key with the player's id or name that the game has read or written, as `Store/key`, from a Play started with `--saves copy`. It never writes.
+  - A folder with NPCs, or one NPC, is watched as units: how many came, died and vanished, how far each walked, and every fault once with its worst case and its places: fell, walked on the spot (and against what), stood inside something solid or on top of others, turned back and forth, stopped again and again on the way, floated or sank in, changed place at once, stood in one another. On a client (`lc`) also who walks with no animation playing. For minutes: `rec`, then `rbx wait 120s` or `rbx go` through the map, then `rec()`.
+  - A function is read every frame: `rec("boss", function() return { phase = boss.Phase, state = boss.State } end, "gap", function() return (root(me).Position - dog:GetPivot().Position).Magnitude end)`. Each change is a line, a number that never rests one line with its lowest, highest and average, and many alike changes one line with their count. Positions, parts or models it returns are units, for a game that keeps them in tables: `function() local at = {} for _, e in Enemies.Active do at[e.Id] = Vector3.new(e.X, 3, e.Z) end return at end`.
+- `fuzz(remote, ...)` on a client is the player who cheats: `...` is what an honest client sends. It sends no arguments, then the good ones with one of them wrong at a time (nil, NaN, infinities, huge and negative numbers, other types, long text), then 50 good calls at once, and returns how many it sent and what a RemoteFunction answered. What the server's handlers raised is under `stepErrors`; whether something was granted, ask the server.
+- `server()` makes a game server inside an Edit chunk, for parties, matchmaking, global events and locks: see below.
+- `saved(who)` returns every key with the player's id or name that the game has read or written, as `Store/key`, from a Play started with `--saves copy`.
+  In Edit of the published place it takes any player's name or id and reads their real saves, with no Open Cloud key: `rbx l --edit 'return saved("Ann")'` finds every key with that id in the stores the code names, also under spellings that only other players' keys have. Each has `now`, `savedAt` and `was`: by time, the fields that were different then.
+  `rbx l --edit 'return saved("Ann", function(saves) local save = saves["Main/Player_7"] assert(save.Coins == 5) save.Coins = 500 end)'` repairs them; an error in the function writes nothing. It writes only the keys the function changed, refuses one that the game has saved since the read, and returns `before` and `after`, with a `note` when the last save is so new that the player may be in the game, whose server would overwrite the repair.
 
 ```powershell
 rbx l --server "return stand(me, workspace.Lobby.Coin), change(function() return DataService.get(me).Coins end, function() Shop.Buy(me, 'Sword') end)"
@@ -53,6 +59,20 @@ rbx l --server "rec(me, Shop) stand(me, workspace.Map.Lava) task.wait(3) return 
 
 These report what the game did and throw only when they cannot run at all, so they need no `pcall` and no check around them.
 A `return` with several values or fields keeps the good ones when one raises an error: `{"coins":40,"level":"error: attempt to index nil with 'Level'"}`. The run still counts as failed, here and in `--server`, `--client` and `--result` of a test or wait. An unknown child or property names the nearest ones there are, or what the instance holds, and an error about nil names the expression that was nil and what its module has instead.
+
+## Several servers in one Edit chunk
+
+Studio runs one server, so code that spans servers is tested in Edit. Each `server()` loads the game's modules apart from the others and all share memory stores, data stores and messages that last for the chunk, start empty and ask Roblox for nothing, in a published place too:
+
+```powershell
+rbx l "local a, b = server(), server() local ann, bob = a.join('Ann', 1), b.join('Bob', 2) a.require('Queue').Add(ann) b.require('Queue').Add(bob) skip(61) return a.require('Queue').Pair(), a.calls"
+```
+
+- `a.require(NAME)` is that server's module, `a.game` its `game` with `JobId`, `Players` and the services. `server{MaxPlayers=, PlaceId=, PrivateServerId=}` sets what it differs in.
+- `a.join(name, userId, joinData)` returns a player with attributes, `Kick` and `GetJoinData`, but no character; `a.leave(player)`; `a.close()` runs `BindToClose`; `a.crash()` ends the server without it.
+- `skip(seconds)` moves the time of `os.time`, `os.clock` and every expiration on. `a.fail.GetAsync = 2` makes the next two such calls fail. `a.calls` counts them.
+- Every call takes 20 to 120 ms as if by network, so calls of two servers overlap: start them with `task.spawn` to find the race. Limits that raise an error on Roblox (1 KB a message, 32 KB a value, an expiration that is missing) do so here; request budgets do not.
+- Nobody is teleported, and `TeleportService` raises an error. Let the module take the function that moves players (`Match.Move = function(players, code) ... end`): the test's one calls `a.leave(player)` and `match.join(player.Name, player.UserId, { TeleportData = data })`.
 
 ## Wait and measure
 
@@ -76,7 +96,7 @@ To sample for longer or keep output, detach a runner: `rbx lc --detach NAME CODE
 The result carries `state`, captured `output`, `done` and the final `results`. A Renium call takes about 30 ms inside the process; the rest of what you measure is your shell.
 
 To time code, take `os.clock` around it in `lc` or `l --server`: a chunk's loop runs as in a game script and yields only after 0.2 s without a yield, which stops runaway loops. The answer then has a `warning` with the frames let through and their milliseconds; time less at once. Each turn of a loop costs about 3 ns more than in a game script.
-Edit runs the same code several times slower, so its times say nothing about the game. For the frame rate and the slowest scripts use `rbx perf -p 1 --seconds 5` ([performance](performance.md)).
+Edit runs the same code several times slower, so its times say nothing about the game. For what limits the frame rate and the slowest scripts use `rbx perf -p 1 --seconds 5` ([performance](performance.md)).
 
 For larger programs, pipe code to `rbx l -` or `rbx lc - PLAYER`, or run a file with `-f FILE`. In PowerShell, single-quote code and double an embedded apostrophe. Windows PowerShell 5.1 also drops double quotes inside an argument; Renium notices and runs nothing. There, put a backslash before each one (`'return game:GetService(\"Players\")'`), write Luau strings as `[[text]]` or pipe the code.
 
@@ -88,7 +108,7 @@ Only for what no command covers (computed edits): `rbx l --edit 'LUAU'` applies 
 
 Steps that check something and will run again belong in a kept check (`RENIUM/playtest.md`). For a cached long answer, run `rbx l --read-output FILE --offset 12000` or add `--grep TEXT` to filter lines before paging.
 
-After a failed step only what could spread a broken state is held: later pushes, saves and publishes, and after a failed edit or push also a Play start. Reads, `l`, `lc`, input, `play -x`, captures and edits that only touch files still run. A failed lookup (`sr`, `sg`, `in`, `q`, `status`) holds nothing; a failed `ck` does. Between calls sent together for one place only a failed change holds them, and the held one names it.
+After a failed step only what could spread a broken state is held: later pushes, saves and publishes, and after a failed edit or push also a Play start. Reads, `l`, `lc`, input, `play -x`, captures and edits that only touch files still run. A failed lookup (`sr`, `sg`, `in`, `q`, `status`) or picture (`sc`, `rs`, `re`, `co`) holds nothing; a failed `ck` does. Between calls sent together for one place only a failed change holds them, and the held one names it.
 A step whose arguments or Luau cannot run is refused before step 1 and counts as failed; the other steps run by the same rule.
 The answer names the failed and the skipped steps, a long one at its very start. `{"resume":"TOKEN"}` runs the skipped ones, with `steps` the corrected ones too, each in its place: several failed steps take several corrected `steps`. A file read after the missing edit is named too (`step 3 read the files without that edit`), and the resume runs it again. When a Play start was skipped, the resume also repeats the runtime steps after it.
 A long reply comes in pages: `{"more":"TOKEN"}` reads the next one, and the last eight pages can be read again.

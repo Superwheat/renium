@@ -49,12 +49,41 @@ pub(super) fn lines(seen: &Value, picture: Option<Pixels<'_>>) -> Vec<Line> {
     }
     if let Some(picture) = picture {
         off_center(seen, picture, &mut lines);
+        if let Some(thing) = seen["shown"].as_str().filter(|_| is_dark(picture)) {
+            lines.push((
+                64.,
+                format!("{thing}: almost black in this picture; add --lit to see it in light"),
+            ));
+        }
     }
     lines
 }
 
-/// The lines for a reply, worst first. One that this Studio was told in the
-/// last minutes is only named again, unless `named`: the call asked for it.
+/// Takes what a view says about motion out of it: the faults, and the facts.
+pub(super) fn judged(said: &mut Value) -> (Vec<Line>, Value) {
+    let wrong = lines(&json!({ "lines": said["lines"].take() }), None);
+    let motion = said["motion"].take();
+    *said = compact_json(said.take());
+    (wrong, motion)
+}
+
+/// Whether next to nothing in the middle of a picture can be made out.
+fn is_dark((width, height, rgba): Pixels<'_>) -> bool {
+    let (width, height) = (width as usize, height as usize);
+    let (mut seen, mut all) = (0, 0);
+    for y in (height / 4..height * 3 / 4).step_by(4) {
+        for x in (width / 4..width * 3 / 4).step_by(4) {
+            let start = (y * width + x) * 4;
+            seen += usize::from(rgba[start..start + 3].iter().any(|channel| *channel >= 28));
+            all += 1;
+        }
+    }
+    seen * 100 < all
+}
+
+/// The lines for a reply, worst first, what is new before what is not. One
+/// that this Studio was told in the last minutes is only named again, unless
+/// `named`: the call asked for it.
 pub(super) fn told(
     bridge: &BridgeServer,
     mut lines: Vec<Line>,
@@ -65,7 +94,6 @@ pub(super) fn told(
         return None;
     }
     lines.sort_by(|a, b| b.0.total_cmp(&a.0));
-    lines.truncate(MOST_LINES);
     let studio = bridge
         .runtime_pin_for_selector(BridgeTarget::Edit, None)
         .map(|pin| pin.runtime_id)
@@ -78,13 +106,15 @@ pub(super) fn told(
             .iter()
             .any(|(_, place, told)| *place == studio && *told == line);
         if known && !named {
-            again.push(line.split(": ").next().unwrap_or_default().to_string());
-            continue;
+            if again.len() < MOST_LINES {
+                again.push(line.split(": ").next().unwrap_or_default().to_string());
+            }
+        } else if full.len() < MOST_LINES {
+            if !known {
+                memory.push((Instant::now(), studio.clone(), line.clone()));
+            }
+            full.push(line);
         }
-        if !known {
-            memory.push((Instant::now(), studio.clone(), line.clone()));
-        }
-        full.push(line);
     }
     if !again.is_empty() {
         full.push(format!("as told before: {}", again.join(", ")));
@@ -388,6 +418,25 @@ mod tests {
     }
 
     #[test]
+    fn a_thing_in_a_black_picture_is_said_to_need_light() {
+        let told_of = |ground: u8, lamp: u32, seen: Value| {
+            let mut rgba = [ground, ground, ground / 2, 255].repeat(400 * 300);
+            for y in 150..150 + lamp {
+                for x in 200..200 + lamp {
+                    rgba[((y * 400 + x) * 4) as usize] = 200;
+                }
+            }
+            lines(&seen, Some((400, 300, &rgba))).len()
+        };
+        let cave = json!({ "shown": "Workspace.Cave" });
+        assert_eq!(told_of(9, 0, cave.clone()), 1);
+        assert_eq!(told_of(9, 8, cave.clone()), 1);
+        assert_eq!(told_of(9, 40, cave.clone()), 0, "a lamp shows it");
+        assert_eq!(told_of(35, 0, cave), 0, "night");
+        assert_eq!(told_of(9, 0, json!({})), 0);
+    }
+
+    #[test]
     fn a_view_is_taken_on_the_client_and_given_back() {
         let (bridge, calls) = device::tests::studio(
             |_, params| match params["action"].as_str() {
@@ -396,22 +445,36 @@ mod tests {
                     "lookAt": "Workspace.Pet", "from": [1.234, 5, -9.87],
                 }),
                 Some("prepare") => json!({ "ok": true, "token": "t", "held": false }),
-                _ => json!({ "ok": params["token"] == "t" }),
+                _ => json!({
+                    "ok": params["token"] == "t", "sounds": params["startedUnixMs"],
+                }),
             },
             &["Ann"],
         );
         let look = |args: CameraArgs| {
-            View::take(&bridge, BridgeTarget::Client, Some("Ann"), &args, Some(65.))
+            let watched = Watched {
+                seconds: 65.,
+                sounds: false,
+            };
+            View::take(
+                &bridge,
+                BridgeTarget::Client,
+                Some("Ann"),
+                &args,
+                Some(watched),
+            )
         };
-        assert!(look(CameraArgs::default()).unwrap().is_none());
         let view = look(CameraArgs {
             look_at: Some("Workspace.Pet".into()),
             no_ui: true,
             ..Default::default()
         });
         assert_eq!(
-            view.unwrap().unwrap().give_back(&bridge).unwrap(),
-            json!({ "lookAt": "Workspace.Pet", "from": [1.2, 5.0, -9.9], "fov": 70 })
+            view.unwrap()
+                .unwrap()
+                .give_back(&bridge, Some((9, 60.)))
+                .unwrap(),
+            json!({ "lookAt": "Workspace.Pet", "from": [1.2, 5.0, -9.9], "fov": 70, "sounds": 9 })
         );
         let point = |from: &str| CameraArgs {
             look_at: Some("1,2,3".into()),
@@ -432,7 +495,10 @@ mod tests {
             (&sent["hideUi"], &sent["seconds"]),
             (&json!(true), &json!(65.))
         );
-        assert_eq!(calls[1].1, json!({ "action": "restore", "token": "t" }));
+        assert_eq!(
+            calls[1].1,
+            json!({ "action": "restore", "token": "t", "startedUnixMs": 9, "seconds": 60. })
+        );
         assert_eq!(calls[2].1["lookAt"], json!([1., 2., 3.]));
         assert_eq!(calls[2].1["position"], json!([-4., 5., 6.]));
         assert_eq!(calls.len(), 3);
@@ -457,6 +523,15 @@ mod tests {
             told(&bridge, lines(&changed, None), false).unwrap(),
             ["Hud.B5: 12 px, too small to tap", "as told before: Hud.B6"]
         );
+        let rest = told(&bridge, lines(&seen, None), false).unwrap();
+        assert_eq!(
+            rest[..2],
+            [
+                "Hud.B1: 9 px, too small to tap",
+                "Hud.B0: 9 px, too small to tap"
+            ]
+        );
+        assert!(rest[2].starts_with("as told before: Workspace.Dummy, Hud.B6"));
         assert_eq!(told(&bridge, lines(&changed, None), true).unwrap().len(), 2);
         assert_eq!(told(&bridge, lines(&json!({}), None), false), None);
         let built = json!({ "edit": {

@@ -406,7 +406,7 @@ fn batch_token(result: &Value) -> String {
 fn a_stopped_batch_goes_on_with_only_the_corrected_step() {
     for (index, failing) in [
         json!({"args": ["ck", "-"], "stdin": "local = 1\n"}),
-        json!(["rf", "missing.mp4", "-o", "sheet.png"]),
+        json!(["ck", "missing.luau"]),
     ]
     .into_iter()
     .enumerate()

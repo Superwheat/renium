@@ -12,15 +12,18 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::Args;
 use serde_json::{Value, json};
 
+use super::block_move::{Side, move_block};
+use super::requires::{Written, astray, circle_with, stands_at};
 use super::tools::{
     ScriptMapping, has_script_extension, read_script, relative, resolve_read_target,
+    scripts_of_folder, split_target,
 };
 use crate::app::output::{ReportedFailure, emit_global_output};
 use crate::bytecode::apply_file_mutations;
 use crate::bytecode::edit::{ScriptFileEntry, register_script_file};
 use crate::cli::syntax::syntax_failure;
 use crate::cli::{BridgeConnectionArgs, ProjectSourceArgs, PushEditorChangesArgs};
-use crate::cloud::assets::named::{note_settled, script_faults};
+use crate::cloud::assets::named::script_faults;
 use crate::project::config::{self, LoadedProject};
 use crate::project::experience::project_path;
 use crate::project::package_links::refuse_read_only_copy;
@@ -31,13 +34,15 @@ use crate::system::files::write_utf8_file;
 const SHOWN_LINES: usize = 40;
 /// Line numbers listed for an OLD that occurs several times.
 const LISTED_OCCURRENCES: usize = 20;
+/// The scripts an answer names of those a call edited.
+const LISTED_FILES: usize = 20;
 /// The share of an OLD's text a place must hold to be named as the closest.
 const CLOSE_ENOUGH: f64 = 0.6;
 
 #[derive(Args)]
 pub(crate) struct ScriptEditArgs {
     #[arg(
-        help = "Script file, instance path (ServerScriptService.Main) or a name only one script has",
+        help = "Script file, instance path (ServerScriptService.Main) or a name only one script has; a folder or a pattern (src/**/*Service.luau) stands for all of its scripts",
         value_name = "FILE"
     )]
     file: String,
@@ -57,7 +62,7 @@ pub(crate) struct ScriptEditArgs {
     )]
     more_files: Vec<String>,
     #[arg(
-        help = "Replace every occurrence of each OLD (at least one) instead of exactly one",
+        help = "Replace every occurrence of each OLD (at least one) instead of exactly one, in a folder those of all its scripts",
         long
     )]
     all: bool,
@@ -69,6 +74,13 @@ pub(crate) struct ScriptEditArgs {
         conflicts_with = "all"
     )]
     new: bool,
+    #[arg(
+        help = "Move the lines or the parts named after FILE (rbx se Shop:120-310 --to ShopPrices, rbx se Shop:Buy,Sell --to src/ServerScriptService/Lib/Trade) into this module, a new one beside FILE where no script has the name: what only they use goes along, requires and services they need are made there too, and FILE keeps aliases of what it or others still call",
+        long,
+        value_name = "MODULE",
+        conflicts_with_all = ["all", "new"]
+    )]
+    to: Option<String>,
 }
 
 impl ScriptEditArgs {
@@ -94,6 +106,8 @@ struct Request {
     /// of stdin.
     new: bool,
     draft: Option<String>,
+    /// The module the parts named after the first target move into.
+    to: Option<String>,
     all: bool,
     no_push: bool,
     place: Option<String>,
@@ -137,6 +151,7 @@ fn edit_request(mut args: ScriptEditArgs) -> Result<Request> {
         targets: Vec::new(),
         new: args.new,
         draft: None,
+        to: args.to,
         all: args.all,
         no_push: args.no_push,
         place: None,
@@ -151,6 +166,9 @@ fn edit_request(mut args: ScriptEditArgs) -> Result<Request> {
         match value.as_str() {
             "--all" => request.all = true,
             "--no-push" => request.no_push = true,
+            "--to" if request.to.is_none() && target.pairs.is_empty() => {
+                request.to = Some(values.next().context("--to needs a MODULE after it")?);
+            }
             "--place" => {
                 request.place = Some(values.next().context("--place needs a value after it")?);
             }
@@ -183,6 +201,9 @@ fn edit_request(mut args: ScriptEditArgs) -> Result<Request> {
                 );
                 request.targets.push(finished);
             }
+            _ if request.to.is_some() => bail!(
+                "--to takes one FILE with its lines or parts and the module they go to (rbx se Shop:120-310 --to ShopPrices), no OLD NEW pairs"
+            ),
             "" => bail!(
                 "Pair {} of {} has an empty OLD",
                 target.pairs.len() + 1,
@@ -203,7 +224,9 @@ fn edit_request(mut args: ScriptEditArgs) -> Result<Request> {
     }
     request.targets.push(target);
     let mut targets = request.targets.iter();
-    if let Some(empty) = targets.find(|target| target.pairs.is_empty() && !request.new) {
+    if let Some(empty) =
+        targets.find(|target| target.pairs.is_empty() && !request.new && request.to.is_none())
+    {
         bail!(
             "{} has no OLD NEW pair (rbx se FILE OLD NEW; rbx se FILE --new DRAFT creates a script)",
             empty.file
@@ -629,6 +652,13 @@ enum Refusal {
         lines: Vec<usize>,
         renumbered: bool,
     },
+    /// The OLD of a folder's pair that none of its scripts has, or several do.
+    InFolder {
+        folder: String,
+        pair: usize,
+        scripts: usize,
+        places: Vec<(String, usize)>,
+    },
     Syntax {
         file: String,
         edited: bool,
@@ -706,6 +736,30 @@ impl Refusal {
                     lines.len()
                 )
             }
+            Self::InFolder {
+                folder,
+                pair,
+                scripts,
+                places,
+            } => {
+                if places.is_empty() {
+                    return format!(
+                        "{folder} pair {pair}: none of its {scripts} scripts has OLD; `rbx sg OLD --in {folder}` searches them"
+                    );
+                }
+                let found = places.iter().map(|(_, found)| found).sum::<usize>();
+                let shown = places.iter().take(LISTED_OCCURRENCES);
+                let mut listed = shown
+                    .map(|(file, found)| format!("{file} {found}"))
+                    .collect::<Vec<_>>();
+                if places.len() > LISTED_OCCURRENCES {
+                    listed.push(format!("{} more", places.len() - LISTED_OCCURRENCES));
+                }
+                format!(
+                    "{folder} pair {pair}: OLD occurs {found} times ({}); --all replaces every one",
+                    listed.join(", ")
+                )
+            }
             Self::Syntax {
                 file,
                 edited,
@@ -779,6 +833,20 @@ impl Refusal {
                     value["linesAfterEarlierPairs"] = json!(true);
                 }
                 value
+            }
+            Self::InFolder {
+                folder,
+                pair,
+                places,
+                ..
+            } => {
+                let found = places.iter().map(|(_, found)| found).sum::<usize>();
+                let error = match found {
+                    0 => "OLD not found".to_string(),
+                    _ => format!("OLD occurs {found} times"),
+                };
+                let files = places.iter().map(|(file, _)| file).collect::<Vec<_>>();
+                json!({ "folder": folder, "pair": pair, "error": error, "files": files })
             }
             Self::Syntax {
                 file,
@@ -878,32 +946,41 @@ struct Edited {
     text: String,
     edits: usize,
     lines: Vec<(usize, usize)>,
+    /// How often each pair's OLD was there.
+    found: Vec<usize>,
 }
+
+/// A pair and, where its target is a folder, which of the targets that is.
+type Asked<'a> = (&'a Pair, Option<usize>);
 
 /// Applies a file's pairs in order to its text and checks the result's
 /// syntax. A pair that does not apply or a result that does not parse is
 /// added to `refusals`, and the pairs after a failed one are still tried so
-/// one call reports every miss.
+/// one call reports every miss. How often the OLD of a folder's pair may
+/// occur is not for one of its files to say.
 fn edit_text(
     file: &str,
     original: &str,
-    pairs: &[&Pair],
+    pairs: &[Asked],
     all: bool,
     refusals: &mut Vec<Refusal>,
 ) -> Option<Edited> {
     let refused_before = refusals.len();
     let mut text = original.to_string();
     let mut spans: Vec<Range<usize>> = Vec::new();
-    for (index, pair) in pairs.iter().enumerate() {
+    let mut found = vec![0; pairs.len()];
+    for (index, (pair, folder)) in pairs.iter().enumerate() {
         let old = lf(&pair.old);
-        match replace(&text, &old, &lf(&pair.new), all) {
+        match replace(&text, &old, &lf(&pair.new), all || folder.is_some()) {
             Ok(replaced) => {
+                found[index] = replaced.spans.len();
                 for span in &mut spans {
                     *span = moved(span.start, &replaced, false)..moved(span.end, &replaced, true);
                 }
                 spans.extend(replaced.spans.iter().cloned());
                 text = replaced.text;
             }
+            Err(Miss::Absent) if folder.is_some() => {}
             Err(miss) => {
                 refusals.push(miss_refusal(file, index + 1, original, &text, &old, miss));
             }
@@ -922,6 +999,7 @@ fn edit_text(
         lines: line_ranges(&text, &spans),
         edits: spans.len(),
         text,
+        found,
     })
 }
 
@@ -975,27 +1053,70 @@ fn plan(loaded: &LoadedProject, request: &Request) -> Result<Result<Vec<Change>,
     let root = loaded.root.as_path();
     let source = root.join(&loaded.project.source_root);
     let mapping = ScriptMapping::new(root, &source);
-    let mut files: Vec<(PathBuf, Vec<&Pair>)> = Vec::new();
-    for target in &request.targets {
-        let path = resolve_read_target(&mapping, &target.file).map_err(failed)?;
-        refuse_read_only_copy(loaded, &path)?;
-        match files.iter_mut().find(|(known, _)| *known == path) {
-            Some((_, pairs)) => pairs.extend(&target.pairs),
-            None => files.push((path, target.pairs.iter().collect())),
+    let mut files: Vec<(PathBuf, Vec<Asked>)> = Vec::new();
+    let mut folders = BTreeMap::new();
+    for (position, target) in request.targets.iter().enumerate() {
+        let (paths, folder) = match resolve_read_target(&mapping, &target.file) {
+            Ok(path) => (vec![path], None),
+            Err(failure) => {
+                let paths = scripts_of_folder(&mapping, &target.file).map_err(failed)?;
+                if paths.is_empty() {
+                    return Err(failed(failure));
+                }
+                folders.insert(position, paths.len());
+                (paths, Some(position))
+            }
+        };
+        for path in paths {
+            let pairs = target.pairs.iter().map(|pair| (pair, folder));
+            match files.iter_mut().find(|(known, _)| *known == path) {
+                Some((_, asked)) => asked.extend(pairs),
+                None => files.push((path, pairs.collect())),
+            }
         }
     }
     let mut changes = Vec::new();
     let mut refusals = Vec::new();
+    // Where the pairs of a folder apply: the file and how often.
+    let mut places = BTreeMap::<(usize, &str), Vec<(String, usize)>>::new();
     for (path, pairs) in files {
         let file = relative(root, &path);
         let original = read_script(&path, "script-edit").map_err(failed)?;
-        if let Some(edited) = edit_text(&file, &original, &pairs, request.all, &mut refusals) {
+        let edited = edit_text(&file, &original, &pairs, request.all, &mut refusals);
+        let Some(edited) = edited else {
+            continue;
+        };
+        let mut is_edited = false;
+        for ((pair, folder), found) in pairs.iter().zip(&edited.found) {
+            is_edited |= folder.is_none() || *found > 0;
+            if let Some(folder) = folder.filter(|_| *found > 0) {
+                let places = places.entry((folder, &pair.old)).or_default();
+                places.push((file.clone(), *found));
+            }
+        }
+        if is_edited {
+            refuse_read_only_copy(loaded, &path)?;
             changes.push(Change {
                 path,
                 file,
                 original,
                 edited,
             });
+        }
+    }
+    for (folder, scripts) in folders {
+        let target = &request.targets[folder];
+        for (index, pair) in target.pairs.iter().enumerate() {
+            let places = places.remove(&(folder, &*pair.old)).unwrap_or_default();
+            let found = places.iter().map(|(_, found)| found).sum::<usize>();
+            if found == 0 || found > 1 && !request.all {
+                refusals.push(Refusal::InFolder {
+                    folder: target.file.clone(),
+                    pair: index + 1,
+                    scripts,
+                    places,
+                });
+            }
         }
     }
     Ok(if refusals.is_empty() {
@@ -1055,6 +1176,11 @@ fn push_to_studio(root: &Path, target: &PushTarget) -> Result<Value> {
     args.project.project_root = root.to_path_buf();
     args.defer_to_live_sync = live_sync_watches(root, target);
     crate::editor::sync::push_editor_changes_result(args)
+}
+
+/// Pushes script files another command wrote, and tells what became of it.
+pub(crate) fn push_files(root: &Path, files: &[PathBuf]) -> Result<Value> {
+    push_outcome(push_to_studio(root, &PushTarget::Files(files)))
 }
 
 /// Whether Live Sync watches every file of the push, so a running session
@@ -1145,13 +1271,25 @@ fn push_text(push: &Value) -> String {
     text
 }
 
-/// `faults` is what is wrong with the assets the written text names.
-fn finish(files: Vec<(String, Value)>, push: Value, faults: Vec<String>) -> Result<()> {
+fn finish(files: Vec<(String, Value)>, push: Value, faults: Faults) -> Result<()> {
     let (mut lines, records): (Vec<String>, Vec<Value>) = files.into_iter().unzip();
+    if lines.len() > LISTED_FILES {
+        let edits = records.iter().filter_map(|record| record["edits"].as_u64());
+        let (scripts, edits) = (lines.len(), edits.sum::<u64>());
+        lines.truncate(LISTED_FILES);
+        lines.push(format!("{edits} edits in {scripts} scripts in all"));
+    }
     lines.push(push_text(&push));
     let mut record = json!({ "ok": true, "files": records, "push": push });
-    note_settled(&mut record, faults.clone());
-    lines.extend(faults);
+    for (key, faults) in faults.into_iter().filter(|(_, faults)| !faults.is_empty()) {
+        record[key] = json!(faults);
+        let is_asset = key == "assets";
+        let told = faults.into_iter().map(|fault| match is_asset {
+            true => fault,
+            false => format!("{key}: {fault}"),
+        });
+        lines.extend(told);
+    }
     emit_global_output(&record, &lines.join("\n"))
 }
 
@@ -1311,16 +1449,27 @@ pub(crate) fn check(args: ScriptEditArgs) -> Result<()> {
     }
 }
 
-/// Runs `push` while Roblox is asked for the assets the written texts name,
-/// each given with the text before it, and gives what is wrong with them too.
+/// What is wrong with the written texts, by the key an answer lists it under.
+type Faults = Vec<(&'static str, Vec<String>)>;
+
+/// Runs `push` while Roblox is asked for the assets the written texts name and
+/// the project for what else they do, and gives what is wrong with them too.
 fn push_and_faults(
-    texts: &[(&str, &str)],
+    loaded: &LoadedProject,
+    texts: &[Written],
     push: impl FnOnce() -> Result<Value>,
-) -> Result<(Value, Vec<String>)> {
+) -> Result<(Value, Faults)> {
     std::thread::scope(|scope| {
-        let faults = scope.spawn(|| script_faults(texts));
+        let assets = texts
+            .iter()
+            .map(|text| (text.before.unwrap_or_default(), text.now));
+        let assets = assets.collect::<Vec<_>>();
+        let assets = scope.spawn(move || script_faults(&assets));
+        let names = scope.spawn(|| astray(loaded, texts));
         let outcome = push()?;
-        Ok((outcome, faults.join().unwrap_or_default()))
+        let mut faults = names.join().unwrap_or_default();
+        faults.push(("assets", assets.join().unwrap_or_default()));
+        Ok((outcome, faults))
     })
 }
 
@@ -1336,7 +1485,12 @@ fn create(
         return refuse(&[refusal]);
     }
     let created = add_script(loaded, &path, &source, !request.no_push)?;
-    let (outcome, faults) = push_and_faults(&[("", &source)], || {
+    let text = Written {
+        file: &created.path,
+        before: None,
+        now: &source,
+    };
+    let (outcome, faults) = push_and_faults(loaded, &[text], || {
         if request.no_push {
             return Ok(json!({ "pushed": false, "reason": "noPush" }));
         }
@@ -1367,6 +1521,177 @@ fn create(
     finish(vec![(text, record)], outcome, faults)
 }
 
+/// The file of the module `--to` names: a script there is, or else the path of
+/// a new one, beside the script `from` where only a name is given.
+fn module_file(
+    loaded: &LoadedProject,
+    mapping: &ScriptMapping,
+    from: &Path,
+    module: &str,
+) -> Result<(PathBuf, bool)> {
+    let refusal = match resolve_read_target(mapping, module) {
+        Ok(path) => return Ok((path, false)),
+        Err(failure) => failed(failure),
+    };
+    if !mapping.scripts_named(module).is_empty() {
+        return Err(refusal);
+    }
+    let file = without_game(module);
+    let file = match file {
+        _ if has_script_extension(Path::new(file)) => file.to_string(),
+        _ if file.contains('/') => format!("{file}.luau"),
+        _ if file.contains('.') => format!("{}.luau", file.replace('.', "/")),
+        _ => {
+            let beside = from.with_file_name(format!("{file}.luau"));
+            relative(&loaded.root, &beside)
+        }
+    };
+    if [".server.", ".client."]
+        .iter()
+        .any(|role| file.contains(role))
+    {
+        bail!("--to {module}: the lines go into a ModuleScript, whose file is named Name.luau");
+    }
+    Ok((new_script_path(loaded, &file)?, true))
+}
+
+/// `rbx se SCRIPT:LINES --to MODULE`.
+fn move_to_module(
+    loaded: &LoadedProject,
+    request: &Request,
+    module: &str,
+    push: Push,
+) -> Result<()> {
+    let typed = &request.targets[0].file;
+    let (script, ranges, asked) = split_target(typed);
+    if ranges.is_empty() && asked.is_empty() {
+        bail!(
+            "Say which lines or parts of {script} go: `rbx se {script}:120-310 --to {module}` or `rbx se {script}:Buy,Sell --to {module}`"
+        );
+    }
+    let ranges = ranges.into_iter();
+    let ranges = ranges.map(|(first, last)| (first, last.unwrap_or(usize::MAX)));
+    let ranges = ranges.collect::<Vec<_>>();
+    let editing = crate::system::project_access::edit_scripts(&loaded.root)?;
+    let source_root = loaded.root.join(&loaded.project.source_root);
+    let mapping = ScriptMapping::new(&loaded.root, &source_root);
+    let from = resolve_read_target(&mapping, script).map_err(failed)?;
+    refuse_read_only_copy(loaded, &from)?;
+    let (to, is_new) = module_file(loaded, &mapping, &from, module)?;
+    if to == from {
+        bail!("{script} and --to {module} are the same script");
+    }
+    let place = |file: &Path| {
+        crate::editor::paths::service_from_changed_path(&source_root, file)
+            .and_then(|service| {
+                crate::editor::paths::infer_editor_source_path_spec(&source_root, &service, file)
+            })
+            .map(|spec| spec.path_segments)
+            .with_context(|| {
+                format!(
+                    "{} is not in a service's folder",
+                    relative(&loaded.root, file)
+                )
+            })
+    };
+    let (from_place, to_place) = (place(&from)?, place(&to)?);
+    let before = read_script(&from, "script-edit").map_err(failed)?;
+    let there = match is_new {
+        true => String::new(),
+        false => {
+            refuse_read_only_copy(loaded, &to)?;
+            read_script(&to, "script-edit").map_err(failed)?
+        }
+    };
+    let map = mapping.built().map_err(failed)?;
+    let moved = move_block(
+        &Side {
+            name: script,
+            path: &from_place,
+            source: &lf(&before),
+        },
+        (&ranges, &asked),
+        &Side {
+            name: module,
+            path: &to_place,
+            source: &lf(&there),
+        },
+        &|path| stands_at(map, path),
+    )
+    .map_err(|refusal| anyhow!(refusal))?;
+    let texts = [(&*from_place, &*moved.from), (&*to_place, &*moved.to)];
+    if !is_new && let Some(circle) = circle_with(&loaded.root, map, &to_place, texts) {
+        bail!("{module} would require itself in a circle: {circle}; nothing was moved");
+    }
+    let with_breaks = |text: String, like: &str| match like.contains("\r\n") {
+        true => text.replace('\n', "\r\n"),
+        false => text,
+    };
+    let left = with_breaks(moved.from, &before);
+    let given = with_breaks(moved.to, if is_new { &before } else { &there });
+    let mut writes = BTreeMap::from([(from.clone(), left.clone().into_bytes())]);
+    let created = if is_new {
+        drop(editing);
+        let created = add_script(loaded, &to, &given, !request.no_push)?;
+        apply_file_mutations(&writes, &[])?;
+        Some(created)
+    } else {
+        writes.insert(to.clone(), given.clone().into_bytes());
+        apply_file_mutations(&writes, &[])?;
+        None
+    };
+    let texts = [(&from, &before, &left), (&to, &there, &given)];
+    let texts = texts.map(|(file, before, now)| Written {
+        file,
+        before: Some(before),
+        now,
+    });
+    let (outcome, faults) = push_and_faults(loaded, &texts, || {
+        if request.no_push {
+            return Ok(json!({ "pushed": false, "reason": "noPush" }));
+        }
+        if let Some((settings_file, settings_ids)) =
+            created.as_ref().and_then(|created| created.stored.as_ref())
+        {
+            let target = PushTarget::Stored {
+                settings_file,
+                settings_ids,
+            };
+            let outcome = push_outcome(push(&loaded.root, &target))?;
+            if outcome["pushed"] != true && outcome["reason"] != "unchanged" {
+                return Ok(outcome);
+            }
+        }
+        push_outcome(push(
+            &loaded.root,
+            &PushTarget::Files(&[to.clone(), from.clone()]),
+        ))
+    })?;
+    let (from, to) = (relative(&loaded.root, &from), relative(&loaded.root, &to));
+    let lines = given.lines().count();
+    let what = match created {
+        Some(_) => format!("{to}: new ModuleScript, {lines} lines"),
+        None => format!("{to}: {lines} lines now"),
+    };
+    let told = moved.told.iter().map(|told| format!("\n{told}"));
+    let went = format!(
+        "{from}: {} moved there{}",
+        lines_text(&moved.lines),
+        told.collect::<String>()
+    );
+    let files = vec![
+        (
+            what,
+            json!({ "file": to, "created": is_new, "lineCount": lines }),
+        ),
+        (
+            went,
+            json!({ "file": from, "lines": moved.lines, "notes": moved.told }),
+        ),
+    ];
+    finish(files, outcome, faults)
+}
+
 pub(crate) fn script_edit_command(args: ScriptEditArgs, project: Option<&Path>) -> Result<()> {
     crate::app::context::with_stdin_reader(|stdin| run(args, project, stdin, &push_to_studio))
 }
@@ -1387,6 +1712,9 @@ pub(crate) fn run(
     if request.new {
         return create(&loaded, &request, stdin, push);
     }
+    if let Some(module) = &request.to {
+        return move_to_module(&loaded, &request, module, push);
+    }
     let editing = crate::system::project_access::edit_scripts(&loaded.root)?;
     let changes = match plan(&loaded, &request)? {
         Ok(changes) => changes,
@@ -1394,10 +1722,13 @@ pub(crate) fn run(
     };
     let written = write_changes(&changes)?;
     drop(editing);
-    let texts = (changes.iter())
-        .map(|change| (change.original.as_str(), change.edited.text.as_str()))
-        .collect::<Vec<_>>();
-    let (outcome, faults) = push_and_faults(&texts, || {
+    let texts = changes.iter().map(|change| Written {
+        file: &change.path,
+        before: Some(&change.original),
+        now: &change.edited.text,
+    });
+    let texts = texts.collect::<Vec<_>>();
+    let (outcome, faults) = push_and_faults(&loaded, &texts, || {
         if written.is_empty() {
             Ok(json!({ "pushed": false, "reason": "noChange" }))
         } else if request.no_push {
@@ -1441,7 +1772,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let mut refusals = Vec::new();
-        let pairs = pairs.iter().collect::<Vec<_>>();
+        let pairs = pairs.iter().map(|pair| (pair, None)).collect::<Vec<_>>();
         match edit_text("src/A.luau", original, &pairs, all, &mut refusals) {
             Some(edited) => {
                 let summary = format!("{} {}", edited.edits, lines_text(&edited.lines));
@@ -1597,9 +1928,10 @@ mod tests {
                 "{\n  \"schemaVersion\": 1\n}\n",
             )
             .unwrap();
-            fs::create_dir_all(root.join("src")).unwrap();
             for (name, text) in files {
-                fs::write(root.join("src").join(name), text).unwrap();
+                let file = root.join("src").join(name);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, text).unwrap();
             }
             Self { root }
         }
@@ -1741,6 +2073,66 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_stands_for_all_of_its_scripts() {
+        let project = Project::new("se-folder", &[("Kit/A.luau", A), ("Kit/B.luau", B)]);
+        for (args, told, a, b) in [
+            (
+                &["src/Kit", "= 1", "= 2"][..],
+                "src/Kit pair 1: OLD occurs 3 times (src/Kit/A.luau 1, src/Kit/B.luau 2); --all replaces every one\nnothing written\n",
+                A,
+                B,
+            ),
+            (
+                &["src/Kit", "= 7", "= 2", "--all"],
+                "src/Kit pair 1: none of its 2 scripts has OLD; `rbx sg OLD --in src/Kit` searches them\nnothing written\n",
+                A,
+                B,
+            ),
+        ] {
+            let ran = project.text(args);
+            assert_eq!(ran.stdout, told);
+            assert_eq!(
+                (project.read("Kit/A.luau"), project.read("Kit/B.luau")),
+                (a.into(), b.into())
+            );
+        }
+        let ran = project.text(&["src/Kit", "= 1", "= gone", "--all"]);
+        assert_eq!(
+            ran.stdout,
+            "src/Kit/A.luau: 1 edit, line 1\nsrc/Kit/B.luau: 2 edits, lines 1-2\npushed, verified\nundefinedNames: src/Kit/A.luau:1: gone\nundefinedNames: src/Kit/B.luau:1,2: gone\n"
+        );
+        assert_eq!(project.read("Kit/B.luau"), B.replace("= 1", "= gone"));
+        assert_eq!(ran.pushes.len(), 1);
+
+        let project = Project::new(
+            "se-block",
+            &[
+                (
+                    "ReplicatedStorage/Kit.luau",
+                    "local Kit = {}\nfunction Kit.Add(a, b)\n\treturn a + b\nend\nfunction Kit.Sub(a, b)\n\treturn a - b\nend\nreturn Kit\n",
+                ),
+                (
+                    "ReplicatedStorage/Sums.luau",
+                    "local Sums = {}\n\nreturn Sums\n",
+                ),
+            ],
+        );
+        let ran = project.text(&["Kit:Add", "--to", "Sums"]);
+        assert_eq!(
+            ran.stdout,
+            "src/ReplicatedStorage/Sums.luau: 7 lines now\nsrc/ReplicatedStorage/Kit.luau: lines 2-4 moved there\nstill in Kit, as aliases: Kit.Add\npushed, verified\n"
+        );
+        assert_eq!(
+            project.read("ReplicatedStorage/Sums.luau"),
+            "local Sums = {}\n\nfunction Sums.Add(a, b)\n\treturn a + b\nend\n\nreturn Sums\n"
+        );
+        assert_eq!(
+            project.read("ReplicatedStorage/Kit.luau"),
+            "local Kit = {}\nlocal Sums = require(script.Parent.Sums)\nKit.Add = Sums.Add\nfunction Kit.Sub(a, b)\n\treturn a - b\nend\nreturn Kit\n"
+        );
+    }
+
+    #[test]
     fn the_first_file_may_follow_the_file_option_too() {
         let project = Project::new("se-file-first", &[("A.luau", A), ("B.luau", B)]);
         let files = ["-f", "src/A.luau", "local a = 1", "local a = 2"];
@@ -1775,6 +2167,7 @@ mod tests {
                 .to_string(),
                 edits: 1,
                 lines: vec![(1, 1)],
+                found: vec![1],
             },
         };
         let error =

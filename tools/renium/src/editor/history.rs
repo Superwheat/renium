@@ -507,12 +507,7 @@ fn requested_file(project_root: &Path, src_root: &Path, path: &Path) -> Result<P
     }
 }
 
-fn add_studio_result(output: &mut Value, mut studio: Value) {
-    if studio["heldForReview"] == true {
-        studio["next"] = json!(
-            "The files are restored, but Studio waits for approval. Explain the changes in `review`, ask the user, then push the restored files with `rbx ps FILES --yes`."
-        );
-    }
+fn add_studio_result(output: &mut Value, studio: Value) {
     output["ok"] = studio["ok"].clone();
     output["studio"] = studio;
 }
@@ -1212,7 +1207,7 @@ fn apply_reverted_paths(
             slow_import: args.slow_import,
             changed_paths,
             verify_sources: true,
-            verify: false,
+            yes: true,
             ..PushEditorChangesArgs::new(
                 ProjectSourceArgs {
                     project_root,
@@ -1252,23 +1247,15 @@ mod tests {
     use crate::system::files::{create_unique_directory, service_settings_path};
 
     #[test]
-    fn a_revert_studio_did_not_take_fails_and_keeps_its_own_next_step() {
-        let added = |studio: Value| {
+    fn a_revert_studio_did_not_take_fails_with_what_the_push_answered() {
+        for studio in [
+            json!({ "ok": false, "conflicts": ["src/A.luau"], "next": "rbx pl" }),
+            json!({ "ok": true, "verified": true }),
+        ] {
             let mut output = json!({ "ok": true });
-            add_studio_result(&mut output, studio);
-            output
-        };
-        let held = added(json!({
-            "ok": false, "heldForReview": true, "next": "rerun with --yes", "review": []
-        }));
-        assert_eq!(held["ok"], false);
-        let next = held["studio"]["next"].as_str().unwrap();
-        assert!(next.contains("`rbx ps FILES --yes`"), "{next}");
-        let pushed = json!({ "ok": true, "verified": true });
-        assert_eq!(
-            added(pushed.clone()),
-            json!({ "ok": true, "studio": pushed })
-        );
+            add_studio_result(&mut output, studio.clone());
+            assert_eq!(output, json!({ "ok": studio["ok"], "studio": studio }));
+        }
     }
 
     fn instance(

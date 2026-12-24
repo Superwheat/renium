@@ -505,7 +505,7 @@ impl Manager {
             "profiles": profiles,
             "backend": platform::backend_name(),
             "calibrated": self.calibration_is_current(state),
-            "note": "Device names are approximate performance references, not hardware emulation"
+            "note": format!("Device names are approximate performance references. {LIMITS}")
         }))
     }
 
@@ -991,6 +991,7 @@ impl Manager {
             "calibrated": self.calibration_is_current(state),
             "memoryCapsCanCrashStudio": state.enrollments.iter().any(|entry| entry.readback.memory_cap_bytes.is_some()),
             "studios": studios,
+            "limits": (!selected.is_null()).then_some(LIMITS),
             "error": state.last_error,
         })
     }
@@ -1006,6 +1007,8 @@ impl Manager {
             .with_context(|| format!("Failed to save {}", path.display()))
     }
 }
+
+const LIMITS: &str = "A profile limits the CPU, cores and memory of Studio's processes, not the GPU, memory speed, storage or screen: judge the GPU by gpuMs of `rbx perf -p 1 --seconds 5` at the level `rbx gfx` sets";
 
 fn phase_name(phase: TransitionPhase) -> &'static str {
     match phase {
@@ -1082,7 +1085,7 @@ fn normalize_saved_name(value: &str) -> Result<String> {
     Ok(name)
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     current_millis().min(u128::from(u64::MAX)) as u64
 }
 

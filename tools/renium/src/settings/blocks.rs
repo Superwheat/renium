@@ -4313,6 +4313,39 @@ pub(crate) fn same_structure_frame(left: &[u8], right: &[u8]) -> bool {
             == right.bytes[right.structure.at..right.structure.at + right.structure.len]
 }
 
+/// The rows of each of two v12 files, whose instances are read, that stand in
+/// a block the other lacks: the rest hold the same values in both.
+pub(crate) fn rows_of_other_blocks(
+    files: [(&[u8], &[SettingsBytecodeInstance]); 2],
+) -> Result<[Vec<usize>; 2]> {
+    let [left, right] = files.map(|(bytes, _)| BlockStore::open(bytes));
+    let stores = [left?, right?];
+    let held = |side: usize, block: &Block| {
+        let (bytes, instances): (&[u8], &[_]) = files[side];
+        let ids = instances[block.rows()].iter().map(|row| &row.settings_id);
+        (
+            &bytes[block.frame.at..block.frame.at + block.frame.len],
+            ids,
+        )
+    };
+    let blocks = stores.each_ref().map(|store| {
+        let blocks = store.blocks.iter().map(|block| (block.frame.digest, block));
+        blocks.collect::<AHashMap<_, _>>()
+    });
+    Ok([0, 1].map(|side| {
+        let other = 1 - side;
+        let lacks = |block: &&Block| {
+            let same = blocks[other].get(&block.frame.digest);
+            same.is_none_or(|same| {
+                let (own, same) = (held(side, block), held(other, same));
+                own.0 != same.0 || !own.1.eq(same.1)
+            })
+        };
+        let lacking = stores[side].blocks.iter().filter(lacks);
+        lacking.flat_map(Block::rows).collect()
+    }))
+}
+
 /// The instances at `rows` of a v12 file whose `structure` is already read.
 pub(crate) fn decode_rows_with_structure(
     bytes: &[u8],
@@ -4769,9 +4802,13 @@ impl BlockStore<'static> {
             instance.attributes.clone_from(&verified.attributes);
             complete[*index] = true;
         }
+        let structure = SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances: records,
+        };
         let edited = EditedStore {
             store: self,
-            records,
+            structure: Arc::new(structure),
             given: AHashMap::new(),
             complete,
             standing: true,
@@ -4785,7 +4822,7 @@ impl BlockStore<'static> {
 pub(crate) struct EditedStore {
     store: BlockStore<'static>,
     /// The instances as the store holds them, without values.
-    records: Vec<SettingsBytecodeInstance>,
+    structure: Arc<SettingsBytecode>,
     /// The values the document is given beside its records, by row: the
     /// viewport camera its root names, which the camera checks read on any
     /// row, and each property `give` read.
@@ -4810,12 +4847,15 @@ impl EditedStore {
         let _span = crate::app::profile::span("store structure read");
         let store = BlockStore::open(bytes.to_vec())?;
         let mut document = store.structure()?;
-        let records = document.instances.clone();
-        let root = records.iter().position(|row| row.parent_index.is_none());
+        let structure = Arc::new(document.clone());
+        let root = structure
+            .instances
+            .iter()
+            .position(|row| row.parent_index.is_none());
         let mut edited = Self {
             store,
-            complete: vec![false; records.len()],
-            records,
+            complete: vec![false; structure.instances.len()],
+            structure,
             given: AHashMap::new(),
             standing: true,
         };
@@ -4823,22 +4863,29 @@ impl EditedStore {
         Ok((document, edited))
     }
 
-    /// The store of a v12 file for a document that holds the rows at `rows`
-    /// whole and no value of another.
-    pub(crate) fn with_rows(bytes: &[u8], rows: &[usize]) -> Result<Self> {
+    /// The store of a v12 file, whose `structure` is read, for a document that
+    /// holds the rows at `rows` whole and no value of another.
+    pub(crate) fn with_rows(
+        bytes: &[u8],
+        structure: Arc<SettingsBytecode>,
+        rows: &[usize],
+    ) -> Result<Self> {
         let store = BlockStore::open(bytes.to_vec())?;
-        let records = store.structure()?.instances;
-        let mut complete = vec![false; records.len()];
+        let mut complete = vec![false; structure.instances.len()];
         for row in rows {
             complete[*row] = true;
         }
         Ok(Self {
             store,
-            records,
+            structure,
             given: AHashMap::new(),
             complete,
             standing: true,
         })
+    }
+
+    fn records(&self) -> &[SettingsBytecodeInstance] {
+        &self.structure.instances
     }
 
     /// Gives the rows at `rows` their stored value of the property `name`
@@ -4876,7 +4923,7 @@ impl EditedStore {
     ) -> Result<()> {
         let _span = crate::app::profile::span("store rows read");
         anyhow::ensure!(
-            document.instances.len() >= self.records.len(),
+            document.instances.len() >= self.records().len(),
             "An edit of values changed how many instances the store holds"
         );
         self.store.budget.renew(self.store.bytes.len());
@@ -4928,7 +4975,7 @@ impl EditedStore {
     /// Refuses a read into a document whose rows are no more the store's.
     fn in_place(&self, document: &SettingsBytecode) -> Result<()> {
         anyhow::ensure!(
-            document.instances.len() == self.records.len(),
+            document.instances.len() == self.records().len(),
             "An edit of values changed how many instances the store holds"
         );
         Ok(())
@@ -4954,7 +5001,7 @@ impl EditedStore {
         patch: Option<RowPatch<'_>>,
     ) -> Result<Vec<u8>> {
         self.in_place(document)?;
-        let from = (0..self.records.len()).map(Some).collect::<Vec<_>>();
+        let from = (0..self.records().len()).map(Some).collect::<Vec<_>>();
         self.written(document, &from, true, patch)
     }
 
@@ -4966,11 +5013,18 @@ impl EditedStore {
     /// gone.
     pub(crate) fn encode_restructured(&self, document: &SettingsBytecode) -> Result<Vec<u8>> {
         let placing = crate::app::profile::span("store rows placed");
-        let rows = (self.records.iter().enumerate())
-            .map(|(row, record)| (record.settings_id.as_str(), row))
-            .collect::<AHashMap<_, _>>();
-        let from = (document.instances.par_iter())
-            .map(|instance| rows.get(instance.settings_id.as_str()).copied())
+        let rows = std::sync::LazyLock::new(|| {
+            let rows = self.records().iter().enumerate();
+            let rows = rows.map(|(row, record)| (record.settings_id.as_str(), row));
+            rows.collect::<AHashMap<_, _>>()
+        });
+        let from = (document.instances.par_iter().enumerate())
+            .map(|(now, instance)| {
+                let id = instance.settings_id.as_str();
+                let stays =
+                    (self.records().get(now)).is_some_and(|record| record.settings_id == id);
+                stays.then_some(now).or_else(|| rows.get(id).copied())
+            })
             .collect::<Vec<_>>();
         drop((placing, rows));
         self.written(document, &from, false, None)
@@ -4986,7 +5040,7 @@ impl EditedStore {
         patch: Option<RowPatch<'_>>,
     ) -> Result<Vec<u8>> {
         let _span = crate::app::profile::span("store blocks write");
-        let mut to = vec![None; self.records.len()];
+        let mut to = vec![None; self.records().len()];
         for (now, row) in from.iter().enumerate() {
             if let Some(row) = row {
                 anyhow::ensure!(
@@ -5042,7 +5096,7 @@ impl EditedStore {
     ) -> Result<Vec<&'d str>> {
         let mut moved = Vec::new();
         for (row, now) in document.instances.iter().enumerate() {
-            let Some(stored) = placed.from[row].map(|row| &self.records[row]) else {
+            let Some(stored) = placed.from[row].map(|row| &self.records()[row]) else {
                 moved.extend([now.settings_id.as_str(), now.name.as_str()]);
                 continue;
             };

@@ -13,6 +13,7 @@ use crate::cli::{RecordReviewArgs, ReviewSelection};
 use crate::studio::sound;
 use crate::system::captures;
 use crate::system::files::{canonical_path, replace_file_with_backup, sibling_temp_path};
+use crate::system::picture::write_number;
 
 const PAGE_SIZE: u32 = 12;
 const TILE_WIDTH: usize = 480;
@@ -351,9 +352,10 @@ impl Sheet {
             self.pixels[offset..offset + pixels.len()].copy_from_slice(pixels);
         }
         if self.labels {
-            self.label(
-                left + 4,
-                top + self.tile.1 + 4,
+            write_number(
+                &mut self.pixels,
+                (self.width, 3),
+                (left + 4, top + self.tile.1 + 4),
                 &format!(
                     "#{frame} {}:{:02}.{:03}",
                     timestamp / 60_000,
@@ -361,49 +363,6 @@ impl Sheet {
                     timestamp % 1000
                 ),
             );
-        }
-    }
-
-    fn label(&mut self, x: usize, y: usize, text: &str) {
-        // Five-column digits, #, colon and decimal point; no system fonts required.
-        const GLYPHS: [[u8; 5]; 13] = [
-            [62, 81, 73, 69, 62],
-            [0, 66, 127, 64, 0],
-            [66, 97, 81, 73, 70],
-            [33, 65, 69, 75, 49],
-            [24, 20, 18, 127, 16],
-            [39, 69, 69, 69, 57],
-            [60, 74, 73, 73, 48],
-            [1, 113, 9, 5, 3],
-            [54, 73, 73, 73, 54],
-            [6, 73, 73, 41, 30],
-            [20, 127, 20, 127, 20],
-            [0, 54, 54, 0, 0],
-            [0, 96, 96, 0, 0],
-        ];
-        for (index, byte) in text.bytes().enumerate() {
-            let glyph = match byte {
-                b'0'..=b'9' => usize::from(byte - b'0'),
-                b'#' => 10,
-                b':' => 11,
-                b'.' => 12,
-                _ => continue,
-            };
-            for (column, bits) in GLYPHS[glyph].iter().enumerate() {
-                for row in 0..7 {
-                    if bits & (1 << row) != 0 {
-                        for dy in 0..2 {
-                            for dx in 0..2 {
-                                let (px, py) = (x + index * 12 + column * 2 + dx, y + row * 2 + dy);
-                                if px < self.width && py < self.height {
-                                    let offset = (py * self.width + px) * 3;
-                                    self.pixels[offset..offset + 3].fill(235);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
         }
     }
 
@@ -584,7 +543,7 @@ pub(crate) fn command(args: RecordReviewArgs) -> Result<()> {
         .map_err(Into::into)
         .and_then(sound::of_video)
     {
-        Ok(Some((heard, faults))) => sound::tell(&mut result, heard, faults),
+        Ok(Some(heard)) => sound::tell(&mut result, "heard", heard),
         Ok(None) => {}
         Err(error) => result["soundError"] = json!(format!("{error:#}")),
     }

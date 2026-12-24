@@ -32,7 +32,7 @@ pub(super) struct Build {
 }
 
 /// The reflected members Renium uses whatever place is open.
-const MEMBERS: [(&str, &str); 12] = [
+const MEMBERS: [(&str, &str); 14] = [
     ("RBX::Instance", "Name"),
     ("RBX::Instance", "UniqueId"),
     ("RBX::Instance", "GetDebugId"),
@@ -45,6 +45,8 @@ const MEMBERS: [(&str, &str); 12] = [
     ("RBX::MegaClusterInstance", "AcquisitionMethod"),
     ("RBX::MegaClusterInstance", "Clear"),
     ("RBX::HttpRbxApiService", "GetDocumentationUrl"),
+    ("RBX::Stats::StatsService", "GetPaginatedMemoryByTexture"),
+    ("RBX::Stats::StatsService", "GetTotalMemoryUsageMb"),
 ];
 
 /// The C++ types of the reflected functions Renium calls itself.
@@ -140,6 +142,17 @@ impl Build {
     }
     pub fn undo_selection(&self) -> Result<Vec<u64>> {
         kept(&self.undo_selection, || undo_selection(self))
+    }
+    /// The reflected functions that show what Studio's texture count needs.
+    pub fn texture_functions(&self) -> Result<Vec<u64>> {
+        let class = |class| match class {
+            "StatsService" => "RBX::Stats::StatsService",
+            _ => "RBX::Instance",
+        };
+        super::super::texture_memory::FUNCTIONS
+            .iter()
+            .map(|(owner, name)| Ok(self.member(class(*owner), name)?.descriptor))
+            .collect()
     }
     pub fn playback(&self) -> Result<u64> {
         kept(&self.playback, || playback(self))
@@ -248,6 +261,13 @@ impl Build {
             }
             NativeOperation::PackageNotices => {
                 (json!({"flag": rva(self.package_flag()?)}), Vec::new())
+            }
+            NativeOperation::TextureMemory => {
+                let functions = self.texture_functions()?;
+                (
+                    json!({"functions": functions.into_iter().map(rva).collect::<Vec<_>>()}),
+                    Vec::new(),
+                )
             }
             _ => bail!("This operation looks nothing up in Studio"),
         })

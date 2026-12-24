@@ -1619,6 +1619,7 @@ dependencies = [
  "iced-x86",
  "libc",
  "libmimalloc-sys",
+ "lz4_flex",
  "memchr",
  "mimalloc",
  "mlua",
