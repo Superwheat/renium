@@ -1053,11 +1053,20 @@ pub(super) fn release_natively(bridge: &BridgeServer, player: Option<&str>) {
 pub(super) fn play_natively(
     _bridge: &BridgeServer,
     _player: Option<&str>,
-    _native: &Value,
+    native: &Value,
     _only_open: bool,
 ) -> Result<bool> {
+    let digits = 48..58;
+    let hotbar = native["slot"].is_string()
+        || native["code"]
+            .as_u64()
+            .is_some_and(|code| digits.contains(&code));
+    let instead = match hotbar {
+        true => "; `rbx lc 'hum(me):EquipTool(me.Backpack.NAME)'` takes a tool into the hand",
+        false => "",
+    };
     bail!(
-        "Roblox refuses it from a plugin, and only on Windows does Renium have another way; `inp dismiss` hides a Roblox prompt or menu"
+        "Roblox takes it from no plugin, and Renium has another way only in Studio on Windows{instead}"
     )
 }
 
