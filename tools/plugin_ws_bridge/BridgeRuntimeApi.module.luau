@@ -3530,18 +3530,20 @@ updateMouse()
 		end
 		-- Returns false, with nothing sent, for a key the daemon has to send:
 		-- the engine refuses it here while it takes other keys, or it opens and
-		-- closes the Roblox menu, or it lets go of a key under that menu. A text
-		-- box of Roblox, such as the chat that Slash opens, gives the keyboard
-		-- away for as long as a key goes up.
+		-- closes the Roblox menu, or it lets go of a key under that menu. While a
+		-- text box of Roblox, such as the chat that Slash opens, has the
+		-- keyboard, a key goes up once the box gives it back.
 		local function sendKey(down, keyCode, sent): boolean
 			if not sent then
 				restoreCoreGui()
 				local okSend, sendError = pcall(virtualInput.SendKey, virtualInput, down, keyCode, false)
 				local box = if okSend or down then nil else robloxTextBox()
 				if box then
-					box:ReleaseFocus()
-					okSend = pcall(virtualInput.SendKey, virtualInput, down, keyCode, false)
-					box:CaptureFocus()
+					box.FocusLost:Once(function()
+						pcall(virtualInput.SendKey, virtualInput, false, keyCode, false)
+					end)
+					heldKeys[keyCode] = nil
+					return true
 				end
 				if not okSend then
 					if down and keyCode ~= Enum.KeyCode.Escape and tostring(sendError) == keyboardProbe() then
