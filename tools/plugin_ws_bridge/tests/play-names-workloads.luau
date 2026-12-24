@@ -760,7 +760,10 @@ local function give(saves)
 end
 local ran, report = during(function() return saved("7", give) end)
 assert(ran and report["Main_v2/player_7"].before.coins == 140 and report["Main_v2/player_7"].after.coins == 5340, report)
-assert(held("Ann")["Main_v2/player_7"].now.coins == 5340 and report["Main_v2/Player7"] == nil, "only what changed is written")
+assert(report["Main_v2/player_7"].note == nil, "half an hour without a save")
+ran, report = during(function() return saved("Ann", give) end)
+has(report["Main_v2/player_7"].note, "0 min ago: if he is playing, his server overwrites this", "a save of right now")
+assert(held("Ann")["Main_v2/player_7"].now.coins == 10540 and report["Main_v2/Player7"] == nil, "only what changed is written")
 world.meanwhile = function()
 	table.insert(world.live.Main_v2["global/player_7"], v("v9", 0, { coins = 1 }))
 end

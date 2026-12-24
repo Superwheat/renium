@@ -607,6 +607,16 @@ local api = RuntimeApi.create({}, {
 	lookAt = function(scope)
 		return { lines = { { t = `{scope.Name}: 9 px off`, w = 40 } } }
 	end,
+	closedIn = function(screen)
+		local closed = {}
+		for _, window in screen:GetChildren() do
+			if window.Visible then
+				return nil
+			end
+			table.insert(closed, `{window.Name}.Visible=true`)
+		end
+		return closed
+	end,
 	valuesEqual = function(a, b)
 		return a == b
 	end,
@@ -1449,6 +1459,17 @@ do
 	local panel = cloned:GetChildren()[1]
 	assert(panel.Visible and panel:GetChildren()[1].Image == "a.b=c" and not source.Enabled)
 	assert(api.captureGui({ remove = prepared.token }).ok)
+	prepared = api.captureGui({ preview = "Menu" })
+	assert(prepared.ok and prepared.opened[1] == "Panel.Visible=true" and cloned:GetChildren()[1].Visible, "the only closed window is opened")
+	assert(prepared.assets.pending == 1 and api.captureGui({ remove = prepared.token }).ok, "its pictures were waited for")
+	local clone = source.Clone
+	source.Clone = function()
+		new("Frame", clone(), { Name = "Help", Visible = false })
+		return cloned
+	end
+	local several = api.captureGui({ preview = "Menu" })
+	assert(not several.ok and string.find(several.error, "closed: Panel, Help%. .*%-%-preview%-set Panel%.Visible=true") and cloned.Destroyed, several.error)
+	source.Clone = clone
 	for assignment, said in { ["Enabled=yes"] = "Use Enabled=true or Enabled=false", ["DisplayOrder=top"] = "takes a number", ["Enabled"] = "Enabled=true or Frame.Visible=true" } do
 		local refused = api.captureGui({ preview = "Menu", overrides = { assignment } })
 		assert(not refused.ok and string.find(refused.error, said, 1, true) and cloned.Destroyed, refused.error)

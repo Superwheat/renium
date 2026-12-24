@@ -14,6 +14,7 @@ local NEXT_TO = 4
 local AWAY = 8
 local STORE_PAGES = 5
 local STORE_COUNT = 10
+local AUTOSAVE_MINUTES = 10
 local onServer = RunService:IsServer()
 local inPlay = RunService:IsRunning()
 local steps = {}
@@ -926,7 +927,7 @@ local function rewrite(entries, change)
 			error(`{title} is no key of his, nothing was written; he has {table.concat(titles, ", ")}`, 0)
 		end
 	end
-	local report = {}
+	local report, millis = {}, DateTime.now().UnixTimestampMillis
 	together(writes, function(write)
 		local entry, free = write.entry, false
 		entry.open:UpdateAsync(entry.key, function(current, info)
@@ -940,7 +941,13 @@ local function rewrite(entries, change)
 	end)
 	for _, write in writes do
 		report[write.title] = if write.done
-			then { before = write.was, after = write.is }
+			then {
+				before = write.was,
+				after = write.is,
+				note = if millis - write.entry.info.UpdatedTime < AUTOSAVE_MINUTES * 60000
+					then `saved last {savedAt(write.entry.info, millis)}: if he is playing, his server overwrites this when it saves; have him leave, then read it again`
+					else nil,
+			}
 			else `not written: {write.problem or "the game saved it in between, so he is playing now; run this again once he has left"}`
 	end
 	return if next(report) then report else "nothing was changed, so nothing was written"
