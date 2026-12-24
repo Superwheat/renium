@@ -51,7 +51,7 @@ pub(crate) struct ScriptEditArgs {
     )]
     file: String,
     #[arg(
-        help = "Text to find and its replacement, in pairs applied in order: OLD must occur exactly once in the file as the earlier pairs left it, an empty NEW deletes it. Other options go before the first OLD",
+        help = "Text to find and its replacement, in pairs applied in order: OLD must occur exactly once in the file as the earlier pairs left it, an empty NEW deletes it",
         value_name = "OLD NEW",
         num_args = 0..,
         trailing_var_arg = true,
@@ -195,7 +195,7 @@ fn option_named(value: &str) -> Option<&str> {
 /// A value that reads like an option where an OLD was expected.
 fn option_hint(value: &str) -> &'static str {
     if value.starts_with('-') && !value.contains(char::is_whitespace) {
-        "; options other than -f, --all, --no-push and --place go before FILE"
+        "; `rbx se --help` lists the options, and this is none of them"
     } else {
         ""
     }
@@ -212,7 +212,7 @@ fn edit_request(mut args: ScriptEditArgs) -> Result<Request> {
         args.edits.insert(0, first_old);
     } else if !args.more_files.is_empty() {
         bail!(
-            "-f FILE comes after the pairs of the file before it (rbx se FILE OLD NEW -f FILE OLD NEW); put -- before an OLD that starts with -f"
+            "-f FILE comes after the pairs of the file before it (rbx se FILE OLD NEW -f FILE OLD NEW)"
         );
     }
     let asks = |given: bool, flag: &str| given || args.edits.iter().any(|value| value == flag);
