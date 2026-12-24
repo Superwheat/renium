@@ -519,16 +519,48 @@ pub(crate) fn keep_layout(pid: u32) -> Result<()> {
     Ok(())
 }
 
-/// Tells a Studio in the background that its application is active, or no longer.
-pub(crate) fn say_active(pid: u32, active: bool) -> Result<()> {
-    const INACTIVE: usize = 2;
-    const ACTIVE: usize = 4;
-    call_on_ui_thread(
+/// Studio mutes its sound once its application turns inactive. While this
+/// lives, it counts as active wherever the focus goes, so a recording hears it;
+/// neither the window in front nor the focus of its game view changes.
+pub(crate) struct Heard {
+    pid: u32,
+    recording: usize,
+}
+
+pub(crate) fn hear(pid: u32) -> Result<Heard> {
+    let name: Vec<u16> = format!("Local\\renium-recorded-{pid}\0")
+        .encode_utf16()
+        .collect();
+    let recording = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
+    if recording.is_null() {
+        return Err(std::io::Error::last_os_error()).context("Could not mark Studio as recorded");
+    }
+    let told = recording_changed(pid).and_then(|()| {
+        if unsafe { WaitForSingleObject(recording, 0) } == WAIT_OBJECT_0 {
+            return Ok(());
+        }
+        layout_status(pid)?;
+        bail!("Studio's window did not answer");
+    });
+    if let Err(error) = told {
+        unsafe { CloseHandle(recording) };
+        return Err(error);
+    }
+    Ok(Heard {
         pid,
-        c"ReniumSayActive",
-        if active { ACTIVE } else { INACTIVE },
-        ANSWER,
-    )
+        recording: recording as usize,
+    })
+}
+
+impl Drop for Heard {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.recording as HANDLE) };
+        let _ = recording_changed(self.pid);
+    }
+}
+
+fn recording_changed(pid: u32) -> Result<()> {
+    call_on_ui_thread(pid, c"ReniumRecordingChanged", 1, ANSWER)
 }
 
 fn layout_window(pid: u32) -> Option<(HWND, i32)> {
@@ -814,7 +846,7 @@ mod tests {
             c"ReniumLaunchHook",
             c"ReniumConfigureLaunch",
             c"ReniumKeepLayout",
-            c"ReniumSayActive",
+            c"ReniumRecordingChanged",
             c"ReniumLayoutNeed",
         ] {
             let address = unsafe { GetProcAddress(module, symbol.as_ptr().cast()) };
@@ -824,6 +856,12 @@ mod tests {
                 symbol
             );
         }
+    }
+
+    #[test]
+    fn a_studio_that_cannot_keep_its_sound_on_says_why() {
+        let error = hear(std::process::id()).err().unwrap().to_string();
+        assert_eq!(error, "Renium has not reached this Studio's main window");
     }
 
     #[test]
