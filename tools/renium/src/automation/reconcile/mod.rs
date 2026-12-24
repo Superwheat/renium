@@ -104,7 +104,7 @@ pub(crate) use coordinator::*;
 pub(crate) use guards::*;
 pub(crate) use identity::*;
 pub(crate) use merge::*;
-pub(crate) use open_place::{learn_pulled, note_sent_again, remember_place, sent_again};
+pub(crate) use open_place::{learn_pulled, lost_work, note_sent_again, remember_place, sent_again};
 pub(crate) use pairing::*;
 pub(crate) use push_flow::*;
 pub(crate) use push_plan::*;

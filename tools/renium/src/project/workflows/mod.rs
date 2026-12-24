@@ -1176,6 +1176,7 @@ pub fn run_studio(args: StudioArgs, global_project: Option<&Path>) -> Result<()>
         }
         if !args.no_wait {
             crate::automation::commands::wait_for_launched_studio(project, &mut result, 0.0)?;
+            crate::automation::commands::send_lost_work(project, &mut result);
         }
         let file = match result["file"].as_str() {
             Some(file) => file.to_string(),

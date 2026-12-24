@@ -77,6 +77,8 @@ struct Session {
 #[derive(Default)]
 struct Activity {
     started_from: String,
+    /// The changed keys of the copy that ended with the place's last Studio.
+    dropped: usize,
     unreadable: Option<String>,
     uncovered: Option<String>,
     refused: BTreeSet<String>,
@@ -327,6 +329,10 @@ pub(crate) fn adopt(pid: u32) -> Result<()> {
 
 fn session(pid: u32, place: (String, Option<i64>), port: u16, fresh: bool) -> Result<Arc<Session>> {
     let mut sessions = SESSIONS.lock_recover();
+    let dropped = (sessions.values())
+        .filter(|session| !fresh && session.place == place && !session.is_alive())
+        .map(|session| session.copy.changed())
+        .sum();
     sessions.retain(|_, session| session.is_alive());
     let earlier = sessions.get(&pid).cloned();
     if let Some(session) = &earlier
@@ -344,6 +350,7 @@ fn session(pid: u32, place: (String, Option<i64>), port: u16, fresh: bool) -> Re
         copy: Stores::default(),
         activity: Mutex::new(Activity {
             last_play: earlier.and_then(|earlier| earlier.activity.lock_recover().last_play),
+            dropped,
             ..Activity::default()
         }),
     });
@@ -472,13 +479,8 @@ impl Session {
         }
         activity.refused.clear();
         let changed = self.copy.changed();
-        activity.started_from = if changed > 0 {
-            format!("the copy of the earlier test, with {changed} changed keys")
-        } else if let Some(reason) = &activity.unreadable {
-            format!("empty stores: {reason}")
-        } else {
-            "the real data".to_string()
-        };
+        let dropped = std::mem::take(&mut activity.dropped);
+        activity.started_from = started_from(changed, activity.unreadable.as_deref(), dropped);
         let closed_now = published && activity.unreadable.is_some();
         drop(activity);
         if closed_now {
@@ -637,6 +639,22 @@ impl Real for StudioReal<'_> {
     }
 }
 
+fn started_from(changed: usize, unreadable: Option<&str>, dropped: usize) -> String {
+    let from = match unreadable {
+        _ if changed > 0 => {
+            return format!("the copy of the earlier test, with {changed} changed keys");
+        }
+        Some(reason) => format!("empty stores: {reason}"),
+        None => "the real data".to_string(),
+    };
+    match dropped {
+        0 => from,
+        _ => format!(
+            "{from}; the copy of the earlier test, with {dropped} changed keys, ended when Studio closed"
+        ),
+    }
+}
+
 fn plain_id() -> Result<String> {
     Ok(random_id()?.replace(['-', '_'], "0"))
 }
@@ -734,6 +752,24 @@ mod tests {
         assert_ne!(first.token, fresh.token);
         let other = open("Lobby", false)?;
         assert_ne!(fresh.token, other.token);
+
+        for (changed, unreadable, dropped, from) in [
+            (
+                2,
+                None,
+                3,
+                "the copy of the earlier test, with 2 changed keys",
+            ),
+            (0, None, 0, "the real data"),
+            (
+                0,
+                Some("the place is not published"),
+                3,
+                "empty stores: the place is not published; the copy of the earlier test, with 3 changed keys, ended when Studio closed",
+            ),
+        ] {
+            assert_eq!(started_from(changed, unreadable, dropped), from);
+        }
 
         let marker = format!("reniumreal={}", other.token);
         assert!(

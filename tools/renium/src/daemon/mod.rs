@@ -918,8 +918,8 @@ pub(super) fn is_process_alive(pid: u32) -> bool {
     }
 }
 
-/// A killed process stays listed until its parent reaps it; such a zombie
-/// answers signals but runs nothing.
+/// A killed process stays listed until its parent reaps it, and on macOS while
+/// its memory goes (`E`); such a zombie answers signals but runs nothing.
 #[cfg(not(windows))]
 fn unix_zombie(pid: u32) -> bool {
     std::process::Command::new("ps")
@@ -927,7 +927,7 @@ fn unix_zombie(pid: u32) -> bool {
         .output()
         .ok()
         .and_then(|output| String::from_utf8(output.stdout).ok())
-        .is_some_and(|state| state.trim_start().starts_with('Z'))
+        .is_some_and(|state| state.contains(['Z', 'E']))
 }
 
 fn push_daemon_endpoint(

@@ -77,8 +77,9 @@ struct OpenPlace {
     scopes: BTreeSet<PathBuf>,
     /// The stores `held` has.
     stores: BTreeSet<PathBuf>,
-    /// What a Studio opened without, of the files synced before.
-    lost: BTreeSet<PathBuf>,
+    /// What a Studio opened without, of the files synced before, each with
+    /// its digest at that sync; none for one that was deleted.
+    lost: BTreeMap<PathBuf, Option<String>>,
 }
 
 /// A place file and its state on disk: `held` is what its last save held.
@@ -252,15 +253,14 @@ pub(super) fn follow_studio(
 }
 
 /// What `held` has otherwise than the last sync, where the files still do.
-fn missing(context: &BoundContext, last: &SyncedFiles, held: &SyncedFiles) -> Result<Vec<PathBuf>> {
+fn missing(
+    context: &BoundContext,
+    last: &SyncedFiles,
+    held: &SyncedFiles,
+) -> Result<BTreeMap<PathBuf, Option<String>>> {
     let differing = (last.hashes.keys().chain(held.hashes.keys()))
         .filter(|path| last.hashes.get(*path) != held.hashes.get(*path))
-        .filter(|path| {
-            let file = fs::read(Path::new(&context.root).join(path)).ok();
-            file.map(|bytes| crate::system::files::sha256_hex(&bytes))
-                .as_ref()
-                != held.hashes.get(*path)
-        })
+        .filter(|path| file_digest(context, path).as_ref() != held.hashes.get(*path))
         .cloned();
     let (stores, mut missing) =
         differing.partition::<HashSet<_>, _>(|path: &PathBuf| is_store_path(path));
@@ -274,7 +274,16 @@ fn missing(context: &BoundContext, last: &SyncedFiles, held: &SyncedFiles) -> Re
         &copies(held),
         &stores,
     )?);
-    Ok(missing.into_iter().collect())
+    let synced = |path: PathBuf| {
+        let digest = last.hashes.get(&path).cloned();
+        (path, digest)
+    };
+    Ok(missing.into_iter().map(synced).collect())
+}
+
+fn file_digest(context: &BoundContext, path: &Path) -> Option<String> {
+    let bytes = fs::read(Path::new(&context.root).join(path)).ok()?;
+    Some(crate::system::files::sha256_hex(&bytes))
 }
 
 /// Notes a save of the place file since the last look, before what `record`
@@ -386,7 +395,8 @@ pub(crate) fn remember_place(
 }
 
 /// After a push: names what it sent again because Studio had opened without
-/// it, and notes the save of a push that Studio took through its place file.
+/// it, and what is still missing there. Notes the save of a push that Studio
+/// took through its place file.
 pub(crate) fn note_sent_again(
     context: &BoundContext,
     bridge: &BridgeServer,
@@ -401,11 +411,79 @@ pub(crate) fn note_sent_again(
         state.saved(&mut open, last.as_ref())?;
         state.write(&open)?;
     }
-    let Some(sent) = sent_again(context, &identity)? else {
-        return Ok(());
-    };
-    add_note(summary, sent);
+    let mut notes = Vec::from_iter(sent_again(context, &identity)?);
+    let left = lost_files(context, &identity)?;
+    if !left.paths.is_empty() {
+        notes.push(match notes.is_empty() {
+            true => left.told(),
+            false => left.missing(),
+        });
+    }
+    if !notes.is_empty() {
+        add_note(summary, notes.join(" "));
+    }
     Ok(())
+}
+
+const OPENED_WITHOUT: &str = "Studio opened this place without work it had taken before, because the place was not saved after it.";
+
+/// What the open place still lacks of the files synced before it opened.
+#[derive(Default)]
+pub(crate) struct LostWork {
+    pub(crate) paths: Vec<PathBuf>,
+    /// The files are still as Studio had them.
+    pub(crate) as_synced: bool,
+}
+
+impl LostWork {
+    fn named(&self) -> String {
+        super::conflict::named_paths(&self.paths)
+    }
+
+    fn missing(&self) -> String {
+        format!("Missing there: {}. `rbx ps` sends it again.", self.named())
+    }
+
+    pub(crate) fn told(&self) -> String {
+        format!("{OPENED_WITHOUT} {}", self.missing())
+    }
+
+    pub(crate) fn sent_again(&self) -> String {
+        format!("{OPENED_WITHOUT} Sent again: {}.", self.named())
+    }
+}
+
+pub(crate) fn lost_work(context: &BoundContext, bridge: &BridgeServer) -> Result<LostWork> {
+    let identity = PairIdentity::from_context(context, bridge)?;
+    follow_place(context, bridge, &identity)?;
+    lost_files(context, &identity)
+}
+
+fn lost_files(context: &BoundContext, identity: &PairIdentity) -> Result<LostWork> {
+    let Some(state) = state_of(context, identity)? else {
+        return Ok(LostWork::default());
+    };
+    let Some(open) = state.known.as_ref().filter(|open| !open.lost.is_empty()) else {
+        return Ok(LostWork::default());
+    };
+    let (held, last) = (
+        state.held()?,
+        last_synced(context, &identity.pair_key())?.unwrap_or_default(),
+    );
+    let mut lost = LostWork {
+        as_synced: true,
+        ..Default::default()
+    };
+    for (path, synced) in &open.lost {
+        let file = file_digest(context, path);
+        let was = held.hashes.get(path);
+        if last.hashes.get(path) == was && file.as_ref() != was {
+            lost.paths.push(path.clone());
+            lost.as_synced &= file == *synced;
+        }
+    }
+    lost.paths.sort_by_key(|path| is_store_path(path));
+    Ok(lost)
 }
 
 pub(super) fn add_note(summary: &mut Map<String, Value>, note: String) {
@@ -432,20 +510,18 @@ pub(crate) fn sent_again(
         state.held()?,
         last_synced(context, &identity.pair_key())?.unwrap_or_default(),
     );
-    let mut sent = (open.lost.iter())
-        .filter(|path| last.hashes.get(*path) != held.hashes.get(*path))
-        .cloned()
-        .collect::<Vec<_>>();
-    sent.sort_by_key(|path| is_store_path(path));
-    if sent.is_empty() {
+    let synced = |path: &&PathBuf| last.hashes.get(*path) != held.hashes.get(*path);
+    let mut sent = LostWork {
+        paths: open.lost.keys().filter(synced).cloned().collect(),
+        as_synced: true,
+    };
+    if sent.paths.is_empty() {
         return Ok(None);
     }
-    open.lost.retain(|path| !sent.contains(path));
+    sent.paths.sort_by_key(|path| is_store_path(path));
+    open.lost.retain(|path, _| !sent.paths.contains(path));
     state.write(&open)?;
-    Ok(Some(format!(
-        "Studio opened this place without work it had taken before, because the place was not saved after it. Sent again: {}.",
-        super::conflict::named_paths(&sent)
-    )))
+    Ok(Some(sent.sent_again()))
 }
 
 #[cfg(test)]
@@ -535,6 +611,7 @@ mod tests {
             Ok(text.and_then(Value::as_str).map(str::to_string))
         };
         let again = || sent_again(&context, &identity);
+        let lost = || lost_files(&context, &identity);
 
         at(1000)?;
         let first = studio(1010, "");
@@ -559,7 +636,21 @@ mod tests {
             let opened = studio(start, "");
             assert_eq!(from(&opened)?.as_deref(), Some("two"));
             assert_eq!(again()?, None);
+            let missing = lost()?;
+            assert_eq!(missing.paths, FILES.map(PathBuf::from));
+            assert!(missing.as_synced);
+            let told = missing.told();
+            assert!(
+                told.ends_with("instances/ReplicatedStorage.renium. `rbx ps` sends it again."),
+                "{told}"
+            );
+            write("edited since")?;
+            assert!(!lost()?.as_synced);
+            write("two")?;
+            assert!(lost()?.paths.is_empty());
+            write("three")?;
             sync(&opened)?;
+            assert!(lost()?.paths.is_empty());
             let said = again()?.unwrap();
             assert!(FILES.iter().all(|file| said.contains(file)), "{said}");
             assert_eq!(again()?, None);

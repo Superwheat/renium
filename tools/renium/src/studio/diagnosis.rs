@@ -700,6 +700,8 @@ fn prompt_note(prompts: &PermissionPrompts) -> String {
     }
 }
 
+pub(crate) const NOT_OPEN: &str = "is not open in Studio";
+
 fn verdict_text(observation: &Observation<'_>) -> String {
     if !observation.studio_running
         && let Some(reason) = &observation.prompts.launch_block
@@ -729,9 +731,7 @@ fn failure_verdict(observation: &Observation<'_>) -> Option<String> {
                 open.join(", ")
             ),
         };
-        return Some(format!(
-            "{place} is not open in Studio; `rbx ro` opens it.{others}"
-        ));
+        return Some(format!("{place} {NOT_OPEN}; `rbx ro` opens it.{others}"));
     }
     if !observation.studio_running {
         return Some(
