@@ -842,7 +842,7 @@ pub struct ImportRojoArgs {
         short,
         long,
         value_name = "PATH",
-        help = "Write the converted project to this file instead"
+        help = "Write the converted project to this file beside the Rojo project"
     )]
     pub output: Option<PathBuf>,
     #[arg(
@@ -2841,7 +2841,7 @@ pub fn run_import_rojo(args: ImportRojoArgs) -> Result<()> {
     let text = rojo_project_text(&source)?;
     let left_out = rojo_left_out(&source)?;
     let note = left_out_note(&left_out);
-    if !args.apply || args.preview {
+    if args.preview || !(args.apply || args.output.is_some()) {
         print!("{text}");
         if !note.is_empty() {
             crate::app::output::log_global(3, format_args!("[renium] {}{note}", source.display()));
@@ -2855,6 +2855,12 @@ pub fn run_import_rojo(args: ImportRojoArgs) -> Result<()> {
             .unwrap_or_else(|| Path::new("."))
             .join(PROJECT_FILE_NAME)
     });
+    if absolute_path(&output).parent() != absolute_path(&source).parent() {
+        bail!(
+            "The paths of {} start at its folder; write the conversion there",
+            source.display()
+        );
+    }
     if output.exists() {
         let current =
             fs::read(&output).with_context(|| format!("Failed to read {}", output.display()))?;
