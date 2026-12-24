@@ -195,7 +195,7 @@ export class FilePropertiesViewProvider implements vscode.WebviewViewProvider {
       properties,
       attributes: { ...(rawNode?.attributes ?? {}) },
     };
-    const data = verdePropertyRowsForNode(node, packageName, getExplorerConfig());
+    const data = verdePropertyRowsForNode(node, packageName);
     for (const property of data.properties) {
       property.isReadOnly = true;
     }
@@ -244,7 +244,7 @@ export class FilePropertiesViewProvider implements vscode.WebviewViewProvider {
       properties: { ...(info.properties ?? {}) },
       attributes: { ...(info.attributes ?? {}) },
     };
-    const data = verdePropertyRowsForNode(node, "", getExplorerConfig());
+    const data = verdePropertyRowsForNode(node, "");
     for (const property of data.properties) {
       property.isReadOnly = true;
     }
@@ -313,7 +313,6 @@ export class FilePropertiesViewProvider implements vscode.WebviewViewProvider {
       properties: verdePropertyRowsForNode(
         this.currentNode,
         this.parentLabel(this.currentNode),
-        getExplorerConfig(),
         (value) => this.currentNode ? this.model.findNodeForReference(value, this.currentNode.service) : undefined,
       ),
       nodeName: this.currentNode.name,
@@ -475,7 +474,7 @@ export class FilePropertiesViewProvider implements vscode.WebviewViewProvider {
       return;
     }
     const row = scope === "property"
-      ? propertyRowsForNode(node, getExplorerConfig()).find((candidate) => candidate.name === name)
+      ? propertyRowsForNode(node).find((candidate) => candidate.name === name)
       : undefined;
     const currentValue = scope === "property"
       ? isModelPivotCFrameProperty(node, name)
