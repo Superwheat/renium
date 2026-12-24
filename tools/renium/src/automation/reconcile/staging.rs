@@ -24,13 +24,13 @@ pub(crate) fn packing_link_enforcement(
     root: &Path,
     src_root: &Path,
 ) -> Result<Option<crate::project::package_links::LinkEnforcement>> {
-    let enforcement = crate::project::package_links::build_link_enforcement(root, src_root, None)
+    let enforcement = crate::project::package_links::build_package_enforcement(root, src_root)
         .with_context(|| {
-        format!(
-            "Could not place the packed link scripts of {}",
-            root.display()
-        )
-    })?;
+            format!(
+                "Could not place the packed link scripts of {}",
+                root.display()
+            )
+        })?;
     Ok(enforcement.has_read_only_packages().then_some(enforcement))
 }
 
@@ -513,7 +513,7 @@ pub(crate) fn prepare_editor_settings_changes_from(
             let previous_entry = previous.entries.get(&path);
             let current_entry = current.entries.get(&path);
             if previous_entry.is_some() && current_entry.is_none() {
-                bail!("{}", missing_store_message(&path));
+                bail!("{}", missing_store_message(&[&path]));
             }
             let alone = by_changed
                 .then(|| edited_store_alone(&path, current_entry, previous_entry))

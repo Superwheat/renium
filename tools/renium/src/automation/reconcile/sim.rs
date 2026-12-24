@@ -1678,6 +1678,7 @@ fn targeted_step(
         previous_ids: HashSet::new(),
         exact,
         whole_rows: true,
+        edited: Vec::new(),
     };
     let kept = targeted_baseline(&held.project, (&before, &before), &summary, &pushed, |_| {
         Some(SERVICE.to_string())
@@ -2314,7 +2315,6 @@ fn scoped_pull_step(
     };
     let referring = referring_services_for_changes(
         &held.project,
-        &stores,
         &structural_changes_from_touched(&paths_moved, &touched),
     )
     .map_err(|error| format!("{error:#}"))?;
@@ -2326,7 +2326,7 @@ fn scoped_pull_step(
         .iter()
         .map(|service| (service.clone(), vec![StructuralPathChange::WholeService]))
         .collect();
-    if !referring_services_for_changes(&held.project, &stores, &whole_moved)
+    if !referring_services_for_changes(&held.project, &whole_moved)
         .map_err(|error| format!("{error:#}"))?
         .is_subset(&scope)
     {
@@ -2387,8 +2387,7 @@ fn scoped_pull_step(
         ScopedPremise::Held
     } else {
         let now = ProofScope::parse(&studio.answer_since(proof));
-        scoped_premise(&now, &scope, &held.project, &stores)
-            .map_err(|error| format!("{error:#}"))?
+        scoped_premise(&now, &scope, &held.project).map_err(|error| format!("{error:#}"))?
     };
     log.push(format!("  premise: {premise:?}"));
     let since = (studio.version() != proof).then(|| ProofScope::parse(&studio.answer_since(proof)));
@@ -2819,24 +2818,16 @@ fn live_start_step(
         outcome(0);
         return Ok(());
     }
-    let stores = SCOPED_SERVICES
-        .iter()
-        .map(|service| {
-            let store = service_settings_path(&Path::new("src").join(service));
-            (service.to_string(), store)
-        })
-        .collect::<BTreeMap<_, _>>();
     let scope = ProofScope::parse(&studio.answer_since(held.version));
-    let services = match moved_services(&scope, &held.project, &stores)
-        .map_err(|error| format!("{error:#}"))?
-    {
-        Ok(services) => services,
-        Err(reason) => {
-            log.push(format!("live start captures every service: {reason}"));
-            outcome(3);
-            return Ok(());
-        }
-    };
+    let services =
+        match moved_services(&scope, &held.project).map_err(|error| format!("{error:#}"))? {
+            Ok(services) => services,
+            Err(reason) => {
+                log.push(format!("live start captures every service: {reason}"));
+                outcome(3);
+                return Ok(());
+            }
+        };
     log.push(format!("live start captures {services:?}"));
     let ProofScope::Services {
         services: moved, ..
@@ -2965,13 +2956,6 @@ fn a_change_a_store_outside_the_scope_refers_to_falsifies_the_premise() {
         "w2".into(),
         new_node("ObjectValue", "root3".into(), 2, Some("b1".into())),
     );
-    let stores = SCOPED_SERVICES
-        .iter()
-        .map(|service| {
-            let store = service_settings_path(&Path::new("src").join(service));
-            (service.to_string(), store)
-        })
-        .collect::<BTreeMap<_, _>>();
     let scope = BTreeSet::from(["ReplicatedStorage", "ServerStorage"].map(String::from));
     let premise = |moved: &str| {
         let now = ProofScope::Services {
@@ -2979,7 +2963,7 @@ fn a_change_a_store_outside_the_scope_refers_to_falsifies_the_premise() {
             touched: BTreeMap::new(),
             values_only: BTreeSet::new(),
         };
-        scoped_premise(&now, &scope, &tree.snapshot(None), &stores).unwrap()
+        scoped_premise(&now, &scope, &tree.snapshot(None)).unwrap()
     };
     assert_eq!(premise("ServerStorage"), ScopedPremise::False);
     assert_eq!(premise("ReplicatedStorage"), ScopedPremise::Inside);
@@ -3006,7 +2990,7 @@ fn a_change_a_store_outside_the_scope_refers_to_falsifies_the_premise() {
             touched: BTreeMap::from([("ServerStorage".to_string(), touched)]),
             values_only: BTreeSet::new(),
         };
-        scoped_premise(&now, &scope, &tree.snapshot(None), &stores).unwrap()
+        scoped_premise(&now, &scope, &tree.snapshot(None)).unwrap()
     };
     assert_eq!(premise(Some((&["N1"], "values"))), ScopedPremise::Inside);
     assert_eq!(premise(Some((&["N1"], "children"))), ScopedPremise::Inside);
@@ -3051,16 +3035,31 @@ fn a_targeted_baseline_holds_only_rows_a_push_sends() {
     };
     let ids = HashSet::from(["row".to_string()]);
     let empty = HashSet::new();
-    let kept = |class: &str, property: &str, was: Value, now: Value| {
+    let kept_edit = |class: &str, property: &str, was: Value, now: Value, edited: &[_]| {
         store_rows_differ_only_at(
             &store(class, property, was),
             &store(class, property, now),
             &ids,
             true,
             &empty,
+            edited,
         )
         .unwrap()
     };
+    let kept = |class: &str, property: &str, was: Value, now: Value| {
+        kept_edit(class, property, was, now, &[])
+    };
+    for (name, keeps) in [("Transparency", true), ("Color", false)] {
+        let edited = crate::editor::types::EditedValues {
+            names: [name.to_string()].into(),
+            ids: vec!["row".into()],
+        };
+        let (was, now) = (json!(0.0), json!(0.5));
+        assert_eq!(
+            kept_edit("Part", "Transparency", was, now, &[edited]),
+            keeps
+        );
+    }
     assert!(kept("Part", "Transparency", json!(0.0), json!(0.5)));
     assert!(!kept("Camera", "FieldOfView", json!(70.0), json!(40.0)));
     assert!(!kept(
@@ -3102,7 +3101,7 @@ fn a_targeted_baseline_holds_only_rows_a_push_sends() {
         .unwrap()
     };
     let held = decal("rbxassetid://1", "rbxassetid://1");
-    let kept = |now: &[u8]| store_rows_differ_only_at(&held, now, &ids, true, &empty).unwrap();
+    let kept = |now: &[u8]| store_rows_differ_only_at(&held, now, &ids, true, &empty, &[]).unwrap();
     assert!(kept(&decal("rbxassetid://2", "rbxassetid://2")));
     assert!(!kept(&decal("rbxassetid://1", "rbxassetid://2")));
     assert!(!kept(&decal("rbxassetid://2", "rbxassetid://1")));

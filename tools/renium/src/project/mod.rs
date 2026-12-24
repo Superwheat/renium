@@ -4,7 +4,7 @@ pub(crate) mod experience;
 pub(crate) mod layout;
 pub(crate) mod package_links;
 mod place_diff;
-mod place_diff_values;
+pub(crate) mod place_diff_values;
 mod place_diff_words;
 pub(crate) mod place_file;
 pub(crate) mod publish;

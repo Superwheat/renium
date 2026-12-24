@@ -29,6 +29,7 @@ pub(crate) fn fixture() -> BridgeServer {
         performance_manager: None,
         team_create: Mutex::new(HashMap::new()),
         published_versions: Mutex::new(HashMap::new()),
+        silent_since: Mutex::new(HashMap::new()),
         edited_since: Mutex::new(HashMap::new()),
     }
 }
@@ -127,6 +128,44 @@ fn cancelled_settlement_read_does_not_wait_for_a_hung_studio() {
         .expect("settlement still waits for an unresponsive Studio")
         .unwrap_err();
     assert!(error.contains("settlement was cancelled"), "{error}");
+}
+
+#[test]
+fn a_studio_that_answers_nothing_is_named_until_it_answers() {
+    let bridge = fixture();
+    let (pid, silent) = (std::process::id(), "silent");
+    let mut peer = connect(&bridge, 0, edit_info(silent, 21));
+    let ask = || {
+        let wait = Some(Duration::from_millis(600));
+        let target = BridgeTarget::Edit;
+        bridge.call_for_runtime_with_timeout("getStudioState", json!({}), target, silent, wait)
+    };
+    let told = |error: anyhow::Error, state: &str| {
+        assert!(is_response_timeout(&error), "{error:#}");
+        let told = error.to_string();
+        let who = format!("Studio (pid {pid}) has not answered for ");
+        assert!(told.starts_with(&who), "{told}");
+        assert!(told.contains(&format!(" s. It is {state}")), "{told}");
+    };
+    told(ask().unwrap_err(), "busy");
+    told(ask().unwrap_err(), "busy");
+    told(bridge.check_answers(silent).unwrap_err(), "frozen");
+    let gate = bridge.try_acquire_runtime_gate(silent, "luau");
+    assert_eq!(bridge.busy_with(silent).unwrap(), "`l` has run for 0 s");
+    bridge.check_answers(silent).unwrap();
+    drop(gate);
+    peer.set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    while std::io::Read::read(&mut peer, &mut [0; 1024]).is_ok_and(|read| read > 0) {}
+    peer.set_read_timeout(None).unwrap();
+    let client = tungstenite::protocol::Role::Client;
+    let _answers = respond(WebSocket::from_raw_socket(peer, client, None), json!({}));
+    ask().unwrap();
+    assert!(bridge.silent_since.lock().unwrap().is_empty());
+    assert!(
+        silent_text(BRIDGE_ROLE_PLAY_CLIENT, None, Duration::from_secs(9))
+            .contains("`rbx play -r`")
+    );
 }
 
 // Only loopback sockets. No daemon, native watchers, Studio, or game mutations.
@@ -344,6 +383,44 @@ pub(crate) fn play_info(
     info.launch_nonce = format!("launch-{owner}");
     info.player_name = player.into();
     info
+}
+
+#[test]
+fn a_client_keeps_its_number_when_another_one_leaves() {
+    let bridge = fixture();
+    let mut clients = Vec::new();
+    for number in [10, 3, 2, 1] {
+        let name = format!("Player{number}");
+        let mut info = play_info(&name, "edit", BRIDGE_ROLE_PLAY_CLIENT, &name, 20);
+        info.player_user_id = Some(-number);
+        bridge.routing.lock().unwrap().note_player(&info);
+        clients.push(connect(&bridge, 0, info));
+    }
+    bridge.retire_runtime("Player2");
+    let has = "it has Player1 (-p 1), Player3 (-p 3), Player10 (-p 10)";
+    let known = bridge.play_runtimes(BridgeTarget::Client, Some("edit"));
+    assert!(!BridgeServer::client_may_join(&known));
+    for (selector, told) in [
+        (None, "Player1".to_string()),
+        (Some("3"), "Player3".to_string()),
+        (Some("p10"), "Player10".to_string()),
+        (Some("player3"), "Player3".to_string()),
+        (Some("2"), format!("Player2 has left this Play; {has}")),
+        (
+            Some("Player2"),
+            format!("Player2 has left this Play; {has}"),
+        ),
+        (
+            Some("both"),
+            format!(
+                "No client of this Play is both; {has}. `rbx play --add-players 1` adds one more"
+            ),
+        ),
+    ] {
+        let found = bridge.play_runtime_for_request(BridgeTarget::Client, selector, "edit");
+        let found = found.unwrap_or_else(|| bridge.no_client(&known, selector));
+        assert_eq!(found, told, "{selector:?}");
+    }
 }
 
 #[test]

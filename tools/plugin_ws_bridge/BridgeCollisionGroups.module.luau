@@ -66,4 +66,23 @@ function CollisionGroups.write(data: string)
 	end
 end
 
+-- Studio takes any name, but parts in a group the place has not registered
+-- collide as Default, so a push says which ones it wrote.
+function CollisionGroups.noteWrite(stats, name: string)
+	if PhysicsService:IsCollisionGroupRegistered(name) then
+		return
+	end
+	local counts = stats.unregisteredCollisionGroups
+	if counts == nil then
+		counts = {}
+		stats.unregisteredCollisionGroups = counts
+		local registered = {}
+		for _, group in ipairs(PhysicsService:GetRegisteredCollisionGroups()) do
+			table.insert(registered, group.name)
+		end
+		stats.registeredCollisionGroups = registered
+	end
+	counts[name] = (counts[name] or 0) + 1
+end
+
 return CollisionGroups

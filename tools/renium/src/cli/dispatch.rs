@@ -14,7 +14,7 @@ use crate::bytecode::edit::{bytecode_add_instance, bytecode_remove_instance};
 use crate::bytecode::explorer::{bytecode_explorer_batch, explorer_daemon};
 use crate::bytecode::{
     bytecode_apply_property_batch, bytecode_get_property, bytecode_set_property,
-    bytecode_set_source, find_command, inspect_command, tree_command,
+    bytecode_set_source, find_command, inspect_command, remove_unused_stores, tree_command,
 };
 use crate::cli::Commands;
 use crate::daemon::{bridge_daemon, cursor_poll};
@@ -22,7 +22,7 @@ use crate::editor::history::editor_revert;
 use crate::editor::sync::{apply_editor_delete, apply_editor_property, push_editor_changes};
 use crate::project::commands::{
     clone_instance_command, create_instance_command, desync_package_link_command,
-    export_model_command, import_model_command, import_path_command, move_instance_command,
+    export_model_command, import_model_command, import_path_command, move_instances_command,
     remove_instance_command, rename_instance_command,
 };
 use crate::project::config;
@@ -45,6 +45,12 @@ use crate::studio::automation::{
 };
 
 pub(crate) fn dispatch(command: Commands, project: Option<&Path>) -> Result<()> {
+    let result = run(command, project);
+    remove_unused_stores();
+    result
+}
+
+fn run(command: Commands, project: Option<&Path>) -> Result<()> {
     match command {
         Commands::Plugin(args) => crate::plugins::manage(args),
         Commands::External(args) => crate::plugins::run(args, project),
@@ -86,7 +92,7 @@ pub(crate) fn dispatch(command: Commands, project: Option<&Path>) -> Result<()> 
         Commands::ImportPlace(args) => crate::snapshot::place_import::import_place_file(args),
         Commands::Create(args) => create_instance_command(args, project),
         Commands::Clone(args) => clone_instance_command(args, project),
-        Commands::Move(args) => move_instance_command(args, project),
+        Commands::Move(args) => move_instances_command(args, project),
         Commands::Rename(args) => rename_instance_command(args, project),
         Commands::Remove(args) => remove_instance_command(args, project),
         Commands::DesyncPackageLink(args) => desync_package_link_command(args, project),

@@ -266,33 +266,6 @@ pub(crate) fn place_state_path(root: &Path, place: &Path) -> Result<PathBuf> {
     ))
 }
 
-pub(crate) fn remember_place(
-    root: &Path,
-    place: &Path,
-    replaced: bool,
-    scopes: &[PathBuf],
-    files: &BTreeMap<PathBuf, PublishEntryState>,
-) -> Result<()> {
-    let path = place_state_path(root, place)?;
-    let Some(first) = SyncedFiles::read(path.clone())? else {
-        if replaced {
-            return Ok(());
-        }
-        return SyncedFiles {
-            path,
-            ..Default::default()
-        }
-        .remember(scopes, &[], files);
-    };
-    let guard = first.guard();
-    let changed = files
-        .iter()
-        .filter(|(path, state)| !guard.synced(path, Some(state)))
-        .map(|(path, _)| path.clone())
-        .collect::<Vec<_>>();
-    first.remember(scopes, &changed, files)
-}
-
 /// Remembers what importing `place` left in the files, for `import_guard`
 /// and for a Studio that opens the place.
 pub(crate) fn remember_import(
@@ -301,7 +274,7 @@ pub(crate) fn remember_import(
     scopes: &[PathBuf],
     files: &BTreeMap<PathBuf, PublishEntryState>,
 ) -> Result<()> {
-    remember_place(root, place, false, scopes, files)?;
+    super::open_place::remember_place(root, place, scopes, files)?;
     let path = pull_state_path(root, "import");
     let state = SyncedFiles::read(path.clone())?.unwrap_or(SyncedFiles {
         path,
@@ -335,11 +308,22 @@ pub(crate) fn import_guard(root: &Path) -> Result<PullGuard> {
 }
 
 /// What the latest sync of the project left, with whichever place that was.
+/// What a place file holds counts only where there was no sync.
 pub(super) fn latest_sync(root: &Path) -> Result<Option<SyncedFiles>> {
     let states = fs::read_dir(root.join(".renium").join(RECORD_DIR));
     let latest = (states.into_iter().flatten().flatten())
         .filter(|entry| entry.path().extension().is_some_and(|kind| kind == "rmp"))
-        .max_by_key(|entry| entry.metadata().and_then(|state| state.modified()).ok());
+        .max_by_key(|entry| {
+            let of_place = entry
+                .path()
+                .with_extension("")
+                .with_extension("open")
+                .exists();
+            (
+                !of_place,
+                entry.metadata().and_then(|state| state.modified()).ok(),
+            )
+        });
     let Some(name) = latest.map(|state| state.file_name().to_string_lossy().into_owned()) else {
         return Ok(None);
     };
@@ -348,40 +332,17 @@ pub(super) fn latest_sync(root: &Path) -> Result<Option<SyncedFiles>> {
         return Ok(Some(files));
     }
     let record = fs::read(root.join(".renium").join(RECORD_DIR).join(&name))?;
-    let baseline = (rmp_serde::from_slice::<PairRecord>(&record).ok())
-        .and_then(|record| record.baseline)
-        .map(|baseline| SyncedFiles {
-            path: pull_state_path(root, key),
-            hashes: Arc::new(baseline.file_digests(|_| true).collect()),
-        });
-    Ok(baseline)
+    let record = rmp_serde::from_slice::<PairRecord>(&record).ok();
+    Ok(record.and_then(|record| super::open_place::recorded_sync(root, key, &record)))
 }
 
 pub(crate) fn synced_files(context: &BoundContext, bridge: &BridgeServer) -> Result<SyncedFiles> {
-    let key = PairIdentity::from_context(context, bridge)?.pair_key();
-    let root = Path::new(&context.root);
-    if let Some(files) = saved_synced_files(root, &key)? {
-        return Ok(files);
-    }
-    let hashes =
-        if let Some(baseline) = load_record(context, &key)?.and_then(|record| record.baseline) {
-            Arc::new(baseline.file_digests(|_| true).collect())
-        } else {
-            context
-                .runtime_id
-                .as_deref()
-                .and_then(|runtime| local_place_path_for_runtime(bridge, runtime))
-                .and_then(|place| place_state_path(root, &place).ok())
-                .map(SyncedFiles::read)
-                .transpose()?
-                .flatten()
-                .map(|place| place.hashes)
-                .unwrap_or_default()
-        };
-    Ok(SyncedFiles {
-        path: pull_state_path(root, &key),
-        hashes,
-    })
+    let identity = PairIdentity::from_context(context, bridge)?;
+    let last = super::open_place::follow_place(context, bridge, &identity)?;
+    Ok(last.unwrap_or_else(|| SyncedFiles {
+        path: pull_state_path(Path::new(&context.root), &identity.pair_key()),
+        ..Default::default()
+    }))
 }
 
 /// What the copy of the last Live Sync holds at `paths`.
@@ -411,10 +372,11 @@ pub(super) fn remember_sent(
     unsent: &[PathBuf],
     project: &ProjectSnapshot,
 ) -> Result<()> {
-    let synced = synced_files(context, bridge)?;
-    let hashes = project
-        .entries
-        .par_iter()
+    synced_files(context, bridge)?.advance(paths, unsent, file_digests(project).into_iter())
+}
+
+pub(super) fn file_digests(project: &ProjectSnapshot) -> Vec<(PathBuf, String)> {
+    (project.entries.par_iter())
         .filter_map(|(path, entry)| match entry {
             SnapshotEntry::File(bytes) => {
                 Some((path.clone(), crate::system::files::sha256_hex(bytes)))
@@ -422,8 +384,7 @@ pub(super) fn remember_sent(
             SnapshotEntry::Symlink { .. } => Some((path.clone(), "link".into())),
             SnapshotEntry::Directory => None,
         })
-        .collect::<Vec<_>>();
-    synced.advance(paths, unsent, hashes.into_iter())
+        .collect()
 }
 
 /// Takes the runtime's baseline when it still applies to a push of `input`.
@@ -834,9 +795,8 @@ pub(crate) struct PullLease<'a> {
 }
 
 /// Whether a pull writes Studio's whole export as it stands, which only then
-/// is a baseline of `rbx ps`: every synced service, no file kept back, no
-/// layout that transforms the export (adapters, a temporary stage, linked
-/// packages).
+/// is a baseline of `rbx ps`: every synced service, no file kept back,
+/// nothing made from the export beside it (adapters, linked packages).
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn pull_is_whole(args: &crate::cli::PullArgs) -> Result<bool> {
     let mut services = crate::snapshot::import::parse_services(&args.services)?;
@@ -846,15 +806,8 @@ pub(crate) fn pull_is_whole(args: &crate::cli::PullArgs) -> Result<bool> {
     if services != synced || args.export_all_properties || args.layout_src_root.is_some() {
         return Ok(false);
     }
-    Ok(
-        match config::try_load_project(None, Some(&args.project_root))? {
-            Some(loaded) => {
-                loaded.project.adapters.is_empty()
-                    && !config::project_requires_temporary_stage(&loaded)?
-            }
-            None => true,
-        },
-    )
+    Ok(config::try_load_project(None, Some(&args.project_root))?
+        .is_none_or(|loaded| loaded.project.adapters.is_empty()))
 }
 
 /// How a pull uses the held baseline: it answers from one Studio and the
@@ -938,7 +891,7 @@ pub(crate) fn pull_baseline<'a>(
             return Ok(Some(PullBaseline::Unchanged));
         }
         if unchanged && has_unsettled_push {
-            match plan_scoped_pull_after_push(args, &mut held) {
+            match plan_scoped_pull_after_push(&mut held) {
                 Ok(Some(scoped)) => return Ok(Some(PullBaseline::Scoped(Box::new(scoped)))),
                 Ok(None) => {}
                 Err(error) => log_global(
@@ -947,7 +900,7 @@ pub(crate) fn pull_baseline<'a>(
                 ),
             }
         } else {
-            match plan_scoped_pull(context, bridge, args, &mut held) {
+            match plan_scoped_pull(context, bridge, &mut held) {
                 Ok(Some(scoped)) => return Ok(Some(PullBaseline::Scoped(Box::new(scoped)))),
                 Ok(None) => {}
                 Err(error) => log_global(
@@ -1303,12 +1256,15 @@ fn log_touched(touched: &BTreeMap<String, Option<Vec<TouchedInstance>>>) {
     }
 }
 
-/// The store of each service the project holds, by path from its root.
+/// The stores a project holds, each with its service.
 #[cfg(any(windows, target_os = "macos"))]
-fn project_store_paths(root: &Path, src_dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
-    crate::project::structural::service_store_paths(&root.join(src_dir))?
-        .into_iter()
-        .map(|(service, path)| Ok((service, path.strip_prefix(root)?.to_path_buf())))
+fn held_stores(project: &ProjectSnapshot) -> Vec<(String, &PathBuf, &SnapshotEntry)> {
+    (project.entries.iter())
+        .filter(|(path, _)| crate::snapshot::export::is_store_path(path))
+        .filter_map(|(path, entry)| {
+            let service = crate::project::storage::store_target(path)?.swap_remove(0);
+            Some((service, path, entry))
+        })
         .collect()
 }
 
@@ -1371,7 +1327,6 @@ pub(crate) fn merge_structural_changes(dst: &mut StructuralChanges, src: Structu
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn referring_services_for_changes(
     project: &ProjectSnapshot,
-    stores: &BTreeMap<String, PathBuf>,
     changes: &StructuralChanges,
 ) -> Result<BTreeSet<String>> {
     let mut needles = Vec::new();
@@ -1383,12 +1338,12 @@ pub(crate) fn referring_services_for_changes(
     if needles.is_empty() {
         return Ok(BTreeSet::new());
     }
-    let referring = stores
-        .par_iter()
-        .filter(|(service, _)| !changes.contains_key(*service))
-        .map(|(service, path)| {
-            let Some(SnapshotEntry::File(bytes)) = project.entries.get(path) else {
-                return Ok(Some(service.clone()));
+    let referring = held_stores(project)
+        .into_par_iter()
+        .filter(|(service, ..)| !changes.contains_key(service))
+        .map(|(service, _, entry)| {
+            let SnapshotEntry::File(bytes) = entry else {
+                return Ok(Some(service));
             };
             let refers =
                 SettingsBytecode::has_reference_path_matching(bytes, &needles, |segments| {
@@ -1400,7 +1355,7 @@ pub(crate) fn referring_services_for_changes(
                         },
                     )
                 })?;
-            Ok(refers.then(|| service.clone()))
+            Ok(refers.then_some(service))
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(referring.into_iter().flatten().collect())
@@ -1557,12 +1512,17 @@ pub(crate) fn structural_changes_between_snapshots(
     generated: Option<&ProjectSnapshot>,
 ) -> StructuralChanges {
     let root = Path::new(&context.root);
+    let loaded = config::try_load_project(None, Some(root)).ok().flatten();
     let latest = |path: &PathBuf| {
         generated
             .and_then(|generated| generated.entries.get(path))
             .or_else(|| after.entries.get(path))
     };
     let of_service = |service: &String| -> Option<Vec<StructuralPathChange>> {
+        // What the project maps into a service lies outside its folder.
+        if (loaded.as_ref()).is_some_and(|loaded| config::maps_into_service(loaded, service)) {
+            return None;
+        }
         let folder = Path::new(&context.source).join(service);
         let store = service_settings_path(&folder)
             .strip_prefix(root)
@@ -1695,7 +1655,6 @@ pub(crate) fn scoped_premise(
     now: &ProofScope,
     scope: &BTreeSet<String>,
     project: &ProjectSnapshot,
-    stores: &BTreeMap<String, PathBuf>,
 ) -> Result<ScopedPremise> {
     let ProofScope::Services {
         services,
@@ -1709,7 +1668,6 @@ pub(crate) fn scoped_premise(
         if services.is_subset(scope)
             && referring_services_for_changes(
                 project,
-                stores,
                 &structural_changes_from_touched(
                     &paths_moved_in_with(services, touched, values_only),
                     touched,
@@ -1772,25 +1730,20 @@ pub(crate) struct ScopedPull {
     /// capture, which the new baseline stands on.
     proof: Value,
     services: BTreeSet<String>,
-    stores: BTreeMap<String, PathBuf>,
     /// What Studio touched in each service between the two proofs.
     #[cfg_attr(not(windows), allow(dead_code))]
     touched: BTreeMap<String, Option<Vec<TouchedInstance>>>,
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-fn plan_scoped_pull_after_push(
-    args: &crate::cli::PullArgs,
-    held: &mut Option<VerifiedFullPush>,
-) -> Result<Option<ScopedPull>> {
+fn plan_scoped_pull_after_push(held: &mut Option<VerifiedFullPush>) -> Result<Option<ScopedPull>> {
     let Some(entry) = held.as_ref() else {
         return Ok(None);
     };
     let Some(pushed) = entry.pushed_from_pull.as_ref() else {
         return Ok(None);
     };
-    let stores = project_store_paths(&args.project_root, &args.src_dir)?;
-    let referring = referring_services_for_changes(&entry.project, &stores, &pushed.structural)?;
+    let referring = referring_services_for_changes(&entry.project, &pushed.structural)?;
     let services = pushed
         .services
         .union(&referring)
@@ -1820,7 +1773,6 @@ fn plan_scoped_pull_after_push(
             held,
             proof,
             services,
-            stores,
             touched: BTreeMap::new(),
         }
     }))
@@ -1832,7 +1784,6 @@ fn plan_scoped_pull_after_push(
 pub(crate) fn plan_scoped_pull(
     context: &BoundContext,
     bridge: &BridgeServer,
-    args: &crate::cli::PullArgs,
     held: &mut Option<VerifiedFullPush>,
 ) -> Result<Option<ScopedPull>> {
     let (Some(entry), Some(runtime)) = (held.as_ref(), context.runtime_id.as_deref()) else {
@@ -1885,8 +1836,7 @@ pub(crate) fn plan_scoped_pull(
         not_scoped("Studio gave no new proof");
         return Ok(None);
     };
-    let stores = project_store_paths(&args.project_root, &args.src_dir)?;
-    let referring = referring_services_for_changes(&entry.project, &stores, &structural_changes)?;
+    let referring = referring_services_for_changes(&entry.project, &structural_changes)?;
     let services = moved.union(&referring).cloned().collect::<BTreeSet<_>>();
     if services.len() >= sync_services().len() {
         not_scoped("it covers every service");
@@ -1908,7 +1858,6 @@ pub(crate) fn plan_scoped_pull(
         held,
         proof,
         services,
-        stores,
         touched,
     }))
 }
@@ -1918,10 +1867,8 @@ impl ScopedPull {
     /// Whether the held files hold a PackageLink in the store of a service
     /// the pull writes.
     pub(crate) fn holds_package_link(&self) -> Result<bool> {
-        for service in &self.services {
-            let store =
-                (self.stores.get(service)).and_then(|store| self.held.project.entries.get(store));
-            if super::merge::holds_package_link(store)? {
+        for (service, _, store) in held_stores(&self.held.project) {
+            if self.services.contains(&service) && super::merge::holds_package_link(Some(store))? {
                 return Ok(true);
             }
         }
@@ -1950,14 +1897,11 @@ impl ScopedPull {
             .runtime_id
             .as_deref()
             .context("Studio context has no edit-mode runtime")?;
-        let root = Path::new(&context.root);
-        let pulled = (self.services.iter())
-            .flat_map(|service| {
-                let folder = Path::new(&context.source).join(service);
-                [service_settings_path(&folder), folder]
-            })
-            .map(|path| Ok(path.strip_prefix(root)?.to_path_buf()))
-            .collect::<Result<Vec<_>>>()?;
+        let pulled = crate::snapshot::export::service_publish_paths(
+            Path::new(&context.root),
+            &bound_context::source_dir(context)?,
+            &self.services.iter().cloned().collect::<Vec<_>>(),
+        )?;
         #[cfg(windows)]
         if let Some((published, premise)) = self.pull_instances(bridge, runtime, args)? {
             if let Err(error) = self.keep(bridge, runtime, &args.project_root, &published, premise)
@@ -1986,7 +1930,6 @@ impl ScopedPull {
                     &ProofScope::parse(&state["pushProofScope"]),
                     &self.services,
                     &self.held.project,
-                    &self.stores,
                 )?
             };
             if premise == ScopedPremise::False {
@@ -2134,6 +2077,7 @@ pub(crate) use instance_pull::*;
 pub(crate) struct ReconcilePushPlan {
     pub(crate) initial_native_services: HashSet<String>,
     pub(crate) changed_paths: Vec<PathBuf>,
+    /// As `Service/ID`: the stores number their instances alike.
     pub(crate) target_settings_ids: Vec<String>,
     pub(crate) recreated_settings_ids: HashSet<String>,
     /// The recreated identities by service: identities repeat across stores,
@@ -2209,8 +2153,6 @@ pub(crate) struct SnapshotSides<'a> {
 impl PairRecord {
     pub(crate) fn note_setup(&mut self, setup: &PairSetup) {
         self.last_runtime_id.clone_from(&setup.runtime_id);
-        self.local_file_stamp.clone_from(&setup.local_file_stamp);
-        self.local_file_digest.clone_from(&setup.local_file_digest);
     }
 }
 
@@ -2301,12 +2243,6 @@ mod structural_diff_tests {
     #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn plan_scoped_pull_after_push_scopes_to_pushed_and_referring_services() {
-        let root = crate::tests::support::temp_dir("r10-scoped-pull-after-push");
-        let src = root.join("src");
-        fs::create_dir_all(src.join("Workspace")).unwrap();
-        fs::create_dir_all(src.join("ReplicatedStorage")).unwrap();
-        fs::create_dir_all(src.join("ServerStorage")).unwrap();
-
         let ws_doc = SettingsBytecode {
             version: 12,
             instances: vec![
@@ -2354,11 +2290,8 @@ mod structural_diff_tests {
         let rep_bytes = encode_settings_bytecode(&rep_doc).unwrap();
         let ss_bytes = encode_settings_bytecode(&ss_doc).unwrap();
         let ws_rel = PathBuf::from("src/Workspace/__roblox_sync_settings.renium");
-        let rep_rel = PathBuf::from("src/ReplicatedStorage/__roblox_sync_settings.renium");
-        let ss_rel = PathBuf::from("src/ServerStorage/__roblox_sync_settings.renium");
-        fs::write(root.join(&ws_rel), &ws_bytes).unwrap();
-        fs::write(root.join(&rep_rel), &rep_bytes).unwrap();
-        fs::write(root.join(&ss_rel), &ss_bytes).unwrap();
+        let rep_rel = PathBuf::from("instances/ReplicatedStorage/Core/Links.renium");
+        let ss_rel = PathBuf::from("instances/ServerStorage.renium");
         let entries = BTreeMap::from([
             (ws_rel, SnapshotEntry::File(ws_bytes)),
             (rep_rel, SnapshotEntry::File(rep_bytes)),
@@ -2390,18 +2323,7 @@ mod structural_diff_tests {
             relay: None,
         };
         let mut held = Some(entry);
-        let args = crate::cli::PullArgs {
-            project_root: root.clone(),
-            src_dir: PathBuf::from("src"),
-            services: Vec::new(),
-            bridge: crate::cli::BridgeConnectionArgs::default_connection(),
-            export_all_properties: false,
-            quiet_timings: true,
-            replace_local: false,
-            guard: None,
-            layout_src_root: None,
-        };
-        let scoped = plan_scoped_pull_after_push(&args, &mut held)
+        let scoped = plan_scoped_pull_after_push(&mut held)
             .unwrap()
             .expect("must return scoped pull plan");
         assert!(
@@ -2416,6 +2338,5 @@ mod structural_diff_tests {
             !scoped.services.contains("ServerStorage"),
             "unrelated ServerStorage must NOT be captured"
         );
-        let _ = fs::remove_dir_all(&root);
     }
 }

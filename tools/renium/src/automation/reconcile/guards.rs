@@ -41,25 +41,8 @@ pub(crate) fn studio_change_guard_from_state(
             .as_u64()
             .context("Studio change state did not include its sequence")?,
         tracking_guard_id: None,
-        runtime_bootstrap_safe: studio_runtime_bootstrap_safe(state),
         service_generations,
     })
-}
-
-pub(crate) fn studio_runtime_bootstrap_safe(state: &Value) -> bool {
-    let restored_pending_services = state["restoredPendingServices"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect::<HashSet<_>>();
-    let has_fresh_changes = state["dirtyServices"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .any(|service| !restored_pending_services.contains(service));
-    state["tracking"].as_bool() == Some(true) && !has_fresh_changes
 }
 
 pub(crate) fn read_studio_change_state(
@@ -356,7 +339,6 @@ pub(crate) fn current_studio_change_guard_verifying_continuing(
     )?;
     let mut release = StudioTrackingGuardRelease::new(bridge, runtime_id, Some(guard_id.clone()));
     ensure_plugin_api_ok(&state)?;
-    let tracking_started = state["trackingStarted"].as_bool() != Some(false);
     arm_native(&state)?;
     log_global(
         5,
@@ -400,10 +382,6 @@ pub(crate) fn current_studio_change_guard_verifying_continuing(
     }
     let mut guard = studio_change_guard_from_state(context, &state)?;
     guard.tracking_guard_id = Some(guard_id);
-    if tracking_started || state["trackingStarted"].as_bool() != Some(false) {
-        // Older plugins do not distinguish pre-existing tracking from startup.
-        guard.runtime_bootstrap_safe = false;
-    }
     release.guard_id = None;
     Ok((guard, state))
 }
@@ -591,7 +569,7 @@ pub(crate) fn capture_studio_project_for_comparison(
     context: &BoundContext,
     bridge: &BridgeServer,
 ) -> Result<(ExportProjectStage, ProjectSnapshot)> {
-    retry_transient_studio_capture(|| {
+    retry_where_studio_changed(|| {
         let services = sync_services();
         let mut stage = project_comparison_stage(context, &services)?;
         stage.capture_publish_baseline(Path::new(&context.root))?;
@@ -599,16 +577,16 @@ pub(crate) fn capture_studio_project_for_comparison(
     })
 }
 
-pub(crate) fn retry_transient_studio_capture<T>(
-    mut capture: impl FnMut() -> Result<T>,
-) -> Result<T> {
-    match capture() {
+/// Does `work` again, from what Studio holds by then, where Studio changed
+/// while it was done.
+pub(crate) fn retry_where_studio_changed<T>(mut work: impl FnMut() -> Result<T>) -> Result<T> {
+    match work() {
         Err(error) if is_transient_studio_capture_change(&error) => {
             log_global(
                 5,
-                format_args!("[renium] Studio changed during comparison capture; retrying once"),
+                format_args!("[renium] Studio changed meanwhile; going once more: {error:#}"),
             );
-            capture()
+            work()
         }
         result => result,
     }
@@ -631,15 +609,9 @@ pub(crate) fn selective_studio_services(
         return Ok(None);
     }
     let root = Path::new(&context.root);
-    if config::try_load_project(None, Some(root))?
-        .as_ref()
-        .map(config::project_requires_temporary_stage)
-        .transpose()?
-        .unwrap_or(false)
-    {
-        return Ok(None);
-    }
-    Ok(Some(services))
+    Ok(config::try_load_project(None, Some(root))?
+        .is_none_or(|loaded| loaded.project.adapters.is_empty())
+        .then_some(services))
 }
 
 pub(crate) fn capture_changed_studio_services(
@@ -651,21 +623,9 @@ pub(crate) fn capture_changed_studio_services(
     known_editor: Option<(ProjectSnapshot, Vec<PathBuf>)>,
 ) -> Result<Option<(ExportProjectStage, ProjectSnapshot, ProjectSnapshot)>> {
     let root = Path::new(&context.root);
-    let source = Path::new(&context.source)
-        .strip_prefix(root)
-        .context("Project source is outside its root")?;
-    let mut scopes = Vec::new();
-    for service in services {
-        scopes.push(source.join(service));
-        scopes.push(
-            service_settings_path(&Path::new(&context.source).join(service))
-                .strip_prefix(root)
-                .context("Selective capture store is outside its project root")?
-                .to_path_buf(),
-        );
-    }
     let all_services = sync_services();
     let src_dir = bound_context::source_dir(context)?;
+    let scopes = crate::snapshot::export::service_publish_paths(root, &src_dir, services)?;
     let (stage, editor) = match known_editor {
         Some((editor, covered_paths)) => {
             let covered = ScopeSet::new(&covered_paths);
@@ -759,7 +719,7 @@ pub(crate) fn push_project_delta(
     push_args: PushEditorChangesArgs,
     guard: Option<&StudioChangeGuard>,
 ) -> Result<Map<String, Value>> {
-    push_project(context, bridge, services, push_args, guard, false)
+    push_services(context, bridge, services, push_args, guard, false)
 }
 
 pub(crate) fn push_project_replacement(
@@ -769,5 +729,48 @@ pub(crate) fn push_project_replacement(
     push_args: PushEditorChangesArgs,
 ) -> Result<Map<String, Value>> {
     let replace = crate::editor::sync::native_editor_full_push_eligible(&push_args)?;
-    push_project(context, bridge, services, push_args, None, replace)
+    push_services(context, bridge, services, push_args, None, replace)
+}
+
+/// Pushes `services` without those whose store the files lost since the last
+/// sync, and names these.
+fn push_services(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    services: &[String],
+    push_args: PushEditorChangesArgs,
+    guard: Option<&StudioChangeGuard>,
+    replace: bool,
+) -> Result<Map<String, Value>> {
+    let root = Path::new(&context.root);
+    let own = |service: &String| {
+        let folder = Path::new(&context.source).join(service);
+        (vec![service.clone()], service_settings_path(&folder))
+    };
+    let mut lost = (services.iter().map(own))
+        .chain(crate::project::storage::mapped_stores(root))
+        .filter(|(target, store)| services.contains(&target[0]) && !store.exists())
+        .filter_map(|(target, store)| {
+            let path = store.strip_prefix(root).ok()?.to_path_buf();
+            Some((path, target[0].clone()))
+        })
+        .collect::<BTreeMap<_, _>>();
+    if !lost.is_empty() {
+        let synced = synced_files(context, bridge)?;
+        lost.retain(|path, _| synced.hashes.contains_key(path));
+    }
+    if lost.is_empty() {
+        return push_project(context, bridge, services, push_args, guard, replace);
+    }
+    let there = (services.iter())
+        .filter(|service| !lost.values().any(|gone| gone == *service))
+        .cloned()
+        .collect::<Vec<_>>();
+    let message = missing_store_message(&lost.into_keys().collect::<Vec<_>>());
+    if there.is_empty() {
+        bail!(message);
+    }
+    let mut summary = push_project(context, bridge, &there, push_args, guard, false)?;
+    super::open_place::add_note(&mut summary, format!("{message}."));
+    Ok(summary)
 }

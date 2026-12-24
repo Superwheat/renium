@@ -1,5 +1,6 @@
 pub(crate) mod diff;
 pub(crate) mod document;
+pub(crate) mod followers;
 pub(crate) mod history;
 pub(crate) mod native_geometry;
 pub(crate) mod native_roots;

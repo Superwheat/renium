@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 
 use crate::app::setup::{PLUGIN_ASSET_NAME, roblox_plugins_dir};
 use crate::automation::StudioReopenTarget;
+#[cfg(target_os = "linux")]
+use crate::project::workflows::vinegar;
 
 pub(crate) struct StudioProcess {
     pub(crate) pid: u32,
@@ -145,16 +147,25 @@ fn process_list(titles: bool) -> Vec<StudioProcess> {
     processes
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
-fn process_list(_titles: bool) -> Vec<StudioProcess> {
-    Vec::new()
+#[cfg(target_os = "linux")]
+fn process_list(titles: bool) -> Vec<StudioProcess> {
+    vinegar::studios()
+        .into_iter()
+        .map(|(pid, _)| StudioProcess {
+            pid,
+            started_unix: vinegar::started_unix(pid),
+            title: titles
+                .then(|| crate::editor::review::local_place_path_for_pid(pid))
+                .flatten()
+                .map(|file| file.display().to_string()),
+        })
+        .collect()
 }
 
 pub(crate) fn studio_processes() -> Vec<StudioProcess> {
     process_list(true)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn studio_process_started_unix(pid: u32) -> Option<u64> {
     process_list(false)
         .into_iter()
@@ -185,18 +196,13 @@ fn elapsed_seconds(text: &str) -> Option<u64> {
 }
 
 pub(crate) fn studio_log_directory() -> Option<PathBuf> {
-    if cfg!(windows) {
-        std::env::var_os("LOCALAPPDATA").map(|base| PathBuf::from(base).join("Roblox").join("logs"))
-    } else if cfg!(target_os = "macos") {
-        std::env::var_os("HOME").map(|home| {
-            PathBuf::from(home)
-                .join("Library")
-                .join("Logs")
-                .join("Roblox")
-        })
-    } else {
-        None
-    }
+    #[cfg(windows)]
+    let logs = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Roblox/logs");
+    #[cfg(target_os = "macos")]
+    let logs = PathBuf::from(std::env::var_os("HOME")?).join("Library/Logs/Roblox");
+    #[cfg(target_os = "linux")]
+    let logs = vinegar::roblox_directory()?.join("logs");
+    Some(logs)
 }
 
 // Studio names its process near the top of each log, for example
@@ -206,7 +212,10 @@ const LOG_HEAD_BYTES: u64 = 8 * 1024;
 
 pub(crate) fn studio_log_for_process(pid: u32, started_unix: Option<u64>) -> Option<PathBuf> {
     let marker = format!("for process '{pid}'");
-    let mut newest: Option<(u64, PathBuf)> = None;
+    // Wine gives Studio a pid of its own, so there its log is the first one
+    // made after it started.
+    let in_wine = cfg!(target_os = "linux");
+    let mut found: Option<(u64, PathBuf)> = None;
     for entry in std::fs::read_dir(studio_log_directory()?).ok()?.flatten() {
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -226,20 +235,43 @@ pub(crate) fn studio_log_for_process(pid: u32, started_unix: Option<u64>) -> Opt
         if started_unix.is_some_and(|started| created + 300 < started || created > started + 120) {
             continue;
         }
-        let Ok(file) = std::fs::File::open(&path) else {
-            continue;
+        let names_process = || {
+            let mut head = Vec::new();
+            let file = std::fs::File::open(&path)?;
+            file.take(LOG_HEAD_BYTES).read_to_end(&mut head)?;
+            std::io::Result::Ok(String::from_utf8_lossy(&head).contains(&marker))
         };
-        let mut head = Vec::new();
-        if file.take(LOG_HEAD_BYTES).read_to_end(&mut head).is_err()
-            || !String::from_utf8_lossy(&head).contains(&marker)
-        {
-            continue;
-        }
-        if newest.as_ref().is_none_or(|(time, _)| created >= *time) {
-            newest = Some((created, path));
+        let (own, better) = if in_wine {
+            (
+                started_unix.is_some_and(|started| created + 1 >= started),
+                found.as_ref().is_none_or(|(time, _)| created < *time),
+            )
+        } else {
+            (
+                names_process().unwrap_or(false),
+                found.as_ref().is_none_or(|(time, _)| created >= *time),
+            )
+        };
+        if own && better {
+            found = Some((created, path));
         }
     }
-    newest.map(|(_, path)| path)
+    found.map(|(_, path)| path)
+}
+
+/// The place a Studio opened last, as its log names it.
+#[cfg(target_os = "linux")]
+pub(crate) fn opened_place(pid: u32) -> Option<String> {
+    let log = studio_log_startup(pid, vinegar::started_unix(pid))?;
+    opened_place_in_log(&log).map(str::to_string)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn opened_place_in_log(text: &str) -> Option<&str> {
+    text.lines()
+        .filter_map(|line| line.split_once("open place (identifier = "))
+        .filter_map(|(_, place)| place.trim_end().strip_suffix(") [start]"))
+        .next_back()
 }
 
 /// Why the latest place open of this Studio failed, read from its log, or None
@@ -254,6 +286,89 @@ fn studio_log_startup(pid: u32, started_unix: Option<u64>) -> Option<String> {
     let mut head = Vec::new();
     file.take(LOG_STARTUP_BYTES).read_to_end(&mut head).ok()?;
     Some(String::from_utf8_lossy(&head).into_owned())
+}
+
+/// Closing a test logs far less than this.
+const LOG_END_BYTES: u64 = 4 * 1024 * 1024;
+
+fn studio_log_end(pid: u32) -> Option<String> {
+    let log = studio_log_for_process(pid, studio_process_started_unix(pid))?;
+    let mut file = std::fs::File::open(log).ok()?;
+    let length = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(length.saturating_sub(LOG_END_BYTES)))
+        .ok()?;
+    let mut end = Vec::new();
+    file.read_to_end(&mut end).ok()?;
+    Some(String::from_utf8_lossy(&end).into_owned())
+}
+
+/// What held up the end of a test that was stopped at `began`, such as a
+/// script's `BindToClose`. The log of a Studio on a Mac does not say it.
+pub(crate) fn close_waits(pid: u32, began: SystemTime) -> Vec<String> {
+    let began = crate::app::report::utc_stamp(began);
+    studio_log_end(pid).map_or_else(Vec::new, |text| close_waits_in_log(&text, &began))
+}
+
+struct CloseWait<'a> {
+    what: &'a str,
+    since: f64,
+    ended: Option<(f64, &'a str)>,
+}
+
+/// Longer than any stop: such a wait is one of an earlier test.
+const LONGEST_CLOSE_SECONDS: f64 = 60.0;
+
+fn close_waits_in_log(text: &str, began: &str) -> Vec<String> {
+    let mut waits = Vec::<CloseWait>::new();
+    let mut now = 0.0;
+    for line in text.lines() {
+        let mut columns = line.splitn(3, ',');
+        let (Some(stamp), Some(clock), Some(rest)) =
+            (columns.next(), columns.next(), columns.next())
+        else {
+            continue;
+        };
+        let Ok(clock) = clock.parse::<f64>() else {
+            continue;
+        };
+        now = clock;
+        let Some((_, event)) = rest.split_once("[FLog::CloseDataModel] Drain: ") else {
+            continue;
+        };
+        if let Some(what) = event.strip_prefix("waiting on ") {
+            waits.push(CloseWait {
+                what: what.strip_prefix("shutdown participant ").unwrap_or(what),
+                since: clock,
+                ended: None,
+            });
+            continue;
+        }
+        let ended = event.strip_prefix("completed ").map(|what| (what, "took"));
+        let cut = event.strip_prefix("failed ");
+        if let Some((what, how)) = ended.or(cut.map(|what| (what, "was cut off after")))
+            && let Some(at) = waits
+                .iter()
+                .position(|wait| wait.what == what && wait.ended.is_none())
+        {
+            if stamp.get(..19) < began.get(..19) {
+                waits.remove(at);
+            } else {
+                waits[at].ended = Some((clock, how));
+            }
+        }
+    }
+    let mut said = waits
+        .iter()
+        .filter_map(|wait| {
+            let (end, how) = wait.ended.unwrap_or((now, "was still running after"));
+            let seconds = end - wait.since;
+            (1.0..LONGEST_CLOSE_SECONDS)
+                .contains(&seconds)
+                .then(|| format!("{} {how} {seconds:.0} s", wait.what))
+        })
+        .collect::<Vec<_>>();
+    said.dedup();
+    said
 }
 
 pub(crate) fn studio_open_failure(pid: u32, started_unix: Option<u64>) -> Option<String> {
@@ -668,6 +783,8 @@ fn prompt_note(prompts: &PermissionPrompts) -> String {
     }
 }
 
+pub(crate) const NOT_OPEN: &str = "is not open in Studio";
+
 fn verdict_text(observation: &Observation<'_>) -> String {
     if !observation.studio_running
         && let Some(reason) = &observation.prompts.launch_block
@@ -697,9 +814,7 @@ fn failure_verdict(observation: &Observation<'_>) -> Option<String> {
                 open.join(", ")
             ),
         };
-        return Some(format!(
-            "{place} is not open in Studio; `rbx ro` opens it.{others}"
-        ));
+        return Some(format!("{place} {NOT_OPEN}; `rbx ro` opens it.{others}"));
     }
     if !observation.studio_running {
         return Some(
@@ -1199,8 +1314,8 @@ pub(crate) fn may_still_connect(diagnosis: &Value, clients: &[Value]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        Observation, PermissionPrompts, StartupHang, open_failure_in_log, startup_hang_in_log,
-        verdict_text,
+        Observation, PermissionPrompts, StartupHang, open_failure_in_log, opened_place_in_log,
+        startup_hang_in_log, verdict_text,
     };
 
     static NO_PROMPTS: PermissionPrompts = PermissionPrompts {
@@ -1356,6 +1471,40 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_stop_names_what_it_waited_for() {
+        let line = |second: u32, event: &str| {
+            let clock = second + 100;
+            format!(
+                "2026-12-24T00:{:02}:{:02}.786Z,{clock}.786957,448c,6,Warning [FLog::CloseDataModel] Drain: {event}\n",
+                second / 60,
+                second % 60
+            )
+        };
+        let log = [
+            line(1, "waiting on BindToClose in ServerScriptService.Lost"),
+            line(2, "waiting on BindToClose in ServerScriptService.Old"),
+            line(9, "completed BindToClose in ServerScriptService.Old"),
+            line(80, "waiting on shutdown participant DataStoreService"),
+            line(80, "waiting on BindToClose in ServerScriptService.Saves"),
+            line(80, "waiting on BindToClose in ServerScriptService.Bye"),
+            line(80, "completed BindToClose in ServerScriptService.Bye"),
+            line(80, "waiting on BindToClose in ServerScriptService.Stats"),
+            line(80, "asked 21 participants, 1 reported outstanding work"),
+            line(84, "completed DataStoreService"),
+            line(110, "failed BindToClose in ServerScriptService.Saves"),
+        ]
+        .concat();
+        assert_eq!(
+            super::close_waits_in_log(&log, "2026-12-24T00:01:19Z"),
+            [
+                "DataStoreService took 4 s",
+                "BindToClose in ServerScriptService.Saves was cut off after 30 s",
+                "BindToClose in ServerScriptService.Stats was still running after 30 s",
+            ]
+        );
+    }
+
+    #[test]
     fn the_latest_open_attempt_decides_the_failure() {
         let failed = "a,b,c,6 [telemetryLog] State: OpenPlaceLoadDataModel\r\n\
             a,b,c,6 [telemetryLog] State: OpenPlaceFailure\r\n\
@@ -1397,6 +1546,11 @@ mod tests {
                 instances_at_launch: 1,
                 signed_in: true
             })
+        );
+        let opened = "x [FLog::StudioKeyEvents] open place (identifier = ) [start]\nx [FLog::StudioKeyEvents] open place (identifier = Z:/home/u/My (new) Game.rbxl) [start]\r\nx [FLog::StudioKeyEvents] open place (identifier = Z:/home/u/My (new) Game.rbxl) [end]\n";
+        assert_eq!(
+            opened_place_in_log(opened),
+            Some("Z:/home/u/My (new) Game.rbxl")
         );
         let stall_while_loading = "x,Warning [FLog::StudioHangMonitor] Hang Detected. HangId: 3\nx [telemetryLog] State: OpenPlaceSuccess\n";
         assert_eq!(startup_hang_in_log(stall_while_loading), None);

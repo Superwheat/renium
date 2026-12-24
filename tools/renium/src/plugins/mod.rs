@@ -476,14 +476,8 @@ fn process_report(pid: u32, terminate_studio: bool, started_unix: Option<u64>) -
     Ok(report)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn terminate_owned_studio(pid: u32) -> Result<()> {
     crate::studio::input::terminate_studio_process(pid)
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-fn terminate_owned_studio(_pid: u32) -> Result<()> {
-    bail!("Studio termination is unsupported on this platform")
 }
 
 fn diagnostics_note(diagnostics: &str) -> String {

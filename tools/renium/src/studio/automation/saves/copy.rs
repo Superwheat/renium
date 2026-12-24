@@ -1492,7 +1492,13 @@ mod tests {
             json!([])
         );
 
-        for (key, sort) in [("a", "3"), ("b", "\"x\""), ("c", "1"), ("d", "null")] {
+        for (key, sort) in [
+            ("a", "3"),
+            ("b", "\"x\""),
+            ("c", "1"),
+            ("d", "null"),
+            ("e", "null"),
+        ] {
             let value = format!(r#"{{"data":0,"expires":60000,"sortKey":{sort}}}"#);
             body(
                 &stores,
@@ -1502,29 +1508,34 @@ mod tests {
                 &value,
             );
         }
-        let range = at("sorted-map", "item/range", "");
-        let keys = |range: Value| {
-            let rows = range["items"].as_array().unwrap().clone();
-            rows.iter()
-                .map(|row| row["key"].as_str().unwrap().to_string())
-                .collect::<String>()
-        };
-        let all = body(
-            &stores,
-            None,
-            "POST",
-            &range,
-            r#"{"ascending":true,"count":9,"lowerBound":null,"upperBound":null}"#,
-        );
-        assert_eq!(keys(all), "cabd");
-        let some = body(
-            &stores,
-            None,
-            "POST",
-            &range,
-            r#"{"ascending":false,"count":2,"lowerBound":{"key":"c","sortKey":1},"upperBound":{"sortKey":"x"}}"#,
-        );
-        assert_eq!(keys(some), "a");
+        for (ascending, lower, upper, keys) in [
+            (true, "{}", "{}", "cabde"),
+            (false, "{}", "{}", "edbac"),
+            (true, r#"{"key":"d"}"#, "{}", "e"),
+            (true, r#"{"sortKey":3}"#, "{}", "bde"),
+            (true, "{}", r#"{"key":"e"}"#, "cabd"),
+            (
+                false,
+                r#"{"key":"c","sortKey":1}"#,
+                r#"{"sortKey":"x"}"#,
+                "a",
+            ),
+        ] {
+            let range = format!(
+                r#"{{"ascending":{ascending},"count":9,"lowerBound":{lower},"upperBound":{upper}}}"#
+            );
+            let found = body(
+                &stores,
+                None,
+                "POST",
+                &at("sorted-map", "item/range", ""),
+                &range,
+            );
+            let rows = found["items"].as_array().unwrap();
+            assert!(rows.iter().all(|row| row.get("sortKey").is_some()));
+            let found = rows.iter().map(|row| row["key"].as_str().unwrap());
+            assert_eq!(found.collect::<String>(), keys, "{range}");
+        }
 
         for (data, priority) in [(1, 0), (2, 5), (3, 0)] {
             let value = format!(r#"{{"data":{data},"priority":{priority},"expires":60000}}"#);

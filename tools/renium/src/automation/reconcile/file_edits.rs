@@ -1,3 +1,4 @@
+use super::kept_scripts::with_kept_scripts;
 use super::*;
 use crate::project::package_links::LinkEnforcement;
 use crate::snapshot::export::is_store_path;
@@ -22,6 +23,7 @@ pub(super) struct EditsPush<'a> {
     pub(super) studio: &'a ProjectSnapshot,
     pub(super) guard: &'a StudioChangeGuard,
     pub(super) link_enforcement: Option<&'a LinkEnforcement>,
+    pub(super) bulk_eligible: bool,
     pub(super) args: PushEditorChangesArgs,
 }
 
@@ -135,12 +137,13 @@ pub(super) fn last_sync(
         };
     }
     // Studio removed what the files moved to another store.
-    let stores = project.entries.iter().filter(|(path, entry)| {
+    let any_store = differences.iter().any(|path| is_store_path(path));
+    let stores = (project.entries.iter().filter(|_| any_store)).filter(|(path, entry)| {
         is_store_path(path)
             && !differences.contains(*path)
             && !held_at_last_sync(files, path, Some(entry))
     });
-    for (path, _) in stores.filter(|_| differences.iter().any(|path| is_store_path(path))) {
+    for (path, _) in stores {
         if let Some(synced) = files.store(path) {
             studio_unchanged = false;
             last.entries
@@ -171,18 +174,33 @@ pub(super) fn last_sync(
 }
 
 /// What a push of the file edits sends where Studio changed too: the merge
-/// from the last sync, or nothing where both changed the same thing. `None`
-/// where Studio has no change of its own.
+/// from the last sync, or nothing where both changed the same thing. One that
+/// `replace`s all of Studio leaves it the scripts that have files. `None`
+/// where Studio keeps nothing of its own.
 pub(super) fn edits_over_studio(
     context: &BoundContext,
     bridge: &BridgeServer,
     (project, studio): (&ProjectSnapshot, &ProjectSnapshot),
     differences: &HashSet<PathBuf>,
     prepared: &HashMap<PathBuf, PreparedEditorSettingsChange>,
+    replace: bool,
 ) -> Result<Option<FileEdits>> {
+    let has_file = |path: &Path| project.entries.contains_key(path);
+    let whole = with_kept_scripts(project, prepared, &has_file)?;
+    let kept = |path: &&PathBuf| {
+        (whole.as_ref()).is_some_and(|whole| whole.entries.get(*path) != project.entries.get(*path))
+    };
+    let kept = differences.iter().filter(kept).cloned().collect::<Vec<_>>();
+    if replace && kept.is_empty() {
+        return Ok(None);
+    }
     let files = synced_files(context, bridge)?;
-    let (baseline, studio_unchanged) = last_sync(context, &files, (project, studio), differences)?;
-    if studio_unchanged {
+    let (baseline, studio_unchanged) = if replace {
+        (studio.clone(), true)
+    } else {
+        last_sync(context, &files, (project, studio), differences)?
+    };
+    if studio_unchanged && kept.is_empty() {
         return Ok(None);
     }
     let sides = SnapshotSides {
@@ -196,6 +214,7 @@ pub(super) fn edits_over_studio(
     if !conflicts.is_empty() {
         return Ok(Some(FileEdits::Held(conflicts)));
     }
+    changes.editor.extend(kept.iter().cloned());
     changes.editor.retain(|path| {
         let entry = merged.entries.get(path).or(project.entries.get(path));
         !matches!(entry, Some(SnapshotEntry::Directory))
@@ -206,10 +225,12 @@ pub(super) fn edits_over_studio(
     let removed_here = changes.editor.iter().filter(|path| {
         !project.entries.contains_key(*path) && !held_at_last_sync(&files, path, None)
     });
-    let unsent = removed_here.cloned().collect::<Vec<_>>();
-    let own = (changes.editor.iter().filter(|path| !unsent.contains(path)))
-        .cloned()
-        .collect::<HashSet<_>>();
+    let own = (changes
+        .editor
+        .difference(&removed_here.clone().cloned().collect()))
+    .cloned()
+    .collect::<HashSet<_>>();
+    let unsent = removed_here.chain(&kept).cloned().collect();
     let note = (!own.is_empty()).then(|| left_alone_note(context, &own));
     Ok(Some(FileEdits::Merged(Box::new(MergedEdits {
         merged,
@@ -229,13 +250,15 @@ fn left_alone_note(context: &BoundContext, studio_own: &HashSet<PathBuf>) -> Str
 }
 
 impl FileEdits {
+    /// Sends the edits and answers, with the push's summary, what Studio holds
+    /// after it where the push says so.
     pub(super) fn push(
         self,
         context: &BoundContext,
         bridge: &BridgeServer,
         push: EditsPush<'_>,
         tracking: &mut StudioTrackingGuardRelease<'_>,
-    ) -> Result<Map<String, Value>> {
+    ) -> Result<(Map<String, Value>, Option<ProjectSnapshot>)> {
         match self {
             Self::Merged(edits) => edits.push(context, bridge, push, tracking),
             Self::Held(conflicts) => {
@@ -243,7 +266,8 @@ impl FileEdits {
                     .iter()
                     .map(|conflict| conflict.path.clone().into());
                 let services = services_for_snapshot_paths(context, &paths.collect());
-                Ok(unsent_answer(&conflicts, &services))
+                let answer = unsent_answer(&conflicts, &services);
+                Ok((answer, Some(push.studio.clone())))
             }
         }
     }
@@ -256,11 +280,11 @@ impl MergedEdits {
         bridge: &BridgeServer,
         push: EditsPush<'_>,
         tracking: &mut StudioTrackingGuardRelease<'_>,
-    ) -> Result<Map<String, Value>> {
+    ) -> Result<(Map<String, Value>, Option<ProjectSnapshot>)> {
         let note = self.note.take();
-        let mut summary = self.send(context, bridge, push, tracking)?;
+        let (mut summary, held) = self.send(context, bridge, push, tracking)?;
         summary.extend(note.map(|note| ("note".into(), json!(note))));
-        Ok(summary)
+        Ok((summary, held))
     }
 
     fn send(
@@ -269,7 +293,7 @@ impl MergedEdits {
         bridge: &BridgeServer,
         push: EditsPush<'_>,
         tracking: &mut StudioTrackingGuardRelease<'_>,
-    ) -> Result<Map<String, Value>> {
+    ) -> Result<(Map<String, Value>, Option<ProjectSnapshot>)> {
         let Self {
             mut merged,
             mut changes,
@@ -282,6 +306,7 @@ impl MergedEdits {
             studio,
             guard,
             link_enforcement,
+            bulk_eligible,
             mut args,
         } = push;
         let root = Path::new(&context.root);
@@ -289,17 +314,18 @@ impl MergedEdits {
             context,
             (project, studio, &merged),
             &mut changes,
-            link_enforcement,
+            (link_enforcement, bulk_eligible),
             &mut HashMap::new(),
             &mut args,
             Some(guard),
         )?;
         if plan.is_empty() {
             remember_sent(context, bridge, stage.publish_paths(), &unsent, project)?;
-            return Ok(Map::from_iter([
+            let summary = Map::from_iter([
                 ("ok".into(), json!(true)),
                 ("unchanged".into(), json!(true)),
-            ]));
+            ]);
+            return Ok((summary, Some(studio.clone())));
         }
         let saved_fields = args.saved_fields.clone();
         let source = args.project.src_root.clone();
@@ -322,14 +348,15 @@ impl MergedEdits {
                 guard: Some(guard),
                 args,
                 expected_project: Some(project),
-                later_edits_follow: false,
                 kept_stores: changes.editor.clone(),
             },
         )?;
         if push_applied_nothing(&summary) {
-            return Ok(summary);
+            return Ok((summary, Some(studio.clone())));
         }
         merged.entries.extend(generated.entries.clone());
+        let written = generated.entries.keys().cloned().collect();
+        apply_snapshot_paths(&stage.project_root, &written, &merged)?;
         generated
             .entries
             .retain(|path, _| !changes.editor.contains(path));
@@ -343,14 +370,13 @@ impl MergedEdits {
             bridge,
             &mut summary,
         );
-        summary.remove("verifiedPushProof");
         let pending = super::coordinator::deferred_fields(&summary)?;
         let recovering = summary
             .get("protectedOfflineApply")
             .is_some_and(|receipt| receipt["recoveryPending"] == true);
         if recovering {
             summary.insert("verified".into(), json!(false));
-            return Ok(summary);
+            return Ok((summary, None));
         }
         let reopened = reopened_push_context(context, &summary)?;
         let _selection = reopened.as_ref().map(bound_context::select);
@@ -362,33 +388,36 @@ impl MergedEdits {
         let sent = changes
             .studio
             .into_iter()
-            .filter(|path| verify::holds_a_file([studio, &merged], path))
+            .filter(|path| !verify::only_a_folder(studio, &merged, path))
             .collect::<HashSet<_>>();
-        if !exact_source_push_verified(&summary, &sent) {
-            let services = services_for_snapshot_paths(context, &sent);
-            let (_, mut captured) = capture_studio_services(context, bridge, &services, false)?;
+        let written = generated.entries.keys().cloned().collect();
+        let unverified = push_flow::zero_capture_verification_paths(
+            context,
+            &summary,
+            &written,
+            &sent,
+            None,
+            None,
+            (stage.loaded.as_ref()).is_some_and(|loaded| !loaded.project.adapters.is_empty()),
+            reopened.is_some(),
+        );
+        if !unverified.is_empty() {
+            let services = services_for_snapshot_paths(context, &unverified);
+            let pushed = push_flow::requires_temporary_stage(root)?.then_some(stage);
+            let (_, mut captured, _) =
+                capture_push_readback(context, bridge, &services, &source, pushed, None, false)?;
             if let Some(enforcement) = link_enforcement {
                 pack_read_only_link_scripts_with(enforcement, root, &merged, &mut captured)?;
             }
-            let (mismatches, details) = verify::verify_committed_push_readback(
-                studio,
-                &merged,
+            let unkept = unkept::verified_push(
+                context,
+                bridge,
+                (studio, &merged),
                 &mut captured,
-                &sent,
-                &mut HashMap::new(),
-                verify::Verification::of(
-                    false,
-                    &pending,
-                    &verify::NewInstanceValues::of(bridge, context.runtime_id.as_deref()),
-                ),
+                &unverified,
+                &pending,
             )?;
-            if !mismatches.is_empty() {
-                return Err(retention_failure(
-                    "pushed project changes",
-                    &mismatches,
-                    details.as_deref(),
-                ));
-            }
+            unkept::settle(context, bridge, &mut summary, unkept)?;
         }
         if pending.is_empty() {
             let mut held = project.clone();
@@ -397,6 +426,7 @@ impl MergedEdits {
         } else {
             summary.insert("verified".into(), json!(false));
         }
-        Ok(summary)
+        let holds_merged = pending.is_empty() && reopened.is_none();
+        Ok((summary, holds_merged.then_some(merged)))
     }
 }

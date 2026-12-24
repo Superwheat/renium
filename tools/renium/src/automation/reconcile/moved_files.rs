@@ -1,7 +1,8 @@
 use super::file_edits::digests_of;
 use super::*;
 use crate::bytecode::ScriptFiles;
-use crate::bytecode::add_batch::{apply_store_batch, new_service_document, parse_batch_ops};
+use crate::bytecode::add_batch::{apply_store_batch, new_store_document, parse_batch_ops};
+use crate::bytecode::target::MappedStores;
 use crate::editor::document::{
     EditorDocumentIndex, change_class, ensure_editor_source_target_with_index,
 };
@@ -10,7 +11,7 @@ use crate::editor::paths::{
     script_place, selected_editor_source_paths,
 };
 use crate::project::package_links::LinkEnforcement;
-use crate::project::structural::move_instance_between_service_stores;
+use crate::project::structural::move_instances_between_service_stores;
 use crate::settings::tree::{
     editor_child_stems, editor_service_root_index, settings_children_by_parent,
 };
@@ -303,10 +304,9 @@ pub(crate) fn script_file_form(path: &Path, holds: bool) -> Option<PathBuf> {
 
 fn script_files(source: &Path) -> Result<Vec<PathBuf>> {
     let services = crate::project::storage::service_directories(source)?;
-    let entries = services.iter().flat_map(WalkDir::new).flatten();
-    Ok(entries
-        .filter(|entry| entry.file_type().is_file() && is_source_path(entry.path()))
-        .map(walkdir::DirEntry::into_path)
+    Ok(services
+        .iter()
+        .flat_map(|folder| crate::automation::tools::script_files(folder))
         .collect())
 }
 
@@ -554,13 +554,21 @@ impl Stores<'_> {
         service_settings_path(&self.source.join(service))
     }
 
+    fn is_synced(&self, file: &Path) -> bool {
+        let file = file.strip_prefix(self.root);
+        file.is_ok_and(|file| self.synced.hashes.contains_key(file))
+    }
+
     fn store(&mut self, service: &str) -> Result<&mut Store> {
         if !self.read.contains_key(service) {
             let file = self.file(service);
             let document = if file.is_file() {
                 SettingsBytecode::read_structure_file(&file)?
             } else {
-                new_service_document("")
+                SettingsBytecode {
+                    version: SETTINGS_BINARY_VERSION,
+                    instances: Vec::new(),
+                }
             };
             self.read.insert(service.to_string(), Store::new(document));
         }
@@ -683,7 +691,12 @@ impl Stores<'_> {
             let Some(at) = script_place(self.source, path) else {
                 continue;
             };
-            let synced = (self.synced.hashes).contains_key(path.strip_prefix(self.root)?);
+            // What a missing store held is not known, so its scripts stay.
+            let store = self.file(&at[0]);
+            if !store.is_file() && self.is_synced(&store) {
+                continue;
+            }
+            let synced = self.is_synced(path);
             let store = self.store(&at[0])?;
             let row = store.at(&at);
             let script = row.is_some_and(|row| store.is_script(row));
@@ -827,6 +840,7 @@ impl Stores<'_> {
             for row in emptied {
                 change_class(&mut document.instances[row], "Folder");
             }
+            self.restore(&mut document, &service, &files)?;
             let mut index = EditorDocumentIndex::new(&document);
             let reserved = self.last(&service)?.rows.keys().cloned().collect();
             for file in files {
@@ -843,6 +857,39 @@ impl Stores<'_> {
             document.write_file(&store)?;
         }
         self.read.clear();
+        Ok(())
+    }
+
+    /// Gives `document` back the scripts that the last sync left at `files`
+    /// and no store holds now: Git can bring a store back from before them.
+    fn restore(
+        &mut self,
+        document: &mut SettingsBytecode,
+        service: &str,
+        files: &[&NewFile],
+    ) -> Result<()> {
+        let mut lost = Vec::new();
+        for file in files {
+            let last = self.last(service)?;
+            if let Some(row) = last.at(&file.at).filter(|row| last.is_script(*row)) {
+                let id = last.id(row).to_string();
+                if self.now_at(service, &id)?.is_none() {
+                    lost.push(row);
+                }
+            }
+        }
+        let store = self.file(service);
+        let kept = (!lost.is_empty()).then(|| store.strip_prefix(self.root));
+        let Some(kept) = kept.transpose()?.and_then(|path| self.synced.store(path)) else {
+            return Ok(());
+        };
+        let last = settings_document(Some(&SnapshotEntry::File(kept)))?;
+        let mut rows = (document.instances.iter().enumerate())
+            .map(|(row, instance)| (instance.settings_id.clone(), row))
+            .collect();
+        for row in lost {
+            super::kept_scripts::give_instance(document, &last, row, &mut rows);
+        }
         Ok(())
     }
 
@@ -905,7 +952,8 @@ impl Stores<'_> {
         let resolve =
             |service: &str| -> Result<_> { Ok((self.file(service), service.to_string())) };
         let ops = parse_batch_ops(&ops.to_string())?;
-        apply_store_batch(ops, &resolve, ScriptFiles::Moved, false, true).map(drop)
+        let mapped = MappedStores::default();
+        apply_store_batch(ops, &resolve, ScriptFiles::Moved, &mapped, false, true).map(drop)
     }
 
     fn settle_forms<'a>(&mut self, files: impl Iterator<Item = &'a PathBuf>) -> Result<()> {
@@ -1074,17 +1122,8 @@ impl Stores<'_> {
             self.batch(&json!(ops))?;
         }
         for (from, id, to, parent) in across {
-            let files = (self.file(&from), self.file(&to));
-            let (source, target) = ((&files.0, from.as_str()), (&files.1, to.as_str()));
-            move_instance_between_service_stores(
-                source.0,
-                source.1,
-                &id,
-                target.0,
-                target.1,
-                &parent,
-                ScriptFiles::Moved,
-            )?;
+            let (from, to) = (self.file(&from), self.file(&to));
+            move_instances_between_service_stores(&from, &[id], &to, &parent, ScriptFiles::Moved)?;
         }
         self.read.clear();
         Ok(true)
@@ -1111,10 +1150,7 @@ impl Stores<'_> {
         };
         if above.is_empty() {
             let file = self.file(name);
-            atomic_write_file(
-                &file,
-                &encode_settings_bytecode(&new_service_document(name))?,
-            )?;
+            new_store_document(&file, name)?.write_file(&file)?;
             self.read.remove(name);
             return self.folder(place, moving, made, ops);
         }

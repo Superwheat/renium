@@ -27,7 +27,7 @@ use crate::editor::paths::{
 use crate::editor::review::{is_externally_managed_editor_property, local_place_path_for_runtime};
 use crate::editor::sync::{
     StudioChangeGuard, expand_editor_changed_paths, is_lua_source_class,
-    push_reconciled_editor_changes_with_warm_bridge, settings_file_hash,
+    push_reconciled_editor_changes_with_warm_bridge,
 };
 use crate::editor::types::{
     EditorChangeSet, EditorInstanceChange, EditorInstancePath, EditorPropertyChange,
@@ -61,7 +61,7 @@ use crate::snapshot::refs::{remap_record_reference_ids, settings_instance_path, 
 use crate::studio::bridge::{BridgeServer, BridgeTarget};
 use crate::system::files::{
     OnDrop, absolutize_under, atomic_write_file, canonical_path, create_unique_directory, fnv1a,
-    is_service_settings_file_name, service_settings_path,
+    is_service_settings_file_name, service_settings_path, unless_gone,
 };
 
 pub(crate) mod history;
@@ -76,10 +76,12 @@ mod guards;
 mod identity;
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod import_settle;
+mod kept_scripts;
 mod lost_files;
 mod merge;
 mod moved_files;
 mod moves_across;
+mod open_place;
 mod pairing;
 mod push_flow;
 #[cfg(all(test, any(windows, target_os = "macos")))]
@@ -94,6 +96,7 @@ mod staging;
 mod tests;
 mod text_merge;
 mod types;
+mod unkept;
 mod unlike_rows;
 #[cfg(windows)]
 pub(crate) use types::NativeRelay;
@@ -109,12 +112,16 @@ pub(crate) use moved_files::{
     follow_before_push, follow_moved_files, follow_moves_offline, place_script_files,
     script_file_form, with_moved,
 };
+pub(crate) use open_place::{learn_pulled, lost_work, note_sent_again, remember_place, sent_again};
 pub(crate) use pairing::*;
 pub(crate) use push_flow::*;
 pub(crate) use push_plan::*;
 pub(crate) use replacement::*;
 pub(crate) use staging::*;
 pub(crate) use types::*;
+pub(crate) use unkept::{
+    Known as KnownUnkept, note_not_taken, settle as settle_unkept, unkept_note, unkept_path,
+};
 pub(crate) use verify::*;
 
 use crate::system::LockRecover;

@@ -492,6 +492,23 @@ pub(super) struct ImportWork {
     pub summary: Map<String, Value>,
 }
 
+/// Verifies and settles in `readback` what the import left in Studio.
+fn verified_import(
+    bridge: &BridgeServer,
+    runtime: Option<&str>,
+    work: &mut ImportWork,
+    readback: &mut ProjectSnapshot,
+    stores: &mut PredecodedStores,
+    paths: &HashSet<PathBuf>,
+) -> Result<Vec<unkept::Unkept>> {
+    let values = NewInstanceValues::of(bridge, runtime);
+    let sides = (&work.before, &work.expected);
+    let prepared = &mut work.prepared;
+    unkept::verified(sides, readback, (&[], &values), |readback| {
+        verify_and_settle_native_import(sides, readback, stores, paths, prepared, Some(&values))
+    })
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -640,31 +657,24 @@ pub(super) fn settle(
         let mut stores = PredecodedStores {
             observed: observed_documents,
         };
-        let (mismatches, details) = {
+        let verified = {
             let _defer_drop = (!has_large_store)
                 .then(crate::settings::bytecode::DeferredSettingsDropGuard::enter);
-            verify_and_settle_native_import(
-                (&work.before, &work.expected),
-                &mut readback,
-                &mut stores,
-                &work.verification_paths,
-                &mut work.prepared,
-                Some(&NewInstanceValues::of(
-                    bridge,
-                    context.runtime_id.as_deref(),
-                )),
-            )?
+            let paths = std::mem::take(&mut work.verification_paths);
+            let runtime = context.runtime_id.as_deref();
+            verified_import(bridge, runtime, work, &mut readback, &mut stores, &paths)
         };
         log_reconcile_timing("full push verification", phase);
-        if !mismatches.is_empty() {
-            // Studio does not hold what the push sent: the next command says so.
-            amend(|journal| journal.recoverable(&work.before, &work.expected))?;
-            return Err(retention_failure(
-                "pushed project changes",
-                &mismatches,
-                details.as_deref(),
-            ));
-        }
+        // Where Studio does not hold what the push sent, the next command
+        // says so.
+        let unkept = match verified {
+            Ok(unkept) => unkept,
+            Err(error) => {
+                amend(|journal| journal.recoverable(&work.before, &work.expected))?;
+                return Err(error);
+            }
+        };
+        unkept::settle(context, bridge, &mut work.summary, unkept)?;
         if let Some(writer) = sourcemap {
             writer.join()?;
         }
@@ -1166,28 +1176,24 @@ fn try_settle_additive_subtrees(
             .filter(|path| owners(path).iter().any(|service| whole.contains(service)))
             .cloned()
             .collect();
-        let (mismatches, details) = verify_and_settle_native_import(
-            (&work.before, &work.expected),
-            &mut readback,
-            &mut PredecodedStores { observed },
-            &paths,
-            &mut work.prepared,
-            Some(&NewInstanceValues::of(bridge, Some(runtime))),
-        )?;
-        if !mismatches.is_empty() {
-            amend(|journal| journal.recoverable(&work.before, &work.expected))?;
-            return Err(retention_failure(
-                "pushed project changes",
-                &mismatches,
-                details.as_deref(),
-            ));
-        }
+        let mut stores = PredecodedStores { observed };
+        let runtime = Some(runtime);
+        let unkept =
+            match verified_import(bridge, runtime, work, &mut readback, &mut stores, &paths) {
+                Ok(unkept) => unkept,
+                Err(error) => {
+                    amend(|journal| journal.recoverable(&work.before, &work.expected))?;
+                    return Err(error);
+                }
+            };
+        unkept::settle(context, bridge, &mut work.summary, unkept)?;
         if let Some(writer) = sourcemap {
             writer.join()?;
         }
     }
     let writer =
         crate::snapshot::import::SourcemapWriter::start(stage.project_root.clone(), false, None);
+    let expected = &work.expected.entries;
     for plan in &plans {
         let folder = folder(&plan.service);
         let mut scripts = HashSet::new();
@@ -2435,7 +2441,7 @@ mod tests {
                 super::super::push_flow_tests::replace_capture(self.expected.clone());
                 recovered = tree(&PUSHED);
             }
-            let notices = crate::daemon::fixture_request_notices();
+            let notices = crate::daemon::fixture_request_notices(Default::default());
             let bridge = self.fixture.bridge.as_ref().unwrap();
             let answered = before_request(context, bridge, operation, &json!({}))
                 .with_context(|| case.clone())?;

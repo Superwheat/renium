@@ -213,6 +213,18 @@ pub(crate) fn held(value: Value) -> Value {
     }
 }
 
+/// `held` of each payload among `properties`.
+pub(crate) fn hold_payloads(properties: &mut Map<String, Value>) {
+    if properties
+        .values()
+        .any(|value| payload_text(value).is_some())
+    {
+        for value in properties.values_mut() {
+            *value = held(std::mem::take(value));
+        }
+    }
+}
+
 /// `held` of a value another holder keeps: the two share it, and its text
 /// is never copied.
 pub(crate) fn held_copy(value: &Arc<Value>) -> Value {
@@ -328,11 +340,6 @@ pub(crate) fn resolve(value: &Value) -> Resolved<'_> {
     }
 }
 
-/// The payload an object stands for where it is a handle.
-pub(crate) fn payload_object(object: &Map<String, Value>) -> Option<Resolved<'static>> {
-    held_payload_of(object).map(Resolved::Held)
-}
-
 /// The digest `digest` gives the payload a handle stands for, taken once
 /// while the payload is held. `None` for a value that is no such handle.
 pub(crate) fn digest_once(
@@ -405,6 +412,13 @@ impl serde::Serialize for AsPayloads<'_> {
             scalar => scalar.serialize(serializer),
         }
     }
+}
+
+/// The bytes `value` takes written out as `AsPayloads`.
+pub(crate) fn payload_len(value: &Value) -> serde_json::Result<usize> {
+    let mut size = crate::settings::bytecode::captured::SizeWriter::default();
+    serde_json::to_writer(&mut size, &AsPayloads(value))?;
+    Ok(size.0)
 }
 
 /// An instance's properties as they are written out: each handle as its

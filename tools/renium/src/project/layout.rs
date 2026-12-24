@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::app::context;
 use crate::project::config;
-use crate::system::files::canonical_path;
+use crate::system::files::{canonical_path, path_word};
 
 pub(crate) fn configured_project_layout(
     project_root: &Path,
@@ -42,8 +42,9 @@ pub(crate) fn ensure_named_project_root() -> Result<()> {
         (["src", "instances", "places"].iter()).find(|name| root.join(name).exists())
     {
         bail!(
-            "{0} has a {name} folder but no Renium project file; create one with `rbx init {0}`, then repeat the command",
-            root.display()
+            "{} has a {name} folder but no Renium project file; create one with `rbx init {}`, then repeat the command",
+            root.display(),
+            path_word(&root)
         );
     }
     let path = crate::project::workflows::ensure_project_file(&root, Path::new("src"))?;

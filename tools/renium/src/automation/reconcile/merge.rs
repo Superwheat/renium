@@ -1,7 +1,9 @@
+use super::kept_scripts::with_kept_scripts;
 use super::lost_files::LostFiles;
 use super::moves_across::MovedAcross;
 use super::unlike_rows::unlike_rows;
 use super::*;
+use crate::snapshot::export::is_store_path;
 
 #[cfg(test)]
 pub(crate) fn merge_snapshots(
@@ -38,6 +40,43 @@ pub(crate) fn merge_snapshots_with_changes(
 }
 
 pub(crate) fn merge_snapshot_sides(
+    sides: &SnapshotSides<'_>,
+    decisions: ConflictDecisions,
+    known_differences: Option<&HashSet<PathBuf>>,
+) -> Result<(ProjectSnapshot, Vec<Conflict>, MergeChanges)> {
+    let merge = merge_sides_with_scripts(sides, decisions.clone(), known_differences)?;
+    let (merged, _, changes) = &merge;
+    let (files, studio) = (&sides.editor.entries, &sides.studio.entries);
+    let drops_file = (changes.editor.iter()).any(|path| {
+        is_source_path(path)
+            && !merged.entries.contains_key(path)
+            && files.contains_key(path)
+            && studio.contains_key(path)
+    });
+    if !drops_file {
+        return Ok(merge);
+    }
+    let mut prepared = HashMap::new();
+    for path in changes.studio.iter().filter(|path| is_store_path(path)) {
+        let current = settings_document(files.get(path))?;
+        let mut previous = settings_document(studio.get(path))?;
+        align_settings_ids_to_reference(&current, &mut previous);
+        let change = PreparedEditorSettingsChange { previous, current };
+        prepared.insert(path.clone(), change);
+    }
+    let has_file = |path: &Path| files.contains_key(path);
+    let Some(files) = with_kept_scripts(sides.editor, &prepared, &has_file)? else {
+        return Ok(merge);
+    };
+    let sides = SnapshotSides {
+        editor: &files,
+        paired: None,
+        ..*sides
+    };
+    merge_sides_with_scripts(&sides, decisions, known_differences)
+}
+
+fn merge_sides_with_scripts(
     sides: &SnapshotSides<'_>,
     decisions: ConflictDecisions,
     known_differences: Option<&HashSet<PathBuf>>,
@@ -415,7 +454,7 @@ pub(super) fn scripts_document(entry: Option<&SnapshotEntry>) -> Result<Settings
 /// Whether a store holds a PackageLink. A store in blocks answers from its
 /// structure, read in place: no instance is built where it does not hold
 /// the class's name.
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn holds_package_link(entry: Option<&SnapshotEntry>) -> Result<bool> {
     use crate::settings::bytecode::blocks::{BlockStore, is_block_store};
     const CLASS: &str = "PackageLink";
@@ -712,14 +751,26 @@ pub(crate) fn settle_script_paths(
     let mut identity_conflicts = Vec::new();
     let mut removed = Vec::new();
     for settings_path in settings_paths {
-        let baseline_paths = baseline
-            .map(|snapshot| script_paths_by_settings_id(&snapshot.entries, &settings_path))
-            .transpose()?
-            .unwrap_or_default();
-        let editor_paths = script_paths_by_settings_id(&editor.entries, &settings_path)?;
-        let studio_paths = script_paths_by_settings_id(&studio.entries, &settings_path)?;
-        let merged_store = scripts_document(merged.get(&settings_path))?;
-        let merged_paths = script_paths_of(&merged_store, &settings_path)?;
+        let stores = [
+            baseline.and_then(|snapshot| snapshot.entries.get(&settings_path)),
+            editor.entries.get(&settings_path),
+            studio.entries.get(&settings_path),
+            merged.get(&settings_path),
+        ];
+        let stores = (stores.into_par_iter())
+            .map(|store| store.map(|store| scripts_document(Some(store))).transpose())
+            .collect::<Result<Vec<_>>>()?;
+        let paths = (stores.iter())
+            .map(|store| match store {
+                Some(store) => script_paths_of(store, &settings_path),
+                None => Ok(HashMap::new()),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let [baseline_paths, editor_paths, studio_paths, merged_paths] = <[_; 4]>::try_from(paths)
+            .ok()
+            .context("Four copies of a store")?;
+        let merged_store = stores.into_iter().next_back().flatten();
+        let merged_store = merged_store.context("The merge holds each store it settles")?;
         // Each side by the identities the merged store uses. Where the merge
         // left a side's store as it was, that store is the merged one.
         let editor_by_merged_id = match changes.editor_script_paths.get(&settings_path) {
@@ -1078,6 +1129,11 @@ pub(crate) fn decoded_settings_document(entry: Option<&SnapshotEntry>) -> Result
         Some(_) => bail!("A Renium settings store is not a regular file"),
     }?;
     stabilize_settings_reference_ids(&mut document);
+    // The references that took ids stand in objects of their own.
+    document.instances.par_iter_mut().for_each(|instance| {
+        instance.properties.share();
+        instance.attributes.share();
+    });
     Ok(document)
 }
 
@@ -1091,16 +1147,26 @@ pub(crate) fn settings_document(entry: Option<&SnapshotEntry>) -> Result<Setting
     Ok(document)
 }
 
-/// A store that the baseline knew and the files no longer hold says nothing
-/// about the service: Live Sync never reads it as "every instance deleted".
-pub(crate) fn missing_store_message(path: &Path) -> String {
-    let service =
-        crate::project::storage::store_service_name(path).unwrap_or_else(|| "SERVICE".into());
+/// Stores that the last sync knew and the files no longer hold say nothing
+/// about their services: they are never read as "every instance deleted".
+pub(crate) fn missing_store_message<P: AsRef<Path>>(paths: &[P]) -> String {
+    let named = super::conflict::named_paths(paths);
+    if let [path] = paths {
+        let service = service_of(path.as_ref()).unwrap_or_else(|| "SERVICE".into());
+        return format!(
+            "{named} is missing. A deleted store never empties its service in Studio. Restore the file and push it with `rbx ps {named} -u`, or write it from Studio again with `rbx pl -s {service}`"
+        );
+    }
     format!(
-        "{} is missing. A deleted store never empties its service in Studio. Restore the file and push it with `rbx ps {} -u`, or write it from Studio again with `rbx pl -s {service}`",
-        path.display(),
-        path.display()
+        "{named} are missing. A deleted store never empties its service in Studio. Restore the files and push them with `rbx ps`, or write them from Studio again with `rbx pl`"
     )
+}
+
+/// The service of the store at `path`, from the project's root.
+pub(super) fn service_of(path: &Path) -> Option<String> {
+    crate::project::storage::store_target(path)?
+        .into_iter()
+        .next()
 }
 
 pub(crate) fn short_reconciliation_value(value: Option<&Value>) -> String {
@@ -1267,7 +1333,7 @@ pub(crate) fn merge_settings_entry(
     if !first_pairing && editor.is_none() && studio.is_some() {
         // Studio's store may stand; the files' deletion may not empty the
         // service, so only Studio can be chosen.
-        let mut conflict = Conflict::new(ConflictKind::Store, path, missing_store_message(path))
+        let mut conflict = Conflict::new(ConflictKind::Store, path, missing_store_message(&[path]))
             .only(ConflictSide::Studio);
         conflict.absent = vec!["files".to_string()];
         conflicts.settle(conflict);
@@ -1516,15 +1582,16 @@ pub(crate) fn merge_settings_entry(
     };
     let value = SnapshotEntry::File(
         pass("store merge: merged encoded", || match &rows {
-            Some(rows) if taken_from_files => rows.files.encoded(&merged),
-            Some(rows) => rows.studio.encoded(&merged),
-            None => encode_settings_bytecode(&merged),
+            Some(rows) if taken_from_files => rows.files.encoded(merged, None),
+            Some(rows) => rows.studio.encoded(merged, aligned_studio.as_ref()),
+            None => {
+                let encoded = encode_settings_bytecode(&merged);
+                drop_settings_document(merged);
+                encoded
+            }
         })
         .with_context(|| format!("Failed to merge {}", path.display()))?,
     );
-    pass("store merge: documents dropped", || {
-        drop_settings_document(merged);
-    });
     let studio_changed = studio.is_none() || !studio_equivalent;
     Ok(MergedEntry {
         value: Some(value),
@@ -1633,6 +1700,30 @@ pub(crate) fn merge_reconciliation_settings_documents(
     studio_source_changes: &HashSet<String>,
 ) -> SettingsBytecode {
     let [base, editor, studio] = documents;
+    let aligned_additions = aligned_additions(editor, studio);
+    let (merged, open) = merge_aligned_settings_documents(
+        base,
+        studio,
+        editor,
+        &mut StoreResolver {
+            store,
+            log: conflicts,
+        },
+        (studio_source_changes, editor_source_changes),
+        &aligned_additions,
+    );
+    // An orphan that is itself one side's removal is that removal's
+    // conflict, which is open on its own.
+    for conflict in open {
+        if !conflict.part_of_removal {
+            conflicts.record(store_conflict(store, &conflict));
+        }
+    }
+    merged
+}
+
+/// The ids of the instances both sides hold as one.
+fn aligned_additions(editor: &SettingsBytecode, studio: &SettingsBytecode) -> HashSet<String> {
     let mut interner = PathInterner::new();
     let editor_paths = structural_path_ids(editor, &mut interner);
     let studio_paths = structural_path_ids(studio, &mut interner);
@@ -1644,7 +1735,7 @@ pub(crate) fn merge_reconciliation_settings_documents(
         .collect::<HashMap<_, _>>();
     let editor_persistent = persistent_identity_index(editor);
     let studio_persistent = persistent_identity_index(studio);
-    let aligned_additions = studio
+    studio
         .instances
         .iter()
         .zip(studio_paths)
@@ -1663,24 +1754,7 @@ pub(crate) fn merge_reconciliation_settings_documents(
                 })
         })
         .map(|(_, (instance, _))| instance.settings_id.clone())
-        .collect();
-    let (merged, open) = merge_aligned_settings_documents(
-        base,
-        studio,
-        editor,
-        &mut StoreResolver {
-            store,
-            log: conflicts,
-        },
-        (studio_source_changes, editor_source_changes),
-        &aligned_additions,
-    );
-    // An orphan that is itself one side's removal is that removal's
-    // conflict, which is open on its own.
-    for conflict in open.iter().filter(|conflict| !conflict.part_of_removal) {
-        conflicts.record(store_conflict(store, conflict));
-    }
-    merged
+        .collect()
 }
 
 /// Settles a store merge's conflicts by the comparison's decisions. The

@@ -47,6 +47,14 @@ impl<F: FnOnce()> Drop for OnDrop<F> {
     }
 }
 
+/// What was read of a listed entry; None where it is gone since.
+pub(crate) fn unless_gone<T>(read: io::Result<T>) -> io::Result<Option<T>> {
+    match read {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        read => read.map(Some),
+    }
+}
+
 pub(crate) fn home_directory() -> Option<PathBuf> {
     std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
@@ -96,6 +104,11 @@ pub(crate) fn path_key(path: &Path) -> String {
 
 pub(crate) fn exact_path_key(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
+}
+
+/// A path as one word of a command that every shell takes.
+pub(crate) fn path_word(path: &Path) -> String {
+    crate::app::mcp::checks::quoted(&exact_path_key(path))
 }
 
 pub(crate) fn create_unique_directory(parent: &Path, prefix: &str) -> Result<PathBuf> {

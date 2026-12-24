@@ -5,7 +5,7 @@ use serde_json::{Map, Value, json};
 
 use crate::settings::bytecode::{
     SETTINGS_REFERENCE_SELECTOR_KEYS, SettingsBytecode, SettingsBytecodeInstance,
-    settings_reference_index,
+    referring_values_mut, settings_reference_index,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -300,10 +300,8 @@ pub(crate) fn order_reparented_instances_last(
 
 fn remap_ref_indices(document: &mut SettingsBytecode, old_to_new: &[Option<usize>]) {
     for instance in &mut document.instances {
-        for value in instance.properties.values_mut() {
-            remap_ref_indices_in_value(value, old_to_new);
-        }
-        for value in instance.attributes.values_mut() {
+        let properties = referring_values_mut(&mut instance.properties);
+        for value in properties.chain(referring_values_mut(&mut instance.attributes)) {
             remap_ref_indices_in_value(value, old_to_new);
         }
     }
@@ -325,10 +323,12 @@ pub(crate) fn remap_ref_indices_in_value(value: &mut Value, old_to_new: &[Option
             if object.get("_type").and_then(Value::as_str) == Some("Ref") {
                 changed |= remap_ref_object_index(object, old_to_new);
             }
-            if let Some(Value::Object(ref_object)) = object.get_mut("Ref") {
+            if object.get("Ref").is_some_and(Value::is_object)
+                && let Some(Value::Object(ref_object)) = object.get_mut("Ref")
+            {
                 changed |= remap_ref_object_index(ref_object, old_to_new);
             }
-            for item in object.values_mut() {
+            for item in referring_values_mut(object) {
                 changed |= remap_ref_indices_in_value(item, old_to_new);
             }
         }
@@ -433,10 +433,10 @@ pub(crate) fn metadata_value(
     instance: &SettingsBytecodeInstance,
     property_name: &str,
 ) -> Option<Value> {
-    match property_name {
-        "Name" => Some(Value::String(instance.name.clone())),
-        "ClassName" => Some(Value::String(instance.class_name.clone())),
-        "Parent" => Some(
+    match property_name.to_ascii_lowercase().as_str() {
+        "name" => Some(Value::String(instance.name.clone())),
+        "classname" => Some(Value::String(instance.class_name.clone())),
+        "parent" => Some(
             parent_settings_id(document, instance)
                 .map_or(Value::Null, |parent| Value::String(parent.to_string())),
         ),
@@ -505,7 +505,10 @@ fn ensure_parent_is_not_descendant(
     Ok(())
 }
 
-fn resolve_parent_index(document: &SettingsBytecode, value: &Value) -> Result<Option<usize>> {
+pub(crate) fn resolve_parent_index(
+    document: &SettingsBytecode,
+    value: &Value,
+) -> Result<Option<usize>> {
     match value {
         Value::Null => Ok(None),
         Value::Number(number) => number
@@ -519,7 +522,7 @@ fn resolve_parent_index(document: &SettingsBytecode, value: &Value) -> Result<Op
             .iter()
             .position(|instance| instance.settings_id == *settings_id)
             .map(Some)
-            .ok_or_else(|| anyhow::anyhow!("Parent takes a settings ID; `rbx mv SERVICE PATH -I PARENT` moves an instance by path")),
+            .ok_or_else(|| anyhow::anyhow!("Parent takes a settings ID; `rbx mv SERVICE PATH -I {settings_id}` moves an instance by path")),
         _ => bail!("Parent must be null, an index, or a settings id"),
     }
 }

@@ -104,6 +104,17 @@ pub(crate) fn lookup(topic: &str, library: &str) -> Result<String> {
     };
 
     let spaced = topic.contains(char::is_whitespace);
+    let asked = topic.split_whitespace().collect::<Vec<_>>();
+    let is_member = |name: &&str| name.contains(['.', ':']);
+    if spaced
+        && asked.iter().any(is_member)
+        && asked
+            .iter()
+            .all(|name| is_member(name) || !types(name).is_empty())
+    {
+        let found = asked.iter().map(|name| lookup(name, library));
+        return Ok(found.collect::<Result<Vec<_>>>()?.join("\n\n"));
+    }
     let mut names = topic
         .split('(')
         .next()
@@ -664,13 +675,13 @@ fn guide(topic: &str, spaced: bool, guides: &[Page]) -> Option<String> {
 }
 
 /// The section of Renium's guides that says most about these command lines,
-/// one whose heading holds a word of the topic first: its heading and the
-/// lines that show one of them.
+/// the one whose heading holds most words of the topic first, then one with a line
+/// that starts with a command: its heading and the lines that show one of them.
 pub(crate) fn section_on(topic: &str, lines: &[String], guides: &[(&str, &str)]) -> Option<String> {
     let lines = lines.iter().map(|line| regex::escape(line));
     let lines = lines.collect::<Vec<_>>().join("|");
     let shown = Regex::new(&format!(r"(?:`|\brbx )(?:{lines})(?:\s|`|$)")).ok()?;
-    let mut best = ((false, 0), String::new());
+    let mut best = ((0, false, 0), String::new());
     for (file, text) in guides {
         let blocks = blocks(text);
         for (at, heading) in blocks.iter().enumerate() {
@@ -686,10 +697,12 @@ pub(crate) fn section_on(topic: &str, lines: &[String], guides: &[(&str, &str)])
             let named = heading.to_lowercase();
             let named = topic
                 .split_whitespace()
-                .any(|word| word.len() > 3 && named.contains(word));
+                .filter(|word| word.len() > 3 && named.contains(word))
+                .count();
             let times = own.iter().map(|line| shown.find_iter(line).count());
-            let rank = (named, times.sum::<usize>());
-            if rank.1 > 0 && rank > best.0 {
+            let starts = |line: &&str| shown.find(line).is_some_and(|found| found.start() < 2);
+            let rank = (named, own.iter().any(starts), times.sum::<usize>());
+            if rank.2 > 0 && rank > best.0 {
                 let guide = file.trim_end_matches(".md");
                 let text = capped(&own, OVERVIEW_LIMIT, &format!("rbx docs {guide}"));
                 best = (rank, format!("{heading}\n{text}"));
@@ -927,6 +940,12 @@ Removes it.
         );
         assert_eq!(found("Humanoid MoveTo"), found("Humanoid.MoveTo"));
         assert_eq!(
+            found("Humanoid.MoveTo Humanoid:PlayEmoteAsync BodyVelocity"),
+            ["Humanoid.MoveTo", "Humanoid.PlayEmoteAsync", "BodyVelocity"]
+                .map(found)
+                .join("\n\n")
+        );
+        assert_eq!(
             found("Humanoid.PlayEmoteAsync"),
             "Humanoid:PlayEmoteAsync(name: string): boolean\nYields. Security: PluginSecurity"
         );
@@ -1004,7 +1023,7 @@ Removes it.
     #[test]
     fn a_near_miss_names_the_closest() {
         assert_eq!(
-            missed("Humanoid.MoveToo"),
+            missed("Humanoid.MoveTo Humanoid.MoveToo"),
             "Humanoid has no member 'MoveToo'. Closest: MoveTo, MoveDirection"
         );
         for (topic, near) in [

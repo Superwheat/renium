@@ -19,6 +19,8 @@ use crate::app::timing::{
     elapsed_ms, log_timing_ms, quiet_timings, set_quiet_timings, verbose_timing_logs,
 };
 use crate::automation::{op, presence::OPENS_STUDIO};
+use crate::bytecode::acquire_settings_file_locks;
+use crate::bytecode::references::PlacedStores;
 use crate::cli::PullArgs;
 use crate::daemon::daemon_control_request;
 use crate::editor::types::StoreWrite;
@@ -27,7 +29,7 @@ use crate::project::layout::apply_configured_project_layout;
 use crate::project::package_links::{PullLinkRestore, StudioOverrides};
 use crate::project::sourcemap::generate_project_sourcemap;
 use crate::project::structural::{
-    moved_references_between_documents, rewrite_moved_references, service_store_paths,
+    moved_references_between_documents, rewrite_moved_references, store_paths,
 };
 use crate::roblox::schema::{configure_bridge_property_candidates, load_rbx_dom_property_schema};
 use crate::settings::bytecode::{SettingsBytecode, encode_settings_bytecode};
@@ -48,7 +50,7 @@ use crate::studio::native::editor::{EditorBinaryExportFinishGuard, editor_binary
 use crate::system::LockRecover;
 use crate::system::files::{
     OnDrop, create_unique_directory, exact_path_key, fnv1a, is_service_settings_file_name,
-    resolve_existing_project_root, sanitize_name, sha256_hex, write_bytes_if_changed,
+    resolve_existing_project_root, sanitize_name, sha256_hex, unless_gone, write_bytes_if_changed,
 };
 
 pub(crate) const BRIDGE_PROTOCOL_VERSION: &str = "compact-v5";
@@ -400,37 +402,8 @@ impl ExportProjectStage {
         let staged_root = container.join(project_name);
         fs::create_dir_all(&staged_root)
             .with_context(|| format!("Failed to create {}", staged_root.display()))?;
-        let mut loaded = config::try_load_project(None, Some(project_root))?
-            .filter(|loaded| loaded.root == project_root);
-        if let Some(loaded) = loaded.as_mut() {
-            scope_export_project(loaded, services);
-        }
-        let mut publish_paths = Vec::new();
-        let mut clone_paths = Vec::new();
-        if let Some(loaded) = loaded.as_ref() {
-            collect_configured_export_paths(
-                loaded,
-                project_root,
-                services,
-                clone_project_data,
-                &mut clone_paths,
-                &mut publish_paths,
-            )?;
-        } else {
-            for service in services {
-                let path = src_dir.join(sanitize_name(service));
-                if clone_project_data {
-                    clone_paths.push(path.clone());
-                }
-                publish_paths.push(path);
-            }
-        }
-        if clone_project_data {
-            clone_paths.push(PathBuf::from("sourcemap.json"));
-        }
-        publish_paths.push(PathBuf::from("sourcemap.json"));
-        normalize_owned_paths(&mut clone_paths);
-        normalize_owned_paths(&mut publish_paths);
+        let (loaded, clone_paths, publish_paths) =
+            export_paths(project_root, src_dir, services, clone_project_data)?;
         let publish_baseline = match baseline {
             _ if !clone_project_data => BTreeMap::new(),
             Some(baseline) => baseline(&publish_paths)?,
@@ -720,12 +693,24 @@ impl ExportProjectStage {
         Ok(())
     }
 
-    pub(crate) fn finish_projection(&self, generate_sourcemap: bool) -> Result<()> {
+    /// Brings what Studio holds from the staged copy into the project's files
+    /// of this stage. `readback` compares them with the project's, so a file
+    /// Studio holds otherwise is left out of it, as one Studio lacks.
+    pub(crate) fn finish_projection(&self, generate_sourcemap: bool, readback: bool) -> Result<()> {
         self.wait_for_copy()?;
-        if let (Some(loaded), Some(projection)) = (&self.loaded, &self.projection)
-            && projection.is_temporary()
-        {
-            config::syncback_project_projection(loaded, projection.root())?;
+        if let (Some(loaded), Some(projection)) = (&self.loaded, &self.projection) {
+            for drifted in config::syncback_project_projection(loaded, projection)? {
+                if !readback && !self.is_local_work(&loaded.root, &drifted.path)? {
+                    bail!(
+                        "{:#}, or send what the file says with `rbx ps {}`",
+                        drifted.error,
+                        crate::system::files::exact_path_key(
+                            drifted.path.strip_prefix(&loaded.root)?
+                        )
+                    );
+                }
+                fs::remove_file(&drifted.path)?;
+            }
         }
         if let Some(loaded) = &self.loaded {
             let adapter_root = self.projection.as_ref().map_or_else(
@@ -738,6 +723,14 @@ impl ExportProjectStage {
             generate_project_sourcemap(&self.project_root)?;
         }
         Ok(())
+    }
+
+    /// Whether a pull keeps this file of the staged project under `root` for
+    /// its edits since the last sync.
+    fn is_local_work(&self, root: &Path, file: &Path) -> Result<bool> {
+        let local = file_publish_state(&fs::read(file)?);
+        let relative = file.strip_prefix(root)?;
+        Ok((self.pull_guard.as_ref()).is_some_and(|guard| !guard.synced(relative, Some(&local))))
     }
 
     pub(crate) fn capture_sourcemap_needs_regeneration(&self) -> bool {
@@ -851,7 +844,7 @@ impl ExportProjectStage {
         for current_source_root in self.source_roots(project_root)? {
             // The stores of a source root are where its layout keeps them,
             // which need not be under the root itself.
-            let stores = service_store_paths(&current_source_root)?;
+            let stores = store_paths(&current_source_root)?;
             let store_key = stores
                 .values()
                 .map(|path| exact_path_key(path))
@@ -882,7 +875,10 @@ impl ExportProjectStage {
                 before.insert(service.clone(), current);
                 after.insert(service, staged);
             }
-            let moved = moved_references_between_documents(&before, &after);
+            let placed = stores.values().next();
+            let placed =
+                placed.map_or_else(PlacedStores::default, |file| PlacedStores::beside(file));
+            let moved = moved_references_between_documents(&before, &after, &placed);
             if moved.is_empty() {
                 continue;
             }
@@ -939,11 +935,12 @@ impl ExportProjectStage {
         Ok(updated.into_iter().collect())
     }
 
-    /// Makes the publication fail, with nothing written, where it would
-    /// overwrite or delete a file `guard` finds changed.
-    pub(crate) fn stop_at_local_work(&mut self, guard: PullGuard) {
+    /// Makes the publication keep each file `guard` finds changed, or, with
+    /// `stops`, fail with nothing written where it would overwrite or delete
+    /// one.
+    pub(crate) fn guard_local_work(&mut self, guard: PullGuard, stops: bool) {
         self.pull_guard = Some(guard);
-        self.stops_at_local_work = true;
+        self.stops_at_local_work = stops;
     }
 
     pub(crate) fn publish(
@@ -1079,6 +1076,9 @@ impl ExportProjectStage {
             staged.insert(relative.clone(), current[&relative].clone());
         }
         let guard = self.pull_guard.take();
+        if let Some(guard) = &guard {
+            guard.leave_unkept(project_root, &self.project_root, (&current, &mut staged))?;
+        }
         if self.stops_at_local_work
             && let Some(guard) = &guard
         {
@@ -1132,6 +1132,13 @@ impl ExportProjectStage {
             .collect::<Vec<_>>();
         #[cfg(test)]
         publication_step(PublicationStep::BeforeConcurrencyCheck);
+        // An edit of one of these stores is written before the check, or it
+        // waits and reads the published store.
+        let stores = (write_paths.iter())
+            .filter(|path| is_store_path(path))
+            .map(|path| project_root.join(path))
+            .collect::<Vec<_>>();
+        let _locks = acquire_settings_file_locks(stores.iter().map(PathBuf::as_path))?;
         let (latest, stamps) =
             collect_publish_entries(project_root, &concurrency_paths, Some(SystemTime::now()))?;
         ensure_publish_entries_unchanged(&current, &latest, &concurrency_paths)?;
@@ -1810,6 +1817,8 @@ type SyncedCheck = dyn Fn(&Path, Option<&PublishEntryState>) -> bool + Send + Sy
 pub(crate) struct PullGuard {
     synced: Arc<SyncedCheck>,
     last_sync: Option<SyncedFiles>,
+    leaves_missing_stores: bool,
+    unkept: Option<PathBuf>,
 }
 
 #[derive(Clone, Default)]
@@ -1833,7 +1842,7 @@ pub(crate) fn is_store_path(path: &Path) -> bool {
 }
 
 /// A store file the project lost holds no local work and its absence can
-/// never reach Studio, so a pull writes it again.
+/// never reach Studio, so a pull that was asked for writes it again.
 fn missing_store(path: &Path, local: &BTreeMap<PathBuf, PublishEntryState>) -> bool {
     !local.contains_key(path) && is_store_path(path)
 }
@@ -1845,7 +1854,50 @@ impl PullGuard {
         Self {
             synced: Arc::new(synced),
             last_sync: None,
+            leaves_missing_stores: false,
+            unkept: None,
         }
+    }
+
+    /// As the pulls of a Live Sync take Studio's changes: they write no store
+    /// the project lost, whose file may be on its way back, and leave the
+    /// values that `unkept` lists.
+    pub(crate) fn of_live_sync(self, unkept: PathBuf) -> Self {
+        Self {
+            leaves_missing_stores: true,
+            unkept: Some(unkept),
+            ..self
+        }
+    }
+
+    /// Keeps the files' values in the staged stores where Studio holds what
+    /// it kept instead of them.
+    fn leave_unkept(
+        &self,
+        project_root: &Path,
+        stage_root: &Path,
+        (current, staged): (
+            &BTreeMap<PathBuf, PublishEntryState>,
+            &mut BTreeMap<PathBuf, PublishEntryState>,
+        ),
+    ) -> Result<()> {
+        let Some(unkept) = &self.unkept else {
+            return Ok(());
+        };
+        let mut known = crate::automation::reconcile::KnownUnkept::read(unkept.clone())?;
+        let mut left = Vec::new();
+        for (path, state) in staged.iter() {
+            if !is_store_path(path) || current.get(path).is_none_or(|held| held == state) {
+                continue;
+            }
+            let read = |root: &Path| Ok(fs::read(root.join(path))?);
+            if let Some(bytes) = known.stand_in(path, || read(project_root), || read(stage_root))? {
+                crate::system::files::atomic_write_file(&stage_root.join(path), &bytes)?;
+                left.push(path.clone());
+            }
+        }
+        known.save()?;
+        refresh_publish_hashes(stage_root, staged, &left)
     }
 
     pub(crate) fn synced(&self, path: &Path, state: Option<&PublishEntryState>) -> bool {
@@ -1865,7 +1917,7 @@ impl PullGuard {
         {
             if crate::automation::reconcile::derived_project_path(path)
                 || local.get(path) == incoming.get(path)
-                || missing_store(path, local)
+                || !self.leaves_missing_stores && missing_store(path, local)
                 || self.synced(path, local.get(path))
             {
                 continue;
@@ -1902,6 +1954,8 @@ impl SyncedFiles {
                 publish_digest(state) == hashes.get(path).map(String::as_str)
             }),
             last_sync: Some(self.clone()),
+            leaves_missing_stores: false,
+            unkept: Some(self.path.with_extension("").with_extension("unkept")),
         }
     }
 
@@ -1987,6 +2041,40 @@ impl SyncedFiles {
                     _ => None,
                 }
             })
+    }
+
+    /// The same files as the state at `path`, with the stores they name kept.
+    pub(crate) fn copy_to(&self, path: &Path) -> Result<Self> {
+        use crate::automation::reconcile::{SnapshotEntry, recorded_files};
+        crate::system::files::atomic_write_file(path, &rmp_serde::to_vec(&*self.hashes)?)?;
+        let kept = synced_stores(&self.path);
+        let unkept = (self.hashes.iter())
+            .filter(|(path, digest)| is_store_path(path) && !kept.join(digest).exists())
+            .map(|(path, _)| path.clone())
+            .collect::<Vec<_>>();
+        let recorded = (!unkept.is_empty())
+            .then(|| recorded_files(&self.path, &unkept))
+            .flatten();
+        for (path, entry) in recorded.into_iter().flat_map(|files| files.entries) {
+            if let SnapshotEntry::File(bytes) = entry
+                && self.hashes.get(&path) == Some(&sha256_hex(&bytes))
+            {
+                self.keep_store(&bytes)?;
+            }
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            hashes: Arc::clone(&self.hashes),
+        })
+    }
+
+    pub(crate) fn keep_store(&self, bytes: &[u8]) -> Result<()> {
+        let copy = synced_stores(&self.path).join(sha256_hex(bytes));
+        if copy.exists() {
+            return Ok(());
+        }
+        fs::create_dir_all(synced_stores(&self.path))?;
+        crate::system::files::atomic_write_file(&copy, bytes)
     }
 }
 
@@ -2235,30 +2323,31 @@ fn collect_publish_entries(
         candidates
             .into_par_iter()
             .map(|(relative, path, kind, quick_stamp)| {
-                let (state, stamp) = match (kind, stamped_at) {
-                    (PublishEntryKind::Directory, _) => (PublishEntryState::Directory, None),
-                    (PublishEntryKind::Symlink, _) => {
-                        (PublishEntryState::Symlink(fs::read_link(path)?), None)
-                    }
-                    (PublishEntryKind::File, Some(read_at)) => {
-                        let bytes = fs::read(&path)?;
-                        let stamp = quick_stamp.filter(|(len, modified)| {
-                            *len == bytes.len() as u64
-                                && read_at
-                                    .duration_since(*modified)
-                                    .is_ok_and(|age| age > STAMP_SETTLES)
+                let (state, stamp) = match kind {
+                    PublishEntryKind::Directory => (PublishEntryState::Directory, None),
+                    PublishEntryKind::Symlink => match unless_gone(fs::read_link(path))? {
+                        Some(target) => (PublishEntryState::Symlink(target), None),
+                        None => return Ok(None),
+                    },
+                    PublishEntryKind::File => {
+                        let Some(bytes) = unless_gone(fs::read(&path))? else {
+                            return Ok(None);
+                        };
+                        let stamp = quick_stamp.zip(stamped_at).and_then(|(stamp, read_at)| {
+                            let (len, modified) = stamp;
+                            let age = read_at.duration_since(modified).ok()?;
+                            (len == bytes.len() as u64 && age > STAMP_SETTLES).then_some(stamp)
                         });
                         (file_publish_state(&bytes), stamp)
                     }
-                    (PublishEntryKind::File, None) => (file_publish_state(&fs::read(path)?), None),
                 };
-                Ok((relative, state, stamp))
+                Ok(Some((relative, state, stamp)))
             })
             .collect::<Result<Vec<_>>>()
     })?;
     let mut states = BTreeMap::new();
     let mut stamps = BTreeMap::new();
-    for (relative, state, stamp) in entries {
+    for (relative, state, stamp) in entries.into_iter().flatten() {
         if let Some(stamp) = stamp {
             stamps.insert(relative.clone(), stamp);
         }
@@ -2286,11 +2375,13 @@ fn walk_publish_dir_parallel(root: &Path, dir: &Path) -> Result<Vec<PublishCandi
                 .map(|folder| -> Result<(Vec<PublishCandidate>, Vec<PathBuf>)> {
                     let mut entries = Vec::new();
                     let mut subdirs = Vec::new();
-                    for entry in fs::read_dir(folder)? {
+                    for entry in unless_gone(fs::read_dir(folder))?.into_iter().flatten() {
                         let entry = entry?;
                         let path = entry.path();
                         let relative = path.strip_prefix(root)?.to_path_buf();
-                        let file_type = entry.file_type()?;
+                        let Some(file_type) = unless_gone(entry.file_type())? else {
+                            continue;
+                        };
                         if file_type.is_symlink() {
                             entries.push((relative, path, PublishEntryKind::Symlink, None));
                         } else if file_type.is_dir() {
@@ -2700,7 +2791,11 @@ fn copy_isolated_path(source: &Path, destination: &Path) -> Result<()> {
     // parallel.
     let mut files = Vec::new();
     for entry in WalkDir::new(source).follow_links(false) {
-        let entry = entry.with_context(|| format!("Failed to scan {}", source.display()))?;
+        let entry = unless_gone(entry.map_err(Into::into));
+        let Some(entry) = entry.with_context(|| format!("Failed to scan {}", source.display()))?
+        else {
+            continue;
+        };
         let relative = entry.path().strip_prefix(source)?;
         let target = destination.join(relative);
         if entry.file_type().is_dir() {
@@ -2730,12 +2825,14 @@ fn same_source_text(left: &Path, right: &Path) -> bool {
         .eq(crate::system::text::normalized_source_bytes(&right))
 }
 
+/// Copies one file; one deleted since its folder was listed is left out.
 fn copy_isolated_file(source: &Path, destination: &Path) -> Result<()> {
     #[cfg(target_os = "macos")]
     if clone_file(source, destination) {
         return Ok(());
     }
-    copy_file_contents(source, destination)
+    unless_gone(copy_file_contents(source, destination))
+        .map(drop)
         .with_context(|| format!("Failed to stage {}", source.display()))
 }
 
@@ -3168,7 +3265,10 @@ pub(crate) fn prepare_export_execution(
         project_stage.copy_gate(),
     );
     let workers = resolve_direct_import_workers();
-    println!("[renium] direct import workers during export: {workers}");
+    log_global(
+        4,
+        format_args!("[renium] direct import workers during export: {workers}"),
+    );
     let virtual_scripts = project_stage.virtual_scripts.clone();
     let direct_import_dispatcher = DirectImportDispatcher::start(
         DirectImportRoots {
@@ -3185,9 +3285,12 @@ pub(crate) fn prepare_export_execution(
     )?;
     let export_services = direct_import_export_order(services);
     if export_services != services {
-        println!(
-            "[renium] direct import export order: {}",
-            export_services.join(",")
+        log_global(
+            4,
+            format_args!(
+                "[renium] direct import export order: {}",
+                export_services.join(",")
+            ),
         );
     }
     Ok(ExportExecutionSetup {
@@ -3221,7 +3324,7 @@ pub(crate) fn finish_export_publication(
     if let Some(stage) = stage.as_mut() {
         stage.mark_settings_aligned();
         let started = Instant::now();
-        stage.finish_projection(false)?;
+        stage.finish_projection(false, false)?;
         log_global(
             5,
             format_args!(
@@ -3422,7 +3525,6 @@ fn record_pull_undo_history(
         project_root,
         source,
         published,
-        false,
     ) {
         Ok((id, snapshot)) => {
             published.history_id = id;
@@ -3921,6 +4023,59 @@ where
     Ok((value, metrics))
 }
 
+/// The project as `services` see it, with the paths under its root that an
+/// export of them copies and those it writes.
+fn export_paths(
+    project_root: &Path,
+    src_dir: &Path,
+    services: &[String],
+    clone_project_data: bool,
+) -> Result<(Option<config::LoadedProject>, Vec<PathBuf>, Vec<PathBuf>)> {
+    let mut loaded = config::try_load_project(None, Some(project_root))?
+        .filter(|loaded| loaded.root == project_root);
+    let mut publish_paths = Vec::new();
+    let mut clone_paths = Vec::new();
+    if let Some(loaded) = loaded.as_mut() {
+        config::validate_project_header(loaded)?;
+        scope_export_project(loaded, services);
+        config::validate_project_targets(loaded)?;
+        collect_configured_export_paths(
+            loaded,
+            project_root,
+            services,
+            clone_project_data,
+            &mut clone_paths,
+            &mut publish_paths,
+        )?;
+    } else {
+        for service in services {
+            let path = src_dir.join(sanitize_name(service));
+            if clone_project_data {
+                clone_paths.push(path.clone());
+            }
+            publish_paths.push(path);
+        }
+    }
+    if clone_project_data {
+        clone_paths.push(PathBuf::from("sourcemap.json"));
+    }
+    publish_paths.push(PathBuf::from("sourcemap.json"));
+    normalize_owned_paths(&mut clone_paths);
+    normalize_owned_paths(&mut publish_paths);
+    Ok((loaded, clone_paths, publish_paths))
+}
+
+/// The paths under the project's root that hold `services`.
+pub(crate) fn service_publish_paths(
+    project_root: &Path,
+    src_dir: &Path,
+    services: &[String],
+) -> Result<Vec<PathBuf>> {
+    let (_, _, mut paths) = export_paths(project_root, src_dir, services, false)?;
+    paths.retain(|path| !crate::automation::reconcile::derived_project_path(path));
+    Ok(paths)
+}
+
 fn collect_configured_export_paths(
     loaded: &config::LoadedProject,
     project_root: &Path,
@@ -4011,6 +4166,7 @@ fn collect_configured_export_paths(
 }
 
 fn scope_export_project(loaded: &mut config::LoadedProject, services: &[String]) {
+    let mut others = config::projection_source_owner_paths(loaded);
     // The private projection must have the same service scope as the
     // capture, including configured owners outside the ordinary src tree.
     loaded
@@ -4031,6 +4187,23 @@ fn scope_export_project(loaded: &mut config::LoadedProject, services: &[String])
             .first()
             .is_none_or(|service| services.contains(service))
     });
+    // What another service takes from a folder of these is not theirs.
+    let owners = config::projection_source_owner_paths(loaded);
+    others.retain(|path| !owners.contains(path));
+    let source_root = loaded.root.join(&loaded.project.source_root);
+    let folders = (services.iter())
+        .map(|service| crate::system::files::absolutize_for_daemon(&source_root.join(service)))
+        .chain(owners)
+        .collect::<Vec<_>>();
+    for path in others {
+        if folders.iter().any(|folder| path.starts_with(folder))
+            && let Ok(path) = path.strip_prefix(&loaded.root)
+        {
+            let glob = globset::escape(&path.to_string_lossy().replace('\\', "/"));
+            loaded.project.glob_ignore_paths.push(format!("{glob}/**"));
+            loaded.project.glob_ignore_paths.push(glob);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4945,6 +5118,18 @@ mod publication_tests {
             );
         }
         assert!(!fixture.root.join(&gone).exists());
+        let store = PathBuf::from("instances/ReplicatedStorage.renium");
+        let lost = SyncedFiles {
+            path: PathBuf::new(),
+            hashes: Arc::new([(store.clone(), sha256_hex(b"store"))].into()),
+        };
+        let incoming = [(store.clone(), file_publish_state(b"store"))].into();
+        for (guard, left) in [
+            (lost.guard(), vec![]),
+            (lost.guard().of_live_sync(PathBuf::new()), vec![store]),
+        ] {
+            assert_eq!(guard.changes(&BTreeMap::new(), &incoming).0, left);
+        }
         assert!(published.changed_roots.contains(&gone));
         assert!(published.expected[&gone].is_none());
     }
@@ -5098,6 +5283,102 @@ mod publication_tests {
         assert!(!fixture.root.join(&deleted).exists());
         assert!(fixture.root.join(&added).exists());
         assert!(!published.expected.contains_key(&deleted));
+        Ok(())
+    }
+
+    #[test]
+    fn a_capture_leaves_out_the_files_studio_holds_otherwise() -> Result<()> {
+        let mut fixture = Fixture::new();
+        drop(fixture.stage.take());
+        let kit = fixture.root.join("src/kit");
+        fs::create_dir_all(&kit)?;
+        fs::write(
+            fixture.root.join("renium.project.jsonc"),
+            r#"{"schemaVersion": 1,
+                "tree": {"ServerScriptService": {"Kit": {"$path": "src/kit"}}},
+                "syncRules": [{"pattern": "**/*.txt", "suffix": ".txt", "use": "txt"}]}"#,
+        )?;
+        fs::write(kit.join("Main.luau"), "return 1\n")?;
+        fs::create_dir(kit.join("Sub"))?;
+        fs::write(kit.join("Sub/init.luau"), "return 1\n")?;
+        fs::write(kit.join("Note.txt"), "old")?;
+        fs::write(
+            kit.join("init.meta.json"),
+            r#"{"attributes": {"Speed": 1}}"#,
+        )?;
+        fs::write(
+            kit.join("Lost.meta.json"),
+            r#"{"attributes": {"Speed": 1}}"#,
+        )?;
+        let service = "ServerScriptService".to_string();
+        let stage = || {
+            ExportProjectStage::create(
+                &fixture.root,
+                Path::new("src"),
+                std::slice::from_ref(&service),
+            )
+        };
+        let studio = stage()?;
+        let studio_copy = studio.import_project_root.join(&service);
+        let captured = crate::system::files::service_settings_path(&studio_copy);
+        let mut document = SettingsBytecode::read_file(&captured)?;
+        // Studio gives each instance an identity and tells numbers its own way.
+        for instance in &mut document.instances {
+            let id = json!({"_type": "UniqueId", "value": "695fa8e6058214380b3dbc9a00000b08"});
+            instance.properties.insert("UniqueId".into(), id);
+            if let Some(speed) = instance.attributes.get_mut("Speed") {
+                *speed = json!(1.0);
+            }
+        }
+        document.write_file(&captured)?;
+        let output = "Studio changed sync-rule output 'ServerScriptService.Kit.";
+        for (file, text, refused) in [
+            ("Note.txt", "new", output),
+            ("Added.txt", "new", output),
+            (
+                "init.meta.json",
+                r#"{"attributes": {"Speed": 2}}"#,
+                "Studio changed config-owned attribute 'ServerScriptService.Kit.Speed'",
+            ),
+            (
+                "init.meta.json",
+                r#"{"attributes": {"Speed": 1, "Range": 2}}"#,
+                "Studio changed config-owned attribute 'ServerScriptService.Kit.Range'",
+            ),
+        ] {
+            let before = fs::read(kit.join(file)).ok();
+            fs::write(kit.join(file), text)?;
+            let path = Path::new("src/kit").join(file);
+            for (readback, local) in [(true, false), (false, true), (false, false)] {
+                let mut stage = stage()?;
+                let copy = stage.import_project_root.join(&service);
+                fs::remove_dir_all(&copy)?;
+                copy_isolated_path(&studio_copy, &copy)?;
+                stage.pull_guard = Some(unsynced(if local { &path } else { Path::new("") }));
+                let finished = stage.finish_projection(false, readback);
+                let left_out = !stage.project_root.join(&path).exists();
+                assert_eq!(left_out, readback || local, "{file}: {finished:?}");
+                match finished {
+                    Ok(()) => {
+                        for kept in [
+                            "Main.luau",
+                            "Sub/init.luau",
+                            "Lost.meta.json",
+                            "Note.txt",
+                            "init.meta.json",
+                        ] {
+                            let there = stage.project_root.join("src/kit").join(kept).exists();
+                            assert_eq!(there, kept != file, "{kept} beside {file}");
+                        }
+                    }
+                    Err(error) => assert!(format!("{error:#}").starts_with(refused), "{error:#}"),
+                }
+            }
+            match before {
+                Some(before) => fs::write(kit.join(file), before)?,
+                None => fs::remove_file(kit.join(file))?,
+            }
+        }
         Ok(())
     }
 

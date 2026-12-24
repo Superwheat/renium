@@ -5,23 +5,24 @@ See [projects](projects.md) for the main workflow.
 ## Reusable local/Git links
 
 ```powershell
-rbx lka --id logger --source links/Logger.luau --service ReplicatedStorage --path '["ReplicatedStorage","Shared","Logger"]'
+rbx lka --id logger --source links/Logger.luau --path ReplicatedStorage.Shared.Logger
 rbx lk
 rbx lks
-rbx lkb --service ReplicatedStorage --path '["ReplicatedStorage","Shared","Logger"]' --remove
+rbx lkb --path ReplicatedStorage.Shared.Logger --remove
 ```
 
-`lka` adds a target, `lk` applies it, `lks` reports status, `lkb` detaches it (`--remove` also drops its record). Sources are project-relative; links are read-only unless `--writable`. Live Sync sends changed paths; otherwise push only when Studio needs them.
+`lka` adds a target, `lk` applies it, `lks` reports status, `lkb` detaches it (`--remove` also drops its record). Paths are dotted, with `Name[2]` for the second of a name, or a JSON array where a name holds a dot. Sources are project-relative; links are read-only unless `--writable`. Live Sync sends changed paths; otherwise push only when Studio needs them.
+Never edit a read-only copy: `se` refuses it with the file to edit instead. `lk` puts the link's text back over a copy changed any other way and says so in `warnings`; `rbx rev --sync latest` brings the replaced text back. A copy that was deleted turns its link off, and the warning has the `lka` command that puts it back.
 `lk --check` compares without applying. Package checks, status and read-only push guards compare script files as well as stored data and allow a linked model's placement to differ. Edit the source and reapply a drifting read-only copy; `--override-packages` on a push deliberately bypasses that protection.
 Pulls keep read-only `.renium` mirrors at the saved package version, including ordinary local packages and missing targets. Only pulled services are restored; writable and broken links are left alone. Results list `readOnlyLinksRestored`. A difference does not tell which side is newer: shared source files may have changed since the package was saved.
 Run `lk` to repack from the source, or push the mirror path to apply the saved package in Studio. An override push keeps its own readback; a later pull restores the package again.
 Git sources use `--source-type git --source REPOSITORY --ref REF --subpath PATH`; `lk` refreshes the cached ref, `--offline` requires a cache.
-`lkp --link-folder packages --id ID` packages a subtree (same `--service`/`--path`) and registers its source; reuse the ID with `lka`. `lkd --id ID --action` deletes a package: `delete-unused` refuses active uses, `delete-uses` removes them, `unlink-uses` keeps editable copies.
+`lkp --link-folder packages --id ID` packages a subtree (same `--path`) and registers its source; reuse the ID with `lka`. `lkd --id ID --action` deletes a package: `delete-unused` refuses active uses, `delete-uses` removes them, `unlink-uses` keeps editable copies.
 
 ### Shared links across places
 
 ```powershell
-rbx --place lobby lkp --share --service ReplicatedStorage --path '["ReplicatedStorage","Public"]'
+rbx --place lobby lkp --share --path ReplicatedStorage.Public
 rbx lk --experience
 rbx lks --experience
 ```
@@ -46,9 +47,9 @@ rbx vcm --staged instances/Lighting.renium --prefer theirs
 A Renium project is ordinary files, so Git holds the whole place: scripts under `src`, every other instance and property in `instances/*.renium`, and `renium.project.jsonc`. Run `rbx vci` once in every clone (`rbx init --with git` only creates the repository).
 It writes `.gitattributes` and the ignore rules, and it sets the diff and merge commands for `.renium` files in that clone's Git config with the path of the Renium installed there, which is why a fresh clone needs it again. Worktrees of one clone share it.
 
-- Committed: `src`, `instances`, `renium.project.jsonc`, the guides (`RENIUM.md`, `RENIUM/`, `AGENTS.md`, `CLAUDE.md`), `.renium/.gitignore` and link locks. Ignored: the rest of `.renium` (local sync state), place files at the project root, `sourcemap.json` and `RENIUM/map.md`, which Renium rewrites from the stores. A repository that already tracks the map: `git rm --cached RENIUM/map.md` once.
+- Committed: `src`, `instances`, `renium.project.jsonc`, `RENIUM/checks`, `RENIUM/start.luau`, the guides (`RENIUM.md`, `RENIUM/`, `AGENTS.md`, `CLAUDE.md`), `.renium/.gitignore` and link locks. Ignored: the rest of `.renium` (local sync state), place files at the project root, `sourcemap.json` and `RENIUM/map.md`, which Renium rewrites from the stores. A repository that already tracks the map: `git rm --cached RENIUM/map.md` once.
 - Git sees files only. Work done in Studio is in a commit once it is in the files: with Live Sync on that happens by itself (`rbx lst --wait` when unsure), otherwise `rbx pl` first. `rbx ck` checks the scripts Git reports as changed before a commit.
-- A checkout, merge, pull or rebase changes files only. With Live Sync on, the changed files go to Studio like any other file edit. With it off, send them with `rbx ps` (every change) or `rbx ps FILE...`. Publishing stays a separate step.
+- A checkout, merge, pull or rebase changes files only. With Live Sync on, the changed files go to Studio like any other file edit, also those of a stash or another branch: Renium waits while Git works, and a service whose store file is away stays as it is in Studio until the file is back. With it off, send them with `rbx ps` (every change) or `rbx ps FILE...`. Publishing stays a separate step.
 - `git diff` and `git log -p` show a store as text: one line per instance and one per property (`rbx vct FILE` prints the same).
 - `git merge` and `git rebase` merge stores per instance and per property, by the identity of each instance. Two branches that add different instances, or change different properties of the same instance, merge with no conflict. Scripts merge as text.
 - A store conflict stops the merge and names each one, for example `Lighting -- property Brightness: ours=7 theirs=5 (base=3)` or `Workspace/Pad -- deleted here but modified on the other side`.
@@ -87,7 +88,3 @@ Without `--relay` the room runs on the host through a Cloudflare quick tunnel an
 `relay deploy` publishes the relay to the user's free Cloudflare account once (needs Node.js; may open a browser sign-in) and makes it the default; `relay set URL` picks an existing one.
 `join` fills an empty folder from the room and overwrites an existing one. Only the host runs Live Sync; others edit files and see results through Team Create or the host.
 `status` lists participants, their open file and selection. Never start a second session for one folder; stop the first.
-
-## Short forms
-
-- `cmp A B --scripts FILE...` compares projects. `--copy` transfers those scripts only. `cmp A B --path Workspace.Map --bounds` includes moves and checks each path. Use `Pad[2]` for duplicates or a JSON segment array for literal dots. `--values` keeps collapsed descendant values. Use `--source-version PLACE_ID:VERSION --target-version PLACE_ID:VERSION` to label snapshots. `--rows` expands every change.

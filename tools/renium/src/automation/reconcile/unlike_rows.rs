@@ -8,19 +8,27 @@ use crate::settings::bytecode::blocks::{
     BlockStore, EditedStore, decode_rows_with_structure, instance_count, is_block_store,
     same_structure_frame,
 };
+use crate::settings::bytecode::property_edit::StoreRows;
+use crate::settings::bytecode::{for_each_reference, reindex_store_reference_indices};
 use crate::settings::equivalence::{
     align_instance_values, canonicalize_instances, match_block_stores_compact,
+    settings_ids_told_alone_with_unique_ids,
 };
+use crate::snapshot::refs::store_service;
 
 const COMPARED_AT_ONCE: usize = 4_096;
 
-/// One of those copies, each instance under the id it has in the merge, and
-/// the rows of it that were read. Every other instance stands without its
-/// values in the documents of all three and in what they merge to: they hold
-/// the same in it.
+/// One of those copies, each instance under the id it has in the merge, with
+/// the rows of it that stand in the merge and those of them that were read.
+/// One that was not read stands without its values: all three hold the same
+/// in it. The rest, which all three hold the same with nothing the merge
+/// takes under it, stand in neither the three documents nor what they merge
+/// to.
 pub(super) struct CopyRead {
     store: Vec<u8>,
-    rows: Vec<usize>,
+    records: Vec<SettingsBytecodeInstance>,
+    stands: Vec<usize>,
+    read: Vec<usize>,
 }
 
 pub(super) struct UnlikeRows {
@@ -47,68 +55,134 @@ pub(super) fn unlike_rows(
     else {
         return Ok(None);
     };
-    let in_place = same_structure_frame(base, files);
+    let in_place = |copy: &[u8]| same_structure_frame(base, copy);
+    let (files_in_place, mut studio_in_place) = (in_place(files), in_place(studio));
     if ![base, files, studio]
         .iter()
         .all(|bytes| is_block_store(bytes))
-        || !in_place && reuses_an_id(base, files)?
+        || !files_in_place && reuses_an_id(base, files)?
     {
         return Ok(None);
     }
-    let all_of_studio = |change: &&PreparedEditorSettingsChange| {
+    let paired = paired.filter(|change| {
         files == base && instance_count(studio) == Some(change.previous.instances.len())
+    });
+    let (studio, files, mut rows) = loop {
+        let (studio, files) = rayon::join(
+            || match paired {
+                _ if studio_in_place => Ok(Some(studio.to_vec())),
+                Some(change) => with_ids(studio, &ids_of(&change.previous)).map(Some),
+                None => under_ids_of(base, studio),
+            },
+            || match files_in_place {
+                true => Ok(Some(files.to_vec())),
+                false => under_ids_of(base, files),
+            },
+        );
+        let (Some(studio), Some(files)) = (studio?, files?) else {
+            return Ok(None);
+        };
+        let Some(rows) = rows_beside(base, &studio, &files)? else {
+            return Ok(None);
+        };
+        // With the UniqueIds at their places as well, the ids stand.
+        let [base_ids, studio_ids, files_ids] = rows.sides.each_ref().map(|side| &side.unique_ids);
+        if files_in_place && files_ids != base_ids {
+            return Ok(None);
+        }
+        if !studio_in_place || studio_ids == base_ids {
+            break (studio, files, rows);
+        }
+        studio_in_place = false;
     };
-    let studio = match paired.filter(all_of_studio) {
-        Some(change) => Some(with_ids(studio, &ids_of(&change.previous))?),
-        None => under_ids_of(base, studio)?,
-    };
-    let files = if in_place {
-        Some(files.to_vec())
-    } else {
-        under_ids_of(base, files)?
-    };
-    let (Some(studio), Some(files)) = (studio, files) else {
-        return Ok(None);
-    };
-    let Some(mut rows) = rows_beside(base, &studio, &files)? else {
-        return Ok(None);
-    };
-    // With the UniqueIds at their places as well, the files' ids stand.
-    if in_place && rows.sides[2].unique_ids != rows.sides[0].unique_ids {
-        return Ok(None);
-    }
     leave_other_spellings(&mut rows, base, &studio)?;
     read_what_places_them(&mut rows);
-    let read = rows.read();
-    let documents = (rows.sides.into_par_iter())
-        .zip([base, &studio, &files])
-        .zip(&read)
-        .map(|((side, bytes), read)| {
-            let instances = decode_rows_with_structure(bytes, &side.instances, read)?;
-            let document = SettingsBytecode {
+    let (stands, read) = (rows_that_stand(&rows), rows.read());
+    let copies = (rows.sides.into_par_iter())
+        .zip([base.clone(), studio, files])
+        .zip(stands.into_par_iter().zip(read))
+        .map(|((side, store), (stands, read))| {
+            let instances = decode_rows_with_structure(&store, &side.instances, &read)?;
+            let mut document = SettingsBytecode {
                 version: SETTINGS_BINARY_VERSION,
                 instances: side.instances,
             };
-            rows_read(document, read, instances, false)
+            document = rows_read(document, &read, instances, false)?;
+            let mut place = vec![None; document.instances.len()];
+            for (now, row) in stands.iter().enumerate() {
+                place[*row] = Some(now);
+            }
+            let mut records = std::mem::take(&mut document.instances);
+            for row in &stands {
+                let bare = records[*row].bare();
+                let mut instance = std::mem::replace(&mut records[*row], bare);
+                instance.parent_index = instance.parent_index.and_then(|parent| place[parent]);
+                document.instances.push(instance);
+            }
+            let copy = CopyRead {
+                store,
+                records,
+                stands,
+                read,
+            };
+            Ok((document, copy))
         })
         .collect::<Result<Vec<_>>>()?;
-    let [base, studio_document, files_document] = <[_; 3]>::try_from(documents)
+    let [
+        (base, _),
+        (studio_document, studio),
+        (files_document, files),
+    ] = <[_; 3]>::try_from(copies)
         .ok()
         .context("Three copies make three documents")?;
-    let [_, studio_read, files_read] = read;
     Ok(Some((
         [base, files_document, studio_document],
-        UnlikeRows {
-            files: CopyRead {
-                store: files,
-                rows: files_read,
-            },
-            studio: CopyRead {
-                store: studio,
-                rows: studio_read,
-            },
-        },
+        UnlikeRows { files, studio },
     )))
+}
+
+/// The rows of each copy that stand in the documents a merge takes: the ones
+/// it reads, what stands above them, and what stands under or beside a script
+/// or what holds one, which names a script's file.
+fn rows_that_stand(rows: &RowsBeside) -> [Vec<usize>; 3] {
+    let mut stands = rows.same.iter().map(|same| !same).collect::<Vec<_>>();
+    let above =
+        |side: &StoreRows, row: usize, seen: &mut Vec<bool>, stands: &mut dyn FnMut(usize)| {
+            let mut at = Some(row);
+            while let Some(row) = at.filter(|row| !std::mem::replace(&mut seen[*row], true)) {
+                stands(row);
+                at = side.instances[row].parent_index;
+            }
+        };
+    for (side, in_base) in rows.sides.iter().zip(&rows.in_base) {
+        let count = side.instances.len();
+        let mut holds_script = vec![false; count];
+        for (row, instance) in side.instances.iter().enumerate() {
+            if is_lua_source_class(&instance.class_name) {
+                above(side, row, &mut holds_script, &mut |_| {});
+            }
+        }
+        let mut seen = vec![false; count];
+        for (row, instance) in side.instances.iter().enumerate() {
+            if instance
+                .parent_index
+                .is_some_and(|parent| holds_script[parent])
+                || in_base[row].is_none_or(|row| stands[row])
+            {
+                above(side, row, &mut seen, &mut |row| {
+                    if let Some(row) = in_base[row] {
+                        stands[row] = true;
+                    }
+                });
+            }
+        }
+    }
+    rows.in_base.each_ref().map(|in_base| {
+        (in_base.iter().enumerate())
+            .filter(|(_, row)| row.is_none_or(|row| stands[row]))
+            .map(|(row, _)| row)
+            .collect()
+    })
 }
 
 fn reuses_an_id(base: &[u8], files: &[u8]) -> Result<bool> {
@@ -129,10 +203,29 @@ fn under_ids_of(base: &[u8], copy: &[u8]) -> Result<Option<Vec<u8>>> {
     if copy == base {
         return Ok(Some(copy.to_vec()));
     }
-    let Some((ids, _)) = match_block_stores_compact(base, copy)? else {
-        return Ok(None);
+    let ids = match ids_told_alone(base, copy)? {
+        Some(ids) => ids,
+        None => match match_block_stores_compact(base, copy)? {
+            Some((ids, _)) => ids,
+            None => return Ok(None),
+        },
     };
     with_ids(copy, &ids).map(Some)
+}
+
+/// Those ids, where an id, a UniqueId or its place under its parent tells
+/// every instance of `copy` by itself.
+fn ids_told_alone(base: &[u8], copy: &[u8]) -> Result<Option<Vec<String>>> {
+    let read = |bytes| {
+        let store = BlockStore::open(bytes)?;
+        let mut document = store.structure()?;
+        let unique_ids = store.extract_unique_ids_and_root_camera(&mut document.instances)?;
+        anyhow::Ok((document, unique_ids))
+    };
+    let (base, copy) = rayon::join(|| read(base), || read(copy));
+    let ((base, base_ids), (copy, copy_ids)) = (base?, copy?);
+    let told = settings_ids_told_alone_with_unique_ids(&base, &copy, &base_ids, &copy_ids);
+    Ok(told.map(|(ids, _)| ids))
 }
 
 fn ids_of(document: &SettingsBytecode) -> Vec<String> {
@@ -240,17 +333,27 @@ fn read_what_places_them(rows: &mut RowsBeside) {
 }
 
 impl CopyRead {
-    /// The store of `merged`, each instance that was not read with the values
-    /// this copy holds.
-    pub(super) fn encoded(&self, merged: &SettingsBytecode) -> Result<Vec<u8>> {
-        EditedStore::with_rows(&self.store, &self.rows)?
+    /// The store of what the merge made of `own`, this copy's document in it,
+    /// or of that document itself: each instance that was not read with the
+    /// values this copy holds, and the rest where they stand.
+    pub(super) fn encoded(
+        &self,
+        merged: SettingsBytecode,
+        own: Option<&SettingsBytecode>,
+    ) -> Result<Vec<u8>> {
+        let merged = match own {
+            Some(own) => self.merged_with_the_rest(own, merged)?,
+            None => self.with_the_rest(merged),
+        };
+        EditedStore::with_rows(&self.store, &self.read)?
             .rewriting_moved_blocks()
-            .encode_restructured(merged)
+            .encode_restructured(&merged)
     }
 
     /// The document of this copy as a push reads it.
-    pub(super) fn with_the_rest_unread(&self, mut document: SettingsBytecode) -> SettingsBytecode {
-        let mut read = self.rows.iter().copied().peekable();
+    pub(super) fn with_the_rest_unread(&self, document: SettingsBytecode) -> SettingsBytecode {
+        let mut document = self.with_the_rest(document);
+        let mut read = self.read.iter().copied().peekable();
         for (row, instance) in document.instances.iter_mut().enumerate() {
             if read.next_if_eq(&row).is_none() {
                 crate::settings::held::stand_unchanged(&mut instance.properties);
@@ -258,43 +361,146 @@ impl CopyRead {
         }
         document
     }
+
+    /// `document`, which holds this copy's instances that stand in the merge
+    /// at their places, with the rest of them.
+    fn with_the_rest(&self, document: SettingsBytecode) -> SettingsBytecode {
+        let mut instances = self.records.clone();
+        for (row, mut instance) in self.stands.iter().zip(document.instances) {
+            instance.parent_index = instances[*row].parent_index;
+            instances[*row] = instance;
+        }
+        SettingsBytecode {
+            version: document.version,
+            instances,
+        }
+    }
+
+    /// What the merge made of this copy's document `own` with the rest of its
+    /// instances: each where it stands in this copy, and what the merge took
+    /// from the other behind its siblings.
+    fn merged_with_the_rest(
+        &self,
+        own: &SettingsBytecode,
+        mut merged: SettingsBytecode,
+    ) -> Result<SettingsBytecode> {
+        let same_tree = own.instances.len() == merged.instances.len()
+            && (own.instances.iter().zip(&merged.instances)).all(|(own, merged)| {
+                (&own.settings_id, own.parent_index) == (&merged.settings_id, merged.parent_index)
+            });
+        let mut whole = if same_tree {
+            self.with_the_rest(merged)
+        } else {
+            let mut merged_at = (merged.instances.iter().enumerate())
+                .map(|(at, instance)| (instance.settings_id.as_str(), at))
+                .collect::<AHashMap<_, _>>();
+            // Each instance of the result, of the rest or of the merge.
+            let mut placed = Vec::with_capacity(self.records.len());
+            let mut of_row = vec![None; self.records.len()];
+            let mut of_merged = vec![None; merged.instances.len()];
+            let mut own = self.stands.iter().zip(&own.instances).peekable();
+            for (row, of_row) in of_row.iter_mut().enumerate() {
+                let taken = match own.next_if(|(stands, _)| **stands == row) {
+                    None => Err(row),
+                    Some((_, own)) => match merged_at.remove(own.settings_id.as_str()) {
+                        Some(at) => Ok(at),
+                        None => continue,
+                    },
+                };
+                *of_row = Some(placed.len());
+                if let Ok(at) = taken {
+                    of_merged[at] = *of_row;
+                }
+                placed.push(taken);
+            }
+            for (at, of_merged) in of_merged.iter_mut().enumerate() {
+                if of_merged.is_none() {
+                    *of_merged = Some(placed.len());
+                    placed.push(Ok(at));
+                }
+            }
+            let mut children = vec![Vec::new(); placed.len()];
+            let mut order = Vec::new();
+            for (at, taken) in placed.iter().enumerate() {
+                let parent = match taken {
+                    Err(row) => (self.records[*row].parent_index).map(|parent| of_row[parent]),
+                    Ok(at) => (merged.instances[*at].parent_index).map(|parent| of_merged[parent]),
+                };
+                match parent {
+                    None => order.push((at, None)),
+                    Some(parent) => children[parent
+                        .context("A merge left out what an unchanged instance stands in")?]
+                    .push(at),
+                }
+            }
+            order.reverse();
+            let mut instances = Vec::with_capacity(placed.len());
+            while let Some((at, parent_index)) = order.pop() {
+                let below = (children[at].iter().rev()).map(|at| (*at, Some(instances.len())));
+                order.extend(below);
+                let mut instance = match placed[at] {
+                    Err(row) => self.records[row].bare(),
+                    Ok(at) => {
+                        let bare = merged.instances[at].bare();
+                        std::mem::replace(&mut merged.instances[at], bare)
+                    }
+                };
+                instance.parent_index = parent_index;
+                instances.push(instance);
+            }
+            SettingsBytecode {
+                version: merged.version,
+                instances,
+            }
+        };
+        reindex_references(&mut whole);
+        Ok(whole)
+    }
 }
 
-/// The instances of `store` at `rows`, and the store with those as `change`
-/// makes them.
-pub(super) fn rows_changed(
-    store: &SnapshotEntry,
-    rows: Vec<usize>,
-    change: impl Fn(usize, &mut SettingsBytecodeInstance),
-) -> Result<(Vec<SettingsBytecodeInstance>, SnapshotEntry)> {
-    let read = |document: &SettingsBytecode, rows: &[usize]| {
-        let rows = rows.iter().map(|row| document.instances[*row].clone());
-        rows.collect::<Vec<_>>()
-    };
-    let changed = |document: &SettingsBytecode, rows: &[usize]| {
-        let mut document = document.clone();
-        for row in rows {
-            change(*row, &mut document.instances[*row]);
+/// Has the references of a merged document say where what they name stands.
+fn reindex_references(document: &mut SettingsBytecode) {
+    let mut named = HashSet::new();
+    for instance in &document.instances {
+        for value in (instance.properties.values()).chain(instance.attributes.values()) {
+            for_each_reference(value, &mut |reference| {
+                let id = reference.get("settingsId").or(reference.get("instanceId"));
+                named.extend(id.and_then(Value::as_str).map(str::to_string));
+            });
         }
-        document
-    };
-    let SnapshotEntry::File(bytes) = store else {
-        bail!("A store of the project is not a file");
-    };
-    if !is_block_store(bytes) {
-        let document = settings_document(Some(store))?;
-        let bytes = encode_settings_bytecode(&changed(&document, &rows))?;
-        return Ok((read(&document, &rows), SnapshotEntry::File(bytes)));
     }
-    let structure = SettingsBytecode::decode_structure(bytes)?;
-    let held = decode_rows_with_structure(bytes, &structure.instances, &rows)?;
-    let document = rows_read(structure, &rows, held, false)?;
-    let copy = CopyRead {
-        store: bytes.clone(),
-        rows,
-    };
-    let bytes = copy.encoded(&changed(&document, &copy.rows))?;
-    Ok((read(&document, &copy.rows), SnapshotEntry::File(bytes)))
+    let indices = (document.instances.iter().enumerate())
+        .filter(|(_, instance)| named.contains(&instance.settings_id))
+        .map(|(at, instance)| (instance.settings_id.clone(), at))
+        .collect::<HashMap<_, _>>();
+    let service = store_service(document).unwrap_or_default().to_string();
+    if !named.is_empty() {
+        for instance in &mut document.instances {
+            reindex_store_reference_indices(&mut instance.properties, &indices, &service);
+            reindex_store_reference_indices(&mut instance.attributes, &indices, &service);
+        }
+    }
+}
+
+/// `store` as `change` makes it, which has the values of the instances at
+/// `rows` alone.
+pub(super) fn rows_changed(
+    store: &[u8],
+    rows: &[usize],
+    change: impl FnOnce(&mut SettingsBytecode) -> Result<()>,
+) -> Result<Vec<u8>> {
+    if !is_block_store(store) {
+        let mut document = decode_settings_bytecode(store)?;
+        change(&mut document)?;
+        return encode_settings_bytecode(&document);
+    }
+    let structure = SettingsBytecode::decode_structure(store)?;
+    let held = decode_rows_with_structure(store, &structure.instances, rows)?;
+    let mut document = rows_read(structure, rows, held, false)?;
+    change(&mut document)?;
+    EditedStore::with_rows(store, rows)?
+        .rewriting_moved_blocks()
+        .encode_restructured(&document)
 }
 
 /// The store the merge wrote, read where `previous`, Studio's document of

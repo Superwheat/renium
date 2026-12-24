@@ -61,6 +61,9 @@
       "BridgeReferenceOverlay": {
         "$path": "BridgeReferenceOverlay.module.luau"
       },
+      "BridgeFollowers": {
+        "$path": "BridgeFollowers.module.luau"
+      },
       "BridgeValueEquality": {
         "$path": "BridgeValueEquality.module.luau"
       },
@@ -75,6 +78,9 @@
       },
       "BridgeRuntimeApi": {
         "$path": "BridgeRuntimeApi.module.luau"
+      },
+      "BridgeRun": {
+        "$path": "BridgeRun.module.luau"
       },
       "BridgePlayNames": {
         "$path": "BridgePlayNames.module.luau"
@@ -93,6 +99,9 @@
       },
       "BridgeView": {
         "$path": "BridgeView.module.luau"
+      },
+      "BridgePicture": {
+        "$path": "BridgePicture.module.luau"
       },
       "BridgeWalk": {
         "$path": "BridgeWalk.module.luau"

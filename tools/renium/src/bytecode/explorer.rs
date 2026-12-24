@@ -13,12 +13,14 @@ use serde_json::{Map, Value, json};
 
 use crate::app::output::{OutputMode, print_json_output};
 use crate::app::timing::elapsed_ms;
+use crate::bytecode::add_batch::read_batch_input;
 use crate::bytecode::answer::Refusals;
 use crate::bytecode::edit::has_direct_package_link_child;
 use crate::bytecode::search::{
-    ClassProperty, FieldScope, Search, StoreInstance, Test, entry, folded,
+    ClassProperty, FieldScope, Search, StoreInstance, Test, entry, folded, part_at,
 };
-use crate::bytecode::target::{Target, check_service, place_store_target, split_number};
+use crate::bytecode::target::{Shared, Target, check_service, place_read_target, split_number};
+use crate::bytecode::value_text::shown_payload;
 use crate::bytecode::{
     bytecode_input_looks_like_settings_file, fill_rows, read_store, resolve_bytecode_read_input,
     search_rows,
@@ -29,14 +31,12 @@ use crate::cli::{
 };
 use crate::daemon::transport::{BoundedLineRead, MAX_DAEMON_LINE_BYTES, read_bounded_line};
 use crate::editor::document::is_protected_engine_container;
-use crate::editor::paths::{
-    build_editor_instance_path_parts, build_editor_instance_paths,
-    build_editor_source_paths_by_index,
-};
+use crate::editor::paths::{StorePaths, build_editor_source_paths_by_index};
 use crate::project::commands::load_structural_project;
 use crate::project::config;
 use crate::project::layout::apply_configured_project_layout;
 use crate::roblox::services::{DEFAULT_SYNC_SERVICES, explorer_service_order};
+use crate::settings::EXTERNAL_SOURCE_MARKER;
 use crate::settings::bytecode::blocks::RowReader;
 use crate::settings::bytecode::{
     SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance,
@@ -344,13 +344,11 @@ struct BytecodeExplorerBatchContext<'a> {
     document: &'a mut SettingsBytecode,
     rows: Option<&'a mut RowReader>,
     children_by_parent: &'a [Vec<usize>],
-    service_path_segments_by_index: &'a [Option<Vec<String>>],
-    service_path_ordinals_by_index: &'a [Option<Vec<usize>>],
+    /// None where no operation asks for a path.
+    paths: Option<&'a StorePaths>,
     service_source_paths_by_index: &'a [Option<PathBuf>],
     service_settings_files_by_index: &'a [Option<PathBuf>],
     service_canonical_settings_ids_by_index: &'a [Option<String>],
-    global_path_segments_by_index: &'a [Option<Vec<String>>],
-    global_path_ordinals_by_index: &'a [Option<Vec<usize>>],
     global_source_paths_by_index: &'a [Option<PathBuf>],
     default_output: Option<&'a str>,
     default_fields: Option<&'a str>,
@@ -360,15 +358,11 @@ impl BytecodeExplorerBatchContext<'_> {
     /// Of the instances at `indices`, in rising order, those that match.
     fn search(&mut self, indices: &[usize], search: &Search) -> Result<HashSet<usize>> {
         let mut found = HashSet::new();
-        let paths = (
-            self.service_path_segments_by_index,
-            self.service_path_ordinals_by_index,
-        );
         let rows = self.rows.as_deref();
         search_rows(
             self.document,
             rows,
-            paths,
+            self.paths.unwrap_or(&StorePaths::default()),
             indices,
             (search, None),
             |instance| found.insert(instance.index),
@@ -399,8 +393,7 @@ impl BytecodeExplorerBatchContext<'_> {
         BytecodeNodeProjection {
             document: self.document,
             children_by_parent: self.children_by_parent,
-            path_segments_by_index: self.service_path_segments_by_index,
-            path_ordinals_by_index: self.service_path_ordinals_by_index,
+            paths: self.paths,
             canonical_settings_ids_by_index: self.service_canonical_settings_ids_by_index,
             source_paths_by_index: self.service_source_paths_by_index,
             mode,
@@ -416,8 +409,7 @@ impl BytecodeExplorerBatchContext<'_> {
         BytecodeNodeProjection {
             document: self.document,
             children_by_parent: self.children_by_parent,
-            path_segments_by_index: self.global_path_segments_by_index,
-            path_ordinals_by_index: self.global_path_ordinals_by_index,
+            paths: self.paths,
             canonical_settings_ids_by_index: self.service_canonical_settings_ids_by_index,
             source_paths_by_index: self.global_source_paths_by_index,
             mode,
@@ -474,27 +466,6 @@ fn insert_project_node_metadata(
             ),
         );
     }
-}
-
-fn read_bytecode_explorer_batch_ops(
-    args: &BytecodeExplorerBatchArgs,
-) -> Result<Vec<BytecodeExplorerBatchOp>> {
-    let raw = if let Some(raw) = args.ops_json.as_deref() {
-        raw.to_string()
-    } else if let Some(path) = args.ops_file.as_deref() {
-        let inline = path.to_str().map(str::trim_start);
-        if path == Path::new("-") {
-            crate::app::context::read_stdin_to_string()?
-        } else if let Some(inline) = inline.filter(|text| text.starts_with(['{', '['])) {
-            inline.to_string()
-        } else {
-            fs::read_to_string(path)
-                .with_context(|| format!("Failed to read {}", path.display()))?
-        }
-    } else {
-        bail!("Provide -j/--ops, --ops-json, or -J/--ops-file")
-    };
-    parse_bytecode_explorer_batch_ops(&raw)
 }
 
 fn parse_bytecode_explorer_batch_ops(raw: &str) -> Result<Vec<BytecodeExplorerBatchOp>> {
@@ -575,25 +546,29 @@ fn bytecode_batch_instance_index(
     if !target.is_given() && !or_service {
         bail!("Select the instance: id, path, index, name or className")
     }
-    if target.is_given() && target.matches(document)?.is_empty() {
+    if target.is_given() && target.matches(document, Shared::Nearest)?.is_empty() {
         let missing = target.missing(document, Path::new("")).to_string();
         insert_top_field(response, mode, "found", Value::Bool(false));
         insert_top_field(response, mode, "error", Value::String(missing));
         return Ok(None);
     }
-    target.find_or_service(document, Path::new("")).map(Some)
+    target
+        .find_one_or_service(document, Path::new(""), Shared::Nearest)
+        .map(Some)
 }
 
 /// Saved fields a reader does not ask for: what the engine recomputes on
-/// load or owns (cached mesh and physics numbers, file-local ids) and values
-/// that are only a binary payload. A read leaves them out unless they are
-/// named or everything is asked for.
+/// load or owns (cached mesh and physics numbers, file-local ids), values that
+/// are only a binary payload and the mark of a script whose text is a file. A
+/// read leaves them out unless they are named or everything is asked for.
 fn hidden_by_default(name: &str, value: &Value) -> bool {
     crate::settings::equivalence::reconciliation_property_is_derived(name)
         || matches!(name, "UniqueId" | "HistoryId" | "MeshSize")
-        || crate::settings::held::resolve(value)
-            .get("base64")
-            .is_some_and(Value::is_string)
+        || name == "Source" && value == EXTERNAL_SOURCE_MARKER
+        || name != "MaterialColors"
+            && crate::settings::held::resolve(value)
+                .get("base64")
+                .is_some_and(Value::is_string)
 }
 
 /// Compact output prints a path as one dotted string with `[n]` after any
@@ -612,13 +587,31 @@ pub(crate) fn compact_path_string(
     }
     let numbered = segments.iter().enumerate().map(|(level, segment)| {
         let ordinal = ordinals.and_then(|ordinals| ordinals.get(level));
-        numbered_name(segment, ordinal.copied().filter(|ordinal| *ordinal > 1))
+        numbered_name((segment, ordinal.copied().filter(|ordinal| *ordinal > 1)))
     });
     Some(numbered.collect::<Vec<_>>().join("."))
 }
 
-fn numbered_name(name: &str, number: Option<usize>) -> String {
+pub(crate) fn numbered_name((name, number): (&str, Option<usize>)) -> String {
     number.map_or_else(|| name.to_string(), |number| format!("{name}[{number}]"))
+}
+
+/// The names of `StorePaths::names` as one dotted path; `None` where a name
+/// itself ends in `[n]`.
+fn dotted_path(names: &[(&str, Option<usize>)]) -> Option<String> {
+    let plain = names.iter().all(|(name, _)| split_number(name).is_none());
+    plain.then(|| {
+        let names = names.iter().copied().map(numbered_name);
+        names.collect::<Vec<_>>().join(".")
+    })
+}
+
+/// `dotted_path`, or the numbered names as a JSON array where it has no form.
+pub(crate) fn path_of_names(names: &[(&str, Option<usize>)]) -> String {
+    dotted_path(names).unwrap_or_else(|| {
+        let names = names.iter().copied().map(numbered_name);
+        json!(names.collect::<Vec<_>>()).to_string()
+    })
 }
 
 /// `compact_path_string`, or the names as a JSON array where it has no form.
@@ -733,19 +726,6 @@ fn requested_property_field(fields: Option<&HashSet<String>>, key: &str) -> bool
     })
 }
 
-fn requested_attribute_field(fields: Option<&HashSet<String>>, key: &str) -> bool {
-    fields.is_some_and(|fields| {
-        fields.iter().any(|field| {
-            field.eq_ignore_ascii_case(key)
-                || ["a:", "attr:", "attribute:"].iter().any(|prefix| {
-                    field
-                        .strip_prefix(prefix)
-                        .is_some_and(|name| name.eq_ignore_ascii_case(key))
-                })
-        })
-    })
-}
-
 fn include_default_node_field(mode: OutputMode, key: &str) -> bool {
     match key {
         "index" | "parentId" | "parentIndex" | "pathSegments" | "pathOrdinals" | "sourcePath" => {
@@ -792,28 +772,48 @@ fn filtered_record(
         .filter(|(name, value)| {
             include_all
                 || include_all_key
-                || attribute_record && requested_attribute_field(Some(fields), name)
                 || class_name.is_some_and(|class_name| of_ui(class_name, name, value))
         })
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect::<Map<String, Value>>();
-    for (class_name, field) in class_name
-        .iter()
-        .flat_map(|class| fields.iter().map(move |f| (class, f)))
-    {
-        let asked = ["p:", "prop:", "property:"]
-            .iter()
+    let prefixes = match attribute_record {
+        true => ["a:", "attr:", "attribute:"],
+        false => ["p:", "prop:", "property:"],
+    };
+    let named = |name: &str| {
+        let mut held = record.iter();
+        held.find(|(held, _)| held.eq_ignore_ascii_case(name))
+    };
+    for field in fields {
+        let asked = (prefixes.iter())
             .find_map(|prefix| field.strip_prefix(prefix))
             .unwrap_or(field);
-        let property = ClassProperty::of(class_name, asked);
-        let held = property.held_in(record);
-        if held.is_empty() {
-            let value = property.read(|name| entry(record, name).map(Cow::Borrowed));
-            if let Some((name, value)) = property.name.zip(value) {
-                filtered.insert(name.to_string(), value.into_owned());
-            }
+        let (base, part) = match asked.split_once('.') {
+            Some((base, part)) if named(asked).is_none() => (base, Some(part)),
+            _ => (asked, None),
+        };
+        let property = class_name.map(|class_name| ClassProperty::of(class_name, base));
+        if part.is_none()
+            && let Some(property) = &property
+            && let held = property.held_in(record)
+            && !held.is_empty()
+        {
+            filtered.extend(held);
+            continue;
         }
-        filtered.extend(held);
+        let value = property.and_then(|property| {
+            let value = property.read(|name| entry(record, name).map(Cow::Borrowed));
+            property.name.zip(value)
+        });
+        let held = || named(base).map(|(name, value)| (name.as_str(), Cow::Borrowed(value)));
+        let Some((name, value)) = value.or_else(held) else {
+            continue;
+        };
+        let shown = match part {
+            Some(part) => part_at(&value, part),
+            None => Some((String::new(), value.into_owned())),
+        };
+        filtered.extend(shown.map(|(part, value)| (format!("{name}{part}"), value)));
     }
     (include_all || include_all_key || !filtered.is_empty()).then_some(Value::Object(filtered))
 }
@@ -824,11 +824,11 @@ pub(crate) fn bytecode_explorer_batch(args: BytecodeExplorerBatchArgs) -> Result
 }
 
 pub(crate) fn bytecode_explorer_batch_result(mut args: BytecodeExplorerBatchArgs) -> Result<Value> {
-    let mut ops = read_bytecode_explorer_batch_ops(&args)?;
+    let mut ops = parse_bytecode_explorer_batch_ops(&read_batch_input(&args.ops)?)?;
     if ops.is_empty() {
         bail!("Batch request is empty")
     }
-    place_store_target(&mut args.input, Some(&args.service), &mut args.target)?;
+    place_read_target(&mut args.input, Some(&args.service), &mut args.target)?;
     for op in &mut ops {
         if !op_target(op).is_given() {
             op.path.clone_from(&args.target);
@@ -963,12 +963,8 @@ pub(crate) fn bytecode_explorer_batch_result(mut args: BytecodeExplorerBatchArgs
         }
         Ok(false)
     };
-    let (service_path_segments_by_index, service_path_ordinals_by_index) =
-        if needs_field("pathSegments")? || needs_field("pathOrdinals")? {
-            build_editor_instance_path_parts(&document, &service)
-        } else {
-            (Vec::new(), Vec::new())
-        };
+    let needs_paths = needs_field("pathSegments")? || needs_field("pathOrdinals")?;
+    let paths = needs_paths.then(StorePaths::default);
     let staged_settings_file = projection.as_ref().map_or_else(
         || settings_file.clone(),
         |stage| service_settings_path(&stage.root().join(&service)),
@@ -998,7 +994,7 @@ pub(crate) fn bytecode_explorer_batch_result(mut args: BytecodeExplorerBatchArgs
         .and_then(|index| {
             projection
                 .as_ref()?
-                .canonical_identity(&document.instances[index].settings_id)
+                .canonical_identity(&service, &document.instances[index].settings_id)
         })
         .map(|(path, _)| path.to_path_buf())
         .or_else(|| {
@@ -1036,7 +1032,7 @@ pub(crate) fn bytecode_explorer_batch_result(mut args: BytecodeExplorerBatchArgs
         }
         for (index, instance) in document.instances.iter().enumerate() {
             if let Some((settings_file, settings_id)) =
-                stage.canonical_identity(&instance.settings_id)
+                stage.canonical_identity(&service, &instance.settings_id)
             {
                 if let Some(target) = service_settings_files_by_index.get_mut(index) {
                     *target = Some(settings_file.to_path_buf());
@@ -1052,13 +1048,10 @@ pub(crate) fn bytecode_explorer_batch_result(mut args: BytecodeExplorerBatchArgs
         document: &mut document,
         rows: rows.as_mut(),
         children_by_parent: &children_by_parent,
-        service_path_segments_by_index: &service_path_segments_by_index,
-        service_path_ordinals_by_index: &service_path_ordinals_by_index,
+        paths: paths.as_ref(),
         service_source_paths_by_index: &service_source_paths_by_index,
         service_settings_files_by_index: &service_settings_files_by_index,
         service_canonical_settings_ids_by_index: &service_canonical_settings_ids_by_index,
-        global_path_segments_by_index: &service_path_segments_by_index,
-        global_path_ordinals_by_index: &service_path_ordinals_by_index,
         global_source_paths_by_index: &global_source_paths_by_index,
         default_output: args.output.as_deref(),
         default_fields: Some(&default_fields),
@@ -1066,9 +1059,14 @@ pub(crate) fn bytecode_explorer_batch_result(mut args: BytecodeExplorerBatchArgs
 
     let top_mode = OutputMode::parse(args.output.as_deref().unwrap_or("compact"))?;
     let mut results = Vec::with_capacity(ops.len());
-    for op in &ops {
-        results.push(bytecode_explorer_batch_op_json(&mut ctx, op)?);
+    let mut refusals = Refusals::default();
+    for (position, op) in ops.iter().enumerate() {
+        match bytecode_explorer_batch_op_json(&mut ctx, op) {
+            Ok(result) => results.push(result),
+            Err(error) => refusals.add(position, &format!("Batch op {position}"), &error),
+        }
     }
+    refusals.check()?;
     let mut response = Map::new();
     insert_top_field(
         &mut response,
@@ -1304,9 +1302,9 @@ fn bytecode_explorer_batch_op_json(
         }
         "find" => {
             let mut tests = Vec::new();
-            tests.extend((op.name.as_deref()).map(Test::named).transpose()?);
+            tests.extend((op.name.as_deref()).map(Test::named));
             tests.extend(op.class_name.as_deref().map(Test::kind));
-            tests.extend(op.tag.as_deref().map(Test::tagged));
+            tests.extend(op.tag.as_deref().map(Test::tagged).transpose()?);
             for property in &op.properties {
                 tests.push(Test::compared(property, FieldScope::Property)?);
             }
@@ -1362,8 +1360,7 @@ fn count_settings_descendants(children_by_parent: &[Vec<usize>], root_index: usi
 pub(crate) struct BytecodeNodeProjection<'a> {
     pub document: &'a SettingsBytecode,
     pub children_by_parent: &'a [Vec<usize>],
-    pub path_segments_by_index: &'a [Option<Vec<String>>],
-    pub path_ordinals_by_index: &'a [Option<Vec<usize>>],
+    pub paths: Option<&'a StorePaths>,
     pub canonical_settings_ids_by_index: &'a [Option<String>],
     pub source_paths_by_index: &'a [Option<PathBuf>],
     pub mode: OutputMode,
@@ -1462,13 +1459,12 @@ impl BytecodeNodeProjection<'_> {
         }
         let mut path_rendered_inline = false;
         if should_include_node_field(self.mode, self.fields, "pathSegments")
-            && let Some(Some(path_segments)) = self.path_segments_by_index.get(index)
+            && let Some(paths) = self.paths
         {
             // Machine consumers (--output-mode json) keep the two arrays.
             let inline = (self.mode.uses_short_keys() || !crate::app::output::global_json_output())
-                .then(|| self.path_names(index))
-                .flatten()
-                .map(|names| names.join("."));
+                .then(|| dotted_path(&paths.names(self.document, index)))
+                .flatten();
             match inline {
                 Some(path) => {
                     path_rendered_inline = true;
@@ -1477,28 +1473,18 @@ impl BytecodeNodeProjection<'_> {
                 None => {
                     node.insert(
                         node_output_key(self.mode, "pathSegments").to_string(),
-                        Value::Array(
-                            path_segments
-                                .iter()
-                                .map(|segment| Value::String(segment.clone()))
-                                .collect(),
-                        ),
+                        json!(paths.of(self.document, index).path_segments),
                     );
                 }
             }
         }
         if !path_rendered_inline
             && should_include_node_field(self.mode, self.fields, "pathOrdinals")
-            && let Some(Some(path_ordinals)) = self.path_ordinals_by_index.get(index)
+            && let Some(paths) = self.paths
         {
             node.insert(
                 node_output_key(self.mode, "pathOrdinals").to_string(),
-                Value::Array(
-                    path_ordinals
-                        .iter()
-                        .map(|ordinal| json!(*ordinal as u64))
-                        .collect(),
-                ),
+                json!(paths.of(self.document, index).path_ordinals),
             );
         }
         if should_include_node_field(self.mode, self.fields, "sourcePath")
@@ -1553,8 +1539,7 @@ impl BytecodeNodeProjection<'_> {
         if let Some(Value::Object(properties)) = properties.as_mut() {
             super::stabilize_reference_output(
                 self.document,
-                self.path_segments_by_index,
-                self.path_ordinals_by_index,
+                |index| self.paths.map(|paths| paths.of(self.document, index)),
                 self.canonical_settings_ids_by_index,
                 properties,
             );
@@ -1567,6 +1552,11 @@ impl BytecodeNodeProjection<'_> {
                 properties.retain(|name, value| {
                     !hidden_by_default(name, value) || requested_property_field(self.fields, name)
                 });
+            }
+            for value in properties.values_mut() {
+                if let Some(shown) = shown_payload(value) {
+                    *value = shown;
+                }
             }
         }
         properties
@@ -1585,8 +1575,7 @@ impl BytecodeNodeProjection<'_> {
         if let Some(Value::Object(attributes)) = attributes.as_mut() {
             super::stabilize_reference_output(
                 self.document,
-                self.path_segments_by_index,
-                self.path_ordinals_by_index,
+                |index| self.paths.map(|paths| paths.of(self.document, index)),
                 self.canonical_settings_ids_by_index,
                 attributes,
             );
@@ -1595,40 +1584,15 @@ impl BytecodeNodeProjection<'_> {
     }
 }
 
-impl BytecodeNodeProjection<'_> {
-    /// The names of an instance's path, each with its number where siblings
-    /// share it, so that the path leads to this instance alone. `None` where a
-    /// name itself ends in `[n]`.
-    pub(super) fn path_names(&self, index: usize) -> Option<Vec<String>> {
-        let segments = self.path_segments_by_index.get(index)?.as_deref()?;
-        if segments.iter().any(|name| split_number(name).is_some()) {
-            return None;
-        }
-        let ordinals = self.path_ordinals_by_index.get(index);
-        let ordinals = ordinals.and_then(|ordinals| ordinals.as_deref());
-        let instances = &self.document.instances;
-        let shared = |child: usize, parent: usize| {
-            let siblings = self.children_by_parent.get(parent).into_iter().flatten();
-            let name = &instances[child].name;
-            siblings
-                .into_iter()
-                .any(|other| *other != child && instances[*other].name == *name)
-        };
-        let mut child = Some(index);
-        let mut names = Vec::with_capacity(segments.len());
-        for (level, name) in segments.iter().enumerate().rev() {
-            let ordinal = ordinals.and_then(|ordinals| ordinals.get(level));
-            let ordinal = ordinal.copied().unwrap_or(1);
-            let parent = child.and_then(|child| instances.get(child)?.parent_index);
-            let several = ordinal > 1
-                || child
-                    .zip(parent)
-                    .is_some_and(|(child, parent)| shared(child, parent));
-            names.push(numbered_name(name, several.then_some(ordinal)));
-            child = parent;
-        }
-        names.reverse();
-        Some(names)
+impl<'a> BytecodeNodeProjection<'a> {
+    pub(super) fn names(&self, index: usize) -> Vec<(&'a str, Option<usize>)> {
+        self.paths
+            .map(|paths| paths.names(self.document, index))
+            .unwrap_or_default()
+    }
+
+    pub(super) fn path(&self, index: usize) -> String {
+        path_of_names(&self.names(index))
     }
 
     pub fn search_node(&self, index: usize, visible_indices: &HashSet<usize>) -> Value {
@@ -1717,8 +1681,7 @@ struct ExplorerServiceState {
     service: String,
     document: Option<SettingsBytecode>,
     children_by_parent: Vec<Vec<usize>>,
-    path_segments_by_index: Vec<Option<Vec<String>>>,
-    path_ordinals_by_index: Vec<Option<Vec<usize>>>,
+    paths: StorePaths,
     source_paths_by_index: Vec<Option<PathBuf>>,
     settings_files_by_index: Vec<Option<PathBuf>>,
     canonical_settings_ids_by_index: Vec<Option<String>>,
@@ -1853,7 +1816,7 @@ impl ExplorerDaemonState {
                         if let Some(document) = state.document.as_ref() {
                             for (index, instance) in document.instances.iter().enumerate() {
                                 if let Some((settings_file, settings_id)) =
-                                    projection.canonical_identity(&instance.settings_id)
+                                    projection.canonical_identity(service, &instance.settings_id)
                                 {
                                     state.settings_files_by_index[index] =
                                         Some(settings_file.to_path_buf());
@@ -2060,12 +2023,9 @@ impl ExplorerDaemonState {
                 let mut visible = vec![false; document.instances.len()];
                 let mut matches_by_index = vec![false; document.instances.len()];
                 for (index, match_entry) in matches_by_index.iter_mut().enumerate() {
-                    let matches = search.matches(&StoreInstance {
-                        document,
-                        index,
-                        paths: (&state.path_segments_by_index, &state.path_ordinals_by_index),
-                        folded_names: Some(&state.name_search_text),
-                    });
+                    let mut instance = StoreInstance::new(document, index, &state.paths, None);
+                    instance.folded_names = Some(&state.name_search_text);
+                    let matches = search.matches(&instance);
                     if !matches {
                         continue;
                     }
@@ -2139,16 +2099,7 @@ impl ExplorerDaemonState {
             return explorer_error(request_id, "not_found", "Instance not found");
         };
         let parent_id = explorer_parent_tree_id(&service, document, state.root_index, index);
-        let path_segments = state
-            .path_segments_by_index
-            .get(index)
-            .and_then(std::clone::Clone::clone)
-            .unwrap_or_else(|| vec![instance.name.clone()]);
-        let path_ordinals = state
-            .path_ordinals_by_index
-            .get(index)
-            .and_then(std::clone::Clone::clone)
-            .unwrap_or_default();
+        let path = state.paths.of(document, index);
         let source_path = state
             .source_paths_by_index
             .get(index)
@@ -2179,8 +2130,8 @@ impl ExplorerDaemonState {
                 "name": instance.name,
                 "className": instance.class_name,
                 "parentId": parent_id,
-                "pathSegments": path_segments,
-                "pathOrdinals": path_ordinals,
+                "pathSegments": path.path_segments,
+                "pathOrdinals": path.path_ordinals,
                 "sourcePath": source_path,
                 "properties": instance.properties,
                 "attributes": instance.attributes,
@@ -2499,12 +2450,9 @@ impl ExplorerDaemonState {
             has_direct_package_link_child(document, &state.children_by_parent, index);
         let is_package_link = instance.class_name == "PackageLink";
         let protected = is_protected_engine_container(document, index);
-        let link_path_key = state
-            .path_segments_by_index
-            .get(index)
-            .and_then(|path| path.as_ref())
-            .filter(|path| path.len() > 1)
-            .map(|path| format!("{}\u{1}{}", path[0], path[1..].join("/")));
+        let path = state.paths.of(document, index).path_segments;
+        let link_path_key =
+            (path.len() > 1).then(|| format!("{}\u{1}{}", path[0], path[1..].join("/")));
         let mut flags = 0;
         if child_count > 0 {
             flags |= EXPLORER_ROW_HAS_CHILDREN;
@@ -2602,15 +2550,6 @@ impl ExplorerServiceState {
                 .then_with(|| a.cmp(b))
             });
         }
-        let paths_by_index = build_editor_instance_paths(&document, service);
-        let path_segments_by_index = paths_by_index
-            .iter()
-            .map(|path| path.as_ref().map(|path| path.path_segments.clone()))
-            .collect::<Vec<_>>();
-        let path_ordinals_by_index = paths_by_index
-            .iter()
-            .map(|path| path.as_ref().map(|path| path.path_ordinals.clone()))
-            .collect::<Vec<_>>();
         let source_paths_by_index =
             build_editor_source_paths_by_index(&document, service, &service_dir);
         let settings_files_by_index = vec![Some(settings_file); document.instances.len()];
@@ -2635,8 +2574,7 @@ impl ExplorerServiceState {
             service: service.to_string(),
             document: Some(document),
             children_by_parent,
-            path_segments_by_index,
-            path_ordinals_by_index,
+            paths: StorePaths::default(),
             source_paths_by_index,
             settings_files_by_index,
             canonical_settings_ids_by_index,

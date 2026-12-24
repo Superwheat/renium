@@ -35,10 +35,10 @@ pub fn window_for_pid(pid: u32, viewport: Option<(i32, i32)>) -> Result<StudioWi
     })
 }
 
-pub fn capture_window_png(_handle: &WindowHandle, _path: &std::path::Path) -> Result<(u32, u32)> {
+pub fn capture_window_rgba(_handle: &WindowHandle) -> Result<(u32, u32, Vec<u8>)> {
     bail!("Window capture is only supported on Windows and macOS")
 }
 
-pub fn capture_window_rgba(_handle: &WindowHandle) -> Result<(u32, u32, Vec<u8>)> {
-    bail!("Window capture is only supported on Windows and macOS")
+pub fn studio_window_title(_pid: u32) -> Result<String> {
+    bail!("Studio's window title is only read on Windows and macOS")
 }

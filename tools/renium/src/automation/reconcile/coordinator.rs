@@ -20,18 +20,16 @@ pub(crate) struct PairSetup {
     pub(crate) decisions: BTreeMap<String, ConflictSide>,
     pub(crate) resolution_required: bool,
     pub(crate) error: Option<String>,
-    pub(crate) conflicts: Vec<Conflict>,
+    pub(crate) conflicts: Arc<Vec<Conflict>>,
     /// What verify mode found different, path by path.
     pub(crate) differences: Vec<String>,
     pub(crate) requires_reconcile: bool,
     pub(crate) runtime_id: Option<String>,
-    pub(crate) local_file_stamp: Option<LocalFileStamp>,
-    pub(crate) local_file_digest: Option<String>,
-    pub(crate) bootstrap_studio_from_editor: bool,
-    pub(crate) runtime_replacement_unproven: bool,
     /// Project paths edited while the reconcile ran. Studio has not received
     /// them, so Live Sync keeps them pending instead of absorbing them.
     pub(crate) unsynced_paths: Vec<PathBuf>,
+    /// What this run found Studio not to hold of the files.
+    pub(crate) unkept: Option<String>,
     /// The decisions the comparison took without effect.
     pub(crate) moot_decisions: Vec<MootDecision>,
 }
@@ -125,6 +123,7 @@ fn capture_for_reconcile(
             &mut studio,
         )?;
     }
+    unkept::stand_in(Path::new(&context.root), &setup.key, &editor, &mut studio)?;
     let publish_paths = stage.publish_paths().to_vec();
     log_reconcile_timing("capture", phase);
     Ok(ReconcileCapture {
@@ -210,13 +209,10 @@ fn synced_before(
 }
 
 /// Whether a start may take one side where only it moved since a held
-/// baseline: it writes, and no decision, open review, start of Studio from
-/// the files or restart Renium cannot prove asks for a comparison.
+/// baseline: it writes, and no decision or open review asks for a comparison.
 fn takes_one_side(setup: &PairSetup, record: &PairRecord) -> bool {
     setup.mode.writes()
         && setup.decisions.is_empty()
-        && !setup.bootstrap_studio_from_editor
-        && !setup.runtime_replacement_unproven
         && !record.has_open_review()
         && !record.resolution_required
 }
@@ -587,6 +583,9 @@ fn compared_capture(
         Some(&mut side_prepared),
         true,
     )?;
+    // The merge reads a much changed store itself, and its push goes as one
+    // patch: only a few changed instances are worth holding until then.
+    side_prepared.retain(|_, change| !reads_more_than(&change.previous, SENT_ONE_BY_ONE));
     log_reconcile_timing("side comparison", phase);
     Ok((capture, side_differences, side_prepared))
 }
@@ -599,7 +598,6 @@ fn compared_capture(
 pub(super) fn moved_services(
     scope: &ProofScope,
     held: &ProjectSnapshot,
-    stores: &BTreeMap<String, PathBuf>,
 ) -> Result<std::result::Result<BTreeSet<String>, String>> {
     let (moved, touched, values_only) = match scope {
         ProofScope::Unknown(reason) => return Ok(Err(reason.clone())),
@@ -611,7 +609,6 @@ pub(super) fn moved_services(
     };
     let referring = referring_services_for_changes(
         held,
-        stores,
         &structural_changes_from_touched(
             &paths_moved_in_with(moved, touched, values_only),
             touched,
@@ -709,7 +706,7 @@ pub(super) fn pull_what_studio_moved(
         if !pull_is_whole(&args)? {
             return Ok(None);
         }
-        let Some(scoped) = plan_scoped_pull(context, bridge, &args, &mut held)? else {
+        let Some(scoped) = plan_scoped_pull(context, bridge, &mut held)? else {
             return Ok(None);
         };
         if scoped.holds_package_link()? {
@@ -802,20 +799,24 @@ fn record_deferred_push(
     context: &BoundContext,
     bridge: &BridgeServer,
     (key, record): (&str, &mut PairRecord),
-    (pushed, sent): (&HashSet<PathBuf>, &ProjectSnapshot),
-    pending: &[crate::editor::types::PendingImportFields],
+    pushed: &HashSet<PathBuf>,
+    (previous, sent): (&ProjectSnapshot, &ProjectSnapshot),
+    (summary, pending): (
+        &mut Map<String, Value>,
+        &[crate::editor::types::PendingImportFields],
+    ),
 ) -> Result<Vec<PathBuf>> {
     let services = services_for_snapshot_paths(context, pushed);
-    let (_, captured) = capture_studio_services(context, bridge, &services, false)?;
-    let mismatches = reconciled_path_differences(&captured, sent, pushed, pending)?;
-    if !mismatches.is_empty() {
-        let details = snapshot_mismatch_details(&captured, sent, &mismatches)?;
-        return Err(retention_failure(
-            "reconciled paths",
-            &mismatches,
-            details.as_deref(),
-        ));
-    }
+    let (_, mut captured) = capture_studio_services(context, bridge, &services, false)?;
+    let unkept = unkept::verified_push(
+        context,
+        bridge,
+        (previous, sent),
+        &mut captured,
+        pushed,
+        pending,
+    )?;
+    unkept::settle(context, bridge, summary, unkept)?;
     record_pushed_baseline(context, key, record, pushed, &captured)?;
     let mut deferred = (pushed.iter())
         .filter(|path| {
@@ -856,23 +857,7 @@ fn capture_moved_services_of(
         )
         .and_then(|state| {
             ensure_plugin_api_ok(&state)?;
-            let source = Path::new(&context.source);
-            let mut stores = crate::project::structural::service_store_paths(source)?
-                .into_iter()
-                .map(|(service, path)| {
-                    Ok((service, path.strip_prefix(&context.root)?.to_path_buf()))
-                })
-                .collect::<Result<BTreeMap<_, _>>>()?;
-            for path in held.project.entries.keys() {
-                if let Some(service) = crate::project::storage::store_service_name(path) {
-                    stores.entry(service).or_insert_with(|| path.clone());
-                }
-            }
-            moved_services(
-                &ProofScope::parse(&state["pushProofScope"]),
-                &held.project,
-                &stores,
-            )
+            moved_services(&ProofScope::parse(&state["pushProofScope"]), &held.project)
         });
     let services = match scoped {
         Ok(Ok(services)) => services.into_iter().collect::<Vec<_>>(),
@@ -995,13 +980,29 @@ fn log_reconcile_merge_paths(conflict_count: usize, changes: &MergeChanges) {
     }
 }
 
+/// A store with more changed instances than this is pushed with one patch of
+/// their plain values.
+const SENT_ONE_BY_ONE: usize = if cfg!(test) { 64 } else { 256 };
+
+fn reads_more_than(document: &SettingsBytecode, instances: usize) -> bool {
+    document
+        .instances
+        .iter()
+        .filter(|instance| !crate::settings::held::stands_unchanged(&instance.properties))
+        .nth(instances)
+        .is_some()
+}
+
 type BuiltReconcilePushPlan = (ReconcilePushPlan, HashMap<String, Arc<SettingsBytecode>>);
 
 pub(super) fn build_reconcile_push_plan(
     context: &BoundContext,
     (editor, studio, merged): (&ProjectSnapshot, &ProjectSnapshot, &ProjectSnapshot),
     changes: &mut MergeChanges,
-    link_enforcement: Option<&crate::project::package_links::LinkEnforcement>,
+    (link_enforcement, bulk_eligible): (
+        Option<&crate::project::package_links::LinkEnforcement>,
+        bool,
+    ),
     side_prepared: &mut HashMap<PathBuf, PreparedEditorSettingsChange>,
     args: &mut PushEditorChangesArgs,
     writes_saved_fields: Option<&StudioChangeGuard>,
@@ -1020,12 +1021,45 @@ pub(super) fn build_reconcile_push_plan(
             }
             _ => StoresRead::Changed,
         };
-    let mut prepared = prepared_studio_settings_changes(merged, changes, stores_read)?;
+    let (mut prepared, mut bulk_patches) = (HashMap::new(), HashMap::new());
+    if bulk_eligible {
+        let read = |path: &PathBuf| {
+            let aligned = changes.aligned_studio.get(path);
+            aligned.or_else(|| Some(&side_prepared.get(path)?.previous))
+        };
+        let heavy = (changes.studio.iter())
+            .filter(|path| {
+                read(path).is_none_or(|document| reads_more_than(document, SENT_ONE_BY_ONE))
+            })
+            .collect::<Vec<_>>();
+        let told = super::push_flow::bulk_differences(
+            &heavy,
+            (merged, studio),
+            &changes.aligned_studio,
+            super::push_flow::changes_sources(&changes.studio, (merged, studio)),
+            &mut prepared,
+            &mut bulk_patches,
+        )?;
+        for path in &told {
+            if let Some(document) = changes.aligned_studio.remove(path) {
+                drop_settings_document(document);
+            }
+            if !prepared.contains_key(path) && !bulk_patches.contains_key(path) {
+                changes.studio.remove(path);
+            }
+        }
+    }
+    prepared.extend(prepared_studio_settings_changes(
+        merged,
+        changes,
+        stores_read,
+    )?);
     let mut unprepared = changes
         .studio
         .iter()
         .filter(|path| {
             !prepared.contains_key(*path)
+                && !bulk_patches.contains_key(*path)
                 && path
                     .file_name()
                     .and_then(|name| name.to_str())
@@ -1056,19 +1090,12 @@ pub(super) fn build_reconcile_push_plan(
             changes.studio.retain(|path| !unchanged.contains(path));
         }
     }
-    let plan = reconciliation_push_plan_for_paths_with_prepared_settings(
-        studio,
-        merged,
-        &changes.studio,
-        &prepared,
-        false,
-        false,
-    )?;
-    let mut plan = super::push_flow::plan_from_whole_stores_with(
-        (stores_read, false, false, plan),
+    let mut plan = super::push_flow::plan_with_bulk_patches(
+        (stores_read, false, false),
         (merged, studio),
         &changes.studio,
         &mut prepared,
+        bulk_patches,
     )?;
     attach_capture_identities(&mut plan, studio, &prepared)?;
     if let Some(guard) = writes_saved_fields {
@@ -1133,6 +1160,7 @@ impl Coordinator {
         configuration: PairConfiguration,
     ) -> Result<PairSetup> {
         let identity = PairIdentity::from_context(context, bridge)?;
+        super::open_place::follow_place(context, bridge, &identity)?;
         self.prepare_pair(context, identity, configuration)
     }
 
@@ -1150,7 +1178,6 @@ impl Coordinator {
             runtime_settings,
         } = configuration;
         let current_runtime_id = context.runtime_id.clone();
-        let current_local_file_stamp = local_file_stamp(identity.local_file.as_deref())?;
         let pair_key = identity.pair_key();
         let pair_lock = self.pair_lock(&pair_key);
         let _pair = pair_lock.lock_recover();
@@ -1181,7 +1208,7 @@ impl Coordinator {
             runtime_settings: Map::new(),
             baseline: None,
             head: None,
-            conflicts: Vec::new(),
+            conflicts: Arc::default(),
             resolution_required: false,
             last_runtime_id: None,
             local_file_stamp: None,
@@ -1192,23 +1219,6 @@ impl Coordinator {
         refuse_decisions_with_nothing_open(&decisions, &record)?;
         let runtime_replaced =
             record.last_runtime_id.is_some() && record.last_runtime_id != current_runtime_id;
-        let current_local_file_digest = if runtime_replaced
-            || record.local_file_digest.is_none()
-            || record.local_file_stamp != current_local_file_stamp
-        {
-            local_file_digest(identity.local_file.as_deref())?
-        } else {
-            record.local_file_digest.clone()
-        };
-        let runtime_replacement_unproven =
-            runtime_replaced && identity.local_file.is_some() && record.local_file_digest.is_none();
-        let bootstrap_studio_from_editor = should_bootstrap_studio_from_editor(
-            mode,
-            record.last_runtime_id.as_deref(),
-            current_runtime_id.as_deref(),
-            record.local_file_digest.as_deref(),
-            current_local_file_digest.as_deref(),
-        );
         let configuration_changed = record.identity.fingerprint != identity.fingerprint;
         let obsolete_head = record.head.take().is_some();
         let mode_changed = record.mode != mode
@@ -1218,10 +1228,7 @@ impl Coordinator {
             || record.identity != identity
             || mode_changed
             || record.conflict_preference != conflict_preference
-            || record.runtime_settings != runtime_settings
-            || !runtime_replaced
-                && (record.local_file_stamp != current_local_file_stamp
-                    || record.local_file_digest != current_local_file_digest);
+            || record.runtime_settings != runtime_settings;
         let requires_reconcile = record_missing
             || configuration_changed
             || mode_changed
@@ -1242,10 +1249,6 @@ impl Coordinator {
         record.mode = mode;
         record.conflict_preference = conflict_preference;
         record.runtime_settings = runtime_settings;
-        if !runtime_replaced {
-            record.local_file_stamp = current_local_file_stamp.clone();
-            record.local_file_digest = current_local_file_digest.clone();
-        }
         if record_changed {
             write_record(context, &pair_key, &record)?;
         }
@@ -1274,11 +1277,8 @@ impl Coordinator {
                 }),
             requires_reconcile,
             runtime_id: current_runtime_id,
-            local_file_stamp: current_local_file_stamp,
-            local_file_digest: current_local_file_digest,
-            bootstrap_studio_from_editor,
-            runtime_replacement_unproven,
             unsynced_paths: Vec::new(),
+            unkept: None,
             moot_decisions: Vec::new(),
         })
     }
@@ -1499,24 +1499,6 @@ impl Coordinator {
         let one_side = takes_one_side(setup, &record);
         let (studio_guard, studio_state, start) =
             studio_lease(context, bridge, (one_side.then_some(&record), false))?;
-        if setup.runtime_replacement_unproven && setup.resolution_preference.is_none() {
-            setup.mode = PairMode::Verify;
-            setup.error = Some(
-                "Renium cannot prove whether the local place file changed before this Studio restart; choose Studio or project files"
-                    .to_string(),
-            );
-            setup.resolution_required = true;
-            return Ok(());
-        }
-        if setup.bootstrap_studio_from_editor && !studio_guard.runtime_bootstrap_safe {
-            setup.mode = PairMode::Verify;
-            setup.error = Some(
-                "Studio restarted before change tracking was active; Renium left both sides unchanged"
-                    .to_string(),
-            );
-            setup.resolution_required = false;
-            return Ok(());
-        }
         log_global(
             5,
             format_args!(
@@ -1564,6 +1546,7 @@ impl Coordinator {
             side_differences,
             mut side_prepared,
         ) = compared_capture(context, bridge, (&*setup, &record), &studio_state, start)?;
+        super::open_place::learn_studio(context, bridge, &studio, &side_differences)?;
         let phase = Instant::now();
         let comparison = compare_sides(
             setup,
@@ -1619,14 +1602,23 @@ impl Coordinator {
         let mut sync_history = None;
         let phase = Instant::now();
         let mut args = automation_push_args(context, &json!({ "yes": true }), false)?;
+        let root = Path::new(&context.root);
+        let bulk_eligible = super::push_flow::takes_bulk_patches(
+            bridge,
+            root,
+            (
+                super::push_flow::requires_temporary_stage(root)?,
+                link_enforcement.is_some(),
+            ),
+        )?;
         let (push_plan, prepared_documents) = build_reconcile_push_plan(
             context,
             (&editor, &studio, &merged),
             &mut changes,
-            link_enforcement.as_ref(),
+            (link_enforcement.as_ref(), bulk_eligible),
             &mut side_prepared,
             &mut args,
-            None,
+            Some(&studio_guard),
         )?;
         drop(side_prepared);
         log_reconcile_timing("push plan", phase);
@@ -1657,7 +1649,8 @@ impl Coordinator {
             apply_snapshot_paths(&stage.project_root, &changes.studio, &merged)?;
             log_reconcile_timing("staged project write", phase);
             let phase = Instant::now();
-            let pushed = push_staged_project(
+            let saved_fields = args.saved_fields.clone();
+            let mut pushed = push_staged_project(
                 context,
                 &stage,
                 bridge,
@@ -1668,10 +1661,15 @@ impl Coordinator {
                     guard: Some(&studio_guard),
                     args,
                     expected_project: Some(&editor),
-                    later_edits_follow: true,
                     kept_stores: changes.editor.clone(),
                 },
             )?;
+            crate::editor::sync::finish_committed_saved_fields(
+                saved_fields.as_deref(),
+                Path::new(&context.root),
+                bridge,
+                &mut pushed.summary,
+            );
             let pending = deferred_fields(&pushed.summary)?;
             let generated = pushed.generated;
             // Studio now holds the project's content for these paths. Record
@@ -1710,16 +1708,11 @@ impl Coordinator {
                         &mut captured,
                     )?;
                 }
-                let mismatches =
-                    reconciled_path_differences(&captured, &merged, &changes.studio, &pending)?;
-                if !mismatches.is_empty() {
-                    let details = snapshot_mismatch_details(&captured, &merged, &mismatches)?;
-                    return Err(retention_failure(
-                        "reconciled paths",
-                        &mismatches,
-                        details.as_deref(),
-                    ));
-                }
+                let sent = &changes.studio;
+                let sides = (&studio, &merged);
+                let unkept =
+                    unkept::verified_push(context, bridge, sides, &mut captured, sent, &pending)?;
+                unkept::settle(context, bridge, &mut pushed.summary, unkept)?;
                 let mut readback = studio;
                 for path in &changes.studio {
                     match captured.entries.get(path) {
@@ -1772,6 +1765,14 @@ impl Coordinator {
                     )?;
                 }
                 let captured_scopes = ScopeSet::new(readback_stage.publish_paths());
+                let sent = (changes.studio.iter())
+                    .filter(|path| captured_scopes.contains(path))
+                    .cloned()
+                    .collect();
+                let sides = (&studio, &merged);
+                let unkept =
+                    unkept::verified_push(context, bridge, sides, &mut captured, &sent, &pending)?;
+                unkept::settle(context, bridge, &mut pushed.summary, unkept)?;
                 let mut readback = studio;
                 readback
                     .entries
@@ -1796,51 +1797,8 @@ impl Coordinator {
                 (readback_stage, readback)
             };
             log_reconcile_timing("readback capture", phase);
+            setup.unkept = unkept_note(&pushed.summary);
             let phase = Instant::now();
-            if !changes.editor.is_empty() {
-                let mismatches = if pending.is_empty() {
-                    super::replacement::snapshot_differences_prepared(
-                        &merged, &readback, None, true,
-                    )?
-                    .into_iter()
-                    .collect()
-                } else {
-                    let compared = readback
-                        .entries
-                        .keys()
-                        .chain(merged.entries.keys())
-                        .cloned()
-                        .collect();
-                    reconciled_path_differences(&readback, &merged, &compared, &pending)?
-                };
-                let mut paths: Vec<PathBuf> = mismatches;
-                paths.retain(|path| {
-                    holds_a_file([&readback, &merged], path)
-                        && !verify::alike_but_for_lost_references(&merged, &readback, path)
-                            .unwrap_or(false)
-                });
-                paths.sort();
-                let mut detail = None;
-                for path in &paths {
-                    let is_settings = path
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(is_service_settings_file_name);
-                    if !is_settings {
-                        detail = Some(path.display().to_string());
-                        break;
-                    }
-                    if let Some(found) =
-                        snapshot_mismatch_details(&readback, &merged, std::slice::from_ref(path))?
-                    {
-                        detail = Some(found);
-                        break;
-                    }
-                }
-                if let Some(detail) = detail {
-                    bail!("Studio did not retain the reconciled project state: {detail}");
-                }
-            }
             if !pending.is_empty() {
                 // Preserve the actual Studio baseline so the files' pending
                 // values remain changes to retry. When both sides changed a
@@ -1958,14 +1916,6 @@ impl Coordinator {
         let identity = PairIdentity::from_context(context, bridge)?;
         let key = identity.pair_key();
         let record = load_record(context, &key)?.context("Reconciliation state is missing")?;
-        let current_local_file_stamp = local_file_stamp(identity.local_file.as_deref())?;
-        let current_local_file_digest = if record.local_file_digest.is_none()
-            || record.local_file_stamp != current_local_file_stamp
-        {
-            local_file_digest(identity.local_file.as_deref())?
-        } else {
-            record.local_file_digest.clone()
-        };
         Ok(PairSetup {
             key,
             identity,
@@ -1974,15 +1924,12 @@ impl Coordinator {
             decisions: BTreeMap::new(),
             resolution_required: record.resolution_required,
             error: None,
-            conflicts: Vec::new(),
+            conflicts: Arc::default(),
             differences: Vec::new(),
             requires_reconcile: true,
             runtime_id: context.runtime_id.clone(),
-            local_file_stamp: current_local_file_stamp,
-            local_file_digest: current_local_file_digest,
-            bootstrap_studio_from_editor: false,
-            runtime_replacement_unproven: false,
             unsynced_paths: Vec::new(),
+            unkept: None,
             moot_decisions: Vec::new(),
         })
     }
@@ -2034,8 +1981,7 @@ impl Coordinator {
         // The advanced paths now agree on both sides, so their recorded
         // conflicts are resolved; the others stay for the next `lon`.
         let settled = record.settle_review(|record| {
-            record
-                .conflicts
+            Arc::make_mut(&mut record.conflicts)
                 .retain(|conflict| !conflict.covered_by_paths(&scopes));
             record
                 .differences
@@ -2267,6 +2213,7 @@ impl Coordinator {
             bail!("{UNRESOLVED_CHANGES}");
         }
         let baseline = record.baseline.as_ref().context(NO_SHARED_STATE)?;
+        let _selection = bound_context::select(context);
         let root = Path::new(&context.root);
         let mut paths = std::borrow::Cow::Borrowed(paths);
         if (paths.iter()).any(|path| !absolutize_under(root, path).exists()) {
@@ -2318,7 +2265,9 @@ impl Coordinator {
             current,
             prepared: mut prepared_settings,
             changed,
+            files,
         } = inputs;
+        let files = files.as_ref().unwrap_or(&current);
         if changed.is_empty() {
             let baseline = record
                 .baseline
@@ -2329,7 +2278,7 @@ impl Coordinator {
             baseline.replace_scopes(root, key, &refreshed, &current)?;
             write_record(context, key, record)?;
             let accepted =
-                accepted_editor_entries(root, &previous, &current, &ProjectSnapshot::default());
+                accepted_editor_entries(root, &previous, files, &ProjectSnapshot::default());
             return Ok(AppliedEditorChanges {
                 accepted,
                 summary: Map::from_iter([
@@ -2363,7 +2312,7 @@ impl Coordinator {
             baseline.replace_scopes(root, key, &changed_scopes, &current)?;
             write_record(context, key, record)?;
             let accepted =
-                accepted_editor_entries(root, &previous, &current, &ProjectSnapshot::default());
+                accepted_editor_entries(root, &previous, files, &ProjectSnapshot::default());
             return Ok(AppliedEditorChanges {
                 accepted,
                 summary: Map::from_iter([
@@ -2374,6 +2323,10 @@ impl Coordinator {
             });
         }
         let phase = Instant::now();
+        args.saved_fields = guard.and_then(|guard| {
+            super::push_flow::collect_saved_field_differences(context, guard, &prepared_settings)
+        });
+        let saved_fields = args.saved_fields.clone();
         let mut prepared_documents = HashMap::with_capacity(prepared_settings.len());
         let mut previous_documents = Vec::with_capacity(prepared_settings.len());
         for (path, change) in prepared_settings {
@@ -2428,14 +2381,20 @@ impl Coordinator {
                 guard,
                 args,
                 expected_project: None,
-                later_edits_follow: false,
                 kept_stores: HashSet::new(),
             },
         )?;
         summary.insert(
             "historyId".into(),
-            Value::String(history.commit(&current, &generated)?),
+            Value::String(history.commit(files, &generated)?),
         );
+        crate::editor::sync::finish_committed_saved_fields(
+            saved_fields.as_deref(),
+            root,
+            bridge,
+            &mut summary,
+        );
+        unkept::settle(context, bridge, &mut summary, Vec::new())?;
         log_reconcile_timing("incremental Studio push", phase);
         let phase = Instant::now();
         drop(stage);
@@ -2465,10 +2424,17 @@ impl Coordinator {
             let pushed = (changed.iter().chain(generated.entries.keys()))
                 .cloned()
                 .collect::<HashSet<_>>();
-            record_deferred_push(context, bridge, (key, record), (&pushed, &sent), &pending)?
+            record_deferred_push(
+                context,
+                bridge,
+                (key, record),
+                &pushed,
+                (&previous, &sent),
+                (&mut summary, &pending),
+            )?
         };
         log_reconcile_timing("incremental baseline update", phase);
-        let mut accepted = accepted_editor_entries(root, &previous, &current, &generated);
+        let mut accepted = accepted_editor_entries(root, &previous, files, &generated);
         for path in &deferred {
             accepted.remove(&root.join(path));
         }
@@ -2661,6 +2627,8 @@ struct IncrementalPushInputs {
     current: ProjectSnapshot,
     prepared: HashMap<PathBuf, PreparedEditorSettingsChange>,
     changed: HashSet<PathBuf>,
+    /// The files as they are, where `current` holds more (`with_kept_scripts`).
+    files: Option<ProjectSnapshot>,
 }
 
 fn incremental_push_inputs(
@@ -2674,10 +2642,19 @@ fn incremental_push_inputs(
     let previous = baseline.load_scopes(root, key, scopes)?;
     log_reconcile_timing("incremental baseline load", phase);
     let phase = Instant::now();
-    let current = capture_snapshot(root, scopes)?;
+    let mut current = capture_snapshot(root, scopes)?;
     log_reconcile_timing("incremental project capture", phase);
     let phase = Instant::now();
-    let prepared = prepare_editor_settings_changes_from(&previous, &current, scopes, by_changed)?;
+    let prepare = |current: &ProjectSnapshot| {
+        prepare_editor_settings_changes_from(&previous, current, scopes, by_changed)
+    };
+    let mut prepared = prepare(&current)?;
+    let has_file = |path: &Path| root.join(path).is_file();
+    let mut files = None;
+    if let Some(whole) = super::kept_scripts::with_kept_scripts(&current, &prepared, &has_file)? {
+        files = Some(std::mem::replace(&mut current, whole));
+        prepared = prepare(&current)?;
+    }
     log_reconcile_timing("incremental settings preparation", phase);
     let changed = previous
         .entries
@@ -2697,6 +2674,7 @@ fn incremental_push_inputs(
         current,
         prepared,
         changed,
+        files,
     })
 }
 
@@ -2760,11 +2738,11 @@ fn verify_mode_holds(
         return Ok(false);
     }
     record.differences = verify_difference_lines(&changes.studio, &changes.editor);
-    record.conflicts.clear();
+    record.conflicts = Arc::default();
     record.resolution_required = false;
     setup.error = Some(format!("Sync needs review: {VERIFY_DIFFERENCE_HEADING}"));
     setup.differences = record.differences.clone();
-    setup.conflicts.clear();
+    setup.conflicts = Arc::default();
     record.note_setup(setup);
     write_record(context, &setup.key, record)?;
     setup.resolution_required = false;
@@ -2864,19 +2842,6 @@ fn compare_sides(
             decisions.by_id.len()
         ),
     );
-    if setup.bootstrap_studio_from_editor {
-        if let Err(error) = refuse_unmatched_decisions(&setup.decisions) {
-            return Ok(refused(error));
-        }
-        return Ok(Comparison::Merged {
-            merged: editor.clone(),
-            conflicts: Vec::new(),
-            changes: Box::new(MergeChanges {
-                studio: side_differences.clone(),
-                ..MergeChanges::default()
-            }),
-        });
-    }
     let preference = decisions.preference;
     let error = match merge_snapshots_with_changes(
         baseline.as_ref(),
@@ -2959,7 +2924,7 @@ fn hold_refused(
     if open.is_empty() {
         setup.mode = PairMode::Verify;
         setup.resolution_required = false;
-        setup.conflicts.clear();
+        setup.conflicts = Arc::default();
         setup.differences.clear();
     } else {
         hold_for_conflicts(context, setup, record, studio_state, open)?;
@@ -2978,7 +2943,7 @@ fn hold_for_conflicts(
     mut conflicts: Vec<Conflict>,
 ) -> Result<()> {
     attach_conflict_evidence(context, record, studio_state, &mut conflicts);
-    record.conflicts = conflicts;
+    record.conflicts = Arc::new(conflicts);
     record.differences.clear();
     record.resolution_required = setup.resolution_preference.is_none()
         && record.conflict_preference == ConflictPreference::None;
@@ -3006,25 +2971,37 @@ fn attach_conflict_evidence(
         .studio_checkpoint
         .as_ref()
         .and_then(|checkpoint| checkpoint.changed_services(context, studio_state));
-    for conflict in conflicts {
-        if conflict.path.is_empty() {
-            continue;
-        }
-        let relative = PathBuf::from(&conflict.path);
-        if let Ok(modified) = fs::metadata(root.join(&relative)).and_then(|meta| meta.modified()) {
-            conflict.files_changed_at = Some(crate::app::report::utc_stamp(modified));
-        }
+    let evidence_of = |path: &str| {
+        let relative = PathBuf::from(path);
+        let modified = fs::metadata(root.join(&relative)).and_then(|meta| meta.modified());
         let is_store = relative
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(is_service_settings_file_name);
-        if let Some(changed) = &changed_services
-            && is_store
-            && let [service] =
-                services_for_snapshot_paths(context, &HashSet::from([relative])).as_slice()
-        {
-            conflict.studio_changed = Some(changed.contains(service));
+        let studio_changed = changed_services
+            .as_ref()
+            .filter(|_| is_store)
+            .and_then(|changed| {
+                match services_for_snapshot_paths(context, &HashSet::from([relative])).as_slice() {
+                    [service] => Some(changed.contains(service)),
+                    _ => None,
+                }
+            });
+        (
+            modified.ok().map(crate::app::report::utc_stamp),
+            studio_changed,
+        )
+    };
+    let mut evidence = HashMap::new();
+    for conflict in conflicts {
+        if conflict.path.is_empty() {
+            continue;
         }
+        let (files_changed_at, studio_changed) = evidence
+            .entry(conflict.path.clone())
+            .or_insert_with_key(|path| evidence_of(path));
+        conflict.files_changed_at.clone_from(files_changed_at);
+        conflict.studio_changed = *studio_changed;
     }
 }
 
@@ -3080,20 +3057,20 @@ mod decision_tests {
                 .collect(),
             resolution_required: false,
             error: None,
-            conflicts: Vec::new(),
+            conflicts: Arc::default(),
             differences: Vec::new(),
             requires_reconcile: true,
             runtime_id: Some("runtime".into()),
-            local_file_stamp: None,
-            local_file_digest: None,
-            bootstrap_studio_from_editor: false,
-            runtime_replacement_unproven: false,
             unsynced_paths: Vec::new(),
+            unkept: None,
             moot_decisions: Vec::new(),
         }
     }
 
-    fn record(conflicts: Vec<Conflict>, checkpoint: Option<StudioCheckpoint>) -> PairRecord {
+    fn record(
+        conflicts: impl Into<Arc<Vec<Conflict>>>,
+        checkpoint: Option<StudioCheckpoint>,
+    ) -> PairRecord {
         PairRecord {
             version: RECORD_VERSION,
             identity: setup(&[], None).identity,
@@ -3102,7 +3079,7 @@ mod decision_tests {
             runtime_settings: Map::new(),
             baseline: None,
             head: None,
-            conflicts,
+            conflicts: conflicts.into(),
             resolution_required: false,
             last_runtime_id: None,
             local_file_stamp: None,
@@ -3259,7 +3236,7 @@ mod decision_tests {
     }
 
     #[test]
-    fn decisions_are_refused_where_the_sides_match_or_studio_is_rebuilt() {
+    fn decisions_are_refused_where_the_sides_match() {
         let [base, files, _] = door(0.2);
         let same = [base, files.clone(), files];
         let record = undecided_record(Vec::new());
@@ -3276,20 +3253,6 @@ mod decision_tests {
             "{message}"
         );
         assert!(open.is_empty());
-
-        let sides = door(0.2);
-        let mut rebuilt = setup(&[], None);
-        rebuilt.bootstrap_studio_from_editor = true;
-        let Comparison::Merged { changes, .. } = compare(&rebuilt, &record, &sides) else {
-            panic!("rebuilding Studio from the files was refused");
-        };
-        assert!(changes.studio.contains(Path::new(STORE)));
-        let mut rebuilt = decided;
-        rebuilt.bootstrap_studio_from_editor = true;
-        let Comparison::Refused { message, .. } = compare(&rebuilt, &record, &sides) else {
-            panic!("a decision was taken while Studio is rebuilt from the files");
-        };
-        assert!(message.contains("0a1b2c3d"), "{message}");
     }
 
     const STORE: &str = "instances/Workspace.renium";

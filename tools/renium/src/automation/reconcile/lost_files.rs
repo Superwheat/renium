@@ -67,15 +67,21 @@ impl LostFiles {
             if folders.is_empty() {
                 continue;
             }
-            let (_, store) =
-                rows_changed(store, folders.keys().copied().collect(), |row, held| {
-                    restore_script(held, folders[&row]);
-                })?;
+            let rows = folders.keys().copied().collect::<Vec<_>>();
+            let store = rows_changed(bytes, &rows, |document| {
+                for (row, script) in &folders {
+                    restore_script(&mut document.instances[*row], script);
+                }
+                Ok(())
+            })?;
             let found = found.get_or_insert_with(|| Self {
                 files: sides.editor.clone(),
                 scripts: HashSet::new(),
             });
-            found.files.entries.insert((*path).clone(), store);
+            found
+                .files
+                .entries
+                .insert((*path).clone(), SnapshotEntry::File(store));
             let ids = folders
                 .keys()
                 .map(|row| &structure.instances[*row].settings_id);
@@ -111,18 +117,25 @@ impl LostFiles {
                 continue;
             }
             let rows = gone.into_iter().map(|(row, _)| row).collect::<Vec<_>>();
-            let held = &merged.entries[&path];
-            let (scripts, store) = rows_changed(held, rows, |_, script| {
-                change_class(script, "Folder");
+            let Some(SnapshotEntry::File(held)) = merged.entries.get(&path) else {
+                continue;
+            };
+            let mut scripts = Vec::with_capacity(rows.len());
+            let store = rows_changed(held, &rows, |document| {
+                for row in &rows {
+                    scripts.push(document.instances[*row].clone());
+                    change_class(&mut document.instances[*row], "Folder");
+                }
+                Ok(())
             })?;
             if changes.studio.insert(path.clone()) {
-                let studio = settings_document(Some(held))?;
+                let studio = settings_document(merged.entries.get(&path))?;
                 changes.aligned_studio.insert(path.clone(), studio);
             } else if let Some(studio) = changes.aligned_studio.get_mut(&path) {
                 read_as(studio, &scripts);
             }
             let store = if changes.editor.contains(&path) {
-                store
+                SnapshotEntry::File(store)
             } else {
                 sides.editor.entries[&path].clone()
             };

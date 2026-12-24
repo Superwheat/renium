@@ -1,6 +1,7 @@
 //! Offline comparison, using the same identity matcher as reconciliation but
 //! comparing every decoded value (not reconciliation's ignored-field policy).
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
@@ -12,6 +13,12 @@ use rbx_dom_weak::{
 use serde_json::{Map, Value, json};
 
 use crate::app::output::log_global;
+use crate::automation::tools::has_script_extension;
+use crate::bytecode::edit::{part_of_property, part_of_value};
+use crate::bytecode::query::prefer_shallowest;
+use crate::bytecode::target::{
+    Route, Shared, Start, Target, anywhere, at_path, nearest, path_of_file,
+};
 use crate::cli::ComparePlaceArgs;
 use crate::daemon::memory::release_between_phases;
 use crate::editor::sync::is_lua_source_class;
@@ -1016,6 +1023,12 @@ impl<'a> Named<'a> {
 
     /// Puts the path of the instance a value refers to in its place.
     fn name_reference(&self, value: &mut Value) {
+        if value["_type"] == "ExternalRef" {
+            let names = value["path"].as_array().into_iter().flatten();
+            let path = names.filter_map(Value::as_str).collect::<Vec<_>>();
+            *value = json!(path.join("."));
+            return;
+        }
         if value["_type"] != "Ref" {
             return;
         }
@@ -1064,14 +1077,15 @@ fn pair_moved_scripts(before: &SettingsBytecode, after: &mut SettingsBytecode) {
         let old = &before.instances[row];
         let likeness = |(at, text): &(usize, String)| {
             let one = &after.instances[*at];
-            if one.class_name != old.class_name {
+            let same_name = one.name == old.name;
+            let beside = parent(after, *at) == parent(before, row);
+            if one.class_name != old.class_name && !(same_name && beside) {
                 return 0.0;
             }
-            let same_name = one.name == old.name;
             if *text == source {
                 return 1.0 + f32::from(u8::from(same_name));
             }
-            if !compared || !same_name && parent(after, *at) != parent(before, row) {
+            if !compared || !same_name && !beside {
                 return 0.0;
             }
             similar::TextDiff::from_lines(&source, text).ratio()
@@ -1510,6 +1524,8 @@ pub(super) fn compare(
         .unwrap_or(Ok(None));
     let second = match paired {
         Ok(Some(mut paired)) => {
+            let [one, other] = &paired.documents;
+            asked_rows([one, other], args)?;
             // The DOM goes while the first place is read again and the
             // answer is made.
             let released = std::thread::spawn(move || {
@@ -2727,37 +2743,132 @@ fn selected_stats(
     result
 }
 
-fn selected_rows(
-    document: &SettingsBytecode,
-    paths: &[(Vec<String>, Vec<usize>)],
-    found: &mut [bool],
-) -> Vec<bool> {
-    if paths.is_empty() {
-        return vec![true; document.instances.len()];
-    }
-    let ordinals = if paths.iter().any(|(_, ords)| !ords.is_empty()) {
-        sibling_ordinals(document)
-    } else {
-        Default::default()
+/// What an instance holds of the property `name`, which is saved as a part of
+/// the property `whole`.
+fn saved_part(
+    database: &rbx_reflection::ReflectionDatabase<'_>,
+    instance: &SettingsBytecodeInstance,
+    name: &str,
+    whole: &str,
+) -> Option<Value> {
+    use crate::settings::equivalence::reflection_default_settings_value;
+    let class = instance.class_name.as_str();
+    let part = match (
+        instance.properties.get(whole),
+        instance.properties.get(name),
+    ) {
+        (Some(whole), _) => part_of_value(whole, name)?,
+        (None, Some(own)) => own.clone(),
+        (None, None) => {
+            let whole = reflection_default_settings_value(database, class, whole)?;
+            part_of_value(&whole, name)?
+        }
     };
-    let mut selected = vec![false; document.instances.len()];
-    for (index, row) in document.instances.iter().enumerate() {
-        selected[index] = row.parent_index.is_some_and(|p| selected[p]);
-        for ((names, ords), seen) in paths.iter().zip(found.iter_mut()) {
-            let mut here = Some(index);
-            if names.iter().enumerate().rev().all(|(depth, name)| {
-                let Some(i) = here else { return false };
-                here = document.instances[i].parent_index;
-                document.instances[i].name == *name
-                    && (ords.is_empty() || ordinals[i].max(1) == ords[depth])
-            }) && here.is_none()
-            {
-                *seen = true;
-                selected[index] = true;
-            }
+    Some(part.as_f64().map_or(part, |number| json!(number)))
+}
+
+/// The changes of the asked properties that are saved as a part of another
+/// one. What `properties` says of them itself goes.
+fn changed_parts(
+    database: &rbx_reflection::ReflectionDatabase<'_>,
+    sides: [&SettingsBytecodeInstance; 2],
+    asked: &[String],
+    values: bool,
+    properties: &mut Vec<Value>,
+) -> Vec<Value> {
+    let mut parts = Vec::new();
+    for name in asked {
+        let Some(whole) = part_of_property(&sides[1].class_name, name) else {
+            continue;
+        };
+        let count = properties.len();
+        properties.retain(|field| field["name"] != *name);
+        if properties.len() < count || properties.iter().any(|field| field["name"] == whole) {
+            let [old, new] = sides.map(|instance| {
+                let part = saved_part(database, instance, name, whole);
+                part.map(|part| (name.clone(), part)).into_iter().collect()
+            });
+            parts.extend(changed_fields(&old, &new, values));
         }
     }
-    selected
+    parts
+}
+
+/// The classes a comparison was asked for, and the instances of each side its
+/// paths lead to. One that no side has is refused.
+#[allow(clippy::type_complexity)]
+fn asked_rows(
+    documents: [&SettingsBytecode; 2],
+    args: &ComparePlaceArgs,
+) -> Result<(Option<HashSet<String>>, [Vec<bool>; 2])> {
+    let rows = documents
+        .into_iter()
+        .flat_map(|document| &document.instances);
+    let classes = (args.class.as_deref())
+        .map(|class| classes_of(rbx_reflection_database::get()?, class, rows))
+        .transpose()?;
+    Ok((classes, selected_sides(documents, &args.path)?))
+}
+
+/// The class `asked` and those derived from it, of the classes `rows` have.
+fn classes_of<'a>(
+    database: &rbx_reflection::ReflectionDatabase<'_>,
+    asked: &str,
+    rows: impl Iterator<Item = &'a SettingsBytecodeInstance> + Clone,
+) -> Result<HashSet<String>> {
+    let saved = rows.map(|instance| instance.class_name.as_str());
+    let known = database.classes.keys().map(|name| &**name);
+    let class = known_name("class", asked, known.chain(saved.clone()))?;
+    let of_class = saved.filter(|name| {
+        *name == class || crate::rbx::decode::rbx_reflection_class_is_a(database, name, &class)
+    });
+    Ok(of_class.map(str::to_string).collect())
+}
+
+/// The instances of both sides that the paths `asked` lead to, with all below
+/// them. A path that no side has as it is typed may start anywhere.
+fn selected_sides(documents: [&SettingsBytecode; 2], asked: &[String]) -> Result<[Vec<bool>; 2]> {
+    let mut selected = documents.map(|document| vec![asked.is_empty(); document.instances.len()]);
+    for asked in asked {
+        let file = path_of_file(Path::new("."), asked);
+        let route = Route::of(file.as_deref().unwrap_or(asked));
+        let whole = |document| at_path(document, &route, &[], (Start::Service, false));
+        let mut found = documents.map(whole);
+        if found.iter().all(Vec::is_empty) {
+            let script = has_script_extension(Path::new(asked));
+            found = documents.map(|document| {
+                let mut rows = anywhere(document, &route, &[], Shared::Refused).1;
+                let class = |row: &usize| document.instances[*row].class_name.as_str();
+                rows.retain(|row| !script || is_lua_source_class(class(row)));
+                prefer_shallowest(document, &rows)
+            });
+        }
+        for ((document, rows), selected) in documents.iter().zip(&found).zip(&mut selected) {
+            let named = |row: &usize| {
+                let instance = &document.instances[*row];
+                (instance.parent_index, &instance.name)
+            };
+            if rows.iter().any(|row| named(row) != named(&rows[0])) {
+                return Err(Target::path(asked).ambiguous(document, Path::new(""), rows));
+            }
+            rows.iter().for_each(|row| selected[*row] = true);
+        }
+        if found.iter().all(Vec::is_empty) {
+            let near = documents.iter();
+            let near = near.filter_map(|document| nearest(document, asked)).min();
+            let near = near.map_or_else(
+                || "pass a path such as Workspace.Map".to_string(),
+                |(_, path)| format!("the closest is {path}"),
+            );
+            bail!("{asked} was not found on either side; {near}");
+        }
+    }
+    for (document, selected) in documents.iter().zip(&mut selected) {
+        for (index, row) in document.instances.iter().enumerate() {
+            selected[index] |= row.parent_index.is_some_and(|parent| selected[parent]);
+        }
+    }
+    Ok(selected)
 }
 
 fn subtree_row(
@@ -2804,6 +2915,14 @@ fn subtree_difference(
             entry["attributes"] = json!(instance.attributes);
         } else {
             properties.retain(|name, _| args.props.contains(name));
+            for name in &args.props {
+                if let Some(whole) = part_of_property(&instance.class_name, name)
+                    && let Ok(database) = rbx_reflection_database::get()
+                    && let Some(part) = saved_part(database, instance, name, whole)
+                {
+                    properties.insert(name.clone(), part);
+                }
+            }
         }
         if !show
             && properties.is_empty()
@@ -2863,16 +2982,7 @@ fn report(
     let started = Instant::now();
     pair_moved_scripts(&before, &mut after);
     let rows = || before.instances.iter().chain(&after.instances);
-    let class_filter = (args.class.as_deref())
-        .map(|class| {
-            let saved = rows().map(|instance| instance.class_name.as_str());
-            known_name(
-                "class",
-                class,
-                database.classes.keys().map(|name| &**name).chain(saved),
-            )
-        })
-        .transpose()?;
+    let (class_filter, [before_selected, after_selected]) = asked_rows([&before, &after], args)?;
     for name in &args.props {
         let saved = rows().flat_map(|instance| instance.properties.keys().map(String::as_str));
         known_name("property", name, property_names(database).chain(saved))?;
@@ -2884,21 +2994,6 @@ fn report(
         .enumerate()
         .map(|(i, instance)| (instance.settings_id.as_str(), i))
         .collect::<HashMap<_, _>>();
-    let paths = args
-        .path
-        .iter()
-        .map(|path| {
-            crate::bytecode::parse_path_segments(path)
-                .map(crate::bytecode::split_inline_ordinals)
-                .with_context(|| format!("Invalid path {path:?}. Run `rbx cmp --help`"))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let mut found = vec![false; paths.len()];
-    let before_selected = selected_rows(&before, &paths, &mut found);
-    let after_selected = selected_rows(&after, &paths, &mut found);
-    if let Some((path, _)) = args.path.iter().zip(&found).find(|(_, seen)| !**seen) {
-        bail!("Path {path:?} was not found on either side. Check it with `rbx v FILE --json`");
-    }
     let mut differences = Vec::new();
     let (mut added, mut removed, mut changed, mut unchanged) = (0, 0, 0, 0);
     let limit = if args.all || args.words {
@@ -2949,6 +3044,13 @@ fn report(
                     *source = super::place_diff_words::source_change(old, instance);
                 }
                 let mut attributes = changed_fields(&old.attributes, &instance.attributes, values);
+                let parts = changed_parts(
+                    database,
+                    [old, instance],
+                    &args.props,
+                    values,
+                    &mut properties,
+                );
                 if !args.props.is_empty() {
                     properties.retain(|entry| {
                         entry["name"]
@@ -2989,6 +3091,7 @@ fn report(
                     }
                     true
                 });
+                properties.extend(parts);
                 attributes.retain(|entry| {
                     let name = entry["name"].as_str().unwrap_or_default();
                     if name.starts_with("RBX_") {
@@ -3013,17 +3116,16 @@ fn report(
             .map(compare_record)
             .collect::<Vec<_>>()
     };
-    let class_filter = class_filter.as_deref();
+    let left_out = |instance: &SettingsBytecodeInstance| {
+        (class_filter.as_ref()).is_some_and(|classes| !classes.contains(&instance.class_name))
+    };
     let mut matched = vec![false; before.instances.len()];
     for (previous, ..) in records.iter().flatten() {
         matched[*previous] = true;
     }
     let mut roots = vec![None; before.instances.len()];
     for (index, instance) in before.instances.iter().enumerate() {
-        if matched[index]
-            || !before_selected[index]
-            || class_filter.is_some_and(|class| instance.class_name != class)
-        {
+        if matched[index] || !before_selected[index] || left_out(instance) {
             continue;
         }
         removed += 1;
@@ -3035,9 +3137,7 @@ fn report(
         let selected_before = record
             .as_ref()
             .is_some_and(|(previous, ..)| before_selected[*previous]);
-        if (!after_selected[index] && !selected_before)
-            || class_filter.is_some_and(|class| instance.class_name != class)
-        {
+        if (!after_selected[index] && !selected_before) || left_out(instance) {
             continue;
         }
         let Some((previous, mut properties, attributes, skipped)) = record else {
@@ -3060,7 +3160,8 @@ fn report(
                 != instance
                     .parent_index
                     .map(|i| &after.instances[i].settings_id);
-        if !moved && properties.is_empty() && attributes.is_empty() {
+        let same_class = old.class_name == instance.class_name;
+        if !moved && same_class && properties.is_empty() && attributes.is_empty() {
             unchanged += 1;
         } else {
             changed += 1;

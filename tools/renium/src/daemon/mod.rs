@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -38,6 +38,7 @@ use crate::project::config;
 use crate::snapshot::export::parse_bridge_ports;
 use crate::studio::bridge::{BridgeRequestLease, BridgeServer};
 use crate::studio::target::place_filter;
+use crate::system::LockRecover;
 use crate::system::files::{absolutize_for_daemon, sanitize_ascii_identifier};
 
 const SHARED_DAEMON_START_TIMEOUT: Duration = Duration::from_secs(15);
@@ -381,8 +382,54 @@ fn refuse_control_connection(stream: &TcpStream) {
     }
 }
 
+/// Who sent a request: the agent, as far as its environment tells it from
+/// others, the process and the command line.
+#[derive(Clone, Default, serde::Deserialize, serde::Serialize)]
+pub(crate) struct Caller {
+    pub(crate) agent: String,
+    pub(crate) process: u32,
+    pub(crate) command: String,
+}
+
+static COMMAND_LINE: Mutex<String> = Mutex::new(String::new());
+
+/// Keeps the command line this process runs, to name it to other callers.
+pub(crate) fn runs_command(arguments: &[std::ffi::OsString]) {
+    let words = arguments.iter().skip(1).map(|word| word.to_string_lossy());
+    let line = words.collect::<Vec<_>>().join(" ");
+    *COMMAND_LINE.lock_recover() = crate::studio::automation::one_line(&line);
+}
+
+fn this_caller() -> Caller {
+    let agents = [
+        "CLAUDE_CODE_SESSION_ID",
+        "CODEX_THREAD_ID",
+        "RENIUM_VIA_MCP",
+    ];
+    Caller {
+        agent: agents
+            .iter()
+            .find_map(|name| std::env::var(name).ok())
+            .unwrap_or_default(),
+        process: std::process::id(),
+        command: COMMAND_LINE.lock_recover().clone(),
+    }
+}
+
+/// Who sent the request this thread is serving.
+pub(crate) fn request_caller() -> Option<Caller> {
+    REQUEST_NOTICE_SINK.with(|sink| sink.borrow().as_ref().map(|sink| sink.caller.clone()))
+}
+
+#[derive(Clone)]
+struct NoticeSink {
+    stream: crate::system::net::SharedTcpStream,
+    id: u64,
+    caller: Caller,
+}
+
 thread_local! {
-    static REQUEST_NOTICE_SINK: std::cell::RefCell<Option<(crate::system::net::SharedTcpStream, u64)>> =
+    static REQUEST_NOTICE_SINK: std::cell::RefCell<Option<NoticeSink>> =
         const { std::cell::RefCell::new(None) };
     static EARLY_RESPONSE: std::cell::RefCell<Option<EarlyResponse>> = const { std::cell::RefCell::new(None) };
 }
@@ -424,11 +471,16 @@ pub(crate) fn fixture_early_response() -> impl Drop {
 /// stops and gives their text.
 #[cfg(test)]
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
-pub(crate) fn fixture_request_notices() -> impl FnOnce() -> Vec<String> {
+pub(crate) fn fixture_request_notices(caller: Caller) -> impl FnOnce() -> Vec<String> {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let peer = crate::system::net::SharedTcpStream::from(listener.accept().unwrap().0);
-    REQUEST_NOTICE_SINK.with(|slot| *slot.borrow_mut() = Some((peer, 1)));
+    let stream = crate::system::net::SharedTcpStream::from(listener.accept().unwrap().0);
+    let sink = NoticeSink {
+        stream,
+        id: 1,
+        caller,
+    };
+    REQUEST_NOTICE_SINK.with(|slot| *slot.borrow_mut() = Some(sink));
     move || {
         REQUEST_NOTICE_SINK.with(|slot| slot.borrow_mut().take());
         io::BufRead::lines(io::BufReader::new(client))
@@ -474,7 +526,7 @@ pub(crate) fn respond_before_settle(result: Value) {
 /// served without one, or outside the daemon, gets nothing.
 pub(crate) fn emit_request_notice(text: &str) {
     let sink = REQUEST_NOTICE_SINK.with(|sink| sink.borrow().clone());
-    let Some((mut stream, id)) = sink else {
+    let Some(NoticeSink { mut stream, id, .. }) = sink else {
         return;
     };
     let Ok(line) = serde_json::to_string(&automation::Response::notice(id, text)) else {
@@ -498,19 +550,23 @@ struct RequestEnvelope {
 fn request_notice_sink(
     line: &str,
     stream: &crate::system::net::SharedTcpStream,
-) -> Option<(crate::system::net::SharedTcpStream, u64)> {
-    let envelope = serde_json::from_str::<RequestEnvelope>(line).ok()?;
-    (envelope.p.get("notices").and_then(Value::as_bool) == Some(true))
-        .then(|| (stream.clone(), envelope.id))
+) -> Option<NoticeSink> {
+    let mut envelope = serde_json::from_str::<RequestEnvelope>(line).ok()?;
+    let caller = serde_json::from_value(envelope.p.get_mut("notices")?.take()).ok()?;
+    Some(NoticeSink {
+        stream: stream.clone(),
+        id: envelope.id,
+        caller,
+    })
 }
 
-/// Every wire envelope asks for notices itself, at the top level the
-/// connection reader looks at; the operation's own parameters stay free of
+/// Every wire envelope asks for notices and says for whom, at the top level
+/// the connection reader looks at; the operation's own parameters stay free of
 /// transport fields, since a review stores them and runs them later on the
 /// apply request's connection.
 fn request_with_notices(mut parameters: Value) -> Value {
     if let Some(object) = parameters.as_object_mut() {
-        object.insert("notices".to_string(), Value::Bool(true));
+        object.insert("notices".to_string(), json!(this_caller()));
     }
     parameters
 }
@@ -862,8 +918,8 @@ pub(super) fn is_process_alive(pid: u32) -> bool {
     }
 }
 
-/// A killed process stays listed until its parent reaps it; such a zombie
-/// answers signals but runs nothing.
+/// A killed process stays listed until its parent reaps it, and on macOS while
+/// its memory goes (`E`); such a zombie answers signals but runs nothing.
 #[cfg(not(windows))]
 fn unix_zombie(pid: u32) -> bool {
     std::process::Command::new("ps")
@@ -871,7 +927,7 @@ fn unix_zombie(pid: u32) -> bool {
         .output()
         .ok()
         .and_then(|output| String::from_utf8(output.stdout).ok())
-        .is_some_and(|state| state.trim_start().starts_with('Z'))
+        .is_some_and(|state| state.contains(['Z', 'E']))
 }
 
 fn push_daemon_endpoint(
@@ -1287,6 +1343,18 @@ pub(crate) fn daemon_control_request(
 fn daemon_control_request_inner(
     operation: u16,
     project_root: Option<&Path>,
+    parameters: Value,
+    approved: bool,
+    required: bool,
+) -> Result<Option<Value>> {
+    let started = Instant::now();
+    ask_daemon(operation, project_root, parameters, approved, required)
+        .map_err(|error| crate::automation::client::unanswered(operation, started.elapsed(), error))
+}
+
+fn ask_daemon(
+    operation: u16,
+    project_root: Option<&Path>,
     mut parameters: Value,
     approved: bool,
     required: bool,
@@ -1370,6 +1438,18 @@ fn daemon_control_request_inner(
             !needs_runtime || context.get("runtimeId").and_then(Value::as_str).is_some()
         })
     };
+    let mut place = None;
+    if needs_runtime && !ready(&context) {
+        let place = place.insert(presence::known_place(project_root));
+        if !presence::opens_place(operation, &parameters, opens, place)
+            && let Some(diagnosis) = presence::closed(project_root, place)?
+        {
+            bail!(crate::studio::diagnosis::refusal(
+                &diagnosis,
+                Duration::ZERO
+            ));
+        }
+    }
     let daemon_started = context.is_none() && (required || needs_runtime);
     if daemon_started {
         ensure_shared_daemon(&bridge_ports, bridge_wait_seconds)?;
@@ -1387,7 +1467,6 @@ fn daemon_control_request_inner(
         let mut bind_error = None;
         let mut delay = Duration::from_millis(50);
         let mut next_look = started + presence::LOOK_EVERY;
-        let mut place = None;
         let mut diagnosis = Value::Null;
         let mut absent_since = None;
         let mut opened = false;
@@ -1459,37 +1538,12 @@ fn daemon_control_request_inner(
         presence::wait_for_play_to_end(project_root, bridge_wait_seconds)?;
     }
     let requires_review = opcode.requires_review(&parameters, approved);
-    // A response deadline that passes is reported as the daemon being busy
-    // with the operation it is serving, not as a socket error.
-    let started = Instant::now();
-    let busy = |error: anyhow::Error| {
-        if crate::automation::client::is_response_timeout(&error) {
-            crate::automation::client::daemon_busy_error(
-                &format!("rbx {}", opcode.name),
-                started.elapsed(),
-            )
-        } else if error.chain().any(|cause| {
-            cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
-                matches!(
-                    error.kind(),
-                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
-                )
-            })
-        }) {
-            anyhow::anyhow!(
-                "The Renium daemon closed the connection before answering `rbx {}` (it restarted or crashed mid-request); run the command again, and `rbx report` collects the crash log",
-                opcode.name
-            )
-        } else {
-            error
-        }
-    };
     let response = send_operation_requests(
         operation,
         context_id,
         parameters,
         requires_review,
-        |request| send_request(&request).map_err(busy),
+        |request| send_request(&request),
     )?;
     if response.ok == 0 {
         let error = response

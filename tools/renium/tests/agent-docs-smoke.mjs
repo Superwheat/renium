@@ -28,9 +28,6 @@ for (const forbidden of ["rbx a ", "local.renium-", "extensions/local.renium", "
   }
 }
 
-// Rust's agent_guide_examples_use_canonical_commands checks inline and fenced
-// examples against the actual CLI definitions, without executing commands.
-
 if (process.argv.includes("--offline")) {
   const hash = createHash("sha256");
   for (const file of [agentsPath, ...guideNames.map((name) => path.join(guidesPath, name))]) {

@@ -24,7 +24,11 @@ int Record(void*, int option, void* value) {
     return 0;
 }
 
+#if defined(_M_ARM64)
+const std::uint32_t kPrologue[] = {0xd503201f, 0xd503201f, 0xd503201f, 0xd503201f};
+#else
 const unsigned char kPrologue[] = {0x89, 0x54, 0x24, 0x10, 0x4c, 0x89, 0x44, 0x24, 0x18, 0x4c, 0x89, 0x4c, 0x24, 0x20};
+#endif
 const unsigned char kCheck[] = {0x0f, 0x84, 0x04, 0x09, 0x00, 0x00};
 const unsigned char kNop[] = {0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00};
 
@@ -106,7 +110,7 @@ int main(int count, char**) {
     std::memcpy(code + sizeof(kPrologue), jump.data(), jump.size());
     std::memcpy(code + 256, kCheck, sizeof(kCheck));
     DWORD previous = 0;
-    CHECK(VirtualProtect(code, 4096, PAGE_EXECUTE_READ, &previous));
+    CHECK(VirtualProtect(code, 4096, PAGE_EXECUTE_READ, &previous) && FlushInstructionCache(GetCurrentProcess(), code, 4096));
     const auto setopt = reinterpret_cast<Setopt>(code);
 
     Parameters input{};
@@ -155,10 +159,12 @@ int main(int count, char**) {
     CHECK(Sent(setopt, "https://example.com/list?reniumreal=secret") == "https://example.com/list");
 
     const std::string access = "https://develop.roblox.com/v1/universes/0/configuration";
-    CHECK(Sent(setopt, access.c_str()) == access);
+    const std::string messages = "https://csm.roblox.com/v1/router/?id=&universeId=0";
+    CHECK(Sent(setopt, access.c_str()) == access && Sent(setopt, messages.c_str()) == messages);
     std::memcpy(input.closed, "0", 2);
     ReniumSavesStart(&input);
     CHECK(Sent(setopt, access.c_str()) == "http://127.0.0.1:4321/secret/develop.roblox.com/v1/universes/0/configuration");
+    CHECK(Sent(setopt, messages.c_str()) == "http://127.0.0.1:4321/secret/csm.roblox.com/v1/router/?id=&universeId=0");
     for (const char* other : {"https://develop.roblox.com/v1/universes/10/configuration", "https://develop.roblox.com/v1/universes/0",
              "https://apis.roblox.com/v1/universes/0/configuration"})
         CHECK(Sent(setopt, other) == other);

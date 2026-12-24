@@ -125,10 +125,7 @@ fn export_model_writes_both_formats_and_views_read_them_back() {
         assert_lobby_model_view(&fx, file);
         let file = file.to_string_lossy();
         let door = place_query(&fx, &file, &["Lobby.Door Size.Y>5"], CaptureMode::Text);
-        assert_eq!(
-            door.ok()["matches"],
-            json!([{"className": "Part", "path": "Lobby.Door"}])
-        );
+        assert_eq!(door.stdout, "Lobby.Door Part\n");
         let same = run_at(&fx.root, CaptureMode::Text, &["cmp", &file, &out_text]);
         assert_eq!(same.ok()["ok"], json!(true));
     }
@@ -140,9 +137,49 @@ fn export_model_writes_both_formats_and_views_read_them_back() {
     assert!(err(&["Border"]).starts_with("Border names 2 instances: "));
     fx.text(&["bem", "-f", &store, "Lobby.Border[2]", "-o", &out_text])
         .ok();
+    let alone = fx
+        .text(&["bem", "-f", &store, "Target", "-o", &out_text])
+        .ok();
     assert_eq!(
-        err(&["Target"]),
-        "Workspace.Target (ObjectValue) property Value refers to Workspace.Lobby.Door, which is not among the exported instances"
+        alone["warning"],
+        json!(
+            "Left empty, as the file does not hold what they refer to: Workspace.Target.Value (to Workspace.Lobby.Door)"
+        )
+    );
+    let project = fx.path("renium.project.jsonc");
+    let compared =
+        |path: &[&str]| fx.text(&[&["cmp", &out_text, "--project", &project], path].concat());
+    for spelled in ["Lobby", r#"["Workspace","Lobby"]"#] {
+        let build = ["build", "--project", &project, "--target", spelled];
+        fx.text(&[&build[..], &["-o", &out_text]].concat()).ok();
+        assert_eq!(
+            compared(&["--path", spelled]).ok()["matches"],
+            json!(true),
+            "{spelled}"
+        );
+    }
+    assert_eq!(
+        compared(&["--path", "Workspace.Nope"]).err(),
+        "Workspace.Nope is not in the project files"
+    );
+    for (target, same) in [
+        ("Lobby", true),
+        ("Lobby.Border[2]", true),
+        ("Target", false),
+    ] {
+        let path = format!("Workspace.{target}");
+        fx.text(&["bem", "-f", &store, target, "-o", &out_text])
+            .ok();
+        let compared = compared(&["--path", &path]).ok();
+        assert_eq!(compared["matches"], json!(same), "{target}: {compared}");
+        assert_eq!(
+            compared["subtrees"]["before"],
+            compared["subtrees"]["after"]
+        );
+    }
+    assert_eq!(
+        compared(&[]).err(),
+        "A model says nothing of where its instance stands. Name the one instance to compare it with: `rbx cmp <root>/lobby.rbxm --path SERVICE.PATH`"
     );
     assert!(err(&["-i", "nope"]).starts_with("nope is not in Workspace"));
     assert!(err(&["Lobby", "-i", "lobby"]).starts_with("Give the target once"));
@@ -161,7 +198,9 @@ fn import_model_adds_the_tree_with_unique_names_sources_and_references() {
     let replicated = fx.store_arg("ReplicatedStorage");
     let lobby = fx.root.join("lobby.rbxm");
     let lobby_text = lobby.to_string_lossy().into_owned();
-    fx.text(&["bem", "-f", &store, "Lobby", "-o", &lobby_text])
+    // A model is read by its content, whatever its name says.
+    let export = ["bem", "-f", &store, "Lobby", "-o", &lobby_text];
+    fx.text(&[&export[..], &["--format", "rbxmx"]].concat())
         .ok();
     assert_eq!(
         fx.text(&["bim", "-f", &replicated, "Shared", "--model", &lobby_text])
@@ -170,7 +209,6 @@ fn import_model_adds_the_tree_with_unique_names_sources_and_references() {
             "imported": ["ReplicatedStorage.Shared.Lobby"],
             "instances": 5,
             "changedPaths": ["<root>/instances/ReplicatedStorage.renium", "<root>/src/ReplicatedStorage/Shared/Lobby/Helper.client.luau"],
-            "format": "rbxm",
             "model": "<root>/lobby.rbxm",
             "ok": true,
             "rootSettingsIds": ["editor:4"],
@@ -306,43 +344,9 @@ fn place_query(fx: &Fixture, file: &str, args: &[&str], mode: CaptureMode) -> Ou
 }
 
 fn assert_place_query_values(fx: &Fixture, file: &str) {
-    let query = |args: &[&str], mode: CaptureMode| place_query(fx, file, args, mode);
-    let door = query(
-        &[
-            "-n",
-            "Door",
-            "--props",
-            "Anchored,Material,Size,Color,CFrame,Transparency,Parent",
-        ],
-        CaptureMode::Text,
-    )
-    .ok();
+    let records = |args: &[&str]| place_query(fx, file, args, CaptureMode::Json).ok();
     assert_eq!(
-        door,
-        json!({
-            "matches": [{
-                "className": "Part",
-                "path": "Workspace.Lobby.Door",
-                "props": {
-                    "Anchored": true,
-                    "CFrame": {"_type": "CFrame", "components": DOOR_CFRAME},
-                    "Color": {"_type": "Color3", "b": 0.0, "g": 0.5019608, "r": 1.0},
-                    "Material": "Enum.Material.Wood",
-                    "Parent": "Workspace.Lobby",
-                    "Size": {"_type": "Vector3", "x": 4.0, "y": 8.0, "z": 1.0},
-                    "Transparency": 0.5,
-                },
-            }],
-            "ok": true,
-        })
-    );
-    let door_json = query(
-        &["-n", "Door", "--props", "Anchored,Color"],
-        CaptureMode::Json,
-    )
-    .ok();
-    assert_eq!(
-        door_json,
+        records(&["-n", "Door", "--props", "Anchored,Color"]),
         json!({
             "input": format!("<root>/{}", Path::new(file).file_name().unwrap().to_str().unwrap()),
             "matches": [{"className": "Part", "name": "Door", "path": ["Workspace", "Lobby", "Door"], "props": {"Anchored": true, "Color": {"_type": "Color3", "b": 0.0, "g": 0.501960813999176, "r": 1.0}}}],
@@ -351,111 +355,165 @@ fn assert_place_query_values(fx: &Fixture, file: &str) {
         })
     );
     assert_eq!(
-        query(&["-n", "Border"], CaptureMode::Text).ok()["matches"],
-        json!([{"className": "Part", "path": "Workspace.Lobby.Border[2]"}, {"className": "Part", "path": "Workspace.Lobby.Border"}])
-    );
-    assert_eq!(
-        query(&["-n", "Border"], CaptureMode::Json).ok()["matches"],
+        records(&["-n", "Border"])["matches"],
         json!([
-            {"className": "Part", "name": "Border", "ordinals": [1, 1, 2], "path": ["Workspace", "Lobby", "Border"]},
             {"className": "Part", "name": "Border", "path": ["Workspace", "Lobby", "Border"]},
+            {"className": "Part", "name": "Border", "ordinals": [1, 1, 2], "path": ["Workspace", "Lobby", "Border"]},
         ])
     );
-    let limited = query(&["-n", "Border", "--limit", "1"], CaptureMode::Text).ok();
+    let limited = records(&["-n", "Border", "--limit", "1"]);
     assert_eq!(limited["matches"].as_array().unwrap().len(), 1);
-    assert_eq!(limited["truncated"], json!(true));
     assert_eq!(
-        query(&["-n", "Border", "--limit", "1", "-a"], CaptureMode::Text).ok()["matches"]
-            .as_array()
-            .unwrap()
-            .len(),
-        2
+        (&limited["truncated"], &limited["matched"]),
+        (&json!(true), &json!(2))
     );
-    assert_eq!(
-        query(
-            &["-n", "Workspace", "--props", "Gravity,Name,ClassName"],
-            CaptureMode::Text
-        )
-        .ok()["matches"][0]["props"],
-        json!({"ClassName": "Workspace", "Gravity": 120.0, "Name": "Workspace"})
-    );
-    assert_eq!(
-        query(&["-n", "Target", "--props", "Value"], CaptureMode::Text).ok()["matches"][0]["props"],
-        json!({"Value": "Workspace.Lobby.Door"})
-    );
-    let derived = query(
-        &["-n", "Door", "--props", "Position,Bogus,CanCollide"],
-        CaptureMode::Text,
-    )
-    .ok();
+    let derived = &records(&["-n", "Door", "--props", "Position,Bogus,CanCollide"])["matches"][0];
     let position = json!({"_type": "Vector3", "x": 0.0, "y": 4.0, "z": 0.0});
     assert_eq!(
-        derived["matches"][0]["props"],
+        derived["props"],
         json!({"CanCollide": true, "Position": position})
     );
-    assert_eq!(derived["matches"][0]["unknown"], json!(["Bogus"]));
-    assert_eq!(derived["matches"][0]["defaulted"], json!(["CanCollide"]));
+    assert_eq!(derived["unknown"], json!(["Bogus"]));
+    assert_eq!(derived["defaulted"], json!(["CanCollide"]));
+    assert_eq!(
+        records(&["-n", "Café ☕", "--props", "all"])["matches"][0]["props"],
+        json!({})
+    );
 }
 
-fn assert_place_query_filters(fx: &Fixture, file: &str) {
-    let query = |args: &[&str], mode: CaptureMode| place_query(fx, file, args, mode);
-    assert_eq!(
-        query(
-            &["ClassName=Script", "--props", "Source"],
-            CaptureMode::Text
-        )
-        .ok()["matches"],
-        json!([{"className": "Script", "path": "Workspace.Spawner", "props": {"Source": SPAWNER_SOURCE}}])
-    );
-    assert_eq!(
-        query(&["--source", "spawn"], CaptureMode::Text).ok()["matches"],
-        json!([{"className": "Script", "path": "Workspace.Spawner"}])
-    );
-    assert_eq!(
-        query(
-            &["-c", "LocalScript", "--props", "Source"],
-            CaptureMode::Text
-        )
-        .ok()["matches"][0]["props"]["Source"],
-        json!(HELPER_SOURCE)
-    );
-    assert_eq!(
-        query(&["--source", "nope"], CaptureMode::Text).ok(),
-        json!({"matches": [], "ok": true})
-    );
-    assert_eq!(
-        query(&["Nope"], CaptureMode::Text).ok(),
-        json!({"hint": "Script source is searched with -s TEXT", "matches": [], "ok": true})
-    );
-    assert_eq!(
-        query(&["is:Folder"], CaptureMode::Text).ok()["matches"],
-        json!([{"className": "Folder", "path": "ReplicatedStorage.Shared"}, {"className": "Folder", "path": "Workspace.Café ☕"}, {"className": "Folder", "path": "Workspace.Lobby"}])
-    );
-    assert_eq!(
-        query(&["-n", "Café ☕", "--props", "all"], CaptureMode::Text).ok()["matches"],
-        json!([{"className": "Folder", "path": "Workspace.Café ☕", "props": {}}])
-    );
-    for door in [
-        &["Workspace.Lobby.Door"][..],
-        &["is:Part Size.Y>5"],
-        &["Color=#ff8000 Material=Wood"],
-        &["-c", "BasePart", "@Owner"],
+fn assert_place_query_text(fx: &Fixture, file: &str) {
+    let spawner = format!("Workspace.Spawner Script Source={SPAWNER_SOURCE:?}");
+    let helper = format!("Workspace.Lobby.Helper LocalScript Source={HELPER_SOURCE:?}");
+    let borders = "Workspace.Lobby:\n Border[1] Part\n Border[2] Part";
+    let door = "Workspace.Lobby.Door Part";
+    for (args, lines) in [
+        (
+            &[
+                "-n",
+                "Door",
+                "--props",
+                "Anchored,Material,Size,CFrame,Parent",
+            ][..],
+            "Workspace.Lobby.Door Part Anchored=true CFrame=0,4,0;0,0,0 Material=Wood Parent=Workspace.Lobby Size=4,8,1",
+        ),
+        (
+            &["-n", "Door", "--props", "Bogus,CanCollide"],
+            "Workspace.Lobby.Door Part CanCollide=true (class default)\nBogus: no property of a class shown",
+        ),
+        (
+            &["-n", "Workspace", "--props", "Gravity,Name"],
+            "Workspace Workspace Gravity=120 Name=Workspace",
+        ),
+        (
+            &["-n", "Target", "--props", "Value"],
+            "Workspace.Target ObjectValue Value=Workspace.Lobby.Door",
+        ),
+        (&["-n", "Border"], borders),
+        (&["-n", "Border", "--limit", "1", "--all"], borders),
+        (
+            &["-n", "Border", "-l", "1"],
+            "Workspace.Lobby.Border[1] Part\n1 of 2 shown; --all or -l N shows more",
+        ),
+        (
+            &["-n", "Door", "-F", "size.y,@Owner"],
+            "Workspace.Lobby.Door Part Size.Y=8 @Owner=Ada",
+        ),
+        (&["Lobby.Border[2]"], "Workspace.Lobby.Border[2] Part"),
+        (&["ClassName=Script", "--props", "Source"], &spawner),
+        (&["-c", "LocalScript", "--props", "Source"], &helper),
+        (&["--source", "spawn"], "Workspace.Spawner Script"),
+        (
+            &["--source", "SPAWN"],
+            "Workspace.Spawner Script\nnothing matches in this letter case; shown is what does in another",
+        ),
+        (&["--source", "nope"], "no matches"),
+        (
+            &["Nope"],
+            "no matches; script source is searched with -s TEXT",
+        ),
+        (&["Doorr"], "no matches; nearest names: Door"),
+        (&["Workspace.Lobby.Door"], door),
+        (&["workspace.café ☕"], "Workspace.Café ☕ Folder"),
+        (&["lobby/door"], door),
+        (&["is:Part Size.Y>5"], door),
+        (&["Color=#ff8000 Material=Wood"], door),
+        (&["-c", "BasePart", "@Owner"], door),
+        (&["@Owner=Ada"], door),
+        (&["Workspace.Lobby", "-n", "Door"], door),
+        (&["lobby", "-n", "Door"], door),
+        (
+            &["is:Folder"],
+            "Workspace:\n Lobby Folder\n Café ☕ Folder\nReplicatedStorage.Shared Folder",
+        ),
     ] {
-        assert_eq!(
-            query(door, CaptureMode::Text).ok()["matches"],
-            json!([{"className": "Part", "path": "Workspace.Lobby.Door"}]),
-            "{door:?}"
-        );
+        let run = place_query(fx, file, args, CaptureMode::Text);
+        assert_eq!(run.error, None, "{args:?}");
+        assert_eq!(run.stdout.trim_end(), lines, "{args:?}");
     }
+    let err = |args: &[&str]| place_query(fx, file, args, CaptureMode::Text).err();
+    assert_eq!(err(&[]), "Provide a query, --name, --class, or --source");
+    assert!(err(&["-n", "Door", "--props", ","]).contains("--props needs property names or all"));
     assert_eq!(
-        query(&[], CaptureMode::Text).err(),
-        "Provide a query, --name, --class, or --source"
+        err(&["Workspace.Loby", "-n", "Door"]),
+        "Nothing is at Workspace.Loby; nearest names: Lobby"
     );
-    assert!(
-        query(&["-n", "Door", "--props", ","], CaptureMode::Text)
-            .err()
-            .contains("--props needs property names or all")
-    );
+}
+
+/// `rbx f` in the project and `rbx q` in the place built from it read a
+/// condition alike.
+fn assert_f_and_q_agree(fx: &Fixture, place: &str) {
+    let root = fx.path("");
+    for line in [
+        "ba StarterGui -n Main -c ScreenGui",
+        "ba StarterGui.Main -n Icon -c ImageLabel -p Image=rbxassetid://98579817733785",
+        "ba StarterGui.Main -n Title -c TextLabel -p Font=FredokaOne -p Text=Shop",
+        "ba ServerScriptService -n Off -c Script -p Disabled=true",
+        "ba Workspace -n Rig -c Model",
+        "ba Workspace.Rig -n Base -c Part -p Position=0,30,0 -p Transparency=0.10004",
+    ] {
+        let project = fx.path("renium.project.jsonc");
+        let words = line.split(' ').chain(["--project", &project]);
+        fx.text(&words.collect::<Vec<_>>()).ok();
+    }
+    fx.both(&["bep", "-r", &root, "-o", place]);
+    let door = "Workspace.Lobby.Door";
+    for (asked, found) in [
+        (&["Disabled=true"][..], "ServerScriptService.Off"),
+        (&["is:BaseScript Enabled=false"], "ServerScriptService.Off"),
+        (&["Enabled=true is:LocalScript"], "Workspace.Lobby.Helper"),
+        (&["98579817733785"], "StarterGui.Main.Icon"),
+        (&["rbxassetid://98579817733785"], "StarterGui.Main.Icon"),
+        (&["Font=FredokaOne"], "StarterGui.Main.Title"),
+        (&["is:Model Position.Y>29"], "Workspace.Rig"),
+        (&["is:Model Position.Y<29"], ""),
+        (&["Transparency=.10004"], "Workspace.Rig.Base"),
+        (&["--where", "Tags=Interactive"], door),
+        (&["-t", "Interactive", "-t", "Other"], door),
+        (&["-a", "Owner=Ada"], door),
+        (&["-p", "Size.Y>5", "-p", "Anchored=true"], door),
+        (&["-n", "Door", "-n", "Nope"], door),
+        (
+            &["-c", "Model", "-c", "ScreenGui"],
+            "StarterGui.Main Workspace.Rig",
+        ),
+        (&["-c", "Model,ScreenGui"], "StarterGui.Main Workspace.Rig"),
+        (&["\"Workspace.Lobby.Door\""], door),
+        (&["-n", "door"], door),
+        (&["@Owner=ada"], door),
+    ] {
+        let found = found.split_terminator(' ').collect::<Vec<_>>();
+        let of_files = fx.both(&[&["f", "-r", &root], asked].concat());
+        let paths = of_files.as_array().unwrap().iter();
+        let paths = paths.map(|found| found["path"].as_str().unwrap());
+        assert_eq!(paths.collect::<Vec<_>>(), found, "f {asked:?}");
+        let of_place = fx.json(&[&["q", place], asked].concat()).ok();
+        let paths = of_place["matches"].as_array().unwrap().iter();
+        let paths = paths.map(|found| found["path"].as_array().unwrap());
+        let paths = paths.map(|names| Vec::from_iter(names.iter().filter_map(Value::as_str)));
+        let mut paths = Vec::from_iter(paths.map(|names| names.join(".")));
+        paths.sort_unstable();
+        assert_eq!(paths, found, "q {asked:?}");
+    }
 }
 
 #[test]
@@ -579,8 +637,9 @@ fn export_place_builds_the_project_and_queries_read_the_saved_values() {
 
     for file in [&place_text, &xml_text] {
         assert_place_query_values(&fx, file);
-        assert_place_query_filters(&fx, file);
+        assert_place_query_text(&fx, file);
     }
+    assert_f_and_q_agree(&fx, &place_text);
     assert!(
         run_at(
             &fx.root,
@@ -618,6 +677,16 @@ fn export_place_builds_the_project_and_queries_read_the_saved_values() {
         )
         .err()
         .contains("bogus.rbxl")
+    );
+    // Moved by hand: the folder that stood for it holds no script any more.
+    let shared = fx.path("src/ReplicatedStorage/Shared");
+    fs::rename(&shared, format!("{shared}2")).unwrap();
+    let moved = fx.text(&["bep", "-r", &root, "-o", &place_text]).ok();
+    assert_eq!(
+        moved["warning"],
+        json!(
+            "Still built as Folders though their script files are gone: ReplicatedStorage.Shared. `rbx br ReplicatedStorage.Shared` removes one"
+        )
     );
 }
 
@@ -720,13 +789,32 @@ fn a_store_from_elsewhere_cannot_write_to_the_terminal_or_name_a_folder_outside_
         fx.store("Workspace").with_file_name("...renium"),
     )
     .unwrap();
+    // Roblox runs a player's scripts only from the two containers it has for them.
+    let containers = ["StarterCharacterScripts", "StarterPlayerScripts"];
+    for container in containers {
+        let folder = fx.root.join("src/StarterPlayer").join(container).join("UI");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("Menu.client.luau"), "return 1\n").unwrap();
+    }
     let built = fx
         .json(&["bep", "-r", &fx.path(""), "-o", &fx.path("built.rbxl")])
         .ok();
     assert_eq!(
         built["services"],
-        json!(["Workspace", "ReplicatedStorage", "ServerScriptService"])
+        json!([
+            "Workspace",
+            "ReplicatedStorage",
+            "ServerScriptService",
+            "StarterPlayer"
+        ])
     );
+    let shown = fx.text(&["q", &fx.path("built.rbxl"), "Scripts"]).stdout;
+    for container in containers {
+        assert!(
+            shown.contains(&format!(" {container} {container}")),
+            "{shown}"
+        );
+    }
     let explained = fx.json(&[
         "xp",
         "src/Workspace",
@@ -803,6 +891,99 @@ fn import_place_creates_a_project_and_records_the_build_base() {
     assert_eq!(
         fx.both(&["bg", "-f", &fresh_store, "Door", "Transparency"]),
         json!(0.5)
+    );
+}
+
+#[test]
+fn builds_of_a_partly_imported_place_take_the_rest_from_it_every_time() {
+    use rbx_dom_weak::InstanceBuilder;
+    let fx = Fixture::new("import-base");
+    let (place, part) = (fx.path("place.rbxl"), fx.path("part"));
+    let project = fx.path("part/renium.project.jsonc");
+    let write_place = |gravity: f32| {
+        let mut dom = sample_place_dom();
+        let (root, workspace) = (dom.root_ref(), dom.root().children()[0]);
+        let lobby = dom.get_by_ref(workspace).unwrap().children()[0];
+        let storage = dom.root().children()[1];
+        let workspace = dom.get_by_ref_mut(workspace).unwrap();
+        (workspace.properties).insert("Gravity".into(), gravity.into());
+        dom.insert(
+            root,
+            InstanceBuilder::new("HttpService").with_property("HttpEnabled", true),
+        );
+        dom.insert(
+            storage,
+            InstanceBuilder::new("ObjectValue")
+                .with_name("Far")
+                .with_property("Value", rbx_dom_weak::types::Variant::Ref(lobby)),
+        );
+        write_place_file(Path::new(&place), &dom);
+    };
+    let held = |file: &str| {
+        let dom = rbx_binary::from_reader(fs::File::open(file).unwrap()).unwrap();
+        let of = |class: &str, name: &str| {
+            let mut found = dom.descendants().filter(|row| row.class == class);
+            found.next()?.properties.get(&name.into()).cloned()
+        };
+        (
+            of("HttpService", "HttpEnabled") == Some(true.into()),
+            of("Workspace", "Gravity") == Some(90.0f32.into()),
+            place_reference_target(Path::new(file), "ReplicatedStorage.Far", "Value"),
+        )
+    };
+    let whole = |changed| (true, changed, Some("Workspace.Lobby".to_string()));
+    write_place(150.0);
+    fx.text(&["pi", &place, "-r", &part, "-s", "ReplicatedStorage"])
+        .ok();
+    let compared = fx.text(&["cmp", &place, "--full", "--project", &project]);
+    assert_eq!(compared.ok()["matches"], json!(true));
+    assert_eq!(
+        fx.text(&["cmp", &part, &place, "--full"]).err(),
+        "ReplicatedStorage.Far.Value refers to Workspace.Lobby, which the project does not hold. Compare the services it holds with `rbx cmp <root>/place.rbxl <root>/part`"
+    );
+    let export = |more: &[&str]| fx.text(&[&["bep", "-r", &part, "-o"], more].concat()).ok();
+    for _ in 0..2 {
+        assert_eq!(export(&[&place])["warning"], json!(null));
+        fx.text(&["build", "--project", &project, "-o", &place])
+            .ok();
+        assert_eq!(held(&place), whole(false));
+    }
+    write_place(90.0);
+    let other = fx.path("other.rbxl");
+    let changed = export(&[&other, "-s", "ReplicatedStorage"]);
+    let imported = "<root>/place.rbxl (the place this project was imported from)";
+    assert_eq!(
+        changed["warning"],
+        json!(format!(
+            "Only ReplicatedStorage was built from the project's files; every other service is as <root>/place.rbxl holds it, without changes made to the files since. Leave out -s to build them all\n{imported} changed since; what the project does not hold is taken from it as it is now"
+        ))
+    );
+    assert_eq!(held(&other), whole(true));
+    // An edit of a service the project does not hold starts from that place.
+    let store = fx.path("part/instances/Workspace.renium");
+    let extra = ["ba", "-f", &store, "-n", "Extra", "-c", "Folder"];
+    fx.text(&extra).ok();
+    let names = |file: &str| {
+        let dom = rbx_binary::from_reader(fs::File::open(file).unwrap()).unwrap();
+        dom.descendants()
+            .map(|row| row.name.clone())
+            .collect::<Vec<_>>()
+    };
+    export(&[&other]);
+    assert!(names(&other).iter().any(|name| name == "Extra"));
+    assert_eq!(held(&other), whole(true));
+    // An import of one service does not take the place of a base of all.
+    fx.text(&["pi", &place, "-r", &part, "--replace-local"])
+        .ok();
+    fx.text(&["pi", &other, "-r", &part, "-s", "ReplicatedStorage"])
+        .ok();
+    assert_eq!(export(&[&other])["base"], json!("<root>/place.rbxl"));
+    fs::remove_file(&place).unwrap();
+    assert_eq!(
+        export(&[&other])["warning"],
+        json!(format!(
+            "Services and fields the project does not hold are missing, as {imported} is gone; import a place again, or name one with `rbx bep --base FILE`"
+        ))
     );
 }
 
@@ -1071,6 +1252,21 @@ fn staged_merge_settles_a_git_conflict_from_its_three_versions() {
 /// Studio reads `<url>` under a Content property such as MeshContent as an
 /// empty value and opens the place with every mesh, image and sound missing,
 /// so each asset id sits under the child tag that goes with its property name.
+fn one_script_or_path_against_a_revision(fx: &Fixture, place: &str, project: &str) {
+    let script = "src/ReplicatedStorage/Shared/Config.luau";
+    std::fs::write(fx.path(script), "return 4\n").unwrap();
+    let told = |args: &[&str]| fx.text(&[&["cmp", "HEAD"], args, &["--project", project]].concat());
+    let scripts = told(&["--scripts", script]).ok();
+    assert_eq!(scripts["scripts"][0]["status"], "changed", "{scripts}");
+    assert_eq!(scripts["source"]["path"], "HEAD");
+    let refused = told(&[place, "--scripts", script, "--copy"]);
+    assert!(refused.error.is_some());
+    assert_eq!(told(&[script]).ok()["changed"], 1);
+    assert_eq!(told(&["Workspace.New"]).ok()["added"], 1);
+    let one = fx.text(&["cmp", script, "--project", project]).err();
+    assert!(one.contains(&format!("`rbx cmp HEAD {script}`")), "{one}");
+}
+
 #[test]
 fn export_place_writes_asset_ids_in_the_form_studio_reads() {
     let fx = Fixture::new("export-place-assets");
@@ -1117,6 +1313,15 @@ fn export_place_writes_asset_ids_in_the_form_studio_reads() {
     assert_eq!(folder, compared);
     let unowned = fx.text(&["cmp", &fx.path("src")]).err();
     assert!(unowned.contains("No Renium or Rojo project exists in"));
+    let fresh = fx.path("fresh/renium.project.jsonc");
+    std::fs::create_dir(fx.path("fresh")).unwrap();
+    std::fs::write(&fresh, r#"{"schemaVersion": 1}"#).unwrap();
+    let empty = fx.text(&["cmp", &place, "--project", &fresh]).err();
+    assert!(
+        empty.contains("is still empty, so there is nothing to compare with; `rbx pi"),
+        "{empty}"
+    );
+    std::fs::remove_dir_all(fx.path("fresh")).unwrap();
 
     for args in [
         &["init", "-q"][..],
@@ -1136,5 +1341,24 @@ fn export_place_writes_asset_ids_in_the_form_studio_reads() {
     .ok();
     assert_eq!(revision("HEAD").ok()["added"], 1);
     assert_eq!(revision(&place).ok()["added"], 0);
+    one_script_or_path_against_a_revision(&fx, &place, &project);
     assert!(revision("HEAD~7").err().contains("Git revision"));
+    for args in [
+        &["checkout", "-q", "-b", "feature"][..],
+        &["commit", "-qam", "new"],
+        &["checkout", "-q", "HEAD~1"],
+        &["commit", "-q", "--allow-empty", "-m", "beside"],
+    ] {
+        assert!(git(&fx.root, args));
+    }
+    for (range, added, removed) in [
+        ("feature~1..feature", 1, 0),
+        ("feature..", 0, 1),
+        ("feature...", 0, 0),
+        ("HEAD...feature", 1, 0),
+    ] {
+        let ranged = revision(range).ok();
+        assert_eq!(ranged["added"], added, "{range}");
+        assert_eq!(ranged["removed"], removed, "{range}");
+    }
 }

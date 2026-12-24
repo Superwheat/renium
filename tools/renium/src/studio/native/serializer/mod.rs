@@ -1,7 +1,5 @@
-#[cfg(any(target_os = "macos", test))]
-mod arm64_functions;
-#[cfg(any(target_os = "macos", test))]
-mod arm64_serializer;
+#[cfg(target_os = "macos")]
+mod arm64_flow;
 #[cfg(any(windows, target_os = "macos", test))]
 mod functions;
 #[cfg(any(windows, target_os = "macos", test))]
@@ -30,6 +28,10 @@ pub(crate) use windows::{
     restore_saves, send_native_input, separate_saves, separate_saves_port, set_gamepad_connected,
     set_gamepad_slot, suppress_package_notices,
 };
+
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod x64;
 
 use std::time::Duration;
 
@@ -215,6 +217,7 @@ pub(crate) enum PackageAction {
     Update,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) struct PackageTarget {
     pub(crate) path_segments: Vec<String>,
     pub(crate) path_ordinals: Vec<usize>,

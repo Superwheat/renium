@@ -9,3 +9,12 @@ pub(crate) fn normalized_source_bytes(bytes: &[u8]) -> impl Iterator<Item = u8> 
         Some(if byte == b'\r' { b'\n' } else { byte })
     })
 }
+
+/// The first few of a list, and how many more it holds.
+pub(crate) fn few(items: &[String]) -> String {
+    const NAMED: usize = 4;
+    match items.len().saturating_sub(NAMED) {
+        0 => items.join(", "),
+        more => format!("{} and {more} more", items[..NAMED].join(", ")),
+    }
+}

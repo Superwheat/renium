@@ -1320,8 +1320,32 @@ fn read_digest(reader: &mut BytecodeReader<'_>) -> Result<[u8; 16]> {
 
 type BlockUniqueIds = (Vec<Option<Box<str>>>, Vec<(usize, Value)>);
 
+/// The digest of each frame a store lists in `head`, `BlockStore::head`, in
+/// their order.
+pub(crate) fn listed_frames(head: &[u8]) -> Result<Vec<[u8; 16]>> {
+    let (store, _) = BlockStore::open_head(head)?;
+    Ok(store.frames().map(|frame| frame.digest).collect())
+}
+
 impl<'a> BlockStore<'a> {
     pub(crate) fn open(bytes: impl Into<Cow<'a, [u8]>>) -> Result<Self> {
+        let (store, end) = Self::open_head(bytes)?;
+        let held = store.bytes.len();
+        anyhow::ensure!(
+            end <= held,
+            "The frames of the block store run past its end"
+        );
+        anyhow::ensure!(
+            end == held,
+            "The block store has {} bytes after its last frame",
+            held - end
+        );
+        Ok(store)
+    }
+
+    /// The store of the head `bytes` start with, whatever follows it, and
+    /// where its last frame ends.
+    fn open_head(bytes: impl Into<Cow<'a, [u8]>>) -> Result<(Self, usize)> {
         let bytes = bytes.into();
         check_settings_file_len(bytes.len())?;
         let mut reader = BytecodeReader::new(&bytes);
@@ -1402,20 +1426,14 @@ impl<'a> BlockStore<'a> {
             frame.at = at;
             at = at
                 .checked_add(frame.len)
-                .filter(|end| *end <= bytes.len())
                 .context("The frames of the block store run past its end")?;
             decoded = decoded.saturating_add(frame.decoded);
         }
-        anyhow::ensure!(
-            at == bytes.len(),
-            "The block store has {} bytes after its last frame",
-            bytes.len() - at
-        );
         // A store holds as much as a v11 store's one frame might.
         check_settings_payload_len(decoded, "Decoded")?;
         let read_pool = pool.iter().map(|_| Mutex::new(None)).collect();
         let budget = DecodeBudget::for_file(bytes.len());
-        Ok(Self {
+        let store = Self {
             bytes,
             writer,
             structure,
@@ -1430,7 +1448,22 @@ impl<'a> BlockStore<'a> {
             read_pool,
             #[cfg(test)]
             reserved: AtomicUsize::new(0),
-        })
+        };
+        Ok((store, at))
+    }
+
+    fn frames(&self) -> impl Iterator<Item = Frame> + '_ {
+        std::iter::once(self.structure)
+            .chain(self.pool.iter().map(|pool| pool.frame))
+            .chain(self.blocks.iter().map(|block| block.frame))
+    }
+
+    /// Where the head ends, which lists the frames by their digests, and each
+    /// frame with its digest: an edit leaves most of them as they are.
+    pub(crate) fn pieces(&self) -> (usize, impl Iterator<Item = ([u8; 16], Range<usize>)> + '_) {
+        let frames = self.frames();
+        let frames = frames.map(|frame| (frame.digest, frame.at..frame.at + frame.len));
+        (self.structure.at, frames)
     }
 
     /// The store whose whole reads hold each payload of some size once, by
@@ -1460,10 +1493,7 @@ impl<'a> BlockStore<'a> {
 
     /// Whether every frame of the file is as its head says.
     pub(crate) fn intact(&self) -> bool {
-        let frames = std::iter::once(self.structure)
-            .chain(self.pool.iter().map(|pool| pool.frame))
-            .chain(self.blocks.iter().map(|block| block.frame))
-            .collect::<Vec<_>>();
+        let frames = self.frames().collect::<Vec<_>>();
         (frames.par_iter()).all(|frame| self.frame_bytes(*frame).is_ok())
     }
 
@@ -1474,7 +1504,7 @@ impl<'a> BlockStore<'a> {
 
     /// Whether the structure holds `text`, read without building an
     /// instance: where it does not, none has it as its id, name or class.
-    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn structure_holds(&self, text: &str) -> Result<bool> {
         let content = self.content(self.structure)?;
         Ok(memmem::find(&content, text.as_bytes()).is_some())
@@ -1708,7 +1738,12 @@ impl<'a> BlockStore<'a> {
                 let mut values = self.block_values(index, keep, Texts::Resolved(&|_| true))?;
                 Ok(rows
                     .iter()
-                    .map(|row| (*row, std::mem::take(&mut values[row - first])))
+                    .map(|row| {
+                        let mut values = std::mem::take(&mut values[row - first]);
+                        values.properties.share();
+                        values.attributes.share();
+                        (*row, values)
+                    })
                     .collect::<Vec<_>>())
             })
             .collect::<Result<Vec<_>>>()?;
@@ -2384,12 +2419,13 @@ impl<'a> BlockStore<'a> {
     /// holds too (`blocks_held_by`), digested beside that store alone: each
     /// of its rows has the digest of the block and its place there, which is
     /// the same in both and no other row's, and none of them is given as
-    /// naming an instance. `structure` is the instances of this store without
-    /// their values, where they were read before.
+    /// naming an instance. Where that store's rows were digested, theirs are
+    /// taken, and none is given its UniqueId. `structure` is the instances of
+    /// this store without their values, where they were read before.
     pub(crate) fn row_digests(
         &self,
         whole: bool,
-        shared: &[bool],
+        shared: SharedBlocks<'_>,
         structure: Option<Vec<SettingsBytecodeInstance>>,
         plan: impl FnOnce(&[SettingsBytecodeInstance]) -> Option<(Option<usize>, Option<Moved>)>,
     ) -> Result<Option<StoreRows>> {
@@ -2400,7 +2436,7 @@ impl<'a> BlockStore<'a> {
         &self,
         whole: bool,
         keep_structure: bool,
-        shared: &[bool],
+        shared: SharedBlocks<'_>,
         structure: Option<Vec<SettingsBytecodeInstance>>,
         plan: impl FnOnce(&[SettingsBytecodeInstance]) -> Option<(Option<usize>, Option<Moved>)>,
     ) -> Result<Option<StoreRows>> {
@@ -2545,10 +2581,10 @@ impl<'a> BlockStore<'a> {
         &self,
         instances: Vec<SettingsBytecodeInstance>,
         whole: bool,
-        shared: &[bool],
         kept: Option<usize>,
         moved: Option<Moved>,
     ) -> Result<StoreRows> {
+        let shared = SharedBlocks::default();
         self.row_digests_of_instances_inner(instances, whole, true, shared, kept, moved)
     }
 
@@ -2557,7 +2593,7 @@ impl<'a> BlockStore<'a> {
         mut instances: Vec<SettingsBytecodeInstance>,
         whole: bool,
         keep_structure: bool,
-        shared: &[bool],
+        shared: SharedBlocks<'_>,
         kept: Option<usize>,
         moved: Option<Moved>,
     ) -> Result<StoreRows> {
@@ -2566,7 +2602,7 @@ impl<'a> BlockStore<'a> {
         // The rows of a shared block are not read, and neither is a pool
         // frame they alone name: a damaged one fails here as it fails their
         // read.
-        if shared.contains(&true) {
+        if shared.blocks.contains(&true) {
             (self.pool.par_iter()).try_for_each(|pool| self.frame_bytes(pool.frame).map(drop))?;
         }
         let database = rbx_reflection_database::get().ok();
@@ -2577,13 +2613,24 @@ impl<'a> BlockStore<'a> {
             .zip(&self.blocks)
             .enumerate()
             .map(|(index, (rows, block))| {
+                let shared_block = whole
+                    && kept.is_none()
+                    && moved.is_none()
+                    && shared.blocks.get(index) == Some(&true);
+                if shared_block && let Some(other) = shared.digested {
+                    let rows = block.rows();
+                    let block_rows = (other.digests[rows.clone()].iter())
+                        .zip(&other.unique_ids[rows])
+                        .map(|(digest, unique_id)| (*digest, *unique_id, [0u8; 16], None));
+                    return Ok((block_rows.collect(), Vec::new()));
+                }
                 let open = self.open_block(index)?;
                 let pool_entries = if keep_structure {
                     open.pool_entries().collect::<Vec<_>>()
                 } else {
                     Vec::new()
                 };
-                if whole && kept.is_none() && moved.is_none() && shared.get(index) == Some(&true) {
+                if shared_block {
                     self.values(
                         &open,
                         rows,
@@ -3928,6 +3975,7 @@ fn unmark_value(
     text: &impl Fn([u8; 16], bool) -> Result<Option<String>>,
 ) -> Result<()> {
     match value {
+        value if !holds_marker(value) => {}
         Value::String(held) => {
             if let Some(hash) = marked(held)
                 && let Some(real) = text(hash, false)?
@@ -3952,7 +4000,9 @@ pub(crate) fn holds_marker(value: &Value) -> bool {
     match value {
         Value::String(text) => marked(text).is_some(),
         Value::Array(items) => items.iter().any(holds_marker),
-        Value::Object(map) => map.values().any(holds_marker),
+        Value::Object(map) => {
+            (map.iter()).any(|(key, value)| marked(key).is_some() || holds_marker(value))
+        }
         _ => false,
     }
 }
@@ -3961,6 +4011,15 @@ impl Block {
     fn rows(&self) -> Range<usize> {
         self.first..self.first + self.count
     }
+}
+
+/// The blocks of a store that another store holds byte for byte
+/// (`BlockStore::blocks_held_by`), with the rows of that one where they were
+/// digested.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SharedBlocks<'a> {
+    pub(crate) blocks: &'a [bool],
+    pub(crate) digested: Option<&'a StoreRows>,
 }
 
 impl OpenBlock {
@@ -4260,7 +4319,7 @@ pub(crate) fn decode_rows_with_structure(
     structure: &[SettingsBytecodeInstance],
     rows: &[usize],
 ) -> Result<Vec<SettingsBytecodeInstance>> {
-    let store = BlockStore::open(bytes)?;
+    let store = BlockStore::open(bytes)?.holding();
     rows_of(&store, structure, rows)
 }
 

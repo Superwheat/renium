@@ -29,7 +29,8 @@ use crate::editor::review::is_externally_managed_editor_property;
 use crate::editor::review::{studio_pid_for_bridge, studio_title_for_bridge};
 use crate::editor::types::{
     EditorBinaryExport, EditorBinaryExportGroup, EditorBinaryImport,
-    EditorBinarySerializationBatch, EditorChangeSet, EditorPropertyChange, EditorSourceChange,
+    EditorBinarySerializationBatch, EditorChangeSet, EditorInstanceDescriptor,
+    EditorPropertyChange, EditorSourceChange,
 };
 #[cfg(any(windows, target_os = "macos", test))]
 use crate::rbx::decode::rbx_variant_to_settings_json;
@@ -337,13 +338,13 @@ fn capture_native_service_root_properties(
     runtime_id: Option<&str>,
     groups: &mut [EditorBinaryExportGroup],
 ) -> Result<()> {
-    use crate::editor::native_roots::{capture_properties, decode_service_property};
+    use crate::editor::native_roots::{capture_properties, decode_service_property, root_fields};
     use crate::studio::bridge::BridgeTarget;
 
-    if !groups
-        .iter()
-        .any(|group| !capture_properties(&group.service).is_empty())
-    {
+    let fields = (groups.iter())
+        .map(|group| root_fields(&group.service))
+        .collect::<Result<Vec<_>>>()?;
+    if fields.iter().all(|fields| fields.is_empty()) {
         return Ok(());
     }
     let started = Instant::now();
@@ -364,9 +365,9 @@ fn capture_native_service_root_properties(
     } else {
         Duration::from_secs(2)
     };
-    for group in groups {
-        for &name in capture_properties(&group.service) {
-            let text = match serializer::optional_native(serializer::read_property(
+    for (group, fields) in groups.iter_mut().zip(fields) {
+        for name in fields {
+            let read = serializer::optional_native(serializer::read_property(
                 pid,
                 &title,
                 &group.target_path,
@@ -374,9 +375,25 @@ fn capture_native_service_root_properties(
                 &group.service,
                 name,
                 read_timeout,
-            ))? {
-                Some(text) => text,
-                None => {
+            ))
+            .and_then(|text| {
+                text.map(|text| decode_service_property(&group.service, name, &text))
+                    .transpose()
+            });
+            let value = match read {
+                Ok(Some(value)) => value,
+                Err(error) if !capture_properties(&group.service).contains(&name) => {
+                    crate::app::output::log_global(
+                        3,
+                        format_args!(
+                            "[renium] {}.{name} stays as the files have it: {error:#}",
+                            group.service
+                        ),
+                    );
+                    continue;
+                }
+                Err(error) => return Err(error),
+                Ok(None) => {
                     // Without the native read these saved fields stay as the
                     // files have them, as on a plugin-only capture.
                     crate::app::output::log_global(
@@ -388,7 +405,6 @@ fn capture_native_service_root_properties(
                     return Ok(());
                 }
             };
-            let value = decode_service_property(&group.service, name, &text)?;
             group.root_properties.insert(name.into(), value);
         }
     }
@@ -3347,12 +3363,7 @@ fn editor_binary_export_parts_once<'a>(
                             // Root reads use the same active export guard, but must
                             // not hold up unrelated binary decoding and file writes.
                             #[cfg(any(windows, target_os = "macos"))]
-                            let root_capture = (!native_capture
-                                && !crate::editor::native_roots::capture_properties(
-                                    &group.service,
-                                )
-                                .is_empty())
-                            .then(|| {
+                            let root_capture = (!native_capture).then(|| {
                                 reference_scope.spawn(move || -> Result<EditorBinaryExportGroup> {
                                     let mut captured = group.clone();
                                     capture_native_service_root_properties(
@@ -4618,6 +4629,8 @@ fn write_editor_export_snapshot(
         omitted_properties_by_class: HashMap::new(),
         logical_properties_by_ref: HashMap::new(),
         unresolved_reference_properties_by_ref: HashMap::new(),
+        outside_references: Vec::new(),
+        left_folders: Vec::new(),
     };
     // Without Studio's own serializer the export carries only the tracked
     // services; the base place supplies the rest and the root fields the
@@ -5049,6 +5062,26 @@ fn send_editor_service_replacement(
 const INSTANCE_BATCH_SIZE: usize = 5000;
 const SOURCE_BATCH_SIZE: usize = 16;
 const PROPERTY_BATCH_MAX_ITEMS: usize = 512;
+
+/// `instances` in requests the bridge takes: a model can be of any size.
+fn instance_batches(instances: &[EditorInstanceDescriptor]) -> Vec<&[EditorInstanceDescriptor]> {
+    let model_bytes =
+        |instance: &EditorInstanceDescriptor| instance.model.as_ref().map_or(0, String::len);
+    let mut bytes = instances.first().map_or(0, model_bytes);
+    let mut count = 0;
+    instances
+        .chunk_by(|_, next| {
+            let model = model_bytes(next);
+            bytes += model;
+            count += 1;
+            let together = bytes <= MAX_BRIDGE_CHUNK_BYTES && count < INSTANCE_BATCH_SIZE;
+            if !together {
+                (bytes, count) = (model, 0);
+            }
+            together
+        })
+        .collect()
+}
 
 fn combined_editor_change_batch(
     changes: &EditorChangeSet,
@@ -5516,6 +5549,7 @@ pub(crate) fn send_editor_change_batches_with_options(
         });
         (!remaining.instances.is_empty()).then_some(std::borrow::Cow::Owned(remaining))
     }) {
+        let batches = instance_batches(&instance_change.instances);
         if instance_change.mode == "reconcileService"
             && (instance_change.instances.len() > INSTANCE_BATCH_SIZE
                 || instance_change.preserve_instances.len() > INSTANCE_BATCH_SIZE)
@@ -5593,8 +5627,8 @@ pub(crate) fn send_editor_change_batches_with_options(
                 merge_editor_summary_checked(&mut summary, &result)
                     .inspect_err(|error| log_rejected_entries(error, instance_batch))?;
             }
-        } else if instance_change.instances.len() > INSTANCE_BATCH_SIZE {
-            for instance_batch in instance_change.instances.chunks(INSTANCE_BATCH_SIZE) {
+        } else if instance_change.mode != "reconcileService" && batches.len() > 1 {
+            for instance_batch in batches {
                 let result = bridge.call(
                     "applyEditorChanges",
                     json!({
@@ -6531,6 +6565,10 @@ fn verify_native_property_rows(
         .map(|row| native_roots.verified_fields(row))
         .sum::<u64>();
     let mut mismatches = Vec::new();
+    let refused = summary.get("protectedWrites").and_then(Value::as_array);
+    let not_kept = (refused.into_iter().flatten())
+        .filter(|write| write.get("notKept").is_some())
+        .collect::<Vec<_>>();
     // Credit the native setter's exact readback once. Ask the plugin to read
     // the remaining fields, including native setters that were already equal
     // and therefore needed no native invocation.
@@ -6539,6 +6577,17 @@ fn verify_native_property_rows(
         .cloned()
         .map(|mut row| {
             native_roots.remove_verified_properties(&mut row);
+            for write in &not_kept {
+                let ordinals = write.get("pathOrdinals").cloned().unwrap_or(json!([]));
+                if write["pathSegments"] == json!(row.path_segments)
+                    && ordinals == json!(row.path_ordinals)
+                    && let Some(name) = write["name"].as_str()
+                {
+                    row.properties.remove(name);
+                    row.attributes.remove(name);
+                    row.deleted_attributes.retain(|deleted| deleted != name);
+                }
+            }
             row
         })
         .filter(|row| {
@@ -6815,7 +6864,7 @@ fn merge_editor_summary(summary: &mut Map<String, Value>, result: &Value) {
         if key == "ok" {
             continue;
         }
-        if key == "instancesVerified" {
+        if key == "instancesVerified" || key == "unregisteredCollisionGroups" {
             if let Some(counts) = value.as_object() {
                 let target = summary.entry(key.clone()).or_insert_with(|| json!({}));
                 if let Some(target) = target.as_object_mut() {
@@ -6842,7 +6891,7 @@ fn merge_editor_summary(summary: &mut Map<String, Value>, result: &Value) {
             if let Some(number) = serde_json::Number::from_f64(current + next) {
                 summary.insert(key.clone(), Value::Number(number));
             }
-        } else if key == "errors" {
+        } else if key == "errors" || key == "registeredCollisionGroups" {
             summary.insert(key.clone(), value.clone());
         }
     }

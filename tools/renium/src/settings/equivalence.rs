@@ -23,8 +23,9 @@ use crate::app::output::log_global;
 use crate::app::timing::verbose_timing_logs;
 use crate::rbx::decode::{nonfinite_float_from_json, rbx_variant_to_settings_json};
 use crate::rbx::encode::{
-    json_to_rbx_color3, json_to_rbx_property_variant, rbx_logical_property_name,
-    rbx_model_property_descriptor, rbx_property_descriptor,
+    content_uri_conflict, document_instance_path, json_to_rbx_color3, json_to_rbx_property_variant,
+    modern_content_uri_alias, rbx_logical_property_name, rbx_model_property_descriptor,
+    rbx_property_descriptor,
 };
 use crate::rbx::model::{BytecodeModelExportRefs, BytecodeModelImportRefs};
 use crate::snapshot::refs::{
@@ -2485,7 +2486,7 @@ impl<'db> CanonicalizeCache<'db> {
                         "BaseScript",
                     )
                 }),
-                uri: content_uri_alias(class_name),
+                uri: modern_content_uri_alias(class_name),
                 rewritten: AHashMap::new(),
             };
             self.classes.insert(class_name.to_string(), entry);
@@ -7795,24 +7796,35 @@ pub(crate) fn serialized_only_logical_name(
     }
 }
 
-/// The property a class holds a content URI under today, and the one it
-/// held it under before.
-fn content_uri_alias(class_name: &str) -> Option<(&'static str, &'static str)> {
-    match class_name {
-        class if crate::roblox::schema::has_protected_texture_pack(class) => {
-            Some(("TexturePackContent", "TexturePack"))
-        }
-        "PartOperation" | "UnionOperation" | "NegateOperation" | "IntersectOperation" => {
-            Some(("Content", "AssetId"))
-        }
-        "Shirt" => Some(("ShirtTemplateContent", "ShirtTemplate")),
-        "Pants" => Some(("PantsTemplateContent", "PantsTemplate")),
-        _ => None,
-    }
+/// The refusal of an instance that holds two URIs under the two names of one
+/// property.
+fn uri_conflict(instance: &SettingsBytecodeInstance, path: &str) -> Option<anyhow::Error> {
+    let (modern, legacy) = modern_content_uri_alias(&instance.class_name)?;
+    let held = |name: &str| {
+        let value = instance.properties.get(name)?;
+        let uri = typed_scalar(value).as_str().filter(|uri| !uri.is_empty())?;
+        Some((value, uri))
+    };
+    let ((value, uri), (older, older_uri)) = (held(modern)?, held(legacy)?);
+    (!reconciliation_values_equal(older, value, false))
+        .then(|| content_uri_conflict(path, (legacy, older_uri), (modern, uri)))
 }
 
-fn canonicalize_content_uri_alias(instance: &mut SettingsBytecodeInstance) -> Result<()> {
-    let Some((modern, legacy)) = content_uri_alias(&instance.class_name) else {
+/// `error`, or the conflict in `document` it stands for, with the path of the
+/// instance.
+fn naming_uri_conflict(document: &SettingsBytecode, error: anyhow::Error) -> anyhow::Error {
+    let mut rows = document.instances.iter().enumerate();
+    let named = rows.find_map(|(row, instance)| {
+        uri_conflict(instance, "")?;
+        uri_conflict(instance, &document_instance_path(document, row))
+    });
+    named.unwrap_or(error)
+}
+
+pub(crate) fn canonicalize_content_uri_alias(
+    instance: &mut SettingsBytecodeInstance,
+) -> Result<()> {
+    let Some((modern, legacy)) = modern_content_uri_alias(&instance.class_name) else {
         return Ok(());
     };
     let Some(value) = instance
@@ -7831,14 +7843,8 @@ fn canonicalize_content_uri_alias(instance: &mut SettingsBytecodeInstance) -> Re
         instance.properties.remove(modern);
         return Ok(());
     }
-    if let Some(existing) = instance.properties.get(legacy)
-        && typed_scalar(existing).as_str() != Some("")
-        && !reconciliation_values_equal(existing, value, false)
-    {
-        bail!(
-            "{} contains conflicting values for properties {legacy} and {modern}",
-            instance.name
-        );
+    if let Some(conflict) = uri_conflict(instance, &instance.name) {
+        return Err(conflict);
     }
     let value = value.clone();
     instance.properties.remove(modern);
@@ -7941,9 +7947,7 @@ pub(crate) fn read_instances(
                 && row.parent_index == held.parent_index,
             STORE_CHANGED
         );
-        for value in row.properties.values_mut() {
-            *value = crate::settings::held::held(std::mem::take(value));
-        }
+        crate::settings::held::hold_payloads(&mut row.properties);
         partly.instances[*index] = row;
     }
     for &index in &rows {
@@ -7960,6 +7964,7 @@ pub(crate) fn canonicalize_settings_property_names(document: &mut SettingsByteco
         .instances
         .par_chunks_mut(4096)
         .try_for_each(canonicalize_instances)
+        .map_err(|error| naming_uri_conflict(document, error))
 }
 
 /// Canonicalizes property names in place and returns `(index, original_properties)`
@@ -7973,7 +7978,8 @@ pub(crate) fn canonicalize_settings_property_names_recording(
         .par_chunks_mut(4096)
         .enumerate()
         .map(|(chunk_idx, chunk)| canonicalize_instances_recording(chunk_idx * 4096, chunk))
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Result<Vec<_>>>()
+        .map_err(|error| naming_uri_conflict(document, error))?;
     Ok(chunks.into_iter().flatten().collect())
 }
 
@@ -9850,7 +9856,8 @@ pub(crate) fn reconciliation_property_value_is_default(
         return true;
     }
     let Some(default) = reflection_default_settings_value(database, class_name, name) else {
-        return false;
+        return typed_scalar(value).as_str() == Some("")
+            && is_asset_reference_property(class_name, name);
     };
     reconciliation_values_equal(
         value,
@@ -9977,6 +9984,7 @@ fn studio_recomputed_value_is_absent_elsewhere(class_name: &str, name: &str) -> 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SavedFieldDifference {
     pub(crate) path_segments: Vec<String>,
+    pub(crate) path_ordinals: Vec<usize>,
     pub(crate) class_name: String,
     pub(crate) property: String,
     pub(crate) value: Value,
@@ -9984,8 +9992,13 @@ pub(crate) struct SavedFieldDifference {
 }
 
 impl SavedFieldDifference {
-    pub(crate) fn label(&self) -> String {
-        format!("{}.{}", self.class_name, self.property)
+    /// The field as a write of a push that Studio did not take.
+    pub(crate) fn not_taken(&self, reason: &str) -> Value {
+        serde_json::json!({
+            "pathSegments": self.path_segments, "pathOrdinals": self.path_ordinals,
+            "className": self.class_name, "name": self.property, "value": self.value,
+            "notKept": reason,
+        })
     }
 }
 
@@ -10058,6 +10071,7 @@ pub(crate) fn saved_field_differences(
                 .clone();
             differences.push(SavedFieldDifference {
                 path_segments: segments,
+                path_ordinals: Vec::new(),
                 class_name: class_name.clone(),
                 property: name.clone(),
                 value: value.clone(),
@@ -10073,9 +10087,14 @@ pub(crate) fn saved_field_differences(
 
 pub(crate) fn remove_reconciliation_derived_properties(document: &mut SettingsBytecode) {
     let remove = |instance: &mut SettingsBytecodeInstance| {
-        instance
-            .properties
-            .retain(|name, _| !reconciliation_property_is_derived(name));
+        let properties = &mut instance.properties;
+        if properties
+            .keys()
+            .any(|name| reconciliation_property_is_derived(name))
+        {
+            properties.retain(|name, _| !reconciliation_property_is_derived(name));
+            properties.share();
+        }
     };
     if document.instances.len() >= 2_048 && rayon::current_num_threads() > 1 {
         document.instances.par_iter_mut().for_each(remove);
@@ -10131,10 +10150,13 @@ fn align_equivalent_property_map_values(
     reference: &Map<String, Value>,
     observed: &mut Map<String, Value>,
 ) {
+    if reference == observed {
+        return;
+    }
     let geometry_same = geometry_sources_equal(class_name, reference, observed);
     let terrain_same = terrain_physics_caches_match(class_name, reference, observed);
     for (name, reference_value) in reference {
-        let Some(observed_value) = observed.get_mut(name) else {
+        let Some(observed_value) = observed.get(name) else {
             continue;
         };
         if name == crate::rbx::encode::COLLISION_HULL_PROPERTY && !geometry_same {
@@ -10151,7 +10173,7 @@ fn align_equivalent_property_map_values(
                 ))
             && !reference_loses_enum_types(reference_value, observed_value)
         {
-            observed_value.clone_from(reference_value);
+            observed.insert(name.clone(), reference_value.clone());
         }
     }
 }
@@ -10244,14 +10266,14 @@ fn align_equivalent_map_values(
     observed: &mut Map<String, Value>,
 ) {
     for (name, reference_value) in reference {
-        let Some(observed_value) = observed.get_mut(name) else {
+        let Some(observed_value) = observed.get(name) else {
             continue;
         };
         if reference_value != observed_value
             && reconciliation_store_values_equal(service, reference_value, observed_value, false)
             && !reference_loses_enum_types(reference_value, observed_value)
         {
-            observed_value.clone_from(reference_value);
+            observed.insert(name.clone(), reference_value.clone());
         }
     }
 }

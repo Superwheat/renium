@@ -9,9 +9,12 @@ use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use crate::app::context;
 use crate::app::output::{log_global, print_json_output, print_json_result};
 use crate::app::timing::current_millis;
-use crate::automation::reconcile::history as sync_history;
+use crate::automation::reconcile::{history as sync_history, is_source_path};
+use crate::automation::tools::script_there_or_removed;
+use crate::bytecode::target::leading_service;
 use crate::bytecode::{
     FolderSpellings, SourcePathsBefore, acquire_settings_file_lock, apply_file_mutations,
     collect_source_path_updates, same_file,
@@ -22,9 +25,11 @@ use crate::editor::paths::build_editor_source_paths_by_index;
 use crate::editor::sync::push_editor_changes_result;
 use crate::editor::types::{EditorChangeSet, EditorHistoryEntry, EditorRevertManifest};
 use crate::project::config;
+use crate::project::experience::project_path;
 use crate::project::layout::apply_configured_project_layout;
 use crate::project::sourcemap::path_to_sourcemap_relative;
 use crate::rbx::encode::rbx_serialized_property_name_for_logical;
+use crate::roblox::services::DEFAULT_SYNC_SERVICES;
 use crate::settings::bytecode::{
     SettingsBytecode, encode_settings_bytecode, reindex_reference_indices,
 };
@@ -33,6 +38,7 @@ use crate::settings::instance::{
     set_instance_property,
 };
 use crate::settings::tree::settings_children_by_parent;
+use crate::snapshot::export::is_store_path;
 use crate::snapshot::refs::{settings_instance_path, stabilize_record_references};
 use crate::studio::bridge::BridgeServer;
 use crate::system::files::{
@@ -41,6 +47,9 @@ use crate::system::files::{
     resolve_project_root_if_present, sanitize_ascii_identifier, service_settings_path,
     validate_filesystem_instance_name,
 };
+
+/// The newest items of small pushes the history keeps.
+const KEPT_PUSHED_ITEMS: usize = 1_000;
 
 pub(crate) struct EditorHistoryTransaction {
     stage_root: PathBuf,
@@ -110,6 +119,7 @@ impl EditorHistoryTransaction {
     pub(crate) fn commit(mut self) {
         self.active = false;
         let _ = fs::remove_dir(&self.stage_root);
+        sync_history::drop_oldest_entries(&self.history_root, KEPT_PUSHED_ITEMS, true);
     }
 }
 
@@ -357,10 +367,6 @@ pub(crate) fn editor_revert(mut args: EditorRevertArgs) -> Result<()> {
     apply_configured_project_layout(&mut args.project_root, &mut args.src_dir)?;
     let project_root = resolve_project_root_if_present(&args.project_root)?;
     let src_root = absolutize_under(&project_root, &args.src_dir);
-    let requested_path = args
-        .path
-        .as_ref()
-        .map(|path| absolutize_under(&project_root, path));
     let history_root = project_root.join(".renium").join("editor-history");
     if args.list {
         let pushes = pushed_rows(&history_root)?;
@@ -373,11 +379,27 @@ pub(crate) fn editor_revert(mut args: EditorRevertArgs) -> Result<()> {
         let result = sync_history::undo_through(&project_root, &src_root, id, apply)?;
         return print_json_output(&result, false);
     }
+    let mut requested_path = (args.path.as_deref())
+        .map(|path| requested_file(&project_root, &src_root, path))
+        .transpose()?;
+    let store = match (&args.service, &requested_path) {
+        (_, Some(path)) => is_store_path(path).then(|| path.clone()),
+        (Some(service), None) if args.settings_id.is_none() => {
+            validate_filesystem_instance_name(service, "service")?;
+            Some(service_settings_path(&src_root.join(service)))
+        }
+        _ => None,
+    };
+    if let Some(store) = store.filter(|_| args.sync.is_none()) {
+        let relative = project_relative_path(&project_root, &store)?;
+        args.sync = Some(sync_history::newest_change_of(&project_root, &relative)?);
+        requested_path = args.print.then_some(store);
+    }
     if let Some(id) = &args.sync {
         if let Some(path) = requested_path.as_deref() {
             let relative = project_relative_path(&project_root, path)?;
             let file = sync_history::sync_entry_file(&project_root, &src_root, id, &relative)?;
-            return revert_sync_entry_file(args, project_root, file);
+            return revert_sync_entry_file(args, project_root, path, file);
         }
         let restored = sync_history::revert_sync(&project_root, &src_root, id)?;
         let mut output = json!({
@@ -389,14 +411,16 @@ pub(crate) fn editor_revert(mut args: EditorRevertArgs) -> Result<()> {
         if let Some(replaced) = &restored.replaced {
             output["undo"] = json!(format!("rbx rev --sync {replaced}"));
         }
+        let shown = |paths: &[PathBuf]| {
+            let paths = paths.iter();
+            let paths = paths.map(|path| path_to_sourcemap_relative(&project_root, path));
+            json!(paths.collect::<Vec<_>>())
+        };
+        if !restored.kept_edits.is_empty() {
+            output["laterEditsKept"] = shown(&restored.kept_edits);
+        }
         if args.details {
-            output["changedPaths"] = json!(
-                restored
-                    .paths
-                    .iter()
-                    .map(|path| path_to_sourcemap_relative(&project_root, path))
-                    .collect::<Vec<_>>()
-            );
+            output["changedPaths"] = shown(&restored.paths);
         }
         if let Some(studio) = apply_reverted_paths(args, project_root, restored.paths)? {
             add_studio_result(&mut output, studio);
@@ -404,7 +428,9 @@ pub(crate) fn editor_revert(mut args: EditorRevertArgs) -> Result<()> {
         return print_json_result(&output, false);
     }
     if requested_path.is_none() && args.settings_id.is_none() {
-        bail!("Provide --path, --settings-id, or --sync ID|latest");
+        bail!(
+            "Say what to take back: `--sync latest`, `--sync ID` from `rbx rev --list`, `--path FILE` or `--service NAME`"
+        );
     }
 
     let newest_manifest = match requested_path
@@ -421,19 +447,24 @@ pub(crate) fn editor_revert(mut args: EditorRevertArgs) -> Result<()> {
                 requested_path.as_deref().map(path_key).as_deref(),
             )?;
             if let Some(path) = &requested_path {
-                let path = project_relative_path(&project_root, path)?;
+                let relative = project_relative_path(&project_root, path)?;
                 let pushed = newest.as_ref().map(|(time, _)| *time);
-                let saved = sync_history::text_before_last_change(&project_root, &path, pushed)?;
+                let saved =
+                    sync_history::text_before_last_change(&project_root, &relative, pushed)?;
                 if let Some(file) = saved {
-                    return revert_sync_entry_file(args, project_root, file);
+                    return revert_sync_entry_file(args, project_root, path, file);
                 }
             }
             newest.map(|(_, path)| path)
         }
     };
-    let manifest_path = newest_manifest.context(
-        "The history holds nothing for this item; `rbx rev --list` names the files it holds",
-    )?;
+    let manifest_path = newest_manifest.with_context(|| match &args.settings_id {
+        Some(id) => format!(
+            "No push kept the instance {id}; `rbx rev --service SERVICE` takes back the newest command that changed a service"
+        ),
+        None => "The history holds nothing for this file; `rbx rev --list` names the files it holds"
+            .to_string(),
+    })?;
     if args.print {
         let source = history_source_backup(&manifest_path)?;
         std::io::stdout()
@@ -447,6 +478,33 @@ pub(crate) fn editor_revert(mut args: EditorRevertArgs) -> Result<()> {
         add_studio_result(&mut output, studio);
     }
     print_json_result(&output, false)
+}
+
+/// The file `path` names: one of the project or of its history, else a script
+/// by any name `rbx sr` takes, of those the project has or had.
+fn requested_file(project_root: &Path, src_root: &Path, path: &Path) -> Result<PathBuf> {
+    let file = project_root.join(project_path(project_root, &path.to_string_lossy()));
+    if file.exists() || is_store_path(path) {
+        return Ok(file);
+    }
+    let removed = sync_history::removed_scripts(project_root)?;
+    let removed = (removed.iter())
+        .map(|path| project_root.join(path))
+        .collect::<Vec<_>>();
+    if removed.iter().any(|path| path_key(path) == path_key(&file)) {
+        return Ok(file);
+    }
+    let typed = path.to_string_lossy();
+    match script_there_or_removed(project_root, src_root, &typed, &removed) {
+        Err(_) if is_source_path(path) => Ok(file),
+        Err(error) => match leading_service(&typed, |name| DEFAULT_SYNC_SERVICES.contains(&name)) {
+            Some(service) => bail!(
+                "{error}. `rbx rev --service {service}` takes back the newest command that changed {service}, instances and scripts"
+            ),
+            None => Err(error),
+        },
+        script => script,
+    }
 }
 
 fn add_studio_result(output: &mut Value, mut studio: Value) {
@@ -476,16 +534,13 @@ fn project_relative_path(project_root: &Path, path: &Path) -> Result<PathBuf> {
 fn revert_sync_entry_file(
     args: EditorRevertArgs,
     project_root: PathBuf,
+    requested: &Path,
     file: sync_history::SyncEntryFile,
 ) -> Result<()> {
     if args.print {
         // A store is compressed bytecode; its text form is what a reader can
         // grep, the same rendering git diff shows through vc-textconv.
-        if file
-            .path
-            .extension()
-            .is_some_and(|extension| extension == "renium")
-        {
+        if is_store_path(&file.path) {
             let text = |piece: String| print!("{piece}");
             return crate::project::version_control::store_text_of(&file.bytes, text).with_context(
                 || format!("Could not decode the saved store {}", file.path.display()),
@@ -498,7 +553,7 @@ fn revert_sync_entry_file(
     }
     // A store and the scripts beside it belong together, so a store comes
     // back with its whole entry.
-    if crate::snapshot::export::is_store_path(&file.path) {
+    if is_store_path(&file.path) {
         bail!(
             "{} comes back with the whole sync: `rbx rev --sync {}`; `--print` shows what it held",
             file.path.display(),
@@ -513,14 +568,18 @@ fn revert_sync_entry_file(
         "command": file.command,
         "time": file.time,
     });
-    let requested = args
-        .path
-        .as_ref()
-        .map(|path| absolutize_under(&project_root, path));
-    if let Some(requested) = requested.filter(|path| path_key(path) != path_key(&target)) {
-        output["movedFrom"] = json!(path_to_sourcemap_relative(&project_root, &requested));
+    if path_key(requested) != path_key(&target) {
+        output["movedFrom"] = json!(path_to_sourcemap_relative(&project_root, requested));
     }
     apply_file_mutations(&BTreeMap::from([(target.clone(), file.bytes)]), &[])?;
+    if let Some(replaced) = context::running_entry(&project_root)
+        && let Some(id) = replaced.file_name()
+    {
+        output["undo"] = json!(format!("rbx rev --sync {}", id.to_string_lossy()));
+    }
+    if let Some(note) = file.note {
+        output["note"] = json!(note);
+    }
     let restored = vec![target];
     if let Some(studio) = apply_reverted_paths(args, project_root, restored)? {
         add_studio_result(&mut output, studio);

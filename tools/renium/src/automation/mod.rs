@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,6 +23,7 @@ pub(crate) mod reconcile;
 pub(crate) mod requires;
 pub(crate) mod runtime;
 pub(crate) mod script_edit;
+mod script_query;
 mod stdio_proxy;
 pub(crate) mod studio_args;
 pub(crate) mod tools;
@@ -483,6 +484,8 @@ pub struct State {
     studio_reopen_targets: Mutex<HashMap<String, StudioReopenTarget>>,
     resolved_universes: Mutex<HashMap<i64, i64>>,
     studio_launches: Mutex<HashMap<String, StudioLaunch>>,
+    /// The Edit runtimes that requests have worked with.
+    met_runtimes: Mutex<HashSet<String>>,
     reviews: Mutex<HashMap<String, Review>>,
     available_update: Mutex<Option<String>>,
     live_sync: live::Manager,
@@ -500,6 +503,7 @@ impl Default for State {
             studio_reopen_targets: Mutex::new(HashMap::new()),
             resolved_universes: Mutex::new(HashMap::new()),
             studio_launches: Mutex::new(HashMap::new()),
+            met_runtimes: Mutex::new(HashSet::new()),
             reviews: Mutex::new(HashMap::new()),
             available_update: Mutex::new(None),
             live_sync: live::Manager::default(),
@@ -515,6 +519,11 @@ impl State {
 
     pub fn available_update(&self) -> Option<String> {
         self.available_update.lock_recover().clone()
+    }
+
+    pub(crate) fn first_request_to(&self, runtime_id: &str) -> bool {
+        let mut met = self.met_runtimes.lock_recover();
+        !met.contains(runtime_id) && met.insert(runtime_id.to_string())
     }
 
     pub fn insert_context(&self, mut context: BoundContext) -> BoundContext {
@@ -556,7 +565,6 @@ impl State {
         self.contexts.lock_recover().get(&id).cloned()
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     pub fn clear_context_runtime(&self, id: u64) {
         if let Some(context) = self.contexts.lock_recover().get_mut(&id) {
             context.runtime_id = None;
@@ -564,7 +572,6 @@ impl State {
         }
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     pub fn contexts_for_runtime(&self, runtime_id: &str) -> Vec<BoundContext> {
         self.contexts
             .lock_recover()
@@ -587,7 +594,6 @@ impl State {
         Some(context.clone())
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     pub fn remember_studio_target(&self, context: &BoundContext, target: StudioReopenTarget) {
         let _ = write_studio_target_for_root(Path::new(&context.root), &target);
         self.studio_reopen_targets
@@ -701,7 +707,6 @@ impl State {
         );
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     pub fn clear_studio_launch(&self, context: &BoundContext) {
         self.studio_launches.lock_recover().remove(&context.project);
     }

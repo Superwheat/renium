@@ -1,7 +1,7 @@
 pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     (
         "native-probe",
-        "Examples:\n  rbx native-probe --pid 1234\n  rbx native-probe --pid 1234 --require-native",
+        "Examples:\n  rbx native-probe --pid 1234\n  rbx native-probe --pid 1234 --require-native\n  rbx native-probe --studio PATH_TO_STUDIO_EXECUTABLE",
     ),
     (
         "native-patch",
@@ -13,7 +13,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "fps",
-        "Examples:\n  rbx fps unlock --global\n  rbx fps status --global\n  rbx fps default --global\n  rbx fps unlock\n  rbx fps unlock --player 1\n  rbx fps unlock --server\n  rbx fps default\n  rbx fps status",
+        "Examples:\n  rbx fps unlock --global\n  rbx fps status --global\n  rbx fps default --global\n  rbx fps unlock\n  rbx fps unlock -p 1\n  rbx fps unlock --server\n  rbx fps default\n  rbx fps status",
     ),
     (
         "publish",
@@ -25,7 +25,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "perf",
-        "Examples:\n  rbx perf snapshot --player 1\n  rbx perf start --player 1 --seconds 10\n  rbx perf stop --player 1 --capture ID\n  rbx perf export --player 1 --capture ID",
+        "Examples:\n  rbx perf --player 1 --seconds 5   frame rate, slowest frames and scripts, memory\n  rbx perf --server --seconds 5\n  rbx perf heap --server --top 10   what stays in memory, and which script holds it\n\nTo act meanwhile:\n  rbx perf start --player 1 --seconds 60\n  rbx perf stop --player 1   the same answer; export writes every frame to a file\n\nOne frame in detail:\n  rbx perf micro-start --player 1\n  rbx perf micro-stop --player 1\n  rbx perf analyze PATH.gprx --scope ShopGlow",
     ),
     (
         "gfx",
@@ -48,7 +48,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ("xp", "Examples:\n  rbx xp src/Workspace/Door"),
     (
         "cfg",
-        "Examples:\n  rbx cfg list\n  rbx cfg get liveSync.initialSyncPriority\n  rbx cfg set liveSync.initialSyncPriority reconcile",
+        "Examples:\n  rbx cfg list\n  rbx cfg get liveSync.initialSyncPriority\n  rbx cfg set liveSync.initialSyncPriority reconcile\n  rbx cfg set services Workspace,Lighting",
     ),
     ("ad", "Examples:\n  rbx ad validate"),
     (
@@ -59,11 +59,11 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ("build", "Examples:\n  rbx build"),
     (
         "q",
-        "Examples:\n  rbx q Place.rbxl -n Reward\n  rbx q Place.rbxl --source \"Free car\"\n  rbx q Place.rbxl -c Workspace --props PlayerCharacterDestroyBehavior,Gravity",
+        "Examples:\n  rbx q Place.rbxl -n Reward\n  rbx q Place.rbxl 'is:Script Enabled=false'\n  rbx q Place.rbxl --source \"Free car\"\n  rbx q Place.rbxl -c Workspace --props PlayerCharacterDestroyBehavior,Gravity",
     ),
     (
         "cmp",
-        "Examples:\n  rbx cmp Place.rbxl\n  rbx cmp Before.rbxl After.rbxlx --all\n  rbx cmp HEAD\n  rbx cmp studio --path Workspace.Map",
+        "Examples:\n  rbx cmp Place.rbxl\n  rbx cmp Before.rbxl After.rbxlx --all\n  rbx cmp HEAD\n  rbx cmp lobby arena   # two places of the project\n  rbx cmp studio --path Workspace.Map\n  rbx cmp Car.rbxm --path Workspace.Cars.Car",
     ),
     ("dr", "Examples:\n  rbx dr"),
     (
@@ -72,7 +72,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "docs",
-        "Examples:\n  rbx docs sync\n  rbx docs Humanoid\n  rbx docs Humanoid.MoveTo\n  rbx docs UpdateAsync\n  rbx docs data stores retry\n  rbx docs undo a change\n  rbx docs",
+        "Examples:\n  rbx docs sync\n  rbx docs Humanoid\n  rbx docs Humanoid.MoveTo Humanoid.Died\n  rbx docs UpdateAsync\n  rbx docs data stores retry\n  rbx docs undo a change\n  rbx docs",
     ),
     ("dm", "Examples:\n  rbx dm list"),
     ("so", "Examples:\n  rbx so Place.rbxl\n  rbx so 123:456"),
@@ -86,7 +86,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "ip",
-        "Examples:\n  rbx ip ./Shared.server.luau --path-json '[\"ServerScriptService\",\"Shared\"]'\n  rbx ip ./SharedFolder --destination src/ReplicatedStorage/Shared --dry-run\n  rbx mip ServerStorage Cars -m car.rbxm   # model files",
+        "Examples:\n  rbx ip ./Shared.server.luau --path-json ServerScriptService.Shared\n  rbx ip ./SharedFolder --destination src/ReplicatedStorage/Shared --dry-run\n  rbx mip ServerStorage Cars -m car.rbxm   # model files",
     ),
     (
         "cr",
@@ -94,17 +94,20 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "cp",
-        "Examples:\n  rbx cp Workspace Lobby.Pad -n Pad2\n  rbx cp Workspace Lobby.Pad -I ReplicatedStorage.Models",
+        "Examples:\n  rbx cp Workspace Lobby.Pad -n Pad2\n  rbx cp Workspace.Lobby.Pad ReplicatedStorage.Models",
     ),
     (
         "mv",
-        "Examples:\n  rbx mv Workspace Lobby.Pad -I Props\n  rbx mv Workspace Lobby.Pad -I ReplicatedStorage.Props",
+        "Examples:\n  rbx mv Workspace Lobby.Pad Lobby.Sign -I Props\n  rbx mv Workspace Lobby.Pad -I ReplicatedStorage.Props\n  rbx mv Workspace Map --where 'SM_Barrier*' -I Map.Barriers",
     ),
     (
         "rn",
         "Examples:\n  rbx rn Workspace Lobby.Door Gate\n  rbx rn Workspace Lobby --where Glass --replace Glass Window",
     ),
-    ("rm", "Examples:\n  rbx rm Workspace Lobby.Door"),
+    (
+        "rm",
+        "Examples:\n  rbx rm Workspace Lobby.Door Lobby.Sign\n  rbx rm Workspace Lobby --where Trim",
+    ),
     ("upl", "Examples:\n  rbx upl ReplicatedStorage.testPackage"),
     ("pd", "Examples:\n  rbx pd ReplicatedStorage.testPackage"),
     (
@@ -126,7 +129,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ("co", "Examples:\n  rbx co --player 1 --limit 20"),
     (
         "l",
-        "Examples:\n  rbx l \"return game.PlaceId\"\n  rbx l --server \"return DataService.get(me).Coins, stand(me, workspace.Lobby.Pad)\"\n\nNames in every Play chunk (also lc, wait and the chunks of play and test); your own locals win:\n  me, p1 to p8                      players, numbered like the clients\n  char(p) root(p) hum(p)            of the living character, after a respawn if need be\n  Name                              the ModuleScript of that name, required\n  stand(who, where)                 put a character on a part, position or player; what happened next\n  change(what, act, seconds)        before, after and the seconds an act took to show\n  till(condition, seconds)          its value once it holds, or false and why not\n  rec(thing, ...) then rec()        record health, values, children, remotes, rec(Module, \"Fn\"); the lines\n  saved(who)                        what the stores hold for a player (with --saves copy)\n\nNote: Edit-mode chunks run in the plugin thread (auto-yielded by Renium's sandbox); yield with task.wait() in long loops.",
+        "Examples:\n  rbx l \"return game.PlaceId\"\n  rbx l --server \"return DataService.get(me).Coins, stand(me, workspace.Lobby.Pad)\"\n\nNames in every Play chunk (also lc, wait and the chunks of play and test); your own locals win:\n  me, p1, p2 ...                    players, by the number that -p takes\n  char(p) root(p) hum(p)            of the living character, after a respawn if need be\n  Name                              the ModuleScript of that name, required\n  stand(who, where)                 put a character on a part, position or player; what happened next\n  change(what, act, seconds)        before, after and the seconds an act took to show\n  till(condition, seconds)          its value once it holds, or false and why not\n  rec(thing, ...) then rec()        record health, values, children, remotes, rec(Module, \"Fn\"); the lines\n  saved(who)                        what the stores hold for a player (with --saves copy)\n\nNote: Edit-mode chunks run in the plugin thread (auto-yielded by Renium's sandbox); yield with task.wait() in long loops.",
     ),
     (
         "lc",
@@ -140,8 +143,14 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
         "pf",
         "Examples:\n  rbx pf ls\n  rbx pf use iphone-11\n  rbx pf show\n  rbx pf off\n  rbx pf adv cpu=25 cores=2 headroom=1g prio=low",
     ),
-    ("as", "Examples:\n  rbx as \"sports car\" --limit 10"),
-    ("ai", "Examples:\n  rbx ai 123456789"),
+    (
+        "as",
+        "Examples:\n  rbx as \"sports car\" --limit 10\n  rbx as \"coin icon\" --type Decal",
+    ),
+    (
+        "ai",
+        "Examples:\n  rbx ai 123456789 --parent Workspace.Trees --name Palm",
+    ),
     ("gm", "Examples:\n  rbx gm \"small wooden cabin\""),
     ("js", "Examples:\n  rbx js job-id --wait-seconds 30"),
     (
@@ -194,7 +203,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "inp",
-        "Actions (name value): kd KEY, ku KEY, key KEY [2s], hold KEY MS, stick L|R X,Y, trigger L2|R2 VALUE, text STRING, click PATH|X,Y (X,Y@WIDTH for a point read off a picture WIDTH wide), right PATH|X,Y, down PATH|X,Y, up [PATH|X,Y], move PATH|X,Y, drag FROM TO [MS], su/sd PATH|X,Y, wait MS (also 300ms or 0.3s; up to 60s), wait-for PATH [5s|300ms], wait-gone PATH [5s], wait-any A|B [5s], wait-clickable PATH [5s], click-if-visible PATH, dismiss [X,Y], press LABEL|X,Y, and last shot FILE.png. On Windows Play clients the keys Roblox binds itself act as for a player (1-9 equip hotbar tools, Tab, Escape, F9), and click X,Y on a hotbar slot selects it. Gamepad actions are Windows Play clients only: buttons (ButtonA/B/X/Y, ButtonL1/R1/L2/R2/L3/R3, ButtonStart, ButtonSelect, DPadUp/Down/Left/Right) use kd/ku/key/hold; stick L|R takes X,Y in -1..1 (+Y up); trigger L2|R2 takes VALUE in 0..1. The virtual controller appears on the first gamepad action in the first free gamepad slot (Gamepad1 unless a real controller holds it) and disconnects when Play ends. Keys, mouse buttons, gamepad buttons, sticks and triggers stay as set across calls until changed or Play ends; a failed action releases held inputs. drag presses at FROM, moves every frame for MS (default 300) and releases at TO. dismiss closes the Roblox prompt at the screen center (or X,Y) with its own Cancel/No/Close/OK button, hides it when that fails, and releases Roblox keyboard focus; press presses one named Roblox prompt button, and press Buy confirms a Studio test purchase.\n\nA click waits up to 2 s for its target. After the last action the call waits for a still screen, up to 1.5 s, and answers changed: the windows and Roblox menus that opened and closed, texts, leaderstats and attributes before and after, the character's way, health and tool, or that nothing did. wait-for and wait-gone also take values: 'Shop.Title.Text~=\"\"', 'me@Coins>=50', 'A|B', 'A and not B'.\n\nExamples:\n  rbx inp -p 1 click Shop.Buy click Shop.Confirm --read Shop.Title.Text me@Coins\n  rbx inp -p 1 click \"Shop.BuyButton\" key E --shot\n  rbx inp -p 2 hold W 3000\n  rbx inp -p 2 kd W wait 1.5s kd D wait 800 ku D ku W\n  rbx inp -p 1 key DPadDown wait 200 key ButtonA\n  rbx inp -p 1 stick L 0,1 wait 500 stick L 0,0 trigger R2 0.7\n  rbx inp -p 1 dismiss key E\n  rbx inp -p 1 drag Settings.Volume.Knob 315,430",
+        "Actions (name value): kd KEY, ku KEY, key KEY [2s], hold KEY MS, stick L|R X,Y, trigger L2|R2 VALUE, text STRING, click PATH|X,Y (X,Y@WIDTH for a point read off a picture WIDTH wide), right PATH|X,Y, down PATH|X,Y|KEY, up [PATH|X,Y|KEY], move PATH|X,Y, drag FROM TO [MS], su/sd PATH|X,Y, wait MS (also 300ms or 0.3s; up to 60s), wait-for PATH [5s|300ms], wait-gone PATH [5s], wait-any A|B [5s], wait-clickable PATH [5s], click-if-visible PATH, dismiss [X,Y], press LABEL|X,Y, and last shot FILE.png. On Windows Play clients the keys Roblox binds itself act as for a player (1-9 equip hotbar tools, Tab, Escape, F9), and click X,Y on a hotbar slot selects it. Gamepad actions are Windows Play clients only: buttons (ButtonA/B/X/Y, ButtonL1/R1/L2/R2/L3/R3, ButtonStart, ButtonSelect, DPadUp/Down/Left/Right) use kd/ku/key/hold; stick L|R takes X,Y in -1..1 (+Y up); trigger L2|R2 takes VALUE in 0..1. The virtual controller appears on the first gamepad action in the first free gamepad slot (Gamepad1 unless a real controller holds it) and disconnects when Play ends. Keys, mouse buttons, gamepad buttons, sticks and triggers stay as set across calls until changed or Play ends; a failed action releases held inputs. drag presses at FROM, moves every frame for MS (default 300) and releases at TO. dismiss closes the Roblox prompt at the screen center (or X,Y) with its own Cancel/No/Close/OK button, hides it when that fails, and releases Roblox keyboard focus; press presses one named Roblox prompt button, and press Buy confirms a Studio test purchase.\n\nA click waits up to 2 s for its target. After the last action the call waits for a still screen, up to 1.5 s, and answers changed: the windows and Roblox menus that opened and closed, texts, leaderstats and attributes before and after, the character's way, health and tool, or that nothing did. wait-for and wait-gone also take values: 'Shop.Title.Text~=\"\"', 'me@Coins>=50', 'A|B', 'A and not B'.\n\nExamples:\n  rbx inp -p 1 click Shop.Buy click Shop.Confirm --read Shop.Title.Text me@Coins\n  rbx inp -p 1 click \"Shop.BuyButton\" key E --shot\n  rbx inp -p 2 hold W 3000\n  rbx inp -p 2 kd W wait 1.5s kd D wait 800 ku D ku W\n  rbx inp -p 1 key DPadDown wait 200 key ButtonA\n  rbx inp -p 1 stick L 0,1 wait 500 stick L 0,0 trigger R2 0.7\n  rbx inp -p 1 dismiss key E\n  rbx inp -p 1 drag Settings.Volume.Knob 315,430",
     ),
     (
         "rs",
@@ -243,7 +252,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "rev",
-        "Examples:\n  rbx rev --list\n  rbx rev --path src/ServerScriptService/Main.server.luau\n  rbx rev --sync latest\n  rbx rev --service Workspace --settings-id editor:item",
+        "Examples:\n  rbx rev --list\n  rbx rev --path src/ServerScriptService/Main.server.luau\n  rbx rev --sync latest\n  rbx rev --service Workspace",
     ),
     (
         "me",
@@ -251,12 +260,15 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "f",
-        "Examples:\n  rbx f Workspace -n Door --limit 5\n  rbx f ReplicatedStorage --path Vehicles.Cars -c Model",
+        "Examples:\n  rbx f Workspace -n Door --limit 5\n  rbx f 'is:BasePart Size.Y>50' --count-by className\n  rbx f ReplicatedStorage --path Vehicles.Cars -c Model",
     ),
-    ("tr", "Examples:\n  rbx tr Workspace Door --depth 2"),
+    (
+        "tr",
+        "Examples:\n  rbx tr Workspace Door --depth 2\n  rbx tr Lobby.Shop StarterGui.Shop",
+    ),
     (
         "in",
-        "Examples:\n  rbx in Workspace Lobby.Door\n  rbx in Workspace.Lobby.Door -F props",
+        "Examples:\n  rbx in Workspace Lobby.Door\n  rbx in Workspace.Lobby.Door -F props\n  rbx in Workspace.Lobby.Door.Size",
     ),
     (
         "bg",
@@ -264,7 +276,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "bs",
-        "Examples:\n  rbx bs Workspace Lobby.Door -p Transparency=0.5\n  rbx bs Workspace Lobby.Door -p Title -S attribute --str Gate",
+        "Examples:\n  rbx bs Workspace Lobby.Door Lobby.Gate -p Transparency=0.5 -p @Title=Gate\n  rbx bs Workspace Lobby.Door -p Position.Y=9 -p 'Size=Vector3.new(4,8,1)'\n  rbx bs Workspace Map --where 'is:BasePart Cone' -p Position.Y+=2 -p 'Size*=1.5'\n  rbx bs Workspace Map --where is:Model -p PrimaryPart=Body",
     ),
     (
         "bss",
@@ -304,11 +316,11 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ("lks", "Examples:\n  rbx lks\n  rbx lks --experience"),
     (
         "lka",
-        "Examples:\n  rbx lka --service ReplicatedStorage --path '[\"Shared\"]' --source src/Shared.luau",
+        "Examples:\n  rbx lka --path ReplicatedStorage.Shared.Logger --source links/Logger.luau",
     ),
     (
         "lkp",
-        "Examples:\n  rbx lkp --service ReplicatedStorage --path '[\"Vehicles\",\"Car\"]'\n  rbx lkp --share --service ReplicatedStorage --path '[\"ReplicatedStorage\",\"Public\"]'",
+        "Examples:\n  rbx lkp --path ReplicatedStorage.Vehicles.Car\n  rbx lkp --share --path ReplicatedStorage.Public",
     ),
     ("lkd", "Examples:\n  rbx lkd --id shared-module"),
     (
@@ -330,6 +342,6 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
         "pa",
         "Examples:\n  rbx pa 123456 \"Lobby\" --game-id 654321 --alias lobby",
     ),
-    ("pn", "Examples:\n  rbx pn 123456 main"),
+    ("pn", "Examples:\n  rbx pn 123456 lobby"),
     ("po", "Examples:\n  rbx po 123456 789012"),
 ];

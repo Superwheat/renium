@@ -157,7 +157,7 @@ def pull_undo_refused_after_a_newer_edit(ctx: Context):
     ctx.rbx("pl", timeout=120)
     ctx.write(MAIN, "return 63\n")
     refused = ctx.rbx("rev", "--sync", "latest", ok=False, timeout=60)
-    ctx.expect_in("newer", refused.error.lower(), "newer-edits refusal")
+    ctx.expect_in("later edits", refused.error.lower(), "later-edits refusal")
     ctx.expect(ctx.read(MAIN) == "return 63\n", "the newer edit survives")
 
 
@@ -579,7 +579,7 @@ def revert_refuses_newer_edits(ctx: Context):
     ctx.rbx("lof", timeout=60)
     ctx.write(MAIN, "return 124\n")
     refused = ctx.rbx("rev", "--sync", "latest", ok=False, timeout=60)
-    ctx.expect_in("newer", refused.error.lower(), "newer-edits refusal")
+    ctx.expect_in("later edits", refused.error.lower(), "later-edits refusal")
     ctx.expect(ctx.read(MAIN) == "return 124\n", "the newer edit survives")
 
 

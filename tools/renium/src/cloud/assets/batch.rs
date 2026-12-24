@@ -431,7 +431,7 @@ impl Batch {
             }
             Ok((row, Some(value)))
         };
-        for ((file, original), response) in crate::cloud::read_many(&todo, check) {
+        for ((file, original), response) in crate::cloud::read_many(4, &todo, check) {
             match response {
                 Ok((row, asset)) => {
                     if &row != original {
@@ -609,12 +609,10 @@ fn audit(project: &config::LoadedProject, journal: &Path, replace: bool) -> Resu
     let source = root.join(&project.project.source_root);
     let mut references = Vec::new();
     let mut replaced = 0usize;
-    let mut temporary = 0usize;
-    for service in storage::service_directories(&source)? {
-        let Some(path) = storage::settings_path(&service).filter(|p| p.is_file()) else {
-            continue;
-        };
-        let before = fs::read(&path)?;
+    for path in storage::stores_beside(&source)? {
+        let _lock = replace
+            .then(|| crate::bytecode::acquire_settings_file_lock(&path))
+            .transpose()?;
         let mut doc = SettingsBytecode::read_file(&path)?;
         let mut changed = false;
         for row in &mut doc.instances {
@@ -624,10 +622,7 @@ fn audit(project: &config::LoadedProject, journal: &Path, replace: bool) -> Resu
                         *uri = to.to_owned();
                         changed = true;
                         replaced += 1;
-                    } else {
-                        if uri.starts_with("rbxasset://Renium-") {
-                            temporary += 1;
-                        }
+                    } else if uri.starts_with("rbxasset://Renium-") {
                         references.push(json!({"store":path,"id":row.settings_id,"name":row.name,"field":name,"uri":uri}));
                     }
                 });
@@ -635,13 +630,14 @@ fn audit(project: &config::LoadedProject, journal: &Path, replace: bool) -> Resu
         }
         if changed {
             ensure!(
-                fs::read(&path)? == before && !path.is_symlink(),
-                "Store changed. Rerun `rbx iu --audit` before replacing"
+                !path.is_symlink(),
+                "{} is a link; replace in the project it leads to",
+                path.display()
             );
             atomic_write_file(&path, &encode_settings_bytecode(&doc)?)?;
         }
     }
-    Ok(json!({"replaced":replaced,"remainingTemporary":temporary,"references":references}))
+    Ok(json!({"replaced":replaced,"remainingTemporary":references.len(),"references":references}))
 }
 
 #[test]

@@ -1,0 +1,156 @@
+//! Scripts that a store of the files has no instance of while their files are
+//! there: Git can bring a store back from before they were synced. A script
+//! goes with its file, so a push and a merge read the store with them.
+
+use super::merge::source_paths_by_settings_index;
+use super::*;
+
+/// The scripts `change` would remove whose files are there, by their rows in
+/// `previous`.
+fn kept_scripts(
+    store: &Path,
+    change: &PreparedEditorSettingsChange,
+    has_file: &dyn Fn(&Path) -> bool,
+) -> Result<Vec<usize>> {
+    let ids = (change.current.instances.iter())
+        .filter(|instance| is_lua_source_class(&instance.class_name))
+        .map(|instance| instance.settings_id.as_str())
+        .collect::<HashSet<_>>();
+    let removed = |instance: &SettingsBytecodeInstance| {
+        is_lua_source_class(&instance.class_name) && !ids.contains(instance.settings_id.as_str())
+    };
+    if !change.previous.instances.iter().any(removed) {
+        return Ok(Vec::new());
+    }
+    let taken = (source_paths_by_settings_index(&change.current, store)?.into_iter())
+        .flatten()
+        .collect::<HashSet<_>>();
+    let files = source_paths_by_settings_index(&change.previous, store)?;
+    Ok((change.previous.instances.iter().zip(files).enumerate())
+        .filter(|(_, (instance, file))| {
+            let file = file.as_ref().filter(|file| !taken.contains(*file));
+            removed(instance) && file.is_some_and(|file| has_file(file))
+        })
+        .map(|(row, _)| row)
+        .collect())
+}
+
+/// `files` with each store as holding its `kept_scripts`, if any has some.
+pub(super) fn with_kept_scripts(
+    files: &ProjectSnapshot,
+    prepared: &HashMap<PathBuf, PreparedEditorSettingsChange>,
+    has_file: &dyn Fn(&Path) -> bool,
+) -> Result<Option<ProjectSnapshot>> {
+    let mut whole = None;
+    for (path, change) in prepared {
+        let kept = kept_scripts(path, change, has_file)?;
+        if kept.is_empty() {
+            continue;
+        }
+        let mut store = settings_document(files.entries.get(path))?;
+        let mut rows = (store.instances.iter().enumerate())
+            .map(|(row, instance)| (instance.settings_id.clone(), row))
+            .collect();
+        for row in kept {
+            give_instance(&mut store, &change.previous, row, &mut rows);
+        }
+        (whole.get_or_insert_with(|| files.clone()).entries).insert(
+            path.clone(),
+            SnapshotEntry::File(encode_settings_bytecode(&store)?),
+        );
+    }
+    Ok(whole)
+}
+
+/// Adds the instance `from` has at `row`, below what holds it there.
+pub(super) fn give_instance(
+    store: &mut SettingsBytecode,
+    from: &SettingsBytecode,
+    row: usize,
+    rows: &mut HashMap<String, usize>,
+) -> usize {
+    let instance = &from.instances[row];
+    if let Some(held) = rows.get(&instance.settings_id) {
+        return *held;
+    }
+    let parent = (instance.parent_index).map(|parent| give_instance(store, from, parent, rows));
+    let same = |held: &SettingsBytecodeInstance| {
+        held.parent_index == parent
+            && held.name == instance.name
+            && held.class_name == instance.class_name
+    };
+    let given = store.instances.iter().position(same).unwrap_or_else(|| {
+        store.instances.push(SettingsBytecodeInstance {
+            parent_index: parent,
+            ..instance.clone()
+        });
+        store.instances.len() - 1
+    });
+    rows.insert(instance.settings_id.clone(), given);
+    given
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A store without its scripts removes those whose files are gone too.
+    #[test]
+    fn a_store_from_before_its_scripts_keeps_those_that_have_files() -> Result<()> {
+        const STORE: &str = "src/ReplicatedStorage/__roblox_sync_settings.renium";
+        const NESTED: &str = "src/ReplicatedStorage/Folder/Nested.luau";
+        const PLAIN: &str = "src/ReplicatedStorage/Plain.luau";
+        let project = |rows: &[&str], files: &[&str]| -> Result<ProjectSnapshot> {
+            let instance = |(id, class, parent): (&str, &str, Option<usize>)| {
+                SettingsBytecodeInstance::new(id.into(), id.into(), class.into(), parent)
+            };
+            let all = [
+                ("ReplicatedStorage", "ReplicatedStorage", None),
+                ("Folder", "Folder", Some(0)),
+                ("Nested", "ModuleScript", Some(1)),
+                ("Plain", "ModuleScript", Some(0)),
+            ];
+            let store = encode_settings_bytecode(&SettingsBytecode {
+                version: SETTINGS_BINARY_VERSION,
+                instances: (all.into_iter())
+                    .filter(|(id, ..)| rows.contains(id))
+                    .map(instance)
+                    .collect(),
+            })?;
+            let mut entries = BTreeMap::from([(STORE.into(), SnapshotEntry::File(store))]);
+            for file in files {
+                entries.insert(file.into(), SnapshotEntry::File(b"return 1".to_vec()));
+            }
+            Ok(ProjectSnapshot { entries })
+        };
+        let rows = ["ReplicatedStorage", "Folder", "Nested", "Plain"];
+        let synced = project(&rows, &[NESTED, PLAIN])?;
+        for (held, files, removed) in [
+            (&rows[..1], &[NESTED, PLAIN][..], &[][..]),
+            (&rows[..2], &[NESTED, PLAIN], &[]),
+            (&rows[..3], &[NESTED, PLAIN], &[]),
+            (&rows[..1], &[PLAIN], &[NESTED, STORE]),
+            (&rows[..1], &[], &[NESTED, PLAIN, STORE]),
+        ] {
+            let editor = project(held, files)?;
+            let (merged, conflicts, changes) = merge_snapshots_with_changes(
+                Some(&synced),
+                &editor,
+                &synced,
+                ConflictPreference::None,
+                None,
+            )?;
+            assert!(conflicts.is_empty(), "{held:?} {files:?}");
+            let kept = |file: &&str| merged.entries.contains_key(Path::new(file));
+            assert_eq!(
+                [NESTED, PLAIN].into_iter().filter(kept).collect::<Vec<_>>(),
+                files
+            );
+            let mut sent = changes.studio.into_iter().collect::<Vec<_>>();
+            sent.sort_by_key(|path| (path == Path::new(STORE), path.clone()));
+            let removed = removed.iter().map(PathBuf::from).collect::<Vec<_>>();
+            assert_eq!(sent, removed, "{held:?} {files:?}");
+        }
+        Ok(())
+    }
+}

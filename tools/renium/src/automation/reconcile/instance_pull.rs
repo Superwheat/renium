@@ -590,6 +590,12 @@ impl ScopedPull {
             );
             Ok(None)
         };
+        if let Some(loaded) = config::try_load_project(None, Some(&args.project_root))?
+            && config::project_requires_temporary_stage(&loaded)?
+        {
+            return not_taken("the project maps files into its services");
+        }
+        let stores = held_stores(&self.held.project);
         let mut plans = Vec::new();
         for service in &self.services {
             let Some(Some(entries)) = self
@@ -608,13 +614,12 @@ impl ScopedPull {
                     entries.len()
                 ));
             }
-            let held = (self.stores.get(service))
-                .and_then(|store| Some((store, self.held.project.entries.get(store)?)));
-            let Some((store, SnapshotEntry::File(bytes))) = held else {
+            let held = stores.iter().find(|(name, ..)| name == service);
+            let Some((_, store, SnapshotEntry::File(bytes))) = held else {
                 return not_taken("the baseline holds no store of a service");
             };
             match StoreInstancePull::plan(service, bytes, entries) {
-                Ok(plan) => plans.push((store, bytes, plan)),
+                Ok(plan) => plans.push((*store, bytes, plan)),
                 Err(reason) => return not_taken(&reason),
             }
         }

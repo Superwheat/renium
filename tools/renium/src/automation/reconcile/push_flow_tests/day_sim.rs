@@ -930,6 +930,7 @@ impl<'a> Day<'a> {
             crate::bytecode::add_batch::parse_batch_ops(&json!([op]).to_string())?,
             &resolve,
             crate::bytecode::ScriptFiles::TakenIn,
+            &crate::bytecode::target::MappedStores::default(),
             false,
             false,
         )
@@ -1056,7 +1057,7 @@ impl<'a> Day<'a> {
         if setup.error.is_some() && !setup.conflicts.is_empty() && self.rng.below(2) == 0 {
             let all = self.rng.below(3);
             let mut decisions = BTreeMap::new();
-            for conflict in &setup.conflicts {
+            for conflict in setup.conflicts.iter() {
                 let side = match conflict.only {
                     Some(side) => side,
                     None if all == 0 || all == 1 && self.rng.below(2) == 0 => ConflictSide::Editor,
@@ -1065,7 +1066,7 @@ impl<'a> Day<'a> {
                 yields[usize::from(side == ConflictSide::Editor)] = true;
                 decisions.insert(conflict.id.clone(), side);
             }
-            for conflict in &setup.conflicts {
+            for conflict in setup.conflicts.iter() {
                 log.push(format!("  {} {}", conflict.id, conflict.detail));
             }
             log.push(format!("lon --resolve {decisions:?}"));

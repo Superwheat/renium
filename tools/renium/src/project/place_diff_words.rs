@@ -53,6 +53,33 @@ pub(super) fn source_change(
     json!({"name": "Source", "lines": lines})
 }
 
+/// The numbers in which two values that print the same differ, with all
+/// their digits: `Size.y 4 -> 4.0002`.
+fn exact_changes(name: &str, before: &Value, after: &Value, changes: &mut Vec<String>) {
+    let exact = |value: &Value| match value.as_f64() {
+        Some(number) if f64::from(number as f32) == number => (number as f32).to_string(),
+        _ => value.to_string(),
+    };
+    match (before, after) {
+        (Value::Object(before), Value::Object(after)) => {
+            for (key, before) in before {
+                if let Some(after) = after.get(key) {
+                    exact_changes(&format!("{name}.{key}"), before, after, changes);
+                }
+            }
+        }
+        (Value::Array(before), Value::Array(after)) => {
+            for (at, (before, after)) in before.iter().zip(after).enumerate() {
+                exact_changes(&format!("{name}[{}]", at + 1), before, after, changes);
+            }
+        }
+        _ if before != after => {
+            changes.push(format!("{name} {} -> {}", exact(before), exact(after)));
+        }
+        _ => {}
+    }
+}
+
 /// What an instance only one place has adds to its entry: a script its text.
 pub(super) fn describe_one_sided(entry: &mut Value, instance: &SettingsBytecodeInstance) {
     if is_lua_source_class(&instance.class_name) {
@@ -116,18 +143,14 @@ fn cut(text: String) -> String {
 fn field_text(class: &str, field: &Value, attribute: bool) -> String {
     let name = field["name"].as_str().unwrap_or_default();
     let side = |key: &str| {
-        let value = &field[key];
         if field[format!("{key}Present")] != json!(false) {
-            return cut(value_text(value, Place::Row));
+            return (Some(field[key].clone()), "");
         }
         let default = (!attribute)
             .then(|| rbx_reflection_database::get().ok())
             .flatten()
             .and_then(|database| reflection_default_settings_value(database, class, name));
-        match default {
-            Some(default) => format!("{} (default)", cut(value_text(&default, Place::Row))),
-            None => "none".to_string(),
-        }
+        (default, " (default)")
     };
     let at = if attribute { "@" } else { "" };
     if name == "Tags" && !attribute {
@@ -136,7 +159,24 @@ fn field_text(class: &str, field: &Value, attribute: bool) -> String {
     if let Some(change) = field.get("diff") {
         return format!("{at}{name} changed: {}", cut(change.to_string()));
     }
-    format!("{at}{name} {} -> {}", side("before"), side("after"))
+    let (before, after) = (side("before"), side("after"));
+    let text = |(value, note): &(Option<Value>, &str)| match value {
+        Some(value) => format!("{}{note}", cut(value_text(value, Place::Row))),
+        None => "none".to_string(),
+    };
+    let change = [text(&before), text(&after)];
+    if let (Some(before), Some(after)) = (&before.0, &after.0)
+        && value_text(before, Place::Row) == value_text(after, Place::Row)
+    {
+        let mut changes = Vec::new();
+        let name = format!("{at}{name}");
+        let [before, after] = [before, after].map(crate::settings::held::resolve);
+        exact_changes(&name, &before, &after, &mut changes);
+        if !changes.is_empty() {
+            return cut(changes.join(", "));
+        }
+    }
+    format!("{at}{name} {} -> {}", change[0], change[1])
 }
 
 fn tag_change(field: &Value) -> String {
@@ -227,23 +267,27 @@ fn move_line(one: &Move) -> String {
         }
     }
     let count = named.len();
-    let mut line = (named.iter().take(6))
+    let mut line = (named.iter().take(NAMED))
         .map(|path| path.as_str())
         .collect::<Vec<_>>()
         .join(", ");
-    let rest = one.paths.len() - count.min(6);
+    let rest = one.paths.len() - count.min(NAMED);
     if rest > 0 {
         let _ = write!(line, " and {rest} more");
     }
     let straight = (one.turn.iter().enumerate()).all(|(index, value)| {
         (value - f64::from(u8::from(index % 4 == 0))).abs() <= SAME_MOVE_TURN
     });
-    if straight {
+    let far = one.by.map(f64::abs).into_iter().fold(0.0, f64::max);
+    if straight && far >= 1e-3 {
+        let steps = if far < 0.1 { 1000.0 } else { 100.0 };
         let by = one.by.map(|studs| {
-            let studs = (studs * 100.0).round() / 100.0;
+            let studs = (studs * steps).round() / steps;
             value_text(&json!(studs + 0.0), Place::Row)
         });
         let _ = write!(line, " moved by {}", by.join(","));
+    } else if straight {
+        line.push_str(" turned by less than a tenth of a degree");
     } else {
         line.push_str(" moved and turned");
     }
@@ -280,6 +324,8 @@ struct Line {
     told: Told,
     /// The instance's class, and what only one place has inside it.
     class: String,
+    /// The lines of a script only one place has.
+    lines: usize,
     change: String,
     paths: Vec<String>,
 }
@@ -288,16 +334,31 @@ struct Line {
 const FOLDED: usize = 3;
 const NAMED: usize = 6;
 
+/// The first `named` of the names, and how many there are beside them.
+fn some_of<T: AsRef<str>>(names: &[T], named: usize) -> String {
+    let shown = names.iter().take(named).map(AsRef::as_ref);
+    let mut text = shown.collect::<Vec<_>>().join(", ");
+    if names.len() > named {
+        let _ = write!(text, " and {} more", names.len() - named);
+    }
+    text
+}
+
 impl Line {
     fn text(&self, lead: &str, all: bool) -> String {
         let change = match self.change.is_empty() {
             true => String::new(),
             false => format!(": {}", self.change),
         };
+        let class = match self.lines {
+            0 => self.class.clone(),
+            1 => format!("{}, 1 line", self.class),
+            lines => format!("{}, {lines} lines", self.class),
+        };
         if let [path] = &self.paths[..] {
-            return match *path == self.class {
+            return match *path == class {
                 true => format!("{lead}{path}{change}"),
-                false => format!("{lead}{path} ({}){change}", self.class),
+                false => format!("{lead}{path} ({class}){change}"),
             };
         }
         let above = |path: &str| path.rfind('.').map_or(0, |dot| dot + 1);
@@ -305,52 +366,46 @@ impl Line {
         while !self.paths.iter().all(|path| path.starts_with(&shared)) {
             shared.truncate(above(shared.trim_end_matches('.')));
         }
+        let names = self.paths.iter().map(|path| &path[shared.len()..]);
         let named = if all { self.paths.len() } else { NAMED };
-        let mut names = (self.paths.iter().take(named))
-            .map(|path| &path[shared.len()..])
-            .collect::<Vec<_>>()
-            .join(", ");
-        if self.paths.len() > named {
-            let _ = write!(names, " and {} more", self.paths.len() - named);
-        }
+        let names = some_of(&names.collect::<Vec<_>>(), named);
         let under = match shared.trim_end_matches('.') {
             "" => " instances".to_string(),
             shared => format!(" under {shared}"),
         };
         let count = self.paths.len();
-        format!("{lead}{count}{under} ({}){change}: {names}", self.class)
+        format!("{lead}{count}{under} ({class}){change}: {names}")
     }
 }
 
 /// Gathers the instances of which the same is told, and tells it of few of
 /// them one by one.
 fn folded(lines: Vec<Line>) -> Vec<Line> {
-    let mut groups = Vec::<Line>::new();
-    let mut known = HashMap::new();
+    let mut groups = Vec::<Vec<Line>>::new();
+    let mut known = HashMap::<_, usize>::new();
     for line in lines {
         let key = (line.told, line.class.clone(), line.change.clone());
         match known.entry(key) {
-            Entry::Occupied(at) => {
-                let group: &mut Line = &mut groups[*at.get()];
-                group.paths.extend(line.paths);
-            }
+            Entry::Occupied(at) => groups[*at.get()].push(line),
             Entry::Vacant(at) => {
                 at.insert(groups.len());
-                groups.push(line);
+                groups.push(vec![line]);
             }
         }
     }
+    let gathered = |group: Vec<Line>| {
+        let mut group = group.into_iter();
+        let mut first = group.next()?;
+        for line in group {
+            first.lines += line.lines;
+            first.paths.extend(line.paths);
+        }
+        Some(first)
+    };
     let mut lines = (groups.into_iter())
-        .flat_map(|group| match group.paths.len() >= FOLDED {
-            true => vec![group],
-            false => (group.paths.iter())
-                .map(|path| Line {
-                    told: group.told,
-                    class: group.class.clone(),
-                    change: group.change.clone(),
-                    paths: vec![path.clone()],
-                })
-                .collect(),
+        .flat_map(|group| match group.len() >= FOLDED {
+            true => gathered(group).into_iter().collect(),
+            false => group,
         })
         .collect::<Vec<_>>();
     lines.sort_by_key(|line| line.told);
@@ -359,49 +414,70 @@ fn folded(lines: Vec<Line>) -> Vec<Line> {
 
 #[derive(Default)]
 struct Parts {
+    /// Whether a script only one place has is printed with its text.
+    all: bool,
     scripts: Vec<Script>,
     instances: Vec<Line>,
     moves: Vec<Move>,
 }
 
 impl Parts {
-    fn script_of(&mut self, entry: &Value, side: &str, only_in: &str) -> bool {
+    /// Keeps the text of a script only one place has, to be printed.
+    fn script_text(&mut self, entry: &Value, side: &str, only_in: &str) -> bool {
         let Some(lines) = entry.get("lines").and_then(Value::as_array) else {
             return false;
         };
         let (path, class) = at(entry, side).unwrap_or_default();
-        let count = match lines.len() {
-            1 => "1 line".to_string(),
-            count => format!("{count} lines"),
+        let line = Line {
+            told: one_sided(side),
+            class: class.to_string(),
+            lines: lines.len(),
+            change: String::new(),
+            paths: vec![path],
         };
         self.scripts.push(Script {
-            title: format!("only in {only_in}: {path} ({class}, {count})"),
+            title: line.text(&format!("only in {only_in}: "), true),
             lines: strings(lines),
             indent: "  ",
         });
         true
     }
 
+    /// An instance only one place has, on one line with what is inside it.
     fn one_sided(&mut self, entry: &Value, side: &str, only_in: &str) {
-        let is_script = self.script_of(entry, side, only_in);
+        let (path, class) = at(entry, side).unwrap_or_default();
         let inside = entry["inside"].as_object();
-        if !is_script || inside.is_some() {
-            let (path, class) = at(entry, side).unwrap_or_default();
-            let inside = inside.map_or_else(String::new, |inside| format!(", {}", counted(inside)));
-            self.instances.push(Line {
-                told: if side == "after" {
-                    Told::New
-                } else {
-                    Told::Gone
-                },
-                class: format!("{class}{inside}"),
-                change: String::new(),
-                paths: vec![path],
-            });
+        let scripts = entry["scripts"].as_array().map_or(&[][..], Vec::as_slice);
+        let mut line = Line {
+            told: one_sided(side),
+            class: class.to_string(),
+            lines: 0,
+            change: String::new(),
+            paths: vec![path],
+        };
+        if let Some(inside) = inside {
+            line.class += &format!(", {}", counted(inside));
         }
-        for script in entry["scripts"].as_array().into_iter().flatten() {
-            self.script_of(script, side, only_in);
+        if self.all {
+            let is_script = self.script_text(entry, side, only_in);
+            for script in scripts {
+                self.script_text(script, side, only_in);
+            }
+            if is_script && inside.is_none() {
+                return;
+            }
+        } else {
+            let texts = std::iter::once(entry).chain(scripts);
+            let texts = texts.filter_map(|script| script["lines"].as_array());
+            line.lines = texts.map(Vec::len).sum();
+            if let [_, ..] = scripts {
+                let above = line.paths[0].len() + 1;
+                let names = scripts.iter().filter_map(|script| at(script, side));
+                let names = names.map(|(path, _)| path[above..].to_string());
+                line.change = format!("scripts {}", some_of(&names.collect::<Vec<_>>(), NAMED));
+            }
         }
+        self.instances.push(line);
     }
 
     fn both(&mut self, entry: &Value) {
@@ -431,6 +507,7 @@ impl Parts {
         let line = Line {
             told,
             class: class.to_string(),
+            lines: 0,
             change: words.join("; "),
             paths: vec![path],
         };
@@ -442,6 +519,14 @@ impl Parts {
             }),
             None => self.instances.push(line),
         }
+    }
+}
+
+fn one_sided(side: &str) -> Told {
+    if side == "after" {
+        Told::New
+    } else {
+        Told::Gone
     }
 }
 
@@ -496,7 +581,10 @@ pub(super) fn text(result: &Value, sides: &Sides<'_>, limit: Option<usize>) -> S
     if result["matches"] == true {
         return format!("{before} and {after} hold the same");
     }
-    let mut parts = Parts::default();
+    let mut parts = Parts {
+        all: limit.is_none(),
+        ..Parts::default()
+    };
     for entry in result["differences"].as_array().into_iter().flatten() {
         match entry["kind"].as_str() {
             Some("added") => parts.one_sided(entry, "after", after),
@@ -505,11 +593,18 @@ pub(super) fn text(result: &Value, sides: &Sides<'_>, limit: Option<usize>) -> S
         }
     }
     let mut text = format!("- {before}  + {after}\n");
+    let changed = parts.scripts.len();
+    parts.scripts.truncate(limit.unwrap_or(usize::MAX));
+    let more = changed - parts.scripts.len();
     script_lines(
         parts.scripts,
         limit.map_or(usize::MAX, |_| SCRIPT_LINES),
         &mut text,
     );
+    if more > 0 {
+        let _ = writeln!(text, "… {more} more changed scripts, --all prints them");
+    }
+    let texts_left = parts.instances.iter().any(|line| line.lines > 0);
     let mut shown = limit.unwrap_or(usize::MAX);
     let mut hidden = BTreeMap::new();
     let mut tell = |told: Told, count: usize, line: &dyn Fn() -> String| {
@@ -554,6 +649,9 @@ pub(super) fn text(result: &Value, sides: &Sides<'_>, limit: Option<usize>) -> S
             "… more instances: {}; --all prints them",
             kinds.join(", ")
         );
+    }
+    if texts_left && hidden.is_empty() {
+        text.push_str("--all prints the text of the scripts only one side has\n");
     }
     let unread = left_out(result);
     text.push_str("Everything else is the same");

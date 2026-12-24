@@ -1,12 +1,12 @@
-//! What Renium does for a chunk before and after it runs: the names a Play
-//! chunk uses without declaring them, returned values that fail one by one,
-//! and what a failed read could have meant.
+//! What Renium does for a chunk before and after it runs: the names it uses
+//! without declaring them, returned values that fail one by one, and what a
+//! failed read could have meant.
 use std::collections::HashMap;
-use std::sync::LazyLock;
 
 use full_moon::ast::{Expression, Field, LastStmt, Parameter, Prefix, Stmt, Var};
+use full_moon::node::Node;
 use full_moon::tokenizer::TokenReference;
-use regex::Regex;
+use full_moon::visitors::Visitor;
 
 use super::*;
 
@@ -25,8 +25,12 @@ const GLOBALS: &str = " _G _VERSION Axes BrickColor CFrame CatalogSearchParams C
     type typeof unpack utf8 vector version wait warn workspace xpcall ";
 
 const KEEP: &str = "__reniumKeep";
+/// Starts what a returned value that raised an error becomes, until
+/// `explain_fields` shows it as `error: ...`.
+const FAILED: &str = "\u{1}error: ";
 const LOOKUPS: usize = 4;
 const SHOWN_CHILDREN: usize = 8;
+const SHOWN_LINE: usize = 160;
 
 #[derive(Default)]
 struct FreeNames {
@@ -48,8 +52,7 @@ impl FreeNames {
     }
 
     fn is_free(&self, name: &str) -> bool {
-        !self.scopes.iter().any(|scope| scope.contains(name))
-            && !GLOBALS.contains(&format!(" {name} "))
+        !self.scopes.iter().any(|scope| scope.contains(name)) && !is_global(name)
     }
 
     fn read(&mut self, token: &TokenReference) {
@@ -155,28 +158,29 @@ impl Visitor for FreeNames {
 /// The names a chunk reads that nothing in it declares or assigns and that
 /// neither Luau nor Roblox has.
 fn free_names(code: &str) -> Vec<String> {
-    let parsed = parse_compiled_luau(code);
-    if !parsed.errors().is_empty() {
-        return Vec::new();
-    }
-    let mut found = FreeNames::default();
-    found.visit_ast(parsed.ast());
-    let FreeNames {
-        mut read, assigned, ..
-    } = found;
-    read.retain(|name| !assigned.contains(name));
-    read
+    let found = on_luau_parser_stack(|| {
+        let parsed = parse_compiled_luau(code);
+        let mut found = FreeNames::default();
+        if parsed.errors().is_empty() {
+            found.visit_ast(parsed.ast());
+        }
+        found.read.retain(|name| !found.assigned.contains(name));
+        found.read
+    });
+    found.unwrap_or_default()
 }
 
 /// Asks the plugin to declare the names the chunk of `request` uses without
-/// declaring them, and tells it which saves the game has touched when one of
-/// them is `saved`.
-pub(super) fn add_play_names(request: &mut Value, target: BridgeTarget, bridge: &BridgeServer) {
-    if target == BridgeTarget::Edit {
-        return;
-    }
-    let names = on_luau_parser_stack(|| free_names(request["code"].as_str().unwrap_or_default()))
-        .unwrap_or_default();
+/// declaring them, and tells it who `me` is on the server when that is not the
+/// first player, and which saves the game has touched when one of the names is
+/// `saved`.
+pub(super) fn add_play_names(
+    request: &mut Value,
+    bridge: &BridgeServer,
+    target: BridgeTarget,
+    player: Option<&str>,
+) {
+    let names = free_names(request["code"].as_str().unwrap_or_default());
     if names.is_empty() {
         return;
     }
@@ -184,8 +188,10 @@ pub(super) fn add_play_names(request: &mut Value, target: BridgeTarget, bridge: 
     if names.iter().any(|name| name == "saved") {
         request["stores"] = json!(saves::used_keys(bridge));
     }
-    #[cfg(not(windows))]
-    let _ = bridge;
+    if target == BridgeTarget::Server && player.is_some() {
+        let clients = bridge.play_runtimes(BridgeTarget::Client, request_edit_runtime().as_deref());
+        request["me"] = json!(BridgeServer::pick_client(&clients, player).map(|me| &me.player));
+    }
     request["names"] = json!(names);
 }
 
@@ -248,8 +254,9 @@ fn keep_each_value(code: &str) -> Option<String> {
 fn kept(code: &str, ast: &ast::Ast, values: &[&Expression]) -> Option<String> {
     let start = ast.tokens().next()?.token().start_position().bytes();
     let mut out = format!(
-        "{}local function {KEEP}(read) local got = table.pack(pcall(read)) if got[1] then return table.unpack(got, 2, got.n) end return \"error: \" .. tostring(got[2]) end ",
-        &code[..start]
+        "{}local function {KEEP}(read) local got = table.pack(pcall(read)) if got[1] then return table.unpack(got, 2, got.n) end return \"\\1error: \" .. {} end ",
+        &code[..start],
+        shown_in_luau("got[2]"),
     );
     let mut previous = start;
     for value in values {
@@ -264,9 +271,16 @@ fn kept(code: &str, ast: &ast::Ast, values: &[&Expression]) -> Option<String> {
     (!values.is_empty() && validate_luau_syntax(&out).is_ok()).then_some(out)
 }
 
+/// Luau for the text of a value: a table as JSON, any other as it prints.
+pub(super) fn shown_in_luau(value: &str) -> String {
+    format!(
+        "(type({value}) == 'table' and game:GetService('HttpService'):JSONEncode({value}) or tostring({value}))"
+    )
+}
+
 /// The chunk with every value of its last `return`, and every field of a
-/// table there, read on its own: one that fails becomes `"error: ..."` and
-/// the others stay. Lines keep their numbers.
+/// table there, read on its own: one that fails becomes `"error: ..."`, which
+/// fails the run, and the others stay. Lines keep their numbers.
 pub(super) fn keeps_good_values(code: String) -> String {
     on_luau_parser_stack(|| keep_each_value(&code))
         .ok()
@@ -277,9 +291,12 @@ pub(super) fn keeps_good_values(code: String) -> String {
 /// Finds out what failed reads could have meant, from the runtime they ran in.
 pub(super) struct Explainer<'a> {
     bridge: &'a BridgeServer,
-    target: BridgeTarget,
-    player: Option<&'a str>,
-    unnamed: String,
+    pub(super) target: BridgeTarget,
+    pub(super) player: Option<&'a str>,
+    /// The names the plugin found nothing for.
+    pub(super) unnamed: Vec<Value>,
+    /// How many of the returned values raised an error.
+    failed: usize,
     known: HashMap<(String, String), Option<String>>,
 }
 
@@ -293,77 +310,250 @@ impl<'a> Explainer<'a> {
             bridge,
             target,
             player,
-            unnamed: String::new(),
+            unnamed: Vec::new(),
+            failed: 0,
             known: HashMap::new(),
         }
     }
 
-    /// Explains the error of a run, or the fields of its results that failed.
-    pub(super) fn explain_run(&mut self, result: &mut Value) {
-        if let Some(unnamed) = result.as_object_mut().and_then(|map| map.remove("unnamed")) {
-            self.unnamed = unnamed.as_str().unwrap_or_default().to_string();
+    /// Explains the error of a run of `code`, where one that was stopped still
+    /// waited, or the fields of its results that failed, and notes the names a
+    /// good run read that nothing has.
+    pub(super) fn explain_run(&mut self, code: &str, result: &mut Value) {
+        let mut take = |key| result.as_object_mut().and_then(|map| map.remove(key));
+        let standing = take("standing");
+        if let Some(Value::Array(unnamed)) = take("unnamed") {
+            self.unnamed = unnamed;
+        }
+        if let Some(results) = result.get_mut("results") {
+            self.explain_fields(code, results);
         }
         if let Some(error) = result["error"].as_str() {
-            if let Some(said) = self.said(error) {
+            let said = match standing {
+                Some(standing) => self.still_waiting(code, &standing),
+                None => self.said(code, error).map(|said| format!("; {said}")),
+            };
+            if let Some(said) = said {
                 let end = error.find('\n').unwrap_or(error.len());
-                result["error"] = json!(format!("{}; {said}{}", &error[..end], &error[end..]));
+                result["error"] = json!(format!("{}{said}{}", &error[..end], &error[end..]));
             }
-        } else if let Some(results) = result.get_mut("results") {
-            self.explain_fields(results);
+            return;
+        }
+        if let Some(failed) = self.failed_values() {
+            result["ok"] = json!(false);
+            result["error"] = json!(failed);
+        }
+        if !self.unnamed.is_empty() {
+            let said = self.unnamed.iter().map(|name| self.unnamed_said(name).0);
+            result["note"] = json!(said.collect::<Vec<_>>().join("; "));
         }
     }
 
-    pub(super) fn explain_fields(&mut self, value: &mut Value) {
+    /// Says that values the code returned raised errors, if any did.
+    pub(super) fn failed_values(&self) -> Option<String> {
+        match self.failed {
+            0 => None,
+            1 => Some("1 returned value raised an error".to_string()),
+            several => Some(format!("{several} returned values raised errors")),
+        }
+    }
+
+    pub(super) fn explain_fields(&mut self, code: &str, value: &mut Value) {
         match value {
-            Value::String(text) if text.starts_with("error: ") => {
-                static RUNNER: LazyLock<Regex> = LazyLock::new(|| {
-                    Regex::new(
-                        r#"^error: (?:[^\s:]*__Renium\w+|\[string "Renium\w*"\]|Renium\w*):\d+: "#,
-                    )
-                    .expect("valid runner pattern")
-                });
-                let mut error = RUNNER.replace(text, "error: ").into_owned();
-                let said = self
-                    .said(&error)
-                    .or_else(|| crate::app::output::luau_error_hint(&error).map(str::to_string));
-                if let Some(said) = said {
-                    error.push_str("; ");
-                    error.push_str(&said);
+            Value::String(text) => {
+                if let Some(raw) = text.strip_prefix(FAILED) {
+                    self.failed += 1;
+                    let (_, plain) = own_lines::without_place(raw);
+                    let said = self
+                        .said(code, raw)
+                        .or_else(|| crate::app::output::luau_error_hint(raw).map(str::to_string))
+                        .map(|said| format!("; {said}"))
+                        .unwrap_or_default();
+                    *text = format!("error: {plain}{said}");
                 }
-                *text = error;
             }
             Value::Array(items) => {
                 for item in items {
-                    self.explain_fields(item);
+                    self.explain_fields(code, item);
                 }
             }
             Value::Object(fields) => {
                 for item in fields.values_mut() {
-                    self.explain_fields(item);
+                    self.explain_fields(code, item);
                 }
             }
             _ => {}
         }
     }
 
-    fn said(&mut self, error: &str) -> Option<String> {
+    /// What an error of `code` comes from: the names nothing has, the member a
+    /// module lacks, the child that is missing or the expression that was nil.
+    pub(super) fn said(&mut self, code: &str, error: &str) -> Option<String> {
         if crate::app::output::luau_error_hint(error).is_some() {
             return None;
         }
-        static NIL: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"attempt to (?:index|call|perform arithmetic|compare|concatenate).*\bnil\b")
-                .expect("valid nil pattern")
-        });
-        let first = error.lines().next()?;
-        let Some((class, path, name)) = wait_parts::missing_member(first) else {
-            return (!self.unnamed.is_empty() && NIL.is_match(first)).then(|| self.unnamed.clone());
-        };
-        let key = (path, name);
-        if !self.known.contains_key(&key) && self.known.len() < LOOKUPS {
-            let found = self.what_exists(&class, &key.0, &key.1);
-            self.known.insert(key.clone(), found);
+        let (line, first) = own_lines::without_place(error.lines().next()?);
+        if let Some((class, path, name)) = wait_parts::missing_member(&first) {
+            let key = (path, name);
+            if !self.known.contains_key(&key) && self.known.len() < LOOKUPS {
+                let found = self.what_exists(&class, &key.0, &key.1);
+                self.known.insert(key.clone(), found);
+            }
+            return self.known.get(&key).cloned().flatten();
         }
-        self.known.get(&key).cloned().flatten()
+        // An error that starts with a game script's own place is not the caller's.
+        if line.is_none() && own_lines::names_a_place(&first) {
+            return None;
+        }
+        let mut nil = own_lines::Reads::of(code).nil_in(&first, line);
+        let unnamed = self.unnamed.iter().find(|unnamed| {
+            nil.iter()
+                .filter_map(|read| read.path.as_deref()?.first())
+                .any(|root| unnamed["name"] == root.as_str())
+        });
+        if let Some(unnamed) = unnamed {
+            return Some(self.unnamed_said(unnamed).0);
+        }
+        let paths = nil.iter().map(|read| read.path.clone().unwrap_or_default());
+        let paths = paths.collect::<Vec<_>>();
+        let looks = self.look(code, &paths);
+        let mut found = paths.iter().zip(&looks);
+        if let Some((_, said)) = found.find_map(|(path, look)| no_member(path, look)) {
+            return Some(said);
+        }
+        let mut looks = looks.iter();
+        nil.retain(|_| looks.next() != Some(&json!(true)));
+        match nil.as_slice() {
+            [] => None,
+            [only] => Some(format!("`{}` is nil", only.text)),
+            several => {
+                let texts = several.iter().map(|read| format!("`{}`", read.text));
+                Some(format!("nil is {}", texts.collect::<Vec<_>>().join(" or ")))
+            }
+        }
+    }
+
+    /// What each of `paths` leads to that starts at a global or at a name `code`
+    /// was given: `true` for a value, or the step whose table has no such member
+    /// with the names it has.
+    fn look(&self, code: &str, paths: &[Vec<String>]) -> Vec<Value> {
+        let free = free_names(code);
+        let is_known = |path: &Vec<String>| {
+            path.first()
+                .is_some_and(|root| free.contains(root) || is_global(root))
+        };
+        if !paths.iter().any(is_known) {
+            return Vec::new();
+        }
+        let looks = paths.iter().map(|path| match is_known(path) {
+            true => format!(
+                "look({}, {})",
+                path[0],
+                crate::bytecode::edit::luau_string_list(&path[1..])
+            ),
+            false => "false".to_string(),
+        });
+        let looks = looks.collect::<Vec<_>>().join(", ");
+        let look = format!("{LOOK} return true, {{ {looks} }}");
+        let limit = WAIT_LOOK_LIMIT.as_secs_f64();
+        run_luau_task(self.bridge, self.target, self.player, &look, limit)
+            .ok()
+            .and_then(|mut found| found.detail.as_array_mut().map(std::mem::take))
+            .unwrap_or_default()
+    }
+
+    /// What is known of a name nothing has, and whether that lasts.
+    fn unnamed_said(&self, unnamed: &Value) -> (String, bool) {
+        let name = unnamed["name"].as_str().unwrap_or_default();
+        if let Some(why) = unnamed["why"].as_str() {
+            return (format!("`{name}` {why}"), unnamed["lasting"] == true);
+        }
+        let place = find_modules(self.bridge, name, None).unwrap_or_default();
+        let Some(path) = place["paths"][0].as_str() else {
+            let near = near_module(name, &place).map_or(String::new(), |near| format!("; {near}"));
+            return (
+                format!(
+                    "`{name}` is nil: no local, global, service or ModuleScript has that name{near}"
+                ),
+                true,
+            );
+        };
+        match (self.target, module_side(path)) {
+            (BridgeTarget::Client, Some(BridgeTarget::Server)) => (
+                format!("`{name}` is nil here: only the server has {path}; use --server"),
+                true,
+            ),
+            (BridgeTarget::Client, _) => (
+                format!("`{name}` is nil: {path} is not on this client yet"),
+                false,
+            ),
+            _ => (
+                format!("`{name}` is nil here: {path} runs on the client; use -p 1"),
+                true,
+            ),
+        }
+    }
+
+    /// Why a condition can never hold, when it cannot: a name nothing has, or
+    /// a member that its module lacks and that nothing in the place spells.
+    pub(super) fn never_holds(&self, condition: &str) -> Option<String> {
+        let free = free_names(condition);
+        let mut unnamed = self
+            .unnamed
+            .iter()
+            .filter(|unnamed| free.iter().any(|free| unnamed["name"] == free.as_str()))
+            .peekable();
+        if unnamed.peek().is_some() {
+            return unnamed.find_map(|name| {
+                let (said, lasts) = self.unnamed_said(name);
+                lasts.then_some(said)
+            });
+        }
+        let reads = own_lines::Reads::of(condition);
+        let members = reads.members().collect::<Vec<_>>();
+        let looks = self.look(condition, &members);
+        let mut found = members.iter().zip(&looks);
+        let (path, said) = found.find_map(|(path, look)| no_member(path, look))?;
+        let [module, member] = path.as_slice() else {
+            return None;
+        };
+        let place = find_modules(self.bridge, module, Some(member))?;
+        (place["paths"][0].is_string() && place["anywhere"] == false).then_some(said)
+    }
+
+    /// Where a chunk that was stopped still waited.
+    fn still_waiting(&self, code: &str, standing: &Value) -> Option<String> {
+        let frames = strings(&standing["frames"]);
+        let (at, line) = frames
+            .iter()
+            .enumerate()
+            .find_map(|(index, frame)| Some((index, own_lines::first_own_line(frame)?)))?;
+        let reads = own_lines::Reads::of(code);
+        let call = standing["call"].as_str().filter(|_| at == 0);
+        let Some((text, owner)) = call.and_then(|call| reads.waits_in(call, line)) else {
+            let written = code.lines().nth(line - 1).unwrap_or_default().trim();
+            let shown = written.chars().take(SHOWN_LINE).collect::<String>();
+            let inside = match at {
+                0 => String::new(),
+                _ => format!(", in {}", frames[0]),
+            };
+            return Some(format!(" on line {line}{inside}: `{shown}`"));
+        };
+        let near = owner
+            .and_then(|owner| owner.path.as_deref())
+            .filter(|path| is_global(&path[0]))
+            .zip(wait_parts::child_waited_for(&text))
+            .and_then(|(path, name)| {
+                let at = format!(
+                    "local at = {} for _, name in {} do at = at[name] end",
+                    path[0],
+                    crate::bytecode::edit::luau_string_list(&path[1..])
+                );
+                self.near_child(&at, Vec::new(), &name)
+            })
+            .map(|near| format!("; {near}"))
+            .unwrap_or_default();
+        Some(format!(" on line {line}, still in `{text}`{near}"))
     }
 
     fn what_exists(&self, class: &str, path: &str, name: &str) -> Option<String> {
@@ -372,43 +562,128 @@ impl<'a> Explainer<'a> {
         } else {
             path.split('.').map(str::to_string).collect::<Vec<_>>()
         };
-        let code = format!(
-            "local at = game for _, name in {} do at = at:FindFirstChild(name) if at == nil then return false end end local names = {{}} for _, child in at:GetChildren() do if #names == 500 then break end table.insert(names, child.Name) end return at.ClassName == {}, names",
+        let at = format!(
+            "local at = game for _, name in {} do at = at:FindFirstChild(name) if at == nil then return false end end if at.ClassName ~= {} then return false end",
             crate::bytecode::edit::luau_string_list(&segments),
             luau_literal(&json!(class)),
+        );
+        let properties = crate::bytecode::reflected_property_names(class);
+        if properties.contains(&name) {
+            let at = crate::app::mcp::checks::quoted(path);
+            return Some(format!(
+                "no script can read this property; `rbx bg {at} {name}` reads the saved value"
+            ));
+        }
+        self.near_child(&at, properties, name)
+    }
+
+    /// The children of what the Luau `at` finds that are close to `name`, with
+    /// the properties of its class.
+    fn near_child(&self, at: &str, properties: Vec<&str>, name: &str) -> Option<String> {
+        let code = format!(
+            "{at} local names = {{}} for _, child in at:GetChildren() do if #names == 500 then break end table.insert(names, child.Name) end return true, names"
         );
         let limit = WAIT_LOOK_LIMIT.as_secs_f64();
         let found = run_luau_task(self.bridge, self.target, self.player, &code, limit).ok()?;
         if !found.success {
             return None;
         }
-        let mut children = Vec::new();
-        for child in found.detail.as_array().into_iter().flatten() {
-            let child = child.as_str()?;
-            if !children.contains(&child) {
-                children.push(child);
-            }
+        Some(nearest(name, &strings(&found.detail), properties))
+    }
+}
+
+/// Follows a path through tables to its value or the first step that is nil.
+const LOOK: &str = "local function look(at, path) \
+    if at == nil then return false end \
+    for step, key in path do \
+    if type(at) ~= 'table' then return false end \
+    local inner = at[key] \
+    if inner == nil then \
+    local names, meta = {}, getmetatable(at) \
+    local index = type(meta) == 'table' and meta.__index \
+    for _, from in { at, type(index) == 'table' and index or nil } do \
+    for name in from do if type(name) == 'string' then table.insert(names, name) end end end \
+    return { step, names } end \
+    at = inner end \
+    return true end";
+
+/// The part of a path up to the member its table lacks, as a `look` found it,
+/// and the names closest to that member.
+fn no_member(path: &[String], look: &Value) -> Option<(Vec<String>, String)> {
+    let step = usize::try_from(look[0].as_u64()?).ok()?;
+    let member = path.get(step)?;
+    let owner = path[..step].join(".");
+    let has = nearest(member, &strings(&look[1]), []);
+    let said = format!("`{owner}` has no `{member}`; {has}");
+    Some((path[..=step].to_vec(), said))
+}
+
+fn strings(list: &Value) -> Vec<&str> {
+    let items = list.as_array().into_iter().flatten();
+    items.filter_map(Value::as_str).collect()
+}
+
+/// The names close to `wanted`, or the first of what there is.
+fn nearest<'a>(wanted: &str, there: &[&'a str], more: impl IntoIterator<Item = &'a str>) -> String {
+    let mut names = Vec::new();
+    for name in there {
+        if !names.contains(name) {
+            names.push(*name);
         }
-        let nearest = crate::bytecode::closest_property_names(
-            name,
-            children
-                .iter()
-                .copied()
-                .chain(crate::bytecode::reflected_property_names(class)),
-        );
-        if !nearest.is_empty() {
-            return Some(format!("nearest: {}", nearest.join(", ")));
-        }
-        let more = match children.len().saturating_sub(SHOWN_CHILDREN) {
-            0 => String::new(),
-            more => format!(" and {more} more"),
-        };
-        children.truncate(SHOWN_CHILDREN);
-        Some(if children.is_empty() {
-            "it has no children".to_string()
-        } else {
-            format!("it has {}{more}", children.join(", "))
-        })
+    }
+    let close = crate::bytecode::closest_property_names(wanted, names.iter().copied().chain(more));
+    if !close.is_empty() {
+        return format!("nearest: {}", close.join(", "));
+    }
+    let rest = match names.len().saturating_sub(SHOWN_CHILDREN) {
+        0 => String::new(),
+        rest => format!(" and {rest} more"),
+    };
+    names.truncate(SHOWN_CHILDREN);
+    if names.is_empty() {
+        "it is empty".to_string()
+    } else {
+        format!("it has {}{rest}", names.join(", "))
+    }
+}
+
+fn is_global(name: &str) -> bool {
+    GLOBALS.contains(&format!(" {name} "))
+}
+
+/// Where the place has modules called `name`, as its Edit window knows it: the
+/// plugin's `findModules`.
+pub(super) fn find_modules(
+    bridge: &BridgeServer,
+    name: &str,
+    member: Option<&str>,
+) -> Option<Value> {
+    let asked = json!({ "name": name, "member": member });
+    let edit = request_edit_runtime()?;
+    bridge
+        .call_for_runtime_with_timeout(
+            "findModules",
+            asked,
+            BridgeTarget::Edit,
+            &edit,
+            Some(WAIT_LOOK_LIMIT),
+        )
+        .ok()
+}
+
+/// The modules of a `place` as `find_modules` tells it that are close to `name`.
+pub(super) fn near_module(name: &str, place: &Value) -> Option<String> {
+    let modules = strings(&place["names"]);
+    let close = crate::bytecode::closest_property_names(name, modules);
+    (!close.is_empty()).then(|| format!("nearest ModuleScript: {}", close.join(", ")))
+}
+
+/// The only side that has the module at `path`; None when both do.
+pub(super) fn module_side(path: &str) -> Option<BridgeTarget> {
+    match path.split('.').next()? {
+        "ServerScriptService" | "ServerStorage" => Some(BridgeTarget::Server),
+        "StarterPlayer" | "StarterGui" | "StarterPack" => Some(BridgeTarget::Client),
+        _ => None,
     }
 }
 
@@ -461,7 +736,7 @@ mod tests {
             "local gone\nreturn {\n a = 1 + 1,\n b = gone.Name,\n deep = { c = gone.X, d = 4 },\n }",
         );
         assert_eq!(read.get::<i64>("a").unwrap(), 2);
-        assert!(text(&read, "b").starts_with("error: "));
+        assert!(text(&read, "b").starts_with(FAILED));
         assert!(text(&read, "b").contains(":4: attempt to index nil"));
         let deep = read.get::<mlua::Table>("deep").unwrap();
         assert_eq!(deep.get::<i64>("d").unwrap(), 4);

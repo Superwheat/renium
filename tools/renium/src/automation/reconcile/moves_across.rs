@@ -11,10 +11,11 @@ use super::merge::{
 };
 use super::*;
 use crate::bytecode::ScriptFiles;
-use crate::bytecode::add_batch::{apply_store_batch, new_service_document, parse_batch_ops};
+use crate::bytecode::add_batch::{apply_store_batch, parse_batch_ops};
 use crate::bytecode::edit::collect_settings_subtree_preorder;
+use crate::bytecode::target::MappedStores;
 use crate::project::storage::store_service_name;
-use crate::project::structural::move_instance_between_service_stores;
+use crate::project::structural::move_instances_between_service_stores;
 use crate::settings::tree::settings_children_by_parent;
 use crate::snapshot::export::is_store_path;
 use crate::system::files::create_unique_directory;
@@ -96,18 +97,13 @@ impl Bench {
         };
         for (service, path) in store_paths(project) {
             if let Some(SnapshotEntry::File(bytes)) = project.entries.get(path) {
-                bench.add(service, path, bytes)?;
+                let file = bench.file(&service);
+                fs::create_dir_all(file.parent().context("A store has a folder")?)?;
+                fs::write(file, bytes)?;
+                bench.stores.insert(service, path.clone());
             }
         }
         Ok(bench)
-    }
-
-    fn add(&mut self, service: String, path: &Path, bytes: &[u8]) -> Result<()> {
-        let file = self.file(&service);
-        fs::create_dir_all(file.parent().context("A store has a folder")?)?;
-        fs::write(file, bytes)?;
-        self.stores.insert(service, path.to_path_buf());
-        Ok(())
     }
 
     fn file(&self, service: &str) -> PathBuf {
@@ -122,22 +118,17 @@ impl Bench {
         let resolve =
             |service: &str| -> Result<_> { Ok((self.file(service), service.to_string())) };
         let ops = parse_batch_ops(&ops.to_string())?;
-        apply_store_batch(ops, &resolve, ScriptFiles::Moved, false, true).map(drop)
+        let mapped = MappedStores::default();
+        apply_store_batch(ops, &resolve, ScriptFiles::Moved, &mapped, false, true).map(drop)
     }
 
     fn across(&self, (from, id): (&str, &str), (to, parent): (&str, &str)) -> Result<String> {
         let files = (self.file(from), self.file(to));
-        let moved = move_instance_between_service_stores(
-            &files.0,
-            from,
-            id,
-            &files.1,
-            to,
-            parent,
-            ScriptFiles::Moved,
-        )?;
-        let id = moved["settingsId"].as_str();
-        Ok(id.context("A move names what it moved")?.to_string())
+        let ids = [id.to_string()];
+        let moved = ScriptFiles::Moved;
+        let (_, ids, _) =
+            move_instances_between_service_stores(&files.0, &ids, &files.1, parent, moved)?;
+        ids.into_iter().next().context("A move names what it moved")
     }
 
     /// The instance of that name anywhere in a store, with its parent.
@@ -202,7 +193,11 @@ fn came_across<'a>(
 ) -> Vec<(&'a String, BTreeMap<usize, &'a String>)> {
     let mut gone = HashMap::new();
     for (service, store) in last {
-        let held = (now.get(service).into_iter().flat_map(ids)).collect::<HashSet<_>>();
+        // A store that is missing says nothing of what stood in it.
+        let Some(held) = now.get(service) else {
+            continue;
+        };
+        let held = ids(held).collect::<HashSet<_>>();
         let left = store.instances.iter().filter(|row| {
             let id = row.settings_id.as_str();
             row.parent_index.is_some() && !held.contains(id) && !stay.contains(id)
@@ -338,16 +333,7 @@ impl MovedAcross {
                 found.files = sides.editor.clone();
                 bench = Some(Bench::new(sides.editor)?);
             }
-            let bench = bench.as_mut().expect("it is made above");
-            if !bench.stores.contains_key(&from) {
-                let mut root = new_service_document(&from);
-                root.instances[0].settings_id = root_id(&last[&from])?;
-                bench.add(
-                    from.clone(),
-                    changed[&from],
-                    &encode_settings_bytecode(&root)?,
-                )?;
-            }
+            let bench = bench.as_ref().expect("it is made above");
             let away = [from.clone(), to.clone()];
             found.take_back(
                 bench,

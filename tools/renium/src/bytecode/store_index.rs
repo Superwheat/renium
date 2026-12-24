@@ -6,8 +6,9 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Result, bail};
 
 use crate::bytecode::edit::collect_settings_subtree_preorder;
+use crate::bytecode::explorer::path_of_names;
 use crate::bytecode::query::{document_root_service_name, prefer_shallowest};
-use crate::bytecode::target::{LISTED, Route, SEPARATORS, split_number, text_of};
+use crate::bytecode::target::{LISTED, Route, SEPARATORS, split_number};
 use crate::editor::types::EditorInstancePath;
 use crate::settings::bytecode::SettingsBytecode;
 use crate::settings::tree::settings_children_by_parent;
@@ -153,19 +154,81 @@ impl StoreIndex {
         &mut self,
         document: &SettingsBytecode,
         from: usize,
-        (segments, ordinals): (&[String], &[usize]),
+        path: (&[String], &[usize]),
         label: &str,
     ) -> Result<Located> {
-        self.settle(document, label, |index, as_read| {
-            let mut level = vec![from];
-            for (depth, name) in segments.iter().enumerate() {
-                let ordinal = ordinals.get(depth).copied();
-                level = (level.into_iter())
-                    .flat_map(|row| index.named(document, (Some(row), name), ordinal, as_read))
-                    .collect();
-            }
-            level
+        self.settle(document, (label, None), |index, as_read| {
+            index.led_by(document, from, path, as_read)
         })
+    }
+
+    fn led_by(
+        &mut self,
+        document: &SettingsBytecode,
+        from: usize,
+        (segments, ordinals): (&[String], &[usize]),
+        as_read: bool,
+    ) -> Vec<usize> {
+        let mut level = vec![from];
+        for (depth, name) in segments.iter().enumerate() {
+            let ordinal = ordinals.get(depth).copied();
+            level = (level.into_iter())
+                .flat_map(|row| self.named(document, (Some(row), name), ordinal, as_read))
+                .collect();
+        }
+        level
+    }
+
+    /// What a path written in the instance at `from` means: what it names
+    /// there, else in the nearest of those above that has it, unless it is to
+    /// be `within` the instance. A single name is also that of the nearest
+    /// instance below each of them, or a settings id.
+    pub(crate) fn around(
+        &mut self,
+        document: &SettingsBytecode,
+        from: usize,
+        path: (&[String], &[usize]),
+        label: &str,
+        within: bool,
+    ) -> Result<Located> {
+        let parent = |row: &usize| document.instances[*row].parent_index;
+        for place in std::iter::successors(Some(from), parent) {
+            let own = (place == from).then_some(from);
+            let found = self.settle(document, (label, own), |index, as_read| match path {
+                ([name], []) => index.nearest_below(document, place, name, as_read),
+                _ => index.led_by(document, place, path, as_read),
+            })?;
+            if within || !matches!(found, Located::Missing) {
+                return Ok(found);
+            }
+        }
+        let row = self.id(document, label);
+        Ok(match row {
+            Some(row) if self.is_removed(row) => Located::Removed,
+            Some(row) => Located::At(row),
+            None => Located::Missing,
+        })
+    }
+
+    fn nearest_below(
+        &mut self,
+        document: &SettingsBytecode,
+        place: usize,
+        name: &str,
+        as_read: bool,
+    ) -> Vec<usize> {
+        let children = self.named(document, (Some(place), name), None, as_read);
+        if !children.is_empty() || self.children[place].is_empty() {
+            return children;
+        }
+        let parent = |row: &usize| document.instances[*row].parent_index;
+        let mut found = self.named(document, (None, name), None, as_read);
+        let depth = |row: usize| {
+            std::iter::successors(parent(&row), parent).position(|above| above == place)
+        };
+        let nearest = found.iter().filter_map(|row| depth(*row)).min();
+        found.retain(|row| nearest.is_some() && depth(*row) == nearest);
+        found
     }
 
     /// What a path as it was typed names from the instance at `from` down.
@@ -176,7 +239,7 @@ impl StoreIndex {
         path: &Route<'_>,
         label: &str,
     ) -> Result<Located> {
-        self.settle(document, label, |index, as_read| {
+        self.settle(document, (label, None), |index, as_read| {
             index.led_to(document, from, path, as_read)
         })
     }
@@ -256,7 +319,7 @@ impl StoreIndex {
         };
         let path = Route::of(raw);
         let from_service = path.below(document_root_service_name(document));
-        let found = self.settle(document, raw, |index, as_read| {
+        let found = self.settle(document, (raw, None), |index, as_read| {
             let found = match &from_service {
                 None => Vec::new(),
                 Some(None) => vec![root],
@@ -276,16 +339,18 @@ impl StoreIndex {
                 false => Located::At(row),
             });
         }
-        self.settle(document, raw, |index, as_read| {
+        self.settle(document, (raw, None), |index, as_read| {
             let rows = index.named(document, (None, raw), None, as_read);
             prefer_shallowest(document, &rows)
         })
     }
 
+    /// The one instance of `rows`. Several are told by their paths, below the
+    /// instance `own` where that one is asked for a `label` of its own.
     fn settle(
         &mut self,
         document: &SettingsBytecode,
-        label: &str,
+        (label, own): (&str, Option<usize>),
         mut rows: impl FnMut(&mut Self, bool) -> Vec<usize>,
     ) -> Result<Located> {
         let was = rows(self, true);
@@ -303,7 +368,7 @@ impl StoreIndex {
             [] => Ok(Located::Removed),
             _ => {
                 let shown = found.iter().take(LISTED);
-                let paths = shown.map(|row| text_of(&self.path(document, *row), true));
+                let paths = shown.map(|row| self.path_text(document, *row, own));
                 let paths = paths.collect::<Vec<_>>().join(", ");
                 let more = match found.len().saturating_sub(LISTED) {
                     0 => String::new(),
@@ -315,6 +380,32 @@ impl StoreIndex {
                 )
             }
         }
+    }
+
+    /// The path of the instance at `row` as every command takes it, from below
+    /// the one at `from` where that is given.
+    pub(crate) fn path_text(
+        &mut self,
+        document: &SettingsBytecode,
+        row: usize,
+        from: Option<usize>,
+    ) -> String {
+        let parent = |row: &usize| document.instances[*row].parent_index;
+        let line = std::iter::successors(Some(row), parent);
+        let mut names = line
+            .take_while(|row| Some(*row) != from)
+            .map(|row| {
+                let name = document.instances[row].name.as_str();
+                let siblings = parent(&row)
+                    .and_then(|parent| self.names(document, Some(parent)).get(name))
+                    .filter(|named| named.rows.len() > 1);
+                let before =
+                    siblings.and_then(|named| named.rows.iter().position(|held| *held == row));
+                (name, before.map(|before| before + 1))
+            })
+            .collect::<Vec<_>>();
+        names.reverse();
+        path_of_names(&names)
     }
 
     /// Where the instance at `row` stands. Its number and those above it

@@ -1,0 +1,384 @@
+//! How DataModel.HttpPostAsync sends its request and reads the answer, found
+//! by where its three texts go and what becomes of the response.
+use super::engine::only;
+use super::flow::{Call, Kind, Trace, Value, not_followed, trace};
+use super::image::PeImage;
+use anyhow::{Context, Result};
+use std::collections::BTreeSet;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct PostTrace {
+    pub(crate) constructor: usize,
+    pub(crate) send: usize,
+    pub(crate) destructor: usize,
+    /// The slots of a response that answer with its size and its bytes, and
+    /// the slot of an error that says what it is.
+    pub(crate) size: usize,
+    pub(crate) data: usize,
+    pub(crate) what: usize,
+}
+
+pub(crate) fn post(image: &PeImage<'_>, member: usize) -> Result<PostTrace> {
+    let posts = takers(image, member)
+        .into_iter()
+        .filter_map(|(function, texts)| {
+            let trace = trace(image, function as u64, &not_followed)?;
+            let sent = sent(&trace, &texts);
+            (!sent.is_empty()).then(|| (sent, answers(image, &trace)))
+        })
+        .collect::<Vec<_>>();
+    let sent = posts.iter().flat_map(|(sent, _)| sent).copied();
+    let (constructor, send, destructor) = only("request with the body", sent)?;
+    let answers = posts.iter().flat_map(|(_, answers)| answers).copied();
+    let (size, data, what) = only("reader of the answer", answers)?;
+    for function in [constructor, send, destructor] {
+        image.require_executable_rva(function)?;
+    }
+    Ok(PostTrace {
+        constructor,
+        send,
+        destructor,
+        size,
+        data,
+        what,
+    })
+}
+
+/// The member, which takes the address, the body and its type after the
+/// DataModel, and the functions it hands all three on to, each with the
+/// arguments they come in.
+fn takers(image: &PeImage<'_>, member: usize) -> Vec<(usize, [Value; 3])> {
+    let texts = [1, 2, 3].map(Value::Argument);
+    let mut takers = vec![(member, texts.clone())];
+    if let Some(trace) = trace(image, member as u64, &not_followed) {
+        takers.extend(trace.calls().filter_map(|call| {
+            let handed = |text: &Value| {
+                let is_text = |argument: &Value| {
+                    argument == text || trace.stored(call.index, argument) == Some(&text.load(8))
+                };
+                call.arguments.iter().position(is_text).map(Value::Argument)
+            };
+            let [address, body, kind] = texts.each_ref().map(handed);
+            let function = call.target.constant()? as usize;
+            Some((function, [address?, body?, kind?]))
+        }));
+    }
+    takers
+}
+
+/// The functions that make a request with the address, send it with the body
+/// and its type, and destroy it. Whether to compress the body depends on its
+/// length, and the callback takes the answer.
+fn sent(trace: &Trace, [address, body, kind]: &[Value; 3]) -> Vec<(usize, usize, usize)> {
+    let (no, yes) = (Value::Const(0), Value::Const(1));
+    let measured = trace.events.iter().any(|event| {
+        matches!(&event.kind, Kind::Decision { left: length @ Value::Load(_, 8), .. }
+            if length.field_of(body).is_some_and(|at| at > 0))
+    });
+    if !measured {
+        return Vec::new();
+    }
+    let target = |call: &Call<'_>| call.target.constant().map(|target| target as usize);
+    let sends = trace.calls().filter_map(|send| {
+        let [
+            request @ Value::Frame(_),
+            first,
+            second,
+            _,
+            Value::Frame(_),
+            off,
+            on,
+            ..,
+        ] = send.arguments
+        else {
+            return None;
+        };
+        let of_request = |call: &Call<'_>| call.arguments[0] == *request;
+        let made = trace
+            .calls()
+            .take_while(|call| call.index < send.index)
+            .find(|call| {
+                of_request(call) && call.arguments[1] == *address && call.arguments[3] == no
+            })?;
+        let gone = trace
+            .calls()
+            .find(|call| call.index > send.index && of_request(call))?;
+        ([first, second, off, on] == [body, kind, &no, &yes]).then_some((
+            target(&made)?,
+            target(&send)?,
+            target(&gone)?,
+        ))
+    });
+    sends.collect()
+}
+
+/// What the callbacks a function makes read of the answer.
+fn answers(image: &PeImage<'_>, trace: &Trace) -> Vec<(usize, usize, usize)> {
+    trace
+        .values()
+        .filter_map(Value::constant)
+        .filter(|at| image.is_executable(*at as usize))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|callback| reads_answer(image, callback))
+        .collect()
+}
+
+/// The slots a callback (response, error, ..) reads the texts through that it
+/// answers with: the response's size and bytes, and what the error is.
+fn reads_answer(image: &PeImage<'_>, callback: u64) -> Option<(usize, usize, usize)> {
+    let trace = trace(image, callback, &not_followed)?;
+    let answered = |value: &Value, object: &Value| {
+        value.choices().find_map(|value| {
+            let call = trace
+                .calls()
+                .find(|call| *value == Value::Result(call.at))?;
+            let slot = call.target.field_of(&object.load(8))?;
+            (call.arguments[0] == *object).then_some(usize::try_from(slot).ok()?)
+        })
+    };
+    let (response, error) = (Value::Argument(0).load(8), Value::Argument(1));
+    let texts = || {
+        trace.calls().filter_map(|call| match call.arguments {
+            [Value::Frame(_), text, size, ..] => Some((text, size)),
+            _ => None,
+        })
+    };
+    let bytes = texts()
+        .filter_map(|(text, size)| Some((answered(size, &response)?, answered(text, &response)?)));
+    let (size, data) = only("text of a response", bytes).ok()?;
+    let said = texts().filter_map(|(text, _)| answered(text, &error));
+    Some((size, data, only("text of an error", said).ok()?))
+}
+
+/// The table of the error a refused request ends in, its destructor, and where
+/// it keeps the response: the destructor lets go of nothing else it shares.
+pub(crate) fn status_error(image: &PeImage<'_>) -> Result<(usize, usize, usize)> {
+    const COUNTS: usize = 8;
+    let table = image.vtable(".?AVhttp_status_error@RBX@@")?;
+    let destroy = image
+        .pointer(table)
+        .context("The error has no destructor")?;
+    let object = Value::Argument(0);
+    let trace = trace(image, destroy as u64, &|_, arguments, depth| {
+        depth < 3 && arguments[0].mentions(&object)
+    })
+    .context("The error's destructor cannot be followed")?;
+    let shared = trace
+        .locked()
+        .filter_map(|count| usize::try_from(count.split().0.field_of(&object)?).ok())
+        .filter_map(|counts| counts.checked_sub(COUNTS));
+    Ok((table, destroy, only("response an error keeps", shared)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::samples::{Addressed, Built, Sample};
+    use super::*;
+    use iced_x86::code_asm::*;
+
+    type Send = fn(&mut CodeAssembler, [u64; 4]) -> Built;
+    type Read = fn(&mut CodeAssembler, u64) -> Built;
+
+    #[test]
+    fn a_request_is_followed_from_its_texts_to_its_answer() {
+        // (context, address, body, type): the constructor, sender and
+        // destructor of a request, and what reads the answer.
+        let from_stack: Send = |asm, [make, send, destroy, read]| {
+            asm.push(rbx)?;
+            asm.push(rsi)?;
+            asm.sub(rsp, 0x198)?;
+            asm.mov(rbx, r8)?;
+            asm.mov(rsi, r9)?;
+            asm.xor(r9d, r9d)?;
+            asm.xor(r8d, r8d)?;
+            asm.lea(rcx, ptr(rsp + 0x80))?;
+            asm.call(make)?;
+            asm.lea_at(rax, read)?;
+            asm.mov(qword_ptr(rsp + 0x58), rax)?;
+            asm.cmp(qword_ptr(rbx + 0x10), 0x100)?;
+            asm.seta(r9b)?;
+            asm.mov(byte_ptr(rsp + 0x30), 1)?;
+            asm.mov(byte_ptr(rsp + 0x28), 0)?;
+            asm.lea(rax, ptr(rsp + 0x40))?;
+            asm.mov(qword_ptr(rsp + 0x20), rax)?;
+            asm.mov(r8, rsi)?;
+            asm.mov(rdx, rbx)?;
+            asm.lea(rcx, ptr(rsp + 0x80))?;
+            asm.call(send)?;
+            asm.lea(rcx, ptr(rsp + 0x80))?;
+            asm.call(destroy)?;
+            asm.add(rsp, 0x198)?;
+            asm.pop(rsi)?;
+            asm.pop(rbx)?;
+            asm.ret()
+        };
+        let from_frame: Send = |asm, [make, send, destroy, read]| {
+            let mut short = asm.create_label();
+            asm.push(rbp)?;
+            asm.push(rsi)?;
+            asm.push(rdi)?;
+            asm.mov(rbp, rsp)?;
+            asm.sub(rsp, 0x150)?;
+            asm.mov(rsi, r8)?;
+            asm.mov(rdi, r9)?;
+            asm.lea(rcx, ptr(rbp - 0xc0))?;
+            asm.mov(r8d, 2)?;
+            asm.mov(r9d, 0)?;
+            asm.call(make)?;
+            asm.lea_at(rax, read)?;
+            asm.mov(qword_ptr(rbp - 0x108), rax)?;
+            asm.mov(rax, qword_ptr(rsi + 0x10))?;
+            asm.xor(r9d, r9d)?;
+            asm.cmp(rax, 0x400)?;
+            asm.jbe(short)?;
+            asm.mov(r9d, 1)?;
+            asm.set_label(&mut short)?;
+            asm.mov(eax, 1)?;
+            asm.mov(dword_ptr(rsp + 0x30), eax)?;
+            asm.dec(eax)?;
+            asm.mov(dword_ptr(rsp + 0x28), eax)?;
+            asm.lea(rax, ptr(rbp - 0x120))?;
+            asm.mov(qword_ptr(rsp + 0x20), rax)?;
+            asm.lea(rcx, ptr(rbp - 0xc0))?;
+            asm.mov(rdx, rsi)?;
+            asm.mov(r8, rdi)?;
+            asm.call(send)?;
+            asm.lea(rcx, ptr(rbp - 0xc0))?;
+            asm.call(destroy)?;
+            asm.mov(rsp, rbp)?;
+            asm.pop(rdi)?;
+            asm.pop(rsi)?;
+            asm.pop(rbp)?;
+            asm.ret()
+        };
+        // (response, error)
+        let reads: Read = |asm, text| {
+            let [mut failed, mut done] = [(); 2].map(|()| asm.create_label());
+            asm.push(rbx)?;
+            asm.push(rdi)?;
+            asm.sub(rsp, 0x48)?;
+            asm.mov(rbx, rcx)?;
+            asm.test(rcx, rcx)?;
+            asm.je(failed)?;
+            asm.mov(rcx, qword_ptr(rcx))?;
+            asm.mov(rax, qword_ptr(rcx))?;
+            asm.call(qword_ptr(rax + 8))?;
+            asm.mov(rdi, rax)?;
+            asm.mov(rcx, qword_ptr(rbx))?;
+            asm.mov(rax, qword_ptr(rcx))?;
+            asm.call(qword_ptr(rax + 0x10))?;
+            asm.mov(r8, rdi)?;
+            asm.mov(rdx, rax)?;
+            asm.lea(rcx, ptr(rsp + 0x20))?;
+            asm.call(text)?;
+            asm.jmp(done)?;
+            asm.set_label(&mut failed)?;
+            asm.mov(rax, qword_ptr(rdx))?;
+            asm.mov(rcx, rdx)?;
+            asm.call(qword_ptr(rax + 8))?;
+            asm.mov(rdx, rax)?;
+            asm.lea(rcx, ptr(rsp + 0x20))?;
+            asm.call(text)?;
+            asm.set_label(&mut done)?;
+            asm.add(rsp, 0x48)?;
+            asm.pop(rdi)?;
+            asm.pop(rbx)?;
+            asm.ret()
+        };
+        let handed_on: Read = |asm, sending| {
+            asm.sub(rsp, 0x28)?;
+            asm.call(sending)?;
+            asm.add(rsp, 0x28)?;
+            asm.ret()
+        };
+        let moved: Read = |asm, sending| {
+            asm.sub(rsp, 0x88)?;
+            for (text, at) in [(rdx, 0x60), (r8, 0x40), (r9, 0x20)] {
+                asm.movups(xmm0, xmmword_ptr(text))?;
+                asm.movups(xmmword_ptr(rsp + at), xmm0)?;
+                asm.movups(xmm1, xmmword_ptr(text + 0x10))?;
+                asm.movups(xmmword_ptr(rsp + at + 0x10), xmm1)?;
+                asm.lea(text, ptr(rsp + at))?;
+            }
+            asm.call(sending)?;
+            asm.add(rsp, 0x88)?;
+            asm.ret()
+        };
+        let swapped: Read = |asm, sending| {
+            asm.xchg(r8, r9)?;
+            asm.jmp(sending)
+        };
+        for (sends, handed, found) in [
+            (from_stack, None, true),
+            (from_stack, Some(moved), true),
+            (from_frame, Some(handed_on), true),
+            (from_stack, Some(swapped), false),
+        ] {
+            let mut sample = Sample::new();
+            let [make, send, destroy, text] = sample.others();
+            let read = sample.function(|asm| reads(asm, text));
+            let mut member = sample.function(|asm| sends(asm, [make, send, destroy, read]));
+            if let Some(handed) = handed {
+                let sending = member;
+                member = sample.function(|asm| handed(asm, sending));
+            }
+            let post = post(&sample.image(), member as usize);
+            let expected = PostTrace {
+                constructor: make as usize,
+                send: send as usize,
+                destructor: destroy as usize,
+                size: 8,
+                data: 0x10,
+                what: 8,
+            };
+            assert_eq!(post.ok(), found.then_some(expected));
+        }
+    }
+
+    #[test]
+    fn an_error_keeps_its_response_where_its_destructor_lets_go_of_it() {
+        let released: Read = |asm, release| {
+            asm.push(rbx)?;
+            asm.sub(rsp, 0x20)?;
+            asm.mov(rbx, rcx)?;
+            asm.mov(rcx, qword_ptr(rcx + 0x20))?;
+            asm.call(release)?;
+            asm.mov(rax, rbx)?;
+            asm.add(rsp, 0x20)?;
+            asm.pop(rbx)?;
+            asm.ret()
+        };
+        let counted_down: Read = |asm, destroy| {
+            let mut kept = asm.create_label();
+            asm.sub(rsp, 0x28)?;
+            asm.mov(rdx, qword_ptr(rcx + 0x20))?;
+            asm.test(rdx, rdx)?;
+            asm.je(kept)?;
+            asm.lock().dec(dword_ptr(rdx + 8))?;
+            asm.jne(kept)?;
+            asm.mov(rcx, rdx)?;
+            asm.call(destroy)?;
+            asm.set_label(&mut kept)?;
+            asm.add(rsp, 0x28)?;
+            asm.ret()
+        };
+        for destroys in [released, counted_down] {
+            let mut sample = Sample::new();
+            let release = sample.function(|asm| {
+                let mut kept = asm.create_label();
+                asm.test(rcx, rcx)?;
+                asm.je(kept)?;
+                asm.mov(eax, -1)?;
+                asm.lock().xadd(dword_ptr(rcx + 8), eax)?;
+                asm.set_label(&mut kept)?;
+                asm.ret()
+            });
+            let inner = sample.function(|asm| destroys(asm, release));
+            let deleting = sample.function(|asm| asm.jmp(inner));
+            let table = sample.table(".?AVhttp_status_error@RBX@@", 0, &[], &[deleting]);
+            let expected = (table as usize, deleting as usize, 0x18);
+            assert_eq!(status_error(&sample.image()).unwrap(), expected);
+        }
+    }
+}
