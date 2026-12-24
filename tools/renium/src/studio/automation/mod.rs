@@ -1546,7 +1546,15 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         if args.join {
             monitor::record_join(&args.bridge).context("--join")?;
         }
-        daemon_control_request(operation, None, parameters, false)
+        let answer = daemon_control_request(operation, None, parameters, false);
+        if args.join
+            && answer
+                .as_ref()
+                .map_or(true, |result| result["alreadyRunning"] == true)
+        {
+            let _ = monitor::drop_join(&args.bridge);
+        }
+        answer
     };
     let mut result = if args.restart {
         // Edits saved during Play wait for Edit mode; stopping first and
@@ -9752,6 +9760,35 @@ mod wait_condition_tests {
         assert_eq!(start("play -s -w 60"), "status status start status start");
         assert_eq!(start("play -s"), "start", "it joins the running one");
         crate::daemon::TEST_DAEMON.set(None);
+    }
+
+    #[test]
+    fn a_failed_start_ends_the_recording_of_its_join() {
+        use crate::app::output::{CaptureMode, capture_output};
+        use clap::Parser;
+        thread_local! {
+            static ASKED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        crate::daemon::TEST_DAEMON.set(Some(|operation, params| {
+            let asked = match operation {
+                op::PLAY_START => "play".to_owned(),
+                op::PERFORMANCE_MONITOR => format!("{} {}", params["action"], params["outputPath"]),
+                _ => return json!({ "ok": true, "entries": [] }),
+            };
+            ASKED.with_borrow_mut(|list| list.push(asked));
+            match operation {
+                op::PLAY_START => Value::Null,
+                _ => json!({ "ok": true }),
+            }
+        }));
+        let root = crate::tests::support::temp_dir("failed-join");
+        fs::write(root.join("renium.project.jsonc"), "{}").unwrap();
+        let _project = crate::app::context::select_automation_for_thread(None, root, None);
+        let args = StartStopPlayArgs::try_parse_from(["play", "-s", "--join"]).unwrap();
+        let (outcome, ..) =
+            capture_output(CaptureMode::Structured, || start_stop_play_command(args));
+        assert!(outcome.is_err());
+        assert_eq!(ASKED.take(), [r#""start" null"#, "play", r#""stop" null"#]);
     }
 
     #[test]

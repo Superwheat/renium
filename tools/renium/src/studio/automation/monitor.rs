@@ -315,6 +315,15 @@ pub(super) fn record_join(bridge: &BridgeConnectionArgs) -> Result<()> {
     ask(bridge, &parameters).map(|_| ())
 }
 
+/// Ends that recording unread, when nobody joined.
+pub(super) fn drop_join(bridge: &BridgeConnectionArgs) -> Result<()> {
+    let parameters = Parameters {
+        action: "stop".into(),
+        ..Default::default()
+    };
+    ask(bridge, &parameters).map(|_| ())
+}
+
 /// Ends that recording and tells what the player waited for until now, or as
 /// far as the join came.
 pub(super) fn end_join(bridge: &BridgeConnectionArgs, is_ready: bool) -> Result<Value> {
