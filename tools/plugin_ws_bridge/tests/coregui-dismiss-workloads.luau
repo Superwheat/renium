@@ -1107,7 +1107,10 @@ do
 	stage()
 	local result, waited = input(click)
 	assert(result.changed == NOTHING and result.stillMoving == nil, lines(result))
-	assert(waited > 0.6 and waited < 0.8, "a dead button is given time for the server's answer")
+	assert(waited > 0.35 and waited < 0.5, "a dead button is given time for the server's answer")
+	local HELD = 0.06
+	result, waited = input({ type = "key", key = "E", down = true }, { type = "wait", ms = HELD * 1000 }, { type = "key", key = "E", down = false })
+	assert(result.changed == NOTHING and waited < 0.42 - HELD, `a key counts from when it went down: {waited}`)
 
 	-- What a gamepad selects and points at is told, also where nothing moved.
 	stage()

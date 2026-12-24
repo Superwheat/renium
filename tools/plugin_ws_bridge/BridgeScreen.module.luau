@@ -6,7 +6,7 @@ local STILL_FRAMES = 4
 local STILL_SECONDS = 0.1
 local LIMIT_SECONDS = 1.5
 -- How long an input has to show a first and a further effect.
-local SILENT_SECONDS = 0.7
+local SILENT_SECONDS = 0.4
 local ANSWER_SECONDS = 0.3
 local SAMPLE_SECONDS = 0.5
 local SAMPLING_SECONDS = 30
