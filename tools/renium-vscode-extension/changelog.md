@@ -11,6 +11,8 @@
 - **Tests you can run again by name.** An agent adds `"keep":"shop: buying takes the price"` to steps that worked. `rbx do shop` runs them again after a later change and answers `same as before` or only what changed.
 - **Pictures say what looks wrong.** Captures of a running game, `dev set` and `ui PATH -p 1` name cut-off or overlapping text, controls that are off the screen or too small to tap, stretched images, and parts that float or are sunk into the ground. `rbx sc --look-at Workspace.Map` checks every model in a folder or a whole map.
 - `rbx sc --look-at` names joints that cannot work: a missing attachment, an anchored part, a motor too weak for its load, a wheel that rubs inside the body.
+- `rbx bs TARGET --ground --push` sets floating or sunk parts and models down on what is below them, with what stands on them. `rbx sc --look-at Workspace.Map` names first what floats unlike others of its kind.
+- `rbx sc --from spawn` shows what a player sees at the spawn, and `--from PATH` what one sees who stands there.
 - **See what changed.** `rbx cmp studio` says what differs between the open place and your files, `rbx cmp Old.rbxl` what differs from an older version: the changed lines of each script, changed values, and what was moved, added or removed.
 - **One search language everywhere.** `rbx f`, `rbx q`, every `--where` and the Explorer search take queries such as `is:BasePart Size.Y>50 not tag:Keep`, `Text=*Buy*`, quotes, `or` and parentheses, for every property, attribute and tag. A misspelled property, class or enum item is an error with the nearest valid name.
 - **Undo the last command.** `rbx rev --sync latest` takes back the newest command whole, whatever it was: script and instance edits, batches, deletions, moves, renames and copies. What you changed afterwards stays, and `rbx rev --service NAME` undoes the newest change of one service.
@@ -18,6 +20,9 @@
 - **Moving code no longer breaks it.** When a script or a folder of scripts is renamed, moved or copied, Renium rewrites the `require` lines that lead to it and its own. What it cannot follow is listed, and so are names that are defined nowhere.
 - **Split a big script in one command.** `rbx se Shop:Buy,Sell,120-310 --to Trade` moves functions and lines into another module together with what only they use, and the old script goes on offering what others call.
 - `rbx sg --remotes` prints what clients can call: each remote with its server handler, who fires it and the functions behind it. `rbx sg --unkept` finds event connections that pile up while the game runs.
+- **Old code becomes modern.** `rbx ck --types` finds type errors without Studio and lists old Roblox names with their newer ones. `rbx se FOLDER --modernize` writes every newer name that does the same, `--strict` puts `--!strict` where a script has no type error, and `rbx f is:Deprecated` lists instances of given up classes.
+- `rbx sg --backdoors` finds what backdoors in free models are made of, each line with the reason.
+- `rbx se -E` replaces by regular expression, `-w` whole words only.
 - `rbx sg --requires MODULE` shows who requires a module, and `--unrequired` lists the modules nobody requires.
 - `rbx oc server logs --severity error` groups the errors of the servers that run now.
 - `rbx cmp` and `rbx q` read model files, and `rbx cmp` takes a Git revision such as `HEAD` or a project folder on either side.

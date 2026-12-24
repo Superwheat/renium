@@ -31,6 +31,20 @@ const JOBS: &[(&str, &str)] = &[
         "sg --unrequired",
         "unused unreferenced unrequired dead orphans",
     ),
+    (
+        "sg --backdoors",
+        "backdoor backdoors virus viruses malware infected malicious suspicious free models",
+    ),
+    ("ck", "check lint syntax parse"),
+    (
+        "ck --types",
+        "types typecheck typed typing checker analysis deprecated outdated old api",
+    ),
+    (
+        "se --modernize",
+        "modernize modernise deprecated outdated old api",
+    ),
+    ("se --strict", "strict typed"),
     ("se", "replace substitute edit patch text e"),
     ("se --new", "write new create touch"),
     ("iu", "upload"),
@@ -70,7 +84,6 @@ const JOBS: &[(&str, &str)] = &[
     ("mv", "reparent"),
     ("rn", "rename"),
     ("cmp", "diff compare changed difference"),
-    ("ck", "lint syntax"),
     ("inp", "click tap press button drag key keyboard mouse"),
     ("go", "walk jump point"),
     ("do", "check kept again"),

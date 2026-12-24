@@ -2106,7 +2106,7 @@ pub(super) struct ScriptGrepArgs {
         help = "Text to find; with -c alone every script is listed with its length",
         allow_hyphen_values = true,
         value_parser = SearchText,
-        required_unless_present_any = ["count", "texts", "requires", "unrequired", "remotes", "unkept"]
+        required_unless_present_any = ["count", "texts", "requires", "unrequired", "remotes", "unkept", "backdoors"]
     )]
     pub(super) query: Option<String>,
     #[arg(
@@ -2142,6 +2142,12 @@ pub(super) struct ScriptGrepArgs {
         conflicts_with_all = ["query", "texts", "requires", "unrequired", "remotes", "count", "functions", "body", "only_matching", "regex", "word", "offset", "context", "before_context", "after_context"]
     )]
     pub(super) unkept: bool,
+    #[arg(
+        help = "Find what backdoors and viruses in free models are made of: code required by an id or a computed value, run from a text, pushed out of sight or spelled in codes, data sent out, sales of a fixed id, teleports away; the same script in many models comes once",
+        long,
+        conflicts_with_all = ["query", "texts", "requires", "unrequired", "remotes", "unkept", "count", "functions", "body", "only_matching", "regex", "word", "offset", "context", "before_context", "after_context"]
+    )]
+    pub(super) backdoors: bool,
     #[arg(
         short = 'n',
         short_aliases = ['F', 'r', 'H'],

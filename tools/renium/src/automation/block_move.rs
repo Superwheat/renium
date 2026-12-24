@@ -197,7 +197,59 @@ impl<'a> Script<'a> {
     fn is_type(&self, statement: usize) -> Option<&str> {
         let text = self.text(statement);
         let text = text.strip_prefix("export ").unwrap_or(text);
-        text.strip_prefix("type ").map(first_name)
+        let name = text.strip_prefix("type ")?;
+        Some(first_name(name.strip_prefix("function ").unwrap_or(name)))
+    }
+
+    /// The head `type Name<T>` and what follows its `=`, of a type this script
+    /// is where it is made, and not another name for one of a module.
+    fn own_type(&self, statement: usize) -> Option<&str> {
+        let text = self.text(statement);
+        let text = text.strip_prefix("export ").unwrap_or(text);
+        if !text.starts_with("type ") || text.starts_with("type function ") {
+            return None;
+        }
+        let mut depth = 0;
+        let equals = text.find(|ch: char| {
+            depth += i32::from(ch == '<') - i32::from(ch == '>');
+            depth == 0 && ch == '='
+        })?;
+        let made = text[equals + 1..].trim();
+        let is_named = made.split_once('.').is_some_and(|(module, name)| {
+            is_name(module) && is_name(name.split('<').next().unwrap_or_default().trim())
+        });
+        (!is_named).then(|| text[..equals].trim())
+    }
+
+    /// The types made in `block` that the rest of the script, or one that
+    /// requires it, uses.
+    fn shared_types(&self, block: &Statements) -> Statements {
+        let is_shared = |statement: &usize| {
+            let name = self.is_type(*statement).unwrap_or_default();
+            let others = 0..self.names.statements.len();
+            let mut others = others.filter(|held| !block.contains(held));
+            self.own_type(*statement).is_some()
+                && (self.text(*statement).starts_with("export ")
+                    || others.any(|held| self.has_type(held, name)))
+        };
+        block.iter().copied().filter(is_shared).collect()
+    }
+
+    /// A type's name, and the line that goes on giving it that name once it
+    /// stands in the module `local`.
+    fn type_alias(&self, statement: usize, local: &str) -> Option<(String, String)> {
+        let (name, head) = (self.is_type(statement)?, self.own_type(statement)?);
+        let takes = head.split_once('<').map_or("", |(_, takes)| takes);
+        let takes = takes.trim_end_matches('>').split(',');
+        let takes = takes.map(|one| one.split('=').next().unwrap_or_default().trim());
+        let given = match takes.collect::<Vec<_>>().join(", ") {
+            given if given.is_empty() => given,
+            given => format!("<{given}>"),
+        };
+        let exported = self.text(statement).starts_with("export ");
+        let export = if exported { "export " } else { "" };
+        let line = format!("{export}{head} = {local}.{name}{given}\n");
+        Some((name.to_string(), line))
     }
 
     /// Whether a statement has the word `name` where it is neither a value nor
@@ -294,6 +346,8 @@ impl<'a> Script<'a> {
                 })
             });
             found.extend(named);
+            let types = 0..self.names.statements.len();
+            found.extend(types.filter(|statement| self.is_type(*statement) == Some(name)));
             let definitions = self.names.definitions.iter().enumerate();
             let locals = definitions.filter(|(_, known)| known.top && known.name == **name);
             for (index, known) in locals {
@@ -383,9 +437,9 @@ impl<'a> Script<'a> {
             let (mut all, mut copied) = (block.clone(), Statements::new());
             loop {
                 let used = &self.used(&(&all | &copied)) - &shared;
-                let (same, own) = used
-                    .into_iter()
-                    .partition::<Statements, _>(|statement| self.is_same_each_time(*statement));
+                let (same, own) = used.into_iter().partition::<Statements, _>(|statement| {
+                    self.own_type(*statement).is_none() && self.is_same_each_time(*statement)
+                });
                 let grown = own.iter().any(|own| !all.contains(own))
                     || same.iter().any(|same| !copied.contains(same));
                 all.extend(own);
@@ -637,7 +691,7 @@ pub(super) fn move_block(
         ));
     }
     let chosen = script.asked(name, ranges, asked)?;
-    let (block, copied, shared) = script.with_its_own(&chosen);
+    let (mut block, copied, shared) = script.with_its_own(&chosen);
     let mut asked_too = shared.clone();
     let mut wider = block.clone();
     while !asked_too.is_empty() {
@@ -651,10 +705,10 @@ pub(super) fn move_block(
         let ranges = ranges.iter().map(|(first, last)| format!("{first}-{last}"));
         let mut parts = ranges.collect::<Vec<_>>();
         parts.extend(asked.iter().map(|name| name.to_string()));
-        let more = script
-            .named(&(&wider - &block))
-            .into_iter()
-            .map(|(name, _)| name);
+        let more = (&wider - &block).into_iter();
+        let more = more.filter(|statement| script.is_type(*statement).is_none());
+        let more = script.named(&more.collect()).into_iter();
+        let more = more.map(|(name, _)| name);
         parts.extend(more.filter(|name| !asked.contains(&name.as_str())));
         let changing = script.fields(&wider).into_iter();
         let changing = changing.map(|index| script.names.definitions[index].name.as_str());
@@ -687,10 +741,15 @@ pub(super) fn move_block(
         let mut definitions = module.names.definitions.iter();
         definitions.any(|known| known.top && known.name == name)
     };
+    let has_type = |name: &str| word_at(to.source, &format!("type {name}")).next().is_some();
+    block.retain(|statement| {
+        let name = script.is_type(*statement);
+        chosen.contains(statement) || !name.is_some_and(has_type)
+    });
     let clashes = script
         .named(&block)
         .into_iter()
-        .find(|(name, _)| taken(name) || module.member(name).next().is_some());
+        .find(|(name, _)| taken(name) || has_type(name) || module.member(name).next().is_some());
     if let Some((clash, _)) = clashes {
         return Err(format!(
             "{} has a {clash} already; nothing was moved",
@@ -709,13 +768,16 @@ pub(super) fn move_block(
     }
     let fields = script.fields(&block);
     edits.extend(script.as_fields(&fields, &table, |home| block.contains(&home)));
+    let start = |statement: &usize| script.names.statements[*statement].start;
+    let shared_types = script.shared_types(&block);
+    let hidden = shared_types
+        .iter()
+        .filter(|statement| !script.text(**statement).starts_with("export "));
+    edits.extend(hidden.map(|statement| (start(statement)..start(statement), "export ".into())));
     edits.sort_by_key(|(range, _)| (range.start, range.end));
     let kept = |statement: &usize| {
         let names = script.named(&Statements::from([*statement]));
-        is_new
-            || !names.iter().all(|(name, _)| {
-                taken(name) || word_at(to.source, &format!("type {name}")).next().is_some()
-            })
+        is_new || !names.iter().all(|(name, _)| taken(name) || has_type(name))
     };
     let added = copied.iter().copied().filter(kept).collect::<Statements>();
     let head = script
@@ -776,6 +838,9 @@ pub(super) fn move_block(
                 format!("{own}.{member}"),
                 format!("{own}.{member} = {local}.{member}\n"),
             ));
+        }
+        if shared_types.contains(&statement) {
+            lines.extend(script.type_alias(statement, &local));
         }
         let (names, lines): (Vec<_>, Vec<_>) = lines.into_iter().unzip();
         aliases.extend(names);
@@ -889,7 +954,7 @@ pub(super) fn move_block(
     }
 
     let mut told = Vec::new();
-    let along = script.named(&(&block - &chosen));
+    let along = script.named(&(&(&block - &chosen) - &shared_types));
     if !along.is_empty() {
         told.push(format!(
             "went along, used by nothing else: {}",
@@ -1068,6 +1133,33 @@ return Big
                 "went along, used by nothing else: carts (line 7), count (line 10)",
                 "still in Big, as aliases: Big.Add, Big.Total"
             ]
+        );
+    }
+
+    #[test]
+    fn a_type_goes_with_the_first_block_that_needs_it() {
+        let source = "local Types = require(script.Parent.Prices)\nlocal Kit = require(script.Parent.Lib)\n\ntype Id = Types.Id\ntype List<T, K = Id> = { [K]: T }\nexport type Cart = { items: List<Id>, by: Kit.Buyer }\ntype Own = number\n\nlocal function add(cart: Cart, id: Id): Own\n\treturn #cart.items\nend\n\nlocal function clear(cart: Cart, all: List<number>, kit: Kit.Buyer) end\n\nreturn { add, clear }\n";
+        let ran = moved(source, "add", "").unwrap();
+        assert_eq!(
+            ran.to,
+            "local Types = require(script.Parent.Parent.Prices)\nlocal Kit = require(script.Parent)\n\ntype Id = Types.Id\n\nlocal New = {}\n\nexport type List<T, K = Id> = { [K]: T }\nexport type Cart = { items: List<Id>, by: Kit.Buyer }\ntype Own = number\n\nlocal function add(cart: Cart, id: Id): Own\n\treturn #cart.items\nend\n\nNew.add = add\n\nreturn New\n"
+        );
+        assert_eq!(
+            ran.from,
+            "local Types = require(script.Parent.Prices)\nlocal Kit = require(script.Parent.Lib)\nlocal New = require(script.Parent.Lib.New)\n\ntype Id = Types.Id\ntype List<T, K = Id> = New.List<T, K>\nexport type Cart = New.Cart\n\nlocal add = New.add\n\nlocal function clear(cart: Cart, all: List<number>, kit: Kit.Buyer) end\n\nreturn { add, clear }\n"
+        );
+        assert_eq!(
+            ran.told,
+            [
+                "went along, used by nothing else: Own (line 7)",
+                "still in Big, as aliases: List, Cart, add"
+            ]
+        );
+        let ran = moved(source, "Own,List", "").unwrap();
+        assert!(
+            ran.to.contains("local New = {}\n\nexport type List"),
+            "{}",
+            ran.to
         );
     }
 

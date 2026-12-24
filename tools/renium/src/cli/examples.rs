@@ -41,7 +41,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "ck",
-        "Examples:\n  rbx ck\n  rbx ck src/ServerScriptService\n  rbx ck src/ServerScriptService/Main.server.luau src/ReplicatedStorage/Config.luau\n  Get-Content -Raw script.luau | rbx ck -",
+        "Examples:\n  rbx ck\n  rbx ck src/ServerScriptService\n  rbx ck src/ServerScriptService/Main.server.luau src/ReplicatedStorage/Config.luau\n  rbx ck src --types\n  rbx ck Shop --strict\n  Get-Content -Raw script.luau | rbx ck -",
     ),
     (
         "terrain",
@@ -191,7 +191,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ("ss", "Examples:\n  rbx ss DataStore UpdateAsync"),
     (
         "sg",
-        "Examples:\n  rbx sg \"DailyReward\"\n  rbx sg DailyReward --fn\n  rbx sg -E 'Fire(Server|AllClients)' --in DataHandler --not Admin\n  rbx sg OnServerEvent --in '*.server.luau'\n  rbx sg --requires DataHandler\n  rbx sg --unrequired --not Packages\n  rbx sg --remotes --in ShopHandler\n  rbx sg --unkept --in ServerScriptService",
+        "Examples:\n  rbx sg \"DailyReward\"\n  rbx sg DailyReward --fn\n  rbx sg -E 'Fire(Server|AllClients)' --in DataHandler --not Admin\n  rbx sg OnServerEvent --in '*.server.luau'\n  rbx sg --requires DataHandler\n  rbx sg --unrequired --not Packages\n  rbx sg --remotes --in ShopHandler\n  rbx sg --unkept --in ServerScriptService\n  rbx sg --backdoors",
     ),
     (
         "sr",
@@ -270,7 +270,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ("dp", "Examples:\n  rbx dp"),
     (
         "se",
-        "Examples:\n  rbx se src/ServerScriptService/Main.server.luau 'local speed = 16' 'local speed = 24'\n  rbx se ServerScriptService.Main 'oldCall()' 'newCall()' 'legacy = true' '' -f src/ReplicatedStorage/Config.luau 'Rounds = 3' 'Rounds = 5'\n  rbx se src/ReplicatedStorage/Config.luau oldName newName --all --no-push\n  rbx se src/ServerScriptService 'GetCoins(' 'GetMoney(' --all\n  rbx se Shop:Buy,Sell,120-310 --to Trade\n  rbx se src/ServerScriptService/Rounds.server.luau --new draft.luau",
+        "Examples:\n  rbx se src/ServerScriptService/Main.server.luau 'local speed = 16' 'local speed = 24'\n  rbx se ServerScriptService.Main 'oldCall()' 'newCall()' 'legacy = true' '' -f src/ReplicatedStorage/Config.luau 'Rounds = 3' 'Rounds = 5'\n  rbx se src/ReplicatedStorage/Config.luau oldName newName --all --no-push\n  rbx se src/ServerScriptService 'GetCoins(' 'GetMoney(' --all\n  rbx se Shop:Buy,Sell,120-310 --to Trade\n  rbx se src/ServerScriptService -w -E 'Coins(\\d)' 'Money$1' --all\n  rbx se src --modernize\n  rbx se src/ReplicatedStorage --strict\n  rbx se src/ServerScriptService/Rounds.server.luau --new draft.luau",
     ),
     ("ps", "Examples:\n  rbx ps src/StarterGui/Menu.client.luau"),
     (
