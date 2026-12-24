@@ -1089,6 +1089,15 @@ pub(crate) struct VcPreference {
     pub(crate) structural: Option<bool>,
 }
 
+impl VcPreference {
+    pub(crate) fn both(prefer: Option<bool>) -> Self {
+        Self {
+            value: prefer,
+            structural: prefer,
+        }
+    }
+}
+
 impl VcResolve for VcPreference {
     fn resolve(&mut self, conflict: &VcMergeConflict) -> Option<bool> {
         if !conflict.decidable {
@@ -2392,6 +2401,16 @@ pub(crate) fn merge_settings_documents_with_policy_and_source_changes(
     )
 }
 
+pub(crate) fn merge_settings_documents_resolving(
+    base: &SettingsBytecode,
+    ours: &SettingsBytecode,
+    theirs: &SettingsBytecode,
+    resolver: &mut dyn VcResolve,
+) -> (SettingsBytecode, Vec<VcMergeConflict>) {
+    let none = HashSet::new();
+    merge_aligned_settings_documents(base, ours, theirs, resolver, (&none, &none), &none)
+}
+
 // Reconciliation has already matched live/file identities. Unlike independently
 // created Git IDs, different values on a matched addition must not create a copy.
 pub(crate) fn merge_aligned_settings_documents(
@@ -2927,7 +2946,7 @@ pub(crate) fn vc_merge(mut args: VcMergeArgs) -> Result<()> {
     };
     let by_rows = match &[&base, &ours, &theirs].map(fs::read) {
         [Ok(base), Ok(ours), Ok(theirs)] if cut_whole(ours) => {
-            merge_stores_by_rows(base, ours, theirs, prefer)
+            merge_stores_by_rows(base, ours, theirs, &mut VcPreference::both(prefer))
         }
         _ => Ok(None),
     };
@@ -3049,7 +3068,7 @@ pub(crate) fn merge_stores_by_rows(
     base: &[u8],
     ours: &[u8],
     theirs: &[u8],
-    prefer: Option<bool>,
+    resolver: &mut dyn VcResolve,
 ) -> Result<Option<RowMerge>> {
     use crate::settings::bytecode::blocks::{BlockStore, EditedStore, RowReader};
 
@@ -3076,8 +3095,12 @@ pub(crate) fn merge_stores_by_rows(
     };
     let (base_document, theirs_document) =
         rayon::join(|| beside(base, &base_read), || beside(theirs, &theirs_read));
-    let (merged, conflicts) =
-        merge_settings_documents(&base_document?, &ours_document, &theirs_document?, prefer);
+    let (merged, conflicts) = merge_settings_documents_resolving(
+        &base_document?,
+        &ours_document,
+        &theirs_document?,
+        resolver,
+    );
     if !conflicts.is_empty() {
         return Ok(Some((Vec::new(), merged.instances.len(), conflicts)));
     }

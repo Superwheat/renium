@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::app::output::{ensure_plugin_api_ok, log_global};
@@ -13,8 +14,8 @@ use crate::automation::local;
 use crate::automation::places;
 use crate::automation::presence::{self, DEFAULT_WAIT_SECONDS, waits_for_turn};
 use crate::automation::reconcile::{
-    BaselineSide, push_project_delta, push_project_replacement, selected_push_delta_services,
-    sync_services,
+    BaselineSide, SentEdit, forget_told_changes, push_project_delta, push_project_replacement,
+    selected_push_delta_services, settled_by_edit, sync_services, synced_files,
 };
 use crate::automation::studio_args;
 use crate::automation::{self, op};
@@ -280,6 +281,12 @@ pub(super) fn automation_pull_args(
     })
 }
 
+/// The command whose edit a request has Studio take.
+fn sent_edit(parameters: &Value) -> Result<Option<SentEdit>> {
+    let edit = parameters.get("sentEdit").unwrap_or(&Value::Null);
+    Option::deserialize(edit).context("sentEdit must name the history entry of a command")
+}
+
 pub(super) fn automation_push_args(
     context: &automation::BoundContext,
     parameters: &Value,
@@ -324,6 +331,7 @@ pub(super) fn automation_push_args(
         args.edited_values = serde_json::from_value(edited.clone())
             .context("editedValues must list the names and ids of edited values")?;
     }
+    args.sent_edit = sent_edit(parameters)?;
     args.verify_sources = automation_bool(object, "verifySources", false)?;
     args.verify = automation_bool(object, "verify", false)?;
     args.slow_import = automation_bool(object, "slowImport", false)?;
@@ -879,6 +887,7 @@ fn automation_pull_operation(
     let mut args = automation_pull_args(context, parameters)?;
     let synced = crate::automation::reconcile::synced_files(context, bridge)?;
     args.guard = (!args.replace_local).then(|| synced.guard());
+    let state = synced.path.clone();
     let parsed_services = parse_services(&args.services)?;
     let info = bridge.cached_bridge_info_for_target(target)?;
     let pending_ack = pending_change_ack(bridge, &parsed_services)?;
@@ -887,7 +896,9 @@ fn automation_pull_operation(
         &published.publish_paths,
         &published.preserved,
         &published.settled,
+        published.both.clone(),
     )?;
+    forget_told_changes(&state)?;
     let mut result = pull_summary(&parsed_services, &published);
     if let Some((seq, runtime_id)) = pending_ack {
         let confirmed = pulled_services(context, parsed_services, &published.conflicts);
@@ -2184,16 +2195,18 @@ fn studio_status_result(
     result
 }
 
-fn ensure_edit_history_suppression(bridge: &BridgeServer) {
+/// Whether a change of the plugin's can stay out of Studio's undo.
+pub(crate) fn ensure_edit_history_suppression(bridge: &BridgeServer) -> bool {
     #[cfg(any(windows, target_os = "macos"))]
     if let Ok(info) = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)
         && let Ok(pid) = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &info.runtime_id)
         && let Ok(title) = crate::studio::native::serializer::target_name(pid, &info.place_name)
     {
-        let _ = crate::studio::native::serializer::ensure_history_suppression(pid, &title);
+        return crate::studio::native::serializer::ensure_history_suppression(pid, &title);
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     let _ = bridge;
+    false
 }
 
 fn creator_operation_result(
@@ -2322,7 +2335,7 @@ fn luau_operation(
     {
         bail!("The session changed. Check `rbx cs` before running the fixture again.");
     }
-    let parsed = studio_args::luau(Path::new(&context.root), parameters)?;
+    let mut parsed = studio_args::luau(Path::new(&context.root), parameters)?;
     if parsed.player.is_none() || parsed.server {
         let target = if parsed.server {
             BridgeTarget::Server
@@ -2340,9 +2353,21 @@ fn luau_operation(
             "Play changed. Check `rbx cs` before running the fixture on another session"
         );
     }
+    let edit = sent_edit(parameters)?;
+    parsed.undo_paused = edit.is_some() && ensure_edit_history_suppression(bridge);
     let step =
         parsed.runner.keep_alive && (parsed.server || parsed.client || parsed.player.is_some());
     let mut answer = execute_luau_result(parsed, bridge)?;
+    let outcome = &answer["results"][0];
+    let found = outcome["missing"].as_array().is_none_or(Vec::is_empty);
+    if let Some(edit) = edit
+        && found
+        && outcome["refused"].is_null()
+    {
+        let synced = synced_files(context, bridge)?;
+        let settled = settled_by_edit(&synced, Path::new(&context.root), Some(&edit), None)?;
+        synced.advance(&[], &[], std::iter::empty(), settled)?;
+    }
     if step {
         crate::studio::automation::attach_step_errors(
             &mut answer,

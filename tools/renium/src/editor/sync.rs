@@ -1027,25 +1027,7 @@ impl<'a> EditorTransaction<'a> {
             let mocked = crate::editor::native_roots::RECORDED_WRITES.with_borrow(Option::is_some);
             #[cfg(not(test))]
             let mocked = false;
-            if mocked {
-                false
-            } else {
-                bridge
-                    .cached_bridge_info_for_target(BridgeTarget::Edit)
-                    .ok()
-                    .and_then(|info| {
-                        let pid = bridge
-                            .studio_pid_for_runtime(BridgeTarget::Edit, &info.runtime_id)
-                            .ok()?;
-                        let title =
-                            crate::studio::native::serializer::target_name(pid, &info.place_name)
-                                .ok()?;
-                        Some((pid, title))
-                    })
-                    .is_some_and(|(pid, title)| {
-                        crate::studio::native::serializer::ensure_history_suppression(pid, &title)
-                    })
-            }
+            !mocked && crate::automation::runtime::ensure_edit_history_suppression(bridge)
         };
         #[cfg(not(any(windows, target_os = "macos")))]
         let native_history_suppress = false;
@@ -2047,6 +2029,7 @@ pub(crate) fn push_request_with_reader_setting(
         "targetSettingsIdFiles": args.target_settings_id_files,
         "targetProperties": args.target_properties,
         "editedValues": args.edited_values,
+        "sentEdit": args.sent_edit,
         "upsertInstancesOnly": args.upsert_instances_only,
         "verifySources": args.verify_sources,
         "verify": args.verify,
@@ -2150,13 +2133,19 @@ pub(crate) fn push_editor_changes_with_warm_bridge(
     push_selected_editor_changes(args, bridge)
 }
 
-/// Makes a push of edited values send the instances `ids` as it sends new ones.
-fn send_whole(args: &mut PushEditorChangesArgs, ids: &[String]) -> Result<()> {
+/// Has a push send whole the instances `ids` it was to give edited values,
+/// where there are any, with what stands below each.
+pub(crate) fn send_as_new(args: &mut PushEditorChangesArgs, ids: &[String]) {
     for edit in &mut args.edited_values {
         edit.ids.retain(|id| !ids.contains(id));
     }
     args.edited_values.retain(|edit| !edit.ids.is_empty());
-    args.exact_target_ids = false;
+    args.exact_target_ids &= ids.is_empty();
+}
+
+/// Makes a push of edited values send the instances `ids` as it sends new ones.
+fn send_whole(args: &mut PushEditorChangesArgs, ids: &[String]) -> Result<()> {
+    send_as_new(args, ids);
     let root = &args.project.project_root;
     let mut scripts = Vec::new();
     for path in args
@@ -8191,7 +8180,7 @@ fn collect_editor_changes_with_link_enforcement_and_documents(
 /// scripts arrive through the source scopes), but a model or folder carries
 /// its whole subtree, so a newly added model is pushed complete rather than
 /// as an empty root. One an edit gave values goes alone.
-fn widen_target_ids_to_subtrees(
+pub(crate) fn widen_target_ids_to_subtrees(
     filter: &mut EditorPropertyFilter,
     documents: &HashMap<String, Option<Arc<SettingsBytecode>>>,
     args: &PushEditorChangesArgs,

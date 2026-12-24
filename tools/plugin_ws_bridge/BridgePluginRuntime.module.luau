@@ -464,6 +464,7 @@ function BridgePluginRuntime.start(context)
 		studioChangeGeneration = Config.studioChanges.serviceGeneration,
 		describeJournalChange = Config.studioChanges.describeJournalChange,
 		valuesEqual = EditorSyncModule.valuesEqual,
+		withUndoPaused = EditorSyncModule._undoHistory.withSuppressed,
 		serializeValue = function(value)
 			return Config.serializeEditorValue(value)
 		end,

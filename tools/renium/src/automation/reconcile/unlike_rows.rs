@@ -255,6 +255,66 @@ impl CopyRead {
     }
 }
 
+/// The instances of `store` at `rows`, whose structure that is.
+pub(super) fn instances_at(
+    store: &[u8],
+    structure: &SettingsBytecode,
+    rows: &[usize],
+) -> Result<Vec<SettingsBytecodeInstance>> {
+    if is_block_store(store) {
+        return decode_rows_with_structure(store, &structure.instances, rows);
+    }
+    let document = decode_settings_bytecode(store)?;
+    let rows = rows.iter().map(|row| document.instances[*row].clone());
+    Ok(rows.collect())
+}
+
+/// The instances the two hold another way, of the files' copy, which may
+/// lack the store, and of the other.
+pub(super) fn instances_apart(
+    files: Option<&SnapshotEntry>,
+    other: &SnapshotEntry,
+) -> Result<[Vec<SettingsBytecodeInstance>; 2]> {
+    if let (Some(SnapshotEntry::File(files)), SnapshotEntry::File(other)) = (files, other)
+        && [files, other].iter().all(|store| is_block_store(store))
+        && let Some(rows) = rows_beside(files, other, other)?
+    {
+        let [files_read, read, _] = rows.read();
+        let [files_side, side, _] = &rows.sides;
+        return Ok([
+            decode_rows_with_structure(files, &files_side.instances, &files_read)?,
+            decode_rows_with_structure(other, &side.instances, &read)?,
+        ]);
+    }
+    Ok([
+        settings_document(files)?.instances,
+        settings_document(Some(other))?.instances,
+    ])
+}
+
+/// `store` as `change` makes it, which has the values of the instances at
+/// `rows` alone.
+pub(super) fn rows_changed(
+    store: &[u8],
+    rows: &[usize],
+    change: impl FnOnce(&mut SettingsBytecode) -> Result<()>,
+) -> Result<Vec<u8>> {
+    if !is_block_store(store) {
+        let mut document = decode_settings_bytecode(store)?;
+        change(&mut document)?;
+        return encode_settings_bytecode(&document);
+    }
+    let structure = SettingsBytecode::decode_structure(store)?;
+    let held = decode_rows_with_structure(store, &structure.instances, rows)?;
+    let mut document = rows_read(structure, rows, held, false)?;
+    change(&mut document)?;
+    let copy = CopyRead {
+        store: store.to_vec(),
+        rows: rows.to_vec(),
+    };
+    copy.encoded(&document)
+}
+
 /// The store the merge wrote, read where `previous`, Studio's document of
 /// that merge, is.
 pub(super) fn merged_beside(

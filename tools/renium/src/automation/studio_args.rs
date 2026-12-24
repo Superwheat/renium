@@ -137,6 +137,7 @@ pub(super) fn luau(root: &Path, parameters: &Value) -> Result<ExecuteLuauArgs> {
         grep: None,
         bridge: bridge(object)?,
         code: string(object, "code"),
+        undo_paused: false,
         inline_code: None,
         file,
         client: boolean(object, "client")?,

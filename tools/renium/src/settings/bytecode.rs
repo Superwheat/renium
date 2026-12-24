@@ -314,7 +314,7 @@ struct SettingsDocumentCache {
 
 static SETTINGS_DOCUMENT_CACHE: OnceLock<Mutex<SettingsDocumentCache>> = OnceLock::new();
 
-#[derive(Debug, PartialEq, Serialize)]
+#[derive(Debug, Default, PartialEq, Serialize)]
 pub(crate) struct SettingsBytecode {
     pub(crate) version: u8,
     pub(crate) instances: Vec<SettingsBytecodeInstance>,

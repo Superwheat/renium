@@ -206,9 +206,13 @@ end
 
 -- What an Edit chunk changed becomes one step of Studio's undo. A waypoint also
 -- drops the steps the user can still redo, so while there are some it takes a
--- change that was seen; reading then costs the user nothing.
+-- change that was seen; reading then costs the user nothing. As the first step
+-- of a place, one says by its name when no change was seen: Studio keeps it all
+-- the same.
 local function beginUndoStep(history: ChangeHistoryService): () -> ()
-	if not history:GetCanRedo() then
+	local canRedo = history:GetCanRedo()
+	local canUndo, last = history:GetCanUndo()
+	if not canRedo and canUndo and last ~= "rbx l (read)" then
 		return function()
 			history:SetWaypoint("rbx l")
 		end
@@ -226,6 +230,8 @@ local function beginUndoStep(history: ChangeHistoryService): () -> ()
 		end
 		if changed then
 			history:SetWaypoint("rbx l")
+		elseif not canRedo then
+			history:SetWaypoint("rbx l (read)")
 		end
 	end
 end
@@ -5525,7 +5531,16 @@ updateMouse()
 		local finishedAt = nil
 		local deadline = os.clock() + timeoutSeconds
 		local cancelDeadline = if executionGuard ~= nil then deadline + 0.05 else deadline
-		local finishUndoStep = beginUndoStep(game:GetService("ChangeHistoryService"))
+		-- A command's own change is no step of Studio's undo.
+		local finishUndoStep = nil
+		local run = chunk
+		if params.nativeHistorySuppress == true then
+			run = function()
+				return runtimeContext.withUndoPaused(true, chunk)
+			end
+		else
+			finishUndoStep = beginUndoStep(game:GetService("ChangeHistoryService"))
+		end
 		local executionThread = task.defer(function()
 			packed = table.pack(xpcall(function()
 				local names = params.names or {}
@@ -5542,7 +5557,7 @@ updateMouse()
 						env[name] = values[index + 1]
 					end
 				end
-				return BridgeRun.encodeAll(chunk())
+				return BridgeRun.encodeAll(run())
 			end, function(message)
 				if executionGuard ~= nil and executionGuard.classifyError(message) ~= nil then
 					return tostring(message)
@@ -5564,7 +5579,9 @@ updateMouse()
 				break
 			end
 		end
-		finishUndoStep()
+		if finishUndoStep ~= nil then
+			finishUndoStep()
+		end
 		if spanToken ~= nil and watchdog ~= nil then
 			watchdog.popSpan(spanToken)
 		end

@@ -1508,6 +1508,10 @@ pub(super) struct ExecuteLuauArgs {
         allow_hyphen_values = true
     )]
     pub(super) code: Option<String>,
+    /// The step of a command that `rbx rev` takes back whole: it stays out
+    /// of Studio's undo.
+    #[arg(skip)]
+    pub(super) undo_paused: bool,
     #[arg(help = "Luau code (- for stdin)", value_name = "LUAU", allow_hyphen_values = true, conflicts_with_all = ["code", "file"])]
     pub(super) inline_code: Option<String>,
     #[arg(help = "Luau file to run", short, long, value_name = "PATH")]
@@ -1699,6 +1703,7 @@ impl ExecuteClientLuauArgs {
             grep: None,
             bridge: self.bridge,
             code: self.code,
+            undo_paused: false,
             inline_code: None,
             file: self.file,
             client: self.player.is_none(),
@@ -3873,6 +3878,8 @@ pub(super) struct PushEditorChangesArgs {
     /// values alone, and an instance Studio lacks comes whole.
     #[arg(skip)]
     pub(crate) edited_values: Vec<crate::editor::types::EditedValues>,
+    #[arg(skip)]
+    pub(crate) sent_edit: Option<crate::automation::reconcile::SentEdit>,
     #[arg(
         help = "Create or update instances without deleting",
         short,
@@ -3962,6 +3969,7 @@ impl PushEditorChangesArgs {
             defer_to_live_sync: false,
             target_properties: Vec::new(),
             edited_values: Vec::new(),
+            sent_edit: None,
             upsert_instances_only: false,
             verify_sources: false,
             verify: false,

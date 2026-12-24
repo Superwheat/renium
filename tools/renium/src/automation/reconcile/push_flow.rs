@@ -3495,7 +3495,6 @@ pub(crate) fn push_targeted(
     let paths = args
         .changed_paths
         .iter()
-        .chain(&args.moved_paths)
         .filter_map(|path| {
             absolutize_under(root, path)
                 .strip_prefix(root)
@@ -3508,17 +3507,24 @@ pub(crate) fn push_targeted(
         || !args.target_settings_id_files.is_empty()
         || !args.target_properties.is_empty()
         || args.upsert_instances_only;
+    let partly_sent = paths
+        .iter()
+        .filter(|path| sends_part_of_a_store && crate::snapshot::export::is_store_path(path))
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut settled = settled_by_edit(
+        &synced_files(context, bridge)?,
+        root,
+        args.sent_edit.as_ref(),
+        Some((&args, &paths, &partly_sent)),
+    )?;
     let written = Arc::default();
     args.written_stores = Some(Arc::clone(&written));
     let summary = push_targeted_inner(context, bridge, args)?;
     if !push_applied_nothing(&summary) && summary.get("verified") != Some(&Value::Bool(false)) {
-        let partly_sent = paths
-            .iter()
-            .filter(|path| sends_part_of_a_store && crate::snapshot::export::is_store_path(path))
-            .cloned()
-            .collect::<Vec<_>>();
-        synced_files(context, bridge)?.remember(&paths, &partly_sent, &sent)?;
-        synced_files(context, bridge)?.wrote(root, &written.lock_recover())?;
+        let synced = synced_files(context, bridge)?;
+        synced.wrote(root, &written.lock_recover(), &mut settled);
+        synced.remember(&paths, &partly_sent, &sent, settled)?;
     }
     Ok(summary)
 }
@@ -4369,7 +4375,7 @@ pub(super) fn publish_baseline(
     Ok(baseline)
 }
 
-pub(super) fn entry_publish_state(entry: &SnapshotEntry) -> PublishEntryState {
+pub(crate) fn entry_publish_state(entry: &SnapshotEntry) -> PublishEntryState {
     match entry {
         SnapshotEntry::Directory => PublishEntryState::Directory,
         SnapshotEntry::File(bytes) => crate::snapshot::export::file_publish_state(bytes),

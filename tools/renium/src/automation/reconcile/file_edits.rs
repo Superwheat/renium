@@ -9,7 +9,8 @@ pub(super) struct FileEdits {
     merged: ProjectSnapshot,
     changes: MergeChanges,
     unsent: Vec<PathBuf>,
-    note: String,
+    own: HashSet<PathBuf>,
+    note: Option<String>,
 }
 
 pub(super) struct EditsPush<'a> {
@@ -34,7 +35,11 @@ fn holds_digest(path: &Path, bytes: &[u8], digest: &str) -> bool {
         || sha256_hex(text.replace('\n', "\r\n").as_bytes()) == digest
 }
 
-fn held_at_last_sync(files: &SyncedFiles, path: &Path, entry: Option<&SnapshotEntry>) -> bool {
+pub(super) fn held_at_last_sync(
+    files: &SyncedFiles,
+    path: &Path,
+    entry: Option<&SnapshotEntry>,
+) -> bool {
     use std::ops::Bound;
     let synced = || {
         files
@@ -137,11 +142,13 @@ pub(super) fn edits_over_studio(
             && !held_at_last_sync(&files, path, None)
     });
     let unsent = left.iter().chain(removed_here).cloned().collect();
-    let note = left_alone_note(context, &changes.editor, &unsettled);
+    let own = changes.editor.difference(&unsettled).cloned().collect();
+    let note = (!unsettled.is_empty()).then(|| unsettled_note(context, &unsettled));
     Ok(Some(FileEdits {
         merged,
         changes,
         unsent,
+        own,
         note,
     }))
 }
@@ -165,32 +172,19 @@ fn left_to_studio(
     unsettled.iter().chain(removed).cloned().collect()
 }
 
-fn left_alone_note(
-    context: &BoundContext,
-    studio_own: &HashSet<PathBuf>,
-    unsettled: &HashSet<PathBuf>,
-) -> String {
-    let services = services_for_snapshot_paths(context, studio_own);
-    let mut note = format!(
-        "Studio has changes of its own in {}, which this push left alone. `rbx pl -s {}` brings them into the files.",
-        services.join(", "),
-        services.join(",")
-    );
-    if !unsettled.is_empty() {
-        let mut paths = unsettled
-            .iter()
-            .map(|path| conflict_path(path))
-            .collect::<Vec<_>>();
-        paths.sort();
-        let services = services_for_snapshot_paths(context, unsettled);
-        note.push_str(&format!(
-            " Not sent, because it could not be matched with Studio's version: {}. Choose one with `rbx pl -s {} --replace-local` (Studio's) or `rbx ps -s {} --replace-studio` (the files').",
-            paths.join(", "),
-            services.join(","),
-            services.join(" -s ")
-        ));
-    }
-    note
+fn unsettled_note(context: &BoundContext, unsettled: &HashSet<PathBuf>) -> String {
+    let mut paths = unsettled
+        .iter()
+        .map(|path| conflict_path(path))
+        .collect::<Vec<_>>();
+    paths.sort();
+    let services = services_for_snapshot_paths(context, unsettled);
+    format!(
+        "Not sent, because it could not be matched with Studio's version: {}. Choose one with `rbx pl -s {} --replace-local` (Studio's) or `rbx ps -s {} --replace-studio` (the files').",
+        paths.join(", "),
+        services.join(","),
+        services.join(" -s ")
+    )
 }
 
 impl FileEdits {
@@ -201,9 +195,14 @@ impl FileEdits {
         push: EditsPush<'_>,
         tracking: &mut StudioTrackingGuardRelease<'_>,
     ) -> Result<Map<String, Value>> {
-        let note = std::mem::take(&mut self.note);
+        let unsettled = self.note.take();
+        let own = own_changes(push.project, &self.merged, &self.own)?;
         let mut summary = self.send(context, bridge, push, tracking)?;
-        summary.insert("note".into(), json!(note));
+        let own = untold_changes(context, bridge, &own)?;
+        let notes = own.into_iter().chain(unsettled).collect::<Vec<_>>();
+        if !notes.is_empty() {
+            summary.insert("note".into(), json!(notes.join(" ")));
+        }
         Ok(summary)
     }
 

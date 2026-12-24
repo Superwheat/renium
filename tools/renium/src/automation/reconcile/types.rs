@@ -273,6 +273,7 @@ pub(crate) fn remember_place(
     scopes: &[PathBuf],
     files: &BTreeMap<PathBuf, PublishEntryState>,
 ) -> Result<()> {
+    note_built(root, place)?;
     let path = place_state_path(root, place)?;
     let Some(first) = SyncedFiles::read(path.clone())? else {
         if replaced {
@@ -282,7 +283,7 @@ pub(crate) fn remember_place(
             path,
             ..Default::default()
         }
-        .remember(scopes, &[], files);
+        .remember(scopes, &[], files, BTreeMap::new());
     };
     let guard = first.guard();
     let changed = files
@@ -290,7 +291,7 @@ pub(crate) fn remember_place(
         .filter(|(path, state)| !guard.synced(path, Some(state)))
         .map(|(path, _)| path.clone())
         .collect::<Vec<_>>();
-    first.remember(scopes, &changed, files)
+    first.remember(scopes, &changed, files, BTreeMap::new())
 }
 
 /// Remembers what importing `place` left in the files, for `import_guard`
@@ -307,7 +308,7 @@ pub(crate) fn remember_import(
         path,
         ..Default::default()
     });
-    state.remember(scopes, &[], files)
+    state.remember(scopes, &[], files, BTreeMap::new())
 }
 
 /// Tells the files that hold what an import or a sync of the project left in
@@ -403,7 +404,7 @@ pub(super) fn remember_sent(
             SnapshotEntry::Directory => None,
         })
         .collect::<Vec<_>>();
-    synced.advance(paths, unsent, hashes.into_iter())
+    synced.advance(paths, unsent, hashes.into_iter(), BTreeMap::new())
 }
 
 /// Takes the runtime's baseline when it still applies to a push of `input`.

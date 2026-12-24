@@ -13,6 +13,8 @@
 use super::*;
 use crate::tests::support::{SimRng as Rng, run_seeds};
 
+mod syncs;
+
 const SERVICE: &str = "ReplicatedStorage";
 const ROOT: &str = "root";
 const DEFAULT_SEEDS: u64 = 64;
@@ -3116,7 +3118,6 @@ fn a_targeted_baseline_holds_only_rows_a_push_sends() {
 /// What a pull writes of Studio, as `studio` holds it, over the files
 /// `files`: each store aligned to the files' copy, or left as the files hold
 /// it where Studio holds it alike, and every other path as Studio has it.
-#[cfg(any(windows, target_os = "macos"))]
 pub(super) fn pulled_over(
     files: &ProjectSnapshot,
     studio: &ProjectSnapshot,

@@ -6134,6 +6134,8 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			response.nativeAttributeRelay = prepareNativeAttributeRelay(services)
 		end
 		if params.includeGenerations == true then
+			local canUndo, last = game:GetService("ChangeHistoryService"):GetCanUndo()
+			response.edited = canUndo and last ~= "rbx l (read)"
 			local generations = {}
 			local checkpointGenerations = {}
 			for _, serviceName in ipairs(responseServices) do

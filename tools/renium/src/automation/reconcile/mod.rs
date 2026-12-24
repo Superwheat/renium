@@ -67,6 +67,7 @@ use crate::system::files::{
 pub(crate) mod history;
 mod store;
 
+mod common_state;
 mod conflict;
 mod coordinator;
 #[cfg(test)]
@@ -77,6 +78,7 @@ mod identity;
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod import_settle;
 mod merge;
+mod own_changes;
 mod pairing;
 mod push_flow;
 #[cfg(all(test, any(windows, target_os = "macos")))]
@@ -96,11 +98,13 @@ mod unlike_rows;
 pub(crate) use types::NativeRelay;
 pub(crate) mod verify;
 
+pub(crate) use common_state::*;
 pub(crate) use conflict::*;
 pub(crate) use coordinator::*;
 pub(crate) use guards::*;
 pub(crate) use identity::*;
 pub(crate) use merge::*;
+pub(crate) use own_changes::*;
 pub(crate) use pairing::*;
 pub(crate) use push_flow::*;
 pub(crate) use push_plan::*;

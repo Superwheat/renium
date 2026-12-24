@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::app::output::print_json_output;
+use crate::automation::reconcile::SentEdit;
 use crate::bytecode::answer::{LISTED, Refusals, listed, listed_paths};
 use crate::bytecode::assign::{Assigned, Edits, assign, places, split_sign};
 use crate::bytecode::edit::{
@@ -401,20 +402,20 @@ pub(crate) fn bytecode_add_batch(
         let mut verified = true;
         if !studio.is_empty() {
             let destroys = studio.destroys.len() as u64;
-            let applied = studio.apply_in_studio()?;
+            let pushed = pushes.iter().map(|store| store.settings_file.as_path());
+            let applied = studio.apply_in_studio(&pushed.collect::<Vec<_>>())?;
             verified &= applied.get("destroyed").and_then(Value::as_u64) == Some(destroys);
             result["studio"] = applied;
         }
         let mut summaries = Map::new();
         for store in pushes {
-            let summary = crate::bytecode::edit::push_stored_instances(
-                crate::bytecode::edit::stored_instances_push(
-                    store.settings_file,
-                    store.settings_ids,
-                    store.edited,
-                ),
-                false,
-            )?;
+            let mut args = crate::bytecode::edit::stored_instances_push(
+                store.settings_file,
+                store.settings_ids,
+                store.edited,
+            );
+            args.sent_edit.take_if(|_| !result["studio"].is_null());
+            let summary = crate::bytecode::edit::push_stored_instances(args, false)?;
             if summary["pushed"] == false {
                 verified = false;
                 summaries = summary.as_object().cloned().unwrap_or_default();
@@ -2483,10 +2484,11 @@ impl StudioPrep {
         Ok(())
     }
 
-    /// Runs the chunk in the open place and returns its counts with the
-    /// paths it did not find.
-    pub(crate) fn apply_in_studio(self) -> Result<Value> {
-        let applied = change_in_studio(&self.luau())
+    /// Runs the chunk in the open place, before the stores `pushed` go
+    /// there, and returns its counts with the paths it did not find.
+    pub(crate) fn apply_in_studio(self, pushed: &[&Path]) -> Result<Value> {
+        let edit = pushed.first().and_then(|store| SentEdit::of(store, pushed));
+        let applied = change_in_studio(&self.luau(), edit)
             .context("The files are written, but Studio did not say whether it renamed, moved and removed the instances; `rbx ps` sends it what it still lacks")?;
         self.accept(applied)
     }

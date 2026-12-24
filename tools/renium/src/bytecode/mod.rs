@@ -3051,7 +3051,9 @@ pub(super) fn bytecode_set_property(mut args: BytecodeSetPropertyArgs) -> Result
         None
     };
     if args.push && previous_path.is_none() && !studio.is_empty() {
-        result["studioApplied"] = studio.apply_in_studio()?;
+        let store = result["settingsFile"].as_str().map(PathBuf::from);
+        let pushed = store.iter().map(PathBuf::as_path).collect::<Vec<_>>();
+        result["studioApplied"] = studio.apply_in_studio(&pushed)?;
     }
     finish_set_property(args, result, edits, previous_path)
 }
@@ -3212,7 +3214,7 @@ impl PushedMatches<'_> {
         let mut args =
             edit::stored_instances_push(self.settings_file.to_path_buf(), Vec::new(), self.edited);
         if !studio.is_empty() {
-            result["studioApplied"] = studio.apply_in_studio()?;
+            result["studioApplied"] = studio.apply_in_studio(&[self.settings_file])?;
             edit::settles_changed_paths(&mut args, result);
         }
         result["push"] = edit::push_stored_instances(args, self.slow_import)?;

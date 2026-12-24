@@ -9,6 +9,7 @@ use serde_json::{Map, Value, json};
 use walkdir::WalkDir;
 
 use crate::app::output::print_json_output;
+use crate::automation::reconcile::SentEdit;
 use crate::bytecode::answer::{EXAMPLES, LISTED, Refusals, listed_paths};
 use crate::bytecode::assign::{Assigned, assign, is_assignment};
 use crate::bytecode::missing::add_missing_parents;
@@ -711,8 +712,10 @@ pub(crate) fn note_unread(result: &mut Value, class_name: &str, properties: &[St
 }
 
 /// Studio has the other files an edit changed once its renames and moves are
-/// applied there.
+/// applied there; where a request before the push did, that is settled too.
 pub(crate) fn settles_changed_paths(args: &mut crate::cli::PushEditorChangesArgs, result: &Value) {
+    args.sent_edit
+        .take_if(|_| !result["studioApplied"].is_null());
     args.moved_paths = (result["changedPaths"].as_array().into_iter().flatten())
         .filter_map(Value::as_str)
         .map(PathBuf::from)
@@ -1001,6 +1004,7 @@ pub(crate) fn stored_instances_push(
     settings_ids.extend(edited_ids);
     args.changed_paths = changed_paths;
     args.target_settings_ids = settings_ids;
+    args.sent_edit = SentEdit::of(&settings_file, &[]);
     args.exact_target_ids = exact;
     args.edited_values = edited;
     args.yes = true;
@@ -2677,7 +2681,8 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
         result["truncated"] = json!(true);
     }
     if args.push {
-        let studio = destroy_in_studio(&removed_targets, kept_moves.as_deref())?;
+        let edit = SentEdit::of(&settings_file, &[]);
+        let studio = destroy_in_studio(&removed_targets, kept_moves.as_deref(), edit)?;
         let destroyed = studio.get("destroyed").and_then(Value::as_u64).unwrap_or(0);
         let missing = studio
             .get("missing")
@@ -2803,22 +2808,25 @@ pub(crate) fn kept_instance_moves(
         .collect()
 }
 
-/// Destroys the instances at `paths` in the open place as one undo step;
-/// `destroyed` counts them and `missing` lists the paths Studio no longer had.
+/// Destroys the instances at `paths` in the open place; `destroyed` counts
+/// them and `missing` lists the paths Studio no longer had.
 fn destroy_in_studio(
     paths: &[EditorInstancePath],
     kept: Option<&[(EditorInstancePath, EditorInstancePath)]>,
+    edit: Option<SentEdit>,
 ) -> Result<Value> {
-    change_in_studio(&destroy_luau(paths, kept))
+    change_in_studio(&destroy_luau(paths, kept), edit)
         .context("The store was updated but Studio could not remove the instances; push the store with `rbx ps`")
 }
 
-pub(crate) fn change_in_studio(code: &str) -> Result<Value> {
+/// Has Studio take `edit`, which `code` does there. Studio's undo keeps out of
+/// it, as of every push: it would take back one part of a command.
+pub(crate) fn change_in_studio(code: &str, edit: Option<SentEdit>) -> Result<Value> {
     unless_closed(
         crate::daemon::daemon_control_request(
             crate::automation::op::LUAU,
             None,
-            json!({ "code": code, "edit": true, "changesPlace": true, "bridgeWaitSeconds": 8.0, "bridgePorts": "8781,8782" }),
+            json!({ "code": code, "edit": true, "changesPlace": true, "sentEdit": edit, "bridgeWaitSeconds": 8.0, "bridgePorts": "8781,8782" }),
             false,
         )
         .map(|result| result["results"][0].clone()),
