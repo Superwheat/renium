@@ -1903,7 +1903,7 @@ pub(crate) fn apply_protected_writes_offline(
     });
     let result = (|| -> Result<()> {
         receipt["phase"] = json!("closing Studio");
-        input_inject::terminate_studio_process(pid)?;
+        crate::studio::automation::end_studio(pid)?;
         receipt["phase"] = json!("preserving the previous place file");
         fs::rename(&original_path, &backup)?;
         receipt["phase"] = json!("publishing the committed snapshot");

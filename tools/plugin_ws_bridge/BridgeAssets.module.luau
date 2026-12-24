@@ -5,13 +5,22 @@ local BridgeAssets = {}
 local MB = 1024 * 1024
 local PAGE = 500
 local IMAGES = {
-	Decal = { "Texture" }, Texture = { "Texture" }, MeshPart = { "TextureID" }, SpecialMesh = { "TextureId" },
+	Decal = { "Texture" }, MeshPart = { "TextureID" }, SpecialMesh = { "TextureId" },
 	SurfaceAppearance = { "ColorMap", "NormalMap", "RoughnessMap", "MetalnessMap" },
 	MaterialVariant = { "ColorMap", "NormalMap", "RoughnessMap", "MetalnessMap" },
 	ImageLabel = { "Image" }, ImageButton = { "Image" }, ParticleEmitter = { "Texture" }, Beam = { "Texture" }, Trail = { "Texture" },
 	Sky = { "SkyboxBk", "SkyboxDn", "SkyboxFt", "SkyboxLf", "SkyboxRt", "SkyboxUp", "SunTextureId", "MoonTextureId" },
 	Shirt = { "ShirtTemplate" }, Pants = { "PantsTemplate" }, ShirtGraphic = { "Graphic" },
 }
+-- Where an instance shows what a script made.
+local MADE = {
+	MeshPart = { "MeshContent", "TextureContent" }, Decal = { "TextureContent" }, FileMesh = { "MeshContent", "TextureContent" },
+	SurfaceAppearance = { "ColorMapContent", "NormalMapContent", "RoughnessMapContent", "MetalnessMapContent" },
+	ImageLabel = { "ImageContent" }, ImageButton = { "ImageContent" }, ParticleEmitter = { "TextureContent" }, Beam = { "TextureContent" }, Trail = { "TextureContent" },
+}
+-- An EditableMesh takes 0.5 to 0.7 KB of memory for each vertex, by how much a
+-- server grows with many of them; an EditableImage four bytes for each pixel.
+local VERTEX_BYTES = 600
 
 -- One name for an asset, however its address is written.
 local function named(id)
@@ -151,11 +160,63 @@ local function meshes(root, mb, top)
 	return { count = count, mb = mb, sameSize = #twice, perhapsOneMesh = lines }
 end
 
-function BridgeAssets.list(root, top)
+-- Each mesh and image that a script made, once however many show it, and how
+-- many Roblox refused because the client's budget for them was used up.
+local function made(root, top)
+	local use, entries = {}, {}
+	for class, properties in MADE do
+		for _, instance in root:QueryDescendants(class) do
+			for _, property in properties do
+				local object = instance[property].Object
+				if object and use[object] then
+					use[object].count += 1
+				elseif object then
+					use[object] = { first = instance, count = 1 }
+				end
+			end
+		end
+	end
+	local replicated = {}
+	for object, user in use do
+		local entry = { users = users(user.first:GetFullName(), user.count) }
+		if object.ClassName == "EditableImage" then
+			entry.bytes, entry.name = object.Size.X * object.Size.Y * 4, `image of {object.Size.X}x{object.Size.Y}`
+		else
+			-- A client holds a mesh of the server's, but every call on it fails.
+			local own, vertices = pcall(object.GetVertices, object)
+			if not own then
+				replicated[#replicated + 1] = entry.users
+				continue
+			end
+			entry.bytes, entry.name = #vertices * VERTEX_BYTES, `mesh of {#vertices} vertices, {#object:GetFaces()} triangles`
+		end
+		entries[#entries + 1] = entry
+	end
+	local refused = 0
+	for _, line in root:GetService("LogService"):GetLogHistory() do
+		if string.find(line.message, "^Failed to create.*Editable.*memory budget") then
+			refused += 1
+		end
+	end
+	local result = largest(entries, top)
+	result.refused = if refused > 0
+		then `{refused} times this client had no memory left of its budget for made meshes and images, and the call that makes one returned nil`
+		else nil
+	result.ofTheServer = if #replicated > 0
+		then `{users(replicated[1], #replicated)}: meshes the server made; a client draws them as a plain box, so make them on the client`
+		else nil
+	return result
+end
+
+function BridgeAssets.list(root, top, server)
+	if server then
+		return { made = made(root, top), note = "a server loads no textures, meshes, sounds or animations, only what its scripts made" }
+	end
 	local stats, analysis = root:GetService("Stats"), root:GetService("SceneAnalysisService")
 	return {
 		textures = textures(root, stats, Enum.TextureQueryType:GetEnumItems(), top),
 		meshes = meshes(root, math.round(stats:GetMemoryUsageMbForTag(Enum.DeveloperMemoryTag.GraphicsMeshParts) * 10) / 10, top),
+		made = made(root, top),
 		sounds = tree(analysis:GetAudioMemoryAsync(), top),
 		animations = tree(analysis:GetAnimationMemoryAsync(), top),
 	}

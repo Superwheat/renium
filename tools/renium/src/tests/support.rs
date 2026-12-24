@@ -132,10 +132,7 @@ pub(crate) fn run_seeds_and(
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
-                loop {
-                    let Some(&seed) = seeds.get(next.fetch_add(1, Ordering::Relaxed)) else {
-                        break;
-                    };
+                while let Some(&seed) = seeds.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let mut log = Vec::new();
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         run(seed, &mut log)

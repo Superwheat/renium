@@ -243,6 +243,7 @@ pub(super) fn play(operation: u16, parameters: &Value) -> Result<StartStopPlayAr
             .filter(|device| device.is_object())
             .cloned(),
         no_ready: boolean(object, "noReady")?,
+        join: false,
         plain: boolean(object, "plain")?,
         remember: false,
         kill_orphans: false,

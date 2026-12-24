@@ -347,7 +347,7 @@ function BridgePerformance.create(context)
 			pcall(profileScripts, "RequestData")
 		end
 		if current.tracing then
-			local ok, bytes = pcall(context.trace.stop)
+			local ok, bytes = pcall(context.trace.stop, current.intervals)
 			current.bytes, current.traceMissing = if ok then bytes else nil, if ok then nil else bytes
 		end
 		if current.profiling then
@@ -369,6 +369,7 @@ function BridgePerformance.create(context)
 		local current = { id = context.newId(), active = true, intervals = {}, metadata = metadata() }
 		local ok, problem = pcall(context.trace.start)
 		current.tracing, current.traceMissing = ok, if ok then nil else problem
+		current.startedAt = context.unixMs()
 		if not context.edit then
 			ok, problem = pcall(startScripts, current)
 			if ok then
@@ -424,7 +425,7 @@ function BridgePerformance.create(context)
 			} else nil,
 			counters = readFields(counters, 1), unavailable = unavailable, luauMb = luauMb(), totalMb = rounded(stats:GetTotalMemoryUsageMb()),
 			pingMs = if context.edit then nil else context.pings(),
-			earlierFrames = current.earlierFrames, scripts = current.scripts, scriptsMissing = current.scriptsMissing, traceMissing = current.traceMissing,
+			earlierFrames = current.earlierFrames, startedAt = current.startedAt, scripts = current.scripts, scriptsMissing = current.scriptsMissing, traceMissing = current.traceMissing,
 		}
 		return result
 	end

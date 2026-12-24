@@ -45,7 +45,10 @@
 - **Captures from phones and live servers.** `rbx perf analyze` and `rbx perf compare` read the files a phone's MicroProfiler page and the Developer Console save. The performance guide says how to get one.
 - `rbx perf` shows how well Parallel Luau spreads its work, and CPU and GPU memory apart, settled and at the peak.
 - Measuring works in a Studio window nobody clicked. On Windows `rbx perf`, recordings and Luau that times frames lift Studio's limit on unfocused windows only while they measure. Where that is not possible the reply says that the window was held.
-- `rbx perf scene -p 1` lists what in view costs drawing (models, looks, materials, shadows, particles) and what physics moves. `rbx perf assets -p 1` lists textures, meshes, sounds and animations in memory with the instances that use them. `rbx perf network -p 1` names the remotes and replicated changes that send the most, with rate and size, the kilobytes each way and every player's ping.
+- `rbx perf scene -p 1` hides each model, look, effect and kind of thing in view in turn and gives the milliseconds it costs the GPU and the CPU, and lists what physics moves.
+- **See how a server copes with 40 players.** `crowd(39)` in `rbx l --server` fills it with characters that walk about, and on a client it sends what that many players would. `rbx perf --server --seconds 5` says how long the server works in each heartbeat when it runs in a process of its own (`rbx play -s -p 1 --mode play`).
+- `rbx play -s --join` says what a player who joins waits for: each phase in seconds, the scripts and the calls they waited in, and frozen frames, also with `--net high`.
+- `rbx perf assets -p 1` lists textures, meshes, sounds and animations in memory with the instances that use them, and each mesh and image your scripts made with its size and how many the client refused. `rbx perf network -p 1` names the remotes and replicated changes that send the most, with rate and size, the kilobytes each way and every player's ping.
 - **Animations without the Animation Editor.** An agent writes key poses in degrees or as places for hands and feet, and Renium makes the KeyframeSequence, mirrors the second half of a walk and keeps the feet from sliding. `rbx sc --look-at R15 --play Walk` shows eight poses side by side and says what is wrong with the motion: sliding feet, jumps in the loop, joints that bend the wrong way. Recordings in Play judge moving rigs and scripted cameras the same way.
 - **Large worlds from one file.** `rbx terrain world.luau --push` builds the ground from a height function or a PNG height map, adds water, caves, roads and scattered props, draws a map and names holes, places out of reach and things in the air.
 - **A design becomes Roblox UI.** `rbx mip StarterGui -m Shop.html --push` turns an HTML page into a ScreenGui in Scale, and `rbx sc -p 1 --like Shop.html` names every box and text that is off from the design, or from a picture of it.
@@ -229,7 +232,7 @@
 - With several projects open, a project keeps its connection to Studio after its Renium daemon was stopped and started again.
 - Pulls keep service settings that plugins cannot read, such as `Workspace.SignalBehavior`, and `rbx bs --push` can set them.
 - An edit of the files no longer waits for a Studio that is still starting.
-- In a project that never pulled StarterPlayer, `rbx bep` and `rbx build` put `src/StarterPlayer/StarterPlayerScripts` into a plain Folder, so its scripts never ran. A project with scripts in only one of the two StarterPlayer folders built a place whose players had no camera and no controls.
+- In a project that never pulled StarterPlayer, `rbx bep` and `rbx build` put `src/StarterPlayer/StarterPlayerScripts` into a plain Folder, so its scripts never ran. A project with scripts in only one of the two StarterPlayer folders built a place whose players had no camera and no controls, and one without TextChatService got Roblox's removed old chat with its errors.
 - A push no longer fails because another program writes files in the project at the same moment. What it wrote is kept and goes out with this push or the next.
 - `rbx ps` sends every edited `.meta.json`, `"Disabled": false` in one enables its script, and an empty folder in the project no longer makes a push fail.
 - Editing a service that `rbx pi -s` had left out no longer loses the rest of that service in the built place.
@@ -269,6 +272,7 @@
 - `rbx sc --preview-set Enabled=true` works on the screen itself.
 - `looksWrong` also finds text in the color of its background, text too small to read, buttons hidden under a box, meshes that did not load and floating models that nothing can touch. New faults come first, and letters that look centered or boards inside an open frame no longer count.
 - A failed picture or recording no longer holds back later pushes or a Play start.
+- Closing a Studio that runs a test with several players (`rbx sx`, `rbx ro`) also ends the test's server and players, which went on in the background.
 - `rbx dev set` and `rbx dev off` no longer stall, for up to 15 seconds on the Mac and 22 on Windows.
 - A Luau chunk in Play may use `...`, as in Edit, and the error of a failed one is not told again by the next command.
 - Screenshots and recordings of the game no longer pick up Studio's panels while they open, close or resize. If a script tab covers the game, the capture says so right away.

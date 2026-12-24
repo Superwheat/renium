@@ -760,7 +760,7 @@ const SAVED_SECONDS: f64 = 60.0;
 /// or a loop bounded by `os.clock() - started < 40` is not stopped at 10 s.
 fn default_luau_run_timeout(code: &str) -> f64 {
     static STEP: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?:^|[^\w.:])(?:char|root|hum|stand|dummy|change|till)\s*\(")
+        regex::Regex::new(r"(?:^|[^\w.:])(?:char|root|hum|stand|dummy|crowd|change|till)\s*\(")
             .expect("valid step pattern")
     });
     static SAVES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -1499,7 +1499,8 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         "scalingMode": args.scaling_mode,
         "restart": args.restart,
         "plain": forget_connections,
-        "noReady": args.no_ready,
+        // The game's own condition says when a recorded join is over.
+        "noReady": args.no_ready || args.join && (args.until.is_some() || args.client_until.is_some()),
         "bridgeWaitSeconds": args.bridge.wait_seconds,
         "bridgePorts": args.bridge.ports,
     });
@@ -1541,6 +1542,20 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         finish_fixture(fixture.as_ref(), &args, &mut before_stop);
     }
     let fixture = fixture.filter(|_| !args.stop);
+    let launch = |parameters| {
+        if args.join {
+            monitor::record_join(&args.bridge).context("--join")?;
+        }
+        let answer = daemon_control_request(operation, None, parameters, false);
+        if args.join
+            && answer
+                .as_ref()
+                .map_or(true, |result| result["alreadyRunning"] == true)
+        {
+            let _ = monitor::drop_join(&args.bridge);
+        }
+        answer
+    };
     let mut result = if args.restart {
         // Edits saved during Play wait for Edit mode; stopping first and
         // letting Live Sync settle makes the restarted session run them.
@@ -1562,7 +1577,7 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         }
         push_summary = push_before_play(&args)?;
         let settled = settle_live_sync_before_restart(&args);
-        let mut result = daemon_control_request(operation, None, parameters, false)?;
+        let mut result = launch(parameters)?;
         if result.get("ok") != Some(&Value::Bool(false)) {
             result["restarted"] = json!(stopped);
             if let Some(waited) = answer.get("waitedFor") {
@@ -1579,7 +1594,7 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         presence::wait_for_play_to_end(None, seconds)?;
         push_summary = push_before_play(&args)?;
         loop {
-            let result = daemon_control_request(operation, None, parameters.clone(), false)?;
+            let result = launch(parameters.clone())?;
             if result["alreadyRunning"] != true {
                 break result;
             }
@@ -1591,7 +1606,7 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         }
     } else {
         push_summary = push_before_play(&args)?;
-        daemon_control_request(operation, None, parameters, false)?
+        launch(parameters)?
     };
     if let Some(push) = push_summary {
         result["push"] = push;
@@ -1811,6 +1826,19 @@ fn check_play_start(
     let unmet = await_play(&args, &mut result, fixture, place, has_client).err();
     if let Some(unmet) = &unmet {
         fail(&mut result, &unmet.error);
+    }
+    if args.join {
+        let join = monitor::end_join(&args.bridge, unmet.is_none());
+        result["join"] = match join {
+            _ if result["alreadyRunning"] == true => {
+                json!("This Play ran before, so nobody joined: `rbx play -r --join`")
+            }
+            _ if !matches!(result["mode"].as_str(), None | Some("play")) => {
+                json!(JOINS_ORDINARY_PLAY)
+            }
+            Ok(join) => join,
+            Err(error) => json!(format!("not measured: {error:#}")),
+        };
     }
     if !args.no_ready
         && result["device"].is_object()
@@ -3263,6 +3291,8 @@ pub(crate) fn trim_quiet_live_status(result: &mut Value) {
     }
 }
 
+const JOINS_ORDINARY_PLAY: &str = "--join records ordinary Play, which runs in the Edit window; a server and clients of their own start before anything can record them. `rbx play -r -p 1 --join` starts that one";
+
 fn validate_play_args(args: &StartStopPlayArgs) -> Result<()> {
     if args.start && args.stop {
         bail!("Use either --start or --stop, not both");
@@ -3307,6 +3337,14 @@ fn validate_play_args(args: &StartStopPlayArgs) -> Result<()> {
             bail!(
                 "--seed never writes real saves; drop --saves real, or give --saves copy or fresh"
             );
+        }
+    }
+    if args.join {
+        if !args.start && !args.restart && args.players.is_none() {
+            bail!("--join goes with a start: rbx play -s --join");
+        }
+        if args.players.is_some_and(|players| players > 1) || args.mode.is_some() {
+            bail!("{JOINS_ORDINARY_PLAY}");
         }
     }
     if args.block_http && args.saves.is_none_or(|saves| saves == SavesMode::Real) {
@@ -3914,6 +3952,18 @@ fn leftover_test_processes(edit_pid: u32) -> Vec<u32> {
 
 fn terminate_test_process(pid: u32) -> Result<()> {
     crate::studio::input::terminate_studio_process(pid)
+}
+
+/// Ends a Studio with the server and the players of a test it runs, which
+/// would go on without it.
+pub(crate) fn end_studio(pid: u32) -> Result<()> {
+    let tests = leftover_test_processes(pid);
+    crate::studio::input::terminate_studio_process(pid)?;
+    for test in tests {
+        terminate_test_process(test)
+            .with_context(|| format!("Studio is closed, but not its test process {test}"))?;
+    }
+    Ok(())
 }
 
 /// Gives this Edit window's test processes `grace` to exit and terminates the
@@ -8239,6 +8289,10 @@ mod play_state_tests {
             (&["play", "-r", "-p", "2", "--net", "off"], true),
             (&["play", "--net", "high"], false),
             (&["play", "-s", "--mode", "run", "--net", "high"], false),
+            (&["play", "-s", "--join", "--net", "high"], true),
+            (&["play", "-r", "-p", "1", "--join"], true),
+            (&["play", "-s", "-p", "2", "--join"], false),
+            (&["play", "--join"], false),
         ] {
             let checked = validate_play_args(&play(words).unwrap());
             assert_eq!(checked.is_ok(), starts, "{words:?}");
@@ -9622,10 +9676,16 @@ mod wait_condition_tests {
             op::PLAY_STOP,
         ];
         assert_eq!(asked, steps);
-        let (held, output, _) = check("play -s --client-until met");
+        let (held, output, _) = check("play -s --join --client-until met");
         assert!(held && output["readAt"].is_null());
         assert_eq!(output["screen"], "Main.Daily is open");
-        assert_eq!(output["ready"], json!(["Ann is at 0,3,0"]));
+        assert_eq!(
+            (&output["ready"], &output["join"]),
+            (
+                &json!(["Ann is at 0,3,0"]),
+                &json!("not measured: Studio recorded no frames, so nothing was timed: ")
+            )
+        );
         let mut covered = json!({ "notReady": "Ann is behind Load, which covers the screen" });
         let args = StartStopPlayArgs::try_parse_from(["play", "-s"]).unwrap();
         describe_players(&mut covered, &args);
@@ -9700,6 +9760,35 @@ mod wait_condition_tests {
         assert_eq!(start("play -s -w 60"), "status status start status start");
         assert_eq!(start("play -s"), "start", "it joins the running one");
         crate::daemon::TEST_DAEMON.set(None);
+    }
+
+    #[test]
+    fn a_failed_start_ends_the_recording_of_its_join() {
+        use crate::app::output::{CaptureMode, capture_output};
+        use clap::Parser;
+        thread_local! {
+            static ASKED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        crate::daemon::TEST_DAEMON.set(Some(|operation, params| {
+            let asked = match operation {
+                op::PLAY_START => "play".to_owned(),
+                op::PERFORMANCE_MONITOR => format!("{} {}", params["action"], params["outputPath"]),
+                _ => return json!({ "ok": true, "entries": [] }),
+            };
+            ASKED.with_borrow_mut(|list| list.push(asked));
+            match operation {
+                op::PLAY_START => Value::Null,
+                _ => json!({ "ok": true }),
+            }
+        }));
+        let root = crate::tests::support::temp_dir("failed-join");
+        fs::write(root.join("renium.project.jsonc"), "{}").unwrap();
+        let _project = crate::app::context::select_automation_for_thread(None, root, None);
+        let args = StartStopPlayArgs::try_parse_from(["play", "-s", "--join"]).unwrap();
+        let (outcome, ..) =
+            capture_output(CaptureMode::Structured, || start_stop_play_command(args));
+        assert!(outcome.is_err());
+        assert_eq!(ASKED.take(), [r#""start" null"#, "play", r#""stop" null"#]);
     }
 
     #[test]
