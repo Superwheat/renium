@@ -2455,11 +2455,16 @@ fn take_play_consoles(result: &mut Value) -> Vec<String> {
             lines.push(text);
         }
     }
-    if let Some(errors) = map.remove("closeErrors") {
-        let mut closing = console::ConsoleLines::default();
-        let side = json!({ "entries": errors });
-        console::append_side(&mut closing, "while the game closed:", &side, usize::MAX);
-        lines.extend(closing.text);
+    if let Some(Value::Array(mut errors)) = map.remove("closeErrors") {
+        // One that comes with every frame came once more.
+        let told = lines.join("\n");
+        errors.retain(|error| !told.contains(error["message"].as_str().unwrap_or_default()));
+        if !errors.is_empty() {
+            let mut closing = console::ConsoleLines::default();
+            let side = json!({ "entries": errors });
+            console::append_side(&mut closing, "while the game closed:", &side, usize::MAX);
+            lines.extend(closing.text);
+        }
     }
     lines
 }
@@ -9716,6 +9721,19 @@ mod wait_condition_tests {
         let args = StartStopPlayArgs::try_parse_from(["play", "-s"]).unwrap();
         describe_players(&mut covered, &args);
         assert!(covered["screen"].is_null() && covered["ready"].is_array());
+        let mut closed = json!({
+            "stopped": true,
+            "console": [{ "level": "error", "message": "Main:3: no Coins" }],
+            "closeErrors": [{ "level": "error", "message": "Main:3: no Coins" }],
+        });
+        let told = take_play_consoles(&mut closed).join("\n");
+        assert!(!told.contains("while the game closed"), "{told}");
+        closed["closeErrors"] = json!([{ "level": "error", "message": "Data:9: no store" }]);
+        let told = take_play_consoles(&mut closed).join("\n");
+        assert!(
+            told.contains("while the game closed:\n[error] Data:9: no store"),
+            "{told}"
+        );
         for quiet in ["--no-ready", "--client-until met --stop-after"] {
             let (held, _, asked) = check(&format!("play -s {quiet}"));
             assert!(held && !asked.contains(&op::UI), "{quiet}: {asked:?}");
