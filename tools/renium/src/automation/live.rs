@@ -70,6 +70,8 @@ pub(super) fn log_live_timing(label: &str, started: Instant) {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FileStamp {
     directory: bool,
+    /// A symbolic link, which stands for no more than where it leads to.
+    link: bool,
     length: u64,
     hash: u64,
 }
@@ -101,6 +103,9 @@ struct Status {
     /// What Studio changed that no file of the project can say.
     #[serde(skip)]
     unheld: Option<String>,
+    /// Which symbolic links the project has.
+    #[serde(skip)]
+    links: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -766,6 +771,7 @@ impl Control {
             &mut status.note,
             &mut status.missing_stores,
             &mut status.unheld,
+            &mut status.links,
         ];
         status.note = joined(notes.map(Option::take));
         json!(status)
@@ -850,6 +856,13 @@ impl Control {
         status.differences = None;
         drop(status);
         self.notify_sync_state();
+    }
+
+    fn show_links(&self, project: &WatchProject, files: &BTreeMap<PathBuf, FileStamp>) {
+        let links = (files.iter())
+            .filter(|(_, stamp)| stamp.link)
+            .map(|(path, _)| path.strip_prefix(&project.root).unwrap_or(path));
+        self.status.lock_recover().links = super::reconcile::link_message(links);
     }
 
     /// A scan that went through makes up for what the watcher missed.
@@ -2036,18 +2049,23 @@ fn read_stamp_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
 }
 
 fn stamp(path: &Path) -> Result<Option<FileStamp>> {
-    let metadata = match fs::metadata(path) {
+    let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
             return Err(error).with_context(|| format!("Failed to read {}", path.display()));
         }
     };
-    let directory = metadata.is_dir();
+    let (directory, link) = (metadata.is_dir(), metadata.is_symlink());
     let (length, hash) = if directory {
         (0, 0)
     } else {
-        let bytes = match read_stamp_bytes(path) {
+        let bytes = if link {
+            fs::read_link(path).map(|target| target.into_os_string().into_encoded_bytes())
+        } else {
+            read_stamp_bytes(path)
+        };
+        let bytes = match bytes {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => {
@@ -2061,6 +2079,7 @@ fn stamp(path: &Path) -> Result<Option<FileStamp>> {
     };
     Ok(Some(FileStamp {
         directory,
+        link,
         length,
         hash,
     }))
@@ -2624,7 +2643,10 @@ fn published_state_matches(
         (None, None) => true,
         (Some(PublishEntryState::Directory), Some(current)) => current.directory,
         (Some(PublishEntryState::File { length, hash, .. }), Some(current)) => {
-            !current.directory && current.length == *length && current.hash == *hash
+            !current.directory
+                && !current.link
+                && current.length == *length
+                && current.hash == *hash
         }
         (Some(PublishEntryState::Symlink(target)), Some(_)) => {
             fs::read_link(root.join(relative)).is_ok_and(|actual| actual == *target)
@@ -2666,11 +2688,13 @@ fn record_accepted_stamp(
     let accepted = match expected {
         Some(PublishEntryState::Directory) => Some(FileStamp {
             directory: true,
+            link: false,
             length: 0,
             hash: 0,
         }),
         Some(PublishEntryState::File { length, hash, .. }) => Some(FileStamp {
             directory: false,
+            link: false,
             length: *length,
             hash: *hash,
         }),
@@ -3131,6 +3155,7 @@ impl LiveLoop {
         let (studio_events, studio_resume) =
             start_studio_event_waiter(context.clone(), Arc::clone(&bridge), Arc::clone(&control))?;
         control.update_pending(&pending);
+        control.show_links(&project, &current);
         Ok(Self {
             context,
             bridge,
@@ -3810,6 +3835,7 @@ impl LiveLoop {
             self.control.fail(error);
         }
         self.control.update_pending(&self.pending);
+        self.control.show_links(&self.project, &self.baseline);
         self.push_ready = self
             .pending
             .iter()
@@ -4447,11 +4473,13 @@ mod tests {
         let path = root.join("src/changed.luau");
         let old = FileStamp {
             directory: false,
+            link: false,
             length: 8,
             hash: fnv1a(b"return 1"),
         };
         let sent = FileStamp {
             directory: false,
+            link: false,
             length: 8,
             hash: fnv1a(b"return 2"),
         };
@@ -4713,6 +4741,7 @@ mod tests {
         let path = PathBuf::from("store");
         let attempted = FileStamp {
             directory: false,
+            link: false,
             length: 3,
             hash: 7,
         };

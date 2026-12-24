@@ -5,7 +5,7 @@ use std::sync::{Arc, mpsc};
 
 use anyhow::{Context, Result, anyhow};
 use notify::event::{AccessKind, AccessMode};
-use notify::{ErrorKind, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Config, ErrorKind, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 pub(crate) struct FileWatcher {
     watcher: RecommendedWatcher,
@@ -74,9 +74,11 @@ impl FileWatcher {
         let (sender, receiver) = mpsc::sync_channel(capacity);
         let lost = Arc::new(Lost::default());
         let callback_lost = Arc::clone(&lost);
-        let watcher =
-            notify::recommended_watcher(move |event| pass_on(event, &sender, &callback_lost))
-                .map_err(watch_error)?;
+        let watcher = RecommendedWatcher::new(
+            move |event| pass_on(event, &sender, &callback_lost),
+            Config::default().with_follow_symlinks(false),
+        )
+        .map_err(watch_error)?;
         Ok(Self {
             watcher,
             receiver,

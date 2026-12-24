@@ -260,6 +260,7 @@ fn follow_moves(
         (path.strip_prefix(root)).is_ok_and(|path| !synced.hashes.contains_key(path))
     };
     let mut files = script_files(source)?;
+    refuse_twins(root, files.iter())?;
     if join_forms(root, synced, files.iter().filter(|path| new(path)))? {
         files = script_files(source)?;
     }
@@ -504,6 +505,27 @@ pub(super) fn join_forms<'a>(
         joined = true;
     }
     Ok(joined)
+}
+
+/// Refuses two of `files` that only a system with other rules for names than
+/// Windows and the Mac keeps apart: both would be the text of one script.
+pub(super) fn refuse_twins<'a>(
+    root: &Path,
+    files: impl Iterator<Item = &'a PathBuf>,
+) -> Result<()> {
+    let mut seen = HashMap::new();
+    for path in files {
+        if let Some(other) = seen.insert(path.to_string_lossy().to_lowercase(), path)
+            && other != path
+        {
+            bail!(
+                "{} and {} differ only in upper and lower case, so they are one script; rename or remove one of them",
+                other.strip_prefix(root)?.display(),
+                path.strip_prefix(root)?.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 fn script_files(source: &Path) -> Result<Vec<PathBuf>> {
@@ -918,6 +940,7 @@ impl Stores<'_> {
         }
         let mut scripts = Vec::new();
         let mut unknown = Vec::new();
+        let mut respelled = BTreeMap::new();
         for (path, digest) in gone {
             let Some(at) = script_place(self.source, &self.root.join(path)) else {
                 continue;
@@ -954,11 +977,14 @@ impl Stores<'_> {
                 continue;
             };
             match places.get(&place_key(&now)) {
-                Some(path) => self.followed.push(Followed {
-                    from: at,
-                    to: now,
-                    file: (*path).clone(),
-                }),
+                Some(path) => {
+                    self.respell(&at, &now, path, &mut respelled)?;
+                    self.followed.push(Followed {
+                        from: at,
+                        to: now,
+                        file: (*path).clone(),
+                    });
+                }
                 None => {
                     let store = self.store(&now[0])?;
                     let holds = store
@@ -974,6 +1000,10 @@ impl Stores<'_> {
                     });
                 }
             }
+        }
+        if !respelled.is_empty() {
+            self.batch(&json!(respelled.into_values().collect::<Vec<_>>()))?;
+            self.read.clear();
         }
         for service in edited {
             for script in self.left_behind(service, &places)? {
@@ -1017,6 +1047,35 @@ impl Stores<'_> {
             .map(|(_, file)| file)
             .chain(over_folders);
         Ok((moves, new.collect(), gone.collect()))
+    }
+
+    /// Notes the renames of the script that stood at `from`, and of what it is
+    /// in, that changed no more than upper and lower case.
+    fn respell(
+        &mut self,
+        from: &Place,
+        now: &Place,
+        file: &Path,
+        renames: &mut BTreeMap<String, Value>,
+    ) -> Result<()> {
+        let Some(to) = script_place(self.source, file) else {
+            return Ok(());
+        };
+        if place_key(from) != place_key(&to) {
+            return Ok(());
+        }
+        let store = self.store(&now[0])?;
+        for end in 2..=to.len() {
+            let name = &to[end - 1];
+            if let Some(row) = store.at(&now[..end]).filter(|_| *name != from[end - 1])
+                && store.document.instances[row].name == from[end - 1]
+            {
+                let id = store.id(row).to_string();
+                let rename = json!({ "op": "rename", "service": now[0], "path": id, "name": name });
+                renames.insert(id, rename);
+            }
+        }
+        Ok(())
     }
 
     /// Which of the new `files` each of the `scripts` whose file is gone became.
