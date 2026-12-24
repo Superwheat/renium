@@ -2981,6 +2981,10 @@ fn pushed_batch_finds_renamed_moved_and_removed_instances_by_their_old_paths() {
         ]),
         json!({"_type": "Ref", "pathOrdinals": [1, 1, 1], "pathSegments": ["Workspace", "Café ☕", "Door"], "settingsId": "door"})
     );
+    let removal = r#"{"op":"remove","path":"Workspace.Hall"}"#;
+    let removed = batch_outcome(&fx, &format!("[{removal}]"), true).unwrap();
+    assert!(removed.pushes.is_empty());
+    assert_eq!(removed.studio.store, Some(fx.store("Workspace")));
     let outcome = batch_outcome(
         &fx,
         r##"[

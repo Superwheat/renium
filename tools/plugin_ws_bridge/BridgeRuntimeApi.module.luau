@@ -207,9 +207,13 @@ end
 -- What an Edit chunk of the user changed becomes one step of Studio's undo.
 -- What Renium's own changes stays out of it, as its pushes do. A waypoint also
 -- drops the steps the user can still redo, so while there are some it takes a
--- change that was seen; reading then costs the user nothing.
+-- change that was seen; reading then costs the user nothing. As the first step
+-- of a place, one says by its name when no change was seen: Studio keeps it all
+-- the same.
 local function beginUndoStep(history: ChangeHistoryService): () -> ()
-	if not history:GetCanRedo() then
+	local canRedo = history:GetCanRedo()
+	local canUndo, last = history:GetCanUndo()
+	if not canRedo and canUndo and last ~= "rbx l (read)" then
 		return function()
 			history:SetWaypoint("rbx l")
 		end
@@ -227,6 +231,8 @@ local function beginUndoStep(history: ChangeHistoryService): () -> ()
 		end
 		if changed then
 			history:SetWaypoint("rbx l")
+		elseif not canRedo then
+			history:SetWaypoint("rbx l (read)")
 		end
 	end
 end

@@ -4017,6 +4017,8 @@ pub(super) struct PushEditorChangesArgs {
     /// values alone, and an instance Studio lacks comes whole.
     #[arg(skip)]
     pub(crate) edited_values: Vec<crate::editor::types::EditedValues>,
+    #[arg(skip)]
+    pub(crate) sent_edit: Option<crate::automation::reconcile::SentEdit>,
     #[arg(
         help = "Create or update instances without deleting",
         short,
@@ -4113,6 +4115,7 @@ impl PushEditorChangesArgs {
             defer_to_live_sync: false,
             target_properties: Vec::new(),
             edited_values: Vec::new(),
+            sent_edit: None,
             upsert_instances_only: false,
             verify_sources: false,
             verify: false,

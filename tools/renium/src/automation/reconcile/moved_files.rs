@@ -140,6 +140,8 @@ pub(crate) fn follow_moves_offline(settings_file: &Path) -> Result<()> {
     }
     if let Some(synced) = latest_sync(&loaded.root)? {
         IN_LINE.set(Some(now.clone()));
+        // What the running command sends is all that its own entry holds.
+        let _command = crate::app::context::run_as("mv");
         follow_moves((&loaded.root, &source), &synced, None, Reach::Moves)?;
         IN_LINE.take().unwrap_or(now).keep();
     }

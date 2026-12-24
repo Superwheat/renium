@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::app::output::print_json_output;
+use crate::automation::reconcile::SentEdit;
 use crate::automation::requires::{Placed, astray_files, note_astray, note_requires};
 use crate::bytecode::answer::{LISTED, Refusals, listed, listed_paths, unshared};
 use crate::bytecode::assign::{Assigned, Edits, assign, is_class, places, split_sign};
@@ -390,8 +391,9 @@ pub(crate) struct StorePush {
 /// existed before the batch are first found at their old paths and given
 /// their new names and parents, and the removed ones are destroyed. A new
 /// instance that takes one of them in is created here with its class and
-/// name, and the push fills it. Slots index `paths`; `files` holds what puts
-/// the edit's files back and what the edit wrote.
+/// name, and the push fills it. Slots index `paths`; `store` is one the edit
+/// wrote, and `files` holds what puts the edit's files back and what the edit
+/// wrote.
 #[derive(Default)]
 pub(crate) struct StudioPrep {
     pub(crate) paths: Vec<EditorInstancePath>,
@@ -399,6 +401,7 @@ pub(crate) struct StudioPrep {
     pub(crate) renames: Vec<(usize, String)>,
     pub(crate) moves: Vec<(usize, usize)>,
     pub(crate) destroys: Vec<usize>,
+    pub(crate) store: Option<PathBuf>,
     pub(crate) files: Option<(FileMutations, BTreeMap<PathBuf, Vec<u8>>)>,
 }
 
@@ -470,7 +473,8 @@ pub(crate) fn run_batch(
         let mut verified = true;
         if !studio.is_empty() {
             let destroys = studio.destroys.len() as u64;
-            let applied = studio.apply_in_studio()?;
+            let pushed = pushes.iter().map(|store| store.settings_file.as_path());
+            let applied = studio.apply_in_studio(&pushed.collect::<Vec<_>>())?;
             verified &= applied.get("destroyed").and_then(Value::as_u64) == Some(destroys);
             result["studio"] = applied;
         }
@@ -2889,6 +2893,7 @@ impl StudioPrep {
         writes: BTreeMap<PathBuf, Vec<u8>>,
         removals: &[PathBuf],
     ) -> Result<()> {
+        self.store = writes.keys().find(|path| is_store_path(path)).cloned();
         if self.moves.is_empty() {
             return folders.apply(&writes, removals);
         }
@@ -2905,10 +2910,12 @@ impl StudioPrep {
         Ok(())
     }
 
-    /// Runs the chunk in the open place and returns its counts with the
-    /// paths it did not find.
-    pub(crate) fn apply_in_studio(self) -> Result<Value> {
-        let applied = change_in_studio(&self.luau())
+    /// Runs the chunk in the open place, before the stores `pushed` go
+    /// there, and returns its counts with the paths it did not find.
+    pub(crate) fn apply_in_studio(self, pushed: &[&Path]) -> Result<Value> {
+        let store = self.store.as_deref();
+        let edit = store.and_then(|store| SentEdit::of(store, pushed));
+        let applied = change_in_studio(&self.luau(), edit)
             .context("The files are written, but Studio did not say whether it renamed, moved and removed the instances; `rbx ps` sends it what it still lacks")?;
         self.accept(applied)
     }

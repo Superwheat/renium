@@ -497,7 +497,8 @@ impl MovedAcross {
             };
             // A script that had or lost a child by this has its other form.
             let paths = script_paths_of(&scripts_document(merged.entries.get(&path))?, &path)?;
-            for (id, held) in paths_as_held(paths.clone(), &merged.entries) {
+            for (id, held) in paths_as_held(paths.clone(), |path| merged.entries.contains_key(path))
+            {
                 if held != paths[&id]
                     && let Some(source) = merged.entries.remove(&held)
                 {

@@ -479,14 +479,14 @@ pub(crate) fn script_paths_by_settings_id(
         return Ok(HashMap::new());
     };
     let paths = script_paths_of(&scripts_document(Some(entry))?, settings_path)?;
-    Ok(paths_as_held(paths, entries))
+    Ok(paths_as_held(paths, |path| entries.contains_key(path)))
 }
 
-/// Script files as `entries` holds them: one another tool wrote may stand at
+/// Script files as `holds` has them: one another tool wrote may stand at
 /// `Name/init.luau` where its script holds nothing, or the other way around.
 pub(super) fn paths_as_held(
     mut paths: HashMap<String, PathBuf>,
-    entries: &BTreeMap<PathBuf, SnapshotEntry>,
+    holds: impl Fn(&Path) -> bool,
 ) -> HashMap<String, PathBuf> {
     for path in paths.values_mut() {
         let other = || {
@@ -494,8 +494,8 @@ pub(super) fn paths_as_held(
                 .into_iter()
                 .find_map(|holds| script_file_form(path, holds))
         };
-        if !entries.contains_key(path)
-            && let Some(held) = other().filter(|held| entries.contains_key(held))
+        if !holds(path)
+            && let Some(held) = other().filter(|held| holds(held))
         {
             *path = held;
         }
@@ -843,7 +843,9 @@ pub(crate) fn settle_script_paths(
             .ok()
             .context("Four copies of a store")?;
         let baseline_paths = match baseline {
-            Some(baseline) => paths_as_held(baseline_paths, &baseline.entries),
+            Some(baseline) => {
+                paths_as_held(baseline_paths, |path| baseline.entries.contains_key(path))
+            }
             None => baseline_paths,
         };
         let merged_store = stores.into_iter().next_back().flatten();
@@ -851,7 +853,7 @@ pub(crate) fn settle_script_paths(
         // Each side by the identities the merged store uses. Where the merge
         // left a side's store as it was, that store is the merged one.
         let editor_by_merged_id = match changes.editor_script_paths.get(&settings_path) {
-            Some(paths) => paths_as_held(paths.clone(), &editor.entries),
+            Some(paths) => paths_as_held(paths.clone(), |path| editor.entries.contains_key(path)),
             None => editor_paths.clone(),
         };
         let studio_by_merged_id = match changes.aligned_studio.get(&settings_path) {
