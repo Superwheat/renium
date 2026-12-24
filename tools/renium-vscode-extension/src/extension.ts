@@ -3621,7 +3621,7 @@ class RobloxSyncController {
   private logEditorChangedPaths(label: string, filePaths: string[], cfg: SyncConfig): void {
     const maxEntries = 25;
     for (const filePath of filePaths.slice(0, maxEntries)) {
-      this.output.appendLine(`[renium] ${label}: ${filesystemPathKey(path.relative(cfg.projectRoot, filePath))}`);
+      this.output.appendLine(`[renium] ${label}: ${path.relative(cfg.projectRoot, filePath)}`);
     }
     if (filePaths.length > maxEntries) {
       this.output.appendLine(`[renium] ${label}: ${filePaths.length - maxEntries} more file(s)`);
@@ -3786,17 +3786,17 @@ class RobloxSyncController {
   }
 
   public async pushEditorPathsNow(paths: string[] | string, options: EditorPushOptions = {}): Promise<boolean> {
-    const changedPaths = (Array.isArray(paths) ? paths : [paths])
-      .map((value) => String(value))
-      .filter((value) => value.length > 0);
-    if (changedPaths.length === 0) {
-      return false;
-    }
-
     const cfg = this.getConfig();
     const projectRoot = typeof options.projectRoot === "string" && options.projectRoot.length > 0
       ? options.projectRoot
       : cfg.projectRoot;
+    const changedPaths = (Array.isArray(paths) ? paths : [paths])
+      .map((value) => String(value))
+      .filter((value) => value.length > 0)
+      .map((value) => path.resolve(projectRoot, value));
+    if (changedPaths.length === 0) {
+      return false;
+    }
     if (this.experienceChangeInProgress) {
       void vscode.window.showWarningMessage("Wait for the place change to finish.");
       return false;
