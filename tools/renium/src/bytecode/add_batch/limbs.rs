@@ -222,7 +222,7 @@ pub(super) fn reach(
         } else {
             [0.0, 1.0, 0.0]
         };
-        unit(cross(straight, side))
+        unit(cross(side, straight))
     };
     // How the span from hip to tip goes with the angle of the hinge:
     // fixed + swing * cos(angle - lead) is the product of thigh and shin.

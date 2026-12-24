@@ -473,11 +473,13 @@ function BridgePluginRuntime.start(context)
 		lookAt = function(scope)
 			return Config.looks.ui(scope)
 		end,
+		closedIn = function(screen)
+			return Config.looks.closed(screen)
+		end,
 	})
 	local motion = requireChildModule("BridgeMotion").create({
 		find = function(path)
-			local world = string.match(path, "^[Ww]orkspace%f[%.%z]") ~= nil
-			return RuntimeApi.resolveWorldInstance(if world then path else `game.{path}`)
+			return Config.looks.find(path)
 		end,
 		pathOf = RuntimeApi.pathOf,
 		move = function(instance, parent)
@@ -510,6 +512,8 @@ function BridgePluginRuntime.start(context)
 		find = Config.looks.find,
 		box = Config.looks.box,
 		motion = motion,
+		load = Config.looks.load,
+		move = Config.moveQuietly,
 		pathOf = RuntimeApi.pathOf,
 		set = function(instance, property, value)
 			if not RunService:IsEdit() then

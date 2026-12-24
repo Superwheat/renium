@@ -11,7 +11,7 @@ pub(crate) struct PairIdentity {
     pub(crate) local_file: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) struct LocalFileStamp {
     pub(crate) length: u64,
     pub(crate) modified_seconds: u64,
@@ -241,6 +241,16 @@ impl PairRecord {
     pub(crate) fn clear_review(&mut self) {
         self.conflicts = Arc::default();
         self.differences.clear();
+    }
+
+    /// Whether the push or pull that `settle` records decided the last of an
+    /// open review, after which both sides wait for a whole comparison.
+    pub(crate) fn settle_review(&mut self, settle: impl FnOnce(&mut Self)) -> bool {
+        let open = self.has_open_review();
+        settle(self);
+        let settled = open && !self.has_open_review();
+        self.resolution_required &= !settled;
+        settled
     }
 
     /// Brings a record that kept conflicts as sentences to this version:

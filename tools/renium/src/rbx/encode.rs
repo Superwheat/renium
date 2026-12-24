@@ -386,22 +386,8 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
                     instance.class_name
                 )
             })?;
-        // Service snapshots omit engine-owned migration attributes and may
-        // omit Technology. Studio defaults the latter to Compatibility and
-        // rewrites brightness/adds color grading; without the unified marker
-        // it also replaces the saved style/quality. Preserve explicitly modern
-        // lighting on reopen without changing legacy files or explicit choices.
-        if instance.class_name == "Lighting"
-            && (builder.has_property("LightingStyle")
-                || builder.has_property("PrioritizeLightingQuality"))
-        {
-            if !builder.has_property("Technology") {
-                builder.add_property("Technology", RbxVariant::Enum(RbxEnum::from_u32(5)));
-            }
-            let marker = "RBX_LightingTechnologyUnifiedMigration";
-            if attributes.get(marker).is_none() {
-                attributes.insert(marker.to_string(), RbxVariant::Bool(true));
-            }
+        if instance.class_name == "Lighting" {
+            keep_lighting(&mut builder, &mut attributes);
         }
         if !attributes.is_empty() {
             builder.add_property("Attributes", RbxVariant::Attributes(attributes));
@@ -672,17 +658,8 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
         } else {
             RbxAttributes::new()
         };
-        if instance.class_name == "Lighting"
-            && (builder.has_property("LightingStyle")
-                || builder.has_property("PrioritizeLightingQuality"))
-        {
-            if !builder.has_property("Technology") {
-                builder.add_property("Technology", RbxVariant::Enum(RbxEnum::from_u32(5)));
-            }
-            let marker = "RBX_LightingTechnologyUnifiedMigration";
-            if attributes.get(marker).is_none() {
-                attributes.insert(marker.to_string(), RbxVariant::Bool(true));
-            }
+        if instance.class_name == "Lighting" {
+            keep_lighting(&mut builder, &mut attributes);
         }
         if !attributes.is_empty() {
             builder.add_property("Attributes", RbxVariant::Attributes(attributes));
@@ -690,6 +667,31 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
 
         Ok(builder)
     }
+}
+
+/// Studio converts the lighting of a place it opens as one of an older
+/// version, with another brightness and effects of its own. That is one
+/// without a Technology, or a modern one without the mark of this conversion.
+fn keep_lighting(builder: &mut RbxInstanceBuilder, attributes: &mut RbxAttributes) {
+    if !builder.has_property("Technology") {
+        builder.add_property("Technology", RbxVariant::Enum(RbxEnum::from_u32(5)));
+    } else if !builder.has_property("LightingStyle")
+        && !builder.has_property("PrioritizeLightingQuality")
+    {
+        return;
+    }
+    let marker = "RBX_LightingTechnologyUnifiedMigration";
+    if attributes.get(marker).is_none() {
+        attributes.insert(marker.to_string(), RbxVariant::Bool(true));
+    }
+}
+
+/// The Lighting of a place whose files have none.
+pub(crate) fn unconverted_lighting() -> RbxInstanceBuilder {
+    let mut builder = RbxInstanceBuilder::new("Lighting");
+    let mut attributes = RbxAttributes::new();
+    keep_lighting(&mut builder, &mut attributes);
+    builder.with_property("Attributes", RbxVariant::Attributes(attributes))
 }
 
 fn holds_content(metadata: &BytecodeExportPropertyMetadata<'_>) -> bool {
@@ -1593,6 +1595,14 @@ pub(crate) fn normalize_export_dom(dom: &mut RbxWeakDom, database: &ReflectionDa
             }
         }
     }
+    for referent in by_class.get(&"WeldConstraint".into()).into_iter().flatten() {
+        let offset = dom
+            .get_by_ref(*referent)
+            .and_then(|weld| weld_offset(dom, weld));
+        if let (Some(offset), Some(weld)) = (offset, dom.get_by_ref_mut(*referent)) {
+            weld.properties.insert("CFrame0".into(), offset);
+        }
+    }
     let scanned = by_class
         .into_iter()
         .collect::<Vec<_>>()
@@ -2129,16 +2139,11 @@ pub(crate) fn fill_box_hulls(dom: &mut RbxWeakDom, takes: fn(&rbx_dom_weak::Inst
 /// hull. Every other part keeps the hull it has; one without a hull loads in
 /// Studio as a Box part whatever the file says of it, since Studio reads the
 /// fidelity from the hull alone and cooks none on load, so the parts left
-/// that way are counted in the log. A WeldConstraint takes the offset its
-/// parts have, for Studio puts them where the saved one says.
+/// that way are counted in the log.
 pub(crate) fn finish_place_dom(dom: &mut RbxWeakDom) {
     fill_box_hulls(dom, collides_as_box);
     let mut by_class = std::collections::BTreeMap::<&str, (usize, usize)>::new();
-    let mut welds = Vec::new();
     for instance in dom.descendants() {
-        if instance.class == "WeldConstraint" {
-            welds.extend(weld_offset(dom, instance).map(|offset| (instance.referent(), offset)));
-        }
         if !carries_collision_hull(instance.class.as_str()) {
             continue;
         }
@@ -2158,13 +2163,10 @@ pub(crate) fn finish_place_dom(dom: &mut RbxWeakDom) {
             ),
         );
     }
-    for (weld, offset) in welds {
-        if let Some(weld) = dom.get_by_ref_mut(weld) {
-            weld.properties.insert("CFrame0".into(), offset);
-        }
-    }
 }
 
+/// The offset between the parts of a WeldConstraint. Studio puts them where the
+/// saved one says, so it is taken from where they are.
 fn weld_offset(dom: &RbxWeakDom, weld: &rbx_dom_weak::Instance) -> Option<RbxVariant> {
     let place = |part: &str| {
         let Some(RbxVariant::Ref(part)) = weld.properties.get(&part.into()) else {
@@ -4650,6 +4652,7 @@ mod tests {
             .with_property("Part1", RbxVariant::Ref(arm))
             .with_property("CFrame0", RbxCFrame::new(vector3([9.0; 3]), turned));
         let weld = dom.insert(workspace, weld);
+        normalize_export_dom(&mut dom, rbx_reflection_database::get().unwrap());
         finish_place_dom(&mut dom);
         assert_eq!(
             dom.get_by_ref(weld).unwrap().properties[&"CFrame0".into()],

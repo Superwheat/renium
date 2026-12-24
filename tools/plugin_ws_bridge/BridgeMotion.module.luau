@@ -9,11 +9,11 @@ local MOST_FRAMES = 18000
 local MOST_PARTS = 120
 local MOST_COMPARED = 240
 local HELD = 4
+-- In a running game a landing or the blend into a walk is over by then.
+local PASSING = 0.2
 local FIGURES = 8
 local FIGURE_NAME = "ReniumMotion"
 local PART = "ReniumPart"
--- Beside every map, over the ground.
-local STAND = CFrame.new(20000, 500, 20000)
 local HOMES = { "Workspace", "ReplicatedStorage", "ServerStorage", "ServerScriptService", "ReplicatedFirst", "StarterPlayer", "StarterPack", "StarterGui" }
 local FEET = { LeftFoot = true, RightFoot = true, ["Left Leg"] = true, ["Right Leg"] = true }
 -- Which way around X a knee and an elbow bend.
@@ -125,21 +125,27 @@ local function judgeFeet(rig, frames, say, facts)
 	local slides, run = {}, nil
 	for _, step in steps do
 		local by = (step.moved - pace * (step.to - step.from)).Magnitude
-		if run and run.name == step.name and run.to == step.from then
-			run.to = step.to
-			run.by += by
-		else
-			run = { name = step.name, from = step.from, to = step.to, by = by }
+		if run == nil or run.name ~= step.name or run.to ~= step.from then
+			run = { name = step.name, by = 0 }
 			table.insert(slides, run)
 		end
-	end
-	local far = {}
-	for _, slide in slides do
-		if slide.by > math.max(0.15 * rig.height, 0.4) then
-			slide.studs, slide.span = string.format("%.1f", slide.by), during(slide.from, slide.to)
-			table.insert(far, slide)
+		run.to = step.to
+		if by > 0.5 * (step.to - step.from) then
+			run.by += by
+			run.since, run.till = run.since or step.from, step.to
 		end
 	end
+	local far, lasting = {}, {}
+	for _, slide in slides do
+		if slide.by > math.max(0.15 * rig.height, 0.4) then
+			slide.studs, slide.span = string.format("%.1f", slide.by), during(slide.since, slide.till)
+			table.insert(far, slide)
+			if rig.inPlace or slide.till - slide.since > PASSING then
+				table.insert(lasting, slide)
+			end
+		end
+	end
+	far = if #far < 3 or #far < #slides / 2 then lasting else far
 	tell(say, 70, far, "slides {studs} studs while it is on the ground, {span}")
 	if stands > near and stands < math.huge then
 		say(76, `never touches the ground, its lowest foot stays {string.format("%.1f", stands)} studs above it`)
@@ -147,17 +153,18 @@ local function judgeFeet(rig, frames, say, facts)
 end
 
 local function judgeGround(rig, frames, say)
-	local sunk = {}
+	local sunk, least = {}, math.max(0.07 * rig.height, 0.15)
 	for index, part in rig.parts do
 		if part.leaf then
-			local worst = { name = part.name, by = 0 }
+			local worst, since = { name = part.name, by = 0 }, nil
 			for _, frame in frames do
 				local deep = (frame.floors[index] or -math.huge) - lowest(part.size, frame.places[index])
-				if deep > worst.by and deep < rig.height then
+				since = if deep > least and deep < rig.height then since or frame.t else nil
+				if since and deep > worst.by and (rig.inPlace or frame.t - since > PASSING) then
 					worst.by, worst.span = deep, during(frame.t, frame.t)
 				end
 			end
-			if worst.by > math.max(0.07 * rig.height, 0.15) then
+			if worst.span then
 				worst.studs = string.format("%.1f", worst.by)
 				table.insert(sunk, worst)
 			end
@@ -172,12 +179,13 @@ local function judgeJoints(rig, frames, say, facts)
 		if part.from == nil then
 			continue
 		end
-		local places, angles, spins = {}, {}, {}
+		local places, angles, rates, spins = {}, {}, {}, {}
 		for number, frame in frames do
 			places[number] = part.c0:Inverse() * frame.places[part.from]:ToObjectSpace(frame.places[index]) * part.c1
 			if number > 1 then
 				angles[number - 1], spins[number - 1] = turn(places[number - 1], places[number])
 				spins[number - 1] /= frame.t - frames[number - 1].t
+				rates[number - 1] = angles[number - 1] / (frame.t - frames[number - 1].t)
 				moves += angles[number - 1] + (places[number].Position - places[number - 1].Position).Magnitude * 10
 			end
 		end
@@ -202,9 +210,8 @@ local function judgeJoints(rig, frames, say, facts)
 		end
 		local backs = {}
 		for number = 2, #angles - 1 do
-			local by, beside = angles[number], math.max(angles[number - 1], angles[number + 1])
-			local after = frames[number + 1].t
-			if by > 15 and by / (after - frames[number].t) > 900 and by > 4 * beside then
+			local by, after = angles[number], frames[number + 1].t
+			if by > 15 and rates[number] > math.max(900, 4 * rates[number - 1], 4 * rates[number + 1]) then
 				table.insert(pops, { name = part.name, by = by, degrees = math.round(by), span = during(after, after) })
 			elseif rig.loops and number > HELD and number + HELD <= #spins then
 				-- An even speed up to a key and back from it.
@@ -426,9 +433,14 @@ function BridgeMotion.create(context)
 		return { parts = parts, joints = joints, height = top - bottom, bottom = bottom, loose = loose, root = root }
 	end
 
+	-- The path of `target`, or its name when it stands in no place.
+	function api.nameOf(target): string
+		return if target.Parent then context.pathOf(target) else target.Name
+	end
+
 	-- A list of lines about `target`, and what adds one to it.
 	local function linesOf(target)
-		local lines, name = {}, target and `{context.pathOf(target)}: ` or ""
+		local lines, name = {}, target and `{api.nameOf(target)}: ` or ""
 		return lines, function(weight, text, other)
 			table.insert(lines, { w = weight, t = name .. if other then string.format(text, context.pathOf(other)) else text })
 		end
@@ -494,7 +506,12 @@ function BridgeMotion.create(context)
 		end
 		found = found or named[1]
 		if found == nil then
-			error(`{source} is no animation in this place; --play takes a path such as ServerStorage.Walk, a name or an asset id`, 0)
+			error(
+				if RunService:IsRunning() and RunService:IsClient()
+					then `{source} is no animation this player's client has: ServerStorage and ServerScriptService stay on the server. Keep it in ReplicatedStorage, or look at it before Play`
+					else `{source} is no animation in this place; --play takes a path such as ServerStorage.Walk, a name or an asset id`,
+				0
+			)
 		elseif found:IsA("Animation") then
 			return found.AnimationId
 		elseif found:IsA("AnimationClip") then
@@ -544,12 +561,8 @@ function BridgeMotion.create(context)
 		return found
 	end
 
-	-- A copy of `model` that only stands there.
-	local function copyOf(model)
-		local archivable = model.Archivable
-		model.Archivable = true
-		local copy = model:Clone()
-		model.Archivable = archivable
+	-- Leaves of a copy only what stands there.
+	function api.still(copy)
 		for _, object in copy:GetDescendants() do
 			if object:IsA("LuaSourceContainer") or object:IsA("Sound") then
 				object:Destroy()
@@ -562,13 +575,21 @@ function BridgeMotion.create(context)
 				end
 			end
 		end
+	end
+
+	local function copyOf(model)
+		local archivable = model.Archivable
+		model.Archivable = true
+		local copy = model:Clone()
+		model.Archivable = archivable
+		api.still(copy)
 		return copy
 	end
 
 	-- Plays `sources` together on a copy of `model` and stands copies of it in
-	-- rows in `holder`, each in the pose of its time, or with `live` one that
-	-- goes through them; they turn by `yaw` from a viewer in front of them.
-	function api.strip(model, sources, holder, yaw: number, aspect: number, live: boolean?)
+	-- rows in `holder` at `place`, each in the pose of its time, or with `live`
+	-- one that goes through them; they turn by `yaw` from a viewer in front.
+	function api.strip(model, sources, holder, place: CFrame, yaw: number, aspect: number, live: boolean?)
 		local lines, say = linesOf(model)
 		local facts, tracks, clips, own, seconds = {}, {}, {}, {}, 0
 		local figures, moving = if live then 1 else FIGURES, nil
@@ -651,7 +672,8 @@ function BridgeMotion.create(context)
 				end
 			end
 			low = math.min(low, rig.bottom)
-			local cell, columns, best = Vector3.new(1.6 * wide, 1.05 * (high - low), 0), 1, 0
+			-- The floor of a row reaches down in front of the row below it.
+			local cell, columns, best = Vector3.new(1.6 * wide, 1.05 * (high - low) + 0.5 * wide, 0), 1, 0
 			for across = 1, figures do
 				local fits = math.min(aspect / (across * cell.X), 1 / (figures // across * cell.Y))
 				if figures % across == 0 and fits > best then
@@ -673,13 +695,13 @@ function BridgeMotion.create(context)
 				local frame = frames[1 + math.round(number * (#frames - 1) / (if rig.loops then figures else math.max(figures - 1, 1)))]
 				local column, row = number % columns, number // columns
 				local floorAt = (rig.bottom - low) - (row + 1) * cell.Y
-				local stand = STAND * CFrame.new(-(column - (columns - 1) / 2) * cell.X, floorAt, 0)
+				local stand = place * CFrame.new(-(column - (columns - 1) / 2) * cell.X, floorAt, 0)
 				if column == 0 then
 					local floor = Instance.new("Part")
 					floor.Anchored, floor.CanCollide, floor.CanQuery = true, false, false
 					floor.Size = Vector3.new(columns * cell.X, 0.05, 2 * wide)
 					floor.Material, floor.Color = Enum.Material.SmoothPlastic, Color3.fromRGB(90, 95, 100)
-					floor.CFrame = STAND * CFrame.new(0, floorAt - 0.03, 0)
+					floor.CFrame = place * CFrame.new(0, floorAt - 0.03, 0)
 					floor.Parent = shown
 				end
 				local turned = stand * CFrame.Angles(0, yaw, 0) * ground:Inverse()
@@ -709,7 +731,7 @@ function BridgeMotion.create(context)
 			end
 			facts.poses = if live then nil else `from the top left at {table.concat(times, ", ")} s`
 			local rows = figures // columns
-			facts.box = STAND * CFrame.new(0, -rows * cell.Y / 2, 0)
+			facts.box = place * CFrame.new(0, -rows * cell.Y / 2, 0)
 			facts.size = Vector3.new(columns * cell.X, rows * cell.Y, wide)
 			context.move(copy, nil)
 			context.move(shown, holder)
@@ -744,16 +766,17 @@ function BridgeMotion.create(context)
 			return nil
 		end
 		local camera = workspace.CurrentCamera
-		local began, frames, played = os.clock(), {}, {}
+		local clock, frames, played = 0, {}, {}
 		local params = RaycastParams.new()
 		params.IgnoreWater = true
 		params.RespectCanCollide = rig ~= nil
 		params:AddToFilter(rig and target or {})
 		local controller = rig and (target:FindFirstChildOfClass("Humanoid") or target:FindFirstChildOfClass("AnimationController"))
 		local animator = controller and controller:FindFirstChildOfClass("Animator")
-		local function look()
-			local t = os.clock() - began
-			if #frames >= MOST_FRAMES or #frames > 0 and t - frames[#frames].t < 1e-3 then
+		local function look(step: number)
+			clock += step
+			local t = clock
+			if #frames >= MOST_FRAMES or step < 1e-3 then
 				return
 			end
 			if rig then
@@ -772,10 +795,11 @@ function BridgeMotion.create(context)
 				for _, track in if animator then animator:GetPlayingAnimationTracks() else {} do
 					local run = played[track]
 					if run == nil then
-						run = { name = track.Animation and track.Animation.Name or track.Name, from = t }
+						local animation = track.Animation
+						run = { name = animation and animation.Name or track.Name, id = animation and animation.AnimationId, from = t, weight = 0 }
 						played[track] = run
 					end
-					run.to, run.weight = t, math.max(run.weight or 0, track.WeightCurrent)
+					run.to, run.weight, run.loaded = t, math.max(run.weight, track.WeightCurrent), track.Length > 0
 				end
 			else
 				local place, before = camera.CFrame, frames[#frames]
@@ -789,14 +813,18 @@ function BridgeMotion.create(context)
 			end
 		end
 		local connection = if rig then RunService.Heartbeat:Connect(look) else RunService.PreAnimation:Connect(look)
-		return function(start: number)
+		return function(start: number, seconds: number)
 			local first = 1
 			while frames[first] and frames[first].t < start do
 				first += 1
 			end
-			local kept = table.move(frames, first, #frames, 1, {})
-			for _, frame in kept do
+			local kept = {}
+			for number = first, #frames do
+				local frame = frames[number]
 				frame.t -= start
+				if frame.t <= seconds then
+					table.insert(kept, frame)
+				end
 			end
 			local lines, say = linesOf(target)
 			if #kept < 5 then
@@ -806,17 +834,30 @@ function BridgeMotion.create(context)
 				return lines, BridgeMotion.camera(kept, say)
 			end
 			BridgeMotion.judge(rig, kept, say)
-			local tracks = {}
+			local runs, told, tracks = {}, {}, {}
 			for _, run in played do
-				if run.to >= start then
-					table.insert(tracks, { run.from, string.format("%s %.2f to %.2f s%s", run.name, math.max(run.from - start, 0), run.to - start, if run.weight < 0.95 then string.format(", weight at most %.2f", run.weight) else "") })
+				run.from, run.to = math.max(run.from - start, 0), math.min(run.to - start, seconds)
+				if run.weight > 0.05 and run.to > run.from then
+					table.insert(runs, run)
 				end
 			end
-			table.sort(tracks, function(a, b)
-				return a[1] < b[1]
+			table.sort(runs, function(a, b)
+				return a.from < b.from
 			end)
-			for index, track in tracks do
-				tracks[index] = track[2]
+			for _, run in runs do
+				if not run.loaded then
+					say(87, `plays {run.name}, whose {run.id} did not load, so it shows nothing: the owner of this game must own the animation`)
+				elseif told[run.name] then
+					told[run.name].more += 1
+				else
+					told[run.name] = run
+					run.more = 0
+					table.insert(tracks, run)
+				end
+			end
+			for index, run in tracks do
+				local weight = if run.weight < 0.95 then string.format(", weight at most %.2f", run.weight) else ""
+				tracks[index] = string.format("%s %.2f to %.2f s%s%s", run.name, run.from, run.to, weight, if run.more > 0 then ` (x{run.more + 1})` else "")
 			end
 			return lines, { played = tracks }
 		end, function()

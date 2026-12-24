@@ -113,6 +113,12 @@ do
 	end, { world = function(t)
 		return ROOT * CFrame.new(0, 0, -4 * t)
 	end })), "LeftFoot slides 4.0 studs while it is on the ground, 0.00 to 1.00 s; RightFoot too")
+	clean("a landing in a running game", (told(function(t)
+		return { [10] = swing(t, 0) }
+	end, { world = function(t)
+		local after = math.max(t - 0.5, 0)
+		return ROOT * CFrame.new(0, if after > 0 and after < 0.15 then -0.5 else 0, -20 * math.min(after, 0.15))
+	end })))
 end
 
 local function filmed(path)

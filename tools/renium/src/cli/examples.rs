@@ -199,7 +199,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "sc",
-        "Examples:\n  rbx sc --studio\n  rbx sc -p 1 docs/menu.png\n  rbx sc --look-at Workspace.Dummy\n  rbx sc -p 1 --look-at Workspace.Shop --from 20,12,20 --no-ui",
+        "Examples:\n  rbx sc --studio\n  rbx sc -p 1 docs/menu.png\n  rbx sc --look-at Workspace.Dummy\n  rbx sc -p 1 --look-at Workspace.Shop --from 20,12,20 --no-ui\n  rbx sc --look-at Workspace.Cave --lit\n  rbx sc --look-at R15 --play ServerStorage.Anims.Walk",
     ),
     (
         "inp",
@@ -207,7 +207,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "rs",
-        "Examples:\n  rbx rs -p 1\n  rbx rs -p 1 --look-at Workspace.Pet --no-ui",
+        "Examples:\n  rbx rs -p 1\n  rbx rs -p 1 --look-at Workspace.Pet --no-ui\n  rbx rs --studio --look-at Workspace.Pet --play Walk",
     ),
     ("re", "Examples:\n  rbx re"),
     (

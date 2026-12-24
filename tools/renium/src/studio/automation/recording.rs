@@ -67,8 +67,11 @@ struct ActiveRecording {
     window: String,
     fps: f64,
     started: Instant,
+    max_seconds: f64,
     stop: Arc<AtomicBool>,
-    worker: JoinHandle<Result<FinishedRecording>>,
+    /// None where the system lets Renium copy no window: then only the motion
+    /// is watched.
+    worker: Option<JoinHandle<Result<FinishedRecording>>>,
     view: Option<View>,
 }
 
@@ -1379,11 +1382,7 @@ pub(crate) fn start(
     if !request.quality.is_finite() || !(0.0..=100.0).contains(&request.quality) {
         bail!("Invalid record-start quality; expected a number from 0 through 100");
     }
-    input_inject::preflight_capture_access().map_err(|refused| {
-        anyhow!(
-            "{refused}, so nothing was recorded. Take pictures instead: `rbx sc A.png`, or `rbx inp click PATH shot A.png` after an action"
-        )
-    })?;
+    let refused = input_inject::preflight_capture_access().err();
     let mut active = ACTIVE.lock_recover();
     let player = request.player.as_deref();
     if let Some(player) = player {
@@ -1408,10 +1407,41 @@ pub(crate) fn start(
     } else {
         BridgeTarget::Edit
     };
-    let (window, target) = if use_studio {
-        (edit_window(bridge, probe_target)?, "studio")
-    } else {
-        (client_window(bridge, player)?, "play-client")
+    let (view_target, target) = match use_studio {
+        true => (probe_target, "studio"),
+        false => (BridgeTarget::Client, "play-client"),
+    };
+    // Longer than the recording, which ends by itself without a word.
+    let held = Some(request.max_seconds + 5.);
+    let id = automation_token("recording");
+    if let Some(refused) = refused {
+        if use_studio && !simulated && request.view.look_at.is_none() {
+            bail!(
+                "{refused}, so nothing was recorded. Take pictures instead: `rbx sc A.png`, or `rbx inp click PATH shot A.png` after an action"
+            );
+        }
+        active.push(ActiveRecording {
+            id: id.clone(),
+            output: PathBuf::new(),
+            target,
+            window: id.clone(),
+            fps: request.fps,
+            started: Instant::now(),
+            max_seconds: request.max_seconds,
+            stop: Arc::default(),
+            worker: None,
+            view: View::take(bridge, view_target, player, &request.view, held)?,
+        });
+        return Ok(json!({
+            "recordingId": id,
+            "target": target,
+            "maxSeconds": request.max_seconds,
+            "note": format!("{refused}, so there is no video; `rbx re` tells what is wrong with the motion"),
+        }));
+    }
+    let window = match use_studio {
+        true => edit_window(bridge, probe_target)?,
+        false => client_window(bridge, player)?,
     };
     if let Some(current) = active
         .iter()
@@ -1419,7 +1449,6 @@ pub(crate) fn start(
     {
         bail!("Recording conflict: {} is still active", current.id);
     }
-    let id = automation_token("recording");
     let output = match request.output {
         Some(output) => root.join(output),
         None => captures::new_file(&format!("{id}.mp4"))?,
@@ -1460,13 +1489,6 @@ pub(crate) fn start(
     } else {
         None
     };
-    let view_target = if use_studio {
-        probe_target
-    } else {
-        BridgeTarget::Client
-    };
-    // Longer than the recording, which ends by itself without a word.
-    let held = Some(request.max_seconds + 5.);
     let mut view = View::take(bridge, view_target, player, &request.view, held)?;
     let give_back = |view: &mut Option<View>| {
         if let Some(view) = view.take() {
@@ -1537,8 +1559,9 @@ pub(crate) fn start(
         window: window_label,
         fps: request.fps,
         started,
+        max_seconds: request.max_seconds,
         stop,
-        worker,
+        worker: Some(worker),
         view,
     });
     let mut result = json!({
@@ -1562,7 +1585,7 @@ pub(crate) fn start(
 pub(crate) fn end(parameters: &Value, bridge: &BridgeServer) -> Result<Value> {
     let request: EndRequest =
         serde_json::from_value(parameters.clone()).context("Invalid record-end payload")?;
-    let active = {
+    let mut active = {
         let mut slot = ACTIVE.lock_recover();
         let ids = || {
             slot.iter()
@@ -1589,11 +1612,31 @@ pub(crate) fn end(parameters: &Value, bridge: &BridgeServer) -> Result<Value> {
     };
     active.stop.store(true, Ordering::Relaxed);
     // Gone with its Play when that has stopped.
-    let said = (active.view).and_then(|view| view.give_back(bridge, Some(active.started)).ok());
-    let finished = active
-        .worker
-        .join()
-        .map_err(|_| anyhow!("Recording worker panicked"))??;
+    let video_of = Some((active.started, active.max_seconds));
+    let said = (active.view.take()).and_then(|view| view.give_back(bridge, video_of).ok());
+    let mut result = match active.worker.take() {
+        Some(worker) => {
+            let finished = worker
+                .join()
+                .map_err(|_| anyhow!("Recording worker panicked"))??;
+            video(&active, finished)
+        }
+        None => json!({ "recordingId": active.id, "target": active.target, "video": false }),
+    };
+    if let Some(mut said) = said {
+        let (wrong, motion) = looks::judged(&mut said);
+        if !motion.is_null() {
+            result["motion"] = motion;
+        }
+        if let Some(wrong) = looks::told(bridge, wrong, true) {
+            result["looksWrong"] = json!(wrong);
+        }
+    }
+    Ok(result)
+}
+
+/// What `active` recorded, and what was slow about it.
+fn video(active: &ActiveRecording, finished: FinishedRecording) -> Value {
     let (achieved_fps, throttled) = capture_rate(active.fps, finished.frames, finished.duration_ms);
     let mut result = json!({
         "recordingId": active.id,
@@ -1660,19 +1703,10 @@ pub(crate) fn end(parameters: &Value, bridge: &BridgeServer) -> Result<Value> {
             )
         });
     }
-    if let Some(mut said) = said {
-        let (wrong, motion) = looks::judged(&mut said);
-        if !motion.is_null() {
-            result["motion"] = motion;
-        }
-        if let Some(wrong) = looks::told(bridge, wrong, true) {
-            result["looksWrong"] = json!(wrong);
-        }
-    }
     if let Some(reason) = finished.capture_fallback {
         result["captureFallback"] = json!(reason);
     }
-    Ok(result)
+    result
 }
 
 #[cfg(test)]
@@ -1827,8 +1861,9 @@ mod tests {
                 window: "synthetic capture".into(),
                 fps: 30.0,
                 started: Instant::now(),
+                max_seconds: 5.0,
                 stop,
-                worker,
+                worker: Some(worker),
                 view: None,
             });
             assert!(end(&json!({"recordingId":"wrong"}), &bridge).is_err());
