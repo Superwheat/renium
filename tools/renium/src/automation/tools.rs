@@ -3277,7 +3277,7 @@ mod tests {
             _ => panic!("unexpected operation {operation}"),
         }));
         let (result, output, _) = capture_output(CaptureMode::Structured, || {
-            super::creator_command(op::GENERATE_MODEL, None, json!({}), None, Some(12.))
+            super::creator_command(op::GENERATE_MODEL, None, json!({}), None, Some(12.)).map(drop)
         });
         crate::daemon::TEST_DAEMON.set(None);
         assert!(result.is_err());
