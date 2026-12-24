@@ -385,22 +385,8 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
                     instance.class_name
                 )
             })?;
-        // Service snapshots omit engine-owned migration attributes and may
-        // omit Technology. Studio defaults the latter to Compatibility and
-        // rewrites brightness/adds color grading; without the unified marker
-        // it also replaces the saved style/quality. Preserve explicitly modern
-        // lighting on reopen without changing legacy files or explicit choices.
-        if instance.class_name == "Lighting"
-            && (builder.has_property("LightingStyle")
-                || builder.has_property("PrioritizeLightingQuality"))
-        {
-            if !builder.has_property("Technology") {
-                builder.add_property("Technology", RbxVariant::Enum(RbxEnum::from_u32(5)));
-            }
-            let marker = "RBX_LightingTechnologyUnifiedMigration";
-            if attributes.get(marker).is_none() {
-                attributes.insert(marker.to_string(), RbxVariant::Bool(true));
-            }
+        if instance.class_name == "Lighting" {
+            keep_lighting(&mut builder, &mut attributes);
         }
         if !attributes.is_empty() {
             builder.add_property("Attributes", RbxVariant::Attributes(attributes));
@@ -671,17 +657,8 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
         } else {
             RbxAttributes::new()
         };
-        if instance.class_name == "Lighting"
-            && (builder.has_property("LightingStyle")
-                || builder.has_property("PrioritizeLightingQuality"))
-        {
-            if !builder.has_property("Technology") {
-                builder.add_property("Technology", RbxVariant::Enum(RbxEnum::from_u32(5)));
-            }
-            let marker = "RBX_LightingTechnologyUnifiedMigration";
-            if attributes.get(marker).is_none() {
-                attributes.insert(marker.to_string(), RbxVariant::Bool(true));
-            }
+        if instance.class_name == "Lighting" {
+            keep_lighting(&mut builder, &mut attributes);
         }
         if !attributes.is_empty() {
             builder.add_property("Attributes", RbxVariant::Attributes(attributes));
@@ -689,6 +666,31 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
 
         Ok(builder)
     }
+}
+
+/// Studio converts the lighting of a place it opens as one of an older
+/// version, with another brightness and effects of its own. That is one
+/// without a Technology, or a modern one without the mark of this conversion.
+fn keep_lighting(builder: &mut RbxInstanceBuilder, attributes: &mut RbxAttributes) {
+    if !builder.has_property("Technology") {
+        builder.add_property("Technology", RbxVariant::Enum(RbxEnum::from_u32(5)));
+    } else if !builder.has_property("LightingStyle")
+        && !builder.has_property("PrioritizeLightingQuality")
+    {
+        return;
+    }
+    let marker = "RBX_LightingTechnologyUnifiedMigration";
+    if attributes.get(marker).is_none() {
+        attributes.insert(marker.to_string(), RbxVariant::Bool(true));
+    }
+}
+
+/// The Lighting of a place whose files have none.
+pub(crate) fn unconverted_lighting() -> RbxInstanceBuilder {
+    let mut builder = RbxInstanceBuilder::new("Lighting");
+    let mut attributes = RbxAttributes::new();
+    keep_lighting(&mut builder, &mut attributes);
+    builder.with_property("Attributes", RbxVariant::Attributes(attributes))
 }
 
 fn holds_content(metadata: &BytecodeExportPropertyMetadata<'_>) -> bool {

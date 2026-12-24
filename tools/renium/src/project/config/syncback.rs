@@ -1,3 +1,4 @@
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::ffi::OsStr;
@@ -17,13 +18,12 @@ use crate::editor::paths::{
     infer_editor_source_path_spec_in_service, infer_source_script,
     merge_editor_source_files_into_document, run_context_name,
 };
-use crate::editor::sync::is_lua_source_class;
 use crate::settings::bytecode::{
     SettingsBytecode, SettingsBytecodeInstance, decode_settings_bytecode, encode_settings_bytecode,
     reindex_reference_indices, reindex_store_reference_indices,
 };
-use crate::settings::equivalence::settings_documents_equivalent;
 use crate::settings::tree::settings_children_by_parent;
+use crate::snapshot::export::SyncedFiles;
 use crate::snapshot::refs::{remap_record_reference_ids, store_service};
 use crate::system::files::{
     atomic_write_file, path_extension_is, read_file_if_present, service_settings_path, sha256_hex,
@@ -35,25 +35,27 @@ use super::adapter_format::{
     render_adapter, validate_adapter_source,
 };
 use super::projection::{
-    copy_directory_tree, drifted_sidecars, filter_allows_candidate_pair, find_document_target,
+    copy_directory_tree, filter_allows_candidate_pair, find_document_target,
     find_document_target_optional, find_document_target_optional_with_ordinals,
     folder_projects_below, fresh_projection_stage, owned_filter_candidate, projection_field_owners,
     projection_source_owner_paths, refresh_stage_service_settings, stage_adapter, stage_mount,
-    stage_project, stage_services, target_segments,
+    stage_project, target_segments,
 };
-use super::projection_references::{
-    canonicalize_projection_references, complete_outward_references,
-};
+use super::projection_references::canonicalize_projection_references;
 use super::validation::{validate_nested_project, validate_project};
+use super::write_back::{
+    Composed, Lookup, Studio, described_as_held, projected_parts_alike, studio_place,
+};
 use super::{
-    AdapterBaseline, AdapterBaselineEntry, AdapterDirection, AdapterSpec, DriftedSource,
-    FilterDirection, FilterRule, FilterScope, LoadedProject, MountOwnership, OwnedFilterCandidate,
+    AdapterBaseline, AdapterBaselineEntry, AdapterDirection, AdapterSpec, FilterDirection,
+    FilterRule, FilterScope, LoadedProject, MountOwnership, OwnedFilterCandidate,
     ProjectScriptNaming, ProjectTarget, ProjectionFieldOwner, ProjectionStage, ReverseOwner,
-    ReverseSource, StageRoot, absolute_path, active_target_ordinals, cache_script_naming,
+    ReverseSource, StageRoot, Unheld, absolute_path, active_target_ordinals, cache_script_naming,
     filter_allows_scope, filter_path_segments, folder_project, load_nested_project, load_project,
-    parse_jsonc_value, path_slash, project_script_naming, project_source_roots, project_tree_nodes,
-    recording_stage, remove_empty_stage_parents, scripts_of_folder, target_is_within,
-    targets_are_equal, with_project_target, with_target_parts,
+    parse_jsonc_value, path_slash, project_part, project_script_naming, project_source_roots,
+    project_tree_nodes, recording_stage, remove_empty_stage_parents, scripts_of_folder,
+    target_is_within, targets_are_equal, with_project_target, with_target_parts,
+    write_project_parts,
 };
 
 fn adapter_key(adapter: &AdapterSpec) -> String {
@@ -96,12 +98,11 @@ fn adapter_target_bytes_from_root(
         if find_document_target_optional(&document, target)?.is_none() {
             return Ok(None);
         }
-        reversible_adapter_target_bytes(
-            adapter,
+        reversible_bytes(
+            &loaded.root.join(&adapter.source),
             format,
             &document,
             target,
-            &loaded.root.join(&adapter.source),
             None,
         )
         .map(Some)
@@ -511,80 +512,134 @@ fn restore_file_snapshot(path: &Path, original: Option<&[u8]>) -> Result<()> {
     }
 }
 
-/// The staged services with the text of their scripts.
-struct StagedServices {
-    documents: HashMap<String, SettingsBytecode>,
-    sources: HashMap<String, HashMap<String, ReverseSource>>,
+pub(super) fn projection_copy(loaded: &LoadedProject) -> Result<StageRoot> {
+    let parent = loaded.root.join(".renium").join("build-staging");
+    fresh_projection_stage(&parent, "").map(StageRoot)
+}
+
+/// The staged services under a folder, with the text of their scripts.
+pub(super) struct StagedServices {
+    root: PathBuf,
+    pub(super) documents: HashMap<String, SettingsBytecode>,
+    sources: HashMap<String, OnceCell<HashMap<String, ReverseSource>>>,
 }
 
 impl StagedServices {
+    pub(super) fn of(root: &Path, documents: HashMap<String, SettingsBytecode>) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            sources: (documents.keys())
+                .map(|service| (service.clone(), OnceCell::new()))
+                .collect(),
+            documents,
+        }
+    }
+
+    fn sources(&self, service: &str) -> Result<&HashMap<String, ReverseSource>> {
+        let missing = || format!("Missing projected service {service}");
+        let sources = self.sources.get(service).with_context(missing)?;
+        if let Some(sources) = sources.get() {
+            return Ok(sources);
+        }
+        let read = projection_sources(&self.root, &self.documents[service])?;
+        Ok(sources.get_or_init(|| read))
+    }
+
     /// What the service holds at `target`, with the text of its scripts.
-    fn held(&self, target: &[String]) -> Result<ProjectedPart<'_>> {
+    pub(super) fn held(&self, target: &[String]) -> Result<ProjectedPart<'_>> {
         let service = &target[0];
         let document = (self.documents.get(service))
             .with_context(|| format!("Missing projected service {service}"))?;
         let extracted = extract_projection_document(document, target, &[], None)?;
-        Ok((extracted, &self.sources[service]))
+        Ok((extracted, self.sources(service)?))
     }
 }
 
-fn validate_read_only_reverse_owners(
-    owners: &[ReverseOwner],
-    changed: &StagedServices,
-    baseline: &StagedServices,
-) -> Result<()> {
-    for owner in owners
-        .iter()
-        .filter(|owner| owner.ownership == MountOwnership::ReadOnly)
-    {
-        let imported_document = (changed.documents.get(&owner.target[0]))
-            .with_context(|| format!("Missing projected service {}", owner.target[0]))?;
-        if owner.optional
-            && with_target_parts(&owner.target, &owner.ordinals, |target| {
-                Ok(find_document_target_optional(imported_document, target)?.is_none())
-            })?
+/// Takes from `owners` those whose place Studio does not have, which stay as
+/// the files have them, and gives the places Studio has them at instead. Each
+/// is told, and so is a read-only mount that Studio changed.
+fn settle_owners(
+    loaded: &LoadedProject,
+    owners: &mut Vec<ReverseOwner>,
+    made: &StagedServices,
+    studio: &mut Studio<'_>,
+    plan: &mut ReversePlan,
+) -> Result<Vec<ProjectTarget>> {
+    let mut places = HashMap::new();
+    let mut elsewhere = Vec::new();
+    let named = |path: &Path| path_slash(path.strip_prefix(&loaded.root).unwrap_or(path));
+    let project = named(&loaded.path);
+    let mut kept = Vec::with_capacity(owners.len());
+    for owner in owners.drain(..) {
+        let service = &owner.target[0];
+        let (Some(document), Some(_)) = (
+            made.documents.get(service),
+            studio.services.documents.get(service),
+        ) else {
+            kept.push(owner);
+            continue;
+        };
+        let present = with_target_parts(&owner.target, &owner.ordinals, |target| {
+            Ok(studio.services.held(target).is_ok())
+        })?;
+        if present {
+            let changed = owner.ownership == MountOwnership::ReadOnly
+                && !with_target_parts(&owner.target, &owner.ordinals, |target| {
+                    Ok(projected_parts_alike(
+                        made.held(target)?,
+                        studio.services.held(target)?,
+                    ))
+                })?;
+            if changed {
+                let (target, source) = (owner.target.join("."), named(&owner.source));
+                plan.unheld.push(Unheld {
+                    note: format!(
+                        "Studio changed {target}, which {project} mounts read-only. Edit {source}, make the mount writable, or put it back with `rbx ps {source}`."
+                    ),
+                    path: owner.source.clone(),
+                });
+            }
+            kept.push(owner);
+            continue;
+        }
+        let made = places
+            .entry(service.clone())
+            .or_insert_with(|| Lookup::new(document));
+        let held = &studio.lookups[service.as_str()];
+        if made.at(&owner.target).is_none()
+            || (studio.lost.iter()).any(|lost| owner.target.starts_with(lost))
         {
             continue;
         }
-        let alike = with_target_parts(&owner.target, &owner.ordinals, |target| {
-            Ok(projected_parts_alike(
-                changed.held(target)?,
-                baseline.held(target)?,
-            ))
-        })?;
-        if !alike {
-            bail!(
-                "Studio changed read-only mount '{}'; change its source or make the mount writable",
-                owner.target.join(".")
-            );
-        }
-    }
-    Ok(())
-}
-
-/// The sync-rule files of `stage` that make something else than Studio holds.
-fn drifted_transforms(
-    stage: &ProjectionStage,
-    changed: &StagedServices,
-    baseline: &StagedServices,
-) -> Vec<DriftedSource> {
-    let mut drifted = BTreeMap::new();
-    for transform in stage.transforms() {
-        let made = baseline.held(&transform.target).ok();
-        let held = changed.held(&transform.target).ok();
-        if !(made.zip(held)).is_some_and(|(made, held)| projected_parts_alike(made, held)) {
-            drifted.insert(&transform.source, &transform.target);
-        }
-    }
-    (drifted.into_iter())
-        .map(|(source, target)| DriftedSource {
-            path: source.clone(),
-            error: anyhow::anyhow!(
-                "Studio changed sync-rule output '{}'; edit its source file instead",
-                target.join(".")
+        let gone = |depth: &usize| {
+            let target = &owner.target[..*depth];
+            studio_place(made, held, target).is_none_or(|place| place != *target)
+        };
+        let depth = (2..owner.target.len())
+            .find(gone)
+            .unwrap_or(owner.target.len());
+        let lost = owner.target[..depth].to_vec();
+        let (target, source) = (lost.join("."), named(&owner.source));
+        let note = match studio_place(made, held, &lost).filter(|place| *place != lost) {
+            Some(place) => {
+                let now = place.join(".");
+                elsewhere.push(ProjectTarget::from_parts(place, Vec::new()));
+                format!(
+                    "Studio has {target} as {now}, and {project} maps {source} into it. Rename it in {project} too, or make {target} again with `rbx ps {source}`."
+                )
+            }
+            None => format!(
+                "Studio has no {target}, and {project} maps {source} into it. Take it out of {project}, or put it back with `rbx ps {source}`."
             ),
-        })
-        .collect()
+        };
+        studio.lost.push(lost);
+        plan.unheld.push(Unheld {
+            path: owner.source,
+            note,
+        });
+    }
+    *owners = kept;
+    Ok(elsewhere)
 }
 
 /// The files a changed staged copy gives the project.
@@ -592,6 +647,8 @@ fn drifted_transforms(
 struct ReversePlan {
     writes: BTreeMap<PathBuf, Vec<u8>>,
     removals: BTreeSet<PathBuf>,
+    /// What the files cannot hold, which stays as they have it.
+    unheld: Vec<Unheld>,
 }
 
 impl ReversePlan {
@@ -702,16 +759,17 @@ pub(crate) fn mirrored_store(
     mirrored_place(loaded, stage, service).map(|place| place.store)
 }
 
-/// Brings a changed staged copy back into the stores and script files of the
-/// project. Only the services the project composes are taken apart. Gives the
-/// files that cannot hold what the copy changed of their instances.
+/// Brings a changed staged copy back into the files of the project. Only the
+/// services the project composes are taken apart. A file that describes
+/// instances and changed since the `last_sync` is as that sync left it where
+/// Studio is. Gives what the files cannot hold, which stays as they have it.
 pub(crate) fn syncback_project_projection(
     loaded: &LoadedProject,
     stage: &ProjectionStage,
-) -> Result<Vec<DriftedSource>> {
-    let mut drifted = Vec::new();
+    last_sync: Option<&SyncedFiles>,
+) -> Result<Vec<Unheld>> {
     if !stage.is_temporary() {
-        return Ok(drifted);
+        return Ok(Vec::new());
     }
     let naming = project_script_naming(&loaded.project);
     let keeps_unknown = (loaded.project.root.ignore_unknown_instances).unwrap_or(false);
@@ -738,11 +796,17 @@ pub(crate) fn syncback_project_projection(
         }
         plan.write(place.store, fs::read(&settings)?)?;
     }
+    let mut parts = BTreeMap::new();
     if !documents.is_empty() {
-        drifted = plan_composed_services(loaded, stage, documents, &mut plan)?;
+        parts = plan_composed_services(loaded, stage, documents, last_sync, &mut plan)?;
     }
+    let unheld = std::mem::take(&mut plan.unheld);
     plan.apply()?;
-    Ok(drifted)
+    write_project_parts(
+        &loaded.root,
+        (parts.iter()).map(|(part, bytes)| (part.as_path(), bytes.as_deref())),
+    )?;
+    Ok(unheld)
 }
 
 /// A store of the project that a push changes.
@@ -783,12 +847,11 @@ pub(crate) fn projected_settings_writes(
     for document in documents.values_mut() {
         canonicalize_projection_references(document)?;
     }
-    let owners = (
-        reverse_owners(loaded)?,
-        projection_field_owners(loaded, stage)?,
-    );
-    let before = reverse_parts(loaded, &owners, stage, &staged, &staged)?;
-    let after = reverse_parts(loaded, &owners, stage, &documents, &staged)?;
+    let owners = reverse_owners(loaded)?;
+    let fields = projection_field_owners(loaded, stage)?;
+    let apart = stage.made_targets();
+    let before = reverse_parts(loaded, (&owners, &fields, apart.clone()), &staged, &staged)?;
+    let after = reverse_parts(loaded, (&owners, &fields, apart), &documents, &staged)?;
     let mut stores = Vec::new();
     for after in after {
         let record = &stage.services[&after.service];
@@ -815,7 +878,7 @@ pub(crate) fn projected_settings_writes(
                 (after.baseline.as_ref()).context("Nested project has no staged document")?,
                 &projection_sources(stage.root(), &documents[&after.service])?,
                 &projection_sources(stage.root(), &staged[&after.service])?,
-                &fields_below(&owners.1, &after.target),
+                &fields_below(&fields, &after.target),
                 &mut plan,
             )?;
             for (path, bytes) in plan.writes {
@@ -845,22 +908,19 @@ struct ReversePart {
 }
 
 /// Takes the composed services apart into what each source of the project
-/// holds of them.
+/// holds of them: of `owners` with the `fields` files give, without what
+/// stands `apart` from both.
 fn reverse_parts(
     loaded: &LoadedProject,
-    (owners, fields): &(Vec<ReverseOwner>, Vec<ProjectionFieldOwner>),
-    baseline: &ProjectionStage,
+    (owners, fields, apart): (&[ReverseOwner], &[ProjectionFieldOwner], Vec<ProjectTarget>),
     documents: &HashMap<String, SettingsBytecode>,
     baseline_documents: &HashMap<String, SettingsBytecode>,
 ) -> Result<Vec<ReversePart>> {
-    let mut external_targets = owners
-        .iter()
-        .map(|owner| ProjectTarget::from_parts(owner.target.clone(), owner.ordinals.clone()))
-        .collect::<Vec<_>>();
+    let mut external_targets = apart;
     external_targets.extend(
-        baseline
-            .transforms()
-            .map(|transform| ProjectTarget::from_parts(transform.target.clone(), Vec::new())),
+        owners
+            .iter()
+            .map(|owner| ProjectTarget::from_parts(owner.target.clone(), owner.ordinals.clone())),
     );
     for adapter in &loaded.project.adapters {
         if adapter.direction != AdapterDirection::FromProject {
@@ -962,66 +1022,55 @@ fn reverse_parts(
     Ok(parts)
 }
 
+/// Plans the files of the composed services, and gives the parts of the
+/// project file.
 fn plan_composed_services(
     loaded: &LoadedProject,
     stage: &ProjectionStage,
     mut documents: HashMap<String, SettingsBytecode>,
+    last_sync: Option<&SyncedFiles>,
     plan: &mut ReversePlan,
-) -> Result<Vec<DriftedSource>> {
-    let copy = StageRoot(fresh_projection_stage(
-        &loaded.root.join(".renium").join("build-staging"),
-        "",
-    )?);
-    let services = stage_services(loaded, &copy.0, documents.keys().cloned().collect())?;
-    complete_outward_references(&services, &copy.0, stage.root())?;
-    let baseline = ProjectionStage::of_copy(copy, services);
-    let mut baseline_documents = HashMap::new();
-    for service in documents.keys() {
-        let settings = service_settings_path(&baseline.root().join(service));
-        if settings.is_file() {
-            baseline_documents.insert(service.clone(), SettingsBytecode::read_file(&settings)?);
-        }
-    }
+) -> Result<BTreeMap<PathBuf, Option<Vec<u8>>>> {
+    let services = documents.keys().cloned().collect();
+    let made = Composed::of(loaded, &services, Some(stage.root()))?;
     for document in documents.values_mut() {
         canonicalize_projection_references(document)?;
     }
-    let mut drifted = drifted_sidecars(loaded, &baseline, &documents, &baseline_documents)?;
+    let changed = StagedServices::of(stage.root(), documents);
+    let mut studio = Studio::of(&changed);
     let mut owners = reverse_owners(loaded)?;
-    owners.retain(|owner| {
-        documents.contains_key(&owner.target[0])
-            || mirrored_place(loaded, stage, &owner.target[0]).is_none()
-    });
-    let with_sources = |root: &Path, documents: HashMap<String, SettingsBytecode>| {
-        let sources = (documents.iter())
-            .map(|(service, document)| Ok((service.clone(), projection_sources(root, document)?)))
-            .collect::<Result<_>>()?;
-        anyhow::Ok(StagedServices { documents, sources })
-    };
-    let changed = with_sources(stage.root(), documents)?;
-    let compared = baseline.transforms().next().is_some()
-        || (owners.iter()).any(|owner| {
-            owner.ownership == MountOwnership::ReadOnly || is_nested_project_path(&owner.source)
-        });
-    let original = if compared {
-        with_sources(baseline.root(), baseline_documents)?
-    } else {
-        StagedServices {
-            documents: baseline_documents,
-            sources: HashMap::new(),
-        }
-    };
-    validate_read_only_reverse_owners(&owners, &changed, &original)?;
-    drifted.extend(drifted_transforms(&baseline, &changed, &original));
-    let owners = (owners, projection_field_owners(loaded, &baseline)?);
+    for made in made.stage.transforms().filter(|made| made.is_project()) {
+        let nested = load_nested_project(&made.source)?;
+        owners.push(owner_of_project(made.target.clone(), nested));
+    }
+    owners.sort_by_key(|owner| owner.target.len());
+    let mut apart = settle_owners(loaded, &mut owners, &made.services, &mut studio, plan)?;
+    let (made, files, unsaid) = described_as_held(loaded, &services, made, &studio, last_sync)?;
+    for unsaid in &unsaid {
+        apart.extend(studio.places_of(&made, &unsaid.path));
+    }
+    plan.unheld.extend(unsaid);
+    apart.extend(made.stage.made_targets());
+    drop(studio);
     let parts = reverse_parts(
         loaded,
-        &owners,
-        &baseline,
+        (&owners, &made.fields, apart),
         &changed.documents,
-        &original.documents,
+        &made.services.documents,
     )?;
+    let mut project_parts = BTreeMap::new();
+    for (path, bytes) in files {
+        match bytes {
+            _ if project_part(&path).is_some() => {
+                let part = path.strip_prefix(&loaded.root)?.to_path_buf();
+                project_parts.insert(part, bytes);
+            }
+            Some(bytes) => plan.write(path, bytes)?,
+            None => drop(plan.removals.insert(path)),
+        }
+    }
     for part in parts {
-        let sources = &changed.sources[&part.service];
+        let sources = changed.sources(&part.service)?;
         if is_nested_project_path(&part.place.folder) {
             let baseline_document = (part.baseline.as_ref())
                 .context("Nested project mount has no baseline projection")?;
@@ -1030,15 +1079,15 @@ fn plan_composed_services(
                 &part.document,
                 baseline_document,
                 sources,
-                &original.sources[&part.service],
-                &fields_below(&owners.1, &part.target),
+                made.services.sources(&part.service)?,
+                &fields_below(&made.fields, &part.target),
                 plan,
             )?;
         } else {
             plan_reverse_owner(loaded, &part.place, &part.document, sources, plan)?;
         }
     }
-    Ok(drifted)
+    Ok(project_parts)
 }
 
 pub(super) fn is_nested_project_path(path: &Path) -> bool {
@@ -1120,10 +1169,14 @@ fn syncback_nested_owner(
             extract_projection_document(baseline_document, target, &[], None)
         })?;
         if !projected_parts_alike((current, sources), (baseline, baseline_sources)) {
-            bail!(
-                "Studio changed read-only nested mount '{}'; change its source or make the mount writable",
-                owner.target.join(".")
-            );
+            plan.unheld.push(Unheld {
+                note: format!(
+                    "Studio changed {}, which {} mounts read-only; edit its source or make the mount writable",
+                    owner.target.join("."),
+                    path_slash(path)
+                ),
+                path: owner.source.clone(),
+            });
         }
     }
     let allowed = if nested
@@ -1314,26 +1367,7 @@ fn prefixed_nested_filter_project(loaded: &LoadedProject, prefix: &[String]) -> 
     filtered
 }
 
-type ProjectedPart<'a> = (SettingsBytecode, &'a HashMap<String, ReverseSource>);
-
-/// Whether two parts of staged copies hold the same, as a push compares them:
-/// what Studio alone gives an instance is no difference.
-fn projected_parts_alike(left: ProjectedPart<'_>, right: ProjectedPart<'_>) -> bool {
-    let apart = |(mut document, sources): ProjectedPart<'_>| {
-        let mut texts = BTreeMap::new();
-        for instance in &mut document.instances {
-            if is_lua_source_class(&instance.class_name) {
-                instance.properties.remove("Source");
-                let source = sources.get(&instance.settings_id);
-                let text = source.map_or_else(String::new, |source| source.text.clone());
-                texts.insert(instance.settings_id.clone(), text);
-            }
-        }
-        (document, texts)
-    };
-    let (left, right) = (apart(left), apart(right));
-    left.1 == right.1 && settings_documents_equivalent(&left.0, &right.0)
-}
+pub(super) type ProjectedPart<'a> = (SettingsBytecode, &'a HashMap<String, ReverseSource>);
 
 fn extract_projection_subtree(
     document: &SettingsBytecode,
@@ -1354,7 +1388,7 @@ fn extract_projection_subtree(
     Ok(extracted_settings_document(document, &selected))
 }
 
-fn reverse_owners(loaded: &LoadedProject) -> Result<Vec<ReverseOwner>> {
+pub(super) fn reverse_owners(loaded: &LoadedProject) -> Result<Vec<ReverseOwner>> {
     let mut owners = project_tree_nodes(&loaded.project.tree)
         .into_iter()
         .filter_map(|(target, node)| {
@@ -1407,20 +1441,21 @@ fn reverse_owners(loaded: &LoadedProject) -> Result<Vec<ReverseOwner>> {
         }
     }
     owners.extend(
-        folder_projects
-            .into_iter()
-            .map(|(target, nested)| ReverseOwner {
-                target,
-                ordinals: Vec::new(),
-                source: nested.path,
-                ownership: MountOwnership::Exclusive,
-                ignore_unknown_instances: (nested.project.root.ignore_unknown_instances)
-                    .unwrap_or(false),
-                optional: true,
-            }),
+        (folder_projects.into_iter()).map(|(target, nested)| owner_of_project(target, nested)),
     );
     owners.sort_by_key(|owner| owner.target.len());
     Ok(owners)
+}
+
+fn owner_of_project(target: Vec<String>, nested: LoadedProject) -> ReverseOwner {
+    ReverseOwner {
+        target,
+        ordinals: Vec::new(),
+        source: nested.path,
+        ownership: MountOwnership::Exclusive,
+        ignore_unknown_instances: (nested.project.root.ignore_unknown_instances).unwrap_or(false),
+        optional: true,
+    }
 }
 
 fn projection_identity_set(
@@ -2377,7 +2412,7 @@ fn plan_reverse_owner(
     Ok(())
 }
 
-fn reverse_model_bytes(
+pub(super) fn reverse_model_bytes(
     destination: &Path,
     document: &SettingsBytecode,
     sources: &HashMap<String, ReverseSource>,
@@ -2707,14 +2742,8 @@ pub(super) fn plan_adapter_syncback(
             } else {
                 None
             };
-            let bytes = reversible_adapter_target_bytes(
-                adapter,
-                format,
-                &document,
-                target,
-                &source,
-                model_json_hierarchical,
-            )?;
+            let bytes =
+                reversible_bytes(&source, format, &document, target, model_json_hierarchical)?;
             let source_hash = current.as_deref().map(sha256_hex);
             let target_hash = sha256_hex(&bytes);
             let mut write_target = adapter.direction == AdapterDirection::FromProject;
@@ -2797,12 +2826,11 @@ pub(super) fn plan_adapter_syncback(
     })
 }
 
-fn reversible_adapter_target_bytes(
-    adapter: &AdapterSpec,
+pub(super) fn reversible_bytes(
+    source: &Path,
     format: AdapterFormat,
     document: &SettingsBytecode,
     target: &[String],
-    source: &Path,
     model_json_hierarchical: Option<bool>,
 ) -> Result<Vec<u8>> {
     match format {
@@ -2811,8 +2839,8 @@ fn reversible_adapter_target_bytes(
             let instance = &document.instances[index];
             if instance.class_name != "StringValue" {
                 bail!(
-                    "Adapter {} targets {}, expected StringValue",
-                    adapter.source.display(),
+                    "{} fills a {}, expected StringValue",
+                    source.display(),
                     instance.class_name
                 );
             }
@@ -2829,8 +2857,8 @@ fn reversible_adapter_target_bytes(
             let instance = &document.instances[index];
             if instance.class_name != "LocalizationTable" {
                 bail!(
-                    "Adapter {} targets {}, expected LocalizationTable",
-                    adapter.source.display(),
+                    "{} fills a {}, expected LocalizationTable",
+                    source.display(),
                     instance.class_name
                 );
             }
@@ -2885,7 +2913,7 @@ fn model_json_source_is_hierarchical(source: &Path) -> Result<bool> {
     model_json_bytes_are_hierarchical(&fs::read(source)?)
 }
 
-fn model_json_bytes_are_hierarchical(bytes: &[u8]) -> Result<bool> {
+pub(super) fn model_json_bytes_are_hierarchical(bytes: &[u8]) -> Result<bool> {
     let text = std::str::from_utf8(bytes).context("Model JSON is not UTF-8")?;
     let value = parse_jsonc_value(text)?;
     let object = value
@@ -2915,7 +2943,7 @@ fn export_model_instance_values(
     (properties, attributes, tags)
 }
 
-fn export_model_json(
+pub(super) fn export_model_json(
     document: &SettingsBytecode,
     target: &[String],
     hierarchical: bool,

@@ -913,15 +913,21 @@ fn a_converted_rojo_project_builds_what_rojo_builds() {
         ),
         (
             r#"{"Lighting": {"Owned": {"$path": "owned"}}}"#,
-            "The place has no 'Lighting.Owned', which renium.project.jsonc declares",
+            "no Lighting.Owned, and renium.project.jsonc maps owned into it. Take it out of",
         ),
     ] {
         let project = format!(r#"{{"schemaVersion": 1, "tree": {tree}}}"#);
         fs::write(several.path("renium.project.jsonc"), project).unwrap();
-        let refused = several.text(&["pi", &place, "-r", &several.path("")]).err();
-        assert!(refused.contains(reason), "{refused}");
-        assert!(!refused.contains(".renium-export"), "{refused}");
+        let answer = several.text(&["pi", &place, "-r", &several.path("")]);
+        let answer = if tree.contains("Owned") {
+            answer.ok().to_string()
+        } else {
+            answer.err()
+        };
+        assert!(answer.contains(reason), "{answer}");
+        assert!(!answer.contains(".renium-export"), "{answer}");
     }
+    assert!(several.exists("owned/A.luau") && several.exists("instances/ReplicatedStorage.renium"));
 }
 
 #[test]

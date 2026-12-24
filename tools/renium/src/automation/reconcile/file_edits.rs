@@ -35,7 +35,11 @@ fn holds_digest(path: &Path, bytes: &[u8], digest: &str) -> bool {
         || sha256_hex(text.replace('\n', "\r\n").as_bytes()) == digest
 }
 
-fn held_at_last_sync(files: &SyncedFiles, path: &Path, entry: Option<&SnapshotEntry>) -> bool {
+pub(super) fn held_at_last_sync(
+    files: &SyncedFiles,
+    path: &Path,
+    entry: Option<&SnapshotEntry>,
+) -> bool {
     use std::ops::Bound;
     let synced = || {
         files
@@ -52,8 +56,7 @@ fn held_at_last_sync(files: &SyncedFiles, path: &Path, entry: Option<&SnapshotEn
             .get(path)
             .is_some_and(|digest| digest == "link"),
         Some(SnapshotEntry::File(bytes)) => files
-            .hashes
-            .get(path)
+            .digest(path)
             .is_some_and(|digest| holds_digest(path, bytes, digest)),
     }
 }
@@ -76,12 +79,15 @@ pub(super) fn edits_over_studio(
         }
         let entry = if held_at_last_sync(&files, path, held) {
             held.map(Cow::Borrowed)
+        } else if !is_store_path(path) && !config::is_described_json(path) {
+            studio_may_hold_more |= file.is_none();
+            None
+        } else if let Some(synced) = files.kept(path) {
+            studio_may_hold_more = true;
+            Some(Cow::Owned(SnapshotEntry::File(synced)))
         } else if !is_store_path(path) {
             studio_may_hold_more |= file.is_none();
             None
-        } else if let Some(synced) = files.store(path) {
-            studio_may_hold_more = true;
-            Some(Cow::Owned(SnapshotEntry::File(synced)))
         } else if held.is_some() && service_has_only_native_containers(&settings_document(held)?) {
             held.map(Cow::Borrowed)
         } else {
@@ -266,6 +272,7 @@ impl FileEdits {
             bridge,
             StagedPushRequest {
                 plan,
+                studio,
                 prepared_documents,
                 virtual_files: None,
                 guard: Some(guard),

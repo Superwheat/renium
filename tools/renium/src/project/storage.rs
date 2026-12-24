@@ -770,7 +770,7 @@ mod tests {
         let loaded = config::load_project(Some(&project), None)?;
         fs::remove_dir(root.join("src/shared"))?;
         let stage = config::stage_project(&loaded)?;
-        config::syncback_project_projection(&loaded, &stage)?;
+        config::syncback_project_projection(&loaded, &stage, None)?;
         let next = config::stage_project(&loaded)?;
         let projected = SettingsBytecode::read_file(&crate::system::files::service_settings_path(
             &next.root().join("ReplicatedStorage"),

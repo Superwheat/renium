@@ -1437,6 +1437,7 @@ pub(super) fn try_zero_capture_bulk_restore(
         zctx.bridge,
         StagedPushRequest {
             plan: extracted.plan,
+            studio: held_project,
             prepared_documents: extracted.prepared_documents,
             virtual_files: None,
             guard: Some(zctx.guard),
@@ -2454,6 +2455,7 @@ fn retry_full_push_without_bulk(
         input.bridge,
         StagedPushRequest {
             plan: fallback_plan,
+            studio: input.studio,
             prepared_documents: fallback_documents,
             virtual_files: fallback_virtual_files,
             guard: Some(input.guard),
@@ -2536,9 +2538,39 @@ pub(crate) fn push_project(
     context: &BoundContext,
     bridge: &BridgeServer,
     services: &[String],
+    push_args: PushEditorChangesArgs,
+    guard: Option<&StudioChangeGuard>,
+    replace: bool,
+) -> Result<Map<String, Value>> {
+    let mut unheld = None;
+    let pushed = push_compared_project(
+        (context, bridge),
+        services,
+        push_args,
+        guard,
+        replace,
+        &mut unheld,
+    );
+    let mut summary = pushed?;
+    if let Some(unheld) = unheld {
+        let note = match summary.get("note").and_then(Value::as_str) {
+            Some(note) => format!("{note} {unheld}"),
+            None => unheld,
+        };
+        summary.insert("note".into(), json!(note));
+    }
+    Ok(summary)
+}
+
+/// Pushes what differs. `unheld` says what Studio changed and keeps, as no
+/// file of the project can say it.
+fn push_compared_project(
+    (context, bridge): (&BoundContext, &BridgeServer),
+    services: &[String],
     mut push_args: PushEditorChangesArgs,
     guard: Option<&StudioChangeGuard>,
     replace: bool,
+    unheld: &mut Option<String>,
 ) -> Result<Map<String, Value>> {
     let keeps_studio_changes = guard.is_none() && !push_args.replace_studio;
     #[cfg(any(windows, target_os = "macos"))]
@@ -2773,6 +2805,10 @@ pub(crate) fn push_project(
     };
     let (stage, mut studio) = captured?;
     let project = project?;
+    stage.settle_unheld(&mut studio, keeps_studio_changes.then_some(&project));
+    if keeps_studio_changes {
+        *unheld = stage.unheld_note();
+    }
     #[cfg(any(windows, target_os = "macos"))]
     let prior_differing_services = collect_prior_differing_services(
         context,
@@ -2984,6 +3020,7 @@ pub(crate) fn push_project(
         bridge,
         StagedPushRequest {
             plan,
+            studio: &studio,
             prepared_documents,
             virtual_files,
             guard: Some(&guard),
@@ -3674,6 +3711,7 @@ pub(crate) fn push_targeted(
         || args.upsert_instances_only;
     let written = Arc::default();
     args.written_stores = Some(Arc::clone(&written));
+    args.dropped = dropped_since_last_sync(context, bridge, &args, &paths)?.map(Arc::new);
     let summary = push_targeted_inner(context, bridge, args)?;
     if !push_applied_nothing(&summary) && summary.get("verified") != Some(&Value::Bool(false)) {
         let partly_sent = paths
@@ -3685,6 +3723,55 @@ pub(crate) fn push_targeted(
         synced_files(context, bridge)?.wrote(root, &written.lock_recover())?;
     }
     Ok(summary)
+}
+
+/// What those of `paths` that describe instances gave or made at the last
+/// sync and no longer do.
+#[cfg(any(windows, target_os = "macos"))]
+fn dropped_since_last_sync(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    args: &PushEditorChangesArgs,
+    paths: &[PathBuf],
+) -> Result<Option<ReconcilePushPlan>> {
+    let root = Path::new(&context.root);
+    let mut described = super::push_plan::described_paths(root, paths)?;
+    if described.is_empty() {
+        return Ok(None);
+    }
+    let files = synced_files(context, bridge)?;
+    let named = described.iter().cloned().collect::<Vec<_>>();
+    let now = capture_snapshot(root, &named)?;
+    let mut held = ProjectSnapshot::default();
+    for path in named {
+        let current = now.entries.get(&path);
+        let kept = files.kept(&path);
+        if current.is_none() && kept.is_none() {
+            bail!(
+                "{} is not there, and no sync knows what it made; `rbx ps` compares the whole project",
+                path.display()
+            );
+        }
+        match kept.filter(|_| !super::file_edits::held_at_last_sync(&files, &path, current)) {
+            Some(kept) => drop(held.entries.insert(path, SnapshotEntry::File(kept))),
+            None => drop(described.remove(&path)),
+        }
+    }
+    if described.is_empty() {
+        return Ok(None);
+    }
+    let source = project_relative_source_root(root, &args.project.src_root)?;
+    let services = services_for_snapshot_paths(context, &described);
+    let stage = ExportProjectStage::create(root, &source, &services)?;
+    let changes =
+        super::push_plan::described_changes(context, (&stage, &source), &held, &described)?;
+    Ok(Some(ReconcilePushPlan {
+        instance_deletes: changes.instance_deletes,
+        property_removals: changes.property_removals,
+        extra_property_changes: changes.extra_property_changes,
+        previous_class_names: changes.previous_class_names,
+        ..ReconcilePushPlan::default()
+    }))
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -4395,8 +4482,9 @@ pub(super) fn capture_push_readback(
             capture_studio_services_in_memory(context, bridge, services, &stage, settle_import)?;
         Ok((stage, snapshot, settle_import))
     } else {
-        let (stage, snapshot) =
+        let (stage, mut snapshot) =
             capture_studio_services_with_stage(context, bridge, services, settle_import, stage)?;
+        stage.settle_unheld(&mut snapshot, None);
         Ok((stage, snapshot, false))
     }
 }
@@ -4500,7 +4588,7 @@ pub(super) fn stage_verified_import_readback<'a>(
     }
     // Capture already built the map from its hierarchy. Rebuilding it from
     // stores here would decode the whole place again.
-    stage.finish_projection(false, true)?;
+    stage.finish_projection(false)?;
     stage.mark_settings_aligned();
     Ok(())
 }
@@ -4830,8 +4918,9 @@ pub(crate) fn import_studio_services_into_stage(
     bridge: &BridgeServer,
     services: &[String],
     generate_sourcemap: bool,
-    stage: ExportProjectStage,
+    mut stage: ExportProjectStage,
 ) -> Result<ExportProjectStage> {
+    stage.last_sync = Some(synced_files(context, bridge)?);
     let capture_dir = create_unique_directory(
         &Path::new(&context.root).join(".renium"),
         "reconcile-capture-",
@@ -4855,7 +4944,7 @@ pub(crate) fn import_studio_services_into_stage(
         crate::snapshot::export::ExportPurpose::Readback,
     )?;
     let regenerate_sourcemap = generate_sourcemap && stage.capture_sourcemap_needs_regeneration();
-    stage.finish_projection(regenerate_sourcemap, true)?;
+    stage.finish_projection(regenerate_sourcemap)?;
     Ok(stage)
 }
 
@@ -5023,8 +5112,12 @@ pub(crate) fn services_for_snapshot_paths(
     let mut services = HashSet::new();
     let loaded = std::cell::OnceCell::new();
     for path in paths {
-        if let Some(service) =
-            crate::project::storage::service_for_store(Path::new(&context.source), &root.join(path))
+        if let Some(service) = config::project_part(path)
+            .map(|(_, service)| service.to_string())
+            .or_else(|| {
+                let source = Path::new(&context.source);
+                crate::project::storage::service_for_store(source, &root.join(path))
+            })
         {
             services.insert(service);
             continue;

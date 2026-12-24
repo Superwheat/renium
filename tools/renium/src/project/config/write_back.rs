@@ -1,0 +1,1109 @@
+//! What the files that describe instances say of the instances Studio holds:
+//! the tree of a project file, metadata files and the files of sync rules.
+
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Map, Value, json};
+
+use crate::settings::bytecode::{
+    SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance,
+};
+use crate::settings::equivalence::{
+    align_settings_ids_to_reference, reconciliation_maps_equal, reconciliation_values_map_equal,
+    settings_documents_equivalent,
+};
+use crate::settings::tree::settings_children_by_parent;
+use crate::snapshot::export::SyncedFiles;
+use crate::system::files::{
+    atomic_write_file, exact_path_key, read_file_if_present, sanitize_name, sha256_hex,
+};
+
+use super::adapter_format::AdapterFormat;
+use super::parts::{DescribedFiles, given_or_empty, part_bytes, project_part, tree_with_part};
+use super::projection::{
+    is_metadata_sidecar, normalize_property_map, projection_field_owners, set_stage_properties,
+    stage_services,
+};
+use super::projection_references::complete_outward_references;
+use super::syncback::{
+    ProjectedPart, StagedServices, export_model_json, model_json_bytes_are_hierarchical,
+    projection_copy, reverse_model_bytes, reversible_bytes, stabilize_reference_indices,
+};
+use super::{
+    LoadedProject, ProjectTarget, ProjectionFieldOwner, ProjectionStage, ProjectionTransform,
+    jsonc_holding, load_project, parse_jsonc_value, project_source_to_staged_relatives,
+    staged_path_to_project_source,
+};
+
+/// A change of Studio that the file which gives the instance cannot say.
+pub(crate) struct Unheld {
+    pub(crate) path: PathBuf,
+    pub(crate) note: String,
+}
+
+/// The bytes of files, or that there is none. A part of the project file is
+/// one of them (`project_part`).
+type Files = BTreeMap<PathBuf, Option<Vec<u8>>>;
+
+/// The services as the files of the project make them.
+pub(super) struct Composed {
+    pub(super) stage: ProjectionStage,
+    pub(super) services: StagedServices,
+    pub(super) fields: Vec<ProjectionFieldOwner>,
+}
+
+/// The instances of the services as the project at `root` makes them.
+pub(crate) fn composed_services(
+    root: &Path,
+    services: &[String],
+) -> Result<HashMap<String, SettingsBytecode>> {
+    let loaded = load_project(None, Some(root))?;
+    let services = services.iter().cloned().collect();
+    Ok(Composed::of(&loaded, &services, None)?.services.documents)
+}
+
+/// What one file gives: fields of instances, or whole ones.
+#[derive(Default)]
+struct Given<'a> {
+    fields: Vec<&'a ProjectionFieldOwner>,
+    made: Vec<&'a ProjectionTransform>,
+}
+
+impl Given<'_> {
+    /// Whether the project has an instance it is for.
+    fn finds(&self, places: &Lookups<'_>) -> bool {
+        let found = |owner: &&ProjectionFieldOwner| {
+            (places.get(owner.target[0].as_str()))
+                .is_some_and(|made| made.at(&owner.target).is_some())
+        };
+        !self.made.is_empty() || self.fields.iter().any(found)
+    }
+}
+
+impl Composed {
+    pub(super) fn of(
+        loaded: &LoadedProject,
+        services: &BTreeSet<String>,
+        studio: Option<&Path>,
+    ) -> Result<Self> {
+        let copy = projection_copy(loaded)?;
+        let records = stage_services(loaded, &copy.0, services.clone())?;
+        complete_outward_references(&records, &copy.0, studio.unwrap_or(&copy.0))?;
+        let stage = ProjectionStage::of_copy(copy, records);
+        let mut documents = HashMap::new();
+        for service in services {
+            let store = crate::system::files::service_settings_path(&stage.root().join(service));
+            if store.is_file() {
+                documents.insert(service.clone(), SettingsBytecode::read_file(&store)?);
+            }
+        }
+        Ok(Self {
+            fields: projection_field_owners(loaded, &stage)?,
+            services: StagedServices::of(stage.root(), documents),
+            stage,
+        })
+    }
+
+    fn files(&self) -> BTreeMap<&Path, Given<'_>> {
+        let mut files = BTreeMap::<&Path, Given<'_>>::new();
+        for owner in self.fields.iter().filter(|owner| owner.gives()) {
+            files.entry(&owner.file).or_default().fields.push(owner);
+        }
+        for made in self.stage.transforms().filter(|made| !made.is_project()) {
+            files.entry(&made.source).or_default().made.push(made);
+        }
+        files
+    }
+}
+
+/// `document` with what looks its instances up.
+pub(super) struct Lookup<'a> {
+    document: &'a SettingsBytecode,
+    children: Vec<Vec<usize>>,
+    ids: OnceCell<HashMap<&'a str, usize>>,
+}
+
+impl<'a> Lookup<'a> {
+    pub(super) fn new(document: &'a SettingsBytecode) -> Self {
+        Self {
+            document,
+            children: settings_children_by_parent(document),
+            ids: OnceCell::new(),
+        }
+    }
+
+    pub(super) fn at(&self, target: &[String]) -> Option<usize> {
+        let named = |index: &usize, name: &String| self.document.instances[*index].name == *name;
+        let (service, below) = target.split_first()?;
+        let root = (0..self.document.instances.len()).find(|index| {
+            self.document.instances[*index].parent_index.is_none() && named(index, service)
+        })?;
+        below.iter().try_fold(root, |index, name| {
+            (self.children[index].iter().copied()).find(|child| named(child, name))
+        })
+    }
+
+    fn by_id(&self, id: &str) -> Option<usize> {
+        let ids = self.ids.get_or_init(|| {
+            (self.document.instances.iter().enumerate())
+                .map(|(index, instance)| (instance.settings_id.as_str(), index))
+                .collect()
+        });
+        ids.get(id).copied()
+    }
+
+    fn path(&self, index: usize) -> Vec<String> {
+        let above = |index: &usize| self.document.instances[*index].parent_index;
+        let mut path = std::iter::successors(Some(index), above)
+            .map(|index| self.document.instances[index].name.clone())
+            .collect::<Vec<_>>();
+        path.reverse();
+        path
+    }
+
+    fn held(&self, index: usize) -> Held<'_> {
+        Held {
+            document: self.document,
+            instance: &self.document.instances[index],
+        }
+    }
+}
+
+/// The instance of `studio` that is the one at `target` of `made`.
+pub(super) fn studio_place(
+    made: &Lookup<'_>,
+    studio: &Lookup<'_>,
+    target: &[String],
+) -> Option<Vec<String>> {
+    let id = &made.document.instances[made.at(target)?].settings_id;
+    match studio.by_id(id) {
+        Some(index) => Some(studio.path(index)),
+        None => studio.at(target).map(|_| target.to_vec()),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Held<'a> {
+    document: &'a SettingsBytecode,
+    instance: &'a SettingsBytecodeInstance,
+}
+
+impl Held<'_> {
+    /// The one value `name`, alone in a record.
+    fn alone(&self, name: &str, attribute: bool) -> Map<String, Value> {
+        let values = match attribute {
+            true => &self.instance.attributes,
+            false => &self.instance.properties,
+        };
+        let value = values.get(name).cloned();
+        let mut record = Map::from_iter(value.map(|value| (name.to_string(), value)));
+        if record
+            .values()
+            .any(super::model_json::contains_reference_value)
+        {
+            stabilize_reference_indices(&mut record, &self.document.instances);
+        }
+        record
+    }
+
+    fn holds_alike(&self, other: &Held<'_>, name: &str, attribute: bool) -> bool {
+        let (left, right) = (self.alone(name, attribute), other.alone(name, attribute));
+        match attribute {
+            true => reconciliation_values_map_equal(&left, &right),
+            false => reconciliation_maps_equal(&self.instance.class_name, &left, &right),
+        }
+    }
+}
+
+type Lookups<'a> = HashMap<&'a str, Lookup<'a>>;
+
+fn lookups(services: &StagedServices) -> Lookups<'_> {
+    (services.documents.iter())
+        .map(|(service, document)| (service.as_str(), Lookup::new(document)))
+        .collect()
+}
+
+/// What Studio holds of the services, beside what tells its instances apart.
+pub(super) struct Studio<'a> {
+    pub(super) services: &'a StagedServices,
+    pub(super) lookups: Lookups<'a>,
+    /// Instances whose place the project maps and Studio does not have.
+    pub(super) lost: Vec<Vec<String>>,
+}
+
+impl<'a> Studio<'a> {
+    pub(super) fn of(services: &'a StagedServices) -> Self {
+        Self {
+            services,
+            lookups: lookups(services),
+            lost: Vec::new(),
+        }
+    }
+
+    /// Whether Studio holds all that a file gives as `made` has it.
+    fn holds(&self, given: &Given<'_>, made: &Composed, places: &Lookups<'_>) -> bool {
+        let lost = |target: &[String]| {
+            (self.lost.iter()).any(|lost| target.starts_with(lost) || lost.starts_with(target))
+        };
+        let fields = given.fields.iter().all(|owner| {
+            let service = owner.target[0].as_str();
+            let (Some(made), Some(studio)) = (places.get(service), self.lookups.get(service))
+            else {
+                return true;
+            };
+            let Some(index) = made.at(&owner.target) else {
+                return true;
+            };
+            if lost(&owner.target) && studio.at(&owner.target).is_none() {
+                return true;
+            }
+            (studio.at(&owner.target))
+                .is_some_and(|held| owner.holds(&studio.held(held), &made.held(index)))
+        });
+        fields
+            && given.made.iter().all(|transform| {
+                match (
+                    made.services.held(&transform.target).ok(),
+                    self.services.held(&transform.target).ok(),
+                ) {
+                    (Some(made), Some(studio)) => projected_parts_alike(made, studio),
+                    (made, studio) => made.is_none() && studio.is_none() || lost(&transform.target),
+                }
+            })
+    }
+}
+
+impl Studio<'_> {
+    /// Where Studio has what the file at `path` makes.
+    pub(super) fn places_of(&self, made: &Composed, path: &Path) -> Vec<ProjectTarget> {
+        let of_file = made.stage.transforms().filter(|made| made.source == path);
+        of_file
+            .filter_map(|transform| {
+                let service = &transform.target[0];
+                let document = made.services.documents.get(service)?;
+                let held = self.lookups.get(service.as_str())?;
+                let place = studio_place(&Lookup::new(document), held, &transform.target)?;
+                Some(ProjectTarget::from_parts(place, Vec::new()))
+            })
+            .collect()
+    }
+}
+
+impl ProjectionFieldOwner {
+    fn gives(&self) -> bool {
+        self.class_name
+            || self.settings_id
+            || self.tags
+            || !self.properties.is_empty()
+            || !self.attributes.is_empty()
+    }
+
+    fn holds(&self, studio: &Held<'_>, made: &Held<'_>) -> bool {
+        (!self.class_name || studio.instance.class_name == made.instance.class_name)
+            && (self.properties.iter()).all(|name| {
+                let class_name = &made.instance.class_name;
+                let saved = crate::bytecode::property_derived_from(class_name, name);
+                studio.holds_alike(made, saved.unwrap_or(name), false)
+            })
+            && (self.attributes.iter()).all(|name| studio.holds_alike(made, name, true))
+            && (!self.tags || studio.holds_alike(made, "Tags", false))
+    }
+}
+
+/// `part` with the text of its scripts as their Source.
+fn with_texts((mut document, sources): ProjectedPart<'_>) -> SettingsBytecode {
+    for instance in &mut document.instances {
+        if crate::editor::sync::is_lua_source_class(&instance.class_name) {
+            let source = sources.get(&instance.settings_id);
+            let text = source.map_or_else(String::new, |source| source.text.replace("\r\n", "\n"));
+            (instance.properties).insert("Source".to_string(), Value::String(text));
+        }
+    }
+    document
+}
+
+/// Whether two parts of staged copies hold the same, as a push compares them:
+/// what Studio alone gives an instance is no difference.
+pub(super) fn projected_parts_alike(left: ProjectedPart<'_>, right: ProjectedPart<'_>) -> bool {
+    let (mut left, mut right) = (with_texts(left), with_texts(right));
+    align_settings_ids_to_reference(&left, &mut right);
+    let texts = |document: &mut SettingsBytecode| {
+        (document.instances.iter_mut())
+            .filter_map(|instance| {
+                let text = instance.properties.remove("Source")?;
+                Some((instance.settings_id.clone(), text))
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    texts(&mut left) == texts(&mut right) && settings_documents_equivalent(&left, &right)
+}
+
+/// Runs `work` on the project with `files` in it, and then puts back those
+/// it has.
+fn with_files<T>(
+    loaded: &LoadedProject,
+    files: &Files,
+    work: impl FnOnce(&LoadedProject) -> Result<T>,
+) -> Result<T> {
+    let put = |path: &Path, bytes: Option<&[u8]>| -> Result<()> {
+        match bytes {
+            Some(bytes) => {
+                fs::create_dir_all(path.parent().unwrap_or(path))?;
+                atomic_write_file(path, bytes)
+            }
+            None if path.is_file() => Ok(fs::remove_file(path)?),
+            None => Ok(()),
+        }
+    };
+    let mut other = loaded.clone();
+    let mut own = Files::new();
+    let absent = absent_folders(files.keys().map(PathBuf::as_path));
+    let result = (|| {
+        for (path, bytes) in files {
+            if let Some((_, service)) = project_part(path) {
+                tree_with_part(&mut other.project.tree, service, bytes.as_deref())?;
+            } else {
+                own.insert(path.clone(), read_file_if_present(path)?);
+                put(path, bytes.as_deref())?;
+            }
+        }
+        work(&other)
+    })();
+    for (path, bytes) in &own {
+        put(path, bytes.as_deref())?;
+    }
+    for folder in absent.iter().filter(|folder| folder.is_dir()) {
+        fs::remove_dir_all(folder)?;
+    }
+    result
+}
+
+/// The folders that writing `files` makes, the ones below them left out.
+pub(crate) fn absent_folders<'a>(files: impl Iterator<Item = &'a Path>) -> BTreeSet<PathBuf> {
+    files
+        .filter(|path| project_part(path).is_none())
+        .filter_map(|path| {
+            let absent = path.ancestors().skip(1);
+            absent.take_while(|folder| !folder.exists()).last()
+        })
+        .map(Path::to_path_buf)
+        .collect()
+}
+
+fn current(loaded: &LoadedProject, path: &Path) -> Result<Option<Vec<u8>>> {
+    match project_part(path) {
+        Some((_, service)) => part_bytes(loaded.project.tree.get(service)).map(Some),
+        None => Ok(read_file_if_present(path)?),
+    }
+}
+
+/// What the described files that changed since the last sync held at it.
+fn before_edits<'a>(
+    loaded: &LoadedProject,
+    services: &BTreeSet<String>,
+    given: impl Iterator<Item = &'a Path>,
+    last_sync: &SyncedFiles,
+) -> Result<Files> {
+    let source_root = loaded.root.join(&loaded.project.source_root);
+    let project_file = loaded.path.strip_prefix(&loaded.root)?;
+    let synced = services
+        .iter()
+        .filter(|service| {
+            let store = crate::project::storage::service_store(&source_root.join(service));
+            let store = store.strip_prefix(&loaded.root).unwrap_or(&store);
+            [store, &project_file.join(service)]
+                .iter()
+                .any(|path| last_sync.hashes.contains_key(*path))
+        })
+        .collect::<BTreeSet<_>>();
+    let of_synced = |path: &Path| -> Result<bool> {
+        if let Some((_, service)) = project_part(path) {
+            return Ok(synced.contains(&service.to_string()));
+        }
+        let staged = project_source_to_staged_relatives(loaded, &loaded.root.join(path))?;
+        Ok((staged.iter())
+            .filter_map(|staged| staged.iter().next()?.to_str())
+            .any(|service| synced.contains(&metadata_stem(service).to_string())))
+    };
+    let described = DescribedFiles::of_project(Some(loaded.clone()));
+    let mut before = Files::new();
+    for (path, digest) in last_sync.hashes.iter() {
+        if !described.holds(path) {
+            continue;
+        }
+        let file = loaded.root.join(path);
+        let now = current(loaded, &file)?;
+        if now.is_some_and(|bytes| sha256_hex(&bytes) == *digest) || !of_synced(path)? {
+            continue;
+        }
+        if let Some(bytes) = last_sync.kept(path) {
+            before.insert(file, Some(bytes));
+        }
+    }
+    for file in given {
+        let path = file.strip_prefix(&loaded.root)?;
+        if !last_sync.hashes.contains_key(path) && of_synced(path)? {
+            let nothing = project_part(path).map(|_| b"{}".to_vec());
+            before.insert(file.to_path_buf(), nothing);
+        }
+    }
+    Ok(before)
+}
+
+/// The service a metadata file beside the service folders describes.
+fn metadata_stem(name: &str) -> &str {
+    name.split_once(".meta.json").map_or(name, |(stem, _)| stem)
+}
+
+/// The described files as Studio holds their instances, and what the project
+/// makes with them. A file Studio still holds as the last sync left it is the
+/// one of that sync, so what changed in it since is an edit of the files.
+pub(super) fn described_as_held(
+    loaded: &LoadedProject,
+    services: &BTreeSet<String>,
+    now: Composed,
+    studio: &Studio<'_>,
+    last_sync: Option<&SyncedFiles>,
+) -> Result<(Composed, Files, Vec<Unheld>)> {
+    let root = now.stage.root().to_path_buf();
+    let own = now.files();
+    let before = match last_sync {
+        Some(files) => before_edits(loaded, services, own.keys().copied(), files)?,
+        None => Files::new(),
+    };
+    let places = lookups(&now.services);
+    let differing = (own.iter())
+        .filter(|(_, given)| !studio.holds(given, &now, &places))
+        .map(|(path, _)| path.to_path_buf())
+        .chain(
+            (before.keys())
+                .filter(|path| !own.contains_key(path.as_path()))
+                .cloned(),
+        )
+        .collect::<BTreeSet<_>>();
+    if differing.is_empty() {
+        drop((own, places));
+        return Ok((now, Files::new(), Vec::new()));
+    }
+    // A project that no longer builds with an earlier file is only told by
+    // what it has now.
+    let then = (!before.is_empty())
+        .then(|| {
+            with_files(loaded, &before, |loaded| {
+                Composed::of(loaded, services, Some(&root))
+            })
+            .ok()
+        })
+        .flatten();
+    let then = then
+        .as_ref()
+        .map(|then| (then, then.files(), lookups(&then.services)));
+    let mut side = Files::new();
+    let mut written = Vec::new();
+    let mut unheld = BTreeMap::new();
+    for path in differing {
+        let earlier = before.get(&path);
+        let (start, made, given, places) = match (earlier, &then, own.get(path.as_path())) {
+            (Some(Some(bytes)), Some((then, files, places)), _) => {
+                let told = files.get(path.as_path());
+                let Some(given) = told.filter(|given| given.finds(places)) else {
+                    continue;
+                };
+                side.insert(path.clone(), Some(bytes.clone()));
+                if studio.holds(given, then, places) {
+                    continue;
+                }
+                (bytes.clone(), *then, given, places)
+            }
+            (Some(None), _, Some(given))
+                if !(given.made.iter()).any(|made| studio.services.held(&made.target).is_ok()) =>
+            {
+                side.insert(path, None);
+                continue;
+            }
+            (_, _, Some(given)) => match current(loaded, &path)? {
+                Some(bytes) => (bytes, &now, given, &places),
+                None => continue,
+            },
+            _ => continue,
+        };
+        let as_held = if given.made.is_empty() {
+            fields_as_held(loaded, &path, &start, given, places, studio)
+        } else {
+            made_as_held(loaded, &path, &start, given, (made, places), studio)
+        };
+        match as_held {
+            Ok(files) => {
+                written.push(path);
+                side.extend(files);
+            }
+            Err(_) => {
+                unheld.insert(path.clone(), unheld_note(loaded, &path, given));
+            }
+        }
+    }
+    side.retain(|path, bytes| {
+        current(loaded, path).map_or(true, |held| held.as_ref() != bytes.as_ref())
+    });
+    if side.is_empty() {
+        drop((own, places, then));
+        return Ok((now, side, unheld_files(unheld)));
+    }
+    let composed = with_files(loaded, &side, |loaded| {
+        Composed::of(loaded, services, Some(&root))
+    });
+    let composed = composed.context("The files as Studio holds their instances do not build")?;
+    let files = composed.files();
+    let places = lookups(&composed.services);
+    for path in written {
+        if let Some(given) = files.get(path.as_path())
+            && !studio.holds(given, &composed, &places)
+        {
+            unheld.insert(path.clone(), unheld_note(loaded, &path, given));
+        }
+    }
+    drop((files, places));
+    Ok((composed, side, unheld_files(unheld)))
+}
+
+fn unheld_files(unheld: BTreeMap<PathBuf, String>) -> Vec<Unheld> {
+    (unheld.into_iter())
+        .map(|(path, note)| Unheld { path, note })
+        .collect()
+}
+
+fn unheld_note(loaded: &LoadedProject, path: &Path, given: &Given<'_>) -> String {
+    let named = |path: &Path| exact_path_key(path.strip_prefix(&loaded.root).unwrap_or(path));
+    let mut targets = (given.fields.iter().map(|owner| owner.target.join(".")))
+        .chain(given.made.iter().map(|made| made.target.join(".")))
+        .collect::<Vec<_>>();
+    targets.dedup();
+    let (file, push) = match project_part(path) {
+        Some((file, service)) => (named(file), format!("-s {service} --replace-studio")),
+        None => (named(path), named(path)),
+    };
+    format!(
+        "Studio changed {} in a way {file} cannot say. Write it into that file to keep it; `rbx ps {push}` then makes Studio what the file says.",
+        crate::system::text::few(&targets)
+    )
+}
+
+fn fields_as_held(
+    loaded: &LoadedProject,
+    path: &Path,
+    start: &[u8],
+    given: &Given<'_>,
+    places: &Lookups<'_>,
+    studio: &Studio<'_>,
+) -> Result<Files> {
+    let text = std::str::from_utf8(start)?;
+    let mut json = parse_jsonc_value(text)?;
+    let part = project_part(path).is_some();
+    let sidecar = is_metadata_sidecar(path);
+    let below = match (part || sidecar, json.get("schemaVersion").is_some()) {
+        (true, _) => None,
+        (false, true) => Some("root"),
+        (false, false) => Some("tree"),
+    };
+    let mut to = path.to_path_buf();
+    let mut owners = given.fields.clone();
+    owners.sort_by_key(|owner| std::cmp::Reverse(owner.pointer.len()));
+    for owner in owners {
+        let service = owner.target[0].as_str();
+        let (Some(made), Some(held)) = (places.get(service), studio.lookups.get(service)) else {
+            continue;
+        };
+        let Some(index) = made.at(&owner.target) else {
+            continue;
+        };
+        let mut names = owner.pointer.clone();
+        match below {
+            Some(root) if names.is_empty() => names.push(root.to_string()),
+            Some(_) => names.insert(0, "tree".to_string()),
+            None => {}
+        }
+        let lost = |lost: &Vec<String>| lost.starts_with(&owner.target);
+        let Some(place) = studio_place(made, held, &owner.target) else {
+            if sidecar {
+                return Ok(Files::from([(path.to_path_buf(), None)]));
+            }
+            if !studio.lost.iter().any(lost) {
+                take_member(&mut json, &names);
+            }
+            continue;
+        };
+        if sidecar && place != owner.target {
+            to = moved_file(loaded, path, &owner.target, &place)?;
+        }
+        let held_index = held.at(&place).context("Studio's instance is gone")?;
+        let node = node_at(&mut json, &names).context("The file has no such node")?;
+        give_fields(node, &made.held(index), &held.held(held_index), false)?;
+        let name = &place[place.len() - 1];
+        if !sidecar
+            && names
+                .last()
+                .is_some_and(|key| *key == owner.target[owner.target.len() - 1])
+            && *name != owner.target[owner.target.len() - 1]
+        {
+            if studio.lost.iter().any(lost) {
+                bail!("The project maps files below it");
+            }
+            let node = take_member(&mut json, &names).context("The file has no such node")?;
+            names.pop();
+            let parent = node_at(&mut json, &names).context("The file has no such node")?;
+            parent.insert(name.clone(), node);
+        }
+    }
+    let bytes = if part {
+        serde_json::to_vec(&given_or_empty(&json))?
+    } else {
+        jsonc_holding(text, &json)?.into_bytes()
+    };
+    let mut files = Files::from([(path.to_path_buf(), None)]);
+    files.insert(to, Some(bytes));
+    Ok(files)
+}
+
+fn node_at<'a>(json: &'a mut Value, names: &[String]) -> Option<&'a mut Map<String, Value>> {
+    (names.iter())
+        .try_fold(json, |node, name| node.get_mut(name))?
+        .as_object_mut()
+}
+
+fn take_member(json: &mut Value, names: &[String]) -> Option<Value> {
+    let (name, above) = names.split_last()?;
+    node_at(json, above)?.remove(name)
+}
+
+/// The file for the instance now at `place` that `file` was for at `target`.
+fn moved_file(
+    loaded: &LoadedProject,
+    file: &Path,
+    target: &[String],
+    place: &[String],
+) -> Result<PathBuf> {
+    let name = file.file_name().and_then(|name| name.to_str());
+    let name = name.context("The file has no UTF-8 name")?;
+    let (old, new) = (&target[target.len() - 1], &place[place.len() - 1]);
+    if sanitize_name(new) != *new {
+        bail!("No file can have the name {new}");
+    }
+    let mut staged = place.iter().collect::<PathBuf>();
+    if name.starts_with("init.") {
+        staged.push(name);
+    } else {
+        let rest = (name.strip_prefix(old.as_str())).context("The file has a name of its own")?;
+        staged.set_file_name(format!("{new}{rest}"));
+    }
+    let to = staged_path_to_project_source(loaded, &staged)?;
+    if to != file && to.exists() {
+        bail!("{} is there already", to.display());
+    }
+    Ok(to)
+}
+
+fn made_as_held(
+    loaded: &LoadedProject,
+    path: &Path,
+    start: &[u8],
+    given: &Given<'_>,
+    (made, places): (&Composed, &Lookups<'_>),
+    studio: &Studio<'_>,
+) -> Result<Files> {
+    let of_service = |made: &&&ProjectionTransform| places.contains_key(made.target[0].as_str());
+    let transform = (given.made.iter().find(of_service)).context("The file makes nothing")?;
+    let target = &transform.target;
+    let service = target[0].as_str();
+    let held = studio
+        .lookups
+        .get(service)
+        .context("Studio has no such service")?;
+    let Some(place) = studio_place(&places[service], held, target) else {
+        return Ok(Files::from([(path.to_path_buf(), None)]));
+    };
+    let to = match place == *target {
+        true => path.to_path_buf(),
+        false => moved_file(loaded, path, target, &place)?,
+    };
+    let made = with_texts(made.services.held(target)?);
+    let mut held = with_texts(studio.services.held(&place)?);
+    held.instances[0].name.clone_from(&target[target.len() - 1]);
+    align_settings_ids_to_reference(&made, &mut held);
+    let root = std::slice::from_ref(&target[target.len() - 1]);
+    let bytes = match transform.format {
+        None => {
+            let source = held.instances[0]
+                .properties
+                .get("Source")
+                .and_then(Value::as_str);
+            source
+                .context("The instance is no script")?
+                .as_bytes()
+                .to_vec()
+        }
+        Some(format @ (AdapterFormat::Text | AdapterFormat::Csv)) => {
+            reversible_bytes(path, format, &held, root, None)?
+        }
+        Some(AdapterFormat::ModelJson) => model_as_held(start, &made, &held, root)?,
+        Some(AdapterFormat::Rbxm | AdapterFormat::Rbxmx) => {
+            reverse_model_bytes(path, &held, &HashMap::new())?
+        }
+        Some(_) => bail!("The file is not made from Studio"),
+    };
+    let mut files = Files::from([(path.to_path_buf(), None)]);
+    files.insert(to, Some(bytes));
+    Ok(files)
+}
+
+fn model_as_held(
+    start: &[u8],
+    made: &SettingsBytecode,
+    held: &SettingsBytecode,
+    root: &[String],
+) -> Result<Vec<u8>> {
+    let text = std::str::from_utf8(start)?;
+    let model = if model_json_bytes_are_hierarchical(start)? {
+        let (made, held) = (Lookup::new(made), Lookup::new(held));
+        let raw = parse_jsonc_value(text)?;
+        let node = raw.as_object().context("A model is a JSON object")?;
+        model_node(node, Some((&made, 0)), (&held, 0))?
+    } else {
+        serde_json::from_slice(&export_model_json(held, root, false)?)?
+    };
+    Ok(jsonc_holding(text, &model)?.into_bytes())
+}
+
+/// The node of a model for an instance Studio holds, with `raw` as far as
+/// that says it.
+fn model_node(
+    raw: &Map<String, Value>,
+    made: Option<(&Lookup<'_>, usize)>,
+    (studio, index): (&Lookup<'_>, usize),
+) -> Result<Value> {
+    let mut node = raw.clone();
+    let held = studio.held(index);
+    let nothing = SettingsBytecodeInstance::new(
+        String::new(),
+        String::new(),
+        held.instance.class_name.clone(),
+        None,
+    );
+    let unmade = Held {
+        document: studio.document,
+        instance: &nothing,
+    };
+    if made.is_none() {
+        node.insert(key_for(&node, "name"), json!(held.instance.name));
+        node.insert(key_for(&node, "className"), json!(held.instance.class_name));
+    }
+    let as_made = made.map(|(lookup, index)| lookup.held(index));
+    give_fields(&mut node, as_made.as_ref().unwrap_or(&unmade), &held, true)?;
+    let key = key_for(&node, "children");
+    let named = (node
+        .get(&key)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten())
+    .filter_map(Value::as_object)
+    .collect::<Vec<_>>();
+    let mut taken = BTreeSet::new();
+    let mut kept = BTreeMap::new();
+    for child in &named {
+        let name = child
+            .get("name")
+            .or(child.get("Name"))
+            .and_then(Value::as_str);
+        if let (Some(name), Some((made, index))) = (name, made) {
+            let found = (made.children[index].iter().copied()).find(|child| {
+                made.document.instances[*child].name == name && !taken.contains(child)
+            });
+            if let Some(found) = found {
+                taken.insert(found);
+                kept.insert(&made.document.instances[found].settings_id, (*child, found));
+            }
+        }
+    }
+    let position = |child: &usize| {
+        let id = &studio.document.instances[*child].settings_id;
+        let raw = kept.get(id).map(|(raw, _)| *raw);
+        raw.and_then(|raw| named.iter().position(|named| std::ptr::eq(*named, raw)))
+    };
+    let mut present = studio.children[index].clone();
+    present.sort_by_key(|child| position(child).unwrap_or(usize::MAX));
+    let children = (present.into_iter())
+        .map(|child| {
+            let instance = &studio.document.instances[child];
+            let Some((raw, found)) = kept.get(&instance.settings_id) else {
+                return model_node(&like(&node), None, (studio, child));
+            };
+            let made = made.map(|(made, _)| (made, *found));
+            let mut child = model_node(raw, made, (studio, child))?;
+            if let Some(node) = child.as_object_mut() {
+                let key = key_for(node, "name");
+                node.insert(key, json!(instance.name));
+            }
+            Ok(child)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if !children.is_empty() || node.contains_key(&key) {
+        node.insert(key, Value::Array(children));
+    }
+    Ok(Value::Object(node))
+}
+
+/// An empty node that writes its keys as `node` does.
+fn like(node: &Map<String, Value>) -> Map<String, Value> {
+    let upper = node.contains_key("ClassName") || node.contains_key("Children");
+    Map::from_iter(upper.then(|| ("ClassName".to_string(), Value::Null)))
+}
+
+/// The key `node` has for `name`, or would have.
+fn key_for(node: &Map<String, Value>, name: &str) -> String {
+    let upper = format!("{}{}", name[..1].to_ascii_uppercase(), &name[1..]);
+    let dollar = format!("${name}");
+    for key in [name, &upper, &dollar] {
+        if node.contains_key(key) {
+            return key.to_string();
+        }
+    }
+    let as_others = |key: &String| match key.as_bytes() {
+        [b'$', ..] => Some(dollar.clone()),
+        [b'A'..=b'Z', ..] => Some(upper.clone()),
+        _ => None,
+    };
+    (node.keys().find_map(as_others)).unwrap_or_else(|| name.to_string())
+}
+
+/// Brings what `node` gives of an instance to what Studio holds of it. The
+/// node of a model says the `whole` instance.
+fn give_fields(
+    node: &mut Map<String, Value>,
+    made: &Held<'_>,
+    held: &Held<'_>,
+    whole: bool,
+) -> Result<()> {
+    let class_key = key_for(node, "className");
+    let class_name = held.instance.class_name.as_str();
+    if class_name != made.instance.class_name && (whole || node.contains_key(&class_key)) {
+        node.insert(class_key, json!(class_name));
+    }
+    for (section, attribute) in [("properties", false), ("attributes", true)] {
+        let key = key_for(node, section);
+        let given = match node.get(&key) {
+            None => Map::new(),
+            Some(value) => (value.as_object().cloned()).context("Values are an object")?,
+        };
+        let class = (!attribute).then_some(class_name);
+        let values = values_as_held(&given, class, made, held, whole)?;
+        if values != given {
+            node.insert(key, Value::Object(values));
+        }
+    }
+    let key = key_for(node, "tags");
+    if (whole || node.contains_key(&key)) && !held.holds_alike(made, "Tags", false) {
+        match held.instance.properties.get("Tags") {
+            Some(tags) => node.insert(key, tags.clone()),
+            None => node.remove(&key),
+        };
+    }
+    Ok(())
+}
+
+fn values_as_held(
+    given: &Map<String, Value>,
+    class: Option<&str>,
+    made: &Held<'_>,
+    held: &Held<'_>,
+    whole: bool,
+) -> Result<Map<String, Value>> {
+    let attribute = class.is_none();
+    let mut values = given.clone();
+    let mut said = BTreeSet::from(["Tags".to_string()]);
+    let mut renamed = BTreeSet::new();
+    for (name, was) in given {
+        let normal = normalize_property_map(
+            class.map(|_| made.instance.class_name.as_str()),
+            &Map::from_iter([(name.clone(), was.clone())]),
+        )?;
+        let saved = (normal.keys())
+            .map(|saved| {
+                class
+                    .and_then(|class| crate::bytecode::property_derived_from(class, saved))
+                    .map_or_else(|| saved.clone(), str::to_string)
+            })
+            .collect::<BTreeSet<_>>();
+        said.extend(saved.iter().cloned());
+        if (saved.iter()).all(|saved| held.holds_alike(made, saved, attribute)) {
+            continue;
+        }
+        values.remove(name);
+        let single = (saved.len() == 1).then(|| saved.iter().next()).flatten();
+        let value = single.and_then(|saved| {
+            let value = held.alone(saved, attribute).remove(saved)?;
+            spelled(class, name, Some(was), (saved, &value))
+        });
+        match value {
+            Some(value) => drop(values.insert(name.clone(), value)),
+            None => renamed.extend(saved),
+        }
+    }
+    let own = match attribute {
+        true => &held.instance.attributes,
+        false => &held.instance.properties,
+    };
+    if whole {
+        let unsaid = own
+            .keys()
+            .filter(|name| !said.contains(*name) && !held.holds_alike(made, name, attribute));
+        renamed.extend(unsaid.cloned());
+    }
+    for name in renamed {
+        if let Some(value) = held.alone(&name, attribute).remove(&name) {
+            let value = spelled(class, &name, None, (&name, &value)).unwrap_or(value);
+            values.insert(name, value);
+        }
+    }
+    Ok(values)
+}
+
+/// `held`, saved under the name beside it, as a file writes it for `name`: in
+/// the form `was` has where that says it exactly.
+fn spelled(
+    class: Option<&str>,
+    name: &str,
+    was: Option<&Value>,
+    (saved, held): (&str, &Value),
+) -> Option<Value> {
+    let says = |value: &Value| {
+        let given = Map::from_iter([(name.to_string(), value.clone())]);
+        let expected = Map::from_iter([(saved.to_string(), held.clone())]);
+        let Ok(normal) = normalize_property_map(class, &given) else {
+            return false;
+        };
+        let Some(class) = class else {
+            return reconciliation_values_map_equal(&normal, &expected);
+        };
+        let mut instance =
+            SettingsBytecodeInstance::new(String::new(), String::new(), class.to_string(), None);
+        instance.properties.clone_from(&expected);
+        let mut document = SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances: vec![instance],
+        };
+        set_stage_properties(&mut document, 0, normal).is_ok()
+            && document.instances[0].properties.len() == 1
+            && reconciliation_maps_equal(class, &document.instances[0].properties, &expected)
+    };
+    let mut forms = Vec::new();
+    let read = match saved {
+        "CFrame" | "Grip" | "AttachmentPoint" if name != saved => {
+            let place = held.get("components")?.as_array()?.get(..3)?;
+            json!({"_type": "Vector3", "x": place[0], "y": place[1], "z": place[2]})
+        }
+        "TimeOfDay" if name != saved => {
+            let seconds = crate::settings::equivalence::time_of_day_seconds(held.as_str()?)?;
+            json!(seconds / 3600.0)
+        }
+        _ => held.clone(),
+    };
+    let read = short(&read);
+    let wrapper = was.and_then(Value::as_object).filter(|was| was.len() == 1);
+    let wrapper = wrapper.and_then(|was| was.iter().next());
+    let inner = wrapper.map_or(was, |(_, inner)| Some(inner));
+    let hex = inner
+        .and_then(Value::as_str)
+        .is_some_and(|was| was.starts_with('#'));
+    forms.extend(hex.then(|| color_code(&read)).flatten());
+    if inner.is_none_or(|was| !was.is_object()) {
+        forms.extend(
+            read.get("name")
+                .filter(|_| read.get("enumType").is_some())
+                .cloned(),
+        );
+        forms.extend(numbers_of(&read));
+    }
+    forms.push(read);
+    forms.push(held.clone());
+    if let Some((key, _)) = wrapper {
+        let wrapped = forms
+            .iter()
+            .map(|form| json!({ key: form }))
+            .collect::<Vec<_>>();
+        forms.splice(0..0, wrapped);
+    }
+    forms.into_iter().find(says)
+}
+
+fn color_code(value: &Value) -> Option<Value> {
+    let scale = if value["_type"] == "Color3uint8" {
+        1.0
+    } else {
+        255.0
+    };
+    let [r, g, b] = ["r", "g", "b"].map(|channel| value[channel].as_f64());
+    let byte = |channel: f64| (channel * scale).round() as u8;
+    Some(json!(format!(
+        "#{:02x}{:02x}{:02x}",
+        byte(r?),
+        byte(g?),
+        byte(b?)
+    )))
+}
+
+/// The numbers of a value of several, as a list.
+fn numbers_of(value: &Value) -> Option<Value> {
+    let kind = value.get("_type")?.as_str()?;
+    let names: &[&str] = match kind {
+        "Vector2" => &["x", "y"],
+        "Vector3" => &["x", "y", "z"],
+        "Color3" | "Color3uint8" => &["r", "g", "b"],
+        "UDim" => &["scale", "offset"],
+        "UDim2" => &["xScale", "xOffset", "yScale", "yOffset"],
+        "CFrame" => return value.get("components").cloned(),
+        _ => return None,
+    };
+    let numbers = names.iter().map(|name| value.get(name).cloned());
+    let mut numbers = numbers.collect::<Option<Vec<_>>>()?;
+    if kind == "Color3uint8" {
+        for number in &mut numbers {
+            *number = short(&json!((number.as_f64()? / 255.0) as f32));
+        }
+    }
+    if kind == "UDim2" {
+        numbers = numbers
+            .chunks(2)
+            .map(|pair| Value::Array(pair.to_vec()))
+            .collect();
+    }
+    Some(Value::Array(numbers))
+}
+
+/// `value` with each number in the fewest digits that name it.
+fn short(value: &Value) -> Value {
+    match value {
+        Value::Number(number) => {
+            let Some(exact) = number.as_f64().filter(|_| number.is_f64()) else {
+                return value.clone();
+            };
+            if exact.fract() == 0.0 && exact.abs() < 1e15 {
+                return json!(exact as i64);
+            }
+            let single = exact as f32;
+            let digits = (f64::from(single) == exact).then(|| single.to_string().parse::<f64>());
+            digits
+                .and_then(Result::ok)
+                .map_or_else(|| value.clone(), |digits| json!(digits))
+        }
+        Value::Array(values) => Value::Array(values.iter().map(short).collect()),
+        Value::Object(values) => Value::Object(
+            (values.iter())
+                .map(|(name, value)| (name.clone(), short(value)))
+                .collect(),
+        ),
+        _ => value.clone(),
+    }
+}

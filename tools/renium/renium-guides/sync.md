@@ -11,7 +11,7 @@ rbx lst
 rbx lof
 ```
 
-`ps` pushes files or directories; for store edits pass the store file with `-i ID` per instance (with its subtree), or `-u` to upsert without deleting; deletions need the store file without `-i`.
+`ps` pushes files or directories, a deleted file by the path it had, and `renium.project.jsonc` for what its `tree` gives; for store edits pass the store file with `-i ID` per instance (with its subtree), or `-u` to upsert without deleting; deletions need the store file without `-i`.
 New and edited scripts go straight in, however many. A push, `prop` or `del` with more than `liveSync.changesThreshold` other changes (default 5, 0 = scripts count too) applies nothing and fails with `heldForReview` and the change list in `review`; in a batch the pushes, saves, publishes and Play starts after it are held. Explain the effect in plain language, ask the user and rerun with `--yes` only after approval.
 Script files named on the `ps` command line apply without the hold if they pass syntax checks. Use `ps -s SERVICE` for a service's store file. Editor and Live Sync reviews also accept `rbx rv apply|skip`. `--no-review` also disables protected writes.
 Work in the place folder, add `--place <alias|placeId>`, or name files from the project root (`places/lobby/src/...`).

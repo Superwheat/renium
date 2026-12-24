@@ -2092,7 +2092,7 @@ pub(super) mod instance_pull;
 #[cfg(all(test, any(windows, target_os = "macos")))]
 pub(crate) use instance_pull::*;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ReconcilePushPlan {
     pub(crate) initial_native_services: HashSet<String>,
     pub(crate) changed_paths: Vec<PathBuf>,
@@ -2178,6 +2178,54 @@ impl PairRecord {
 }
 
 impl ReconcilePushPlan {
+    /// Adds what files that describe instances change. An instance both plans
+    /// name takes only the shortcuts both allow it; one that only `other` has
+    /// is made as a named file makes it.
+    pub(crate) fn add(&mut self, other: Self) {
+        let named = self.target_settings_ids.iter().collect::<HashSet<_>>();
+        let both = |(service, id): &(String, String)| named.contains(&format!("{service}/{id}"));
+        let changed = (other.target_settings_ids.iter())
+            .filter_map(|target| target.split_once('/'))
+            .map(|(service, id)| (service.to_string(), id.to_string()))
+            .collect::<HashSet<_>>();
+        for (mine, theirs) in [
+            (&mut self.in_place_instances, other.in_place_instances),
+            (
+                &mut self.attribute_only_instances,
+                other.attribute_only_instances,
+            ),
+        ] {
+            mine.retain(|id| !changed.contains(id) || theirs.contains(id));
+            mine.extend(theirs.into_iter().filter(|id| !both(id)));
+        }
+        let unchanged = &mut self.unchanged_native_root_properties;
+        unchanged.retain(|id, _| {
+            !changed.contains(id) || other.unchanged_native_root_properties.contains_key(id)
+        });
+        for (id, names) in other.unchanged_native_root_properties {
+            match unchanged.get_mut(&id) {
+                Some(mine) => mine.retain(|name| names.contains(name)),
+                None if !both(&id) => drop(unchanged.insert(id, names)),
+                None => {}
+            }
+        }
+        for (id, path) in other.previous_paths {
+            self.previous_paths.entry(id).or_insert(path);
+        }
+        for (id, class) in other.previous_class_names {
+            self.previous_class_names.entry(id).or_insert(class);
+        }
+        for (id, names) in other.geometry_properties {
+            self.geometry_properties.entry(id).or_insert(names);
+        }
+        self.changed_paths.extend(other.changed_paths);
+        self.target_settings_ids.extend(other.target_settings_ids);
+        self.instance_deletes.extend(other.instance_deletes);
+        self.property_removals.extend(other.property_removals);
+        self.extra_property_changes
+            .extend(other.extra_property_changes);
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.changed_paths.is_empty()
             && self.target_settings_ids.is_empty()

@@ -89,6 +89,8 @@ struct Status {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     read_only_links_restored: Vec<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     last_error: Option<String>,
@@ -1240,6 +1242,7 @@ impl Manager {
         if let Some(error) = setup.error.clone() {
             control.fail_with_review(error, setup.conflicts.clone(), setup.differences.clone());
         }
+        control.status.lock_recover().note = setup.unheld.take();
         #[cfg(any(windows, target_os = "macos"))]
         {
             control.status.lock_recover().terrain_observation = terrain_observer.error.clone();
@@ -1918,6 +1921,11 @@ fn unpushed_edits_guard(
     let (files, roots) = (project.files.clone(), project.roots.clone());
     let baseline = baseline.clone();
     PullGuard::new(move |relative, state| {
+        if let Some((file, _)) = config::project_part(relative) {
+            let file = root.join(file);
+            return !unpushed.contains(&file)
+                && stamp(&file).is_ok_and(|now| now == baseline.get(&file).copied());
+        }
         let path = root.join(relative);
         !unpushed.contains(&path)
             && (!watched((&files, &roots), &path)
@@ -3228,6 +3236,7 @@ impl LiveLoop {
                 self.control.set_mode(setup.mode);
                 self.control
                     .set_resolution_required(setup.resolution_required);
+                self.control.status.lock_recover().note = setup.unheld;
                 if let Some(error) = setup.error.clone() {
                     self.control.fail_with_review(
                         error,
@@ -3438,6 +3447,7 @@ impl LiveLoop {
                 self.control.set_mode(setup.mode);
                 self.control
                     .set_resolution_required(setup.resolution_required);
+                self.control.status.lock_recover().note = setup.unheld;
                 if let Some(error) = setup.error.clone() {
                     self.control.fail_with_review(
                         error,
@@ -3774,6 +3784,7 @@ impl LiveLoop {
         let mut status = self.control.status.lock_recover();
         status.pulls = status.pulls.saturating_add(1);
         status.read_only_links_restored = pulled.published.read_only_links_restored.clone();
+        status.note.clone_from(&pulled.published.unheld);
         if self.blocked.is_empty() {
             status.error = None;
         }

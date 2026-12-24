@@ -34,6 +34,8 @@ pub(crate) struct PairSetup {
     pub(crate) unsynced_paths: Vec<PathBuf>,
     /// The decisions the comparison took without effect.
     pub(crate) moot_decisions: Vec<MootDecision>,
+    /// What Studio changed that no file of the project can say.
+    pub(crate) unheld: Option<String>,
 }
 
 /// What a comparison of the captured sides gives.
@@ -477,7 +479,7 @@ fn compared_capture(
     HashSet<PathBuf>,
     HashMap<PathBuf, PreparedEditorSettingsChange>,
 )> {
-    let capture = match start {
+    let mut capture = match start {
         #[cfg(any(windows, target_os = "macos"))]
         HeldStart::Unchanged(held) => {
             let (stage, editor) = *held;
@@ -542,6 +544,7 @@ fn compared_capture(
         }
         HeldStart::NotHeld => capture_for_reconcile(context, bridge, setup, record, studio_state)?,
     };
+    (capture.stage).settle_unheld(&mut capture.studio, Some(&capture.editor));
     let phase = Instant::now();
     // The files against Studio's capture, as a push compares them: a
     // store by the instances that differ where that says as much.
@@ -1271,6 +1274,7 @@ impl Coordinator {
             runtime_replacement_unproven,
             unsynced_paths: Vec::new(),
             moot_decisions: Vec::new(),
+            unheld: None,
         })
     }
 
@@ -1554,6 +1558,7 @@ impl Coordinator {
             side_differences,
             mut side_prepared,
         ) = compared_capture(context, bridge, (&*setup, &record), &studio_state, start)?;
+        setup.unheld = stage.unheld_note();
         let phase = Instant::now();
         let comparison = compare_sides(
             setup,
@@ -1661,6 +1666,7 @@ impl Coordinator {
                 bridge,
                 StagedPushRequest {
                     plan: push_plan,
+                    studio: &studio,
                     prepared_documents,
                     virtual_files: None,
                     guard: Some(&studio_guard),
@@ -1976,6 +1982,7 @@ impl Coordinator {
             runtime_replacement_unproven: false,
             unsynced_paths: Vec::new(),
             moot_decisions: Vec::new(),
+            unheld: None,
         })
     }
 
@@ -2401,6 +2408,7 @@ impl Coordinator {
             bridge,
             StagedPushRequest {
                 plan,
+                studio: &previous,
                 prepared_documents,
                 virtual_files: None,
                 guard,
@@ -3079,6 +3087,7 @@ mod decision_tests {
             runtime_replacement_unproven: false,
             unsynced_paths: Vec::new(),
             moot_decisions: Vec::new(),
+            unheld: None,
         }
     }
 
