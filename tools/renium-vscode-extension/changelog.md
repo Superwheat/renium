@@ -41,7 +41,7 @@
 - `rbx wait` and `--until` take plain paths and values, such as `'Main.Shop and me@Coins>=50'` or `'RoundService.State == "Playing"'`.
 - Captures cost an agent about half the tokens and stay readable. A point read off a picture is clicked as `click X,Y@WIDTH`.
 - Common spellings such as `co --tail`, `play stop` and `sr FILE:NAME` work, and a refused call says in one line what to type.
-- The agent guide is half as long.
+- The agent guide is half as long, and `RENIUM/best-practices/` has nine short guides for the kind of work: performance, UI, worlds, gameplay, saves, security, debugging, refactoring and effects.
 - Luau runs, waits and walks last as long as their `-t`, up to an hour. A run that times out still prints what it had logged.
 - A Luau run returns everything it returned and printed. Long output shows its first and last lines and names the file with the rest, and `print` shows what is in a table.
 - Errors and timeouts of Luau runs name your own line, what was nil or still waited for, and the nearest name that exists. In Edit, an error in `task.spawn` now fails the run.
@@ -74,9 +74,13 @@
 - `rbx sg` shows where a word is used across the whole project, not only the first scripts, and names the remote handler a line is in. It takes `-e TEXT`, file patterns such as `--in '*.server.luau'`, and patterns without `-E`.
 - The outline of a long script lists its remote handlers, big tables and types too, and `rbx sr FILE:NAME` reads any of them.
 - Script files that another tool creates, renames or deletes are picked up at once by every command.
+- **Scripts and folders moved outside Renium stay the same instances.** Move or rename them in your editor, the shell or Git, also into another service, and they keep their attributes, tags, children and the references to them.
+- A conflict between two instances of different classes names both classes and the instance.
 - Editing files never opens Studio or waits for it. With the place closed, an edit that asks for a push is kept and the reply says at once that it was not pushed.
 - `rbx docs undo a change` finds the Renium command for a job, and an unknown command names the one that does it.
 - `rbx docs` alone lists the guides, and `rbx docs readme` prints the full reference.
+- **Rojo projects sync both ways.** A change made in Studio lands in the project file, `.meta.json`, `.model.json` or text file that gives the value, with its comments kept, and a change in that file lands in Studio. Live Sync merges such a file value by value when both sides edited it, and one value a file cannot hold is named instead of stopping everything else.
+- Deleting a `.txt`, `.json` or `.model.json` file removes its instance from Studio with the next push, and a value taken out of a `.meta.json` or the project file goes back to its default there.
 - A Rojo project converted with `rbx init` builds the same instances as Rojo, packages with their own project file included.
 - In such a project, and in any that maps folders one by one, `rbx ba`, `bs`, `rn`, `mv`, `cp`, `br` and `mip` reach the scripts and instances in a mapped folder by their path in the place, such as `ServerScriptService.Server.Main`. Pushes and pulls there take a few seconds at most, however big the place is.
 - `-r DIR` means exactly that folder, never a project above it, and file arguments always start from the folder you type the command in.
@@ -139,6 +143,12 @@
 
 ### Bug fixes
 
+- Opening a project in the editor no longer deletes `RENIUM/map.md`.
+- When a service's store file is gone, its edited scripts are still merged and keep their instances once Studio's copy of the store is taken. A push whose stores are all missing is refused and changes no file.
+- A place built with `rbx build` from a project that sets Lighting opens in Studio with exactly those values, without an added ColorGrading or Bloom.
+- A pull that changed the project file can be undone with `rbx rev --sync latest`.
+- A push that changed an instance's class and gave it a value Studio limits, such as a Sound with Volume 50, was refused every time. It goes through and names the value.
+- On a Mac the background audio worker no longer leaves an ended process behind for every Studio it handled.
 - `rbx play --leave` and `--add-players` no longer fail when the test server is slow although the player left or joined.
 - A condition of `rbx wait` that still had quotes around it was true at once.
 - Copying a model into the open place keeps the data of its unions, curves and 2D paths and the text of its scripts.

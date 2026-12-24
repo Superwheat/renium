@@ -14,6 +14,7 @@ use crate::app::output::{
     print_json_output, print_json_result,
 };
 use crate::app::timing::current_millis;
+use crate::automation::reconcile::{SHOWN_CONFLICTS, conflict_line};
 use crate::automation::{commands::daemon_result, op, presence};
 use crate::bytecode::{explorer::UI_PROPERTIES, stored_ui_command, tree_text::live_ui_text};
 use crate::cli::{
@@ -877,6 +878,9 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
     if !sent_whole {
         let file = args.file.as_deref().and_then(Path::file_name);
         request["file"] = json!(file.map(|name| name.to_string_lossy()));
+    }
+    if args.own_edit {
+        request["nativeHistorySuppress"] = json!(crate::editor::sync::keeps_out_of_undo(bridge));
     }
     play_names::add_play_names(&mut request, bridge, target, player);
     let kept = request.get("keepAliveSeconds").is_some();
@@ -2604,9 +2608,6 @@ fn merge_settled_status(result: &mut Value, settled: Value) {
     }
 }
 
-/// How many conflicts a Live Sync status shows without `--details`.
-const SHOWN_CONFLICTS: usize = 20;
-
 /// What a caller does with open conflicts.
 const DECIDE_CONFLICTS: &str = "Decide each conflict from its values: `rbx lon --resolve ID=studio|editor` (once per conflict; files = editor), or `rbx lon --prefer studio|editor` for all of them. A run that leaves any conflict open applies nothing and keeps no decision, so repeat earlier --resolve values with new ones. Ask the user only where both sides hold work you cannot account for. `rbx lof`, then a scoped push (-p/-f with -u), leaves the rest of Studio untouched.";
 
@@ -2624,8 +2625,8 @@ fn open_conflicts(result: &Value) -> Option<(Vec<Value>, u64)> {
     Some((conflicts.clone(), more))
 }
 
-/// Prints the conflicts that wait for a decision, each as its record, with
-/// what to do next, and fails.
+/// Prints the conflicts that wait for a decision, with what to do next, and
+/// fails.
 fn report_open_conflicts(error: &str, conflicts: Vec<Value>, more: u64) -> Result<()> {
     let mut next = DECIDE_CONFLICTS.to_string();
     if more > 0 {
@@ -2943,7 +2944,7 @@ fn compact_live_daemon_status(value: &Value) -> Value {
     {
         result.insert(
             "conflicts".to_string(),
-            Value::Array(conflicts.iter().take(SHOWN_CONFLICTS).cloned().collect()),
+            (conflicts.iter().take(SHOWN_CONFLICTS).map(conflict_line)).collect(),
         );
         if conflicts.len() > SHOWN_CONFLICTS {
             result.insert(

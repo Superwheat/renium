@@ -89,7 +89,8 @@ A gamepad works on a Windows Play client (`-p N`). Its buttons go through the ke
 A virtual controller connects on the first gamepad action, in the first free slot (`Gamepad1` unless a real controller holds it), and disconnects when Play ends. The result names the slot in `gamepad` and lists `heldGamepadButtons`, `gamepadSticks` and `gamepadTriggers`; `gamepadObserved` is what the client saw.
 
 ```powershell
-rbx inp -p 1 key DPadDown key ButtonA
+rbx inp -p 1 key DPadDown --result GuiService.SelectedObject   # what the pad selects
+rbx inp -p 1 key ButtonA
 rbx inp -p 1 stick L 0,1 wait 500 stick L 0,0
 ```
 

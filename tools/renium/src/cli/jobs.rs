@@ -15,6 +15,7 @@ const JOBS: &[(&str, &str)] = &[
     ("play -r", "restart rerun game"),
     ("play -p 2", "two second several players multiplayer"),
     ("cs", "players"),
+    ("status", "connect connection disconnect"),
     ("so", "open launch"),
     ("ro", "restart"),
     ("rs", "record recording video clip"),
@@ -75,7 +76,8 @@ const JOBS: &[(&str, &str)] = &[
     ("cfg", "settings"),
     ("docs", "guide manual api documentation"),
     ("report", "feedback"),
-    ("pi", "import"),
+    ("pi", "import turn unpack rbxl"),
+    ("vcm", "git merge conflict"),
     ("mip", "import"),
     ("ip", "import"),
     ("bep", "export save"),
@@ -87,6 +89,58 @@ const JOBS: &[(&str, &str)] = &[
     ),
     ("--version", "version"),
 ];
+
+/// The guides on how to do a kind of work well, and the words it goes by.
+const KINDS: &[(&str, &str)] = &[
+    (
+        "performance",
+        "performance optimize optimise fast faster slow slower lag laggy lags stutter fps heavy",
+    ),
+    (
+        "saves",
+        "save saves saved saving datastore data progress profile wipe lost lose loses \
+         receipt purchase refund",
+    ),
+    (
+        "security",
+        "security secure exploit exploiter cheat cheater hack hacker anticheat dupe validate",
+    ),
+    (
+        "ui",
+        "ui gui screen menu hud button popup shop layout mobile phone",
+    ),
+    (
+        "world",
+        "world map build building terrain decorate lobby props scenery",
+    ),
+    (
+        "effects",
+        "effect effects vfx particle particles glow sound sounds music animation animate tween",
+    ),
+    (
+        "gameplay",
+        "gameplay mechanic round npc enemy boss weapon combat pet quest ability feel",
+    ),
+    (
+        "refactoring",
+        "refactor split reorganize restructure clean cleanup rename extract",
+    ),
+    (
+        "debugging",
+        "debug bug broken error errors crash fix fails wrong",
+    ),
+];
+
+/// The guide on the kind of work `text` is about, by the most of its words.
+pub(crate) fn kind_of_work(text: &str) -> Option<&'static str> {
+    let kinds = KINDS.iter().map(|(kind, asks)| {
+        let said = words(text).filter(|word| holds(asks, word)).count();
+        (said, *kind)
+    });
+    let most = kinds.clone().map(|(said, _)| said).max()?;
+    let mut of_most = kinds.filter(|(said, _)| *said == most && most > 0);
+    of_most.next().map(|(_, kind)| kind)
+}
 
 /// Words that say nothing about the job.
 const PLAIN: &str = "something a an the all my of in into to from for on at with and or how do does can i \

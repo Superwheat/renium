@@ -12,7 +12,7 @@ When the user describes something they saw, or you need to judge whether a chang
 ```powershell
 rbx rs -p 1 --max-seconds 6                         # record the client the player is in
 rbx inp -p 1 key E                                  # the real input, not a function call
-rbx re --at-ms 0,250,500,750                        # stop and inspect the jump
+rbx re                                              # stop; rbx inp -p 1 key E --frames-ms 0,100,200,400 needs no recording
 ```
 
 If the user says they cannot see it, record from their viewpoint before touching code again; do not re-measure internals. When a number is still needed, measure on screen (`Camera:WorldToViewportPoint`) or relative to `workspace.CurrentCamera.CFrame`, never world or chassis coordinates alone.
@@ -26,7 +26,7 @@ rbx rs --studio
 rbx re
 ```
 
-Render quality decides what a capture shows. `rbx gfx` reports Studio's edit and play levels (1-21, `0` = automatic) plus the in-game slider (1-10, read only). Before visual evidence of lighting, materials or effects, raise it: `rbx gfx max` for the Edit window, `rbx gfx max --player 1` for a client, or `rbx gfx set --play 21`.
+Render quality decides what a capture shows. `rbx gfx` reports Studio's edit and play levels (1-21, `0` = automatic) plus the in-game slider (1-10, read only). When a capture looks blurred or misses shadows and effects, raise it: `rbx gfx max` for the Edit window, `rbx gfx max --player 1` for a client, or `rbx gfx set --play 21`.
 These are Studio-wide settings that persist after Studio closes (on Windows, not when set for one `--player`), so run `rbx gfx restore` (with the same `--player`) once the capture is done; never leave an override behind. Leave quality alone when measuring performance unless the task asks for a specific level.
 
 `rbx sc --look-at Workspace.Dummy` (in Edit, with `-p 1` in Play, and on `rs`) fills the picture with that part, model or folder, from the first side around its front where nothing stands in front of it; in a tight room it goes nearer with a wider lens. The player's camera and controls stay as they are, so never move the camera yourself. A name that exists once needs no path. Meshes and textures get up to 5 s to load first. Of what is stored elsewhere (`ReplicatedStorage.Models.Axe`) a copy is shown for the moment of the picture, of a folder of models all of them side by side. `view` in the reply says where it looked from and, in a `note`, what hides a thing from every side.

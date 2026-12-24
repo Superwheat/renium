@@ -10,16 +10,12 @@ const executable = path.resolve(process.argv[2] ?? path.join(repository, "tools"
 const agentsPath = path.join(repository, "tools", "renium", "renium-agents.md");
 const guidesPath = path.join(repository, "tools", "renium", "renium-guides");
 const rootGuide = fs.readFileSync(agentsPath, "utf8");
-const guideNames = fs.readdirSync(guidesPath).filter((name) => name.endsWith(".md")).sort();
-const generatedFiles = new Set(["map.md"]);
-const routedGuideNames = [...rootGuide.matchAll(/`RENIUM\/([^`]+\.md)`/g)]
-  .map((match) => match[1])
-  .filter((name) => !generatedFiles.has(name))
-  .sort();
-
-if (JSON.stringify(routedGuideNames) !== JSON.stringify(guideNames)) {
-  throw new Error(`Root agent guide routes ${routedGuideNames.join(", ")}; expected ${guideNames.join(", ")}`);
-}
+const guideNames = fs.readdirSync(guidesPath, { recursive: true })
+  .map((name) => name.replaceAll(path.sep, "/")).filter((name) => name.endsWith(".md")).sort();
+const names = (text) => [...text.matchAll(/`([a-z-]+)`/g)].map((match) => `${match[1]}.md`);
+const section = (heading) => rootGuide.split(`\n## ${heading}\n`)[1].split("\n## ")[0];
+assert.deepEqual(names(section("Best practices for the kind of work")).map((name) => `best-practices/${name}`).sort(),
+  guideNames.filter((name) => name.startsWith("best-practices/")), "The root agent guide must name every best-practice guide once");
 
 const agents = [rootGuide, ...guideNames.map((name) => fs.readFileSync(path.join(guidesPath, name), "utf8"))].join("\n");
 for (const forbidden of ["rbx a ", "local.renium-", "extensions/local.renium", "extensions\\local.renium"]) {

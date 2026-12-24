@@ -188,7 +188,7 @@ fn last_synced(context: &BoundContext, key: &str) -> Result<Option<SyncedFiles>>
     Ok(read_record(context, key)?.and_then(|record| recorded_sync(root, key, &record)))
 }
 
-fn recorded_sync(root: &Path, key: &str, record: &PairRecord) -> Option<SyncedFiles> {
+pub(super) fn recorded_sync(root: &Path, key: &str, record: &PairRecord) -> Option<SyncedFiles> {
     let baseline = record.baseline.as_ref()?;
     Some(SyncedFiles {
         path: pull_state_path(root, key),
@@ -266,7 +266,7 @@ fn missing(
         differing.partition::<HashSet<_>, _>(|path: &PathBuf| is_store_path(path));
     let copies = |files: &SyncedFiles| ProjectSnapshot {
         entries: (stores.iter())
-            .filter_map(|path| Some((path.clone(), SnapshotEntry::File(files.store(path)?))))
+            .filter_map(|path| Some((path.clone(), SnapshotEntry::File(files.kept(path)?))))
             .collect(),
     };
     missing.extend(snapshot_path_differences(
@@ -605,7 +605,7 @@ mod tests {
         };
         let from = |studio: &OpenStudio| -> Result<Option<String>> {
             let last = look(studio)?.unwrap();
-            let store = last.store(Path::new(FILES[1])).map(SnapshotEntry::File);
+            let store = last.kept(Path::new(FILES[1])).map(SnapshotEntry::File);
             let document = settings_document(store.as_ref())?;
             let text = document.instances[0].attributes.get("Text");
             Ok(text.and_then(Value::as_str).map(str::to_string))

@@ -1545,6 +1545,9 @@ pub(super) struct ExecuteLuauArgs {
         conflicts_with_all = ["client", "player"]
     )]
     pub(super) edit: bool,
+    /// An edit of Renium's own, which stays out of Studio's undo.
+    #[arg(skip)]
+    pub(super) own_edit: bool,
     #[arg(
         help = "Seconds before the run is cancelled, up to 3600; what it printed so far comes back [default: 10, more for code that sleeps or waits in a loop]",
         short,
@@ -1717,6 +1720,7 @@ impl ExecuteClientLuauArgs {
             player: self.player,
             server: false,
             edit: false,
+            own_edit: false,
             timeout: self.timeout,
             arg: self.arg,
             out: self.out,
@@ -3766,6 +3770,8 @@ pub(super) struct PullArgs {
     pub(crate) replace_local: bool,
     #[arg(skip)]
     pub(crate) guard: Option<crate::snapshot::export::PullGuard>,
+    #[arg(skip)]
+    pub(crate) last_sync: Option<crate::snapshot::export::SyncedFiles>,
     #[arg(
         help = "Project root directory",
         short = 'r',
@@ -3933,9 +3939,16 @@ pub(super) struct PushEditorChangesArgs {
     pub(crate) saved_fields: Option<std::sync::Arc<crate::editor::types::PushSavedFields>>,
     #[arg(skip)]
     pub(crate) inline_release_tracking: Option<serde_json::Value>,
+    /// What the last sync left in the files, for a push that must not
+    /// overwrite what Studio changed since.
+    #[arg(skip)]
+    pub(crate) last_sync: Option<std::sync::Arc<std::collections::BTreeMap<PathBuf, String>>>,
     #[arg(skip)]
     pub(crate) written_stores:
         Option<std::sync::Arc<std::sync::Mutex<Vec<crate::editor::types::StoreWrite>>>>,
+    /// What the named files no longer give.
+    #[arg(skip)]
+    pub(crate) dropped: Option<std::sync::Arc<crate::automation::reconcile::ReconcilePushPlan>>,
     #[arg(
         help = "Skip the Studio review and protected property writes (prefer --yes)",
         long
@@ -3991,7 +4004,9 @@ impl PushEditorChangesArgs {
             mutation_started: None,
             saved_fields: None,
             inline_release_tracking: None,
+            last_sync: None,
             written_stores: None,
+            dropped: None,
             no_review: false,
             yes: false,
             review_report: false,

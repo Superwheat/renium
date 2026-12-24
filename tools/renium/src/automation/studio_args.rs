@@ -143,6 +143,7 @@ pub(super) fn luau(root: &Path, parameters: &Value) -> Result<ExecuteLuauArgs> {
         player: string(object, "player"),
         server: boolean(object, "server")?,
         edit: boolean(object, "edit")?,
+        own_edit: boolean(object, "changesPlace")?,
         timeout: Some(run_limit(number(
             object,
             "timeout",

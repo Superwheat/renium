@@ -276,6 +276,7 @@ pub(super) fn automation_pull_args(
         quiet_timings: std::env::var_os("RENIUM_PROFILE_PULL").is_none(),
         replace_local: automation_bool(object, "replaceLocal", false)?,
         guard: None,
+        last_sync: None,
         layout_src_root: None,
     })
 }
@@ -683,6 +684,9 @@ fn compact_push_summary(
         "reviewThreshold",
         "review",
         "moreReviewRows",
+        "error",
+        "conflicts",
+        "conflictCount",
         "next",
         "note",
         "movedAlong",
@@ -868,24 +872,37 @@ fn pull_publication(
     export_snapshots_with_warm_bridge(args, bridge, info, 0.0, false, ExportPurpose::Pull)
 }
 
-fn automation_pull_operation(
+pub(crate) fn automation_pull_operation(
     context: &automation::BoundContext,
     parameters: &Value,
     bridge: &BridgeServer,
     bridge_wait_seconds: f64,
 ) -> Result<(Value, PublishedProjectChanges)> {
-    let target = BridgeTarget::Main;
-    bridge.wait_for_all_target(bridge_wait_seconds, target)?;
+    bridge.wait_for_all_target(bridge_wait_seconds, BridgeTarget::Main)?;
+    pull_into_files(context, parameters, bridge)
+}
+
+pub(crate) fn pull_into_files(
+    context: &automation::BoundContext,
+    parameters: &Value,
+    bridge: &BridgeServer,
+) -> Result<(Value, PublishedProjectChanges)> {
     let mut args = automation_pull_args(context, parameters)?;
     let synced = crate::automation::reconcile::synced_files(context, bridge)?;
-    args.guard = (!args.replace_local).then(|| synced.guard());
+    if !args.replace_local {
+        crate::automation::reconcile::follow_moved_files(context, bridge, &synced)?;
+        args.guard = Some(synced.guard());
+    }
+    args.last_sync = Some(synced.clone());
     let parsed_services = parse_services(&args.services)?;
-    let info = bridge.cached_bridge_info_for_target(target)?;
+    let info = bridge.cached_bridge_info_for_target(BridgeTarget::Main)?;
     let pending_ack = pending_change_ack(bridge, &parsed_services)?;
-    let published = pull_publication(context, bridge, &info, args)?;
+    let mut published = pull_publication(context, bridge, &info, args)?;
+    let known = |path: &PathBuf| synced.hashes.contains_key(path);
+    published.synced = published.conflicts.iter().any(known);
     synced.remember(
         &published.publish_paths,
-        &published.preserved,
+        &[&published.preserved[..], &published.gone].concat(),
         &published.settled,
     )?;
     crate::automation::reconcile::learn_pulled(context, bridge, &published.settled)?;
@@ -898,6 +915,22 @@ fn automation_pull_operation(
         }
     }
     Ok((result, published))
+}
+
+/// Says that a pull left the `conflicts` it kept, of a project that differs
+/// from Studio since the last sync or never `synced`.
+fn note_unpulled(result: &mut Value, conflicts: usize, synced: bool) {
+    if conflicts > 0 {
+        let why = if synced {
+            "the files changed too since the last sync"
+        } else {
+            "the files differ and no sync of these yet tells which side is newer"
+        };
+        result["ok"] = json!(false);
+        result["error"] = json!(format!(
+            "Not pulled, because {why}: {conflicts} of the `keptFiles`"
+        ));
+    }
 }
 
 fn pulled_services(
@@ -940,7 +973,7 @@ fn kept_files_next(services: &[String], published: &PublishedProjectChanges) -> 
     }
     if !published.conflicts.is_empty() {
         next.push(
-            "`conflicts` changed in Studio too; `rbx ps FILE` sends the project's version.".into(),
+            "`conflicts` changed in Studio too: `rbx ps` merges them and lists with an ID what needs a decision.".into(),
         );
     }
     next.push(format!(
@@ -977,11 +1010,19 @@ pub(crate) fn pull_summary(services: &[String], published: &PublishedProjectChan
     if !published.preserved.is_empty() {
         result["next"] = json!(kept_files_next(services, published));
     }
+    let mut notes = published
+        .unheld
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
     if !published.read_only_links_restored.is_empty() {
         result["readOnlyLinksRestored"] = json!(published.read_only_links_restored);
-        result["note"] = json!(
-            "These read-only mirrors differ from their saved packages; the files keep the package. This does not establish which copy is newer. Push the link path to apply it in Studio, or edit the source and run lk to update the package and its copies"
+        notes.push(
+            "These read-only mirrors differ from their saved packages; the files keep the package. This does not establish which copy is newer. Push the link path to apply it in Studio, or edit the source and run lk to update the package and its copies",
         );
+    }
+    if !notes.is_empty() {
+        result["note"] = json!(notes.join(" "));
     }
     result
 }
@@ -2370,10 +2411,11 @@ fn push_operation(
         IMPORT_REPLY_PARAMETERS.with(|slot| slot.borrow_mut().take());
     });
     bridge.wait_for_all_target(bridge_wait_seconds, BridgeTarget::Main)?;
-    let args = {
+    let mut args = {
         let _span = crate::app::profile::span("push arguments");
         automation_push_args(context, parameters, reviewed)?
     };
+    crate::automation::reconcile::follow_before_push(context, bridge, &mut args)?;
     if args.verify {
         let summary = push_editor_changes_with_warm_bridge(args, bridge)?;
         return Ok(Value::Object(compact_push_summary(
@@ -3069,10 +3111,13 @@ fn automation_dispatch_managed(
                 let published = published
                     .context("Pull did not return published project changes")
                     .map_err(automation_failure)?;
+                let conflicts = published.conflicts.len();
+                let synced = published.synced;
                 state
                     .live_sync()
                     .reconcile_then_resume(context, published)
                     .map_err(automation_failure)?;
+                note_unpulled(&mut result, conflicts, synced);
             } else {
                 state.live_sync().resume(context.id, std::iter::empty());
             }
@@ -5872,7 +5917,7 @@ mod tests {
         assert_eq!(result["removedPaths"], json!([path("gone")]));
         assert_eq!(
             result["next"],
-            "`conflicts` changed in Studio too; `rbx ps FILE` sends the project's version. `rbx pl -s Workspace --replace-local` takes Studio's copy and drops all local work there."
+            "`conflicts` changed in Studio too: `rbx ps` merges them and lists with an ID what needs a decision. `rbx pl -s Workspace --replace-local` takes Studio's copy and drops all local work there."
         );
         published.preserved = vec![path("0"), path("My Shop")];
         published.conflicts.clear();
@@ -5880,6 +5925,24 @@ mod tests {
             pull_summary(&services, &published)["next"],
             "`keptFiles` hold local work Studio does not have; `rbx ps src/Workspace/0.luau \"src/Workspace/My Shop.luau\"` sends it. `rbx pl -s Workspace --replace-local` takes Studio's copy and drops all local work there."
         );
+    }
+
+    #[test]
+    fn a_pull_that_kept_conflicts_says_whether_a_sync_came_before() {
+        let told = |conflicts, synced| {
+            let mut result = json!({"ok": true});
+            note_unpulled(&mut result, conflicts, synced);
+            result
+        };
+        assert_eq!(told(0, true), json!({"ok": true}));
+        for (synced, reason) in [
+            (true, "since the last sync"),
+            (false, "no sync of these yet"),
+        ] {
+            let result = told(2, synced);
+            assert_eq!(result["ok"], false);
+            assert!(result["error"].as_str().unwrap().contains(reason));
+        }
     }
 
     /// A project folder with a place file, Live Synced with `live_sync` (a
