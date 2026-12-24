@@ -23,6 +23,7 @@ rbx native-patch update                          # signed patches for the instal
 - `separateSaves`: without it `--saves copy` does not start.
 - `layoutSaving`: what the user changes of Studio's windows, toolbars and panels is saved within a second, so ending Studio in any way keeps it. A panel moved during ordinary Play is saved when Play stops. What Renium, a test or Studio changes is not saved as the user's, except `gfx` and `net` in Edit.
 - `signIn`: Studios that start together take turns with renewing the sign-in. A Studio without it that starts beside others can sign the user out everywhere. On Windows it covers the Studios Renium starts, and others while Renium's background process runs.
+- `shaderCache` (Windows): NVIDIA's driver keeps its shader cache in Studio's memory, a file that grows to many gigabytes. Renium takes it out half a minute after Studio starts and whenever 256 MB or more are back. `mappedMB` is the size of the file, `residentMB` what was in memory after the last of `checks`, `lastReleasedMB` what was taken out. `mappedMB` 0 means that this Studio maps no such file. `RENIUM_NO_STUDIO_PATCHES=1` in the environment Studio starts with leaves it in.
 
 ## What a Mac does not have
 

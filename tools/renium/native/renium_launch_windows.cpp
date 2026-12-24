@@ -5,6 +5,7 @@
 #include <cwchar>
 
 #include "renium_layout_windows.h"
+#include "renium_shader_cache_windows.h"
 #include "renium_sign_in_windows.h"
 
 static DWORD rootPid = 0;
@@ -814,6 +815,7 @@ static void armCurrentThread()
     ReniumConfigureLaunch(pid);
     if (pinModule())
     {
+        renium_shader_cache::start();
         renium_sign_in::install();
         guardOwnCalls();
         SetWindowsHookExW(WH_CBT, ReniumLaunchHook, nullptr, GetCurrentThreadId());
@@ -897,6 +899,7 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumKeepLayout(
     const auto* message = reinterpret_cast<const CWPSTRUCT*>(lparam);
     if (code >= 0 && message->message == WM_NULL && pinModule())
     {
+        renium_shader_cache::start();
         guardOwnCalls();
         renium_layout::attach(message->hwnd);
     }
@@ -910,6 +913,7 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumKeepSignIn(
 {
     if (code >= 0 && !renium_sign_in::mainThread && pinModule())
     {
+        renium_shader_cache::start();
         renium_layout::repairSavedFrame();
         renium_sign_in::install();
     }
@@ -918,15 +922,60 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumKeepSignIn(
 
 // Studio plays its sound only while Qt calls the application active. Telling
 // it so leaves the focus of the game view alone, which decides over the mouse.
-extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumSayActive(
+constexpr int kActive = 4;
+
+// Every recording of this Studio's sound holds this event open; setting it
+// tells them that the sound stays on.
+static bool isRecorded()
+{
+    wchar_t name[64]{};
+    std::swprintf(name, ARRAYSIZE(name), L"Local\\renium-recorded-%lu", GetCurrentProcessId());
+    const HANDLE recording = OpenEventW(EVENT_MODIFY_STATE, FALSE, name);
+    if (!recording)
+        return false;
+    SetEvent(recording);
+    CloseHandle(recording);
+    return true;
+}
+
+static void onApplicationState(int operation, renium_layout::Slot*, void*, void** arguments, bool*)
+{
+    constexpr int kCall = 1;
+    int* state = operation == kCall ? static_cast<int*>(arguments[1]) : nullptr;
+    if (!state || *state == kActive || !isRecorded())
+        return;
+    // Those Qt tells after this read the new state, those before hear it anew.
+    *state = kActive;
+    renium_layout::qt.stateChanged(renium_layout::qt.application(), kActive);
+}
+
+static void recordingChanged()
+{
+    auto& qt = renium_layout::qt;
+    static void* connection = nullptr;
+    if (!connection)
+    {
+        constexpr int kDirect = 1;
+        static renium_layout::Slot slot{1, onApplicationState};
+        auto* signal = reinterpret_cast<void*>(qt.stateChanged);
+        void* application = qt.application();
+        qt.connect(&connection, application, &signal, application, nullptr, &slot, kDirect, nullptr, qt.applicationClass);
+    }
+    const int state = qt.applicationState();
+    const bool recorded = connection && isRecorded();
+    if (state != kActive)
+        qt.stateChanged(qt.application(), recorded ? kActive : state);
+}
+
+extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumRecordingChanged(
     int code,
     WPARAM wparam,
     LPARAM lparam)
 {
     const auto* message = reinterpret_cast<const CWPSTRUCT*>(lparam);
     if (code >= 0 && message->message == WM_NULL && message->wParam
-        && renium_layout::load() == renium_layout::kKept)
-        renium_layout::qt.stateChanged(renium_layout::qt.application(), static_cast<int>(message->wParam));
+        && renium_layout::load() == renium_layout::kKept && pinModule())
+        recordingChanged();
     return CallNextHookEx(nullptr, code, wparam, lparam);
 }
 

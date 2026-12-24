@@ -1520,10 +1520,22 @@ pub(crate) fn start(
     let warning: Option<String> = None;
     let start_warning = warning.clone();
     #[cfg(windows)]
-    let heard = request
-        .audio
-        .then(|| input_inject::hear_in_background(&window))
-        .flatten();
+    let (heard, unheard) = match audio_pid
+        .filter(|_| request.audio)
+        .map(crate::project::workflows::windows_launch::hear)
+        .transpose()
+    {
+        Ok(heard) => (heard, None),
+        Err(error) => (
+            None,
+            Some(format!(
+                "Studio could not be told to play on behind other windows, so the clip is silent there: {error:#}"
+            )),
+        ),
+    };
+    #[cfg(not(windows))]
+    let unheard: Option<String> = None;
+    let start_unheard = unheard.clone();
     #[cfg(windows)]
     let audio_tap = if request.audio {
         audio_pid.map(spawn_audio_tap)
@@ -1566,7 +1578,10 @@ pub(crate) fn start(
         let outcome = record(window, first, recording_options, thread_stop, ready_tx);
         #[cfg(windows)]
         drop(lift);
-        recording_with_cap_status(outcome, warning)
+        recording_with_cap_status(outcome, warning).map(|finished| FinishedRecording {
+            audio_error: finished.audio_error.or(unheard),
+            ..finished
+        })
     });
     let started = match ready_rx.recv() {
         Ok(Ok(started)) => started,
@@ -1633,6 +1648,9 @@ pub(crate) fn start(
     }
     if let Some(warning) = start_warning {
         result["frameCapWarning"] = json!(warning);
+    }
+    if let Some(unheard) = start_unheard {
+        result["audioError"] = json!(unheard);
     }
     Ok(result)
 }

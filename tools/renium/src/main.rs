@@ -126,6 +126,8 @@ fn bound_worker_threads() {
     // A pool that something built already keeps its size.
     let _ = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
+        .stack_size(studio::automation::LUAU_PARSER_STACK)
+        .start_handler(|_| studio::automation::note_luau_parser_stack())
         .build_global();
 }
 
