@@ -132,6 +132,8 @@ fn bound_worker_threads() {
 }
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "linux")]
+    system::desktop::join();
     take_allocator_pages_as_they_fill();
     bound_worker_threads();
     let started = std::time::Instant::now();
