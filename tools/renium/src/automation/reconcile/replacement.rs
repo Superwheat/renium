@@ -1445,6 +1445,10 @@ fn taken_by_order(
         .then_some(ordered)
 }
 
+/// The instances taken by their order (`taken_by_order`), as the files' and
+/// Studio's, whose rows differ: a comparison says whether they hold the same.
+/// None where one copy holds more of such a namesake: a value no push sends
+/// tells which of them it is as well, and a push removes the others.
 fn ordered_differing_pairs(
     by_order: &[(usize, ByOrder)],
     studio: &[SettingsBytecodeInstance],
@@ -1470,6 +1474,9 @@ fn ordered_differing_pairs(
                 && differs[index]
                 && let Some(files_idx) = files_of(index)
             {
+                if ordered[index] == Some(ByOrder::BesideMore) {
+                    return Vec::new();
+                }
                 pairs.push((files_idx, index));
             }
         }

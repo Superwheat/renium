@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::settings::bytecode::{
@@ -90,30 +90,42 @@ pub(crate) fn run_seeds(
     default_seeds: u64,
     run: impl Fn(u64, &mut Vec<String>) -> Result<(), String> + Sync,
 ) -> u64 {
+    run_seeds_and(default_seeds, &[], run)
+}
+
+/// `run_seeds`, by default with the seeds `named`, which failed before and lie
+/// behind `default_seeds`.
+pub(crate) fn run_seeds_and(
+    default_seeds: u64,
+    named: &[u64],
+    run: impl Fn(u64, &mut Vec<String>) -> Result<(), String> + Sync,
+) -> u64 {
     let number = |name: &str| {
         std::env::var(name)
             .ok()
             .and_then(|value| value.parse::<u64>().ok())
     };
     let replay = number("RENIUM_SIM_SEED");
+    let asked = number("RENIUM_SIM_SEEDS");
     let first = replay.or(number("RENIUM_SIM_FIRST")).unwrap_or(0);
-    let count = match replay {
-        Some(_) => 1,
-        None => number("RENIUM_SIM_SEEDS").unwrap_or(default_seeds),
+    let count = replay.map_or(asked.unwrap_or(default_seeds), |_| 1);
+    let named = match replay.or(asked) {
+        Some(_) => &[],
+        None => named,
     };
+    let seeds = (first..first + count)
+        .chain(named.iter().copied())
+        .collect::<Vec<_>>();
+    let count = seeds.len();
     // The code under simulation runs its own work on the shared thread pool,
     // so the seeds are spread over a few plain threads instead of that pool.
-    let next = AtomicU64::new(first);
+    let next = AtomicUsize::new(0);
     let failures = std::sync::Mutex::new(Vec::new());
     let workers = number("RENIUM_SIM_THREADS").map_or_else(
         || {
             let auto =
                 std::thread::available_parallelism().map_or(2, |cores| cores.get().div_ceil(4));
-            if number("RENIUM_SIM_SEEDS").is_some() {
-                auto
-            } else {
-                auto.min(2)
-            }
+            if asked.is_some() { auto } else { auto.min(2) }
         },
         |threads| threads as usize,
     );
@@ -121,10 +133,9 @@ pub(crate) fn run_seeds(
         for _ in 0..workers {
             scope.spawn(|| {
                 loop {
-                    let seed = next.fetch_add(1, Ordering::Relaxed);
-                    if seed >= first + count {
+                    let Some(&seed) = seeds.get(next.fetch_add(1, Ordering::Relaxed)) else {
                         break;
-                    }
+                    };
                     let mut log = Vec::new();
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         run(seed, &mut log)
@@ -157,7 +168,7 @@ pub(crate) fn run_seeds(
             .collect::<Vec<_>>()
             .join("\n")
     );
-    count
+    count as u64
 }
 
 /// Raw saved names, including both a service-name collision and a same-Name

@@ -34,7 +34,7 @@ use super::property_edit::{decode_for_property_edit, decode_for_row_chunks};
 use super::*;
 use crate::settings::codec_sim::captured_input;
 pub(crate) use crate::settings::codec_sim::same_document;
-use crate::tests::support::{SimRng, run_seeds};
+use crate::tests::support::{SimRng, run_seeds, run_seeds_and};
 
 /// One seed of each kind of the codec simulation's documents.
 const SEEDS: u64 = 24;
@@ -1140,9 +1140,13 @@ fn run_row_reader_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
             .map_err(failed("a property given"))?;
         let mut expected = bare(&whole);
         for row in rows {
-            let value = whole.instances[row].properties.get(name);
-            let properties = &mut expected.instances[row].properties;
-            properties.extend(value.map(|value| (name.clone(), value.clone())));
+            let (whole, expected) = (&whole.instances[row], &mut expected.instances[row]);
+            let value = whole.properties.get(name);
+            (expected.properties).extend(value.map(|value| (name.clone(), value.clone())));
+            // The attributes are stored under this name too.
+            if name == "Attributes" {
+                expected.attributes.clone_from(&whole.attributes);
+            }
         }
         if !same_document(&given, &expected) {
             return Err(format!("the property {name:?} given alone differs"));
@@ -1200,7 +1204,7 @@ fn run_row_reader_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
 
 #[test]
 fn row_reads_give_what_the_whole_decode_gives() {
-    run_seeds(SEEDS, run_row_reader_seed);
+    run_seeds_and(SEEDS, &[68], run_row_reader_seed);
 }
 
 /// A frame of no content, with its checksum, under a digest that matches,

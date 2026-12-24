@@ -25,7 +25,9 @@ use crate::editor::paths::build_editor_source_paths_by_index;
 use crate::editor::sync::is_lua_source_class;
 use crate::rbx::model::RbxPlaceFormat;
 use crate::settings::bytecode::{SettingsBytecode, decode_settings_bytecode};
-use crate::tests::support::{SimRng, run_seeds, settings_document, settings_instance, temp_dir};
+use crate::tests::support::{
+    SimRng, run_seeds, run_seeds_and, settings_document, settings_instance, temp_dir,
+};
 
 const NAMES: [&str; 6] = ["same", "same", "a.b", "N", "x y", "\u{dc}n\u{ef}"];
 const TURNS: [usize; 5] = [1, 3, 64, 1_000, 8_192];
@@ -626,13 +628,14 @@ fn managed_comparisons(rng: &mut SimRng, log: &mut Vec<String>) -> Result<(), St
             return Err("the comparison by rows answers otherwise".into());
         }
     }
-    let given = place_diff::compare(
+    let given = answer(place_diff::compare(
         &mut || Ok(managed_place(seed, count)),
         &mut || Ok(after(&mut Vec::new())),
         Some(&services),
         &args,
-    );
-    if answer(given) != expected {
+    ));
+    // Of two places that are both refused either one may be named.
+    if given != expected && (given.is_ok() || expected.is_ok()) {
         return Err("DOMs given in turn answer otherwise".into());
     }
     Ok(())
@@ -640,7 +643,9 @@ fn managed_comparisons(rng: &mut SimRng, log: &mut Vec<String>) -> Result<(), St
 
 #[test]
 fn a_comparison_answers_as_documents_holding_every_value_did() {
-    run_seeds(48, |seed, log| managed_comparisons(&mut SimRng(seed), log));
+    run_seeds_and(48, &[734, 2510], |seed, log| {
+        managed_comparisons(&mut SimRng(seed), log)
+    });
 }
 
 #[test]

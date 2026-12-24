@@ -432,9 +432,10 @@ fn collision_groups_diff_json(old: &DecodedCollisionGroups, new: &DecodedCollisi
 }
 
 fn format_generic_value(value: Option<&Value>) -> Value {
-    let Some(value) = value else {
+    let Some(value) = value.map(crate::settings::held::resolve) else {
         return Value::Null;
     };
+    let value = &*value;
     match value {
         Value::String(text) => json!(summarize_string(text)),
         Value::Object(_)

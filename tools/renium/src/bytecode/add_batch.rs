@@ -1590,10 +1590,15 @@ impl BatchState<'_> {
             {
                 bail!("{role} {raw} lives in {}, not {service}", state.service);
             }
+            let removed = state.index.is_removed(row);
             let found = match below {
                 Some(path) => (state.index).below(&state.document, row, &Route::Text(path), raw)?,
+                None if removed => Located::Removed,
                 None => Located::At(row),
             };
+            if removed && !matches!(found, Located::At(_)) {
+                bail!("{role} {raw} was removed by an earlier op");
+            }
             return Ok(Some((store, found)));
         }
         let service = match named_service(raw, service) {
