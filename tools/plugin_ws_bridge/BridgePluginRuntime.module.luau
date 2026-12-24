@@ -4764,7 +4764,9 @@ function BridgePluginRuntime.start(context)
 		assert(p.runtimeId == Config.bridgeRuntimeId, "Performance target changed; select the current runtime")
 		local action = ({ snapshot = performance.snapshot, start = performance.start, stop = performance.stop,
 			heap = performance.heap, page = performance.page,
-			assets = function() return { ok = true, runtimeId = Config.bridgeRuntimeId, assets = requireChildModule("BridgeAssets").list(game, p.top) } end })[p.action]
+			assets = function()
+				return { ok = true, runtimeId = Config.bridgeRuntimeId, assets = requireChildModule("BridgeAssets").list(game, p.top) }
+			end })[p.action]
 		assert(action, "Unknown performance action")
 		return action(p)
 	end
