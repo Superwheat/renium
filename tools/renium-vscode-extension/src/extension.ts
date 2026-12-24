@@ -5,6 +5,7 @@ import * as vscode from "vscode";
 import {
   AutomationClient,
   editorBridgeWaitSeconds,
+  NoStudioError,
   type CommandRunResult,
 } from "./automationClient";
 import {
@@ -66,6 +67,8 @@ import {
   isLuaSourcePath,
   isReniumSettingsFileName,
   normalizeServices,
+  chooseProjectFolder,
+  editorProjectFolder,
   pickWorkspaceRoot,
   recordValue,
   resolveConfigPath,
@@ -244,6 +247,7 @@ type ExperienceChangeSnapshot = {
 };
 
 type ProjectRootConfigurationSnapshot = {
+  folder?: string;
   globalValue?: string;
   workspaceValue?: string;
   workspaceFolderValue?: string;
@@ -430,7 +434,7 @@ class RobloxSyncController {
       canUseStudioPushPipeline: () => this.canUseStudioPushPipeline(),
       noteStudioPushSkipped: (reason) => this.noteStudioPushSkipped(reason),
       pushEditorPathsNow: (paths, options) => this.pushEditorPathsNow(paths, options),
-      pushEditorDeleteNow: (request) => this.pushEditorDeleteNow(request),
+      pushEditorDeleteNow: (request) => this.pushEditorDeleteNow(request).catch(this.keepEditForStudio),
       noteProgrammaticEditorWrite: (request) => this.noteProgrammaticEditorWrite(request),
       isEditorLiveSyncActive: () => this.isEditorLiveSyncActive(),
       executeCommandBestEffort,
@@ -486,6 +490,7 @@ class RobloxSyncController {
       .getConfiguration("renium", vscode.Uri.file(root))
       .inspect<string>("projectRoot");
     return {
+      folder: root,
       globalValue: inspected?.globalValue,
       workspaceValue: inspected?.workspaceValue,
       workspaceFolderValue: inspected?.workspaceFolderValue,
@@ -493,10 +498,11 @@ class RobloxSyncController {
   }
 
   private async restoreProjectRootConfiguration(snapshot: ProjectRootConfigurationSnapshot): Promise<void> {
+    chooseProjectFolder(snapshot.folder);
     const root = this.getWorkspaceRoot();
     const configuration = vscode.workspace.getConfiguration("renium", vscode.Uri.file(root));
     const current = this.captureProjectRootConfiguration();
-    const updates: Array<[keyof ProjectRootConfigurationSnapshot, vscode.ConfigurationTarget]> = [
+    const updates: Array<["globalValue" | "workspaceValue" | "workspaceFolderValue", vscode.ConfigurationTarget]> = [
       ["globalValue", vscode.ConfigurationTarget.Global],
       ["workspaceValue", vscode.ConfigurationTarget.Workspace],
       ["workspaceFolderValue", vscode.ConfigurationTarget.WorkspaceFolder],
@@ -588,6 +594,9 @@ class RobloxSyncController {
       return;
     }
     try {
+      if (!fs.existsSync(path.join(projectRoot, "sourcemap.json"))) {
+        await this.runCommand(cfg.cliPath, ["sm"], projectRoot, "Sourcemap", 0, { quietLog: true });
+      }
       await setWorkspaceDefault(luau, "enabled", true, inspectSetting(luau, "enabled"));
       await setWorkspaceDefault(luau, "autogenerate", false, autogenerate);
       await setWorkspaceDefault(
@@ -608,6 +617,26 @@ class RobloxSyncController {
         `[renium] could not configure Luau sourcemap: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
+  }
+
+  /** With several folders open, moves to the project of the file in front. Live Sync keeps its own. */
+  public async followEditor(editor: vscode.TextEditor | undefined): Promise<void> {
+    await this.queue;
+    const folder = editorProjectFolder(vscode.window.activeTextEditor);
+    if (
+      folder
+      && folder !== pickWorkspaceRoot()
+      && !this.experienceChangeInProgress
+      && !this.liveSyncStartPromise
+      && !this.editorLiveSyncRuntimeEnabled
+      && !this.getConfig().editorLiveSyncEnabled
+    ) {
+      chooseProjectFolder(folder);
+      this.restoreActiveExperiencePlace();
+      await this.onConfigurationChanged();
+      return this.followEditor(vscode.window.activeTextEditor);
+    }
+    await this.configureLuauSourcemapForEditor(editor);
   }
 
   public configureLuauSourcemapForEditor(
@@ -960,6 +989,14 @@ class RobloxSyncController {
   private noteStudioPushSkipped(reason: string): void {
     this.output.appendLine(`[renium] Studio push skipped: ${reason}`);
   }
+
+  public keepEditForStudio = (error: unknown): "skipped" => {
+    if (!(error instanceof NoStudioError)) {
+      throw error;
+    }
+    this.noteStudioPushSkipped(error.message);
+    return "skipped";
+  };
 
   public async openMenu(): Promise<void> {
     const cfg = this.getConfig();
@@ -3807,7 +3844,7 @@ class RobloxSyncController {
           return;
         }
         this.logEditorChangedPaths("Editor -> Studio", pathsToPush, runCfg);
-        const outcome = await this.runEditorPush(pathsToPush, runCfg, options);
+        const outcome = await this.runEditorPush(pathsToPush, runCfg, options).catch(this.keepEditForStudio);
         if (outcome === "skipped") {
           await this.controlDaemonFileWrites(runCfg, "queue", pathsToPush);
         }
@@ -3932,7 +3969,7 @@ class RobloxSyncController {
       "editor-property",
       AUTOMATION_OP.setProperty,
       automationParameters,
-      { quietWait: true },
+      { quietWait: true, edit: true },
     );
     if (
       result.automationError?.c === "rejected"
@@ -3988,7 +4025,7 @@ class RobloxSyncController {
         ...(settingsId.length > 0 ? { settingsId } : {}),
         overridePackages: this.effectiveLiveSyncConfig(cfg).overridePackages,
       },
-      { quietWait: true },
+      { quietWait: true, edit: true },
     );
     return this.finishDirectEditorPush("delete", result, context);
   }
@@ -4113,7 +4150,7 @@ class RobloxSyncController {
         "editor-push",
         AUTOMATION_OP.push,
         parameters,
-        { quietWait: true },
+        { quietWait: true, edit: true },
       );
 
     if (result.code !== 0) {
@@ -4189,7 +4226,9 @@ class RobloxSyncController {
     const cfg = this.getConfig();
     const editorLiveSyncChanged = event?.affectsConfiguration("renium.editorLiveSyncEnabled") === true;
     const studioLiveSyncChanged = !event || event.affectsConfiguration("renium.studioLiveSyncEnabled");
-    const projectRootChanged = event?.affectsConfiguration("renium.projectRoot") === true;
+    const projectRootChanged = event?.affectsConfiguration("renium.projectRoot") === true
+      || (this.configuredProjectRoot !== undefined
+        && filesystemPathKey(this.configuredProjectRoot) !== filesystemPathKey(cfg.projectRoot));
     if (!this.configuredProjectRoot) {
       this.configuredProjectRoot = cfg.projectRoot;
       this.projectRootConfigurationSnapshot = this.captureProjectRootConfiguration();
@@ -4380,6 +4419,9 @@ class RobloxSyncController {
         this.setActiveTask(taskName);
         await task();
       } catch (err) {
+        if (err instanceof vscode.CancellationError) {
+          return;
+        }
         const failure = err instanceof Error ? err : new Error(String(err));
         this.output.appendLine(`[renium] task failed: ${taskName}: ${failure.message}`);
         this.output.show(true);
@@ -4465,7 +4507,7 @@ class RobloxSyncController {
     label: string,
     op: number,
     parameters: Record<string, unknown>,
-    options: { quietWait?: boolean; timeoutMs?: number } = {},
+    options: { quietWait?: boolean; timeoutMs?: number; edit?: boolean } = {},
   ): Promise<CommandRunResult> {
     return this.automationClient.runOperation(command, cfg, label, op, parameters, options);
   }
@@ -4942,6 +4984,7 @@ export function activate(context: vscode.ExtensionContext): void {
   } else {
     context.environmentVariableCollection.delete("PATH");
   }
+  chooseProjectFolder(editorProjectFolder(vscode.window.activeTextEditor));
   const controller = new RobloxSyncController(context);
   context.subscriptions.push(watchStudioAudioSettings(
     mode => controller.applyGlobalStudioAudio(mode),
@@ -5054,7 +5097,7 @@ export function activate(context: vscode.ExtensionContext): void {
     controller,
     fileExplorerController,
     vscode.window.onDidChangeActiveTextEditor((editor) => {
-      void controller.configureLuauSourcemapForEditor(editor);
+      void controller.followEditor(editor);
     }),
     vscode.window.registerCustomEditorProvider(
       SettingsStoreEditorProvider.viewType,
@@ -5199,10 +5242,10 @@ export function activate(context: vscode.ExtensionContext): void {
       controller.pushEditorPathsNow(paths, options),
     ),
     vscode.commands.registerCommand("renium.pushEditorPropertyNow", (request: EditorPropertyPushRequest) =>
-      controller.pushEditorPropertyNow(request),
+      controller.pushEditorPropertyNow(request).catch(controller.keepEditForStudio),
     ),
     vscode.commands.registerCommand("renium.pushEditorDeleteNow", (request: EditorDeletePushRequest) =>
-      controller.pushEditorDeleteNow(request),
+      controller.pushEditorDeleteNow(request).catch(controller.keepEditForStudio),
     ),
     vscode.commands.registerCommand("renium.noteProgrammaticEditorWrite", (request: ProgrammaticEditorWriteRequest) =>
       controller.noteProgrammaticEditorWrite(request),
