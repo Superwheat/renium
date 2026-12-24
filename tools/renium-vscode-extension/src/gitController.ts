@@ -526,7 +526,10 @@ export class GitController<TConfig extends GitControllerConfig> {
       const view = emptyGitViewState(
         cfg.projectRoot,
         vscode.workspace.isTrusted,
-        "No Git repository is connected. Use Connect Repo to initialize or configure one.",
+        // Git refuses a repository that belongs to another user and says what to do.
+        repoResult.stderr.includes("safe.directory")
+          ? repoResult.stderr.trim()
+          : "This folder has no Git repository yet. Connect Remote... sets one up.",
       );
       if (options.allowMissing) {
         return { view, entries: [], worktreeEntries: [], ahead: 0, behind: 0 };
@@ -545,7 +548,7 @@ export class GitController<TConfig extends GitControllerConfig> {
     const remoteResult = await this.runGitCommand(cfg, repoRoot, ["remote", "get-url", configuredRemote], "remote", { quiet: true });
     const remoteUrl = remoteResult.code === 0 ? remoteResult.stdout.trim() : undefined;
     if (options.requireRemote && !remoteUrl) {
-      throw new Error(`Git remote '${configuredRemote}' is not configured. Use the Git tab's Connect Repo action.`);
+      throw new Error(`Git remote '${configuredRemote}' is not configured. Use Connect Remote... in the Git tab.`);
     }
 
     if (options.fetch && remoteUrl) {
@@ -675,7 +678,7 @@ export class GitController<TConfig extends GitControllerConfig> {
 
   private requireGitRepoRoot(state: GitRepoState): string {
     if (!state.repoRoot) {
-      throw new Error(state.view.message || "No Git repository is connected.");
+      throw new Error(state.view.message || "This folder has no Git repository yet.");
     }
     return state.repoRoot;
   }
