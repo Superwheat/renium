@@ -26,7 +26,7 @@ use crate::settings::tree::{editor_child_stems, settings_children_by_parent};
 use crate::system::files::{
     atomic_write_file, canonical_path, create_unique_directory, exact_path_key,
     normalized_child_stem_key, path_extension_is, sanitize_name, service_settings_path, sha256_hex,
-    unless_gone,
+    symlink_refusal, unless_gone,
 };
 use crate::system::text::few;
 
@@ -2262,14 +2262,11 @@ fn stage_source_directory(
         if relative.as_os_str().is_empty() {
             continue;
         }
-        if entry.file_type().is_symlink() {
-            bail!(
-                "Projection sources cannot contain symlinks: {}",
-                entry.path().display()
-            );
-        }
         if path_is_ignored(loaded, entry.path())? {
             continue;
+        }
+        if entry.file_type().is_symlink() {
+            return Err(symlink_refusal(entry.path()));
         }
         if target.is_empty() && entry.depth() == 1 {
             let folder = entry.file_type().is_dir();

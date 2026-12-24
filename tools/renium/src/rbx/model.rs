@@ -59,7 +59,7 @@ use crate::snapshot::export::PublishFiles;
 use crate::system::files::{
     absolutize_under, canonical_path, create_output_writer, exact_path_key,
     is_service_settings_file_name, resolve_existing_project_root, service_settings_path,
-    validate_filesystem_instance_name, write_bytes_if_changed,
+    symlink_refusal, validate_filesystem_instance_name, write_bytes_if_changed,
 };
 use crate::system::text::few;
 
@@ -1117,10 +1117,7 @@ pub(crate) fn source_directory_instance(
         let child = child?;
         let child_type = child.file_type()?;
         if child_type.is_symlink() {
-            bail!(
-                "Source-only projects cannot contain symlinks: {}",
-                child.path().display()
-            );
+            return Err(symlink_refusal(&child.path()));
         }
         if !child_type.is_file() {
             continue;
@@ -1198,10 +1195,7 @@ fn append_source_only_children(
         }
         let file_type = entry.file_type()?;
         if file_type.is_symlink() {
-            bail!(
-                "Source-only projects cannot contain symlinks: {}",
-                path.display()
-            );
+            return Err(symlink_refusal(&path));
         }
         if file_type.is_dir() {
             let child_path_key = format!("{path_key}/{file_name}");

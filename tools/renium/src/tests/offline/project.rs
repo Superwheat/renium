@@ -1038,6 +1038,10 @@ fn a_converted_rojo_project_builds_what_rojo_builds() {
             "/gone does not exist; create it or correct the path",
         ),
         (
+            r#"{"Lighting": {"Out": {"$path": "../out"}}}"#,
+            "`rbx lka --source ../out --path Lighting.Out` and `rbx lk` keep a copy",
+        ),
+        (
             r#"{"Lighting": {"Owned": {"$path": "owned"}}}"#,
             "no Lighting.Owned, and renium.project.jsonc maps owned into it. Take it out of",
         ),

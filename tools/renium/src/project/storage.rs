@@ -13,7 +13,8 @@ use anyhow::{Context, Result, bail};
 
 use crate::bytecode::acquire_settings_file_locks;
 use crate::system::files::{
-    SERVICE_SETTINGS_FILE_NAME, absolutize_for_daemon, create_unique_directory, path_key,
+    SERVICE_SETTINGS_FILE_NAME, absolutize_for_daemon, create_unique_directory,
+    exact_path_key as path_slash, path_key,
 };
 
 use super::config::LoadedProject;
@@ -54,13 +55,24 @@ pub(crate) fn prepare(loaded: &LoadedProject) -> Result<()> {
                 .map(|mount| (mount.target.segments(), mount.source.clone())),
         );
     for (target, source) in sources {
+        if source.starts_with("..") {
+            let (source, target) = (path_slash(&source), target.join("."));
+            bail!(
+                "{target} is mapped to {source}, which is outside the project. Take it out of {}, then `rbx lka --source {source} --path {target}` and `rbx lk` keep a copy of it in the project",
+                loaded.path.display()
+            );
+        }
         super::config::validate_relative_portable_path(&source, "tree source")?;
+        let named = path_slash(&source);
         let source = absolutize_for_daemon(&loaded.root.join(source));
         if source.is_file() || (!source.is_dir() && source.extension().is_some()) {
             continue;
         }
         if source.starts_with(&instances) || instances.starts_with(&source) {
-            bail!("Mapped script sources must be separate from the project's instances directory");
+            bail!(
+                "{} is mapped to {named}, where Renium keeps its instances folder. Move the files of it into a folder of their own and map that",
+                target.join(".")
+            );
         }
         let mut store = instances.clone();
         for segment in &target {

@@ -785,6 +785,16 @@ pub(crate) fn fnv1a_hex(bytes: &[u8]) -> String {
     format!("{:016x}", fnv1a(bytes))
 }
 
+/// Why a folder of scripts is not read that holds the symlink `link`.
+pub(crate) fn symlink_refusal(link: &Path) -> anyhow::Error {
+    let real = canonical_path(link).unwrap_or_else(|_| link.to_path_buf());
+    anyhow::anyhow!(
+        "{} is a symlink, which a sync does not follow. Remove it, then `rbx lka --source {} --path SERVICE.NAME` and `rbx lk` keep a copy in the project",
+        link.display(),
+        strip_extended_prefix(real).display(),
+    )
+}
+
 pub(crate) fn absolutize_under(root: &Path, path: &Path) -> PathBuf {
     if path.is_absolute() {
         path.to_path_buf()
