@@ -178,7 +178,7 @@ rbx bs Workspace Map.Props --ground --push           # set down what floats
 
 | `op` | Fields |
 |---|---|
-| `add` (the default), `upsert` | `parent`, `name`, `class`; optional `ref`, `props`, `attrs`, `tags`, `source` or `sourceFile`. `upsert` updates a child of that name and class |
+| `add` (the default), `upsert` | `parent`, `name`, `class`; optional `ref`, `props`, `attrs`, `tags`, `source` or `sourceFile`. `upsert` updates a child of that name and class; a part or UI element of another class, or a folder that stands for a Model or a screen, becomes the new class |
 | `set` | `path`, then `props`, `attrs`, `tags`, `source`, `sourceFile` or `class` |
 | `clone` | `path`, `name`; optional `parent`, `ref`, `props`, `attrs`, `tags` |
 | `rename`, `move`, `remove` | `path` and `name`, `path` and `parent`, `path` |

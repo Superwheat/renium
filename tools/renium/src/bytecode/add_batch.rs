@@ -2421,7 +2421,7 @@ impl StoreState {
         });
         let same = (named.iter()).find(|row| at(**row).class_name == class_name);
         same.copied().or_else(|| match named[..] {
-            [row] if same_kind(&at(row).class_name, class_name) => Some(row),
+            [row] if becomes(&at(row).class_name, class_name) => Some(row),
             _ => None,
         })
     }
@@ -3058,15 +3058,15 @@ fn given_source(
     }
 }
 
-/// Whether both are interface elements or both are parts, of which a parent has
-/// one of a name and not one of each class.
-fn same_kind(left: &str, right: &str) -> bool {
+/// Whether an upsert of `class` means the one of that name that is a `held`:
+/// where both are interface elements or both are parts, of which a parent has one
+/// of a name, or a script's path or an op below it made a folder for it.
+fn becomes(held: &str, class: &str) -> bool {
     rbx_reflection_database::get().is_ok_and(|database| {
-        (["GuiObject", "BasePart"].iter()).any(|kind| {
-            [left, right]
-                .iter()
-                .all(|class| rbx_reflection_class_is_a(database, class, kind))
-        })
+        let is = |class: &str, kind| rbx_reflection_class_is_a(database, class, kind);
+        (["GuiObject", "BasePart"].iter()).any(|kind| is(held, kind) && is(class, kind))
+            || held == "Folder"
+                && (["GuiObject", "LayerCollector", "Model"].iter()).any(|kind| is(class, kind))
     })
 }
 

@@ -1070,6 +1070,20 @@ fn another_class_keeps_the_children_and_the_values_it_has_too() {
     };
     assert!(refused("Script").contains("Door is a TrussPart, which cannot become a Script"));
     assert!(refused("Sead").contains("Roblox has no class Sead; nearest: Seat"));
+
+    let over_folder = |class: &str| {
+        let op = json!([{"op": "upsert", "parent": "ReplicatedStorage", "name": "Shared", "class": class}]);
+        run_batch(&fx, &op.to_string()).unwrap()["ops"][0]["action"].clone()
+    };
+    assert_eq!(over_folder("Model"), "updated");
+    assert_eq!(over_folder("RemoteEvent"), "created");
+    let shared = fx.read_store("ReplicatedStorage");
+    let shared = (shared.instances.iter()).map(|item| (&*item.class_name, item.parent_index));
+    let config = ("ModuleScript", Some(1));
+    assert_eq!(
+        shared.collect::<Vec<_>>()[1..3],
+        [("Model", Some(0)), config]
+    );
 }
 
 #[test]
