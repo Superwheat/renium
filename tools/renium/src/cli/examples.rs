@@ -145,7 +145,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "as",
-        "Examples:\n  rbx as \"sports car\" --limit 10\n  rbx as \"coin icon\" --type Decal",
+        "Examples:\n  rbx as \"sports car\" --limit 10\n  rbx as \"smoke flipbook\" --type Decal --limit 12 --shot\n  rbx as 243660364,446111271 --shot",
     ),
     (
         "ai",
@@ -199,7 +199,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "sc",
-        "Examples:\n  rbx sc --studio\n  rbx sc -p 1 docs/menu.png\n  rbx sc --look-at Workspace.Dummy\n  rbx sc -p 1 --look-at Workspace.Shop --from 20,12,20 --no-ui\n  rbx sc --look-at Workspace.Cave --lit",
+        "Examples:\n  rbx sc --studio\n  rbx sc -p 1 docs/menu.png\n  rbx sc --look-at Workspace.Dummy\n  rbx sc -p 1 --look-at Workspace.Shop --from 20,12,20 --no-ui\n  rbx sc --look-at Workspace.Cave --lit\n  rbx sc --look-at ReplicatedStorage.Effects.Hit --frames-ms 0,60,120,250,500\n  rbx sc -p 1 --run 'VFX.hit(root().Position, 1)' --frames-ms 0,60,120,250,500",
     ),
     (
         "inp",

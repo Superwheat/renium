@@ -11,7 +11,7 @@ use super::presence::STUDIO_CONNECT_WAIT;
 use super::tools::{ScriptMapping, has_script_extension, resolve_read_target};
 use super::{client, op};
 use crate::app;
-use crate::cli::{BridgeConnectionArgs, ScreenReadArgs};
+use crate::cli::{BridgeConnectionArgs, ScreenReadArgs, ShotArgs};
 use crate::cloud;
 use crate::daemon::{daemon_control_request, daemon_project_root};
 use crate::project::config;
@@ -1205,7 +1205,7 @@ fn lift_trailing_input_options(tokens: &[String]) -> Result<TrailingInputOptions
 
 fn frame_offsets(times: &str) -> Result<Vec<u64>> {
     const USAGE: &str =
-        "Use `rbx inp --frames-ms 0,100,250,600 click PATH` (at most 12 offsets within 60 seconds)";
+        "Use --frames-ms 0,100,250,600 (at most 12 offsets within 60 seconds)";
     let offsets = times
         .split(',')
         .map(|s| s.trim().parse::<u64>())
@@ -1218,27 +1218,26 @@ fn frame_offsets(times: &str) -> Result<Vec<u64>> {
     Ok(offsets)
 }
 
-fn record_input(
+/// Records the client or view `what` names while `dispatch` acts on it, which
+/// is given the running recording and tells when it began, and shows the
+/// moments at `times` after that.
+fn record_action(
     times: &str,
     project: Option<&Path>,
-    player: Option<&str>,
-    dispatch: impl FnOnce() -> Result<Value>,
+    mut what: Value,
+    dispatch: impl FnOnce(&Value) -> Result<Value>,
 ) -> Result<Value> {
     let offsets = frame_offsets(times)?;
     let last = offsets.iter().max().copied().unwrap_or_default();
     let started = Instant::now();
-    let recording = daemon_result(
-        op::RECORD_START,
-        project,
-        json!({"player":player,"client":true,"fps":60,"audio":false,"maxSeconds":120}),
-        false,
-        None,
-    )?;
+    what["audio"] = json!(false);
+    what["maxSeconds"] = json!(120);
+    let recording = daemon_result(op::RECORD_START, project, what, false, None)?;
     let id = recording["recordingId"]
         .as_str()
         .context("Missing recording ID. Run `rbx re`")?;
     let action = Instant::now();
-    let outcome = dispatch();
+    let outcome = dispatch(&recording);
     if let Ok(result) = &outcome
         && let Some(sent) = result["actionUnixMs"].as_u64()
     {
@@ -1296,6 +1295,51 @@ fn record_input(
     sheet["video"] = json!(file);
     result["framesReview"] = sheet;
     Ok(result)
+}
+
+/// `sc --frames-ms`: the moments after an effect is played, or after the Luau
+/// of `--run` starts.
+pub(crate) fn shot_frames(args: &ShotArgs, times: &str) -> Result<()> {
+    let last = frame_offsets(times)?.into_iter().max().unwrap_or_default();
+    let code = args
+        .run
+        .as_deref()
+        .map(|code| crate::studio::automation::returning_luau_body(code, "--run code"))
+        .transpose()?;
+    let what = json!({
+        "player": args.player, "studio": args.studio, "client": args.client,
+        "view": args.view, "play": code.is_none(),
+    });
+    let mut result = record_action(times, None, what, |recording| {
+        let mut said = json!({ "actionUnixMs": recording["startedUnixMs"] });
+        for key in ["actionUnixMs", "effect", "looksWrong", "view"] {
+            if !recording[key].is_null() {
+                said[key] = recording[key].clone();
+            }
+        }
+        if let Some(code) = &code {
+            let client = recording["client"] == true;
+            let run = json!({
+                "code": format!("return DateTime.now().UnixTimestampMillis, (function(...) {code}\nend)(...)"),
+                "client": client,
+                "edit": !client,
+                "player": args.player,
+                "timeout": last / 1000 + 10,
+            });
+            let mut answer = daemon_result(op::LUAU, None, run, false, Some(&args.bridge))?;
+            let returned = answer["results"].as_array_mut();
+            let returned = returned.context("--run gave no answer; run it with `rbx l`")?;
+            said["actionUnixMs"] = json!(returned.remove(0).as_f64().unwrap_or_default() as u64);
+            if returned.iter().any(|value| !value.is_null()) {
+                said["result"] = crate::studio::automation::returned_value(&answer);
+            }
+        }
+        Ok(said)
+    })?;
+    if app::output::compact_text_output() {
+        crate::studio::automation::compact_input_result(op::INPUT, &mut result, None);
+    }
+    app::output::print_json_result(&result, false)
 }
 
 fn acts(actions: &[Value]) -> bool {
@@ -1418,7 +1462,8 @@ pub(crate) fn input(mut args: InputArgs, project: Option<&Path>) -> Result<()> {
         )
     };
     let input = if let Some(times) = args.frames_ms.as_deref() {
-        record_input(times, project, args.player.as_deref(), dispatch)
+        let client = json!({"player":args.player,"client":true});
+        record_action(times, project, client, |_| dispatch())
     } else {
         dispatch()
     };
@@ -1765,7 +1810,7 @@ mod open_check_tests {
             frame_offsets("0,100ms")
                 .unwrap_err()
                 .to_string()
-                .contains("rbx inp --frames-ms")
+                .contains("--frames-ms 0,100")
         );
         for (duration, ms) in [
             ("5.0", 5000),
@@ -1870,9 +1915,59 @@ mod open_check_tests {
             }
             json!({"recordingId":"r"})
         }));
-        let outcome = record_input("0", None, None, || bail!("no input"));
+        let outcome = record_action("0", None, json!({}), |_| bail!("no input"));
         crate::daemon::TEST_DAEMON.set(None);
         assert_eq!(outcome.unwrap_err().to_string(), "no input");
+    }
+
+    #[test]
+    fn moments_count_from_the_play_of_an_effect_or_the_start_of_the_code() {
+        use clap::FromArgMatches;
+        let ask = |line: &[&str]| {
+            let matches = ShotArgs::augment_args(clap::Command::new("sc"))
+                .try_get_matches_from([&["sc"][..], line].concat())
+                .map_err(|error| error.to_string())?;
+            let args = ShotArgs::from_arg_matches(&matches).unwrap();
+            let times = args.frames_ms.clone().unwrap();
+            let (outcome, answer, _) =
+                app::output::capture_output(app::output::CaptureMode::Text, || {
+                    shot_frames(&args, &times)
+                });
+            outcome
+                .map(|()| answer.unwrap())
+                .map_err(|error| format!("{error:#}"))
+        };
+        crate::daemon::TEST_DAEMON.set(Some(|operation, params| match operation {
+            op::RECORD_START => {
+                assert_eq!(params["maxSeconds"], 120);
+                let plays = params["play"] == true;
+                assert_eq!(plays, params["view"]["lookAt"] == "ReplicatedStorage.Hit");
+                json!({
+                    "recordingId": "r", "startedUnixMs": 1000, "client": !plays,
+                    "actionUnixMs": plays.then_some(1500),
+                    "effect": plays.then_some("1 burst of 30 particles, gone after 0.5 s"),
+                })
+            }
+            op::LUAU => {
+                assert_eq!((&params["client"], &params["edit"]), (&json!(true), &json!(false)));
+                let code = params["code"].as_str().unwrap();
+                assert!(code.starts_with("return DateTime.now().UnixTimestampMillis, "));
+                assert!(code.contains("VFX.hit(root(), 1)"));
+                json!({ "results": [2000.0, "done"] })
+            }
+            _ => json!({ "path": "missing.mp4" }),
+        }));
+        let played = ask(&["--look-at", "ReplicatedStorage.Hit", "--frames-ms", "0,1"]).unwrap();
+        let ran = ask(&["-p", "1", "--run", "VFX.hit(root(), 1)", "--frames-ms", "0"]).unwrap();
+        crate::daemon::TEST_DAEMON.set(None);
+        assert_eq!(played["effect"], "1 burst of 30 particles, gone after 0.5 s");
+        assert_eq!(ran["result"], "done");
+        for (answer, action) in [(&played, "played"), (&ran, "ran")] {
+            assert!(answer["framesReviewError"].is_string(), "{action}: {answer}");
+        }
+        assert!(ask(&["--run", "f()"]).unwrap_err().contains("--frames-ms"));
+        assert!(ask(&["--frames-ms", "0", "--crop", "Hud"]).is_err());
+        assert!(ask(&["--frames-ms", "0", "--run", "f("]).unwrap_err().contains("--run code"));
     }
 
     #[test]

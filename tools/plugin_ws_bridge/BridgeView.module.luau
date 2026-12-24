@@ -91,7 +91,7 @@ end
 -- `context`: `find(path)` gives an instance or nil and an error, `box(target)`
 -- the place and size of its visible parts, `load(target, seconds)` waits for its
 -- meshes and says how many are missing, `set` writes a property and `move` a
--- parent without a Live Sync change.
+-- parent without a Live Sync change, `effects` is BridgeEffects.
 function BridgeView.create(context)
 	local RunService = game:GetService("RunService")
 	local HttpService = game:GetService("HttpService")
@@ -164,12 +164,21 @@ function BridgeView.create(context)
 	end
 
 	-- A copy of `thing` that only stands there, and the box of what it shows.
+	-- Effects without a part of their own get one.
 	local function standIn(thing)
 		local slot, copy = Instance.new("Model"), thing:Clone()
 		if copy == nil then
 			return nil
 		end
 		copy.Parent = slot
+		if slot:FindFirstChildWhichIsA("PVInstance", true) == nil then
+			local holder = Instance.new("Part")
+			holder.Size, holder.Transparency, holder.CanCollide = Vector3.one, 1, false
+			for _, object in if copy:IsA("Folder") then copy:GetChildren() else { copy } do
+				object.Parent = holder
+			end
+			holder.Parent = slot
+		end
 		for _, object in slot:GetDescendants() do
 			if object:IsA("LuaSourceContainer") or object:IsA("Sound") then
 				object:Destroy()
@@ -189,7 +198,7 @@ function BridgeView.create(context)
 	-- Shows what is stored outside Workspace for the time of a picture. The
 	-- things of a folder stand side by side in rows, the tallest first.
 	local function shelve(target, view, camera)
-		local things = if target:IsA("PVInstance") then { target } else target:GetChildren()
+		local things = if target:IsA("PVInstance") or context.effects.isOne(target) then { target } else target:GetChildren()
 		local slots, room, note = {}, 0, nil
 		for index, thing in things do
 			if #slots == MOST_STORED then
@@ -340,8 +349,9 @@ function BridgeView.create(context)
 			if shown then
 				box, size = context.box(shown)
 			end
+			view.effects = if shown then context.effects.of(shown) else {}
 			if box == nil then
-				error(`{path} has no visible parts {if RunService:IsRunning() then "on this client " else ""}to look at`, 0)
+				error(`{path} has no visible parts or effects {if RunService:IsRunning() then "on this client " else ""}to look at`, 0)
 			end
 			local left = context.load(shown, LOADING_SECONDS)
 			if left > 0 then
@@ -377,6 +387,10 @@ function BridgeView.create(context)
 		for _ = 1, 3 do
 			RunService.Heartbeat:Wait()
 		end
+		local effect, full = context.effects.tell(view.effects, false)
+		if shown ~= target then
+			task.wait(full)
+		end
 		local actual = view.actual or camera.CFrame
 		local look, from = actual.LookVector, actual.Position - origin
 		return {
@@ -386,6 +400,7 @@ function BridgeView.create(context)
 			fov = view.fov,
 			held = (actual.Position - view.goal.Position).Magnitude < 1 and look:Dot(view.goal.LookVector) > 0.999,
 			note = if #notes > 0 then table.concat(notes, "; ") else nil,
+			effect = effect,
 		}
 	end
 
@@ -401,8 +416,20 @@ function BridgeView.create(context)
 			end
 			local failed = finish(params.token)
 			return { ok = failed == nil, error = failed }
+		elseif params.action == "play" then
+			local view = views[params.token]
+			if view == nil then
+				return { ok = false, error = "Camera capture token is stale" }
+			end
+			context.effects.play(view.effects, function(...)
+				if views[params.token] == view then
+					put(view.undo, ...)
+				end
+			end)
+			local at = DateTime.now().UnixTimestampMillis
+			return { ok = true, actionUnixMs = at, effect = context.effects.tell(view.effects, true) }
 		elseif params.action ~= "prepare" then
-			return { ok = false, error = "cameraCapture action must be prepare or restore" }
+			return { ok = false, error = "cameraCapture action must be prepare, play or restore" }
 		end
 		local active = 0
 		for _ in views do
@@ -412,7 +439,7 @@ function BridgeView.create(context)
 			return { ok = false, error = "Too many camera captures are active" }
 		end
 		local token = HttpService:GenerateGUID(false)
-		local view = { undo = {}, leaseId = if params.seconds then nil else leaseId }
+		local view = { undo = {}, effects = {}, leaseId = if params.seconds then nil else leaseId }
 		views[token] = view
 		local ok, result = pcall(prepare, params, view)
 		if not ok then
