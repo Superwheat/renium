@@ -2828,14 +2828,19 @@ pub(crate) fn ensure_agent_instructions(root: &Path) -> Result<()> {
 
 /// Rewrites the project's guide copies when their text differs from this
 /// build's and says what it wrote; a copy that differs only in line endings
-/// (a CRLF checkout) counts as current.
+/// (a CRLF checkout) counts as current. A command that `only_reads` puts none
+/// into a project that has none yet.
 pub(crate) fn refresh_outdated_agent_instructions(
     project: Option<&Path>,
+    only_reads: bool,
 ) -> Result<Option<String>> {
     let Some(root) = agent_files_root(project)? else {
         return Ok(None);
     };
     let had_guides = root.join(PROJECT_INSTRUCTIONS_FILE).exists();
+    if only_reads && !had_guides {
+        return Ok(None);
+    }
     let same_text = |path: &Path, expected: &[u8]| {
         fs::read(path).is_ok_and(|contents| without_carriage_returns(&contents) == expected)
     };
@@ -4084,6 +4089,16 @@ mod tests {
             ),
             ("test with two players", "rbx play -p 2: ", "Roblox: "),
             (
+                "rejoin and read the save",
+                "rbx test --rejoin: ",
+                "rbx docs best-practices/saves: ",
+            ),
+            (
+                "seed an old save",
+                "rbx play --seed: ",
+                "rbx docs best-practices/saves: ",
+            ),
+            (
                 "change many buttons at once",
                 "rbx bs --where: ",
                 "Roblox: ",
@@ -4139,7 +4154,8 @@ mod tests {
         );
         assert_eq!(value["tree"]["ReplicatedStorage"]["$path"], "src/shared");
         assert!(root.join(PROJECT_INSTRUCTIONS_FILE).is_file());
-        let refreshed = || refresh_outdated_agent_instructions(Some(&root.join(PROJECT_FILE_NAME)));
+        let project = root.join(PROJECT_FILE_NAME);
+        let refreshed = || refresh_outdated_agent_instructions(Some(&project), false);
         assert_eq!(refreshed()?, None);
         fs::remove_dir_all(root.join(PROJECT_GUIDES_DIRECTORY))?;
         let every = format!(
@@ -4148,6 +4164,11 @@ mod tests {
         );
         assert_eq!(refreshed()?, Some(every));
         fs::remove_file(root.join(PROJECT_INSTRUCTIONS_FILE))?;
+        assert_eq!(
+            refresh_outdated_agent_instructions(Some(&project), true)?,
+            None
+        );
+        assert!(!root.join(PROJECT_INSTRUCTIONS_FILE).exists());
         let added = "added the agent guides RENIUM.md and RENIUM/".to_string();
         assert_eq!(refreshed()?, Some(added));
         fs::remove_file(root.join(PROJECT_FILE_NAME))?;
@@ -4259,8 +4280,9 @@ mod tests {
         for path in &removed {
             fs::write(path, "old guide").unwrap();
         }
-        let refreshed =
-            || refresh_outdated_agent_instructions(Some(&root.join(PROJECT_FILE_NAME))).unwrap();
+        let refreshed = || {
+            refresh_outdated_agent_instructions(Some(&root.join(PROJECT_FILE_NAME)), true).unwrap()
+        };
         assert_eq!(
             refreshed().unwrap(),
             format!(

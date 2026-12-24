@@ -16,6 +16,7 @@ use crate::app::output::{
 };
 use crate::app::timing::{current_millis, elapsed_ms, log_timing};
 use crate::automation::reconcile::{holds_digest, note_not_taken};
+use crate::automation::requires::{astray_files, note_astray};
 use crate::automation::{op, presence::OPENS_STUDIO};
 use crate::bytecode::{
     SettingsFileLock, acquire_settings_file_locks, parse_path_and_ordinals, place_editor_target,
@@ -1855,9 +1856,16 @@ pub(crate) fn push_checked_result(mut args: PushEditorChangesArgs) -> Result<Val
     if !args.verify && !args.no_check {
         crate::cli::syntax::ensure_script_files_parse(&args.paths)?;
     }
-    push_editor_changes_via(args, |operation, project, mut parameters, approved| {
-        parameters[OPENS_STUDIO] = json!(true);
-        daemon_control_request(operation, project, parameters, approved)
+    let scripts = args.paths.clone();
+    std::thread::scope(|scope| {
+        let astray = scope.spawn(|| astray_files(&scripts));
+        let send = |operation, project: Option<&Path>, mut parameters: Value, approved| {
+            parameters[OPENS_STUDIO] = json!(true);
+            daemon_control_request(operation, project, parameters, approved)
+        };
+        let mut result = push_editor_changes_via(args, send)?;
+        note_astray(&mut result, astray.join().unwrap_or_default());
+        Ok(result)
     })
 }
 

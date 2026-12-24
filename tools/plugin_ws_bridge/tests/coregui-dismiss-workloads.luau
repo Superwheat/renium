@@ -965,27 +965,29 @@ do
 
 	local loading = new("ScreenGui", playerGui, { Name = "Loading", DisplayOrder = 9 })
 	local cover = gui("Frame", loading, "Cover", 0, -58, 1280, 720, { BackgroundTransparency = 0, Active = true })
-	assert(screen() == "Loading.Cover covers the screen", screen())
+	local gone = "Loading.Cover covers the screen; `rbx wait -p 1 'not Loading.Cover'` waits for the end of it"
+	assert(screen() == gone, screen())
 	gui("TextButton", cover, "Play", 600, 500, 80, 40, { Text = "Play" })
 	assert(screen() == "Loading.Cover is open; its buttons: Loading.Cover.Play", screen())
 	assert(api.coveredBy() == nil, "a menu with a button does not go by itself")
 	cover:Destroy()
 	local poster = gui("ImageLabel", loading, "Poster", 0, -58, 1280, 720, { Image = "poster" })
-	assert(screen() == "Loading.Poster covers the screen" and api.coveredBy() == "Loading.Poster", screen())
+	gone = string.gsub(gone, "Cover", "Poster")
+	assert(screen() == gone and api.coveredBy() == "Loading.Poster", screen())
 	daily.Visible = true
 	local leave = gui("TextButton", body, "Leave", 350, 440, 80, 40, { Text = "Back" })
-	assert(screen() == "Loading.Poster covers the screen", "a window under a loading screen is not seen: " .. screen())
+	assert(screen() == gone, "a window under a loading screen is not seen: " .. screen())
 	leave:Destroy()
 	daily.Visible = false
 	local play = gui("TextButton", loading, "Play", 600, 600, 80, 40, { Text = "Play" })
-	assert(api.coveredBy() == nil, "a menu with a button beside its picture does not go by itself")
+	assert(screen() == "Loading.Poster covers the screen" and api.coveredBy() == nil, "a menu with a button beside its picture does not go by itself")
 	play:Destroy()
 	assert(api.gui.read("Main") == "shown, behind Loading.Poster, which covers the screen", api.gui.read("Main"))
 	assert(api.gui.read("Loading") == "shown" and string.find(api.gui.read("Main.HUD.Shop"), "@50,378, behind Loading.Poster", 1, true))
 	loading.Name = "Effects"
 	assert(screen() == nil and api.gui.read("Main") == "shown", "a picture by itself may be a vignette")
 	local progress = gui("TextLabel", poster, "Progress", 600, 500, 80, 40, { Text = "30%" })
-	assert(screen() == "Effects.Poster covers the screen", screen())
+	assert(api.coveredBy() == "Effects.Poster", screen())
 	poster.ImageTransparency = 0.8
 	assert(screen() == nil, "it is fading out")
 	progress:Destroy()
@@ -1341,7 +1343,10 @@ do
 			== "missing: Path segment 'Close' matched nothing under Main.HUD. Nearby: Main.HUD.Shop, Main.HUD.Timer, Main.HUD.Coins. Elsewhere: Main.Window.Close",
 		read("Main.HUD.Close.Text")
 	)
-	assert(read("Buy") == read("Main.Window.Buy") and read("Shop.Text") == "Shop" and read("HUD.Shop") == read("Main.HUD.Shop"))
+	assert(read("Buy") == read("Main.Window.Buy") and read("Shop.Text") == "Shop")
+	assert(string.find(read("HUD.Shop"), "Path segment 'HUD' matched nothing under PlayerGui", 1, true), "a path starts at a screen")
+	new("Folder", hud, { Name = "Rewards" })
+	assert(string.find(read("Rewards"), "Path segment 'Rewards' matched nothing under PlayerGui", 1, true), "only what can be seen is meant")
 	assert(string.find(read("Shop.IsOpen"), "Path segment 'Shop' matched nothing under PlayerGui", 1, true), read("Shop.IsOpen"))
 	assert(string.find(read("PlayerGui.Buy"), "Path segment 'Buy' matched nothing under PlayerGui", 1, true), read("PlayerGui.Buy"))
 	assert(readScreen({ wait = "Shop", seconds = 0 }).state == "Main.HUD.Shop is there")

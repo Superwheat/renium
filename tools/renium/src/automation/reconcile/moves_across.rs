@@ -15,7 +15,6 @@ use crate::bytecode::add_batch::{apply_store_batch, parse_batch_ops};
 use crate::bytecode::edit::collect_settings_subtree_preorder;
 use crate::bytecode::target::MappedStores;
 use crate::project::storage::store_service_name;
-use crate::project::structural::move_instances_between_service_stores;
 use crate::settings::tree::settings_children_by_parent;
 use crate::snapshot::export::is_store_path;
 use crate::system::files::create_unique_directory;
@@ -123,12 +122,11 @@ impl Bench {
     }
 
     fn across(&self, (from, id): (&str, &str), (to, parent): (&str, &str)) -> Result<String> {
-        let files = (self.file(from), self.file(to));
-        let ids = [id.to_string()];
-        let moved = ScriptFiles::Moved;
-        let (_, ids, _) =
-            move_instances_between_service_stores(&files.0, &ids, &files.1, parent, moved)?;
-        ids.into_iter().next().context("A move names what it moved")
+        self.change(&json!([
+            { "op": "move", "service": from, "path": id, "into": to, "parent": parent },
+        ]))?;
+        let moved = self.children(to, parent)?.pop();
+        moved.context("A move puts what it moved last")
     }
 
     /// The instance of that name anywhere in a store, with its parent.

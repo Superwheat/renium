@@ -5,7 +5,7 @@ Good: the same scene measures faster and looks and plays the same.
 Studio draws one frame in four in a window nobody focuses. On Windows `perf`, recordings and chunks that time frames lift that while they measure. A reply that says `held` measured such a window all the same: do what it names and measure again.
 
 1. Find what limits the game.
-   - Worse the longer one plays: a leak. `rbx sg -E '^\s+[\w.]*(Stepped|Heartbeat|Pre\w+|Post\w+):Connect' --fn` prints the frame loops nothing can disconnect; the one started per spawn, hit or remote is it. None: repeat the trigger as in step 2, then `rbx perf heap --server` or `-p 1`. `InstanceCount` does not show leaks.
+   - Worse the longer one plays: a leak. `rbx sg --unkept` prints the connections made again and again that nothing ends, each with what makes it. None: repeat the trigger as in step 2, then `rbx perf heap --server` or `-p 1`. `InstanceCount` does not show leaks.
    - Always slow: `play -s --at` the place, `perf -p 1 --seconds 5`, and `--server` when the cause is unclear. `limit` names what takes the frame. Rendering or the GPU: `perf scene -p 1` lists models, meshes, materials, shadows and lights by what they add to the picture. Physics: its `physics`, or `perf scene --server`. Scripts: `scripts`.
    - Spikes: `perf start -p 1`, cause one, `perf stop -p 1`; `slowestFrames` says what took `longer`.
    - Memory: `perf assets -p 1` lists textures, meshes and sounds by size with who uses them.

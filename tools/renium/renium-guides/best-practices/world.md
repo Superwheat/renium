@@ -14,7 +14,7 @@ The list skips whatever touches something, so most trees in a forest. For those 
 **Terrain, or a world of thousands of studs**
 1. `rbx terrain --help` shows a world file: a height function or a PNG height map, materials by slope and height, water, caves, roads and rivers as `path`, props with a `where`, walls. Write that file, no voxels and no scatter script.
 2. `rbx terrain world.luau` builds it in the project in seconds. Read its map and `looksWrong` (holes, places out of reach, pits, things in the air) and repeat until both are right, then `--push`.
-3. Judge it as a player: `rbx sc --from 0,60 --look-at -300,-300`, where X,Z is his eyes on the ground there, at three places. In Play one `rbx go 1500,900 -p 1` over the way that matters.
+3. Judge it as a player: `rbx sc --from 0,60 --look-at -300,-300`, where X,Z is eye height above the ground there, at three places. In Play one `rbx go 1500,900 -p 1` over the way that matters.
 
 To change finished ground give `from`, `to` and `height(x, z, y, material)`: where it returns nil the ground stays. Flatten a road by the height `path` gives, not by the land under it. In `math.noise(x / 900 + seed, z / 900)` whole numbers alone give 0. `rbx terrain` without a file judges the saved world.
 

@@ -11,7 +11,6 @@ use crate::editor::paths::{
     script_place, selected_editor_source_paths,
 };
 use crate::project::package_links::LinkEnforcement;
-use crate::project::structural::move_instances_between_service_stores;
 use crate::settings::tree::{
     editor_child_stems, editor_service_root_index, settings_children_by_parent,
 };
@@ -1220,7 +1219,6 @@ impl Stores<'_> {
 
     fn apply(&mut self, steps: Vec<Step>, tried: &mut HashSet<[String; 3]>) -> Result<bool> {
         let mut ops = Vec::new();
-        let mut across = Vec::new();
         let mut made = HashMap::new();
         for Step { id, from, to } in steps {
             let (service, name) = (&to[0], &to[to.len() - 1]);
@@ -1242,28 +1240,20 @@ impl Stores<'_> {
                 self.went.push([from, stands]);
                 continue;
             }
-            let ready = ops.len();
             let parent = self.folder(folder, &id, &mut made, &mut ops)?;
-            if from[0] == *service {
-                ops.push(json!({ "op": "move", "service": service, "path": id, "parent": parent }));
-            } else if ops.len() == ready && !parent.starts_with('#') {
-                across.push((from[0].clone(), id, service.clone(), parent));
-            } else {
-                tried.remove(&["move".to_string(), id.clone(), place_key(&to)]);
-                continue;
-            }
+            ops.push(json!({
+                "op": "move",
+                "service": from[0],
+                "path": id,
+                "into": service,
+                "parent": parent,
+            }));
             self.went.push([from.clone(), [folder, &[now]].concat()]);
         }
-        if ops.is_empty() && across.is_empty() {
+        if ops.is_empty() {
             return Ok(false);
         }
-        if !ops.is_empty() {
-            self.batch(&json!(ops))?;
-        }
-        for (from, id, to, parent) in across {
-            let (from, to) = (self.file(&from), self.file(&to));
-            move_instances_between_service_stores(&from, &[id], &to, &parent, ScriptFiles::Moved)?;
-        }
+        self.batch(&json!(ops))?;
         self.read.clear();
         Ok(true)
     }
