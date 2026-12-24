@@ -2,6 +2,7 @@ pub(crate) mod commands;
 pub(crate) mod config;
 pub(crate) mod experience;
 pub(crate) mod layout;
+pub(crate) mod localization;
 pub(crate) mod package_links;
 pub(crate) mod place_diff;
 pub(crate) mod place_diff_values;

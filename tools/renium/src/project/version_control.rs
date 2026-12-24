@@ -10,6 +10,7 @@ use rayon::prelude::*;
 use serde_json::{Map, Value, json};
 
 use crate::app::output::{JsonParts, print_json_output, visible};
+use crate::automation::reconcile::store_instances_equal;
 use crate::bytecode::edit::{fresh_id_start, next_editor_settings_id_fast};
 use crate::bytecode::stabilize_reference_output;
 use crate::bytecode::value_text::{Place, value_text};
@@ -1232,21 +1233,6 @@ fn settings_parent_id(document: &SettingsBytecode, index: usize) -> Option<Strin
         .map(|parent| parent.settings_id.clone())
 }
 
-fn vc_instance_equal(
-    a_doc: &SettingsBytecode,
-    a: usize,
-    b_doc: &SettingsBytecode,
-    b: usize,
-) -> bool {
-    let ia = &a_doc.instances[a];
-    let ib = &b_doc.instances[b];
-    ia.name == ib.name
-        && ia.class_name == ib.class_name
-        && settings_parent_id(a_doc, a) == settings_parent_id(b_doc, b)
-        && ia.properties == ib.properties
-        && ia.attributes == ib.attributes
-}
-
 // Two branches that pulled the same Studio-created instance carry the same id,
 // name, class, parent and UniqueId; differing property edits merge like any
 // other three-way change instead of producing a second copy. Studio's other ids
@@ -1358,11 +1344,13 @@ impl VcMergeContext<'_> {
 
     fn merge_maps(
         &mut self,
-        base: &Map<String, Value>,
+        base: Option<&Map<String, Value>>,
         ours: &Map<String, Value>,
         theirs: &Map<String, Value>,
         label: &str,
     ) -> Map<String, Value> {
+        let (document, nothing) = (self.document, Map::new());
+        let (known, base) = (base.is_some(), base.unwrap_or(&nothing));
         if ours == theirs || theirs == base {
             return ours.clone();
         }
@@ -1399,13 +1387,25 @@ impl VcMergeContext<'_> {
                 } else {
                     VcConflictKind::Attribute
                 };
+                // An instance holds the default of its class where it says none.
+                let held = |value: Option<&Value>| {
+                    let default = || {
+                        let database = rbx_reflection_database::get().ok();
+                        crate::settings::equivalence::reflection_default_settings_value(
+                            database.filter(|_| label == "property")?,
+                            &document.instances[self.index].class_name,
+                            key,
+                        )
+                    };
+                    value.cloned().or_else(default)
+                };
                 let conflict = self.conflict(
                     kind,
                     Some(key),
                     VcConflictValues {
-                        base: b.cloned(),
-                        ours: o.cloned(),
-                        theirs: t.cloned(),
+                        base: known.then(|| held(b)).flatten(),
+                        ours: held(o),
+                        theirs: held(t),
                     },
                     format!(
                         "{label} {key}: ours={} theirs={} (base={})",
@@ -2530,7 +2530,6 @@ fn merge_prepared_settings_documents(
 
     let mut merged: Vec<VcMergedInstance> = Vec::new();
     let mut merged_ids: HashSet<&str> = HashSet::new();
-    let empty_properties = Map::new();
     let mut removals = Removals::new();
     let no_remap = HashMap::new();
     let sides = MergeSides::new([ours, theirs], [&no_remap, &theirs_id_remap], &service);
@@ -2608,13 +2607,13 @@ fn merge_prepared_settings_documents(
                     },
                 );
                 let properties = merge_context.merge_maps(
-                    base_inst.map_or(&empty_properties, |instance| &instance.properties),
+                    base_inst.map(|instance| &instance.properties),
                     &instance.properties,
                     &theirs_inst.properties,
                     "property",
                 );
                 let attributes = merge_context.merge_maps(
-                    base_inst.map_or(&empty_properties, |instance| &instance.attributes),
+                    base_inst.map(|instance| &instance.attributes),
                     &instance.attributes,
                     &theirs_inst.attributes,
                     "attribute",
@@ -2630,7 +2629,7 @@ fn merge_prepared_settings_documents(
                 merged_ids.insert(id);
             }
             (Some(base_index), None) => {
-                if vc_instance_equal(base, base_index, ours, ours_index)
+                if store_instances_equal(Some(&service), base, base_index, ours, ours_index)
                     && !ours_source_changes.contains(id)
                 {
                     continue;
@@ -2688,7 +2687,7 @@ fn merge_prepared_settings_documents(
             continue;
         }
         if let Some(base_index) = base_ids.get(id.as_str()).copied() {
-            if vc_instance_equal(base, base_index, theirs, theirs_index)
+            if store_instances_equal(Some(&service), base, base_index, theirs, theirs_index)
                 && !theirs_source_changes.contains(id)
             {
                 continue;

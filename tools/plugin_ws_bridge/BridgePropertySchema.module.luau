@@ -102,8 +102,10 @@ local function isRbxDomPropertySerializable(propertyData)
 	return true
 end
 
+-- A LocalizationTable gives and takes its hidden Contents through methods.
 local function isStudioEditableProperty(propertyData)
-	return not hasBlockedStudioPropertyTag(propertyData) and isRbxDomPropertySerializable(propertyData)
+	local throughMethods = propertyData.Name == "Contents" and propertyData.Scriptability == "Custom"
+	return (throughMethods or not hasBlockedStudioPropertyTag(propertyData)) and isRbxDomPropertySerializable(propertyData)
 end
 
 local function rbxDomPropertyValueType(propertyData)

@@ -1225,17 +1225,14 @@ for _, file in asked do
 	scope, listed = nil, {}
 	scope = newScope(file.name)
 	local top = scope
-	local result
+	local name, source = file.name, file.source
 	if file.id then
-		result = load(nodeOf(file.id))
-	else
-		local works, value = run(file.name, file.source)
-		result = if works then { value = value } else { problem = value }
+		name, source = host.script(file.id)
 	end
+	local loads, value = run(name, source, file.id and nodeOf(file.id))
 	local before = #failures
-	local value = result.value
-	if result.problem then
-		fail(file.name, result.problem)
+	if not loads then
+		fail(file.name, value)
 	elseif #listed == 0 and typeof(value) == "function" then
 		local works, problem = complete(value)
 		if not works then
