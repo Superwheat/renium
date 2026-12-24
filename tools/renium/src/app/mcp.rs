@@ -17,7 +17,8 @@ use serde_json::{Map, Value, json};
 
 use crate::cli::DoArgs;
 use crate::cli::queue::{StepKind, meant, step_kind, uses_files};
-use crate::studio::automation::MAX_RUN_SECONDS;
+use crate::studio::automation::{MAX_RUN_SECONDS, sessions::STUDIO_CLOSED};
+use crate::studio::diagnosis::NOT_OPEN;
 use crate::system::LockRecover;
 use crate::system::captures::is_image_file_name;
 use crate::system::files::home_directory;
@@ -1736,7 +1737,10 @@ impl OwnedSteps {
             };
             self.failed(kind, args);
         }
-        if start && (answer["stopped"] == true || step.failed && !launched) {
+        let studio_closed = [NOT_OPEN, STUDIO_CLOSED]
+            .iter()
+            .any(|said| step.text.contains(said));
+        if studio_closed || start && (answer["stopped"] == true || step.failed && !launched) {
             self.play.remove(&option_value(args, &["--place"]));
         }
         if start || !step.failed {
@@ -2225,6 +2229,13 @@ mod tests {
             );
             assert_eq!(owned.play[""].stop, ["play", "-x", "--owned-launch", "new"]);
             assert_eq!(project_step_output(text.into(), fields), r#"{"ok":false}"#);
+            let gone = Step {
+                text: format!("error: Game.rbxl {NOT_OPEN}; `rbx ro` opens it."),
+                failed: true,
+                cancelled: false,
+            };
+            owned.after(&["lc".into(), "return 1".into()], &gone);
+            assert!(owned.play.is_empty());
         }
     }
 

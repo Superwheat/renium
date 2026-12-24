@@ -12,6 +12,7 @@
     { "id": 14, "name": "live-status", "runtime": true, "queued": false },
     { "id": 15, "name": "retry-pending", "runtime": true, "queued": false },
     { "id": 16, "name": "discard-pending", "runtime": true, "queued": false },
+    { "id": 17, "name": "push-lost", "runtime": true },
     { "id": 20, "name": "find" },
     { "id": 21, "name": "tree" },
     { "id": 22, "name": "inspect" },

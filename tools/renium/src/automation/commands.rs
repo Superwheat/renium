@@ -112,6 +112,26 @@ pub(crate) fn wait_for_launched_studio(
     }
 }
 
+/// Sends the place a Studio just opened the files it had taken before and was
+/// not saved with. The result's note names them.
+pub(crate) fn send_lost_work(project: Option<&Path>, opened: &mut Value) {
+    if opened["alreadyOpen"] == true || opened["connected"] != true {
+        return;
+    }
+    let sent = daemon_control_request(
+        op::PUSH_LOST,
+        daemon_project_root(project),
+        json!({ "bridgeWaitSeconds": 1.0 }),
+        false,
+    );
+    if let Some(sent) = sent.ok().as_ref().and_then(|sent| sent["note"].as_str()) {
+        opened["note"] = match opened["note"].as_str() {
+            Some(said) => json!(format!("{said} {sent}")),
+            None => json!(sent),
+        };
+    }
+}
+
 #[derive(Args)]
 pub(crate) struct StudioStatusArgs {
     #[arg(help = "Include Studios bound to other projects", long)]
@@ -491,6 +511,7 @@ pub(crate) fn studio_reopen(args: StudioReopenArgs, project: Option<&Path>) -> R
     )?;
     if !args.no_wait {
         wait_for_launched_studio(project, &mut result, args.bridge.wait_seconds)?;
+        send_lost_work(project, &mut result);
     }
     app::output::print_json_output(&result, false)
 }

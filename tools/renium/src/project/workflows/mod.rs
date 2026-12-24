@@ -1066,7 +1066,7 @@ pub fn run_daemon(args: DaemonArgs) -> Result<()> {
             let mut removed = Vec::new();
             for (path, daemon) in read_daemon_discoveries()? {
                 if !daemon.is_running() {
-                    fs::remove_file(&path)
+                    crate::daemon::retire_daemon_record(&path)
                         .with_context(|| format!("Failed to remove {}", path.display()))?;
                     removed.push(path);
                 }
@@ -1176,6 +1176,7 @@ pub fn run_studio(args: StudioArgs, global_project: Option<&Path>) -> Result<()>
         }
         if !args.no_wait {
             crate::automation::commands::wait_for_launched_studio(project, &mut result, 0.0)?;
+            crate::automation::commands::send_lost_work(project, &mut result);
         }
         let file = match result["file"].as_str() {
             Some(file) => file.to_string(),
@@ -3480,7 +3481,7 @@ fn stop_recorded_daemon(
     force: bool,
 ) -> Result<String> {
     if !daemon.is_running() {
-        fs::remove_file(path)?;
+        crate::daemon::retire_daemon_record(path)?;
         return Ok(format!("Removed stale daemon discovery {}", path.display()));
     }
     let mut cut_off = String::new();
@@ -3507,7 +3508,7 @@ fn stop_recorded_daemon(
         bail!("Daemon '{name}' did not exit within five seconds");
     }
     if path.exists() {
-        fs::remove_file(path)?;
+        crate::daemon::retire_daemon_record(path)?;
     }
     Ok(format!("Stopped daemon '{name}'{cut_off}"))
 }

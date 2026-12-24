@@ -140,6 +140,7 @@
 - A condition of `rbx wait` that still had quotes around it was true at once.
 - Copying a model into the open place keeps the data of its unions, curves and 2D paths and the text of its scripts.
 - A failed push no longer blocks the next pull or push.
+- With several projects open, a project keeps its connection to Studio after its Renium daemon was stopped and started again.
 - Pulls keep service settings that plugins cannot read, such as `Workspace.SignalBehavior`, and `rbx bs --push` can set them.
 - An edit of the files no longer waits for a Studio that is still starting.
 - In a project that never pulled StarterPlayer, `rbx bep` and `rbx build` put `src/StarterPlayer/StarterPlayerScripts` into a plain Folder, so its scripts never ran.
@@ -154,7 +155,8 @@
 - Pulling and pushing a big place no longer takes gigabytes of memory. A place of 200,000 instances with changes on both sides needed 9 GB and a minute, and Live Sync 6 GB. Both now stay under 1.5 GB, and Studio no longer grows by gigabytes instead.
 - Studio never takes the focus while it opens in the background, and neither do the windows of players added to a running test.
 - Edits from several sessions at the same time are all kept.
-- Work that was pushed but not saved before Studio crashed or closed comes back with the next `rbx ps` or `rbx lon`, after every crash. `Sent again:` names the files. It used to be taken for your own deletion in Studio.
+- Work that was pushed but not saved before Studio crashed or closed comes back when a command opens the place again, so a test runs the code you pushed. `Sent again:` names the files. It used to be taken for your own deletion in Studio.
+- When Studio closes during Play, the next command says so. Pictures and Luau no longer answer from the Edit window without a word, and `rbx play -r` starts the same session again.
 - Live Sync waits while Git moves files and goes on by itself, so `git stash -u`, `git stash pop` and switching branches lose nothing on either side. A store file that is away no longer empties its service in Studio.
 - One value Studio does not keep, or that nothing can set, no longer stops the rest of a push or Live Sync. It is named once and stays in the files.
 - `rbx init` keeps the generated `RENIUM/map.md` out of Git, so it no longer blocks a stash or a branch switch.

@@ -2783,6 +2783,7 @@ pub(crate) fn push_project(
     let held = initial_state["pushProofMatches"] == true;
     let sends_all = !keeps_studio_changes || held;
     unkept::stand_in_for_push(context, bridge, sends_all, &project, &mut studio)?;
+    super::open_place::learn_studio(context, bridge, &studio, &project)?;
     let stood_in = lost_stores::stand_in(&root, lost, &mut project, &studio);
     log_reconcile_timing("full push capture", phase);
     let phase = Instant::now();
@@ -2833,7 +2834,6 @@ pub(crate) fn push_project(
         phase,
     );
     log_full_push_differences(&differences);
-    super::open_place::learn_studio(context, bridge, &studio, &project)?;
     if !(differences.is_empty() && stood_in.is_empty())
         && let Some(edits) = super::file_edits::edits_over_studio(
             context,

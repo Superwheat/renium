@@ -4,9 +4,10 @@
 //! Studio, and no push writes the store for them: it would hold them alone.
 
 use super::*;
+use crate::snapshot::export::is_store_path;
 
 /// The stores of `services` that are not there, from the project's root.
-pub(crate) fn stores_not_there(root: &Path, source: &Path, services: &[String]) -> Vec<PathBuf> {
+pub(super) fn stores_not_there(root: &Path, source: &Path, services: &[String]) -> Vec<PathBuf> {
     let own = (services.iter()).map(|service| service_settings_path(&source.join(service)));
     let mapped = (crate::project::storage::mapped_stores(root).into_iter())
         .filter(|(target, _)| services.contains(&target[0]))
@@ -15,6 +16,21 @@ pub(crate) fn stores_not_there(root: &Path, source: &Path, services: &[String]) 
         .filter(|store| !store.exists())
         .filter_map(|store| Some(store.strip_prefix(root).ok()?.to_path_buf()))
         .collect()
+}
+
+/// Whether `path`, which is gone from the project at `root`, says nothing of
+/// Studio: it is a store, or a store its service `had` is gone too.
+pub(crate) fn lost_with_a_store(
+    [root, source]: [&Path; 2],
+    path: &Path,
+    had: impl Fn(&Path) -> bool,
+) -> bool {
+    let service = || crate::editor::paths::service_from_changed_path(source, &root.join(path));
+    is_store_path(path)
+        || service().is_some_and(|service| {
+            let gone = stores_not_there(root, source, &[service]);
+            gone.iter().any(|store| had(store))
+        })
 }
 
 /// Those of `services` that the last sync with Studio had.

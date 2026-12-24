@@ -4057,7 +4057,13 @@ fn start_attempt(
     let launched = hold.confirm().and(launched);
     match launched {
         Ok(LaunchOutcome::Started(mut result)) => {
-            sessions::began(&launch.edit_runtime_id, plan, saves);
+            let studio = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &launch.edit_runtime_id);
+            sessions::began(
+                studio.unwrap_or_default(),
+                &launch.edit_runtime_id,
+                plan,
+                saves,
+            );
             #[cfg(windows)]
             if preparing >= 500 {
                 result["waitedForSavesMs"] = json!(preparing);
@@ -7581,7 +7587,12 @@ mod play_state_tests {
             mode,
             block_http: true,
         };
-        sessions::began("saves-window", PlayLaunchPlan::Run, saves(SavesMode::Fresh));
+        sessions::began(
+            0,
+            "saves-window",
+            PlayLaunchPlan::Run,
+            saves(SavesMode::Fresh),
+        );
         assert_eq!(
             sessions::launched_as("saves-window"),
             Some((PlayLaunchPlan::Run, saves(SavesMode::Copy)))

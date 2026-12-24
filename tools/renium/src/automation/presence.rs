@@ -246,6 +246,13 @@ pub(crate) fn open_known_place(
         commands::target_name(&check["target"]),
         opened["connectSeconds"].as_f64().unwrap_or_default()
     );
+    // These two send what the place lost themselves, and say so.
+    if !matches!(operation, op::PUSH | op::LIVE_START) {
+        commands::send_lost_work(project, &mut opened);
+        if let Some(note) = opened["note"].as_str() {
+            eprintln!("{note}");
+        }
+    }
     Ok(true)
 }
 

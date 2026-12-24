@@ -15,8 +15,8 @@ use walkdir::WalkDir;
 use super::context as bound_context;
 use super::reconcile::{
     AppliedEditorChanges, BaselineSide, Conflict, Coordinator, PairConfiguration, PairMode,
-    PairSetup, deferred_fields_error, push_project_delta, retry_where_studio_changed, sent_again,
-    stores_not_there, studio_change_guard_from_state, unkept_note,
+    PairSetup, deferred_fields_error, lost_with_a_store, push_project_delta,
+    retry_where_studio_changed, sent_again, studio_change_guard_from_state, unkept_note,
 };
 use super::runtime::{
     acknowledge_pulled_changes, automation_failure_ref, automation_pull_args, automation_push_args,
@@ -1898,14 +1898,10 @@ fn open_watch_project(context: &BoundContext) -> Result<WatchProject> {
 }
 
 impl WatchProject {
-    /// Whether `path`, which is gone, says nothing of Studio: it is a store, or
-    /// a store of its service is gone too.
     fn lost_with_a_store(&self, synced: &BTreeMap<PathBuf, FileStamp>, path: &Path) -> bool {
-        is_store_path(path)
-            || service_from_changed_path(&self.source, path).is_some_and(|service| {
-                (stores_not_there(&self.root, &self.source, &[service]).iter())
-                    .any(|store| synced.contains_key(&self.root.join(store)))
-            })
+        lost_with_a_store([&self.root, &self.source], path, |store| {
+            synced.contains_key(&self.root.join(store))
+        })
     }
 }
 

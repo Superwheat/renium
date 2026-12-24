@@ -36,7 +36,7 @@ On failure, inspect `rbx lst --details`, fix the cause, then retry with `rbx rp`
 
 Live Sync compares each side with their last common Renium state: one-sided changes transfer, independent edits merge, conflicts wait without overwriting either side. Something you added that both sides now lack was deleted in Studio and synced; ask before restoring it.
 
-A place that opens without work Studio had taken, after a crash or a close without saving, gets it again from the next `rbx ps` (also of one file or service) or `rbx lon`; `note` says what was sent again. What was changed in Studio since it opened stays.
+A place that opens without work Studio had taken, after a crash or a close without saving, gets it again as soon as Renium opens it (`so`, `ro` or a command that needs Studio), else from the next `rbx ps` (also of one file or service) or `rbx lon`. The answer names what was sent again, or what is still missing there. What was changed in Studio since it opened stays.
 
 `rbx lon`/`rbx lst` list open conflicts as records: `id`, `kind`, `path`, `instance`, `field`, values `base` (last sync), `files`, `studio` (scripts: `filesDiff`/`studioDiff`), `absent`, evidence `filesChangedAt`/`studioChanged`.
 Decide each from its values: `rbx lon --resolve ID=studio|editor`, repeated, all in one run (any conflict left open: nothing applies); `--prefer studio|editor` decides all. Compare both edits to the base and propose a merge for the user to confirm. For example, “In the shop script, Studio added a purchase limit and the file fixes a price. I’d keep both.
