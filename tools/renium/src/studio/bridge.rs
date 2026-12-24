@@ -653,6 +653,15 @@ impl RuntimeRouting {
         }
     }
 
+    /// Names the launch of a test window by the Edit window that started it.
+    #[cfg(any(target_os = "linux", test))]
+    fn name_launch(&self, info: &mut BridgeInfoPayload, edit: &str) {
+        if let Some((_, nonce)) = self.launches.get(edit) {
+            info.launch_nonce.clone_from(nonce);
+            info.launch_edit_runtime_id = edit.into();
+        }
+    }
+
     fn note_player(&mut self, info: &BridgeInfoPayload) {
         if info.bridge_role == BRIDGE_ROLE_PLAY_CLIENT && !info.player_name.is_empty() {
             let players = self.joined.entry(info.launch_nonce.clone()).or_default();
@@ -2188,6 +2197,17 @@ impl BridgeServer {
                                 &request_session_id,
                             ) {
                                 Ok(socket) => {
+                                    #[cfg(target_os = "linux")]
+                                    let socket = {
+                                        let mut socket = socket;
+                                        if let Some(edit) =
+                                            Self::launching_window(&socket, &all_channels)
+                                        {
+                                            (routing.lock_recover())
+                                                .name_launch(&mut socket.bridge_info, &edit);
+                                        }
+                                        socket
+                                    };
                                     if !alive.load(Ordering::Relaxed) {
                                         return;
                                     }
@@ -2769,6 +2789,34 @@ impl BridgeServer {
             .set_write_timeout(Some(Duration::from_secs(10)));
 
         Ok(bridge_socket)
+    }
+
+    /// The Edit window that started a test window. In Wine the test never gets
+    /// the arguments that name it, so its process has to tell.
+    #[cfg(target_os = "linux")]
+    fn launching_window(
+        socket: &BridgeSocket,
+        channels: &Mutex<Vec<Arc<BridgeChannel>>>,
+    ) -> Option<String> {
+        if socket.role == BRIDGE_ROLE_EDIT || !socket.bridge_info.launch_nonce.is_empty() {
+            return None;
+        }
+        let processes = crate::studio::automation::test_processes::studio_process_table();
+        let mut test = processes
+            .iter()
+            .filter(|process| process.test_role.is_some());
+        let window = test
+            .find(|process| Some(process.pid) == socket.studio_pid)?
+            .parent;
+        let channels = channels.lock_recover();
+        let mut windows =
+            (channels.iter()).flat_map(|channel| Self::cached_channel_snapshots(channel));
+        windows
+            .find(|other| {
+                other.studio_pid == Some(window)
+                    && Self::bridge_role_key_base(&other.role_key) == BRIDGE_ROLE_EDIT
+            })
+            .map(|edit| edit.bridge_info.runtime_id)
     }
 
     pub(crate) fn probe_bridge_info_on_socket_with_id(

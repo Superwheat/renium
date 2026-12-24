@@ -49,8 +49,33 @@ pub(super) fn spawn(launcher: &Path, arguments: &[&OsStr]) -> Result<u32> {
         fs::create_dir_all(data.join("appdata/Roblox"))
             .with_context(|| format!("Failed to create {}", data.display()))?;
         crate::app::setup::finish_update()?;
+        if is_flatpak(launcher) {
+            offer_to_the_browser()?;
+        }
     }
     start(launcher, arguments, &cache.join("logs"))
+}
+
+/// A desktop session older than its first Flatpak does not look where those
+/// put their programs, and the browser finds no way back to Studio's sign-in.
+fn offer_to_the_browser() -> Result<()> {
+    let name = format!("{FLATPAK_APP}.desktop");
+    let [vinegar, _] = homes(DATA).context("HOME is not set")?;
+    let own = vinegar.with_file_name("");
+    let programs = own.join("applications");
+    let exported = [own.join("flatpak"), "/var/lib/flatpak".into()]
+        .map(|flatpak| flatpak.join("exports/share/applications").join(&name));
+    let Some(exported) = exported.iter().find(|file| file.exists()) else {
+        return Ok(());
+    };
+    fs::create_dir_all(&programs)?;
+    if programs.join(&name).symlink_metadata().is_err() {
+        std::os::unix::fs::symlink(exported, programs.join(name))?;
+    }
+    let _ = Command::new("update-desktop-database")
+        .arg(programs)
+        .status();
+    Ok(())
 }
 
 fn start(launcher: &Path, arguments: &[&OsStr], logs: &Path) -> Result<u32> {
@@ -68,17 +93,23 @@ fn start(launcher: &Path, arguments: &[&OsStr], logs: &Path) -> Result<u32> {
         .iter()
         .map(Path::new)
         .find(|argument| argument.is_absolute());
-    let folder = file.and_then(Path::parent);
+    // The Vinegar of the first Studio also starts the later ones, whose places
+    // lie in other folders.
+    let home = env::var_os("HOME").map(PathBuf::from);
+    let outside = file
+        .and_then(Path::parent)
+        .filter(|folder| !home.is_some_and(|home| folder.starts_with(home)));
     let mut command = Command::new(launcher);
     if is_flatpak(launcher) {
-        command.arg("run");
-        if let Some(folder) = folder {
+        command.args(["run", "--filesystem=home"]);
+        if let Some(folder) = outside {
             let mut access = OsString::from("--filesystem=");
             access.push(folder);
             command.arg(access);
         }
         command.arg(FLATPAK_APP);
     }
+    let earlier = vinegars();
     let mut vinegar = command
         .arg("run")
         .args(arguments.iter().map(|argument| wine_path(argument)))
@@ -101,6 +132,9 @@ fn start(launcher: &Path, arguments: &[&OsStr], logs: &Path) -> Result<u32> {
         if let Ok(Ok(status)) = ended.try_recv()
             && !status.success()
         {
+            if have_ended(&earlier) {
+                return start(launcher, arguments, logs);
+            }
             bail!(
                 "Vinegar ended with {status} before Studio started. Run `{}` in a terminal to see why",
                 command_line(launcher)
@@ -117,17 +151,42 @@ fn start(launcher: &Path, arguments: &[&OsStr], logs: &Path) -> Result<u32> {
         }
         thread::sleep(Duration::from_millis(50));
     };
-    if let Some((file, folder)) = file.zip(folder)
+    if let Some(file) = file
         && let Err(error) = fs::metadata(format!("/proc/{pid}/root{}", file.display()))
         && error.kind() == ErrorKind::NotFound
     {
         crate::studio::input::terminate_studio_process(pid)?;
         bail!(
-            "The Vinegar that already runs cannot read {folder}. Run `flatpak override --user --filesystem={folder} {FLATPAK_APP}`, close the Studios it has open, then retry",
-            folder = folder.display()
+            "The Vinegar that already runs cannot read {}. Run `flatpak override --user --filesystem={} {FLATPAK_APP}`, close the Studios it has open, then retry",
+            file.display(),
+            outside.map_or("home".into(), |folder| folder.to_string_lossy())
         );
     }
     Ok(pid)
+}
+
+/// Every running Vinegar.
+fn vinegars() -> Vec<u32> {
+    processes()
+        .filter(|(_, line)| program(line.split('\0').next().unwrap_or_default()) == "vinegar")
+        .map(|(pid, _)| pid)
+        .collect()
+}
+
+/// Whether a Vinegar that refused to start Studio only did so because its last
+/// Studio had closed and it was ending. It saves the settings of Studio first.
+fn have_ended(vinegars: &[u32]) -> bool {
+    let asked = Instant::now();
+    while vinegars
+        .iter()
+        .any(|pid| crate::daemon::is_process_alive(*pid))
+    {
+        if asked.elapsed() > Duration::from_secs(10) {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    !vinegars.is_empty()
 }
 
 /// Vinegar's newest log and how long it is.
@@ -174,21 +233,23 @@ fn command_line(launcher: &Path) -> String {
 /// Every running Studio with its command line, whose files on Wine's `Z:`
 /// drive are named as Linux names them.
 pub(crate) fn studios() -> Vec<(u32, String)> {
-    let Ok(processes) = fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    processes
-        .flatten()
-        .filter_map(|process| {
-            let pid = process.file_name().to_str()?.parse().ok()?;
-            Some((pid, studio_line(pid)?))
-        })
+    processes()
+        .filter_map(|(pid, line)| Some((pid, studio_command_line(&line)?)))
         .collect()
 }
 
-fn studio_line(pid: u32) -> Option<String> {
+/// Every process with the arguments it was started with.
+fn processes() -> impl Iterator<Item = (u32, String)> {
+    let processes = fs::read_dir("/proc").into_iter().flatten().flatten();
+    processes.filter_map(|process| {
+        let pid = process.file_name().to_str()?.parse().ok()?;
+        Some((pid, arguments_of(pid)?))
+    })
+}
+
+fn arguments_of(pid: u32) -> Option<String> {
     let line = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    studio_command_line(&String::from_utf8_lossy(&line))
+    Some(String::from_utf8_lossy(&line).into_owned())
 }
 
 fn studio_command_line(line: &str) -> Option<String> {
@@ -225,7 +286,8 @@ fn wine_path(argument: &OsStr) -> OsString {
 /// The place file a Studio has open: the one it was started with, else the one
 /// its log says it opened last.
 pub(crate) fn place_file(pid: u32) -> Option<PathBuf> {
-    match super::launched_place(&studio_line(pid)?) {
+    let line = studio_command_line(&arguments_of(pid)?)?;
+    match super::launched_place(&line) {
         Some(started_with) => started_with.file,
         None => linux_path(&crate::studio::diagnosis::opened_place(pid)?),
     }
@@ -256,6 +318,38 @@ pub(crate) fn started_unix(pid: u32) -> Option<u64> {
 /// What is `%LOCALAPPDATA%\Roblox` to the Studio that ran last.
 pub(crate) fn roblox_directory() -> Option<PathBuf> {
     roblox_directory_in(&folders().collect::<Vec<_>>())
+}
+
+/// `AppData\Local\Roblox` in the home of that Studio's Windows user. Studio
+/// looks for its plugins there, wherever `%LOCALAPPDATA%` leads.
+pub(crate) fn user_directory() -> Option<PathBuf> {
+    // SAFETY: the entry stays valid until the next call, and its name is copied.
+    let user = unsafe {
+        let entry = libc::getpwuid(libc::getuid()).as_ref()?;
+        std::ffi::CStr::from_ptr(entry.pw_name)
+            .to_str()
+            .ok()?
+            .to_string()
+    };
+    let users = prefix()?.join("drive_c/users");
+    Some(users.join(user).join("AppData/Local/Roblox"))
+}
+
+/// The file a path of that Studio leads to, on whichever drive.
+pub(crate) fn drive_path(path: &str) -> Option<String> {
+    let (drive, path) = path.split_once(':')?;
+    let drive = prefix()?.join(format!("dosdevices/{}:", drive.to_lowercase()));
+    let path = path.replace('\\', "/");
+    let file = fs::canonicalize(drive)
+        .ok()?
+        .join(path.trim_start_matches('/'));
+    Some(file.display().to_string())
+}
+
+fn prefix() -> Option<PathBuf> {
+    let roblox = roblox_directory()?;
+    let vinegar = folders().find(|vinegar| roblox.starts_with(vinegar))?;
+    Some(vinegar.join("prefixes/studio"))
 }
 
 /// Where Vinegar keeps its things, as a command of its own and as the Flatpak.
@@ -321,8 +415,7 @@ mod tests {
         }
     }
 
-    const STUDIO: &str =
-        r#""${0%/*}/RobloxStudioBeta.exe" -c 'while :; do sleep 0.2; done' "$@" &"#;
+    const STUDIO: &str = r#"[ -e "${0%/*}/ending" ] && exit 1; "${0%/*}/RobloxStudioBeta.exe" -c 'while :; do sleep 0.2; done' "$@" &"#;
 
     #[test]
     fn vinegar_opens_a_place_and_its_studio_is_found_and_closed() {
@@ -332,7 +425,7 @@ mod tests {
                 "flatpak",
                 "flatpak",
                 format!(
-                    r#"[ "$1" = info ] && exit 0; [ "$2" = "--filesystem=${{0%/*}}" ] || exit 3; shift 4; {STUDIO}"#
+                    r#"[ "$1" = info ] && exit 0; [ "$2 $3" = "--filesystem=home --filesystem=${{0%/*}}" ] || exit 3; shift 5; {STUDIO}"#
                 ),
             ),
         ] {
@@ -340,6 +433,16 @@ mod tests {
             let file = home.0.join("My Game.rbxl");
             let launcher = launcher(home.0.as_os_str()).unwrap();
             assert_eq!(launcher, home.0.join(program));
+            // The Vinegar of a Studio that has just closed refuses this one.
+            let ending = home.0.join("ending");
+            fs::write(&ending, "").unwrap();
+            let mut earlier = Command::new("/bin/sh")
+                .arg0("vinegar")
+                .args(["-c", "sleep 0.3; rm \"$0\""])
+                .arg(&ending)
+                .spawn()
+                .unwrap();
+            thread::spawn(move || earlier.wait());
             let pid = start(&launcher, &[file.as_os_str()], &home.0).unwrap();
             let line = studios().into_iter().find(|(found, _)| *found == pid);
             let target = super::super::launched_place(&line.unwrap().1).unwrap();
