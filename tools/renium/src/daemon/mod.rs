@@ -122,14 +122,8 @@ pub(super) fn bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
     let editor_stdio = args.editor_stdio;
     crate::app::context::set_automation_stdio(editor_stdio);
     if editor_stdio {
-        if !shared_daemon_available()
-            && !start_shared_daemon_on(
-                &args.bridge.ports,
-                args.bridge.wait_seconds,
-                args.control_port,
-            )
-        {
-            bail!("Renium could not start the shared daemon");
+        if !shared_daemon_available() {
+            ensure_shared_daemon(&args.bridge.ports, args.bridge.wait_seconds)?;
         }
         if let Some(parent_pid) = args.parent_pid {
             watch_parent_and_exit(parent_pid);
@@ -1349,10 +1343,6 @@ fn named_daemon_block_taken<Bound>(
     bind: &impl Fn(u16) -> io::Result<Bound>,
 ) -> bool {
     (control_port..=control_port + 2).any(|port| bind(port).is_err())
-}
-
-fn start_shared_daemon_on(ports: &str, wait_seconds: f64, control_port: u16) -> bool {
-    ensure_shared_daemon_on(ports, wait_seconds, control_port).is_ok()
 }
 
 fn ensure_shared_daemon_on(ports: &str, wait_seconds: f64, control_port: u16) -> Result<()> {
