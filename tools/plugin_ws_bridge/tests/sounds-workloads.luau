@@ -1,0 +1,307 @@
+local fs = require("@lune/fs")
+local luau = require("@lune/luau")
+local roblox = require("@lune/roblox")
+
+local Vector3, CFrame, Enum = roblox.Vector3, roblox.CFrame, roblox.Enum
+local SOURCE = fs.readFile("tools/plugin_ws_bridge/BridgeSounds.module.luau")
+
+local clock, due, all, signals
+local Fake = {}
+Fake.__index = function(self, key)
+	return Fake[key] or rawget(self, "fields")[key]
+end
+Fake.__newindex = function(self, key, value)
+	rawget(self, "fields")[key] = value
+	self:fire(key)
+end
+local function signal(list)
+	return {
+		Connect = function(_, callback)
+			table.insert(list, callback)
+			return { Disconnect = function()
+				table.remove(list, table.find(list, callback))
+			end }
+		end,
+	}
+end
+local function new(class, fields)
+	local self = setmetatable({ fields = fields, lists = {} }, Fake)
+	fields.ClassName, fields.Wires = class, {}
+	fields.Played = signal(self:list("Played"))
+	table.insert(all, self)
+	for _, callback in table.clone(signals.added) do
+		callback(self)
+	end
+	return self
+end
+function Fake:list(key)
+	local lists = rawget(self, "lists")
+	lists[key] = lists[key] or {}
+	return lists[key]
+end
+function Fake:fire(key)
+	for _, callback in table.clone(self:list(key)) do
+		callback()
+	end
+end
+function Fake:IsA(class)
+	return self.ClassName == class or class == "BasePart" and self.ClassName == "Part"
+end
+function Fake:IsDescendantOf(other)
+	return self.Parent == other
+end
+function Fake:GetPropertyChangedSignal(key)
+	return signal(self:list(key))
+end
+function Fake:FindFirstAncestorWhichIsA(class)
+	return if self.Parent and self.Parent:IsA(class) then self.Parent else nil
+end
+function Fake:GetConnectedWires()
+	return self.Wires
+end
+function Fake:GetOutputPins()
+	return { "Output" }
+end
+function Fake:GetInteractingListeners()
+	return self.Listeners
+end
+function Fake:GetAudibilityFor()
+	return 0.5
+end
+
+local function sound(name, fields)
+	local defaults = {
+		Name = name, SoundId = "rbxassetid://" .. name, Volume = 1, TimeLength = 2, TimePosition = 0, Looped = false,
+		Playing = false, IsLoaded = true, RollOffMinDistance = 10, RollOffMaxDistance = 100,
+		RollOffMode = Enum.RollOffMode.Linear, Parent = "SoundService",
+	}
+	for key, value in fields or {} do
+		defaults[key] = value
+	end
+	if type(defaults.Parent) == "string" then
+		defaults.Parent = new("Folder", {})
+	end
+	return new("Sound", defaults)
+end
+local function player(name, fields)
+	fields.Name, fields.Asset, fields.Parent = name, "rbxassetid://" .. name, new("Folder", {})
+	fields.TimeLength, fields.TimePosition, fields.Looping, fields.IsPlaying, fields.IsReady = 2, 0, false, false, true
+	return new("AudioPlayer", fields)
+end
+local function play(target)
+	target.TimePosition = 0
+	if target.ClassName == "Sound" then
+		target.Playing = true
+		target:fire("Played")
+	else
+		target.IsPlaying = true
+	end
+end
+local function halt(target)
+	target.TimePosition = 0
+	target[if target.ClassName == "Sound" then "Playing" else "IsPlaying"] = false
+end
+local function pass(seconds)
+	for _ = 1, math.round(seconds * 60) do
+		clock += 1 / 60
+		for _, target in all do
+			if target.Playing or target.IsPlaying then
+				rawget(target, "fields").TimePosition += 1 / 60
+				if not target.Looped and target.TimePosition >= target.TimeLength then
+					halt(target)
+				end
+			end
+		end
+		for _, callback in table.clone(signals.beat) do
+			callback()
+		end
+		for index = #due, 1, -1 do
+			if due[index].at <= clock then
+				table.remove(due, index).callback()
+			end
+		end
+	end
+end
+
+-- What a recording tells of the sounds that `act` plays, the client having
+-- run for a second before with those that `before` left playing. The video
+-- ends after `seconds`.
+local function recorded(before, act, seconds: number?): (string, string)
+	clock, due, all, signals = 100, {}, {}, { added = {}, beat = {} }
+	local services = {
+		CoreGui = "CoreGui",
+		RunService = { Heartbeat = signal(signals.beat) },
+		SoundService = { RolloffScale = 1, GetListener = function()
+			return Enum.ListenerType.Camera, nil
+		end },
+		ContentProvider = { GetAssetFetchStatus = function()
+			return Enum.AssetFetchStatus.Failure
+		end },
+	}
+	local env = {
+		game = {
+			DescendantAdded = signal(signals.added),
+			GetService = function(_, name)
+				return services[name]
+			end,
+			QueryDescendants = function(_, class)
+				local found = {}
+				for _, target in all do
+					if target.ClassName == class then
+						table.insert(found, target)
+					end
+				end
+				return found
+			end,
+		},
+		workspace = { CurrentCamera = { CFrame = CFrame.new() } },
+		os = { clock = function()
+			return clock
+		end },
+		DateTime = { now = function()
+			return { UnixTimestampMillis = clock * 1000 }
+		end },
+		task = { delay = function(seconds, callback)
+			table.insert(due, { at = clock + seconds, callback = callback })
+		end },
+		Enum = Enum,
+	}
+	local world = before()
+	local report, stop = luau.load(SOURCE, { environment = env })().follow(function(target)
+		return target.Name
+	end)
+	pass(1)
+	act(world)
+	stop()
+	assert(#signals.beat == 0 and #signals.added == 0, "the client is still followed")
+	local lines, faults = report(1, seconds or 30)
+	return table.concat(lines, "\n"), table.concat(faults, "\n")
+end
+local function same(got: string, want: string)
+	assert(got == want, `got\n{got}\ninstead of\n{want}`)
+end
+
+do -- a crossfade, and a track that goes on from before the recording
+	local lines, faults = recorded(function()
+		local old = sound("1", { Looped = true, TimeLength = 90 })
+		play(old)
+		return { old, sound("2", { Looped = true, TimeLength = 60, Volume = 0 }) }
+	end, function(world)
+		pass(1)
+		play(world[2])
+		for step = 1, 10 do
+			world[1].Volume, world[2].Volume = 1 - step / 10, step / 10
+			pass(0.1)
+		end
+		halt(world[1])
+		pass(1)
+	end)
+	same(faults, "")
+	assert(string.find(lines, "1: from before-2, 90 s long, looped, volume every 0.2 s: 1 1 1 1 1 0.", 1, true), lines)
+	assert(string.find(lines, "2: 1, 60 s long, looped, volume every 0.2 s: 0 ", 1, true), lines)
+end
+
+do -- steps, one of them far off, one through a group, one restarted at once
+	local lines, faults = recorded(function()
+		local group = new("SoundGroup", { Volume = 0.5, Parent = new("SoundGroup", { Volume = 0.5 }) })
+		return {
+			sound("1", { TimeLength = 0.3, SoundGroup = group }),
+			sound("2", { TimeLength = 0.3, Parent = new("Part", { Position = Vector3.new(55, 0, 0) }) }),
+			sound("3", { TimeLength = 0.3, Parent = new("Part", { Position = Vector3.new(150, 0, 0) }) }),
+		}
+	end, function(world)
+		for _ = 1, 3 do
+			for _, step in world do
+				play(step)
+			end
+			pass(0.5)
+		end
+	end)
+	same(faults, "")
+	same(lines, "1: 0 0.5 1, 3 times, 0.3 s long, volume 0.25\n"
+		.. "2: 0 0.5 1, 3 times, 0.3 s long, volume 0.5, 55 studs away\n"
+		.. "3: 0 0.5 1, 3 times, 0.3 s long, volume 0, 150 studs away (RollOffMaxDistance 100)")
+end
+
+do -- what a player hears wrong
+	local _, faults = recorded(function()
+		return {
+			sound("1", { IsLoaded = false }),
+			sound("2", { IsLoaded = false }),
+			sound("3"), sound("3b", { SoundId = "rbxassetid://3" }),
+			sound("4", { Looped = true }),
+			sound("5"),
+			sound("6", { SoundId = "" }),
+			sound("7", { SoundId = "rbxasset://sounds/step.mp3", Looped = true }),
+		}
+	end, function(world)
+		for _, each in world do
+			play(each)
+		end
+		pass(0.25)
+		world[2].IsLoaded = true
+		pass(0.25)
+		halt(world[5])
+		halt(world[8])
+		world[6].Parent = nil
+		pass(0.5)
+	end)
+	same(faults, "1: never loaded rbxassetid://1, Roblox refuses it to this game\n"
+		.. "6: has no asset to play\n"
+		.. "3b: plays twice at once, also as 3 (at 0 s)\n"
+		.. "2: set in 0.35 s late, still loading; preload it with ContentProvider:PreloadAsync (at 0 s)\n"
+		.. "4: cut off at volume 1 in its loop; fade it out first (at 0.5 s)\n"
+		.. "5: cut off at volume 1 after 0.52 of 2 s; fade it out first (at 0.52 s)")
+end
+
+do -- what goes on after the video ended
+	local lines, faults = recorded(function()
+		return { sound("1", { Looped = true }), sound("2") }
+	end, function(world)
+		play(world[1])
+		pass(1)
+		halt(world[1])
+		play(world[2])
+		pass(0.2)
+		halt(world[2])
+	end, 0.5)
+	same(faults, "")
+	same(lines, "1: 0, 2 s long, looped, volume 1")
+end
+
+do -- the Audio API, wired and not
+	local lines, faults = recorded(function()
+		local function wire(from, to, pin)
+			table.insert(from.Wires, { TargetInstance = to, TargetName = pin or "Input" })
+		end
+		local device = new("AudioDeviceOutput", {})
+		local fader = new("AudioFader", { Volume = 0.5 })
+		wire(fader, device)
+		local listener = new("AudioListener", {})
+		wire(listener, fader)
+		local heard = new("AudioEmitter", { Parent = new("Part", { Position = Vector3.new(0, 0, 20) }), Listeners = { listener } })
+		local deaf = new("AudioEmitter", { Parent = new("Part", { Position = Vector3.new(0, 0, 20) }), Listeners = {} })
+		local world = {}
+		for index, target in { fader, heard, deaf } do
+			world[index] = player(tostring(index), { Volume = 1 })
+			wire(world[index], target)
+		end
+		world[4] = player("4", { Volume = 1 })
+		wire(world[4], new("AudioCompressor", {}), "Sidechain")
+		return world
+	end, function(world)
+		for _, each in world do
+			play(each)
+		end
+		pass(1)
+		play(world[1])
+		pass(0.5)
+	end)
+	same(lines, "1: 0 1.02, 2 times, 2 s long, volume 0.5\n"
+		.. "2: 0, 2 s long, volume 0.25, 20 studs away\n"
+		.. "3: 0, 2 s long, volume 0, 20 studs away\n"
+		.. "4: 0, 2 s long, volume 0")
+	same(faults, "3: no AudioListener that is wired to an AudioDeviceOutput hears its AudioEmitter; "
+		.. "set SoundService.DefaultListenerLocation or add one\n"
+		.. "4: no Wire leads from it to an AudioDeviceOutput or AudioEmitter")
+end

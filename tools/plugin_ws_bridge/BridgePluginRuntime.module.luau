@@ -498,6 +498,7 @@ function BridgePluginRuntime.start(context)
 	Config.looks = requireChildModule("BridgeLooks").create({
 		effects = requireChildModule("BridgeEffects"),
 		rigFaults = motion.rigFaults,
+		jointFaults = requireChildModule("BridgeMachines").faults,
 		rules = requireChildModule("BridgeUiFaults"),
 		screenArea = RuntimeApi.guiScreenArea,
 		pathOf = RuntimeApi.pathOf,
@@ -526,6 +527,9 @@ function BridgePluginRuntime.start(context)
 		box = Config.looks.box,
 		isPlace = Config.looks.isPlace,
 		motion = motion,
+		sounds = function()
+			return requireChildModule("BridgeSounds").follow(RuntimeApi.pathOf)
+		end,
 		load = Config.looks.load,
 		effects = requireChildModule("BridgeEffects"),
 		ground = requireChildModule("BridgeWalk").ground,

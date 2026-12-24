@@ -176,7 +176,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ),
     (
         "as",
-        "Examples:\n  rbx as \"sports car\" --limit 10\n  rbx as \"smoke flipbook\" --type Decal --limit 12 --shot\n  rbx as 243660364,446111271 --shot",
+        "Examples:\n  rbx as \"sports car\" --limit 10\n  rbx as \"smoke flipbook\" --type Decal --limit 12 --shot\n  rbx as 243660364,446111271 --shot\n  rbx as \"footstep gravel\" --type SoundEffect --creator ProSoundEffects --details --fields id,name,heard",
     ),
     (
         "ai",
@@ -243,7 +243,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ("re", "Examples:\n  rbx re"),
     (
         "rf",
-        "Examples:\n  rbx rf clip.mp4\n  rbx rf clip.mp4 --page 2\n  rbx rf clip.mp4 --frame 15",
+        "Examples:\n  rbx rf clip.mp4\n  rbx rf clip.mp4 --page 2\n  rbx rf clip.mp4 --frame 15\n\nSounds, each with its length, loudness, hits and loop, and what is wrong:\n  rbx rf 9120386436 step.ogg\n  rbx rf SoundService",
     ),
     ("setup", "Examples:\n  rbx setup"),
     (

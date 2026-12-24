@@ -416,6 +416,11 @@ local function studio(role)
 		return world.services[name] or error(`'{name}' is not a valid Service name`)
 	end
 	world.script = new("ModuleScript", new("Folder", world.ServerScriptService, { Name = "__Renium" }), { Name = "BridgePlayNames" })
+	world.script.Parent.BridgeMachines = { loaded = function()
+		return { watch = function(target)
+			return { step = function() end, lines = function() return { `moved {target.Name}` } end }
+		end }
+	end }
 	world.script.Parent.BridgeUnits = { loaded = function() return world.units end }
 	local function run(source)
 		return luau.load(source, { environment = world.environment })()
@@ -679,6 +684,8 @@ local data = { Add = original, Never = function() end }
 during(function()
 	rec(player, dummy, box, buy)
 	rec(data, "Add", "Never")
+	rec(new("Model", world.Workspace, { Name = "Car" }))
+	dummyHumanoid.PlatformStand = true
 	dummyHumanoid.Health = 75
 	dummyHumanoid.Health = 50
 	for health = 51, 55 do
@@ -702,6 +709,8 @@ end)
 local lines = rec()
 local log = table.concat(lines, "\n")
 for _, line in {
+	"Car: moved Car",
+	"Dummy: moved Dummy",
 	"0 s Dummy health 100 -> 75",
 	"0 s Dummy health 75 -> 50",
 	"1 to 5 s Dummy health 50 -> 55 in 5 steps",

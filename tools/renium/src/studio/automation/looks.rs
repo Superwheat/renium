@@ -466,12 +466,24 @@ mod tests {
                     "lookAt": "Workspace.Pet", "from": [1.234, 5, -9.87],
                 }),
                 Some("prepare") => json!({ "ok": true, "token": "t", "held": false }),
-                _ => json!({ "ok": params["token"] == "t" }),
+                _ => json!({
+                    "ok": params["token"] == "t", "sounds": params["startedUnixMs"],
+                }),
             },
             &["Ann"],
         );
         let look = |args: CameraArgs| {
-            View::take(&bridge, BridgeTarget::Client, Some("Ann"), &args, Some(65.))
+            let watched = Watched {
+                seconds: 65.,
+                sounds: false,
+            };
+            View::take(
+                &bridge,
+                BridgeTarget::Client,
+                Some("Ann"),
+                &args,
+                Some(watched),
+            )
         };
         let view = look(CameraArgs {
             look_at: Some("Workspace.Pet".into()),
@@ -479,8 +491,11 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(
-            view.unwrap().unwrap().give_back(&bridge, None).unwrap(),
-            json!({ "lookAt": "Workspace.Pet", "from": [1.2, 5.0, -9.9], "fov": 70 })
+            view.unwrap()
+                .unwrap()
+                .give_back(&bridge, Some((9, 60.)))
+                .unwrap(),
+            json!({ "lookAt": "Workspace.Pet", "from": [1.2, 5.0, -9.9], "fov": 70, "sounds": 9 })
         );
         let point = |from: &str| CameraArgs {
             look_at: Some("1,2,3".into()),
@@ -514,7 +529,10 @@ mod tests {
             (&sent["hideUi"], &sent["seconds"]),
             (&json!(true), &json!(65.))
         );
-        assert_eq!(calls[1].1, json!({ "action": "restore", "token": "t" }));
+        assert_eq!(
+            calls[1].1,
+            json!({ "action": "restore", "token": "t", "startedUnixMs": 9, "seconds": 60. })
+        );
         assert_eq!(calls[2].1["lookAt"], json!([1., 2., 3.]));
         assert_eq!(calls[2].1["position"], json!([-4., 5., 6.]));
         assert_eq!(calls[3].1["stand"], "spawn");

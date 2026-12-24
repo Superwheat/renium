@@ -6,6 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
+use clap::Parser;
 use rbx_dom_weak::types::VariantType as RbxVariantType;
 use rbx_reflection::DataType as RbxDataType;
 use serde::Deserialize;
@@ -1502,6 +1503,7 @@ struct Find {
     /// The properties and attributes named by `--fields`.
     shown: Vec<Field>,
     mode: OutputMode,
+    lines: bool,
     limit: usize,
     /// The instances that match, those shown among them, and whether the
     /// search ended before it had read everything.
@@ -1589,7 +1591,34 @@ fn find_places(
     Ok((services, scope, text))
 }
 
-pub(super) fn find_command(mut args: FindArgs) -> Result<()> {
+pub(super) fn find_command(args: FindArgs) -> Result<()> {
+    let lines = prints_match_lines(&args, OutputMode::parse(&args.output)?);
+    let (find, args, note) = find(args, lines)?;
+    let Some(field) = &find.count_by else {
+        return find.print(&args, note);
+    };
+    if let Some(missing) = field
+        .missing()
+        .filter(|_| find.matched > 0 && find.counts.is_empty())
+    {
+        bail!("{missing}");
+    }
+    print_json_output(&json!(find.counts), args.pretty)?;
+    note.into_iter().for_each(|note| eprintln!("{note}"));
+    Ok(())
+}
+
+/// The records of every saved instance that `query` matches at `place`, or in
+/// the whole project, with the values of `fields`.
+pub(crate) fn find_records(place: Option<&str>, query: &str, fields: &str) -> Result<Vec<Value>> {
+    let words = ["f", "--where", query, "--all", "-F", fields];
+    let args = FindArgs::try_parse_from(words.into_iter().chain(place))?;
+    Ok(find(args, false)?.0.records)
+}
+
+/// Searches as `args` ask, for `lines` of text or for records, and gives what
+/// was found with a note on what was left out or on why there is nothing.
+fn find(mut args: FindArgs, lines: bool) -> Result<(Find, FindArgs, Option<String>)> {
     let filters = Test::asked(&args.search)?;
     let filtered = !filters.is_empty() || args.search.count_by.is_some();
     let project = args.project.clone();
@@ -1628,6 +1657,7 @@ pub(super) fn find_command(mut args: FindArgs) -> Result<()> {
         count_by,
         shown: shown_fields(&args.fields)?,
         mode: OutputMode::parse(&args.output)?,
+        lines,
         limit: match args.search.all {
             true => 0,
             false => args.search.limit,
@@ -1680,16 +1710,7 @@ pub(super) fn find_command(mut args: FindArgs) -> Result<()> {
     let notes = search.case_note().map(str::to_string).into_iter();
     let notes = Vec::from_iter(notes.chain(left_out));
     let note = (!notes.is_empty()).then(|| notes.join("\n"));
-    if let Some(field) = &find.count_by {
-        let uncounted = find.matched > 0 && find.counts.is_empty();
-        if let Some(missing) = field.missing().filter(|_| uncounted) {
-            bail!("{missing}");
-        }
-        print_json_output(&json!(find.counts), args.pretty)?;
-        note.into_iter().for_each(|note| eprintln!("{note}"));
-        return Ok(());
-    }
-    find.print(&args, note)
+    Ok((find, args, note))
 }
 
 impl Find {
@@ -1731,7 +1752,7 @@ impl Find {
     /// Prints the matches, and `note` on those left out or on why there are
     /// none.
     fn print(self, args: &FindArgs, note: Option<String>) -> Result<()> {
-        if self.records.is_empty() && prints_match_lines(args, self.mode) {
+        if self.records.is_empty() && self.lines {
             let mut texts = self.texts;
             match (texts.is_empty(), note) {
                 (true, Some(hint)) => texts.push(format!("no matches; {hint}")),
@@ -1955,7 +1976,7 @@ fn find_service(
         return Ok(true);
     }
     // The text lines show a match's path and class alone.
-    let lines = prints_match_lines(args, find.mode);
+    let lines = find.lines;
     if !lines || requested != FIND_DEFAULT_FIELDS {
         ctx.fill_shown(&matches, &find.shown)?;
     }
@@ -3906,6 +3927,13 @@ fn set_store_properties(
         .map(|(index, _)| *index)
         .collect::<Vec<_>>();
     let mut rows = indices.clone();
+    for (index, (_, assignments)) in indices.iter().zip(edits) {
+        let class_name = &document.instances[*index].class_name;
+        let in_world = |name: &str| assign::place_in_world(class_name, name).is_some();
+        if (assignments.iter()).any(|(name, _)| in_world(name)) {
+            rows.extend(assign::carriers(&document, Some(*index)));
+        }
+    }
     if !placed.is_empty() {
         let children = settings_children_by_parent(&document);
         for index in placed {

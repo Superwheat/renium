@@ -6,6 +6,7 @@ use anyhow::Result;
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 
 use crate::studio::native::serializer::{AudioPacket, AudioSampleFormat, AudioTap};
+use crate::studio::sound::Ear;
 
 pub(super) const OUTPUT_SAMPLE_RATE: u32 = 48_000;
 pub(super) const OUTPUT_CHANNELS: u32 = 2;
@@ -87,48 +88,8 @@ impl StreamState {
     }
 }
 
-#[derive(Default)]
-struct Signal {
-    peak: u16,
-    energy: f64,
-    audible_frames: u64,
-}
-
-impl Signal {
-    fn sample(&mut self, chunk: &[i16]) {
-        let mut energy = 0.;
-        for &v in chunk {
-            self.peak = self.peak.max(v.unsigned_abs());
-            energy += f64::from(v) * f64::from(v);
-        }
-        if energy > chunk.len() as f64 * 32.768_f64.powi(2) {
-            self.audible_frames += chunk.len() as u64 / u64::from(OUTPUT_CHANNELS);
-        }
-        self.energy += energy;
-    }
-    fn report(&self, frames: i64) -> serde_json::Value {
-        let db = |v: f64| ((v.max(1.) / 32768.).log10() * 200.).round() / 10.;
-        let mut value = serde_json::json!({"peakDb":db(f64::from(self.peak)),"rmsDb":db((self.energy/(frames.max(1) as f64*f64::from(OUTPUT_CHANNELS))).sqrt()),"audibleMs":self.audible_frames*1000/u64::from(OUTPUT_SAMPLE_RATE),"signalDetected":self.audible_frames>0});
-        if self.audible_frames == 0 {
-            value["note"] =
-                serde_json::json!("No signal above -60 dBFS. Check `rbx audio status --global`.");
-        }
-        value
-    }
-}
-
-#[test]
-fn signal_distinguishes_silence_from_a_stream() {
-    let mut level = Signal::default();
-    level.sample(&[0; 96]);
-    assert_eq!(level.report(48)["signalDetected"], false);
-    level.sample(&[16384; 96]);
-    assert_eq!(level.report(96)["peakDb"], -6.0);
-    assert_eq!(level.report(96)["audibleMs"], 1);
-}
-
 pub(super) struct AudioFinishReport {
-    pub(super) signal: serde_json::Value,
+    pub(super) heard: crate::studio::sound::Recorded,
     pub(super) had_tap: bool,
     pub(super) got_audio: bool,
     pub(super) late_start_ms: Option<u64>,
@@ -148,7 +109,7 @@ pub(super) struct AudioMixer {
     scratch_stereo: Vec<[f32; 2]>,
     scratch_resampled: Vec<[f32; 2]>,
     pcm_out: Vec<i16>,
-    signal: Signal,
+    ear: Ear,
 }
 
 impl AudioMixer {
@@ -161,7 +122,7 @@ impl AudioMixer {
             streams: HashMap::new(),
             scratch_stereo: Vec::new(),
             scratch_resampled: Vec::new(),
-            signal: Signal::default(),
+            ear: Ear::new(OUTPUT_SAMPLE_RATE),
             pcm_out: Vec::with_capacity(CHUNK_FRAMES * OUTPUT_CHANNELS as usize),
         }
     }
@@ -283,7 +244,9 @@ impl AudioMixer {
                 self.pcm_out.push(float_to_i16(r));
             }
             self.emitted_frames += count as i64;
-            self.signal.sample(&self.pcm_out);
+            let frames = self.pcm_out.as_chunks::<2>().0.iter();
+            self.ear
+                .hear(frames.map(|frame| frame.map(|sample| f32::from(sample) / 32768.0)));
             write_chunk(&self.pcm_out)?;
         }
         Ok(())
@@ -553,7 +516,7 @@ impl AudioRecorder {
         let target = (duration_ms as i64 * i64::from(OUTPUT_SAMPLE_RATE) + 500) / 1000;
         self.mixer.emit_up_to(target, false, &mut write_chunk)?;
         Ok(AudioFinishReport {
-            signal: self.mixer.signal.report(self.mixer.emitted_frames),
+            heard: self.mixer.ear.recording(),
             had_tap,
             got_audio: self.got_audio,
             late_start_ms: self.late_start_ms,

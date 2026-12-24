@@ -942,7 +942,7 @@ pub(super) enum Commands {
         name = "rf",
         alias = "record-review",
         alias = "record-frames",
-        about = "Review a recording as frame images"
+        about = "Review a recording as frame images, or hear what sounds are like"
     )]
     RecordReview(RecordReviewArgs),
     #[command(
@@ -1939,10 +1939,15 @@ pub(super) struct AssetSearchArgs {
         ignore_case = true
     )]
     pub(super) asset_type: crate::cloud::assets::named::StoreType,
+    #[arg(
+        help = "Only assets of this user, by name or ID; the sounds of ProSoundEffects and the music of APMOfficial play in every game",
+        long
+    )]
+    pub(super) creator: Option<String>,
     #[arg(help = "Continue from a previous result cursor", long)]
     pub(super) cursor: Option<String>,
     #[arg(
-        help = "Everything the store says of each result: description, votes, mesh and script counts, duration",
+        help = "Everything the store says of each result: description, votes, mesh and script counts; of a sound also its loudness, hits and loop",
         long
     )]
     pub(super) details: bool,
@@ -3538,13 +3543,17 @@ pub(super) struct RecordEndArgs {
 
 #[derive(Parser)]
 pub(super) struct RecordReviewArgs {
-    #[arg(help = "Recording to review")]
-    pub(super) file: PathBuf,
+    #[arg(
+        help = "The MP4 to review, or sounds: files, asset IDs, saved Sounds or what holds them (SoundService.SFX)",
+        value_name = "FILE",
+        required = true
+    )]
+    pub(super) files: Vec<String>,
     #[command(flatten)]
     pub(super) review: ReviewSelection,
 }
 
-#[derive(clap::Args, Default)]
+#[derive(clap::Args, Default, PartialEq)]
 pub(super) struct ReviewSelection {
     /// Show 12 consecutive frames (pages start at 1). Default: sampled overview.
     #[arg(help = "Render this page of 12 frames", long, conflicts_with = "frame", value_parser = clap::value_parser!(u32).range(1..))]

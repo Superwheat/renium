@@ -8,7 +8,6 @@ local LOADING_SECONDS = 8
 local MOST_FRAMES = 18000
 local MOST_PARTS = 120
 local MOST_COMPARED = 240
-local MOST_SOUNDS = 8
 local HELD = 4
 -- In a running game a landing or the blend into a walk is over by then.
 local PASSING = 0.2
@@ -795,64 +794,7 @@ function BridgeMotion.create(context)
 		return { box = box, size = size, lines = lines, facts = facts, remove = remove }
 	end
 
-	-- Notes the sounds of the game that start from now on, by `clock()`.
-	local function listen(clock)
-		local heard, connections = {}, {}
-		local function note(sound)
-			local place = sound.Parent
-			place = if place and place:IsA("Attachment") then place.WorldPosition elseif place and place:IsA("BasePart") then place.Position else nil
-			local far = place and (place - workspace.CurrentCamera.CFrame.Position).Magnitude > sound.RollOffMaxDistance
-			if not far and string.find(sound.SoundId, "^rbxasset:") == nil then
-				table.insert(heard, { t = clock(), sound = sound, name = api.nameOf(sound) })
-			end
-		end
-		local function follow(sound)
-			table.insert(connections, sound.Played:Connect(function()
-				note(sound)
-			end))
-		end
-		for _, holder in { workspace, game:GetService("SoundService"), game:GetService("ReplicatedStorage"), Players.LocalPlayer } do
-			for _, sound in holder:QueryDescendants("Sound") do
-				follow(sound)
-			end
-			table.insert(connections, holder.DescendantAdded:Connect(function(object)
-				if object:IsA("Sound") then
-					follow(object)
-					if object.Playing then
-						note(object)
-					end
-				end
-			end))
-		end
-		return heard, connections
-	end
-
-	-- The first of the sounds `heard` in the `seconds` after `start`, each with
-	-- the times it starts.
-	local function soundsIn(heard, start: number, seconds: number)
-		local told, times = {}, {}
-		for _, one in heard do
-			local t = one.t - start
-			if t < 0 or t > seconds then
-				continue
-			end
-			local name = if one.sound.IsLoaded then one.name else `{one.name} (did not load, so it is silent)`
-			if times[name] == nil and #told < MOST_SOUNDS then
-				times[name] = {}
-				table.insert(told, name)
-			end
-			if times[name] and #times[name] < 5 then
-				table.insert(times[name], string.format("%.2f", t))
-			end
-		end
-		for index, name in told do
-			told[index] = `{name} at {table.concat(times[name], ", ")} s`
-		end
-		return if #told > 0 then told else nil
-	end
-
-	-- Watches a rig, or the camera of a running game, and there the sounds, from
-	-- now on. Returns what
+	-- Watches a rig, or the camera of a running game, from now on. Returns what
 	-- gives the lines and facts, with times counted from `start` seconds after
 	-- it began, and what ends it.
 	function api.watch(target)
@@ -910,13 +852,7 @@ function BridgeMotion.create(context)
 				table.insert(frames, { t = t, place = place, scripted = scripted, through = through })
 			end
 		end
-		local heard, connections = {}, {}
-		if RunService:IsRunning() then
-			heard, connections = listen(function()
-				return clock
-			end)
-		end
-		table.insert(connections, if rig then RunService.Heartbeat:Connect(look) else RunService.PreAnimation:Connect(look))
+		local looking = if rig then RunService.Heartbeat:Connect(look) else RunService.PreAnimation:Connect(look)
 		return function(start: number, seconds: number)
 			local first = 1
 			while frames[first] and frames[first].t < start do
@@ -931,7 +867,7 @@ function BridgeMotion.create(context)
 				end
 			end
 			local lines, say = linesOf(target)
-			local facts = { sounds = soundsIn(heard, start, seconds) }
+			local facts = {}
 			if #kept >= 5 and rig == nil then
 				facts.shots, facts.shake = BridgeMotion.camera(kept, say)
 			end
@@ -967,9 +903,7 @@ function BridgeMotion.create(context)
 			facts.played = tracks
 			return lines, facts
 		end, function()
-			for _, connection in connections do
-				connection:Disconnect()
-			end
+			looking:Disconnect()
 		end
 	end
 

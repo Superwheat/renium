@@ -11,7 +11,7 @@ use super::parameters::{
     absolutize_files, assignment, assignments, merge_assignments, parse_value,
 };
 use super::transport::{execute_authorized, placeholder_hint};
-use super::{CloudAuth, CloudIdentity};
+use super::{CloudAuth, CloudIdentity, agent, read_response};
 use crate::system::files::{absolutize_for_daemon as absolute_path, atomic_write_file};
 
 pub(super) mod analysis;
@@ -2798,7 +2798,7 @@ pub(super) fn run(
     };
     for (operand, value) in route.operands.iter().zip(&mut args.values) {
         if operand.user() {
-            *value = user_id(access, value)?;
+            *value = user_id(value)?;
         }
     }
     let values = args.values.clone();
@@ -3306,17 +3306,17 @@ fn assign_target(target: Target, value: &str, parts: &mut RequestParts) -> Resul
 }
 
 /// The ID of the user a value names, asked for by username when it is not one.
-fn user_id(access: &Access, value: &str) -> Result<String> {
+pub(crate) fn user_id(value: &str) -> Result<String> {
     let name = value.strip_prefix("users/").unwrap_or(value);
     if name.bytes().all(|byte| byte.is_ascii_digit()) {
         return Ok(name.to_string());
     }
-    let found = access.send(json!({
-        "method": "POST",
-        "path": "https://users.roblox.com/v1/usernames/users",
-        "body": { "usernames": [name], "excludeBannedUsers": false },
-    }))?;
-    let id = found.pointer("/body/data/0/id").and_then(Value::as_u64);
+    let found = agent()
+        .post("https://users.roblox.com/v1/usernames/users")
+        .send_json(json!({ "usernames": [name], "excludeBannedUsers": false }))
+        .map_err(Box::new)?;
+    let found = read_response(found).map_err(anyhow::Error::msg)?.body;
+    let id = found.pointer("/data/0/id").and_then(Value::as_u64);
     id.map(|id| id.to_string())
         .with_context(|| format!("No Roblox user is named {name}"))
 }

@@ -30,8 +30,8 @@ use crate::editor::types::EditedValues;
 use crate::project::package_links::LinkCFrame;
 use crate::rbx::decode::{json_number_f64, rbx_reflection_class_is_a};
 use crate::rbx::encode::{
-    guessed_type, json_numbers, rbx_logical_property_name, rbx_property_descriptor, typed_like,
-    typed_store_property_value,
+    guessed_type, json_numbers, physical_hint, rbx_logical_property_name, rbx_property_descriptor,
+    typed_like, typed_store_property_value,
 };
 use crate::rbx::given::{Reads, given_text};
 use crate::settings::bytecode::{SettingsBytecode, SettingsBytecodeInstance};
@@ -261,6 +261,82 @@ fn read_name<'a>(
     }
 }
 
+/// The part of its CFrame that a value of an Attachment in the world, such as
+/// WorldPosition, stands for.
+pub(crate) fn place_in_world(class_name: &str, name: &str) -> Option<&'static str> {
+    let (name, _) = split_sign(name);
+    let base = name.split('.').next().unwrap_or(name);
+    let world = base.get(..5)?.eq_ignore_ascii_case("world");
+    let database = rbx_reflection_database::get().ok()?;
+    ["CFrame", "Position", "Orientation", "Axis", "SecondaryAxis"]
+        .into_iter()
+        .find(|own| world && base[5..].eq_ignore_ascii_case(own))
+        .filter(|_| rbx_reflection_class_is_a(database, class_name, "Attachment"))
+}
+
+/// The rows from `row` up to the part that carries it, whose places give the
+/// `world_place` of an Attachment there.
+pub(crate) fn carriers(document: &SettingsBytecode, row: Option<usize>) -> Vec<usize> {
+    let above = |row: &usize| {
+        let instance = &document.instances[*row];
+        let attached = place_in_world(&instance.class_name, "WorldCFrame").is_some();
+        instance.parent_index.filter(|_| attached)
+    };
+    std::iter::successors(row, above).collect()
+}
+
+/// Where the part or the Attachment at `row` is in the world.
+pub(crate) fn world_place(document: &SettingsBytecode, row: Option<usize>) -> Option<LinkCFrame> {
+    let rows = carriers(document, row);
+    let part = &document.instances[*rows.last()?].class_name;
+    let database = rbx_reflection_database::get().ok()?;
+    let place = |row: &usize| {
+        let held = document.instances[*row].properties.get("CFrame");
+        held.and_then(LinkCFrame::from_json)
+            .unwrap_or(LinkCFrame::IDENTITY)
+    };
+    let places = rows.iter().rev().map(place).reduce(LinkCFrame::then);
+    places.filter(|_| rbx_reflection_class_is_a(database, part, "BasePart"))
+}
+
+/// The CFrame that the Attachment at `index` has after an assignment to one of
+/// its values in the world, `own` of `place_in_world`.
+fn placed_in_world(
+    document: &SettingsBytecode,
+    index: usize,
+    own: &str,
+    (name, value): (&str, Value),
+) -> Result<Value> {
+    let instance = &document.instances[index];
+    let Named {
+        base, part, sign, ..
+    } = read_name(instance, name, PropertyScope::Property);
+    let holder = world_place(document, instance.parent_index).with_context(|| {
+        format!("{base} needs a part above the Attachment; set {own}, or put it in a part")
+    })?;
+    let held = (instance.properties.get("CFrame")).and_then(LinkCFrame::from_json);
+    let held = holder.then(held.unwrap_or(LinkCFrame::IDENTITY));
+    let held = held.to_json(false);
+    let whole = own == "CFrame";
+    let value = match (part, sign) {
+        (None, None) => Reads::Typed.read(value)?,
+        _ => {
+            let given = match whole {
+                true => Some(held.clone()),
+                false => part_of_value(&held, own),
+            };
+            let given = given.context("The place is no CFrame")?;
+            changed(name.trim_end_matches('='), base, given, (part, sign), value)?
+        }
+    };
+    let placed = match whole {
+        true => typed_store_property_value("Attachment", own, value)?,
+        false => cframe_with_part(Some(&held), own, &value)?,
+    };
+    let placed = LinkCFrame::from_json(&placed).context("The place is no CFrame")?;
+    Ok(holder.inverse().then(placed).to_json(false))
+}
+
 /// Whether the assignment gives a place to a Model or a Folder, which moves
 /// the parts it holds.
 pub(crate) fn places(
@@ -338,6 +414,15 @@ pub(crate) fn assign(
         return change_class(document, index, value);
     }
     let of_property = || names_property(instance, base, scope);
+    if let Some(own) = place_in_world(class_name, base).filter(|_| of_property()) {
+        let base = base.to_string();
+        let value = placed_in_world(document, index, own, (name, value))?;
+        let mut assigned = assign(document, rows, "CFrame", value, scope)?;
+        if let Assigned::Value { named, .. } = &mut assigned {
+            *named = base;
+        }
+        return Ok(assigned);
+    }
     if is_model_scale(class_name, base) && of_property() {
         return Err(scale_refusal(document, None, &[index], sign, &value));
     }
@@ -620,8 +705,9 @@ pub(crate) fn unknown_property(class_name: &str, name: &str) -> anyhow::Error {
         [] => String::new(),
         nearest => format!(", nearest: {}", nearest.join(", ")),
     };
+    let hint = physical_hint(name);
     anyhow!(
-        "Property {name:?} does not exist on {class_name}{nearest}; an attribute is written @{name}"
+        "Property {name:?} does not exist on {class_name}{nearest}{hint}; an attribute is written @{name}"
     )
 }
 

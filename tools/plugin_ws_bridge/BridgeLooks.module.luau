@@ -86,9 +86,10 @@ end
 
 -- `context`: `rules` is BridgeUiFaults and `effects` BridgeEffects,
 -- `screenArea` and `pathOf` are the runtime's own, `resolve(path)` gives an
--- instance or nil and an error, `rigFaults` is BridgeMotion's.
--- `standIn(place, make)` gives the copy of a stored place that stands in
--- Workspace, what each instance of it is a copy of, and what removes it.
+-- instance or nil and an error, `rigFaults` is BridgeMotion's and
+-- `jointFaults` that of BridgeMachines. `standIn(place, make)` gives the copy
+-- of a stored place that stands in Workspace, what each instance of it is a
+-- copy of, and what removes it.
 function BridgeLooks.create(context)
 	local RunService = game:GetService("RunService")
 	local ContentProvider = game:GetService("ContentProvider")
@@ -692,6 +693,11 @@ function BridgeLooks.create(context)
 	end
 	begin()
 
+	-- What an instance is a copy of, for the time of a look, else itself.
+	local function realOf(instance)
+		return look.originals and look.originals[instance] or instance
+	end
+
 	local function sizeOf(model): Vector3
 		look.sizes[model] = look.sizes[model] or model:GetExtentsSize()
 		return look.sizes[model]
@@ -867,7 +873,7 @@ function BridgeLooks.create(context)
 			dark += if math.max(color.R, color.G, color.B) <= 3 / 255 and not textured then 1 else 0
 			opaque = opaque or part.Transparency < 0.5
 			solid = solid or part.CanCollide and part.Transparency < 0.5
-			thing.anchored = thing.anchored and part.Anchored
+			thing.anchored = thing.anchored and realOf(part).Anchored
 			if mesh then
 				thing.meshes += 1
 				thing.lost += if part.MeshId ~= "" and fetchFailure(part.MeshId) then 1 else 0
@@ -1022,10 +1028,14 @@ function BridgeLooks.create(context)
 
 	local function linesFor(targets, spawn, how: string?)
 		local faults = {}
+		local function add(weight, element, text, other)
+			table.insert(faults, { element = element, weight = weight, text = text, other = other, group = text })
+		end
 		for _, target in targets do
 			judge(target, spawn, how, function(weight, text, other)
-				table.insert(faults, { element = target, weight = weight, text = text, other = other, group = text })
+				add(weight, target, text, other)
 			end)
+			context.jointFaults(target, add)
 		end
 		table.sort(faults, function(a, b)
 			return a.weight > b.weight
@@ -1037,10 +1047,6 @@ function BridgeLooks.create(context)
 		return target:IsA("Folder") or target == workspace or target:IsA("Model") and sizeOf(target).Magnitude > ONE_THING
 	end
 
-	-- What an instance is a copy of, for the time of a look, else itself.
-	local function realOf(instance)
-		return look.originals and look.originals[instance] or instance
-	end
 	local function pathOf(instance): string
 		return context.pathOf(realOf(instance))
 	end
@@ -1201,14 +1207,20 @@ function BridgeLooks.create(context)
 		local deadline = os.clock() + MOST_SECONDS
 		local all, ground = thingsIn(holder)
 		local things, faults, floating = {}, {}, {}
+		local function add(weight, element, text, other, amount)
+			table.insert(faults, { element = element, weight = weight, text = text, other = other, amount = amount or 0 })
+		end
 		local from, looked = reached[realOf(holder)] or 0, 0
 		while looked < #all and os.clock() < deadline do
 			local one = all[(from + looked) % #all + 1]
 			looked += 1
 			table.insert(things, judge(one.target, nil, one.how, function(weight, text, other, amount)
-				table.insert(faults, { element = one.target, weight = weight, text = text, other = other, amount = amount or 0 })
+				add(weight, one.target, text, other, amount)
 				floating[one.target] = one.how == "whole" and weight == FLOATS or nil
 			end))
+			if one.how == "listed" then
+				context.jointFaults(realOf(one.target), add)
+			end
 		end
 		reached[realOf(holder)] = if looked < #all then (from + looked) % #all else nil
 
