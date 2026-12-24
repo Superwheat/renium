@@ -590,6 +590,10 @@ onFrame = nil
 living.Health = 0
 _, char = get({ "char" })
 refused(function() char(first) end, "Player1 is dead and did not respawn within 7 s; RespawnTime is 5", "a dead player")
+living.Health = 0 / 0
+died = clock
+refused(function() char(first) end, "the Health of Player1 is nan", "a player whose health is no number")
+assert(clock - died < 1, "a health that is no number does not change by waiting")
 world.Players.CharacterAutoLoads, first.Character = false, nil
 refused(function() root(first) end, "CharacterAutoLoads is off", "a player who never spawned")
 
@@ -773,6 +777,7 @@ during(function()
 	clone.Parent = world.Workspace
 	cloneHumanoid.Health = 90
 	humanoid.Health = 0
+	fire(humanoid, "HealthChanged", 1)
 	spawnCharacter(player)
 	player.Character:FindFirstChildOfClass("Humanoid").Health = 80
 	new("Part", box, { Name = "Coin" })
@@ -818,8 +823,8 @@ for _, line in {
 } do
 	has(log, line, "a recorded line")
 end
-for _, line in { "Guard: moved", "Workspace: moved" } do
-	assert(not string.find(log, line, 1, true), `a unit or the whole Workspace is no machine: {log}`)
+for _, line in { "Guard: moved", "Workspace: moved", "Ann health 0 -> 1" } do
+	assert(not string.find(log, line, 1, true), `a unit or the whole Workspace is no machine, and the dead do not heal: {log}`)
 end
 equal(#rec(), #lines, "a log can be read again")
 refused(function() rec(player, "Health") end, 'rec takes "Health" only after the module', "a property of a player")

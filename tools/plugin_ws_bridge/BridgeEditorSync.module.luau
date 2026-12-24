@@ -3343,7 +3343,7 @@ end
 
 local function queueNativeRootWrite(instance, propertyName, rawValue, change, ctx, stats)
 	local session = ctx.editorTransaction
-	if session == nil or session.historyRecording == nil then
+	if session == nil or session.historyRecording == nil and session.nativePropertiesAvailable ~= false then
 		error(`Studio's undo history did not answer in time, and writing {propertyName} on {instance:GetFullName()} needs it. Run the command again`)
 	end
 	if propertyName == "Scale" and not (session.createdInstances and session.createdInstances[instance]) then

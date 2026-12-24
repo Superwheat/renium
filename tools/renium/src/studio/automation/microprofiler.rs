@@ -295,13 +295,15 @@ pub(super) fn add_costs(path: &Path, drawing: &mut Value) -> Result<()> {
         lines.sort_by(|a, b| b.0.total_cmp(&a.0));
         drawing[list] = lines.into_iter().map(|(_, line)| line).collect();
     }
-    let whole: Vec<_> = (turns.iter())
-        .filter_map(|turn| turn.get(&0))
-        .flatten()
-        .cloned()
-        .collect();
-    let view = drawing["view"].as_str().unwrap_or_default();
-    drawing["view"] = json!(format!("{} a frame, {view}", compare::middle(&whole)));
+    if turns.len() > 1 {
+        let whole: Vec<_> = (turns.iter())
+            .filter_map(|turn| turn.get(&0))
+            .flatten()
+            .cloned()
+            .collect();
+        let view = drawing["view"].as_str().unwrap_or_default();
+        drawing["view"] = json!(format!("{} a frame, {view}", compare::middle(&whole)));
+    }
     drawing["turns"] = json!(turns.len());
     drawing["capture"] = json!(path);
     if measured["held"].is_string() {

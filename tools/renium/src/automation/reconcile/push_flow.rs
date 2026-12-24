@@ -96,7 +96,6 @@ pub(super) fn is_whole_project_push(
         || !push_args.changed_paths.is_empty()
         || !push_args.changed_paths_files.is_empty()
         || !push_args.target_settings_ids.is_empty()
-        || !push_args.target_settings_id_files.is_empty()
         || !push_args.target_properties.is_empty()
         || push_args.upsert_instances_only
     {
@@ -114,7 +113,6 @@ pub(super) fn reuse_verified_subset_push(
 ) -> Result<Option<Map<String, Value>>> {
     if services.is_empty()
         || !push_args.target_settings_ids.is_empty()
-        || !push_args.target_settings_id_files.is_empty()
         || !push_args.target_properties.is_empty()
         || push_args.upsert_instances_only
     {
@@ -3709,7 +3707,6 @@ pub(crate) fn push_targeted(
         .collect::<Vec<_>>();
     let sent = crate::snapshot::export::collect_publish_hashes(root, &paths)?;
     let sends_part_of_a_store = !args.target_settings_ids.is_empty()
-        || !args.target_settings_id_files.is_empty()
         || !args.target_properties.is_empty()
         || args.upsert_instances_only
         || crate::editor::sync::files_to_studio_filter_rules(root)?.is_some();
@@ -4149,7 +4146,6 @@ impl TargetedPush {
             ids: args.target_settings_ids.iter().cloned().collect(),
             exact: args.exact_target_ids,
             whole_rows: args.target_properties.is_empty()
-                && args.target_settings_id_files.is_empty()
                 && args.changed_paths_files.is_empty()
                 && !args.upsert_instances_only,
             edited: args.edited_values.clone(),

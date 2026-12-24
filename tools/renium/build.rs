@@ -757,18 +757,6 @@ fn build_macos(out_dir: &Path, native_digest: &str) {
     println!("cargo:rerun-if-changed=native/renium_attribute_observation_macos.h");
 }
 
-fn build_linux(out_dir: &Path, native_digest: &str) {
-    let source = PathBuf::from("native").join("renium_input_shield_linux.c");
-    let output = out_dir.join("renium-input-shield");
-    cached_native_step(out_dir, "linux-shield", native_digest, &[&output], || {
-        let mut command = cc::Build::new().get_compiler().to_command();
-        command.args(["-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", "-o"]);
-        command.arg(&output).arg(&source).arg("-ldl");
-        run(&mut command, "Linux input shield build");
-    });
-    println!("cargo:rerun-if-changed={}", source.display());
-}
-
 fn emit_build_metadata() {
     let git_hash = hide_console(Command::new("git").args(["rev-parse", "--short=12", "HEAD"]))
         .output()
@@ -1136,14 +1124,6 @@ fn main() {
         }
         "macos" => panic!(
             "macOS helper artifacts must be built on macOS; set RENIUM_SKIP_MAC_HELPER_BUILD=1 only for cross-target checking"
-        ),
-        "linux" if host.contains("linux") => build_linux(&out_dir, &native_digest),
-        "linux" if env::var_os("RENIUM_SKIP_LINUX_HELPER_BUILD").is_some() => {
-            std::fs::write(out_dir.join("renium-input-shield"), [])
-                .expect("failed to create Linux input shield placeholder");
-        }
-        "linux" => panic!(
-            "Linux helper artifacts must be built on Linux; set RENIUM_SKIP_LINUX_HELPER_BUILD=1 only for cross-target checking"
         ),
         _ => {}
     }

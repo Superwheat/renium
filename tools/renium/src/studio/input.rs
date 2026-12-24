@@ -161,10 +161,6 @@ mod macos_shield;
 #[path = "input/linux.rs"]
 mod platform;
 
-#[cfg(unix)]
-#[path = "input/unix_shield.rs"]
-mod unix_shield;
-
 #[cfg(windows)]
 pub(crate) struct ThreadDpiAwareness {
     previous: isize,
@@ -205,20 +201,22 @@ impl StudioWindow {
     }
 }
 
-#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+#[cfg(any(windows, target_os = "macos"))]
 pub struct InputShield {
     _guard: platform::InputShield,
 }
 
-#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+#[cfg(any(windows, target_os = "macos"))]
 pub fn input_shield(window: &StudioWindow) -> Result<InputShield> {
     platform::input_shield(&window.handle).map(|guard| InputShield { _guard: guard })
 }
 
-#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub fn window_for_pid(pid: u32, viewport: Option<(i32, i32)>) -> Result<StudioWindow> {
     platform::window_for_pid(pid, viewport)
 }
+
+#[cfg(target_os = "linux")]
+pub use platform::bring_back;
 
 #[cfg(windows)]
 pub fn verified_studio_window_for_pid<F>(
@@ -507,11 +505,6 @@ pub fn capture_window_rgba(
         let _ = drawn_size;
         platform::capture_window_rgba(&window.handle)
     }
-}
-
-#[cfg(target_os = "linux")]
-pub fn restore_window(window: &StudioWindow) -> Result<()> {
-    platform::restore_window(&window.handle)
 }
 
 /// Refuses where the system lets this process copy no window.
@@ -3976,17 +3969,6 @@ mod platform {
             }
             Ok((width as u32, height as u32, pixels))
         }
-    }
-}
-
-#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-mod platform {
-    use anyhow::{Result, bail};
-
-    pub struct WindowHandle;
-
-    pub fn capture_window_rgba(_handle: &WindowHandle) -> Result<(u32, u32, Vec<u8>)> {
-        bail!("Window capture is only supported on Windows and macOS")
     }
 }
 
