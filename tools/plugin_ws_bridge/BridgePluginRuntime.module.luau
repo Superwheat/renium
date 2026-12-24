@@ -3534,8 +3534,6 @@ function BridgePluginRuntime.start(context)
 			codecVersion = CODEC_VERSION,
 			bridgeRole = Config.bridgeRole,
 			exportAllProperties = EXPORT_ALL_PROPERTIES,
-			nativeRootTargetBatch = true,
-			nativeRootTargetIds = true,
 			bulkPropertyPatch = true,
 		}
 	end
@@ -5092,7 +5090,7 @@ function BridgePluginRuntime.start(context)
 		allowedMethods = Config.bridgeMethodHandlers,
 		isExclusiveMethod = function(method, params)
 			if method == "getEditorTransactionState" then
-				return params.nativeRootWrite ~= nil or params.nativeTerrainBaseline ~= nil or params.meshGeometry ~= nil
+				return params.nativeRootWrites ~= nil or params.nativeRootWrite ~= nil or params.nativeTerrainBaseline ~= nil or params.meshGeometry ~= nil
 			end
 			return not not Config.bridgeExclusiveMethods[method]
 				and not (method == "startStopPlay" and (next(params) == nil or Config.bridgeRole ~= "edit"))

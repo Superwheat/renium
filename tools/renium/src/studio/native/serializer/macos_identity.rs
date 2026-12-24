@@ -56,7 +56,7 @@ fn read_identities(
     let memory = &prepared.memory;
     let instance = read_u64(&prepared.parameters, 8).unwrap();
     let binding = debug_binding(memory, instance)?;
-    let children = memory.children(memory.place.root)?;
+    let children = memory.children(&[(memory.place.root, 0)])?.remove(0);
     let names = memory.instance_classes(&children)?;
     let wanted = services.iter().collect::<HashSet<_>>();
     anyhow::ensure!(

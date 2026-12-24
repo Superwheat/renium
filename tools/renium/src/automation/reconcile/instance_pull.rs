@@ -787,7 +787,7 @@ fn capture_touched_instances(
     let title = serializer::target_name(pid, &info.place_name)?;
     let asked = (roots.iter())
         .map(|root| serializer::NativeCaptureRoot {
-            path: serializer::NativePropertyPath {
+            path: crate::studio::native::field_batch::NativePropertyPath {
                 segments: &root.segments,
                 ordinals: &root.ordinals,
             },

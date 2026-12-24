@@ -1401,7 +1401,7 @@ impl<'a> EditorTransaction<'a> {
             let begin_handle =
                 scope.spawn(move || begin_editor_transaction(bridge, id, parameters));
             let prewarmed = terrain_prewarm.map(|(pid, title, segments, ordinals)| -> Result<_> {
-                let paths = [crate::studio::native::serializer::NativePropertyPath {
+                let paths = [crate::studio::native::field_batch::NativePropertyPath {
                     segments: &segments,
                     ordinals: &ordinals,
                 }];
@@ -1410,7 +1410,6 @@ impl<'a> EditorTransaction<'a> {
                     &title,
                     &paths,
                     Duration::from_secs(3),
-                    None,
                 )?;
                 let terrain = batch.prepare_terrain(0, &title, Duration::from_secs(3))?;
                 Ok((batch, terrain))
@@ -1561,7 +1560,7 @@ impl<'a> EditorTransaction<'a> {
                             Some(Err(error)) => return Err(error),
                             None => {
                                 let paths =
-                                    [crate::studio::native::serializer::NativePropertyPath {
+                                    [crate::studio::native::field_batch::NativePropertyPath {
                                         segments: &change.path_segments,
                                         ordinals: &change.path_ordinals,
                                     }];
@@ -1571,7 +1570,6 @@ impl<'a> EditorTransaction<'a> {
                                         &title,
                                         &paths,
                                         Duration::from_secs(3),
-                                        None,
                                     )?;
                                 let terrain =
                                     batch.prepare_terrain(0, &title, Duration::from_secs(3))?;
@@ -5011,7 +5009,7 @@ fn push_with_reader_platform(
     };
     let supplemental = supplemental_documents(&changes, binary_import.as_mut(), &stores_root)?;
     changes.native_property_documents.extend(supplemental);
-    changes.model_loaded(&missing, binary_import.as_ref())?;
+    changes.load_created(&missing, binary_import.as_ref());
     materialize_native_property_changes(
         &mut changes,
         binary_import.as_ref(),
@@ -9258,25 +9256,25 @@ mod sync_tests {
             })
             .collect::<HashSet<_>>();
         edit.look_up_edited(&edited);
-        whole
-            .model_loaded(&missing, None)
-            .map_err(|error| format!("{error:#}"))?;
+        whole.load_created(&missing, None);
         for instance in (whole.instance_changes.iter()).flat_map(|change| &change.instances) {
             let path = (
                 instance.path_segments.clone(),
                 instance.path_ordinals.clone(),
             );
-            let loaded = instance.class_name == "UnionOperation" && missing.contains(&path);
-            let model = (instance.model.as_ref()).map(|model| {
-                let bytes = base64::decode(model).unwrap();
-                let dom = rbx_binary::from_reader(bytes.as_slice()).unwrap();
-                let union = dom.get_by_ref(dom.root().children()[0]).unwrap();
-                union.class == "UnionOperation"
-                    && union.properties.contains_key(&"AssetId".into())
-                    && !union.properties.contains_key(&"Attributes".into())
+            let loaded = match instance.class_name.as_str() {
+                "UnionOperation" => vec!["Content"],
+                "Part" => vec!["SourceAssetId"],
+                _ => vec![],
+            };
+            let want = (missing.contains(&path) && !loaded.is_empty()).then_some(loaded);
+            let row = instance.loaded.as_deref().map(|row| {
+                let properties = row.properties.keys().map(String::as_str);
+                properties.chain(row.attributes.keys().map(String::as_str))
             });
-            if model != loaded.then_some(true) {
-                return Err(format!("{} comes as {model:?}", path.0.join(".")));
+            let row = row.map(Iterator::collect::<Vec<_>>);
+            if row != want {
+                return Err(format!("{} is loaded with {row:?}", path.0.join(".")));
             }
         }
         for instance in (edit.instance_changes.iter()).flat_map(|change| &change.instances) {
@@ -9356,6 +9354,7 @@ mod sync_tests {
                         instance
                             .properties
                             .insert("Anchored".into(), json!(rng.below(2) == 0));
+                        instance.properties.insert("SourceAssetId".into(), json!(7));
                     }
                     "Script" => {
                         instance.properties.insert(

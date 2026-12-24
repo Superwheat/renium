@@ -1083,7 +1083,7 @@ fn try_settle_additive_subtrees(
         };
         let asked = (plans.iter().flat_map(|plan| &plan.roots))
             .map(|(root, _)| serializer::NativeCaptureRoot {
-                path: serializer::NativePropertyPath {
+                path: crate::studio::native::field_batch::NativePropertyPath {
                     segments: &root.path_segments,
                     ordinals: &root.path_ordinals,
                 },

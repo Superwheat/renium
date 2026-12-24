@@ -6,8 +6,9 @@ use super::super::macos_deadline;
 use super::image::Member;
 use super::lookup::Build;
 use super::*;
+use crate::studio::native::field_batch::{self, NativeFieldValue, NativePropertyPath};
 use crate::system::LockRecover;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry};
 use std::sync::{Arc, Mutex, OnceLock};
 
 #[path = "macos_studio_action.rs"]
@@ -15,6 +16,10 @@ pub(super) mod studio_action;
 
 #[path = "macos_history.rs"]
 mod history;
+
+#[path = "macos_property_batch.rs"]
+mod batch;
+pub(crate) use batch::NativePropertyBatch;
 
 #[path = "macos_texture_memory.rs"]
 mod texture_memory;
@@ -67,7 +72,7 @@ pub(super) fn probe_operation(
         Some(target) => Ok(target),
         None => {
             let path = path.iter().map(|name| name.to_string()).collect::<Vec<_>>();
-            let found = resolve_path(&memory, &path, &[])?.last().unwrap().0;
+            let found = resolve_path(&memory, &path, &[])?[0].0;
             anyhow::Ok(*target.insert(found))
         }
     };
@@ -177,6 +182,7 @@ impl Place {
     }
 }
 
+#[derive(Clone)]
 struct Memory {
     pid: u32,
     build: Arc<Build>,
@@ -497,12 +503,13 @@ impl Memory {
         let stage = match (operation, read_u32(payload, 132)) {
             (4, _) => "context preparation",
             (2, Some(4)) => "identity capture task 4",
+            (2, Some(11)) => "property batch task",
             (2, _) => "property task",
             _ => "discovery",
         };
         let mut response = [0; RESPONSE_SIZE];
         self.read_response(&mut stream, &mut response).with_context(|| {
-            let recovery = if operation == 2 && matches!(read_u32(payload, 132), Some(2 | 5)) {
+            let recovery = if operation == 2 && matches!(read_u32(payload, 132), Some(2 | 5 | 11)) {
                 "; a requested write may still finish, so read the property before retrying"
             } else {
                 ""
@@ -554,7 +561,7 @@ impl Memory {
                 ),
             ));
         }
-        let limit = if operation == 2 && read_u32(payload, 132) == Some(4) {
+        let limit = if operation == 2 && matches!(read_u32(payload, 132), Some(4 | 11)) {
             64 * 1024 * 1024
         } else {
             1024 * 1024
@@ -619,6 +626,13 @@ impl Memory {
             }
         }
         Ok(results)
+    }
+
+    fn read_each(&self, requests: &[(u64, usize)]) -> Result<Vec<Vec<u8>>> {
+        let bytes = self.read_many(requests)?.into_iter();
+        bytes
+            .map(|bytes| bytes.context("Studio hierarchy changed during lookup"))
+            .collect()
     }
 
     fn pointer(&self, address: u64) -> Result<u64> {
@@ -721,28 +735,36 @@ impl Memory {
             .collect()
     }
 
-    fn children(&self, instance: u64) -> Result<Vec<(u64, u64)>> {
-        let vector = self.read(self.pointer(instance + self.place.children)?, 24)?;
-        let begin = read_u64(&vector, 0).unwrap();
-        let end = read_u64(&vector, 8).unwrap();
-        let capacity = read_u64(&vector, 16).unwrap();
-        let size = end
-            .checked_sub(begin)
-            .filter(|size| size.is_multiple_of(16) && *size <= 16 * 1_000_000 && end <= capacity)
-            .context("Invalid or oversized reflection children vector")?
-            as usize;
-        let mut children = Vec::with_capacity(size / 16);
-        for offset in (0..size).step_by(1024 * 1024) {
-            let bytes = self.read(begin + offset as u64, (size - offset).min(1024 * 1024))?;
-            children.extend(
-                bytes
-                    .as_chunks::<16>()
-                    .0
-                    .iter()
-                    .map(|b| (read_u64(b, 0).unwrap(), read_u64(b, 8).unwrap())),
+    fn children(&self, parents: &[(u64, u64)]) -> Result<Vec<Vec<(u64, u64)>>> {
+        const PIECE: usize = 512 * 1024;
+        let held = parents.iter().map(|(at, _)| (at + self.place.children, 8));
+        let vectors = self.read_each(&held.collect::<Vec<_>>())?;
+        let vectors = vectors.iter().map(|at| (read_u64(at, 0).unwrap(), 24));
+        let mut pieces = Vec::new();
+        let mut counts = Vec::with_capacity(parents.len());
+        for vector in self.read_each(&vectors.collect::<Vec<_>>())? {
+            let [begin, end, capacity] = [0, 8, 16].map(|at| read_u64(&vector, at).unwrap());
+            let size = end
+                .checked_sub(begin)
+                .filter(|size| {
+                    size.is_multiple_of(16) && *size <= 16 * 1_000_000 && end <= capacity
+                })
+                .context("Invalid or oversized reflection children vector")?
+                as usize;
+            pieces.extend(
+                (0..size)
+                    .step_by(PIECE)
+                    .map(|at| (begin + at as u64, (size - at).min(PIECE))),
             );
+            counts.push(size / 16);
         }
-        Ok(children)
+        let pieces = self.read_each(&pieces)?.concat();
+        let mut children = (pieces.as_chunks::<16>().0.iter())
+            .map(|child| (read_u64(child, 0).unwrap(), read_u64(child, 8).unwrap()));
+        Ok(counts
+            .into_iter()
+            .map(|count| children.by_ref().take(count).collect())
+            .collect())
     }
 
     fn member(&self, instance: u64, wanted: &str) -> Result<u64> {
@@ -877,6 +899,7 @@ impl NativeProperty {
                 let action = match operation {
                     0 => "identify",
                     1 | 3 | 4 => "read",
+                    11 => "read or write fields such as",
                     _ => "write",
                 };
                 format!(
@@ -895,6 +918,15 @@ impl NativeProperty {
         );
         anyhow::ensure!(output.len() >= 16, "Incomplete property identity response");
         Ok(output)
+    }
+    /// Reads or sets as many of the first fields it was prepared for as fit in
+    /// one engine task, and gives what each of these held.
+    pub(crate) fn run_fields(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Vec<Result<NativeFieldValue>>> {
+        self.restart_deadline(timeout);
+        field_batch::answers(&self.invoke(11)?[16..])
     }
     pub(crate) fn read(&mut self) -> Result<String> {
         String::from_utf8(self.invoke(1)?[16..].to_vec())
@@ -942,61 +974,21 @@ fn put64(bytes: &mut [u8], offset: usize, value: u64) {
     bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }
 
+/// The instance at the end of a path, and those above it, nearest first.
 fn resolve_path(
     memory: &Memory,
     segments: &[String],
     ordinals: &[usize],
 ) -> Result<Vec<(u64, u64)>> {
-    if segments.is_empty()
-        || segments.len() > 64
-        || segments.iter().any(String::is_empty)
-        || (!ordinals.is_empty() && ordinals.len() != segments.len())
-        || ordinals.contains(&0)
-    {
-        bail!("Property path needs 1–64 nonempty segments and matching positive ordinals");
-    }
-    let mut parent = memory.place.root;
-    let mut ancestors = Vec::new();
-    for (index, name) in segments.iter().enumerate() {
-        let children = memory.children(parent)?;
-        // Service paths use class identity throughout the bridge. Their mutable
-        // display names must not break native access or select a namesake folder.
-        let service_root = index == 0
-            && rbx_reflection_database::get()?
-                .classes
-                .get(name.as_str())
-                .is_some_and(|class| class.tags.contains(&rbx_reflection::ClassTag::Service));
-        let names = if service_root {
-            memory.instance_classes(&children)?
-        } else {
-            memory.instance_names(&children, memory.place.name)?
-        };
-        let matches = children
-            .into_iter()
-            .zip(names)
-            .filter_map(|(entry, child_name)| (child_name == *name).then_some(entry))
-            .collect::<Vec<_>>();
-        let entry = match ordinals.get(index) {
-            Some(ordinal) => matches.get(ordinal - 1).copied(),
-            None if matches.len() == 1 => Some(matches[0]),
-            _ => None,
-        }
-        .with_context(|| {
-            format!(
-                "Property segment '{name}' has {} matches; use --ords for duplicates",
-                matches.len()
-            )
-        })?;
-        parent = entry.0;
-        ancestors.push(entry);
-    }
-    Ok(ancestors)
+    let path = NativePropertyPath { segments, ordinals };
+    batch::resolve_paths(memory, &[path])?.lineage(0)
 }
 
 fn parent_offset(memory: &Memory) -> Result<u64> {
     let model = memory.place.root;
     let samples = memory
-        .children(model)?
+        .children(&[(model, 0)])?
+        .remove(0)
         .into_iter()
         .take(3)
         .map(|(p, _)| memory.read(p, 0x208))
@@ -1117,6 +1109,67 @@ fn prepare(
     Ok((prepared, String::from_utf8(response[16..].to_vec())?))
 }
 
+/// The descriptor of a property, its table, what reads the property as text and
+/// what sets it (0 where nothing does), and the places of these two there.
+type Accessor = [u64; 6];
+
+fn accessor(memory: &Memory, instance: u64, property: &str) -> Result<Accessor> {
+    let descriptor = memory.member(instance, property)?;
+    let reflected = memory.reflected(descriptor)?;
+    let (get, set) = memory.build.text(&reflected)?;
+    let functions = [Some(get), set].into_iter().flatten();
+    let functions = functions.map(|method| method.function).collect::<Vec<_>>();
+    let functions = memory.verified(&functions)?;
+    Ok([
+        descriptor,
+        memory.table(&reflected)?,
+        functions[0],
+        functions.get(1).copied().unwrap_or(0),
+        get.slot,
+        set.map_or(0, |set| set.slot),
+    ])
+}
+
+/// What the helper is told of a property of the first instance of `lineage`,
+/// which goes up from there.
+fn task_parameters(
+    memory: &Memory,
+    lineage: &[(u64, u64)],
+    class: u64,
+    accessor: &Accessor,
+) -> Result<Vec<u8>> {
+    let (instance, owner) = lineage[0];
+    let (identity_binding, identity_getter, identity_slot) = identity_function(memory, instance)?;
+    let [descriptor, table, getter, setter, getter_slot, setter_slot] = *accessor;
+    let mut parameters = vec![0; 66216];
+    for (offset, value) in [
+        (0, memory.place.model),
+        (8, instance),
+        (16, owner),
+        (24, descriptor),
+        (32, table),
+        (40, class),
+        (48, getter),
+        (56, setter),
+        (64, identity_binding),
+        (72, identity_getter),
+        (80, memory.place.class),
+        (88, memory.place.shared),
+        (96, parent_offset(memory)?),
+        (104, getter_slot),
+        (112, setter_slot),
+        (120, identity_slot),
+    ] {
+        put64(&mut parameters, offset, value);
+    }
+    put32(&mut parameters, 128, lineage.len() as u32 + 1);
+    let above = lineage.iter().map(|(at, _)| *at);
+    for (index, at) in above.chain([memory.place.root]).enumerate() {
+        put64(&mut parameters, 144 + index * 8, at);
+    }
+    Ok(parameters)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn discover_property(
     pid: u32,
@@ -1142,8 +1195,8 @@ fn discover_property(
         None => memory.selected_place(title)?,
     };
     let located = Instant::now();
-    let ancestors = resolve_path(&memory, segments, ordinals)?;
-    let (instance, owner) = *ancestors.last().unwrap();
+    let lineage = resolve_path(&memory, segments, ordinals)?;
+    let instance = lineage[0].0;
     let class_descriptor = memory.pointer(instance + memory.place.class)?;
     let class_name = memory.name(memory.pointer(class_descriptor + 8)?)?;
     anyhow::ensure!(
@@ -1151,47 +1204,9 @@ fn discover_property(
         "Native snapshot target changed class"
     );
     let resolved = Instant::now();
-    let descriptor = memory.member(instance, property)?;
-    let member = Instant::now();
-    let reflected = memory.reflected(descriptor)?;
-    let (get, set) = memory.build.text(&reflected)?;
-    let table = memory.table(&reflected)?;
-    let functions = [Some(get), set].into_iter().flatten();
-    let functions = functions.map(|method| method.function).collect::<Vec<_>>();
-    let functions = memory.verified(&functions)?;
-    let setter = functions.get(1).copied().unwrap_or(0);
-    let (identity_binding, identity_getter, identity_slot) = identity_function(&memory, instance)?;
+    let accessor = accessor(&memory, instance, property)?;
     let codecs = Instant::now();
-    let mut parameters = vec![0; 66216];
-    for (offset, value) in [
-        (0, memory.place.model),
-        (8, instance),
-        (16, owner),
-        (24, descriptor),
-        (32, table),
-        (40, class_descriptor),
-        (48, functions[0]),
-        (56, setter),
-        (64, identity_binding),
-        (72, identity_getter),
-        (80, memory.place.class),
-        (88, memory.place.shared),
-        (96, parent_offset(&memory)?),
-        (104, get.slot),
-        (112, set.map_or(0, |set| set.slot)),
-        (120, identity_slot),
-    ] {
-        put64(&mut parameters, offset, value);
-    }
-    put32(&mut parameters, 128, ancestors.len() as u32 + 1);
-    for (index, (ptr, _)) in ancestors.iter().rev().enumerate() {
-        put64(&mut parameters, 144 + index * 8, *ptr);
-    }
-    put64(
-        &mut parameters,
-        144 + ancestors.len() * 8,
-        memory.place.root,
-    );
+    let parameters = task_parameters(&memory, &lineage, class_descriptor, &accessor)?;
     let prepared = NativeProperty {
         class_name,
         instance_id: String::new(),
@@ -1199,19 +1214,18 @@ fn discover_property(
         title: title.into(),
         memory,
         parameters,
-        writable: setter != 0,
+        writable: accessor[3] != 0,
     };
     crate::app::output::log_global(
         5,
         format_args!(
-            "[renium] native property discovery phases: {}.{} trace_ms={:.3} context_ms={:.3} path_ms={:.3} member_ms={:.3} codec_ms={:.3} params_ms={:.3}",
+            "[renium] native property discovery phases: {}.{} trace_ms={:.3} context_ms={:.3} path_ms={:.3} codec_ms={:.3} params_ms={:.3}",
             prepared.class_name,
             property,
             traced.duration_since(started).as_secs_f64() * 1000.0,
             located.duration_since(traced).as_secs_f64() * 1000.0,
             resolved.duration_since(located).as_secs_f64() * 1000.0,
-            member.duration_since(resolved).as_secs_f64() * 1000.0,
-            codecs.duration_since(member).as_secs_f64() * 1000.0,
+            codecs.duration_since(resolved).as_secs_f64() * 1000.0,
             codecs.elapsed().as_secs_f64() * 1000.0,
         ),
     );

@@ -1049,6 +1049,7 @@ fn main() {
     println!("cargo:rerun-if-changed=native/renium_main_thread_release.h");
     println!("cargo:rerun-if-changed=native/renium_task_context_macos.h");
     println!("cargo:rerun-if-changed=native/renium_tagged_callback.h");
+    println!("cargo:rerun-if-changed=native/renium_property_many.h");
     println!("cargo:rerun-if-changed=native/renium_property_task.h");
     println!("cargo:rerun-if-changed=native/renium_batch_pacer.h");
     println!("cargo:rerun-if-changed=build.rs");
@@ -1072,6 +1073,7 @@ fn main() {
                 "macos-task-context",
                 Path::new("native/tests/task_context_macos.cpp"),
             ),
+            ("property-many", Path::new("native/tests/property_many.cpp")),
             ("property-task", Path::new("native/tests/property_task.cpp")),
         ];
         if target_os == "windows" {

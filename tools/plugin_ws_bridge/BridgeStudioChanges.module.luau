@@ -3921,21 +3921,21 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		state.lastParentByInstance[instance] = parent
 	end
 
-	local nativeRootWindowService: string? = nil
-	local nativeRootSettleService: string? = nil
+	local nativeRootWindowServices: { [string]: boolean } = {}
+	local nativeRootSettleServices: { [string]: boolean } = {}
 	local nativeRootSettleUntil = 0
-	function api.beginNativeRootWindow(serviceName: string)
-		nativeRootWindowService = serviceName
+	function api.beginNativeRootWindow(services: { [string]: boolean })
+		nativeRootWindowServices = services
 	end
 	function api.endNativeRootWindow()
 		-- Roblox delivers the rebuilt geometry's property signals on later frames.
-		nativeRootSettleService = nativeRootWindowService
+		nativeRootSettleServices = nativeRootWindowServices
 		nativeRootSettleUntil = os.clock() + 0.5
-		nativeRootWindowService = nil
+		nativeRootWindowServices = {}
 	end
 	local function insideNativeRootWindow(serviceName: string): boolean
-		return nativeRootWindowService == serviceName
-			or nativeRootSettleService == serviceName and os.clock() < nativeRootSettleUntil
+		return nativeRootWindowServices[serviceName] == true
+			or nativeRootSettleServices[serviceName] == true and os.clock() < nativeRootSettleUntil
 	end
 	local NATIVE_ROOT_SIDE_EFFECTS = { cframe = true, size = true, position = true, orientation = true, rotation = true }
 	local function recordInstancePropertyChange(instance: Instance, serviceName: string, property: string, sampleOnly: boolean?)

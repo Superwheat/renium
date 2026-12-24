@@ -140,6 +140,21 @@ fn context_preparation_does_not_wait_for_the_property_queue() {
 }
 
 #[test]
+fn property_batch_matches_many_instances_only_where_all_still_stand() {
+    let name = if cfg!(windows) {
+        "renium-property-many-test.exe"
+    } else {
+        "renium-property-many-test"
+    };
+    assert!(
+        crate::system::tools::hidden_command(std::path::Path::new(env!("OUT_DIR")).join(name))
+            .status()
+            .expect("run property batch regression")
+            .success()
+    );
+}
+
+#[test]
 fn macos_task_context_requires_the_owned_model_and_tagged_callback_contract() {
     let name = if cfg!(windows) {
         "renium-macos-task-context-test.exe"
