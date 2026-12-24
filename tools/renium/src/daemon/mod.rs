@@ -1,8 +1,9 @@
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::process::Child;
 #[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -122,14 +123,8 @@ pub(super) fn bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
     let editor_stdio = args.editor_stdio;
     crate::app::context::set_automation_stdio(editor_stdio);
     if editor_stdio {
-        if !shared_daemon_available()
-            && !start_shared_daemon_on(
-                &args.bridge.ports,
-                args.bridge.wait_seconds,
-                args.control_port,
-            )
-        {
-            bail!("Renium could not start the shared daemon");
+        if !shared_daemon_available() {
+            ensure_shared_daemon(&args.bridge.ports, args.bridge.wait_seconds)?;
         }
         if let Some(parent_pid) = args.parent_pid {
             watch_parent_and_exit(parent_pid);
@@ -1111,7 +1106,7 @@ fn spawn_shared_daemon(
     ports: &str,
     wait_seconds: f64,
     control_port: u16,
-) -> io::Result<()> {
+) -> io::Result<Option<Child>> {
     let mut command = Command::new(executable);
     command
         .arg("bd")
@@ -1125,9 +1120,9 @@ fn spawn_shared_daemon(
         .env_remove("RENIUM_PLACE")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     detach_daemon(&mut command);
-    command.spawn().map(|_| ())
+    command.spawn().map(Some)
 }
 
 #[cfg(windows)]
@@ -1136,7 +1131,7 @@ fn spawn_shared_daemon(
     ports: &str,
     wait_seconds: f64,
     control_port: u16,
-) -> io::Result<()> {
+) -> io::Result<Option<Child>> {
     let wait = wait_seconds.to_string();
     let control = control_port.to_string();
     let args = [
@@ -1153,6 +1148,7 @@ fn spawn_shared_daemon(
         &args,
         &["RENIUM_RESOURCE_LEASE", "RENIUM_PLACE"],
     )
+    .map(|()| None)
 }
 
 pub(crate) fn ensure_shared_daemon(ports: &str, wait_seconds: f64) -> Result<()> {
@@ -1351,25 +1347,49 @@ fn named_daemon_block_taken<Bound>(
     (control_port..=control_port + 2).any(|port| bind(port).is_err())
 }
 
-fn start_shared_daemon_on(ports: &str, wait_seconds: f64, control_port: u16) -> bool {
-    ensure_shared_daemon_on(ports, wait_seconds, control_port).is_ok()
-}
-
 fn ensure_shared_daemon_on(ports: &str, wait_seconds: f64, control_port: u16) -> Result<()> {
     let executable = std::env::current_exe().context("Cannot locate the Renium executable")?;
-    spawn_shared_daemon(&executable, ports, wait_seconds, control_port)
+    let mut daemon = spawn_shared_daemon(&executable, ports, wait_seconds, control_port)
         .context("Could not start the Renium daemon")?;
-    let deadline = Instant::now() + SHARED_DAEMON_START_TIMEOUT;
+    // Another daemon that won the block answers on it too, and the record of
+    // one that was killed names it still: only what commands will ask counts.
+    let ready = || {
+        daemon_control_endpoints().into_iter().any(|address| {
+            address.port() == control_port
+                && crate::automation::client::daemon_endpoint_available(
+                    address,
+                    Duration::from_millis(500),
+                )
+        })
+    };
+    let mut deadline = Instant::now() + SHARED_DAEMON_START_TIMEOUT;
+    let mut said = String::new();
     while Instant::now() < deadline {
-        if shared_daemon_available() {
+        if ready() {
             return Ok(());
+        }
+        // One that ended may have lost its ports to another, which is then
+        // about to answer.
+        let ended = daemon.take_if(|daemon| matches!(daemon.try_wait(), Ok(Some(_))));
+        if let Some(mut stderr) = ended.and_then(|daemon| daemon.stderr) {
+            let _ = stderr.read_to_string(&mut said);
+            deadline = deadline.min(Instant::now() + Duration::from_secs(2));
         }
         thread::sleep(Duration::from_millis(25));
     }
-    if shared_daemon_available() {
-        Ok(())
-    } else {
-        bail!("Renium daemon did not become ready within 15s on control port {control_port}")
+    if ready() {
+        return Ok(());
+    }
+    let error = |line| {
+        serde_json::from_str::<Value>(line).ok()?["error"]
+            .as_str()
+            .map(str::to_owned)
+    };
+    match said.lines().rev().find_map(error) {
+        Some(error) => bail!("The Renium daemon ended as it started: {error}"),
+        None => {
+            bail!("Renium daemon did not become ready within 15s on control port {control_port}")
+        }
     }
 }
 

@@ -150,6 +150,23 @@ impl Names {
         });
     }
 
+    /// Has the values hold the `]` of an index they end in, before which
+    /// full_moon ends it.
+    fn close_indexes(&mut self, source: &str) {
+        let values = self
+            .definitions
+            .iter_mut()
+            .filter_map(|it| it.value.as_mut());
+        let given = self.given.iter_mut();
+        let given = given.flat_map(|given| [&mut given.target, &mut given.value]);
+        let taken = self.calls.iter_mut().flat_map(|call| &mut call.arguments);
+        for value in values.chain(given).chain(taken) {
+            while source[value.end..].trim_start().starts_with(']') {
+                value.end = source.len() - source[value.end..].trim_start().len() + 1;
+            }
+        }
+    }
+
     fn note(&mut self, token: &TokenReference, reads: bool, writes: bool) {
         if self.in_type_function > 0 || !variable(token) {
             return;
@@ -524,6 +541,7 @@ pub(super) fn with_names<T: Send>(source: &str, work: impl FnOnce(Names) -> T + 
             }
             names.visit_ast(parsed.ast());
         }
+        names.close_indexes(source);
         Some(work(names))
     });
     read.ok().flatten()

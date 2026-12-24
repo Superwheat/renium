@@ -192,8 +192,8 @@ struct Tree<'a> {
 /// The shown part of the subtree under `root`, one instance per line as
 /// `Name Class` and then its row fields, with one space of indent per level.
 /// Siblings that share a name carry their ordinal as `Name[2]`, the form path
-/// arguments take; a run of siblings alike in name, class, hidden child count,
-/// row fields and shown subtree folds into `Name[1-4]`, one of three or more
+/// arguments take; siblings alike in name, class, hidden child count, row
+/// fields and shown subtree fold into `Name[1-4]`, a run of three or more
 /// numbered names into `Name1-4`, and ` +N` counts the children the depth or
 /// the node limit left out.
 pub(super) fn text_tree(
@@ -356,6 +356,21 @@ impl Tree<'_> {
             let hidden_children = self.hidden_children(child);
             let mut subtree = String::new();
             self.write_children(&mut subtree, child, depth + 1);
+            let alike = |row: &&mut Row| {
+                let first = &self.document.instances[row.index];
+                row.last_ordinal + 1 == ordinal
+                    && first.name == instance.name
+                    && first.class_name == instance.class_name
+                    && row.hidden_children == hidden_children
+                    && self.fields.get(&row.index) == self.fields.get(&child)
+                    && row.subtree == subtree
+            };
+            if ordinal > 1
+                && let Some(run) = rows.iter_mut().rev().find(alike)
+            {
+                run.last_ordinal = ordinal;
+                continue;
+            }
             if let Some(previous) = rows.last_mut() {
                 let last = *previous.numbered.last().unwrap_or(&previous.index);
                 let before = &self.document.instances[last];
@@ -363,15 +378,12 @@ impl Tree<'_> {
                     && previous.hidden_children == hidden_children
                     && self.fields.get(&previous.index) == self.fields.get(&child)
                     && previous.subtree == subtree
+                    && previous.alone
+                    && alone
+                    && follows_in_run(&instance.name, &before.name)
                 {
-                    if previous.last_ordinal + 1 == ordinal && before.name == instance.name {
-                        previous.last_ordinal = ordinal;
-                        continue;
-                    }
-                    if previous.alone && alone && follows_in_run(&instance.name, &before.name) {
-                        previous.numbered.push(child);
-                        continue;
-                    }
+                    previous.numbered.push(child);
+                    continue;
                 }
             }
             rows.push(Row {
@@ -532,6 +544,12 @@ mod tests {
         assert_eq!(
             live_ui_text(&json!({ "items": list }), &[]).unwrap(),
             "List Folder\n Row09-11 Frame\n Tab1 Frame\n Tab2 Frame"
+        );
+        let rows = ["Wedge A", "Wedge B", "Wedge A", "Top", "Wedge B"].map(row);
+        let list = [&[json!({"n": "Tower", "c": "Folder"})], &rows[..]].concat();
+        assert_eq!(
+            live_ui_text(&json!({ "items": list }), &[]).unwrap(),
+            "Tower Folder\n Wedge A[1-2] Frame\n Wedge B[1-2] Frame\n Top Frame"
         );
         let row = |name: &str, alike: Value| json!({"n": name, "c": "Frame", "parent": 0, "alike": alike, "props": []});
         let list = [

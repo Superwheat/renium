@@ -7,7 +7,7 @@ These commands read and write the project files, not Studio: instances live in `
 - A target is `SERVICE PATH`, `SERVICE.PATH`, a file, or only a name or the end of a path (`Shop.Buy`), with dots or slashes and in any letter case. Of several that match, a read takes the one nearest its service; an edit refuses and lists them.
 - `Border[4]` is the fourth sibling of that name. Dots and slashes inside a name are written as they are (`Map.Meshes/Tyre.001`).
 - A service without a path is the service itself. `-i ID` picks an instance by the ID that `--output-mode json` prints.
-- `tr`, `in`, `bs`, `br` and `mv` take several targets.
+- `tr`, `in`, `bs`, `br` and `mv` take several targets, also in several services.
 - Files that Git, an editor or another tool made, renamed or deleted count at once.
 
 ## Find instances
@@ -66,7 +66,7 @@ rbx ss DataStoreService UpdateAsync              # scripts that hold every word
 - 50 lines are shown, the most telling first, shared among the scripts; `--offset 50` reads on, `-l N` raises the limit. `-c` counts lines per script; alone it lists every script with its length.
 - `--fn` prints up to 200 lines, and only the hits of a function longer than 60; `--body` prints those whole.
 - `sg --requires MODULE` finds who requires a module, also by its old name.
-- `sg --unrequired` lists modules nobody requires, then the lines that load modules through a variable: check those before you delete one.
+- `sg --unrequired` lists modules nobody requires, also one that only `require(Folder[name])` could reach while no script has its name, then the lines that load modules through a variable: check those before you delete one.
 - `sg --remotes` prints each remote with its server handler, who fires it and what the handler calls.
 - `sg --unkept` lists event connections made again and again that nothing ends.
 - `sg --backdoors` lists what malicious free models are made of. A line is a reason to look, not proof, and no lines prove nothing. The IDs of things for sale and of teleports come apart: check that they are the user's own.
@@ -178,7 +178,7 @@ rbx bs Workspace Map.Props --ground --push           # set down what floats
 
 | `op` | Fields |
 |---|---|
-| `add` (the default), `upsert` | `parent`, `name`, `class`; optional `ref`, `props`, `attrs`, `tags`, `source` or `sourceFile`. `upsert` updates a child of that name and class |
+| `add` (the default), `upsert` | `parent`, `name`, `class`; optional `ref`, `props`, `attrs`, `tags`, `source` or `sourceFile`. `upsert` updates a child of that name and class; a part or UI element of another class, or a folder that stands for a Model or a screen, becomes the new class |
 | `set` | `path`, then `props`, `attrs`, `tags`, `source`, `sourceFile` or `class` |
 | `clone` | `path`, `name`; optional `parent`, `ref`, `props`, `attrs`, `tags` |
 | `rename`, `move`, `remove` | `path` and `name`, `path` and `parent`, `path` |

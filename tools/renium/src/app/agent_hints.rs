@@ -31,6 +31,29 @@ Open it in Studio (`rbx so FILE`) only for what needs a running place: Play, liv
     )
 }
 
+/// Where an agent keeps `file`: in the home folder, or, for this user, where
+/// the agent's own variable moved its folder.
+pub(crate) fn agent_path(home: &Path, file: &str) -> PathBuf {
+    let (folder, below) = file.split_once('/').unwrap_or((file, ""));
+    let variable = match folder {
+        ".claude" | ".claude.json" => Some("CLAUDE_CONFIG_DIR"),
+        ".codex" => Some("CODEX_HOME"),
+        ".config" => Some("XDG_CONFIG_HOME"),
+        _ => None,
+    };
+    let moved = variable
+        .filter(|_| home_directory().as_deref() == Some(home))
+        .and_then(std::env::var_os)
+        .filter(|moved| !moved.is_empty());
+    let folder = match moved {
+        Some(moved) if folder == ".claude.json" => Path::new(&moved).join(folder),
+        Some(moved) => moved.into(),
+        None => home.join(folder),
+    };
+    let parts = below.split('/').filter(|part| !part.is_empty());
+    parts.fold(folder, |path, part| path.join(part))
+}
+
 /// Instruction files of agents that are installed for this user. An agent is
 /// installed when its home-level folder exists; the file is created when
 /// missing because these agents read it whenever it is present.
@@ -48,10 +71,10 @@ pub(crate) fn targets_in(home: &Path) -> Vec<AgentHintTarget> {
     ];
     candidates
         .into_iter()
-        .filter(|(_, marker, _)| home.join(marker).is_dir())
+        .filter(|(_, marker, _)| agent_path(home, marker).is_dir())
         .map(|(agent, _, file)| AgentHintTarget {
             agent,
-            path: home.join(file),
+            path: agent_path(home, file),
         })
         .collect()
 }

@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
+use crate::app::agent_hints::agent_path;
 use crate::app::output::{ReportedFailure, print_json_output};
 use crate::project::config::{jsonc_holding, parse_jsonc_value};
 use crate::system::files::{canonical_path, home_directory};
@@ -190,12 +191,12 @@ pub(crate) fn remove_in(home: &Path) -> Registration {
 fn target_files(home: &Path) -> Vec<(PathBuf, Kind)> {
     let mut files = Vec::new();
     for (marker, file, kind) in TARGETS {
-        let path = under(home, file);
-        if under(home, marker).is_dir() || path.is_file() {
+        let path = agent_path(home, file);
+        if agent_path(home, marker).is_dir() || path.is_file() {
             files.push((path, kind));
         }
     }
-    let t3_antigravity = under(home, ".t3/userdata/providers/antigravity");
+    let t3_antigravity = agent_path(home, ".t3/userdata/providers/antigravity");
     if let Ok(entries) = fs::read_dir(&t3_antigravity) {
         let mut provider_configs: Vec<PathBuf> = entries
             .flatten()
@@ -223,12 +224,6 @@ fn apply(home: &Path, edit: impl Fn(&str, Kind) -> Result<Option<String>>) -> Re
         }
     }
     registration
-}
-
-fn under(home: &Path, relative: &str) -> PathBuf {
-    relative
-        .split('/')
-        .fold(home.to_path_buf(), |path, part| path.join(part))
 }
 
 fn edit_file(path: &Path, edit: impl Fn(&str) -> Result<Option<String>>) -> Result<bool> {

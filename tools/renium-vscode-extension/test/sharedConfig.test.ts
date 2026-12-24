@@ -7,9 +7,10 @@ import { test } from "node:test";
 import {
   loadSharedConfig,
   sharedConfigValue,
+  userConfigPath,
 } from "../src/sharedConfig";
 
-function restoreEnvironment(name: "APPDATA" | "USERPROFILE" | "XDG_CONFIG_HOME", value: string | undefined): void {
+function restoreEnvironment(name: "APPDATA" | "HOME" | "USERPROFILE" | "XDG_CONFIG_HOME", value: string | undefined): void {
   if (value === undefined) {
     delete process.env[name];
   } else {
@@ -61,13 +62,15 @@ test("shared config accepts studioFpsMode in user config and rejects it in proje
   const appData = process.env.APPDATA;
   const userProfile = process.env.USERPROFILE;
   const xdgConfigHome = process.env.XDG_CONFIG_HOME;
+  const home = process.env.HOME;
   const userHome = path.join(projectRoot, "user-home");
   process.env.APPDATA = path.join(userHome, "AppData", "Roaming");
   process.env.USERPROFILE = userHome;
+  process.env.HOME = userHome;
   process.env.XDG_CONFIG_HOME = path.join(userHome, ".config");
   fs.mkdirSync(path.join(projectRoot, ".git"));
-  fs.mkdirSync(path.join(userHome, ".renium"), { recursive: true });
-  fs.writeFileSync(path.join(userHome, ".renium", "config.json"), '{"studioFpsMode":"unlock"}\n', "utf8");
+  fs.mkdirSync(path.dirname(userConfigPath()), { recursive: true });
+  fs.writeFileSync(userConfigPath(), '{"studioFpsMode":"unlock"}\n', "utf8");
   fs.writeFileSync(path.join(projectRoot, "renium.project.jsonc"), '{"settings":{}}\n', "utf8");
   try {
     const config = loadSharedConfig(projectRoot, projectRoot);
@@ -84,6 +87,7 @@ test("shared config accepts studioFpsMode in user config and rejects it in proje
   } finally {
     restoreEnvironment("APPDATA", appData);
     restoreEnvironment("USERPROFILE", userProfile);
+    restoreEnvironment("HOME", home);
     restoreEnvironment("XDG_CONFIG_HOME", xdgConfigHome);
     fs.rmSync(projectRoot, { recursive: true, force: true });
   }
