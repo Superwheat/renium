@@ -21,9 +21,8 @@ use serde_json::{Value, json};
 
 use super::frames::MAC_WAY;
 use super::{
-    BridgeServer, BridgeTarget, View, Watched, client_viewport_size, compact_json,
-    drawn_viewport_size, looks, recover_client_viewport, studio_capture_status,
-    wait_for_player_bridge,
+    BridgeServer, BridgeTarget, View, Watched, compact_json, drawn_viewport_size, looks,
+    studio_capture_status, wait_for_player_bridge,
 };
 use crate::app::output::automation_token;
 use crate::cli::CameraArgs;
@@ -301,6 +300,7 @@ fn client_window(
     bridge: &BridgeServer,
     player: Option<&str>,
 ) -> Result<input_inject::StudioWindow> {
+    use super::{client_viewport_size, recover_client_viewport};
     let pid = bridge.studio_pid_for_selector(BridgeTarget::Client, player)?;
     let viewport = client_viewport_size(bridge, player);
     let viewport = recover_client_viewport(bridge, player, pid, viewport)?;

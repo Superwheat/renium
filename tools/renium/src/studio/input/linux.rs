@@ -10,16 +10,18 @@ use std::time::{Duration, Instant};
 use x11rb::connection::Connection as _;
 use x11rb::protocol::res::{ClientIdMask, ClientIdSpec, ConnectionExt as _};
 use x11rb::protocol::xproto::{
-    AtomEnum, ConfigureWindowAux, ConnectionExt as _, ImageFormat, MapState, StackMode, Window,
+    AtomEnum, ConfigureWindowAux, ConnectionExt as _, ImageFormat, MapState, PropMode, StackMode,
+    Window,
 };
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
 
 const HELPER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/renium-input-shield"));
 
 pub struct WindowHandle {
     pid: u32,
     viewport: Option<(i32, i32)>,
-    shown: Option<Shown>,
+    shown: Option<Box<Shown>>,
 }
 
 /// A Studio window and the part of it that is the 3D view, with Roblox's own
@@ -116,7 +118,7 @@ where
         handle: WindowHandle {
             pid,
             viewport: Some(drawn),
-            shown: Some(Shown { x, window, view }),
+            shown: Some(Box::new(Shown { x, window, view })),
         },
     })
 }
@@ -144,21 +146,44 @@ fn windows_of(x: &RustConnection, root: Window, pid: u32) -> Result<Vec<Window>>
 /// Studio draws no world while it is minimized. Its window comes back behind
 /// all others and without the focus.
 pub fn bring_back(pid: u32) -> Result<()> {
+    const NORMAL: u32 = 1;
     const ICONIC: u32 = 3;
     let (x, screen) = connect()?;
-    let state = x.intern_atom(false, b"WM_STATE")?.reply()?.atom;
-    let mut minimized = false;
+    let atom = |name: &[u8]| anyhow::Ok(x.intern_atom(false, name)?.reply()?.atom);
+    let (state, hints) = (atom(b"WM_STATE")?, atom(b"WM_HINTS")?);
+    let (protocols, takes_focus) = (atom(b"WM_PROTOCOLS")?, atom(b"WM_TAKE_FOCUS")?);
+    let read = |window: Window, name: u32| {
+        let property = x.get_property(false, window, name, AtomEnum::ANY, 0, 64)?;
+        let property = property.reply()?;
+        anyhow::Ok(property.value32().into_iter().flatten().collect::<Vec<_>>())
+    };
     for window in windows_of(&x, x.setup().roots[screen].root, pid)? {
-        let state = x.get_property(false, window, state, state, 0, 1)?.reply()?;
-        if state.value32().and_then(|mut state| state.next()) == Some(ICONIC) {
-            let below = ConfigureWindowAux::new().stack_mode(StackMode::BELOW);
-            x.configure_window(window, &below)?;
-            x.map_window(window)?.check()?;
-            minimized = true;
+        if read(window, state)?.first() != Some(&ICONIC) {
+            continue;
         }
-    }
-    if minimized {
-        std::thread::sleep(Duration::from_millis(400));
+        // Wine asks for the focus as it restores a window, and says in the
+        // hints when it has. A window that takes none is not given it.
+        let own = read(window, protocols)?;
+        let mut quiet = own.clone();
+        quiet.retain(|protocol| *protocol != takes_focus);
+        let speaks = |list: &[u32]| {
+            x.change_property32(PropMode::REPLACE, window, protocols, AtomEnum::ATOM, list)?;
+            anyhow::Ok(x.sync()?)
+        };
+        let below = ConfigureWindowAux::new().stack_mode(StackMode::BELOW);
+        x.configure_window(window, &below)?;
+        speaks(&quiet)?;
+        let restored = x.map_window(window).map(|_| {
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_secs(2)
+                && read(window, hints).is_ok_and(|hints| hints.get(2) != Some(&NORMAL))
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        });
+        speaks(&own)?;
+        restored?;
     }
     Ok(())
 }

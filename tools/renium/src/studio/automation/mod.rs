@@ -5469,8 +5469,10 @@ fn verified_window(
         .runtime_pin_for_selector(probe_target, player)?
         .runtime_id;
     #[cfg(not(windows))]
-    let known = drawn_viewport_size(bridge, probe_target, player)
-        .context("Studio draws no 3D view now")?;
+    let known = {
+        input_inject::bring_back(pid)?;
+        drawn_viewport_size(bridge, probe_target, player).context("Studio draws no 3D view now")?
+    };
     input_inject::verified_studio_window_for_pid(pid, known, |phase, colors| {
         set_capture_probe_phase(bridge, probe_target, player, phase, colors)
     })
@@ -6681,8 +6683,6 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     let size = args.size.as_deref().map(device::resolution).transpose()?;
     wanted.aspect = size.map(|(width, height)| f64::from(width) / f64::from(height));
     let in_studio = || use_studio || client_is_in_studio();
-    #[cfg(target_os = "linux")]
-    let _ = (bridge.studio_pid_for_selector(gui_target, player)).and_then(input_inject::bring_back);
     // On a Mac the window's picture has its frame around the view. On Linux
     // only a player sees more in the window than in the view.
     let mac = cfg!(target_os = "macos");
@@ -6699,6 +6699,9 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
         }
     };
     let source = if only_the_view && in_studio() {
+        #[cfg(target_os = "linux")]
+        let _ =
+            (bridge.studio_pid_for_selector(gui_target, player)).and_then(input_inject::bring_back);
         gui_capture::Source::View
     } else {
         match window() {
