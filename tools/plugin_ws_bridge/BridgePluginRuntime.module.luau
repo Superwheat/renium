@@ -500,6 +500,7 @@ function BridgePluginRuntime.start(context)
 			end)
 		end,
 	})
+	Config.sounds = requireChildModule("BridgeSounds").create(RuntimeApi.pathOf)
 	Config.creatorApi = requireChildModule("BridgeCreatorApi").create({
 		assertRequestLeaseActive = function()
 			editorSync.assertCurrentRequestLeaseActive()
@@ -4785,6 +4786,7 @@ function BridgePluginRuntime.start(context)
 	Config.bridgeMethodHandlers.takePicture = picture.takePicture
 	Config.bridgeMethodHandlers.readPicture = picture.readPicture
 	Config.bridgeMethodHandlers.looks = Config.looks.looks
+	Config.bridgeMethodHandlers.sounds = Config.sounds.sounds
 	Config.bridgeMethodHandlers.insertAsset = Config.creatorApi.insertAsset
 	Config.bridgeMethodHandlers.generateModel = Config.creatorApi.generateModel
 	Config.bridgeMethodHandlers.creatorJob = Config.creatorApi.creatorJob
@@ -4972,6 +4974,7 @@ function BridgePluginRuntime.start(context)
 		getCreatorContext = true,
 		cameraCapture = true,
 		captureGui = true,
+		sounds = true,
 		insertAsset = true,
 		generateModel = true,
 		creatorJob = true,
@@ -5068,6 +5071,7 @@ function BridgePluginRuntime.start(context)
 				Config.creatorApi.cleanup()
 				Config.view.release()
 				Config.looks.unwatch()
+				Config.sounds.release()
 				performance.cleanup()
 				if unloading then
 					networkSimulation.restore()

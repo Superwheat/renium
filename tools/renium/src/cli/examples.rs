@@ -145,7 +145,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "as",
-        "Examples:\n  rbx as \"sports car\" --limit 10\n  rbx as \"coin icon\" --type Decal",
+        "Examples:\n  rbx as \"sports car\" --limit 10\n  rbx as \"coin icon\" --type Decal\n  rbx as \"footstep gravel\" --type SoundEffect --creator ProSoundEffects --details --fields id,name,heard",
     ),
     (
         "ai",
@@ -212,7 +212,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ("re", "Examples:\n  rbx re"),
     (
         "rf",
-        "Examples:\n  rbx rf clip.mp4\n  rbx rf clip.mp4 --page 2\n  rbx rf clip.mp4 --frame 15",
+        "Examples:\n  rbx rf clip.mp4\n  rbx rf clip.mp4 --page 2\n  rbx rf clip.mp4 --frame 15\n\nSounds, each with its length, loudness, hits and loop, and what is wrong:\n  rbx rf 9120386436 step.ogg\n  rbx rf SoundService",
     ),
     ("setup", "Examples:\n  rbx setup"),
     (

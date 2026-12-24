@@ -21,11 +21,11 @@ use serde_json::{Value, json};
 
 use super::{
     BridgeServer, BridgeTarget, View, client_viewport_size, drawn_viewport_size,
-    recover_client_viewport, studio_capture_status, wait_for_player_bridge,
+    ensure_plugin_api_ok, recover_client_viewport, studio_capture_status, wait_for_player_bridge,
 };
 use crate::app::output::automation_token;
 use crate::cli::CameraArgs;
-use crate::studio::input as input_inject;
+use crate::studio::{input as input_inject, sound};
 use crate::system::files::{
     cleanup_stale_sibling_temps, replace_file_with_backup, sibling_temp_path,
 };
@@ -69,6 +69,60 @@ struct ActiveRecording {
     stop: Arc<AtomicBool>,
     worker: JoinHandle<Result<FinishedRecording>>,
     view: Option<View>,
+    sounds: Option<Result<FollowedSounds>>,
+}
+
+/// The sounds of a Play client, whose plugin notes what plays while it is
+/// recorded.
+struct FollowedSounds {
+    runtime: String,
+    player: Option<String>,
+    token: String,
+    started_unix_ms: u64,
+}
+
+impl FollowedSounds {
+    fn ask(&self, bridge: &BridgeServer, parameters: Value) -> Result<Value> {
+        let answer = bridge.call_for_selector_runtime_with_timeout(
+            "sounds",
+            parameters,
+            BridgeTarget::Client,
+            self.player.as_deref(),
+            Some(&self.runtime),
+            None,
+        )?;
+        ensure_plugin_api_ok(&answer)?;
+        Ok(answer)
+    }
+
+    fn follow(
+        bridge: &BridgeServer,
+        player: Option<&str>,
+        token: &str,
+        seconds: f64,
+    ) -> Result<Self> {
+        let runtime = bridge
+            .runtime_pin_for_selector(BridgeTarget::Client, player)?
+            .runtime_id;
+        let sounds = Self {
+            runtime,
+            player: player.map(str::to_string),
+            token: token.to_string(),
+            started_unix_ms: 0,
+        };
+        sounds.ask(bridge, json!({ "follow": token, "seconds": seconds }))?;
+        Ok(sounds)
+    }
+
+    /// What played, and what was wrong with it.
+    fn told(&self, bridge: &BridgeServer) -> Result<sound::Recorded> {
+        let mut told = self.ask(
+            bridge,
+            json!({ "token": self.token, "startedUnixMs": self.started_unix_ms }),
+        )?;
+        let faults = serde_json::from_value(told["soundsWrong"].take())?;
+        Ok((told["sounds"].take(), faults))
+    }
 }
 
 /// Frames per second the file actually holds, and whether the recording fell
@@ -100,7 +154,7 @@ struct FinishedRecording {
     serial: bool,
     held_back: bool,
     audio: bool,
-    signal: Option<Value>,
+    heard: Option<sound::Recorded>,
     audio_error: Option<String>,
 }
 
@@ -693,15 +747,14 @@ impl AudioTrack {
         mut self,
         duration_ms: u64,
         video: &mut dyn Video,
-    ) -> (bool, Option<String>, Option<Value>) {
-        let mut signal = None;
+    ) -> (bool, Option<String>, Option<sound::Recorded>) {
+        let mut heard = None;
         let mut usable = false;
         if let Some(recorder) = self.recorder.take() {
             match recorder.finish(duration_ms, |chunk| video.add_audio(chunk)) {
-                Ok(mut report) => {
+                Ok(report) => {
                     self.had_tap = report.had_tap;
-                    report.signal["streamPresent"] = json!(report.got_audio);
-                    signal = Some(report.signal);
+                    heard = Some(report.heard).filter(|_| report.had_tap);
                     if !report.had_tap {
                         self.error = report.tap_error.or_else(|| {
                             Some(
@@ -752,7 +805,7 @@ impl AudioTrack {
         }
         drop(self.retired);
         let audio = video.has_audio() && self.had_tap && usable && !self.write_failed;
-        (audio, self.error, signal)
+        (audio, self.error, heard)
     }
 }
 
@@ -958,9 +1011,9 @@ fn drive_recording(
     }
     let duration_ms = millis_u64(ended.unwrap_or_else(|| started.elapsed())).max(pending_at + 1);
     #[cfg(windows)]
-    let (audio, audio_error, signal) = audio_track.finish(duration_ms, video.as_mut());
+    let (audio, audio_error, heard) = audio_track.finish(duration_ms, video.as_mut());
     #[cfg(not(windows))]
-    let (audio, signal) = (video.has_audio(), None);
+    let (audio, heard) = (video.has_audio(), None);
     let encoder = video.name();
     video.end(duration_ms)?;
     fs::OpenOptions::new()
@@ -982,7 +1035,7 @@ fn drive_recording(
         encoder,
         serial: !options.paced_by_capture.get(),
         held_back: options.cost.held_back(),
-        signal,
+        heard,
         audio,
         audio_error,
     })
@@ -1476,6 +1529,8 @@ pub(crate) fn start(
         drawn_viewport_size(bridge, BridgeTarget::Client, player)
     })
     .inspect_err(|_| give_back(&mut view))?;
+    let mut sounds = (request.audio && !use_studio)
+        .then(|| FollowedSounds::follow(bridge, player, &id, request.max_seconds));
     let window_label = window.label.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = Arc::clone(&stop);
@@ -1527,7 +1582,10 @@ pub(crate) fn start(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .saturating_sub(started.elapsed())
-        .as_millis();
+        .as_millis() as u64;
+    if let Some(Ok(sounds)) = &mut sounds {
+        sounds.started_unix_ms = started_unix_ms;
+    }
     let said = view.as_ref().map(|view| view.said.clone());
     active.push(ActiveRecording {
         id: id.clone(),
@@ -1538,6 +1596,7 @@ pub(crate) fn start(
         stop,
         worker,
         view,
+        sounds,
     });
     let mut result = json!({
         "recordingId": id,
@@ -1586,6 +1645,7 @@ pub(crate) fn end(parameters: &Value, bridge: &BridgeServer) -> Result<Value> {
         slot.remove(index)
     };
     active.stop.store(true, Ordering::Relaxed);
+    let sounds = (active.sounds).map(|sounds| sounds.and_then(|sounds| sounds.told(bridge)));
     if let Some(view) = active.view {
         // Gone with its Play when that has stopped.
         let _ = view.give_back(bridge);
@@ -1614,8 +1674,21 @@ pub(crate) fn end(parameters: &Value, bridge: &BridgeServer) -> Result<Value> {
         result["frameCapWarning"] = json!(warning);
     }
     result["encoder"] = json!(finished.encoder);
-    if let Some(signal) = finished.signal {
-        result["audioSignal"] = signal;
+    let mut faults = Vec::new();
+    match sounds {
+        Some(Ok((sounds, seen))) => {
+            result["sounds"] = sounds;
+            faults.extend(seen);
+        }
+        Some(Err(error)) => result["soundsError"] = json!(format!("{error:#}")),
+        None => {}
+    }
+    if let Some((heard, seen)) = finished.heard {
+        result["heard"] = heard;
+        faults.extend(seen);
+    }
+    if !faults.is_empty() {
+        result["soundsWrong"] = json!(faults);
     }
     if let Some(reason) = finished.audio_error {
         result["audioError"] = json!(reason);
@@ -1820,6 +1893,7 @@ mod tests {
                 stop,
                 worker,
                 view: None,
+                sounds: None,
             });
             assert!(end(&json!({"recordingId":"wrong"}), &bridge).is_err());
             done_rx.recv().unwrap();

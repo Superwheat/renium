@@ -1,7 +1,7 @@
 //! What an asset id names, as Roblox tells anyone, and whether the property
 //! or the command it is given to can load it.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::LazyLock;
 
 use anyhow::{Context, Result, bail};
@@ -21,8 +21,11 @@ pub(crate) enum StoreType {
     Model,
     #[value(aliases = ["image", "picture", "texture"])]
     Decal,
-    #[value(aliases = ["sound", "music", "sfx"])]
+    #[value(alias = "sound")]
     Audio,
+    Music,
+    #[value(alias = "sfx")]
+    SoundEffect,
     #[value(alias = "mesh")]
     MeshPart,
     Plugin,
@@ -31,10 +34,12 @@ pub(crate) enum StoreType {
     FontFamily,
 }
 
-struct Asset {
+pub(crate) struct Asset {
     /// Its type as `Enum.AssetType` names it.
-    kind: String,
-    name: String,
+    pub(crate) kind: String,
+    pub(crate) name: String,
+    /// Who owns a sound or video that other games may not play.
+    pub(crate) private_to: Option<String>,
     /// The image one of `SHOWS_IMAGE` shows, where the store or the open place
     /// tells it.
     image: Option<u64>,
@@ -57,6 +62,10 @@ impl Asset {
     }
 
     /// The asset in a sentence: `901 is the decal "Coin"`.
+    pub(crate) fn is_sound(&self) -> bool {
+        self.kind.ends_with("Audio")
+    }
+
     fn told(&self, id: u64) -> String {
         format!("{id} is the {} {:?}", self.kind.to_lowercase(), self.name)
     }
@@ -102,34 +111,56 @@ fn public(url: &str) -> Result<Value> {
 #[cfg(test)]
 use tests::public;
 
+/// What is said of sounds and videos of `owner` that other games may not play.
+pub(crate) fn not_public(names: &[String], owner: &str) -> String {
+    let named = listed(names);
+    format!("{named}: not public, they play only in games that {owner} owns or shared them with")
+}
+
+pub(crate) fn listed(names: &[String]) -> String {
+    const NAMED: usize = 8;
+    let named = names[..names.len().min(NAMED)].join(", ");
+    match names.len().saturating_sub(NAMED) {
+        0 => named,
+        more => format!("{named} and {more} more"),
+    }
+}
+
 /// The Creator Store's record of the asset `id`.
 fn store_record(id: u64) -> Result<Value> {
     public(&format!("{API_ROOT}/toolbox-service/v2/assets/{id}"))
 }
 
-/// The asset `id`, or None where Roblox says it has none.
-fn ask(id: u64) -> Result<Option<Asset>> {
-    let told = public(&format!(
-        "https://economy.roblox.com/v2/assets/{id}/details"
-    ))?;
-    if matches!(told["errors"][0]["code"].as_u64(), Some(5 | 20)) {
-        return Ok(None);
+impl Asset {
+    /// The asset `id`, or None where Roblox says it has none.
+    pub(crate) fn of(id: u64) -> Result<Option<Self>> {
+        let told = public(&format!(
+            "https://economy.roblox.com/v2/assets/{id}/details"
+        ))?;
+        if matches!(told["errors"][0]["code"].as_u64(), Some(5 | 20)) {
+            return Ok(None);
+        }
+        let number = told["AssetTypeId"]
+            .as_u64()
+            .context("Roblox gave no asset type")?;
+        let database =
+            rbx_reflection_database::get().context("Failed to load Roblox reflection DB")?;
+        let kind = (database.enums.get("AssetType").into_iter())
+            .flat_map(|types| &types.items)
+            .find(|(_, value)| u64::from(**value) == number)
+            .map(|(kind, _)| kind.to_string())
+            .with_context(|| format!("Roblox gave the unknown asset type {number}"))?;
+        let name = told["Name"].as_str().unwrap_or_default().trim().to_string();
+        let is_private =
+            told["IsPublicDomain"] == false && matches!(kind.as_str(), "Audio" | "Video");
+        let owner = told["Creator"]["Name"].as_str().filter(|_| is_private);
+        Ok(Some(Self {
+            kind,
+            name,
+            private_to: owner.map(str::to_string),
+            image: None,
+        }))
     }
-    let number = told["AssetTypeId"]
-        .as_u64()
-        .context("Roblox gave no asset type")?;
-    let database = rbx_reflection_database::get().context("Failed to load Roblox reflection DB")?;
-    let kind = (database.enums.get("AssetType").into_iter())
-        .flat_map(|types| &types.items)
-        .find(|(_, value)| u64::from(**value) == number)
-        .map(|(kind, _)| kind.to_string())
-        .with_context(|| format!("Roblox gave the unknown asset type {number}"))?;
-    let name = told["Name"].as_str().unwrap_or_default().trim().to_string();
-    Ok(Some(Asset {
-        kind,
-        name,
-        image: None,
-    }))
 }
 
 /// The image of a decal the store has with this record: it tells none for
@@ -156,6 +187,9 @@ fn loaded_kind(property: &str) -> Option<&'static str> {
         ("template", "Image"),
     ];
     let lower = property.to_ascii_lowercase();
+    if lower == "asset" {
+        return Some("Audio");
+    }
     let (_, kind) = KINDS.iter().find(|(part, _)| lower.contains(part))?;
     let database = rbx_reflection_database::get().ok()?;
     let mut held = (database.classes.values()).flat_map(|class| &class.properties);
@@ -223,7 +257,7 @@ impl Assets {
         let ids = ids.into_iter().collect::<BTreeSet<_>>();
         let ids = ids.into_iter().collect::<Vec<_>>();
         let told = read_many(ASKED_AT_ONCE, &ids, |id| {
-            let mut asset = ask(*id)?;
+            let mut asset = Asset::of(*id)?;
             if let Some(decal) = asset.as_mut().filter(|asset| asset.kind == "Decal") {
                 decal.image = store_image(&store_record(*id)?);
             }
@@ -306,6 +340,29 @@ impl Assets {
         Ok(None)
     }
 
+    /// The sounds and videos among them that not every game may play.
+    pub(crate) fn not_public(&self) -> Vec<String> {
+        let mut owned = BTreeMap::<&str, Vec<String>>::new();
+        for (id, asset) in &self.0 {
+            if let Some(Asset {
+                private_to: Some(owner),
+                name,
+                ..
+            }) = asset
+            {
+                owned
+                    .entry(owner)
+                    .or_default()
+                    .push(format!("{name:?} {id}"));
+            }
+        }
+        let told = owned.into_iter().map(|(owner, mut names)| {
+            names.sort();
+            not_public(&names, owner)
+        });
+        told.collect()
+    }
+
     /// `settle` over all of `values`, with what it told.
     pub(crate) fn settle_all<'a>(
         values: impl IntoIterator<Item = (String, &'a mut Value)>,
@@ -320,6 +377,7 @@ impl Assets {
         for (name, value) in &mut values {
             told.extend(assets.settle(name, value)?);
         }
+        told.extend(assets.not_public());
         Ok(told)
     }
 }
@@ -333,7 +391,7 @@ pub(crate) fn note_settled(result: &mut Value, told: Vec<String>) {
 
 /// What is wrong with the asset addresses that scripts have now and had not
 /// before, given each text as before and now: decals and clothes, which load
-/// nowhere, and ids of no asset.
+/// nowhere, ids of no asset, and sounds that not every game may play.
 pub(crate) fn script_faults(texts: &[(&str, &str)]) -> Vec<String> {
     static ADDRESS: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"rbxassetid://(\d+)").expect("valid asset address"));
@@ -360,13 +418,15 @@ pub(crate) fn script_faults(texts: &[(&str, &str)]) -> Vec<String> {
         })
         .collect::<Vec<_>>();
     faults.sort();
+    faults.extend(assets.not_public());
     faults
 }
 
 /// The type of the asset `id`, which an insert is to put into Studio, refused
 /// where it is not the type `wanted`.
 pub(crate) fn inserted_kind(id: u64, wanted: Option<&str>) -> Result<String> {
-    let asset = ask(id).with_context(|| format!("Could not ask Roblox what asset {id} is"))?;
+    let asset =
+        Asset::of(id).with_context(|| format!("Could not ask Roblox what asset {id} is"))?;
     let Some(asset) = asset else {
         bail!("Roblox has no asset {id}; `rbx as \"TEXT\"` finds ones to insert");
     };
@@ -439,11 +499,15 @@ mod tests {
             905 => (4, "Rock"),
             906 => (61, "Wave"),
             907 => (11, "Hoodie"),
+            908 | 909 => (3, "Theme"),
             911 => (1, "Coin"),
             999 => return Ok(json!({"errors": [{"code": 20}]})),
             _ => bail!("no answer"),
         };
-        Ok(json!({"AssetId": id, "AssetTypeId": number, "Name": name}))
+        Ok(json!({
+            "AssetId": id, "AssetTypeId": number, "Name": name,
+            "IsPublicDomain": !matches!(id, 908 | 909), "Creator": {"Name": "Studio X"},
+        }))
     }
 
     #[test]
@@ -531,6 +595,14 @@ mod tests {
         assert_eq!(script_faults(&[("", before)]), ["Roblox has no asset 999"]);
         let faults = script_faults(&[(before, now), ("", "rbxassetid://904")]);
         assert!(faults.len() == 1 && faults[0].ends_with("its image is rbxassetid://911"));
+        let not_public = "\"Theme\" 908, \"Theme\" 909: not public, they play only in games that Studio X owns or shared them with";
+        let (mut sound, mut player) = (json!(908), json!("909"));
+        let values = [("SoundId", &mut sound), ("Asset", &mut player)];
+        let values = values.map(|(name, value)| (name.to_string(), value));
+        assert_eq!(Assets::settle_all(values).unwrap(), [not_public]);
+        assert_eq!(player, "rbxassetid://909");
+        let faults = script_faults(&[("", "rbxassetid://908 rbxassetid://909")]);
+        assert_eq!(faults, [not_public]);
     }
 
     #[test]

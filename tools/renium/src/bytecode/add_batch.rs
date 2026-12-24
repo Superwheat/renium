@@ -481,6 +481,7 @@ fn settle_assets(ops: &mut [BatchOp]) -> Vec<String> {
             }
         }
     }
+    told.extend(assets.not_public());
     told
 }
 
