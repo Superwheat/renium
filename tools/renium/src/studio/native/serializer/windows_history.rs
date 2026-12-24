@@ -102,3 +102,18 @@ fn installed_binding(memory: &ProcessMemory, expected: &[u8], hook: usize) -> Re
     );
     Ok(binding)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_helper_says_what_it_put_into_the_history_slot() -> Result<()> {
+        let image = PeImage::parse(HELPER_BYTES)?;
+        let version = image.export("ReniumHistoryAbiVersion")?;
+        assert_eq!(read_u32(HELPER_BYTES, image.rva_to_offset(version)?)?, 2);
+        assert!(!image.is_executable(image.export("ReniumHistoryBinding")?));
+        assert!(image.is_executable(image.export("ReniumHistoryFinish")?));
+        Ok(())
+    }
+}
