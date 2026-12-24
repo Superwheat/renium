@@ -203,15 +203,21 @@ do
 	end)) ~= nil, "a still shot is a shot")
 end
 do
-	local report, stop = Motion.create({}).watch(nil)
+	local follows = "Ann"
+	local report, stop = Motion.create({ followed = function()
+		return follows, follows ~= "Ann"
+	end }).watch(nil)
 	local steps, frame = services.RunService.PreAnimation, services.Workspace.CurrentCamera
 	for number = 1, 60 do
+		follows = if number > 48 then "nothing" else "Ann"
 		frame.CFrame = CFrame.new(0, if number > 30 and number < 40 then 0.2 * (-1) ^ number else 0, 0)
 		steps.fire(1 / 60)
 	end
 	stop()
 	assert(next(steps.connected) == nil, "a watch ends whole")
-	local _, facts = report(0.4, 5)
+	local lines, facts = report(0.4, 5)
+	assert(#lines == 1 and lines[1].t == "the camera follows nothing 0.42 to 0.60 s", lines[1] and lines[1].t)
+	assert(table.concat(facts.follows, " | ") == "Ann 0.02 to 0.40 s | nothing 0.42 to 0.60 s", table.concat(facts.follows, " | "))
 	local said = facts.shake and table.concat(facts.shake, " | ")
 	assert(said == "0.10 to 0.27 s, by up to 0.2 studs and 0.0 degrees", said)
 end

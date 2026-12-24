@@ -2402,7 +2402,7 @@ fn luau_operation(
         synced.advance(&[], &[], std::iter::empty(), settled)?;
     }
     if step {
-        crate::studio::automation::attach_movers(&mut answer, Path::new(&context.root));
+        crate::studio::automation::attach_script_notes(&mut answer, Path::new(&context.root));
         crate::studio::automation::attach_step_errors(
             &mut answer,
             bridge,
@@ -2640,7 +2640,9 @@ fn automation_dispatch_operation(
                 };
                 wait_for_play_target(bridge, bridge_wait_seconds, target)?;
             }
-            shot_result(&parsed, bridge)
+            let mut answer = shot_result(&parsed, bridge)?;
+            crate::studio::automation::attach_script_notes(&mut answer, Path::new(&context.root));
+            Ok(answer)
         }
         op::GROUND_MOVES => {
             wait_for_play_target(bridge, bridge_wait_seconds, BridgeTarget::Edit)?;

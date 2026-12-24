@@ -620,7 +620,7 @@ mod tests {
             ),
             (&["assets", "--server"], "give --player N"),
             (&["scene"], "`rbx perf scene -p 1`"),
-            (&["--repeat", "5", "x()"], "20 to 2000"),
+            (&["--repeat", "1", "x()"], "2 to 2000"),
             (
                 &["--repeat", "50", "x()"],
                 "`rbx perf -p 1 --repeat 50 'LUAU'`",

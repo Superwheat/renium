@@ -67,7 +67,7 @@ These look at everything in the place and disturb the game for a moment: do not 
 
 ## What grows
 
-`perf -p 1 --repeat N LUAU` (`--server` runs it there) runs the code N times, 20 to 2000, one a frame, and compares client and server after the first five, which fill what the game keeps once, and after the last: `instances` by class and parent, `unparentedInstances` with who holds them, `luauObjects` such as connections and tables, `scriptMemory` by function and `scriptMsPerFrame`. It lists only what grew with the runs, as `Frame in Players.Ann.PlayerGui.Shop.List: 1 a run, 310 now`. The look after them comes 2 seconds late, so effects that end sooner do not count.
+`perf -p 1 --repeat N LUAU` (`--server` runs it there) runs the code N times, 2 to 2000, one a frame, and compares client and server after the first five (of fewer than ten the first half), which fill what the game keeps once, and after the last: `instances` by class and parent, `unparentedInstances` with who holds them, `luauObjects` such as connections and tables, `scriptMemory` by function and `scriptMsPerFrame`. It lists only what grew with the runs, as `Frame in Players.Ann.PlayerGui.Shop.List: 1 a run, 310 now`. The look after them comes 2 seconds late, so effects that end sooner do not count.
 Use the call that is suspected, a remote or `require(Shop).open()`, not a copy of what it does.
 
 ## What a map costs

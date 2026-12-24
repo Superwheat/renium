@@ -72,7 +72,7 @@ pub(crate) use console::{
     attach_step_errors, console_entry_line, get_console_output_command, get_console_output_result,
 };
 pub(crate) use input::input_result;
-pub(crate) use movers::attach_movers;
+pub(crate) use movers::attach_script_notes;
 use network::Preset;
 pub(crate) use pushed::PushedScripts;
 pub(crate) use recording::{end as record_end_result, start as record_start_result};
@@ -4976,13 +4976,15 @@ fn play_virtual_input(
         // before it opened needs no wait written before it. A refusal lets go
         // of every held key, so nothing may be held: not by this request, nor
         // by an earlier one, which the answers so far name.
-        let keys_held = ["heldKeys", "heldButtons"].iter().any(|key| {
-            merged
-                .as_ref()
-                .and_then(|answer: &Value| answer.get(key))
-                .and_then(Value::as_array)
-                .is_some_and(|held| !held.is_empty())
-        });
+        let keys_held = ["heldKeys", "heldButtons", "heldTouches"]
+            .iter()
+            .any(|key| {
+                merged
+                    .as_ref()
+                    .and_then(|answer: &Value| answer.get(key))
+                    .and_then(Value::as_array)
+                    .is_some_and(|held| !held.is_empty())
+            });
         let awaited = (held.is_empty() && !keys_held)
             .then(|| batch.first().filter(|action| is_click(action)))
             .flatten()
@@ -4994,7 +4996,7 @@ fn play_virtual_input(
         let batch_wait_ms: u64 = batch
             .iter()
             .map(|action| match action["type"].as_str() {
-                Some("wait" | "wait-for") => action["ms"].as_u64().unwrap_or(0),
+                Some("wait" | "wait-for" | "touch-move") => action["ms"].as_u64().unwrap_or(0),
                 Some("drag") => action["ms"].as_u64().unwrap_or(0) + 2 * PRESS_ANSWER_MS,
                 Some("click" | "right-click") => {
                     action["holdMs"].as_u64().unwrap_or(0) + 2 * PRESS_ANSWER_MS
@@ -5237,6 +5239,7 @@ fn note_held_input(held: &mut HashSet<String>, action: &Value) {
     let name = match action["type"].as_str() {
         Some("key") => format!("key {}", action["key"]),
         Some("button") => format!("button {}", action["button"]),
+        Some("touch") => format!("finger {}", action["finger"]),
         _ => return,
     };
     if action["down"] == true {
@@ -5259,11 +5262,10 @@ fn split_virtual_input(actions: Vec<Value>) -> Vec<Vec<Value>> {
     let mut waited = 0;
     let mut held = HashSet::new();
     for action in actions {
-        let wait = if matches!(action["type"].as_str(), Some("wait" | "wait-for" | "drag")) {
-            action["ms"].as_u64().unwrap_or(0)
-        } else {
-            action["holdMs"].as_u64().unwrap_or(0)
-        };
+        let wait = action["ms"]
+            .as_u64()
+            .or(action["holdMs"].as_u64())
+            .unwrap_or(0);
         let awaited_click = is_click(&action) && held.is_empty();
         if (awaited_click || waited + wait > MAX_VIRTUAL_CALL_WAIT_MS)
             && !batches.last().is_some_and(Vec::is_empty)
@@ -9915,13 +9917,19 @@ mod virtual_input_tests {
         assert_eq!(result["hits"], json!([{"path":"Shop"},{"path":"Buy"}]));
         assert!(batches[1..].iter().all(|batch| batch[0]["type"] == "click"));
 
-        let key = |down: bool| json!({ "type": "key", "key": "W", "down": down });
-        let held = split_virtual_input(vec![key(true), click("A", 2), key(false), click("B", 4)]);
-        assert_eq!(
-            shape(&held),
-            [3, 1],
-            "a click under a held key stays in its call"
-        );
+        for mut hold in [
+            json!({ "type": "key", "key": "W", "down": true }),
+            json!({ "type": "touch", "finger": 1, "down": true }),
+        ] {
+            let down = hold.clone();
+            hold["down"] = json!(false);
+            let held = split_virtual_input(vec![down, click("A", 2), hold, click("B", 4)]);
+            assert_eq!(
+                shape(&held),
+                [3, 1],
+                "a click under a held key or finger stays in its call"
+            );
+        }
 
         let hidden = "GUI element Main.Shop.Redeem is not visible: Main.Shop has Visible=false";
         let covered = "GUI element A.B is covered by A.Popup";

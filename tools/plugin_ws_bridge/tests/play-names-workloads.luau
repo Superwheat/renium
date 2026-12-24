@@ -19,7 +19,7 @@ local SUPER = {
 }
 local EVENTS = {
 	"ChildAdded", "ChildRemoved", "AttributeChanged", "HealthChanged", "Died", "Touched", "Changed", "CharacterAdded",
-	"OnServerEvent", "DescendantAdded", "DescendantRemoving",
+	"OnServerEvent", "DescendantAdded", "DescendantRemoving", "AnimationPlayed", "Stopped", "Triggered",
 }
 
 local NOW = 1_800_000_000_000
@@ -42,6 +42,9 @@ local task = {
 		local thread = coroutine.create(callback)
 		resume(thread, ...)
 		return thread
+	end,
+	defer = function(callback)
+		table.insert(waiting, { at = clock, thread = coroutine.create(callback) })
 	end,
 }
 local function during(callback)
@@ -336,6 +339,9 @@ local function studio(role)
 				return { Disconnect = function() table.remove(onHeartbeat, table.find(onHeartbeat, handler)) end }
 			end,
 		},
+	}
+	world.services.AnimationClipProvider = {
+		GetAnimationClipAsync = function(_, id) return world.clips[id] or error("not found") end,
 	}
 	world.services.HttpService = {
 		JSONEncode = function(_, value) return serde.encode("json", value) end,
@@ -708,12 +714,13 @@ local dummy = new("Model", world.Workspace, { Name = "Dummy" })
 local dummyHumanoid = new("Humanoid", dummy, { Health = 100 })
 local box = new("Folder", world.Workspace, { Name = "Coins" })
 local buy = new("RemoteEvent", world.ReplicatedStorage, { Name = "Buy" })
+local prompt = new("ProximityPrompt", world.ReplicatedStorage, { Name = "Open" })
 local stats = new("Folder", player, { Name = "leaderstats" })
 coins = new("IntValue", stats, { Name = "Gold", Value = 1 })
 local original = function(self, who, amount) return who.Name, amount end
 local data = { Add = original, Never = function() end }
 during(function()
-	rec(player, dummy, box, buy)
+	rec(player, dummy, box, buy, prompt)
 	rec(data, "Add", "Never")
 	rec(new("Model", world.Workspace, { Name = "Car" }))
 	dummyHumanoid.PlatformStand = true
@@ -733,6 +740,11 @@ during(function()
 	player.Character:FindFirstChildOfClass("Humanoid").Health = 80
 	new("Part", box, { Name = "Coin" })
 	fire(buy, "OnServerEvent", player, "Sword", { 1 }, buffer.create(12))
+	fire(prompt, "Triggered", player)
+	for _ = 1, 2 do
+		fire(buy, "OnServerEvent", player, "Shield")
+		fire(buy, "OnServerEvent", player, "Helmet")
+	end
 	player:SetAttribute("Level", 2)
 	coins.Value = 4
 	data:Add(player, 5)
@@ -753,7 +765,10 @@ for _, line in {
 	"Ann spawned",
 	"Ann health 100 -> 80",
 	"Coins children 0 -> 1 (+Coin)",
-	'Buy (Ann, "Sword", [1], a buffer of 12 bytes)',
+	'Buy (Ann, "Sword", [1], a buffer of 12 bytes)\n',
+	"Open pressed\n",
+	'Buy (Ann, "Shield") 2 times at once, as from a handler connected 2 times\n',
+	'Buy (Ann, "Helmet") 2 times at once, as from a handler connected 2 times\n',
 	"Ann@Level nil -> 2",
 	"Ann Gold 1 -> 4",
 	'Add (Ann, 5) -> "Ann", 5',
@@ -769,12 +784,82 @@ during(function()
 	rec(box)
 	humanoid.Health = 10
 	new("Part", box, { Name = "Gem" })
+	rec(player.Character:FindFirstChildOfClass("Humanoid"))
+	player.Character:FindFirstChildOfClass("Humanoid").Health = 20
 end)
 equal(data.Add, original, "the next recording puts the functions back")
-equal(table.concat(rec(), "\n"), "0 s Coins children 1 -> 2 (+Gem)", "only what the new recording names, each change once")
+equal(table.concat(rec(), "\n"), "0 s Coins children 1 -> 2 (+Gem)\n0 s Ann health 80 -> 20", "only what the new recording names, each change once")
 refused(function() rec(new("RemoteFunction", nil)) end, "nothing can listen in on the RemoteFunction", "a remote function")
 refused(function() rec(nil) end, "its argument 1 is nil", "nothing to record")
 refused(function() rec(table.freeze({ Add = original }), "Add") end, "its table is frozen", "a frozen module")
+
+-- The markers of an animation come when the track gets to them, not when the
+-- clip has them, and a track that is stopped early never does.
+studio("server")
+player, _, humanoid = join("Ann", 7)
+rec = select(2, get({ "rec" }))
+local function clip(marks)
+	local made = new("KeyframeSequence")
+	for name, at in marks do
+		new("KeyframeMarker", new("Keyframe", made, { Time = at }), { Name = name })
+	end
+	return made
+end
+world.clips = { slash = clip({ Hit = 0.3, Recover = 0.6 }), walk = clip({ Step = 0.1 }) }
+local animator = new("Animator", humanoid)
+new("Animation", new("Script", player.Character, { Name = "Animate" }), { AnimationId = "walk" })
+local function play(name, id, speed, stopsAt)
+	local track = new("AnimationTrack", nil, { Name = name, Animation = { Name = name, AnimationId = id }, Speed = 1, TimePosition = 0 })
+	track.GetMarkerReachedSignal = function(_, called)
+		return { Connect = function(_, heard)
+			assert(track[called] == nil, "one listener for each marker")
+			track[called] = heard
+			return { Disconnect = function() track[called] = nil end }
+		end }
+	end
+	return track, function()
+		track.TimePosition, track.Speed = 0, 1
+		fire(animator, "AnimationPlayed", track)
+		track.Speed = speed
+		for _, marker in { { "Hit", 0.3 }, { "Recover", 0.6 } } do
+			if marker[2] > stopsAt then
+				break
+			end
+			task.wait((marker[2] - track.TimePosition) / speed)
+			track.TimePosition = marker[2]
+			if track[marker[1]] then
+				track[marker[1]]()
+			end
+		end
+		fire(track, "Stopped")
+	end
+end
+local slash, swing = play("Slash", "slash", 2, 0.6)
+local _, cut = play("Cut", "slash", 1, 0.4)
+local _, walk = play("Walk", "walk", 1, 0)
+local _, unloaded = play("Animation", "gone", 1, 0)
+during(function()
+	rec(player)
+	swing()
+	task.wait(1)
+	swing()
+	cut()
+	walk()
+	unloaded()
+end)
+log = table.concat(rec(), "\n")
+for _, line in {
+	"0 s Ann plays Slash at speed 2\n",
+	'0.15 s Ann Slash marker "Hit" 0.15 s after it began, 0.3 s into the clip\n',
+	'0.3 s Ann Slash marker "Recover" 0.3 s after it began, 0.6 s into the clip\n',
+	'1.45 s Ann Slash marker "Hit" 0.15 s after it began, 0.3 s into the clip\n',
+	"Ann plays Cut\n",
+	'Ann Cut stopped before its marker "Recover" at 0.6 s of the clip\n',
+	"Ann plays gone",
+} do
+	has(log, line, "what an animation does")
+end
+assert(not string.find(log, "Walk", 1, true) and slash.Hit, log)
 
 -- Units are told by how they moved, and values of a function by their changes.
 studio("server")
@@ -876,6 +961,56 @@ world.Players.LocalPlayer = player
 _, me, p1, saved = get({ "me", "p1", "saved" })
 assert(me == player and p1.Name == "Aaron", "me is the player of this client")
 has(saved(player), "rbx l --server", "saves on a client")
+
+-- Whom the camera follows, also when that one goes.
+local mate = new("Model", world.Workspace, { Name = "Aaron" })
+local watched = new("Humanoid", mate, { Health = 100, RootPart = { AssemblyLinearVelocity = Vector3.new(0, -120, 0) } })
+local camera = new("Camera", world.Workspace, { CameraType = Enum.CameraType.Custom, CameraSubject = player.Character:FindFirstChildOfClass("Humanoid") })
+world.Workspace.CurrentCamera = camera
+rec = select(2, get({ "rec" }))
+during(function()
+	rec(player, camera)
+	task.wait(0.1)
+	for _, step in {
+		function() camera.CameraSubject = watched end,
+		function() watched.RootPart = nil end,
+		function() watched.Health = 0 end,
+		function() mate.Parent = nil end,
+		function() camera.CameraSubject = nil end,
+	} do
+		step()
+		task.wait(0.1)
+	end
+end)
+local seen = {}
+for _, line in rec() do
+	table.insert(seen, string.match(line, "s the camera follows .+ %-> (.+)"))
+end
+equal(table.concat(seen, " "), '"Aaron (falling)" "Aaron" "Aaron (dead)" "Aaron (removed)" "nothing"', "whom the camera follows")
+
+-- Away and back, so that a thing streams out and in.
+local restream = select(2, get({ "restream" }))
+local chest = new("Model", world.Workspace, { Name = "Chest", ModelStreamingMode = { Name = "Default" } })
+refused(function() restream(chest) end, "Workspace.StreamingEnabled is off", "a place without streaming")
+world.Workspace.StreamingEnabled = true
+refused(function() restream(chest) end, "Chest has no part", "a model without a part")
+local lid = part(chest, "Lid", Vector3.zero, Vector3.one)
+local walker, streams = player.Character:FindFirstChild("HumanoidRootPart"), true
+onFrame = function()
+	local isFar = walker.CFrame.Position.Magnitude > 9000
+	if streams and isFar ~= (lid.Parent == nil) then
+		lid.Parent = if isFar then nil else chest
+	end
+end
+local home = walker.CFrame
+local ran, tour = during(function() return restream(chest) end)
+assert(ran and string.find(tour.gone, "^after 0.%d+ s$") and string.find(tour.back, "^after 0.%d+ s$"), tour)
+assert(walker.CFrame == home and lid.Parent == chest, "back where it was")
+streams = false
+refused(function() restream(chest) end, "StreamOutBehavior is Opportunistic", "a place that keeps what is far away")
+chest.ModelStreamingMode = { Name = "Persistent" }
+refused(function() restream(lid) end, "Chest never leaves a client: its ModelStreamingMode is Persistent", "a persistent model")
+onFrame = nil
 assert(select(2, get({ "PlayerGui" })) == nil and select(2, get({ "LocalPlayer" })) == player, "names only a client has")
 player.GetNetworkPing = function() return 0.1 end
 local fuzz = select(2, get({ "fuzz" }))

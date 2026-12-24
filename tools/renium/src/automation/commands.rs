@@ -800,6 +800,10 @@ fn action(name: &str) -> &'static str {
         "trigger" => "trigger",
         "dismiss" => "dismiss",
         "press" => "press",
+        "touch" | "touch-down" => "touch",
+        "touch-move" => "touch-move",
+        "touch-up" => "touch-up",
+        "pinch" => "pinch",
         _ => "",
     }
 }
@@ -842,6 +846,26 @@ fn point(value: &str) -> Option<Map<String, Value>> {
     Some(result)
 }
 
+/// Two fingers that go down `from` pixels apart around `place`, end `to`
+/// apart and are lifted.
+fn pinch(place: &str, from: i32, to: i32, ms: Option<u64>) -> Result<Vec<Value>> {
+    let mut actions = [Vec::new(), Vec::new(), Vec::new()];
+    for (finger, side) in [(9, -1), (10, 1)] {
+        let mut down = Value::Object(target(place)?);
+        down["action"] = json!("touch");
+        down["finger"] = json!(finger);
+        down["byX"] = json!(side * from / 2);
+        down["byY"] = json!(0);
+        let way = side * (to - from) / 2;
+        actions[0].push(down);
+        actions[1].push(
+            json!({ "action": "touch-move", "finger": finger, "byX": way, "byY": 0, "ms": ms }),
+        );
+        actions[2].push(json!({ "action": "touch-up", "finger": finger }));
+    }
+    Ok(actions.concat())
+}
+
 /// Milliseconds from `300`, `300ms`, `0.3s` or `1.5`; bare fractions are seconds.
 fn wait_milliseconds(value: &str) -> Result<u64> {
     let text = value.trim().to_ascii_lowercase();
@@ -874,6 +898,12 @@ fn gui_wait_milliseconds(token: &str) -> Option<u64> {
         }
         _ => wait_milliseconds(token).ok(),
     }
+}
+
+/// The duration that may follow an action's arguments.
+fn duration_at(tokens: &[String], index: usize) -> Option<u64> {
+    let token = tokens.get(index).filter(|token| action(token).is_empty())?;
+    wait_milliseconds(token).ok()
 }
 
 /// The time a key is held in `key W 2s`: a number needs its unit or three
@@ -916,7 +946,7 @@ fn unknown_action(command: &str, next: Option<&String>) -> anyhow::Error {
         );
     }
     anyhow::anyhow!(
-        "Unknown input action '{command}'. Valid actions: click, click-if-visible, right-click, move (hover), down, up, right-down, right-up, drag, right-drag, scroll-up, scroll-down, key, key-down (kd), key-up (ku), hold, text, wait, wait-for, wait-gone, wait-clickable, press, dismiss, stick, trigger"
+        "Unknown input action '{command}'. Valid actions: click, click-if-visible, right-click, move (hover), down, up, right-down, right-up, drag, right-drag, scroll-up, scroll-down, key, key-down (kd), key-up (ku), hold, text, wait, wait-for, wait-gone, wait-clickable, press, dismiss, touch, touch-move, touch-up, pinch, stick, trigger"
     )
 }
 
@@ -930,9 +960,85 @@ fn needed_by(kind: &str) -> &'static str {
         "stick" => "L or R and X,Y",
         "trigger" => "L2 or R2 and a value in 0..1",
         "drag" => "a start and an end, each a path or X,Y",
+        "touch" => "the number of a finger and a path or X,Y, e.g. touch 1 200,600",
+        "touch-move" => {
+            "the number of a finger and a path, X,Y or +X,+Y from where it is, e.g. touch-move 1 +0,-80 500"
+        }
+        "touch-up" => "the number of a finger, e.g. touch-up 1",
+        "pinch" => {
+            "a path or X,Y and the pixels between the fingers before and after, e.g. pinch 600,300 100 300"
+        }
         "mouse-down" | "mouse-up" => "a GUI path, a Workspace path, X,Y or a key",
         _ => "a GUI path, a Workspace path or X,Y",
     }
+}
+
+/// A drag, and how many of `arguments` it took.
+fn drag_action(command: &str, arguments: &[String]) -> Result<(Value, usize)> {
+    let [start, end, ..] = arguments else {
+        bail!("drag needs a start and an end, e.g. drag Slider.Knob 315,430");
+    };
+    if !end.contains(',') && wait_milliseconds(end).is_ok() {
+        bail!(
+            "drag needs a start and an end before its duration, e.g. drag Slider.Knob 315,430 {end}"
+        );
+    }
+    let mut entry = Map::new();
+    entry.insert("action".to_string(), json!("drag"));
+    entry.extend(target(start)?);
+    for (key, end_value) in target(end)? {
+        let name = match key.as_str() {
+            "path" => "toPath",
+            "x" => "toX",
+            "ofWidth" => "toOfWidth",
+            _ => "toY",
+        };
+        entry.insert(name.to_string(), end_value);
+    }
+    if command == "right-drag" {
+        entry.insert("button".to_string(), json!("right"));
+    }
+    let ms = duration_at(arguments, 2);
+    if let Some(ms) = ms {
+        entry.insert("ms".to_string(), json!(ms));
+    }
+    Ok((Value::Object(entry), 2 + usize::from(ms.is_some())))
+}
+
+/// The actions of one finger or a pinch, and how many of `arguments` they took.
+fn finger_actions(command: &str, kind: &str, arguments: &[String]) -> Result<(Vec<Value>, usize)> {
+    let argument = |at: usize| {
+        let needs = || format!("Input action '{command}' needs {}", needed_by(kind));
+        arguments.get(at).with_context(needs)
+    };
+    let number = |at: usize| {
+        let number = argument(at)?.parse::<i32>();
+        number.with_context(|| format!("Input action '{command}' needs {}", needed_by(kind)))
+    };
+    let taken = match kind {
+        "touch-up" => 1,
+        "pinch" => 3,
+        _ => 2,
+    };
+    let ms = duration_at(arguments, taken).filter(|_| matches!(kind, "touch-move" | "pinch"));
+    let all = taken + usize::from(ms.is_some());
+    if kind == "pinch" {
+        return Ok((pinch(argument(0)?, number(1)?, number(2)?, ms)?, all));
+    }
+    let mut entry = json!({ "action": kind, "finger": number(0)?, "ms": ms });
+    if kind != "touch-up" {
+        let place = argument(1)?;
+        let from_finger = place.starts_with(['+', '-']);
+        for (key, side) in target(place)? {
+            let key = match key.as_str() {
+                "x" if from_finger => "byX",
+                "y" if from_finger => "byY",
+                other => other,
+            };
+            entry[key] = side;
+        }
+    }
+    Ok((vec![entry], all))
 }
 
 /// Whether an action that can go without a target has none.
@@ -1003,39 +1109,15 @@ fn input_actions(tokens: &[String]) -> Result<Vec<Value>> {
             continue;
         }
         if kind == "drag" {
-            let end = tokens
-                .get(index + 2)
-                .with_context(|| "drag needs a start and an end, e.g. drag Slider.Knob 315,430")?;
-            if !end.contains(',') && wait_milliseconds(end).is_ok() {
-                bail!(
-                    "drag needs a start and an end before its duration, e.g. drag Slider.Knob 315,430 {end}"
-                );
-            }
-            let mut entry = Map::new();
-            entry.insert("action".to_string(), json!(kind));
-            entry.extend(target(value)?);
-            for (key, end_value) in target(end)? {
-                let name = match key.as_str() {
-                    "path" => "toPath",
-                    "x" => "toX",
-                    "ofWidth" => "toOfWidth",
-                    _ => "toY",
-                };
-                entry.insert(name.to_string(), end_value);
-            }
-            if command == "right-drag" {
-                entry.insert("button".to_string(), json!("right"));
-            }
-            index += 3;
-            if let Some(ms) = tokens
-                .get(index)
-                .filter(|token| action(token).is_empty())
-                .and_then(|token| wait_milliseconds(token).ok())
-            {
-                entry.insert("ms".to_string(), json!(ms));
-                index += 1;
-            }
-            actions.push(Value::Object(entry));
+            let (drag, taken) = drag_action(command, &tokens[index + 1..])?;
+            actions.push(drag);
+            index += 1 + taken;
+            continue;
+        }
+        if matches!(kind, "touch" | "touch-move" | "touch-up" | "pinch") {
+            let (fingers, taken) = finger_actions(command, kind, &tokens[index + 1..])?;
+            actions.extend(fingers);
+            index += 1 + taken;
             continue;
         }
         if kind == "wait-for" {
@@ -1976,6 +2058,42 @@ mod open_check_tests {
             "shot Shop a.png",
         ] {
             assert_eq!(lift_closing_shot(&mut words(whole)), None, "{whole}");
+        }
+    }
+
+    #[test]
+    fn fingers_go_down_move_and_lift_on_their_own() {
+        let read = |line| input_actions(&words(line)).unwrap();
+        let moved = |finger: i32, x: i32, y: i32, ms: Option<u64>| json!({ "action": "touch-move", "finger": finger, "byX": x, "byY": y, "ms": ms });
+        assert_eq!(
+            read(
+                "touch 1 200,600 touch-move 1 +0,-80 touch-move 1 -40,0 2s touch 3 Gun.Fire touch-up 3"
+            ),
+            [
+                json!({ "action": "touch", "finger": 1, "x": 200, "y": 600, "ms": null }),
+                moved(1, 0, -80, None),
+                moved(1, -40, 0, Some(2000)),
+                json!({ "action": "touch", "finger": 3, "path": "Gun.Fire", "ms": null }),
+                json!({ "action": "touch-up", "finger": 3, "ms": null }),
+            ]
+        );
+        assert_eq!(
+            read("pinch 600,300 100 300 400 wait 5")[..5],
+            [
+                json!({ "action": "touch", "finger": 9, "x": 600, "y": 300, "byX": -50, "byY": 0 }),
+                json!({ "action": "touch", "finger": 10, "x": 600, "y": 300, "byX": 50, "byY": 0 }),
+                moved(9, -100, 0, Some(400)),
+                moved(10, 100, 0, Some(400)),
+                json!({ "action": "touch-up", "finger": 9 }),
+            ]
+        );
+        for (typed, wanted) in [
+            ("touch 640,300", "e.g. touch 1 200,600"),
+            ("touch-move 1", "e.g. touch-move 1 +0,-80 500"),
+            ("pinch 1,2 100", "e.g. pinch 600,300 100 300"),
+        ] {
+            let refusal = input_actions(&words(typed)).unwrap_err().to_string();
+            assert!(refusal.ends_with(wanted), "{refusal}");
         }
     }
 

@@ -104,7 +104,7 @@ local function keyOf(entry, kind: string): string
 	return table.concat(names, "/")
 end
 
-function BridgeScreen.create(gui, followSounds)
+function BridgeScreen.create(gui, followSounds, followed)
 	local classes = {}
 	local function classOf(object)
 		local class = classes[object.ClassName]
@@ -286,6 +286,7 @@ function BridgeScreen.create(gui, followSounds)
 			values["Character.Humanoid.Health"] = humanoid and humanoid.Health
 			values["Character tool"] = tool and tool.Name
 		end
+		values["the camera follows"] = followed(workspace.CurrentCamera)
 		for name, humanoid in others do
 			values[name] = if humanoid:IsDescendantOf(workspace) then humanoid.Health else "gone"
 		end

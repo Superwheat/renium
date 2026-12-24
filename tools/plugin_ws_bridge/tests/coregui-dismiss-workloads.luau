@@ -997,6 +997,7 @@ end
 do
 	local sampler
 	local played, wrong = {}, {}
+	local followed = "Player1"
 	local readScreen, follow = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeScreen.module.luau"), {
 		environment = {
 			game = runtimeGame,
@@ -1017,6 +1018,8 @@ do
 		end, function() end, function()
 			return #played > 0
 		end
+	end, function()
+		return followed
 	end)
 	local heartbeat = services.RunService.Heartbeat
 	local onFrame, sampledAt
@@ -1301,10 +1304,11 @@ do
 	buy.MouseButton1Click:Connect(function()
 		x += 20
 		humanoid.Health = 60
+		followed = "Player2"
 		new("Tool", body, { Name = "Sword" })
 	end)
 	result, waited = input(click)
-	assert(lines(result) == "Character 1,3,0 -> 21,3,0|Character tool nil -> 'Sword'|Character.Humanoid.Health 100 -> 60", lines(result))
+	assert(lines(result) == "Character 1,3,0 -> 21,3,0|Character tool nil -> 'Sword'|Character.Humanoid.Health 100 -> 60|the camera follows 'Player1' -> 'Player2'", lines(result))
 	assert(waited < 0.4)
 	rawget(localPlayer, "props").Character = nil
 	body:Destroy()
@@ -2779,4 +2783,66 @@ assert(message == "Workspace.Props is not a BasePart, Model or GUI element", mes
 message = failure({ clickPath("workspace.Gone") })
 assert(message == "Path segment 'Gone' not found under Workspace", message)
 
-print("Renium CoreGui purchase-prompt guard, Roblox key, hotbar, world and GUI click tests passed")
+-- Fingers go their own ways at once: the moves run beside the actions after them.
+local main, waiting, fingers, touched = coroutine.running(), {}, {}, {}
+local frame = services.RunService.Heartbeat.Wait
+services.RunService.Heartbeat = {
+	Wait = function(...)
+		if coroutine.running() ~= main then
+			table.insert(waiting, coroutine.running())
+			return coroutine.yield()
+		end
+		frame(...)
+		local ready = waiting
+		waiting = {}
+		for _, thread in ready do
+			coroutine.resume(thread)
+		end
+	end,
+}
+virtualTask.wait = function(seconds)
+	local from = virtualClock
+	repeat
+		services.RunService.Heartbeat:Wait()
+	until virtualClock - from >= (seconds or 0)
+end
+Enum.UserInputState = { Begin = "Begin", Change = "Change", End = "End" }
+function virtualInput:SendTouch(finger, state, position)
+	assert((fingers[finger] == nil) == (state == "Begin"), `finger {finger} {state}`)
+	fingers[finger] = if state == "End" then nil else position
+	if touched[#touched] ~= `{finger} {state}` then
+		table.insert(touched, `{finger} {state}`)
+	end
+end
+local function finger(number, kind, rest)
+	local action = { type = kind, finger = number }
+	for key, value in rest or {} do
+		action[key] = value
+	end
+	return action
+end
+guiStage()
+element("TextButton", new("ScreenGui", playerGui, { Name = "Gun" }), "Fire", 900, 400, 100, 50)
+local strafe = {
+	finger(1, "touch", { down = true, x = 200, y = 600 }),
+	finger(1, "touch-move", { byX = 0, byY = -80, ms = 1000 }),
+	finger(2, "touch", { down = true, x = 700, y = 300 }),
+	finger(2, "touch-move", { x = 900, y = 300, ms = 500 }),
+	finger(3, "touch", { down = true, path = "Gun.Fire" }),
+	finger(3, "touch", { down = false }),
+	finger(2, "touch", { down = false }),
+}
+assert(string.find(failure(strafe), "`rbx play -r --device", 1, true), "a client without a touch screen")
+userInput.TouchEnabled = true
+elapsed, result = seconds(strafe)
+assert(math.abs(elapsed - 1) < 0.1, `the list ends once every finger has arrived: {elapsed}`)
+assert(fingers[1] == Vector2.new(200, 520) and next(fingers, 1) == nil, "one finger stays down")
+assert(#result.heldTouches == 1 and result.heldTouches[1] == 1)
+local order = table.concat(touched, ",")
+assert(string.find(order, "1 Change,2 Change,3 Begin,1 Change,2 Change,3 End", 1, true), order)
+message = failure({ finger(1, "touch", { down = true, x = 5, y = 5 }) })
+assert(message == "Finger 1 is already down: `touch-up 1` lifts it" and next(fingers) == nil, message)
+message = failure({ finger(1, "touch-move", { byX = 5, byY = 0, ms = 0 }) })
+assert(message == "Finger 1 is not down: `touch 1 X,Y` puts it down", message)
+
+print("Renium CoreGui purchase-prompt guard, Roblox key, hotbar, world, GUI click and touch tests passed")

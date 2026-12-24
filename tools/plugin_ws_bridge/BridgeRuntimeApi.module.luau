@@ -16,6 +16,7 @@ local RUN_MODULES_NAME = "__Renium"
 local MOUSE_PROBE_NAME = "__ReniumMouseProbe"
 local KEY_OBSERVE_SECONDS = 0.5
 local DRAG_MIN_MOVES = 4
+local MOST_TOUCH_MOVE_SECONDS = 10
 local RELEASE_OBSERVE_FRAMES = 6
 local POINTER_OBSERVE_SECONDS = 0.25
 local COVER_DEPTH_STUDS = 0.05
@@ -454,6 +455,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 	local sharedVirtualInput = nil
 	local sharedHeldKeys = {}
 	local sharedHeldButtons = {}
+	local sharedTouches = {}
 	local sharedPointerPosition = nil
 	local watchedDetector = { over = false, taken = 0, connections = {} }
 	local hotbarPaths = {}
@@ -477,6 +479,10 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 			if released or not held.slot then
 				sharedHeldButtons[name] = nil
 			end
+		end
+		for finger, touch in pairs(sharedTouches) do
+			pcall(sharedVirtualInput.SendTouch, sharedVirtualInput, finger, Enum.UserInputState.End, touch.position)
+			sharedTouches[finger] = nil
 		end
 	end
 
@@ -3656,6 +3662,28 @@ updateMouse()
 			end
 			return Enum.UserInputType.MouseButton1
 		end
+		local function awaitTouch(touch)
+			observed(MOST_TOUCH_MOVE_SECONDS + 1, function()
+				return not touch.moving
+			end)
+		end
+		-- The finger goes its way while the next actions run.
+		local function moveTouch(finger, touch, to, seconds)
+			local from, started = touch.position, os.clock()
+			touch.moving = true
+			task.spawn(function()
+				repeat
+					RunService.Heartbeat:Wait()
+					if sharedTouches[finger] ~= touch then
+						break
+					end
+					local alpha = if seconds > 0 then math.min((os.clock() - started) / seconds, 1) else 1
+					touch.position = from + (to - from) * alpha
+					virtualInput:SendTouch(finger, Enum.UserInputState.Change, touch.position)
+				until alpha >= 1
+				touch.moving = false
+			end)
+		end
 		local function refuse(action, problem: string, target)
 			local gui = target and target:IsA("GuiObject")
 			local note, menu
@@ -4661,6 +4689,47 @@ updateMouse()
 					if refused then
 						return refused
 					end
+				elseif actionType == "touch" or actionType == "touch-move" then
+					local finger = action.finger
+					local touch = sharedTouches[finger]
+					local begins = actionType == "touch" and action.down
+					if begins and touch then
+						error(`Finger {finger} is already down: \`touch-up {finger}\` lifts it`, 0)
+					elseif not begins and not touch then
+						error(`Finger {finger} is not down: \`touch {finger} X,Y\` puts it down`, 0)
+					elseif begins and not UserInputService.TouchEnabled then
+						error('This client has no touch screen: `rbx play -r --device "iPhone 16 Pro"` starts its test as a phone', 0)
+					end
+					if touch then
+						awaitTouch(touch)
+					end
+					if actionType == "touch" and not begins then
+						awaitPointerFrame()
+						virtualInput:SendTouch(finger, Enum.UserInputState.End, touch.position)
+						sharedTouches[finger] = nil
+					else
+						local position, refused, target = touch and touch.position, nil, nil
+						if action.path or action.x then
+							position, refused, target = pointerTarget(action, begins)
+						end
+						if refused ~= nil then
+							assertOperationOwnership(operationGeneration)
+							return refused
+						end
+						position += Vector2.new(action.byX or 0, action.byY or 0)
+						if begins then
+							if target == nil then
+								recordHit(position, underPointer(position))
+							end
+							awaitPointerFrame()
+							sendPointer(position, function()
+								virtualInput:SendTouch(finger, Enum.UserInputState.Begin, position)
+							end, true)
+							sharedTouches[finger] = { position = position }
+						else
+							moveTouch(finger, touch, position, math.min(action.ms / 1000, MOST_TOUCH_MOVE_SECONDS))
+						end
+					end
 				elseif actionType == "drag" then
 					local from, refused, target = pointerTarget(action, true)
 					local to = nil
@@ -4753,6 +4822,9 @@ updateMouse()
 					break
 				end
 			end
+			for _, touch in if native then {} else sharedTouches do
+				awaitTouch(touch)
+			end
 			task.wait()
 			assertOperationOwnership(operationGeneration)
 			return {
@@ -4798,6 +4870,14 @@ updateMouse()
 			table.sort(buttons)
 			if #buttons > 0 then
 				result.heldButtons = buttons
+			end
+			local fingers = {}
+			for finger in pairs(sharedTouches) do
+				fingers[#fingers + 1] = finger
+			end
+			table.sort(fingers)
+			if #fingers > 0 then
+				result.heldTouches = fingers
 			end
 			if next(keysObserved) ~= nil then
 				result.keysObserved = keysObserved

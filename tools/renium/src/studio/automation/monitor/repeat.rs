@@ -3,8 +3,8 @@ use super::super::heap::{self, Amounts, Holdings};
 use super::*;
 
 pub(super) const INSTANCES: &str = include_str!("instances.luau");
-const RUNS: std::ops::RangeInclusive<u64> = 20..=2000;
-/// The runs before the first look: they fill what the game keeps once.
+const RUNS: std::ops::RangeInclusive<u64> = 2..=2000;
+/// The most runs before the first look: they fill what the game keeps once.
 const FIRST_RUNS: u64 = 5;
 /// What of a run at least stays behind of a thing that grows with the runs.
 const LEAST_A_RUN: f64 = 0.25;
@@ -39,8 +39,9 @@ pub(super) fn command(args: &MonitorArgs, runs: &str, code: &str) -> Result<Valu
         );
     }
     validate_luau_syntax(code)?;
-    let measured = runs - FIRST_RUNS;
-    repeat(args, FIRST_RUNS, code)?;
+    let first = FIRST_RUNS.min(runs / 2);
+    let measured = runs - first;
+    repeat(args, first, code)?;
     let before = sides(args, None)?;
     let started = Instant::now();
     repeat(args, measured, code)?;
