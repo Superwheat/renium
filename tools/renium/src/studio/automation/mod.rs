@@ -6216,7 +6216,7 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     // is wrong on the screen and with what was built since the last one.
     let sees_ui = args.view.look_at.is_none()
         && !args.view.no_ui
-        && (gui_target == BridgeTarget::Client || args.preview.is_some());
+        && (gui_target == BridgeTarget::Client || args.preview.is_some() || args.like.is_some());
     let thing = view.as_ref().and_then(|view| view.said["lookAt"].as_str());
     let see = |token: Option<&Value>| {
         let look = json!({

@@ -900,8 +900,11 @@ fn batch_sets_clones_renames_moves_and_removes_in_order() {
     let read = ["Lobby.Rail", "Border", "Lobby.Border"]
         .map(|path| fx.both(&["bg", "-f", &store, path, "Transparency"]));
     assert_eq!(read, [json!(0.2), json!(0.3), json!(0.4)]);
+}
 
-    // Another class keeps the children and the values it has too.
+#[test]
+fn another_class_keeps_the_children_and_the_values_it_has_too() {
+    let fx = Fixture::new("batch-ops-class");
     let result = run_batch(
         &fx,
         r#"[
@@ -916,7 +919,7 @@ fn batch_sets_clones_renames_moves_and_removes_in_order() {
         result["ops"].as_array().unwrap()[2..],
         [
             json!({"op": "set", "path": "Workspace.Lobby.Door", "props": ["ClassName", "Style"]}),
-            json!({"op": "upsert", "path": "Workspace.Lobby.Door.Knob", "props": ["ClassName"], "action": "updated", "id": "editor:e"}),
+            json!({"op": "upsert", "path": "Workspace.Lobby.Door.Knob", "props": ["ClassName"], "action": "updated", "id": "editor:9"}),
         ]
     );
     let workspace = fx.read_store("Workspace");

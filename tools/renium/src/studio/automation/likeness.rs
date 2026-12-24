@@ -68,6 +68,11 @@ pub(super) fn off(seen: &Value, screen: Pixels<'_>, design: Pixels<'_>) -> Value
             }
         }
     }
+    if checked == 0 {
+        return json!(
+            "no box or text of the screen shows in the picture; `rbx ui -p 1` says what covers it"
+        );
+    }
     let more = told.len().saturating_sub(MOST_LINES);
     let mut lines = told
         .into_iter()

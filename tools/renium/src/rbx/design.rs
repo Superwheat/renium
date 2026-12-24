@@ -16,7 +16,6 @@ use crate::system::tools::hidden_command;
 /// The size a page is laid out at that does not set its own.
 const PAGE: (u32, u32) = (1280, 720);
 const SCRIPT: &str = include_str!("design.js");
-const MARK: &str = "RENIUM:";
 /// What pages call the fonts that Roblox has under another name.
 const STAND_INS: [(&str, &str); 8] = [
     ("arial", "Arimo"),
@@ -45,16 +44,13 @@ pub(crate) struct Built {
 pub(crate) fn build(file: &Path, name: &str, parent: &str) -> Result<Built> {
     let shown = browse(
         &page(file, &json!({ "name": name, "parent": parent }))?,
-        &format!(
-            r#"{}<script>onmessage = ({{ data }}) => document.documentElement.textContent = "{MARK}" + data + ":"</script>"#,
-            frame(PAGE.1)
-        ),
+        &framed(r#"document.documentElement.textContent = ["RENIUM", data, ""].join(":")"#),
         PAGE,
         "--dump-dom",
     )?;
     let shown = String::from_utf8_lossy(&shown);
     let told = shown
-        .split_once(MARK)
+        .split_once("RENIUM:")
         .and_then(|(_, told)| told.split_once(':'));
     let (told, _) =
         told.with_context(|| format!("{} was not laid out within 20 seconds", file.display()))?;
@@ -72,15 +68,11 @@ pub(crate) fn picture(file: &Path, size: (u32, u32)) -> Result<Vec<u8>> {
     let (width, height) = size;
     let (page, shown) = if is_page(file) {
         let fitted = format!(
-            r#"{}<script>onmessage = ({{ data: {{ x, y, w, h }} }}) => {{
-              const scale = Math.min({width} / w, {height} / h), {{ style }} = document.querySelector("iframe");
-              style.height = Math.max({}, y + h) + "px";
-              style.transform = `translate(${{({width} - w * scale) / 2 - x * scale}}px, ${{({height} - h * scale) / 2 - y * scale}}px) scale(${{scale}})`;
-            }}</script>"#,
-            frame(PAGE.1),
-            PAGE.1
+            r#"const {{ x, y, w, h, back }} = data, scale = Math.min({width} / w, {height} / h);
+            document.body.style.background = back;
+            style.transform = `translate(${{({width} - w * scale) / 2 - x * scale}}px, ${{({height} - h * scale) / 2 - y * scale}}px) scale(${{scale}})`;"#
         );
-        (page(file, &json!({ "picture": true }))?, fitted)
+        (page(file, &json!({ "picture": true }))?, framed(&fitted))
     } else {
         let shown = format!(
             r#"<img src="{}" style="position:fixed;left:0;top:0;width:{width}px;height:{height}px;object-fit:contain">"#,
@@ -97,10 +89,17 @@ pub(crate) fn picture(file: &Path, size: (u32, u32)) -> Result<Vec<u8>> {
         .collect())
 }
 
-fn frame(height: u32) -> String {
+/// A page around the one of the design, as large as that asks to be, which
+/// does `shown` with the `data` its script tells at the end.
+fn framed(shown: &str) -> String {
+    let (width, height) = PAGE;
     format!(
-        r#"<iframe src="page.html" style="position:fixed;left:0;top:0;border:0;transform-origin:0 0;width:{}px;height:{height}px"></iframe>"#,
-        PAGE.0
+        r#"<iframe src="page.html" style="position:fixed;left:0;top:0;border:0;transform-origin:0 0;width:{width}px;height:{height}px"></iframe>
+        <script>onmessage = ({{ data, source }}) => {{
+          const frame = document.querySelector("iframe"), {{ style }} = frame;
+          if (data.grow) return Object.assign(style, data.grow), source.postMessage(frame.offsetWidth, "*");
+          {shown}
+        }}</script>"#
     )
 }
 
@@ -130,8 +129,8 @@ fn page(file: &Path, asked: &Value) -> Result<String> {
     asked["fonts"] = fonts;
     let asked = asked.to_string().replace('<', "\\u003c");
     let added = format!(
-        r#"<meta charset="utf-8"><base href="{home}">{styles}<script>const ASKED = {asked};
-{SCRIPT}</script>"#
+        r#"<meta charset="utf-8"><base href="{home}">{styles}<script>{{ const ASKED = {asked};
+{SCRIPT}}}</script>"#
     );
     let at = HEAD.find(&text).map_or(0, |head| head.end());
     Ok(format!("{}{added}{}", &text[..at], &text[at..]))
@@ -327,4 +326,55 @@ fn browser() -> Result<PathBuf> {
         .flat_map(|name| roots.iter().map(move |root| Path::new(root).join(name)))
         .find(|browser| browser.is_file())
         .context("A design needs a browser to lay it out, and Chrome, Edge, Chromium and Brave are not installed. Install one of them")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_page_gets_the_fonts_it_names_ahead_of_its_own_head() {
+        for (page, before) in [
+            (
+                "<!doctype html>\n<html lang=en><HEAD class=a><title>",
+                "<!doctype html>\n<html lang=en><HEAD class=a>",
+            ),
+            ("<!DOCTYPE html>\n<html>\n<body>", "<!DOCTYPE html>\n<html>"),
+            ("<div>", ""),
+        ] {
+            let head = HEAD.find(page).map_or(0, |head| head.end());
+            assert_eq!(&page[..head], before);
+        }
+        let folder = create_unique_directory(&std::env::temp_dir(), "renium-fonts-").unwrap();
+        fs::create_dir(folder.join("families")).unwrap();
+        fs::write(folder.join("A.ttf"), "letters").unwrap();
+        let face = |weight: u16, asset: &str| json!({ "name": "x", "weight": weight, "style": "normal", "assetId": asset });
+        for (name, faces) in [
+            ("Arimo", json!([face(400, "rbxasset://fonts/A.ttf")])),
+            (
+                "Roboto Mono",
+                json!([
+                    face(400, "rbxasset://fonts/A.ttf"),
+                    face(700, "rbxassetid://7")
+                ]),
+            ),
+            ("Kalam", json!([face(400, "rbxasset://fonts/A.ttf")])),
+            ("Far", json!([face(400, "rbxassetid://8")])),
+        ] {
+            let file = folder.join(format!("families/{}.json", name.replace(' ', "")));
+            fs::write(file, json!({ "name": name, "faces": faces }).to_string()).unwrap();
+        }
+        let (styles, known) = fonts(&folder, "font-family: far, monospace").unwrap();
+        let mono = json!({
+            "name": "Roboto Mono",
+            "family": "rbxasset://fonts/families/RobotoMono.json",
+            "weights": [400, 700],
+        });
+        assert_eq!(known["monospace"], mono);
+        let names = known.as_object().unwrap().keys().collect::<Vec<_>>();
+        assert_eq!(names, ["arimo", "monospace"]);
+        assert!(styles.contains("css2?family=Roboto+Mono:wght@400;700&"));
+        assert_eq!(styles.matches("base64,bGV0dGVycw==").count(), 2);
+        discard_directory(&folder);
+    }
 }

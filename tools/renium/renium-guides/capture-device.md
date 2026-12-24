@@ -108,6 +108,7 @@ Resource limits are separate: see the performance guide.
 ## Capture a specific GUI
 
 `rbx sc --preview StarterGui.Menu --preview-set Panel.Visible=true --preview-set Panel.Title.Text=Demo` (`Enabled=true` sets the screen itself) shows a clone without its scripts, captures and removes it. In Play (`rbx sc -p 1 --preview Shop.Window`) it takes the player's own screens, so those that scripts build too, as they are now. Overrides apply to the clone. A closed window in the path, or the only one of a screen, is shown open (`gui.opened`); where several are closed, the answer names what opens each. The answer reports whether persistent instances were touched.
+`rbx sc -p 1 --like design/Menu.html` (or a picture) measures the screen against its design and names what is off; the data guide has more on designs.
 `rbx sc -p 1 --crop Menu.Panel --annotate Menu.Panel.Play --wait-assets 5` reports viewport, inset, capture dimensions, scale, GUI bounds, click points and visible image readiness. `--wait-assets` waits longer for images than every capture does, up to five seconds without a number. A bounded wait still captures if images fail or remain pending. A verified viewport can be reused while its owner and layout match.
 
 MCP includes the `re` overview and `rf FILE --frames 1,4,8` or `rf FILE --at-ms 0,100,250` image. Up to 12 frames fit a sheet. A large image returns a size notice and its file path. `audio status --global` before playback is a successful empty status. `re` reports audio signal, peak, RMS and audible duration alongside track status.

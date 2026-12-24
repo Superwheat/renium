@@ -959,6 +959,14 @@ do
 	cover:Destroy()
 	local poster = gui("ImageLabel", loading, "Poster", 0, -58, 1280, 720, { Image = "poster" })
 	assert(screen() == "Loading.Poster covers the screen" and api.coveredBy() == "Loading.Poster", screen())
+	daily.Visible = true
+	local leave = gui("TextButton", body, "Leave", 350, 440, 80, 40, { Text = "Back" })
+	assert(screen() == "Loading.Poster covers the screen", "a window under a loading screen is not seen: " .. screen())
+	leave:Destroy()
+	daily.Visible = false
+	local play = gui("TextButton", loading, "Play", 600, 600, 80, 40, { Text = "Play" })
+	assert(api.coveredBy() == nil, "a menu with a button beside its picture does not go by itself")
+	play:Destroy()
 	assert(api.gui.read("Main") == "shown, behind Loading.Poster, which covers the screen", api.gui.read("Main"))
 	assert(api.gui.read("Loading") == "shown" and string.find(api.gui.read("Main.HUD.Shop"), "@50,378, behind Loading.Poster", 1, true))
 	loading.Name = "Effects"

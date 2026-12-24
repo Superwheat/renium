@@ -1615,7 +1615,11 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 				if #inside > 0 and (covered == nil or share < COVER_SHARE and cover:IsDescendantOf(window)) then
 					covered, cover, bare = `{guiOrdinalPath(playerGui, window)} is open; its buttons: {table.concat(inside, ", ")}`, window, false
 				elseif covered == nil and hiding then
-					covered, cover, bare = `{guiOrdinalPath(playerGui, hit)} covers the screen`, hit, true
+					covered, cover = `{guiOrdinalPath(playerGui, hit)} covers the screen`, hit
+					bare = #reachable(shown, layerOf(hit), 1) == 0
+					if bare then
+						break
+					end
 				end
 			end
 			return covered, cover, bare

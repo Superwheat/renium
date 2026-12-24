@@ -20,7 +20,8 @@ addEventListener("DOMContentLoaded", () => {
   for (const element of [document.body, ...document.body.querySelectorAll("*")]) {
     const asked = families(getComputedStyle(element));
     const font = asked.map(known).find(Boolean) ?? FONTS.arimo;
-    if (known(asked[0]) !== font) foreign.add(`${asked[0]} is not a font of Roblox, ${font.name} stands in`);
+    const writes = [...element.childNodes].some(kid => kid.nodeType === 3 && kid.data.trim());
+    if (writes && known(asked[0]) !== font) foreign.add(`${asked[0]} is not a font of Roblox, ${font.name} stands in`);
     element.renium = font;
   }
   for (const element of [document.body, ...document.body.querySelectorAll("*")]) {
@@ -46,7 +47,10 @@ const build = page => {
     }
   }
   const own = document.head.appendChild(document.createElement("style"));
-  own.textContent = "[data-renium]::before, [data-renium]::after { content: none !important }";
+  // `blank` comes first in both lists a sign is measured with, so that the
+  // system takes the same font for a sign that is in neither.
+  own.textContent = `[data-renium]::before, [data-renium]::after { content: none !important }
+    @font-face { font-family: blank; src: local("Arial"), local("Liberation Sans"), local("DejaVu Sans"); unicode-range: U+20 }`;
   for (const [element, side, copy] of real) {
     element.dataset.renium = "";
     side === "before" ? element.prepend(copy) : element.append(copy);
@@ -112,7 +116,10 @@ const build = page => {
     return props;
   };
 
+  // In Luau `Card.Name` is the property, not a child of that name.
+  const taken = /^(Name|ClassName|Parent|Size|Position|Rotation|Visible|Active|Style|Text|Font|Image|Selected|Selectable|Modal|Transparency|ZIndex)$/;
   const add = (at, name, type, props) => {
+    if (taken.test(name)) name += type === "TextLabel" ? "Label" : "Frame";
     const op = { op: "add", parent: at, name, class: type, ref: "n" + ops.length, props };
     ops.push(op);
     const key = at + "/" + name;
@@ -130,17 +137,23 @@ const build = page => {
   };
   const title = text => text.replace(/(^|[^a-z0-9]+)([a-z0-9])/gi, (_, __, first) => first.toUpperCase());
 
-  const shadows = (op, text, box, alpha, props) => {
-    for (const shadow of text === "none" ? [] : list(text)) {
-      const tint = shadow.match(/^[a-z]+\([^)]*\)|#\w+/i)[0], paintOf = color(tint);
-      const [x, y, blur, spread = 0] = shadow.replace(tint, "").match(/-?[\d.]+px/g).map(px);
+  const shadow = text => {
+    const tint = text.match(/^[a-z]+\([^)]*\)|#\w+/i)[0];
+    const [x, y, blur, spread = 0] = text.replace(tint, "").match(/-?[\d.]+px/g).map(px);
+    return { paint: color(tint), x, y, blur, spread, inset: /inset/.test(text) };
+  };
+  const stroke = (op, { rgb, a }, share, alpha) => add(inside(op), "UIStroke", "UIStroke", {
+    Color: rgb, Transparency: near(1 - a * alpha), Thickness: near(share), StrokeSizingMode: "ScaledSize",
+  });
+  const shadows = (op, cast, box, alpha, props) => {
+    for (const { paint, x, y, blur, spread, inset } of cast) {
       add(inside(op), "Shadow", "UIShadow", {
-        Color: paintOf.rgb,
-        Transparency: near(1 - paintOf.a * alpha),
+        Color: paint.rgb,
+        Transparency: near(1 - paint.a * alpha),
         Offset: [near(x / box.w), 0, near(y / box.h), 0],
         BlurRadius: [near(blur / Math.min(box.w, box.h)), 0],
         ...(spread && { Spread: [near(spread / box.w), 0, near(spread / box.h), 0] }),
-        ...(/inset/.test(shadow) && { Inset: true }),
+        ...(inset && { Inset: true }),
         ...props,
       });
     }
@@ -152,8 +165,8 @@ const build = page => {
     const named = ["Thin", "ExtraLight", "Light", "Regular", "Medium", "SemiBold", "Bold", "ExtraBold", "Heavy"][weight / 100 - 1];
     return `Font.new("${font.family}", Enum.FontWeight.${named}, Enum.FontStyle.${style.fontStyle === "italic" ? "Italic" : "Normal"})`;
   };
-  const measure = (char, family) => {
-    paint.font = `100px "${family}"`;
+  const measure = (char, families) => {
+    paint.font = `100px ${families}`;
     const { width, actualBoundingBoxAscent, actualBoundingBoxRight } = paint.measureText(char);
     return [width, actualBoundingBoxAscent, actualBoundingBoxRight].join();
   };
@@ -184,6 +197,9 @@ const build = page => {
     const { y, h } = lines[0], box = { x, y, w: right - x, h: h + pitch * (lines.length - 1) };
     // Roblox's letters may run a little wider than the page's.
     const room = box.w * 0.05 + 4;
+    // A scaled text takes the whole size below; this makes it the nearest.
+    box.y -= 0.25;
+    box.h += 0.5;
     const side = /center/.test(style.textAlign) ? "Center" : /right|end/.test(style.textAlign) ? "Right" : "Left";
     box.x -= side === "Center" ? room / 2 : side === "Right" ? room : 0;
     box.w += room;
@@ -205,11 +221,14 @@ const build = page => {
     });
     if (cut) add(inside(op), "UIGradient", "UIGradient", gradient(list(style.backgroundImage)[0], box));
     const thick = px(style.webkitTextStrokeWidth), line = color(style.webkitTextStrokeColor);
-    if (thick && line.a) {
-      add(inside(op), "UIStroke", "UIStroke", { Color: line.rgb, Transparency: near(1 - line.a * alpha), Thickness: near(thick / 2 / h), StrokeSizingMode: "ScaledSize" });
-    }
-    shadows(op, style.textShadow, box, alpha, { Mode: "Text" });
-    const lost = [...new Set(text)].filter(char => char > "\u024f" && measure(char, font.name) === measure(char, "none such"));
+    if (thick && line.a) stroke(op, line, thick / 2 / h, alpha);
+    const cast = style.textShadow === "none" ? [] : list(style.textShadow).map(shadow);
+    // Hard shadows to all sides are how pages outline letters.
+    const around = cast.filter(({ x, y, blur }) => !blur && cast.some(other => !other.blur && other.x === -x && other.y === -y));
+    const outlined = around.length > 3 && !thick;
+    if (outlined) stroke(op, around[0].paint, Math.max(...around.map(({ x, y }) => Math.max(Math.abs(x), Math.abs(y)))) / h, alpha);
+    shadows(op, cast.filter(part => !outlined || !around.includes(part)), box, alpha, { Mode: "Text" });
+    const lost = [...new Set(text)].filter(char => char > "\u024f" && measure(char, `blank, "${font.name}"`) === measure(char, "blank"));
     for (const char of lost) lacks.set(font.name, (lacks.get(font.name) ?? new Set()).add(char));
     if (px(style.letterSpacing)) note("Roblox has no letter spacing", op);
   };
@@ -224,7 +243,7 @@ const build = page => {
       return;
     }
     const kids = [...element.childNodes].filter(kid => kid.nodeType === 1 || kid.nodeType === 3 && kid.data.trim());
-    const name = title(element.id || (typeof element.className === "string" && element.classList[0]) || { a: "Link", p: "Text", h1: "Title", h2: "Title", h3: "Title", img: "Icon", ul: "List", li: "Item" }[type] || type);
+    const name = title(element.id || (typeof element.className === "string" && element.classList[0]) || { a: "Link", p: "Text", h1: "Title", h2: "Title", h3: "Title", img: "Icon", ul: "List", li: "Item" }[type] || type.replace("renium-", ""));
     const layers = style.backgroundImage === "none" || style.webkitBackgroundClip === "text" ? [] : list(style.backgroundImage);
     const back = style.webkitBackgroundClip === "text" ? { a: 0 } : color(style.backgroundColor);
     const slope = layers.find(part => /^linear/.test(part));
@@ -264,7 +283,7 @@ const build = page => {
       const op = add(at, name, kind, {
         ...place(box, base),
         BorderSizePixel: 0,
-        BackgroundColor3: slope ? [255, 255, 255] : back.rgb ?? [255, 255, 255],
+        ...((slope || back.a > 0) && { BackgroundColor3: slope ? [255, 255, 255] : back.rgb }),
         BackgroundTransparency: slope ? near(1 - shown) : near(1 - back.a * shown),
         ZIndex: layer(style),
         ...(clips && kind !== "CanvasGroup" && { ClipsDescendants: true }),
@@ -280,8 +299,9 @@ const build = page => {
         if (!asset) note(`shows ${picture.startsWith("data:") ? "a picture" : picture}: upload it (\`rbx iu\`) and set its Image`, op);
       }
       if (field) {
-        const ink = color(style.color);
-        Object.assign(op.props, { Text: element.value, PlaceholderText: element.placeholder, TextColor3: ink.rgb, TextSize: Math.round(px(style.fontSize) * 1.2), FontFace: face(style), ClearTextOnFocus: false });
+        const high = type === "input" ? (h - px(style.fontSize) * 1.2) / 2 : px(style.paddingTop), size = Math.round(px(style.fontSize) * 1.2);
+        Object.assign(op.props, { Text: element.value, PlaceholderText: element.placeholder, TextColor3: color(style.color).rgb, PlaceholderColor3: color(getComputedStyle(element, "::placeholder").color).rgb, TextSize: size, TextScaled: type === "input", TextXAlignment: "Left", TextYAlignment: type === "input" ? "Center" : "Top", FontFace: face(style), ClearTextOnFocus: false });
+        add(holder, "UIPadding", "UIPadding", { PaddingLeft: [near(px(style.paddingLeft) / w), 0], PaddingRight: [near(px(style.paddingRight) / w), 0], PaddingTop: [near(high / h), 0], PaddingBottom: [near(high / h), 0] });
       }
       if (radius.some(Boolean)) {
         const [TopLeftRadius, TopRightRadius, BottomRightRadius, BottomLeftRadius] = radius.map(share => [share, 0]);
@@ -297,7 +317,7 @@ const build = page => {
         const edges = [{ x, y, w, h: sides[0].wide }, { x: x + w - sides[1].wide, y, w: sides[1].wide, h }, { x, y: y + h - sides[2].wide, w, h: sides[2].wide }, { x, y, w: sides[3].wide, h }];
         edges.forEach((edge, index) => sides[index].wide && add(holder, "Edge", "Frame", { ...place(edge, box), BorderSizePixel: 0, BackgroundColor3: sides[index].rgb, BackgroundTransparency: near(1 - sides[index].a * shown) }));
       }
-      shadows(op, style.boxShadow, box, shown);
+      if (style.boxShadow !== "none") shadows(op, list(style.boxShadow).map(shadow), box, shown);
       if (type === "svg" || type === "canvas" || type === "video") note(`a drawing (${type}) has no Roblox form; upload a picture of it`, op);
       if (scrolls) {
         const list = drawn ? add(holder, "List", "ScrollingFrame", { Size: [1, 0, 1, 0], BackgroundTransparency: 1, BorderSizePixel: 0 }) : op;
@@ -310,7 +330,7 @@ const build = page => {
     if (type === "svg" || field) return;
     for (const kid of kids) {
       if (kid.nodeType === 1) visit(kid, holder, ground, alpha, pressed || button);
-      else if (!unseen) label(kid, element, style, holder, ground, alpha, holder === at ? name : "Text");
+      else if (!unseen) label(kid, element, style, holder, ground, alpha, holder === at ? name : "Label");
     }
   };
 
@@ -331,13 +351,13 @@ const build = page => {
   Object.assign(style, { background: "none", border: "none", boxShadow: "none" });
   for (const kid of document.body.childNodes) {
     if (kid.nodeType === 1) visit(kid, inside(stage), page, 1, false);
-    else if (kid.nodeType === 3 && kid.data.trim()) label(kid, document.body, getComputedStyle(document.body), inside(stage), page, 1, "Text");
+    else if (kid.nodeType === 3 && kid.data.trim()) label(kid, document.body, getComputedStyle(document.body), inside(stage), page, 1, "Label");
   }
 
   for (const same of names.values()) {
     if (same.length > 1) same.forEach((op, index) => op.name += index + 1);
   }
-  const signs = [...lacks].map(([font, chars]) => `${font} has no ${[...chars].join(" ")}: Roblox draws a sign of its own, see the picture`);
+  const signs = [...lacks].map(([font, chars]) => `${font} has no ${[...chars].join(" ")}: Roblox shows another sign or none, so use a picture or a Path2D`);
   const told = [...foreign, ...signs, ...[...notes].map(([text, of]) => {
     const list = [...new Set(of.map(({ name }) => name))];
     return `${list.slice(0, 4).join(", ")}${list.length > 4 ? ` and ${list.length - 4} more` : ""}: ${text}`;
@@ -346,12 +366,21 @@ const build = page => {
 };
 addEventListener("load", async () => {
   await document.fonts.ready;
+  const { scrollWidth, scrollHeight } = document.documentElement;
+  if (scrollWidth > innerWidth || scrollHeight > innerHeight) {
+    const grown = new Promise(done => addEventListener("message", done, { once: true }));
+    parent.postMessage({ grow: { width: scrollWidth + "px", height: scrollHeight + "px" } }, "*");
+    await grown;
+  }
   for (const moving of document.getAnimations()) {
     try { moving.finish(); } catch { moving.cancel(); }
   }
   const body = document.body.getBoundingClientRect(), fits = Math.abs(body.width - innerWidth) < 1;
   const page = fits ? { x: 0, y: 0, w: innerWidth, h: Math.max(innerHeight, document.documentElement.scrollHeight) } : { x: body.left, y: body.top, w: body.width, h: body.height };
-  if (ASKED.picture) return parent.postMessage(page, "*");
+  if (ASKED.picture) {
+    const back = [document.body, document.documentElement].map(element => getComputedStyle(element).background).find(text => !/^rgba\(0, 0, 0, 0\) none/.test(text));
+    return parent.postMessage({ ...page, back }, "*");
+  }
   let told;
   try { told = build(page); } catch (problem) { told = { problem: String(problem.stack) }; }
   const bytes = new TextEncoder().encode(JSON.stringify(told));

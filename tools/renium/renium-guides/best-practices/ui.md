@@ -12,6 +12,7 @@ Good: it looks like the game's other screens and works on the smallest phone.
 
 - Landscape screens: small phones 705x338 and 666x374, tablet 1179x818. The top 58 px belong to Roblox's bar; a ScreenGui starts below it unless `IgnoreGuiInset` is on. With touch the jump button takes 70x70 px, 25 from the right and 20 from the bottom (tablet 120x120, 50 and 90), the thumbstick the lower left 40%.
 - `TextSize` is the CSS size times 1.21 (Fredoka One), 1.22 (Montserrat), 1.26 (Builder Sans) or 1.17 (Roboto), in whole pixels.
+- CSS draws a text stroke half over the letters: for that look put a second label on top with `TextTransparency` 1 and the same stroke.
 - Symbols like ★ look different or are missing: draw them with `Path2D`.
 - Gamepad selection: set it once the window rests, again after a rebuild, and on closing back where it was. `Selectable` off on lists. The virtual cursor ignores the D-pad; `GamepadService:EnableGamepadCursor(button)` moves it.
 

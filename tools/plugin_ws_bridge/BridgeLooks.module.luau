@@ -354,7 +354,7 @@ function BridgeLooks.create(context)
 		local player = game:GetService("Players").LocalPlayer
 		local insetX, insetY, area = context.screenArea()
 		local inset = Vector2.new(insetX, insetY)
-		local root = if player then player:FindFirstChildOfClass("PlayerGui") else nil
+		local root = if player then player:FindFirstChildOfClass("PlayerGui") else game:GetService("StarterGui")
 		local layers = {}
 		if scope and scope ~= root then
 			local layer = if scope:IsA("ScreenGui") then scope else scope:FindFirstAncestorOfClass("ScreenGui")
@@ -374,7 +374,7 @@ function BridgeLooks.create(context)
 		local screen = {
 			x = 0, y = 0, w = area.X, h = area.Y,
 			touch = game:GetService("UserInputService").TouchEnabled,
-			taken = if root then takenAreas(root, inset) else nil,
+			taken = if player and root then takenAreas(root, inset) else nil,
 		}
 		recallRests(elements, screen)
 		askNeeds(elements, jobs)
