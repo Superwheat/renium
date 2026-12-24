@@ -491,7 +491,7 @@ fn batches_and_single_adds_build_rigs_and_their_keyframes() {
         ),
         (
             r#""rig":"Workspace.Crab","keyframes":{"0":{"Leg":[1,0,0]}}"#,
-            "Workspace.Crab has no joint Leg; it has LeftLeg, RightLeg",
+            "Workspace.Crab has no joint Leg; it has Foot, LeftLeg, RightLeg",
         ),
         (
             r#""rig":"Workspace.Lobby","keyframes":{"0":{"Leg":[1,0,0]}}"#,
