@@ -1389,6 +1389,14 @@ fn batches_and_single_adds_reach_the_parents_a_store_lacks() {
     assert!(classes(&fx, "ServerScriptService").contains(&"ModuleScript".to_string()));
     fs::remove_dir_all(fx.service_dir("ServerScriptService").join("Systems")).unwrap();
     fs::write(fx.store("ServerScriptService"), &server).unwrap();
+    crate::daemon::TEST_DAEMON.set(Some(|_, parameters| {
+        json!({"ok": true, "name": parameters["name"], "path": "ServerScriptService.Systems[2]"})
+    }));
+    let several = fx.text(&["ai", "903", "904", "--name", "Palm", "--project", &project]);
+    crate::daemon::TEST_DAEMON.set(None);
+    let several = several.ok();
+    assert_eq!(several["inserted"][0]["name"], "Palm", "{several}");
+    assert_eq!(several["inserted"][1]["name"], Value::Null, "{several}");
 
     run_batch(&fx, &in_systems.replace(".Systems", "")).unwrap();
     crate::daemon::TEST_DAEMON.set(Some(studio_with_systems));

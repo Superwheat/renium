@@ -29,7 +29,8 @@ local function parseSegment(text: string): (string, number?)
 	return name, if ordinal then tonumber(ordinal) else nil
 end
 
-local function resolvePath(path: any): Instance
+-- The deepest instance on the way to `path`, and the names missing below it.
+local function reach(path: any): (Instance, { string })
 	local text = tostring(path or "Workspace")
 	local segments = splitPath(text)
 	local current: Instance = game
@@ -58,13 +59,40 @@ local function resolvePath(path: any): Instance
 				)
 			)
 		end
-		current = matches[ordinal or 1]
-		if current == nil then
-			error(("Path segment '%s' wasn't found under %s"):format(segments[index], text))
+		if matches[ordinal or 1] == nil then
+			if current == game or ordinal ~= nil then
+				error(("'%s' of %s wasn't found"):format(segments[index], text), 0)
+			end
+			local missing = {}
+			for rest = index, #segments do
+				missing[#missing + 1] = (parseSegment(segments[rest]))
+			end
+			return current, missing
 		end
+		current = matches[ordinal or 1]
 		index += 1
 	end
-	return current
+	return current, {}
+end
+
+local function resolvePath(path: any): Instance
+	local found, missing = reach(path)
+	if #missing > 0 then
+		error(("'%s' wasn't found in %s"):format(missing[1], found:GetFullName()), 0)
+	end
+	return found
+end
+
+-- The instance at `path`; what is missing on the way becomes folders.
+local function parentAt(path: any): Instance
+	local parent, missing = reach(path)
+	for _, name in missing do
+		local folder = Instance.new("Folder")
+		folder.Name = name
+		folder.Parent = parent
+		parent = folder
+	end
+	return parent
 end
 
 local function instanceResult(instance: Instance): { [string]: any }
@@ -179,7 +207,7 @@ function BridgeCreatorApi.create(runtimeContext)
 		if assetId == nil or assetId % 1 ~= 0 or assetId <= 0 then
 			return { ok = false, error = "assetId must be a positive integer" }
 		end
-		local parent = resolvePath(params.parentPath)
+		reach(params.parentPath)
 		local assetType = tostring(params.assetType or "")
 		local name = tostring(params.assetName or params.name or ("Asset" .. assetId))
 		local loadedInstance = nil
@@ -215,7 +243,7 @@ function BridgeCreatorApi.create(runtimeContext)
 			assertRequestLeaseActive()
 			return withoutUndo(function()
 				instance.Name = name
-				instance.Parent = parent
+				instance.Parent = parentAt(params.parentPath)
 				return instanceResult(instance)
 			end)
 		end)
@@ -340,6 +368,7 @@ function BridgeCreatorApi.create(runtimeContext)
 			return { ok = false, error = "Generation requires prompt or imageAssetId" }
 		end
 		local parentPath = params.parentPath
+		reach(parentPath)
 		local name = tostring(params.name or "GeneratedModel")
 		local jobId = startJob(function()
 			local inputs = {}
@@ -411,7 +440,7 @@ function BridgeCreatorApi.create(runtimeContext)
 						end
 					end
 					model.Name = name
-					model.Parent = resolvePath(parentPath)
+					model.Parent = parentAt(parentPath)
 					return model, generationMetadata
 				end)
 			end)
