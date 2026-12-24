@@ -24,9 +24,10 @@ pub(crate) struct NetworkArgs {
     bridge: BridgeConnectionArgs,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize, ValueEnum)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize, ValueEnum)]
 #[serde(rename_all = "kebab-case")]
-enum Preset {
+pub(crate) enum Preset {
+    Off,
     Normal,
     Mid,
     High,
@@ -34,8 +35,9 @@ enum Preset {
 }
 
 impl Preset {
-    fn values(self) -> NetworkValues {
+    pub(super) fn values(self) -> NetworkValues {
         let (delay, jitter, loss) = match self {
+            Self::Off => (0.0, 0.0, 0.0),
             Self::Normal => (15.0, 2.0, 0.0),
             Self::Mid => (50.0, 10.0, 0.05),
             Self::High => (100.0, 15.0, 0.1),
@@ -50,6 +52,40 @@ impl Preset {
             out_loss: Some(loss),
         }
     }
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Normal => "normal",
+            Self::Mid => "mid",
+            Self::High => "high",
+            Self::Poor => "poor",
+        }
+    }
+}
+
+/// Gives the clients of a session that runs the network its start asked for.
+pub(super) fn on_every_client(
+    bridge: &BridgeServer,
+    edit_runtime_id: &str,
+    net: Option<Preset>,
+) -> Result<()> {
+    let Some(net) = net else {
+        return Ok(());
+    };
+    for client in studio_play_clients(bridge, edit_runtime_id) {
+        if client["role"] == BRIDGE_ROLE_PLAY_CLIENT {
+            let answer = bridge.call_for_runtime_with_timeout(
+                "networkSimulation",
+                json!({"action": "set", "values": net.values(), "client": true}),
+                BridgeTarget::Client,
+                client["runtimeId"].as_str().unwrap_or_default(),
+                Some(Duration::from_secs(3)),
+            )?;
+            ensure_plugin_api_ok(&answer)?;
+        }
+    }
+    Ok(())
 }
 
 fn show_summary(result: &Value) -> Value {
@@ -79,7 +115,7 @@ fn show_summary(result: &Value) -> Value {
 
 #[derive(Args, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct NetworkValues {
+pub(super) struct NetworkValues {
     #[arg(long, help = "Server-to-client minimum delay, 0–1000 ms")]
     #[serde(skip_serializing_if = "Option::is_none")]
     in_delay: Option<f64>,

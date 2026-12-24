@@ -5,12 +5,12 @@ Good: the same scene measures faster and looks and plays the same.
 Studio draws one frame in four in a window nobody focuses, so every scene there seems to take 16.7 ms. Put `rbx fps unlock -p 1` after every start of Play, before you time or watch anything.
 
 1. Find what limits the game.
-   - Worse the longer one plays: a leak. `rbx sg -E '^\s+[\w.]*(Stepped|Heartbeat|Pre\w+|Post\w+):Connect' --fn` prints the frame loops nothing can disconnect; the one started per spawn, hit or remote is it. None: repeat the trigger as in step 2, then `rbx perf heap --server` or `-p 1`. `InstanceCount` does not show leaks.
+   - Worse the longer one plays: a leak. `rbx sg -E '^\s+[\w.]*(Stepped|Heartbeat|Pre\w+|Post\w+):Connect' --fn` prints the frame loops nothing can disconnect; the one started per spawn, hit or remote is it. None: `rbx perf -p 1 --repeat 300 'LUAU'` (or `--server`) runs the trigger and names what every run leaves behind.
    - Always slow: `play -s --at` the place, `perf -p 1 --seconds 5`, and `--server` when the cause is unclear. `limit` names what takes the frame. Rendering or the GPU: `perf scene -p 1` lists models, meshes, materials, shadows and lights by what they add to the picture. Physics: its `physics`, or `perf scene --server`. Scripts: `scripts`.
    - Spikes: `perf start -p 1`, cause one, `perf stop -p 1`; `slowestFrames` says what took `longer`.
    - Memory: `perf assets -p 1` lists textures, meshes and sounds by size with who uses them.
    - Traffic: `perf network -p 1` names the busiest remotes and the properties the server changes most, then `rbx sg` them.
-2. Fix and prove in one message: `play -s`, unlock, the worst case, `perf`, `se`, `play -r`, unlock, the same again, the changed feature once, `play -x`. Keep place, camera and render quality the same. Never wait for a leak: shorten its interval in the running game (`l --server "Config.SpawnDelay = 0.1"`) or fire its event 300 times.
+2. Fix and prove in one message: `play -s`, unlock, the worst case, `perf`, `se`, `play -r`, unlock, the same again, the changed feature once, `play -x`. Keep place, camera and render quality the same. Never wait for a leak: shorten its interval in the running game (`l --server "Config.SpawnDelay = 0.1"`) or use `perf --repeat`.
 
 - Compare the milliseconds the CPU and the GPU work, which `limit` gives. `fps` stays the same until the frame is full.
 - Time frames of your own on `RenderStepped`: Heartbeat and `task.wait` run on at full speed while the window draws one in four. Recordings stop at 60 FPS.

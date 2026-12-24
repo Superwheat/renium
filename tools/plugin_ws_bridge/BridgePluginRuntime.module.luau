@@ -438,7 +438,11 @@ function BridgePluginRuntime.start(context)
 		transactionExpectations[transactionId] = nil
 		task.defer(Config.studioChanges.endSuppress)
 	end
+	local networkSimulation = requireChildModule("BridgeNetworkSimulation").create(function()
+		return settings():GetService("NetworkSettings")
+	end)
 	local RuntimeApi = requireChildModule("BridgeRuntimeApi").create(plugin, {
+		networkSimulation = networkSimulation,
 		runtimeId = Config.bridgeRuntimeId,
 		bridgeRole = Config.bridgeRole,
 		watchdog = Config.watchdog,
@@ -522,9 +526,6 @@ function BridgePluginRuntime.start(context)
 		withoutUndo = requireChildModule("BridgeRun").withoutUndo,
 	})
 	local Publish = requireChildModule("BridgePublish")
-	local networkSimulation = requireChildModule("BridgeNetworkSimulation").create(function()
-		return settings():GetService("NetworkSettings")
-	end)
 	local renderQuality = requireChildModule("BridgeRenderQuality").create(function()
 		return settings():GetService("RenderSettings")
 	end, function()

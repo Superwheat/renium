@@ -17,7 +17,7 @@ rbx co --server --level error -n 20
 rbx co -p 1 --grep "round|tag" -n 20
 ```
 
-`l` targets Edit when stopped and the server during Play; `--server` and `--edit` pin it, and an error names where it ran (`[Edit window]`, `[play server]`, `[client 1]`). `lc CODE PLAYER` targets a client by name or number (`2`, `p2`; client 1 without one, the player that `me` is on the server). `l --server -p 2` and `wait --server -p 2` run on the server with `me` as player 2. Edit changes stay in the Studio session until saved, unless Team Create syncs them (see `RENIUM/publishing.md`).
+`l` targets Edit when stopped and the server during Play; `--server` and `--edit` pin it, and an error names where it ran (`[Edit window]`, `[play server]`, `[client 1]`). `lc CODE PLAYER` targets a client by name or number (`2`, `p2`; client 1 without one, the player that `me` is on the server). `l --server -p 2` and `wait --server -p 2` run on the server with `me` as player 2. `lc --server 'DataService.get(me).Coins' CODE` reads that value on the server before the run and once it rests after it (`server: 500 -> 400`), and `--times 3` (also on `l`) runs CODE three times at once and counts equal answers. Edit changes stay in the Studio session until saved, unless Team Create syncs them (see `RENIUM/publishing.md`).
 
 `l` and `lc` read state. They cannot tell you what a player sees; when visibility is the question, record the client and look at the frames (`RENIUM/capture-device.md`), driven by `rbx inp` rather than by calling the game's functions.
 

@@ -127,11 +127,11 @@ const QUICK_START: &str = concat!(
     "Use steps, place and outputMode once. sr A B:20-45 or sg TEXT --fn reads local scripts. ",
     "To check behavior in Play use test --push FILE... --until EXPR --server LUAU --shot: one call, one session. If a test can change player data add --saves copy (Windows). ",
     "RENIUM/map.md lists the checks kept so far: [\"do\",\"NAME\"] runs one again. ",
-    "For interactive Play use play -s, lc CODE or l --server CODE, then play -x. ",
+    "For interactive Play use play -s (--net high for lag), lc CODE (--times 3 at once, --server LUAU read before and after) or l --server CODE, then play -x. ",
     "Send play -s, play -r or test --push (--keep-open if checks follow) as its own call and the checks as the next call in the same message: calls for one place run in order. ",
     "inp -p 1 click Shop.Buy says what changed; it, --read Shop.Title.Text me@Coins, --result and --shot wait for a still screen, so write no wait before them. ",
     "wait -p 1 'Shop.Window and me@Coins>0' --shot. ",
-    "sc [-p 1|--studio], or one thing filling the picture with --look-at Workspace.Dummy (--from X,Y,Z --fov N --no-ui --lit). Captures need no path or cleanup; name a file only when the user wants it. gm PROMPT --name NAME --wait-job. perf -p 1 --seconds 5 (or --server) names what limits the frame, slowest scripts and memory; perf scene|assets|network -p 1 what costs drawing, memory, traffic. oc CATEGORY ACTION, oc routes for discovery. See RENIUM.md."
+    "sc [-p 1|--studio], or one thing filling the picture with --look-at Workspace.Dummy (--from X,Y,Z --fov N --no-ui --lit). Captures need no path or cleanup; name a file only when the user wants it. gm PROMPT --name NAME --wait-job. perf -p 1 --seconds 5 (or --server) names what limits the frame, slowest scripts and memory; perf scene|assets|network -p 1 what costs drawing, memory, traffic; perf -p 1 --repeat 300 CODE what every run leaves behind. oc CATEGORY ACTION, oc routes for discovery. See RENIUM.md."
 );
 
 fn tool(base: &Path) -> Value {

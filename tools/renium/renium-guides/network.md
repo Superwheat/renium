@@ -4,7 +4,7 @@ See [playtest](playtest.md) for the main workflow.
 
 ## Network simulation
 
-Use `net` for latency, jitter and packet loss. It does not start or restart Play. Configure an existing client by the same name/index used by `lc`:
+`rbx play -s --net high` (also `test`, `play -r`) gives every client a preset from its first frame on, loading included; `--net off` drops it, and Studio's own values return when Play ends. `net` changes a client that already runs, by the name or index used by `lc`:
 
 ```powershell
 rbx net presets                              # Offline template list

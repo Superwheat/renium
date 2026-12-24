@@ -6427,6 +6427,7 @@ mod tests {
                 let launch = crate::studio::automation::TestLaunch {
                     nonce: "gate-launch".into(),
                     edit_runtime_id: "gate-a".into(),
+                    net: None,
                 };
                 crate::studio::automation::start_fixture_launch(&self.bridge, &launch, wait)
             })

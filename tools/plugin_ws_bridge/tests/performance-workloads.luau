@@ -91,7 +91,7 @@ for side, answers in { server = true, client = false } do
 		end
 	end })
 	local stats = {
-		HeartbeatTime = 0.004, PhysicsStepTime = 0.001, MemoryTrackingEnabled = true,
+		HeartbeatTime = 0.004, PhysicsStepTime = 0.001, DataReceiveKbps = 0, PhysicsReceiveKbps = 0, DataSendKbps = 2, MemoryTrackingEnabled = true,
 		GetTotalMemoryUsageMb = function() return 3000 end,
 		GetMemoryUsageMbForTag = function(_, tag) return tag.mb end,
 	}
@@ -143,7 +143,10 @@ for side, answers in { server = true, client = false } do
 	end
 	api.cleanup()
 	assert(sent[#sent] == 60 and table.find(sent, 20) and table.find(sent, 10), "the slot is free again")
-	assert((api.snapshot().unavailable ~= nil), "render numbers a server lacks are named once")
+	local snapshot = api.snapshot()
+	local received = string.find(serde.encode("json", snapshot.unavailable), "does not measure here what this client receives", 1, true)
+	assert(snapshot.counters.DataSendKbps == 2 and (snapshot.counters.DataReceiveKbps == nil) == (side == "client"))
+	assert((received ~= nil) == (side == "client"), "render numbers a server lacks are named once")
 end
 print("Performance: one capture brings the recording, the heartbeat and the scripts")
 

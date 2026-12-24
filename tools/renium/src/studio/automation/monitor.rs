@@ -1,3 +1,5 @@
+mod repeat;
+
 use super::*;
 #[cfg(any(windows, target_os = "macos"))]
 use crate::studio::native::serializer::with_texture_memory;
@@ -30,7 +32,19 @@ pub(crate) struct MonitorArgs {
     a: Option<String>,
     #[arg(long, value_name = "LUAU", requires = "a")]
     b: Option<String>,
-    #[arg(long, help = "Entries in each list, 1–50: 10 by default, 5 in heap")]
+    #[arg(
+        long,
+        num_args = 2,
+        value_names = ["N", "LUAU"],
+        allow_hyphen_values = true,
+        conflicts_with_all = ["action", "files", "seconds", "capture", "out"],
+        help = "Run this N times, one a frame, and name what grew with the runs: instances, Luau objects, memory and time of scripts, on the server too"
+    )]
+    repeat: Vec<String>,
+    #[arg(
+        long,
+        help = "Entries in each list, 1–50: 10 by default, 5 in heap and with --repeat"
+    )]
     top: Option<usize>,
     #[arg(long, help = "analyze: one frame, by the number the lists give")]
     frame: Option<u32>,
@@ -188,8 +202,9 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
     let stops = measured.is_some() || args.action == "stop";
     let heap = args.action == "heap";
     let assets = args.action == "assets";
+    let repeats = !args.repeat.is_empty();
     if args.out.is_some() && !(stops || heap)
-        || args.top.is_some() && !(stops || heap || looks || assets)
+        || args.top.is_some() && !(stops || heap || looks || assets || repeats)
     {
         bail!(
             "--out goes with `rbx perf --seconds N`, stop, heap and analyze, --top with every list"
@@ -202,6 +217,9 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
     }
     if looks {
         return print_json_output(&look(&args, question.top)?, false);
+    }
+    if let [runs, code] = args.repeat.as_slice() {
+        return print_json_output(&repeat::command(&args, runs, code)?, false);
     }
     let out = match args.out.clone() {
         Some(path) => Some(std::path::absolute(path)?),
@@ -229,16 +247,7 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
         output_path: out.clone().filter(|_| measured.is_none()),
     };
     parameters.validate()?;
-    let call = |parameters: &Parameters| {
-        daemon_result(
-            op::PERFORMANCE_MONITOR,
-            None,
-            serde_json::to_value(parameters)?,
-            false,
-            Some(&args.bridge),
-        )
-    };
-    let mut result = call(&parameters)?;
+    let mut result = ask(&args, &parameters)?;
     if let Some(seconds) = measured {
         match (&args.a, &args.b) {
             (Some(a), Some(b)) => take_turns(&args, seconds, [a, b])?,
@@ -248,7 +257,7 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
         parameters.seconds = None;
         parameters.capture_id = result["captureId"].as_str().map(str::to_owned);
         parameters.output_path = out;
-        result = call(&parameters)?;
+        result = ask(&args, &parameters)?;
     }
     if stops && let Some(path) = result["path"].as_str() {
         let path = Path::new(path);
@@ -256,13 +265,43 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
             Some(_) => super::microprofiler::compare_variants(path)?,
             None => super::microprofiler::analyze(path, question, None)?,
         };
+        if args.server
+            && let Some(rate) = result["heartbeat"]["fps"].as_f64().and_then(fast_server)
+        {
+            result["serverRate"] = json!(rate);
+        }
     }
     print_json_output(&result, false)
 }
 
+fn ask(args: &MonitorArgs, parameters: &Parameters) -> Result<Value> {
+    daemon_result(
+        op::PERFORMANCE_MONITOR,
+        None,
+        serde_json::to_value(parameters)?,
+        false,
+        Some(&args.bridge),
+    )
+}
+
+/// Studio's play server runs several frames where a live one runs one, so what
+/// a game does every frame looks as much more expensive there.
+fn fast_server(fps: f64) -> Option<String> {
+    const LIVE: f64 = 60.0;
+    (fps > LIVE * 1.2).then(|| {
+        format!(
+            "{fps:.0} frames a second here, {LIVE} on a live server: what is sent every frame is {:.1} times less there",
+            fps / LIVE
+        )
+    })
+}
+
 /// Runs Luau on the measured side, or on the server, and returns its value.
 fn run(args: &MonitorArgs, server: bool, code: &str, timeout: f64) -> Result<Value> {
-    let mut parameters = json!({"code": code, "timeout": timeout});
+    run_with(args, server, json!({"code": code, "timeout": timeout}))
+}
+
+fn run_with(args: &MonitorArgs, server: bool, mut parameters: Value) -> Result<Value> {
     match &args.player {
         Some(player) if !server => parameters["player"] = json!(player),
         _ if server => parameters["server"] = json!(true),
@@ -329,9 +368,14 @@ fn look(args: &MonitorArgs, top: usize) -> Result<Value> {
                 let sent =
                     |side: &mut Value| side.as_object_mut().and_then(|side| side.remove("remotes"));
                 result["toServer"] = sent(&mut result).into();
+                let rate = result["framesPerSecond"].as_f64().and_then(fast_server);
+                if let Some(rate) = rate {
+                    result["framesPerSecond"] = json!(rate);
+                }
                 if let Some(mut to_client) = to_client {
                     result["toClient"] = sent(&mut to_client).into();
-                    result["engine"] = to_client["engine"].take();
+                    result["engine"] =
+                        json!({"server": result["engine"], "client": to_client["engine"]});
                 }
                 Ok(result)
             })
@@ -544,6 +588,11 @@ mod tests {
             ),
             (&["assets", "--server"], "give --player N"),
             (&["scene"], "`rbx perf scene -p 1`"),
+            (&["--repeat", "5", "x()"], "20 to 2000"),
+            (
+                &["--repeat", "50", "x()"],
+                "`rbx perf -p 1 --repeat 50 'LUAU'`",
+            ),
             (&["--frame", "3"], "`rbx perf analyze FILE.gprx`"),
             (&["analyze", "a.gprx", "-p", "1"], "offline"),
         ] {
@@ -571,7 +620,7 @@ mod tests {
     #[test]
     fn the_scripts_a_look_runs_are_whole() {
         let lua = mlua::Lua::new();
-        for code in [SCENE, BODIES, TRAFFIC] {
+        for code in [SCENE, BODIES, TRAFFIC, repeat::INSTANCES] {
             lua.load(code).into_function().unwrap();
         }
     }

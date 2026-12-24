@@ -148,6 +148,7 @@ local function listed(list)
 	return { list = lines, perSecond = math.round(times / seconds * 10) / 10, kbPerSecond = math.round(bytes / 1024 / seconds * 100) / 100 }
 end
 for name, sum in engine do
-	engine[name] = math.round(sum / beats * 100) / 100
+	-- A client of Studio on Windows reports 0 for all it receives.
+	engine[name] = if sum == 0 and not SERVER and name:find("eceived") then "unavailable" else math.round(sum / beats * 100) / 100
 end
-return { engine = engine, remotes = listed(remotes), changes = if SERVER then listed(changes) else nil }
+return { framesPerSecond = math.round(beats / seconds), engine = engine, remotes = listed(remotes), changes = if SERVER then listed(changes) else nil }

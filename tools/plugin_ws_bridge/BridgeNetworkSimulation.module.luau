@@ -98,7 +98,7 @@ function NetworkSimulation.create(getSettings)
 		local changedNames = {}
 		for _, property in changed do
 			local key = property[1]
-			if params.client then
+			if params.client or params.test then
 				if baseline[key] == nil then
 					baseline[key] = before[key]
 				end
