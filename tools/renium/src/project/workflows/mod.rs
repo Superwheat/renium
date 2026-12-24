@@ -140,7 +140,7 @@ pub struct DoctorArgs {
 #[derive(Args)]
 pub struct DocsArgs {
     #[arg(
-        help = "Renium guide (sync, playtest, runtime, data, ...) or README heading; a Roblox class, member, enum or datatype (Humanoid.MoveTo); words for a job (undo a change, take a screenshot), or words to find in Roblox's creator guides (data stores retry; `roblox WORDS` for those alone); without one the guides are listed, `readme` prints the README"
+        help = "Renium guide (sync, playtest, runtime, data, ...) or README heading; a Roblox class, member, enum or datatype (Humanoid.MoveTo), or several; words for a job (undo a change, take a screenshot), or words to find in Roblox's creator guides (data stores retry; `roblox WORDS` for those alone); without one the guides are listed, `readme` prints the README"
     )]
     pub topic: Vec<String>,
     #[arg(

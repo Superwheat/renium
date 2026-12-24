@@ -159,10 +159,12 @@ int main(int count, char**) {
     CHECK(Sent(setopt, "https://example.com/list?reniumreal=secret") == "https://example.com/list");
 
     const std::string access = "https://develop.roblox.com/v1/universes/0/configuration";
-    CHECK(Sent(setopt, access.c_str()) == access);
+    const std::string messages = "https://csm.roblox.com/v1/router/?id=&universeId=0";
+    CHECK(Sent(setopt, access.c_str()) == access && Sent(setopt, messages.c_str()) == messages);
     std::memcpy(input.closed, "0", 2);
     ReniumSavesStart(&input);
     CHECK(Sent(setopt, access.c_str()) == "http://127.0.0.1:4321/secret/develop.roblox.com/v1/universes/0/configuration");
+    CHECK(Sent(setopt, messages.c_str()) == "http://127.0.0.1:4321/secret/csm.roblox.com/v1/router/?id=&universeId=0");
     for (const char* other : {"https://develop.roblox.com/v1/universes/10/configuration", "https://develop.roblox.com/v1/universes/0",
              "https://apis.roblox.com/v1/universes/0/configuration"})
         CHECK(Sent(setopt, other) == other);

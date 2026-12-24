@@ -3,7 +3,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 use full_moon::ast;
@@ -850,6 +850,9 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
         {
             result = client_result;
         }
+        if let Some(results) = result.get_mut("results") {
+            play_names::Explainer::new(bridge, target, player).explain_fields("", results);
+        }
         ensure_luau_ok_in_context(&result, player, None)?;
         return Ok(result);
     }
@@ -1251,17 +1254,8 @@ impl PlayFixture {
                 Ok(response) => {
                     let value = &response["results"][0];
                     result["fixture"][name] = value.clone();
-                    if response["ok"] == false
-                        || value == false
-                        || value
-                            .as_str()
-                            .is_some_and(|value| value.starts_with("error: "))
-                        || (name == "verify" && value != true)
-                    {
-                        errors.push(format!(
-                            "Fixture {name} failed: {}",
-                            response.get("error").unwrap_or(value)
-                        ));
+                    if value == false || (name == "verify" && value != true) {
+                        errors.push(format!("Fixture {name} failed: {value}"));
                     }
                 }
                 Err(error) => errors.push(format!("Fixture {name} failed: {error:#}")),
@@ -1411,6 +1405,9 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         let mut result = daemon_control_request(operation, None, parameters, false)?;
         if result.get("ok") != Some(&Value::Bool(false)) {
             result["restarted"] = json!(stopped);
+            if let Some(waited) = answer.get("waitedFor") {
+                result["waitedFor"] = waited.clone();
+            }
             if let Some(settled) = settled {
                 result["appliedPending"] = settled;
             }
@@ -1815,7 +1812,7 @@ fn stop_play_with_errors(result: &mut Value, args: &StartStopPlayArgs, mut stop_
     }
     result["stopped"] = match daemon_control_request(op::PLAY_STOP, None, stop_parameters, false) {
         Ok(stop) => {
-            for field in ["deviceError", "saves"] {
+            for field in ["deviceError", "saves", "waitedFor"] {
                 if let Some(value) = stop.get(field).filter(|value| !value.is_null()) {
                     result[field] = value.clone();
                 }
@@ -4433,6 +4430,9 @@ fn restart_play_result(
     });
     let mut result = start_play_with_retries(bridge, plan, saves, &args, device.as_ref(), wait)?;
     result["restarted"] = json!(restarted);
+    if let Some(waited) = stopped.get("waitedFor") {
+        result["waitedFor"] = waited.clone();
+    }
     if let Some(note) = note {
         result["restartNote"] = json!(note);
     }
@@ -5418,7 +5418,7 @@ fn wait_probe_code(
 fn met_condition_result(
     args: &WaitUntilArgs,
     value: &Value,
-    observed: Option<Result<Value, String>>,
+    observed: Option<Result<(Value, Option<String>), String>>,
     elapsed: f64,
 ) -> Value {
     let mut record = json!({
@@ -5428,16 +5428,18 @@ fn met_condition_result(
         "value": value,
         "elapsedSeconds": elapsed,
     });
-    match observed {
-        None => {}
-        Some(Ok(result)) => record["result"] = result,
-        Some(Err(error)) => {
-            record["ok"] = json!(false);
-            record["conditionMet"] = json!(true);
-            record["error"] = json!(format!(
-                "The condition was met, but the result expression failed: {error}"
-            ));
+    let failed = match observed {
+        None => None,
+        Some(Ok((result, failed))) => {
+            record["result"] = result;
+            failed
         }
+        Some(Err(error)) => Some(format!("the result expression failed: {error}")),
+    };
+    if let Some(failed) = failed {
+        record["ok"] = json!(false);
+        record["conditionMet"] = json!(true);
+        record["error"] = json!(format!("The condition was met, but {failed}"));
     }
     record
 }
@@ -5533,7 +5535,7 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
         let mut value = returned_value(&json!({ "results": returned.get(1..) }));
         if returned.first() == Some(&json!(true)) {
             explainer.explain_fields(body, &mut value);
-            return Ok(value);
+            return Ok((value, explainer.failed_values()));
         }
         let error = value
             .as_str()
@@ -5656,7 +5658,7 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
         let result = result_body.as_deref().map(|body| {
             let read = read_result(body).map_err(|error| format!("{error:#}"));
             read.and_then(|read| observed(body, &read.unnamed, &read.results))
-                .unwrap_or_else(|error| json!({ "error": error }))
+                .map_or_else(|error| json!({ "error": error }), |(value, _)| value)
         });
         let look = if on_screen {
             wait_parts::Stopped::default()
@@ -7127,6 +7129,22 @@ fn stop_studio_play_with_bridge_result(
 
 // BindToClose gets 30 seconds; Studio's own teardown gets a further 10.
 const STOP_TIMEOUT: Duration = Duration::from_secs(40);
+/// A stop that takes this long says what it waited for.
+const SLOW_STOP: Duration = Duration::from_secs(3);
+
+fn stop_waited_for(processes: &HashSet<u32>, began: SystemTime) -> String {
+    let waits = processes
+        .iter()
+        .flat_map(|pid| crate::studio::diagnosis::close_waits(*pid, began))
+        .collect::<Vec<_>>();
+    if waits.is_empty() {
+        let seconds = began.elapsed().unwrap_or_default().as_secs();
+        return format!(
+            "the game took {seconds} s to close; `rbx sg BindToClose` finds what it runs then"
+        );
+    }
+    waits.join("; ")
+}
 
 /// Ends the test of an Edit window and returns once its DataModels are gone.
 /// A test DataModel drops its bridge channels when Studio unloads its plugins,
@@ -7139,6 +7157,7 @@ pub(crate) fn stop_play_session(
     owned: Option<&str>,
     wait: PollWait<'_>,
 ) -> Result<Value> {
+    let began = SystemTime::now();
     let deadline = Instant::now() + STOP_TIMEOUT;
     let mut state = PlayState::read(bridge, edit_runtime_id, None)?;
     let session_device = state.status["sessionDevice"].clone();
@@ -7203,8 +7222,9 @@ pub(crate) fn stop_play_session(
             }
             if out_of_time {
                 bail!(
-                    "Studio did not finish stopping within {} s; last status: {}{}",
+                    "Studio did not finish stopping within {} s: {}; last status: {}{}",
                     STOP_TIMEOUT.as_secs(),
+                    stop_waited_for(&connected, began),
                     state.status,
                     last_error.map_or_else(String::new, |error| format!("; last error: {error:#}"))
                 );
@@ -7212,6 +7232,9 @@ pub(crate) fn stop_play_session(
             wait(PLAY_POLL);
         }
     };
+    if began.elapsed().unwrap_or_default() >= SLOW_STOP {
+        result["waitedFor"] = json!(stop_waited_for(&connected, began));
+    }
     let closed = close_leftover_test_processes(
         bridge,
         edit_runtime_id,
@@ -8498,7 +8521,7 @@ mod wait_condition_tests {
             } else {
                 assert_eq!(request["names"], json!(["DataService", "me"]));
                 json!([true, "4", true, 4, {
-                    "door": "error: __ReniumClientRunner_3:12: Dor is not a valid member of Folder \"Workspace.Lobby\"",
+                    "door": "\u{1}error: __ReniumClientRunner_3:12: Dor is not a valid member of Folder \"Workspace.Lobby\"",
                     "fine": "error: kept as the game wrote it",
                 }])
             };
@@ -8509,7 +8532,10 @@ mod wait_condition_tests {
             "DataService.get(me) > 3",
             "-t 1 --no-settle --result return\tDataService.get(me),{door=workspace.Lobby.Dor}",
         );
-        assert_eq!(met["ok"], true, "{met}");
+        assert_eq!(
+            met["error"],
+            "The condition was met, but 1 returned value raised an error"
+        );
         assert_eq!(met["result"][0], 4);
         assert_eq!(
             met["result"][1]["door"],
@@ -8596,6 +8622,17 @@ mod wait_condition_tests {
         play_names::Explainer::new(&bridge, BridgeTarget::Server, None)
             .explain_run(code, &mut good);
         assert_eq!(good["note"], "`me` is nil: nobody is here");
+        let mut half = json!({ "ok": true, "results": [{
+            "coins": "\u{1}error: __ReniumServerRunner_4:1: no coins", "log": "error: written by the game",
+        }] });
+        play_names::Explainer::new(&bridge, BridgeTarget::Server, None)
+            .explain_run(code, &mut half);
+        assert_eq!(half["ok"], false);
+        assert_eq!(half["error"], "1 returned value raised an error");
+        assert_eq!(
+            half["results"][0],
+            json!({ "coins": "error: no coins", "log": "error: written by the game" })
+        );
     }
 
     #[test]
@@ -8995,17 +9032,11 @@ mod wait_condition_tests {
                 .to_string()
                 .contains("fresh Play")
         );
-        crate::daemon::TEST_DAEMON.set(Some(
-            |_, _| json!({ "ok": true, "results": ["error: attempt to index nil with 'Pad'", 5] }),
-        ));
+        crate::daemon::TEST_DAEMON.set(Some(|_, _| json!({ "ok": true, "results": [false, 5] })));
         let mut started = json!({ "editRuntimeId": "edit", "launchNonce": "play-1" });
         let failed = fixture.run(&args, &mut started, false).unwrap_err();
         crate::daemon::TEST_DAEMON.set(None);
-        assert!(
-            failed
-                .to_string()
-                .starts_with("Fixture setup failed: \"error: attempt to index nil")
-        );
+        assert_eq!(failed.to_string(), "Fixture setup failed: false");
         let invalid = crate::cli::TestPlayArgs::try_parse_from(["test", "--setup", "local = 1"])
             .unwrap()
             .into_play_args();

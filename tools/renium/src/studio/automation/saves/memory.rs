@@ -75,13 +75,8 @@ fn answer_map(
 ) -> Result<Option<Answer>> {
     let now = now();
     map.retain(|_, item| item.expires > now);
-    let row = |(key, item): (&String, &Item)| {
-        let mut row = json!({"key": key, "data": item.data});
-        if !item.sort_key.is_null() {
-            row["sortKey"] = item.sort_key.clone();
-        }
-        row
-    };
+    // Studio drops a whole range when one row has no `sortKey`.
+    let row = |(key, item): (&String, &Item)| json!({"key": key, "data": item.data, "sortKey": item.sort_key});
     Ok(Some(match call {
         ("GET", ["item"]) => map
             .get(given(query, "key")?)
@@ -229,14 +224,12 @@ impl Item {
         Answer::json(status, &value)
     }
 
+    /// Studio sends a bound that was not given as a table without keys.
     fn is_past(&self, key: &str, bound: &Value, side: Ordering) -> bool {
-        bound.is_null() || {
-            let order = compare_sort_keys(&self.sort_key, &bound["sortKey"]);
-            bound["key"]
-                .as_str()
-                .map_or(order, |other| order.then_with(|| key.cmp(other)))
-                == side
-        }
+        let (sort_key, other) = (&bound["sortKey"], bound["key"].as_str());
+        let order = compare_sort_keys(&self.sort_key, sort_key);
+        sort_key.is_null() && other.is_none()
+            || other.map_or(order, |other| order.then_with(|| key.cmp(other))) == side
     }
 }
 

@@ -1,6 +1,7 @@
 mod copy;
 mod http;
 mod memory;
+mod messages;
 
 use std::collections::{BTreeSet, HashMap};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -679,6 +680,9 @@ fn serve(stream: &TcpStream) -> Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     let mut request = Request::read(stream)?;
+    if let Some(key) = messages::key(&request) {
+        return messages::serve(stream, key);
+    }
     let (token, target) = request
         .target
         .split_once('/')
@@ -775,6 +779,36 @@ mod tests {
         assert!(refused.iter().any(|request| {
             request.starts_with("POST https://example.com/list: it cannot be kept separate")
         }));
+        Ok(())
+    }
+
+    #[test]
+    fn a_game_without_real_topics_hears_its_own_messages() -> Result<()> {
+        let stream = TcpStream::connect(("127.0.0.1", server_port()?))?;
+        let hub = "ws://csm.roblox.com/v1/router/?id=&universeId=0";
+        let (mut socket, _) = tungstenite::client(hub, stream)?;
+        let mut told = |call: Value, answers: usize| -> Result<Vec<Value>> {
+            socket.send(tungstenite::Message::text(format!("{call}\u{1e}")))?;
+            let mut read = || {
+                let text = socket.read()?.into_text()?;
+                Ok(serde_json::from_str(text.trim_end_matches('\u{1e}'))?)
+            };
+            (0..answers).map(|_| read()).collect()
+        };
+        let hello = told(json!({"protocol": "json", "version": 1}), 1)?;
+        assert_eq!(hello, [json!({})]);
+        let call = |target: &str, arguments: Value| json!({"type": 1, "invocationId": "7", "target": target, "arguments": arguments});
+        let done = || json!({"type": 3, "invocationId": "7", "result": {"status": "Ok"}});
+        let sent = r#"{"Sent":1.5,"Data":"hi"}"#;
+        let publish = || call("Publish", json!(["News", sent, 150]));
+        assert_eq!(told(publish(), 1)?, [done()]);
+        assert_eq!(told(call("Subscribe", json!(["News", 5])), 1)?, [done()]);
+        let heard = json!({"type": 1, "target": "Message", "arguments": ["News", sent]});
+        assert_eq!(told(publish(), 2)?, [done(), heard]);
+        assert_eq!(told(call("Unsubscribe", json!(["News"])), 1)?, [done()]);
+        assert_eq!(told(publish(), 1)?, [done()]);
+        let unknown = told(call("Other", json!([])), 1)?;
+        assert!(unknown[0]["error"].is_string() && unknown[0].get("result").is_none());
         Ok(())
     }
 
