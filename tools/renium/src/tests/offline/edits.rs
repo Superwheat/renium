@@ -1078,6 +1078,25 @@ fn another_class_keeps_the_children_and_the_values_it_has_too() {
     };
     assert!(refused("Script").contains("Door is a TrussPart, which cannot become a Script"));
     assert!(refused("Sead").contains("Roblox has no class Sead; nearest: Seat"));
+
+    let mut shared = fx.read_store("ReplicatedStorage");
+    let icon = json!({"_type": "Content", "value": ""});
+    (shared.instances[1].properties).insert("ExplorerIconContent".into(), icon);
+    fx.write_store("ReplicatedStorage", &shared);
+    let over_folder = |class: &str| {
+        let op = json!([{"op": "upsert", "parent": "ReplicatedStorage", "name": "Shared", "class": class}]);
+        run_batch(&fx, &op.to_string()).unwrap()["ops"][0]["action"].clone()
+    };
+    assert_eq!(over_folder("Model"), "updated");
+    assert_eq!(over_folder("RemoteEvent"), "created");
+    let shared = fx.read_store("ReplicatedStorage");
+    assert!(shared.instances[1].properties.is_empty());
+    let shared = (shared.instances.iter()).map(|item| (&*item.class_name, item.parent_index));
+    let config = ("ModuleScript", Some(1));
+    assert_eq!(
+        shared.collect::<Vec<_>>()[1..3],
+        [("Model", Some(0)), config]
+    );
 }
 
 #[test]
@@ -1302,6 +1321,33 @@ fn an_older_property_name_replaces_the_values_studio_saved_for_it() {
         let edited = texts(&edited.unwrap().properties);
         assert_eq!(edited, texts(expected.as_object().unwrap()));
     }
+}
+
+#[test]
+fn targets_in_several_services_change_in_one_call() {
+    let fx = Fixture::new("across-services");
+    let project = fx.path(".");
+    let run = |args: &[&str]| fx.text(&[args, &["--project", &project]].concat()).ok();
+    run(&["bs", "Door", "Helper", "Config", "-p", "@Price=5"]);
+    let price =
+        |service: &str, at: usize| fx.read_store(service).instances[at].attributes["Price"].clone();
+    assert_eq!(
+        [
+            price("Workspace", 2),
+            price("Workspace", 8),
+            price("ReplicatedStorage", 2)
+        ],
+        [json!(5), json!(5), json!(5)]
+    );
+    run(&["mv", "Helper", "Config", "-I", "ServerScriptService.Kept"]);
+    let held = fx.names("ServerScriptService");
+    assert_eq!(held, ["ServerScriptService", "Kept", "Helper", "Config"]);
+    run(&["br", "Helper", "Spawner"]);
+    assert!(
+        !fx.names("ServerScriptService")
+            .contains(&"Helper".to_string())
+    );
+    assert!(!fx.names("Workspace").contains(&"Spawner".to_string()));
 }
 
 #[test]
