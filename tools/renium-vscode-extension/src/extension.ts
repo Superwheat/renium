@@ -4380,6 +4380,9 @@ class RobloxSyncController {
         this.setActiveTask(taskName);
         await task();
       } catch (err) {
+        if (err instanceof vscode.CancellationError) {
+          return;
+        }
         const failure = err instanceof Error ? err : new Error(String(err));
         this.output.appendLine(`[renium] task failed: ${taskName}: ${failure.message}`);
         this.output.show(true);

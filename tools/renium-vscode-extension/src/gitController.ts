@@ -819,7 +819,7 @@ export class GitController<TConfig extends GitControllerConfig> {
         "Commit Current Files",
       );
       if (!picked) {
-        throw new Error("Git commit cancelled before the Studio pull choice.");
+        throw new vscode.CancellationError();
       }
       choice = picked === "Pull from Studio" ? "pull" : "current";
     }
@@ -916,7 +916,7 @@ export class GitController<TConfig extends GitControllerConfig> {
       "Commit & Push",
     );
     if (picked !== "Commit & Push") {
-      throw new Error("Git commit & push cancelled.");
+      throw new vscode.CancellationError();
     }
   }
 
@@ -926,7 +926,7 @@ export class GitController<TConfig extends GitControllerConfig> {
     }
     const picked = await vscode.window.showWarningMessage(message, { modal: true }, "Push");
     if (picked !== "Push") {
-      throw new Error("Git push cancelled.");
+      throw new vscode.CancellationError();
     }
   }
 
@@ -940,7 +940,7 @@ export class GitController<TConfig extends GitControllerConfig> {
     });
     const message = value?.trim() ?? "";
     if (!message) {
-      throw new Error("Git commit cancelled because no commit message was provided.");
+      throw new vscode.CancellationError();
     }
     return message;
   }
