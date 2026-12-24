@@ -2219,7 +2219,7 @@ fn validate_play_waits(args: &StartStopPlayArgs) -> Result<()> {
     if (args.client_result.is_some() || !args.screen.read.is_empty())
         && matches!(args.mode.as_deref(), Some("run" | "server"))
     {
-        bail!("--client-result and --read run on a client, and --mode run and server have none");
+        bail!("--client and --read run on a client, and --mode run and server have none");
     }
     Ok(())
 }
@@ -2254,7 +2254,7 @@ fn await_play_conditions(
             let in_chunk =
                 result_in_wait.is_some() && error.contains("Luau runner timed out after");
             anyhow!(if in_chunk {
-                format!("--result: {}", failed_chunk(&error, false, result, args))
+                format!("--server: {}", failed_chunk(&error, false, result, args))
             } else {
                 format!("--until: {error}")
             })
@@ -2262,7 +2262,7 @@ fn await_play_conditions(
         if wait["conditionMet"] == true {
             let error = wait["error"].as_str().unwrap_or_default();
             let error = failed_chunk(error, false, result, args);
-            fail(result, &format!("--result: {error}"));
+            fail(result, &format!("--server: {error}"));
             wait["ok"] = json!(true);
         }
         attach_play_wait(result, "until", "--until", wait)?;
@@ -2502,9 +2502,9 @@ fn evaluate_after_wait(
 ) {
     let client = side == "client";
     let (key, option) = if client {
-        ("clientResult", "--client-result")
+        ("clientResult", "--client")
     } else {
-        ("result", "--result")
+        ("result", "--server")
     };
     let run = wait_result_body(code).and_then(|code| {
         let parameters = result_chunk_parameters(&code, side, timeout, args);
@@ -9752,12 +9752,12 @@ mod wait_condition_tests {
             ("--at Gone --result 1", "--at Gone: ", 1),
             (
                 "--until workspace.Met --result Gone",
-                "--result: no Gone\nHint: the session is still running; ",
+                "--server: no Gone\nHint: the session is still running; ",
                 0,
             ),
             (
                 "--result Gone --client-result 1",
-                "--result: Renium daemon did not accept the command\nHint: the session is still running; ",
+                "--server: Renium daemon did not accept the command\nHint: the session is still running; ",
                 2,
             ),
         ] {
