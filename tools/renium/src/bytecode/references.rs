@@ -847,11 +847,12 @@ struct EditedStore<'a> {
     placed: &'a PlacedStores,
     /// The instances of `before` the references followed name.
     named: Vec<usize>,
-    /// Where each instance of the store is now, by settings id, of those a
-    /// reference followed names or an instance of `named` has the id of.
-    current: HashMap<String, EditorInstancePath>,
+    /// Where each instance of the store is now and its id there, by the id it
+    /// has in the store, of those a reference followed names or an instance of
+    /// `named` has the id of.
+    current: HashMap<String, (String, EditorInstancePath)>,
     /// The ids of the instances the edit added and removed again.
-    short_lived: Option<&'a HashSet<String>>,
+    short_lived: &'a HashSet<String>,
     earlier: OnceLock<EarlierTargets<'a>>,
 }
 
@@ -874,8 +875,8 @@ impl<'a> EditedStore<'a> {
     fn new(
         service: &'a str,
         before: &'a SettingsBytecode,
-        after: Option<&SettingsBytecode>,
-        short_lived: Option<&'a HashSet<String>>,
+        documents: &BTreeMap<String, SettingsBytecode>,
+        left: &'a LeftStore,
         (keys, placed): (&ReferenceKeys, &'a PlacedStores),
     ) -> Self {
         let store = Self {
@@ -884,29 +885,38 @@ impl<'a> EditedStore<'a> {
             placed,
             named: keys.named(service, before),
             current: HashMap::new(),
-            short_lived,
+            short_lived: &left.short_lived,
             earlier: OnceLock::new(),
         };
         let current = || {
             let _span = crate::app::profile::span("current targets");
-            let Some(after) = after else {
-                return HashMap::new();
-            };
             let mut ids = (store.named.iter())
                 .map(|row| before.instances[*row].settings_id.as_str())
                 .collect::<AHashSet<_>>();
             ids.extend(keys.ids.iter().map(String::as_str));
-            let rows = (after.instances.iter().enumerate())
-                .filter(|(_, instance)| ids.contains(instance.settings_id.as_str()))
-                .map(|(row, _)| row)
-                .collect::<Vec<_>>();
-            let mut paths = placed.paths(after, service, &rows);
-            rows.iter()
-                .filter_map(|row| {
-                    let path = paths.remove(row)?;
-                    Some((after.instances[*row].settings_id.clone(), path))
-                })
-                .collect()
+            let mut held = BTreeMap::<&str, Vec<(&str, usize)>>::new();
+            for (id, (now, row)) in &left.crossed {
+                if ids.contains(id.as_str()) {
+                    held.entry(now).or_default().push((id, *row));
+                }
+            }
+            if let Some(after) = documents.get(service) {
+                let rows = after.instances.iter().enumerate();
+                let rows = rows.map(|(row, instance)| (instance.settings_id.as_str(), row));
+                let rows = rows.filter(|(id, _)| ids.contains(id));
+                held.entry(service).or_default().extend(rows);
+            }
+            let mut current = HashMap::new();
+            for (now, held) in held {
+                let after = &documents[now];
+                let rows = held.iter().map(|(_, row)| *row).collect::<Vec<_>>();
+                let mut paths = placed.paths(after, now, &rows);
+                current.extend(held.into_iter().filter_map(|(id, row)| {
+                    let now = after.instances[row].settings_id.clone();
+                    Some((id.to_string(), (now, paths.remove(&row)?)))
+                }));
+            }
+            current
         };
         let (current, _) = rayon::join(current, || store.earlier());
         Self { current, ..store }
@@ -955,10 +965,10 @@ impl<'a> EditedStore<'a> {
         segments: &[String],
         ordinals: Option<&[usize]>,
     ) -> Followed<'_> {
-        let known_now = settings_id.and_then(|id| self.current.get_key_value(id));
+        let known_now = settings_id.and_then(|id| self.current.get(id));
         if known_now.is_none()
             && let Some(id) = settings_id
-            && self.short_lived.is_some_and(|ids| ids.contains(id))
+            && self.short_lived.contains(id)
         {
             return Followed::Removed;
         }
@@ -977,7 +987,7 @@ impl<'a> EditedStore<'a> {
         let (target_id, now) = match earlier_index {
             Some(index) => {
                 let target_id = self.before.instances[index].settings_id.as_str();
-                match self.current.get_key_value(target_id) {
+                match self.current.get(target_id) {
                     Some(now) => now,
                     None => return Followed::Removed,
                 }
@@ -1042,20 +1052,60 @@ fn names_by_selector(value: &Value) -> bool {
     }
 }
 
-/// Whether a value names by its position, at any depth, one of the
-/// instances at `rows`.
-pub(crate) fn names_row_of(value: &Value, rows: &HashSet<usize>) -> bool {
-    match value {
-        Value::Array(values) => values.iter().any(|value| names_row_of(value, rows)),
-        Value::Object(object) => {
-            let row = object
-                .get("instanceIndex")
-                .and_then(settings_reference_index);
-            row.is_some_and(|row| rows.contains(&row))
-                || object.values().any(|value| names_row_of(value, rows))
+/// Gives each reference by position in a store the id and the path of its
+/// target, before an edit takes instances out of the store. Returns the
+/// instances that held one.
+pub(crate) fn name_positions(
+    (document, index): (&mut SettingsBytecode, &mut StoreIndex),
+    stored: &mut RetainedPropertyColumns,
+    above: &[String],
+) -> Result<Vec<usize>> {
+    fn has_position(value: &Value) -> bool {
+        match value {
+            Value::Array(values) => values.iter().any(has_position),
+            Value::Object(object) => {
+                object.contains_key("instanceIndex") || object.values().any(has_position)
+            }
+            _ => false,
         }
-        _ => false,
     }
+    stored.materialize_where(document, None, has_position)?;
+    let holds = |instance: &SettingsBytecodeInstance| {
+        let mut values = instance
+            .properties
+            .values()
+            .chain(instance.attributes.values());
+        values.any(has_position)
+    };
+    let rows = (document.instances.iter().enumerate())
+        .filter(|(_, instance)| holds(instance))
+        .map(|(row, _)| row)
+        .collect::<Vec<_>>();
+    for row in &rows {
+        let instance = &mut document.instances[*row];
+        let mut records = [
+            std::mem::take(&mut instance.properties),
+            std::mem::take(&mut instance.attributes),
+        ];
+        for record in &mut records {
+            visit_reference_objects_mut(record, |reference| {
+                let at = reference.get("instanceIndex");
+                let at = at.and_then(settings_reference_index);
+                let Some(at) = at.filter(|at| *at < document.instances.len()) else {
+                    return;
+                };
+                if !reference.contains_key("pathSegments") {
+                    let mut path = index.path(document, at);
+                    path.put_below(above);
+                    set_reference_target(reference, &document.instances[at].settings_id, &path);
+                }
+            });
+        }
+        let [properties, attributes] = records;
+        let instance = &mut document.instances[*row];
+        (instance.properties, instance.attributes) = (properties, attributes);
+    }
+    Ok(rows)
 }
 
 /// Gives their values to the instances of a store read by its instances
@@ -1257,29 +1307,39 @@ pub(crate) fn follow_edited_references(
     documents: &mut BTreeMap<String, SettingsBytecode>,
     placed: &PlacedStores,
 ) -> BTreeSet<String> {
-    follow_edited_references_with_short_lived(edited, &BTreeMap::new(), documents, placed)
+    follow_edits_of_steps(edited, &BTreeMap::new(), documents, placed)
 }
 
-/// `follow_edited_references` for an edit of several steps. `short_lived`
-/// holds, by service, the ids of the instances the edit added and removed
-/// again: they are in no store before or after, and a reference a step wrote
-/// to one of them is cleared like one to any removed instance.
-pub(crate) fn follow_edited_references_with_short_lived(
+/// What an edit of several steps took out of a store.
+#[derive(Default)]
+pub(crate) struct LeftStore {
+    /// The ids of the instances the edit added and removed again: they are in
+    /// no store before or after, and a reference a step wrote to one of them
+    /// is cleared like one to any removed instance.
+    pub(crate) short_lived: HashSet<String>,
+    /// The instances the edit moved into another store, by the ids they had
+    /// in this one: that store and their rows there.
+    pub(crate) crossed: HashMap<String, (String, usize)>,
+}
+
+/// `follow_edited_references` for an edit of several steps, with what they
+/// took out of each store.
+pub(crate) fn follow_edits_of_steps(
     edited: &BTreeMap<String, &SettingsBytecode>,
-    short_lived: &BTreeMap<String, &HashSet<String>>,
+    left: &BTreeMap<String, LeftStore>,
     documents: &mut BTreeMap<String, SettingsBytecode>,
     placed: &PlacedStores,
 ) -> BTreeSet<String> {
     let _span = crate::app::profile::span("edited references follow");
     placed.respell(documents, true);
-    let changed = follow_from_service(edited, short_lived, documents, placed);
+    let changed = follow_from_service(edited, left, documents, placed);
     placed.respell(documents, false);
     changed
 }
 
 fn follow_from_service(
     edited: &BTreeMap<String, &SettingsBytecode>,
-    short_lived: &BTreeMap<String, &HashSet<String>>,
+    left: &BTreeMap<String, LeftStore>,
     documents: &mut BTreeMap<String, SettingsBytecode>,
     placed: &PlacedStores,
 ) -> BTreeSet<String> {
@@ -1318,6 +1378,7 @@ fn follow_from_service(
             .chain(instance.attributes.values())
             .for_each(|value| keys.add_value_where(service, value, &followed));
     }
+    let none = LeftStore::default();
     let stores = edited
         .iter()
         .map(|(service, before)| {
@@ -1326,8 +1387,8 @@ fn follow_from_service(
                 EditedStore::new(
                     service,
                     before,
-                    documents.get(service),
-                    short_lived.get(service).copied(),
+                    documents,
+                    left.get(service).unwrap_or(&none),
                     (&keys, placed),
                 ),
             )

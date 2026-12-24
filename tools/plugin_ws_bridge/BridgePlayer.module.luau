@@ -1,6 +1,7 @@
 local BridgePlayer = {}
 
 local QUIET_SECONDS = 0.3
+local LOOK_SECONDS = 0.25
 local SPAWN_SECONDS = 5
 local FLOOR_REACH = Vector3.new(0, -20, 0)
 local MAX_ENTRIES = 6
@@ -56,8 +57,8 @@ end
 -- What a play client's player has got so far, watched from the client's first
 -- frame: by the time a start asks, the quiet moment that says he is complete
 -- has usually passed. A name counts once, so a respawn or a notice that comes
--- and goes does not keep a start waiting.
-function BridgePlayer.create()
+-- and goes does not keep a start waiting. `coveredBy` names a loading screen.
+function BridgePlayer.create(coveredBy: () -> string?)
 	local Players = game:GetService("Players")
 	local player
 	local seen = {}
@@ -66,6 +67,7 @@ function BridgePlayer.create()
 	local restsAt, restsSince = Vector3.zero, 0
 	local spawns = true
 	local diedAt = nil
+	local cover, lookedAt = nil, -LOOK_SECONDS
 
 	local function arrived(name)
 		if not seen[name] then
@@ -160,11 +162,21 @@ function BridgePlayer.create()
 			waiting = `is still being set up ({latest} just appeared)`
 		end
 		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-		return {
+		local state = {
 			ok = true,
 			waiting = waiting,
 			respawned = if diedAt and humanoid and humanoid.Health > 0 then { name = player.Name, after = os.clock() - diedAt } else nil,
 		}
+		if waiting == nil and params.cover then
+			if os.clock() - lookedAt >= LOOK_SECONDS then
+				cover, lookedAt = coveredBy(), os.clock()
+			end
+			if cover then
+				state.waiting = `is behind {cover}, which covers the screen; \`rbx wait -p 1 'not {cover}'\` waits for the end of it`
+				state.isCovered = true
+			end
+		end
+		return state
 	end
 
 	function api.line(): string?

@@ -1,9 +1,9 @@
 local BridgeLooks = {}
 
-local MOST_LINES = 6
+-- The daemon tells six of them, the ones it did not tell before first.
+local MOST_LINES = 12
 local MOST_ELEMENTS = 2500
 local MOST_THINGS = 200
-local MOST_INSIDE = 3000
 local MOST_NAMED = 12
 -- A model wider than this is a place that holds things, not one of them.
 local ONE_THING = 80
@@ -11,6 +11,14 @@ local MOST_CHANGES = 2000
 -- How far out an effect still is something around the thing.
 local WIDEST_EFFECT = 16
 local SEEN_EFFECT = 100
+local MOST_LOADED = 300
+-- What of a thing the picture has to wait for.
+local CONTENTS = {
+	MeshPart = { "MeshId", "TextureID" },
+	SpecialMesh = { "MeshId", "TextureId" },
+	Decal = { "Texture" },
+	Texture = { "Texture" },
+}
 local ROBLOX_SCREENS = { TouchGui = true, Freecam = true, BubbleChat = true, Chat = true }
 local DEFAULT_GRAY = Color3.fromRGB(163, 162, 165)
 
@@ -28,10 +36,11 @@ function BridgeLooks.wrongInWorld(thing, say)
 		say(90, "is completely inside %s, nobody can see it", thing.inside)
 	elseif thing.depth and thing.depth < height and thing.depth >= deep then
 		say(85, `{if thing.alive then "stands" else "is"} {rounded(thing.depth)} studs deep in %s`, thing.ground, thing.depth)
-	elseif thing.gap and thing.anchored and not thing.touches then
-		local most = if thing.listed then math.huge elseif thing.alive then 6 else math.clamp(0.5 * height, 1, 6)
+	elseif thing.ground and thing.anchored and not thing.touches then
+		local most = if thing.listed or thing.named then math.huge elseif thing.alive then 6 else math.clamp(0.5 * height, 1, 6)
 		local tall = if thing.listed then 0 elseif thing.alive then 2 else 4
-		if height >= tall and thing.gap >= (if thing.alive then 0.5 else 0.2) and thing.gap <= most then
+		-- What is small and near the ground hovers to be picked up.
+		if (height >= tall or thing.named and thing.gap > 4) and thing.gap >= (if thing.alive then 0.5 elseif thing.solid then 0.2 else 1) and thing.gap <= most then
 			say(80, `floats {rounded(thing.gap)} studs above %s`, thing.ground, thing.gap)
 		end
 	end
@@ -40,6 +49,9 @@ function BridgeLooks.wrongInWorld(thing, say)
 	end
 	for _, face in thing.faces or {} do
 		say(70, `the {face.side} side with its SurfaceGui is against %s`, face.by)
+	end
+	if thing.lost and thing.lost > 0 then
+		say(66, `{if thing.lost == thing.meshes then "its" else `{thing.lost} of its {thing.meshes}`} meshes did not load, so nothing shows there`)
 	end
 	if thing.failed then
 		say(65, `texture did not load ({thing.failed})`)
@@ -78,7 +90,8 @@ local function particleEnds(emitter, frame: CFrame): { Vector3 }
 end
 
 -- `context`: `rules` is BridgeUiFaults, `screenArea` and `pathOf` are the
--- runtime's own, `find(path)` gives an instance or nil and an error.
+-- runtime's own, `find(path)` gives an instance or nil and an error,
+-- `rigFaults` is BridgeMotion's.
 function BridgeLooks.create(context)
 	local RunService = game:GetService("RunService")
 	local ContentProvider = game:GetService("ContentProvider")
@@ -98,9 +111,18 @@ function BridgeLooks.create(context)
 		return (1 - transparency) * (1 - through)
 	end
 
-	local function fetchFailure(content: string): string?
+	local function channels(color: Color3)
+		return { math.round(color.R * 255), math.round(color.G * 255), math.round(color.B * 255) }
+	end
+
+	local function fetchStatus(content: string): string?
 		local ok, status = pcall(ContentProvider.GetAssetFetchStatus, ContentProvider, content)
-		return if ok and (status.Name == "Failure" or status.Name == "TimedOut") then status.Name else nil
+		return if ok then status.Name else nil
+	end
+
+	local function fetchFailure(content: string): string?
+		local status = fetchStatus(content)
+		return if status == "Failure" or status == "TimedOut" then status else nil
 	end
 
 	-- Gives `use` the `ratio` of width to height of the whole image, and whether
@@ -152,9 +174,9 @@ function BridgeLooks.create(context)
 			}
 		end
 		if gui:FindFirstChildWhichIsA("UIGradient") == nil and gui.TextTransparency <= 0.2 then
-			local color = gui.TextColor3
-			element.color = { math.round(color.R * 255), math.round(color.G * 255), math.round(color.B * 255) }
+			element.color = channels(gui.TextColor3)
 		end
+		element.outlined = gui.TextStrokeTransparency < 0.9 or gui.RichText or gui:FindFirstChildWhichIsA("UIStroke") ~= nil
 	end
 
 	local function outline(gui, element, scale)
@@ -231,6 +253,7 @@ function BridgeLooks.create(context)
 			end
 		end
 		element.look = `{element.look or ""} {gui.BackgroundColor3}`
+		element.ground = if gui:FindFirstChildWhichIsA("UIGradient") then nil else channels(gui.BackgroundColor3)
 		if gui:IsA("CanvasGroup") then
 			element.clips = true
 		end
@@ -260,12 +283,15 @@ function BridgeLooks.create(context)
 				end
 			end
 		end
+		local safe = game:GetService("GuiService"):GetInsetArea(Enum.ScreenInsets.DeviceSafeInsets)
+		local clip = { x = inset.X + safe.Min.X, y = inset.Y + safe.Min.Y, w = safe.Max.X - safe.Min.X, h = safe.Max.Y - safe.Min.Y }
 		for index, screen in layers do
 			local scale = screen:FindFirstChildWhichIsA("UIScale")
 			visit(screen, nil, {
 				order = screen.DisplayOrder,
 				index = index,
 				global = screen.ZIndexBehavior == Enum.ZIndexBehavior.Global,
+				clip = if screen.ClipToDeviceSafeArea and screen.ScreenInsets ~= Enum.ScreenInsets.None then clip else nil,
 			}, if scale then scale.Scale else 1, 1, screen:FindFirstChildWhichIsA("UIGridStyleLayout") ~= nil)
 		end
 		return elements
@@ -324,7 +350,26 @@ function BridgeLooks.create(context)
 		local jump = touch and touch:IsA("ScreenGui") and touch.Enabled and touch:FindFirstChild("JumpButton", true)
 		if jump and jump.Visible then
 			local corner, size = jump.AbsolutePosition + inset, jump.AbsoluteSize
-			table.insert(taken, { x = corner.X, y = corner.Y, w = size.X, h = size.Y, name = "Roblox's jump button" })
+			table.insert(taken, { x = corner.X, y = corner.Y, w = size.X, h = size.Y, name = "Roblox's jump button", order = touch.DisplayOrder })
+		end
+		local list = game:GetService("CoreGui"):FindFirstChild("PlayerList")
+		if list and list.Enabled then
+			local low, high = Vector2.one * math.huge, Vector2.one * -math.huge
+			local function visit(parent)
+				for _, child in parent:GetChildren() do
+					if not child:IsA("GuiObject") or not child.Visible then
+						continue
+					elseif child:IsA("Frame") and child.BackgroundTransparency < 0.95 and child.AbsoluteSize.X > 1 then
+						low, high = low:Min(child.AbsolutePosition), high:Max(child.AbsolutePosition + child.AbsoluteSize)
+					else
+						visit(child)
+					end
+				end
+			end
+			visit(list)
+			if low.X < high.X then
+				table.insert(taken, { x = low.X + inset.X, y = low.Y + inset.Y, w = high.X - low.X, h = high.Y - low.Y, name = "Roblox's player list" })
+			end
 		end
 		return taken
 	end
@@ -343,17 +388,18 @@ function BridgeLooks.create(context)
 	end
 
 	-- What looks wrong on the screen, or in `scope`, one of its elements.
-	-- `inks` are the boxes whose letters or picture a capture can measure.
-	function api.ui(scope)
+	-- `inks` are the boxes whose letters or picture a capture can measure, and
+	-- with `all` `boxes` is everything that is drawn.
+	function api.ui(scope, all)
 		local player = game:GetService("Players").LocalPlayer
 		local insetX, insetY, area = context.screenArea()
 		local inset = Vector2.new(insetX, insetY)
-		local root = if player then player:FindFirstChildOfClass("PlayerGui") else nil
+		local root = if player then player:FindFirstChildOfClass("PlayerGui") else game:GetService("StarterGui")
 		local layers = {}
 		if scope and scope ~= root then
 			local layer = if scope:IsA("ScreenGui") then scope else scope:FindFirstAncestorOfClass("ScreenGui")
 			if layer == nil or not layer.Enabled then
-				return { lines = {}, inks = {} }
+				return { lines = {}, inks = {}, boxes = {} }
 			end
 			layers = { layer }
 		elseif root then
@@ -368,7 +414,7 @@ function BridgeLooks.create(context)
 		local screen = {
 			x = 0, y = 0, w = area.X, h = area.Y,
 			touch = game:GetService("UserInputService").TouchEnabled,
-			taken = if root then takenAreas(root, inset) else nil,
+			taken = if player and root then takenAreas(root, inset) else nil,
 		}
 		recallRests(elements, screen)
 		askNeeds(elements, jobs)
@@ -404,19 +450,72 @@ function BridgeLooks.create(context)
 		local function pathOf(element)
 			return (string.gsub(context.pathOf(element.i), "^CoreGui%.", "StarterGui."))
 		end
-		local boxes = {}
+		local function sides(box)
+			return if box then { box.x, box.y, box.w, box.h } else nil
+		end
+		local measured = {}
 		for _, ink in inks do
-			if #boxes < 30 and inScope(ink.p) and still(ink.p) then
-				local box, letters = ink.box, ink.ink
-				table.insert(boxes, {
-					p = pathOf(ink.p),
-					box = { box.x, box.y, box.w, box.h },
-					ink = { letters.x, letters.y, letters.w, letters.h },
+			if #measured < 30 and inScope(ink.p) and still(ink.p) then
+				table.insert(measured, {
+					p = pathOf(ink.p), box = sides(ink.box), ink = sides(ink.ink),
 					color = ink.color, text = ink.text, across = ink.w, down = ink.h,
 				})
 			end
 		end
-		return { lines = context.rules.lines(settled, pathOf, MOST_LINES), inks = boxes }
+		local boxes = {}
+		for _, element in if all then elements else {} do
+			if #boxes < 300 and (element.drawn or element.ink) and element.whole and inScope(element) then
+				table.insert(boxes, { p = pathOf(element), box = if element.drawn then sides(element) else nil, ink = sides(element.ink) })
+			end
+		end
+		return { lines = context.rules.lines(settled, pathOf, MOST_LINES), inks = measured, boxes = boxes }
+	end
+
+	-- What keeps all of `screen` out of sight, as the settings that show it: nil
+	-- where something of it is drawn. Those of `window` in it come first, with
+	-- true as a second result.
+	function api.closed(screen, window)
+		local from = #context.pathOf(screen) + 2
+		local closed = {}
+		local function add(item): boolean
+			local shrunk = item:FindFirstChildWhichIsA("UIScale")
+			local setting = if item:IsA("GuiObject") and not item.Visible then "Visible=true"
+				elseif item:IsA("CanvasGroup") and item.GroupTransparency >= 0.95 then "GroupTransparency=0"
+				elseif shrunk and shrunk.Scale < 0.05 then `{shrunk.Name}.Scale=1`
+				else nil
+			if setting then
+				table.insert(closed, `{string.sub(context.pathOf(item), from)}.{setting}`)
+			end
+			return setting ~= nil
+		end
+		while window and window ~= screen do
+			add(window)
+			window = window.Parent
+		end
+		if #closed > 0 then
+			return closed, true
+		end
+		local insetX, insetY, area = context.screenArea()
+		for _, element in gather({ screen }, Vector2.new(insetX, insetY), {}) do
+			local drawn = math.max(element.back, element.art) > 0.05 or element.text or element.stroke
+			if drawn and math.min(element.w, element.h) > 1 and element.x < area.X and element.y < area.Y and element.x + element.w > 0 and element.y + element.h > 0 then
+				return nil
+			end
+		end
+		local function visit(parent)
+			for _, child in parent:GetChildren() do
+				if (child:IsA("GuiObject") or child:IsA("Folder")) and not add(child) then
+					visit(child)
+				end
+			end
+		end
+		visit(screen)
+		return closed, false
+	end
+
+	-- A union or a mesh can have a hole where its box is asked about.
+	local function fillsItsBox(part)
+		return part:IsA("Part") and part.Shape == Enum.PartType.Block and part.Transparency < 0.1
 	end
 
 	local function partsOf(target)
@@ -519,25 +618,94 @@ function BridgeLooks.create(context)
 		return box, whole, box:PointToObjectSpace(place.Position), size
 	end
 
-	local function measure(target, spawn, named)
+	-- Waits up to `seconds` for what `target` is drawn with. Returns how much of
+	-- it is still on its way.
+	function api.load(target, seconds: number): number
+		local waiting, holders, asked = {}, {}, {}
+		for _, part in partsOf(target) do
+			for _, object in { part, table.unpack(part:GetChildren()) } do
+				for _, property in CONTENTS[object.ClassName] or {} do
+					local content = object[property]
+					if content ~= "" and not asked[content] and #holders < MOST_LOADED then
+						asked[content] = true
+						local status = fetchStatus(content)
+						if status == "None" or status == "Loading" then
+							table.insert(waiting, content)
+							table.insert(holders, object)
+						end
+					end
+				end
+			end
+		end
+		if #holders == 0 then
+			return 0
+		end
+		local done, deadline = false, os.clock() + seconds
+		task.spawn(function()
+			pcall(ContentProvider.PreloadAsync, ContentProvider, holders)
+			done = true
+		end)
+		while not done and os.clock() < deadline do
+			task.wait()
+		end
+		-- What has just come is drawn a few frames later.
+		task.wait(0.2)
+		local left = 0
+		for _, content in if done then {} else waiting do
+			local status = fetchStatus(content)
+			left += if status == "None" or status == "Loading" then 1 else 0
+		end
+		return left
+	end
+
+	-- The boxes of what is drawn but found by no query, read once for a look.
+	local unqueried
+	local function standsOnUnqueried(target, box, size): boolean
+		if unqueried == nil then
+			unqueried = {}
+			for _, part in workspace:QueryDescendants("BasePart[CanQuery = false]") do
+				if part.Transparency < 0.95 then
+					local place, half = part.CFrame, part.Size / 2
+					local reach = (place.XVector * half.X):Abs() + (place.YVector * half.Y):Abs() + (place.ZVector * half.Z):Abs()
+					table.insert(unqueried, { part = part, low = place.Position - reach, high = place.Position + reach })
+				end
+			end
+		end
+		local half = size / 2
+		local reach = (box.XVector * half.X):Abs() + (box.YVector * half.Y):Abs() + (box.ZVector * half.Z):Abs() + Vector3.one * 0.15
+		local low, high = box.Position - reach, box.Position + reach
+		for _, other in unqueried do
+			local gap = other.low:Max(low) - other.high:Min(high)
+			if math.max(gap.X, gap.Y, gap.Z) < 0 and other.part ~= target and not other.part:IsDescendantOf(target) then
+				return true
+			end
+		end
+		return false
+	end
+
+	-- `how` it was asked for: "named" itself, or "listed" by what holds it.
+	local function measure(target, spawn, how: string?)
+		local named = how == "named"
 		local parts = partsOf(target)
 		local box, size = boxOf(target, parts)
 		if box == nil then
 			return nil
 		end
-		local thing = { size = size, meshes = 0, gray = 0, anchored = true, named = named }
+		local thing = { size = size, meshes = 0, gray = 0, lost = 0, anchored = true, named = named, listed = how == "listed" }
 		local person = target:FindFirstChildWhichIsA("Humanoid", true)
 		thing.alive = person ~= nil or target:FindFirstChildWhichIsA("AnimationController", true) ~= nil
-		local dark, solid = 0, false
+		local dark, solid, opaque = 0, false, false
 		for _, part in parts do
 			local color = part.Color
 			local mesh = part:IsA("MeshPart")
 			local textured = mesh and (part.TextureID ~= "" or part:FindFirstChildWhichIsA("SurfaceAppearance") ~= nil)
 			dark += if math.max(color.R, color.G, color.B) <= 3 / 255 and not textured then 1 else 0
+			opaque = opaque or part.Transparency < 0.5
 			solid = solid or part.CanCollide and part.Transparency < 0.5
 			thing.anchored = thing.anchored and part.Anchored
 			if mesh then
 				thing.meshes += 1
+				thing.lost += if part.MeshId ~= "" and fetchFailure(part.MeshId) then 1 else 0
 				if part.TextureID ~= "" then
 					thing.failed = thing.failed or fetchFailure(part.TextureID)
 				end
@@ -548,6 +716,11 @@ function BridgeLooks.create(context)
 			end
 		end
 		thing.black = #parts >= 3 and dark == #parts and target:FindFirstChildWhichIsA("Clothing", true) == nil
+		if not target:IsDescendantOf(workspace) then
+			-- A stored one may get its colors when it is placed.
+			thing.gray = 0
+			return thing
+		end
 		local params = OverlapParams.new()
 		params:AddToFilter(target)
 		local rays = RaycastParams.new()
@@ -571,7 +744,7 @@ function BridgeLooks.create(context)
 		for _, other in workspace:GetPartBoundsInBox(box, size + Vector3.one * 0.3, params) do
 			if other.Transparency < 0.95 and not other:IsA("Terrain") then
 				thing.touches = true
-				if other:IsA("Part") and other.Shape == Enum.PartType.Block and other.Transparency < 0.1 then
+				if fillsItsBox(other) then
 					local place = other.CFrame:ToObjectSpace(box)
 					local reach = (place.XVector * half.X):Abs() + (place.YVector * half.Y):Abs() + (place.ZVector * half.Z):Abs()
 					local room = other.Size / 2 - place.Position:Abs() - reach
@@ -582,13 +755,17 @@ function BridgeLooks.create(context)
 			end
 		end
 		pcall(function()
-			local cell = Region3.new(box.Position, box.Position):ExpandToGrid(4)
-			local material, filled = workspace.Terrain:ReadVoxels(cell, 4)
-			if half.Y < 8 and filled[1][1][1] >= 0.99 and material[1][1][1] ~= Enum.Material.Water then
+			local function voxel(point)
+				local material, filled = workspace.Terrain:ReadVoxels(Region3.new(point, point):ExpandToGrid(4), 4)
+				return material[1][1][1], filled[1][1][1]
+			end
+			local material, filled = voxel(box.Position)
+			if half.Y < 8 and filled >= 0.99 and material ~= Enum.Material.Water then
 				thing.inside = thing.inside or workspace.Terrain
 			end
+			thing.touches = thing.touches or voxel(box.Position - Vector3.yAxis * half.Y) == Enum.Material.Water
 		end)
-		if footed and (solid or thing.alive) then
+		if footed and (solid or thing.alive or how and opaque) then
 			local depth, gap, ground = math.huge, math.huge, nil
 			for _, spot in { { 0, 0 }, { 0.6, 0.6 }, { -0.6, 0.6 }, { 0.6, -0.6 }, { -0.6, -0.6 } } do
 				local top = box * Vector3.new(half.X * spot[1], half.Y, half.Z * spot[2])
@@ -603,7 +780,9 @@ function BridgeLooks.create(context)
 					gap, ground = below, floor
 				end
 			end
-			thing.depth, thing.gap, thing.ground = depth, gap, ground
+			thing.solid = solid
+			thing.depth, thing.gap, thing.ground = if solid or thing.alive or named then depth else nil, gap, ground
+			thing.touches = thing.touches or ground and gap >= 0.2 and standsOnUnqueried(target, box, size)
 			if person and (person.Sit or person.PlatformStand or person.Health <= 0 or person:GetState() == Enum.HumanoidStateType.Swimming) then
 				thing.depth, thing.gap = nil, nil
 			end
@@ -621,9 +800,11 @@ function BridgeLooks.create(context)
 					front = if person then front else way
 					local near = OverlapParams.new()
 					near:AddToFilter(plate)
-					local by = workspace:GetPartBoundsInBox(CFrame.new(side + way * 0.3), Vector3.one * 0.05, near)[1]
-					if by and by.Transparency < 0.1 then
-						table.insert(thing.faces, { side = gui.Face.Name, by = by })
+					for _, by in workspace:GetPartBoundsInBox(CFrame.new(side + way * 0.3), Vector3.one * 0.05, near) do
+						if fillsItsBox(by) then
+							table.insert(thing.faces, { side = gui.Face.Name, by = by })
+							break
+						end
 					end
 				end
 			end
@@ -652,10 +833,10 @@ function BridgeLooks.create(context)
 		return found
 	end
 
-	local function linesFor(targets, spawn, named)
+	local function linesFor(targets, spawn, how: string?)
 		local faults = {}
 		for _, target in targets do
-			local thing = measure(target, spawn, named)
+			local thing = measure(target, spawn, how)
 			if thing then
 				BridgeLooks.wrongInWorld(thing, function(weight, text, other)
 					table.insert(faults, { element = target, weight = weight, text = text, other = other, group = text })
@@ -727,9 +908,7 @@ function BridgeLooks.create(context)
 		local function walk(parent)
 			for _, child in parent:GetChildren() do
 				local model = child:IsA("Model")
-				if #things >= MOST_INSIDE then
-					return
-				elseif child:IsA("BasePart") and not child:IsA("Terrain") or model and child:GetExtentsSize().Magnitude <= ONE_THING then
+				if child:IsA("BasePart") and not child:IsA("Terrain") or model and child:GetExtentsSize().Magnitude <= ONE_THING then
 					table.insert(things, child)
 				elseif model or child:IsA("Folder") then
 					walk(child)
@@ -744,18 +923,18 @@ function BridgeLooks.create(context)
 	-- have it, and the next ones with their numbers.
 	local function linesInside(holder)
 		local kinds, order = {}, {}
-		local things, deadline = thingsIn(holder), os.clock() + 2
+		local deadline = os.clock() + 2
+		local things = thingsIn(holder)
 		local looked = 0
 		for _, target in things do
 			if os.clock() > deadline then
 				break
 			end
 			looked += 1
-			local thing = measure(target, nil, false)
+			local thing = measure(target, nil, "listed")
 			if thing == nil then
 				continue
 			end
-			thing.listed = true
 			BridgeLooks.wrongInWorld(thing, function(weight, text, other, amount)
 				if kinds[weight] == nil then
 					kinds[weight] = {}
@@ -870,9 +1049,14 @@ function BridgeLooks.create(context)
 	-- what changed in Edit, or for the characters near the camera of a running
 	-- game.
 	function api.world(target)
+		unqueried = nil
 		if target then
 			local holds = target:IsA("Folder") or target == workspace or target:IsA("Model") and target:GetExtentsSize().Magnitude > ONE_THING
-			return withSquares(if holds then linesInside(target) else linesFor({ target }, onlySpawn(), true), emittersIn({ target }), 1)
+			local lines = if holds then linesInside(target) else linesFor({ target }, onlySpawn(), "named")
+			if not holds or target:FindFirstChildOfClass("Humanoid") or target:FindFirstChildOfClass("AnimationController") then
+				table.move(context.rigFaults(target), 1, MOST_LINES, #lines + 1, lines)
+			end
+			return withSquares(lines, emittersIn({ target }), 1)
 		elseif RunService:IsRunning() then
 			local near = {}
 			local eye = workspace.CurrentCamera.CFrame.Position
@@ -911,10 +1095,10 @@ function BridgeLooks.create(context)
 			local ok, looks = pcall(function()
 				local preview = if params.token then assert(context.preview(params.token), "The preview is gone") else nil
 				local player = game:GetService("Players").LocalPlayer
-				return api.ui(if params.path then context.element(preview or player.PlayerGui, params.path) else preview)
+				return api.ui(if params.path then context.element(preview or player.PlayerGui, params.path) else preview, params.boxes)
 			end)
 			if ok then
-				result.lines, result.inks = looks.lines, looks.inks
+				result.lines, result.inks, result.boxes = looks.lines, looks.inks, looks.boxes
 			else
 				result.problem = tostring(looks)
 			end
@@ -925,6 +1109,7 @@ function BridgeLooks.create(context)
 				result.glows = if target and glows(target) then context.pathOf(target) else nil
 				return api.world(target)
 			end)
+			unqueried = nil
 			if ok then
 				result.world = lines
 			else
@@ -934,12 +1119,18 @@ function BridgeLooks.create(context)
 		return result
 	end
 
-	-- A path in Workspace, or the only instance of that name anywhere in it. A
-	-- part named like the model it is in is not another one.
+	-- A path in Workspace or in another service, or the only instance of that
+	-- name anywhere in Workspace. A part named like the model it is in is not
+	-- another one.
 	function api.find(path: string)
-		local target, problem = context.resolve(path)
+		local first = string.match(path, "^[^%.]+") or path
+		local stored = workspace:FindFirstChild(first) == nil and game:FindFirstChild(first) ~= nil
+		local target, problem = context.resolve(if stored then `game.{path}` else path)
 		if target then
 			return target, nil
+		end
+		if stored then
+			return nil, problem
 		end
 		local name = string.gsub(string.match(path, "([^%.]+)$") or path, "%[%d+%]$", "")
 		local places = {}

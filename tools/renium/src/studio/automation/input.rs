@@ -19,14 +19,12 @@ use super::{
     input_delta, os_input_preferred, resolve_player_window,
 };
 use super::{
-    VirtualInputFailure, add_screen, client_viewport_size, input_target,
-    merge_virtual_input_results, note_system_ui, read_screen, recording, returned_value, samples,
+    VirtualInputFailure, add_screen, client_viewport_size, frames, input_target,
+    merge_virtual_input_results, note_system_ui, put_returned, read_screen, recording, samples,
     send_virtual_input, virtual_wait_actions, wait_for_player_bridge,
 };
 use crate::cli::ScreenReadArgs;
-use crate::studio::bridge::BridgeServer;
-#[cfg(windows)]
-use crate::studio::bridge::BridgeTarget;
+use crate::studio::bridge::{BridgeServer, BridgeTarget};
 use crate::studio::input as input_inject;
 #[cfg(windows)]
 use crate::studio::native::serializer::{
@@ -1632,7 +1630,8 @@ fn take_keys(actions: &mut [InputAction], bridge: &BridgeServer, player: Option<
         let Some(name) = named.filter(|_| action.button.is_none()) else {
             continue;
         };
-        let found = input_target(bridge, player, json!({ "path": name }));
+        let directly = format!("PlayerGui.{name}");
+        let found = input_target(bridge, player, json!({ "path": directly }));
         if found.is_err_and(|error| error.to_string().contains(" matched nothing under ")) {
             action.key = action.path.take();
             action.action = kind;
@@ -1682,7 +1681,7 @@ fn read_while_held(
     if let Some(observed) = observed {
         let observed = observed
             .context("Input completed. Retry just the observation with lc on the same player")?;
-        result["result"] = returned_value(&observed);
+        put_returned(&mut result, "result", &observed);
     }
     let keys = release.actions.iter().rev();
     let keys = keys.filter_map(|action| action.key.as_deref());
@@ -1737,6 +1736,9 @@ pub(crate) fn input_result(
             .collect::<Vec<_>>();
         watched = read_screen(bridge, player, json!({ "watch": paths })).is_ok();
     }
+    let _lift = request
+        .profile_seconds
+        .and_then(|_| frames::lift(bridge, BridgeTarget::Client, player));
     let actions = request.actions.clone();
     let asks = request.result.is_some() || !request.read.is_empty();
     let sampled = !request.sample.is_empty();
@@ -1765,6 +1767,9 @@ pub(crate) fn input_result(
         {
             result.remove("actionUnixMs");
         }
+    }
+    if let Some(profile) = result.get_mut("profile") {
+        frames::say_held(profile, player);
     }
     if watched || !request.read.is_empty() {
         let screen = read_screen(

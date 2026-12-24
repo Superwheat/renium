@@ -80,6 +80,9 @@ struct OpenPlace {
     /// What a Studio opened without, of the files synced before, each with
     /// its digest at that sync; none for one that was deleted.
     lost: BTreeMap<PathBuf, Option<String>>,
+    /// The digest of the file as Renium made it.
+    #[serde(default)]
+    made: Option<u64>,
 }
 
 /// A place file and its state on disk: `held` is what its last save held.
@@ -188,7 +191,7 @@ fn last_synced(context: &BoundContext, key: &str) -> Result<Option<SyncedFiles>>
     Ok(read_record(context, key)?.and_then(|record| recorded_sync(root, key, &record)))
 }
 
-fn recorded_sync(root: &Path, key: &str, record: &PairRecord) -> Option<SyncedFiles> {
+pub(super) fn recorded_sync(root: &Path, key: &str, record: &PairRecord) -> Option<SyncedFiles> {
     let baseline = record.baseline.as_ref()?;
     Some(SyncedFiles {
         path: pull_state_path(root, key),
@@ -266,7 +269,7 @@ fn missing(
         differing.partition::<HashSet<_>, _>(|path: &PathBuf| is_store_path(path));
     let copies = |files: &SyncedFiles| ProjectSnapshot {
         entries: (stores.iter())
-            .filter_map(|path| Some((path.clone(), SnapshotEntry::File(files.store(path)?))))
+            .filter_map(|path| Some((path.clone(), SnapshotEntry::File(files.kept(path)?))))
             .collect(),
     };
     missing.extend(snapshot_path_differences(
@@ -340,18 +343,19 @@ pub(super) fn learn_studio(
             && is_store_path(path)
             && !open.stores.contains(path)
         {
-            files.keep_store(bytes)?;
+            files.keep(path, bytes, None)?;
         }
     }
     state.learn(context, &mut open, &files)?;
     state.write(&open)
 }
 
-/// Takes what a first pull of a service wrote for what the place file holds.
+/// Takes what Studio held at a first pull of the `paths` of a service for what
+/// the place file holds.
 pub(crate) fn learn_pulled(
     context: &BoundContext,
     bridge: &BridgeServer,
-    pulled: &BTreeMap<PathBuf, PublishEntryState>,
+    paths: &[PathBuf],
 ) -> Result<()> {
     let identity = PairIdentity::from_context(context, bridge)?;
     let Some(state) = state_of(context, &identity)? else {
@@ -360,15 +364,15 @@ pub(crate) fn learn_pulled(
     let Some(mut open) = state.known.clone() else {
         return Ok(());
     };
-    if !(pulled.keys()).any(|path| is_store_path(path) && !open.stores.contains(path)) {
+    let root = Path::new(&context.root);
+    let Some(mut files) = saved_synced_files(root, &identity.pair_key())? else {
+        return Ok(());
+    };
+    let pulled = ScopeSet::new(paths);
+    if !stores(&files).any(|path| pulled.contains(path) && !open.stores.contains(path)) {
         return Ok(());
     }
-    let digests = (pulled.iter())
-        .filter_map(|(path, state)| Some((path.clone(), publish_digest(Some(state))?.into())));
-    let files = SyncedFiles {
-        path: pull_state_path(Path::new(&context.root), &identity.pair_key()),
-        hashes: Arc::new(digests.collect()),
-    };
+    Arc::make_mut(&mut files.hashes).retain(|path, _| pulled.contains(path));
     state.learn(context, &mut open, &files)?;
     state.write(&open)
 }
@@ -383,15 +387,26 @@ pub(crate) fn remember_place(
     let Some(state) = PlaceState::of(root, place.to_str())? else {
         return Ok(());
     };
-    state.held()?.remember(scopes, &[], files)?;
+    state
+        .held()?
+        .remember(scopes, &[], files, BTreeMap::new())?;
     let mut built = (state.known.as_ref()).map_or_else(BTreeSet::new, |open| open.scopes.clone());
     built.extend(scopes.iter().cloned());
     state.write(&OpenPlace {
         file: state.file.clone(),
         scopes: built,
         stores: stores(&state.held()?).cloned().collect(),
+        made: Some(state.file.digest),
         ..Default::default()
     })
+}
+
+/// Whether the open place is a file Renium made that nobody saved since.
+pub(super) fn is_as_made(context: &BoundContext, bridge: &BridgeServer) -> Result<bool> {
+    let state = state_of(context, &PairIdentity::from_context(context, bridge)?)?;
+    Ok(state.is_some_and(|state| {
+        (state.known).is_some_and(|open| open.made == Some(state.file.digest))
+    }))
 }
 
 /// After a push: names what it sent again because Studio had opened without
@@ -601,11 +616,12 @@ mod tests {
             });
             let scopes = ["src", "instances"].map(PathBuf::from);
             let files = capture_snapshot(&root, &scopes)?;
-            last.advance(&scopes, &[], file_digests(&files).into_iter())
+            let digests = file_digests(&files).into_iter();
+            last.advance(&scopes, &[], digests, BTreeMap::new())
         };
         let from = |studio: &OpenStudio| -> Result<Option<String>> {
             let last = look(studio)?.unwrap();
-            let store = last.store(Path::new(FILES[1])).map(SnapshotEntry::File);
+            let store = last.kept(Path::new(FILES[1])).map(SnapshotEntry::File);
             let document = settings_document(store.as_ref())?;
             let text = document.instances[0].attributes.get("Text");
             Ok(text.and_then(Value::as_str).map(str::to_string))

@@ -1206,7 +1206,9 @@ fn lift_trailing_input_options(tokens: &[String]) -> Result<TrailingInputOptions
             "--fov" => {
                 lifted.view.fov = Some(value()?.parse().context("--fov takes 1 to 120 degrees")?)
             }
+            "--play" => lifted.view.play.push(value()?),
             "--no-ui" => lifted.view.no_ui = true,
+            "--lit" => lifted.view.lit = true,
             "--no-settle" => lifted.no_settle = true,
             "--player" | "-p" => lifted.player = Some(value()?),
             "--place" => lifted.place = Some(value()?),
@@ -1240,6 +1242,18 @@ fn frame_offsets(times: &str) -> Result<Vec<u64>> {
     Ok(offsets)
 }
 
+fn add_wrong(result: &mut Value, more: &Value) {
+    let lines = [&result["looksWrong"], more]
+        .into_iter()
+        .filter_map(Value::as_array)
+        .flatten()
+        .cloned()
+        .collect::<Vec<_>>();
+    if !lines.is_empty() {
+        result["looksWrong"] = json!(lines);
+    }
+}
+
 fn record_input(
     times: &str,
     project: Option<&Path>,
@@ -1259,6 +1273,14 @@ fn record_input(
     let id = recording["recordingId"]
         .as_str()
         .context("Missing recording ID. Run `rbx re`")?;
+    let end =
+        || crate::daemon::try_daemon_control_request(op::RECORD_END, json!({"recordingId":id}));
+    if let Some(no_video) = recording["note"].as_str() {
+        end()?;
+        bail!(
+            "Nothing was done: {no_video}. Take pictures instead, as `rbx inp click PATH shot A.png`"
+        );
+    }
     let mut outcome = dispatch();
     if let Ok(result) = &mut outcome
         && let Some(sent) = result
@@ -1272,9 +1294,7 @@ fn record_input(
             .saturating_sub(Duration::from_millis(sent));
         thread::sleep(Duration::from_millis(last + 50).saturating_sub(elapsed));
     }
-    let mut video =
-        crate::daemon::try_daemon_control_request(op::RECORD_END, json!({"recordingId":id}))?
-            .context("Recording ended before review. Use `rbx rf FILE`")?;
+    let mut video = end()?.context("Recording ended before review. Use `rbx rf FILE`")?;
     let mut result = outcome?;
     anyhow::ensure!(
         video["inputMs"].is_u64(),
@@ -1293,12 +1313,14 @@ fn record_input(
         result["framesReviewError"] = video["reviewError"].take();
         result["video"] = video["path"].take();
     } else {
+        add_wrong(&mut result, &sheet["looksWrong"]);
         sheet["actionMs"] = video["inputMs"].take();
         sheet["video"] = video["path"].take();
         result["framesReview"] = sheet;
     }
+    add_wrong(&mut result, &video["looksWrong"]);
     result["view"] = recording["view"].take();
-    for key in ["frameCapWarning", "audioSignal", "audioError"] {
+    for key in ["frameCapWarning", "audioSignal", "audioError", "motion"] {
         result[key] = video[key].take();
     }
     if let Some(result) = result.as_object_mut() {
@@ -1350,12 +1372,15 @@ fn read_input(args: &mut InputArgs) -> Result<(TrailingInputOptions, Vec<Value>)
     args.player = lifted.player.take().or(args.player.take());
     args.result = lifted.result.take().or(args.result.take());
     args.sample.append(&mut lifted.sample);
-    let view = std::mem::take(&mut lifted.view);
+    let (view, before) = (std::mem::take(&mut lifted.view), &mut args.view);
+    before.play.extend(view.play);
     args.view = CameraArgs {
-        look_at: view.look_at.or(args.view.look_at.take()),
-        from: view.from.or(args.view.from.take()),
-        fov: view.fov.or(args.view.fov),
-        no_ui: view.no_ui || args.view.no_ui,
+        look_at: view.look_at.or(before.look_at.take()),
+        from: view.from.or(before.from.take()),
+        fov: view.fov.or(before.fov),
+        play: std::mem::take(&mut before.play),
+        no_ui: view.no_ui || before.no_ui,
+        lit: view.lit || before.lit,
     };
     let closing = lift_closing_shot(&mut lifted.actions);
     args.shot = lifted.shot.take().or(args.shot.take()).or(closing);
@@ -1370,8 +1395,9 @@ fn read_input(args: &mut InputArgs) -> Result<(TrailingInputOptions, Vec<Value>)
         "--sample reads while actions run. Add them, such as `rbx inp hold W 2s --sample 'root(me).Position.Y'`, or `wait 2s` for a time without input"
     );
     anyhow::ensure!(
-        args.view.from.is_none() && args.view.fov.is_none() || args.view.look_at.is_some(),
-        "--from and --fov need --look-at PATH"
+        args.view.look_at.is_some()
+            || args.view.from.is_none() && args.view.fov.is_none() && args.view.play.is_empty(),
+        "--from, --fov and --play need --look-at PATH"
     );
     anyhow::ensure!(
         args.view.look_at.is_none() && !args.view.no_ui
@@ -1495,7 +1521,7 @@ pub(crate) fn input(mut args: InputArgs, project: Option<&Path>) -> Result<()> {
                 .context(
                     "Input completed. Retry just the observation with lc on the same player",
                 )?;
-            result["result"] = crate::studio::automation::returned_value(&observed);
+            crate::studio::automation::put_returned(&mut result, "result", &observed);
         }
         if let Some(path) = &args.shot {
             let shot = capture(path)
@@ -1504,9 +1530,7 @@ pub(crate) fn input(mut args: InputArgs, project: Option<&Path>) -> Result<()> {
             if !shot["stillMoving"].is_null() {
                 result["stillMoving"] = shot["stillMoving"].clone();
             }
-            if !shot["looksWrong"].is_null() {
-                result["looksWrong"] = shot["looksWrong"].clone();
-            }
+            add_wrong(&mut result, &shot["looksWrong"]);
             if let Some(point) = shot.get("clickAs") {
                 result["clickAs"] = point.clone();
             }

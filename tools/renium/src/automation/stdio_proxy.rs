@@ -217,6 +217,10 @@ mod tests {
         let (entered, observed) = mpsc::channel();
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let worker_gate = Arc::clone(&gate);
+        let open_gate = crate::system::files::OnDrop::new(move || {
+            *gate.0.lock().unwrap() = true;
+            gate.1.notify_all();
+        });
         let proxy = std::thread::spawn(move || {
             run(
                 BufReader::new(peer.try_clone().unwrap()),
@@ -225,14 +229,7 @@ mod tests {
                     entered.send(request.id).unwrap();
                     if request.id <= WORKERS as u64 {
                         let (lock, ready) = &*worker_gate;
-                        let (_guard, wait) = ready
-                            .wait_timeout_while(
-                                lock.lock().unwrap(),
-                                Duration::from_secs(3),
-                                |open| !*open,
-                            )
-                            .unwrap();
-                        assert!(!wait.timed_out(), "test did not release occupied workers");
+                        drop(ready.wait_while(lock.lock().unwrap(), |open| !*open));
                     }
                     Response::success(request.id, Instant::now(), json!({}))
                 },
@@ -262,8 +259,7 @@ mod tests {
             observed.try_recv().is_err(),
             "more than eight workers were admitted"
         );
-        *gate.0.lock().unwrap() = true;
-        gate.1.notify_all();
+        drop(open_gate);
         let mut completed = Vec::new();
         for _ in 0..WORKERS + QUEUED_REQUESTS - 1 {
             line.clear();

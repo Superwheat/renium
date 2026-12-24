@@ -2433,34 +2433,39 @@ fn additive_native_roots(
     changes: &EditorChangeSet,
     replaced: &HashSet<String>,
 ) -> HashMap<String, HashSet<String>> {
-    let mut roots = HashMap::<String, HashSet<String>>::new();
     if changes.files_to_studio_filters_active {
-        return roots;
+        return HashMap::new();
     }
     // Same-named siblings share one root name: the live preflight later proves
-    // the name absent from Studio, so every sibling is a fresh insertion.
+    // the name absent from Studio, so every sibling is a fresh insertion. A
+    // root that takes in an instance Studio holds elsewhere is none: the
+    // import would insert a second one.
+    let mut roots = HashMap::<String, HashSet<String>>::new();
+    let mut rejected = HashSet::new();
     for change in &changes.instance_changes {
-        if replaced.contains(&change.service) {
+        if replaced.contains(&change.service) || change.mode != "upsertInstances" {
             continue;
         }
-        let mut rejected = HashSet::new();
-        let mut candidates = HashSet::new();
         for instance in &change.instances {
-            let Some(new) = additive_root_is_new(change, instance) else {
+            let Some(name) = instance.path_segments.get(1) else {
                 continue;
             };
-            let name = &instance.path_segments[1];
-            if new {
-                candidates.insert(name.clone());
-            } else {
-                rejected.insert(name.clone());
+            match additive_root_is_new(change, instance) {
+                Some(true) => {
+                    let roots = roots.entry(change.service.clone()).or_default();
+                    roots.insert(name.clone());
+                }
+                None if instance.previous_path_segments.is_empty() => {}
+                _ => {
+                    rejected.insert((&change.service, name));
+                }
             }
         }
-        candidates.retain(|name| !rejected.contains(name));
-        if !candidates.is_empty() {
-            roots.insert(change.service.clone(), candidates);
-        }
     }
+    roots.retain(|service, names| {
+        names.retain(|name| !rejected.contains(&(service, name)));
+        !names.is_empty()
+    });
     roots
 }
 
@@ -2538,6 +2543,14 @@ mod additive_import_tests {
             },
             second,
         ];
+        assert!(additive_native_roots(&changes, &HashSet::new()).is_empty());
+        let moved_in = EditorInstanceDescriptor {
+            path_segments: vec!["TestService".into(), "NewCar".into(), "Engine".into()],
+            path_ordinals: vec![1, 1, 1],
+            previous_path_segments: vec!["TestService".into(), "Engine".into()],
+            ..root.clone()
+        };
+        changes.instance_changes[0].instances = vec![root.clone(), moved_in];
         assert!(additive_native_roots(&changes, &HashSet::new()).is_empty());
         changes.instance_changes[0].instances = vec![root];
         assert!(additive_native_roots(&changes, &HashSet::from(["TestService".into()])).is_empty());

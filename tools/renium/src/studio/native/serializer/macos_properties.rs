@@ -16,6 +16,10 @@ pub(super) mod studio_action;
 #[path = "macos_history.rs"]
 mod history;
 
+#[path = "macos_texture_memory.rs"]
+mod texture_memory;
+pub(crate) use texture_memory::set_permission;
+
 #[path = "macos_terrain.rs"]
 mod terrain;
 pub(crate) use terrain::{NativeTerrain, prepare_terrain};
@@ -86,6 +90,11 @@ pub(super) fn probe_operation(
             terrain_observation::binding(&memory, resolve()?)?;
         }
         NativeOperation::UndoSelection => memory.undo_selection_intact()?,
+        NativeOperation::TextureMemory => {
+            let (address, needed) = memory.texture_permission()?;
+            readings["permission"] = (address - memory.build.image.base).into();
+            readings["needed"] = needed.into();
+        }
         NativeOperation::PackageNotices => {
             let flag = memory.read(memory.loaded(memory.build.package_flag()?), 1)?[0];
             anyhow::ensure!(flag <= 1, "Package notice flag is not boolean");

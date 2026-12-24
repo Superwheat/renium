@@ -27,6 +27,7 @@ local MAX_BUTTONS = 6
 local MAX_SOUNDS = 4
 -- How long after its start a sound can still be loading or silent.
 local HEARD_SECONDS = 0.3
+local MAX_SELECTED = 6
 local TEXT_CHARS = 40
 
 -- The settings a picture of an element depends on, by what a change in one
@@ -518,8 +519,27 @@ function BridgeScreen.create(gui)
 			restless = restless,
 			ownLook = ownLook,
 			menu = if menu ~= watched.menu then menu else nil,
-			any = menu ~= watched.menu or watched.heard.any() or #shown + #texts + #weak + #values > 0,
+			any = menu ~= watched.menu or watched.heard.any() or #shown + #texts + #weak + #values > 0 or #watched.selected > 1,
 		}
+	end
+
+	-- What a gamepad has selected or points at, and whether that changed.
+	local function selection(): (string?, boolean)
+		local went, told = watched.selected, {}
+		local changed = #went > 1
+		if #went > MAX_SELECTED then
+			went = { went[1], `{#went - MAX_SELECTED + 1} more`, table.unpack(went, #went - MAX_SELECTED + 3) }
+		end
+		local pointed = gui.padPointsAt()
+		if changed then
+			table.insert(told, `selected {table.concat(went, " -> ")}`)
+		elseif gui.padInUse() and (pointed == nil or went[1] ~= "nothing") then
+			table.insert(told, `selected {went[1]}, as before`)
+		end
+		if pointed then
+			table.insert(told, `the gamepad's pointer is on {pointed}`)
+		end
+		return if #told > 0 then table.concat(told, "; ") else nil, changed
 	end
 
 	-- Finds out whether the numbers that went one up or down since `watch` do
@@ -742,19 +762,33 @@ function BridgeScreen.create(gui)
 				else "the Roblox menu closed"
 			table.insert(texts, 1, menu)
 		end
-		if #texts > 0 then
+		local selected, reselected = selection()
+		if #texts > 0 or reselected then
+			table.insert(texts, selected)
 			return texts
-		elseif found.ownLook then
-			return `nothing but the look of {gui.pathOf(found.ownLook)}`
-		elseif #found.restless > 0 then
-			return `nothing but what changes by itself: {table.concat(listed(found.restless, 4), "; ")}`
 		end
-		return "nothing on screen or on the player"
+		local nothing = if found.ownLook then `nothing but the look of {gui.pathOf(found.ownLook)}`
+			elseif #found.restless > 0 then `nothing but what changes by itself: {table.concat(listed(found.restless, 4), "; ")}`
+			else "nothing on screen or on the player"
+		return if selected then `{nothing}; {selected}` else nothing
+	end
+
+	local following
+	local function followSelection(): { string }
+		local went = { gui.selected() }
+		following = gui.onSelected(function()
+			local now = gui.selected()
+			if now ~= went[#went] then
+				table.insert(went, now)
+			end
+		end)
+		return went
 	end
 
 	local function forget()
 		if watched then
 			watched.heard.stop()
+			following:Disconnect()
 			watched = nil
 		end
 	end
@@ -793,7 +827,14 @@ function BridgeScreen.create(gui)
 				end
 			end
 		end
-		watched = { state = state, stats = stats(), menu = gui.menuOpen(), pressed = gui.lastPress.object, heard = listen() }
+		watched = {
+			state = state,
+			stats = stats(),
+			menu = gui.menuOpen(),
+			selected = followSelection(),
+			pressed = gui.lastPress.object,
+			heard = listen(),
+		}
 		gui.lastPress.object = nil
 		-- What came while the first press waited for its target is no effect of it.
 		gui.lastPress.begins = function()

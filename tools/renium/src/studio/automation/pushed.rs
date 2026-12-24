@@ -67,7 +67,7 @@ fn runs_with_the_script(source: &str, line: usize) -> bool {
 }
 
 /// The parent and the name of the child that `WaitForChild` warns about.
-fn awaited_child(message: &str) -> Option<(String, String)> {
+pub(super) fn awaited_child(message: &str) -> Option<(String, String)> {
     let call = message.strip_prefix(INFINITE_YIELD)?.trim_matches('\'');
     let (parent, name) = call.split_once(":WaitForChild(\"")?;
     Some((parent.to_string(), name.strip_suffix("\")")?.to_string()))

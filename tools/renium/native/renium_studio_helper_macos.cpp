@@ -2121,23 +2121,27 @@ static bool HandleClient(int client)
     }
     if (request.command == 5)
     {
+        // The new value below the one it replaces; 0 raises a flag.
+        const auto value = static_cast<unsigned char>(request.reserved == 0 ? 1 : request.reserved & 0xff);
+        const auto expected = static_cast<unsigned char>(request.reserved >> 8);
         std::intptr_t slide = 0;
         const auto header = MainStudioImage(slide);
         std::string error;
-        std::uintptr_t flag = 0;
-        if (request.pathLength != 0 || request.titleLength != 0 || request.reserved != 0)
-            SetError(response, "invalid package notice request");
+        std::uintptr_t address = 0;
+        if (request.pathLength != 0 || request.titleLength != 0 || request.reserved > 0xffff)
+            SetError(response, "invalid data byte request");
         else if (!header ||
-            !ResolveImageData(header, slide, request, request.executeRva, flag, error))
+            !ResolveImageData(header, slide, request, request.executeRva, address, error))
             SetError(response, error);
         else
         {
-            const auto current = *reinterpret_cast<volatile unsigned char*>(flag);
-            if (current > 1)
-                SetError(response, "Studio package popup flag is not boolean");
+            const auto byte = reinterpret_cast<volatile unsigned char*>(address);
+            const auto current = *byte;
+            if (current != value && current != expected)
+                SetError(response, "Studio's data is not what its lookup found");
             else
             {
-                *reinterpret_cast<volatile unsigned char*>(flag) = 1;
+                *byte = value;
                 response.outputSize = current;
                 response.status = 0;
             }

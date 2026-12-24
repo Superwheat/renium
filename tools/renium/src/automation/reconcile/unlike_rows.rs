@@ -5,7 +5,8 @@ use super::replacement::{instances_read, rows_read, sparse_document};
 use super::*;
 use crate::project::version_control::{RowsBeside, rows_beside};
 use crate::settings::bytecode::blocks::{
-    BlockStore, EditedStore, decode_rows_with_structure, is_block_store, same_structure_frame,
+    BlockStore, EditedStore, decode_rows_with_structure, instance_count, is_block_store,
+    same_structure_frame,
 };
 use crate::settings::bytecode::property_edit::StoreRows;
 use crate::settings::bytecode::{for_each_reference, reindex_store_reference_indices};
@@ -40,7 +41,8 @@ pub(super) struct UnlikeRows {
 /// whole documents have to be merged: a copy is no store in blocks, the files
 /// hold an id of the last sync for an instance of another class, or nothing
 /// pairs the instances of two copies. `paired` is the change a push found
-/// between the files and Studio.
+/// between the files and Studio, of all Studio holds or of what an import
+/// keeps of it.
 pub(super) fn unlike_rows(
     [base, files, studio]: [Option<&SnapshotEntry>; 3],
     paired: Option<&PreparedEditorSettingsChange>,
@@ -62,7 +64,9 @@ pub(super) fn unlike_rows(
     {
         return Ok(None);
     }
-    let paired = paired.filter(|_| files == base);
+    let paired = paired.filter(|change| {
+        files == base && instance_count(studio) == Some(change.previous.instances.len())
+    });
     let (studio, files, mut rows) = loop {
         let (studio, files) = rayon::join(
             || match paired {
@@ -329,6 +333,10 @@ fn read_what_places_them(rows: &mut RowsBeside) {
 }
 
 impl CopyRead {
+    pub(super) fn store(&self) -> &[u8] {
+        &self.store
+    }
+
     /// The store of what the merge made of `own`, this copy's document in it,
     /// or of that document itself: each instance that was not read with the
     /// values this copy holds, and the rest where they stand.
@@ -476,6 +484,78 @@ fn reindex_references(document: &mut SettingsBytecode) {
             reindex_store_reference_indices(&mut instance.attributes, &indices, &service);
         }
     }
+}
+
+/// The instances of `store`, which holds `instances`, at `rows`.
+pub(super) fn instances_at(
+    store: &[u8],
+    instances: &[SettingsBytecodeInstance],
+    rows: &[usize],
+) -> Result<Vec<SettingsBytecodeInstance>> {
+    if is_block_store(store) {
+        return decode_rows_with_structure(store, instances, rows);
+    }
+    let document = decode_settings_bytecode(store)?;
+    let rows = rows.iter().map(|row| document.instances[*row].clone());
+    Ok(rows.collect())
+}
+
+/// The instances the two hold another way, of the files' copy, which may
+/// lack the store, and of the other.
+pub(super) fn instances_apart(
+    files: Option<&SnapshotEntry>,
+    other: &SnapshotEntry,
+) -> Result<[Vec<SettingsBytecodeInstance>; 2]> {
+    if let (Some(SnapshotEntry::File(files)), SnapshotEntry::File(other)) = (files, other)
+        && [files, other].iter().all(|store| is_block_store(store))
+        && let Some(rows) = rows_beside(files, other, other)?
+    {
+        let [files_read, read, _] = rows.read();
+        let [files_side, side, _] = &rows.sides;
+        return Ok([
+            decode_rows_with_structure(files, &files_side.instances, &files_read)?,
+            decode_rows_with_structure(other, &side.instances, &read)?,
+        ]);
+    }
+    Ok([
+        settings_document(files)?.instances,
+        settings_document(Some(other))?.instances,
+    ])
+}
+
+/// `store` as `change` makes it, which has the values of the instances at
+/// `rows` alone.
+pub(super) fn rows_changed(
+    store: &[u8],
+    rows: &[usize],
+    change: impl FnOnce(&mut SettingsBytecode) -> Result<()>,
+) -> Result<Vec<u8>> {
+    let structure = match is_block_store(store) {
+        true => SettingsBytecode::decode_structure(store)?,
+        false => SettingsBytecode::default(),
+    };
+    store_changed(store, structure, rows, change)
+}
+
+/// `rows_changed` of a store that holds `structure`, where it is one in
+/// blocks.
+pub(super) fn store_changed(
+    store: &[u8],
+    structure: SettingsBytecode,
+    rows: &[usize],
+    change: impl FnOnce(&mut SettingsBytecode) -> Result<()>,
+) -> Result<Vec<u8>> {
+    if !is_block_store(store) {
+        let mut document = decode_settings_bytecode(store)?;
+        change(&mut document)?;
+        return encode_settings_bytecode(&document);
+    }
+    let held = decode_rows_with_structure(store, &structure.instances, rows)?;
+    let mut document = rows_read(structure, rows, held, false)?;
+    change(&mut document)?;
+    EditedStore::with_rows(store, rows)?
+        .rewriting_moved_blocks()
+        .encode_restructured(&document)
 }
 
 /// The store the merge wrote, read where `previous`, Studio's document of

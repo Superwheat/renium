@@ -10,12 +10,15 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 use super::*;
 use crate::app::update::process_start_identity;
 use crate::automation::authorization::random_id;
+use crate::cli::Seed;
 use crate::studio::native::serializer::{restore_saves, separate_saves, separate_saves_port};
 use crate::system::LockRecover;
 use copy::{NumberKey, Object, ObjectKey, Real, Reply, Stores, Version};
 use http::{Answer, Request};
 
 const REST: Duration = Duration::from_secs(2);
+/// The game had the time to use an answer this long after it.
+const READ_TIME: Duration = Duration::from_millis(300);
 const WATCH_INTERVAL: Duration = Duration::from_secs(1);
 const SHOWN_REFUSALS: usize = 20;
 const LOST_COPY: &str = "nothing: the copy ended with an earlier Renium daemon";
@@ -89,6 +92,10 @@ struct Activity {
     starts: usize,
     open_requests: usize,
     last_request: Option<Instant>,
+    open_reads: usize,
+    last_read: Option<Instant>,
+    /// The user ids of the test's players.
+    players: Vec<String>,
     last_play: Option<Instant>,
     /// The plugin in the test answers, so its end shows when the game has saved.
     followed: bool,
@@ -128,7 +135,13 @@ pub(super) fn ensure_running(
     bridge: &BridgeServer,
     edit_runtime: &str,
     mode: SavesMode,
+    seeds: &[Seed],
 ) -> Result<()> {
+    if let Some(Seed { store, key, .. }) = seeds.first() {
+        bail!(
+            "Play is already running, so {store}/{key} was not put in place; the same command with play -r or test -r starts it again with that save"
+        );
+    }
     match mode {
         SavesMode::Copy if !is_separate(bridge, edit_runtime) => bail!(
             "Play is already running with the real saves; rbx play -r --saves copy starts it again with separate ones"
@@ -158,6 +171,17 @@ pub(super) fn used_keys(bridge: &BridgeServer) -> Option<String> {
     Some(json!(session_in_use(bridge)?.copy.used()).to_string())
 }
 
+/// Whether the game waits for an answer of its data stores or just got one.
+pub(super) fn is_reading(bridge: &BridgeServer) -> bool {
+    session_in_use(bridge).is_some_and(|session| {
+        let activity = session.activity.lock_recover();
+        activity.open_reads > 0
+            || activity
+                .last_read
+                .is_some_and(|last| last.elapsed() < READ_TIME)
+    })
+}
+
 pub(super) fn with_report(mut result: Value, bridge: &BridgeServer) -> Value {
     let Some(session) = session_in_use(bridge) else {
         return result;
@@ -170,6 +194,13 @@ pub(super) fn with_report(mut result: Value, bridge: &BridgeServer) -> Value {
     });
     if !activity.refused.is_empty() {
         report["refused"] = json!(activity.refused);
+    }
+    let unread = session.copy.unread(&activity.players);
+    if result["playersReady"] == true && !unread.is_empty() {
+        report["notRead"] = json!(format!(
+            "the game has asked for no key with the user id {} yet, so it has not loaded that player's data; --until 'CONDITION' waits for the game's own sign of it",
+            unread.join(" or ")
+        ));
     }
     result["saves"] = report;
     result
@@ -216,7 +247,8 @@ pub(super) fn prepare(
     bridge: &BridgeServer,
     edit_runtime: &str,
     saves: Saves,
-    test_players: bool,
+    seeds: &[Seed],
+    test_players: Option<u32>,
     wait: PollWait<'_>,
 ) -> Result<Hold> {
     let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime);
@@ -244,11 +276,15 @@ pub(super) fn prepare(
             activity.holds += 1;
             activity.starts += 1;
             activity.followed = false;
+            activity.players = match test_players {
+                Some(count) => (1..=count).map(|number| format!("-{number}")).collect(),
+                None => found[3].as_str().map(str::to_owned).into_iter().collect(),
+            };
             activity.unreadable = experience
                 .is_none()
                 .then(|| "the place is not published".to_string());
         }
-        let user = found[3].as_str().filter(|_| test_players);
+        let user = found[3].as_str().filter(|_| test_players.is_some());
         session.copy.play_as(user.map(str::to_owned));
         let hold = Hold(Some(Arc::clone(&session)));
         session.watch();
@@ -259,6 +295,13 @@ pub(super) fn prepare(
         session
             .prove(bridge, experience.is_some())
             .context(NOT_SEPARATE)?;
+        for seed in seeds {
+            let mut seed = seed.clone();
+            seed.key = seed.key.replace("{id}", found[3].as_str().unwrap_or("0"));
+            session
+                .copy
+                .seed(&experience.unwrap_or(0).to_string(), &seed);
+        }
     }
     Ok(hold)
 }
@@ -501,9 +544,11 @@ impl Session {
         if let Some(address) = read {
             return Answer::redirect(address);
         }
+        let reads = usize::from(request.target.contains("/persistence/"));
         let readable = {
             let mut activity = self.activity.lock_recover();
             activity.open_requests += 1;
+            activity.open_reads += reads;
             if let Some((name, arrived)) = &mut activity.probe
                 && request.target.contains(name.as_str())
             {
@@ -515,6 +560,10 @@ impl Session {
             let mut activity = self.activity.lock_recover();
             activity.open_requests -= 1;
             activity.last_request = Some(Instant::now());
+            if reads > 0 {
+                activity.open_reads -= 1;
+                activity.last_read = activity.last_request;
+            }
         });
         let web = request.target.strip_prefix("web/");
         let reply = match web {
@@ -795,6 +844,8 @@ mod tests {
         assert!(ended.starts_with("HTTP/1.1 403 "));
         let broken = sent("POST", &format!("{}/{write}", other.token), "")?;
         assert!(broken.starts_with("HTTP/1.1 500 "));
+        let read_at = other.activity.lock_recover().last_read;
+        assert!(read_at.is_some());
 
         let web = format!("{}/web/https://example.com/list?a=b", other.token);
         let read = sent("GET", &web, "")?;
@@ -810,7 +861,9 @@ mod tests {
             let answer = sent(method, &web, header)?;
             assert!(answer.starts_with("HTTP/1.1 400 "), "{method} {answer}");
         }
-        let refused = other.activity.lock_recover().refused.clone();
+        let activity = other.activity.lock_recover();
+        assert_eq!((activity.last_read, activity.open_reads), (read_at, 0));
+        let refused = &activity.refused;
         assert_eq!(refused.len(), 4);
         assert!(refused.iter().any(|request| {
             request.starts_with("POST https://example.com/list: it cannot be kept separate")

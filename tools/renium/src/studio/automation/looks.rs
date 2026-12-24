@@ -49,7 +49,23 @@ pub(super) fn lines(seen: &Value, picture: Option<Pixels<'_>>) -> Vec<Line> {
     }
     if let Some(picture) = picture {
         off_center(seen, picture, &mut lines);
-        lines.extend(washed_out(seen, picture));
+        let white = share(picture, is_burnt);
+        if let Some(thing) = seen["glows"].as_str().filter(|_| white >= 0.4) {
+            lines.push((
+                75.,
+                format!("{thing}: washed out, {:.0}% of the middle of the picture is plain white; less LightEmission, Brightness, Rate or Size shows its colors", white * 100.),
+            ));
+        }
+        // A picture in which next to nothing can be made out.
+        let dark = |pixel: &[u8]| pixel[..3].iter().all(|channel| *channel < 28);
+        if let Some(thing) = seen["shown"].as_str()
+            && share(picture, dark) > 0.99
+        {
+            lines.push((
+                64.,
+                format!("{thing}: almost black in this picture; add --lit to see it in light"),
+            ));
+        }
     }
     lines
 }
@@ -59,27 +75,31 @@ pub(super) fn is_burnt(pixel: &[u8]) -> bool {
     pixel[..3].iter().all(|channel| *channel >= 250)
 }
 
-/// A thing with effects or light of its own that fills the middle of its
-/// picture with plain white.
-fn washed_out(seen: &Value, (width, height, rgba): Pixels<'_>) -> Option<Line> {
-    let glows = seen["glows"].as_str()?;
-    let (across, down) = (width as usize, height as usize);
-    let rows = rgba.chunks_exact(across * 4).skip(down / 4).take(down / 2);
-    let middle = rows.flat_map(|row| row[across..across * 3].chunks_exact(4).step_by(3));
-    let (mut all, mut burnt) = (0, 0);
-    for pixel in middle {
-        all += 1;
-        burnt += usize::from(is_burnt(pixel));
+/// How much of the middle of a picture is as `kind` says, from 0 to 1.
+fn share((width, height, rgba): Pixels<'_>, kind: impl Fn(&[u8]) -> bool) -> f64 {
+    let (width, height) = (width as usize, height as usize);
+    let (mut some, mut all) = (0, 0);
+    for y in (height / 4..height * 3 / 4).step_by(4) {
+        for x in (width / 4..width * 3 / 4).step_by(4) {
+            let start = (y * width + x) * 4;
+            some += usize::from(kind(&rgba[start..start + 4]));
+            all += 1;
+        }
     }
-    let share = burnt * 100 / all.max(1);
-    let line = format!(
-        "{glows}: washed out, {share}% of the middle of the picture is plain white; less LightEmission, Brightness, Rate or Size shows its colors"
-    );
-    (share >= 40).then_some((75., line))
+    some as f64 / all.max(1) as f64
 }
 
-/// The lines for a reply, worst first. One that this Studio was told in the
-/// last minutes is only named again, unless `named`: the call asked for it.
+/// Takes what a view says about motion out of it: the faults, and the facts.
+pub(super) fn judged(said: &mut Value) -> (Vec<Line>, Value) {
+    let wrong = lines(&json!({ "lines": said["lines"].take() }), None);
+    let motion = said["motion"].take();
+    *said = compact_json(said.take());
+    (wrong, motion)
+}
+
+/// The lines for a reply, worst first, what is new before what is not. One
+/// that this Studio was told in the last minutes is only named again, unless
+/// `named`: the call asked for it.
 pub(super) fn told(
     bridge: &BridgeServer,
     mut lines: Vec<Line>,
@@ -90,7 +110,6 @@ pub(super) fn told(
         return None;
     }
     lines.sort_by(|a, b| b.0.total_cmp(&a.0));
-    lines.truncate(MOST_LINES);
     let studio = edit_runtime(bridge);
     let mut memory = TOLD.lock_recover();
     memory.retain(|(at, _, _)| at.elapsed() < REMEMBERED);
@@ -100,13 +119,15 @@ pub(super) fn told(
             .iter()
             .any(|(_, place, told)| *place == studio && *told == line);
         if known && !named {
-            again.push(line.split(": ").next().unwrap_or_default().to_string());
-            continue;
+            if again.len() < MOST_LINES {
+                again.push(line.split(": ").next().unwrap_or_default().to_string());
+            }
+        } else if full.len() < MOST_LINES {
+            if !known {
+                memory.push((Instant::now(), studio.clone(), line.clone()));
+            }
+            full.push(line);
         }
-        if !known {
-            memory.push((Instant::now(), studio.clone(), line.clone()));
-        }
-        full.push(line);
     }
     if !again.is_empty() {
         full.push(format!("as told before: {}", again.join(", ")));
@@ -418,9 +439,28 @@ mod tests {
         };
         let glows = json!({ "glows": "Workspace.Egg" });
         let white = told([120, 40, 160, 120], glows.clone());
-        assert!(white[0].1.starts_with("Workspace.Egg: washed out, 79% of"));
+        assert!(white[0].1.starts_with("Workspace.Egg: washed out, 80% of"));
         assert!(told([120, 40, 160, 120], json!({})).is_empty());
         assert!(told([0, 0, 170, 200], glows).is_empty());
+    }
+
+    #[test]
+    fn a_thing_in_a_black_picture_is_said_to_need_light() {
+        let told_of = |ground: u8, lamp: u32, seen: Value| {
+            let mut rgba = [ground, ground, ground / 2, 255].repeat(400 * 300);
+            for y in 150..150 + lamp {
+                for x in 200..200 + lamp {
+                    rgba[((y * 400 + x) * 4) as usize] = 200;
+                }
+            }
+            lines(&seen, Some((400, 300, &rgba))).len()
+        };
+        let cave = json!({ "shown": "Workspace.Cave" });
+        assert_eq!(told_of(9, 0, cave.clone()), 1);
+        assert_eq!(told_of(9, 8, cave.clone()), 1);
+        assert_eq!(told_of(9, 40, cave.clone()), 0, "a lamp shows it");
+        assert_eq!(told_of(35, 0, cave), 0, "night");
+        assert_eq!(told_of(9, 0, json!({})), 0);
     }
 
     #[test]
@@ -439,14 +479,13 @@ mod tests {
         let look = |args: CameraArgs| {
             View::take(&bridge, BridgeTarget::Client, Some("Ann"), &args, Some(65.))
         };
-        assert!(look(CameraArgs::default()).unwrap().is_none());
         let view = look(CameraArgs {
             look_at: Some("Workspace.Pet".into()),
             no_ui: true,
             ..Default::default()
         });
         assert_eq!(
-            view.unwrap().unwrap().give_back(&bridge).unwrap(),
+            view.unwrap().unwrap().give_back(&bridge, None).unwrap(),
             json!({ "lookAt": "Workspace.Pet", "from": [1.2, 5.0, -9.9], "fov": 70 })
         );
         let point = |from: &str| CameraArgs {
@@ -493,6 +532,15 @@ mod tests {
             told(&bridge, lines(&changed, None), false).unwrap(),
             ["Hud.B5: 12 px, too small to tap", "as told before: Hud.B6"]
         );
+        let rest = told(&bridge, lines(&seen, None), false).unwrap();
+        assert_eq!(
+            rest[..2],
+            [
+                "Hud.B1: 9 px, too small to tap",
+                "Hud.B0: 9 px, too small to tap"
+            ]
+        );
+        assert!(rest[2].starts_with("as told before: Workspace.Dummy, Hud.B6"));
         assert_eq!(told(&bridge, lines(&changed, None), true).unwrap().len(), 2);
         assert_eq!(told(&bridge, lines(&json!({}), None), false), None);
         let built = json!({ "edit": {
