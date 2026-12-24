@@ -106,6 +106,9 @@
       "BridgeUiFaults": {
         "$path": "BridgeUiFaults.module.luau"
       },
+      "BridgeLanguages": {
+        "$path": "BridgeLanguages.module.luau"
+      },
       "BridgeLooks": {
         "$path": "BridgeLooks.module.luau"
       },

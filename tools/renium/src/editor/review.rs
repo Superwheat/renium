@@ -116,6 +116,7 @@ pub(crate) fn is_engine_managed_editor_property(
                 property_name,
                 "MaterialColors" | "SmoothGrid" | "PhysicsGrid"
             )
+        || class_name == "LocalizationTable" && property_name == "Contents"
         || super::native_geometry::is_mesh_geometry_property(class_name, property_name)
         || super::native_roots::is_property(class_name, property_name)
         || class_name == MATERIAL_SERVICE_CLASS && property_name == USE_2022_MATERIALS_PROPERTY

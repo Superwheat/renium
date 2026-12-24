@@ -2342,6 +2342,71 @@ fn an_imported_model_is_edited_under_one_name_per_value() {
 }
 
 #[test]
+fn a_csv_file_fills_a_localization_table_and_the_rest_is_listed() {
+    let fx = Fixture::new("localization");
+    let (root, project) = (fx.path(""), fx.path("renium.project.jsonc"));
+    let shown = |id: &str, class: &str, parent, text: &str| {
+        let instance = settings_instance(id, id, class, Some(parent));
+        with_values(instance, &[("Text", json!(text))], &[])
+    };
+    let off = settings_instance("Names", "Names", "Frame", Some(1));
+    fx.write_store(
+        "StarterGui",
+        &settings_document(vec![
+            settings_instance("gui", "StarterGui", "StarterGui", None),
+            settings_instance("menu", "Menu", "ScreenGui", Some(0)),
+            shown("Title", "TextLabel", 1, "Shop"),
+            shown("Day1", "TextLabel", 1, "Day 1"),
+            shown("Day2", "TextLabel", 1, "Day 2"),
+            shown("Search", "TextBox", 1, "typed by the player"),
+            with_values(off, &[("AutoLocalize", json!(false))], &[]),
+            shown("Owner", "TextLabel", 6, "Wheat Farm"),
+        ]),
+    );
+    let source = "label.Text = `You won {prize.Value} coins\\nand more`\n";
+    fx.write_source("ReplicatedStorage", 2, source);
+    let untranslated = || {
+        let found = fx
+            .json(&["sg", "--untranslated", "--project", &project])
+            .ok();
+        let hits = found["results"].as_array().unwrap().iter();
+        let hits = hits.flat_map(|result| result["hits"].as_array().unwrap());
+        let texts = hits.map(|hit| hit["text"].as_str().unwrap().to_string());
+        let texts = texts.collect::<Vec<_>>();
+        (texts, found["note"].as_str().unwrap().to_string())
+    };
+    let (texts, note) = untranslated();
+    assert_eq!(
+        texts,
+        ["Shop", "Day {1}", "You won {prize} coins\\nand more"]
+    );
+    assert!(note.contains("1 left out: AutoLocalize is off"), "{note}");
+
+    let file = fx.root.join("Texts.csv");
+    let import = |csv: &str| {
+        fs::write(&file, csv).unwrap();
+        let file = file.to_string_lossy();
+        fx.json(&["mip", "LocalizationService", "-m", &file, "-r", &root])
+    };
+    let first = import("Source,de,ar\nShop,Laden,متجر\nDay {n},Tag {n},\n").ok();
+    assert_eq!(first["path"], "LocalizationService.Texts");
+    assert_eq!(first["notes"], json!(["ar lacks 1: Day {n}"]));
+    let second = import("Source,ar\nDay {n},اليوم {n}\n").ok();
+    assert_eq!(
+        (&second["texts"], &second["notes"]),
+        (&json!(2), &json!([]))
+    );
+    assert_eq!(untranslated().0, ["You won {prize} coins\\nand more"]);
+    let out = fx.path("out.csv");
+    fx.json(&["mep", "LocalizationService.Texts", "-o", &out, "-r", &root])
+        .ok();
+    assert_eq!(
+        fs::read_to_string(&out).unwrap(),
+        "Key,Source,Context,Example,ar,de\n,Shop,,,متجر,Laden\n,Day {n},,,اليوم {n},Tag {n}\n"
+    );
+}
+
+#[test]
 fn model_import_and_export_commands_use_project_targets() {
     let fx = Fixture::new("model-commands");
     let root = fx.path("");

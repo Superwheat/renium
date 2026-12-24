@@ -29,6 +29,7 @@ pub(crate) mod script_edit;
 mod script_query;
 mod stdio_proxy;
 pub(crate) mod studio_args;
+mod texts;
 pub(crate) mod tools;
 
 pub mod op {
