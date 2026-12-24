@@ -1341,7 +1341,10 @@ do
 			== "missing: Path segment 'Close' matched nothing under Main.HUD. Nearby: Main.HUD.Shop, Main.HUD.Timer, Main.HUD.Coins. Elsewhere: Main.Window.Close",
 		read("Main.HUD.Close.Text")
 	)
-	assert(read("Buy") == read("Main.Window.Buy") and read("Shop.Text") == "Shop" and read("HUD.Shop") == read("Main.HUD.Shop"))
+	assert(read("Buy") == read("Main.Window.Buy") and read("Shop.Text") == "Shop")
+	assert(string.find(read("HUD.Shop"), "Path segment 'HUD' matched nothing under PlayerGui", 1, true), "a path starts at a screen")
+	new("Folder", hud, { Name = "Rewards" })
+	assert(string.find(read("Rewards"), "Path segment 'Rewards' matched nothing under PlayerGui", 1, true), "only what can be seen is meant")
 	assert(string.find(read("Shop.IsOpen"), "Path segment 'Shop' matched nothing under PlayerGui", 1, true), read("Shop.IsOpen"))
 	assert(string.find(read("PlayerGui.Buy"), "Path segment 'Buy' matched nothing under PlayerGui", 1, true), read("PlayerGui.Buy"))
 	assert(readScreen({ wait = "Shop", seconds = 0 }).state == "Main.HUD.Shop is there")
