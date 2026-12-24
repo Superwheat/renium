@@ -3865,12 +3865,7 @@ pub(crate) fn resolve_studio_file(
 pub(crate) fn studio_executable() -> Result<PathBuf> {
     #[cfg(windows)]
     {
-        newest_studio_executable(
-            ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"]
-                .into_iter()
-                .filter_map(env::var_os)
-                .map(|root| PathBuf::from(root).join("Roblox/Versions")),
-        )
+        installed_studio()
     }
     #[cfg(target_os = "macos")]
     {
@@ -3881,7 +3876,20 @@ pub(crate) fn studio_executable() -> Result<PathBuf> {
     vinegar::launcher(&env::var_os("PATH").unwrap_or_default())
 }
 
-#[cfg(windows)]
+/// The Studio program itself, also where another one starts it.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn installed_studio() -> Result<PathBuf> {
+    #[cfg(windows)]
+    let folders = ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"]
+        .into_iter()
+        .filter_map(env::var_os)
+        .map(|root| PathBuf::from(root).join("Roblox/Versions"));
+    #[cfg(target_os = "linux")]
+    let folders = vinegar::folders().map(|vinegar| vinegar.join("versions"));
+    newest_studio_executable(folders)
+}
+
+#[cfg(not(target_os = "macos"))]
 fn newest_studio_executable(versions: impl IntoIterator<Item = PathBuf>) -> Result<PathBuf> {
     let mut newest = None;
     for root in versions {

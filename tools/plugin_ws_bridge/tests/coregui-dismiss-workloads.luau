@@ -494,6 +494,13 @@ local guiService = setmetatable({
 	GetGuiInset = function()
 		return INSET, Vector2.new(0, 0)
 	end,
+	GetPropertyChangedSignal = function(_, name)
+		assert(name == "SelectedObject")
+		return { Connect = function(_, heard)
+			engine.reselected = heard
+			return { Disconnect = function() engine.reselected = nil end }
+		end }
+	end,
 }, {
 	__index = function(_, key)
 		if key == "MenuIsOpen" then
@@ -531,6 +538,12 @@ services = {
 		GetFocusedTextBox = function()
 			return engine.focusedTextBox
 		end,
+		GetLastInputType = function()
+			return engine.pad or Enum.UserInputType.MouseMovement
+		end,
+		GetMouseLocation = function()
+			return engine.lastMove
+		end,
 		IsMouseButtonPressed = function(_, button)
 			local change = engine.buttonChanges[button.Name]
 			if change ~= nil and engine.frame - change.frame < 2 then
@@ -553,6 +566,7 @@ services = {
 	StudioTestService = { EditModeActive = false, CanLeaveTest = function() return false end },
 	Players = players,
 	GuiService = guiService,
+	GamepadService = {},
 	Workspace = new("Workspace", nil, { CurrentCamera = { ViewportSize = Vector2.new(1280, 720) } }),
 }
 players.LocalPlayer = localPlayer
@@ -607,7 +621,10 @@ local api = RuntimeApi.create({}, {
 	lookAt = function(scope)
 		return { lines = { { t = `{scope.Name}: 9 px off`, w = 40 } } }
 	end,
-	closedIn = function(screen)
+	closedIn = function(screen, window)
+		if window ~= screen and not window.Visible then
+			return { `{window.Name}.Visible=true` }, true
+		end
 		local closed = {}
 		for _, window in screen:GetChildren() do
 			if window.Visible then
@@ -938,9 +955,10 @@ do
 	assert(screen() == "Loading.Cover covers the screen", screen())
 	gui("TextButton", cover, "Play", 600, 500, 80, 40, { Text = "Play" })
 	assert(screen() == "Loading.Cover is open; its buttons: Loading.Cover.Play", screen())
+	assert(api.coveredBy() == nil, "a menu with a button does not go by itself")
 	cover:Destroy()
 	local poster = gui("ImageLabel", loading, "Poster", 0, -58, 1280, 720, { Image = "poster" })
-	assert(screen() == "Loading.Poster covers the screen", screen())
+	assert(screen() == "Loading.Poster covers the screen" and api.coveredBy() == "Loading.Poster", screen())
 	assert(api.gui.read("Main") == "shown, behind Loading.Poster, which covers the screen", api.gui.read("Main"))
 	assert(api.gui.read("Loading") == "shown" and string.find(api.gui.read("Main.HUD.Shop"), "@50,378, behind Loading.Poster", 1, true))
 	loading.Name = "Effects"
@@ -1030,6 +1048,34 @@ do
 	local result, waited = input(click)
 	assert(result.changed == NOTHING and result.stillMoving == nil, lines(result))
 	assert(waited > 0.6 and waited < 0.8, "a dead button is given time for the server's answer")
+
+	-- What a gamepad selects and points at is told, also where nothing moved.
+	stage()
+	local function select(button)
+		guiService.SelectedObject = button
+		if engine.reselected then
+			engine.reselected()
+		end
+	end
+	select(buy)
+	readScreen({ watch = {} })
+	select(shop:FindFirstChild("Close"))
+	select(shop:FindFirstChild("Buy"))
+	result = readScreen({ settle = true, changed = true })
+	assert(lines(result) == "selected Main.HUD.Shop -> Main.Window.Close -> Main.Window.Buy", lines(result))
+	assert(engine.reselected == nil, "the selection is followed for one input")
+	engine.pad = Enum.UserInputType.Gamepad1
+	readScreen({ watch = {} })
+	result = readScreen({ settle = true, changed = true })
+	assert(result.changed == NOTHING .. "; selected Main.Window.Buy, as before", lines(result))
+	select(nil)
+	services.GamepadService.GamepadCursorEnabled = true
+	engine.lastMove = Vector2.new(50, 378)
+	readScreen({ watch = {} })
+	buy.Text = "Store"
+	result = readScreen({ settle = true, changed = true })
+	assert(lines(result) == "Main.HUD.Shop.Text: 'Shop' -> 'Store'|the gamepad's pointer is on Main.HUD.Shop", lines(result))
+	engine.pad, services.GamepadService.GamepadCursorEnabled = nil, nil
 
 	stage()
 	local RULES = "The classic. Beat the 15:00 boss to win. Gives "
@@ -1467,8 +1513,13 @@ do
 		return cloned
 	end
 	local several = api.captureGui({ preview = "Menu" })
-	assert(not several.ok and string.find(several.error, "closed: Panel, Help%. .*%-%-preview%-set Panel%.Visible=true") and cloned.Destroyed, several.error)
+	assert(not several.ok and string.find(several.error, "closed: Panel, Help%. .*%-%-preview Menu%.Panel`") and cloned.Destroyed, several.error)
 	source.Clone = clone
+	prepared = api.captureGui({ preview = "StarterGui.Menu.Panel", overrides = { "Panel.Ok.Visible=false" } })
+	assert(prepared.ok and prepared.opened[1] == "Panel.Visible=true" and #prepared.opened == 1, "a named window is opened")
+	assert(api.captureGui({ remove = prepared.token }).ok)
+	local missing = api.captureGui({ preview = "StarterGui.Quests.Panel" })
+	assert(not missing.ok and string.find(missing.error, "then `rbx sc -p 1 --preview StarterGui.Quests.Panel`", 1, true), missing.error)
 	for assignment, said in { ["Enabled=yes"] = "Use Enabled=true or Enabled=false", ["DisplayOrder=top"] = "takes a number", ["Enabled"] = "Enabled=true or Frame.Visible=true" } do
 		local refused = api.captureGui({ preview = "Menu", overrides = { assignment } })
 		assert(not refused.ok and string.find(refused.error, said, 1, true) and cloned.Destroyed, refused.error)

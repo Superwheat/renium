@@ -536,7 +536,7 @@ fn look(
     if let Some(code) = &args.result {
         entry["result"] = measure(args, code, client, player).unwrap_or_else(&mut failed);
     }
-    if let Some(path) = shot {
+    if let Some(path) = shot.or_else(|| args.preview.as_ref().map(|_| None)) {
         entry["shot"] = daemon_result(
             op::SHOT,
             None,
@@ -546,6 +546,7 @@ fn look(
                 "studio": !client,
                 "player": player,
                 "noSettle": still,
+                "preview": args.preview,
             }),
             false,
             Some(&args.bridge),

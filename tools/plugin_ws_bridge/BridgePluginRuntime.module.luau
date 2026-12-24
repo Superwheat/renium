@@ -473,8 +473,8 @@ function BridgePluginRuntime.start(context)
 		lookAt = function(scope)
 			return Config.looks.ui(scope)
 		end,
-		closedIn = function(screen)
-			return Config.looks.closed(screen)
+		closedIn = function(screen, window)
+			return Config.looks.closed(screen, window)
 		end,
 	})
 	Config.looks = requireChildModule("BridgeLooks").create({
@@ -4711,7 +4711,7 @@ function BridgePluginRuntime.start(context)
 	Config.bridgeMethodHandlers.explainMissing = RuntimeApi.explainMissing
 	Config.bridgeMethodHandlers.findModules = RuntimeApi.findModules
 	if Config.bridgeRole == "play-client" then
-		local ownPlayer = requireChildModule("BridgePlayer").create()
+		local ownPlayer = requireChildModule("BridgePlayer").create(RuntimeApi.coveredBy)
 		local readScreen, followScreen = requireChildModule("BridgeScreen").create(RuntimeApi.gui)
 		Config.bridgeMethodHandlers.playerState = ownPlayer.playerState
 		Config.bridgeMethodHandlers.readScreen = readScreen

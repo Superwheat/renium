@@ -1792,6 +1792,12 @@ pub(super) struct StudioDeviceArgs {
         value_name = "FILE.png"
     )]
     pub(super) shot: Option<Option<PathBuf>>,
+    #[arg(
+        help = "Capture this closed screen or window on each device, as `rbx sc --preview` does",
+        long,
+        value_name = "PATH"
+    )]
+    pub(super) preview: Option<String>,
     #[command(flatten)]
     pub(super) screen: ScreenReadArgs,
     #[arg(
@@ -2886,7 +2892,12 @@ pub(super) struct ImportModelCommandArgs {
         value_name = "ID|PATH"
     )]
     pub(super) parent_settings_id: Option<String>,
-    #[arg(help = "Model file to import", short, long, value_name = "PATH")]
+    #[arg(
+        help = "Model file to import, or an HTML page to build as Roblox UI: a ScreenGui named after the file, with Roblox's fonts, in Scale",
+        short,
+        long,
+        value_name = "PATH"
+    )]
     pub(super) model: PathBuf,
     #[arg(
         help = "Project root directory",
@@ -3202,7 +3213,11 @@ pub(super) struct GotoArgs {
 
 #[derive(Parser)]
 pub(super) struct ShotArgs {
-    #[arg(long,conflicts_with_all=["client","player"],help="Show a closed StarterGui screen or window, on a clone, for this Edit capture only")]
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Show this closed screen or window, on a clone, for this capture only: of StarterGui in Edit, of the player in Play"
+    )]
     pub(super) preview: Option<String>,
     #[arg(
         long,
@@ -3210,6 +3225,12 @@ pub(super) struct ShotArgs {
         help = "Set PATH.PROPERTY=VALUE on the clone, or PROPERTY=VALUE on the screen itself"
     )]
     pub(super) preview_set: Vec<String>,
+    #[arg(
+        long,
+        value_name = "DESIGN",
+        help = "Compare the screen with its design, an HTML file or a picture: names what is more than 2 px off and puts the design under the screen in the PNG"
+    )]
+    pub(super) like: Option<PathBuf>,
     #[arg(long, help = "Crop the PNG to a GUI path")]
     pub(super) crop: Option<String>,
     #[arg(long, help = "Draw a border around a GUI path")]

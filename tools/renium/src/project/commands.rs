@@ -12,6 +12,7 @@ use walkdir::WalkDir;
 
 use crate::app::mcp::checks::quoted;
 use crate::app::output::print_json_output;
+use crate::bytecode::add_batch::{parse_batch_ops, run_batch};
 use crate::bytecode::answer::Refusals;
 use crate::bytecode::edit::{
     LUAU_AT, ReadBack, bytecode_add_instance, bytecode_desync_package_link,
@@ -46,6 +47,7 @@ use crate::project::layout::configured_project_layout;
 use crate::project::package_links::build_loaded_package_enforcement;
 use crate::project::sourcemap::path_to_sourcemap_relative;
 use crate::project::structural::move_instances_between_service_stores;
+use crate::rbx::design;
 use crate::rbx::model::{bytecode_export_model, bytecode_import_model};
 use crate::roblox::services::DEFAULT_SYNC_SERVICES;
 use crate::settings::bytecode::SettingsBytecode;
@@ -1235,6 +1237,9 @@ pub(crate) fn import_model_command(
     project: Option<&Path>,
 ) -> Result<()> {
     place_parent_words(&mut args.service, &mut args.parent, &args.project_root)?;
+    if design::is_page(&args.model) {
+        return import_page(&args);
+    }
     let loaded = load_structural_project(project, &args.project_root)?;
     let parent = Target {
         path: args.parent.as_deref(),
@@ -1263,6 +1268,57 @@ pub(crate) fn import_model_command(
         push: args.push,
         pretty: false,
     })
+}
+
+/// Builds an HTML page as Roblox UI, a ScreenGui named after the file.
+fn import_page(args: &ImportModelCommandArgs) -> Result<()> {
+    let file = args.model.file_stem().unwrap_or_default().to_string_lossy();
+    let words = file.split(|c: char| !c.is_alphanumeric());
+    let name = words
+        .filter_map(|word| {
+            let mut letters = word.chars();
+            letters
+                .next()
+                .map(|first| first.to_uppercase().chain(letters).collect::<String>())
+        })
+        .collect::<String>();
+    let below = args.parent_settings_id.as_ref().or(args.parent.as_ref());
+    let parent = match below {
+        Some(below) => format!("{}.{below}", args.service),
+        None => args.service.clone(),
+    };
+    let path = format!("{parent}.{name}");
+    let store = configured_project_layout(&args.project_root, Path::new("src"))?;
+    let store = service_settings_path(&absolutize_under(&store.0, &store.1).join(&args.service));
+    if store.is_file() {
+        let (document, _) = read_store(&store)?;
+        if !Target::path(&path)
+            .matches(&document, Shared::Nearest)
+            .unwrap_or_default()
+            .is_empty()
+        {
+            bail!("{path} exists. To build the design anew, remove it first with `rbx rm {path}`");
+        }
+    }
+    let design::Built { ops, notes } = design::build(&args.model, &name, &parent)?;
+    let instances = ops.len();
+    let ops = parse_batch_ops(&Value::from(ops).to_string())?;
+    let mut result = run_batch(
+        ops,
+        None,
+        &args.project_root,
+        args.push,
+        args.override_packages,
+    )?;
+    if let Some(result) = result.as_object_mut() {
+        for told in ["ops", "applied", "truncated", "stores"] {
+            result.remove(told);
+        }
+    }
+    result["path"] = json!(path);
+    result["instances"] = json!(instances);
+    result["notes"] = json!(notes);
+    print_json_output(&result, false)
 }
 
 pub(crate) fn export_model_command(

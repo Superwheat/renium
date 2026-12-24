@@ -612,7 +612,7 @@ fn studio_engine_executable(studio: &Path) -> PathBuf {
     }
 }
 
-fn source_studio_path() -> Result<PathBuf> {
+pub(crate) fn source_studio_path() -> Result<PathBuf> {
     let candidates = installed_studio_paths()?
         .into_iter()
         .filter(|path| {

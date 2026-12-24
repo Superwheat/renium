@@ -36,7 +36,7 @@ use crate::bytecode::{
     check_link_path, check_new_source_file, collect_source_path_updates, locked_store_key,
     missing_service_store_error, preserve_source_path_extension, read_decoded_store,
     read_store_for_structure, reject_owned_instance, release_settings_file_locks,
-    resolve_bytecode_cli_settings_file, settings_lock_order_key, store_link_enforcement,
+    resolve_bytecode_settings_file, settings_lock_order_key, store_link_enforcement,
 };
 use crate::cloud::assets::named::{Assets, note_settled};
 use crate::editor::document::is_protected_engine_container;
@@ -386,9 +386,27 @@ pub(crate) fn bytecode_add_batch(
     push: bool,
     override_packages: bool,
 ) -> Result<()> {
-    let mut ops = parse_batch_ops(&read_batch_input(input)?)?;
+    let ops = parse_batch_ops(&read_batch_input(input)?)?;
+    let result = run_batch(
+        ops,
+        default_service,
+        Path::new("."),
+        push,
+        override_packages,
+    )?;
+    print_json_output(&result, pretty)
+}
+
+/// Runs a batch in the project at `root` and answers what it did.
+pub(crate) fn run_batch(
+    mut ops: Vec<BatchOp>,
+    default_service: Option<&str>,
+    root: &Path,
+    push: bool,
+    override_packages: bool,
+) -> Result<Value> {
     let service = default_service.map(str::trim).filter(|s| !s.is_empty());
-    let mapped = MappedStores::of(Path::new("."));
+    let mapped = MappedStores::of(root);
     for op in &mut ops {
         op.place(service);
     }
@@ -399,7 +417,9 @@ pub(crate) fn bytecode_add_batch(
         placed,
     } = apply_store_batch(
         ops,
-        &|service| resolve_bytecode_cli_settings_file(None, Some(service), None),
+        &|service| {
+            resolve_bytecode_settings_file(None, Some(service), None, root, Path::new("src"))
+        },
         &mapped,
         push,
         override_packages,
@@ -438,7 +458,7 @@ pub(crate) fn bytecode_add_batch(
         result["verified"] = json!(verified);
     }
     crate::automation::requires::note_requires(&mut result, &placed);
-    print_json_output(&result, pretty)
+    Ok(result)
 }
 
 pub(crate) fn read_batch_input(input: &Path) -> Result<String> {
