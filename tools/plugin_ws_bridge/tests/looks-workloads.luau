@@ -287,6 +287,7 @@ local services = {
 	Players = Players,
 	StarterGui = StarterGui,
 	CoreGui = CoreGui,
+	AnimationClipProvider = {},
 	UserInputService = { TouchEnabled = false },
 	GuiService = {
 		TopbarInset = { Height = 0, Min = Vector2.new(), Max = Vector2.new() },
@@ -368,6 +369,9 @@ end
 local Looks, View = load("BridgeLooks"), load("BridgeView")
 local cutout = 0
 local looks = Looks.create({
+	rigFaults = function(target)
+		return if target.Name == "Beast" then { { t = "its Head is anchored", w = 83 } } else {}
+	end,
 	rules = load("BridgeUiFaults"),
 	screenArea = function()
 		return cutout, 58, Vector2.new(1920, 1080)
@@ -392,9 +396,19 @@ local looks = Looks.create({
 		return at
 	end,
 })
+local watched = true
+local motion = load("BridgeMotion").create({ pathOf = pathOf })
+function motion.watch(target)
+	return function(start)
+		return { { t = `{pathOf(target)} slides`, w = 70 } }, { played = { "Walk" }, from = start }
+	end, function()
+		watched = false
+	end
+end
 local view = View.create({
 	find = looks.find,
 	box = looks.box,
+	motion = motion,
 	load = looks.load,
 	move = function(instance, parent)
 		instance.Parent = parent
@@ -615,7 +629,7 @@ Run.running = true
 eye.CFrame = CFrame.new(0, 10, -300)
 local beast = dummy("Beast", Vector3.new(0, -1.5, -240), 180)
 expect("a rig of its own kind, whose box may reach lower than what is drawn", nil, "")
-expect("the same one asked about", beast, "Workspace.Beast: stands 1.5 studs deep in Workspace.Baseplate")
+expect("the same one asked about", beast, "Workspace.Beast: stands 1.5 studs deep in Workspace.Baseplate\nits Head is anchored")
 beast:FindFirstChild("Legs").Name = "Left Leg"
 expect("a character whose feet are known", nil, "Workspace.Beast: stands 1.5 studs deep in Workspace.Baseplate")
 table.remove(Workspace.children, table.find(Workspace.children, beast))
@@ -628,7 +642,7 @@ local closed = new("ScreenGui", gui, { Name = "Closed", Enabled = false })
 local rival = Run.RenderStepped:Connect(function()
 	eye.CFrame = CFrame.new(0, 50, 0)
 end)
-local lent = view.cameraCapture({ action = "prepare", path = "Good", hideUi = true, seconds = 60 }, nil, "lease")
+local lent = view.cameraCapture({ action = "prepare", path = "Good", hideUi = true, seconds = 60, watch = true }, nil, "lease")
 assert(lent.ok and lent.held, "The game's camera script does not win a frame")
 assert(eye.CFrame == CFrame.new(0, 50, 0) and eye.CameraType == Enum.CameraType.Custom, "Between frames the game has its own camera")
 assert(not hud.Enabled and not closed.Enabled)
@@ -642,6 +656,10 @@ assert(math.abs(frame().Position.X - lent.from[1] - 10) < 0.01, "It follows what
 assert(view.release("lease") == 0, "A recording keeps its view when its request ends")
 delayed[#delayed]()
 assert(frame() == CFrame.new(0, 50, 0) and hud.Enabled and not closed.Enabled, "Put back after its time")
+assert(not watched, "Nothing is watched after its time")
+local told = view.cameraCapture({ action = "restore", token = lent.token, start = 0.5 }, nil, nil)
+assert(told.ok and told.lines[1].t == "Workspace.Good slides" and told.motion.from == 0.5, "What was seen is told after its time")
+assert(not view.cameraCapture({ action = "restore", token = lent.token }, nil, nil).ok, "And once")
 rival:Disconnect()
 assert(next(bound) == nil and Run.RenderStepped.count() == 0, "Nothing stays connected")
 

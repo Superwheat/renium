@@ -477,7 +477,17 @@ function BridgePluginRuntime.start(context)
 			return Config.looks.closed(screen)
 		end,
 	})
+	local motion = requireChildModule("BridgeMotion").create({
+		find = function(path)
+			return Config.looks.find(path)
+		end,
+		pathOf = RuntimeApi.pathOf,
+		move = function(instance, parent)
+			Config.moveQuietly(instance, parent)
+		end,
+	})
 	Config.looks = requireChildModule("BridgeLooks").create({
+		rigFaults = motion.rigFaults,
 		rules = requireChildModule("BridgeUiFaults"),
 		screenArea = RuntimeApi.guiScreenArea,
 		pathOf = RuntimeApi.pathOf,
@@ -501,6 +511,7 @@ function BridgePluginRuntime.start(context)
 	Config.view = requireChildModule("BridgeView").create({
 		find = Config.looks.find,
 		box = Config.looks.box,
+		motion = motion,
 		load = Config.looks.load,
 		move = Config.moveQuietly,
 		pathOf = RuntimeApi.pathOf,

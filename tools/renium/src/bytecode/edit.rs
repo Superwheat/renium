@@ -424,6 +424,43 @@ fn middle_of(document: &SettingsBytecode, parts: &[(usize, LinkCFrame)]) -> Link
     }
 }
 
+/// Where the part `instance` stands.
+pub(crate) fn place_of(instance: &SettingsBytecodeInstance) -> LinkCFrame {
+    let place = instance.properties.get("CFrame");
+    place
+        .and_then(LinkCFrame::from_json)
+        .unwrap_or(LinkCFrame::IDENTITY)
+}
+
+/// Whether `instance` is a joint of two parts that lacks a C0 or a C1.
+pub(crate) fn is_unseated_joint(instance: &SettingsBytecodeInstance) -> bool {
+    let has = |name| instance.properties.contains_key(name);
+    has("Part0")
+        && has("Part1")
+        && !(has("C0") && has("C1"))
+        && rbx_reflection_database::get().is_ok_and(|database| {
+            rbx_reflection_class_is_a(database, &instance.class_name, "JointInstance")
+        })
+}
+
+/// Gives a joint the C0 or C1 it lacks so that its parts stay where they are.
+pub(crate) fn seat_joint(
+    joint: &mut SettingsBytecodeInstance,
+    part0: LinkCFrame,
+    part1: LinkCFrame,
+) {
+    let given = |name| joint.properties.get(name).and_then(LinkCFrame::from_json);
+    let between = part0.inverse().then(part1);
+    let (name, place) = match given("C0") {
+        Some(c0) => ("C1", between.inverse().then(c0)),
+        None => (
+            "C0",
+            between.then(given("C1").unwrap_or(LinkCFrame::IDENTITY)),
+        ),
+    };
+    (joint.properties).insert(name.to_string(), place.to_json(false));
+}
+
 /// The rows of the rotation matrix of Euler angles in degrees about X, Y and
 /// Z, applied in `order`.
 pub(crate) fn rotation_rows([rx, ry, rz]: [f64; 3], order: [usize; 3]) -> [[f64; 3]; 3] {
@@ -1428,6 +1465,17 @@ fn add_store_instance(_lock: SettingsFileLock, request: StoreInstanceRequest) ->
         document.instances[added.index]
             .properties
             .insert(name, value);
+    }
+    if is_unseated_joint(&document.instances[added.index]) {
+        let parts = ["Part0", "Part1"].map(|name| {
+            let part = document.instances[added.index].properties[name]["settingsId"].as_str()?;
+            (document.instances.iter()).position(|instance| instance.settings_id == part)
+        });
+        if let [Some(part0), Some(part1)] = parts {
+            stored.materialize(&mut document, &[part0, part1])?;
+            let [part0, part1] = [part0, part1].map(|part| place_of(&document.instances[part]));
+            seat_joint(&mut document.instances[added.index], part0, part1);
+        }
     }
     let mut refusals = Refusals::default();
     refused.iter().for_each(|error| refusals.add(0, "", error));
