@@ -98,6 +98,11 @@ impl WeakDom {
         self.instances.len()
     }
 
+    /// Every instance, in no order.
+    pub fn instances_mut(&mut self) -> impl Iterator<Item = &mut Instance> {
+        self.instances.values_mut()
+    }
+
     /// Returns the referent of the root instance of the `WeakDom`.
     pub fn root_ref(&self) -> Ref {
         self.root_ref
