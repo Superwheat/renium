@@ -16,6 +16,7 @@ local RUN_MODULES_NAME = "__Renium"
 local MOUSE_PROBE_NAME = "__ReniumMouseProbe"
 local KEY_OBSERVE_SECONDS = 0.5
 local DRAG_MIN_MOVES = 4
+local MOST_TOUCH_MOVE_SECONDS = 10
 local RELEASE_OBSERVE_FRAMES = 6
 local POINTER_OBSERVE_SECONDS = 0.25
 local COVER_DEPTH_STUDS = 0.05
@@ -455,6 +456,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 	local sharedVirtualInput = nil
 	local sharedHeldKeys = {}
 	local sharedHeldButtons = {}
+	local sharedTouches = {}
 	local sharedPointerPosition = nil
 	local watchedDetector = { over = false, taken = 0, connections = {} }
 	local hotbarPaths = {}
@@ -478,6 +480,10 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 			if released or not held.slot then
 				sharedHeldButtons[name] = nil
 			end
+		end
+		for finger, touch in pairs(sharedTouches) do
+			pcall(sharedVirtualInput.SendTouch, sharedVirtualInput, finger, Enum.UserInputState.End, touch.position)
+			sharedTouches[finger] = nil
 		end
 	end
 
@@ -622,6 +628,21 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		return folder
 	end
 
+	local lastStepSeq = 0
+	local function isError(entry): boolean
+		return string.find(string.lower(entry.type), "error", 1, true) ~= nil
+	end
+	local function unreportedErrors()
+		local errors = {}
+		for position = consoleCount, 1, -1 do
+			local entry = consoleEntryAt(position)
+			if entry.seq <= lastStepSeq then break end
+			if isError(entry) then
+				table.insert(errors, 1, entry)
+			end
+		end
+		return errors
+	end
 	-- The chunk starts on the first line of its script, so every line number the
 	-- engine tells is the caller's own.
 	local function executeWithRunner(
@@ -652,6 +673,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 			runner.RunContext = runContext
 		end
 		local logError = nil
+		local earlierErrors = #unreportedErrors()
 		local runErrors = {}
 		local logConnection = LogService.MessageOut:Connect(function(message, messageType)
 			if not string.find(string.lower(consoleTypeName(messageType)), "error", 1, true) then
@@ -671,7 +693,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 			runner,
 			`local __renium = require(script.Parent.{RUN_MODULES_NAME}.BridgeRun).play(script, {BridgeWatchdog.SLICE_SECONDS}) `
 				.. "local state, print, warn, __reniumTurns = __renium.state, __renium.print, __renium.warn, __renium.turns "
-				.. "__renium.run(function() "
+				.. "__renium.run(function(...) "
 				.. (if #names > 0
 					then `local {declared} = __renium.names(require, \{ "{table.concat(names, '", "')}"{if params.me then `, me = "{params.me}"` else ""} }, {declared}) `
 					else "")
@@ -739,6 +761,10 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		else
 			runner.Enabled = false
 			runner:Destroy()
+		end
+		-- A failed run tells these itself, so the next step does not.
+		if problem ~= nil and earlierErrors == 0 and #unreportedErrors() == #runErrors then
+			lastStepSeq = consoleSeq
 		end
 		return {
 			ok = problem == nil,
@@ -1263,8 +1289,9 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		return false
 	end
 
-	local function screenShare(object, screen: Vector2): number
-		local size = object.AbsoluteSize
+	-- Of the viewport, which ends at the device's cutouts as most guis do.
+	local function screenShare(object): number
+		local size, screen = object.AbsoluteSize, workspace.CurrentCamera.ViewportSize
 		return math.min(size.X, screen.X) * math.min(size.Y, screen.Y) / (screen.X * screen.Y)
 	end
 
@@ -1289,7 +1316,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 			if over == layer then
 				break
 			elseif
-				screenShare(hit, canvas.screen) > COVER_SHARE
+				screenShare(hit) > COVER_SHARE
 				and (standsInWorld(layer) or layer.DisplayOrder < over.DisplayOrder)
 				and hidesScreen(hit)
 			then
@@ -1410,8 +1437,8 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 	local function guiTexts(instance): { string }
 		local texts = {}
 		local function read(label)
-			if label.Text ~= "" then
-				table.insert(texts, string.sub(label.Text, 1, 80))
+			if label.ContentText ~= "" then
+				table.insert(texts, string.sub(label.ContentText, 1, 80))
 			end
 		end
 		if instance:IsA("TextButton") or instance:IsA("TextBox") or instance:IsA("TextLabel") then
@@ -1597,7 +1624,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		local function openMenu(): (string?, any, boolean?)
 			local covered, cover, bare
 			for _, hit in shownAtCenter(playerGui, canvas) do
-				local share = screenShare(hit, canvas.screen)
+				local share = screenShare(hit)
 				if share < 0.05 then
 					continue
 				end
@@ -2550,6 +2577,12 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		return nil
 	end
 
+	-- Whether rbx put it into the running place: what its modules name is no
+	-- sign of the game.
+	local function isOwn(instance): boolean
+		return string.sub(instance.Name, 1, #RUN_MODULES_NAME) == RUN_MODULES_NAME or instance.Parent.Name == RUN_MODULES_NAME
+	end
+
 	-- A child that scripts only wait for is in none of what makes it when
 	-- `awaited` leaves out the names their `WaitForChild` calls give.
 	local function placeText(awaited: boolean?)
@@ -2567,6 +2600,9 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 				continue
 			end
 			for _, instance in service:GetDescendants() do
+				if isOwn(instance) then
+					continue
+				end
 				names[instance.Name] = instance
 				classes[instance.ClassName] = instance
 				for _, value in instance:GetAttributes() do
@@ -2703,6 +2739,9 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		local word = `%f[%w_]{string.gsub(params.member or "", "%p", "%%%0")}%f[^%w_]`
 		for _, home in MODULE_HOMES do
 			for _, item in game:GetService(home):QueryDescendants("ModuleScript") do
+				if isOwn(item) then
+					continue
+				end
 				if item.Name == params.name and not item:FindFirstAncestor("_Index") then
 					table.insert(paths, item:GetFullName())
 					spelled = spelled or string.find(item.Source, word) ~= nil
@@ -2889,7 +2928,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 			end
 			local dx, dy, screen = guiScreenArea()
 			local size = screen:Max(workspace.CurrentCamera.ViewportSize)
-			local info = { ok = true, token = token, opened = if #opened > 0 then opened else nil, persistentTouched = false, inset = { dx, dy }, viewportWidth = size.X, viewportHeight = size.Y }
+			local info = { ok = true, token = token, opened = if #opened > 0 then opened else nil, viewportWidth = size.X, viewportHeight = size.Y }
 			local scope = root
 			for _, name in { "annotate", "crop" } do
 				if params[name] then
@@ -3529,16 +3568,91 @@ updateMouse()
 			end
 			throughSystemUi[#throughSystemUi + 1] = { x = position.X, y = position.Y, hid = element }
 		end
-		-- While the game holds the mouse, the engine takes only how far it went.
-		local function sendMousePosition(position, from: Vector2?)
-			awaitPointerFrame()
-			if from and pcall(virtualInput.SendMouseDelta, virtualInput, position - from) then
+		local function turnBy(way: Vector2): boolean
+			return (pcall(virtualInput.SendMouseDelta, virtualInput, way))
+		end
+		local function modalButtonShown(): boolean
+			for _, root in { game:GetService("Players").LocalPlayer:FindFirstChildOfClass("PlayerGui"), CoreGui } do
+				for _, button in root:QueryDescendants("GuiButton[Modal = true]") do
+					if isEffectivelyVisible(button) and guiCenterOnScreen(button, canvasOf(layerOf(button))) then
+						return true
+					end
+				end
+			end
+			return false
+		end
+		-- Roblox lets LockCenter hold the mouse only while it counts the view as
+		-- focused, which ends when the user leaves this Studio. LockCurrentPosition
+		-- needs no focus, and each frame reads it after the game's scripts set theirs.
+		local mouseHold = nil
+		local function holdUnfocused()
+			if UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter then
+				UserInputService.MouseBehavior = Enum.MouseBehavior.LockCurrentPosition
+			end
+		end
+		-- A way arrives in the frame after it was sent, and only if the hold
+		-- still stands then.
+		local function endMouseHold()
+			if mouseHold == nil then
 				return
+			end
+			RunService.RenderStepped:Wait()
+			mouseHold:Disconnect()
+			mouseHold = nil
+			if UserInputService.MouseBehavior == Enum.MouseBehavior.LockCurrentPosition then
+				UserInputService.MouseBehavior = Enum.MouseBehavior.LockCenter
+			end
+			RunService.RenderStepped:Wait()
+		end
+		-- The engine drops the first way it is given after the user has left, so
+		-- the hold stands once a way of nothing has come through.
+		local function beginMouseHold(): boolean
+			local stands = false
+			local arrival = UserInputService.InputChanged:Connect(function(input)
+				stands = stands or input.UserInputType == Enum.UserInputType.MouseMovement
+			end)
+			holdUnfocused()
+			mouseHold = RunService.Heartbeat:Connect(holdUnfocused)
+			observed(POINTER_OBSERVE_SECONDS, function()
+				turnBy(Vector2.zero)
+				return stands
+			end)
+			arrival:Disconnect()
+			return stands
+		end
+		local function viewportCenter(): Vector2
+			local camera = game:GetService("Workspace").CurrentCamera
+			local size = if camera ~= nil then camera.ViewportSize else Vector2.new(0, 0)
+			return Vector2.new(math.floor(size.X / 2), math.floor(size.Y / 2))
+		end
+		-- While the game holds the mouse, the engine takes only how far it went.
+		-- Returns whether it did.
+		local function sendMousePosition(position, from: Vector2?): boolean
+			awaitPointerFrame()
+			if from then
+				local way = position - from
+				if
+					turnBy(way)
+					or UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter
+						and mouseHold == nil
+						and not modalButtonShown()
+						and beginMouseHold()
+						and turnBy(way)
+				then
+					return true
+				end
 			end
 			sendPointer(position, function()
 				virtualInput:SendMousePosition(position)
 			end)
 			sharedPointerPosition = position
+			return false
+		end
+		local function sayMouseFree(turned: boolean, hit)
+			if not turned and hit and UserInputService.MouseBehavior ~= Enum.MouseBehavior.Default then
+				hit.note = hit.note
+					or "the game holds the mouse, but Roblox leaves it free, as under an open menu or a Modal button, so the camera did not turn"
+			end
 		end
 		local function gameHoldsKey(keyCode)
 			local snapshot = api.getMouseLocation({})
@@ -3662,6 +3776,28 @@ updateMouse()
 				return Enum.UserInputType.MouseButton3
 			end
 			return Enum.UserInputType.MouseButton1
+		end
+		local function awaitTouch(touch)
+			observed(MOST_TOUCH_MOVE_SECONDS + 1, function()
+				return not touch.moving
+			end)
+		end
+		-- The finger goes its way while the next actions run.
+		local function moveTouch(finger, touch, to, seconds)
+			local from, started = touch.position, os.clock()
+			touch.moving = true
+			task.spawn(function()
+				repeat
+					RunService.Heartbeat:Wait()
+					if sharedTouches[finger] ~= touch then
+						break
+					end
+					local alpha = if seconds > 0 then math.min((os.clock() - started) / seconds, 1) else 1
+					touch.position = from + (to - from) * alpha
+					virtualInput:SendTouch(finger, Enum.UserInputState.Change, touch.position)
+				until alpha >= 1
+				touch.moving = false
+			end)
 		end
 		local function refuse(action, problem: string, target)
 			local gui = target and target:IsA("GuiObject")
@@ -3946,11 +4082,6 @@ updateMouse()
 		end
 		local GuiService = game:GetService("GuiService")
 		local coreGuiReport = nil
-		local function viewportCenter(): Vector2
-			local camera = game:GetService("Workspace").CurrentCamera
-			local size = if camera ~= nil then camera.ViewportSize else Vector2.new(0, 0)
-			return Vector2.new(math.floor(size.X / 2), math.floor(size.Y / 2))
-		end
 		-- Releasing a middle button that is not held fails after the engine's
 		-- CoreGui hit test ("duplicate button state"), so this asks the engine
 		-- whether Roblox UI takes a point without delivering anything.
@@ -4668,6 +4799,47 @@ updateMouse()
 					if refused then
 						return refused
 					end
+				elseif actionType == "touch" or actionType == "touch-move" then
+					local finger = action.finger
+					local touch = sharedTouches[finger]
+					local begins = actionType == "touch" and action.down
+					if begins and touch then
+						error(`Finger {finger} is already down: \`touch-up {finger}\` lifts it`, 0)
+					elseif not begins and not touch then
+						error(`Finger {finger} is not down: \`touch {finger} X,Y\` puts it down`, 0)
+					elseif begins and not UserInputService.TouchEnabled then
+						error('This client has no touch screen: `rbx play -r --device "iPhone 16 Pro"` starts its test as a phone', 0)
+					end
+					if touch then
+						awaitTouch(touch)
+					end
+					if actionType == "touch" and not begins then
+						awaitPointerFrame()
+						virtualInput:SendTouch(finger, Enum.UserInputState.End, touch.position)
+						sharedTouches[finger] = nil
+					else
+						local position, refused, target = touch and touch.position, nil, nil
+						if action.path or action.x then
+							position, refused, target = pointerTarget(action, begins)
+						end
+						if refused ~= nil then
+							assertOperationOwnership(operationGeneration)
+							return refused
+						end
+						position += Vector2.new(action.byX or 0, action.byY or 0)
+						if begins then
+							if target == nil then
+								recordHit(position, underPointer(position))
+							end
+							awaitPointerFrame()
+							sendPointer(position, function()
+								virtualInput:SendTouch(finger, Enum.UserInputState.Begin, position)
+							end, true)
+							sharedTouches[finger] = { position = position }
+						else
+							moveTouch(finger, touch, position, math.min(action.ms / 1000, MOST_TOUCH_MOVE_SECONDS))
+						end
+					end
 				elseif actionType == "drag" then
 					local from, refused, target = pointerTarget(action, true)
 					local to = nil
@@ -4687,15 +4859,16 @@ updateMouse()
 					local started = os.clock()
 					local moves = 0
 					local at = from
-					local alpha
+					local alpha, turned
 					repeat
 						moves += 1
 						alpha = if seconds > 0 then math.min((os.clock() - started) / seconds, 1) else 1
 						alpha = math.min(alpha, moves / DRAG_MIN_MOVES)
 						local last = at
 						at = from + (to - from) * alpha
-						sendMousePosition(at, last)
+						turned = sendMousePosition(at, last)
 					until alpha >= 1
+					sayMouseFree(turned, if target and target:IsA("GuiObject") then nil else hits[#hits])
 					releaseAt(to, button)
 				else
 					local down = actionType == "button" and action.down == true
@@ -4707,6 +4880,7 @@ updateMouse()
 					local button = mouseButtonOf(action.button)
 					local held = heldButtons[button.Name]
 					if actionType == "move" then
+						local hit = nil
 						if held and held.slot and held.position == position then
 							hotbarSlot = held.slot
 						else
@@ -4718,7 +4892,7 @@ updateMouse()
 							end
 						else
 							local under = underPointer(position, if target then clickScope(target) else nil)
-							recordHit(position, under, target, hotbarSlot)
+							hit = recordHit(position, under, target, hotbarSlot)
 							if next(heldButtons) == nil then
 								watchDetector(clickDetectorOf(under.part))
 							end
@@ -4726,7 +4900,10 @@ updateMouse()
 						if hotbarSlot then
 							sharedPointerPosition = position
 						else
-							sendMousePosition(position, UserInputService:GetMouseLocation())
+							local from = if UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter
+								then viewportCenter()
+								else UserInputService:GetMouseLocation()
+							sayMouseFree(sendMousePosition(position, from), hit)
 						end
 					elseif actionType == "button" then
 						local slot = if down then hotbarSlot else held and held.slot
@@ -4753,6 +4930,7 @@ updateMouse()
 						error("Unknown virtual input action " .. actionType, 0)
 					end
 				end
+				endMouseHold()
 				if actionType ~= "wait" and actionType ~= "wait-for" then
 					lastPress.at = os.clock()
 				end
@@ -4762,6 +4940,9 @@ updateMouse()
 					pausedProfile, finishProfile = finishProfile, nil
 					break
 				end
+			end
+			for _, touch in if native then {} else sharedTouches do
+				awaitTouch(touch)
 			end
 			task.wait()
 			assertOperationOwnership(operationGeneration)
@@ -4786,6 +4967,7 @@ updateMouse()
 		if not ok or result.ok ~= true then
 			releaseHeldInput()
 		end
+		endMouseHold()
 		restoreCoreGui()
 		restoreSystemUi()
 		if not ok then
@@ -4809,6 +4991,14 @@ updateMouse()
 			if #buttons > 0 then
 				result.heldButtons = buttons
 			end
+			local fingers = {}
+			for finger in pairs(sharedTouches) do
+				fingers[#fingers + 1] = finger
+			end
+			table.sort(fingers)
+			if #fingers > 0 then
+				result.heldTouches = fingers
+			end
 			if next(keysObserved) ~= nil then
 				result.keysObserved = keysObserved
 			end
@@ -4816,20 +5006,9 @@ updateMouse()
 		return result
 	end
 
-	local lastStepSeq = 0
-	local function isError(entry): boolean
-		return string.find(string.lower(entry.type), "error", 1, true) ~= nil
-	end
 	function api.getConsoleOutput(params)
 		if params.stepErrors then
-			local errors = {}
-			for position = consoleCount, 1, -1 do
-				local entry = consoleEntryAt(position)
-				if entry.seq <= lastStepSeq then break end
-				if isError(entry) then
-					table.insert(errors, 1, entry)
-				end
-			end
+			local errors = unreportedErrors()
 			lastStepSeq = consoleSeq
 			return { ok = true, errors = errors }
 		end

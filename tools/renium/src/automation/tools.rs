@@ -717,6 +717,10 @@ pub(super) fn script_hits_text(value: &Value) -> String {
             "byCaller",
             "made once for each call of a function that other scripts may call:\n".to_owned(),
         ),
+        (
+            "ids",
+            "fixed ids, as many games have; look whether they are your own:\n".to_owned(),
+        ),
     ];
     for (key, told) in sections {
         let results = items(value, key);

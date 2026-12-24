@@ -25,7 +25,7 @@ use crate::project::config::{self, LoadedProject, PROJECT_FILE_NAME};
 use crate::project::experience::{
     EXPERIENCE_FILE, find_experience_root, load_experience, no_place_chosen,
 };
-use crate::project::package_links::{WallyMissing, sync_wally_packages_result};
+use crate::project::package_links::{WallyMissing, behind_shared_note, sync_wally_packages_result};
 use crate::project::storage::service_directories;
 use crate::rbx::model::{ProjectPlace, RbxPlaceFormat};
 use crate::system::files::{
@@ -2508,6 +2508,9 @@ pub(crate) fn refresh_project_map(root: &Path) -> Result<()> {
         project_map_markdown(&crate::app::mcp::checks::listing(&root), &sections).as_bytes(),
     )?;
     let cache = json!({ "stores": stores });
+    if !cache_path.with_file_name(".gitignore").exists() {
+        crate::project::version_control::ensure_renium_local_state_ignored(&root)?;
+    }
     if cached.as_ref() != Some(&cache) {
         write_bytes_if_changed(&cache_path, &serde_json::to_vec(&cache)?)?;
     }
@@ -3256,6 +3259,7 @@ pub(super) fn build_once(
                 .collect();
             let mut place = ProjectPlace::build(&loaded.root, &source_root, services, None)?;
             place.notes.extend(unbuilt);
+            place.notes.extend(behind_shared_note(&loaded.root)?);
             let instances = place.write(&loaded.root, output, format)?;
             (
                 instances,

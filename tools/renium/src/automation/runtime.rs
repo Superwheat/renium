@@ -49,7 +49,6 @@ use crate::studio::bridge::{
     BridgeRequestLease, BridgeServer, BridgeTarget, RequestEditRuntime, RequestGateGuard,
     RuntimeGateGuard, bind_request_edit_runtime, request_edit_runtime,
 };
-use crate::studio::input as input_inject;
 use crate::system::LockRecover;
 
 const RECENT_STUDIO_LAUNCH_WAIT_SECONDS: f64 = 30.0;
@@ -318,9 +317,9 @@ pub(super) fn automation_push_args(
         .collect();
     args.target_settings_ids = automation_strings(object, "targetSettingsIds");
     args.exact_target_ids = automation_bool(object, "exactTargetIds", false)?;
-    if let Some(previous) = object.get("previousInstancePaths").filter(|v| !v.is_null()) {
-        args.previous_instance_paths = serde_json::from_value(previous.clone())
-            .context("previousInstancePaths must map settingsId to [segments, ordinals]")?;
+    if let Some(previous) = object.get("previousClassNames").filter(|v| !v.is_null()) {
+        args.previous_class_names = serde_json::from_value(previous.clone())
+            .context("previousClassNames must map settingsId to a class")?;
     }
     args.target_settings_id_files = automation_strings(object, "targetSettingsIdFiles")
         .into_iter()
@@ -902,10 +901,10 @@ pub(crate) fn pull_into_files(
         args.guard = Some(synced.guard());
     }
     args.last_sync = Some(synced.clone());
-    let state = synced.path.clone();
     let parsed_services = parse_services(&args.services)?;
     let info = bridge.cached_bridge_info_for_target(BridgeTarget::Main)?;
     let pending_ack = pending_change_ack(bridge, &parsed_services)?;
+    let last = synced.clone();
     let mut published = pull_publication(context, bridge, &info, args)?;
     let known = |path: &PathBuf| synced.hashes.contains_key(path);
     published.synced = published.conflicts.iter().any(known);
@@ -915,8 +914,8 @@ pub(crate) fn pull_into_files(
         &published.settled,
         published.both.clone(),
     )?;
-    forget_told_changes(&state, &published.publish_paths)?;
-    crate::automation::reconcile::learn_pulled(context, bridge, &published.publish_paths)?;
+    forget_told_changes(&last.path, &published.publish_paths)?;
+    crate::automation::reconcile::learn_pulled(context, bridge, &last, &published.publish_paths)?;
     let mut result = pull_summary(&parsed_services, &published);
     if let Some((seq, runtime_id)) = pending_ack {
         let confirmed = pulled_services(context, parsed_services, &published.conflicts);
@@ -1224,7 +1223,7 @@ fn prepare_studios_for_update(parameters: &Value, bridge: &BridgeServer) -> Resu
         if studio.local && local_action == "ask" {
             unreachable!("local Studio ask mode is rejected above");
         }
-        if let Err(error) = input_inject::terminate_studio_process(studio.pid) {
+        if let Err(error) = crate::studio::automation::end_studio(studio.pid) {
             for target in &targets {
                 let _ = workflows::launch_exact_studio(
                     target.file.as_deref(),
@@ -1328,7 +1327,7 @@ fn close_studio_by_pid(
             state.clear_studio_launch(affected_context);
         }
         let end = crate::app::profile::span("close Studio: end its process");
-        input_inject::terminate_studio_process(studio.pid)?;
+        crate::studio::automation::end_studio(studio.pid)?;
         drop(end);
         let _retire = crate::app::profile::span("close Studio: retire its runtime");
         bridge.retire_runtime(&studio.runtime_id);
@@ -1347,7 +1346,7 @@ fn close_studio_by_pid(
         &crate::studio::diagnosis::studio_process_ids(),
     )?;
     let end = crate::app::profile::span("close Studio: end its process");
-    input_inject::terminate_studio_process(pid)?;
+    crate::studio::automation::end_studio(pid)?;
     drop(end);
     Ok(json!({ "closed": true, "pid": pid, "connected": false }))
 }
@@ -1416,7 +1415,7 @@ fn close_studio(
     state.remember_studio_target(context, target.clone());
     state.clear_studio_launch(context);
     let end = crate::app::profile::span("close Studio: end its process");
-    input_inject::terminate_studio_process(pid)?;
+    crate::studio::automation::end_studio(pid)?;
     drop(end);
     let _retire = crate::app::profile::span("close Studio: retire its runtime");
     bridge.retire_runtime(&info.runtime_id);
@@ -2403,7 +2402,7 @@ fn luau_operation(
         synced.advance(&[], &[], std::iter::empty(), settled)?;
     }
     if step {
-        crate::studio::automation::attach_movers(&mut answer, Path::new(&context.root));
+        crate::studio::automation::attach_script_notes(&mut answer, Path::new(&context.root));
         crate::studio::automation::attach_step_errors(
             &mut answer,
             bridge,
@@ -2641,7 +2640,9 @@ fn automation_dispatch_operation(
                 };
                 wait_for_play_target(bridge, bridge_wait_seconds, target)?;
             }
-            shot_result(&parsed, bridge)
+            let mut answer = shot_result(&parsed, bridge)?;
+            crate::studio::automation::attach_script_notes(&mut answer, Path::new(&context.root));
+            Ok(answer)
         }
         op::GROUND_MOVES => {
             wait_for_play_target(bridge, bridge_wait_seconds, BridgeTarget::Edit)?;
@@ -4455,7 +4456,7 @@ fn package_action_result(
         let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &runtime.runtime_id)?;
         (runtime.runtime_id, pid)
     };
-    let title = input_inject::studio_window_title(pid)?;
+    let title = crate::studio::input::studio_window_title(pid)?;
     let action = match operation {
         op::PACKAGE_DESYNC => crate::studio::native::serializer::PackageAction::Desync,
         op::PACKAGE_PUBLISH => crate::studio::native::serializer::PackageAction::Publish,
@@ -5644,7 +5645,7 @@ fn plays(bridge: &BridgeServer) -> bool {
 /// Waits for the plugin channel of a request's target. A Play target of a
 /// window with no Play runtime connected at all fails at once: the wait could
 /// only end in the same error.
-fn wait_for_play_target(
+pub(crate) fn wait_for_play_target(
     bridge: &BridgeServer,
     wait_seconds: f64,
     target: BridgeTarget,

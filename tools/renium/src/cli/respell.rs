@@ -282,6 +282,19 @@ impl<'a> Line<'a> {
             return Some(again);
         }
         let unknown = named(error, ContextKind::InvalidArg);
+        // A place on the far side of the origin (`go -300,60`) is no option.
+        let point = again.iter_mut().find(|word| {
+            let word = word.to_string_lossy();
+            word.starts_with(&unknown)
+                && word.contains(',')
+                && word
+                    .split(',')
+                    .all(|axis| axis.trim().parse::<f64>().is_ok())
+        });
+        if let Some(point) = point {
+            *point = format!(" {}", point.to_string_lossy()).into();
+            return Some(again);
+        }
         let at = again.iter().position(|argument| {
             let argument = argument.to_string_lossy();
             let rest = argument.strip_prefix(&unknown);
@@ -526,7 +539,12 @@ impl<'a> Line<'a> {
                 format!("{unknown} is given twice; give it once")
             }
             ErrorKind::ArgumentConflict => {
-                format!("{unknown} and {other} exclude each other; leave one out")
+                let option = |usage: &str| match usage.starts_with('-') {
+                    true => usage.split(' ').next().unwrap_or_default().to_string(),
+                    false => usage.to_string(),
+                };
+                let (one, other) = (option(&unknown), option(&other));
+                format!("{one} and {other} exclude each other; leave one out")
             }
             ErrorKind::InvalidValue if error.get(ContextKind::ValidValue).is_some() => {
                 let value = named(error, ContextKind::InvalidValue);
@@ -617,6 +635,10 @@ mod tests {
                 &["co", "--grep", "shopw"][..],
             ),
             (&["co", "--tail", "20"], &["co", "--limit", "20"]),
+            (
+                &["go", "-300,60", "Shop.Door", "-4,-5.5,6", "-p1"],
+                &["go", " -300,60", "Shop.Door", " -4,-5.5,6", "-p1"],
+            ),
             (
                 &["co", "--last=30", "-p", "1"],
                 &["co", "--limit=30", "-p", "1"],
@@ -834,6 +856,10 @@ mod tests {
             ),
             (&["sr", "--outline"], "Add TARGET... to `rbx sr --outline`"),
             (&["sg", "a", "-o", "-c"], "exclude each other"),
+            (
+                &["sc", "--frames-ms", "0,90", "--crop", "Shop"],
+                "--frames-ms and --crop exclude each other; ",
+            ),
             (&["co", "--level", "loud"], "--level LEVEL takes "),
             (&["wait", "''"], "an empty text is always true; "),
             (

@@ -272,7 +272,7 @@ local function run(role, code, timeoutSeconds, names, file)
 			file = file,
 		})
 	end)
-	return result, now - started
+	return result, now - started, api
 end
 
 local SAMPLER = "for sample = 1, 8 do task.wait(50) print(sample) end return 'measured'"
@@ -289,7 +289,8 @@ for _, role in { "edit", "play-server", "play-client" } do
 	local late = run(role, "print('before') _G.busy(5) task.wait(60)", 3)
 	assert(late.timedOut and #late.output == 1, `{role}: a run that worked past its limit before it yielded keeps its output`)
 end
-local failed = run("play-server", "print('before') _G.logError('broke') task.wait(60)", 200)
+local failed, _, api = run("play-server", "print('before') _G.logError('broke') task.wait(60)", 200)
+assert(#api.getConsoleOutput({ stepErrors = true }).errors == 0, "the next step does not tell a failed run's error again")
 assert(string.find(failed.error, "broke", 1, true) and #failed.output == 1, "a run ended by a logged error keeps its output")
 assert(run("play-server", "syntax error", 1).timedOut, "a chunk that never starts still ends at its limit")
 for _, parent in { services.ServerScriptService, playerScripts } do
@@ -316,6 +317,8 @@ for role, parent in { edit = false, ["play-server"] = services.ServerScriptServi
 		assert(named.results[3]._type == "Nil" and named.results[4] == true, `{role}: a name that exists stays`)
 	end
 	assert(not parent or #parent.children == 1, `{role}: one set of modules serves every chunk`)
+	local count = run(role, "return select('#', ...)", 10)
+	assert(count.ok and count.results[1] == 0, `{role}: a chunk takes ... like a script: {count.error}`)
 	local broken = run(role, "\nlocal who = me\nerror('broke at ' .. who)", 10, { "me" }, "probe.luau")
 	assert(string.find(broken.error, "probe%.luau\"?%]?:3: broke at found me"), `{role}: {broken.error}`)
 	assert(role == "edit" or not string.find(broken.error, "\n"), `{role}: no line of Renium's own: {broken.error}`)

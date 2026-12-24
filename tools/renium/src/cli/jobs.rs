@@ -84,7 +84,10 @@ const JOBS: &[(&str, &str)] = &[
     ("mv", "reparent"),
     ("rn", "rename"),
     ("cmp", "diff compare changed difference"),
-    ("inp", "click tap press button drag key keyboard mouse"),
+    (
+        "inp",
+        "click tap press button drag key keyboard mouse touch finger pinch",
+    ),
     ("go", "walk jump point"),
     ("do", "check kept again"),
     ("dev", "phone tablet mobile device switch"),

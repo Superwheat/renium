@@ -147,6 +147,16 @@ pub(crate) enum Presence {
     Absent,
 }
 
+/// How long a request that asked to wait `wait_seconds` may be held by a Studio
+/// that is still starting. One that asks for less than the default does its
+/// work without Studio, so it goes on.
+pub(crate) fn starting_wait(found: &Presence, wait_seconds: f64) -> Duration {
+    match found {
+        Presence::Starting if wait_seconds >= DEFAULT_WAIT_SECONDS => STUDIO_CONNECT_WAIT,
+        _ => Duration::ZERO,
+    }
+}
+
 /// What `rbx ro` answers it would open for the project; null where it names
 /// no place or `--place` asks for another.
 pub(crate) fn known_place(project: Option<&Path>) -> Value {
@@ -327,6 +337,21 @@ mod tests {
             "a project that names no place is refused"
         );
         crate::daemon::TEST_DAEMON.set(None);
+    }
+
+    #[test]
+    fn only_work_that_needs_studio_waits_for_one_that_is_starting() {
+        for (found, asked, waited) in [
+            (
+                Presence::Starting,
+                DEFAULT_WAIT_SECONDS,
+                STUDIO_CONNECT_WAIT,
+            ),
+            (Presence::Starting, 1.0, Duration::ZERO),
+            (Presence::Unconnected, 60.0, Duration::ZERO),
+        ] {
+            assert_eq!(starting_wait(&found, asked), waited);
+        }
     }
 
     #[test]

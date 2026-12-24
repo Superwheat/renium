@@ -18,10 +18,10 @@ use walkdir::WalkDir;
 use crate::app::output::print_json_output;
 use crate::app::timing::{log_timing, set_quiet_timings};
 use crate::bytecode::edit::{
-    bytecode_service_name, collect_settings_subtree_preorder, insert_unique_rbx_path,
-    instance_path_key, instance_path_parts_key, next_editor_settings_id_fast,
-    path_ordinals_from_value, path_segments_from_value, push_stored_instances,
-    stored_instances_push, unique_editor_child_name,
+    bytecode_service_name, collect_settings_subtree_preorder, fresh_id_start,
+    insert_unique_rbx_path, instance_path_key, instance_path_parts_key,
+    next_editor_settings_id_fast, path_ordinals_from_value, path_segments_from_value,
+    push_stored_instances, stored_instances_push, unique_editor_child_name,
 };
 use crate::bytecode::explorer::explorer_daemon_services;
 use crate::bytecode::references::PlacedStores;
@@ -3010,6 +3010,27 @@ pub(crate) fn merge_build_into_base_dom(
     (dom, kept)
 }
 
+/// Studio adds the containers of a service only together with the service: a
+/// StarterPlayer saved without StarterPlayerScripts gives no player a camera
+/// or controls.
+fn add_engine_containers(dom: &mut RbxWeakDom, service: RbxRef) {
+    let Some(instance) = dom.get_by_ref(service) else {
+        return;
+    };
+    if instance.class != "StarterPlayer" {
+        return;
+    }
+    let held = (instance.children().iter())
+        .filter_map(|child| dom.get_by_ref(*child))
+        .map(|child| child.class)
+        .collect::<Vec<_>>();
+    for class in crate::roblox::services::engine_containers("StarterPlayer") {
+        if !held.iter().any(|held| held == class) {
+            dom.insert(service, RbxInstanceBuilder::new(*class));
+        }
+    }
+}
+
 /// The stores of a project built into a place.
 pub(crate) struct ProjectPlace {
     dom: RbxWeakDom,
@@ -3101,12 +3122,24 @@ impl ProjectPlace {
         } else {
             crate::rbx::encode::finish_place_dom(&mut dom);
         }
-        let has_lighting = roots.iter().any(|root| {
-            (dom.get_by_ref(*root)).is_some_and(|instance| instance.class == "Lighting")
+        let holds = |class: &str| {
+            let instances = roots.iter().filter_map(|root| dom.get_by_ref(*root));
+            instances
+                .into_iter()
+                .any(|instance| instance.class == class)
+        };
+        let lighting = (!holds("Lighting")).then(crate::rbx::encode::unconverted_lighting);
+        // A place without this service runs the old chat, which Roblox removed.
+        let chat = (base.is_none() && !holds("TextChatService")).then(|| {
+            let version = rbx_dom_weak::types::Enum::from_u32(1);
+            RbxInstanceBuilder::new("TextChatService").with_property("ChatVersion", version)
         });
-        if !has_lighting {
-            let root = dom.root_ref();
-            roots.push(dom.insert(root, crate::rbx::encode::unconverted_lighting()));
+        let root = dom.root_ref();
+        for service in [lighting, chat].into_iter().flatten() {
+            roots.push(dom.insert(root, service));
+        }
+        for root in &roots {
+            add_engine_containers(&mut dom, *root);
         }
         notes.extend(settle_outside_references(
             &mut dom,
@@ -3427,7 +3460,7 @@ pub(crate) fn import_rbx_dom_into_document(
         .iter()
         .map(|instance| instance.settings_id.clone())
         .collect::<HashSet<_>>();
-    let mut next_settings_id_seed = document.instances.len();
+    let mut next_settings_id_seed = fresh_id_start(document.instances.len());
     let mut new_index_by_ref = HashMap::with_capacity(refs_preorder.len());
     let mut settings_id_by_ref = HashMap::with_capacity(refs_preorder.len());
     let mut imported_settings_ids = Vec::with_capacity(refs_preorder.len());

@@ -12,7 +12,7 @@ use walkdir::WalkDir;
 
 use crate::bytecode::edit::{
     BytecodeCloneRefMap, CloneRefMapInput, build_clone_ref_map, collect_settings_subtree_preorder,
-    instance_path_parts_key, next_editor_settings_id_fast, path_at,
+    fresh_id_start, instance_path_parts_key, next_editor_settings_id_fast, path_at,
     plan_editor_source_file_removals, ref_old_index, remap_internal_clone_refs_in_record,
 };
 use crate::bytecode::references::PlacedStores;
@@ -41,10 +41,10 @@ use crate::system::files::{
     is_service_settings_file_name, path_extension_is, path_key, service_settings_path,
     set_path_readonly, strip_extended_prefix, validate_filesystem_instance_name, write_utf8_file,
 };
-use crate::system::tools::{run_checked_external_tool, run_git_checked};
+use crate::system::tools::run_git_checked;
 
 pub(crate) const RENIUM_STORE_EXTENSION: &str = "renium";
-pub(crate) const RENIUM_DIR_GITIGNORE: &str = "# Renium local state. Configuration and link.lock.json remain tracked.\ncache/\ndiagnostics/\neditor-history/\neditor-property-batches/\nimport-backups/\nsnapshots/\nsync-base/\nconflicts/\nbuild/\nbuild-staging/\nnested-syncback/\nadapter-baseline.json\nlink-cache/\nlive-watch-state.*\nreconcile/\nimport-settlement/\nstore-migration/\nreports/\nimport-base.json\nmap-cache.json\nstudio-target.json\nlast-start.json\nplace-facts.json\n";
+pub(crate) const RENIUM_DIR_GITIGNORE: &str = "# Renium local state. Configuration and link.lock.json remain tracked.\n/*\n!/.gitignore\n!/config.json\n!/link.lock.json\n!/uploads.json\n";
 
 mod commands;
 mod pull;
@@ -57,7 +57,9 @@ pub(crate) use commands::{
     link_add, link_apply, link_break, link_delete_package, link_move_target, link_pack, link_status,
 };
 pub(crate) use pull::{PullLinkRestore, StudioOverrides};
-pub(crate) use shared::{propagate_shared_links_from, shared_link_sources_touched};
+pub(crate) use shared::{
+    behind_shared_note, propagate_shared_links_from, shared_link_sources_touched,
+};
 pub(crate) use wally::{WallyMissing, sync_wally_packages, sync_wally_packages_result};
 
 const LINK_MANIFEST_VERSION: u32 = 1;
@@ -856,7 +858,7 @@ fn resolve_wally_source(
     let packages_dir = project_root.join("Packages");
     let index_dir = packages_dir.join("_Index");
     if !index_dir.exists() && !offline {
-        run_checked_external_tool("wally install", wally_path, &["install"], project_root)?;
+        wally::install_packages(wally_path, project_root)?;
     }
     if !index_dir.exists() {
         bail!(
@@ -2509,7 +2511,7 @@ fn materialize_package_root(
     let (package_path_segments, package_path_ordinals) =
         build_editor_instance_path_parts(package, "");
     let mut existing_ids = HashSet::new();
-    let mut seed = document.instances.len();
+    let mut seed = fresh_id_start(document.instances.len());
     let mut new_index_by_pkg = HashMap::new();
     let mut new_settings_ids = Vec::with_capacity(package.instances.len());
     let mut instances = Vec::with_capacity(package.instances.len());
@@ -2748,7 +2750,7 @@ fn materialize_package_target(
         .iter()
         .map(|instance| instance.settings_id.clone())
         .collect();
-    let mut seed = document.instances.len();
+    let mut seed = fresh_id_start(document.instances.len());
     let mut new_index_by_pkg: HashMap<usize, usize> = HashMap::new();
     let mut new_settings_ids = Vec::new();
 

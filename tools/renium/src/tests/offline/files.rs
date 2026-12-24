@@ -14,7 +14,7 @@ fn exported(format: &str, output: &str, root_id: &str, instances: usize) -> Valu
     })
 }
 
-fn git(folder: &Path, args: &[&str]) -> bool {
+pub(super) fn git(folder: &Path, args: &[&str]) -> bool {
     std::process::Command::new("git")
         .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
         .args(["-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"])
@@ -330,10 +330,10 @@ fn built(format: &str, output: &str) -> Value {
         "base": null,
         "baseSource": null,
         "format": format,
-        "instances": 15,
+        "instances": 16,
         "ok": true,
         "output": output,
-        "serviceCount": 4,
+        "serviceCount": 5,
         "services": ["Workspace", "ReplicatedStorage", "ServerScriptService"],
         "warning": null,
     })
@@ -351,7 +351,7 @@ fn assert_place_query_values(fx: &Fixture, file: &str) {
             "input": format!("<root>/{}", Path::new(file).file_name().unwrap().to_str().unwrap()),
             "matches": [{"className": "Part", "name": "Door", "path": ["Workspace", "Lobby", "Door"], "props": {"Anchored": true, "Color": {"_type": "Color3", "b": 0.0, "g": 0.501960813999176, "r": 1.0}}}],
             "ok": true,
-            "searched": 15,
+            "searched": 16,
         })
     );
     assert_eq!(
@@ -550,6 +550,30 @@ fn every_comma_separated_option_can_be_repeated() {
 }
 
 #[test]
+fn a_built_place_has_the_folders_studio_gives_only_a_new_starter_player() {
+    let fx = Fixture::new("built-starter-player");
+    let look = fx.path("src/StarterPlayer/StarterCharacterScripts/Look.client.luau");
+    fs::create_dir_all(Path::new(&look).parent().unwrap()).unwrap();
+    fs::write(look, "print(1)\n").unwrap();
+    let place = fx.path("build.rbxl");
+    fx.text(&["bep", "-r", &fx.path(""), "-o", &place]).ok();
+    let found = fx.json(&["q", &place, "is:Instance", "--all"]).ok();
+    let paths = found["matches"].as_array().unwrap().iter();
+    let paths = paths.map(|found| found["path"].as_array().unwrap());
+    let paths = paths.map(|names| Vec::from_iter(names.iter().filter_map(Value::as_str)).join("."));
+    let mut paths = Vec::from_iter(paths.filter(|path| path.starts_with("StarterPlayer.")));
+    paths.sort_unstable();
+    assert_eq!(
+        paths,
+        [
+            "StarterPlayer.StarterCharacterScripts",
+            "StarterPlayer.StarterCharacterScripts.Look",
+            "StarterPlayer.StarterPlayerScripts",
+        ]
+    );
+}
+
+#[test]
 fn export_place_builds_the_project_and_queries_read_the_saved_values() {
     let fx = Fixture::new("export-place");
     let root = fx.path("");
@@ -597,8 +621,8 @@ fn export_place_builds_the_project_and_queries_read_the_saved_values() {
         fx.text(&[&build[..], &repeated].concat()).ok()["services"],
         partial["services"]
     );
-    assert_eq!(partial["serviceCount"], json!(3));
-    assert_eq!(partial["instances"], json!(14));
+    assert_eq!(partial["serviceCount"], json!(4));
+    assert_eq!(partial["instances"], json!(15));
     assert_eq!(
         fx.text(&["bep", "-r", &root, "-o", &place_text, "-s", "Bogus"])
             .err(),
@@ -1281,8 +1305,33 @@ fn one_script_or_path_against_a_revision(fx: &Fixture, place: &str, project: &st
     assert!(refused.error.is_some());
     assert_eq!(told(&[script]).ok()["changed"], 1);
     assert_eq!(told(&["Workspace.New"]).ok()["added"], 1);
+    let both = told(&[script, "Workspace.New"]).ok();
+    assert_eq!([&both["changed"], &both["added"]], [1, 1]);
+    let third = fx.text(&["cmp", "HEAD", "HEAD", "main", "--project", project]);
+    assert!(third.err().contains("main is a third side"));
     let one = fx.text(&["cmp", script, "--project", project]).err();
     assert!(one.contains(&format!("`rbx cmp HEAD {script}`")), "{one}");
+}
+
+fn the_history_of_an_instance_and_a_clean_clone(fx: &Fixture, project: &str) {
+    let log = |of: &[&str]| fx.text(&[&["cmp"], of, &["--log", "--project", project]].concat());
+    let listed = log(&["feature", "Workspace.New"]).ok();
+    let commit = &listed["commits"][0];
+    assert_eq!([&commit["subject"], &commit["author"]], ["new", "t"]);
+    assert_eq!(
+        [&commit["added"], &listed["commits"][1]],
+        [&json!(1), &Value::Null]
+    );
+    assert_eq!(log(&["feature", "Lighting"]).ok()["commits"], json!([]));
+    assert!(git(&fx.root, &["checkout", "-q", "-f", "feature"]));
+    let checked = fx.text(&["ck", "--project", project]).value;
+    let note = "nothing changed since the last commit: checked every script of the project";
+    assert_eq!(checked["note"], note, "{checked}");
+    assert!(
+        log(&["feature", "Workspace.Nope"])
+            .err()
+            .contains("was not found")
+    );
 }
 
 #[test]
@@ -1379,4 +1428,5 @@ fn export_place_writes_asset_ids_in_the_form_studio_reads() {
         assert_eq!(ranged["added"], added, "{range}");
         assert_eq!(ranged["removed"], removed, "{range}");
     }
+    the_history_of_an_instance_and_a_clean_clone(&fx, &project);
 }

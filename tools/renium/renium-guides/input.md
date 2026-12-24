@@ -13,7 +13,7 @@ rbx inp -p 1 hold W 700            # holds up to 60 s
 rbx inp -p 1 drag "Settings.Volume.Knob" 315,430
 rbx go "Workspace.Shop.Door" -p 1
 rbx go Obby.Stage1 Obby.Stage2 Obby.Finish -p 1   # a course, in order
-rbx go 745,40,510 -p 1             # a position; --pos=-745,40,510 when it starts with a minus
+rbx go 745,40,510 -p 1             # a position
 rbx go Obby.Stage1 Obby.Finish     # without Play: the way as planned in Edit
 rbx go 1500,900 -p 1               # X,Z: onto the ground there, however high it is
 rbx wait "workspace:GetAttribute('Ready') ~= nil" -c -t 20
@@ -26,7 +26,7 @@ A click waits up to 2 s for a hidden or covered target; when another menu is ope
 Otherwise the error lists what takes a click now, nearest to the target first (`Clickable now: Main.Shop.Buy, ...`, up to 12 paths), so the retry needs no `ui` call. `Name[n]` selects duplicates in the client's own child order, which for replicated world parts can differ from Edit's.
 
 `inp move X,Y` moves the game's mouse: hover events fire and `Mouse.Target` follows it. A point under Roblox's own UI (chat, player list, top bar icons) is still delivered to the game, with that element hidden for the moment; the result then carries `throughSystemUi`, meaning a player could not have clicked there. The Roblox menu button's corner stays refused.
-While the game holds the mouse (first person, a camera turned with the right button held), a move turns the camera instead: by the way from where the game holds it, the middle of the view in first person, to `X,Y`, and the same move again turns it further. A drag turns it by its own way, so `right-drag 400,300 600,300` turns the default camera. The user's own mouse stays free all the while. Once the user has had that Studio in front and left it, Roblox gives a first-person game there no more mouse until the place is opened anew, and a move answers `nothing on screen or on the player`; `right-drag` still turns the default camera.
+While the game holds the mouse (first person, a camera turned with the right button held), a move turns the camera instead: by the way from where the game holds it, the middle of the view in first person, to `X,Y`, and the same move again turns it further. A drag turns it by its own way, so `right-drag 400,300 600,300` turns the default camera. The user's own mouse stays free all the while. Under an open menu or a `Modal` button Roblox leaves such a game's mouse free, and a move that therefore turned nothing says so in the `note` of its hit.
 
 `go PATH...` walks and jumps to each part or model in order at the character's own speed and jump height, over gaps, steps and moving platforms, and never teleports without `--tp`, so a pass proves the course can be finished.
 It keeps clear of parts whose `Touched` is connected where another way exists, jumps over kill bricks, and does not climb trusses or time moving kill parts and vanishing platforms.
@@ -62,7 +62,7 @@ The answer says what the input did in `changed`, nearest to the pressed element 
 {"changed":["opened Main.Shop 'Item Shop'; buttons: Close, List.Sword.Buy, List.Shield.Buy","Main.HUD.Coins.Text: '100' -> '50'","me.leaderstats.Coins 100 -> 50"],"verifiedClicks":1}
 ```
 
-It holds up to 12 lines: a Roblox menu that opened or closed over the game, windows that opened and closed, texts (long ones from the word that differs), leaderstats, other values and attributes of the player, where the character went, its health and the tool in its hand, the sounds that started, with ID, loudness (0 to 1000 before the volume) and volume (`played Workspace.Sword.Hit rbxassetid://123 (loudness 310 at volume 0.5)`), and what a gamepad selected (`selected Shop.Buy -> Shop.Close`, `selected Shop.Buy, as before`, `the gamepad's pointer is on Shop.Buy`); with little else, also what moved or changed color. Without an effect within 0.7 s, the server's answer included, it is one line: `nothing on screen or on the player`, `only the camera turned`, `nothing but the look of PATH` (only the pressed element reacted), or `nothing but what changes by itself: ...` with the timers and counters that went on meanwhile. What the input did to the world is not in it: ask with `--result` or on the server.
+It holds up to 12 lines: a Roblox menu that opened or closed over the game, windows that opened and closed, texts (long ones from the word that differs), leaderstats, other values and attributes of the player, where the character went, its health and the tool in its hand, whom the camera follows, the sounds that started, with their seconds after the input, length and volume at the player's ear (`played SoundService.Click: 0 0.03, 2 times, 0.4 s long, volume 0.5`) and what is wrong with them (`plays twice at once`), and what a gamepad selected (`selected Shop.Buy -> Shop.Close`, `selected Shop.Buy, as before`, `the gamepad's pointer is on Shop.Buy`); with little else, also what moved or changed color. Without an effect within 0.7 s, the server's answer included, it is one line: `nothing on screen or on the player`, `only the camera turned`, `nothing but the look of PATH` (only the pressed element reacted), or `nothing but what changes by itself: ...` with the timers and counters that went on meanwhile. What the input did to the world is not in it: ask with `--result` or on the server.
 
 `--sample LUAU` reads an expression on that client every frame while the actions run and says in `samples` what it did, with the keys at their times: a table of names gives several, a condition the time it held. The first run of the same call stands under it, so after an edit the same line again is the comparison:
 
@@ -73,7 +73,7 @@ rbx inp -p 1 hold W 2s wait 1s --sample "{speed = root(me).AssemblyLinearVelocit
 ```text
 3 s, every 0.2 s from the first input; W 0 to 2
 fast: false 0, true 0.6 s; true for 1.42 s
-  first run, 4 min ago: false 0
+  first run, 4 min ago: always false
 speed: highest 41.2 at 1.9 s, lowest 0 at 0 s, end 0.1; 0 8.1 16 ...
   first run, 4 min ago: highest 16 at 0.31 s, lowest 0 at 0 s, end 0; 0 13.2 16 ...
 ```
@@ -100,6 +100,18 @@ The first action that fails stops the list and nothing after it runs, `--result`
 `drag FROM TO [MS]` presses at FROM, moves every frame for MS (default 300, up to 10 s) and releases at TO. `down` holds the button until `up`, across calls too (`heldButtons`); `up` alone lets go where the pointer is; each `move` is its own event. A failed action releases held keys, mouse buttons and gamepad input.
 Actions: `kd KEY`, `ku KEY`, `key KEY`, `hold KEY MS` or `key KEY 2s` (up to 60 s), `text STRING`, `click`/`right`/`down`/`up`/`right-down`/`right-up`/`su`/`sd` (wheel up, down)/`move`/`drag`/`right-drag` with a GUI path, a `Workspace.` part path or `X,Y` (`up` also without), `wait MS` (`300ms`, `0.3s`; up to 60 s), `dismiss [X,Y]`, `press LABEL|X,Y`.
 `down W` and `up W` hold and let go of the key when nothing on the screen is called W.
+
+Fingers, on a client started as a phone or tablet (`rbx play -s --device "iPhone 16 Pro"`), each with a number of its own:
+
+- `touch N PATH|X,Y` puts finger N down, `touch-move N PATH|X,Y|+X,+Y [MS]` slides it there (`+0,-80` counts from where it is; default 300 ms, up to 10 s) and `touch-up N` lifts it.
+- A `touch-move` goes on while the next actions run, `touch-up` and a second move of the same finger wait for it, and the list ends once every finger has arrived. A finger stays down across calls until `touch-up` or a failed action (`heldTouches`).
+- `pinch PATH|X,Y FROM TO [MS]` moves two fingers from FROM to TO pixels apart.
+
+```powershell
+# strafe with the left thumb, aim with the right one and tap Fire meanwhile
+rbx inp -p 1 touch 1 160,300 touch-move 1 +60,0 200 touch 2 500,150 touch-move 2 +150,0 1s wait 300 touch 3 Gun.Fire touch-up 3 wait 200 touch 3 Gun.Fire touch-up 3 touch-up 2 touch-up 1
+rbx inp -p 1 pinch 450,200 80 240 400
+```
 A key held with `kd` stays held across later `inp` calls until `ku`; the result lists `heldKeys` and `keysObserved` (whether the client saw each key change).
 
 A gamepad works on a Windows Play client (`-p N`). Its buttons go through the key actions `key`/`kd`/`ku`/`hold` under their KeyCode names: `ButtonA`, `ButtonB`, `ButtonX`, `ButtonY`, `ButtonL1`, `ButtonR1`, `ButtonL2`, `ButtonR2`, `ButtonL3`, `ButtonR3`, `ButtonStart`, `ButtonSelect`, `DPadUp`, `DPadDown`, `DPadLeft`, `DPadRight`.
