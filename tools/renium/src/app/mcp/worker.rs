@@ -558,15 +558,25 @@ pub(crate) fn run_worker() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::system::LockRecover;
 
     #[cfg(unix)]
     #[test]
-    fn a_worker_ends_with_the_program_it_runs() {
+    fn a_worker_ends_after_a_rest_and_with_the_program_it_runs() {
         use std::os::unix::fs::PermissionsExt;
         let program = crate::tests::support::temp_dir("replaced-worker").join("renium");
         std::fs::write(&program, "#!/bin/sh\ncat\n").unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let worker = Worker::spawn(&program, Path::new("/")).unwrap();
+        let rest = Duration::from_secs(60);
+        let server = super::super::Server::with_workers(program.clone(), "/".into(), true).unwrap();
+        for used in [Instant::now() - rest, Instant::now()] {
+            let worker = Worker::spawn(&program, Path::new("/")).unwrap();
+            server.workers.lock_recover().push((worker, used));
+        }
+        server.end_rested_workers(rest);
+        assert_eq!(server.workers.lock_recover().len(), 1);
+        let worker = server.take_worker().unwrap();
         assert!(worker.is_alive());
         let update = std::fs::File::options()
             .append(true)
