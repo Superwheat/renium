@@ -281,7 +281,7 @@ local function compileWithSandbox(source, chunkName, instrumentSource)
 	return loadedChunk, loadedError
 end
 
-local function createRunRequire(env, baseRequire, instrumentSource)
+local function createRunRequire(env, baseRequire, instrumentSource, changeSource)
 	local loaded = {}
 	local function runRequire(target)
 		if typeof(target) ~= "Instance" or not target:IsA("ModuleScript") then
@@ -294,7 +294,8 @@ local function createRunRequire(env, baseRequire, instrumentSource)
 		if cached ~= nil then
 			return cached.value
 		end
-		local chunk, compileError = compileWithSandbox(target.Source, "=" .. target:GetFullName(), instrumentSource)
+		local source = if changeSource then changeSource(target.Source) else target.Source
+		local chunk, compileError = compileWithSandbox(source, "=" .. target:GetFullName(), instrumentSource)
 		if chunk == nil then
 			error(tostring(compileError), 2)
 		end
@@ -5681,8 +5682,8 @@ updateMouse()
 				if #names > 0 then
 					local wanted = table.clone(names)
 					wanted.task = trackedTask
-					wanted.apart = function(globals)
-						return createRunRequire(setmetatable(globals, { __index = env }), baseEnv.require, instrumentSource)
+					wanted.apart = function(globals, changeSource)
+						return createRunRequire(setmetatable(globals, { __index = env }), baseEnv.require, instrumentSource, changeSource)
 					end
 					local given = table.create(#names)
 					for index, name in names do
