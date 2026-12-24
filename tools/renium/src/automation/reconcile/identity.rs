@@ -11,7 +11,7 @@ pub(crate) struct PairIdentity {
     pub(crate) local_file: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) struct LocalFileStamp {
     pub(crate) length: u64,
     pub(crate) modified_seconds: u64,

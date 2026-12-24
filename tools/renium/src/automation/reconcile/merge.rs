@@ -769,6 +769,10 @@ pub(crate) fn settle_script_paths(
         let [baseline_paths, editor_paths, studio_paths, merged_paths] = <[_; 4]>::try_from(paths)
             .ok()
             .context("Four copies of a store")?;
+        let baseline_paths = match baseline {
+            Some(baseline) => paths_as_held(baseline_paths, &baseline.entries),
+            None => baseline_paths,
+        };
         let merged_store = stores.into_iter().next_back().flatten();
         let merged_store = merged_store.context("The merge holds each store it settles")?;
         // Each side by the identities the merged store uses. Where the merge
@@ -862,11 +866,15 @@ pub(crate) fn settle_script_paths(
             placed.push(desired.clone());
         }
         let desired_paths = merged_paths.values().collect::<HashSet<_>>();
+        // Files that lost their store have no instance for a script they keep.
+        let kept = |path: &PathBuf| {
+            !editor.entries.contains_key(&settings_path) && merged.contains_key(path)
+        };
         let stale = baseline_paths
             .values()
             .chain(editor_paths.values())
             .chain(studio_paths.values())
-            .filter(|path| !desired_paths.contains(path))
+            .filter(|path| !desired_paths.contains(path) && !kept(path))
             .cloned()
             .collect::<BTreeSet<_>>();
         for path in stale {
@@ -1330,6 +1338,7 @@ pub(crate) fn merge_settings_entry(
             editor_script_paths: None,
         });
     }
+    let open_before = conflicts.open().len();
     if !first_pairing && editor.is_none() && studio.is_some() {
         // Studio's store may stand; the files' deletion may not empty the
         // service, so only Studio can be chosen.
@@ -1582,6 +1591,9 @@ pub(crate) fn merge_settings_entry(
     };
     let value = SnapshotEntry::File(
         pass("store merge: merged encoded", || match &rows {
+            // What waits for a decision may leave out an instance that holds
+            // others; nothing of it is applied.
+            Some(rows) if conflicts.open().len() > open_before => Ok(rows.files.store().to_vec()),
             Some(rows) if taken_from_files => rows.files.encoded(merged, None),
             Some(rows) => rows.studio.encoded(merged, aligned_studio.as_ref()),
             None => {

@@ -27,8 +27,8 @@ pub(crate) mod value_text;
 
 use crate::app::mcp::checks::quoted;
 use crate::app::output::{OutputMode, ReportedFailure, print_json_output};
-use crate::automation::reconcile::follow_moves_offline;
 use crate::automation::reconcile::history::{KeptFiles, keep_files, record_published_files};
+use crate::automation::reconcile::{InLine, follow_moves_offline};
 use crate::automation::tools::{has_script_extension, script_named};
 use crate::bytecode::answer::{EXAMPLES, Refusals, listed, listed_paths, unshared};
 use crate::bytecode::assign::{Assigned, Edits};
@@ -5855,6 +5855,7 @@ fn write_file_mutations(
         ]
     });
     let history = keep_files(replaced.chain(recased))?;
+    let in_line = InLine::before_write(writes.keys().chain(removals));
     let mut permission_paths = paths.clone();
     for (from, to, _) in &case_moves {
         permission_paths.push((*from).clone());
@@ -5925,6 +5926,9 @@ fn write_file_mutations(
         Ok(())
     })();
     let Err(error) = apply else {
+        if let Some(in_line) = in_line {
+            in_line.after_write(writes.keys().chain(removals));
+        }
         return Ok(());
     };
     history.into_iter().for_each(KeptFiles::withdraw);

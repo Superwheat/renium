@@ -15,7 +15,9 @@ use crate::project::structural::move_instances_between_service_stores;
 use crate::settings::tree::{
     editor_child_stems, editor_service_root_index, settings_children_by_parent,
 };
-use crate::system::files::{normalized_child_stem_key, sha256_hex};
+use crate::system::files::{
+    absolutize_for_daemon, normalized_child_stem_key, path_key, sha256_hex,
+};
 
 /// Where an instance stands: its service and the file names from there to it.
 type Place = Vec<String>;
@@ -128,11 +130,99 @@ pub(crate) fn follow_moves_offline(settings_file: &Path) -> Result<()> {
     let Some(loaded) = config::try_load_project(None, settings_file.parent())? else {
         return Ok(());
     };
+    if config::project_requires_temporary_stage(&loaded)? {
+        return Ok(());
+    }
     let source = absolutize_under(&loaded.root, &loaded.project.source_root);
+    let now = InLine::now(&loaded.root, &source)?;
+    if now.is_kept() {
+        IN_LINE.set(Some(now));
+        return Ok(());
+    }
     if let Some(synced) = latest_sync(&loaded.root)? {
+        IN_LINE.set(Some(now.clone()));
         follow_moves((&loaded.root, &source), &synced, None, Reach::Moves)?;
+        IN_LINE.take().unwrap_or(now).keep();
     }
     Ok(())
+}
+
+/// The script files and the stores of a project after a check for moved
+/// files, and after each write of a command since. While they stand so, no
+/// file moved and the next command need not read the stores to know.
+#[derive(Clone)]
+pub(crate) struct InLine {
+    state: PathBuf,
+    scripts: BTreeSet<String>,
+    stores: BTreeMap<String, LocalFileStamp>,
+}
+
+thread_local! {
+    static IN_LINE: std::cell::RefCell<Option<InLine>> = const { std::cell::RefCell::new(None) };
+}
+
+impl InLine {
+    fn now(root: &Path, source: &Path) -> Result<Self> {
+        let source = absolutize_for_daemon(source);
+        let scripts = script_files(&source)?;
+        let mut now = Self {
+            state: root.join(".renium").join(RECORD_DIR).join("in-line"),
+            scripts: scripts.iter().map(|path| path_key(path)).collect(),
+            stores: BTreeMap::new(),
+        };
+        let stores = services(&source)?.into_iter();
+        now.look(stores.map(|service| service_settings_path(&source.join(service))));
+        Ok(now)
+    }
+
+    fn look(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        for path in paths {
+            let key = path_key(&absolutize_for_daemon(&path));
+            if is_source_path(&path) {
+                self.scripts.remove(&key);
+                self.scripts.extend(path.is_file().then_some(key));
+            } else if crate::snapshot::export::is_store_path(&path) {
+                self.stores.remove(&key);
+                self.stores.extend(stamp(&path).map(|stamp| (key, stamp)));
+            }
+        }
+    }
+
+    fn digest(&self) -> String {
+        let hashed = ahash::RandomState::with_seeds(0, 0, 0, 0);
+        hashed.hash_one((&self.scripts, &self.stores)).to_string()
+    }
+
+    fn is_kept(&self) -> bool {
+        fs::read_to_string(&self.state).is_ok_and(|kept| kept == self.digest())
+    }
+
+    fn keep(self) {
+        let _ = fs::write(&self.state, self.digest());
+        IN_LINE.set(Some(self));
+    }
+
+    /// Before a command writes or removes files: None where another program
+    /// changed one of those stores since the check.
+    pub(crate) fn before_write<'a>(paths: impl Iterator<Item = &'a PathBuf>) -> Option<Self> {
+        let held = IN_LINE.take()?;
+        let mut now = held.clone();
+        now.look(
+            paths
+                .filter(|path| crate::snapshot::export::is_store_path(path))
+                .cloned(),
+        );
+        (now.stores == held.stores).then_some(held)
+    }
+
+    pub(crate) fn after_write<'a>(mut self, paths: impl Iterator<Item = &'a PathBuf>) {
+        self.look(paths.cloned());
+        self.keep();
+    }
+}
+
+fn stamp(path: &Path) -> Option<LocalFileStamp> {
+    local_file_stamp(path.to_str()).ok().flatten()
 }
 
 fn follow_moves(
@@ -198,7 +288,8 @@ fn follow_moves(
         let settles = |path: &&PathBuf| reach == Reach::Replacing || new(path);
         stores.settle_forms(files.iter().filter(settles))?;
     }
-    if changed.len() > 1 {
+    // Only a push asks which stores go together.
+    if bridge.is_some() && changed.len() > 1 {
         stores.follow_across(&changed)?;
     }
     Ok(stores.followed)
@@ -274,8 +365,19 @@ pub(crate) fn follow_before_push(
     if chosen.is_empty() {
         return place_script_files(context, bridge, &synced, args.replace_studio);
     }
-    let store = |path: &PathBuf| crate::snapshot::export::is_store_path(path);
-    let reach = match chosen.iter().any(store) {
+    let store = |path: &&PathBuf| crate::snapshot::export::is_store_path(path);
+    let lost = |path: &PathBuf| {
+        let path = absolutize_under(root, path);
+        !path.exists()
+            && (path.strip_prefix(root)).is_ok_and(|path| synced.hashes.contains_key(path))
+    };
+    let mut stores = chosen.iter().filter(store).peekable();
+    let sends_store = stores.peek().is_some();
+    if sends_store && stores.all(lost) {
+        // It is refused, so it leaves the files as they are.
+        return Ok(());
+    }
+    let reach = match sends_store {
         true if args.replace_studio => Reach::Replacing,
         true => Reach::Whole,
         false if chosen.iter().any(moved) => Reach::Moves,
@@ -554,6 +656,13 @@ impl Stores<'_> {
         service_settings_path(&self.source.join(service))
     }
 
+    /// Whether the files lost the store of `service`: what it held is not
+    /// known then, and its scripts stay as they are.
+    fn is_away(&self, service: &str) -> bool {
+        let store = self.file(service);
+        !store.is_file() && self.is_synced(&store)
+    }
+
     fn is_synced(&self, file: &Path) -> bool {
         let file = file.strip_prefix(self.root);
         file.is_ok_and(|file| self.synced.hashes.contains_key(file))
@@ -691,9 +800,7 @@ impl Stores<'_> {
             let Some(at) = script_place(self.source, path) else {
                 continue;
             };
-            // What a missing store held is not known, so its scripts stay.
-            let store = self.file(&at[0]);
-            if !store.is_file() && self.is_synced(&store) {
+            if self.is_away(&at[0]) {
                 continue;
             }
             let synced = self.is_synced(path);
@@ -961,11 +1068,21 @@ impl Stores<'_> {
             let Some(at) = script_place(self.source, path) else {
                 continue;
             };
-            let store = self.store(&at[0])?;
-            let Some(row) = store.at(&at).filter(|row| store.is_script(*row)) else {
-                continue;
+            let away = self.is_away(&at[0]);
+            let store = match away {
+                true => self.last(&at[0])?,
+                false => self.store(&at[0])?,
             };
-            let holds = !store.children[row].is_empty();
+            let row = store.at(&at).filter(|row| store.is_script(*row));
+            let holds = match row {
+                Some(row) => !store.children[row].is_empty(),
+                None if away => {
+                    let folder = self.source.join(at.iter().collect::<PathBuf>());
+                    let below = crate::automation::tools::script_files(&folder);
+                    below.iter().any(|file| file != path)
+                }
+                None => continue,
+            };
             let Some(form) = script_file_form(path, holds).filter(|form| !form.exists()) else {
                 continue;
             };

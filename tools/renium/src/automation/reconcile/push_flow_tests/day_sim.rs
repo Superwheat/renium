@@ -6,10 +6,14 @@
 //! attribute, a line of source. A command may drop a mark from both sides
 //! only where an edit dropped it before or a decision chose against it, may
 //! give back none an edit dropped, and names what it leaves on one side.
+//!
+//! Git takes the store of a service away for a while, and Studio saves its
+//! place now and then and opens it again without what came after.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use super::super::open_place::{OpenStudio, follow_studio};
 use super::super::sim::{Node, Op, Side, Tree, add_second_service, edit_freely, first_tree};
 use super::*;
 use crate::tests::support::{SimRng as Rng, run_seeds};
@@ -40,6 +44,17 @@ struct Day<'a> {
     /// What moved on disk since the last command, from where and to where.
     moved: Vec<[PathBuf; 2]>,
     sent: Rc<Cell<bool>>,
+    /// The stores Git took away, by their services.
+    away: BTreeMap<String, Vec<u8>>,
+    identity: PairIdentity,
+    place: PathBuf,
+    /// The seconds the place file was saved and Studio was started at.
+    clock: u64,
+    /// What the place file holds, and of its marks those Studio had dropped
+    /// and those no sync had seen.
+    saved: Tree,
+    saved_dropped: BTreeSet<String>,
+    saved_own: BTreeSet<String>,
 }
 
 /// What a command answered, and the side it was told to give way.
@@ -53,6 +68,8 @@ struct Answer {
     prefers: bool,
     /// The only service the command was for.
     one: Option<&'static str>,
+    /// It sent the files alone that Studio opened without.
+    lost: bool,
 }
 
 fn count(marks: &mut Marks, mark: impl Into<String>) {
@@ -423,14 +440,27 @@ impl<'a> Day<'a> {
         let paths = project_comparison_stage(context, &sync_services())?
             .publish_paths()
             .to_vec();
-        let day = Self {
+        let place = day_place(context)?;
+        let identity = PairIdentity {
+            local_file: Some(canonical_string(&place)?),
+            ..PairIdentity::from_context(context, fixture.bridge.as_ref().unwrap())?
+        };
+        write_record(context, &identity.pair_key(), &no_record(&identity))?;
+        let mut day = Self {
             context,
             bridge: fixture.bridge.as_ref().unwrap(),
             root: PathBuf::from(&context.root),
             coordinator: Coordinator::default(),
             scopes: Rc::new(service_scopes(context)?),
             paths,
-            studio: Rc::new(RefCell::new(tree)),
+            studio: Rc::new(RefCell::new(tree.clone())),
+            saved: tree,
+            saved_dropped: BTreeSet::new(),
+            saved_own: BTreeSet::new(),
+            away: BTreeMap::new(),
+            identity,
+            place,
+            clock: 1_000,
             rng,
             counter,
             synced: BTreeSet::new(),
@@ -441,7 +471,78 @@ impl<'a> Day<'a> {
             sent: Rc::default(),
         };
         fs::remove_file(day.root.join("instances/ReplicatedStorage.renium"))?;
+        day.save()?;
+        day.open()?;
         Ok(day)
+    }
+
+    fn save(&mut self) -> Result<()> {
+        self.clock += 100;
+        fs::write(&self.place, self.clock.to_string())?;
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&self.place)?
+            .set_modified(UNIX_EPOCH + Duration::from_secs(self.clock))?;
+        self.saved = self.studio.borrow().clone();
+        self.saved_dropped.clone_from(&self.dropped[1]);
+        self.saved_own = (studio_marks(&self.saved).into_keys())
+            .filter(|mark| !self.synced.contains(mark))
+            .collect();
+        Ok(())
+    }
+
+    fn open(&mut self) -> Result<()> {
+        self.clock += 100;
+        let studio = OpenStudio {
+            runtime_id: self.clock.to_string(),
+            pid: 7,
+            started: self.clock,
+        };
+        follow_studio(self.context, &self.identity, Some(studio)).map(drop)
+    }
+
+    /// Studio opens its place again: what came after the save is gone there,
+    /// and what the files have of it is to be sent again.
+    fn reopen(&mut self) -> Result<()> {
+        let [mut files, before] = self.marks()?;
+        files.extend(self.away_marks()?);
+        *self.studio.borrow_mut() = self.saved.clone();
+        self.bridge.verified_full_pushes.lock_recover().clear();
+        let after = studio_marks(&self.studio.borrow());
+        let [gone, back] = [(&before, &after), (&after, &before)].map(|(had, has)| {
+            let marks = had.keys().filter(|mark| !has.contains_key(*mark));
+            let marks = marks.filter(|mark| !files.contains_key(*mark));
+            marks.cloned().collect::<Vec<_>>()
+        });
+        let dropped = &self.saved_dropped;
+        self.dropped[1].retain(|mark| !files.contains_key(mark) || dropped.contains(mark));
+        self.dropped[1].extend(gone);
+        let dropped = dropped.iter().filter(|mark| !after.contains_key(*mark));
+        self.dropped[1].extend(dropped.cloned());
+        self.dropped[0].extend(back);
+        for dropped in &mut self.dropped {
+            dropped.retain(|mark| !self.saved_own.contains(mark) || !after.contains_key(mark));
+        }
+        self.synced.retain(|mark| after.contains_key(mark));
+        self.open()
+    }
+
+    /// Git takes the store of `service` away, or brings it back.
+    fn take_store(&mut self, service: &str) -> Result<String> {
+        let store = self.root.join(&self.scopes[service][0]);
+        if let Some(bytes) = self.away.remove(service) {
+            if !store.is_file() {
+                fs::write(&store, bytes)?;
+                self.leaving.extend(self.fileless_marks()?);
+                self.dropped[0].extend(self.leaving.iter().cloned());
+            }
+            return Ok(format!("Git: {service} is back"));
+        }
+        if store.is_file() {
+            self.away.insert(service.to_string(), fs::read(&store)?);
+            fs::remove_file(&store)?;
+        }
+        Ok(format!("Git: {service} is away"))
     }
 
     fn fresh(&mut self) -> u64 {
@@ -542,6 +643,21 @@ impl<'a> Day<'a> {
         }
         for name in names {
             count(&mut marks, name);
+        }
+        Ok(marks)
+    }
+
+    /// What only the stores hold that Git took away.
+    fn away_marks(&self) -> Result<Marks> {
+        let mut marks = Marks::new();
+        for bytes in self.away.values() {
+            for row in &decode_settings_bytecode(bytes)?.instances {
+                let values = row.properties.values().chain(row.attributes.values());
+                let values = values.filter_map(text).map(str::to_string);
+                for mark in values.chain([row.name.clone()]) {
+                    count(&mut marks, mark);
+                }
+            }
         }
         Ok(marks)
     }
@@ -679,6 +795,9 @@ impl<'a> Day<'a> {
     fn edit_files(&mut self) -> Result<String> {
         let before = self.file_marks(None)?;
         let kind = self.rng.below(12);
+        if !self.away.is_empty() && matches!(kind, 3..=8) {
+            return Ok("files: nothing moves while a store is away".into());
+        }
         let scripts = self.scripts()?;
         let fresh = self.fresh();
         let service = ["ReplicatedStorage", "ServerStorage"][self.rng.below(2)];
@@ -975,7 +1094,15 @@ impl<'a> Day<'a> {
         let one = (self.rng.below(4) == 0)
             .then(|| ["ReplicatedStorage", "ServerStorage"][self.rng.below(2)]);
         let of_one = one.map_or(String::new(), |service| format!(" -s {service}"));
+        let lost = super::super::open_place::lost_work(self.context, self.bridge)?;
         match kind {
+            0..=5 if !lost.paths.is_empty() => {
+                let mut args = automation_push_args(self.context, &json!({}), false)?;
+                let paths = lost.paths.iter().map(|path| self.root.join(path));
+                args.changed_paths = paths.collect();
+                log.push(format!("lost work {:?}", lost.paths));
+                self.push(args, None, true)
+            }
             0..=3 => {
                 let mut args = automation_push_args(self.context, &json!({}), false)?;
                 args.changed_paths =
@@ -986,24 +1113,7 @@ impl<'a> Day<'a> {
                     "ps{of_one}{}",
                     if replaces { " --replace-studio" } else { "" }
                 ));
-                follow_before_push(self.context, self.bridge, &mut args)?;
-                let answer = match selected_push_delta_services(self.context, &args)? {
-                    Some(services) => {
-                        push_project_delta(self.context, self.bridge, &services, args, None)
-                    }
-                    None => {
-                        push_project_replacement(self.context, self.bridge, &sync_services(), args)
-                    }
-                };
-                let answer = answer.context("ps")?;
-                Ok(Answer {
-                    held: answer["ok"] == false,
-                    text: Value::Object(answer).to_string(),
-                    yields: [false, replaces],
-                    prefers: false,
-                    live: false,
-                    one,
-                })
+                self.push(args, one, false)
             }
             4..=7 => {
                 let replaces = kind == 7 && one.is_none() && self.rng.below(3) == 0;
@@ -1024,10 +1134,45 @@ impl<'a> Day<'a> {
                     prefers: false,
                     live: false,
                     one,
+                    lost: false,
                 })
             }
             _ => self.live(log),
         }
+    }
+
+    fn push(
+        &mut self,
+        mut args: PushEditorChangesArgs,
+        one: Option<&'static str>,
+        lost: bool,
+    ) -> Result<Answer> {
+        let replaces = args.replace_studio;
+        follow_before_push(self.context, self.bridge, &mut args)?;
+        let answer = match selected_push_delta_services(self.context, &args)? {
+            Some(services) => push_project_delta(self.context, self.bridge, &services, args, None),
+            None => push_project_replacement(self.context, self.bridge, &sync_services(), args),
+        };
+        let (held, text) = match answer {
+            Ok(mut answer) => {
+                note_sent_again(self.context, self.bridge, &mut answer)?;
+                let held = answer["ok"] == false;
+                (held, Value::Object(answer).to_string())
+            }
+            Err(error) if !self.away.is_empty() && format!("{error:#}").contains("missing") => {
+                (true, format!("{error:#}"))
+            }
+            Err(error) => return Err(error.context("ps")),
+        };
+        Ok(Answer {
+            held,
+            text,
+            yields: [false, replaces],
+            prefers: false,
+            live: false,
+            one,
+            lost,
+        })
     }
 
     fn start(&self, configuration: PairConfiguration) -> Result<PairSetup> {
@@ -1092,6 +1237,7 @@ impl<'a> Day<'a> {
             prefers,
             live: true,
             one: None,
+            lost: false,
         })
     }
 
@@ -1109,7 +1255,7 @@ impl<'a> Day<'a> {
         let on = |marks: &[Marks; 2], mark: &str| [0, 1].map(|side| marks[side].contains_key(mark));
         let named =
             answer.held || answer.yields.contains(&true) || answer.text.contains("conflict");
-        let twins = self.twin_marks();
+        let (twins, away) = (self.twin_marks(), self.away_marks()?);
         let sent = self.file_marks(answer.one)?;
         let mut failures = Vec::new();
         for (mark, _) in before.iter().flatten() {
@@ -1118,6 +1264,7 @@ impl<'a> Day<'a> {
             let synced = self.synced.contains(mark);
             if is == [false; 2]
                 && !dropped.contains(&true)
+                && !away.contains_key(mark)
                 && !((!synced || answer.prefers)
                     && (0..2).any(|side| was[side] && answer.yields[side]))
             {
@@ -1136,6 +1283,7 @@ impl<'a> Day<'a> {
                 }
                 if !live
                     && !answer.held
+                    && !answer.lost
                     && is[side]
                     && !is[1 - side]
                     && !synced
@@ -1150,15 +1298,16 @@ impl<'a> Day<'a> {
         }
         // The removed script a decision for Studio kept stands beside the
         // file its text moved to, and a folder as often as the files have it.
-        let kept = (self.studio.borrow().nodes.values())
-            .filter(|node| {
+        let kept = (self.studio.borrow().nodes.iter())
+            .filter(|(id, node)| {
                 let removed = "Studio changed it and the files removed it";
+                let referred = format!("(id={id}), which the files removed");
                 ["", ".luau", "/init.luau"].iter().any(|file| {
                     let removal = format!("/{}{file}: {removed}", node.name);
                     answer.text.contains(&removal)
-                })
+                }) || answer.text.contains(&referred)
             })
-            .filter_map(|node| node.source.clone())
+            .filter_map(|(_, node)| node.source.clone())
             .collect::<String>();
         let places = self.places()?;
         let in_files = |mark: &String| {
@@ -1169,6 +1318,7 @@ impl<'a> Day<'a> {
         for (mark, times) in &after[1] {
             let had = |side: usize| before[side].get(mark).copied().unwrap_or_default();
             let told = answer.prefers
+                || !self.away.is_empty()
                 || twins.contains(mark) && named
                 || self.revived.contains(mark)
                 || kept.lines().any(|line| line == mark);
@@ -1197,7 +1347,7 @@ impl<'a> Day<'a> {
                 }));
             }
         }
-        if live && !answer.held || !live && answer.yields.contains(&true) {
+        if live && !answer.held || !live && answer.yields.contains(&true) && self.away.is_empty() {
             if let Some(mark) =
                 (after[0].keys().chain(after[1].keys())).find(|mark| on(&after, mark) != [true; 2])
             {
@@ -1218,7 +1368,7 @@ impl<'a> Day<'a> {
             failures.truncate(6);
             bail!("{}; it answered {}", failures.join("; "), answer.text);
         }
-        if !answer.held && answer.one.is_none() {
+        if !answer.held && answer.one.is_none() && self.away.is_empty() {
             self.leaving.clear();
         }
         // A pull that names what it keeps says of what Studio removed that
@@ -1284,6 +1434,19 @@ impl<'a> Day<'a> {
         if answer.contains(&format!("the files have \"{mark}\"")) {
             return Ok(true);
         }
+        for service in self.away.keys() {
+            let [store, folder] = &self.scopes[service];
+            let scripts = self.scripts()?.into_iter();
+            for script in scripts.filter(|script| script.starts_with(folder)) {
+                let text = fs::read_to_string(self.root.join(&script))?;
+                if answer.contains(&conflict_path(store))
+                    && (names_of(&script).iter().any(|name| name == mark)
+                        || text.lines().any(|line| line == mark))
+                {
+                    return Ok(true);
+                }
+            }
+        }
         for path in self.scripts()? {
             let shown = conflict_path(&path);
             let held = names_of(&path).iter().any(|name| name == mark)
@@ -1314,15 +1477,43 @@ impl<'a> Day<'a> {
     }
 }
 
+/// The place file the project's Studio opened, which no server has.
+fn day_place(context: &BoundContext) -> Result<PathBuf> {
+    let place = Path::new(&context.root).join("Day.rbxl");
+    fs::write(&place, b"")?;
+    Ok(place)
+}
+
+fn no_record(identity: &PairIdentity) -> PairRecord {
+    PairRecord {
+        version: RECORD_VERSION,
+        identity: identity.clone(),
+        mode: PairMode::Reconcile,
+        conflict_preference: ConflictPreference::None,
+        runtime_settings: Map::new(),
+        baseline: None,
+        head: None,
+        conflicts: Arc::default(),
+        resolution_required: false,
+        last_runtime_id: None,
+        local_file_stamp: None,
+        local_file_digest: None,
+        studio_checkpoint: None,
+        differences: Vec::new(),
+    }
+}
+
 fn run_day(seed: u64, log: &mut Vec<String>) -> Result<()> {
     let mut fixture = Fixture::new()?;
     fixture.context.experience.clone_from(&fixture.context.root);
+    (fixture.context.place_id, fixture.context.game_id) = (None, None);
     let mut day = Day::begin(&fixture, seed)?;
     day.arm();
     crate::automation::runtime::pull_into_files(day.context, &json!({}), day.bridge)?;
     let start = day.marks()?;
     anyhow::ensure!(start[0] == start[1], "the first pull: {start:?}");
     day.synced = start[0].keys().cloned().collect();
+    day.saved_own.clear();
     for (id, node) in &day.studio.borrow().nodes {
         log.push(format!("{id}: {node:?}"));
     }
@@ -1335,11 +1526,29 @@ fn run_day(seed: u64, log: &mut Vec<String>) -> Result<()> {
             let what = day.edit_studio()?;
             log.push(what);
         }
+        match day.rng.below(12) {
+            0 => {
+                day.save()?;
+                log.push("Studio saves".into());
+            }
+            1 => {
+                day.reopen()?;
+                log.push("Studio opens its place again".into());
+            }
+            2..=4 => {
+                let service = ["ReplicatedStorage", "ServerStorage"][day.rng.below(2)];
+                let what = day.take_store(service)?;
+                log.push(what);
+            }
+            _ => {}
+        }
         let before = day.marks()?;
         let answer = day.command(log)?;
         day.moved.clear();
         log.push(format!("  answered {}", answer.text));
         day.check(&before, &answer)?;
+        let (root, scopes) = (day.root.clone(), day.scopes.clone());
+        (day.away).retain(|service, _| !root.join(&scopes[service][0]).is_file());
     }
     Ok(())
 }

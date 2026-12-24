@@ -333,6 +333,10 @@ fn read_what_places_them(rows: &mut RowsBeside) {
 }
 
 impl CopyRead {
+    pub(super) fn store(&self) -> &[u8] {
+        &self.store
+    }
+
     /// The store of what the merge made of `own`, this copy's document in it,
     /// or of that document itself: each instance that was not read with the
     /// values this copy holds, and the rest where they stand.
