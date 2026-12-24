@@ -3103,6 +3103,23 @@ pub(super) fn bytecode_set_property(mut args: BytecodeSetPropertyArgs) -> Result
         }
     }
     let query = args.where_query.take();
+    if targets.len() > 1
+        && query.is_none()
+        && !args.ground
+        && parse_property_scope(&args.scope)? == PropertyScope::Auto
+    {
+        let (assignments, _) = parse_set_assignments(&args)?;
+        let props = assignments.into_iter().collect::<Map<_, _>>();
+        let across = add_batch::run_across_services(
+            args.input.service_or_file.as_deref(),
+            &targets,
+            |path| json!({ "op": "set", "path": path, "props": props }),
+            (args.push, args.override_packages),
+        )?;
+        if let Some(result) = across {
+            return print_json_output(&result, args.pretty);
+        }
+    }
     if targets.len() > 1 || query.is_some() || args.ground {
         return set_property_of_several(args, &targets, query.as_deref());
     }

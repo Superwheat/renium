@@ -463,6 +463,17 @@ pub fn run_init(args: InitArgs) -> Result<()> {
             }
             Ok((store, service))
         };
+        // The stores stand first: what is missing in them would be pulled from
+        // the Studio that happens to be open, which shows another place.
+        for service in [
+            "Workspace",
+            "Lighting",
+            "SoundService",
+            "StarterPlayer",
+            "TextChatService",
+        ] {
+            crate::bytecode::make_store(&resolve(service)?.0, service)?;
+        }
         let ops = parse_batch_ops(include_str!("new_place.json"))?;
         let mapped = crate::bytecode::target::MappedStores::default();
         apply_store_batch(
@@ -4248,6 +4259,7 @@ mod tests {
     #[test]
     fn a_game_made_from_nothing_starts_as_a_new_place() {
         let root = crate::tests::support::temp_dir("new-place");
+        crate::daemon::TEST_DAEMON.set(Some(|_, _| panic!("a new place asks no Studio")));
         let init = || {
             run_init(InitArgs {
                 path: root.clone(),
@@ -4269,6 +4281,7 @@ mod tests {
             }
         }
         assert!(init().unwrap_err().to_string().contains("already"));
+        crate::daemon::TEST_DAEMON.set(None);
         fs::remove_dir_all(root).unwrap();
     }
 

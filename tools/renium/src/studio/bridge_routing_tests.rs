@@ -1048,6 +1048,8 @@ fn launch_filter_preserves_other_places_manual_play_and_reordered_observations()
     let mut other = client_info("other-place", "other-launch");
     other.launch_edit_runtime_id = "other-editor".into();
     let manual = client_info("manual-client", "");
+    let mut unnamed = client_info("test-in-wine", "");
+    unnamed.launch_edit_runtime_id.clear();
     let mut routing = bridge.routing.lock().unwrap();
     routing.observe_launch("edit-dte", 12, "current-launch");
     routing.observe_launch("edit-dte", 11, "late-old-status");
@@ -1056,6 +1058,9 @@ fn launch_filter_preserves_other_places_manual_play_and_reordered_observations()
     assert!(routing.allows(&other));
     assert!(routing.allows(&manual));
     assert!(!routing.allows(&client_info("previous", "old-launch")));
+    routing.name_launch(&mut unnamed, "edit-dte");
+    let named = [&unnamed.launch_edit_runtime_id, &unnamed.launch_nonce];
+    assert_eq!(named, ["edit-dte", "current-launch"]);
     drop(routing);
     bridge.retire_runtime(&manual.runtime_id);
     assert!(!bridge.runtime_is_routable(&manual));

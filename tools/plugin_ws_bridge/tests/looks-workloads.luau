@@ -25,6 +25,7 @@ local PARENTS = {
 	UnionOperation = { "BasePart", "PVInstance" },
 	SpawnLocation = { "BasePart", "PVInstance" },
 	Shirt = { "Clothing" },
+	Decal = { "FaceInstance" },
 	Model = { "PVInstance" },
 	Frame = { "GuiObject" },
 	CanvasGroup = { "GuiObject" },
@@ -897,10 +898,16 @@ expect("a stored thing is not judged by what stands where it is stored", axe, ""
 assert(view.cameraCapture({ action = "restore", token = shot.token }, nil, "lease").ok)
 assert(#eye.children == 0 and services.Lighting.Brightness == 0 and axe.Position == Vector3.new(5, 5, 5))
 shot = view.cameraCapture({ action = "prepare", path = "ReplicatedStorage.Models" }, nil, "lease")
-assert(shot.ok and shot.note == "from the top left: Axe, Mug", shot.error or shot.note)
+assert(shot.ok and shot.note == "from the top left, with the studs of each: Axe 1x4x1, Mug 1x1x1", shot.error or shot.note)
 local left, right = eye.children[1].children[1].children[1], eye.children[1].children[2].children[1]
 assert(left.Position.X - right.Position.X >= 1 and math.abs(left.Position.Y - right.Position.Y) < 2, "Side by side")
 view.release()
+local leaf = part(models, "Leaf", Vector3.new(5, 5, 5), Vector3.new(2, 9, 2), { Transparency = 1 })
+new("Decal", leaf, { Transparency = 0, Texture = "" })
+shot = view.cameraCapture({ action = "prepare", path = "ReplicatedStorage.Models" }, nil, "lease")
+assert(shot.ok and string.find(shot.note, "Leaf 2x9x2", 1, true), "A decal shows on a clear part")
+view.release()
+leaf:Destroy()
 local arena = new("Folder", ReplicatedStorage, { Name = "Arena" })
 part(arena, "Floor", Vector3.new(0, 0, 0), Vector3.new(200, 2, 200))
 part(arena, "Bin", Vector3.new(20, 5, 0), BLOCK)

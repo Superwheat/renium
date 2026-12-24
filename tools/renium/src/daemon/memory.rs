@@ -233,6 +233,6 @@ pub(crate) fn release_between_phases() {
     collect_thread_heap();
 }
 
-fn collect_thread_heap() {
+pub(crate) fn collect_thread_heap() {
     unsafe { libmimalloc_sys::mi_collect(true) };
 }

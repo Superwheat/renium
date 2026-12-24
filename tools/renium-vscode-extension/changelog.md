@@ -51,7 +51,7 @@
 - **One search language everywhere.** `rbx f`, `rbx q`, every `--where` and the Explorer search take queries such as `is:BasePart Size.Y>50 not tag:Keep` or `Text=*Buy*`, for every property, attribute and tag. A misspelled name is an error with the nearest valid one.
 - **Large worlds from one file.** `rbx terrain world.luau --push` builds the ground from a height function or a PNG height map, adds water, caves, roads and scattered props, draws a map and names holes, places out of reach and things in the air.
 - `rbx init --with baseplate` starts a new game in an empty folder with the floor, spawn, sky, light, chat and settings of a new place in Studio.
-- **Studio on Linux.** The first `rbx so FILE` sets everything up: Vinegar downloads Wine and Studio, the plugin is put in place and Studio opens. After that, commands that need the place start Studio by themselves. When Vinegar cannot start it, or nobody is signed in, the command says so at once. `rbx sc` works there, and on a Mac without the Screen Recording permission.
+- **Studio on Linux.** The first `rbx so FILE` sets everything up: Vinegar downloads Wine and Studio, the plugin is put in place and Studio opens. After that, commands that need the place start Studio by themselves. When Vinegar cannot start it, nobody is signed in or the plugin is turned off, the command says so. Clicks and keys, tests with several players and several Studios at once work there. `rbx sc` works there, and on a Mac without the Screen Recording permission.
 - `rbx oc server logs --severity error` groups the errors of the servers that run now. `rbx oc place list` and `rbx oc badge list` need no API key, and users can be named by username.
 
 ### Improvements
@@ -157,6 +157,7 @@
 - Renium did not start on Ubuntu 20.04 and 22.04, Debian 12 or Mint 21, because it needed glibc 2.39. It now needs 2.28, and the installer checks that the new program starts before it replaces the old one.
 - On Linux an update deleted the saved Open Cloud keys and collaboration settings. `rbx upd apply` of 0.7.6 still does: run the new `install.sh` over it instead, or add the key again with `rbx oc key add`.
 - An agent's connection goes on after an update on Linux or a Mac instead of failing to start the Renium daemon.
+- On Linux Live Sync could keep a processor core busy without end while nothing changed, because reading a project file counted as a change.
 
 **Smaller ones**
 
@@ -166,6 +167,7 @@
 - `rbx ck` without a name checks every script of the project. It used to answer that it checked none.
 - `rbx cmp FILE` names changed values too, where it only named changed scripts without `--full`.
 - `rbx wally` no longer replaces folders it did not install.
+- `rbx inp` and `rbx wait` take a path such as `StarterGui.Shop.Buy` for the player's own copy. They used to refuse it. A key that a text box takes from the game is told.
 - `rbx inp dismiss` closes the Roblox menu. It used to hide it only, so the menu kept the keyboard.
 - Screenshots and recordings of the game no longer pick up Studio's panels while they open, close or resize.
 - A recording keeps its sound when you switch to another window, and `rbx rs` and `rbx re` say in `audioError` why when there is none.

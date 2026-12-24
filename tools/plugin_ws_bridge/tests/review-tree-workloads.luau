@@ -35,7 +35,9 @@ local ReviewModel = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeReviewMo
 			end,
 		},
 		typeof = function(value)
-			return if type(value) == "table" and value.GetChildren then "Instance" else typeof(value)
+			return if type(value) == "table" and value.GetChildren then "Instance"
+				elseif type(value) == "table" and value.EnumType then "EnumItem"
+				else typeof(value)
 		end,
 	},
 })()
@@ -153,6 +155,21 @@ assert(
 	table.concat(lines, "\n") == `Workspace: Source; Gravity Not set -> 50\n+ Workspace.Car Model with 2 inside\n- Workspace.Rig Model with {WELDS} inside`,
 	table.concat(lines, "\n")
 )
+
+-- Of the colors of the ground's materials it names those that differ.
+local grass, sand = { EnumType = "Material", Name = "Grass" }, { EnumType = "Material", Name = "Sand" }
+local colors = table.clone(helpers)
+colors.resolveInstance = function()
+	return workspace
+end
+colors.readProperty = function()
+	return true, { [grass] = "green", [sand] = "yellow" }
+end
+colors.decodeValue = function()
+	return true, { [grass] = "blue", [sand] = "yellow" }
+end
+lines = ReviewModel.lines(ReviewModel.buildTree({}, { group("Workspace", {}, { { kind = "property", name = "MaterialColors", value = {} } }) }, colors).roots, 9)
+assert(string.find(lines[1], "MaterialColors Grass green -> Grass blue;", 1, true), lines[1])
 
 -- One in its place under another class is changed.
 lines = ReviewModel.lines(ReviewModel.buildTree({}, { group("Snap", { "Rig", "ManualWeld" }, added) }, helpers).roots, 9)
