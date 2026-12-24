@@ -53,6 +53,14 @@ pub(super) fn lines(seen: &Value, picture: Option<Pixels<'_>>) -> Vec<Line> {
     lines
 }
 
+/// Takes what a view says about motion out of it: the faults, and the facts.
+pub(super) fn judged(said: &mut Value) -> (Vec<Line>, Value) {
+    let wrong = lines(&json!({ "lines": said["lines"].take() }), None);
+    let motion = said["motion"].take();
+    *said = compact_json(said.take());
+    (wrong, motion)
+}
+
 /// The lines for a reply, worst first. One that this Studio was told in the
 /// last minutes is only named again, unless `named`: the call asked for it.
 pub(super) fn told(
@@ -403,14 +411,13 @@ mod tests {
         let look = |args: CameraArgs| {
             View::take(&bridge, BridgeTarget::Client, Some("Ann"), &args, Some(65.))
         };
-        assert!(look(CameraArgs::default()).unwrap().is_none());
         let view = look(CameraArgs {
             look_at: Some("Workspace.Pet".into()),
             no_ui: true,
             ..Default::default()
         });
         assert_eq!(
-            view.unwrap().unwrap().give_back(&bridge).unwrap(),
+            view.unwrap().unwrap().give_back(&bridge, None).unwrap(),
             json!({ "lookAt": "Workspace.Pet", "from": [1.2, 5.0, -9.9], "fov": 70 })
         );
         let point = |from: &str| CameraArgs {

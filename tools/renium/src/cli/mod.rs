@@ -3071,8 +3071,7 @@ pub(crate) struct ScreenReadArgs {
     #[arg(
         help = "Read these on the client once its screen is still and return them as read: Shop.Window (shown or why not, text, size, center), Shop.Title.Text, me@Coins",
         long,
-        value_name = "PATH",
-        num_args = 1..
+        value_name = "PATH"
     )]
     pub(crate) read: Vec<String>,
     #[arg(
@@ -3280,6 +3279,13 @@ pub(super) struct CameraArgs {
         requires = "look_at"
     )]
     pub(super) fov: Option<f64>,
+    #[arg(
+        help = "Show this animation on the rig --look-at names, as poses side by side or for `rs` as it runs, and judge its motion; a KeyframeSequence, a CurveAnimation, an Animation or an asset id, several at once to blend them",
+        long,
+        value_name = "ANIMATION",
+        requires = "look_at"
+    )]
+    pub(super) play: Vec<String>,
     #[arg(help = "Hide the interface for the picture and put it back", long)]
     pub(super) no_ui: bool,
 }

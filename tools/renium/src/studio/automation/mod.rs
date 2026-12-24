@@ -6225,7 +6225,7 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
             "ui": sees_ui,
             "path": args.crop.as_ref().or(args.annotate.as_ref()),
             "token": token,
-            "world": args.view.look_at.is_none() || thing.is_some(),
+            "world": args.view.look_at.is_none() || thing.is_some() && args.view.play.is_empty(),
             "target": thing,
         });
         let mut seen = looks::ask(bridge, gui_target, player, look);
@@ -6235,8 +6235,8 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
         seen
     };
     let picture = gui_capture::capture(args, bridge, gui_target, &source, &output, see);
-    let said = view.map(|view| view.give_back(bridge)).transpose();
-    let picture = picture?;
+    let said = view.map(|view| view.give_back(bridge, None)).transpose();
+    let mut picture = picture?;
     let named = args.view.look_at.is_some() || args.crop.is_some() || args.preview.is_some();
     let mut result = json!({
         "ok": true,
@@ -6260,6 +6260,11 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
         result["gui"] = info;
     }
     if let Some(mut said) = said? {
+        let (wrong, motion) = looks::judged(&mut said);
+        picture.wrong.extend(wrong);
+        if !motion.is_null() {
+            result["motion"] = motion;
+        }
         let named = |path: &str| path.trim_start_matches("Workspace.").to_string();
         if said["lookAt"].as_str().map(named) == args.view.look_at.as_deref().map(named) {
             said["lookAt"].take();
@@ -6278,6 +6283,7 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
 /// A camera the plugin holds, or an interface it hides, until given back.
 pub(super) struct View {
     token: Value,
+    since: Instant,
     runtime: String,
     target: BridgeTarget,
     player: Option<String>,
@@ -6285,8 +6291,8 @@ pub(super) struct View {
 }
 
 impl View {
-    /// None when `args` ask for nothing. `seconds` lets the view outlive the
-    /// request, up to that time.
+    /// None when `args` ask for nothing. `seconds` is for a recording: the view
+    /// outlives the request, up to that time, and what it shows is watched.
     pub(super) fn take(
         bridge: &BridgeServer,
         target: BridgeTarget,
@@ -6294,7 +6300,7 @@ impl View {
         args: &CameraArgs,
         seconds: Option<f64>,
     ) -> Result<Option<Self>> {
-        if args.look_at.is_none() && !args.no_ui {
+        if args.look_at.is_none() && !args.no_ui && seconds.is_none() {
             return Ok(None);
         }
         let point = args
@@ -6323,6 +6329,8 @@ impl View {
                 "position": from,
                 "fov": args.fov,
                 "hideUi": args.no_ui,
+                "play": Some(&args.play).filter(|play| !play.is_empty()),
+                "watch": seconds.map(|_| true),
                 "seconds": seconds,
             }),
             target,
@@ -6357,6 +6365,7 @@ impl View {
         }
         Ok(Some(Self {
             token,
+            since: Instant::now(),
             runtime,
             target,
             player: player.map(str::to_string),
@@ -6364,16 +6373,28 @@ impl View {
         }))
     }
 
-    /// Puts the camera and the interface back and tells where it looked from.
-    pub(super) fn give_back(self, bridge: &BridgeServer) -> Result<Value> {
-        ensure_plugin_api_ok(&bridge.call_for_selector_runtime_with_timeout(
+    /// Puts the camera and the interface back and tells where it looked from,
+    /// and how what it watched moved since the video `started`.
+    pub(super) fn give_back(
+        mut self,
+        bridge: &BridgeServer,
+        started: Option<Instant>,
+    ) -> Result<Value> {
+        let start = started.map(|at| at.saturating_duration_since(self.since).as_secs_f64());
+        let mut answer = bridge.call_for_selector_runtime_with_timeout(
             "cameraCapture",
-            json!({ "action": "restore", "token": self.token }),
+            compact_json(json!({ "action": "restore", "token": self.token, "start": start })),
             self.target,
             self.player.as_deref(),
             Some(&self.runtime),
             None,
-        )?)?;
+        )?;
+        ensure_plugin_api_ok(&answer)?;
+        for key in ["lines", "motion"] {
+            if !answer[key].is_null() {
+                self.said[key] = answer[key].take();
+            }
+        }
         Ok(self.said)
     }
 }

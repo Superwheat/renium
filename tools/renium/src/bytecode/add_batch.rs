@@ -14,7 +14,7 @@ use crate::bytecode::answer::{LISTED, Refusals, listed, listed_paths, unshared};
 use crate::bytecode::assign::{Assigned, Edits, assign, places, split_sign};
 use crate::bytecode::edit::{
     LUAU_AT, NewInstanceValues, bytecode_service_name, change_in_studio, clone_store_subtree,
-    luau_target, new_script_source, prepare_new_instance_values,
+    is_unseated_joint, luau_target, new_script_source, prepare_new_instance_values,
     reject_package_link_subtree_mutation, studio_paths, taken_in_script,
 };
 use crate::bytecode::explorer::compact_path_string;
@@ -59,6 +59,9 @@ use crate::settings::tree::editor_service_root_index;
 use crate::snapshot::export::is_store_path;
 use crate::system::files::{exact_path_key, path_key, read_file_if_present};
 
+mod keyframes;
+mod limbs;
+
 /// The longest first name of a dotted string that is looked up as a service.
 const MAX_SERVICE_NAME_LEN: usize = 100;
 
@@ -88,6 +91,13 @@ pub(crate) struct BatchAddItem {
     tags: Option<Value>,
     #[serde(default)]
     upsert: bool,
+    /// The poses of a KeyframeSequence: by time, then by joint.
+    #[serde(default)]
+    keyframes: BTreeMap<String, Map<String, Value>>,
+    #[serde(default)]
+    mirror: Option<f64>,
+    #[serde(default)]
+    rig: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -214,7 +224,7 @@ impl BatchOp {
     fn form(kind: &str) -> &'static str {
         match kind {
             "add" | "upsert" => {
-                r#"`{"op":"add","parent":"Workspace.Lobby","name":"Door","class":"Part","props":{"Anchored":true}}`, also with attrs, tags, ref, source or sourceFile"#
+                r#"`{"op":"add","parent":"Workspace.Lobby","name":"Door","class":"Part","props":{"Anchored":true}}`, also with attrs, tags, ref, source or sourceFile, and for a KeyframeSequence with keyframes, mirror and rig"#
             }
             "set" => {
                 r#"`{"op":"set","path":"Workspace.Lobby.Door","props":{"Anchored":true}}`, also with attrs, tags, source or sourceFile"#
@@ -249,7 +259,9 @@ impl BatchOp {
     /// The paths and parents the op names, each with the op's `service`.
     fn store_targets(&self) -> Vec<(&str, Option<&str>)> {
         match self {
-            Self::Add(item) => vec![(item.parent.as_str(), item.service.as_deref())],
+            Self::Add(item) => std::iter::once((item.parent.as_str(), item.service.as_deref()))
+                .chain(item.rig_path().map(|rig| (rig, None)))
+                .collect(),
             Self::Set(op) => vec![(op.path.as_str(), op.service.as_deref())],
             Self::Clone(op) => {
                 std::iter::once((op.path.as_str(), op.service.as_deref()))
@@ -517,6 +529,7 @@ pub(crate) fn apply_store_batch(
             labels: Vec::new(),
             refusals: Refusals::default(),
             pending: Vec::new(),
+            new_joints: Vec::new(),
             missing_parents: BTreeSet::new(),
         };
         batch.apply_all(ops.clone())?;
@@ -766,6 +779,8 @@ struct BatchState<'a> {
     labels: Vec<String>,
     refusals: Refusals,
     pending: Vec<PendingReference>,
+    /// The joints the ops added without a C0 or a C1.
+    new_joints: Vec<Place>,
     missing_parents: BTreeSet<(PathBuf, String)>,
 }
 
@@ -787,7 +802,15 @@ impl BatchState<'_> {
 
     fn apply(&mut self, op: BatchOp) -> Result<()> {
         match op {
-            BatchOp::Add(item) => self.add(item),
+            BatchOp::Add(mut item) => {
+                let motion = item.take_motion()?;
+                let told = self.receipts.len();
+                self.add(item)?;
+                match (motion, self.receipts[told..].last()) {
+                    (Some(motion), Some(receipt)) => self.animate(receipt.at, motion),
+                    _ => Ok(()),
+                }
+            }
             BatchOp::Set(op) => self.set(op),
             BatchOp::Clone(op) => self.clone_instance(op),
             BatchOp::Rename(op) => self.rename(op),
@@ -930,6 +953,9 @@ impl BatchState<'_> {
             self.stores[store].created_by.insert(id.clone(), op);
         }
         let at = (store, row);
+        if is_unseated_joint(&self.stores[store].document.instances[row]) {
+            self.new_joints.push(at);
+        }
         for property in references {
             self.complete_reference(PendingReference { at, property, op }, false);
         }
@@ -1774,6 +1800,7 @@ impl BatchState<'_> {
 
     fn finish(mut self) -> Result<BatchOutcome> {
         self.complete_references(None);
+        self.seat_joints()?;
         for receipt in &mut self.receipts {
             let state = &mut self.stores[receipt.at.0];
             if receipt.path.is_none() && state.index.is_removed(receipt.at.1) {

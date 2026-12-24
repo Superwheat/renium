@@ -49,7 +49,8 @@ function BridgeLooks.wrongInWorld(thing, say)
 end
 
 -- `context`: `rules` is BridgeUiFaults, `screenArea` and `pathOf` are the
--- runtime's own, `find(path)` gives an instance or nil and an error.
+-- runtime's own, `find(path)` gives an instance or nil and an error,
+-- `rigFaults` is BridgeMotion's.
 function BridgeLooks.create(context)
 	local RunService = game:GetService("RunService")
 	local ContentProvider = game:GetService("ContentProvider")
@@ -566,7 +567,11 @@ function BridgeLooks.create(context)
 		table.sort(faults, function(a, b)
 			return a.weight > b.weight
 		end)
-		return context.rules.lines(faults, context.pathOf, MOST_LINES)
+		local lines = context.rules.lines(faults, context.pathOf, MOST_LINES)
+		for _, target in if named then targets else {} do
+			table.move(context.rigFaults(target), 1, MOST_LINES, #lines + 1, lines)
+		end
+		return lines
 	end
 
 	-- A folder, a map or a village holds things: the models and parts in it.

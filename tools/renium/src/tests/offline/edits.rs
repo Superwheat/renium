@@ -1,5 +1,6 @@
 use super::*;
 use crate::bytecode::value_text::{Place, value_text};
+use crate::project::package_links::LinkCFrame;
 
 const STORE: &str = "<root>/instances/Workspace.renium";
 
@@ -385,6 +386,133 @@ fn add_batch_creates_across_stores_with_references_and_sources() {
             "ba", "-f", "x.renium", "--batch", "[]"
         ])
         .is_err()
+    );
+}
+
+#[test]
+fn batches_and_single_adds_build_rigs_and_their_keyframes() {
+    let fx = Fixture::new("add-rig");
+    let rig = r##"[
+        {"parent":"Workspace","name":"Crab","class":"Model","ref":"crab"},
+        {"parent":"#crab","name":"Body","class":"Part","props":{"Position":[0,5,0]}},
+        {"parent":"#crab","name":"LeftLeg","class":"Part","props":{"CFrame":[3,4,0,0,0,1,0,1,0,-1,0,0]}},
+        {"parent":"#crab","name":"RightLeg","class":"Part","props":{"Position":[-3,4,0]}},
+        {"parent":"#crab","name":"Left","class":"Motor6D","props":{"Part0":"#crab.Body","Part1":"#crab.LeftLeg"}},
+        {"parent":"#crab","name":"Right","class":"Weld","props":{"Part0":"#crab.Body","Part1":"#crab.RightLeg","C0":[-1,0,0]}}
+    ]"##;
+    run_batch(&fx, rig).unwrap();
+    let store = fx.store_arg("Workspace");
+    let single = "ba -n Two -c Motor6D -I Workspace.Crab -p Part0=Workspace.Crab.Body -p Part1=Workspace.Crab.RightLeg";
+    let single = single.split(' ').collect::<Vec<_>>();
+    fx.text(&[&["ba", "-f", &store], &single[1..]].concat())
+        .ok();
+    let saved = |service: &str, name: &str, property: &str| {
+        let document = fx.read_store(service);
+        let found = document.instances.iter().find(|one| one.name == name);
+        found.unwrap().properties[property]["components"].clone()
+    };
+    for (joint, property, place) in [
+        ("Left", "C0", "[3,-1,0,0,0,1,0,1,0,-1,0,0]"),
+        ("Right", "C1", "[2,1,0,1,0,0,0,1,0,0,0,1]"),
+        ("Two", "C0", "[-3,-1,0,1,0,0,0,1,0,0,0,1]"),
+    ] {
+        let place = serde_json::from_str::<Vec<f64>>(place).unwrap();
+        assert_eq!(saved("Workspace", joint, property), json!(place), "{joint}");
+    }
+
+    let walk = |fields: &str| {
+        let op = r#"[{"op":"upsert","parent":"ReplicatedStorage","name":"Walk","class":"KeyframeSequence""#;
+        run_batch(&fx, &format!("{op},{fields}}}]"))
+    };
+    let made = walk(
+        r#""mirror":1,"keyframes":{
+            "0":{"LeftUpperLeg":[30,0,0],"RightUpperLeg":[-25,10,0],"markers":{"Step":"Left"}},
+            "0.25":{"LeftUpperLeg":[0,0,0],"RightUpperLeg":[0,0,0],"Head":[0,1,0,10,0,0]}}"#,
+    );
+    assert_eq!(made.unwrap()["ops"][0]["keyframes"], 5);
+    walk(r#""keyframes":{"0.75":{"Head":null},"0.5":{"LeftUpperLeg":{"CFrame":[-30,0,0],"EasingStyle":"Bounce"}}}"#).unwrap();
+    let document = fx.read_store("ReplicatedStorage");
+    let poses = |name: &str| {
+        let named = document.instances.iter().filter(|one| one.name == name);
+        let told = named.map(|one| {
+            let above =
+                |one: &SettingsBytecodeInstance| &document.instances[one.parent_index.unwrap()];
+            let mut frame = above(one);
+            while frame.class_name == "Pose" {
+                frame = above(frame);
+            }
+            let value = |property: &str| one.properties.get(property).cloned().unwrap_or_default();
+            let turn = LinkCFrame::from_json(&value("CFrame"))
+                .map(|turn| turn.rotation[2][1].asin().to_degrees().round());
+            let easing = ["EasingStyle", "EasingDirection"].map(|name| value(name)["name"].clone());
+            json!([frame.properties["Time"], value("Weight"), turn, easing])
+        });
+        Value::Array(told.collect())
+    };
+    assert_eq!(
+        poses("LeftUpperLeg"),
+        json!([
+            [0.0, 1, 30.0, ["CubicV2", "In"]],
+            [0.25, 1, 0.0, ["CubicV2", "Out"]],
+            [0.5, 1, -30.0, ["Bounce", "In"]],
+            [0.75, 1, 0.0, ["CubicV2", "Out"]],
+            [1.0, 1, 30.0, [null, null]],
+        ])
+    );
+    assert_eq!(
+        poses("Head"),
+        json!([
+            [0.25, 1, 10.0, ["CubicV2", "InOut"]],
+            [0.75, 0, 10.0, [null, null]],
+        ])
+    );
+    let step = document
+        .instances
+        .iter()
+        .filter(|one| one.name == "Step")
+        .map(|one| one.properties["Value"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(step, ["Left", "Right"]);
+
+    for (fields, refusal) in [
+        (
+            r#""keyframes":{"0":{"LeftLeg":[1,0,0]}}"#,
+            "LeftLeg is no joint of an R15 or R6 character; add \"rig\" with the path of the model it belongs to, or use Head, LeftFoot, LeftHand, LeftLowerArm, LeftLowerLeg, LeftUpperArm, LeftUpperLeg, LowerTorso, RightFoot, RightHand, RightLowerArm, RightLowerLeg, RightUpperArm, RightUpperLeg, UpperTorso",
+        ),
+        (
+            r#""rig":"Workspace.Crab","keyframes":{"0":{"Leg":[1,0,0]}}"#,
+            "Workspace.Crab has no joint Leg; it has LeftLeg, RightLeg",
+        ),
+        (
+            r#""rig":"Workspace.Lobby","keyframes":{"0":{"Leg":[1,0,0]}}"#,
+            "Workspace.Lobby has no Motor6D, AnimationConstraint or Bone, so no animation moves it; add its joints first",
+        ),
+        (
+            r#""keyframes":{"0":{"Head":[1,0]}}"#,
+            "Head at 0: [1,0] is no pose; give the turn in degrees as [30,0,0], or [x,y,z,30,0,0] to move the joint too",
+        ),
+        (
+            r#""keyframes":{"0":{"Head":{"at":[0,1,0]}}}"#,
+            "Head hangs from too few joints to be put at a place; turn it, as [30,0,0]",
+        ),
+        (
+            r#""keyframes":{"start":{"Head":[1,0,0]}}"#,
+            "keyframes go by their time in seconds, as \"0.25\", not \"start\"",
+        ),
+    ] {
+        let refusal = format!("Batch op 0 (upsert): {refusal}");
+        assert_eq!(walk(fields).unwrap_err(), refusal, "{fields}");
+    }
+    walk(r#""rig":"Workspace.Crab","keyframes":{"0":{"LeftLeg":[1,0,0]}}"#).unwrap();
+    let stride = r#""mirror":1,"keyframes":{"0":{"LeftFoot":{"at":[0,0,-1]},"RightFoot":{"at":[0,0,1]}},"0.25":{"RightFoot":{"at":[0,0.5,0]}}}"#;
+    let stride = &walk(stride).unwrap()["ops"][0];
+    assert_eq!(stride["keyframes"], 17);
+    assert_eq!(
+        stride["outOfReach"],
+        json!([
+            "LeftFoot by 0.24 studs at 0 s",
+            "RightFoot by 0.24 studs at 0 s"
+        ])
     );
 }
 

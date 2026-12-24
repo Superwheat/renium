@@ -20,7 +20,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    BridgeServer, BridgeTarget, View, client_viewport_size, drawn_viewport_size,
+    BridgeServer, BridgeTarget, View, client_viewport_size, drawn_viewport_size, looks,
     recover_client_viewport, studio_capture_status, wait_for_player_bridge,
 };
 use crate::app::output::automation_token;
@@ -66,6 +66,7 @@ struct ActiveRecording {
     target: &'static str,
     window: String,
     fps: f64,
+    started: Instant,
     stop: Arc<AtomicBool>,
     worker: JoinHandle<Result<FinishedRecording>>,
     view: Option<View>,
@@ -1469,7 +1470,7 @@ pub(crate) fn start(
     let mut view = View::take(bridge, view_target, player, &request.view, held)?;
     let give_back = |view: &mut Option<View>| {
         if let Some(view) = view.take() {
-            let _ = view.give_back(bridge);
+            let _ = view.give_back(bridge, None);
         }
     };
     let first = input_inject::capture_window_rgba(&window, &|| {
@@ -1528,13 +1529,14 @@ pub(crate) fn start(
         .unwrap_or_default()
         .saturating_sub(started.elapsed())
         .as_millis();
-    let said = view.as_ref().map(|view| view.said.clone());
+    let said = (view.as_ref().map(|view| view.said.clone())).filter(|said| *said != json!({}));
     active.push(ActiveRecording {
         id: id.clone(),
         output: output.clone(),
         target,
         window: window_label,
         fps: request.fps,
+        started,
         stop,
         worker,
         view,
@@ -1586,10 +1588,8 @@ pub(crate) fn end(parameters: &Value, bridge: &BridgeServer) -> Result<Value> {
         slot.remove(index)
     };
     active.stop.store(true, Ordering::Relaxed);
-    if let Some(view) = active.view {
-        // Gone with its Play when that has stopped.
-        let _ = view.give_back(bridge);
-    }
+    // Gone with its Play when that has stopped.
+    let said = (active.view).and_then(|view| view.give_back(bridge, Some(active.started)).ok());
     let finished = active
         .worker
         .join()
@@ -1659,6 +1659,15 @@ pub(crate) fn end(parameters: &Value, bridge: &BridgeServer) -> Result<Value> {
                 "{held}: the window rendered fewer. A minimized or fully covered window is throttled by Windows and Roblox; keep the recorded window restored behind your other windows, never minimized, and record again"
             )
         });
+    }
+    if let Some(mut said) = said {
+        let (wrong, motion) = looks::judged(&mut said);
+        if !motion.is_null() {
+            result["motion"] = motion;
+        }
+        if let Some(wrong) = looks::told(bridge, wrong, true) {
+            result["looksWrong"] = json!(wrong);
+        }
     }
     if let Some(reason) = finished.capture_fallback {
         result["captureFallback"] = json!(reason);
@@ -1817,6 +1826,7 @@ mod tests {
                 target: "test",
                 window: "synthetic capture".into(),
                 fps: 30.0,
+                started: Instant::now(),
                 stop,
                 worker,
                 view: None,

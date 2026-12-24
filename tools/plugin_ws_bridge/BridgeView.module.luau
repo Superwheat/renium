@@ -6,6 +6,9 @@ local LONGEST = 75
 local AROUND = { 25, -25, 60, -60, 0, 120, -120, 155, -155 }
 local STANDING = { 15, 35, 60 }
 local FLAT = { 40, 65, 15 }
+-- Where a row of poses is seen from, mostly beside it, and with what lens.
+local STRIP_FROM = Vector3.new(0.85, 0.2, -0.5)
+local STRIP_LENS = 30
 local SAMPLES = {
 	Vector3.zero,
 	Vector3.new(0, 0.8, 0), Vector3.new(0, -0.7, 0),
@@ -79,11 +82,12 @@ end
 
 -- `context`: `find(path)` gives an instance or nil and an error, `box(target)`
 -- the place and size of its visible parts, `set` writes a property without a
--- Live Sync change.
+-- Live Sync change, `motion` is BridgeMotion.
 function BridgeView.create(context)
 	local RunService = game:GetService("RunService")
 	local HttpService = game:GetService("HttpService")
 	local views = {}
+	local ended = {}
 
 	local function blockerFor(target, box: CFrame)
 		local params = RaycastParams.new()
@@ -205,12 +209,53 @@ function BridgeView.create(context)
 		return failed
 	end
 
+	local function watch(view, target)
+		local report, stop = context.motion.watch(target)
+		if report then
+			view.report = report
+			table.insert(view.undo, stop)
+		end
+	end
+
+	-- Shows an animation beside every map, as rows of poses or for a recording
+	-- as it runs, with the camera in front of it.
+	local function showStrip(params, view, camera, target)
+		local viewport = camera.ViewportSize
+		local aspect = viewport.X / math.max(viewport.Y, 1)
+		local from = if params.position then target:GetPivot():PointToObjectSpace(Vector3.new(params.position[1], params.position[2], params.position[3])) else STRIP_FROM
+		local strip = context.motion.strip(target, params.play, camera, math.atan2(from.X, -from.Z), aspect, params.watch)
+		table.insert(view.undo, strip.remove)
+		view.fov = params.fov or STRIP_LENS
+		local height = math.asin(from.Unit.Y)
+		local out = Vector3.new(0, math.sin(height), -math.cos(height))
+		local start = CFrame.lookAt(strip.box * (out * BridgeView.distance(strip.size / 2, out, view.fov, aspect)), strip.box.Position)
+		return function()
+			view.look = strip.box.Position
+			return start
+		end, { ok = true, lookAt = context.pathOf(target), lines = strip.lines, motion = strip.facts }
+	end
+
+	local function show(view, camera, goal)
+		if RunService:IsRunning() and RunService:IsClient() then
+			lend(view, camera, goal)
+		else
+			hold(view, camera, goal)
+		end
+		for _ = 1, 3 do
+			RunService.Heartbeat:Wait()
+		end
+		return view.actual or camera.CFrame
+	end
+
 	local function prepare(params, view)
 		local camera = assert(workspace.CurrentCamera, "No CurrentCamera is available")
-		if params.hideUi then
+		if params.hideUi or params.play then
 			hideInterface(view.undo)
 		end
 		if params.path == nil and params.lookAt == nil then
+			if params.watch then
+				watch(view, nil)
+			end
 			RunService.Heartbeat:Wait()
 			RunService.Heartbeat:Wait()
 			return { ok = true }
@@ -221,7 +266,13 @@ function BridgeView.create(context)
 		if params.path then
 			local problem
 			target, problem = context.find(params.path)
+			target = target or params.play and context.motion.character(params.path)
 			assert(target, problem)
+			if params.play then
+				local goal, result = showStrip(params, view, camera, target)
+				show(view, camera, goal)
+				return result
+			end
 			box, size = context.box(target)
 			assert(box, `{context.pathOf(target)} has no visible parts {if RunService:IsRunning() then "on this client " else ""}to look at`)
 		else
@@ -246,16 +297,11 @@ function BridgeView.create(context)
 			view.look = box.Position + moved
 			return start + moved
 		end
-		if RunService:IsRunning() and RunService:IsClient() then
-			lend(view, camera, goal)
-		else
-			hold(view, camera, goal)
-		end
-		for _ = 1, 3 do
-			RunService.Heartbeat:Wait()
-		end
-		local actual = view.actual or camera.CFrame
+		local actual = show(view, camera, goal)
 		local look = actual.LookVector
+		if params.watch and target then
+			watch(view, target)
+		end
 		return {
 			ok = true,
 			lookAt = if target then context.pathOf(target) else nil,
@@ -271,13 +317,19 @@ function BridgeView.create(context)
 	function api.cameraCapture(params, _sessionGeneration, leaseId)
 		if params.action == "restore" then
 			local view = views[params.token]
-			if view == nil then
+			local report = if view then view.report else ended[params.token]
+			if view == nil and report == nil then
 				return { ok = false, error = "Camera capture token is stale" }
-			elseif view.leaseId ~= nil and view.leaseId ~= leaseId then
+			elseif view and view.leaseId ~= nil and view.leaseId ~= leaseId then
 				return { ok = false, error = "Camera capture token belongs to another request" }
 			end
-			local failed = finish(params.token)
-			return { ok = failed == nil, error = failed }
+			ended[params.token] = nil
+			local failed = if view then finish(params.token) else nil
+			local lines, motion
+			if report then
+				lines, motion = report(params.start or 0)
+			end
+			return { ok = failed == nil, error = failed, lines = lines, motion = motion }
 		elseif params.action ~= "prepare" then
 			return { ok = false, error = "cameraCapture action must be prepare or restore" }
 		end
@@ -298,6 +350,7 @@ function BridgeView.create(context)
 		end
 		task.delay(params.seconds or LONGEST, function()
 			if views[token] then
+				ended = { [token] = view.report }
 				finish(token)
 			end
 		end)
