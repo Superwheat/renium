@@ -109,6 +109,7 @@
 **Studio**
 
 - Opening several Studios at almost the same time no longer signs you out. On Windows this covers the Studios Renium starts and those you open while Renium runs in the background, on the Mac every Studio with Renium's helper.
+- On Windows, Studio opens maximized again when it was maximized before. It could save its maximized window as a normal one of that size, and every Studio opened later then stayed that way.
 - A first-person game in a Studio behind another window no longer holds, moves or hides your mouse on Windows. Switch to Studio and the game has it; in a player's window of a test that started in the background, click into the view first. `rbx inp move` and `drag` turn its camera all the same.
 - Studio never takes the focus while it opens in the background, and neither do the windows of a test. A Studio you opened yourself keeps its place among the windows when a test starts.
 - Stopping Play lets the game finish its `BindToClose` work. `rbx play -x` used to destroy the game's scripts first, so data saved on leave was lost.
