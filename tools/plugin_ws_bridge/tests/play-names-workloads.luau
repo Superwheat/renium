@@ -590,6 +590,10 @@ onFrame = nil
 living.Health = 0
 _, char = get({ "char" })
 refused(function() char(first) end, "Player1 is dead and did not respawn within 7 s; RespawnTime is 5", "a dead player")
+living.Health = 0 / 0
+died = clock
+refused(function() char(first) end, "the Health of Player1 is nan", "a player whose health is no number")
+assert(clock - died < 1, "a health that is no number does not change by waiting")
 world.Players.CharacterAutoLoads, first.Character = false, nil
 refused(function() root(first) end, "CharacterAutoLoads is off", "a player who never spawned")
 
