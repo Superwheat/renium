@@ -243,7 +243,7 @@ fn first_pairing_id_remap(
         )
         .map(str::to_owned)
         .collect::<HashSet<_>>();
-    let mut seed = all_ids.len();
+    let mut seed = crate::bytecode::edit::fresh_id_start(all_ids.len());
     for (source, target) in partners.iter().enumerate() {
         let id = &studio.instances[source].settings_id;
         if target.is_none() && editor_ids.contains(id.as_str()) {
@@ -304,7 +304,7 @@ pub(crate) fn release_reassigned_editor_ids(
         .chain(&studio.instances)
         .map(|instance| instance.settings_id.clone())
         .collect::<HashSet<_>>();
-    let mut seed = all_ids.len();
+    let mut seed = crate::bytecode::edit::fresh_id_start(all_ids.len());
     let remap = reassigned
         .into_iter()
         .map(|id| {
@@ -597,7 +597,7 @@ pub(crate) fn align_new_instance_ids(
         .chain(&studio.instances)
         .map(|instance| instance.settings_id.clone())
         .collect::<HashSet<_>>();
-    let mut seed = all_ids.len();
+    let mut seed = crate::bytecode::edit::fresh_id_start(all_ids.len());
     for instance in &studio.instances {
         let id = &instance.settings_id;
         if targets.contains(id) && !remap.contains_key(id) {

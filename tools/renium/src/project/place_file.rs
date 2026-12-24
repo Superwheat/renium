@@ -32,6 +32,7 @@ use crate::roblox::services::DEFAULT_SYNC_SERVICES;
 use crate::settings::bytecode::{
     SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance,
 };
+use crate::system::files::service_settings_path;
 use crate::system::text::normalized_source_bytes;
 
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
@@ -789,7 +790,7 @@ impl PlaceScripts {
     /// script with its Source.
     pub(super) fn of_file(path: &Path) -> Result<Self> {
         if path.is_dir() {
-            return Ok(Self::of_dom(&project_dom(path, None)?));
+            return Ok(Self::of_dom(&project_dom(path, None, None)?));
         }
         let format = file_format(path)?;
         let database =
@@ -904,14 +905,80 @@ fn difference_value(
     Value::Object(value)
 }
 
-fn project_dom(root: &Path, instead: Option<String>) -> Result<RbxWeakDom> {
+fn project_dom(
+    root: &Path,
+    only: Option<&BTreeSet<String>>,
+    instead: Option<String>,
+) -> Result<RbxWeakDom> {
     let loaded = config::load_project(Some(root), None)?;
     let projection = config::stage_project(&loaded)?;
-    stores_dom(
-        projection.root(),
-        projected_services(projection.root())?,
-        instead,
-    )
+    let mut services = projected_services(projection.root())?;
+    services.retain(|service| only.is_none_or(|only| only.contains(service)));
+    stores_dom(projection.root(), services, instead)
+}
+
+fn asked_service(path: &str) -> Option<&str> {
+    leading_service(path, |name| DEFAULT_SYNC_SERVICES.contains(&name))
+}
+
+/// Whether two folders, or two files, hold the same.
+fn same_files(one: &Path, other: &Path) -> Result<bool> {
+    let files = |root: &Path| -> Result<Vec<PathBuf>> {
+        let files = walkdir::WalkDir::new(root).sort_by_file_name().into_iter();
+        (files.filter(|entry| {
+            entry
+                .as_ref()
+                .is_ok_and(|entry| !entry.file_type().is_dir())
+        }))
+        .map(|entry| Ok(entry?.path().strip_prefix(root)?.to_path_buf()))
+        .collect()
+    };
+    let (ours, theirs) = (files(one)?, files(other)?);
+    if ours != theirs {
+        return Ok(false);
+    }
+    for file in ours {
+        let [one, other] = [one, other].map(|root| match file.as_os_str().is_empty() {
+            true => std::fs::read(root),
+            false => std::fs::read(root.join(&file)),
+        });
+        if one? != other? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The services the paths asked for start with. A path that names none may
+/// lead into any of them.
+fn asked_services(paths: &[String]) -> Option<BTreeSet<String>> {
+    let services = paths.iter().map(|path| asked_service(path));
+    services
+        .map(|service| service.map(str::to_string))
+        .collect()
+}
+
+/// The services of which two projects hold other files, and those the paths
+/// asked for start with: the others need no reading.
+fn services_to_read(roots: [&Path; 2], paths: &[String]) -> Result<Option<BTreeSet<String>>> {
+    let Some(mut read) = asked_services(paths) else {
+        return Ok(None);
+    };
+    let [one, other] = roots.map(|root| -> Result<_> {
+        let project = config::stage_project(&config::load_project(Some(root), None)?)?;
+        let services = projected_services(project.root())?;
+        Ok((project, services))
+    });
+    let ((one, ours), (other, theirs)) = (one?, other?);
+    for service in ours.into_iter().chain(theirs) {
+        let [folder, beside] = [&one, &other].map(|project| project.root().join(&service));
+        let [store, store_beside] = [&folder, &beside].map(|at| service_settings_path(at));
+        let same = same_files(&folder, &beside)? && same_files(&store, &store_beside)?;
+        if !same {
+            read.insert(service);
+        }
+    }
+    Ok(Some(read))
 }
 
 /// The stores of a project as a place. Those of some services still refer to
@@ -1182,40 +1249,183 @@ fn copy_sides(
     Ok(())
 }
 
+/// What a comparison found, and that in words where it was asked for them.
+type Compared = (Value, Option<String>);
+
+/// The commits `--log` lists, and how long it looks for them.
+const LISTED_COMMITS: usize = 20;
+const LOG_TIME: std::time::Duration = std::time::Duration::from_secs(40);
+
+/// Each commit of the past of a revision, or of a range, that changed what
+/// is compared, with what it changed.
+fn compare_commits(args: &ComparePlaceArgs, project: Option<&Path>) -> Result<Compared> {
+    let started = std::time::Instant::now();
+    let loaded = config::load_project(project, None)?;
+    let range = args.input.to_string_lossy();
+    let source = loaded.root.join(&loaded.project.source_root);
+    let files = (args.path.iter())
+        .map(|path| match path_of_file(&loaded.root, path) {
+            Some(_) => Some(vec![loaded.root.join(path)]),
+            None => {
+                let folder = source.join(asked_service(path)?);
+                Some(vec![service_settings_path(&folder), folder])
+            }
+        })
+        .collect::<Option<Vec<_>>>()
+        .filter(|files| !files.is_empty())
+        .map_or_else(|| vec![loaded.root.clone()], |files| files.concat());
+    let commits = super::version_control::commits(&loaded.root, &range, &files)?;
+    let stem = format!("renium-compare-{}", std::process::id());
+    let folders =
+        ["before", "after"].map(|side| std::env::temp_dir().join(format!("{stem}-{side}")));
+    let looked = (|| {
+        let (mut records, mut words) = (Vec::new(), String::new());
+        let mut nowhere = None;
+        let (from, _) = range.rsplit_once("..").unwrap_or_default();
+        let quote = |word: &String| match word.contains([' ', '[', '(', '\'']) {
+            true => format!("\"{word}\""),
+            false => word.clone(),
+        };
+        let mut what = args.path.iter().map(quote).collect::<Vec<_>>();
+        if !args.props.is_empty() {
+            what.push(format!("--props {}", args.props.join(",")));
+        }
+        what.extend(args.class.iter().map(|class| format!("--class {class}")));
+        let mut older = None;
+        for commit in &commits {
+            let Some(parent) = &commit.parent else {
+                continue;
+            };
+            if records.len() == LISTED_COMMITS || started.elapsed() > LOG_TIME {
+                let to = match from.is_empty() {
+                    true => commit.id.clone(),
+                    false => format!("{from}..{}", commit.id),
+                };
+                let next = [&["rbx cmp".to_string(), to], &what[..]].concat().join(" ");
+                older = Some(format!("{next} --log"));
+                break;
+            }
+            let sides = [
+                (parent, format!("{}~1", commit.id)),
+                (&commit.id, commit.id.clone()),
+            ];
+            let mut copies = Vec::new();
+            for (folder, (revision, name)) in folders.iter().zip(sides) {
+                super::version_control::checkout_revision(project, revision, folder)?;
+                copies.push((folder.clone(), name));
+            }
+            let mut args = args.clone();
+            [args.input, _] = folders.clone();
+            args.against = Some(folders[1].clone());
+            let (mut record, told) = match compare_places(args, project, &copies) {
+                Err(error)
+                    if error
+                        .to_string()
+                        .contains(super::place_diff::ON_NEITHER_SIDE) =>
+                {
+                    nowhere.get_or_insert(error);
+                    continue;
+                }
+                compared => compared?,
+            };
+            if record["matches"] == true {
+                continue;
+            }
+            for (key, value) in [
+                ("commit", &commit.id),
+                ("date", &commit.date),
+                ("author", &commit.author),
+                ("subject", &commit.subject),
+            ] {
+                record[key] = json!(value);
+            }
+            records.push(record);
+            words += &format!(
+                "{} {} {}: {}\n",
+                commit.id, commit.date, commit.author, commit.subject
+            );
+            let told = told.unwrap_or_default();
+            let lines = told.lines().skip(1);
+            for line in lines.filter(|line| !line.starts_with(super::place_diff_words::THE_REST)) {
+                words += &format!("  {line}\n");
+            }
+        }
+        let mut result = json!({"commits": records});
+        if let Some(older) = older {
+            words += &format!("Older commits: `{older}`");
+            result["olderCommits"] = json!(older);
+        } else if records.is_empty() {
+            if let Some(nowhere) = nowhere {
+                return Err(nowhere);
+            }
+            words = match commits.iter().find(|commit| commit.parent.is_none()) {
+                Some(first) => format!(
+                    "No commit of {range} changed it since the first, {} {} {}: {}",
+                    first.id, first.date, first.author, first.subject
+                ),
+                None => format!("No commit of {range} changed it"),
+            };
+        }
+        let words = args.words.then(|| words.trim_end().to_string());
+        Ok((result, words))
+    })();
+    for folder in folders {
+        let _ = std::fs::remove_dir_all(folder);
+    }
+    looked
+}
+
 pub(crate) fn compare_place(mut args: ComparePlaceArgs, project: Option<&Path>) -> Result<()> {
-    if let Some(other) = args.other.take() {
+    for other in std::mem::take(&mut args.other) {
         let typed = other.to_string_lossy();
-        let service = leading_service(&typed, |name| DEFAULT_SYNC_SERVICES.contains(&name));
+        let service = asked_service(&typed);
         match is_luau_source(&other) || service.is_some() && !other.exists() {
             true => args.path.push(typed.into_owned()),
-            false => args.against = Some(other),
+            false if args.against.is_none() => args.against = Some(other),
+            false => bail!("{typed} is a third side; `rbx cmp A B` compares two"),
         }
     }
+    anyhow::ensure!(
+        !args.log || args.against.is_none(),
+        "--log takes one revision or a range: `rbx cmp main~20..main Workspace.Map --log`"
+    );
     anyhow::ensure!(
         !is_luau_source(&args.input),
         "{0} is one script of a side; `rbx cmp HEAD {0}` compares it with the last commit",
         args.input.display()
     );
-    split_range(&mut args, project)?;
+    if !args.log {
+        split_range(&mut args, project)?;
+    }
     if args.scripts.is_empty() {
-        args.words = !args.values && !args.pretty && crate::app::output::prints_words();
+        args.words = !args.pretty && crate::app::output::prints_words();
         args.full |= args.words || args.values || args.rows || args.class.is_some();
-        args.full |= !args.path.is_empty() || !args.props.is_empty();
+        args.full |= !args.path.is_empty() || !args.props.is_empty() || args.log;
     }
-    let mut copies = Vec::new();
-    let compared = copy_sides(&mut args, project, &mut copies)
-        .and_then(|()| compare_places(args, project, &copies));
-    for (copy, _) in copies {
-        let _ = std::fs::remove_file(&copy).or_else(|_| std::fs::remove_dir_all(&copy));
+    let pretty = args.pretty;
+    let (result, words) = if args.log {
+        compare_commits(&args, project)?
+    } else {
+        let mut copies = Vec::new();
+        let compared = copy_sides(&mut args, project, &mut copies)
+            .and_then(|()| compare_places(args, project, &copies));
+        for (copy, _) in copies {
+            let _ = std::fs::remove_file(&copy).or_else(|_| std::fs::remove_dir_all(&copy));
+        }
+        compared?
+    };
+    match words {
+        Some(words) => println!("{words}"),
+        None => print_json_output(&result, pretty)?,
     }
-    compared
+    Ok(())
 }
 
 fn compare_places(
     mut args: ComparePlaceArgs,
     project: Option<&Path>,
     copies: &[(PathBuf, String)],
-) -> Result<()> {
+) -> Result<Compared> {
     let started = std::time::Instant::now();
     if !args.scripts.is_empty() {
         let target = match args.against.take() {
@@ -1224,7 +1434,7 @@ fn compare_places(
         };
         let sides = [args.input.as_path(), &target];
         let result = selected_scripts(sides, copies, &args.scripts, args.copy)?;
-        return print_json_output(&result, args.pretty);
+        return Ok((result, None));
     }
     let database = rbx_reflection_database::get()?;
     for name in &mut args.props {
@@ -1271,12 +1481,12 @@ fn compare_places(
     }
     // Full comparison already normalizes exact reflection defaults away.
     // Omit them during decoding instead of allocating then dropping them.
-    let read = |path: &Path| -> Result<RbxWeakDom> {
+    let read = |path: &Path, only: Option<&BTreeSet<String>>| -> Result<RbxWeakDom> {
         let read = std::time::Instant::now();
         let dom = if path.is_dir() {
             let instead = (args.against.as_ref())
                 .map(|place| format!("rbx cmp {} {}", place.display(), path.display()));
-            project_dom(path, instead)?
+            project_dom(path, only, instead)?
         } else {
             file_format(path)?.read_for_comparison(path)?
         };
@@ -1323,7 +1533,7 @@ fn compare_places(
     };
     let (mut result, project_path) = if let Some(against) = &args.against {
         let place = |path: &Path, side: usize| -> Result<RbxWeakDom> {
-            let mut dom = read(path)?;
+            let mut dom = read(path, None)?;
             alike(&mut dom, side)?;
             internal.borrow_mut().extend(
                 (dom.root().children().iter())
@@ -1340,41 +1550,68 @@ fn compare_places(
         )?;
         (result, against.clone())
     } else {
-        let place = || -> Result<RbxWeakDom> {
-            let mut dom = read(&args.input)?;
-            alike(&mut dom, 0)?;
-            Ok(dom)
-        };
-        // The place is read before the project is looked at: a place that
-        // cannot be read is what the command says first.
-        let mut read_already = Some(place()?);
-        let loaded = config::load_project(project, None)?;
-        let projection = config::stage_project(&loaded)?;
-        let services = compared_services(projection.root(), &loaded, &args.input)?;
-        let service_set = services.iter().cloned().collect::<BTreeSet<_>>();
-        let result = super::place_diff::compare(
-            &mut || read_already.take().map_or_else(&place, Ok),
-            &mut || -> Result<RbxWeakDom> {
-                let services = services.clone();
-                let built = std::time::Instant::now();
-                let mut dom = stores_dom(projection.root(), services, None)?;
-                let saved = std::time::Instant::now();
-                alike(&mut dom, 1)?;
-                crate::app::output::log_global(
-                    4,
-                    format_args!(
-                        "[renium] place comparison project: built {:.1}ms, as saved {:.1}ms",
-                        (saved - built).as_secs_f64() * 1000.0,
-                        saved.elapsed().as_secs_f64() * 1000.0
-                    ),
-                );
-                crate::daemon::memory::release_between_phases();
+        let against_project = |only: Option<BTreeSet<String>>| -> Result<(Value, PathBuf)> {
+            let place = || -> Result<RbxWeakDom> {
+                let mut dom = read(&args.input, only.as_ref())?;
+                alike(&mut dom, 0)?;
                 Ok(dom)
-            },
-            (model_service.as_ref()).or((!args.input.is_dir()).then_some(&service_set)),
-            &args,
-        )?;
-        (result, loaded.path)
+            };
+            // The place is read before the project is looked at: a place that
+            // cannot be read is what the command says first.
+            let mut read_already = Some(place()?);
+            let loaded = config::load_project(project, None)?;
+            let projection = config::stage_project(&loaded)?;
+            let mut services = compared_services(projection.root(), &loaded, &args.input)?;
+            let alone = only.is_some() || !args.input.is_dir();
+            let service_set = only
+                .clone()
+                .unwrap_or_else(|| services.iter().cloned().collect());
+            services.retain(|service| service_set.contains(service));
+            let result = super::place_diff::compare(
+                &mut || read_already.take().map_or_else(&place, Ok),
+                &mut || -> Result<RbxWeakDom> {
+                    let services = services.clone();
+                    let built = std::time::Instant::now();
+                    let mut dom = stores_dom(projection.root(), services, None)?;
+                    let saved = std::time::Instant::now();
+                    alike(&mut dom, 1)?;
+                    crate::app::output::log_global(
+                        4,
+                        format_args!(
+                            "[renium] place comparison project: built {:.1}ms, as saved {:.1}ms",
+                            (saved - built).as_secs_f64() * 1000.0,
+                            saved.elapsed().as_secs_f64() * 1000.0
+                        ),
+                    );
+                    crate::daemon::memory::release_between_phases();
+                    Ok(dom)
+                },
+                (model_service.as_ref()).or(alone.then_some(&service_set)),
+                &args,
+            )?;
+            Ok((result, loaded.path))
+        };
+        let asked = asked_services(&args.path).filter(|asked| !asked.is_empty());
+        let found = match args.input.is_dir() && !args.bounds {
+            true => asked
+                .map(|asked| against_project(Some(asked)))
+                .transpose()?,
+            false => None,
+        };
+        // What came or went may have another service on the other side.
+        let settled = |(found, _): &(Value, PathBuf)| {
+            ["added", "removed"]
+                .iter()
+                .all(|key| found[key].as_u64().unwrap_or(0) == 0)
+        };
+        match found {
+            Some(found) if settled(&found) => found,
+            _ if args.input.is_dir() && !args.bounds => {
+                let root = config::load_project(project, None)?.root;
+                against_project(services_to_read([&args.input, &root], &args.path)?)?
+            }
+            _ => against_project(None)?,
+        }
     };
     let (internal, not_serialized, unsaved_instances) = (
         internal.into_inner(),
@@ -1398,11 +1635,8 @@ fn compare_places(
         result["engineManagedServices"] = json!(internal);
     }
     if args.words {
-        println!(
-            "{}",
-            compared_in_words(&result, &args, &project_path, copies)
-        );
-        return Ok(());
+        let words = compared_in_words(&result, &args, &project_path, copies);
+        return Ok((result, Some(words)));
     }
     result["input"] = json!(told(&args.input, copies));
     result["target"] = json!(told(&project_path, copies));
@@ -1421,7 +1655,7 @@ fn compare_places(
     } else {
         "project"
     });
-    print_json_output(&result, args.pretty)
+    Ok((result, None))
 }
 
 fn corner_text(corner: &Value) -> String {
@@ -1480,7 +1714,7 @@ fn compare_scripts(
     args: &ComparePlaceArgs,
     project: Option<&Path>,
     started: std::time::Instant,
-) -> Result<()> {
+) -> Result<Compared> {
     let (place, target, project_path, service_set) = if let Some(against) = &args.against {
         let (before, target) = rayon::join(
             || PlaceScripts::of_file(&args.input),
@@ -1608,5 +1842,5 @@ fn compare_scripts(
             "truncated": difference_count > differences.len(),
     });
     crate::app::output::drop_false(&mut result, &["truncated"]);
-    print_json_output(&result, args.pretty)
+    Ok((result, None))
 }

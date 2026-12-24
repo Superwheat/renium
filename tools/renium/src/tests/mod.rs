@@ -1541,7 +1541,13 @@ fn vc_merge_conflicts_on_same_property_and_prefer_resolves() {
     ]);
     let (_, conflicts) = merge_settings_documents(&base, &ours, &theirs, None);
     assert_eq!(conflicts.len(), 1);
-    assert!(conflicts[0].detail.contains("property A"));
+    assert_eq!(
+        crate::project::version_control::conflict_lines(
+            &conflicts,
+            &[ours.clone(), theirs.clone()]
+        ),
+        ["S.Part (Part): property A: ours=2 theirs=3 (base=1)"]
+    );
 
     let (merged, conflicts) = merge_settings_documents(&base, &ours, &theirs, Some(false));
     assert!(conflicts.is_empty());
@@ -1580,6 +1586,22 @@ fn vc_merge_keeps_parallel_additions_with_colliding_ids() {
         .map(|instance| instance.settings_id.as_str())
         .collect();
     assert_eq!(ids.len(), 3, "colliding additions must get distinct ids");
+
+    // Two sessions of Studio number what they make alike.
+    let pulled = |unique: &str, size: i64| {
+        let own = [("UniqueId", json!(unique)), ("Size", json!(size))];
+        settings_document(vec![
+            vc_test_instance("root", "S", "Folder", None, &[]),
+            vc_test_instance("debug:1_7", "Part", "Part", Some(0), &own),
+        ])
+    };
+    for (theirs, instances, conflicts) in [("a", 2, 1), ("b", 3, 0)] {
+        let merged = merge_settings_documents(&base, &pulled("a", 1), &pulled(theirs, 2), None);
+        assert_eq!(
+            (merged.0.instances.len(), merged.1.len()),
+            (instances, conflicts)
+        );
+    }
 }
 
 #[test]

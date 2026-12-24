@@ -2,14 +2,17 @@
 //! and one line for each other instance.
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use serde_json::{Map, Value, json};
 
+use super::place_diff::Named;
+use super::version_control::VcMergeConflict;
+use crate::bytecode::explorer::compact_path_string;
 use crate::bytecode::value_text::{Place, value_text};
 use crate::editor::sync::is_lua_source_class;
-use crate::settings::bytecode::SettingsBytecodeInstance;
+use crate::settings::bytecode::{SettingsBytecode, SettingsBytecodeInstance};
 use crate::settings::equivalence::reflection_default_settings_value;
 
 /// The lines of scripts one answer prints before it only counts them.
@@ -125,8 +128,7 @@ fn at<'a>(entry: &'a Value, side: &str) -> Option<(String, &'a str)> {
     let names = (at["path"].as_array()?.iter())
         .filter_map(|name| name.as_str().map(str::to_string))
         .collect::<Vec<_>>();
-    let path = crate::bytecode::explorer::compact_path_string(&names, None)
-        .unwrap_or_else(|| names.join("."));
+    let path = compact_path_string(&names, None).unwrap_or_else(|| names.join("."));
     Some((path, at["className"].as_str()?))
 }
 
@@ -201,7 +203,7 @@ fn frame(value: &Value) -> Option<[f64; 12]> {
 }
 
 /// The move that takes a frame to another: `after * before:Inverse()`.
-fn moved(before: &[f64; 12], after: &[f64; 12]) -> ([f64; 9], [f64; 3]) {
+fn moved(before: &[f64; 12], after: &[f64; 12]) -> Step {
     let mut turn = [0.0; 9];
     for row in 0..3 {
         for column in 0..3 {
@@ -216,56 +218,52 @@ fn moved(before: &[f64; 12], after: &[f64; 12]) -> ([f64; 9], [f64; 3]) {
     (turn, by)
 }
 
-/// The move of an entry whose place in the world is all that changed.
-fn only_moved(entry: &Value) -> Option<([f64; 9], [f64; 3])> {
-    let fields = entry["properties"].as_array()?;
-    let placement = |field: &&Value| {
-        matches!(
-            field["name"].as_str(),
-            Some("CFrame" | "WorldPivot" | "WorldPivotData")
-        )
-    };
-    if entry["kind"] != "changed"
-        || fields.is_empty()
-        || !entry["attributes"].as_array()?.is_empty()
-        || !fields.iter().all(|field| placement(&field))
-    {
-        return None;
-    }
-    let field = &fields[0];
-    Some(moved(&frame(&field["before"])?, &frame(&field["after"])?))
+fn is_placement(field: &Value) -> bool {
+    let name = field["name"].as_str();
+    matches!(name, Some("CFrame" | "WorldPivot" | "WorldPivotData"))
 }
 
-/// Puts an entry that only moved with the others the same move took.
-fn gather_move(moves: &mut Vec<Move>, (turn, by): ([f64; 9], [f64; 3]), path: String) {
+/// A turn and what is added after it.
+type Step = ([f64; 9], [f64; 3]);
+
+/// The move of an entry, and whether its place in the world is all that
+/// changed.
+fn move_of(entry: &Value) -> Option<(Step, bool)> {
+    let fields = entry["properties"].as_array()?;
+    let field = fields.iter().find(|field| is_placement(field))?;
+    let step = moved(&frame(&field["before"])?, &frame(&field["after"])?);
+    let alone = entry["kind"] == "changed"
+        && entry["attributes"].as_array()?.is_empty()
+        && fields.iter().all(is_placement);
+    Some((step, alone))
+}
+
+/// Puts an entry that moved with the others the same move took, one that
+/// changed in more than its place only where there are such others.
+fn gather_move(moves: &mut Vec<Move>, ((turn, by), alone): (Step, bool), path: &str) -> bool {
     let near = |one: &[f64], other: &[f64], tolerance: f64| {
         (one.iter().zip(other)).all(|(one, other)| (one - other).abs() <= tolerance)
     };
     let known = moves.iter_mut().rev().take(64).find(|known| {
         near(&known.turn, &turn, SAME_MOVE_TURN) && near(&known.by, &by, SAME_MOVE_STUDS)
     });
+    let paths = vec![path.to_string()];
     match known {
-        Some(known) => known.paths.push(path),
-        None => moves.push(Move {
-            turn,
-            by,
-            paths: vec![path],
-        }),
+        Some(known) => known.paths.extend(paths),
+        None if alone => moves.push(Move { turn, by, paths }),
+        None => return false,
     }
+    true
 }
 
 /// `Workspace.Map.Tree and 33 more moved by 10,0,5`: of what moved together
 /// the instances above the others are named.
 fn move_line(one: &Move) -> String {
-    let mut named: Vec<&String> = Vec::new();
-    for path in &one.paths {
-        if !(named.iter()).any(|above| {
-            path.strip_prefix(above.as_str())
-                .is_some_and(|rest| rest.starts_with('.'))
-        }) {
-            named.push(path);
-        }
-    }
+    let every = one.paths.iter().map(String::as_str).collect::<HashSet<_>>();
+    let above = |path: &str| (path.match_indices('.')).any(|(dot, _)| every.contains(&path[..dot]));
+    let named = (one.paths.iter())
+        .filter(|path| !above(path))
+        .collect::<Vec<_>>();
     let count = named.len();
     let mut line = (named.iter().take(NAMED))
         .map(|path| path.as_str())
@@ -333,6 +331,9 @@ struct Line {
 /// So many instances with one change share a line.
 const FOLDED: usize = 3;
 const NAMED: usize = 6;
+pub(super) const THE_REST: &str = "Everything else is the same";
+/// The conflicts of a merge one answer lists.
+const CONFLICTS: usize = 50;
 
 /// The first `named` of the names, and how many there are beside them.
 fn some_of<T: AsRef<str>>(names: &[T], named: usize) -> String {
@@ -482,8 +483,10 @@ impl Parts {
 
     fn both(&mut self, entry: &Value) {
         let (path, class) = at(entry, "after").unwrap_or_default();
-        if let Some(one) = only_moved(entry) {
-            return gather_move(&mut self.moves, one, path);
+        let one = move_of(entry);
+        let moved = one.is_some_and(|one| gather_move(&mut self.moves, one, &path));
+        if moved && one.is_some_and(|(_, alone)| alone) {
+            return;
         }
         let (was, was_class) = at(entry, "before").unwrap_or_default();
         let mut words = Vec::new();
@@ -497,7 +500,8 @@ impl Parts {
         }
         let mut lines = None;
         for (key, attribute) in [("properties", false), ("attributes", true)] {
-            for field in entry[key].as_array().into_iter().flatten() {
+            let fields = entry[key].as_array().into_iter().flatten();
+            for field in fields.filter(|field| !(moved && is_placement(field))) {
                 match field.get("lines").and_then(Value::as_array) {
                     Some(changed) => lines = Some(strings(changed)),
                     None => words.push(field_text(class, field, attribute)),
@@ -585,7 +589,10 @@ pub(super) fn text(result: &Value, sides: &Sides<'_>, limit: Option<usize>) -> S
         all: limit.is_none(),
         ..Parts::default()
     };
-    for entry in result["differences"].as_array().into_iter().flatten() {
+    let entries = result["differences"].as_array().into_iter().flatten();
+    let (moved, others): (Vec<_>, Vec<_>) =
+        entries.partition(|entry| move_of(entry).is_some_and(|(_, alone)| alone));
+    for entry in moved.into_iter().chain(others) {
         match entry["kind"].as_str() {
             Some("added") => parts.one_sided(entry, "after", after),
             Some("removed") => parts.one_sided(entry, "before", before),
@@ -654,11 +661,57 @@ pub(super) fn text(result: &Value, sides: &Sides<'_>, limit: Option<usize>) -> S
         text.push_str("--all prints the text of the scripts only one side has\n");
     }
     let unread = left_out(result);
-    text.push_str("Everything else is the same");
+    text.push_str(THE_REST);
     if !unread.is_empty() {
         let _ = write!(text, "; not compared: {unread}");
     }
     text
+}
+
+/// The conflicts of a store merge, a line for each instance or for those in
+/// the same conflict.
+pub(crate) fn conflict_lines(
+    conflicts: &[VcMergeConflict],
+    sides: &[SettingsBytecode],
+) -> Vec<String> {
+    let named = sides.iter().map(Named::new).collect::<Vec<_>>();
+    let mut known = HashMap::new();
+    for (side, named) in sides.iter().zip(&named) {
+        for (row, instance) in side.instances.iter().enumerate() {
+            (known.entry(instance.settings_id.as_str())).or_insert((named, row, instance));
+        }
+    }
+    let mut lines = Vec::<(&str, Line)>::new();
+    for conflict in conflicts {
+        let id = conflict.settings_id.as_str();
+        match lines.last_mut().filter(|(last, _)| *last == id) {
+            Some((_, line)) => line.change += &format!("; {}", conflict.detail),
+            None => {
+                let (path, class) = match known.get(id) {
+                    Some((named, row, instance)) => {
+                        (named.path(*row).join("."), instance.class_name.clone())
+                    }
+                    None => (conflict.path.clone(), conflict.path.clone()),
+                };
+                let line = Line {
+                    told: Told::Changed,
+                    class,
+                    lines: 0,
+                    change: conflict.detail.clone(),
+                    paths: vec![path],
+                };
+                lines.push((id, line));
+            }
+        }
+    }
+    let lines = folded(lines.into_iter().map(|(_, line)| line).collect());
+    let mut told = (lines.iter().take(CONFLICTS))
+        .map(|line| line.text("", false))
+        .collect::<Vec<_>>();
+    if lines.len() > CONFLICTS {
+        told.push(format!("{} more like these", lines.len() - CONFLICTS));
+    }
+    told
 }
 
 fn left_out(result: &Value) -> String {

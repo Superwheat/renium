@@ -1026,14 +1026,14 @@ fn sibling_ordinals(document: &SettingsBytecode) -> Vec<usize> {
 }
 
 /// One place of a comparison, whose instances an answer names.
-struct Named<'a> {
+pub(super) struct Named<'a> {
     document: &'a SettingsBytecode,
     ordinals: std::cell::OnceCell<Vec<usize>>,
     rows: std::cell::OnceCell<HashMap<&'a str, usize>>,
 }
 
 impl<'a> Named<'a> {
-    fn new(document: &'a SettingsBytecode) -> Self {
+    pub(super) fn new(document: &'a SettingsBytecode) -> Self {
         Self {
             document,
             ordinals: Default::default(),
@@ -1043,7 +1043,7 @@ impl<'a> Named<'a> {
 
     /// The names down to an instance, each with its number among siblings of
     /// the same name as `--path` takes it: `Part[2]`.
-    fn path(&self, index: usize) -> Vec<String> {
+    pub(super) fn path(&self, index: usize) -> Vec<String> {
         let ordinals = self
             .ordinals
             .get_or_init(|| sibling_ordinals(self.document));
@@ -2873,6 +2873,8 @@ fn classes_of<'a>(
     Ok(of_class.map(str::to_string).collect())
 }
 
+pub(super) const ON_NEITHER_SIDE: &str = "was not found on either side";
+
 /// The instances of both sides that the paths `asked` lead to, with all below
 /// them. A path that no side has as it is typed may start anywhere.
 fn selected_sides(documents: [&SettingsBytecode; 2], asked: &[String]) -> Result<[Vec<bool>; 2]> {
@@ -2908,7 +2910,7 @@ fn selected_sides(documents: [&SettingsBytecode; 2], asked: &[String]) -> Result
                 || "pass a path such as Workspace.Map".to_string(),
                 |(_, path)| format!("the closest is {path}"),
             );
-            bail!("{asked} was not found on either side; {near}");
+            bail!("{asked} {ON_NEITHER_SIDE}; {near}");
         }
     }
     for (document, selected) in documents.iter().zip(&mut selected) {

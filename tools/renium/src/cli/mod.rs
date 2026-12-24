@@ -403,7 +403,7 @@ pub(super) struct SearchArgs {
     pub(super) limit: usize,
 }
 
-#[derive(Parser)]
+#[derive(Clone, Parser)]
 pub(super) struct ComparePlaceArgs {
     #[arg(
         long,
@@ -447,17 +447,22 @@ pub(super) struct ComparePlaceArgs {
     )]
     pub(super) input: PathBuf,
     #[arg(
-        value_name = "AGAINST",
-        conflicts_with = "against",
-        help = "The after state, in the same forms (default: this project's files), same as --against; or what to compare, same as --path: a script file, or a path that starts with a service"
+        value_name = "AGAINST|PATH",
+        help = "The after state, in the same forms (default: this project's files), same as --against; then what to compare, same as --path: script files, or paths that start with a service"
     )]
-    pub(super) other: Option<PathBuf>,
+    pub(super) other: Vec<PathBuf>,
     #[arg(
         long,
         value_name = "PLACE.rbxl|FOLDER|ALIAS|REVISION|studio",
         help = "Compare against another place, folder or revision instead of the project files"
     )]
     pub(super) against: Option<PathBuf>,
+    #[arg(
+        long,
+        conflicts_with = "scripts",
+        help = "Who changed it, when and what: each commit of a revision's past or of A..B that changed what is compared, the newest first"
+    )]
+    pub(super) log: bool,
     #[arg(
         long,
         help = "Compare all saved instances and values, not only scripts; text output and the options below always do"

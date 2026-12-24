@@ -11,7 +11,7 @@ use walkdir::WalkDir;
 
 use crate::bytecode::edit::{
     BytecodeCloneRefMap, CloneRefMapInput, build_clone_ref_map, collect_settings_subtree_preorder,
-    instance_path_parts_key, next_editor_settings_id_fast, path_at,
+    fresh_id_start, instance_path_parts_key, next_editor_settings_id_fast, path_at,
     plan_editor_source_file_removals, ref_old_index, remap_internal_clone_refs_in_record,
 };
 use crate::bytecode::references::PlacedStores;
@@ -43,7 +43,7 @@ use crate::system::files::{
 use crate::system::tools::{run_checked_external_tool, run_git_checked};
 
 pub(crate) const RENIUM_STORE_EXTENSION: &str = "renium";
-pub(crate) const RENIUM_DIR_GITIGNORE: &str = "# Renium local state. Configuration and link.lock.json remain tracked.\ncache/\ndiagnostics/\neditor-history/\neditor-property-batches/\nimport-backups/\nsnapshots/\nsync-base/\nconflicts/\nbuild/\nbuild-staging/\nnested-syncback/\nadapter-baseline.json\nlink-cache/\nlive-watch-state.*\nreconcile/\nimport-settlement/\nstore-migration/\nreports/\nimport-base.json\nmap-cache.json\nstudio-target.json\nlast-start.json\nplace-facts.json\n";
+pub(crate) const RENIUM_DIR_GITIGNORE: &str = "# Renium local state. Configuration and link.lock.json remain tracked.\n/*\n!/.gitignore\n!/config.json\n!/link.lock.json\n!/uploads.json\n";
 
 mod commands;
 mod pull;
@@ -2508,7 +2508,7 @@ fn materialize_package_root(
     let (package_path_segments, package_path_ordinals) =
         build_editor_instance_path_parts(package, "");
     let mut existing_ids = HashSet::new();
-    let mut seed = document.instances.len();
+    let mut seed = fresh_id_start(document.instances.len());
     let mut new_index_by_pkg = HashMap::new();
     let mut new_settings_ids = Vec::with_capacity(package.instances.len());
     let mut instances = Vec::with_capacity(package.instances.len());
@@ -2747,7 +2747,7 @@ fn materialize_package_target(
         .iter()
         .map(|instance| instance.settings_id.clone())
         .collect();
-    let mut seed = document.instances.len();
+    let mut seed = fresh_id_start(document.instances.len());
     let mut new_index_by_pkg: HashMap<usize, usize> = HashMap::new();
     let mut new_settings_ids = Vec::new();
 

@@ -10,14 +10,16 @@ use rayon::prelude::*;
 use serde_json::{Map, Value, json};
 
 use crate::app::output::{JsonParts, print_json_output, visible};
-use crate::bytecode::edit::next_editor_settings_id_fast;
+use crate::bytecode::edit::{fresh_id_start, next_editor_settings_id_fast};
 use crate::bytecode::stabilize_reference_output;
+use crate::bytecode::value_text::{Place, value_text};
 use crate::cli::args::{VcInitArgs, VcMergeArgs, VcTextconvArgs, ViewArgs};
 use crate::editor::paths::{
     build_editor_instance_path_parts, build_editor_source_paths_by_index, path_of_parts,
 };
 use crate::editor::sync::is_lua_source_class;
 use crate::project::package_links::RENIUM_DIR_GITIGNORE;
+pub(crate) use crate::project::place_diff_words::conflict_lines;
 use crate::rbx::model::read_settings_model_document;
 use crate::settings::EXTERNAL_SOURCE_MARKER;
 use crate::settings::bytecode::blocks::RowReader;
@@ -225,6 +227,12 @@ pub(crate) fn vc_init(args: VcInitArgs) -> Result<()> {
         vc_run_git(
             &args.git_path,
             &["config", "merge.renium.name", "Renium settings store merge"],
+            &project_root,
+        )?;
+        // The head of each hunk names the instance its lines belong to.
+        vc_run_git(
+            &args.git_path,
+            &["config", "diff.renium.xfuncname", "^= (.*)$"],
             &project_root,
         )?;
         vc_run_git(
@@ -1235,8 +1243,9 @@ fn vc_instance_equal(
 }
 
 // Two branches that pulled the same Studio-created instance carry the same id,
-// name, class and parent; differing property edits merge like any other
-// three-way change instead of producing a second copy.
+// name, class, parent and UniqueId; differing property edits merge like any
+// other three-way change instead of producing a second copy. Studio's other ids
+// count from the start of each session, so two sessions give the same one.
 fn vc_instance_same_identity(
     a_doc: &SettingsBytecode,
     a: usize,
@@ -1245,16 +1254,18 @@ fn vc_instance_same_identity(
 ) -> bool {
     let ia = &a_doc.instances[a];
     let ib = &b_doc.instances[b];
+    let unique = [ia, ib].map(|instance| instance.properties.get("UniqueId"));
     ia.name == ib.name
         && ia.class_name == ib.class_name
         && settings_parent_id(a_doc, a) == settings_parent_id(b_doc, b)
+        && (unique.contains(&None) || unique[0] == unique[1])
 }
 
 fn vc_render_short(value: Option<&Value>) -> String {
     match value {
         None => "<absent>".to_string(),
         Some(value) => {
-            let text = crate::settings::held::resolve(value).to_string();
+            let text = value_text(&crate::settings::held::resolve(value), Place::Row);
             if text.len() > 80 {
                 format!(
                     "{}... ({} bytes)",
@@ -1464,7 +1475,7 @@ fn prepare_settings_merge(
                 .map(|instance| instance.settings_id.clone())
         })
         .collect::<HashSet<_>>();
-    let mut id_seed = all_ids.len();
+    let mut id_seed = fresh_id_start(all_ids.len());
     let mut theirs_id_remap = HashMap::new();
     for (theirs_index, instance) in theirs.instances.iter().enumerate() {
         let id = &instance.settings_id;
@@ -2868,7 +2879,8 @@ pub(super) fn merge_base(project: Option<&Path>, one: &str, other: &str) -> Resu
     Ok(commit.trim().chars().take(12).collect())
 }
 
-/// Puts the project's files as the commit `revision` holds them in `folder`.
+/// Puts the project's files as the commit `revision` holds them in `folder`,
+/// where the files of another one may stand from an earlier call.
 pub(super) fn checkout_revision(
     project: Option<&Path>,
     revision: &str,
@@ -2899,11 +2911,49 @@ pub(super) fn checkout_revision(
         })?;
     let top = git(&root, &["rev-parse", "--show-toplevel"])?;
     let inside = git(&root, &["rev-parse", "--show-prefix"])?;
-    git(&root, &["read-tree", &format!("{commit}:{inside}")])
+    let tree = format!("{commit}:{inside}");
+    git(&root, &["rev-parse", "--verify", &tree])
         .with_context(|| format!("{revision} does not hold this project"))?;
-    let to = format!("--prefix={}/", folder.to_string_lossy().replace('\\', "/"));
-    git(Path::new(&top), &["checkout-index", "--all", &to])?;
+    let to = format!("--work-tree={}", folder.display());
+    let whole = ["-c", "core.sparseCheckout=false", "read-tree"];
+    git(
+        Path::new(&top),
+        &[&[to.as_str()], &whole[..], &["--reset", "-u", &tree]].concat(),
+    )?;
     Ok(())
+}
+
+/// A commit as a list names it.
+pub(super) struct Commit {
+    pub(super) id: String,
+    /// The first commit has none.
+    pub(super) parent: Option<String>,
+    pub(super) date: String,
+    pub(super) author: String,
+    pub(super) subject: String,
+}
+
+/// The commits of a revision's past, or of a range `A..B`, that changed one
+/// of the project's `files`, the newest first.
+pub(super) fn commits(root: &Path, range: &str, files: &[PathBuf]) -> Result<Vec<Commit>> {
+    let format = "--format=%h%x09%p%x09%as%x09%an%x09%s";
+    let files = files.iter().map(|file| file.to_string_lossy().into_owned());
+    let mut arguments = ["log", "--no-merges", format, range, "--"]
+        .map(str::to_string)
+        .to_vec();
+    arguments.extend(files);
+    let listed = run_git_checked("git", &arguments, root)?;
+    let commit = |line: &str| {
+        let mut parts = line.splitn(5, '\t').map(str::to_string);
+        Some(Commit {
+            id: parts.next()?,
+            parent: parts.next().filter(|parent| !parent.is_empty()),
+            date: parts.next()?,
+            author: parts.next()?,
+            subject: parts.next()?,
+        })
+    };
+    Ok(listed.lines().filter_map(commit).collect())
 }
 
 struct StagedVersions {
@@ -3017,11 +3067,10 @@ pub(crate) fn vc_merge(mut args: VcMergeArgs) -> Result<()> {
     };
 
     if !conflicts.is_empty() {
-        for conflict in &conflicts {
-            eprintln!(
-                "[renium vc-merge] conflict in {label}: {} -- {}",
-                conflict.path, conflict.detail
-            );
+        let sides = [&ours, &theirs].map(|side| read_settings_doc_or_empty(side, "side"));
+        let [ours, theirs] = sides;
+        for line in conflict_lines(&conflicts, &[ours?, theirs?]) {
+            eprintln!("[renium vc-merge] conflict in {label}: {line}");
         }
         if from_git {
             bail!(

@@ -581,11 +581,12 @@ fn differences_in_words_hold_the_changed_lines_and_values() {
         let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
         let root = dom.root_ref();
         let by = if live { 0.0 } else { 10.0 };
+        let seen = if live { 0.0f32 } else { 0.5 };
         let mut workspace = InstanceBuilder::new("Workspace").with_child(
             InstanceBuilder::new("Folder")
                 .with_name("Tree")
                 .with_child(part("Trunk", by))
-                .with_child(part("Top", 1.0 + by)),
+                .with_child(part("Top", 1.0 + by).with_property("Transparency", seen)),
         );
         let seconds = if live { 6.0 } else { 7.5 };
         let mut server = InstanceBuilder::new("ServerScriptService").with_child(script(
@@ -675,6 +676,7 @@ only in Live.rbxl: ServerScriptService.LiveOps (Script, 1 line)
 only in Mine.rbxl: Workspace.Boss (Model, 3 inside: 2 Part, 1 Script, 2 lines): scripts Brain
 Workspace.Tree.Trunk, Workspace.Tree.Top moved by 10,0,0
 Lighting: TimeOfDay 03:00:00 -> 14:00:00 (default)
+Workspace.Tree.Top (Part): Transparency 0 (default) -> .5
 --all prints the text of the scripts only one side has
 Everything else is the same"
     );

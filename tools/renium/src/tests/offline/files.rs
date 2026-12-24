@@ -1272,6 +1272,10 @@ fn one_script_or_path_against_a_revision(fx: &Fixture, place: &str, project: &st
     assert!(refused.error.is_some());
     assert_eq!(told(&[script]).ok()["changed"], 1);
     assert_eq!(told(&["Workspace.New"]).ok()["added"], 1);
+    let both = told(&[script, "Workspace.New"]).ok();
+    assert_eq!([&both["changed"], &both["added"]], [1, 1]);
+    let third = fx.text(&["cmp", "HEAD", "HEAD", "main", "--project", project]);
+    assert!(third.err().contains("main is a third side"));
     let one = fx.text(&["cmp", script, "--project", project]).err();
     assert!(one.contains(&format!("`rbx cmp HEAD {script}`")), "{one}");
 }
@@ -1370,4 +1374,18 @@ fn export_place_writes_asset_ids_in_the_form_studio_reads() {
         assert_eq!(ranged["added"], added, "{range}");
         assert_eq!(ranged["removed"], removed, "{range}");
     }
+    let log = |of: &[&str]| fx.text(&[&["cmp"], of, &["--log", "--project", &project]].concat());
+    let listed = log(&["feature", "Workspace.New"]).ok();
+    let commit = &listed["commits"][0];
+    assert_eq!([&commit["subject"], &commit["author"]], ["new", "t"]);
+    assert_eq!(
+        [&commit["added"], &listed["commits"][1]],
+        [&json!(1), &Value::Null]
+    );
+    assert_eq!(log(&["feature", "Lighting"]).ok()["commits"], json!([]));
+    assert!(
+        log(&["feature", "Workspace.Nope"])
+            .err()
+            .contains("was not found")
+    );
 }
