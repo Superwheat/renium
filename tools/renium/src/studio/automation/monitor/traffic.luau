@@ -134,8 +134,9 @@ end
 local HERE, AWAY = if SERVER then "ToServer" else "ToClient", if SERVER then "ToClient" else "ToServer"
 local RATES = { [`data{HERE}`] = "DataReceiveKbps", [`data{AWAY}`] = "DataSendKbps", [`physics{HERE}`] = "PhysicsReceiveKbps",
 	[`physics{AWAY}`] = "PhysicsSendKbps" }
-local sums, most, samples, started, due = {}, {}, 0, os.clock(), 0
+local sums, most, beats, samples, started, due = {}, {}, 0, 0, os.clock(), 0
 connections[#connections + 1] = RunService.Heartbeat:Connect(function()
+	beats += 1
 	local now = os.clock()
 	if now < due then
 		return
@@ -177,4 +178,5 @@ end
 for _, player in if SERVER then game:GetService("Players"):GetPlayers() else {} do
 	pingMs[player.Name] = math.round(player:GetNetworkPing() * 1000)
 end
-return { engine = engine, remotes = listed(remotes), changes = if SERVER then listed(changes) else nil, pingMs = if SERVER then pingMs else nil }
+return { framesPerSecond = math.round(beats / seconds), engine = engine, remotes = listed(remotes), changes = if SERVER then listed(changes) else nil,
+	pingMs = if SERVER then pingMs else nil }
