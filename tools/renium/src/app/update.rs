@@ -1630,14 +1630,7 @@ fn extension_roots() -> Vec<PathBuf> {
         .map(PathBuf::from);
     let mut roots = home
         .iter()
-        .flat_map(|home| {
-            [
-                home.join(".cursor/extensions"),
-                home.join(".vscode/extensions"),
-                home.join(".vscode-insiders/extensions"),
-                home.join(".windsurf/extensions"),
-            ]
-        })
+        .flat_map(|home| EDITORS.map(|(_, folder)| home.join(folder)))
         .collect::<Vec<_>>();
     if let Some(root) = env::var_os("RENIUM_EXTENSION_ROOT") {
         roots.push(PathBuf::from(root));
@@ -3518,22 +3511,26 @@ fn pending_update_result(
     None
 }
 
+/// The command of each editor and the folder in the home folder that holds its
+/// extensions.
+const EDITORS: [(&str, &str); 6] = [
+    ("cursor", ".cursor/extensions"),
+    ("code", ".vscode/extensions"),
+    ("code-insiders", ".vscode-insiders/extensions"),
+    ("windsurf", ".windsurf/extensions"),
+    ("codium", ".vscode-oss/extensions"),
+    ("code-server", ".local/share/code-server/extensions"),
+];
+
 fn editor_kind_from_extension_root(root: &Path) -> Option<&'static str> {
     let normalized = root
         .to_string_lossy()
         .replace('\\', "/")
         .to_ascii_lowercase();
-    if normalized.ends_with("/.cursor/extensions") {
-        Some("cursor")
-    } else if normalized.ends_with("/.vscode/extensions") {
-        Some("code")
-    } else if normalized.ends_with("/.vscode-insiders/extensions") {
-        Some("code-insiders")
-    } else if normalized.ends_with("/.windsurf/extensions") {
-        Some("windsurf")
-    } else {
-        None
-    }
+    EDITORS
+        .iter()
+        .find(|(_, folder)| normalized.ends_with(&format!("/{folder}")))
+        .map(|(kind, _)| *kind)
 }
 
 fn editor_kind_from_cli(path: &Path) -> Option<&'static str> {
@@ -3543,29 +3540,25 @@ fn editor_kind_from_cli(path: &Path) -> Option<&'static str> {
         .trim_end_matches(".cmd")
         .trim_end_matches(".exe")
         .to_ascii_lowercase();
-    match name.as_str() {
-        "cursor" => Some("cursor"),
-        "code" => Some("code"),
-        "code-insiders" => Some("code-insiders"),
-        "windsurf" => Some("windsurf"),
-        _ => None,
-    }
+    EDITORS
+        .iter()
+        .find(|(kind, _)| *kind == name)
+        .map(|(kind, _)| *kind)
+}
+
+/// False only where both are known and belong to different editors: every
+/// editor installs into the folder it is given.
+fn editor_manages(root: &Path, cli: &Path) -> bool {
+    editor_kind_from_extension_root(root)
+        .zip(editor_kind_from_cli(cli))
+        .is_none_or(|(root, cli)| root == cli)
 }
 
 fn find_editor_clis() -> Vec<PathBuf> {
-    let names: &[&str] = if cfg!(windows) {
-        &[
-            "cursor.cmd",
-            "code.cmd",
-            "code-insiders.cmd",
-            "windsurf.cmd",
-            "cursor.exe",
-            "code.exe",
-            "code-insiders.exe",
-            "windsurf.exe",
-        ]
+    let suffixes: &[&str] = if cfg!(windows) {
+        &[".cmd", ".exe"]
     } else {
-        &["cursor", "code", "code-insiders", "windsurf"]
+        &[""]
     };
     let Some(path) = env::var_os("PATH") else {
         return Vec::new();
@@ -3573,16 +3566,18 @@ fn find_editor_clis() -> Vec<PathBuf> {
     let mut result = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for directory in env::split_paths(&path) {
-        for name in names {
-            let candidate = directory.join(name);
-            if candidate.is_file() {
-                let key = fs::canonicalize(&candidate)
-                    .unwrap_or_else(|_| candidate.clone())
-                    .to_string_lossy()
-                    .replace('\\', "/")
-                    .to_ascii_lowercase();
-                if seen.insert(key) {
-                    result.push(candidate);
+        for suffix in suffixes {
+            for (kind, _) in EDITORS {
+                let candidate = directory.join(format!("{kind}{suffix}"));
+                if candidate.is_file() {
+                    let key = fs::canonicalize(&candidate)
+                        .unwrap_or_else(|_| candidate.clone())
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                        .to_ascii_lowercase();
+                    if seen.insert(key) {
+                        result.push(candidate);
+                    }
                 }
             }
         }
@@ -3607,21 +3602,17 @@ fn find_installed_extension_editors() -> Result<Vec<EditorExtensionInstall>> {
         .filter(|path| path.is_file());
     let mut result = Vec::new();
     for root in installed {
-        let kind = editor_kind_from_extension_root(&root).with_context(|| {
-            format!("Could not identify the editor that owns {}", root.display())
-        })?;
-        let cli = available
-            .get(kind)
-            .cloned()
+        let cli = editor_kind_from_extension_root(&root)
+            .and_then(|kind| available.get(kind))
             .or_else(|| {
                 explicit_cli
                     .as_ref()
-                    .filter(|cli| editor_kind_from_cli(cli) == Some(kind))
-                    .cloned()
+                    .filter(|cli| editor_manages(&root, cli))
             })
+            .cloned()
             .with_context(|| {
                 format!(
-                    "No editor CLI can update the Renium extension in {}; set RENIUM_EDITOR_CLI to that editor's command",
+                    "No editor command was found that can update the Renium extension in {}. Run `Renium: Check for Updates` in that editor, or set RENIUM_EDITOR_CLI to its command",
                     root.display()
                 )
             })?;
@@ -3640,11 +3631,7 @@ fn selected_extension_editor(root: &Path, cli: &Path) -> Result<EditorExtensionI
     if !cli.is_file() {
         bail!("Editor CLI does not exist: {}", cli.display());
     }
-    let root_kind = editor_kind_from_extension_root(root)
-        .with_context(|| format!("Could not identify the editor that owns {}", root.display()))?;
-    let cli_kind = editor_kind_from_cli(cli)
-        .with_context(|| format!("Could not identify editor CLI {}", cli.display()))?;
-    if root_kind != cli_kind {
+    if !editor_manages(root, cli) {
         bail!(
             "Editor CLI {} does not manage {}",
             cli.display(),
@@ -3701,12 +3688,8 @@ fn editor_platform(editor: &EditorExtensionInstall) -> Result<String> {
             }
         }
     }
-    let architecture = architecture.with_context(|| {
-        format!(
-            "{} did not report one supported architecture from --version",
-            editor.cli.display()
-        )
-    })?;
+    // code-server names none; it runs on this system's own.
+    let architecture = architecture.unwrap_or(env::consts::ARCH);
     Ok(format!("{}-{architecture}", env::consts::OS))
 }
 
@@ -3798,6 +3781,21 @@ mod result_tests {
         let foreign = root.join("foreign.exe");
         fs::write(&foreign, b"other").unwrap();
         assert!(pending_update_result(&primary, &foreign, &temp, Some(&reservation)).is_none());
+    }
+
+    #[test]
+    fn an_extension_folder_takes_its_own_editor_or_one_nobody_knows() {
+        for (folder, cli, manages) in [
+            (".vscode/extensions", "code", true),
+            (".vscode/extensions", "cursor.cmd", false),
+            (".vscode-oss/extensions", "codium", true),
+            (".vscode-oss/extensions", "code-oss", true),
+            (".vscode-server/extensions", "code-server", true),
+            (".local/share/code-server/extensions", "code-server", true),
+        ] {
+            let root = Path::new("/home/user").join(folder);
+            assert_eq!(editor_manages(&root, Path::new(cli)), manages, "{folder}");
+        }
     }
 
     #[test]

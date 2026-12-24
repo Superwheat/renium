@@ -20,17 +20,16 @@ thread_local! {
 }
 
 /// Opens a lock file of the project. It is never unlinked: another process
-/// may already have it open.
+/// may already have it open. Reading is enough to lock one that another user
+/// made, such as root in a container.
 fn lock_file(root: &Path, name: &str) -> Result<File> {
-    let directory = root.join(".renium");
-    fs::create_dir_all(&directory)
-        .with_context(|| format!("Cannot create {}", directory.display()))?;
-    let mut options = File::options();
-    options.create(true).truncate(false).read(true).write(true);
-    let path = directory.join(name);
-    options
-        .open(&path)
-        .with_context(|| format!("Cannot write {}", path.display()))
+    let path = root.join(".renium").join(name);
+    let opened = File::open(&path).or_else(|_| {
+        fs::create_dir_all(root.join(".renium"))?;
+        let mut options = File::options();
+        options.create(true).truncate(false).write(true).open(&path)
+    });
+    opened.with_context(|| format!("Cannot open {}", path.display()))
 }
 
 /// Held from reading a script to writing it back, so that edits from several

@@ -3961,7 +3961,14 @@ pub(crate) fn studio_executable() -> Result<PathBuf> {
         Ok(studio.join("Contents/MacOS/RobloxStudio"))
     }
     #[cfg(target_os = "linux")]
-    vinegar::launcher(&env::var_os("PATH").unwrap_or_default())
+    vinegar::launcher(&env::var_os("PATH").unwrap_or_default()).map_err(|error| {
+        let container = ["/.dockerenv", "/run/.containerenv"];
+        if container.iter().any(|mark| Path::new(mark).exists()) {
+            anyhow::anyhow!("This is a container, and Studio runs outside it. Files can be edited here; for Studio register Renium of that computer over SSH, as `rbx docs advanced` says")
+        } else {
+            error
+        }
+    })
 }
 
 /// The Studio program itself, also where another one starts it.
