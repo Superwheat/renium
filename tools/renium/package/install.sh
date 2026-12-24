@@ -300,12 +300,16 @@ release_lifecycle_lock() {
   unset RENIUM_LIFECYCLE_LOCK_TOKEN
 }
 
+editors="cursor code code-insiders windsurf codium code-server"
+
 editor_extension_root() {
   case "$1" in
     cursor) printf '%s\n' "$HOME/.cursor/extensions" ;;
     code) printf '%s\n' "$HOME/.vscode/extensions" ;;
     code-insiders) printf '%s\n' "$HOME/.vscode-insiders/extensions" ;;
     windsurf) printf '%s\n' "$HOME/.windsurf/extensions" ;;
+    codium) printf '%s\n' "$HOME/.vscode-oss/extensions" ;;
+    code-server) printf '%s\n' "$HOME/.local/share/code-server/extensions" ;;
     *) return 1 ;;
   esac
 }
@@ -322,6 +326,7 @@ editor_cli() {
     code) app_name="Visual Studio Code" ;;
     code-insiders) app_name="Visual Studio Code - Insiders" ;;
     windsurf) app_name="Windsurf" ;;
+    codium) app_name="VSCodium" ;;
     *) return 1 ;;
   esac
   for applications in "/Applications" "$HOME/Applications"; do
@@ -340,6 +345,13 @@ is_renium_extension_dir() {
     local.renium|local.renium-*) return 0 ;;
     *) return 1 ;;
   esac
+}
+
+has_renium_extension() {
+  for extension in "$1"/local.renium "$1"/local.renium-*; do
+    if is_renium_extension_dir "$extension"; then return 0; fi
+  done
+  return 1
 }
 
 transaction_save_bin_entry() {
@@ -398,10 +410,7 @@ start_install_transaction() {
   transaction_save_bin_entry renium
   transaction_save_bin_entry rbx
   {
-    editor_extension_root cursor
-    editor_extension_root code
-    editor_extension_root code-insiders
-    editor_extension_root windsurf
+    for editor in $editors; do editor_extension_root "$editor"; done
     if [ -n "${RENIUM_EXTENSION_ROOT:-}" ]; then
       printf '%s\n' "$RENIUM_EXTENSION_ROOT"
     fi
@@ -440,6 +449,7 @@ restore_install_transaction() {
   for snapshot in "$transaction_root"/extensions/*; do
     [ -d "$snapshot" ] || continue
     extension_root="$(cat "$snapshot/root")"
+    [ -f "$snapshot/existed" ] || [ -d "$extension_root" ] || continue
     mkdir -p "$extension_root" || return 1
     for extension in "$extension_root"/local.renium "$extension_root"/local.renium-*; do
       is_renium_extension_dir "$extension" || continue
@@ -607,15 +617,17 @@ if [ "${1:-}" = "--uninstall" ]; then
   retire_update_state
   rm -f "$lifecycle_root/plugin-placed"
   start_install_transaction
-  for editor in cursor code code-insiders windsurf; do
-    if command -v "$editor" >/dev/null 2>&1; then
+  for editor in $editors; do
+    if command -v "$editor" >/dev/null 2>&1 &&
+      has_renium_extension "$(editor_extension_root "$editor")"
+    then
       "$editor" --extensions-dir "$(editor_extension_root "$editor")" \
         --uninstall-extension local.renium || extension_failure=1
     fi
   done
   if [ -n "${RENIUM_EXTENSION_ROOT:-}" ]; then
     custom_is_standard=0
-    for editor in cursor code code-insiders windsurf; do
+    for editor in $editors; do
       if command -v "$editor" >/dev/null 2>&1 &&
         [ "$(editor_extension_root "$editor")" = "$RENIUM_EXTENSION_ROOT" ]
       then
@@ -627,13 +639,8 @@ if [ "${1:-}" = "--uninstall" ]; then
         --uninstall-extension local.renium || extension_failure=1
     fi
   fi
-  for extension_root in \
-    "$HOME/.cursor/extensions" \
-    "$HOME/.vscode/extensions" \
-    "$HOME/.vscode-insiders/extensions" \
-    "$HOME/.windsurf/extensions" \
-    ${RENIUM_EXTENSION_ROOT:+"$RENIUM_EXTENSION_ROOT"}
-  do
+  for editor in $editors ${RENIUM_EXTENSION_ROOT:+custom}; do
+    extension_root="$(editor_extension_root "$editor")" || extension_root="$RENIUM_EXTENSION_ROOT"
     for extension in "$extension_root"/local.renium "$extension_root"/local.renium-*; do
       is_renium_extension_dir "$extension" || continue
       rm -rf "$extension" || extension_failure=1
@@ -837,16 +844,13 @@ editor_architecture() {
     fi
     detected="$candidate"
   done
-  if [ -z "$detected" ]; then
-    printf '%s\n' "$editor_cli did not report a supported architecture." >&2
-    return 1
-  fi
-  printf '%s\n' "$detected"
+  # code-server names none; it runs on this system's own.
+  printf '%s\n' "${detected:-$arch}"
 }
 
 editor_installs="$stage/editor-installs"
 : > "$editor_installs"
-for candidate in cursor code code-insiders windsurf; do
+for candidate in $editors; do
   if candidate_cli="$(editor_cli "$candidate")"; then
     candidate_dir="$(dirname "$candidate_cli")"
     case ":$PATH:" in
@@ -877,16 +881,9 @@ if [ -n "${RENIUM_EXTENSION_ROOT:-}" ]; then
   fi
 fi
 if [ "$interactive" -eq 0 ]; then
-  for candidate in cursor code code-insiders windsurf; do
+  for candidate in $editors; do
     candidate_root="$(editor_extension_root "$candidate")"
-    has_renium=0
-    for extension in "$candidate_root"/local.renium "$candidate_root"/local.renium-*; do
-      if is_renium_extension_dir "$extension"; then
-        has_renium=1
-        break
-      fi
-    done
-    if [ "$has_renium" -eq 1 ] &&
+    if has_renium_extension "$candidate_root" &&
       ! awk -F '	' -v root="$candidate_root" '$2 == root { found=1 } END { exit !found }' "$editor_installs"
     then
       printf '%s\n' "Renium is installed in $candidate_root, but its exact editor CLI is unavailable. Set RENIUM_EXTENSION_ROOT to that path and RENIUM_EDITOR_CLI to the matching editor command." >&2
@@ -896,7 +893,7 @@ if [ "$interactive" -eq 0 ]; then
 fi
 editor_count="$(awk 'END { print NR }' "$editor_installs")"
 if [ "$editor_count" -eq 0 ]; then
-  printf '\n%s\n' "No editor was found, so the editor extension is left out. To add it later, install Cursor, Visual Studio Code, or Windsurf and run this installer again."
+  printf '\n%s\n' "No editor was found, so the editor extension is left out. To add it later, install Cursor, Visual Studio Code, VSCodium, or Windsurf and run this installer again."
 elif [ "$interactive" -eq 1 ]; then
   printf '\n%s\n' "Choose where to install the Renium extension:"
   awk -F '\t' '
@@ -904,8 +901,8 @@ elif [ "$interactive" -eq 1 ]; then
     $1 == "code" { name = "Visual Studio Code" }
     $1 == "code-insiders" { name = "Visual Studio Code Insiders" }
     $1 == "windsurf" { name = "Windsurf" }
-    $1 != "cursor" && $1 != "code" && $1 != "code-insiders" && $1 != "windsurf" { name = $1 }
-    { print NR ". " name }
+    $1 == "codium" { name = "VSCodium" }
+    { print NR ". " (name == "" ? $1 : name); name = "" }
   ' "$editor_installs"
   printf '%s\n' "0. Exit"
   while :; do

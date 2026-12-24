@@ -132,8 +132,16 @@ fn bound_worker_threads() {
 }
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "linux")]
+    system::desktop::join();
     take_allocator_pages_as_they_fill();
-    bound_worker_threads();
+    // The MCP server only passes commands on, one server for every agent.
+    if std::env::args()
+        .nth(1)
+        .is_none_or(|command| command != "mcp")
+    {
+        bound_worker_threads();
+    }
     let started = std::time::Instant::now();
     let code = main_result();
     let discarding = app::profile::span("free discarded data");

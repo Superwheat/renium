@@ -157,6 +157,7 @@
 - Renium did not start on Ubuntu 20.04 and 22.04, Debian 12 or Mint 21, because it needed glibc 2.39. It now needs 2.28, and the installer checks that the new program starts before it replaces the old one.
 - On Linux an update deleted the saved Open Cloud keys and collaboration settings. `rbx upd apply` of 0.7.6 still does: run the new `install.sh` over it instead, or add the key again with `rbx oc key add`.
 - An agent's connection goes on after an update on Linux or a Mac instead of failing to start the Renium daemon.
+- On Linux Live Sync could keep a processor core busy without end while nothing changed, because reading a project file counted as a change.
 
 **Smaller ones**
 
@@ -166,7 +167,7 @@
 - `rbx ck` without a name checks every script of the project. It used to answer that it checked none.
 - `rbx cmp FILE` names changed values too, where it only named changed scripts without `--full`.
 - `rbx wally` no longer replaces folders it did not install.
-- `rbx inp` and `rbx wait` take a path such as `StarterGui.Shop.Buy` for the player's own copy. They used to look at the saved one, which nobody sees in Play. A key that a text box takes from the game is told.
+- `rbx inp` and `rbx wait` take a path such as `StarterGui.Shop.Buy` for the player's own copy. They used to refuse it. A key that a text box takes from the game is told.
 - `rbx inp dismiss` closes the Roblox menu. It used to hide it only, so the menu kept the keyboard.
 - Screenshots and recordings of the game no longer pick up Studio's panels while they open, close or resize.
 - A recording keeps its sound when you switch to another window, and `rbx rs` and `rbx re` say in `audioError` why when there is none.
