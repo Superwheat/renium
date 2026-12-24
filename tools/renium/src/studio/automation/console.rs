@@ -32,23 +32,28 @@ pub(crate) fn attach_step_errors(
     player: Option<&str>,
     project: &Path,
 ) {
-    for (side, target, selector) in [
-        ("server", BridgeTarget::Server, None),
-        ("client", BridgeTarget::Client, player),
-    ] {
-        let Some(runtime) = bridge.play_runtime_for_selector(target, selector) else {
-            continue;
-        };
-        let Ok(console) = bridge.call_for_selector_runtime_with_timeout(
-            "getConsoleOutput",
-            json!({"stepErrors":true}),
-            target,
-            selector,
-            Some(&runtime),
-            Some(Duration::from_millis(500)),
-        ) else {
-            continue;
-        };
+    let console = |target, selector| {
+        let runtime = bridge.play_runtime_for_selector(target, selector)?;
+        let limit = Some(Duration::from_millis(500));
+        let asked = json!({"stepErrors":true});
+        bridge
+            .call_for_selector_runtime_with_timeout(
+                "getConsoleOutput",
+                asked,
+                target,
+                selector,
+                Some(&runtime),
+                limit,
+            )
+            .ok()
+    };
+    let (server, client) = std::thread::scope(|scope| {
+        let server = scope.spawn(|| console(BridgeTarget::Server, None));
+        let client = console(BridgeTarget::Client, player);
+        (server.join().unwrap_or_default(), client)
+    });
+    for (side, console) in [("server", server), ("client", client)] {
+        let Some(console) = console else { continue };
         if let Some(errors) = console["errors"].as_array().filter(|v| !v.is_empty()) {
             let mut lines = lines_with_source(errors, Some(project), REPORTED_NAMES);
             if lines.cut {

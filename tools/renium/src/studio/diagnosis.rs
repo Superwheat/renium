@@ -938,10 +938,17 @@ fn connection_verdict(observation: &Observation<'_>) -> String {
         .filter(|panel| panel.of_a_place)
         .map(|panel| format!(" {}", panel.text))
         .unwrap_or_default();
-    format!(
-        "Studio has {} open, but no connected Studio matches this project; `rbx ro` reopens the project's place (`rbx ro --check` names it), or pass --place.{disconnected}",
-        open_places.join(", ")
-    )
+    let open = open_places.join(", ");
+    match crate::studio::target::place_filter() {
+        Some(place) => {
+            format!(
+                "Studio has {open} open, not {place}, which --place or RENIUM_PLACE names.{disconnected}"
+            )
+        }
+        None => format!(
+            "Studio has {open} open, but no connected Studio matches this project; `rbx ro` reopens the project's place (`rbx ro --check` names it), or pass --place.{disconnected}"
+        ),
+    }
 }
 
 /// What the running Studios are to the project whose place `target` names,
