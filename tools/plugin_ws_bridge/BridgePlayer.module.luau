@@ -6,6 +6,7 @@ local SPAWN_SECONDS = 5
 local FLOOR_REACH = Vector3.new(0, -20, 0)
 local MAX_ENTRIES = 6
 local MAX_TEXT = 24
+local SLOW_PING = 0.08
 local IN_THE_AIR = "is in the air"
 
 local OFF_THE_FLOOR_ON_PURPOSE = {
@@ -198,6 +199,11 @@ function BridgePlayer.create(coveredBy: () -> string?)
 			end
 		else
 			parts[1] = if spawns then "has no character" else "has no character (CharacterAutoLoads is off)"
+		end
+
+		local ping = player:GetNetworkPing()
+		if ping >= SLOW_PING then
+			table.insert(parts, `ping {math.round(ping * 1000)} ms`)
 		end
 
 		local stats = {}

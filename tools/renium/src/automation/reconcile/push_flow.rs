@@ -3696,12 +3696,6 @@ pub(crate) fn push_targeted(
         .cloned()
         .collect::<Vec<_>>();
     let synced = synced_files(context, bridge)?;
-    let mut settled = settled_by_edit(
-        &synced,
-        root,
-        args.sent_edit.as_ref(),
-        Some((&args, &paths, &partly_sent)),
-    )?;
     let written = Arc::default();
     args.written_stores = Some(Arc::clone(&written));
     let services = services_for_snapshot_paths(context, &paths.iter().cloned().collect());
@@ -3712,7 +3706,10 @@ pub(crate) fn push_targeted(
         args.last_sync = Some(Arc::clone(&synced.hashes));
     }
     args.dropped = dropped_since_last_sync(context, &synced, &args, &paths)?.map(Arc::new);
-    let summary = push_targeted_inner(context, bridge, args)?;
+    let (chosen, edit) = (args.clone(), args.sent_edit.clone());
+    let push = Some((&chosen, &sent, partly_sent.as_slice()));
+    let send = || push_targeted_inner(context, bridge, args);
+    let (summary, mut settled) = settled_while(context, &synced, (edit.as_ref(), push), send)?;
     if !push_applied_nothing(&summary) && summary.get("verified") != Some(&Value::Bool(false)) {
         let synced = synced_files(context, bridge)?;
         synced.wrote(root, &written.lock_recover(), &mut settled);
