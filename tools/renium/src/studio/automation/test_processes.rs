@@ -134,27 +134,38 @@ pub(crate) fn studio_process_table() -> Vec<StudioProcess> {
 pub(crate) fn studio_process_table() -> Vec<StudioProcess> {
     use crate::project::workflows::vinegar::{start_ticks, studios};
 
-    let studios = studios().into_iter().filter_map(|(pid, line)| {
-        Some((pid, start_ticks(pid)?, test_role_from_command_line(&line)))
-    });
+    let studios = studios();
+    let studios = studios
+        .iter()
+        .filter_map(|(pid, line)| Some((*pid, start_ticks(*pid)?, line.as_str())));
     with_launching_windows(&studios.collect::<Vec<_>>())
 }
 
-/// Studio processes by pid, start and test role. Wine detaches each of them
-/// from the one that started it, so a test belongs to the only Edit window
-/// older than it, and to none without one. A test that several windows may
-/// have started is left out: nothing may close it for one of them.
+/// Studio processes by pid, start and command line. Wine detaches each of
+/// them from the one that started it, so a test belongs to the only Edit
+/// window older than it, among several to the one opened with the same place,
+/// and to none without one. A test that several windows may have started is
+/// left out: nothing may close it for one of them.
 #[cfg(any(target_os = "linux", test))]
-fn with_launching_windows(studios: &[(u32, u64, Option<&'static str>)]) -> Vec<StudioProcess> {
+fn with_launching_windows(studios: &[(u32, u64, &str)]) -> Vec<StudioProcess> {
     studios
         .iter()
-        .filter_map(|&(pid, started, test_role)| {
+        .filter_map(|&(pid, started, line)| {
+            let test_role = test_role_from_command_line(line);
             let mut windows = studios
                 .iter()
-                .filter(|(_, window, role)| role.is_none() && *window <= started);
-            let parent = match (test_role, windows.next(), windows.next()) {
-                (Some(_), Some(_), Some(_)) => return None,
-                (Some(_), Some((window, ..)), None) => *window,
+                .filter(|(_, window, line)| {
+                    *window <= started && test_role_from_command_line(line).is_none()
+                })
+                .collect::<Vec<_>>();
+            if windows.len() > 1
+                && let Some(place) = tested_place(line)
+            {
+                windows.retain(|(.., line)| line.contains(&place));
+            }
+            let parent = match (test_role, windows.as_slice()) {
+                (Some(_), [(window, ..)]) => *window,
+                (Some(_), [_, _, ..]) => return None,
                 _ => 0,
             };
             Some(StudioProcess {
@@ -166,6 +177,19 @@ fn with_launching_windows(studios: &[(u32, u64, Option<&'static str>)]) -> Vec<S
             })
         })
         .collect()
+}
+
+/// The place a test runs as the command line of its Edit window names it.
+#[cfg(any(target_os = "linux", test))]
+fn tested_place(line: &str) -> Option<String> {
+    let value = |name| {
+        let (_, rest) = line.split_once(name)?;
+        rest.split('"').find(|text| !text.trim().is_empty())
+    };
+    match value("\"-placeId\"") {
+        Some("0") | None => value("\"-localProjectFile\"").map(|file| format!("\"{file}\"")),
+        Some(id) => Some(format!("placeId:{id}")),
+    }
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -478,12 +502,20 @@ mod tests {
 
     #[test]
     fn a_test_in_wine_belongs_to_the_only_window_that_may_have_started_it() {
-        let server = Some(BRIDGE_ROLE_PLAY_SERVER);
+        let [a, b] = [r#""Studio.exe" "/g/A.rbxl""#, r#""Studio.exe" "/g/B.rbxl""#];
+        let web = r#""Studio.exe" "roblox-studio:1+task:EditPlace+placeId:77+universeId:7""#;
+        let server =
+            r#""S.exe" "-task" "StartServer" "-localProjectFile" "/g/A.rbxl" "-placeId" "0""#;
+        let web_server =
+            r#""S.exe" "-task" "StartServer" "-localProjectFile" "" "-placeId" "77" "-port" "0""#;
         for (studios, tests_of_10, orphans) in [
-            (&[(10, 5, None), (11, 8, server)][..], &[11][..], &[][..]),
-            (&[(10, 5, None), (11, 8, server), (20, 9, None)], &[11], &[]),
-            (&[(10, 5, None), (20, 6, None), (11, 8, server)], &[], &[]),
-            (&[(11, 3, server), (10, 5, None)], &[], &[11]),
+            (&[(10, 5, a), (11, 8, server)][..], &[11][..], &[][..]),
+            (&[(10, 5, a), (11, 8, server), (20, 9, a)], &[11], &[]),
+            (&[(10, 5, a), (20, 6, a), (11, 8, server)], &[], &[]),
+            (&[(10, 5, a), (20, 6, b), (11, 8, server)], &[11], &[]),
+            (&[(10, 5, b), (20, 6, a), (11, 8, server)], &[], &[]),
+            (&[(10, 5, web), (20, 6, a), (11, 8, web_server)], &[11], &[]),
+            (&[(11, 3, server), (10, 5, a)], &[], &[11]),
         ] {
             let table = with_launching_windows(studios);
             assert_eq!(test_descendants(&table, 10), tests_of_10, "{studios:?}");

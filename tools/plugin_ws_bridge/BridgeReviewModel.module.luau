@@ -439,6 +439,16 @@ local function reviewValueParts(value)
 			{ "Acoustic absorption", value.acousticAbsorption },
 		}
 	end
+	if typeof((next(value))) == "EnumItem" then
+		local parts = {}
+		for material, color in value do
+			table.insert(parts, { material.Name, color })
+		end
+		table.sort(parts, function(a, b)
+			return a[1] < b[1]
+		end)
+		return parts
+	end
 	return nil
 end
 
@@ -821,6 +831,15 @@ local function buildReviewTree(summaryRows, groups, helpers)
 					local componentOldValue = haveOld and not oldValueMissing and oldValue or nil
 					local componentNewValue = if deleting then nil elseif haveNew then newValue else entry.value
 					local components = reviewValueComponents(componentOldValue, componentNewValue)
+					if components and newText == "Structured value" then
+						local before, after = {}, {}
+						for _, component in components do
+							table.insert(before, `{component.name} {component.oldText or "Not set"}`)
+							table.insert(after, `{component.name} {component.newText}`)
+						end
+						oldText = oldText and truncateValueText(table.concat(before, "; "))
+						newText = truncateValueText(table.concat(after, "; "))
+					end
 					local typeName = tostring(entry.dataType or entry.valueType or "")
 					if typeName == "" then
 						local typedValue = if haveNew then newValue elseif haveOld then oldValue else entry.value

@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import Module from "node:module";
-import path from "node:path";
 
 const loader = Module as unknown as { _load(request: string, parent: NodeModule | null, isMain: boolean): unknown };
 const original = loader._load;
-loader._load = (request, parent, isMain) => request === "vscode" ? {} : original.call(loader, request, parent, isMain);
+loader._load = (request, parent, isMain) => request === "vscode" ? {}
+  : request === "fs" ? { statSync: () => ({}), readFileSync: () => "{}" } : original.call(loader, request, parent, isMain);
 let properties: typeof import("../src/explorerProperties");
 try { properties = require("../src/explorerProperties"); } finally { loader._load = original; }
 
@@ -13,7 +13,7 @@ type Frame = { _type: string; components: number[] };
 type Display = { Position: { X: number; Y: number; Z: number }; Rotation: { X: number; Y: number; Z: number } };
 function display(frame: Frame): Display {
   const node = { className: "Folder", properties: {}, attributes: { Transform: frame } } as never;
-  return properties.verdePropertyRowsForNode(node, "", { projectRoot: path.resolve("../..") } as never).attributes[0].value as Display;
+  return properties.verdePropertyRowsForNode(node, "").attributes[0].value as Display;
 }
 function matrix(x: number, y: number, z: number): number[] {
   const multiply = (a: number[], b: number[]) => a.map((_, i) =>

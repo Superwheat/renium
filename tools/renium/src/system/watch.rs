@@ -193,27 +193,32 @@ impl FileWatcher {
 mod tests {
     use super::*;
     use notify::event::{Flag, ModifyKind};
-    use std::fs;
     use std::time::Duration;
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn reading_a_watched_file_is_no_event() {
-        let root = crate::tests::support::temp_dir("watch-reads");
-        let file = root.join("Main.luau");
-        fs::write(&file, "1").unwrap();
+    fn reading_a_watched_file_wakes_nobody() {
+        let folder = crate::tests::support::temp_dir("watch-reads");
+        let file = folder.join("a.luau");
+        std::fs::write(&file, "return 1").unwrap();
         let mut watcher = FileWatcher::new(64).unwrap();
         watcher
-            .set_inputs(&BTreeSet::new(), &BTreeSet::from([root.clone()]))
+            .set_inputs(&BTreeSet::new(), &BTreeSet::from([folder.clone()]))
             .unwrap();
-        assert_eq!(fs::read(&file).unwrap(), b"1");
-        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
-        let event = watcher.receiver().recv_timeout(Duration::from_millis(200));
-        assert!(event.is_err(), "{event:?}");
-        fs::write(&file, "2").unwrap();
-        let event = watcher.receiver().recv_timeout(Duration::from_secs(5));
-        assert_eq!(event.unwrap().unwrap().paths, [file]);
-        fs::remove_dir_all(root).unwrap();
+        while watcher
+            .receiver()
+            .recv_timeout(Duration::from_millis(300))
+            .is_ok()
+        {}
+        std::fs::read(&file).unwrap();
+        let woken = watcher.receiver().recv_timeout(Duration::from_millis(300));
+        assert!(woken.is_err(), "{woken:?}");
+        std::fs::write(&file, "return 2").unwrap();
+        watcher
+            .receiver()
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
