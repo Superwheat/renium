@@ -131,7 +131,24 @@ fn bound_worker_threads() {
         .build_global();
 }
 
+/// An empty or relative folder variable counts as unset, as the XDG
+/// specification has it, and without HOME the account's own folder stands.
+#[cfg(unix)]
+fn settle_folder_variables() {
+    // SAFETY: called before the first thread starts.
+    for name in ["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"] {
+        if std::env::var_os(name).is_some_and(|folder| !Path::new(&folder).is_absolute()) {
+            unsafe { std::env::remove_var(name) };
+        }
+    }
+    if let Some(home) = std::env::home_dir() {
+        unsafe { std::env::set_var("HOME", home) };
+    }
+}
+
 fn main() -> ExitCode {
+    #[cfg(unix)]
+    settle_folder_variables();
     #[cfg(target_os = "linux")]
     system::desktop::join();
     take_allocator_pages_as_they_fill();
@@ -904,6 +921,10 @@ fn run_cli_from_args(
     ));
     if let Some(root) = &root {
         enter_leading_root(root, &cli.command)?;
+    } else if std::env::current_dir().is_err() {
+        anyhow::bail!(
+            "The folder this ran in was deleted or replaced. Enter it again (`cd \"$PWD\"`) or go to another one"
+        );
     }
     context::set_named_root(match root {
         Some(_) => std::env::current_dir().ok(),

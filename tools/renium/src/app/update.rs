@@ -557,7 +557,7 @@ fn normalized_start_identity(text: &str) -> Option<String> {
 
 pub(crate) fn acquire_lifecycle_lock() -> Result<LifecycleLock> {
     let root = lifecycle_lock_dir()?;
-    fs::create_dir_all(&root).with_context(|| format!("Cannot create {}", root.display()))?;
+    fs::create_dir_all(&root).with_context(|| format!("Could not create {}", root.display()))?;
     let path = root.join("lifecycle.lock");
     if let Ok(token) = env::var("RENIUM_LIFECYCLE_LOCK_TOKEN") {
         let owner = fs::read_to_string(&path)
@@ -586,19 +586,18 @@ pub(crate) fn acquire_lifecycle_lock() -> Result<LifecycleLock> {
         std::process::id(),
         current_millis()
     ));
-    {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-            .with_context(|| format!("Cannot write to {}", root.display()))?;
-        file.write_all(token.as_bytes())?;
-        file.sync_all()?;
-    }
+    let _temporary = crate::system::files::OnDrop::new(|| {
+        let _ = fs::remove_file(&temporary);
+    });
+    fs::File::create_new(&temporary)
+        .and_then(|mut file| {
+            file.write_all(token.as_bytes())?;
+            file.sync_all()
+        })
+        .with_context(|| format!("Could not write in {}", root.display()))?;
     loop {
         if cleanup_path.exists() {
             if Instant::now() >= deadline {
-                let _ = fs::remove_file(&temporary);
                 bail!("Another Renium lifecycle lock operation is still finishing");
             }
             thread::sleep(Duration::from_millis(50));
@@ -606,7 +605,6 @@ pub(crate) fn acquire_lifecycle_lock() -> Result<LifecycleLock> {
         }
         match fs::hard_link(&temporary, &path) {
             Ok(()) => {
-                let _ = fs::remove_file(&temporary);
                 let lifecycle_lock = LifecycleLock {
                     path,
                     token,
@@ -626,7 +624,6 @@ pub(crate) fn acquire_lifecycle_lock() -> Result<LifecycleLock> {
                         thread::sleep(Duration::from_millis(50));
                         continue;
                     }
-                    let _ = fs::remove_file(&temporary);
                     bail!(
                         "The Renium lifecycle lock is incomplete and could not be safely recovered"
                     );
@@ -636,25 +633,21 @@ pub(crate) fn acquire_lifecycle_lock() -> Result<LifecycleLock> {
                         thread::sleep(Duration::from_millis(50));
                         continue;
                     }
-                    let _ = fs::remove_file(&temporary);
                     bail!("The Renium lifecycle lock is malformed");
                 };
                 if lifecycle_lock_owner_is_alive(&owner) {
-                    let _ = fs::remove_file(&temporary);
                     bail!("Another Renium install, update, or uninstall is running");
                 }
                 match fs::create_dir(&cleanup_path) {
                     Ok(()) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                         if Instant::now() >= deadline {
-                            let _ = fs::remove_file(&temporary);
                             bail!("Another Renium lifecycle lock operation is still finishing");
                         }
                         thread::sleep(Duration::from_millis(50));
                         continue;
                     }
                     Err(error) => {
-                        let _ = fs::remove_file(&temporary);
                         return Err(error)
                             .context("Failed to reserve stale lifecycle lock cleanup");
                     }
@@ -674,7 +667,6 @@ pub(crate) fn acquire_lifecycle_lock() -> Result<LifecycleLock> {
                 }
                 if lifecycle_lock_owner_is_alive(&owner) {
                     drop(cleanup);
-                    let _ = fs::remove_file(&temporary);
                     bail!("Another Renium install, update, or uninstall is running");
                 }
                 if path.is_dir() {
@@ -687,7 +679,6 @@ pub(crate) fn acquire_lifecycle_lock() -> Result<LifecycleLock> {
                 drop(cleanup);
             }
             Err(error) => {
-                let _ = fs::remove_file(&temporary);
                 return Err(error).with_context(|| format!("Failed to create {}", path.display()));
             }
         }
