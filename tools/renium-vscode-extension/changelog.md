@@ -183,12 +183,14 @@
 - `rbx inp hold W 1500 --read PATH` reads while the key is still down, and `down W` and `up W` hold and release a key.
 - Waiting for a stat the player does not have names the ones there are, and a click behind an open window names the button that closes it.
 - `rbx play -s`, `play -x` and `rbx test` in a running session show only new console errors and count the earlier ones. Folded errors name the asset ids or paths that failed.
-- Pushing a value to many instances takes about 1 second instead of 6 on a big game, and to 100,000 parts seconds instead of minutes. The answer shows only the instances that came out different.
+- Pushing a value to many instances takes about 1 second instead of 6 on a big game, and to 100,000 parts half a minute instead of several. The answer shows only the instances that came out different.
 - A small push into a big place takes about half a second, also after instances were added, and about 5 seconds instead of 15 when Studio has changes of its own.
 - Each `rbx l --edit` that changes something is an undo step of its own in Studio.
 - A slow `rbx play -x`, `play -r` or `rbx test` says what it waited for, on Windows with the script whose `BindToClose` held it up.
 - A Luau run in which a returned value raised an error counts as failed and still shows the other values.
 - `rbx docs` takes several classes and members at once.
+- Edits of the project files no longer wait up to two minutes while a Studio is starting.
+- `rbx test`, `play -x` and `rbx wait` name the child a script waits for that nothing makes.
 - `rbx go X,Z` loads far ground of a streaming map first and says at once when there is none, and places that start with a minus work without `--pos`.
 - `rbx ui -p 1` and names such as `Hud::Buy` use the text a player reads, without rich text markup.
 - Merge conflicts in stores are told in short: alike ones share a line, and a value one side does not set shows the class's default. `git diff` of a store names the instance above each change; run `rbx vci` again in an existing clone for it.
