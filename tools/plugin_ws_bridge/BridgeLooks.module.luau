@@ -858,8 +858,8 @@ function BridgeLooks.create(context)
 			end
 		end
 		for _, other in if hangs then beside else {} do
-			local top = other.Position.Y + reachOf(other.CFrame, other.Size).Y
-			hangs = if breadth(other) < 4 and top < bottom + 0.5 then nil else hangs
+			local above = other.Position.Y + reachOf(other.CFrame, other.Size).Y
+			hangs = if breadth(other) < 4 and above < bottom + 0.5 then nil else hangs
 		end
 		thing.hangs = hangs
 	end
@@ -1195,8 +1195,8 @@ function BridgeLooks.create(context)
 	-- something is held against all that do, and what does not against the middle
 	-- one of those within some AROUND studs.
 	local function usualGap(things)
-		local kinds, leaning, squares, usual = {}, {}, {}, {}
-		local function square(thing, x: number, z: number): string
+		local kinds, leaning, cells, usual = {}, {}, {}, {}
+		local function cellOf(thing, x: number, z: number): string
 			return `{thing.place.X // AROUND + x} {thing.place.Z // AROUND + z}`
 		end
 		local function add(groups, key: string, gap: number)
@@ -1217,7 +1217,7 @@ function BridgeLooks.create(context)
 			if gap > 0 and thing.touches then
 				table.insert(leaning, gap)
 			elseif thing.ground and thing.anchored then
-				add(squares, square(thing, 0, 0), gap)
+				add(cells, cellOf(thing, 0, 0), gap)
 			end
 		end
 		table.sort(leaning)
@@ -1232,12 +1232,12 @@ function BridgeLooks.create(context)
 			if own and #own >= MANY then
 				return own[#own - #own // 5], `{#own} {who}`
 			end
-			local key = square(thing, 0, 0)
+			local key = cellOf(thing, 0, 0)
 			if usual[key] == nil then
 				local gaps = {}
 				for x = -1, 1 do
 					for z = -1, 1 do
-						local near = squares[square(thing, x, z)] or {}
+						local near = cells[cellOf(thing, x, z)] or {}
 						table.move(near, 1, #near, #gaps + 1, gaps)
 					end
 				end
