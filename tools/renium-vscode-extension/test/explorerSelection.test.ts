@@ -145,3 +145,26 @@ test("An edit left by choosing another instance is stored on its own instance an
   await latest;
   assert.equal(view.currentNode.treeId, "b");
 });
+
+test("A change outside the editor refreshes the selected instance, and clears one that is gone", async () => {
+  for (const gone of [false, true]) {
+    const calls: string[] = [];
+    const view = Object.assign(Object.create(FileExplorerViewProvider.prototype), {
+      projectGeneration: 0, selectedId: "a",
+      serviceFromNodeId: () => "Workspace", nodeFromBackend: (node: unknown) => node,
+      backend: { selectDetails: async (id: string) => {
+        if (gone) { throw new Error("Node not found"); }
+        return { details: { id } };
+      } },
+      model: { rememberNode: (node: { id: string }) => { calls.push(`remember ${node.id}`); } },
+      propertiesProvider: {
+        refreshCurrentForServices: async (services: string[]) => { calls.push(`refresh ${services}`); },
+        resetProjectState: () => { calls.push("clear"); },
+      },
+    });
+    await view.refreshSelected(["Lighting"]);
+    await view.refreshSelected(["Workspace"]);
+    assert.deepEqual(calls, gone ? ["clear"] : ["remember a", "refresh Workspace"]);
+    assert.equal(view.selectedId, gone ? undefined : "a");
+  }
+});
