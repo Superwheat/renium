@@ -167,10 +167,8 @@ function BridgeView.create(context)
 			return
 		end
 		for _, holder in { player:FindFirstChildOfClass("PlayerGui"), game:GetService("CoreGui") } do
-			for _, screen in holder:GetChildren() do
-				if screen:IsA("ScreenGui") then
-					put(undo, screen, "Enabled", false)
-				end
+			for _, screen in holder:QueryDescendants("ScreenGui") do
+				put(undo, screen, "Enabled", false)
 			end
 		end
 	end
