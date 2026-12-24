@@ -1916,14 +1916,19 @@ impl BatchState<'_> {
         let _span = crate::app::profile::span("batch references read");
         let mut names = HashSet::new();
         let mut source_roots = BTreeSet::new();
-        for store in self.stores.iter_mut().filter(|store| store.restructured) {
+        let mut restructured = Vec::new();
+        for (at, store) in self.stores.iter_mut().enumerate() {
+            restructured.push(Vec::new());
+            if !store.restructured {
+                continue;
+            }
             store.moved = (store.moved.iter())
                 .flat_map(|row| store.index.subtree(*row))
                 .chain(store.crossed.keys().copied())
                 .collect();
             let moved = store.moved.iter().copied().collect::<Vec<_>>();
-            store.read_values(&moved)?;
-            store.read_values(&[store.root()?])?;
+            restructured[at].clone_from(&moved);
+            restructured[at].push(store.root()?);
             let file = (store.settings_file.as_path(), store.service.as_str());
             names.extend(names_of_moved(file, &store.document, &moved));
             source_roots.extend(crate::project::storage::source_root_of(
@@ -1935,19 +1940,29 @@ impl BatchState<'_> {
             true => self.removed_paths(),
             false => Vec::new(),
         };
-        for store in &mut self.stores {
-            materialize_referrers(&mut store.document, &mut store.stored, &names)?;
-        }
         if only_removed && removed.is_empty() {
-            return Ok(());
+            source_roots.clear();
         }
-        for source_root in source_roots {
-            let files = self.unread_stores(&source_root)?;
-            let referring = read_referring_stores(files.iter(), &names, &removed)?;
-            for (service, store) in referring {
-                let read = Some((store.document, store.stored));
-                self.load_read(store.file, &service, false, read)?;
-            }
+        let unread = (source_roots.iter())
+            .map(|source_root| self.unread_stores(source_root))
+            .collect::<Result<Vec<_>>>()?;
+        let stores = &mut self.stores;
+        let (own, referring) = std::thread::scope(|scope| {
+            let own = scope.spawn(|| {
+                (stores.par_iter_mut().zip(&restructured)).try_for_each(|(store, rows)| {
+                    store.read_values(rows)?;
+                    materialize_referrers(&mut store.document, &mut store.stored, &names)
+                })
+            });
+            let referring = (unread.iter())
+                .map(|files| read_referring_stores(files.iter(), &names, &removed))
+                .collect::<Result<Vec<_>>>();
+            (own.join(), referring)
+        });
+        own.unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+        for (service, store) in referring?.into_iter().flatten() {
+            let read = Some((store.document, store.stored));
+            self.load_read(store.file, &service, false, read)?;
         }
         Ok(())
     }

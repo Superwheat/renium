@@ -1178,17 +1178,27 @@ pub(crate) fn names_of_moved(
 
 /// Gives their values to the instances at `rows` of a store read by its
 /// instances, to its root, and to each instance whose references a rename
-/// or a move of the instances `names` stand for may change.
-pub(crate) fn materialize_for_moves(
+/// or a move of the instances `names` stand for may change. Reads beside it
+/// the stores at `others` for the same names.
+pub(crate) fn read_with_referring<'p>(
     (document, stored): (&mut SettingsBytecode, &mut RetainedPropertyColumns),
     rows: &[usize],
     names: &HashSet<String>,
-) -> Result<()> {
+    others: impl Iterator<Item = &'p PathBuf>,
+) -> Result<BTreeMap<String, ReferringStore>> {
     let root = |instance: &SettingsBytecodeInstance| instance.parent_index.is_none();
     let mut rows = rows.to_vec();
     rows.extend(document.instances.iter().position(root));
-    stored.materialize(document, &rows)?;
-    materialize_referrers(document, stored, names)
+    std::thread::scope(|scope| {
+        let own = scope.spawn(|| {
+            stored.materialize(document, &rows)?;
+            materialize_referrers(document, stored, names)
+        });
+        let others = read_referring_stores(others, names, &[]);
+        own.join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+        others
+    })
 }
 
 /// The stores read at once, each on a decode budget of its own.
@@ -1252,8 +1262,7 @@ pub(crate) fn read_for_moves<'p>(
         collect_settings_subtree_preorder(&children, *index, &mut rows);
     }
     let names = names_of_moved(store, own.0, &rows);
-    materialize_for_moves(own, &rows, &names)?;
-    read_referring_stores(others, &names, &[])
+    read_with_referring(own, &rows, &names, others)
 }
 
 /// Readies a store read by its instances, `own`, for an edit that removes

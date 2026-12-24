@@ -2407,10 +2407,6 @@ const PROJECT_MAP_INSTANCE_CHARS: usize = 4_000;
 /// can give a second write of the same size the same stamp. How coarse, its
 /// stamps tell: those in whole seconds are a FAT drive's.
 pub(crate) fn refresh_project_map(root: &Path) -> Result<()> {
-    let clock_grain = |modified: u128| match modified % 1_000_000_000 {
-        0 => 2_500_000_000,
-        _ => 50_000_000,
-    };
     let reading = crate::app::profile::span("project map cache read");
     let (root, places) = match load_experience(root)? {
         Some(layout) => (
@@ -2428,69 +2424,18 @@ pub(crate) fn refresh_project_map(root: &Path) -> Result<()> {
     let cached = fs::read(&cache_path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-    let nanos = |time: std::time::SystemTime| {
-        time.duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| since.as_nanos())
-    };
     drop(reading);
     let mut stores = Map::new();
     let mut sections = Vec::new();
     for (alias, place) in places {
-        let mut lines = Vec::new();
-        let mut ground = None;
-        let scripts = project_map_script_lines(&project_scripts(&place), script_chars);
-        let listing = crate::app::profile::span("project map stores listed");
-        let files = crate::project::storage::store_files(&place)?;
-        drop(listing);
-        for store in files {
-            let Ok(metadata) = fs::metadata(&store) else {
-                continue;
-            };
-            let label = store
-                .strip_prefix(place.join("instances"))
-                .unwrap_or(&store)
-                .with_extension("")
-                .iter()
-                .map(|part| part.to_string_lossy())
-                .collect::<Vec<_>>()
-                .join(".");
-            let key = store
-                .strip_prefix(&root)
-                .unwrap_or(&store)
-                .to_string_lossy()
-                .replace('\\', "/");
-            let modified = metadata.modified().map_or(0, nanos);
-            let stamp = format!("{}:{modified}", metadata.len());
-            let kept = cached
-                .as_ref()
-                .and_then(|cache| cache.get("stores")?.get(&key))
-                .filter(|entry| {
-                    entry.get("stamp").and_then(Value::as_str) == Some(&stamp)
-                        && entry.get("ground").is_some()
-                        && entry.get("settled").and_then(Value::as_bool) == Some(true)
-                });
-            let ((line, store_ground), settled) = match kept {
-                Some(entry) => {
-                    let text = |key: &str| entry[key].as_str().map(str::to_owned);
-                    ((text("instances"), text("ground")), true)
-                }
-                None => {
-                    let read = nanos(std::time::SystemTime::now());
-                    (
-                        project_map_store_line(&store, &label)?,
-                        read.saturating_sub(modified) > clock_grain(modified),
-                    )
-                }
-            };
-            stores.insert(
-                key,
-                json!({ "stamp": stamp, "instances": line, "ground": store_ground, "settled": settled }),
-            );
-            ground = ground.or(store_ground);
-            if let Some(line) = line {
-                lines.push((label, line));
-            }
-        }
+        let (scripts, read) = std::thread::scope(|scope| {
+            let scripts =
+                scope.spawn(|| project_map_script_lines(&project_scripts(&place), script_chars));
+            let read = project_map_stores((&root, &place), cached.as_ref(), &mut stores);
+            (scripts.join(), read)
+        });
+        let scripts = scripts.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        let (lines, ground) = read?;
         sections.push(MapSection {
             place: alias.map(|alias| format!("{alias} ({})", relative(&root, &place))),
             facts: place_facts::known_place(&place)
@@ -2519,6 +2464,77 @@ pub(crate) fn refresh_project_map(root: &Path) -> Result<()> {
         write_bytes_if_changed(&cache_path, &serde_json::to_vec(&cache)?)?;
     }
     Ok(())
+}
+
+/// The line of each store of the project at `place` that has one, and where
+/// its ground is. A line comes from the map `cached` before while its store
+/// stands as it did; `stores` gains what the next map is to know of each.
+fn project_map_stores(
+    (root, place): (&Path, &Path),
+    cached: Option<&Value>,
+    stores: &mut Map<String, Value>,
+) -> Result<(MapLines, Option<String>)> {
+    let clock_grain = |modified: u128| match modified % 1_000_000_000 {
+        0 => 2_500_000_000,
+        _ => 50_000_000,
+    };
+    let nanos = |time: std::time::SystemTime| {
+        time.duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos())
+    };
+    let (mut lines, mut ground) = (Vec::new(), None);
+    let listing = crate::app::profile::span("project map stores listed");
+    let files = crate::project::storage::store_files(place)?;
+    drop(listing);
+    for store in files {
+        let Ok(metadata) = fs::metadata(&store) else {
+            continue;
+        };
+        let label = store
+            .strip_prefix(place.join("instances"))
+            .unwrap_or(&store)
+            .with_extension("")
+            .iter()
+            .map(|part| part.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(".");
+        let key = store
+            .strip_prefix(root)
+            .unwrap_or(&store)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let modified = metadata.modified().map_or(0, nanos);
+        let stamp = format!("{}:{modified}", metadata.len());
+        let kept = cached
+            .and_then(|cache| cache.get("stores")?.get(&key))
+            .filter(|entry| {
+                entry.get("stamp").and_then(Value::as_str) == Some(&stamp)
+                    && entry.get("ground").is_some()
+                    && entry.get("settled").and_then(Value::as_bool) == Some(true)
+            });
+        let ((line, store_ground), settled) = match kept {
+            Some(entry) => {
+                let text = |key: &str| entry[key].as_str().map(str::to_owned);
+                ((text("instances"), text("ground")), true)
+            }
+            None => {
+                let read = nanos(std::time::SystemTime::now());
+                (
+                    project_map_store_line(&store, &label)?,
+                    read.saturating_sub(modified) > clock_grain(modified),
+                )
+            }
+        };
+        stores.insert(
+            key,
+            json!({ "stamp": stamp, "instances": line, "ground": store_ground, "settled": settled }),
+        );
+        ground = ground.or(store_ground);
+        if let Some(line) = line {
+            lines.push((label, line));
+        }
+    }
+    Ok((lines, ground))
 }
 
 /// Refreshes the map of every project this command loaded and of the project
@@ -2745,15 +2761,18 @@ impl InstanceMap<'_> {
 }
 
 /// One place's part of the map: its alias and folder in an experience, what
-/// place it is, the condition its starts wait for, its script lines, and each
-/// store's label with its line.
+/// place it is, the condition its starts wait for, its script lines, and the
+/// lines of its stores.
 struct MapSection {
     place: Option<String>,
     facts: String,
     start_condition: Option<String>,
     scripts: Vec<String>,
-    lines: Vec<(String, String)>,
+    lines: MapLines,
 }
+
+/// Each store's label with its line.
+type MapLines = Vec<(String, String)>;
 
 fn project_map_markdown(checks: &[String], sections: &[MapSection]) -> String {
     let mut out = String::from(
