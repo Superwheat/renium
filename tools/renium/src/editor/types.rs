@@ -594,6 +594,19 @@ pub(crate) struct EditorChangeSet {
 }
 
 impl EditorPropertyChange {
+    /// `properties` of the same instance, and nothing else of it.
+    pub(crate) fn only(&self, properties: Map<String, Value>) -> Self {
+        Self {
+            service: self.service.clone(),
+            settings_id: self.settings_id.clone(),
+            path_segments: self.path_segments.clone(),
+            path_ordinals: self.path_ordinals.clone(),
+            class_name: self.class_name.clone(),
+            properties,
+            ..Self::default()
+        }
+    }
+
     /// Drops the values `names` lists, but what a mesh is cooked into anew
     /// when another value of the row cooks it.
     fn leave_out(&mut self, names: &[String]) {

@@ -1166,16 +1166,8 @@ impl<'a> EditorTransaction<'a> {
                 }) && change.class_name == "Model")
                     .then(|| change.properties.get("WorldPivot"))
                     .flatten()
-                    .map(|value| {
-                        let mut change = change.clone();
-                        change.properties.clear();
-                        change.reset_properties.clear();
-                        change
-                            .properties
-                            .insert("WorldPivot".to_string(), value.clone());
-                        change.attributes.clear();
-                        change.deleted_attributes.clear();
-                        change
+                    .map(|pivot| {
+                        change.only(Map::from_iter([("WorldPivot".into(), pivot.clone())]))
                     })
             })
             .collect::<Vec<_>>();
@@ -5509,14 +5501,11 @@ fn defer_imported_native_root_rows(
                 || !change.attributes.is_empty()
                 || !change.deleted_attributes.is_empty();
         }
-        let mut held = change.clone();
-        held.properties.retain(|name, _| names.contains(name));
-        held.reset_properties.clear();
-        held.attributes.clear();
-        held.deleted_attributes.clear();
-        held.attributes_complete = false;
-        deferred.push(held);
-        change.properties.retain(|name, _| !names.contains(name));
+        let (held, sent) = std::mem::take(&mut change.properties)
+            .into_iter()
+            .partition(|(name, _)| names.contains(name));
+        change.properties = sent;
+        deferred.push(change.only(held));
         !change.properties.is_empty()
             || !change.reset_properties.is_empty()
             || !change.attributes.is_empty()
@@ -10298,7 +10287,7 @@ mod sync_tests {
 
     #[test]
     fn imported_engine_fields_wait_for_the_import_to_land() {
-        let import = replacement_fixture();
+        let mut import = replacement_fixture();
         let row = |segments: &[&str], class_name: &str, properties: &[(&str, Value)]| {
             EditorPropertyChange {
                 service: "ReplicatedStorage".into(),
@@ -10379,6 +10368,33 @@ mod sync_tests {
         defer_imported_native_root_rows(&mut untouched, None);
         assert!(untouched.deferred_native_rows.is_empty());
         assert_eq!(untouched.property_changes.len(), 1);
+
+        let target = json!({"_type": "Ref", "settingsId": "target"});
+        let mut reference = row(
+            &["ReplicatedStorage", "Car", "Driver"],
+            "ObjectValue",
+            &[("Value", target.clone()), ("Archivable", json!(true))],
+        );
+        reference.attributes.insert("Seat".into(), json!(1));
+        reference.attributes_complete = true;
+        untouched.property_changes = vec![reference];
+        import.post_apply_properties_by_class =
+            HashMap::from([("ObjectValue".into(), HashSet::from(["Value".into()]))]);
+        let sent = crate::studio::native::editor::collect_post_import_property_changes(
+            &untouched,
+            Some(&import),
+            false,
+        );
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0].properties,
+            Map::from_iter([("Value".into(), target)])
+        );
+        assert!(sent[0].attributes.is_empty());
+        assert!(
+            !sent[0].attributes_complete,
+            "the import brought the attributes, which stay"
+        );
     }
 
     #[test]

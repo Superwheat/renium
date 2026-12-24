@@ -5155,7 +5155,7 @@ fn pre_import_property(change: &EditorPropertyChange, name: &str, native_import:
         && crate::editor::native_roots::is_property(&change.class_name, name)
 }
 
-fn collect_post_import_property_changes(
+pub(crate) fn collect_post_import_property_changes(
     changes: &EditorChangeSet,
     binary_import: Option<&EditorBinaryImport>,
     native_import: bool,
@@ -5250,11 +5250,7 @@ fn collect_post_import_property_changes(
         if properties.is_empty() {
             continue;
         }
-        let mut post_apply = change.clone();
-        post_apply.properties = properties;
-        post_apply.attributes.clear();
-        post_apply.deleted_attributes.clear();
-        property_changes.push(post_apply);
+        property_changes.push(change.only(properties));
     }
     property_changes
 }
