@@ -207,7 +207,10 @@ function BridgeCreatorApi.create(runtimeContext)
 		if assetId == nil or assetId % 1 ~= 0 or assetId <= 0 then
 			return { ok = false, error = "assetId must be a positive integer" }
 		end
-		reach(params.parentPath)
+		local known, problem = pcall(reach, params.parentPath)
+		if not known then
+			return { ok = false, error = tostring(problem) }
+		end
 		local assetType = tostring(params.assetType or "")
 		local name = tostring(params.assetName or params.name or ("Asset" .. assetId))
 		local loadedInstance = nil
@@ -368,7 +371,10 @@ function BridgeCreatorApi.create(runtimeContext)
 			return { ok = false, error = "Generation requires prompt or imageAssetId" }
 		end
 		local parentPath = params.parentPath
-		reach(parentPath)
+		local known, problem = pcall(reach, parentPath)
+		if not known then
+			return { ok = false, error = tostring(problem) }
+		end
 		local name = tostring(params.name or "GeneratedModel")
 		local jobId = startJob(function()
 			local inputs = {}
