@@ -166,7 +166,7 @@
 - `rbx ck` without a name checks every script of the project. It used to answer that it checked none.
 - `rbx cmp FILE` names changed values too, where it only named changed scripts without `--full`.
 - `rbx wally` no longer replaces folders it did not install.
-- `rbx inp` and `rbx wait` take a path such as `StarterGui.Shop.Buy` for the player's own copy. They used to look at the saved one, which nobody sees in Play. A key that a text box takes from the game is told.
+- `rbx inp` and `rbx wait` take a path such as `StarterGui.Shop.Buy` for the player's own copy. They used to refuse it. A key that a text box takes from the game is told.
 - `rbx inp dismiss` closes the Roblox menu. It used to hide it only, so the menu kept the keyboard.
 - Screenshots and recordings of the game no longer pick up Studio's panels while they open, close or resize.
 - A recording keeps its sound when you switch to another window, and `rbx rs` and `rbx re` say in `audioError` why when there is none.
