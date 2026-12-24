@@ -298,6 +298,17 @@ function rules.cutText(element, say)
 	end
 end
 
+-- Below this height letters are specks; above it they may be small on purpose.
+-- Next to nothing is a window that rests scaled down.
+function rules.tinyText(element, say)
+	if element.ink and element.color then
+		local tall = element.size or element.th
+		if tall >= 2.5 and tall < 5.5 then
+			say(element, 58, `its text is {px(tall)} high, too small to read`, { group = "tiny", at = element.front })
+		end
+	end
+end
+
 function rules.offScreen(element, say, screen)
 	if not readable(element) then
 		return
@@ -318,9 +329,11 @@ function rules.offScreen(element, say, screen)
 		end
 		clipper = clipper.parent
 	end
+	-- A layer that ends beside the cutouts of a phone draws nothing under them.
+	local drawn = element.layer.clip or screen
 	for _, axis in AXES do
 		for side, pixels in
-			{ [axis.before] = -box[axis.at], [axis.after] = far(box, axis) - screen[axis.len] }
+			{ [axis.before] = drawn[axis.at] - box[axis.at], [axis.after] = far(box, axis) - far(drawn, axis) }
 		do
 			if pixels >= math.max(4, 0.08 * box[axis.len]) then
 				local where = if pixels >= box[axis.len] then `off the screen, past its {side} edge` else `{px(pixels)} off the {side} of the screen`
@@ -570,7 +583,10 @@ function rules.offCenter(element, say, screen, inks)
 			meant = only.press or art and only.w < 2 * only.h and only.h < 2 * only.w
 		end
 		meant = meant and math.min(before, after) >= 1 and not (axis == DOWN and plainRim)
-		local least = if axis == ACROSS then math.max(2, 0.015 * length, 0.06 * (before + after)) else math.max(2, 0.05 * length)
+		-- The box of a line has room above or below its letters, how much is up
+		-- to the font: only the picture shows whether they are off.
+		local room = if bare and axis == DOWN then 0.2 * lineHeight(only) else 0
+		local least = if axis == ACROSS then math.max(2, 0.015 * length, 0.06 * (before + after)) else math.max(2, 0.05 * length) + room
 		local most = math.clamp((if axis == DOWN then 0.2 elseif only then 0.12 else 0.08) * length, math.min(6, 0.25 * length), 16)
 		if meant and not art and math.abs(off) >= least and math.abs(off) <= most then
 			local what = if only == nil then "its content is" elseif bare then "its text is" else "what is in it sits"
@@ -805,6 +821,66 @@ local function overlaps(elements, solids, say, screen)
 	end
 end
 
+-- A button whose caption lies wholly under a bare box of its own window. A box
+-- that covers all around it as well is a page over a page, and one that shows
+-- something is a face or a lock of the button.
+local function buried(element, solids, say, screen)
+	if not (element.press and element.ink) or element.turned then
+		return
+	end
+	for _, solid in solids do
+		if
+			solid.order > element.order
+			and solid.back >= 0.95
+			and solid.art == 0
+			and solid.ink == nil
+			and not solid.press
+			and #solid.kids == 0
+			and not solid.hidden
+			and not related(solid, element)
+			and not layered(solid, element, screen)
+			and fills(solid, element, 0.99)
+			and not (element.parent and fills(solid, element.parent, 0.98))
+		then
+			say(element, 92, "is completely under %s, nobody can see it", { other = solid })
+			return
+		end
+	end
+end
+
+local function sameColor(a, b): boolean
+	return a ~= nil and b ~= nil and math.max(math.abs(a[1] - b[1]), math.abs(a[2] - b[2]), math.abs(a[3] - b[3])) <= 8
+end
+
+-- Letters in the color of the one plain box that is drawn behind them, with
+-- nothing between the two and nothing on top.
+local function lostText(element, seen, say)
+	local ink = element.ink
+	if ink == nil or element.hidden or element.turned or element.color == nil or element.outlined or area(ink) == 0 then
+		return
+	end
+	local behind = if element.back > 0.05 then element else nil
+	local plain = behind ~= nil and sameColor(element.color, element.ground)
+	for _, other in if plain or behind then {} else seen do
+		plain = plain or other.order < element.order and other.back >= 0.95 and sameColor(element.color, other.ground)
+	end
+	if not plain then
+		return
+	end
+	for _, other in seen do
+		if other ~= element and other.drawn and sharedArea(other, ink) > 0 then
+			if other.order > element.order then
+				return
+			elseif element.back <= 0.05 and (behind == nil or other.order > behind.order) then
+				behind = other
+			end
+		end
+	end
+	if behind and behind.back >= 0.95 and behind.art == 0 and not behind.turned and sameColor(element.color, behind.ground) and fills(behind, ink, 0.99) then
+		say(element, 88, `text and background are both {table.concat(element.color, ",")}, nobody can read it`)
+	end
+end
+
 -- The faults of these elements, worst first, as { element, weight, text,
 -- other, group, at }, and the boxes whose letters or picture a capture can
 -- measure.
@@ -820,10 +896,13 @@ function BridgeUiFaults.find(elements, screen)
 		if element.unseen then
 			rules.offScreen(element, say, screen)
 			rules.clipped(element, say)
-		elseif not element.hidden then
+		elseif element.hidden then
+			buried(element, solids, say, screen)
+		else
 			for _, rule in rules do
 				rule(element, say, screen, inks)
 			end
+			lostText(element, seen, say)
 		end
 	end
 	local tops = {}

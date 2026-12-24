@@ -3258,7 +3258,7 @@ pub(super) struct ShotArgs {
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub(super) struct CameraArgs {
     #[arg(
-        help = "Fill the picture with this Workspace path or point, from a side where nothing is in front of it",
+        help = "Fill the picture with this path or point, from a side where nothing is in front of it; of what is not in Workspace a copy is shown",
         long,
         value_name = "PATH|X,Y,Z",
         allow_hyphen_values = true
@@ -3282,6 +3282,11 @@ pub(super) struct CameraArgs {
     pub(super) fov: Option<f64>,
     #[arg(help = "Hide the interface for the picture and put it back", long)]
     pub(super) no_ui: bool,
+    #[arg(
+        help = "Light a dark place for the picture and put its own light back",
+        long
+    )]
+    pub(super) lit: bool,
 }
 
 #[derive(Parser)]
