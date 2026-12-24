@@ -114,9 +114,9 @@ local function heardAt(sound): (number, Vector3?, string?)
 end
 
 -- Follows every sound of this client until stopped. Gives what tells of the
--- seconds after `start`, what stops it, and whether a sound of the game itself
--- began after `start`. With `fresh` it tells only of those, not of what played
--- before and the engine's steps. `pathOf` names an instance.
+-- seconds after `start`, and what stops it. With `fresh` it tells only of the
+-- game's own sounds that began after `start`, not of what played before and
+-- the engine's steps. `pathOf` names an instance.
 function BridgeSounds.follow(pathOf)
 	local from, plays, playing, connections = os.clock(), {}, {}, {}
 
@@ -344,13 +344,6 @@ function BridgeSounds.follow(pathOf)
 		for _, connection in connections do
 			connection:Disconnect()
 		end
-	end, function(start: number): boolean
-		for _, play in plays do
-			if isFresh(play, start) then
-				return true
-			end
-		end
-		return false
 	end
 end
 

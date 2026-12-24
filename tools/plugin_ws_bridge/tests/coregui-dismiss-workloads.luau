@@ -519,6 +519,9 @@ end
 
 local players = new("Players", nil, { Name = "Players" })
 local localPlayer = new("Player", players, { Name = "Player1" })
+function localPlayer:GetNetworkPing()
+	return 0.03
+end
 local guiService = setmetatable({
 	GetGuiInset = function()
 		return INSET, Vector2.new(0, 0)
@@ -1107,10 +1110,10 @@ do
 	stage()
 	local result, waited = input(click)
 	assert(result.changed == NOTHING and result.stillMoving == nil, lines(result))
-	assert(waited > 0.35 and waited < 0.5, "a dead button is given time for the server's answer")
+	assert(waited > 0.3 and waited < 0.4, "a dead button is given time for the server's answer")
 	local HELD = 0.06
 	result, waited = input({ type = "key", key = "E", down = true }, { type = "wait", ms = HELD * 1000 }, { type = "key", key = "E", down = false })
-	assert(result.changed == NOTHING and waited < 0.42 - HELD, `a key counts from when it went down: {waited}`)
+	assert(result.changed == NOTHING and waited < 0.4 - HELD, `a key counts from when it went down: {waited}`)
 
 	-- What a gamepad selects and points at is told, also where nothing moved.
 	stage()

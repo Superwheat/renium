@@ -22,7 +22,8 @@ pub fn input_shield(handle: &WindowHandle) -> Result<InputShield> {
             std::process::id().to_string(),
             concat!("Renium ", env!("CARGO_PKG_VERSION")).to_string(),
         ],
-    )
+    )?
+    .ready()
 }
 
 pub fn window_for_pid(pid: u32, viewport: Option<(i32, i32)>) -> Result<StudioWindow> {
