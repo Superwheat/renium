@@ -5785,16 +5785,19 @@ fn wait_condition_body(condition: &str) -> Result<String> {
     returning_body(condition, "condition")
 }
 
-/// A Luau expression or chunk made into a chunk that returns its value, for
-/// callers outside this module that compose a read after another operation.
+/// A Luau expression, several of them or a chunk made into a chunk that
+/// returns what they give, for a read after another operation.
 pub(crate) fn returning_luau_body(code: &str, what: &str) -> Result<String> {
-    returning_body(code, what)
+    returning_body(code, what).or_else(|error| {
+        let several = format!("return {code}\n");
+        validate_luau_syntax(&several).map_or(Err(error), |()| Ok(several))
+    })
 }
 
 /// The body of the one-shot observation a wait evaluates once its condition
-/// holds; it takes the same expression or chunk forms as the condition.
+/// holds.
 fn wait_result_body(result: &str) -> Result<String> {
-    returning_body(result, "result expression")
+    returning_luau_body(result, "result expression")
 }
 
 fn returning_body(source: &str, label: &str) -> Result<String> {
@@ -9375,7 +9378,7 @@ mod wait_condition_tests {
         let met = client_wait(
             &bridge,
             "DataService.get(me) > 3",
-            "-t 1 --no-settle --result return\tDataService.get(me),{door=workspace.Lobby.Dor}",
+            "-t 1 --no-settle --result DataService.get(me),{door=workspace.Lobby.Dor}",
         );
         assert_eq!(
             met["error"],
