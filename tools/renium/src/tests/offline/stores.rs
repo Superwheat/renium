@@ -1441,7 +1441,7 @@ fn set_property_stores_a_value_in_the_property_type_or_refuses_it() {
         ("Door", "@At+=[1,1,1]", "@At=5,10,7"),
         ("Door", "@Count=5", "@Count=5"),
         ("Door", "@Count=6", "@Count=6"),
-        ("Door", "@Count+=2", "@Count=8"),
+        ("Door", "Attributes.Count+=2", "@Count=8"),
         ("Door", r#"@Count={"String":"six"}"#, "@Count=six"),
         ("Door", "@Count=7", r#"@Count="7""#),
         ("Door", r#"@Zip="5""#, "@Zip=\"5\""),
@@ -1585,6 +1585,7 @@ fn set_property_stores_a_value_in_the_property_type_or_refuses_it() {
             "nearest: ComicNeueAngular",
         ),
         ("Door", &["Size.Q=1"], "Size is 1,4,6 and has no part Q"),
+        ("Door", &["Attributes={}"], "as in `-p @Price=5`"),
         (
             "Title",
             &["Text+=5"],

@@ -25,7 +25,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "perf",
-        "Examples:\n  rbx perf --player 1 --seconds 5    what limits the frame, slowest frames, scopes and scripts, memory\n  rbx perf --server --seconds 5\n  rbx perf scene --player 1          what of the view costs drawing, and what physics moves\n  rbx perf assets --player 1         textures, meshes, sounds and animations in memory, by asset\n  rbx perf network --player 1        remotes and replicated changes by name\n  rbx perf heap --server --top 10    what stays in memory, and which script holds it\n\nTo act meanwhile:\n  rbx perf start --player 1 --seconds 60\n  rbx perf stop --player 1           the same answer\n\nIs it faster:\n  rbx perf --player 1 --seconds 20 --a 'game.Lighting.GlobalShadows = true' --b 'game.Lighting.GlobalShadows = false'\n  rbx perf compare a1.gprx b1.gprx a2.gprx b2.gprx\n\nMore of a recording, by the capture path it answered:\n  rbx perf analyze FILE.gprx --scope ShopGlow\n  rbx perf analyze FILE.gprx --frame 84",
+        "Examples:\n  rbx perf --player 1 --seconds 5    what limits the frame, slowest frames, scopes and scripts, memory\n  rbx perf --server --seconds 5\n  rbx perf scene --player 1          what of the view costs drawing, and what physics moves\n  rbx perf assets --player 1         textures, meshes, sounds and animations in memory, by asset\n  rbx perf network --player 1        remotes and replicated changes by name, KB each way, pings\n  rbx perf heap --server --top 10    what stays in memory, and which script holds it\n  rbx perf --player 1 --repeat 300 'require(Shop).open()'   what every run leaves behind\n\nTo act meanwhile:\n  rbx perf start --player 1 --seconds 60\n  rbx perf stop --player 1           the same answer\n\nIs it faster:\n  rbx perf --player 1 --seconds 20 --a 'game.Lighting.GlobalShadows = true' --b 'game.Lighting.GlobalShadows = false'\n  rbx perf compare a1.gprx b1.gprx a2.gprx b2.gprx\n\nMore of a recording, by the capture path it answered:\n  rbx perf analyze FILE.gprx --scope ShopGlow\n  rbx perf analyze FILE.gprx --frame 84",
     ),
     (
         "gfx",
@@ -33,7 +33,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "net",
-        "Examples:\n  rbx net presets\n  rbx net set --player 1 --preset mid\n  rbx net set --player 1 --in-delay 50 --out-jitter 10\n  rbx net show --player 2\n  rbx net restore --player 1",
+        "Examples:\n  rbx net presets\n  rbx net set --player 1 --preset mid\n  rbx net set --player 1 --in-delay 50 --out-jitter 10\n  rbx net show --player 2\n  rbx net restore --player 1\n  rbx play -s --net high              every client, from its first frame on",
     ),
     (
         "plugin",
@@ -160,11 +160,11 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ("co", "Examples:\n  rbx co --player 1 --limit 20"),
     (
         "l",
-        "Examples:\n  rbx l \"return game.PlaceId\"\n  rbx l --server \"return DataService.get(me).Coins, stand(me, workspace.Lobby.Pad)\"\n\nNames in every Play chunk (also lc, wait and the chunks of play and test); your own locals win:\n  me, p1, p2 ...                    players, by the number that -p takes\n  char(p) root(p) hum(p)            of the living character, after a respawn if need be\n  Name                              the ModuleScript of that name, required\n  stand(who, where)                 put a character on a part, position or player; what happened next\n  change(what, act, seconds)        before, after and the seconds an act took to show\n  till(condition, seconds)          its value once it holds, or false and why not\n  rec(thing, ...) then rec()        record health, values, children, remotes, rec(Module, \"Fn\"); the lines\n  rec(folder of NPCs), rec(\"name\", function)   how units moved and got stuck; how a value went\n  saved(who)                        what the stores hold for a player (with --saves copy; in Edit the real saves)\n\nNote: Edit-mode chunks run in the plugin thread (auto-yielded by Renium's sandbox); yield with task.wait() in long loops.",
+        "Examples:\n  rbx l \"return game.PlaceId\"\n  rbx l --server \"return DataService.get(me).Coins, stand(me, workspace.Lobby.Pad)\"\n\nNames in every Play chunk (also lc, wait and the chunks of play and test); your own locals win:\n  me, p1, p2 ...                    players, by the number that -p takes\n  char(p) root(p) hum(p)            of the living character, after a respawn if need be\n  Name                              the ModuleScript of that name, required\n  stand(who, where)                 put a character on a part, position or player; what happened next\n  change(what, act, seconds)        before, after and the seconds an act took to show\n  till(condition, seconds)          its value once it holds, or false and why not\n  rec(thing, ...) then rec()        record health, values, children, remotes, rec(Module, \"Fn\"); the lines\n  rec(folder of NPCs), rec(\"name\", function)   how units moved and got stuck; how a value went\n  fuzz(remote, ...)                 on a client: wrong arguments one at a time, then a flood\n  server()                          in Edit: one of several servers that share stores and messages\n  saved(who)                        what the stores hold for a player (with --saves copy; in Edit the real saves)\n\nNote: Edit-mode chunks run in the plugin thread (auto-yielded by Renium's sandbox); yield with task.wait() in long loops.",
     ),
     (
         "lc",
-        "Examples:\n  rbx lc \"return hum(me).Health\" 1\n  rbx lc -f probe.luau 1\n  rbx lc -t 30 --detach probe \"state.n = 0 while true do state.n += 1 task.wait(1) end\" 1\n  rbx lc --collect probe 1 --stop",
+        "Examples:\n  rbx lc \"return hum(me).Health\" 1\n  rbx lc -f probe.luau 1\n  rbx lc --times 3 --server \"me.leaderstats.Coins.Value\" \"return game.ReplicatedStorage.Buy:InvokeServer('Dog')\"\n  rbx lc -t 30 --detach probe \"state.n = 0 while true do state.n += 1 task.wait(1) end\" 1\n  rbx lc --collect probe 1 --stop",
     ),
     (
         "dev",
@@ -176,7 +176,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ),
     (
         "as",
-        "Examples:\n  rbx as \"sports car\" --limit 10\n  rbx as \"coin icon\" --type Decal",
+        "Examples:\n  rbx as \"sports car\" --limit 10\n  rbx as \"smoke flipbook\" --type Decal --limit 12 --shot\n  rbx as 243660364,446111271 --shot",
     ),
     (
         "ai",
@@ -199,7 +199,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ),
     (
         "play",
-        "Examples:\n  rbx play\n  rbx play -x\n  rbx play -r\n  rbx play -s -w 300\n  rbx play -s --until \"shared.Ready\" --remember\n  rbx play -s --until \"shared.RoundHandler ~= nil\" --result \"shared.RoundHandler:Snapshot()\"",
+        "Examples:\n  rbx play\n  rbx play -x\n  rbx play -r\n  rbx play -s -w 300\n  rbx play -s --net high\n  rbx play -s --until \"shared.Ready\" --remember\n  rbx play -s --until \"shared.RoundHandler ~= nil\" --result \"shared.RoundHandler:Snapshot()\"",
     ),
     (
         "test",
@@ -230,7 +230,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ),
     (
         "sc",
-        "Examples:\n  rbx sc --studio\n  rbx sc -p 1 docs/menu.png\n  rbx sc --look-at Workspace.Dummy\n  rbx sc -p 1 --look-at Workspace.Shop --from 20,12,20 --no-ui\n  rbx sc --from spawn\n  rbx sc --look-at Workspace.Cave --lit\n  rbx sc --look-at R15 --play ServerStorage.Anims.Walk\n  rbx sc -p 1 --like design/Shop.html",
+        "Examples:\n  rbx sc --studio\n  rbx sc -p 1 docs/menu.png\n  rbx sc --look-at Workspace.Dummy\n  rbx sc -p 1 --look-at Workspace.Shop --from 20,12,20 --no-ui\n  rbx sc --from spawn\n  rbx sc --look-at Workspace.Cave --lit\n  rbx sc --look-at R15 --play ServerStorage.Anims.Walk\n  rbx sc --look-at ReplicatedStorage.Effects.Hit --frames-ms 0,60,120,250,500\n  rbx sc -p 1 --run 'VFX.hit(root().Position, 1)' --frames-ms 0,60,120,250,500\n  rbx sc -p 1 --like design/Shop.html",
     ),
     (
         "inp",

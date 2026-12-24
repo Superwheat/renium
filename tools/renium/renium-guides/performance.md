@@ -25,7 +25,8 @@ rbx perf stop -p 1               # ends it and gives the same answer
 rbx perf -p 1                    # the counters of this moment, no frame times
 rbx perf scene -p 1              # what of the view costs drawing, and what physics moves
 rbx perf assets -p 1             # textures, meshes, sounds and animations in memory, by asset
-rbx perf network -p 1            # remotes and replicated changes by name, both ways
+rbx perf network -p 1            # remotes and replicated changes by name, KB each way, pings
+rbx perf -p 1 --repeat 300 'LUAU' # what every run of this leaves behind
 ```
 
 `--seconds` (0.1 to 120) records every frame with Roblox's MicroProfiler, with no window open, and answers with the largest first. All times are milliseconds per frame:
@@ -36,6 +37,7 @@ rbx perf network -p 1            # remotes and replicated changes by name, both 
 - `slowestFrames`: the split of the longest and what took `longer` in them than usual, with its callers.
 - `scopes`: the longest engine scopes under their callers, by thread (`main`, `workers` together).
 - `scripts` (Play): each script's time and allocations, exact, with the engine calls it makes, its `debug.profilebegin` labels in quotes, and `functions` as `name:line ms`. Functions come from Roblox's script profiler, which looks once a millisecond: a function of 0.05 ms needs `--seconds 20`, or a label, which is exact.
+- `network`: kilobytes a second received and sent, by kind (remotes, properties, physics and others). `pingMs`: the player's ping, with `--server` every player's.
 - `render`: draw calls, triangles and instances by pass. `memoryMb`: the largest CPU and GPU memory categories of the Studio process. `luauMb` is the Luau memory of the chosen side alone.
 
 The recording costs about 0.05 ms of a frame and stays in memory until it ends. A solo Play runs server, client and Edit in one process, so a recording holds all of them; scripts this side's profile does not name (the other side's, Roblox's, plugins') are summed in one line, and `perf analyze FILE --scope NAME` shows one of them.
@@ -61,7 +63,12 @@ These look at everything in the place and disturb the game for a moment: do not 
 
 - `scene -p 1` hides models, looks (mesh, material and texture), materials and kinds (transparent parts, shadows, lights, particles, guis) for a few frames each, on that client only, and lists what the picture then lacked: draw calls and triangles, those in shadows apart. It takes a few seconds; hold the camera still, for only what it sees counts. `physics`, alone with `--server`, lists the moving assemblies with parts and contacts by model, and each character with its state, animations and parts.
 - `assets` lists every texture by its real memory with an instance that names it, what is loaded but shown by nothing now, sounds and animations with their users, and meshes of one exact size under several IDs, most often one mesh uploaded again. One ID is loaded once, however many use it. Two uploads of one picture have different IDs and cannot be told.
-- `network` counts for `--seconds N` (5 by default) the remotes each side receives, and which properties, attributes and new instances the server changes. Its sizes are estimates of the values; `engine` is what the connection really carried. RemoteFunctions are not counted.
+- `network` counts for `--seconds N` (5 by default) the remotes each side receives, and which properties, attributes and new instances the server changes: how often, the bytes of one and KB a second, estimated from the values. `engine` is what the connection really carried each way, on average and at `most`; `pingMs` is every player's ping. A cheating player can read all that `toClient` lists. `framesPerSecond` is the server's: Studio runs it at up to 240, so what the game sends every frame counts up to four times as much as on a live server. RemoteFunctions are not counted.
+
+## What grows
+
+`perf -p 1 --repeat N LUAU` (`--server` runs it there) runs the code N times, 20 to 2000, one a frame, and compares client and server after the first five, which fill what the game keeps once, and after the last: `instances` by class and parent, `unparentedInstances` with who holds them, `luauObjects` such as connections and tables, `scriptMemory` by function and `scriptMsPerFrame`. It lists only what grew with the runs, as `Frame in Players.Ann.PlayerGui.Shop.List: 1 a run, 310 now`. The look after them comes 2 seconds late, so effects that end sooner do not count.
+Use the call that is suspected, a remote or `require(Shop).open()`, not a copy of what it does.
 
 ## Luau heap snapshots
 
@@ -71,5 +78,5 @@ rbx perf heap -p 1 --top 15
 ```
 
 `heap` asks the play server or a play client for the report behind Studio's Luau Heap tool and saves it as JSON at the returned `path`. The answer lists the five largest (`--top N` for more) memory categories, object tags, userdata classes and scripts, and `unparentedInstanceReferences`: Instances no longer in the DataModel that Luau still references, those of one name and script together, with `heldBy` leading from the table field to the script that keeps them.
-That is how a departed Player, a destroyed car or a finished round stays in memory. Snapshot, drive the suspected leak (kick players, run rounds), snapshot again and compare `unparentedInstances` and the counts; about 15 s before and after the fix is enough. The file holds every path (`Refs`) and the full per-script graph (`Report.Graph`). What chunks run by `rbx` hold is only counted, in `leftOut`.
+That is how a departed Player, a destroyed car or a finished round stays in memory. Where one line of Luau is not enough to drive the leak (kick players, run rounds), snapshot before and after it and compare `unparentedInstances` and the counts; about 15 s each is enough. The file holds every path (`Refs`) and the full per-script graph (`Report.Graph`). What chunks run by `rbx` hold is only counted, in `leftOut`.
 Edit mode has no heap report; the snapshot needs a running Play session.

@@ -92,12 +92,12 @@ local function numbers(value, count: number): boolean
 	return true
 end
 
--- `context`: `find(path)` gives an instance or nil and an error, `box(target)`
--- the place and size of its visible parts, `isPlace(folder)` says whether it is
--- one place, `ground(x, z)` gives a place on the ground,
--- `load(target, seconds)` waits for its
--- meshes and says how many are missing, `set` writes a property and `move` a
--- parent without a Live Sync change, `motion` is BridgeMotion.
+-- `context`: `find(path)` gives an instance or nil and an error,
+-- `box(target, parts)` the place and size of its visible parts or of `parts`,
+-- `isPlace(folder)` whether it is one place, `ground(x, z)` a place on the
+-- ground. `load(target, seconds)` waits for its meshes and says how many are
+-- missing, `set` writes a property and `move` a parent without a Live Sync
+-- change, `effects` is BridgeEffects and `motion` BridgeMotion.
 function BridgeView.create(context)
 	local RunService = game:GetService("RunService")
 	local HttpService = game:GetService("HttpService")
@@ -171,7 +171,8 @@ function BridgeView.create(context)
 	end
 
 	-- A copy of `thing` that only stands there, the box of what it shows, and
-	-- what each instance of it is a copy of.
+	-- what each instance of it is a copy of. Effects without a part of their own
+	-- get one.
 	local function standIn(thing)
 		local slot, copy = Instance.new("Model"), thing:Clone()
 		if copy == nil then
@@ -182,6 +183,14 @@ function BridgeView.create(context)
 		for index, object in copy:GetDescendants() do
 			originals[object] = from[index]
 		end
+		if slot:FindFirstChildWhichIsA("PVInstance", true) == nil then
+			local holder = Instance.new("Part")
+			holder.Size, holder.Transparency, holder.CanCollide = Vector3.one, 1, false
+			for _, object in if copy:IsA("Folder") then copy:GetChildren() else { copy } do
+				object.Parent = holder
+			end
+			holder.Parent = slot
+		end
 		context.motion.still(slot)
 		local box, size = context.box(if copy:IsA("PVInstance") then copy else slot)
 		return if box then { model = slot, copy = copy, originals = originals, box = box, size = size, name = thing.Name } else nil
@@ -191,7 +200,7 @@ function BridgeView.create(context)
 	-- stands as it is stored; the things of another folder stand side by side in
 	-- rows, the tallest first.
 	local function shelve(target, view, camera)
-		local whole = target:IsA("PVInstance") or context.isPlace(target)
+		local whole = target:IsA("PVInstance") or context.effects.isOne(target) or context.isPlace(target)
 		local things = if whole then { target } else target:GetChildren()
 		local slots, room, note = {}, 0, nil
 		for index, thing in things do
@@ -436,10 +445,11 @@ function BridgeView.create(context)
 			if shown then
 				box, size = context.box(shown)
 			end
+			view.effects = if shown then context.effects.of(shown) else {}
 			if target:IsA("Terrain") then
 				error(`{path} is all of the ground: --look-at X,Z shows it at one place, \`rbx terrain\` draws and judges the whole`, 0)
 			elseif box == nil then
-				error(`{path} has no visible parts {if RunService:IsRunning() then "on this client " else ""}to look at`, 0)
+				error(`{path} has no visible parts or effects {if RunService:IsRunning() then "on this client " else ""}to look at`, 0)
 			end
 			local left = context.load(shown, LOADING_SECONDS)
 			if left > 0 then
@@ -478,6 +488,10 @@ function BridgeView.create(context)
 		if params.watch and target then
 			watch(view, target)
 		end
+		local effect, full = context.effects.tell(view.effects, false)
+		if shown ~= target then
+			task.wait(full)
+		end
 		return {
 			ok = true,
 			lookAt = if target then context.pathOf(target) else nil,
@@ -485,6 +499,7 @@ function BridgeView.create(context)
 			fov = view.fov,
 			held = (actual.Position - view.goal.Position).Magnitude < 1 and look:Dot(view.goal.LookVector) > 0.999,
 			note = if #notes > 0 then table.concat(notes, "; ") else nil,
+			effect = effect,
 		}
 	end
 
@@ -506,8 +521,20 @@ function BridgeView.create(context)
 				lines, motion = report(params.start or 0, params.seconds or math.huge)
 			end
 			return { ok = failed == nil, error = failed, lines = lines, motion = motion }
+		elseif params.action == "play" then
+			local view = views[params.token]
+			if view == nil then
+				return { ok = false, error = "Camera capture token is stale" }
+			end
+			context.effects.play(view.effects, function(...)
+				if views[params.token] == view then
+					put(view.undo, ...)
+				end
+			end)
+			local at = DateTime.now().UnixTimestampMillis
+			return { ok = true, actionUnixMs = at, effect = context.effects.tell(view.effects, true) }
 		elseif params.action ~= "prepare" then
-			return { ok = false, error = "cameraCapture action must be prepare or restore" }
+			return { ok = false, error = "cameraCapture action must be prepare, play or restore" }
 		end
 		local active = 0
 		for _ in views do
@@ -517,7 +544,7 @@ function BridgeView.create(context)
 			return { ok = false, error = "Too many camera captures are active" }
 		end
 		local token = HttpService:GenerateGUID(false)
-		local view = { undo = {}, leaseId = if params.seconds then nil else leaseId }
+		local view = { undo = {}, effects = {}, leaseId = if params.seconds then nil else leaseId }
 		views[token] = view
 		local ok, result = pcall(prepare, params, view)
 		if not ok then

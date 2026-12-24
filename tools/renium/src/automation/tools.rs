@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use walkdir::WalkDir;
 
 use crate::app::mcp::checks::quoted;
-use crate::app::output::print_json_output;
+use crate::app::output::{automation_token, print_json_output};
 use crate::automation::luau_outline::{LuauPart, Part, luau_functions, luau_parts};
 use crate::automation::{BoundContext, Failure, op};
 use crate::bytecode::references::PlacedStores;
@@ -170,6 +170,33 @@ fn store_result(item: &Value, details: bool) -> Value {
 }
 
 pub(crate) fn asset_search_command(args: AssetSearchArgs) -> anyhow::Result<()> {
+    let mut result = match named::listed_ids(&args.query) {
+        Some(ids) => json!({ "results": named::Assets::records(&ids) }),
+        None => store_search(&args)?,
+    };
+    if let Some(shot) = args.shot {
+        let shown = |record: &Value| record["textureId"].as_u64().or(record["id"].as_u64());
+        let ids = (items(&result, "results").iter().enumerate())
+            .filter(|(_, record)| record["problem"].is_null())
+            .filter_map(|(index, record)| Some((index + 1, shown(record)?)))
+            .collect::<Vec<_>>();
+        anyhow::ensure!(!ids.is_empty(), "Nothing was found for {:?}", args.query);
+        let output = match shot {
+            Some(file) => std::path::absolute(file)?,
+            None => {
+                crate::system::captures::new_file(&format!("{}.png", automation_token("assets")))?
+            }
+        };
+        let missing = crate::cloud::assets::pictures::sheet(&ids, &output)?;
+        result["shot"] = json!(output);
+        if !missing.is_empty() {
+            result["noPicture"] = json!(missing);
+        }
+    }
+    print_json_output(&result, false)
+}
+
+fn store_search(args: &AssetSearchArgs) -> anyhow::Result<Value> {
     let asset_type = args.asset_type.to_possible_value();
     let asset_type = asset_type.as_ref().map(PossibleValue::get_name);
     let mut result = crate::cloud::assets::search(
@@ -188,7 +215,7 @@ pub(crate) fn asset_search_command(args: AssetSearchArgs) -> anyhow::Result<()> 
         .map(|item| store_result(item, args.details))
         .collect::<Vec<_>>();
     result["results"] = json!(records);
-    print_json_output(&result, false)
+    Ok(result)
 }
 
 /// Adds what a creator command made in Studio to the project files, so that

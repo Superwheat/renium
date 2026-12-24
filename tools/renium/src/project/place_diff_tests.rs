@@ -67,7 +67,17 @@ fn changed_field_scan_knows_class_defaults_and_asset_spellings() {
             .with_property("GameSettingsAssetIDFace", 0i64)
             .with_property("CharacterWalkSpeed", 16.0f32),
     );
+    let materials = place.insert(
+        place.root_ref(),
+        InstanceBuilder::new("MaterialService").with_property("Use2022MaterialsXml", true),
+    );
     let omitted = omit_unsaved_service_properties(&mut place).unwrap();
+    let materials = place.get_by_ref(materials).unwrap();
+    assert_eq!(
+        materials.properties.len(),
+        1,
+        "a project holds Use2022Materials"
+    );
     assert_eq!(
         omitted,
         BTreeMap::from([
@@ -364,6 +374,46 @@ fn full_diff_skips_engine_managed_values_and_migration_markers() {
     );
 }
 
+/// One store was written again since Studio knows a member, another was not.
+#[test]
+fn a_member_older_stores_lack_is_no_difference() {
+    let place = |older: &[usize], rate: f32| {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        for (row, service) in ["Workspace", "ReplicatedStorage"].into_iter().enumerate() {
+            let service = dom.insert(dom.root_ref(), InstanceBuilder::new(service));
+            for name in ["Smoke", "Smoke", "Fire"] {
+                let mut emitter = InstanceBuilder::new("ParticleEmitter")
+                    .with_name(name)
+                    .with_property("Rate", rate);
+                if !older.contains(&row) {
+                    emitter = emitter.with_property("AlphaErosionOfTests", 0.5f32);
+                }
+                dom.insert(service, emitter);
+            }
+        }
+        dom
+    };
+    let services = BTreeSet::from(["Workspace".to_string(), "ReplicatedStorage".to_string()]);
+    for older in [&[1][..], &[0, 1]] {
+        let same = compare(place(&[], 5.0), place(older, 5.0), &services, &args(&[])).unwrap();
+        assert_eq!(same["matches"], true, "{same}");
+        assert_eq!(
+            same["oneSidedProperties"]["AlphaErosionOfTests"],
+            3 * older.len()
+        );
+    }
+    let edited = compare(place(&[], 5.0), place(&[1], 9.0), &services, &args(&[])).unwrap();
+    assert_eq!(edited["changed"], 6, "{edited}");
+    let mut tagged = place(&[1], 5.0);
+    let smoke = (tagged.descendants().find(|node| node.name == "Smoke")).unwrap();
+    let smoke = smoke.referent();
+    let tags = rbx_dom_weak::types::Tags::from(vec!["Hot".to_string()]);
+    let properties = &mut tagged.get_by_ref_mut(smoke).unwrap().properties;
+    properties.insert(rbx_dom_weak::ustr("Tags"), tags.into());
+    let tagged = compare(place(&[], 5.0), tagged, &services, &args(&[])).unwrap();
+    assert_eq!(tagged["changed"], 1, "{tagged}");
+}
+
 #[test]
 fn modern_content_uri_aliases_match_legacy_and_dual_serialized_properties() {
     use rbx_dom_weak::types::{Content, ContentId};
@@ -498,6 +548,18 @@ fn modern_content_uri_aliases_match_legacy_and_dual_serialized_properties() {
         obj_diff["changed"].as_u64().unwrap_or(0) >= 1,
         "object-backed Content must remain distinct from AssetId: {obj_diff}"
     );
+    let mut without = with_object_content("TargetA");
+    let union = (without.descendants())
+        .find(|node| node.name == "ObjUnion")
+        .map(|node| node.referent())
+        .unwrap();
+    let properties = &mut without.get_by_ref_mut(union).unwrap().properties;
+    properties.remove(&rbx_dom_weak::ustr("Content")).unwrap();
+    let against = args(&["--against", "Other.rbxl"]);
+    let by_rows = compare_by_rows(&obj_a, &without, &services, &against).unwrap();
+    let whole = compare_whole(&obj_a, &without, &services, &against).unwrap();
+    assert_eq!(by_rows.as_ref(), Some(&whole));
+    assert_eq!(whole["changed"], 1, "a reference taken away: {whole}");
 }
 
 /// The answer in words names every difference on a line and prints the

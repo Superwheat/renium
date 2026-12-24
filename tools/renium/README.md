@@ -257,7 +257,7 @@ rbx dev set "iPhone 16 Pro" "iPad 10th Generation" --shot ui.png   # in Edit or 
 ```
 
 - A capture gets a file in your project only when you name one (`sc menu.png`, `--shot menu.png`, `rs -o jump.mp4`). Without a name it goes to Renium's own data folder, the answer says where, and Renium removes it after a week or once newer captures pass 1 GB. Review images follow the same rule.
-- `sc` captures Edit (`--studio`) or a play client (`-p 1`), supporting `--look-at PATH` from a free side, also of stored models (`--from`, `--fov`, `--no-ui`, `--lit`), `--crop`, `--annotate`, `--wait-assets`, and Edit-only `--preview` clones.
+- `sc` captures Edit (`--studio`) or a play client (`-p 1`), supporting `--look-at PATH` from a free side, also of stored models and effects (`--from`, `--fov`, `--no-ui`, `--lit`), `--frames-ms 0,100,250` for the moments after an effect plays or `--run LUAU` starts, `--crop`, `--annotate`, `--wait-assets`, and Edit-only `--preview` clones.
 - `rs` records up to 60 FPS H.264 MP4 (`--fps 1..60`, `--max-seconds 1..300`). On Windows it also captures synced AAC game audio even while `rbx audio mute` or `rbx audio auto` keeps your speakers silent (`--no-audio` for video only). `re` finalizes the clip and renders a review contact sheet or selected frames (`--at-ms`, `--frames`, `--page`, `--frame`, `--no-review`); `rf` reviews any saved MP4 offline.
 
 ### Audio, unfocused FPS, network, and profiling
@@ -363,7 +363,7 @@ Agents and humans share the same topic guides, starting from the [agent guide](r
 | Models, place builds/imports, Roblox packages, Wally, project diffs | [projects.md](renium-guides/projects.md) |
 | Local/Git/shared links, Git merges, multiple agents, live collaboration | [links.md](renium-guides/links.md) |
 | Play sessions, `rbx test`, multiplayer, fixtures | [playtest.md](renium-guides/playtest.md) |
-| Live Luau (`l`, `lc`), detached runners, consoles (`co`), `wait` | [runtime.md](renium-guides/runtime.md) |
+| Live Luau (`l`, `lc`), several servers in Edit, detached runners, consoles (`co`), `wait` | [runtime.md](renium-guides/runtime.md) |
 | Per-client network latency, jitter, and packet loss (`net`) | [network.md](renium-guides/network.md) |
 | Visible UI inspection (`ui`), background keyboard/mouse/gamepad input (`inp`) | [input.md](renium-guides/input.md) |
 | Screenshots, 60 FPS video/audio recordings, render quality, device simulator | [capture-device.md](renium-guides/capture-device.md) |

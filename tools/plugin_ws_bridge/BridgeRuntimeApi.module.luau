@@ -5644,12 +5644,17 @@ updateMouse()
 			packed = table.pack(xpcall(function()
 				local names = params.names or {}
 				if #names > 0 then
+					local wanted = table.clone(names)
+					wanted.task = trackedTask
+					wanted.apart = function(globals)
+						return createRunRequire(setmetatable(globals, { __index = env }), baseEnv.require, instrumentSource)
+					end
 					local given = table.create(#names)
 					for index, name in names do
 						given[index] = env[name]
 					end
 					local values = table.pack(
-						require(script.Parent.BridgePlayNames)(env.require, names, table.unpack(given, 1, #names))
+						require(script.Parent.BridgePlayNames)(env.require, wanted, table.unpack(given, 1, #names))
 					)
 					unnamed = values[1]
 					for index, name in names do
@@ -5818,6 +5823,16 @@ updateMouse()
 		end)
 	end
 
+	-- What a client changed in this process comes back later than its own plugin.
+	local function endNetworkSession()
+		runtimeContext.networkSimulation.restore(true)
+		task.delay(DEVICE_RESTORE_DELAY_SECONDS, function()
+			if not playSession.active then
+				runtimeContext.networkSimulation.restore()
+			end
+		end)
+	end
+
 	local function markPlayStopped()
 		playSession.active = false
 		playSession.starting = false
@@ -5826,6 +5841,7 @@ updateMouse()
 		playSession.endedLaunchNonce = playSession.launchNonce or playSession.endedLaunchNonce
 		releasePlayOwnership()
 		endDeviceSession()
+		endNetworkSession()
 	end
 
 	local function matchingOwnedPlayLaunch(ownerGeneration): boolean
@@ -6039,6 +6055,10 @@ updateMouse()
 				local numPlayers = tonumber(params.players)
 				if numPlayers and (numPlayers % 1 ~= 0 or numPlayers < 1 or numPlayers > 8) then
 					return { ok = false, error = "Multiplayer tests require an integer from 1 through 8" }
+				end
+				runtimeContext.networkSimulation.restore()
+				if params.network then
+					runtimeContext.networkSimulation.handle({ action = "set", values = params.network, test = true })
 				end
 				playSession.token += 1
 				playSession.executionPending = true

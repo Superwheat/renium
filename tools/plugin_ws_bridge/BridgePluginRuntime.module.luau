@@ -438,11 +438,15 @@ function BridgePluginRuntime.start(context)
 		transactionExpectations[transactionId] = nil
 		task.defer(Config.studioChanges.endSuppress)
 	end
+	local networkSimulation = requireChildModule("BridgeNetworkSimulation").create(function()
+		return settings():GetService("NetworkSettings")
+	end)
 	local BridgePerformance = requireChildModule("BridgePerformance")
 	local function watchDrawing()
 		return if RunService:IsClient() then BridgePerformance.watchDrawing(RunService, os.clock) else function() end
 	end
 	local RuntimeApi = requireChildModule("BridgeRuntimeApi").create(plugin, {
+		networkSimulation = networkSimulation,
 		watchDrawing = watchDrawing,
 		runtimeId = Config.bridgeRuntimeId,
 		bridgeRole = Config.bridgeRole,
@@ -492,6 +496,7 @@ function BridgePluginRuntime.start(context)
 		end,
 	})
 	Config.looks = requireChildModule("BridgeLooks").create({
+		effects = requireChildModule("BridgeEffects"),
 		rigFaults = motion.rigFaults,
 		rules = requireChildModule("BridgeUiFaults"),
 		screenArea = RuntimeApi.guiScreenArea,
@@ -522,6 +527,7 @@ function BridgePluginRuntime.start(context)
 		isPlace = Config.looks.isPlace,
 		motion = motion,
 		load = Config.looks.load,
+		effects = requireChildModule("BridgeEffects"),
 		ground = requireChildModule("BridgeWalk").ground,
 		move = Config.moveQuietly,
 		pathOf = RuntimeApi.pathOf,
@@ -543,9 +549,6 @@ function BridgePluginRuntime.start(context)
 		withoutUndo = requireChildModule("BridgeRun").withoutUndo,
 	})
 	local Publish = requireChildModule("BridgePublish")
-	local networkSimulation = requireChildModule("BridgeNetworkSimulation").create(function()
-		return settings():GetService("NetworkSettings")
-	end)
 	local renderQuality = requireChildModule("BridgeRenderQuality").create(function()
 		return settings():GetService("RenderSettings")
 	end, function()
@@ -585,6 +588,14 @@ function BridgePluginRuntime.start(context)
 			return if run.ok then run.results[1] else nil
 		end,
 		localPlayer = function() return game:GetService("Players").LocalPlayer end,
+		pings = function()
+			local Players = game:GetService("Players")
+			local pings = {}
+			for _, player in if Players.LocalPlayer then { Players.LocalPlayer } else Players:GetPlayers() do
+				pings[player.Name] = math.round(player:GetNetworkPing() * 1000)
+			end
+			return pings
+		end,
 		viewport = function()
 			local size = workspace.CurrentCamera.ViewportSize
 			local settings = renderQuality.handle({}).settings

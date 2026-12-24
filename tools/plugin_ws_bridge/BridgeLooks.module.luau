@@ -28,6 +28,9 @@ local CONTENTS = {
 	SpecialMesh = { "MeshId", "TextureId" },
 	Decal = { "Texture" },
 	Texture = { "Texture" },
+	ParticleEmitter = { "Texture" },
+	Beam = { "Texture" },
+	Trail = { "Texture" },
 }
 local ROBLOX_SCREENS = { TouchGui = true, Freecam = true, BubbleChat = true, Chat = true }
 local DEFAULT_GRAY = Color3.fromRGB(163, 162, 165)
@@ -81,11 +84,11 @@ function BridgeLooks.wrongInWorld(thing, say)
 	end
 end
 
--- `context`: `rules` is BridgeUiFaults, `screenArea` and `pathOf` are the
--- runtime's own, `resolve(path)` gives an instance or nil and an error,
--- `rigFaults` is BridgeMotion's. `standIn(place, make)` gives the copy of a
--- stored place that stands in Workspace, what each instance of it is a copy
--- of, and what removes it.
+-- `context`: `rules` is BridgeUiFaults and `effects` BridgeEffects,
+-- `screenArea` and `pathOf` are the runtime's own, `resolve(path)` gives an
+-- instance or nil and an error, `rigFaults` is BridgeMotion's.
+-- `standIn(place, make)` gives the copy of a stored place that stands in
+-- Workspace, what each instance of it is a copy of, and what removes it.
 function BridgeLooks.create(context)
 	local RunService = game:GetService("RunService")
 	local ContentProvider = game:GetService("ContentProvider")
@@ -544,11 +547,6 @@ function BridgeLooks.create(context)
 		return frame * CFrame.new((low + high) / 2), high - low
 	end
 
-	-- The box of `parts`, or of all that shows of `target`.
-	function api.box(target, parts)
-		return boxOf(target, parts or partsOf(target))
-	end
-
 	-- The box around what of a thing reaches down to its bottom: the trunk of
 	-- a tree, the legs of a table.
 	local function baseOf(target, parts, box: CFrame, size: Vector3)
@@ -612,24 +610,57 @@ function BridgeLooks.create(context)
 		return 2 * over >= #kids - 1 and 2 * places <= #kids - 1
 	end
 
+	-- The box of `parts`, or of all that shows of `target` with what its effects
+	-- reach, as far as the thing itself stays easy to see.
+	function api.box(target, only)
+		local parts = only or partsOf(target)
+		local box, size = boxOf(target, parts)
+		local low, high = context.effects.reach(if only then {} else context.effects.of(target))
+		if low == nil then
+			return box, size
+		elseif #parts == 0 then
+			return CFrame.new((low + high) / 2), high - low
+		end
+		local half = size / 2
+		local most = half + Vector3.one * math.max(size.X, size.Y, size.Z)
+		local least, greatest = -half, half
+		for corner = 0, 7 do
+			local at = box:PointToObjectSpace(Vector3.new(
+				if corner % 2 == 0 then low.X else high.X,
+				if corner // 2 % 2 == 0 then low.Y else high.Y,
+				if corner // 4 == 0 then low.Z else high.Z
+			))
+			at = at:Max(-most):Min(most)
+			least, greatest = least:Min(at), greatest:Max(at)
+		end
+		return box * CFrame.new((least + greatest) / 2), greatest - least
+	end
+
 	-- Waits up to `seconds` for what `target` is drawn with. Returns how much of
 	-- it is still on its way.
 	function api.load(target, seconds: number): number
 		local waiting, holders, asked = {}, {}, {}
-		for _, part in partsOf(target) do
-			for _, object in { part, table.unpack(part:GetChildren()) } do
-				for _, property in CONTENTS[object.ClassName] or {} do
-					local content = object[property]
-					if content ~= "" and not asked[content] and #holders < MOST_LOADED then
-						asked[content] = true
-						local status = fetchStatus(content)
-						if status == "None" or status == "Loading" then
-							table.insert(waiting, content)
-							table.insert(holders, object)
-						end
+		local function need(object)
+			for _, property in CONTENTS[object.ClassName] or {} do
+				local content = object[property]
+				if content ~= "" and not asked[content] and #holders < MOST_LOADED then
+					asked[content] = true
+					local status = fetchStatus(content)
+					if status == "None" or status == "Loading" then
+						table.insert(waiting, content)
+						table.insert(holders, object)
 					end
 				end
 			end
+		end
+		for _, part in partsOf(target) do
+			need(part)
+			for _, object in part:GetChildren() do
+				need(object)
+			end
+		end
+		for _, effect in context.effects.of(target) do
+			need(effect)
 		end
 		if #holders == 0 then
 			return 0
@@ -1012,6 +1043,42 @@ function BridgeLooks.create(context)
 	end
 	local function pathOf(instance): string
 		return context.pathOf(realOf(instance))
+	end
+
+	-- What an effect or a material of `target` was meant to show and does not.
+	local function unshown(target)
+		local faults = {}
+		local function sayOf(element)
+			return function(weight, text)
+				table.insert(faults, { element = element, weight = weight, text = text, group = text })
+			end
+		end
+		local stored = not target:IsDescendantOf(workspace)
+		for _, effect in context.effects.of(target) do
+			context.effects.wrong(effect, stored, fetchFailure, sayOf(effect))
+		end
+		for _, surface in target:QueryDescendants("SurfaceAppearance") do
+			if not surface.Parent:IsA("MeshPart") then
+				sayOf(surface)(68, `draws nothing: only a MeshPart takes a SurfaceAppearance, and its parent is a {surface.Parent.ClassName}`)
+			end
+		end
+		local materials, known = game:GetService("MaterialService"), {}
+		for _, part in partsOf(target) do
+			local variant = part.MaterialVariant
+			if variant ~= "" then
+				local key = `{part.Material.Name} {variant}`
+				if known[key] == nil then
+					known[key] = materials:GetMaterialVariant(part.Material, variant) ~= nil
+				end
+				if not known[key] then
+					sayOf(part)(66, `MaterialVariant {variant} does not show: MaterialService has none of that name for {part.Material.Name}`)
+				end
+			end
+		end
+		table.sort(faults, function(a, b)
+			return a.weight > b.weight
+		end)
+		return context.rules.lines(faults, context.pathOf, MOST_LINES)
 	end
 
 	-- What `holder` holds, the smallest folders first: the models and parts in
@@ -1540,6 +1607,7 @@ function BridgeLooks.create(context)
 			else
 				lines = linesFor({ target }, onlySpawn(), "named")
 			end
+			table.move(unshown(target), 1, MOST_LINES, #lines + 1, lines)
 			if not holds or target:FindFirstChildOfClass("Humanoid") or target:FindFirstChildOfClass("AnimationController") then
 				table.move(context.rigFaults(target), 1, MOST_LINES, #lines + 1, lines)
 			end

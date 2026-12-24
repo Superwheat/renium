@@ -85,6 +85,9 @@
       "BridgeRun": {
         "$path": "BridgeRun.module.luau"
       },
+      "BridgeServers": {
+        "$path": "BridgeServers.module.luau"
+      },
       "BridgePlayNames": {
         "$path": "BridgePlayNames.module.luau"
       },
@@ -105,6 +108,9 @@
       },
       "BridgeLooks": {
         "$path": "BridgeLooks.module.luau"
+      },
+      "BridgeEffects": {
+        "$path": "BridgeEffects.module.luau"
       },
       "BridgeView": {
         "$path": "BridgeView.module.luau"

@@ -162,6 +162,12 @@ function BridgePerformance.create(context)
 			notes[1] = "render times, draw calls and triangles exist only in Edit and on a play client (--player 1)"
 		end
 		frames, counters = selectFields(frames, missing), selectFields(counters, missing)
+		if context.client and table.find(counters, "DataReceiveKbps") and stats.DataReceiveKbps == 0 then
+			for _, name in { "DataReceiveKbps", "PhysicsReceiveKbps" } do
+				table.remove(counters, table.find(counters, name))
+			end
+			notes[#notes + 1] = "Studio does not measure here what this client receives; `rbx perf network -p 1` has what the server sends"
+		end
 		if #missing > 0 then
 			notes[#notes + 1] = `this Studio does not report {table.concat(missing, ", ")}`
 		end
@@ -414,6 +420,7 @@ function BridgePerformance.create(context)
 				p95Ms = rounded(intervals[math.ceil(#intervals * 0.95)]), maxMs = rounded(intervals[#intervals]),
 			} else nil,
 			counters = readFields(counters, 1), unavailable = unavailable, luauMb = luauMb(),
+			pingMs = if context.edit then nil else context.pings(),
 			earlierFrames = current.earlierFrames, scripts = current.scripts, scriptsMissing = current.scriptsMissing, traceMissing = current.traceMissing,
 		}
 		return result

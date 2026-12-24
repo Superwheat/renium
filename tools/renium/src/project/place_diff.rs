@@ -214,9 +214,53 @@ fn omit_one_sided_members(
     omitted
 }
 
+/// Takes from the instances of two paired documents what
+/// `omit_one_sided_members` takes from all of a class: a store written before
+/// Studio knew a member lacks it beside newer ones that carry it.
+fn omit_one_sided_values(
+    before: &mut SettingsBytecode,
+    after: &mut SettingsBytecode,
+    omitted: &mut BTreeMap<String, usize>,
+    database: &rbx_reflection::ReflectionDatabase<'_>,
+) {
+    let ids = (before.instances.iter().enumerate())
+        .map(|(row, instance)| (instance.settings_id.clone(), row))
+        .collect::<ahash::AHashMap<_, _>>();
+    let pairs = (after.instances.iter_mut())
+        .filter_map(|instance| Some((*ids.get(instance.settings_id.as_str())?, instance)));
+    for (row, after) in pairs {
+        let before = &mut before.instances[row];
+        if before.class_name != after.class_name || before.properties == after.properties {
+            continue;
+        }
+        let class_name = after.class_name.as_str();
+        let one_sided = |own: &Map<String, Value>, other: &Map<String, Value>| {
+            (own.keys())
+                .filter(|name| {
+                    !other.contains_key(*name) && left_out(database, class_name, name).one_sided
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let names = [
+            one_sided(&before.properties, &after.properties),
+            one_sided(&after.properties, &before.properties),
+        ];
+        for (own, names) in [&mut before.properties, &mut after.properties]
+            .into_iter()
+            .zip(names)
+        {
+            for name in names {
+                own.remove(&name);
+                *omitted.entry(name).or_default() += 1;
+            }
+        }
+    }
+}
+
 /// Whether the reflection gives a class no default for a property, under
 /// any of its names: elision cannot have removed it from an instance. A
-/// reference left out is one to nothing.
+/// reference or content left out is one to nothing.
 fn has_no_default(
     database: &rbx_reflection::ReflectionDatabase<'_>,
     class: &rbx_reflection::ClassDescriptor<'_>,
@@ -226,7 +270,7 @@ fn has_no_default(
     let reference = rbx_property_descriptor(database, class_name, name).is_some_and(|property| {
         matches!(
             property.data_type,
-            rbx_reflection::DataType::Value(VariantType::Ref)
+            rbx_reflection::DataType::Value(VariantType::Ref | VariantType::Content)
         )
     });
     !reference
@@ -375,7 +419,8 @@ pub(super) fn omit_unsaved_service_properties(
         let class_name = node.class.to_string();
         node.properties.retain(|name, _| {
             let read = crate::editor::native_roots::capture_properties(&class_name);
-            let unsaved = !read.contains(&name.as_str())
+            let logical = rbx_logical_property_name(database, &class_name, name.as_str());
+            let unsaved = !read.contains(&logical.unwrap_or(name.as_str()))
                 && crate::rbx::decode::is_unexposed_service_property(
                     database,
                     &class_name,
@@ -2564,10 +2609,12 @@ fn rows_report(
     args: &ComparePlaceArgs,
 ) -> Result<Option<Value>> {
     let [mut before, mut after] = paired.documents;
-    if !paired.one_sided.is_empty() {
-        let database = rbx_reflection_database::get()?;
+    let mut one_sided = paired.one_sided;
+    let database = rbx_reflection_database::get()?;
+    if !one_sided.is_empty() {
         omit_one_sided_members(&mut before, &mut after, &paired.members, database);
     }
+    omit_one_sided_values(&mut before, &mut after, &mut one_sided, database);
     log_global(
         4,
         format_args!(
@@ -2578,7 +2625,7 @@ fn rows_report(
     if pair_duplicate_siblings_by_content(&before, &mut after) > 0 {
         return Ok(None);
     }
-    let set_aside = (paired.engine_managed, paired.one_sided, 0);
+    let set_aside = (paired.engine_managed, one_sided, 0);
     report(before, after, set_aside, services, args).map(Some)
 }
 
@@ -2626,7 +2673,7 @@ pub(super) fn compare_documents(
     args: &ComparePlaceArgs,
 ) -> Result<Value> {
     let database = rbx_reflection_database::get()?;
-    let one_sided = omit_one_sided_class_properties(&mut before, &mut after, database);
+    let mut one_sided = omit_one_sided_class_properties(&mut before, &mut after, database);
     log_global(
         4,
         format_args!(
@@ -2657,6 +2704,7 @@ pub(super) fn compare_documents(
             "Cannot match duplicate instance identities safely; inspect the ambiguous subtrees with `rbx v FILE --json`"
         );
     }
+    omit_one_sided_values(&mut before, &mut after, &mut one_sided, database);
     let reordered_siblings = pair_duplicate_siblings_by_content(&before, &mut after);
     log_global(
         4,

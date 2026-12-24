@@ -4,9 +4,53 @@ local luau = require("@lune/luau")
 local roblox = require("@lune/roblox")
 
 local Vector3, CFrame = roblox.Vector3, roblox.CFrame
+local function signal()
+	local connected = {}
+	return {
+		Connect = function(_, call)
+			connected[call] = true
+			return { Disconnect = function()
+				connected[call] = nil
+			end }
+		end,
+		fire = function(...)
+			for call in connected do
+				call(...)
+			end
+		end,
+		connected = connected,
+	}
+end
+local function holder(held)
+	return { DescendantAdded = signal(), QueryDescendants = function()
+		return held or {}
+	end }
+end
+local function sound(name, id)
+	return { Name = name, SoundId = id, IsLoaded = id ~= "rbxassetid://404", Played = signal(), Playing = false, RollOffMaxDistance = 50, IsA = function(_, class)
+		return class == "Sound"
+	end }
+end
+local hit = sound("Hit", "rbxassetid://1")
+local services = {
+	Workspace = holder({ hit }),
+	SoundService = holder(),
+	ReplicatedStorage = holder(),
+	Players = {},
+	AnimationClipProvider = {},
+	RunService = { PreAnimation = signal(), IsRunning = function()
+		return true
+	end },
+}
+services.Workspace.CurrentCamera = { CFrame = CFrame.new(), CameraType = "Custom" }
+function services.GetService(_, name)
+	return services[name]
+end
 local Motion = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeMotion.module.luau"), {
 	debugName = "BridgeMotion",
-	environment = { Vector3 = Vector3, CFrame = CFrame, Enum = roblox.Enum },
+	environment = { Vector3 = Vector3, CFrame = CFrame, Enum = roblox.Enum, RaycastParams = { new = function()
+		return { AddToFilter = function() end }
+	end }, game = services, workspace = services.Workspace },
 })()
 
 local function part(name, size, from, at, joint)
@@ -128,20 +172,36 @@ local function filmed(path)
 		local place, through = path(t, number)
 		frames[number + 1] = { t = t, place = place, scripted = true, through = through }
 	end
-	local facts = Motion.camera(frames, function(_, text, other)
+	local shots, shake = Motion.camera(frames, function(_, text, other)
 		table.insert(lines, if other then text:format(other) else text)
 	end)
-	return table.concat(lines, " | "), facts
+	return table.concat(lines, " | "), shots, shake
 end
 do
 	local function eased(t)
 		return t * t * (3 - 2 * t)
 	end
-	local text, facts = filmed(function(t)
+	local text, shots, shake = filmed(function(t)
 		return CFrame.new(20 * eased(math.min(t, 1)), 5, if t > 1.5 then 300 else 0)
 	end)
 	clean("a smooth move and a cut", text)
-	assert(#facts.shots == 2 and facts.shots[2] == "1.5 to 2.0 s", table.concat(facts.shots, ", "))
+	assert(#shots == 2 and shots[2] == "1.5 to 2.0 s" and shake == nil, table.concat(shots, ", "))
+	for name, row in {
+		["a shake in two axes"] = { function(t)
+			local by = if t > 0.5 and t < 0.8 then 0.8 - t else 0
+			return CFrame.new(5 * t, 2 * by * math.sin(75 * t), 0) * CFrame.Angles(0, 0, 0.2 * by * math.sin(60 * t))
+		end, "0.5%d to 0.%d+ s, by up to 0.%d studs and %d.%d degrees" },
+		["smooth noise"] = { function(t)
+			local by = math.max(0, 0.4 - math.abs(t - 1))
+			return CFrame.new(by * math.sin(40 * t), by * math.cos(47 * t), 0)
+		end, "0.6%d to 1.%d+ s, by up to 0.%d studs" },
+		["a look around and back"] = { function(t)
+			return CFrame.Angles(0, 0.5 * math.sin(4 * t), 0) + Vector3.new(0, 0.1 * math.sin(12 * t), 0)
+		end },
+	} do
+		local told = select(3, filmed(row[1]))
+		assert(if row[2] then told and #told == 1 and told[1]:find(row[2]) else told == nil, `{name}: {table.concat(told or {}, " | ")}`)
+	end
 	holds("a move without easing", (filmed(function(t)
 		return CFrame.new(20 * math.clamp(t - 0.5, 0, 1), 5, 0)
 	end)), "starts dead at 0.52 s, at 20 studs a second", "stops dead at 1.50 s")
@@ -154,4 +214,24 @@ do
 	assert(select(2, filmed(function()
 		return CFrame.new()
 	end)) ~= nil, "a still shot is a shot")
+end
+do
+	local report, stop = Motion.create({}).watch(nil)
+	local steps, frame, quiet = services.RunService.PreAnimation, services.Workspace.CurrentCamera, sound("Boom", "rbxassetid://404")
+	for number = 1, 60 do
+		frame.CFrame = CFrame.new(0, if number > 30 and number < 40 then 0.2 * (-1) ^ number else 0, 0)
+		steps.fire(1 / 60)
+		if number == 6 or number == 30 then
+			hit.Played.fire()
+		elseif number == 36 then
+			quiet.Playing = true
+			services.Workspace.DescendantAdded.fire(quiet)
+			services.Workspace.DescendantAdded.fire(sound("Steps", "rbxasset://sounds/steps.mp3"))
+		end
+	end
+	stop()
+	assert(next(steps.connected) == nil and next(hit.Played.connected) == nil and next(quiet.Played.connected) == nil, "a watch ends whole")
+	local _, facts = report(0.4, 5)
+	local said = `{facts.sounds and table.concat(facts.sounds, " | ")}; {facts.shake and table.concat(facts.shake, " | ")}`
+	assert(said == "Hit at 0.10 s | Boom (did not load, so it is silent) at 0.20 s; 0.10 to 0.27 s, by up to 0.2 studs and 0.0 degrees", said)
 end
