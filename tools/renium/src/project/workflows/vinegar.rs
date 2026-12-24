@@ -83,6 +83,19 @@ fn offer_to_the_browser() -> Result<()> {
 }
 
 fn start(launcher: &Path, arguments: &[&OsStr], logs: &Path) -> Result<u32> {
+    // A link may lead out of the folders the Flatpak sees, and saving would
+    // replace it.
+    let arguments = arguments
+        .iter()
+        .map(|argument| match Path::new(argument) {
+            file if file.is_absolute() => fs::canonicalize(file).map(PathBuf::into_os_string),
+            _ => Ok(argument.to_os_string()),
+        })
+        .collect::<std::io::Result<Vec<_>>>()?;
+    run(launcher, &arguments, logs)
+}
+
+fn run(launcher: &Path, arguments: &[OsString], logs: &Path) -> Result<u32> {
     let logged = log_end(logs);
     let running = studios()
         .into_iter()
@@ -105,7 +118,7 @@ fn start(launcher: &Path, arguments: &[&OsStr], logs: &Path) -> Result<u32> {
         .filter(|folder| !home.is_some_and(|home| folder.starts_with(home)));
     let mut command = Command::new(launcher);
     if is_flatpak(launcher) {
-        command.args(["run", "--filesystem=home"]);
+        command.args(["run", "--filesystem=host"]);
         if let Some(folder) = outside {
             let mut access = OsString::from("--filesystem=");
             access.push(folder);
@@ -137,7 +150,7 @@ fn start(launcher: &Path, arguments: &[&OsStr], logs: &Path) -> Result<u32> {
             && !status.success()
         {
             if have_ended(&earlier) {
-                return start(launcher, arguments, logs);
+                return run(launcher, arguments, logs);
             }
             bail!(
                 "Vinegar ended with {status} before Studio started. Run `{}` in a terminal to see why",
@@ -495,7 +508,7 @@ mod tests {
                 "flatpak",
                 "flatpak",
                 format!(
-                    r#"[ "$1" = info ] && exit 0; [ "$2 $3" = "--filesystem=home --filesystem=${{0%/*}}" ] || exit 3; shift 5; {STUDIO}"#
+                    r#"[ "$1" = info ] && exit 0; [ "$2 $3" = "--filesystem=host --filesystem=${{0%/*}}" ] || exit 3; shift 5; {STUDIO}"#
                 ),
             ),
         ] {

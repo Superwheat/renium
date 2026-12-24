@@ -4636,12 +4636,10 @@ fn lost_window(
     } else {
         "The window of a player"
     };
-    let room = if cfg!(target_os = "linux") {
-        "; if it happens again, the graphics driver may have no room for so many windows: close another Studio or start fewer players"
-    } else {
-        ""
-    };
-    bail!("{what} (pid {pid}) crashed while it started. Run the command again{room}.")
+    bail!(
+        "{what} (pid {pid}) ended while it started. Run the command again{}.",
+        crate::studio::diagnosis::IF_IT_ENDS_AGAIN
+    )
 }
 
 fn launch_status_outcome(

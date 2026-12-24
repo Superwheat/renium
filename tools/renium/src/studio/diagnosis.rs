@@ -826,6 +826,13 @@ fn prompt_note(prompts: &PermissionPrompts) -> String {
 
 pub(crate) const NOT_OPEN: &str = "is not open in Studio";
 
+/// What to try after a Studio window that ended while it started.
+pub(crate) const IF_IT_ENDS_AGAIN: &str = if cfg!(target_os = "linux") {
+    "; if it ends again, the graphics driver may have no room for another window: close a Studio nobody needs"
+} else {
+    ""
+};
+
 fn verdict_text(observation: &Observation<'_>) -> String {
     if !observation.studio_running
         && let Some(reason) = &observation.prompts.launch_block
