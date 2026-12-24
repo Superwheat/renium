@@ -11,6 +11,7 @@ local MicroProfiler = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeMicroP
 local function studioProfiler(sent)
 	local slots, target, ending, refused = { 0, 0, 0, 9 }, nil, nil, false
 	return {
+		frames = 20,
 		GetDataSize = function(_, slot)
 			if ending then
 				ending -= 1
@@ -25,13 +26,13 @@ local function studioProfiler(sent)
 			buffer.fill(part, 0, 7)
 			return length
 		end,
-		ProcessCommand = function(_, request, _, _, response)
+		ProcessCommand = function(self, request, _, _, response)
 			local command = buffer.readu16(request, 8)
 			buffer.copy(response, 0, request, 0, 32)
 			table.insert(sent, command)
 			if command == 10004 then
 				buffer.writeu32(response, 32, if target then 1 else 0)
-				buffer.writeu32(response, 36, 20)
+				buffer.writeu32(response, 36, self.frames)
 				return 60
 			elseif command == 10006 and not refused then
 				refused = true
@@ -39,7 +40,7 @@ local function studioProfiler(sent)
 			elseif command == 10006 then
 				target = buffer.readu32(request, 32)
 			elseif command == 10002 then
-				ending = 2
+				ending, self.ended = 2, self.frames
 			elseif command == 60 then
 				slots[buffer.readu32(request, 32)] = 0
 			end
@@ -123,7 +124,7 @@ for side, answers in { server = true, client = false } do
 		encodeBuffer = function(part) return part end,
 		localPlayer = function() return "Ann" end,
 		decode = function(text) return serde.decode("json", text) end,
-		newId = function() return "one" end, timestamp = function() return "now" end,
+		newId = function() return "one" end, timestamp = function() return "now" end, unixMs = function() return 1000 + now * 1000 end,
 		delay = function(_, callback)
 			local timer = coroutine.create(callback)
 			table.insert(later, timer)
@@ -157,6 +158,7 @@ for side, answers in { server = true, client = false } do
 	assert(not listening(), "the count ends with the capture")
 	assert(measured.heartbeat.fps == 62 and measured.heartbeat.p50Ms == 10 and measured.heartbeat.maxMs == 200)
 	assert(measured.luauMb == 17 and measured.totalMb == 3000 and measured.pingMs.Ann == 120 and measured.traceMissing == nil and measured.earlierFrames == 20, measured.traceMissing)
+	assert(measured.startedAt < 2000, "it says when the recording began")
 	assert(result.bytes == 4 * 1024 * 1024 and buffer.len(result.data) == 3 * 1024 * 1024 and result.nextPage == 2)
 	local last = api.page({ captureId = "one", page = 2 })
 	assert(buffer.len(last.data) == 1024 * 1024 and last.nextPage == nil and not pcall(api.page, { captureId = "one", page = 3 }))
@@ -180,6 +182,17 @@ for side, answers in { server = true, client = false } do
 	local received = string.find(serde.encode("json", snapshot.unavailable), "does not measure here what this client receives", 1, true)
 	assert(snapshot.counters.DataSendKbps == 2 and (snapshot.counters.DataReceiveKbps == nil) == (side == "client"))
 	assert((received ~= nil) == (side == "client"), "render numbers a server lacks are named once")
+end
+for interval, ended in { [10] = 20, [500] = 28 } do
+	local studio, now = studioProfiler({}), 0
+	local trace = MicroProfiler.create(function() return studio end, function() return now end, function()
+		now += 0.01
+		studio.frames += 1
+	end)
+	trace.start()
+	studio.frames = 20
+	trace.stop(table.create(20, interval))
+	assert(studio.ended == ended, "the last frames are waited for when they were long")
 end
 print("Performance: one capture brings the recording, the heartbeat and the scripts")
 
@@ -205,12 +218,19 @@ local Assets = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeAssets.module
 	},
 })()
 local size = { X = 1, Y = 2, Z = 3 }
+local none = {}
+local hill = { ClassName = "EditableMesh", GetVertices = function() return table.create(5000, 1) end, GetFaces = function() return table.create(9000, 1) end }
+local map = { ClassName = "EditableImage", Size = { X = 512, Y = 256 } }
 local instances = {
-	Decal = { named("Workspace.Sign.Decal", { Texture = "http://www.roblox.com/asset/?id=7" }), named("Workspace.Wall.Decal", { Texture = "rbxassetid://7" }) },
+	Decal = { named("Workspace.Sign.Decal", { TextureContent = none, Texture = "http://www.roblox.com/asset/?id=7" }), named("Workspace.Wall.Decal", { TextureContent = none, Texture = "rbxassetid://7" }) },
 	MeshPart = {
-		named("Workspace.Rock", { MeshId = "rbxassetid://20", TextureID = "", MeshSize = size }),
-		named("Workspace.Stone", { MeshId = "rbxassetid://21", TextureID = "", MeshSize = size }),
-		named("Workspace.Tree", { MeshId = "rbxassetid://22", TextureID = "", MeshSize = { X = 4, Y = 4, Z = 4 } }),
+		named("Workspace.Rock", { MeshContent = none, TextureContent = none, MeshId = "rbxassetid://20", TextureID = "", MeshSize = size }),
+		named("Workspace.Stone", { MeshContent = none, TextureContent = none, MeshId = "rbxassetid://21", TextureID = "", MeshSize = size }),
+		named("Workspace.Tree", { MeshId = "rbxassetid://22", TextureID = "", MeshContent = none, TextureContent = none, MeshSize = { X = 4, Y = 4, Z = 4 } }),
+		named("Workspace.Hill", { MeshId = "", TextureID = "", MeshSize = size, MeshContent = { Object = hill }, TextureContent = { Object = map } }),
+		named("Workspace.Sent", { MeshId = "", TextureID = "", MeshSize = size, TextureContent = none,
+			MeshContent = { Object = { ClassName = "EditableMesh", GetVertices = function() error("can't be used on the client") end } } }),
+		named("Workspace.Hill2", { MeshId = "", TextureID = "", MeshSize = size, MeshContent = { Object = hill }, TextureContent = none }),
 	},
 }
 local services = {
@@ -218,6 +238,12 @@ local services = {
 		GetPaginatedMemoryByTexture = function(_, kind) return { Results = held[kind.Name], TotalCount = #held[kind.Name] } end,
 		GetMemoryUsageMbForTag = function() return 5 end,
 	},
+	LogService = { GetLogHistory = function()
+		return {
+			{ message = "Failed to create empty EditableMesh that was requested due to reaching memory budget limits." },
+			{ message = "Failed to create a round" },
+		}
+	end },
 	SceneAnalysisService = {
 		GetAudioMemoryAsync = function() return { Size = 0, Children = { { AssetId = "rbxassetid://30", Size = 2048, Owners = { { Name = "Horn" }, { Name = "Bell" } } } } } end,
 		GetAnimationMemoryAsync = function() return { Size = 0 } end,
@@ -234,7 +260,78 @@ assert(table.find(listed.textures.largest, "2.0 MB textures combined for charact
 assert(listed.meshes.count == 3 and listed.meshes.sameSize == 1)
 assert(listed.meshes.perhapsOneMesh[1] == "2 IDs for size 1.000, 2.000, 3.000: rbxassetid://20 of Workspace.Rock; rbxassetid://21 of Workspace.Stone")
 assert(listed.sounds.largest[1] == "2.0 KB rbxassetid://30: Horn and 1 more" and listed.animations.count == 0)
+local made = listed.made
+assert(made.count == 2 and made.largest[1] == "2.9 MB mesh of 5000 vertices, 9000 triangles: Workspace.Hill and 1 more", made.largest[1])
+assert(made.largest[2] == "0.5 MB image of 512x256: Workspace.Hill" and string.find(made.refused, "^1 times this client had no memory left"), made.largest[2])
+assert(made.ofTheServer == "Workspace.Sent: meshes the server made; a client draws them as a plain box, so make them on the client", made.ofTheServer)
 print("Assets: each is named once, with its memory and its users")
+
+-- A view of 20 rocks of one look, a pane of glass and a blur, in which each part
+-- is a draw call of 10 triangles. Whatever happens, all of it is shown again.
+for _, breaks in { false, true } do
+	local now, labels = 0, {}
+	local function thing(class, name, children, values)
+		values = values or {}
+		values.ClassName, values.Name, values.children = class, name, children or {}
+		values.IsA = function(_, asked) return asked == class or asked == "PostEffect" and class == "BlurEffect" or asked == "BasePart" and class == "Part" end
+		values.GetFullName = function() return if values.Parent then `{values.Parent:GetFullName()}.{name}` else name end
+		values.GetChildren = function() return values.children end
+		values.FindFirstChildOfClass = function() return nil end
+		values.QueryDescendants = function()
+			local found = {}
+			for _, child in values.children do
+				table.insert(found, child)
+				table.move(child:QueryDescendants(), 1, 100, #found + 1, found)
+			end
+			return found
+		end
+		for _, child in values.children do child.Parent = values end
+		return values
+	end
+	local function part(name, transparency, material)
+		return thing("Part", name, {}, { Transparency = transparency, LocalTransparencyModifier = 0, Shape = { Name = "Block" }, Material = { Name = material } })
+	end
+	local rocks = {}
+	for index = 1, 20 do rocks[index] = part("Rock", 0, "Slate") end
+	local blur = thing("BlurEffect", "Blur", {}, { Enabled = true })
+	local camera = { CameraType = "Custom", CFrame = { Position = setmetatable({}, { __sub = function() return { Magnitude = 0 } end }) } }
+	local place = {
+		Workspace = thing("Workspace", "Workspace", { thing("Folder", "Rocks", rocks), part("Pane", 0.5, "Glass") }, { CurrentCamera = camera }),
+		Lighting = thing("Lighting", "Lighting", { blur }, { GlobalShadows = false }),
+		Players = { LocalPlayer = { PlayerGui = thing("PlayerGui", "PlayerGui") } },
+		RunService = { PreRender = { Wait = function() now += if breaks and #labels > 40 then 60 else 1 / 60 end } },
+	}
+	local function hidden()
+		local count = 0
+		for _, item in place.Workspace:QueryDescendants() do
+			count += if item.LocalTransparencyModifier == 1 then 1 else 0
+		end
+		return count
+	end
+	place.Stats = setmetatable({}, { __index = function(_, name)
+		return if name == "SceneDrawcallCount" then 21 - hidden() elseif name == "SceneTriangleCount" then 210 - hidden() * 10 else 0
+	end })
+	local ok, seen = pcall(luau.load("local TOP, SECONDS = 5, 1 " .. fs.readFile("tools/renium/src/studio/automation/monitor/scene.luau"), {
+		environment = {
+			game = { GetService = function(_, name) return place[name] end }, workspace = place.Workspace,
+			os = { clock = function() return now end }, Enum = { CameraType = { Scriptable = "Scriptable" } },
+			debug = { profilebegin = function(label) table.insert(labels, `{label} {hidden()} {blur.Enabled}`) end, profileend = function() end },
+		},
+	}))
+	assert(ok ~= breaks and hidden() == 0 and blur.Enabled and camera.CameraType == "Custom", "all is shown again")
+	if breaks then
+		assert(string.find(seen, "at its frame rate", 1, true), seen)
+		continue
+	end
+	local line = seen.models[1]
+	assert(line.name == "Workspace.Rocks" and line.cost == "20 draw calls, 200 triangles (20 things)", line.cost)
+	assert(#seen.kinds == 2 and seen.looks[1].view == line.view, "the same things under another name are hidden once")
+	assert(table.find(labels, "renium:0 0 true") and table.find(labels, `renium:{line.view} 20 true`), "a label says what a frame is without")
+	local views = {}
+	for _, kind in seen.kinds do views[kind.name] = kind.view end
+	assert(table.find(labels, `renium:{views["Lighting.Blur"]} 0 false`) and table.find(labels, `renium:{views["transparent parts"]} 1 true`))
+end
+print("Scene: each thing is hidden by itself, and shown again whatever happens")
 
 -- A second in which a remote arrives 60 times and two parts of one name move,
 -- after what the remote had kept for its first listener.

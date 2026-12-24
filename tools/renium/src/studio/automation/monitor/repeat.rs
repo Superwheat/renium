@@ -119,20 +119,18 @@ fn sides(args: &MonitorArgs, look: Look) -> Result<Vec<Side>> {
 fn times(args: &MonitorArgs, server: bool) -> Result<Amounts> {
     let mut parameters = Parameters {
         action: "start".into(),
-        capture_id: None,
         seconds: Some(MEASURED_SECONDS),
         top: args.top,
         player: args.player.clone().filter(|_| !server),
         server,
-        target: None,
-        output_path: None,
+        ..Default::default()
     };
-    let started = ask(args, &parameters)?;
+    let started = ask(&args.bridge, &parameters)?;
     thread::sleep(Duration::from_secs_f64(MEASURED_SECONDS));
     parameters.action = "stop".into();
     parameters.seconds = None;
     parameters.capture_id = started["captureId"].as_str().map(str::to_owned);
-    let measured = ask(args, &parameters)?;
+    let measured = ask(&args.bridge, &parameters)?;
     let scripts = measured["scripts"].as_array().into_iter().flatten();
     Ok(scripts
         .filter_map(|script| Some((script["script"].as_str()?.into(), script["ms"].as_f64()?)))
@@ -152,16 +150,15 @@ fn side(args: &MonitorArgs, server: bool, look: Look) -> Result<Side> {
     let first = (look == Look::First).then(count).transpose()?;
     let heap = captures::new_file(&format!("{}.json", automation_token(target)))?;
     ask(
-        args,
+        &args.bridge,
         &Parameters {
             action: "heap".into(),
-            capture_id: None,
-            seconds: None,
             top: args.top,
             player: args.player.clone().filter(|_| !server),
             server,
             target: Some(target.into()),
             output_path: Some(heap.clone()),
+            ..Default::default()
         },
     )?;
     let instances = first.map_or_else(count, Ok)?;

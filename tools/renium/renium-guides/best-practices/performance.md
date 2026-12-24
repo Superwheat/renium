@@ -6,9 +6,11 @@ Studio draws one frame in four in a window nobody focuses. On Windows `perf`, re
 
 1. Find what limits the game.
    - Worse the longer one plays: a leak. `rbx sg --unkept` prints the connections made again and again that nothing ends, each with what makes it. None: `rbx perf -p 1 --repeat 300 'LUAU'` (or `--server`) runs the trigger and names what every run leaves behind.
-   - Always slow: `play -s --at` the place, `perf -p 1 --seconds 5`, and `--server` when the cause is unclear. `limit` names what takes the frame. Rendering or the GPU: `perf scene -p 1` lists models, meshes, materials, shadows and lights by what they add to the picture. Physics: its `physics`, or `perf scene --server`. Scripts: `scripts`.
+   - Always slow: `play -s --at` the place, `perf -p 1 --seconds 5`. `limit` names what takes the frame. Rendering or the GPU: `perf scene -p 1` gives the milliseconds of each model, look and effect in view. Physics: its `physics`. Scripts: `scripts`.
+   - The server: `play -s -p 1 --mode play`, `l --server "return crowd(39)"`, `perf --server --seconds 5`: how long it works in a heartbeat with 40 characters. What [`crowd`](../runtime.md) does not cover, it says.
+   - Joining: `play -s --join --client-until CONDITION`, the game's own sign that one can play, says what the player waited for; once more with `--net high`.
    - Spikes: `perf start -p 1`, cause one, `perf stop -p 1`; `slowestFrames` says what took `longer`.
-   - Memory: `perf assets -p 1` lists textures, meshes and sounds by size with who uses them.
+   - Memory: `perf assets -p 1` lists textures, meshes and sounds by size with who uses them, and in `made` each EditableMesh and EditableImage. Only a client has a budget for those: past it the call that makes one returns nil (`refused`). Make them on the client; it draws a mesh of the server's as a plain box.
    - Traffic: `perf network -p 1` names the busiest remotes and the properties the server changes most, then `rbx sg` them.
 2. Fix and prove in one message: `play -s`, the worst case, `perf`, `se`, `play -r`, the same again, the changed feature once, `play -x`. Keep place, camera and render quality the same. Never wait for a leak: shorten its interval in the running game (`l --server "Config.SpawnDelay = 0.1"`) or use `perf --repeat`.
 

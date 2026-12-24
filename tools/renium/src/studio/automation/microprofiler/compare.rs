@@ -113,13 +113,50 @@ impl Frames {
     }
 }
 
-/// Answers for A and B by turns; frames of a turn are in order.
-pub(super) fn answer(mut turns: Vec<Pair>, budget: f64) -> Value {
-    let all = turns.iter().fold(Pair::default(), |mut all, (a, b)| {
+type Time = fn(&Row) -> Option<f64>;
+const TIMES: [(&str, Time); 2] = [("GPU", |row| row.gpu), ("CPU", |row| Some(row.cpu()))];
+
+/// The frames of all turns together.
+fn whole(turns: &[Pair]) -> Pair {
+    turns.iter().fold(Pair::default(), |mut all, (a, b)| {
         all.0.extend_from_slice(a);
         all.1.extend_from_slice(b);
         all
+    })
+}
+
+/// What the frames take less without a thing, by turns of all and without it:
+/// the milliseconds it surely takes, and the words for it.
+pub(super) fn cost(turns: Vec<Pair>) -> (f64, String) {
+    let rounded = |ms: f64| (ms * 100.0).round() / 100.0;
+    let all = whole(&turns);
+    let frames = Frames { all, turns };
+    let [gpu, cpu] =
+        TIMES.map(
+            |(name, value)| match frames.difference(value, |times| quantile(times, 0.5)) {
+                Some(by) => {
+                    let less = -by.difference;
+                    let told = format!("{name} {} ±{} ms", rounded(less), rounded(by.noise));
+                    (less - by.noise, told)
+                }
+                None => (f64::MIN, format!("{name} not timed")),
+            },
+        );
+    (gpu.0.max(cpu.0), format!("{}, {}", gpu.1, cpu.1))
+}
+
+/// The middle of what these frames took the GPU and the CPU.
+pub(super) fn middle(rows: &[Row]) -> String {
+    let [gpu, cpu] = TIMES.map(|(name, value)| match known(rows, value) {
+        Some(times) => format!("{name} {} ms", rounded(quantile(times, 0.5))),
+        None => format!("{name} not timed"),
     });
+    format!("{gpu}, {cpu}")
+}
+
+/// Answers for A and B by turns; frames of a turn are in order.
+pub(super) fn answer(mut turns: Vec<Pair>, budget: f64) -> Value {
+    let all = whole(&turns);
     let one = turns.len() == 1;
     if one {
         let (a, b) = turns.remove(0);

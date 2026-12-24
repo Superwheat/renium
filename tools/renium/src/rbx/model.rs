@@ -3122,12 +3122,21 @@ impl ProjectPlace {
         } else {
             crate::rbx::encode::finish_place_dom(&mut dom);
         }
-        let has_lighting = roots.iter().any(|root| {
-            (dom.get_by_ref(*root)).is_some_and(|instance| instance.class == "Lighting")
+        let holds = |class: &str| {
+            let instances = roots.iter().filter_map(|root| dom.get_by_ref(*root));
+            instances
+                .into_iter()
+                .any(|instance| instance.class == class)
+        };
+        let lighting = (!holds("Lighting")).then(crate::rbx::encode::unconverted_lighting);
+        // A place without this service runs the old chat, which Roblox removed.
+        let chat = (base.is_none() && !holds("TextChatService")).then(|| {
+            let version = rbx_dom_weak::types::Enum::from_u32(1);
+            RbxInstanceBuilder::new("TextChatService").with_property("ChatVersion", version)
         });
-        if !has_lighting {
-            let root = dom.root_ref();
-            roots.push(dom.insert(root, crate::rbx::encode::unconverted_lighting()));
+        let root = dom.root_ref();
+        for service in [lighting, chat].into_iter().flatten() {
+            roots.push(dom.insert(root, service));
         }
         for root in &roots {
             add_engine_containers(&mut dom, *root);

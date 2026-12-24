@@ -2459,6 +2459,12 @@ pub(super) struct StartStopPlayArgs {
     )]
     pub(super) no_ready: bool,
     #[arg(
+        help = "Record the join of ordinary Play from its launch on and return as `join` what the player waited for: the phases until the game is ready (--until, --client-until, or what a start waits for by itself), scripts that waited and in which call, frames that froze, assets",
+        long,
+        conflicts_with_all = ["no_ready", "stop", "add_players", "leave", "kill_orphans"]
+    )]
+    pub(super) join: bool,
+    #[arg(
         help = "Start without the project's start condition and without what a restart repeats",
         long,
         conflicts_with_all = ["stop", "kill_orphans", "add_players", "leave"]
@@ -2771,6 +2777,7 @@ impl TestPlayArgs {
             client_result: self.client_result,
             rejoin: self.rejoin,
             no_ready: false,
+            join: false,
             plain: self.plain,
             remember: false,
             at: self.at,

@@ -629,6 +629,21 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		return folder
 	end
 
+	local lastStepSeq = 0
+	local function isError(entry): boolean
+		return string.find(string.lower(entry.type), "error", 1, true) ~= nil
+	end
+	local function unreportedErrors()
+		local errors = {}
+		for position = consoleCount, 1, -1 do
+			local entry = consoleEntryAt(position)
+			if entry.seq <= lastStepSeq then break end
+			if isError(entry) then
+				table.insert(errors, 1, entry)
+			end
+		end
+		return errors
+	end
 	-- The chunk starts on the first line of its script, so every line number the
 	-- engine tells is the caller's own.
 	local function executeWithRunner(
@@ -659,6 +674,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 			runner.RunContext = runContext
 		end
 		local logError = nil
+		local earlierErrors = #unreportedErrors()
 		local runErrors = {}
 		local logConnection = LogService.MessageOut:Connect(function(message, messageType)
 			if not string.find(string.lower(consoleTypeName(messageType)), "error", 1, true) then
@@ -678,7 +694,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 			runner,
 			`local __renium = require(script.Parent.{RUN_MODULES_NAME}.BridgeRun).play(script, {BridgeWatchdog.SLICE_SECONDS}) `
 				.. "local state, print, warn, __reniumTurns = __renium.state, __renium.print, __renium.warn, __renium.turns "
-				.. "__renium.run(function() "
+				.. "__renium.run(function(...) "
 				.. (if #names > 0
 					then `local {declared} = __renium.names(require, \{ "{table.concat(names, '", "')}"{if params.me then `, me = "{params.me}"` else ""} }, {declared}) `
 					else "")
@@ -746,6 +762,10 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		else
 			runner.Enabled = false
 			runner:Destroy()
+		end
+		-- A failed run tells these itself, so the next step does not.
+		if problem ~= nil and earlierErrors == 0 and #unreportedErrors() == #runErrors then
+			lastStepSeq = consoleSeq
 		end
 		return {
 			ok = problem == nil,
@@ -4988,20 +5008,9 @@ updateMouse()
 		return result
 	end
 
-	local lastStepSeq = 0
-	local function isError(entry): boolean
-		return string.find(string.lower(entry.type), "error", 1, true) ~= nil
-	end
 	function api.getConsoleOutput(params)
 		if params.stepErrors then
-			local errors = {}
-			for position = consoleCount, 1, -1 do
-				local entry = consoleEntryAt(position)
-				if entry.seq <= lastStepSeq then break end
-				if isError(entry) then
-					table.insert(errors, 1, entry)
-				end
-			end
+			local errors = unreportedErrors()
 			lastStepSeq = consoleSeq
 			return { ok = true, errors = errors }
 		end

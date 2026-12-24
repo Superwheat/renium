@@ -49,7 +49,6 @@ use crate::studio::bridge::{
     BridgeRequestLease, BridgeServer, BridgeTarget, RequestEditRuntime, RequestGateGuard,
     RuntimeGateGuard, bind_request_edit_runtime, request_edit_runtime,
 };
-use crate::studio::input as input_inject;
 use crate::system::LockRecover;
 
 const RECENT_STUDIO_LAUNCH_WAIT_SECONDS: f64 = 30.0;
@@ -1224,7 +1223,7 @@ fn prepare_studios_for_update(parameters: &Value, bridge: &BridgeServer) -> Resu
         if studio.local && local_action == "ask" {
             unreachable!("local Studio ask mode is rejected above");
         }
-        if let Err(error) = input_inject::terminate_studio_process(studio.pid) {
+        if let Err(error) = crate::studio::automation::end_studio(studio.pid) {
             for target in &targets {
                 let _ = workflows::launch_exact_studio(
                     target.file.as_deref(),
@@ -1328,7 +1327,7 @@ fn close_studio_by_pid(
             state.clear_studio_launch(affected_context);
         }
         let end = crate::app::profile::span("close Studio: end its process");
-        input_inject::terminate_studio_process(studio.pid)?;
+        crate::studio::automation::end_studio(studio.pid)?;
         drop(end);
         let _retire = crate::app::profile::span("close Studio: retire its runtime");
         bridge.retire_runtime(&studio.runtime_id);
@@ -1347,7 +1346,7 @@ fn close_studio_by_pid(
         &crate::studio::diagnosis::studio_process_ids(),
     )?;
     let end = crate::app::profile::span("close Studio: end its process");
-    input_inject::terminate_studio_process(pid)?;
+    crate::studio::automation::end_studio(pid)?;
     drop(end);
     Ok(json!({ "closed": true, "pid": pid, "connected": false }))
 }
@@ -1416,7 +1415,7 @@ fn close_studio(
     state.remember_studio_target(context, target.clone());
     state.clear_studio_launch(context);
     let end = crate::app::profile::span("close Studio: end its process");
-    input_inject::terminate_studio_process(pid)?;
+    crate::studio::automation::end_studio(pid)?;
     drop(end);
     let _retire = crate::app::profile::span("close Studio: retire its runtime");
     bridge.retire_runtime(&info.runtime_id);
@@ -4449,7 +4448,7 @@ fn package_action_result(
         let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &runtime.runtime_id)?;
         (runtime.runtime_id, pid)
     };
-    let title = input_inject::studio_window_title(pid)?;
+    let title = crate::studio::input::studio_window_title(pid)?;
     let action = match operation {
         op::PACKAGE_DESYNC => crate::studio::native::serializer::PackageAction::Desync,
         op::PACKAGE_PUBLISH => crate::studio::native::serializer::PackageAction::Publish,
