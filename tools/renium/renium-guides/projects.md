@@ -42,11 +42,15 @@ Files → Studio edits mark affected linked packages **Changed** before editing 
 On Windows/macOS, `pd`/`pp`/`pu` target the package root without selection, dialogs, or focus and wait up to two minutes (`--timeout` up to 600 s); a finished wait does not prove publishing succeeded.
 Use a JSON string array for names containing dots, `Name[2]` or `--ords` for duplicates, and `--pid PID` only when several processes match.
 
+## roblox-ts
+
+`rbx build` compiles a project whose `package.json` asks for roblox-ts first, with the `rbxtsc` that `npm install` put there; `--ts never` takes the compiled output as it is.
+
 ## Wally
 
 ```powershell
 rbx wally --realms shared
 ```
 
-The project must provide `wally`; Aftman projects must declare it. Where it is not installed, `rbx build` goes on with the packages that are there; `rbx wally --skip-install` imports a filled `Packages` folder, and `rbx build --wally never` leaves Wally alone. `--force` reinstalls current packages; `--details` adds full paths/IDs.
+`rbx build` does this itself where there is a `wally.toml`. Wally is downloaded when it is not installed; an Aftman project must declare it. `rbx wally --skip-install` imports a filled `Packages` folder, and `rbx build --wally never` leaves Wally alone. `--force` reinstalls current packages; `--details` adds full paths/IDs.
 Packages go into `ReplicatedStorage.Packages`, `ServerStorage.ServerPackages` and `ReplicatedStorage.DevPackages`. `wally` refuses such a folder while it holds instances Wally did not put there: pick another with `--target-name WallyPackages` (`--server-target-name`, `--dev-target-name`, `--target-service`, ...), which later syncs and `rbx build` keep. Where the project maps `Packages` itself, as a converted Rojo project does, it installs and imports nothing.
