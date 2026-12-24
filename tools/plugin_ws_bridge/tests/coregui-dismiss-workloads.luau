@@ -234,6 +234,7 @@ function Fake:ReleaseFocus(submitted)
 	if engine.focusedTextBox == self then
 		engine.focusedTextBox = nil
 		self.Submitted = submitted
+		self.FocusLost:Fire()
 	end
 end
 function Fake:CaptureFocus()
@@ -316,6 +317,14 @@ local function newSignal()
 				end,
 			}
 		end,
+		Once = function(self, handler)
+			local connection
+			connection = self:Connect(function(...)
+				connection.Disconnect()
+				handler(...)
+			end)
+			return connection
+		end,
 		Fire = function(_, ...)
 			for _, handler in table.clone(handlers) do
 				handler(...)
@@ -348,6 +357,9 @@ local function new(className, parent, props)
 		raw.Text = ""
 		raw.AbsolutePosition = Vector2.new(0, 0)
 		raw.AbsoluteSize = Vector2.new(0, 0)
+	end
+	if className == "TextBox" then
+		raw.FocusLost = newSignal()
 	end
 	if instance:IsA("GuiButton") then
 		raw.Active, raw.Interactable = true, true
@@ -1767,8 +1779,9 @@ do
 	chat:CaptureFocus()
 	result = daemon({ slashUp, { type = "text", text = "!" } })
 	assert(result.ok and result.heldKeys == nil and engine.focusedTextBox == chat and chat.Text == "hello team!", result.error)
-	assert(delivered() == "Slash down,Slash up" and played() == "", "the key that opened the chat goes up")
+	assert(delivered() == "Slash down" and played() == "", "the chat keeps the keyboard")
 	chat:ReleaseFocus()
+	assert(delivered() == "Slash down,Slash up", "the key that opened the chat goes up once the chat gives the keyboard back")
 end
 for _, unavailable in { false, true } do
 	reset()
