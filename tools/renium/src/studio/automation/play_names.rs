@@ -25,6 +25,9 @@ const GLOBALS: &str = " _G _VERSION Axes BrickColor CFrame CatalogSearchParams C
     type typeof unpack utf8 vector version wait warn workspace xpcall ";
 
 const KEEP: &str = "__reniumKeep";
+/// Starts what a returned value that raised an error becomes, until
+/// `explain_fields` shows it as `error: ...`.
+const FAILED: &str = "\u{1}error: ";
 const LOOKUPS: usize = 4;
 const SHOWN_CHILDREN: usize = 8;
 const SHOWN_LINE: usize = 160;
@@ -251,7 +254,7 @@ fn keep_each_value(code: &str) -> Option<String> {
 fn kept(code: &str, ast: &ast::Ast, values: &[&Expression]) -> Option<String> {
     let start = ast.tokens().next()?.token().start_position().bytes();
     let mut out = format!(
-        "{}local function {KEEP}(read) local got = table.pack(pcall(read)) if got[1] then return table.unpack(got, 2, got.n) end return \"error: \" .. {} end ",
+        "{}local function {KEEP}(read) local got = table.pack(pcall(read)) if got[1] then return table.unpack(got, 2, got.n) end return \"\\1error: \" .. {} end ",
         &code[..start],
         shown_in_luau("got[2]"),
     );
@@ -276,8 +279,8 @@ pub(super) fn shown_in_luau(value: &str) -> String {
 }
 
 /// The chunk with every value of its last `return`, and every field of a
-/// table there, read on its own: one that fails becomes `"error: ..."` and
-/// the others stay. Lines keep their numbers.
+/// table there, read on its own: one that fails becomes `"error: ..."`, which
+/// fails the run, and the others stay. Lines keep their numbers.
 pub(super) fn keeps_good_values(code: String) -> String {
     on_luau_parser_stack(|| keep_each_value(&code))
         .ok()
@@ -292,6 +295,8 @@ pub(super) struct Explainer<'a> {
     pub(super) player: Option<&'a str>,
     /// The names the plugin found nothing for.
     pub(super) unnamed: Vec<Value>,
+    /// How many of the returned values raised an error.
+    failed: usize,
     known: HashMap<(String, String), Option<String>>,
 }
 
@@ -306,6 +311,7 @@ impl<'a> Explainer<'a> {
             target,
             player,
             unnamed: Vec::new(),
+            failed: 0,
             known: HashMap::new(),
         }
     }
@@ -319,6 +325,9 @@ impl<'a> Explainer<'a> {
         if let Some(Value::Array(unnamed)) = take("unnamed") {
             self.unnamed = unnamed;
         }
+        if let Some(results) = result.get_mut("results") {
+            self.explain_fields(code, results);
+        }
         if let Some(error) = result["error"].as_str() {
             let said = match standing {
                 Some(standing) => self.still_waiting(code, &standing),
@@ -330,8 +339,9 @@ impl<'a> Explainer<'a> {
             }
             return;
         }
-        if let Some(results) = result.get_mut("results") {
-            self.explain_fields(code, results);
+        if let Some(failed) = self.failed_values() {
+            result["ok"] = json!(false);
+            result["error"] = json!(failed);
         }
         if !self.unnamed.is_empty() {
             let said = self.unnamed.iter().map(|name| self.unnamed_said(name).0);
@@ -339,10 +349,20 @@ impl<'a> Explainer<'a> {
         }
     }
 
+    /// Says that values the code returned raised errors, if any did.
+    pub(super) fn failed_values(&self) -> Option<String> {
+        match self.failed {
+            0 => None,
+            1 => Some("1 returned value raised an error".to_string()),
+            several => Some(format!("{several} returned values raised errors")),
+        }
+    }
+
     pub(super) fn explain_fields(&mut self, code: &str, value: &mut Value) {
         match value {
             Value::String(text) => {
-                if let Some(raw) = text.strip_prefix("error: ") {
+                if let Some(raw) = text.strip_prefix(FAILED) {
+                    self.failed += 1;
                     let (_, plain) = own_lines::without_place(raw);
                     let said = self
                         .said(code, raw)
@@ -716,7 +736,7 @@ mod tests {
             "local gone\nreturn {\n a = 1 + 1,\n b = gone.Name,\n deep = { c = gone.X, d = 4 },\n }",
         );
         assert_eq!(read.get::<i64>("a").unwrap(), 2);
-        assert!(text(&read, "b").starts_with("error: "));
+        assert!(text(&read, "b").starts_with(FAILED));
         assert!(text(&read, "b").contains(":4: attempt to index nil"));
         let deep = read.get::<mlua::Table>("deep").unwrap();
         assert_eq!(deep.get::<i64>("d").unwrap(), 4);

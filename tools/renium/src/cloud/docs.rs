@@ -104,6 +104,17 @@ pub(crate) fn lookup(topic: &str, library: &str) -> Result<String> {
     };
 
     let spaced = topic.contains(char::is_whitespace);
+    let asked = topic.split_whitespace().collect::<Vec<_>>();
+    let is_member = |name: &&str| name.contains(['.', ':']);
+    if spaced
+        && asked.iter().any(is_member)
+        && asked
+            .iter()
+            .all(|name| is_member(name) || !types(name).is_empty())
+    {
+        let found = asked.iter().map(|name| lookup(name, library));
+        return Ok(found.collect::<Result<Vec<_>>>()?.join("\n\n"));
+    }
     let mut names = topic
         .split('(')
         .next()
@@ -929,6 +940,12 @@ Removes it.
         );
         assert_eq!(found("Humanoid MoveTo"), found("Humanoid.MoveTo"));
         assert_eq!(
+            found("Humanoid.MoveTo Humanoid:PlayEmoteAsync BodyVelocity"),
+            ["Humanoid.MoveTo", "Humanoid.PlayEmoteAsync", "BodyVelocity"]
+                .map(found)
+                .join("\n\n")
+        );
+        assert_eq!(
             found("Humanoid.PlayEmoteAsync"),
             "Humanoid:PlayEmoteAsync(name: string): boolean\nYields. Security: PluginSecurity"
         );
@@ -1006,7 +1023,7 @@ Removes it.
     #[test]
     fn a_near_miss_names_the_closest() {
         assert_eq!(
-            missed("Humanoid.MoveToo"),
+            missed("Humanoid.MoveTo Humanoid.MoveToo"),
             "Humanoid has no member 'MoveToo'. Closest: MoveTo, MoveDirection"
         );
         for (topic, near) in [

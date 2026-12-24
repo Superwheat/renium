@@ -116,8 +116,10 @@ Route RouteOf(std::string_view url) {
     return Route::Direct;
 }
 
-bool AsksForAccess(std::string_view url, std::string_view access) {
-    return !access.empty() && WithoutScheme(url).starts_with("develop.") && url.ends_with(access);
+bool HasNoRealAnswer(std::string_view url, std::string_view access) {
+    const auto address = WithoutScheme(url);
+    return !access.empty()
+        && ((address.starts_with("develop.") && url.ends_with(access)) || address.starts_with("csm.roblox.com/v1/router"));
 }
 
 int SetoptHook(void* handle, int option, void* value) {
@@ -132,7 +134,7 @@ int SetoptHook(void* handle, int option, void* value) {
             if (const int failed = original(handle, kCustomRequest, const_cast<char*>("GET"))) return failed;
             return original(handle, kUrl, const_cast<char*>(real.c_str()));
         }
-        const auto route = AsksForAccess(url, current.access) ? Route::Save : RouteOf(url);
+        const auto route = HasNoRealAnswer(url, current.access) ? Route::Save : RouteOf(url);
         if (route == Route::Direct) return original(handle, option, value);
         const std::string local = current.local + (route == Route::Web ? "web/" + std::string(url) : std::string(WithoutScheme(url)));
         original(handle, kNoProxy, const_cast<char*>("127.0.0.1"));
