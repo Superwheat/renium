@@ -67,6 +67,8 @@ import {
   isLuaSourcePath,
   isReniumSettingsFileName,
   normalizeServices,
+  chooseProjectFolder,
+  editorProjectFolder,
   pickWorkspaceRoot,
   recordValue,
   resolveConfigPath,
@@ -245,6 +247,7 @@ type ExperienceChangeSnapshot = {
 };
 
 type ProjectRootConfigurationSnapshot = {
+  folder?: string;
   globalValue?: string;
   workspaceValue?: string;
   workspaceFolderValue?: string;
@@ -487,6 +490,7 @@ class RobloxSyncController {
       .getConfiguration("renium", vscode.Uri.file(root))
       .inspect<string>("projectRoot");
     return {
+      folder: root,
       globalValue: inspected?.globalValue,
       workspaceValue: inspected?.workspaceValue,
       workspaceFolderValue: inspected?.workspaceFolderValue,
@@ -494,10 +498,11 @@ class RobloxSyncController {
   }
 
   private async restoreProjectRootConfiguration(snapshot: ProjectRootConfigurationSnapshot): Promise<void> {
+    chooseProjectFolder(snapshot.folder);
     const root = this.getWorkspaceRoot();
     const configuration = vscode.workspace.getConfiguration("renium", vscode.Uri.file(root));
     const current = this.captureProjectRootConfiguration();
-    const updates: Array<[keyof ProjectRootConfigurationSnapshot, vscode.ConfigurationTarget]> = [
+    const updates: Array<["globalValue" | "workspaceValue" | "workspaceFolderValue", vscode.ConfigurationTarget]> = [
       ["globalValue", vscode.ConfigurationTarget.Global],
       ["workspaceValue", vscode.ConfigurationTarget.Workspace],
       ["workspaceFolderValue", vscode.ConfigurationTarget.WorkspaceFolder],
@@ -612,6 +617,26 @@ class RobloxSyncController {
         `[renium] could not configure Luau sourcemap: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
+  }
+
+  /** With several folders open, moves to the project of the file in front. Live Sync keeps its own. */
+  public async followEditor(editor: vscode.TextEditor | undefined): Promise<void> {
+    await this.queue;
+    const folder = editorProjectFolder(vscode.window.activeTextEditor);
+    if (
+      folder
+      && folder !== pickWorkspaceRoot()
+      && !this.experienceChangeInProgress
+      && !this.liveSyncStartPromise
+      && !this.editorLiveSyncRuntimeEnabled
+      && !this.getConfig().editorLiveSyncEnabled
+    ) {
+      chooseProjectFolder(folder);
+      this.restoreActiveExperiencePlace();
+      await this.onConfigurationChanged();
+      return this.followEditor(vscode.window.activeTextEditor);
+    }
+    await this.configureLuauSourcemapForEditor(editor);
   }
 
   public configureLuauSourcemapForEditor(
@@ -4201,7 +4226,9 @@ class RobloxSyncController {
     const cfg = this.getConfig();
     const editorLiveSyncChanged = event?.affectsConfiguration("renium.editorLiveSyncEnabled") === true;
     const studioLiveSyncChanged = !event || event.affectsConfiguration("renium.studioLiveSyncEnabled");
-    const projectRootChanged = event?.affectsConfiguration("renium.projectRoot") === true;
+    const projectRootChanged = event?.affectsConfiguration("renium.projectRoot") === true
+      || (this.configuredProjectRoot !== undefined
+        && filesystemPathKey(this.configuredProjectRoot) !== filesystemPathKey(cfg.projectRoot));
     if (!this.configuredProjectRoot) {
       this.configuredProjectRoot = cfg.projectRoot;
       this.projectRootConfigurationSnapshot = this.captureProjectRootConfiguration();
@@ -4957,6 +4984,7 @@ export function activate(context: vscode.ExtensionContext): void {
   } else {
     context.environmentVariableCollection.delete("PATH");
   }
+  chooseProjectFolder(editorProjectFolder(vscode.window.activeTextEditor));
   const controller = new RobloxSyncController(context);
   context.subscriptions.push(watchStudioAudioSettings(
     mode => controller.applyGlobalStudioAudio(mode),
@@ -5069,7 +5097,7 @@ export function activate(context: vscode.ExtensionContext): void {
     controller,
     fileExplorerController,
     vscode.window.onDidChangeActiveTextEditor((editor) => {
-      void controller.configureLuauSourcemapForEditor(editor);
+      void controller.followEditor(editor);
     }),
     vscode.window.registerCustomEditorProvider(
       SettingsStoreEditorProvider.viewType,
