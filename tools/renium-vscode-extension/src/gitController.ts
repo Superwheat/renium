@@ -305,6 +305,10 @@ export class GitController<TConfig extends GitControllerConfig> {
         throw new Error("No files were staged after applying the configured Git sync path filters.");
       }
       const commitResult = await this.runGitCommand(cfg, repoRoot, ["commit", "-m", commitMessage], "commit");
+      if (commitResult.code !== 0) {
+        // Nothing was staged before, and what stays staged blocks the next try.
+        await this.runGitCommand(cfg, repoRoot, ["reset", "--quiet"], "unstage", { quiet: true });
+      }
       this.ensureGitSuccess(commitResult, "commit");
       const shortSha = await this.gitOutput(cfg, repoRoot, ["rev-parse", "--short", "HEAD"], "read commit sha");
       await this.pushGitBranch(cfg, repoRoot, remote, branch, state.upstream === undefined);
