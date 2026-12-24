@@ -741,11 +741,35 @@ fn write_daemon_discovery_file(
 /// The control port a named daemon published in its discovery file.
 pub(crate) fn named_daemon_control_port(name: &str) -> Option<u16> {
     daemon_discovery_write_paths(name)
-        .into_iter()
-        .find_map(|path| {
-            let value: Value = serde_json::from_str(&fs::read_to_string(path).ok()?).ok()?;
-            u16::try_from(value.get("controlPort")?.as_u64()?).ok()
-        })
+        .iter()
+        .find_map(|path| recorded_control_port(path, 0))
+}
+
+/// The control port in a daemon's record at `path` when the record is from
+/// `oldest`, in Unix milliseconds, or later.
+fn recorded_control_port(path: &Path, oldest: u128) -> Option<u16> {
+    let value: Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    let updated = value.get("updatedUnixMs").and_then(Value::as_u64);
+    (u128::from(updated.unwrap_or(0)) >= oldest)
+        .then(|| u16::try_from(value.get("controlPort")?.as_u64()?).ok())?
+}
+
+/// Removes the record of a daemon that ended. The ports of a named one stay
+/// noted beside it, for its next start.
+pub(crate) fn retire_daemon_record(path: &Path) -> io::Result<()> {
+    if let Some(note) = stopped_daemon_note(path)
+        && let Some(port) = recorded_control_port(path, 0)
+    {
+        let updated = u64::try_from(current_millis()).unwrap_or(u64::MAX);
+        let text = json!({ "controlPort": port, "updatedUnixMs": updated }).to_string();
+        let _ = fs::write(note, text);
+    }
+    fs::remove_file(path)
+}
+
+fn stopped_daemon_note(record: &Path) -> Option<PathBuf> {
+    let name = record.file_name()?.to_str()?.strip_prefix("daemon-")?;
+    Some(record.with_file_name(format!("stopped-{name}")))
 }
 
 fn daemon_discovery_write_paths(name: &str) -> Vec<PathBuf> {
@@ -1163,26 +1187,80 @@ fn named_daemon_start_lock() -> Option<fs::File> {
 }
 const NAMED_DAEMON_START_ATTEMPTS: usize = 4;
 
-/// A named daemon started on demand takes the first free port block. Its
-/// probe listeners hold the block until the daemon is spawned, so a start
-/// running beside this one allocates past it; a start that spawned at the
-/// same moment can still win the child's bind, after which the child exits,
-/// so a daemon that did not become ready on a block someone else now holds
-/// is started again on the next free block.
+/// How long a stopped named daemon's ports stay its own.
+const NAMED_DAEMON_PORTS_KEPT_MS: u128 = 24 * 60 * 60 * 1000;
+
+/// A named daemon started on demand takes the ports it had before, which an
+/// open Studio keeps trying, or else the first free block no other named
+/// daemon had lately. Its probe listeners hold the block until the daemon is
+/// spawned, so a start running beside this one allocates past it; a start
+/// that spawned at the same moment can still win the child's bind, after
+/// which the child exits, so a daemon that did not become ready on a block
+/// someone else now holds is started again on the next free block.
 fn ensure_named_daemon(start: impl FnMut(&str, u16) -> Result<()>) -> Result<()> {
     let _one_start_at_a_time = named_daemon_start_lock();
-    start_on_free_block(|port| TcpListener::bind(("127.0.0.1", port)), start)
+    let name = std::env::var("RENIUM_DAEMON_NAME").unwrap_or_default();
+    let others = local_app_data_daemon_path()
+        .and_then(|path| path.parent().map(recent_named_daemon_ports))
+        .unwrap_or_default();
+    let own = last_named_daemon_port(&daemon_discovery_write_paths(name.trim()));
+    start_on_free_block(
+        own,
+        &others,
+        |port| TcpListener::bind(("127.0.0.1", port)),
+        start,
+    )
+}
+
+/// The control port in a named daemon's `records`, or in the note its stop
+/// left beside one of them.
+fn last_named_daemon_port(records: &[PathBuf]) -> Option<u16> {
+    records.iter().find_map(|record| {
+        recorded_control_port(record, 0)
+            .or_else(|| recorded_control_port(&stopped_daemon_note(record)?, 0))
+    })
+}
+
+/// The control ports named daemons had in `dir` within
+/// `NAMED_DAEMON_PORTS_KEPT_MS`, running or not. Older notes of stopped
+/// daemons are removed.
+fn recent_named_daemon_ports(dir: &Path) -> HashSet<u16> {
+    let oldest = current_millis().saturating_sub(NAMED_DAEMON_PORTS_KEPT_MS);
+    let mut ports = HashSet::new();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let file = entry.file_name();
+        let file = file.to_string_lossy();
+        let stopped = file.starts_with("stopped-");
+        if !stopped && !file.starts_with("daemon-") {
+            continue;
+        }
+        match recorded_control_port(&entry.path(), oldest) {
+            Some(port) => {
+                ports.insert(port);
+            }
+            None if stopped => {
+                let _ = fs::remove_file(entry.path());
+            }
+            None => {}
+        }
+    }
+    ports
 }
 
 /// `bind` holds one local port for as long as its value lives.
 fn start_on_free_block<Bound>(
+    own: Option<u16>,
+    others: &HashSet<u16>,
     bind: impl Fn(u16) -> io::Result<Bound>,
     mut start: impl FnMut(&str, u16) -> Result<()>,
 ) -> Result<()> {
     let mut first = NAMED_DAEMON_FIRST_CONTROL_PORT;
     let mut attempt = 1;
     loop {
-        let block = free_named_daemon_ports_from(first, &bind)?;
+        let block = own
+            .filter(|_| attempt == 1)
+            .and_then(|port| named_daemon_block(port, &bind))
+            .map_or_else(|| free_named_daemon_ports_from(first, others, &bind), Ok)?;
         let control_port = block.control_port;
         let ports = block.ports.clone();
         drop(block);
@@ -1193,7 +1271,9 @@ fn start_on_free_block<Bound>(
         {
             return started;
         }
-        first = control_port.saturating_add(10);
+        if own != Some(control_port) {
+            first = control_port.saturating_add(10);
+        }
         attempt += 1;
     }
 }
@@ -1204,25 +1284,38 @@ struct NamedDaemonPorts<Bound> {
     _reserved: Vec<Bound>,
 }
 
-/// Ports for a named daemon started on demand: the first free block of a
-/// control port and two bridge ports from `first` up, in steps of ten, so it
-/// never fights the default daemon's 8780-8782 or another named daemon's.
-/// The block stays bound while the value lives.
+/// The block of a control port and two bridge ports at `control_port`, bound
+/// while the value lives; none when one of them is held.
+fn named_daemon_block<Bound>(
+    control_port: u16,
+    bind: &impl Fn(u16) -> io::Result<Bound>,
+) -> Option<NamedDaemonPorts<Bound>> {
+    let last = control_port.checked_add(2)?;
+    let reserved = (control_port..=last)
+        .map(bind)
+        .collect::<io::Result<Vec<_>>>()
+        .ok()?;
+    Some(NamedDaemonPorts {
+        control_port,
+        ports: format!("{},{last}", control_port + 1),
+        _reserved: reserved,
+    })
+}
+
+/// Ports for a named daemon started on demand: the first free block from
+/// `first` up that is not one of `others`, in steps of ten, so it never
+/// fights the default daemon's 8780-8782 or another named daemon's.
 fn free_named_daemon_ports_from<Bound>(
     first: u16,
+    others: &HashSet<u16>,
     bind: &impl Fn(u16) -> io::Result<Bound>,
 ) -> Result<NamedDaemonPorts<Bound>> {
     let mut control_port = first;
     while control_port <= u16::MAX - 2 {
-        let reserved = (control_port..=control_port + 2)
-            .map(bind)
-            .collect::<io::Result<Vec<_>>>();
-        if let Ok(reserved) = reserved {
-            return Ok(NamedDaemonPorts {
-                control_port,
-                ports: format!("{},{}", control_port + 1, control_port + 2),
-                _reserved: reserved,
-            });
+        if !others.contains(&control_port)
+            && let Some(block) = named_daemon_block(control_port, bind)
+        {
+            return Ok(block);
         }
         control_port = control_port.saturating_add(10);
     }
@@ -1871,11 +1964,94 @@ mod named_daemon_port_tests {
     fn simultaneous_named_starts_allocate_different_blocks() {
         let ports = Ports::default();
         let bind = |port| ports.bind(port);
-        let first = free_named_daemon_ports_from(FIRST, &bind).unwrap();
-        let second = free_named_daemon_ports_from(FIRST, &bind).unwrap();
+        let none = HashSet::new();
+        let first = free_named_daemon_ports_from(FIRST, &none, &bind).unwrap();
+        let second = free_named_daemon_ports_from(FIRST, &none, &bind).unwrap();
         assert_eq!((first.control_port, second.control_port), (8790, 8800));
         drop(first);
-        let third = free_named_daemon_ports_from(FIRST, &bind).unwrap();
+        let third = free_named_daemon_ports_from(FIRST, &none, &bind).unwrap();
         assert_eq!(third.control_port, 8790);
+    }
+
+    fn started_on(own: Option<u16>, others: &[u16], ports: &Ports) -> u16 {
+        let others = others.iter().copied().collect();
+        let mut on = 0;
+        start_on_free_block(
+            own,
+            &others,
+            |port| ports.bind(port),
+            |_, port| {
+                on = port;
+                Ok(())
+            },
+        )
+        .unwrap();
+        on
+    }
+
+    #[test]
+    fn a_restarted_named_daemon_takes_its_ports_again() {
+        let ports = Ports::default();
+        assert_eq!(started_on(Some(8840), &[8840], &ports), 8840);
+        let _held = ports.bind(8841).unwrap();
+        assert_eq!(started_on(Some(8840), &[8840], &ports), 8790);
+    }
+
+    #[test]
+    fn a_new_named_daemon_leaves_a_stopped_ones_ports_alone() {
+        let ports = Ports::default();
+        assert_eq!(started_on(None, &[8790, 8800], &ports), 8810);
+    }
+
+    #[test]
+    fn a_failed_start_moves_past_the_block_someone_took() {
+        let ports = Ports::default();
+        let held = RefCell::new(Vec::new());
+        let mut tried = Vec::new();
+        start_on_free_block(
+            Some(8840),
+            &HashSet::new(),
+            |port| ports.bind(port),
+            |_, port| {
+                tried.push(port);
+                if tried.len() == 3 {
+                    return Ok(());
+                }
+                held.borrow_mut().push(ports.bind(port).unwrap());
+                bail!("taken")
+            },
+        )
+        .unwrap();
+        assert_eq!(tried, [8840, 8790, 8800]);
+    }
+
+    #[test]
+    fn only_records_of_the_last_day_keep_ports() {
+        let dir = std::env::temp_dir().join(format!("renium-ports-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let now = u64::try_from(current_millis()).unwrap();
+        let old = now - 25 * 60 * 60 * 1000;
+        for (file, port, updated) in [
+            ("daemon-new.json", 8790, now),
+            ("daemon-old.json", 8800, old),
+            ("daemon.json", 8780, now),
+            ("stopped-new.json", 8810, now),
+            ("stopped-old.json", 8820, old),
+        ] {
+            let record = json!({ "controlPort": port, "updatedUnixMs": updated });
+            fs::write(dir.join(file), record.to_string()).unwrap();
+        }
+        assert_eq!(recent_named_daemon_ports(&dir), HashSet::from([8790, 8810]));
+        assert!(!dir.join("stopped-old.json").exists());
+
+        let record = dir.join("daemon-old.json");
+        retire_daemon_record(&record).unwrap();
+        assert!(!record.exists());
+        assert_eq!(last_named_daemon_port(&[record]), Some(8800));
+        assert!(recent_named_daemon_ports(&dir).contains(&8800));
+        let default = dir.join("daemon.json");
+        retire_daemon_record(&default).unwrap();
+        assert_eq!(last_named_daemon_port(&[default]), None);
+        fs::remove_dir_all(dir).unwrap();
     }
 }
