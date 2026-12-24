@@ -424,6 +424,9 @@ end
 local view = View.create({
 	find = looks.find,
 	box = looks.box,
+	element = function(across)
+		return if across > 0.9 then StarterGui else nil
+	end,
 	motion = motion,
 	sounds = function()
 		return function(start)
@@ -675,6 +678,8 @@ Workspace.CurrentCamera = eye
 local shot = view.cameraCapture({ action = "prepare", path = "Good", hideUi = true }, nil, "lease")
 assert(shot.ok and shot.held and shot.lookAt == "Workspace.Good" and shot.note == nil, shot.error or "The camera holds in Edit")
 assert(eye.CameraType == Enum.CameraType.Scriptable and not StarterGui.ShowDevelopmentGui)
+local shown = view.cameraCapture({ action = "name", token = shot.token, points = { { 0.5, 0.5 }, { 0.5, 0.01 }, { 0.95, 0.5 } } })
+assert(table.concat(shown.names, " ") == "Workspace.Good.Torso the sky DataModel.StarterGui", table.concat(shown.names, " "))
 assert(view.cameraCapture({ action = "restore", token = shot.token }, nil, "other").ok == false)
 assert(view.cameraCapture({ action = "restore", token = shot.token }, nil, "lease").ok)
 assert(eye.CFrame == CFrame.new(1, 2, 3) and eye.CameraType == Enum.CameraType.Custom and StarterGui.ShowDevelopmentGui)
@@ -685,7 +690,7 @@ local map = new("Folder", Workspace, { Name = "Map" })
 local crate = part(map, "Crate", Vector3.new(0, 2, -40), Vector3.new(4, 4, 4))
 part(crate, "Crate", Vector3.new(0, 2, -40), Vector3.new(4, 4, 4))
 local nested = view.cameraCapture({ action = "prepare", path = "Workspace.Crate", position = { 0, 10, -60 }, fov = 30 }, nil, nil)
-assert(nested.ok and nested.lookAt == "Workspace.Map.Crate" and nested.fov == 30 and math.abs(nested.from[3] + 60) < 1e-3, "The only Crate in the place, from the given point")
+assert(nested.ok and nested.lookAt == "Workspace.Map.Crate" and nested.at[3] == -40 and nested.fov == 30 and math.abs(nested.from[3] + 60) < 1e-3, "The only Crate in the place, from the given point")
 assert(view.release() == 1 and eye.FieldOfView == 70)
 local eyes = view.cameraCapture({ action = "prepare", position = { 40, 60 }, lookAt = { 40, 20 } }, nil, nil)
 assert(eyes.ok and table.concat(eyes.from, " ") == "40 12 60", "From the eyes of a player on the ground")
@@ -698,7 +703,7 @@ local axe = part(models, "Axe", Vector3.new(5, 5, 5), Vector3.new(1, 4, 1), { cl
 part(models, "Mug", Vector3.new(5, 5, 5), Vector3.new(1, 1, 1))
 arriving.axe = true
 shot = view.cameraCapture({ action = "prepare", path = "ReplicatedStorage.Models.Axe", light = true }, nil, "lease")
-assert(shot.ok and shot.lookAt == "ReplicatedStorage.Models.Axe" and not arriving.axe and shot.note == nil, shot.error or shot.note)
+assert(shot.ok and shot.lookAt == "ReplicatedStorage.Models.Axe" and shot.at == nil and not arriving.axe and shot.note == nil, shot.error or shot.note)
 local copy = eye.children[1].children[1].children[1]
 assert(copy.Name == "Axe" and copy ~= axe and copy.Anchored and copy.Position.X > 1000 and services.Lighting.Brightness > 0, "A lit copy far from the map")
 assert(Vector3.new(shot.from[1], shot.from[2], shot.from[3]).Magnitude < 20, "Told from the thing itself")

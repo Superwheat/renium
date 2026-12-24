@@ -364,7 +364,7 @@ impl BytecodeExplorerBatchContext<'_> {
             rows,
             self.paths.unwrap_or(&StorePaths::default()),
             indices,
-            (search, None),
+            (search, &[]),
             |instance| found.insert(instance.index),
         )?;
         search.check(!found.is_empty())?;

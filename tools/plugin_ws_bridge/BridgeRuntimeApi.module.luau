@@ -2535,6 +2535,20 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 	end
 	api.resolveGui = resolveGui
 
+	-- The topmost element that is drawn at a point of the screen, given as its
+	-- share of the width and height.
+	function api.elementAt(across: number, down: number): Instance?
+		local player = game:GetService("Players").LocalPlayer
+		local shown = player and player:FindFirstChildOfClass("PlayerGui") or game:GetService("StarterGui")
+		local insetX, insetY, screen = guiScreenArea()
+		for _, hit in shown:GetGuiObjectsAtPosition(across * screen.X - insetX, down * screen.Y - insetY) do
+			if draws(hit) and isEffectivelyVisible(hit) then
+				return hit
+			end
+		end
+		return nil
+	end
+
 	-- A child that scripts only wait for is in none of what makes it when
 	-- `awaited` leaves out the names their `WaitForChild` calls give.
 	local function placeText(awaited: boolean?)
@@ -5582,6 +5596,7 @@ updateMouse()
 		local baseSetfenv = setfenv
 		local env = setmetatable({}, { __index = baseEnv })
 		env.plugin = plugin
+		env.storedInstance = runtimeContext.storedInstance
 		env.task = trackedTask
 		env.coroutine = trackedCoroutine
 		env.spawn = trackedTask.spawn

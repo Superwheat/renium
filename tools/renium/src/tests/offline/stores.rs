@@ -14,20 +14,68 @@ fn border_lookups() -> Value {
     ])
 }
 
+fn assert_counts_and_references(fx: &Fixture, root: &str) {
+    for (args, json, text) in [
+        (
+            &["-n", "Border", "--count-by", "anchored"][..],
+            json!({"false":2}),
+            "anchored: 1 different\n2 false",
+        ),
+        (
+            &["--contains", "transparency=0.5", "--count-by", "className"],
+            json!({"Part":1}),
+            "className: 1 different\n1 Part",
+        ),
+        (
+            &[
+                "is:Part",
+                "--count-by",
+                "Transparency,Parent.Name",
+                "-l",
+                "1",
+            ],
+            json!({"Transparency": {".25":1, ".5":1, ".75":1}, "Parent.Name": {"Lobby":3}}),
+            "Transparency: 3 different\n1 .25\n2 more; --all or -l N shows more\nParent.Name: 1 different\n3 Lobby",
+        ),
+    ] {
+        let args = [&["f", "Workspace"], args, &["-r", root]].concat();
+        assert_eq!(fx.json(&args).ok(), json, "{args:?}");
+        assert_eq!(fx.text(&args).stdout.trim_end(), text, "{args:?}");
+    }
+    for (query, holds) in [
+        ("Value.Anchored=true", true),
+        ("Value.Anchored=true Value.Material=Wood", true),
+        ("Value.@Owner=Ada Value.Parent.Name=Lobby", true),
+        ("Value.Size.Y>8", false),
+        ("is:ObjectValue not Value.Transparency=0.5", false),
+    ] {
+        let found = fx.both(&[
+            "f",
+            "Workspace",
+            "is:ObjectValue",
+            "--where",
+            query,
+            "-F",
+            "id",
+            "-r",
+            root,
+        ]);
+        let expected = if holds {
+            json!([{"id": "target"}])
+        } else {
+            json!([])
+        };
+        assert_eq!(found, expected, "{query}");
+    }
+}
+
 #[test]
 fn find_filters_by_name_class_tag_property_attribute_and_fields() {
     let fx = Fixture::new("find-filters");
     let root = fx.path("");
     let run = |args: &[&str]| fx.both(&[&["f", "Workspace"], args, &["-r", &root]].concat());
     assert_eq!(run(&["-n", "Border"]), border_lookups());
-    assert_eq!(
-        run(&["-n", "Border", "--count-by", "anchored"]),
-        json!({"false":2})
-    );
-    assert_eq!(
-        run(&["--contains", "transparency=0.5", "--count-by", "className"]),
-        json!({"Part":1})
-    );
+    assert_counts_and_references(&fx, &root);
     assert!(
         fx.text(&["f", "--contains", "Source=buy", "-r", &root])
             .err()
@@ -38,7 +86,7 @@ fn find_filters_by_name_class_tag_property_attribute_and_fields() {
         json!([door_lookup()])
     );
     assert_eq!(
-        fx.both(&[
+        fx.json(&[
             "f",
             "*",
             "--contains",
@@ -49,7 +97,8 @@ fn find_filters_by_name_class_tag_property_attribute_and_fields() {
             "1",
             "-r",
             &root
-        ]),
+        ])
+        .ok(),
         json!({"Border":2})
     );
     assert_eq!(
@@ -105,6 +154,8 @@ fn find_filters_by_name_class_tag_property_attribute_and_fields() {
         "Owner=ada",
         "Tags=Interactive",
         "@Owner Weight>=2.5",
+        "Parent.Name=Lobby Anchored=true",
+        "Parent.Parent.Gravity=120 @Owner",
     ] {
         let found = run(&["--where", query]);
         assert_eq!(found, json!([door_lookup()]), "{query}");
@@ -880,6 +931,7 @@ fn set_property_where_writes_every_match_or_none() {
     let every_other = (1..60).step_by(2).map(|number| EditorInstancePath {
         path_segments: vec!["Workspace".into(), "Tile".into()],
         path_ordinals: vec![1, number],
+        ..Default::default()
     });
     let every_other = every_other.collect::<Vec<_>>();
     assert_eq!(

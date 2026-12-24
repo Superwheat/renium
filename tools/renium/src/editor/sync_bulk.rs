@@ -458,6 +458,7 @@ fn indexed_path(
             .map(|at| instances[*at].name.clone())
             .collect(),
         path_ordinals: hierarchy.iter().map(|at| ordinal(*at)).collect(),
+        ..Default::default()
     })
 }
 

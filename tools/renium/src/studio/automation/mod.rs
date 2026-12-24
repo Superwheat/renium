@@ -32,6 +32,7 @@ use crate::studio::bridge::{
 use crate::studio::fps::Lift;
 use crate::studio::input as input_inject;
 use crate::system::captures;
+use crate::system::picture_diff::{Comparison, Picture};
 
 mod console;
 pub(crate) mod device;
@@ -6528,6 +6529,14 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     } else {
         BridgeTarget::Edit
     };
+    let (before, taken_from) = match &args.same_as {
+        Some(before) => {
+            let (before, view) = Picture::read(before)?;
+            (Some(before), view)
+        }
+        None => (None, None),
+    };
+    let wanted = taken_from.as_ref().unwrap_or(&args.view);
     // On a Mac the window's picture has its frame around the view.
     let only_the_view = (cfg!(target_os = "macos") && args.like.is_some())
         .then(|| anyhow!("--like measures the 3D view alone"));
@@ -6537,6 +6546,11 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
             use_studio || client_is_in_studio(),
             "{refused}. A test client in a window of its own needs that; in `rbx play -s`, which has one player in Studio's window, `rbx sc` works without it"
         );
+        gui_capture::Source::View
+    } else if cfg!(target_os = "macos")
+        && (wanted.look_at.is_some() || before.is_some())
+        && (use_studio || client_is_in_studio())
+    {
         gui_capture::Source::View
     } else if use_studio {
         gui_capture::Source::Window(resolve_edit_window(bridge, probe_target)?)
@@ -6556,7 +6570,7 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     } else {
         BridgeTarget::Client
     };
-    let view = View::take(bridge, gui_target, player, &args.view, None)?;
+    let view = View::take(bridge, gui_target, player, wanted, None)?;
     // A picture of one thing is about that thing; another one also says what
     // is wrong on the screen and with what was built since the last one.
     let sees_ui = args.view.look_at.is_none()
@@ -6581,7 +6595,26 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
         }
         seen
     };
-    let picture = gui_capture::capture(args, bridge, gui_target, &source, &output, see);
+    let look = || {
+        let (width, height, rgba) = source.pixels(bridge, gui_target, player, &Value::Null)?;
+        anyhow::Ok(Picture {
+            width: width as usize,
+            height: height as usize,
+            rgba,
+        })
+    };
+    if let Some(before) = before {
+        let token = view.as_ref().map(|view| &view.token);
+        let compared = same_as((bridge, gui_target, player), &output, before, token, look);
+        view.map(|view| view.give_back(bridge, None)).transpose()?;
+        return compared;
+    }
+    let taken_from = view.as_ref().and_then(|view| view.exact.as_deref());
+    let picture = (taken_from.filter(|_| args.output.is_some()))
+        .map_or(Ok(()), |_| wait_for_still_view(look))
+        .and_then(|()| {
+            gui_capture::capture(args, bridge, gui_target, &source, &output, taken_from, see)
+        });
     let said = view.map(|view| view.give_back(bridge, None)).transpose();
     let mut picture = picture?;
     let named = args.view.look_at.is_some() || args.crop.is_some() || args.preview.is_some();
@@ -6630,6 +6663,63 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     Ok(result)
 }
 
+/// How often a view that differs is looked at again, to leave out what moves.
+const LOOKS_AGAIN: usize = 3;
+
+/// What comes into view with the camera loads its textures and details first.
+/// A picture that is kept to be compared with later ones waits for them.
+fn wait_for_still_view(look: impl Fn() -> Result<Picture>) -> Result<()> {
+    let mut last = look()?;
+    for _ in 0..LOOKS_AGAIN {
+        let comparison = Comparison::new(last, look()?);
+        if comparison.is_same() {
+            break;
+        }
+        last = comparison.after;
+    }
+    Ok(())
+}
+
+/// Whether the view still shows what the picture `before` does. A picture of
+/// both at the places that differ is all it leaves.
+fn same_as(
+    (bridge, target, player): (&BridgeServer, BridgeTarget, Option<&str>),
+    output: &Path,
+    before: Picture,
+    token: Option<&Value>,
+    look: impl Fn() -> Result<Picture>,
+) -> Result<Value> {
+    let mut comparison = Comparison::new(before, look()?);
+    for _ in 0..LOOKS_AGAIN {
+        if comparison.is_same() {
+            break;
+        }
+        comparison.look_again(look()?);
+    }
+    let (mut result, both) = comparison.told(|points| {
+        let mut said = bridge.call_for_selector(
+            "cameraCapture",
+            json!({ "action": "name", "token": token, "points": points }),
+            target,
+            player,
+        )?;
+        ensure_plugin_api_ok(&said)?;
+        Ok(serde_json::from_value(said["names"].take())?)
+    })?;
+    result["ok"] = json!(true);
+    if let Some(both) = both {
+        let (width, height) = (both.width as u32, both.height as u32);
+        input_inject::write_png(output, width, height, &both.rgba, None)?;
+        result["path"] = json!(output.display().to_string());
+        result["shows"] = json!(if width > height {
+            "before above, now below"
+        } else {
+            "before on the left, now on the right"
+        });
+    }
+    Ok(result)
+}
+
 /// What the plugin watches while a view is recorded: for how many seconds at
 /// most, and whether also the sounds a player hears.
 #[derive(Clone, Copy)]
@@ -6641,6 +6731,7 @@ pub(super) struct Watched {
 /// A camera the plugin holds, or an interface it hides, until given back.
 pub(super) struct View {
     token: Value,
+    exact: Option<String>,
     runtime: String,
     target: BridgeTarget,
     player: Option<String>,
@@ -6713,12 +6804,24 @@ impl View {
             });
         }
         let token = said["token"].take();
+        // A stored thing is shown by a copy, which has a path and no point.
+        let point = |value: &Value, given: &Option<String>| {
+            let axes = value.as_array().filter(|axes| axes.len() == 3);
+            let axes = axes.map(|axes| axes.iter().map(Value::to_string).collect::<Vec<_>>());
+            axes.map(|axes| axes.join(",")).or(given.clone())
+        };
+        let exact = args.look_at.is_some().then(|| CameraArgs {
+            look_at: point(&said["at"], &args.look_at),
+            from: point(&said["from"], &args.from),
+            fov: said["fov"].as_f64().or(args.fov),
+            ..args.clone()
+        });
         if said["held"] == false {
             said["note"] = json!(
                 "Studio did not hold this view; look at the picture before using it. Make the 3D view the active tab and retry"
             );
         }
-        for key in ["ok", "token", "held"] {
+        for key in ["ok", "token", "held", "at"] {
             said[key].take();
         }
         if let Some(from) = said["from"].as_array_mut() {
@@ -6728,6 +6831,7 @@ impl View {
         }
         Ok(Some(Self {
             token,
+            exact: exact.as_ref().map(serde_json::to_string).transpose()?,
             runtime,
             target,
             player: player.map(str::to_string),
@@ -7094,6 +7198,7 @@ pub(crate) fn shot_command(args: ShotArgs) -> Result<()> {
     run_input_command(
         op::SHOT,
         json!({
+            "sameAs": args.same_as.map(absolute_from_cwd),
             "output": output,
             "player": args.player,
             "studio": args.studio,

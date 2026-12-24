@@ -934,7 +934,10 @@ pub(crate) fn studio_paths(
     let service = bytecode_service_name(document, settings_file, "");
     let above = crate::project::storage::names_above(settings_file);
     let mut paths = build_editor_instance_paths_for_indices(document, &service, indices);
-    paths.values_mut().for_each(|path| path.put_below(&above));
+    for (index, path) in &mut paths {
+        path.put_below(&above);
+        path.settings_id = Some(document.instances[*index].settings_id.clone());
+    }
     paths
 }
 
@@ -968,14 +971,13 @@ pub(crate) fn stored_instance_path(
 }
 
 /// Luau that defines `at(target)`, the live instance a store path names, and
-/// `label(target)`, that path as text. A target is `{ names, ordinals }` with
-/// the service first, found as a service before a child of that name; an
-/// ordinal above 1 picks that one of the children that share the name, in the
-/// place's current child order. The store counts its siblings in the order
-/// the last pull or store edit left them, so the ordinal is a position, not
-/// an identity: it names the same instance only while the place keeps that
-/// order.
-pub(crate) const LUAU_AT: &str = "local function at(target) local names, ordinals = target[1], target[2] local ok, inst = pcall(game.FindService, game, names[1]) if not ok or not inst then inst = game:FindFirstChild(names[1]) end for i = 2, #names do if not inst then return nil end local want = ordinals[i] or 1 if want <= 1 then inst = inst:FindFirstChild(names[i]) else local seen, found = 0, nil for _, child in inst:GetChildren() do if child.Name == names[i] then seen += 1 if seen == want then found = child break end end end inst = found end end return inst end local function label(target) local parts = {} for i, name in target[1] do local ordinal = target[2][i] or 1 parts[i] = if ordinal > 1 then name .. '[' .. ordinal .. ']' else name end return table.concat(parts, '.') end ";
+/// `label(target)`, that path as text. A target is `{ names, ordinals, id }`
+/// with the service first, found as a service before a child of that name.
+/// `storedInstance` knows an instance that a pull or push met by its id. For
+/// any other an ordinal above 1 picks that one of the children that share the
+/// name, in the place's current child order, which names the same instance
+/// only while the place keeps the order of the store.
+pub(crate) const LUAU_AT: &str = "local function at(target) local names, ordinals = target[1], target[2] local known = storedInstance and target[3] and storedInstance(names[1], target[3]) if known and known.Name == names[#names] then return known end local ok, inst = pcall(game.FindService, game, names[1]) if not ok or not inst then inst = game:FindFirstChild(names[1]) end for i = 2, #names do if not inst then return nil end local want = ordinals[i] or 1 if want <= 1 then inst = inst:FindFirstChild(names[i]) else local seen, found = 0, nil for _, child in inst:GetChildren() do if child.Name == names[i] then seen += 1 if seen == want then found = child break end end end inst = found end end return inst end local function label(target) local parts = {} for i, name in target[1] do local ordinal = target[2][i] or 1 parts[i] = if ordinal > 1 then name .. '[' .. ordinal .. ']' else name end return table.concat(parts, '.') end ";
 
 /// The Luau literal of the target `at` resolves for a store path.
 pub(crate) fn luau_target(path: &EditorInstancePath) -> String {
@@ -985,8 +987,9 @@ pub(crate) fn luau_target(path: &EditorInstancePath) -> String {
         .map(usize::to_string)
         .collect::<Vec<_>>()
         .join(", ");
+    let id = (path.settings_id.as_ref()).map_or(String::new(), |id| format!(", {id:?}"));
     format!(
-        "{{ {}, {{{ordinals}}} }}",
+        "{{ {}, {{{ordinals}}}{id} }}",
         luau_string_list(&path.path_segments)
     )
 }
