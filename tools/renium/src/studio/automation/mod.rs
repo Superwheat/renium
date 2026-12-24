@@ -3916,6 +3916,18 @@ fn terminate_test_process(pid: u32) -> Result<()> {
     crate::studio::input::terminate_studio_process(pid)
 }
 
+/// Ends a Studio with the server and the players of a test it runs, which
+/// would go on without it.
+pub(crate) fn end_studio(pid: u32) -> Result<()> {
+    let tests = leftover_test_processes(pid);
+    crate::studio::input::terminate_studio_process(pid)?;
+    for test in tests {
+        terminate_test_process(test)
+            .with_context(|| format!("Studio is closed, but not its test process {test}"))?;
+    }
+    Ok(())
+}
+
 /// Gives this Edit window's test processes `grace` to exit and terminates the
 /// rest. Those in `exiting` end on their own and are left out.
 fn close_leftover_test_processes(

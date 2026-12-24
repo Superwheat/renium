@@ -269,6 +269,7 @@
 - `rbx sc --preview-set Enabled=true` works on the screen itself.
 - `looksWrong` also finds text in the color of its background, text too small to read, buttons hidden under a box, meshes that did not load and floating models that nothing can touch. New faults come first, and letters that look centered or boards inside an open frame no longer count.
 - A failed picture or recording no longer holds back later pushes or a Play start.
+- Closing a Studio that runs a test with several players (`rbx sx`, `rbx ro`) also ends the test's server and players, which went on in the background.
 - `rbx dev set` and `rbx dev off` no longer stall, for up to 15 seconds on the Mac and 22 on Windows.
 - A Luau chunk in Play may use `...`, as in Edit, and the error of a failed one is not told again by the next command.
 - Screenshots and recordings of the game no longer pick up Studio's panels while they open, close or resize. If a script tab covers the game, the capture says so right away.
