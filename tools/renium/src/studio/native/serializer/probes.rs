@@ -117,7 +117,9 @@ impl NativeOperation {
             }
             Self::ViewportCapture => "bridge capture",
             Self::LayoutSaving => "Studio saves its layout when a window closes normally",
-            Self::BackgroundLaunch => "Studio may take the focus when it starts",
+            Self::BackgroundLaunch => {
+                "Studio may take the focus when it starts, and the mouse for a game in the background"
+            }
             Self::InstanceLimit => "Studio refuses another window once enough are open",
             Self::SignIn => {
                 "Studio's own lock; Studios that start together can still sign the user out"

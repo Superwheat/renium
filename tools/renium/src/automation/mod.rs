@@ -32,6 +32,7 @@ mod script_query;
 pub(crate) mod sounds;
 mod stdio_proxy;
 pub(crate) mod studio_args;
+mod texts;
 pub(crate) mod tools;
 
 pub mod op {

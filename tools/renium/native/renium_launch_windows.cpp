@@ -595,7 +595,14 @@ static UINT backgroundCommand(UINT command)
     }
 }
 
-// The calls by which a module of Studio takes the user's focus.
+// The place a game in the background asked to hold the mouse at, in the client
+// area of the window whose mouse move made it ask. Windows would hold the
+// pointer of the program in front there.
+static HWND pointedWindow = nullptr;
+static HWND holdWindow = nullptr;
+static RECT holdArea{};
+
+// The calls by which a module of Studio takes the user's focus or mouse.
 // WH_CBT can refuse an activation only after Windows has taken the focus from
 // the user's window, and lets Studio's next one pass as an Explorer handoff,
 // so a Studio in the background must never ask. A user's click activates its
@@ -608,6 +615,9 @@ struct OwnCalls
     static inline decltype(&SetWindowPos) move;
     static inline decltype(&SetForegroundWindow) raise;
     static inline decltype(&SetFocus) focus;
+    static inline decltype(&ClipCursor) hold;
+    static inline decltype(&SetCursorPos) point;
+    static inline decltype(&SetCursor) draw;
 
     static BOOL WINAPI onShow(HWND window, int command)
     {
@@ -648,6 +658,31 @@ struct OwnCalls
         return mayTakeFocus("SetFocus", window) ? focus(window) : nullptr;
     }
 
+    static BOOL WINAPI onHold(const RECT* area)
+    {
+        holdWindow = nullptr;
+        if (holdsForeground())
+            return hold(area);
+        if (area)
+        {
+            holdWindow = pointedWindow;
+            holdArea = *area;
+            MapWindowPoints(nullptr, holdWindow, reinterpret_cast<POINT*>(&holdArea), 2);
+        }
+        return TRUE;
+    }
+
+    static BOOL WINAPI onPoint(int x, int y)
+    {
+        return !holdsForeground() || point(x, y);
+    }
+
+    // A game that holds the mouse hides the pointer over its view.
+    static HCURSOR WINAPI onDraw(HCURSOR cursor)
+    {
+        return draw(holdWindow && !holdsForeground() ? LoadCursorW(nullptr, IDC_ARROW) : cursor);
+    }
+
     template <class Call>
     static void guard(HMODULE module, const char* name, Call& original, Call guarded)
     {
@@ -670,11 +705,34 @@ struct OwnCalls
         guard(module, "SetWindowPos", move, onMove);
         guard(module, "SetForegroundWindow", raise, onRaise);
         guard(module, "SetFocus", focus, onFocus);
+        guard(module, "ClipCursor", hold, onHold);
+        guard(module, "SetCursorPos", point, onPoint);
+        guard(module, "SetCursor", draw, onDraw);
     }
 };
 
+// Studio asks for the mouse once, so the user's first move over the game in
+// front gives it.
+static LRESULT CALLBACK followMouse(int code, WPARAM removed, LPARAM data)
+{
+    const auto* message = reinterpret_cast<const MSG*>(data);
+    if (code == HC_ACTION && message->message == WM_MOUSEMOVE)
+    {
+        pointedWindow = message->hwnd;
+        if (pointedWindow == holdWindow && holdsForeground())
+        {
+            RECT area = holdArea;
+            MapWindowPoints(holdWindow, nullptr, reinterpret_cast<POINT*>(&area), 2);
+            OwnCalls<0>::onHold(&area);
+        }
+    }
+    return CallNextHookEx(nullptr, code, removed, data);
+}
+
 static void guardOwnCalls()
 {
+    [[maybe_unused]] static const HHOOK follows =
+        SetWindowsHookExW(WH_GETMESSAGE, followMouse, nullptr, GetCurrentThreadId());
     OwnCalls<0>::guard(nullptr);
     OwnCalls<1>::guard(L"qwindows.dll");
     OwnCalls<2>::guard(L"QtitanBase.dll");
@@ -866,7 +924,10 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumKeepLayout(
 {
     const auto* message = reinterpret_cast<const CWPSTRUCT*>(lparam);
     if (code >= 0 && message->message == WM_NULL && pinModule())
+    {
+        guardOwnCalls();
         renium_layout::attach(message->hwnd);
+    }
     return CallNextHookEx(nullptr, code, wparam, lparam);
 }
 

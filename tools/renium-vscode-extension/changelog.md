@@ -4,7 +4,7 @@
 
 ### New
 
-- **Test saving without touching real saves.** `rbx play --saves copy` and `rbx test --saves copy` start the unchanged game from its real saves and send every DataStore and MemoryStore write to a throwaway copy. The next test goes on with that copy, `--saves fresh` starts over. In a test with several players the first one plays with your saves. Windows only.
+- **Test saving without touching real saves.** `rbx play --saves copy` and `rbx test --saves copy` start the unchanged game from its real saves and send every DataStore and MemoryStore write to a throwaway copy. Badges are not awarded for real either. The next test goes on with that copy, `--saves fresh` starts over. In a test with several players the first one plays with your saves. Windows only.
 - `rbx play -s --seed 'Main/Player_{id}={"Coins":5}'` starts a test on that save. `rbx test --rejoin LUAU` leaves the game, joins it again and reads what was saved.
 - `saved("NAME")` in Edit shows a player's real saves under every spelling of the key, now and earlier, and repairs them unless the game has saved in between.
 - **Studio remembers your layout and settings right away.** Moving or resizing a window, panel or toolbar is saved within a second, also in the server and player windows of a test. Closing, crashing or updating Studio no longer loses it, and another open Studio no longer puts old values back. Windows only for now.
@@ -32,6 +32,7 @@
 - `--lit` on `rbx sc` and `rbx rs` lights a dark place for the picture, and a picture that is almost black says so.
 - `rbx sc --same-as before.png` tells whether a view still looks the same after a change.
 - `rbx sc --preview` opens the closed window of a screen by itself, or names the windows to choose from.
+- `rbx sc --size 1920x1080` writes a picture of exactly that size, for thumbnails and icons.
 - `rbx inp` waits for a still screen and answers with what the input changed: opened and closed windows, texts, stats, attributes, health, position and the sounds it played. `--read PATH` reads values without Luau.
 - `rbx inp ... --sample LUAU` reads a value every frame while the keys run and shows it beside the first run of the same call. `--frames-ms` and `--shot` take `--look-at`, `--from` and `--no-ui`.
 - Luau in Play knows the players and your modules by name: `DataService.get(me).Coins` needs no `require` or `GetPlayers`. `stand`, `dummy`, `change`, `till`, `rec` and `saved` cover the usual test steps.
@@ -46,10 +47,11 @@
 - **Animations without the Animation Editor.** An agent writes key poses in degrees or as places for hands and feet, and Renium makes the KeyframeSequence, mirrors the second half of a walk and keeps the feet from sliding. `rbx sc --look-at R15 --play Walk` shows eight poses side by side and says what is wrong with the motion: sliding feet, jumps in the loop, joints that bend the wrong way. Recordings in Play judge moving rigs and scripted cameras the same way.
 - **Large worlds from one file.** `rbx terrain world.luau --push` builds the ground from a height function or a PNG height map, adds water, caves, roads and scattered props, draws a map and names holes, places out of reach and things in the air.
 - **A design becomes Roblox UI.** `rbx mip StarterGui -m Shop.html --push` turns an HTML page into a ScreenGui in Scale, and `rbx sc -p 1 --like Shop.html` names every box and text that is off from the design, or from a picture of it.
+- **Games in other languages.** `rbx sg --untranslated` lists every text players read that no LocalizationTable has, `rbx mip LocalizationService -m Texts.csv` and `rbx mep` move tables in and out as CSV, and `rbx sc --preview PATH --language de,ar,long` shows a window in each language and names what only that one makes wrong.
 - **NPCs and values over time.** `rec(workspace.Enemies)` in Play says which NPCs got stuck, fell, stood in walls, shook or turned back and forth, and where. `rec("boss", function() return { phase = boss.Phase } end)` lists how any value changed.
 - **What a game sounds like.** `rbx rf SoundService` and `rbx rf FILE|ASSET_ID` tell length, loudness, hits, loops and faults of sounds without Studio. `rbx re` lists the sounds that played, when, how loud at the player's ear and what was wrong with them, and when the camera shook. On Windows it also hears clicks and crackling in the recording.
 - **Cars, lifts and ragdolls in numbers.** `rec(workspace.Car)` in Play tells top speed, acceleration, stopping distance, turning circle, whether it shakes, tips or stutters on a client, where a lift stops, what broke off and who was left behind.
-- **Several servers without Play.** `rbx l "local a, b = server(), server() ..."` loads your modules once per server in Edit, with memory stores, data stores and messages the servers share for that run. Test parties, matchmaking, global events and session locks there, with players who join, a server that crashes and time that is skipped.
+- **Several servers without Play.** `rbx l "local a, b = server(), server() ..."` loads your modules once per server in Edit, with memory stores, data stores and messages the servers share for that run. Test parties, teleports, matchmaking, receipts, badges, leaderboards, global events and session locks there, with players who join, a teleport that fails for one of them, a write whose answer is lost, a server that crashes and time that is skipped.
 - **A client that cheats.** `rbx lc 'return fuzz(REMOTE, GOOD ARGUMENTS)'` sends a remote every kind of wrong argument and 50 calls at once, and returns what the server answered.
 - `rbx lc --times 5 LUAU` runs the same code five times at once and counts the answers, and `--server LUAU` shows a server value before and after it: `server: 500 -> 400`.
 - `rbx perf -p 1 --repeat 300 LUAU` runs an action again and again and names what every run leaves behind: instances, connections, tables, memory.
@@ -186,6 +188,8 @@
 
 ### Bug fixes
 
+- A first-person game that runs in a Studio behind another window no longer holds your mouse on Windows, also in Studios you opened yourself. Switch to Studio and the game gets it with your first move.
+- `rbx inp move` and `drag` turn the camera of a game that holds the mouse, such as a first-person game.
 - Pushes go through while other programs write script files, and what a command did not send stays a change of the files.
 - A value newly added to a project file that Studio changed as well is named as a conflict instead of overwriting Studio's.
 - Editing one of several instances with the same name changes the right one, also when Studio lists them in another order. An edit that could mean several is refused, and Studio stays unchanged.

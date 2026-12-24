@@ -706,7 +706,9 @@ function BridgeScreen.create(gui, followSounds)
 			table.insert(texts, selected)
 			return texts
 		end
-		local nothing = if found.ownLook then `nothing but the look of {gui.pathOf(found.ownLook)}`
+		local turned = (workspace.CurrentCamera.CFrame.LookVector - watched.facing).Magnitude > 0.01
+		local nothing = if turned then "only the camera turned"
+			elseif found.ownLook then `nothing but the look of {gui.pathOf(found.ownLook)}`
 			elseif #found.restless > 0 then `nothing but what changes by itself: {table.concat(listed(found.restless, 4), "; ")}`
 			else "nothing on screen or on the player"
 		return if selected then `{nothing}; {selected}` else nothing
@@ -769,6 +771,7 @@ function BridgeScreen.create(gui, followSounds)
 		watched = {
 			state = state,
 			stats = stats(),
+			facing = workspace.CurrentCamera.CFrame.LookVector,
 			menu = gui.menuOpen(),
 			selected = followSelection(),
 			pressed = gui.lastPress.object,

@@ -1,7 +1,7 @@
 //! What the launch library takes over in a Studio to save its layout, to keep
-//! its windows in the background and to keep the user signed in: functions
-//! named in the library's own source, which Studio imports and its Qt
-//! libraries export.
+//! its windows in the background, to leave the user's mouse alone there and to
+//! keep the user signed in: functions named in the library's own source, which
+//! Studio imports and its Qt libraries export.
 use super::super::probes::SIGN_IN_NAMES;
 use super::*;
 use crate::project::workflows::windows_launch;
@@ -149,7 +149,7 @@ pub(super) fn probe_sign_in(
     Ok(report)
 }
 
-/// The calls that could take the user's focus, in Studio and in the libraries
+/// The calls that could take the user's focus or mouse, in Studio and in the libraries
 /// that make them for it: each goes to Windows or to the launch library.
 pub(super) fn probe_launch(
     memory: &ProcessMemory,
@@ -185,7 +185,7 @@ pub(super) fn probe_launch(
         .collect::<Vec<_>>();
     anyhow::ensure!(
         guarded.iter().any(|row| row["module"] == studio.name) && (missing.is_empty() || !complete),
-        "This Studio build no longer imports {missing:?}; its windows may take the focus another way"
+        "This Studio build no longer imports {missing:?}; it may take the focus or the mouse another way"
     );
     let mut report = json!({"calls": guarded});
     if memory.file.is_some() {
@@ -197,7 +197,6 @@ pub(super) fn probe_launch(
 pub(crate) fn keep_layout(pid: u32) {
     let result = modules(pid).and_then(|loaded| {
         let studio = studio_module(&loaded)?;
-        check(&studio.path)?;
         windows_launch::keep_layout(pid)?;
         probe(&ProcessMemory::open_read_only(pid)?, &loaded, studio)
     });
@@ -231,7 +230,10 @@ mod tests {
                 "SetWindowPlacement",
                 "SetWindowPos",
                 "SetForegroundWindow",
-                "SetFocus"
+                "SetFocus",
+                "ClipCursor",
+                "SetCursorPos",
+                "SetCursor"
             ]
         );
         assert_eq!(

@@ -66,9 +66,19 @@ pub(crate) fn rgba(png: &[u8]) -> Result<(Vec<u8>, (usize, usize))> {
     Ok((pixels, (frame.width as usize, frame.height as usize)))
 }
 
-/// The pixels each output pixel covers, with how much of each it covers; the
-/// shares of one output pixel add up to `from`.
+/// The pixels each output pixel covers, with how much of each it covers, or
+/// where it is one of more, the two it lies between; the shares of one output
+/// pixel add up to `from`.
 fn covered(from: usize, to: usize) -> Vec<Vec<(usize, u64)>> {
+    if to > from {
+        let between = |index: usize| {
+            let past = ((2 * index + 1) * from).saturating_sub(to);
+            let (at, share) = (past / (2 * to), past % (2 * to) * from / (2 * to));
+            let next = (at + 1).min(from - 1);
+            vec![(at, (from - share) as u64), (next, share as u64)]
+        };
+        return (0..to).map(between).collect();
+    }
     (0..to)
         .map(|index| {
             let (start, end) = (index * from, (index + 1) * from);
@@ -122,6 +132,24 @@ pub(crate) fn area_average(
         output.extend(sums.iter().map(|sum| ((sum + whole / 2) / whole) as u8));
     }
     output
+}
+
+/// The middle of a picture in the shape of `size` and at that size, and how
+/// many times larger than drawn it came out.
+pub(crate) fn cut_to(
+    rgba: &[u8],
+    (width, height): (usize, usize),
+    size: (usize, usize),
+) -> (Vec<u8>, f64) {
+    let fits = (width as f64 / size.0 as f64).min(height as f64 / size.1 as f64);
+    let side = |side: usize, most: usize| ((side as f64 * fits).round() as usize).clamp(1, most);
+    let (across, down) = (side(size.0, width), side(size.1, height));
+    let (left, top) = ((width - across) / 2, (height - down) / 2);
+    let cut = (top..top + down)
+        .flat_map(|row| &rgba[(row * width + left) * 4..][..across * 4])
+        .copied()
+        .collect::<Vec<_>>();
+    (area_average(&cut, (across, down), size, 4), 1. / fits)
 }
 
 /// Writes a number into 8-bit pixels, 12 pixels a character and 14 high, with
@@ -184,6 +212,15 @@ fn a_picture_is_shrunk_to_the_budget_and_keeps_its_shape_and_colors() {
         [45, 35]
     );
     assert_eq!(area_average(&[9, 8, 7, 6], (1, 1), (1, 1), 4), [9, 8, 7, 6]);
+    assert_eq!(
+        area_average(&[0, 80, 80, 80], (4, 1), (8, 1), 1),
+        [0, 20, 60, 80, 80, 80, 80, 80]
+    );
+    let gray = |light: [u8; 4]| light.iter().flat_map(|l| [*l; 4]).collect::<Vec<_>>();
+    let row = gray([9, 40, 60, 9]);
+    assert_eq!(cut_to(&row, (4, 1), (1, 1)).0, [40; 4]);
+    let (large, times) = cut_to(&row, (4, 1), (4, 2));
+    assert_eq!((large.len(), times), (32, 2.));
 
     let mut full = Vec::new();
     let mut encoder = png::Encoder::new(&mut full, 2199, 886);
