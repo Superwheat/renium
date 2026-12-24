@@ -57,9 +57,9 @@ use crate::settings::bytecode::{
 use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
 use crate::snapshot::export::PublishFiles;
 use crate::system::files::{
-    absolutize_under, canonical_path, create_output_writer, exact_path_key,
+    absolutize_under, canonical_path, check_utf8_name, create_output_writer, exact_path_key,
     is_service_settings_file_name, resolve_existing_project_root, service_settings_path,
-    validate_filesystem_instance_name, write_bytes_if_changed,
+    validate_filesystem_instance_name, write_bytes_if_changed, write_json_file,
 };
 use crate::system::text::few;
 
@@ -451,8 +451,9 @@ impl RbxPlaceFormat {
         });
         let mut writer = create_output_writer(&temporary)?;
         match self {
-            Self::Binary => rbx_binary::to_writer(&mut writer, dom, roots)
-                .with_context(|| format!("Failed to write {}", path.display())),
+            Self::Binary => {
+                rbx_binary::to_writer(&mut writer, dom, roots).map_err(anyhow::Error::from)
+            }
             Self::Xml => rbx_xml::to_writer(
                 &mut writer,
                 dom,
@@ -460,9 +461,10 @@ impl RbxPlaceFormat {
                 rbx_xml::EncodeOptions::new()
                     .property_behavior(rbx_xml::EncodePropertyBehavior::WriteUnknown),
             )
-            .with_context(|| format!("Failed to write {}", path.display())),
-        }?;
-        writer.flush()?;
+            .map_err(anyhow::Error::from),
+        }
+        .and_then(|()| Ok(writer.flush()?))
+        .with_context(|| format!("Failed to write {}", path.display()))?;
         drop(writer);
         crate::system::files::replace_file_with_backup(&temporary, path, "file")
     }
@@ -1178,6 +1180,7 @@ fn append_source_only_children(
     entries.sort_by_cached_key(|entry| entry.file_name().to_string_lossy().to_ascii_lowercase());
     for entry in entries {
         let path = entry.path();
+        check_utf8_name(&path)?;
         let physical_key = exact_path_key(&path);
         let physical_key = if cfg!(windows) || cfg!(target_os = "macos") {
             physical_key.to_ascii_lowercase()
@@ -2855,13 +2858,8 @@ fn record_import_base(root: &Path, place: &Path) -> Result<()> {
             .map(|elapsed| elapsed.as_secs())
             .unwrap_or_default(),
     });
-    let dir = root.join(".renium");
-    fs::create_dir_all(&dir)?;
-    fs::write(
-        dir.join(IMPORT_BASE_FILE),
-        serde_json::to_vec_pretty(&record)?,
-    )?;
-    Ok(())
+    let path = root.join(".renium").join(IMPORT_BASE_FILE);
+    write_json_file(&path, &record, false)
 }
 
 /// The place the project was imported from, remembered under `.renium/` so

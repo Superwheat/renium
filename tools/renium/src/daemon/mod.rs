@@ -1,9 +1,9 @@
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, BufWriter, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::process::Child;
 #[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -105,7 +105,19 @@ pub(super) fn cursor_poll(_args: CursorPollArgs) -> Result<()> {
     bail!("cursor-poll is only supported on Windows")
 }
 
+/// A daemon that cannot start tells why to the command that started it, which
+/// listens on `report_port`: its own output goes nowhere.
 pub(super) fn bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
+    let report_port = args.report_port;
+    run_bridge_daemon(args).inspect_err(|error| {
+        let starter = report_port.map(|port| TcpStream::connect(("127.0.0.1", port)));
+        if let Some(Ok(mut starter)) = starter {
+            let _ = write!(starter, "{error:#}");
+        }
+    })
+}
+
+fn run_bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
     // The command that started this daemon may carry a place pin; requests
     // bring their own, and threads outside a request must not inherit it.
     crate::studio::target::set_place_filter(None);
@@ -162,7 +174,6 @@ pub(super) fn bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
     spawn_daemon_control_server(
         &bridge_host,
         args.control_port,
-        &name,
         Arc::clone(&bridge),
         Arc::clone(&automation_state),
         args.bridge.wait_seconds,
@@ -261,25 +272,26 @@ fn check_for_available_update(state: Arc<automation::State>, running: Arc<Atomic
     });
 }
 
+/// Why the daemon cannot listen on `port`.
+pub(crate) fn port_error(port: u16, error: io::Error) -> anyhow::Error {
+    if error.kind() == io::ErrorKind::AddrInUse {
+        return anyhow::anyhow!(
+            "Port {port} is held by another program, or by the Renium of another user or home folder of this computer. End it, a Renium with `rbx dm stop` there, then run this again"
+        );
+    }
+    anyhow::Error::from(error).context(format!("Could not listen on port {port}"))
+}
+
 fn spawn_daemon_control_server(
     host: &str,
     port: u16,
-    name: &str,
     bridge: Arc<BridgeServer>,
     state: Arc<automation::State>,
     bridge_wait_seconds: f64,
 ) -> Result<()> {
     let bind_host = normalize_loopback_host(host)?;
-    let listener = TcpListener::bind((bind_host.as_str(), port)).with_context(|| {
-        let discoveries = daemon_discovery_write_paths(name)
-        .into_iter()
-        .map(|path| path.display().to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-        format!(
-            "Failed to bind daemon control on {bind_host}:{port}; check {discoveries}, then run `rbx daemon clean` or choose another --control-port"
-        )
-    })?;
+    let listener =
+        TcpListener::bind((bind_host.as_str(), port)).map_err(|error| port_error(port, error))?;
     state
         .authority
         .set(automation::authorization::Authority::initialize(
@@ -809,7 +821,8 @@ pub(super) fn daemon_control_endpoints() -> Vec<std::net::SocketAddr> {
         }
     }
 
-    if is_default_daemon() {
+    // Where this user has no key for it, another user's daemon has the port.
+    if is_default_daemon() && automation::authorization::has_key(DEFAULT_DAEMON_CONTROL_PORT) {
         push_daemon_endpoint(
             &mut out,
             &mut seen,
@@ -1103,54 +1116,26 @@ fn detach_daemon(command: &mut Command) {
 }
 
 #[cfg(unix)]
-fn spawn_shared_daemon(
-    executable: &Path,
-    ports: &str,
-    wait_seconds: f64,
-    control_port: u16,
-) -> io::Result<Option<Child>> {
+fn spawn_shared_daemon(executable: &Path, arguments: &[&OsStr]) -> io::Result<()> {
     let mut command = Command::new(executable);
     command
-        .arg("bd")
-        .arg("--ports")
-        .arg(ports)
-        .arg("--wait-seconds")
-        .arg(wait_seconds.to_string())
-        .arg("--control-port")
-        .arg(control_port.to_string())
+        .args(arguments)
         .env_remove("RENIUM_RESOURCE_LEASE")
         .env_remove("RENIUM_PLACE")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::null());
     detach_daemon(&mut command);
-    command.spawn().map(Some)
+    command.spawn().map(|_| ())
 }
 
 #[cfg(windows)]
-fn spawn_shared_daemon(
-    executable: &Path,
-    ports: &str,
-    wait_seconds: f64,
-    control_port: u16,
-) -> io::Result<Option<Child>> {
-    let wait = wait_seconds.to_string();
-    let control = control_port.to_string();
-    let args = [
-        std::ffi::OsStr::new("bd"),
-        std::ffi::OsStr::new("--ports"),
-        std::ffi::OsStr::new(ports),
-        std::ffi::OsStr::new("--wait-seconds"),
-        std::ffi::OsStr::new(&wait),
-        std::ffi::OsStr::new("--control-port"),
-        std::ffi::OsStr::new(&control),
-    ];
+fn spawn_shared_daemon(executable: &Path, arguments: &[&OsStr]) -> io::Result<()> {
     crate::project::workflows::windows_launch::spawn_detached_on_visible_desktop(
         executable,
-        &args,
+        arguments,
         &["RENIUM_RESOURCE_LEASE", "RENIUM_PLACE"],
     )
-    .map(|()| None)
 }
 
 pub(crate) fn ensure_shared_daemon(ports: &str, wait_seconds: f64) -> Result<()> {
@@ -1342,8 +1327,27 @@ fn named_daemon_block_taken<Bound>(
 
 fn ensure_shared_daemon_on(ports: &str, wait_seconds: f64, control_port: u16) -> Result<()> {
     let executable = std::env::current_exe().context("Cannot locate the Renium executable")?;
-    let mut daemon = spawn_shared_daemon(&executable, ports, wait_seconds, control_port)
-        .context("Could not start the Renium daemon")?;
+    let reports = TcpListener::bind(("127.0.0.1", 0)).context("No local port is free")?;
+    reports.set_nonblocking(true)?;
+    let report_port = reports.local_addr()?.port();
+    let [wait, control, report] = [
+        wait_seconds.to_string(),
+        control_port.to_string(),
+        report_port.to_string(),
+    ];
+    let arguments = [
+        "bd",
+        "--ports",
+        ports,
+        "--wait-seconds",
+        &wait,
+        "--control-port",
+        &control,
+        "--report-port",
+        &report,
+    ]
+    .map(OsStr::new);
+    spawn_shared_daemon(&executable, &arguments).context("Could not start the Renium daemon")?;
     // Another daemon that won the block answers on it too, and the record of
     // one that was killed names it still: only what commands will ask counts.
     let ready = || {
@@ -1356,34 +1360,22 @@ fn ensure_shared_daemon_on(ports: &str, wait_seconds: f64, control_port: u16) ->
         })
     };
     let mut deadline = Instant::now() + SHARED_DAEMON_START_TIMEOUT;
-    let mut said = String::new();
-    while Instant::now() < deadline {
-        if ready() {
-            return Ok(());
+    let mut failure = format!("no answer within 15 s on control port {control_port}");
+    while !ready() {
+        if Instant::now() >= deadline {
+            bail!("The Renium daemon did not start: {failure}");
         }
-        // One that ended may have lost its ports to another, which is then
-        // about to answer.
-        let ended = daemon.take_if(|daemon| matches!(daemon.try_wait(), Ok(Some(_))));
-        if let Some(mut stderr) = ended.and_then(|daemon| daemon.stderr) {
-            let _ = stderr.read_to_string(&mut said);
-            deadline = deadline.min(Instant::now() + Duration::from_secs(2));
+        if let Ok((mut report, _)) = reports.accept() {
+            report.set_nonblocking(false)?;
+            report.set_read_timeout(Some(Duration::from_secs(1)))?;
+            failure.clear();
+            let _ = report.read_to_string(&mut failure);
+            // The one another command starts at this moment can still come.
+            deadline = Instant::now() + Duration::from_secs(1);
         }
         thread::sleep(Duration::from_millis(25));
     }
-    if ready() {
-        return Ok(());
-    }
-    let error = |line| {
-        serde_json::from_str::<Value>(line).ok()?["error"]
-            .as_str()
-            .map(str::to_owned)
-    };
-    match said.lines().rev().find_map(error) {
-        Some(error) => bail!("The Renium daemon ended as it started: {error}"),
-        None => {
-            bail!("Renium daemon did not become ready within 15s on control port {control_port}")
-        }
-    }
+    Ok(())
 }
 
 pub(crate) fn try_daemon_project_root(project_root: &Path) -> Result<Option<PathBuf>> {

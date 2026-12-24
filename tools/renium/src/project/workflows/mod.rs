@@ -451,14 +451,19 @@ pub fn run_init(args: InitArgs) -> Result<()> {
     }
     if baseplate {
         plan.create.push("instances/".to_string());
+        // A store that is missing would be pulled from the place open in Studio.
         let resolve = |service: &str| {
-            crate::bytecode::resolve_bytecode_settings_file(
+            let (store, service) = crate::bytecode::resolve_bytecode_settings_file(
                 None,
                 Some(service),
                 None,
                 &root,
                 &source_root,
-            )
+            )?;
+            if !store.exists() {
+                crate::bytecode::make_store(&store, &service)?;
+            }
+            Ok((store, service))
         };
         // The stores stand first: what is missing in them would be pulled from
         // the Studio that happens to be open, which shows another place.

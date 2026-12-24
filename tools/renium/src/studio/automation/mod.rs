@@ -5109,7 +5109,7 @@ fn play_virtual_input(
     player: Option<&str>,
     actions: Vec<Value>,
 ) -> Result<Value> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     let _shield = {
         let pid = bridge.studio_pid_for_selector(BridgeTarget::Client, player)?;
         let window = input_inject::window_for_pid(pid, client_viewport_size(bridge, player))?;
@@ -6769,7 +6769,8 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
             "{refused}. A test client in a window of its own needs that; in `rbx play -s`, which has one player in Studio's window, `rbx sc` works without it"
         );
         #[cfg(target_os = "linux")]
-        let _ = input_inject::restore_window(&resolve_edit_window(bridge, probe_target)?);
+        let _ =
+            (bridge.studio_pid_for_selector(probe_target, None)).and_then(input_inject::bring_back);
         gui_capture::Source::View
     } else if cfg!(target_os = "macos")
         && (wanted.look_at.is_some() || before.is_some())

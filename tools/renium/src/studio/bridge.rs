@@ -2027,11 +2027,8 @@ impl BridgeServer {
         let mut listening = Vec::new();
         let mut listeners = Vec::with_capacity(ports.len());
         for port in ports {
-            let listener = launch_forward::bind_bridge_port(&bind_host, *port).with_context(|| {
-                format!(
-                    "Failed to bind bridge server on {bind_host}:{port}; close the Renium process using that port or run `rbx daemon list` and `rbx daemon stop --all`"
-                )
-            })?;
+            let listener = launch_forward::bind_bridge_port(&bind_host, *port)
+                .map_err(|error| crate::daemon::port_error(*port, error))?;
             listening.push(listener.local_addr().with_context(|| {
                 format!("Failed to read the bridge listener address on {bind_host}:{port}")
             })?);
