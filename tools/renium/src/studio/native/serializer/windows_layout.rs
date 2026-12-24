@@ -1,8 +1,10 @@
 //! What the launch library takes over in a Studio to save its layout, to keep
 //! its windows in the background, to leave the user's mouse alone there and to
 //! keep the user signed in: functions named in the library's own source, which
-//! Studio imports and its Qt libraries export.
+//! Studio imports and its Qt libraries export. It also keeps the shader cache
+//! of the graphics driver out of Studio's memory and counts what it did.
 use super::super::probes::SIGN_IN_NAMES;
+use super::fps::remote_export_address;
 use super::*;
 use crate::project::workflows::windows_launch;
 use serde_json::{Value, json};
@@ -154,6 +156,40 @@ pub(super) fn probe_sign_in(
     Ok(report)
 }
 
+/// What the launch library counted when it last looked at the shader cache the
+/// graphics driver maps.
+pub(super) fn probe_shader_cache(memory: &ProcessMemory, loaded: &[ModuleEntry]) -> Result<Value> {
+    /// `kLarge` in the library: more than this never stays resident after a look.
+    const LARGE: u64 = 256 << 20;
+    if memory.file.is_some() {
+        return Err(Unjudged::RunningOnly("the shader cache its graphics driver maps").into());
+    }
+    let report = loaded
+        .iter()
+        .filter(|module| module.name.eq_ignore_ascii_case("renium-launch.dll"))
+        .find_map(|module| remote_export_address(memory, module, "ReniumShaderCache").ok())
+        .context("This Studio started without Renium's part for the shader cache; restart it while Renium runs")?;
+    let report = memory.read_vec(report, 56)?;
+    let count = |index: usize| read_u64(&report, index * 8);
+    let (wait, resident) = (count(0)?, count(3)?);
+    if wait == 0 {
+        return Err(
+            Unjudged::Unsupported("RENIUM_NO_STUDIO_PATCHES=1 is set for this Studio").into(),
+        );
+    }
+    anyhow::ensure!(
+        resident < LARGE,
+        "{} MB of the shader cache stayed in Studio's memory",
+        resident >> 20
+    );
+    Ok(json!({
+        "checks": count(1)?, "secondsToNextCheck": wait / 1000,
+        "mappedMB": count(2)? >> 20, "residentMB": resident >> 20,
+        "releases": count(4)?, "lastReleasedMB": count(5)? >> 20, "lastReleaseMs": count(6)?,
+        "contract": "Windows memory functions and the name of the driver's file; no engine offsets",
+    }))
+}
+
 /// The calls that could take the user's focus or mouse, in Studio and in the libraries
 /// that make them for it: in a running Studio each goes to the launch library.
 pub(super) fn probe_launch(
@@ -203,6 +239,7 @@ pub(crate) fn keep_layout(pid: u32) {
     for operation in [
         NativeOperation::LayoutSaving,
         NativeOperation::BackgroundLaunch,
+        NativeOperation::ShaderCache,
     ] {
         let _ = super::super::probes::run(pid, "", operation);
     }

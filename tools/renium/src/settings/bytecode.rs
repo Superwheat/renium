@@ -28,6 +28,9 @@ pub(crate) mod property_edit;
 #[path = "blocks.rs"]
 pub(crate) mod blocks;
 
+#[path = "outline.rs"]
+pub(crate) mod outline;
+
 #[path = "captured.rs"]
 pub(crate) mod captured;
 #[cfg(test)]
@@ -2320,6 +2323,7 @@ fn collect_settings_bytecode_chunk<'a>(
 }
 
 /// Counts the strings of an instance's record: its id, name and class.
+#[cfg(test)]
 fn collect_settings_record_strings<'a>(
     out: &mut SettingsBinaryCollection<'a>,
     instance: &'a SettingsBytecodeInstance,
@@ -2415,6 +2419,7 @@ fn document_reference_lookup(
     }
 }
 
+#[cfg(test)]
 fn encode_settings_bytecode_payload_collected(
     document: &SettingsBytecode,
     lookup: &SettingsBinaryInstanceLookup<'_>,
@@ -6470,6 +6475,18 @@ pub(crate) fn for_each_reference(value: &Value, visit: &mut impl FnMut(&Map<Stri
         }
         _ => {}
     }
+}
+
+/// The rows the references inside `values` name by position.
+pub(crate) fn positions_named<'v>(values: impl Iterator<Item = &'v Value>) -> Vec<usize> {
+    let mut named = Vec::new();
+    for value in values {
+        for_each_reference(value, &mut |reference| {
+            let at = reference.get("instanceIndex");
+            named.extend(at.and_then(settings_reference_index));
+        });
+    }
+    named
 }
 
 fn holds_reference(value: &Value) -> bool {

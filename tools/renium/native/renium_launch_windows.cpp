@@ -5,6 +5,7 @@
 #include <cwchar>
 
 #include "renium_layout_windows.h"
+#include "renium_shader_cache_windows.h"
 #include "renium_sign_in_windows.h"
 
 static DWORD rootPid = 0;
@@ -308,14 +309,6 @@ static bool savedMaximized()
     return maximized(reinterpret_cast<const BYTE*>(data), size);
 }
 
-// Studio can save a maximized frame as a work-area-sized normal window.
-// Qt shifts it down to keep the title bar on screen, so compare sizes.
-static bool matchesWorkArea(RECT rect, RECT work)
-{
-    return rect.right - rect.left == work.right - work.left
-        && rect.bottom - rect.top == work.bottom - work.top;
-}
-
 // ShowWindow cannot maximize a window without activating it.
 static void maximize(HWND window)
 {
@@ -339,11 +332,7 @@ static void maximize(HWND window)
 
 static void restoreMaximized(HWND window)
 {
-    MONITORINFO info{sizeof(info)};
-    RECT rect{};
-    if (!IsIconic(window) && GetWindowRect(window, &rect)
-        && GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &info)
-        && (matchesWorkArea(rect, info.rcWork) || savedMaximized()))
+    if (!IsIconic(window) && (renium_layout::fillsWorkArea(window) || (!userSelectedStudio && savedMaximized())))
         maximize(window);
 }
 
@@ -526,7 +515,7 @@ static LRESULT CALLBACK launchWindowProc(
     {
         restoreEditLayout = false;
         const LRESULT result = DefSubclassProc(window, message, wparam, lparam);
-        if (!userSelectedStudio && IsWindowVisible(window))
+        if (IsWindowVisible(window))
             restoreMaximized(window);
         return result;
     }
@@ -826,6 +815,7 @@ static void armCurrentThread()
     ReniumConfigureLaunch(pid);
     if (pinModule())
     {
+        renium_shader_cache::start();
         renium_sign_in::install();
         guardOwnCalls();
         SetWindowsHookExW(WH_CBT, ReniumLaunchHook, nullptr, GetCurrentThreadId());
@@ -869,6 +859,7 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumBootstrapCbtHook(
         STARTUPINFOW startup{};
         GetStartupInfoW(&startup);
         restoreEditLayout = (startup.dwFlags & STARTF_USESHOWWINDOW) && startup.wShowWindow == SW_SHOWNA;
+        renium_layout::repairSavedFrame();
         armCurrentThread();
         renium_layout::install();
         return handleCbtEvent(code, wparam, lparam);
@@ -908,6 +899,7 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumKeepLayout(
     const auto* message = reinterpret_cast<const CWPSTRUCT*>(lparam);
     if (code >= 0 && message->message == WM_NULL && pinModule())
     {
+        renium_shader_cache::start();
         guardOwnCalls();
         renium_layout::attach(message->hwnd);
     }
@@ -920,7 +912,11 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumKeepSignIn(
     LPARAM lparam)
 {
     if (code >= 0 && !renium_sign_in::mainThread && pinModule())
+    {
+        renium_shader_cache::start();
+        renium_layout::repairSavedFrame();
         renium_sign_in::install();
+    }
     return CallNextHookEx(nullptr, code, wparam, lparam);
 }
 

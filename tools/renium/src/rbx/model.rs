@@ -55,6 +55,7 @@ use crate::settings::bytecode::{
     settings_reference_index,
 };
 use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
+use crate::snapshot::export::PublishFiles;
 use crate::system::files::{
     absolutize_under, canonical_path, create_output_writer, exact_path_key,
     is_service_settings_file_name, resolve_existing_project_root, service_settings_path,
@@ -1646,6 +1647,26 @@ impl RbxPlaceDocument<'_> {
         })
     }
 
+    /// Gives each Script of a store file its RunContext, which names its
+    /// source file.
+    fn read_script_contexts(&mut self) -> Result<()> {
+        let Self::File {
+            structure, bytes, ..
+        } = self
+        else {
+            return Ok(());
+        };
+        let scripts = (0..structure.instances.len())
+            .filter(|index| structure.instances[*index].class_name == "Script")
+            .collect::<Vec<_>>();
+        if scripts.is_empty() {
+            return Ok(());
+        }
+        let columns = crate::settings::bytecode::property_edit::retained_row_columns(bytes)?;
+        let context = crate::editor::paths::SOURCE_PATH_CONTEXT_PROPERTY;
+        columns.give(structure, &scripts, context)
+    }
+
     fn into_consumable(self) -> Self {
         match self {
             Self::Shared(document) => match Arc::try_unwrap(document) {
@@ -1678,6 +1699,9 @@ impl RbxPlaceDocument<'_> {
         };
         let mut columns = crate::settings::bytecode::property_edit::retained_row_columns(&bytes)?;
         drop(bytes);
+        for row in &mut structure.instances {
+            row.properties.clear();
+        }
         // The structure and columns came from one captured file snapshot.
         let count = structure.instances.len();
         if count != 0 {
@@ -1984,6 +2008,9 @@ pub(crate) fn prepare_rbx_place<'a>(
             };
             let mut actual_source_paths = HashMap::new();
             let mut left_folders = Vec::new();
+            if merge_source_files {
+                document.read_script_contexts()?;
+            }
             if merge_source_files
                 && settings_file.exists()
                 && let Some(scripts) = ServiceScripts::ahead_of(&settings_file, &document)?
@@ -3175,7 +3202,7 @@ impl ProjectPlace {
         {
             record_import_base(project_root, output)?;
         }
-        Ok(self.dom.descendants().count() - 1)
+        Ok(self.dom.instance_count() - 1)
     }
 }
 
@@ -3217,11 +3244,14 @@ pub(crate) fn bytecode_export_place(mut args: BytecodeExportPlaceArgs) -> Result
         .parent()
         .and_then(|folder| canonical_path(folder).ok())
         .is_some_and(|folder| folder.starts_with(&project_root));
-    let built_from = kept_in_project
-        .then(|| crate::snapshot::export::collect_publish_hashes(&project_root, &scopes))
+    let found = kept_in_project
+        .then(|| PublishFiles::find(&project_root, &scopes))
         .transpose()?;
-    let mut place =
-        ProjectPlace::build(&project_root, active_root, services, args.base.as_deref())?;
+    let (place, built_from) = rayon::join(
+        || ProjectPlace::build(&project_root, active_root, services, args.base.as_deref()),
+        || found.map(PublishFiles::unchanged),
+    );
+    let mut place = place?;
     if let Some(base) = place.base.as_ref().filter(|_| named && args.base.is_none()) {
         place.notes.insert(
             0,
@@ -3233,8 +3263,20 @@ pub(crate) fn bytecode_export_place(mut args: BytecodeExportPlaceArgs) -> Result
         );
     }
     place.notes.extend(unbuilt);
-    let instances = place.write(&project_root, &args.output, format)?;
-    if let Some(files) = built_from {
+    let instances = {
+        let _span = crate::app::profile::span("place written");
+        place.write(&project_root, &args.output, format)?
+    };
+    let ProjectPlace {
+        dom,
+        services,
+        base,
+        notes,
+        roots,
+    } = place;
+    rayon::spawn(move || drop(dom));
+    if let Some(files) = built_from.transpose()? {
+        let _span = crate::app::profile::span("place remembered");
         crate::automation::reconcile::remember_place(&project_root, &output, &scopes, &files)?;
     }
     let base_source = match args.base {
@@ -3246,12 +3288,12 @@ pub(crate) fn bytecode_export_place(mut args: BytecodeExportPlaceArgs) -> Result
             "ok": true,
             "output": args.output,
             "format": format.label(),
-            "services": place.services,
-            "serviceCount": place.roots.len(),
+            "services": services,
+            "serviceCount": roots.len(),
             "instances": instances,
-            "base": place.base,
-            "baseSource": place.base.is_some().then_some(base_source),
-            "warning": (!place.notes.is_empty()).then(|| place.notes.join("\n")),
+            "base": base,
+            "baseSource": base.is_some().then_some(base_source),
+            "warning": (!notes.is_empty()).then(|| notes.join("\n")),
         }),
         args.pretty,
     )

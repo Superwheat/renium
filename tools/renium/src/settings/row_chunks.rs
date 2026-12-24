@@ -310,6 +310,22 @@ impl RetainedRowColumns {
         Ok(())
     }
 
+    /// Gives the rows at `rows` their stored values of the property `name`,
+    /// before any row is read.
+    pub(crate) fn give(
+        &self,
+        document: &mut SettingsBytecode,
+        rows: &[usize],
+        name: &str,
+    ) -> Result<()> {
+        match &self.blocks {
+            Some(blocks) => blocks.give(document, rows, name),
+            None => {
+                self.project_properties(document, |held| held == name, |_, _, value| Some(value))
+            }
+        }
+    }
+
     /// Project small cross-row facts before consuming values, without retaining
     /// any other row's values. Projection does not advance the main read cursors.
     pub(crate) fn project_properties(

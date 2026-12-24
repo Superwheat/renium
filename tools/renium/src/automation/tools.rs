@@ -1,5 +1,4 @@
 use std::cell::OnceCell;
-use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,7 +13,9 @@ use serde_json::{Value, json};
 
 use crate::app::mcp::checks::quoted;
 use crate::app::output::{automation_token, print_json_output};
-use crate::automation::luau_outline::{LuauPart, Part, luau_functions, luau_parts};
+use crate::automation::luau_outline::{
+    LuauPart, Part, luau_functions, luau_functions_around, luau_parts,
+};
 use crate::automation::{BoundContext, Failure, op};
 use crate::bytecode::references::PlacedStores;
 use crate::cli::{
@@ -2420,7 +2421,7 @@ impl Searched<'_> {
     /// The lines of each script that the query matches.
     fn lines(&self, request: &ScriptGrep, query: &Query) -> Hits {
         let excluded = excluded_text(request);
-        let lines = self.scripts.iter().map(|(path, source)| {
+        let lines = self.scripts.par_iter().map(|(path, source)| {
             let lines = source.lines().enumerate().filter(|(index, line)| {
                 query.matches(line) && !excluded(line) && self.scopes.holds_line(path, index + 1)
             });
@@ -2590,13 +2591,14 @@ struct MatchedScript<'a> {
 
 /// Tells of each text that several scripts have once, with the first of them.
 fn without_copies(scripts: Vec<MatchedScript>) -> Vec<MatchedScript> {
-    let mut first = HashMap::<_, usize>::new();
+    let mut of_length = HashMap::<usize, Vec<usize>>::new();
     let mut kept = Vec::<MatchedScript>::with_capacity(scripts.len());
     for script in scripts {
-        match first.entry(script.source) {
-            Entry::Occupied(at) => kept[*at.get()].copies.push(script.path),
-            Entry::Vacant(at) => {
-                at.insert(kept.len());
+        let alike = of_length.entry(script.source.len()).or_default();
+        match alike.iter().find(|&&at| kept[at].source == script.source) {
+            Some(&at) => kept[at].copies.push(script.path),
+            None => {
+                alike.push(kept.len());
                 kept.push(script);
             }
         }
@@ -2759,7 +2761,7 @@ fn script_grep_lines(
     let result = |&index: &usize| {
         let (script, shown) = (&scripts[index], &shown[index]);
         let lines = script.source.lines().collect::<Vec<_>>();
-        let mut hits = match only {
+        let mut hits: Vec<Value> = match only {
             Some(query) => shown
                 .iter()
                 .flat_map(|&line| {
@@ -2780,7 +2782,7 @@ fn script_grep_lines(
         mark_shown(&mut result, shown.len(), script);
         result
     };
-    let mut results = listed.iter().map(result).collect::<Vec<_>>();
+    let mut results = listed.par_iter().map(result).collect::<Vec<_>>();
     if text {
         // Every script with a hit is parsed for its functions, side by side.
         let enclosing = listed.par_iter().map(|&index| {
@@ -2823,7 +2825,7 @@ fn function_handle<'a>(function: &'a LuauPart, functions: &[LuauPart]) -> &'a st
 /// the name `--fn` takes and its lines. A script that does not parse, and one
 /// whose hits are all outside its functions, has none.
 fn enclosing_functions(source: &str, hits: &[usize]) -> Option<Value> {
-    let functions = luau_functions(source).ok()?;
+    let functions = luau_functions_around(source, hits).ok()?;
     let enclosing = hits_by_function(&functions, hits)
         .into_iter()
         .filter_map(|(function, _)| function)

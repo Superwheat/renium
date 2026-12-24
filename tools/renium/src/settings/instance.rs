@@ -127,37 +127,29 @@ pub(crate) fn remove_instances_at_indices(
     }
     crate::settings::tree::count_whole_store_pass();
 
-    let mut children_by_parent = vec![Vec::new(); document.instances.len()];
-    for (index, instance) in document.instances.iter().enumerate() {
-        if let Some(parent_index) = instance.parent_index
-            && let Some(children) = children_by_parent.get_mut(parent_index)
-        {
-            children.push(index);
-        }
+    let count = document.instances.len();
+    let mut gone = vec![false; count];
+    for index in target_indices {
+        gone[*index] = true;
     }
-
-    let mut remove_set = target_indices.iter().copied().collect::<HashSet<_>>();
     if recursive {
-        let mut stack = target_indices.to_vec();
-        while let Some(parent_index) = stack.pop() {
-            for child_index in children_by_parent
-                .get(parent_index)
-                .map_or(&[][..], Vec::as_slice)
-            {
-                if remove_set.insert(*child_index) {
-                    stack.push(*child_index);
+        // One pass finds everything below, unless a child stands before its parent.
+        let mut again = true;
+        while std::mem::take(&mut again) {
+            for (index, instance) in document.instances.iter().enumerate() {
+                if let Some(parent) = instance.parent_index.filter(|parent| *parent < count)
+                    && gone[parent]
+                    && !std::mem::replace(&mut gone[index], true)
+                {
+                    again = true;
                 }
             }
         }
     } else {
         // Kept descendants move up to the nearest ancestor that survives.
-        for index in 0..document.instances.len() {
-            if remove_set.contains(&index) {
-                continue;
-            }
+        for index in (0..count).filter(|index| !gone[*index]) {
             let mut parent = document.instances[index].parent_index;
-            while let Some(parent_index) = parent
-                && remove_set.contains(&parent_index)
+            while let Some(parent_index) = parent.filter(|parent| gone.get(*parent) == Some(&true))
             {
                 parent = document.instances[parent_index].parent_index;
             }
@@ -165,32 +157,21 @@ pub(crate) fn remove_instances_at_indices(
         }
     }
 
-    let mut old_to_new = vec![None; document.instances.len()];
-    let mut next_index = 0usize;
-    for (index, mapped_index) in old_to_new.iter_mut().enumerate() {
-        if remove_set.contains(&index) {
-            continue;
-        }
-        *mapped_index = Some(next_index);
-        next_index += 1;
-    }
-
-    let mut next_instances = Vec::with_capacity(next_index);
-    for (index, mut instance) in document.instances.drain(..).enumerate() {
-        if remove_set.contains(&index) {
-            continue;
-        }
-        instance.parent_index = instance
-            .parent_index
-            .and_then(|parent_index| old_to_new.get(parent_index).copied().flatten());
-        next_instances.push(instance);
-    }
-    document.instances = next_instances;
+    let mut kept = 0..;
+    let old_to_new = gone.iter().map(|gone| match gone {
+        true => None,
+        false => kept.next(),
+    });
+    let old_to_new = old_to_new.collect::<Vec<_>>();
+    let mut places = old_to_new.iter();
+    document.instances.retain_mut(|instance| {
+        let parent = instance.parent_index;
+        instance.parent_index = parent.and_then(|parent| old_to_new.get(parent).copied().flatten());
+        places.next().is_some_and(Option::is_some)
+    });
     remap_ref_indices(document, &old_to_new);
 
-    let mut removed = remove_set.into_iter().collect::<Vec<_>>();
-    removed.sort_unstable();
-    Ok(removed)
+    Ok((0..count).filter(|index| gone[*index]).collect())
 }
 
 /// Studio puts an instance that gets a new parent after the children that
@@ -220,7 +201,7 @@ pub(crate) fn order_reparented_instances_last(
                     && now.settings_id == was.settings_id
             },
         );
-    if unchanged {
+    if unchanged || stands_in_order(document, before) {
         return None;
     }
     let before_by_id = before
@@ -296,6 +277,38 @@ pub(crate) fn order_reparented_instances_last(
     let mapped = old_to_new.iter().copied().map(Some).collect::<Vec<_>>();
     remap_ref_indices(document, &mapped);
     Some(old_to_new)
+}
+
+/// Whether `document` holds what is left of `before` in the order and under
+/// the parents of `before`, with only new instances behind it.
+fn stands_in_order(document: &SettingsBytecode, before: &SettingsBytecode) -> bool {
+    let mut was_at = Vec::with_capacity(document.instances.len());
+    let mut held = before.instances.iter().enumerate();
+    for instance in &document.instances {
+        let id = instance.settings_id.as_str();
+        let Some((at, was)) = held.find(|(_, was)| was.settings_id == id) else {
+            break;
+        };
+        let parent = match instance.parent_index.map(|parent| was_at.get(parent)) {
+            None => None,
+            Some(Some(parent)) => Some(*parent),
+            Some(None) => return false,
+        };
+        if parent != was.parent_index {
+            return false;
+        }
+        was_at.push(at);
+    }
+    let new = document.instances.iter().enumerate().skip(was_at.len());
+    let mut ids = HashSet::new();
+    for (index, instance) in new {
+        if instance.parent_index.is_some_and(|parent| parent >= index) {
+            return false;
+        }
+        ids.insert(instance.settings_id.as_str());
+    }
+    let mut held = before.instances.iter();
+    ids.is_empty() || !held.any(|was| ids.contains(was.settings_id.as_str()))
 }
 
 fn remap_ref_indices(document: &mut SettingsBytecode, old_to_new: &[Option<usize>]) {
