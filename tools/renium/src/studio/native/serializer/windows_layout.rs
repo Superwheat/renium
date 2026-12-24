@@ -81,7 +81,12 @@ pub(super) fn probe(
 ) -> Result<Value> {
     check(&studio.path)?;
     let mut complete = true;
-    for library in ["Qt5Core.dll", "Qt5Widgets.dll", "QtitanDocking.dll"] {
+    for library in [
+        "Qt5Core.dll",
+        "Qt5Gui.dll",
+        "Qt5Widgets.dll",
+        "QtitanDocking.dll",
+    ] {
         let names = needs()
             .filter(|need| need.library == library)
             .map(|need| need.name)
@@ -150,14 +155,14 @@ pub(super) fn probe_sign_in(
 }
 
 /// The calls that could take the user's focus or mouse, in Studio and in the libraries
-/// that make them for it: each goes to Windows or to the launch library.
+/// that make them for it: in a running Studio each goes to the launch library.
 pub(super) fn probe_launch(
     memory: &ProcessMemory,
     loaded: &[ModuleEntry],
     studio: &ModuleEntry,
 ) -> Result<Value> {
     let calls = quoted_after("guard(module, ").collect::<Vec<_>>();
-    let (mut guarded, mut complete) = (Vec::new(), true);
+    let (mut found, mut complete) = (Vec::new(), true);
     let helpers = quoted_after("OwnCalls<").map(|library| library as &str);
     for library in std::iter::once(studio.name.as_str()).chain(helpers) {
         let Some(module) = find_module(loaded, library) else {
@@ -170,37 +175,37 @@ pub(super) fn probe_launch(
         })?;
         for (name, slot) in slots {
             let holder = holder(memory, loaded, module.base + slot)?;
-            let renium = holder.starts_with("renium-launch");
             anyhow::ensure!(
-                memory.file.is_some() || renium || holder == "user32.dll",
-                "{library}'s call of {name} goes to {holder:?}"
+                memory.file.is_some() || holder.starts_with("renium-launch"),
+                "{library}'s call of {name} goes to {holder:?}, not to Renium. Open this Studio anew"
             );
-            guarded
-                .push(json!({"module": library, "name": name, "slotRva": slot, "guarded": renium}));
+            found.push(json!({"module": library, "name": name, "slotRva": slot}));
         }
     }
     let missing = calls
         .iter()
-        .filter(|call| !guarded.iter().any(|row| row["name"] == **call))
+        .filter(|call| !found.iter().any(|row| row["name"] == **call))
         .collect::<Vec<_>>();
     anyhow::ensure!(
-        guarded.iter().any(|row| row["module"] == studio.name) && (missing.is_empty() || !complete),
+        found.iter().any(|row| row["module"] == studio.name) && (missing.is_empty() || !complete),
         "This Studio build no longer imports {missing:?}; it may take the focus or the mouse another way"
     );
-    let mut report = json!({"calls": guarded});
+    let mut report = json!({"calls": found});
     if memory.file.is_some() {
         report["runningOnly"] = json!(windows_and_libraries(complete));
     }
     Ok(report)
 }
 
+/// Attaches the launch library to a Studio the user opened, and records what it took over.
 pub(crate) fn keep_layout(pid: u32) {
-    let result = modules(pid).and_then(|loaded| {
-        let studio = studio_module(&loaded)?;
-        windows_launch::keep_layout(pid)?;
-        probe(&ProcessMemory::open_read_only(pid)?, &loaded, studio)
-    });
-    super::super::probes::record(pid, NativeOperation::LayoutSaving, &result);
+    let _ = windows_launch::keep_layout(pid);
+    for operation in [
+        NativeOperation::LayoutSaving,
+        NativeOperation::BackgroundLaunch,
+    ] {
+        let _ = super::super::probes::run(pid, "", operation);
+    }
 }
 
 #[cfg(test)]

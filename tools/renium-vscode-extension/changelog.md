@@ -205,8 +205,8 @@
 ### Bug fixes
 
 - Opening several Studios at almost the same time no longer signs you out: they renew the sign-in one after the other. On Windows this covers the Studios Renium starts and those you open while Renium runs in the background, on the Mac every Studio with Renium's helper. `rbx native-probe` shows it as `signIn`.
-- A first-person game that runs in a Studio behind another window no longer holds your mouse on Windows, also in Studios you opened yourself. Switch to Studio and the game gets it with your first move.
-- `rbx inp move` and `drag` turn the camera of a game that holds the mouse, such as a first-person game.
+- A first-person game that runs in a Studio behind another window no longer holds, moves or hides your mouse on Windows, also in Studios you opened yourself, and while Renium records its sound. Switch to Studio and the game has it.
+- `rbx inp move` and `drag` turn the camera of a game that holds the mouse, such as a first-person game, also after you looked at that Studio and left it.
 - Pushes go through while other programs write script files, and what a command did not send stays a change of the files.
 - A value newly added to a project file that Studio changed as well is named as a conflict instead of overwriting Studio's.
 - Editing one of several instances with the same name changes the right one, also when Studio lists them in another order. An edit that could mean several is refused, and Studio stays unchanged.

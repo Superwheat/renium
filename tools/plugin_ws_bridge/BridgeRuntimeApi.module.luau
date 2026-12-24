@@ -3548,16 +3548,91 @@ updateMouse()
 			end
 			throughSystemUi[#throughSystemUi + 1] = { x = position.X, y = position.Y, hid = element }
 		end
-		-- While the game holds the mouse, the engine takes only how far it went.
-		local function sendMousePosition(position, from: Vector2?)
-			awaitPointerFrame()
-			if from and pcall(virtualInput.SendMouseDelta, virtualInput, position - from) then
+		local function turnBy(way: Vector2): boolean
+			return (pcall(virtualInput.SendMouseDelta, virtualInput, way))
+		end
+		local function modalButtonShown(): boolean
+			for _, root in { game:GetService("Players").LocalPlayer:FindFirstChildOfClass("PlayerGui"), CoreGui } do
+				for _, button in root:QueryDescendants("GuiButton[Modal = true]") do
+					if isEffectivelyVisible(button) and guiCenterOnScreen(button, canvasOf(layerOf(button))) then
+						return true
+					end
+				end
+			end
+			return false
+		end
+		-- Roblox lets LockCenter hold the mouse only while it counts the view as
+		-- focused, which ends when the user leaves this Studio. LockCurrentPosition
+		-- needs no focus, and each frame reads it after the game's scripts set theirs.
+		local mouseHold = nil
+		local function holdUnfocused()
+			if UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter then
+				UserInputService.MouseBehavior = Enum.MouseBehavior.LockCurrentPosition
+			end
+		end
+		-- A way arrives in the frame after it was sent, and only if the hold
+		-- still stands then.
+		local function endMouseHold()
+			if mouseHold == nil then
 				return
+			end
+			RunService.RenderStepped:Wait()
+			mouseHold:Disconnect()
+			mouseHold = nil
+			if UserInputService.MouseBehavior == Enum.MouseBehavior.LockCurrentPosition then
+				UserInputService.MouseBehavior = Enum.MouseBehavior.LockCenter
+			end
+			RunService.RenderStepped:Wait()
+		end
+		-- The engine drops the first way it is given after the user has left, so
+		-- the hold stands once a way of nothing has come through.
+		local function beginMouseHold(): boolean
+			local stands = false
+			local arrival = UserInputService.InputChanged:Connect(function(input)
+				stands = stands or input.UserInputType == Enum.UserInputType.MouseMovement
+			end)
+			holdUnfocused()
+			mouseHold = RunService.Heartbeat:Connect(holdUnfocused)
+			observed(POINTER_OBSERVE_SECONDS, function()
+				turnBy(Vector2.zero)
+				return stands
+			end)
+			arrival:Disconnect()
+			return stands
+		end
+		local function viewportCenter(): Vector2
+			local camera = game:GetService("Workspace").CurrentCamera
+			local size = if camera ~= nil then camera.ViewportSize else Vector2.new(0, 0)
+			return Vector2.new(math.floor(size.X / 2), math.floor(size.Y / 2))
+		end
+		-- While the game holds the mouse, the engine takes only how far it went.
+		-- Returns whether it did.
+		local function sendMousePosition(position, from: Vector2?): boolean
+			awaitPointerFrame()
+			if from then
+				local way = position - from
+				if
+					turnBy(way)
+					or UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter
+						and mouseHold == nil
+						and not modalButtonShown()
+						and beginMouseHold()
+						and turnBy(way)
+				then
+					return true
+				end
 			end
 			sendPointer(position, function()
 				virtualInput:SendMousePosition(position)
 			end)
 			sharedPointerPosition = position
+			return false
+		end
+		local function sayMouseFree(turned: boolean, hit)
+			if not turned and hit and UserInputService.MouseBehavior ~= Enum.MouseBehavior.Default then
+				hit.note = hit.note
+					or "the game holds the mouse, but Roblox leaves it free, as under an open menu or a Modal button, so the camera did not turn"
+			end
 		end
 		local function gameHoldsKey(keyCode)
 			local snapshot = api.getMouseLocation({})
@@ -3987,11 +4062,6 @@ updateMouse()
 		end
 		local GuiService = game:GetService("GuiService")
 		local coreGuiReport = nil
-		local function viewportCenter(): Vector2
-			local camera = game:GetService("Workspace").CurrentCamera
-			local size = if camera ~= nil then camera.ViewportSize else Vector2.new(0, 0)
-			return Vector2.new(math.floor(size.X / 2), math.floor(size.Y / 2))
-		end
 		-- Releasing a middle button that is not held fails after the engine's
 		-- CoreGui hit test ("duplicate button state"), so this asks the engine
 		-- whether Roblox UI takes a point without delivering anything.
@@ -4769,15 +4839,16 @@ updateMouse()
 					local started = os.clock()
 					local moves = 0
 					local at = from
-					local alpha
+					local alpha, turned
 					repeat
 						moves += 1
 						alpha = if seconds > 0 then math.min((os.clock() - started) / seconds, 1) else 1
 						alpha = math.min(alpha, moves / DRAG_MIN_MOVES)
 						local last = at
 						at = from + (to - from) * alpha
-						sendMousePosition(at, last)
+						turned = sendMousePosition(at, last)
 					until alpha >= 1
+					sayMouseFree(turned, if target and target:IsA("GuiObject") then nil else hits[#hits])
 					releaseAt(to, button)
 				else
 					local down = actionType == "button" and action.down == true
@@ -4789,6 +4860,7 @@ updateMouse()
 					local button = mouseButtonOf(action.button)
 					local held = heldButtons[button.Name]
 					if actionType == "move" then
+						local hit = nil
 						if held and held.slot and held.position == position then
 							hotbarSlot = held.slot
 						else
@@ -4800,7 +4872,7 @@ updateMouse()
 							end
 						else
 							local under = underPointer(position, if target then clickScope(target) else nil)
-							recordHit(position, under, target, hotbarSlot)
+							hit = recordHit(position, under, target, hotbarSlot)
 							if next(heldButtons) == nil then
 								watchDetector(clickDetectorOf(under.part))
 							end
@@ -4808,7 +4880,10 @@ updateMouse()
 						if hotbarSlot then
 							sharedPointerPosition = position
 						else
-							sendMousePosition(position, UserInputService:GetMouseLocation())
+							local from = if UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter
+								then viewportCenter()
+								else UserInputService:GetMouseLocation()
+							sayMouseFree(sendMousePosition(position, from), hit)
 						end
 					elseif actionType == "button" then
 						local slot = if down then hotbarSlot else held and held.slot
@@ -4835,6 +4910,7 @@ updateMouse()
 						error("Unknown virtual input action " .. actionType, 0)
 					end
 				end
+				endMouseHold()
 				if actionType ~= "wait" and actionType ~= "wait-for" then
 					lastPress.at = os.clock()
 				end
@@ -4871,6 +4947,7 @@ updateMouse()
 		if not ok or result.ok ~= true then
 			releaseHeldInput()
 		end
+		endMouseHold()
 		restoreCoreGui()
 		restoreSystemUi()
 		if not ok then
