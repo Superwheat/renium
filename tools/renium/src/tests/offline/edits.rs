@@ -2846,6 +2846,11 @@ fn pushed_moves_take_the_same_named_sibling_the_store_names() {
         "Border:first,Item:stored"
     );
     assert_eq!(children_in(&place, "Vault"), "");
+    run_in(&place, &StudioPrep::luau_putting_back(&[1]));
+    assert_eq!(
+        children_in(&place, "Workspace.Borders"),
+        "Last:third,Border:second"
+    );
 }
 
 fn borders_document() -> SettingsBytecode {

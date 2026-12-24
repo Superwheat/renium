@@ -492,8 +492,11 @@ pub(crate) fn run_batch(
     )?;
     if push {
         let mut verified = true;
+        let mut removed = Vec::new();
         if !studio.is_empty() {
             let destroys = studio.destroys.len() as u64;
+            removed = studio.removed();
+            removed.retain(|(service, _)| pushes.iter().any(|store| store.service == *service));
             let pushed = pushes.iter().map(|store| store.settings_file.as_path());
             let applied = studio.apply_in_studio(&pushed.collect::<Vec<_>>())?;
             verified &= applied.get("destroyed").and_then(Value::as_u64) == Some(destroys);
@@ -509,7 +512,9 @@ pub(crate) fn run_batch(
             if let Some(edit) = &mut args.sent_edit {
                 edit.follows(&result["studio"]);
             }
-            let summary = crate::bytecode::edit::push_stored_instances(args, false)?;
+            let summary = crate::bytecode::edit::push_stored_instances(args, false)
+                .map_err(|error| put_back(error, &removed))?;
+            removed.retain(|(service, _)| *service != store.service);
             if summary["pushed"] == false {
                 verified = false;
                 summaries = summary.as_object().cloned().unwrap_or_default();
@@ -528,6 +533,22 @@ pub(crate) fn run_batch(
     note_requires(&mut result, &placed, push)?;
     note_astray(&mut result, astray_files(&scripts));
     Ok(result)
+}
+
+/// The `error` of a push, once Studio has again what was `removed` for it: the
+/// next push then sends the whole edit, and a pull does not take the removal
+/// for Studio's own.
+fn put_back(error: anyhow::Error, removed: &[(String, usize)]) -> anyhow::Error {
+    let slots = removed.iter().map(|(_, slot)| *slot).collect::<Vec<_>>();
+    if slots.is_empty() {
+        return error;
+    }
+    match change_in_studio(&StudioPrep::luau_putting_back(&slots), None) {
+        Ok(_) => error,
+        Err(second) => error.context(format!(
+            "Studio lacks what the edit removed ({second:#}); a pull would take it out of the files"
+        )),
+    }
 }
 
 pub(crate) fn read_batch_input(input: &Path) -> Result<String> {
@@ -2903,6 +2924,26 @@ impl StudioPrep {
         );
     }
 
+    /// The services and slots of the instances it removes. None where others
+    /// change their service: both sides then hold the whole step already.
+    fn removed(&self) -> Vec<(String, usize)> {
+        let service = |slot: usize| &self.paths[slot].path_segments[0];
+        if (self.moves.iter()).any(|&(slot, parent)| service(slot) != service(parent)) {
+            return Vec::new();
+        }
+        let slots = self.destroys.iter();
+        slots.map(|&slot| (service(slot).clone(), slot)).collect()
+    }
+
+    /// The chunk that gives the instances that `luau` removed their parents back.
+    pub(crate) fn luau_putting_back(slots: &[usize]) -> String {
+        let slots = slots.iter().map(|slot| (slot + 1).to_string());
+        let slots = slots.collect::<Vec<_>>().join(", ");
+        format!(
+            "for _, slot in {{{slots}}} do local was = _G.reniumRemoved[slot] if was then was[1].Parent = was[2] end end"
+        )
+    }
+
     /// One Luau chunk for the Edit window: every instance is found or created
     /// before anything changes, a new parent Studio lacks or cannot create
     /// refuses the whole chunk, new parents stay out where Studio has nothing
@@ -2952,7 +2993,8 @@ impl StudioPrep {
              for _, edit in moves do local inst = found[edit[1]] if inst then inst.Parent = nil end end \
              for _, edit in moves do local inst = found[edit[1]] if inst then inst.Parent = found[edit[2]] \
              if creates[edit[1]] then created += 1 else moved += 1 end end end \
-             for _, slot in {{{destroys}}} do local inst = found[slot] if inst then inst:Destroy() destroyed += 1 end end \
+             _G.reniumRemoved = {{}} \
+             for _, slot in {{{destroys}}} do local inst = found[slot] if inst then _G.reniumRemoved[slot] = {{ inst, inst.Parent }} inst.Parent = nil destroyed += 1 end end \
              return {{ created = if created > 0 then created else nil, renamed = renamed, moved = moved, destroyed = destroyed, missing = missing }}"
         )
     }
