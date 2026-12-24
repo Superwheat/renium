@@ -1,104 +1,82 @@
-# Play, live Luau, and consoles
+# Play: tests, sessions and saves
 
-## Decide before starting
+`rbx test` is one check in one call. `rbx play -s` opens a session for several calls. The names a chunk may use (`me`, `stand`, any ModuleScript) are in [live Luau](runtime.md), paths such as `Main.Shop` and clicks in [input](input.md).
 
-Use saved files, offline queries, and focused tests first. A constant change, source edit, or sync check does not require Play when its result can be verified programmatically.
+Put the game in the state the check needs instead of waiting for it: set the value, call the function, open the menu, hold the round. Wait only for what cannot be set, such as loading and replication.
 
-Start Play for a concrete runtime question that those checks cannot answer: replication between clients, input handling, physics, initialization, or an observed runtime failure. Choose the assertion or visual evidence before starting. Batch related checks and reuse a suitable running session; don't restart it for each edit.
-
-A Play test is yours to set up. Put the game in the state the check needs instead of waiting for its own flow to reach it: set the value or attribute, call the function, hold the round or timer loop (`play -s --setup 'RoundService.start = function() end'`), reset or move the character, open the menu directly. Wait only for what cannot be set: loading, replication, an animation that has to finish. Never wait out a round, a countdown, a cooldown or a daily reset unless that flow itself is what you are testing.
-
-## Tests without Studio
-
-`rbx test --offline` runs every `NAME.spec.luau` and `NAME.test.luau` of the project, or the files and folders you name, inside `rbx`: for formulas, tables and rules, and for CI. `describe`, `it`, `expect` work as in TestEZ and Jest, and so do `require`, services, value types, `task`, signals and the project's instances with their properties, attributes and tags. Waits take no time.
-What only a running game has (`Instance.new`, players, data stores, physics) fails with a sentence that says so: hand such things to the function as arguments, or test them in Play.
-
-## Sessions
-
-One-client checks (UI, HUD, menus, a single car) use ordinary Play: `rbx play -s`.
-`--players N` launches a separate local server plus N client windows, which costs memory and GPU the owner notices; use it only when a second player must act or see something, with the fewest that answer it (two, or one and a late joiner), and `rbx play -x` it as soon as that test ends.
-`-p 1` is ordinary Play; `-p 1 --mode play` starts a separate server with one client.
+## One check
 
 ```powershell
-rbx test --push RoundHandler --at Workspace.Lobby.Pad --until 'shared.RoundHandler ~= nil' --server 'return shared.RoundHandler.GameState' --shot   # push, restart Play, check, screenshot, surface errors, stop the new session
-rbx play -s                         # ordinary Play: one window
-rbx play -s --players 2             # local server and two clients
-rbx play -s --players 2 --until 'shared.RoundHandler ~= nil'   # wait for the game to load, then set the state the check needs
-rbx play -s --no-ready                 # return before the players have joined
-rbx play -s --until 'shared.RoundHandler ~= nil' --remember   # keep it: every later start and test waits for it first
-rbx play -s --until 'shared.RoundHandler ~= nil' --console 40 --shot --stop-after   # return the console + screenshot, then stop
-rbx play -s --at Workspace.Lobby.Pad --until 'me:GetAttribute("Checkpoint") == 1' --console 20 --stop-after   # stand the player on a part first
-rbx play -s --client-until Main.Shop --read Main.Shop.Title.Text me@Coins   # wait on client 1, then read it
-rbx play -r                         # restart after a code change: same players, waits, setup, position, device, network and saves
-rbx play -s -w 300                  # another session's Play is running: start when it has ended
-rbx play -s --device "iPhone 16 Pro" --orientation landscape   # start on a device; dev set NAME... switches the running client
-rbx cs --wait 30                    # block until a Studio is connected
-rbx play -x                         # stops Play
-rbx play --kill-orphans             # close test windows whose Edit window was closed or restarted
+rbx test --push Shop --saves copy --until 'DataService.get(me)' --server 'Shop.Buy(me, "Sword") return DataService.get(me).Coins' --shot
+rbx test --at Workspace.Lobby.Pad --client-until Main.Shop --read Main.Shop.Title.Text me@Coins
 ```
 
-Choose `test --push Main Shop` or `play -r --push Main Shop` after editing those files. Renium stops your previous test first, checks and pushes the selected sources, then launches. A refused push prevents a stale test. Bare `--push` sends all changes. Use `--device NAME` or `--device off` in the same command.
+It pushes, starts Play or restarts yours, waits, runs the checks, reports the console errors with file and line, and stops the session, also after a failure. `ok` is the verdict, `error` has a line for each fault, and `--fields ok` answers with only these.
 
-A start already handles dropped launches and stale test windows for this place. Follow its specific remedy on timeout. A failed game condition includes its last observation. Correct that condition or inspect the running session before starting again.
+- `--push A B` sends these scripts or files, `--push` alone every change. When the push is refused nothing starts.
+- `--keep-open` leaves the session running.
+- Without `--push` or `-r` it uses a Play that already runs and leaves it open. Give those two only when the session is yours.
 
-`rbx test` runs one check.
-It starts Play (restarting when `--push` or `-r` is given), waits on `--until` / `--client-until` / `--until-console`, evaluates `--server` / `--client` chunks, captures `--shot` (returned inline as an image via `rbx mcp`), surfaces server and client console errors with local `.luau` source lines (`-> file:line | code`), and stops a session it started even if a wait fails.
-`ok` is the verdict, of a `play -s` as well: it is false as soon as a wait, `--at`, the setup, a chunk or the picture did not come out, and `error` has a line for each (`--fields ok` answers with both).
-With nothing running, `test --push` starts ordinary Play unless `-p N` is given, whatever ran before; a running session of yours restarts with the players it has.
-Use `--keep-open` to leave that session running. If Play is already running, `rbx test --until EXPR` reuses it and reports `alreadyRunning:true` and `stopped:false`. Use `--push` or `-r` only if the running session is yours.
-`rbx play -x` and `rbx play --stop-after` also collect console errors automatically before stopping (omitting them when there are none; `--errors` prints empty sections too).
-In a session that ran before the call, `play -s`, `play -x` and `test` report only the errors that no reply has had yet; `earlierErrors` counts the older ones, and `rbx co --all --level error` lists them while Play runs.
-
-Joins and leaves in a running several-client test: `rbx play --add-players 1` adds a client (8 at most) and returns its name, `rbx play --leave -p 2` has the server kick client 2's player (`PlayerRemoving` fires) and closes its window. A player keeps the number for the whole session: `-p 3` and `p3` stay Player3 after Player2 has left, and a client added later gets a new one. Ordinary Play (also what `-p 1` starts) has one player and takes neither: `rbx play -r -p 2` restarts it with two. A client window with a game view below 960x540 is enlarged once when it opens, without coming to the front.
-Across such cycles the play server's `Stats.InstanceCount` grows by about 300 per cycle while `#game:GetDescendants()` and memory stay flat (measured over three cycles): those are engine-side objects outside the DataModel that Studio's test server keeps per client that ever connected, not a game leak. Judge leaks by DataModel counts and `rbx perf heap`, not by InstanceCount.
-
-`play -s`, `play -r` and `test` return when the players can be used, so no wait for the character, `leaderstats`, a tool or `PlayerGui` belongs after them: every client's character is alive and stands on something, nothing new has appeared among its stats, attributes, tools and UI for 0.3 s, and no loading screen covers the game.
-After 10 s they return anyway and `notReady` names what still changes. A loading screen gets 30 s, or 10 s before a condition of your own (`--until 'DataService.get(me)'`); one on the screen (`--client-until 'Main.Loading'`) does not wait for the end of it. A game with `CharacterAutoLoads` off, or one that spawns nobody within 5 s (a menu first), is not waited for. Data a game loads after that (a slow profile) needs `--until`; with `--saves copy` the start itself waits until the game's store requests are answered, and `saves.notRead` names a player for whom it has asked nothing yet. A server or player that does not come up within 60 s fails the start (`playersReady: false`); `--no-ready` skips the players.
-`rbx play -s --join --client-until Main.Shop` also says what the player waited for, in ordinary Play, with `--net high` as well. `phases` go from the start over the launch, game.Loaded and the character to `ready`, the condition you gave or else the moment the player can be used. `waits` name script and call (`WaitForChild`, `InvokeServer`, `PreloadAsync`, a store) with their seconds, `scripts` who worked longest, `frozen` the frames of 0.1 s and more, `assets` when the last one was asked for. `unseen` is the time in which the recorder lost what scripts did, and `missing` what Studio does not do at all. The launch copies the place and is Studio's: compare it between builds, and count what comes after it for the player.
-`ready` has one line per player: `Player1 stands on Workspace.SpawnLocation at 0,3,0; spawn shield for 9 s; leaderstats Coins 0; tools Sword (held); attributes Team Red`, with the health of one who is hurt.
-
-A condition every test of the game needs is typed once: `rbx play -s --until 'EXPR' --remember` keeps it in `RENIUM/start.luau` when it held. The file is committed, never synced to Studio and named in the map; every later start and test waits for it before `--at`, setup and its own `--until`. One that no longer holds fails the start, and `error` has the part that is false; correct or delete the file. `--plain` starts once without it.
-Play keeps the scripts it started with; after editing server or client code, `rbx play -r` stops, lets Live Sync apply the edits it deferred during Play (`appliedPending` when some are still waiting), and restarts the session with the mode and player count it was started with (`-p N` or `--mode` override them; a session started from Studio's own buttons restarts as ordinary Play and `restartNote` says so);
-a plain `play -r` also repeats the last start's waits (`--until`, `--client-until`, `--until-console`, `-t`), its fixture, setup and teardown, `--at`, device, `--net` and saves, and lists them in `repeated`. A part given anew replaces that part; `--plain` drops them all. `--result`, `--client-result`, `--console` and `--shot` are not repeated.
-`--until EXPR` returns once the server expression is true (`-t SECONDS`, default 120, up to an hour), so no loop is needed before the first test step; its value comes back as text, a table as JSON. An expression that reads PlayerGui or LocalPlayer runs on that client (`ranOn`): the server does not see what client scripts change there.
-`--client-until EXPR` waits the same way on client 1, after `--until` when both are given (`clientUntil`, `clientUntilSeconds`): a UI check waits for the panel itself, not for a guessed game time. A condition on what a client shows needs no Luau, here and in `--until`: `Main.Shop`, `not Main.Loading`, `'Main.Shop.Title.Text~=""'`, `'me@Coins>=50'` (the input guide has the forms). One that starts with a module's name (`RoundService.State == "Playing"`) runs as Luau on the server, or on the client when only that has the module; `PlayerGui.RoundService` names a GUI all the same.
-`--until-console TEXT` returns once a server or client console line contains the text (`untilConsole` has `side`, `seconds` and the `entry`, or `timedOut`), so a message check needs no timed wait.
-Once the waits hold, `--result 'LUAU'` runs on the server and `--client-result 'LUAU'` on the first client, returned as `result` and `clientResult`: the state check belongs in the same call as the start, not in a second session. They run in the order you type them (`--server` and `--client` in `test`), so `--client 'Shop.Buy:FireServer("Sword")' --server 'return DataService.get(me).Coins'` reads what the client's call did. `--read PATH...` reads the first client without Luau (`read`), after both. `--read`, `--client-result` and `--shot` wait for a still screen themselves, up to 1.5 s; `--no-settle` reads at once. A wait that ends unmet returns them as well, with `--shot` and `--console`, and `readAt` says `timeout` or `error`.
-With `--push NAME...` a wait also ends as soon as one of those scripts cannot go on: an error outside its functions, an endless loop, or a `WaitForChild` for something that nothing in the place is called and no script makes. The error is that script's, with file and line. An error in one of its functions, or an `Infinite yield` that may still end, is named once the time is up. `consoleErrors` of a failed start lists the `Infinite yield` warnings of all scripts, that of any other `test` or `play -s` those that nothing in the place can end.
-Each may run for what the waits left of `-t` (at least 10 s). A start that leaves a menu or a loading picture over the screen or the HUD hidden says so in `screen`, with the click that closes the menu or the wait that ends with the picture; `--read` says `shown, behind PATH` of what such a picture covers. A chunk that fails leaves a session of `play -s` running: rerun the corrected chunk with `rbx l --server` or `rbx lc`, not with another start.
-A standalone `play -s` leaves the session running on a failed wait, even with `--stop-after`. With both `--until` and `--client-until`, `--result` is read after the client condition holds.
-`--at PATH` (an instance path, or a position `x,y,z`) waits for the first player's character, puts it there as `stand(me, ...)` does and lets the contact register before `--until` runs; `at` is what `stand` returns (`on`, `at`, `touched`). A path that is not there, or a player the game takes elsewhere before that, fails the start at once and no check runs.
-`untilSeconds` is how long the condition took; `--console N` prints the last N server entries and, in ordinary Play, the client's after the result line, as `[level] message` under `server console:` / `client console:`: repeats fold into ` (xN)`, messages differing only in an id, and assets that did not load, into ` (+N similar: IDS OR PATHS)`, a stack frame follows its error.
-
-`play -x` returns once every test DataModel is gone, so the game's `BindToClose` work and data saves have finished; client windows disappear a moment later. When that took more than 3 s, `waitedFor` names the scripts whose `BindToClose` held it up (on a Mac only the time). `play -s` can follow at once: after a stop, Studio's own Stop button or a test that ended by itself, the start goes out as soon as Studio takes it.
-`play -s` while a session runs starts nothing: the result says `alreadyRunning: true`, and its waits and results run in that session with whatever earlier calls left there (clones, changed values, `_G`); `play -r` starts fresh. `startNote` names the scripts that changed after the session started and that it therefore runs in their old form. With `-p N` it joins a session of N clients and refuses any other.
-Several agents can work in one Play: their commands run between and beside the `wait` of another one. When another agent restarts or stops it, the next command of yours says when that was and by which command; what you had set up is gone then. A start Studio drops because the place is still opening is requested again.
-Play ends with its Studio. The next command says so; one that would then answer from the Edit window (`sc`, `dev NAME`, `l`, `wait`) fails once instead. `play -r` starts the same session again.
-`status` and `cs` list `orphans`: test windows whose Edit window has exited, which can block the next multi-client start. `play -s` closes the ones of its own place first (`closedOrphans`); `play --kill-orphans` closes them all (with `--place` that place's only).
-
-`mode: "play"` means ordinary Play; several `ready` lines, or player names in `clients`, mean a server plus client windows are running. Stop only a session you started or were asked to stop. `play -s`, `status` and `cs` give each runtime's Studio `pid`. File edits during Play can wait for Edit mode; that alone is not a sync failure.
-
-## Kept checks
-
-Keep a batch that proves something and run it by name after every later change, instead of writing its steps again. Next to `steps`, `"keep":"shop: buying takes the price"` writes them with their answers to `RENIUM/checks/shop.txt` once all of them worked. Where other steps ran in the session before them, the first `do` runs them in a session of their own and keeps those answers. A shell gives the commands on stdin:
+## Start a session
 
 ```powershell
-rbx do --keep 'buy item=Dog price=50: buying takes the price'   # stdin: one command per line, with {item} and {price} in it
-rbx do                                       # lists the kept checks, as RENIUM/map.md does
-rbx do shop                                  # shop: same as before (6 steps, 9 s)
-rbx do shop trade                            # one after the other, each in its own session
-rbx do buy item=Cat price=80                 # with other values: the answers in full
-rbx do shop --accept                         # what it answers now is right
+rbx play -s
+rbx play -s --at Workspace.Lobby.Pad --setup 'hum(me).Health = 50' --until 'shared.Ready'
+rbx play -s --client-until Main.Shop --read Main.Shop.Title.Text
+rbx play -s --device "iPhone 16 Pro" --net high     # see capture-device and network
+rbx play -s -w 300                                  # start once another session's Play has ended
+rbx play -s --until 'shared.Ready' --console 40 --shot --stop-after
 ```
 
-After an edit send `{"steps":[["ps"],["do","shop"]]}`. `do` pushes nothing itself, and names edited scripts that Studio holds otherwise.
-The reply says `same as before` (`images:"all"` adds its pictures), or only what differs with its step (`4 l --server ...: Coins 40 -> 0`), or the step that failed with its whole answer and a picture of the client. A difference counts once two fresh sessions agree on it, so times, ids and positions need no care: what varied is left open as `<varies>` in the file and named in the reply. When the value you wanted to test is among those, make it settle first (`--until`), or start with `play -s --saves fresh` when the check changes saved data. Steps kept from a session with `--saves copy` get a new copy of the real data on every run, and never the live saves.
-A check starts Play when it needs it, uses a session that is already open and leaves that open, and restarts it when the place changed since it started or when its answers differ from the kept ones; the reply then says `Play restarted`. It never touches a session someone started in Studio.
-Edits, pushes, source reads, image names and Luau in Edit that builds something are left out of a check, and the reply names the steps. Luau files from outside the project are copied into it. The file is the check: commit it, and correct a step in it by hand when the UI changes, then run `rbx do NAME --accept`.
+- The parts run in this order: `--at`, `--setup`, `--until`, `--client-until`, `--until-console`, then the results.
+- The start returns when every character stands in the game with its stats, tools and UI and the loading screen is gone, so add no wait for these. After 10 s, or 30 s for a loading screen, it returns anyway and `notReady` names what still changes. Data the game loads later needs `--until`.
+- A game that spawns nobody by itself, such as one that begins in a menu, is not waited for. `--no-ready` waits for no player at all.
+- `--at PATH` or `--at X,Y,Z` stands the first player there as `stand(me, ...)` does, and fails the start when they do not get there.
+- After a failed wait or chunk the session stays open. Repeat the corrected chunk with `rbx l --server` or `rbx lc`, not with another start.
+- While a session runs, `play -s` starts nothing (`alreadyRunning`). Its waits and chunks then run in that session, with all that earlier calls changed there. `play -r` starts fresh.
+
+## Wait for a condition and read the result
+
+These options work on `play -s`, `play -r` and `test`:
+
+- `--until EXPR` waits for Luau on the server and returns its value. Paths (`Main.Shop`, `'me@Coins>=50'`) and what reads `PlayerGui` or `LocalPlayer` are checked on the client.
+- `--client-until EXPR` does the same on client 1, for what a client shows.
+- `--until-console TEXT` waits for a console line of either side that contains the text.
+- `-t SECONDS` holds for all of them: 120 by default, 3600 at most. The checks may take what is left of it.
+- `--server LUAU` and `--client LUAU` (in `play`: `--result` and `--client-result`) run in the order you type them, so the second one can read what the first one did.
+- `--read PATH...` reads the first client after both. `--console N` returns the last N console lines.
+- All of these are read as well when a wait ends unmet. `readAt` then says `timeout` or `error`.
+
+A wait goes on through errors, because scripts may still create what is missing. It ends early when the name exists nowhere, or when a script named in `--push` has failed.
+
+`rbx play -s --until 'EXPR' --remember` keeps the condition in `RENIUM/start.luau`, and every later start and test waits for it first. Commit the file. Correct or delete it when the condition no longer holds. `--plain` starts once without it.
+
+## Restart after an edit, and stop
+
+```powershell
+rbx play -r --push Main Shop
+rbx play -x
+```
+
+- Play keeps the scripts it started with, and Live Sync may hold edits back until it ends. `play -r` applies them and starts again with the same players and mode, `--until` and the other waits, `-t`, `--at`, setup, teardown, fixture, device, `--net` and saves (`repeated`). A part you give anew replaces the old one, and `--plain` drops all but players and mode.
+- `--result`, `--client-result`, `--read`, `--console` and `--shot` are not repeated.
+- `play -x` returns when `BindToClose` and the saves have finished, and `play -s` can follow at once.
+- A reply holds only the errors no earlier reply has had. `earlierErrors` counts the older ones, and `rbx co --all --level error` lists them while Play runs.
+
+## Several players, late joins and leaving
+
+```powershell
+rbx play -s -p 2                 # a server and two clients, each in a window of its own
+rbx play --add-players 1         # one joins late
+rbx play --leave -p 2            # the server kicks client 2, PlayerRemoving fires, its window closes
+rbx play -s -p 1 --mode play     # a server of its own with one client
+```
+
+Every client costs memory and GPU, so start the fewest that answer the question (8 at most) and stop them when it is answered. A player keeps the number for the whole session, and one who joins later gets a new one. Ordinary Play has one player and takes neither `--add-players` nor `--leave`: `rbx play -r -p 2` restarts it with two.
 
 ## Tests that save
 
-Play runs the game's real server code. With Studio API access enabled, its DataStore writes (currency, inventories, progress) change the live game's data. Start every test that earns, spends, buys or saves with `--saves copy`:
+With API access on, Play writes to the live game's data. Start every test that earns, spends, buys or saves with `--saves copy`:
 
 ```powershell
 rbx test --saves copy --push Shop --until 'DataService.get(me)' --server 'Shop.Buy(me, "Sword")' --rejoin 'return DataService.get(me).Items'
@@ -106,35 +84,68 @@ rbx play -r --seed 'Main/Player_{id}={"Coins":5}'   # start with this save
 rbx play -s --saves fresh                           # start over from the real data
 ```
 
-`--rejoin` ends the session after the checks, so the game saves, starts it again with the same waits and returns what its chunk gives there as `rejoined`.
-`--seed STORE/KEY=JSON` (repeatable) puts a save into the copy before the game starts: one of an older form, a broken one, a rich player. `{id}` in the key is your user id, `null` takes the key away, and the option brings `--saves copy` with it.
+- The unchanged game reads its real saves, and every write to data stores and memory stores goes to a throwaway copy. Memory stores start empty. Put no fake store into the game's code and clean nothing up.
+- `--rejoin LUAU` ends the session after the checks, so the game saves, starts it again with the same waits and returns the chunk's value as `rejoined`.
+- `--seed STORE/KEY=JSON` (repeatable) puts a save into the copy before the start, such as an old or a broken one. `{id}` is your user id, `null` removes the key. It brings `--saves copy` with it.
+- The copy lasts while the place stays open in that Studio. Later starts go on with it, `--saves real` returns to the live data, and `startedFrom` says what a session began with.
+- With several players the user ids are -1, -2 and so on. Player1 has your saves where the id is a part of its own in the key (`Player_-1`), the others start as new players.
+- `return saved(me)` on the server returns all that the stores hold for that player. For a real player's saves see `saved` in [live Luau](runtime.md).
+- `saves` in the reply lists `changedKeys`, and `refused` requests that were not sent: a result that needed one proves nothing. `saves.notRead` names a player for whom the game has asked nothing yet.
+- `AwardBadge` returns true and awards nothing (`saves.badges`), while `UserHasBadge` gives the real answer. Without the copy the badge is really awarded.
+- Messages of a published place still reach its live servers. Purchases in Studio are always mocked.
+- Play does not start, and names the line, when the game uses something without a copy, such as `GetDistributedCounter`, `QueueService`, `SavePlaceAsync`, or HTTP requests that can change data on another site. `--block-http` starts it all the same: only GET requests work then.
+- For 40 s after such a test a Play the user starts by hand in Studio still uses the copy.
 
-The unchanged game loads its real data, then saves, loads and rejoins as usual, but every write goes to a throwaway copy: data stores with their versions and metadata, ordered data stores and memory stores (which start empty). Don't replace the game's save code with a fake store and don't clean up by hand.
-It covers solo and multi-client tests and saves made while Play closes (`BindToClose`). In a several-client test Player1 plays with your saves where the key has the user id as a part of its own (`Player_-1`, `-1`), and goes on with them when you play alone; the others (ids -2, -3) start as new players. The copy lasts across Play sessions while the same place stays open in that Studio and Renium runs; `startedFrom` says when one ended with its Studio. `play -r` and `test --push` keep the choice of the last start; `--saves real` goes back to the live data.
-A place that is not published or has no API access works the same way with stores that start empty. `MessagingService` works there within the test: a server hears what it publishes itself.
-Without `--saves copy`, a place that is not published raises an error for every data and memory store, and `MessagingService` calls never return: start them with `task.spawn`. What several servers do together is tested in Edit ([several servers](runtime.md)).
+`--saves` needs Studio on Windows. Elsewhere test a place that is not published, such as the file from `rbx bep -o test.rbxl`; in a published one ask before you spend or change saved data.
 
-`return saved(me)` on the server returns what the stores hold for that player, without naming a store or key. The real saves of any player are read and repaired without Play: `saved` in [live Luau](runtime.md).
+In a place that is not published `--saves copy` works with stores that start empty, and `MessagingService` reaches the test's own server. Without it every store raises an error there and `MessagingService` calls never return, so call them in `task.spawn`. What several servers do together is tested in Edit with `server()` ([live Luau](runtime.md)).
 
-The result carries `saves`: `separate: true`, `startedFrom` (the real data, an earlier test's copy, or empty stores and why), `changedKeys`, and `refused` when a request was not sent. Do not count a result that needed a refused request as proof.
+## Setup, teardown and fixtures
 
-Play does not start, and names the script and line, when the game uses something without a copy: `MemoryStoreService:GetDistributedCounter`, `QueueService`, `PlayerDataService`, `AssetService:SavePlaceAsync` or `CreatePlaceAsync`, or, with HTTP requests enabled, `PostAsync`, `RequestAsync` or `CreateWebStreamClient`, which can change data on another site. `--block-http` starts a game with such web requests anyway: requests that only read (GET) still work and all others fail.
-
-Without the Renium daemon the test's saves fail; they never reach the live stores. Studio returns to the real stores 40 seconds after the last such Play closed, so a Play you start by hand before that still uses the copy, and `rbx play -s` with real saves waits for it (`waitedForSavesMs`). Badge awards are held back too: `AwardBadge` returns true as if it had worked, once per player and badge, `saves.badges` lists them as `user/badge`, and `UserHasBadge` goes on giving the real answer. Without the copy Studio sends the award to Roblox, as a game server does, so count on a real badge. The `MessagingService` messages of a published place go out as usual. A purchase in Studio is only mocked and costs nothing. The option needs Studio on Windows. Elsewhere test a place that is not published, such as a file from `rbx bep -o test.rbxl`: it has no real saves. In a published one don't spend or alter saved data without asking.
-
-## Start from a known state
-
-The default readiness check covers the player. Check profile loading with `--until 'shared.ProfileLoaded == true'`, replicated state with `--client-until 'workspace:GetAttribute("Ready") == true'` or a menu with `rbx inp wait-for Main.Menu 5s`. A server setup chunk can put a test player straight into the scenario. `rbx test --setup 'shared.TestRound = true' --teardown 'shared.TestRound = nil' --server 'return shared.TestRound'` runs setup before assertions.
-Setup and checks use the names of [live Luau](runtime.md): `--setup 'stand(me, workspace.Arena) hum(me).Health = 50'` waits for the character by itself, and `--server 'return DataService.get(me)'` needs no `require`.
-
-Reuse `rbx test --fixture tests/shop.json` for a project-owned fixture like
+```powershell
+rbx test --setup 'RoundService.start = function() end stand(me, workspace.Arena)' --server 'return RoundService.State' --teardown 'shared.TestRound = nil'
+rbx test --fixture tests/shop.json
+```
 
 ```json
 {"ready":"shared.ProfileLoaded == true","setup":"shared.TestMenu = true","teardown":"shared.TestMenu = nil","verify":"return shared.TestMenu == nil"}
 ```
 
-Readiness runs on the Play server. `rbx test` runs teardown and verify before it stops the session, including after a failed check. `rbx play -s --fixture FILE` leaves the setup in place for the steps that follow; `rbx play -x --fixture FILE` runs teardown and verify, then stops.
-In the batch that started Play, or a call sent with it, `play -x` checks the launch ID before running teardown or verify. Verify must return true. Verify persistent data separately. A fixture cannot roll back DataStore writes; `--saves copy` keeps them out of the live game. A fixture requires a fresh session.
+All four run on the server, and `verify` must return true. `test` runs teardown and verify before it stops, also after a failed check. `play -s --fixture FILE` leaves the setup in place, and `play -x --fixture FILE` runs teardown and verify and stops. A fixture needs a fresh session and does not undo saves.
 
-Every wait goes on through expression errors, since scripts may still create what is missing. It ends before `-t` only when the loaded game keeps giving an error that cannot go away: a name that no global, service or ModuleScript has, a member its module lacks and no script names, a mistake in the expression itself, a child that nothing in the place is called and no script names, or an object only the server has. The error says which, with the nearest name.
-`rbx wait --strict` ends at the first error, `--tolerant` at none. `inp`, `lc` and `l --server` include new error lines under `stepErrors` when present, starting after the Play report. Use `play -s --console 5 --fields ok` in MCP to select only the verdict. For explicit history run `rbx co --client -p 1 -n 30` or `rbx co --server --level error`.
+## Kept checks: run a test again by name
+
+Give steps that prove something a name, and run it after every later change:
+
+```json
+{"steps":[["play","-s"],["inp","-p","1","click","Main.HUD.Shop","--read","Main.Shop"],["play","-x"]],"keep":"shop: the button opens the shop"}
+{"steps":[["ps"],["do","shop"]]}
+```
+
+```powershell
+rbx do                                       # list the kept checks
+rbx do shop trade                            # one after the other, each in its own session
+rbx do shop --accept                         # what it answers now is right
+rbx do --keep 'buy item=Dog price=50: buying takes the price'   # stdin: a command per line, with {item} and {price} in it
+rbx do buy item=Cat price=80                 # with other values
+```
+
+- Steps are kept once all of them worked, with their answers, in `RENIUM/checks/shop.txt`. Commit that file. When the UI changes, correct the step in it by hand and run `rbx do shop --accept`.
+- Edits, pushes, source reads and Luau that builds something in Edit are left out of a check, and the reply names them. `do` pushes nothing itself.
+- `do` answers `same as before`, or only what differs with its step, or the failed step with a picture. `images:"all"` adds the pictures.
+- Values that vary between two sessions become `<varies>` and are no longer checked. When that hits the value you test, let it settle first (`--until`), or start with `--saves fresh` when the check changes saved data.
+- It starts Play when the check needs it, leaves a session that was open running, and restarts one that is older than the place. It does not touch a Play someone started in Studio. Steps with `--saves copy` get a new copy of the real data on every run.
+
+## Tests without Studio
+
+`rbx test --offline [PATH...]` runs `NAME.spec.luau` and `NAME.test.luau` scripts, also in CI. They have `describe`, `it` and `expect` as in TestEZ and Jest, `require`, services, value types, `task`, signals and the project's instances with their properties, attributes and tags. Waits take no time. Players, data stores, physics and `Instance.new` fail there: pass such things to the function as arguments, or test them in Play.
+
+## What a joining player waits for
+
+`rbx play -s --join --client-until Main.Shop` records the join of ordinary Play, also with `--net high`. `phases` lead from the launch to the condition, `waits` name script and call with their seconds, `scripts` who worked longest, `frozen` the frames of 0.1 s and more. Leave the launch out of the time a player waits, because it is Studio's own; compare it only between builds.
+
+## Shared sessions and leftover windows
+
+- Several agents can work in one Play, and one's `wait` does not hold up the others. When another agent restarts or stops it, your next command says so, and what you had set up is gone.
+- When Studio closes, its Play is gone too. `play -r` starts the same session again.
+- `rbx play --kill-orphans` closes test windows whose Edit window has exited (`orphans` in `status`). `play -s` does that for its own place.
