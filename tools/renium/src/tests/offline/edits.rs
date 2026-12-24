@@ -1439,6 +1439,8 @@ fn studio_gives_an_instance_whole_or_says_why_not() {
         game.GetService = function(_, name)
             return if name == 'EncodingService'
                 then { Base64Encode = function(_, model) return buffer.fromstring(model) end }
+                elseif name == 'ReflectionService'
+                then { GetPropertiesOfClass = function() return { { Name = 'Parent' }, { Name = 'Value' } } end }
                 else { SerializeInstancesAsync = function(_, roots)
                     local names = {}
                     for _, root in roots do table.insert(names, root:GetFullName()) end
@@ -1448,12 +1450,12 @@ fn studio_gives_an_instance_whole_or_says_why_not() {
         vault = game:FindService('ServerStorage')
         item = vault:FindFirstChild('Item')
         part = new('Part', item)
-        attributes = {}
+        attributes, cells, item.ClassName = {}, 0, 'Terrain'
         for _, inst in { vault, item, part } do
             inst.Archivable = true
-            inst.IsA = function(self, class)
-                return self.ClassName == class or class == 'StarterPlayerScripts'
-            end
+            inst.IsA = function(self, class) return self.ClassName == class end
+            inst.IsPropertyModified = function(self, name) return self[name] ~= nil end
+            inst.CountCells = function() return cells end
             inst.GetDescendants = function(self) return self:GetChildren() end
             inst.GetAttributes = function() return attributes end
             inst.GetTags = function() return {} end
@@ -1471,6 +1473,10 @@ fn studio_gives_an_instance_whole_or_says_why_not() {
                 place.from_value::<Value>(value).unwrap()
             })
             .map_err(|error| error.to_string())
+            .and_then(|answer| match answer["refused"].as_str() {
+                Some(refused) => Err(refused.to_string()),
+                None => Ok(answer),
+            })
     };
     let item: &[&str] = &["ServerStorage", "Item"];
     let several = [item, &["ServerStorage", "Nope"], &["Nowhere", "Item"]];
@@ -1487,6 +1493,16 @@ fn studio_gives_an_instance_whole_or_says_why_not() {
         ("part.Value = vault", false, whole),
         (
             "part.Value = nil attributes.Size = 4",
+            true,
+            "Vault.Item has values of its own",
+        ),
+        (
+            "attributes.Size = nil cells = 9",
+            true,
+            "Vault.Item has values of its own",
+        ),
+        (
+            "cells = 0 item.Value = 2",
             true,
             "Vault.Item has values of its own",
         ),
@@ -3036,6 +3052,21 @@ fn a_store_edit_notes_the_values_its_push_sends_and_reads_back() {
         edited,
         json!([{"names": ["ClassName", "Disabled"], "ids": ["pad"]}])
     );
+    {
+        let _running = crate::app::context::run_as("bs");
+        let (edited, _) = edit("pad", &["ClassName=TrussPart"]);
+        let edited = serde_json::from_value(edited).unwrap();
+        let mut push =
+            crate::bytecode::edit::stored_instances_push(fx.store("Workspace"), vec![], edited);
+        push.project.project_root.clone_from(&fx.root);
+        let sent = crate::editor::sync::collect_project_editor_changes(&push)
+            .unwrap()
+            .0;
+        let rows = (sent.instance_changes.iter()).flat_map(|change| &change.instances);
+        let rows = rows.filter(|row| row.settings_id == "pad");
+        let classes = rows.map(|row| (row.previous_class_name.as_deref(), &*row.class_name));
+        assert_eq!(classes.collect::<Vec<_>>(), [(Some("Seat"), "TrussPart")]);
+    }
     let (edited, read) = edit("spare", &["Position=[1,2,3]"]);
     assert_eq!(
         edited,

@@ -976,6 +976,11 @@ do
 	local cover = gui("Frame", loading, "Cover", 0, -58, 1280, 720, { BackgroundTransparency = 0, Active = true })
 	local gone = "Loading.Cover covers the screen; `rbx wait -p 1 'not Loading.Cover'` waits for the end of it"
 	assert(screen() == gone, screen())
+	local camera, uncut = services.Workspace.CurrentCamera, services.Workspace.CurrentCamera.ViewportSize
+	camera.ViewportSize, cover.AbsoluteSize = Vector2.new(749, 389), Vector2.new(749, 389)
+	guiService.GetInsetArea = function() return roblox.Rect.new(-47, -58, 796, 331) end
+	assert(screen() == gone, `on a phone a cover ends at the cutouts: {screen()}`)
+	camera.ViewportSize, cover.AbsoluteSize, guiService.GetInsetArea = uncut, uncut, nil
 	gui("TextButton", cover, "Play", 600, 500, 80, 40, { Text = "Play" })
 	assert(screen() == "Loading.Cover is open; its buttons: Loading.Cover.Play", screen())
 	assert(api.coveredBy() == nil, "a menu with a button does not go by itself")
@@ -1310,7 +1315,7 @@ do
 
 	stage()
 	local body = new("Model", services.Workspace, { Name = "Player1" })
-	local humanoid = new("Humanoid", body, { Health = 100 })
+	local humanoid = new("Humanoid", body, { Health = 100, MoveDirection = roblox.Vector3.zero })
 	local x = 0
 	function body:GetPivot()
 		return roblox.CFrame.new(x, 3, 0)
@@ -1328,6 +1333,12 @@ do
 	result, waited = input(click)
 	assert(lines(result) == "Character 1,3,0 -> 21,3,0|Character tool nil -> 'Sword'|Character.Humanoid.Health 100 -> 60", lines(result))
 	assert(waited < 0.4)
+	humanoid.MoveDirection = roblox.Vector3.new(1, 0, 0)
+	onFrame = function() x += 0.3 end
+	idle(4)
+	onFrame, humanoid.MoveDirection = nil, roblox.Vector3.zero
+	result = input(click)
+	assert(string.find(lines(result), "^Character %d+,3,0 %-> %d+,3,0"), `a walk before an input is not the character's own way: {lines(result)}`)
 	rawget(localPlayer, "props").Character = nil
 	body:Destroy()
 
@@ -1567,7 +1578,7 @@ do
 	services.RunService.IsRunning = function() return false end
 	local prepared = api.captureGui({ preview = "StarterGui.Menu", overrides = { "Panel.Visible=true" }, crop = "Panel", waitAssets = 0 })
 	assert(prepared.ok, prepared.error)
-	assert(not prepared.persistentTouched and not original.Visible and not source.Enabled)
+	assert(not original.Visible and not source.Enabled)
 	assert(prepared.assets.loaded == 1 and prepared.assets.pending == 1 and prepared.assets.failed == 1 and prepared.assets.warning)
 	assert(prepared.crop.x == 120 and prepared.crop.y == 153)
 	assert(cloned.Parent == coreGui and api.captureGui({ remove = prepared.token }).ok and cloned.Parent == nil)

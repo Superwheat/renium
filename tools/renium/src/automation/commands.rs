@@ -1243,9 +1243,9 @@ fn frame_offsets(times: &str) -> Result<Vec<u64>> {
 
 /// Records the client or view `what` names while `dispatch` acts on it, which
 /// is given the running recording and tells when it began, and shows the
-/// moments at `times` after that.
+/// moments at `times` after that, in a picture at `output`.
 fn record_action(
-    times: &str,
+    (times, output): (&str, Option<&Path>),
     project: Option<&Path>,
     mut what: Value,
     dispatch: impl FnOnce(&Value) -> Result<Value>,
@@ -1315,7 +1315,7 @@ fn record_action(
         Path::new(file),
         None,
         None,
-        None,
+        output,
         &[],
         &sample,
     ) {
@@ -1364,7 +1364,8 @@ pub(crate) fn shot_frames(args: &ShotArgs, times: &str) -> Result<()> {
         "player": args.player, "studio": args.studio, "client": args.client,
         "view": args.view, "play": code.is_none(),
     });
-    let mut result = record_action(times, None, what, |recording| {
+    let output = args.path.as_deref().or(args.output.as_deref());
+    let mut result = record_action((times, output), None, what, |recording| {
         let mut said = json!({ "actionUnixMs": recording["startedUnixMs"] });
         for key in ["actionUnixMs", "effect", "looksWrong", "view"] {
             if !recording[key].is_null() {
@@ -1544,7 +1545,7 @@ pub(crate) fn input(mut args: InputArgs, project: Option<&Path>) -> Result<()> {
     };
     let input = if let Some(times) = args.frames_ms.as_deref() {
         let client = json!({"player":args.player,"client":true,"fps":60,"view":args.view});
-        record_action(times, project, client, |recording| {
+        record_action((times, None), project, client, |recording| {
             let mut result = dispatch()?;
             if !recording["view"].is_null() {
                 result["view"] = recording["view"].clone();
@@ -2014,7 +2015,7 @@ mod open_check_tests {
             }
             json!({"recordingId":"r"})
         }));
-        let outcome = record_action("0", None, json!({}), |_| bail!("no input"));
+        let outcome = record_action(("0", None), None, json!({}), |_| bail!("no input"));
         crate::daemon::TEST_DAEMON.set(None);
         assert_eq!(outcome.unwrap_err().to_string(), "no input");
 
@@ -2025,7 +2026,7 @@ mod open_check_tests {
             (json!({}), "`rbx inp click PATH shot A.png`"),
             (json!({ "play": false }), "`rbx sc --no-settle`"),
         ] {
-            let refused = record_action("0", None, what, |_| unreachable!()).unwrap_err();
+            let refused = record_action(("0", None), None, what, |_| unreachable!()).unwrap_err();
             let refused = refused.to_string();
             assert!(refused.contains("so there is no video. Take") && refused.ends_with(instead));
         }
@@ -2077,7 +2078,8 @@ mod open_check_tests {
                 "looksWrong": ["slides"],
             }),
         }));
-        let played = ask(&["--look-at", "ReplicatedStorage.Hit", "--frames-ms", "0,1"]).unwrap();
+        let hit = ["--look-at", "ReplicatedStorage.Hit", "hit.png"];
+        let played = ask(&[&hit[..], &["--frames-ms", "0,1"]].concat()).unwrap();
         let ran = ask(&["-p", "1", "--run", "VFX.hit(root(), 1)", "--frames-ms", "0"]).unwrap();
         crate::daemon::TEST_DAEMON.set(None);
         assert_eq!(

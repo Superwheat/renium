@@ -185,6 +185,8 @@
 - A slow `rbx play -x`, `play -r` or `rbx test` says what it waited for, on Windows with the script whose `BindToClose` held it up.
 - A Luau run in which a returned value raised an error counts as failed and still shows the other values.
 - `rbx docs` takes several classes and members at once.
+- `rbx go X,Z` loads far ground of a streaming map first and says at once when there is none, and places that start with a minus work without `--pos`.
+- `rbx ui -p 1` and names such as `Hud::Buy` use the text a player reads, without rich text markup.
 - Merge conflicts in stores are told in short: alike ones share a line, and a value one side does not set shows the class's default. `git diff` of a store names the instance above each change; run `rbx vci` again in an existing clone for it.
 - `rbx cmp` tells a move once for everything that moved together, and takes several scripts or paths after a revision.
 - `rbx build` and `rbx wally` download Wally when a project uses it and it is not installed. A roblox-ts project without its packages is told to run `npm install`.

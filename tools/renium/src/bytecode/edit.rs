@@ -1088,7 +1088,8 @@ pub(crate) fn stored_instances_push(
 ) -> crate::cli::PushEditorChangesArgs {
     let (remade, edited): (Vec<_>, Vec<_>) =
         (edited.into_iter()).partition(|edit| edit.names.contains("ClassName"));
-    whole.extend(remade.into_iter().flat_map(|edit| edit.ids));
+    let remade = (remade.into_iter().flat_map(|edit| edit.ids)).collect::<Vec<_>>();
+    whole.extend_from_slice(&remade);
     let mut args = crate::cli::PushEditorChangesArgs::new(
         crate::cli::ProjectSourceArgs::current(),
         crate::cli::BridgeConnectionArgs::default_connection(),
@@ -1105,6 +1106,9 @@ pub(crate) fn stored_instances_push(
     args.changed_paths = changed_paths;
     args.target_settings_ids = settings_ids;
     args.sent_edit = SentEdit::of(&settings_file, &[]);
+    args.previous_class_names = (args.sent_edit.as_ref())
+        .and_then(|edit| edit.classes(&settings_file, &remade).ok())
+        .unwrap_or_default();
     args.exact_target_ids = exact;
     args.edited_values = edited;
     args.yes = true;

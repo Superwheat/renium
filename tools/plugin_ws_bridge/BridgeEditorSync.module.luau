@@ -4529,6 +4529,7 @@ function BridgeEditorSync._lookUp(targets: { any }, ctx: { [string]: any }): { [
 			entry.parentKey = entryParentKey(entry)
 			entry.alone = not entry.ambiguousSiblings
 				or entry.previousSettingsId ~= nil
+				or entry.previousClassName ~= nil
 				or #entry.previousPathSegments > 0
 			local key = if entry.alone
 				then number

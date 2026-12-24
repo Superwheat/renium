@@ -132,7 +132,7 @@ fn a_world_is_built_from_its_file_and_judged() {
                 "ground": ground(-20., 8., "Snow 99%, Rock 1%"),
                 "onFoot": on_foot(100),
                 "looksWrong": [
-                    "2 hang in the air, Workspace.Trees.Pine[49] by 25 studs: 2 in Workspace.Trees",
+                    "2 hang in the air, Workspace.Trees.Pine[49] by 25 studs: 2 in Workspace.Trees (such as Pine[49])",
                 ],
             }),
         ),
@@ -141,6 +141,16 @@ fn a_world_is_built_from_its_file_and_judged() {
             json!({
                 "ground": {"area": [-200, 100, -100, 200], "heights": [12., 12.], "surface": "Mud 100%"},
                 "onFoot": "not looked at: every SpawnLocation stands outside this area, and `rbx terrain` judges the whole world",
+            }),
+        ),
+        (
+            "from = {100, -200}, to = {164, -136}, height = function(x, z) return 24, 'Mud' end",
+            json!({
+                "ground": {"area": [100, -200, 164, -136], "heights": [24., 24.], "surface": "Mud 100%"},
+                "onFoot": "not looked at: every SpawnLocation stands outside this area, and `rbx terrain` judges the whole world",
+                "looksWrong": [
+                    "under the ground where nobody sees it: 4 in Workspace.Trees (such as Pine[29])",
+                ],
             }),
         ),
         (

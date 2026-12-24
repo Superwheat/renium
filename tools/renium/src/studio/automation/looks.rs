@@ -94,7 +94,7 @@ fn share_of_middle((width, height, rgba): Pixels<'_>, is: impl Fn(&[u8]) -> bool
 
 /// The lines for a reply, worst first, what is new before what is not. One
 /// that this Studio was told in the last minutes is only named again, unless
-/// `named`: the call asked for it.
+/// `named`: the call asked for it. What has the same fault shares a line.
 pub(super) fn told(
     bridge: &BridgeServer,
     mut lines: Vec<Line>,
@@ -108,21 +108,47 @@ pub(super) fn told(
     let studio = edit_runtime(bridge);
     let mut memory = TOLD.lock_recover();
     memory.retain(|(at, _, _)| at.elapsed() < REMEMBERED);
-    let (mut full, mut again) = (Vec::new(), Vec::new());
+    let (mut faults, mut again, mut more) = (Vec::<(Vec<String>, String)>::new(), Vec::new(), 0);
     for (_, line) in lines {
+        let (place, fault) = line.split_once(": ").unwrap_or((&line, ""));
         let known = memory
             .iter()
             .any(|(_, place, told)| *place == studio && *told == line);
         if known && !named {
             if again.len() < MOST_LINES {
-                again.push(line.split(": ").next().unwrap_or_default().to_string());
+                again.push(place.to_string());
             }
-        } else if full.len() < MOST_LINES {
-            if !known {
-                memory.push((Instant::now(), studio.clone(), line.clone()));
-            }
-            full.push(line);
+            continue;
         }
+        let alike = (faults.iter()).position(|(_, told)| told == fault && !fault.is_empty());
+        if alike.is_none() && faults.len() == MOST_LINES {
+            more += 1;
+            continue;
+        }
+        match alike {
+            Some(alike) => faults[alike].0.push(place.to_string()),
+            None => faults.push((vec![place.to_string()], fault.to_string())),
+        }
+        if !known {
+            memory.push((Instant::now(), studio.clone(), line));
+        }
+    }
+    let mut full = faults
+        .into_iter()
+        .map(|(places, fault)| {
+            let mut line = places[..places.len().min(MOST_LINES)].join(", ");
+            if places.len() > MOST_LINES {
+                line += &format!(" and {} more", places.len() - MOST_LINES);
+            }
+            if fault.is_empty() {
+                line
+            } else {
+                format!("{line}: {fault}")
+            }
+        })
+        .collect::<Vec<_>>();
+    if more > 0 {
+        full.push(format!("and {more} less serious"));
     }
     if !again.is_empty() {
         full.push(format!("as told before: {}", again.join(", ")));
@@ -540,15 +566,16 @@ mod tests {
     fn a_fault_is_told_in_full_once_worst_first() {
         let bridge = fixture();
         let seen = json!({
-            "lines": (0..7).map(|i| json!({ "t": format!("Hud.B{i}: 9 px, too small to tap"), "w": 50 + i })).collect::<Vec<_>>(),
+            "lines": (0..7).map(|i| json!({ "t": format!("Hud.B{i}: {} px, too small to tap", 9 + i), "w": 50 + i })).collect::<Vec<_>>(),
             "world": [{ "t": "Workspace.Dummy: all of its parts are black", "w": 78 }],
         });
         let first = told(&bridge, lines(&seen, None), false).unwrap();
-        assert_eq!(first.len(), 6);
+        assert_eq!(first.len(), 7);
+        assert_eq!(first[6], "and 2 less serious");
         assert_eq!(first[0], "Workspace.Dummy: all of its parts are black");
-        assert_eq!(first[1], "Hud.B6: 9 px, too small to tap");
+        assert_eq!(first[1], "Hud.B6: 15 px, too small to tap");
         let changed = json!({ "lines": [
-            { "t": "Hud.B6: 9 px, too small to tap", "w": 56 },
+            { "t": "Hud.B6: 15 px, too small to tap", "w": 56 },
             { "t": "Hud.B5: 12 px, too small to tap", "w": 55 },
         ] });
         assert_eq!(
@@ -559,7 +586,7 @@ mod tests {
         assert_eq!(
             rest[..2],
             [
-                "Hud.B1: 9 px, too small to tap",
+                "Hud.B1: 10 px, too small to tap",
                 "Hud.B0: 9 px, too small to tap"
             ]
         );
@@ -577,5 +604,10 @@ mod tests {
                 "could not look at everything: no camera"
             ]
         );
+        let alike = json!({ "world": (0..8).map(|i| json!({ "t": format!("Workspace.Rock[{i}]: has no texture"), "w": 60 }))
+            .chain([json!({ "t": "Workspace.Door: does nothing", "w": 40 })]).collect::<Vec<_>>() });
+        let alike = told(&bridge, lines(&alike, None), false).unwrap();
+        assert!(alike[0].ends_with("Workspace.Rock[5] and 2 more: has no texture"));
+        assert_eq!(alike[1..], ["Workspace.Door: does nothing"]);
     }
 }
