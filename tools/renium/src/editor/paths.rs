@@ -398,10 +398,7 @@ pub(crate) fn editor_source_index_with_cache(
             .properties
             .get("RunContext")
             .and_then(run_context_name);
-        if !(actual.is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
-            || expected.eq_ignore_ascii_case("Legacy")
-                && actual.is_none_or(|actual| actual.eq_ignore_ascii_case("Server")))
-        {
+        if source_context(actual) != source_context(Some(expected)) {
             return None;
         }
     }
@@ -1379,7 +1376,11 @@ pub(crate) fn infer_source_script(
             Some("Client"),
         ),
         (naming.plugin_suffix.as_str(), "Script", Some("Plugin")),
-        (naming.server_suffix.as_str(), "Script", Some("Legacy")),
+        (
+            naming.server_suffix.as_str(),
+            "Script",
+            Some(naming.server_run_context.name()),
+        ),
         (naming.client_suffix.as_str(), "LocalScript", None),
         (naming.module_suffix.as_str(), "ModuleScript", None),
     ];

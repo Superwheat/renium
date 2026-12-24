@@ -475,6 +475,25 @@ pub struct ExportNaming {
     pub module_suffix: String,
     pub plugin_suffix: String,
     pub client_run_context_suffix: String,
+    pub server_run_context: ServerRunContext,
+}
+
+/// The RunContext a Script gets that is made from a file with the
+/// `serverSuffix`.
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub enum ServerRunContext {
+    #[default]
+    Legacy,
+    Server,
+}
+
+impl ServerRunContext {
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Legacy => "Legacy",
+            Self::Server => "Server",
+        }
+    }
 }
 
 impl Default for ExportNaming {
@@ -485,9 +504,24 @@ impl Default for ExportNaming {
             module_suffix: String::new(),
             plugin_suffix: ".plugin".to_string(),
             client_run_context_suffix: ".run-client".to_string(),
+            server_run_context: ServerRunContext::Legacy,
         }
     }
 }
+
+impl ExportNaming {
+    /// The names of a Rojo project with `emitLegacyScripts` off: `.client`
+    /// and `.server` files are Scripts that run by their RunContext.
+    fn without_legacy_scripts() -> Self {
+        Self {
+            client_suffix: ".local".to_string(),
+            client_run_context_suffix: ".client".to_string(),
+            server_run_context: ServerRunContext::Server,
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ProjectScriptNaming {
     pub extension: ScriptExtensionPolicy,
@@ -496,6 +530,7 @@ pub struct ProjectScriptNaming {
     pub module_suffix: String,
     pub plugin_suffix: String,
     pub client_run_context_suffix: String,
+    pub server_run_context: ServerRunContext,
 }
 
 impl ProjectScriptNaming {
@@ -507,6 +542,7 @@ impl ProjectScriptNaming {
             module_suffix: naming.module_suffix,
             plugin_suffix: naming.plugin_suffix,
             client_run_context_suffix: naming.client_run_context_suffix,
+            server_run_context: naming.server_run_context,
         }
     }
 }
@@ -2878,7 +2914,7 @@ pub(crate) fn rojo_left_out(source: &Path) -> Result<Vec<String>> {
                     format!("syncRules pattern \"{glob}\", as patterns here match instance paths such as ServerScriptService/Main.txt")
                 }));
             }
-            "emitLegacyScripts" if value == &Value::Bool(true) => {}
+            "emitLegacyScripts" if value.is_boolean() => {}
             "tree" => unknown_node_fields("tree", value, &mut fields),
             _ => fields.push(format!("{name} {value}")),
         }
@@ -3632,6 +3668,9 @@ fn convert_rojo_value(path: &Path, value: &Value) -> Result<ReniumProject> {
     }
     project.glob_ignore_paths =
         json_string_array(object.get("globIgnorePaths")).unwrap_or_default();
+    if object.get("emitLegacyScripts") == Some(&Value::Bool(false)) {
+        project.export_naming = ExportNaming::without_legacy_scripts();
+    }
     Ok(project)
 }
 

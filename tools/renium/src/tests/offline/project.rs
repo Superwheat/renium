@@ -867,7 +867,7 @@ fn a_converted_rojo_project_builds_what_rojo_builds() {
         &[
             (
                 "default.project.json",
-                r#"{"name": "p", "servePort": 34873, "syncRules": [
+                r#"{"name": "p", "servePort": 34873, "emitLegacyScripts": false, "syncRules": [
                     {"pattern": "*.note", "use": "text", "suffix": ".note"},
                     {"pattern": "**/*.note", "use": "ignore"},
                     {"pattern": "*.luax", "use": "moduleScript", "suffix": ".luax"},
@@ -879,7 +879,7 @@ fn a_converted_rojo_project_builds_what_rojo_builds() {
             ),
             (
                 "Packages/_Index/a_promise@1.0.0/promise/default.project.json",
-                r#"{"name": "promise", "tree": {"$path": "lib"}}"#,
+                r#"{"name": "promise", "tree": {"$path": "lib", "Kit": {"$className": "Folder"}}}"#,
             ),
             (
                 "Packages/_Index/a_promise@1.0.0/promise/lib/init.lua",
@@ -892,6 +892,7 @@ fn a_converted_rojo_project_builds_what_rojo_builds() {
             ("Packages/_Index/a_promise@1.0.0/promise/tests.lua", "\n"),
             ("Packages/README.md", "# Packages\n"),
             ("src/server/init.server.lua", "print('server')\n"),
+            ("src/server/Hud.client.lua", "print('client')\n"),
             ("src/server/Rule.note", "kept\n"),
             ("src/server/Shaped.luax", "return 'shaped'\n"),
             (
@@ -954,8 +955,13 @@ fn a_converted_rojo_project_builds_what_rojo_builds() {
             "ReplicatedStorage/Packages/_Index/a_promise@1.0.0/promise/Inner",
             "ModuleScript",
         ),
+        (
+            "ReplicatedStorage/Packages/_Index/a_promise@1.0.0/promise/Kit",
+            "Folder",
+        ),
         ("ServerScriptService/Extra", "Folder"),
         ("ServerScriptService/Server", "Script"),
+        ("ServerScriptService/Server/Hud", "Script"),
         ("ServerScriptService/Server/Rule", "StringValue"),
         ("ServerScriptService/Server/Shaped", "ModuleScript"),
     ];
@@ -968,6 +974,12 @@ fn a_converted_rojo_project_builds_what_rojo_builds() {
         built_instance(&fx, "Server", "Disabled")["props"],
         json!({"Disabled": true})
     );
+    for (script, context) in [("Server", "Server"), ("Hud", "Client")] {
+        assert_eq!(
+            built_instance(&fx, script, "RunContext")["props"],
+            json!({"RunContext": format!("Enum.RunContext.{context}")})
+        );
+    }
     assert_eq!(
         built_instance(&fx, "Shaped", "Source")["props"],
         json!({"Source": "return 'shaped'\n"})
