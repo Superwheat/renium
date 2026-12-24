@@ -1085,7 +1085,7 @@ fn normalize_saved_name(value: &str) -> Result<String> {
     Ok(name)
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     current_millis().min(u128::from(u64::MAX)) as u64
 }
 

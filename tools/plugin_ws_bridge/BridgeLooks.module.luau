@@ -65,7 +65,8 @@ end
 
 -- `context`: `rules` is BridgeUiFaults and `effects` BridgeEffects,
 -- `screenArea` and `pathOf` are the runtime's own, `find(path)` gives an
--- instance or nil and an error, `rigFaults` is BridgeMotion's.
+-- instance or nil and an error, `rigFaults` is BridgeMotion's and
+-- `jointFaults` that of BridgeMachines.
 function BridgeLooks.create(context)
 	local RunService = game:GetService("RunService")
 	local ContentProvider = game:GetService("ContentProvider")
@@ -767,13 +768,17 @@ function BridgeLooks.create(context)
 
 	local function linesFor(targets, spawn, how: string?)
 		local faults = {}
+		local function add(weight, element, text, other)
+			table.insert(faults, { element = element, weight = weight, text = text, other = other, group = text })
+		end
 		for _, target in targets do
 			local thing = measure(target, spawn, how)
 			if thing then
 				BridgeLooks.wrongInWorld(thing, function(weight, text, other)
-					table.insert(faults, { element = target, weight = weight, text = text, other = other, group = text })
+					add(weight, target, text, other)
 				end)
 			end
+			context.jointFaults(target, add)
 		end
 		table.sort(faults, function(a, b)
 			return a.weight > b.weight
@@ -838,6 +843,13 @@ function BridgeLooks.create(context)
 	-- have it, and the next ones with their numbers.
 	local function linesInside(holder)
 		local kinds, order = {}, {}
+		local function add(weight, element, text, other, amount)
+			if kinds[weight] == nil then
+				kinds[weight] = {}
+				table.insert(order, weight)
+			end
+			table.insert(kinds[weight], { element = element, weight = weight, text = text, other = other, amount = amount or 0 })
+		end
 		local deadline = os.clock() + 2
 		local things = thingsIn(holder)
 		local looked = 0
@@ -846,16 +858,13 @@ function BridgeLooks.create(context)
 				break
 			end
 			looked += 1
+			context.jointFaults(target, add)
 			local thing = measure(target, nil, "listed")
 			if thing == nil then
 				continue
 			end
 			BridgeLooks.wrongInWorld(thing, function(weight, text, other, amount)
-				if kinds[weight] == nil then
-					kinds[weight] = {}
-					table.insert(order, weight)
-				end
-				table.insert(kinds[weight], { element = target, weight = weight, text = text, other = other, amount = amount or 0 })
+				add(weight, target, text, other, amount)
 			end)
 		end
 		table.sort(order, function(a, b)

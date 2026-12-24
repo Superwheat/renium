@@ -6630,10 +6630,17 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     Ok(result)
 }
 
+/// What the plugin watches while a view is recorded: for how many seconds at
+/// most, and whether also the sounds a player hears.
+#[derive(Clone, Copy)]
+pub(super) struct Watched {
+    pub(super) seconds: f64,
+    pub(super) sounds: bool,
+}
+
 /// A camera the plugin holds, or an interface it hides, until given back.
 pub(super) struct View {
     token: Value,
-    since: Instant,
     runtime: String,
     target: BridgeTarget,
     player: Option<String>,
@@ -6641,16 +6648,16 @@ pub(super) struct View {
 }
 
 impl View {
-    /// None when `args` ask for nothing. `seconds` is for a recording: the view
+    /// None when `args` ask for nothing. `watched` is for a recording: the view
     /// outlives the request, up to that time, and what it shows is watched.
     pub(super) fn take(
         bridge: &BridgeServer,
         target: BridgeTarget,
         player: Option<&str>,
         args: &CameraArgs,
-        seconds: Option<f64>,
+        watched: Option<Watched>,
     ) -> Result<Option<Self>> {
-        if args.look_at.is_none() && !args.no_ui && !args.lit && seconds.is_none() {
+        if args.look_at.is_none() && !args.no_ui && !args.lit && watched.is_none() {
             return Ok(None);
         }
         let point = args
@@ -6684,9 +6691,10 @@ impl View {
                 "fov": args.fov,
                 "hideUi": args.no_ui,
                 "play": Some(&args.play).filter(|play| !play.is_empty()),
-                "watch": seconds.map(|_| true),
+                "watch": watched.map(|_| true),
+                "sounds": watched.map(|watched| watched.sounds),
                 "light": args.lit,
-                "seconds": seconds,
+                "seconds": watched.map(|watched| watched.seconds),
             }),
             target,
             player,
@@ -6720,7 +6728,6 @@ impl View {
         }
         Ok(Some(Self {
             token,
-            since: Instant::now(),
             runtime,
             target,
             player: player.map(str::to_string),
@@ -6751,19 +6758,19 @@ impl View {
     }
 
     /// Puts the camera and the interface back and tells where it looked from,
-    /// and how what it watched moved in the seconds since the video started.
+    /// and how what it watched moved and sounded in the seconds of `video`,
+    /// given when it started and how long it was at most.
     pub(super) fn give_back(
         mut self,
         bridge: &BridgeServer,
-        video: Option<(Instant, f64)>,
+        video: Option<(u64, f64)>,
     ) -> Result<Value> {
-        let start = video.map(|(at, _)| at.saturating_duration_since(self.since).as_secs_f64());
         let mut answer = bridge.call_for_selector_runtime_with_timeout(
             "cameraCapture",
             compact_json(json!({
                 "action": "restore",
                 "token": self.token,
-                "start": start,
+                "startedUnixMs": video.map(|(started, _)| started),
                 "seconds": video.map(|(_, seconds)| seconds),
             })),
             self.target,
@@ -6772,7 +6779,7 @@ impl View {
             None,
         )?;
         ensure_plugin_api_ok(&answer)?;
-        for key in ["lines", "motion"] {
+        for key in ["lines", "motion", "sounds", "soundsWrong"] {
             if !answer[key].is_null() {
                 self.said[key] = answer[key].take();
             }

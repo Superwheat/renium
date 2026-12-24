@@ -7,6 +7,7 @@ use serde_json::{Map, Number, Value, json};
 use crate::bytecode::edit::orientation_from_rotation_rows;
 use crate::bytecode::explorer::compact_path_string;
 use crate::project::place_diff_values::{ALL_TERRAIN_MATERIALS, decode_material_colors};
+use crate::rbx::encode::curve_points;
 use crate::rbx::given::names_constructor;
 use crate::settings::bytecode::canonical_attribute_value;
 
@@ -97,7 +98,8 @@ pub(crate) fn value_text(value: &Value, place: Place) -> String {
 }
 
 /// What a reader is shown of a binary payload: the colors of the terrain's
-/// materials by their names, or else its type and its size.
+/// materials by their names, the points of a sound's falloff, or else its type
+/// and its size.
 pub(crate) fn shown_payload(value: &Value) -> Option<Value> {
     let held = crate::settings::held::resolve(value);
     let payload = held.as_object()?.get("base64")?.as_str()?;
@@ -111,6 +113,18 @@ pub(crate) fn shown_payload(value: &Value) -> Option<Value> {
         };
         return Some(Value::Object(
             ALL_TERRAIN_MATERIALS.into_iter().map(color).collect(),
+        ));
+    }
+    if let Some(points) = curve_points(&held) {
+        let number = |part: f32| match part.fract() == 0.0 {
+            true => json!(part as i64),
+            false => json!(part.to_string().parse::<f64>().unwrap_or_default()),
+        };
+        return Some(json!(
+            points
+                .iter()
+                .map(|point| point.map(number))
+                .collect::<Vec<_>>()
         ));
     }
     let padding = payload.bytes().rev().take_while(|byte| *byte == b'=');

@@ -5,6 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result, bail};
+use rbx_dom_weak::types::{CFrame as RbxCFrame, Matrix3 as RbxMatrix3, Vector3 as RbxVector3};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use walkdir::WalkDir;
@@ -3090,6 +3091,25 @@ pub(crate) struct LinkCFrame {
     pub(crate) rotation: [[f64; 3]; 3],
 }
 
+impl From<&RbxCFrame> for LinkCFrame {
+    fn from(place: &RbxCFrame) -> Self {
+        let row = |row: &RbxVector3| [row.x, row.y, row.z].map(f64::from);
+        let turn = &place.orientation;
+        Self {
+            position: row(&place.position),
+            rotation: [row(&turn.x), row(&turn.y), row(&turn.z)],
+        }
+    }
+}
+
+impl From<LinkCFrame> for RbxCFrame {
+    fn from(place: LinkCFrame) -> Self {
+        let row = |[x, y, z]: [f64; 3]| RbxVector3::new(x as f32, y as f32, z as f32);
+        let [x, y, z] = place.rotation.map(row);
+        Self::new(row(place.position), RbxMatrix3::new(x, y, z))
+    }
+}
+
 impl LinkCFrame {
     pub(crate) const IDENTITY: Self = Self {
         position: [0.0; 3],
@@ -3114,6 +3134,31 @@ impl LinkCFrame {
                 [numbers[6], numbers[7], numbers[8]],
                 [numbers[9], numbers[10], numbers[11]],
             ]),
+        })
+    }
+
+    /// Turned so that its X axis (`axis` 0) or its Y axis (1) points along
+    /// `direction`; the other one of the two stays as near as it can. None for
+    /// no direction, or a Y axis along the X axis.
+    pub(crate) fn with_axis(self, axis: usize, direction: [f64; 3]) -> Option<Self> {
+        let length = direction.iter().map(|part| part * part).sum::<f64>().sqrt();
+        if length < 1e-6 {
+            return None;
+        }
+        let column = |index: usize| [0, 1, 2].map(|row: usize| self.rotation[row][index]);
+        let direction = direction.map(|part| part / length);
+        let other = column(1 - axis);
+        let along = (0..3).map(|row| direction[row] * other[row]).sum::<f64>();
+        let (right, up) = match (axis, along.abs() > 1.0 - 1e-6) {
+            (0, true) => (direction, column(0).map(|part| -part * along.signum())),
+            (0, false) => (direction, other),
+            (_, true) => return None,
+            (_, false) => (other, direction),
+        };
+        let rotation = [0, 1, 2].map(|row: usize| [right[row], up[row], 0.0]);
+        Some(Self {
+            rotation: orthonormalized(rotation),
+            ..self
         })
     }
 
@@ -3152,6 +3197,16 @@ impl LinkCFrame {
             ],
             rotation: multiply_rotation(self.rotation, other.rotation),
         }
+    }
+
+    /// Whether each number of the two is within `reach` of the other's.
+    pub(crate) fn is_near(self, other: Self, reach: f64) -> bool {
+        let numbers = |of: Self| {
+            of.position
+                .into_iter()
+                .chain(of.rotation.into_iter().flatten())
+        };
+        (numbers(self).zip(numbers(other))).all(|(own, other)| (own - other).abs() < reach)
     }
 
     pub(crate) fn to_json(self, quantize: bool) -> Value {

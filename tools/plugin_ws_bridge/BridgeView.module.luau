@@ -96,8 +96,8 @@ end
 -- the place and size of its visible parts, `ground(x, z)` a place on the ground,
 -- `load(target, seconds)` waits for its
 -- meshes and says how many are missing, `set` writes a property and `move` a
--- parent without a Live Sync change, `effects` is BridgeEffects and `motion`
--- BridgeMotion.
+-- parent without a Live Sync change, `effects` is BridgeEffects, `motion`
+-- BridgeMotion, and `sounds` follows what plays as BridgeSounds does.
 function BridgeView.create(context)
 	local RunService = game:GetService("RunService")
 	local HttpService = game:GetService("HttpService")
@@ -319,11 +319,27 @@ function BridgeView.create(context)
 		return Vector3.new(value[1], value[2], value[3])
 	end
 
-	local function watch(view, target)
-		local report, stop = context.motion.watch(target)
-		if report then
-			view.report = report
-			table.insert(view.undo, stop)
+	-- Follows for a recording how the target or the camera moves and, if asked,
+	-- the sounds, and tells both for the seconds of its video.
+	local function watch(view, params, target)
+		local from = DateTime.now().UnixTimestampMillis
+		local function follow(report, stop)
+			if report then
+				table.insert(view.undo, stop)
+			end
+			return report
+		end
+		local motion = if target or params.lookAt == nil then follow(context.motion.watch(target)) else nil
+		local sounds = if params.sounds then follow(context.sounds()) else nil
+		function view.report(startedUnixMs: number?, seconds: number?)
+			local start, said = ((startedUnixMs or from) - from) / 1000, {}
+			if motion then
+				said.lines, said.motion = motion(start, seconds or math.huge)
+			end
+			if sounds then
+				said.sounds, said.soundsWrong = sounds(start, seconds or math.huge)
+			end
+			return said
 		end
 	end
 
@@ -367,7 +383,7 @@ function BridgeView.create(context)
 		end
 		if params.path == nil and params.lookAt == nil then
 			if params.watch then
-				watch(view, nil)
+				watch(view, params, nil)
 			end
 			RunService.Heartbeat:Wait()
 			RunService.Heartbeat:Wait()
@@ -435,8 +451,8 @@ function BridgeView.create(context)
 		end
 		local actual = show(view, camera, goal)
 		local look, place = actual.LookVector, actual.Position - origin
-		if params.watch and target then
-			watch(view, target)
+		if params.watch then
+			watch(view, params, target)
 		end
 		local effect, full = context.effects.tell(view.effects, false)
 		if shown ~= target then
@@ -466,11 +482,9 @@ function BridgeView.create(context)
 			end
 			ended[params.token] = nil
 			local failed = if view then finish(params.token) else nil
-			local lines, motion
-			if report then
-				lines, motion = report(params.start or 0, params.seconds or math.huge)
-			end
-			return { ok = failed == nil, error = failed, lines = lines, motion = motion }
+			local said = if report then report(params.startedUnixMs, params.seconds) else {}
+			said.ok, said.error = failed == nil, failed
+			return said
 		elseif params.action == "play" then
 			local view = views[params.token]
 			if view == nil then

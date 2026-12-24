@@ -31,7 +31,7 @@ use crate::project::place_diff_values::{ALL_TERRAIN_MATERIALS, decode_material_c
 use crate::rbx::decode::{is_deprecated_class, rbx_reflection_class_is_a};
 use crate::rbx::encode::{
     FONT_FAMILIES, json_to_rbx_brick_color, json_to_rbx_color3, json_to_rbx_font,
-    other_content_uri_name, rbx_logical_property_name, rbx_property_descriptor,
+    other_content_uri_name, physical_hint, rbx_logical_property_name, rbx_property_descriptor,
     rbx_serialized_property_name_for_logical, saved_property, strip_enum_prefix,
 };
 use crate::rbx::given::{Reads, given};
@@ -557,6 +557,10 @@ pub(crate) fn without_part(base: &str, value: &Value, name: &str) -> String {
     let parts = part_names(value).into_iter();
     let parts = parts.map(|part| format!("{base}.{part}"));
     match parts.collect::<Vec<_>>().as_slice() {
+        _ if value["_type"] == "PhysicalProperties" && text == "Default" => {
+            let hint = physical_hint("Density");
+            format!("{base} is {text} and has no {name}{hint}")
+        }
         [] => format!("{base} is {text} and has no part {name}"),
         parts => format!(
             "{base} is {text} and has no part {name}; its parts are {}",

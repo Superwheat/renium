@@ -383,6 +383,7 @@ end
 local Looks, View, Effects = load("BridgeLooks"), load("BridgeView"), load("BridgeEffects")
 local cutout = 0
 local looks = Looks.create({
+	jointFaults = load("BridgeMachines").faults,
 	rigFaults = function(target)
 		return if target.Name == "Beast" then { { t = "its Head is anchored", w = 83 } } else {}
 	end,
@@ -424,6 +425,11 @@ local view = View.create({
 	find = looks.find,
 	box = looks.box,
 	motion = motion,
+	sounds = function()
+		return function(start)
+			return { start }, {}
+		end, function() end
+	end,
 	load = looks.load,
 	effects = Effects,
 	move = function(instance, parent)
@@ -752,7 +758,7 @@ local closed = new("ScreenGui", gui, { Name = "Closed", Enabled = false })
 local rival = Run.RenderStepped:Connect(function()
 	eye.CFrame = CFrame.new(0, 50, 0)
 end)
-local lent = view.cameraCapture({ action = "prepare", path = "Good", hideUi = true, seconds = 60, watch = true }, nil, "lease")
+local lent = view.cameraCapture({ action = "prepare", path = "Good", hideUi = true, seconds = 60, watch = true, sounds = true }, nil, "lease")
 assert(lent.ok and lent.held, "The game's camera script does not win a frame")
 assert(eye.CFrame == CFrame.new(0, 50, 0) and eye.CameraType == Enum.CameraType.Custom, "Between frames the game has its own camera")
 assert(not hud.Enabled and not closed.Enabled)
@@ -767,8 +773,8 @@ assert(view.release("lease") == 0, "A recording keeps its view when its request 
 delayed[#delayed]()
 assert(frame() == CFrame.new(0, 50, 0) and hud.Enabled and not closed.Enabled, "Put back after its time")
 assert(not watched, "Nothing is watched after its time")
-local told = view.cameraCapture({ action = "restore", token = lent.token, start = 0.5 }, nil, nil)
-assert(told.ok and told.lines[1].t == "Workspace.Good slides" and told.motion.from == 0.5, "What was seen is told after its time")
+local told = view.cameraCapture({ action = "restore", token = lent.token, startedUnixMs = 5500 }, nil, nil)
+assert(told.ok and told.lines[1].t == "Workspace.Good slides" and told.motion.from == 0.5 and told.sounds[1] == 0.5, "What was seen is told after its time")
 assert(not view.cameraCapture({ action = "restore", token = lent.token }, nil, nil).ok, "And once")
 rival:Disconnect()
 assert(next(bound) == nil and Run.RenderStepped.count() == 0, "Nothing stays connected")

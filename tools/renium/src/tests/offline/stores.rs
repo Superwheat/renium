@@ -1267,6 +1267,7 @@ fn set_property_stores_a_value_in_the_property_type_or_refuses_it() {
         ("Corner", "UICorner"),
         ("Spark", "ParticleEmitter"),
         ("Shade", "ImageLabel"),
+        ("Voice", "AudioEmitter"),
     ] {
         fx.text(&["ba", "-f", &store, "-n", name, "-c", class]).ok();
     }
@@ -1396,6 +1397,11 @@ fn set_property_stores_a_value_in_the_property_type_or_refuses_it() {
             "FontFace=Montserrat,Bold",
             "FontFace=Montserrat,Bold",
         ),
+        (
+            "Voice",
+            "DistanceAttenuation=[[0,1],[80,0],[20,0.5]]",
+            "DistanceAttenuation=[[0,1],[20,0.5],[80,0]]",
+        ),
         ("Corner", "CornerRadius=0,12", "TopLeftRadius=0,12"),
         ("Corner", "CornerRadius=8", "TopLeftRadius=0,8"),
         ("Door", "@Mode=Hard", "@Mode=Hard"),
@@ -1500,6 +1506,8 @@ fn set_property_stores_a_value_in_the_property_type_or_refuses_it() {
         ("Fade", "Color=[1]"),
         ("Fade", "Transparency=clear"),
         ("Corner", "CornerRadius=round"),
+        ("Voice", "DistanceAttenuation=80"),
+        ("Voice", "AngleAttenuation=[[0,2]]"),
         ("Door", "@New={\"_type\":"),
         ("Door", "@New={\"a\":1}"),
         ("Door", "@New=[1,2,3]"),

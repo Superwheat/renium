@@ -191,12 +191,14 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
         let mut content_alias = ContentAliasState::default();
 
         for (name, value) in properties {
-            if name == "Enabled"
-                && rbx_reflection_class_is_a(self.database, &instance.class_name, "BaseScript")
-            {
-                if let Some(enabled) = value.as_bool() {
-                    builder.add_property("Disabled", RbxVariant::Bool(!enabled));
-                }
+            let enabled = || properties.get("Enabled")?.as_bool();
+            if saves_switch(
+                &mut builder,
+                self.database,
+                &instance.class_name,
+                name,
+                enabled,
+            ) {
                 continue;
             }
             let property_metadata = class_metadata
@@ -438,12 +440,19 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
 
         for (name, raw) in raw_props {
             let name = *name;
-            if name == "Enabled"
-                && rbx_reflection_class_is_a(self.database, &instance.class_name, "BaseScript")
-            {
-                if let RawBlockValue::Bool(enabled) = raw {
-                    builder.add_property("Disabled", RbxVariant::Bool(!enabled));
-                }
+            let enabled = || {
+                raw_props.iter().find_map(|prop| match prop {
+                    ("Enabled", RawBlockValue::Bool(enabled)) => Some(*enabled),
+                    _ => None,
+                })
+            };
+            if saves_switch(
+                &mut builder,
+                self.database,
+                &instance.class_name,
+                name,
+                enabled,
+            ) {
                 continue;
             }
             let property_metadata =
@@ -1595,14 +1604,6 @@ pub(crate) fn normalize_export_dom(dom: &mut RbxWeakDom, database: &ReflectionDa
             }
         }
     }
-    for referent in by_class.get(&"WeldConstraint".into()).into_iter().flatten() {
-        let offset = dom
-            .get_by_ref(*referent)
-            .and_then(|weld| weld_offset(dom, weld));
-        if let (Some(offset), Some(weld)) = (offset, dom.get_by_ref_mut(*referent)) {
-            weld.properties.insert("CFrame0".into(), offset);
-        }
-    }
     let scanned = by_class
         .into_iter()
         .collect::<Vec<_>>()
@@ -2135,12 +2136,87 @@ pub(crate) fn fill_box_hulls(dom: &mut RbxWeakDom, takes: fn(&rbx_dom_weak::Inst
     }
 }
 
-/// The last step before a place or model is written: Box parts take their
-/// hull. Every other part keeps the hull it has; one without a hull loads in
-/// Studio as a Box part whatever the file says of it, since Studio reads the
-/// fidelity from the hull alone and cooks none on load, so the parts left
-/// that way are counted in the log.
+/// Where the property is that `name` is one number of.
+pub(crate) fn physical_hint(name: &str) -> &'static str {
+    match name {
+        "Mass" | "Density" | "Friction" | "Elasticity" | "SpecificGravity" => {
+            "; set density, friction and elasticity: `-p CustomPhysicalProperties=0.7,0.3,0.5`"
+        }
+        _ => "",
+    }
+}
+
+/// What Studio saves for `Enabled` of a WeldConstraint: whether it is on, and
+/// whether it holds the offset of its parts.
+fn weld_state(enabled: bool) -> RbxVariant {
+    RbxVariant::Int32(if enabled { 3 } else { 0 })
+}
+
+/// Adds what Studio saves in place of `Enabled` for a script and a weld. Tells
+/// whether the property `name` is dealt with: a weld's own State is older.
+fn saves_switch(
+    builder: &mut RbxInstanceBuilder,
+    database: &ReflectionDatabase<'_>,
+    class_name: &str,
+    name: &str,
+    enabled: impl Fn() -> Option<bool>,
+) -> bool {
+    let is_weld = class_name == "WeldConstraint";
+    if name != "Enabled" && !(is_weld && name == "State") {
+        return false;
+    }
+    match enabled() {
+        Some(enabled) if is_weld => builder.add_property("State", weld_state(enabled)),
+        Some(enabled) if rbx_reflection_class_is_a(database, class_name, "BaseScript") => {
+            builder.add_property("Disabled", RbxVariant::Bool(!enabled));
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Gives each WeldConstraint the offset its two parts stand at, which Studio
+/// saves with it and holds them to once the game runs: a new one has none, and
+/// that of one whose part was moved is out of date.
+fn settle_weld_offsets(dom: &mut RbxWeakDom) {
+    const NEAR: f64 = 0.02;
+    let [offset, part0, part1, state, cframe] =
+        ["CFrame0", "Part0", "Part1", "State", "CFrame"].map(rbx_dom_weak::Ustr::from);
+    let place = |instance: &rbx_dom_weak::Instance, name| match instance.properties.get(name)? {
+        RbxVariant::CFrame(place) => Some(LinkCFrame::from(place)),
+        _ => None,
+    };
+    let part = |weld: &rbx_dom_weak::Instance, name| match weld.properties.get(name)? {
+        RbxVariant::Ref(part) => place(dom.get_by_ref(*part)?, &cframe),
+        _ => None,
+    };
+    let welds = dom
+        .descendants()
+        .filter(|instance| instance.class == "WeldConstraint")
+        .filter_map(|weld| {
+            let stands = part(weld, &part0)?.inverse().then(part(weld, &part1)?);
+            let holds = place(weld, &offset).is_some_and(|held| held.is_near(stands, NEAR));
+            (!holds).then_some((weld.referent(), stands))
+        })
+        .collect::<Vec<_>>();
+    for (weld, stands) in welds {
+        if let Some(weld) = dom.get_by_ref_mut(weld) {
+            let properties = &mut weld.properties;
+            properties.insert(offset, RbxVariant::CFrame(stands.into()));
+            if !matches!(properties.get(&state), Some(RbxVariant::Int32(0))) {
+                properties.insert(state, weld_state(true));
+            }
+        }
+    }
+}
+
+/// The last step before a place or model is written: welds hold their parts as
+/// they stand, and Box parts take their hull. Every other part keeps the hull
+/// it has; one without a hull loads in Studio as a Box part whatever the file
+/// says of it, since Studio reads the fidelity from the hull alone and cooks
+/// none on load, so the parts left that way are counted in the log.
 pub(crate) fn finish_place_dom(dom: &mut RbxWeakDom) {
+    settle_weld_offsets(dom);
     fill_box_hulls(dom, collides_as_box);
     let mut by_class = std::collections::BTreeMap::<&str, (usize, usize)>::new();
     for instance in dom.descendants() {
@@ -2163,33 +2239,6 @@ pub(crate) fn finish_place_dom(dom: &mut RbxWeakDom) {
             ),
         );
     }
-}
-
-/// The offset between the parts of a WeldConstraint. Studio puts them where the
-/// saved one says, so it is taken from where they are.
-fn weld_offset(dom: &RbxWeakDom, weld: &rbx_dom_weak::Instance) -> Option<RbxVariant> {
-    let place = |part: &str| {
-        let Some(RbxVariant::Ref(part)) = weld.properties.get(&part.into()) else {
-            return None;
-        };
-        let Some(RbxVariant::CFrame(place)) =
-            dom.get_by_ref(*part)?.properties.get(&"CFrame".into())
-        else {
-            return None;
-        };
-        let numbers = |vector: RbxVector3| [vector.x, vector.y, vector.z].map(f64::from);
-        let turn = place.orientation;
-        Some(LinkCFrame {
-            position: numbers(place.position),
-            rotation: [turn.x, turn.y, turn.z].map(numbers),
-        })
-    };
-    let LinkCFrame { position, rotation } = place("Part0")?.inverse().then(place("Part1")?);
-    let [x, y, z] = rotation.map(vector3);
-    Some(RbxVariant::CFrame(RbxCFrame::new(
-        vector3(position),
-        RbxMatrix3::new(x, y, z),
-    )))
 }
 
 fn is_empty_unscriptable_blob(
@@ -2705,7 +2754,7 @@ pub(crate) fn typed_store_property_value(
             "Transparency" => "; set BackgroundTransparency, TextTransparency or ImageTransparency",
             "Position" | "Orientation" | "Rotation" => "; set CFrame",
             "Attributes" => "; set each attribute by its name, as in `-p @Price=5`",
-            _ => "",
+            _ => physical_hint(property_name),
         };
         bail!(
             "{class_name}.{property_name} is hidden or engine-managed in Studio's API, so a push cannot set it{hint}"
@@ -2725,12 +2774,79 @@ pub(crate) fn typed_store_property_value(
     if matches!(property_name, "Name" | "Parent") {
         return Ok(value);
     }
+    if crate::settings::equivalence::plugin_accesses_property_natively(
+        database,
+        class_name,
+        property_name,
+    ) {
+        let curve = curve_bytes(&value);
+        return curve
+            .map(|bytes| binary_payload_json("BinaryString", &bytes))
+            .ok_or_else(|| {
+                let (needs, example) = match property_name.starts_with("Angle") {
+                    true => (
+                        "a curve of [degrees,volume] points",
+                        "[[0,1],[60,1],[180,0.3]]",
+                    ),
+                    false => (
+                        "a curve of [studs,volume] points",
+                        "[[0,1],[20,0.5],[80,0]]",
+                    ),
+                };
+                refused_value(property_name, &value, needs, example)
+            });
+    }
     let stored = if value_type == RbxVariantType::Ref {
         stored_reference(&value)
     } else {
         stored_value(&value, value_type, Some(descriptor), database)
     };
     stored.ok_or_else(|| refused_as(property_name, &value, value_type))
+}
+
+/// The bytes of the distance or angle curve of an AudioEmitter or
+/// AudioListener: a version of 0, then each point's distance and volume.
+fn curve_bytes(value: &Value) -> Option<Vec<u8>> {
+    if let Some(bytes) = json_binary_payload(value, "BinaryString") {
+        return Some(bytes);
+    }
+    let points = value
+        .as_array()?
+        .iter()
+        .map(|point| match &point.as_array()?[..] {
+            [at, volume] => Some([json_f32(at)?, json_f32(volume)?]),
+            _ => None,
+        });
+    let mut points = points.collect::<Option<Vec<_>>>()?;
+    points.sort_by(|left, right| left[0].total_cmp(&right[0]));
+    let fits = |[at, volume]: &[f32; 2]| *at >= 0.0 && (0.0..=1.0).contains(volume);
+    (points.iter().all(fits)).then(|| {
+        [
+            vec![0],
+            points
+                .concat()
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect(),
+        ]
+        .concat()
+    })
+}
+
+/// The points of a payload that is such a curve.
+pub(crate) fn curve_points(value: &Value) -> Option<Vec<[f32; 2]>> {
+    let bytes = json_binary_payload(value, "BinaryString")?;
+    let (points, []) = bytes.strip_prefix(&[0])?.as_chunks::<8>() else {
+        return None;
+    };
+    let part = |bytes: &[u8]| Some(f32::from_le_bytes(bytes.try_into().ok()?));
+    let points = points
+        .iter()
+        .map(|point| Some([part(&point[..4])?, part(&point[4..])?]));
+    let points = points.collect::<Option<Vec<_>>>()?;
+    let rises = points.is_sorted_by(|left, right| left[0] < right[0]);
+    let fits = |[at, volume]: &[f32; 2]| *at >= 0.0 && (0.0..=1.0).contains(volume);
+    (!points.is_empty() && rises && points.iter().all(fits)).then_some(points)
 }
 
 /// An attribute as the store keeps it. An attribute has no declared type: one
@@ -3207,9 +3323,11 @@ impl ScalarType {
             Self::Int32 => json_i32(&number()?).map(Value::from),
             Self::Int64 => json_i64(&number()?).map(Value::from),
             // The stores keep a non-finite number as a typed object.
-            Self::Float => {
-                number().or_else(|| nonfinite_float_from_json(value).map(json_number_f64))
-            }
+            Self::Float => number().or_else(|| {
+                let endless = value.as_str().map(number_in_text);
+                let endless = endless.unwrap_or_else(|| nonfinite_float_from_json(value));
+                endless.map(json_number_f64)
+            }),
             Self::String => match value {
                 Value::Number(number) => Some(Value::String(match number.as_f64() {
                     Some(float) if number.is_f64() => float.to_string(),
@@ -3416,13 +3534,26 @@ fn json_list(value: &Value) -> Option<Cow<'_, [Value]>> {
     Some(Cow::Owned(items))
 }
 
+/// A number given as text, as `inf` has to be: JSON has none for it.
+fn number_in_text(text: &str) -> Option<f64> {
+    let number = text.trim().parse::<f64>().ok();
+    number.filter(|number| !number.is_nan())
+}
+
+/// A number of a composite value.
+fn json_component(value: &Value) -> Option<f64> {
+    value
+        .as_str()
+        .map_or_else(|| json_f64(value), number_in_text)
+}
+
 /// The numbers of a list and of the lists in it.
 pub(crate) fn json_number_list(value: &Value) -> Option<Vec<f64>> {
     fn add(value: &Value, numbers: &mut Vec<f64>) -> Option<()> {
         match value {
             Value::Array(items) => items.iter().try_for_each(|item| add(item, numbers)),
             _ => {
-                numbers.push(json_f64(value)?);
+                numbers.push(json_component(value)?);
                 Some(())
             }
         }
@@ -3446,7 +3577,7 @@ pub(crate) fn json_numbers<const N: usize>(
     let mut numbers = [0.0; N];
     for (number, name) in numbers.iter_mut().zip(names) {
         let field = object.get(name);
-        *number = json_f64(field.or_else(|| object.get(&name.to_uppercase()))?)?;
+        *number = json_component(field.or_else(|| object.get(&name.to_uppercase()))?)?;
     }
     Some(numbers)
 }
