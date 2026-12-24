@@ -708,6 +708,8 @@ fn compact_push_summary(
         "protectedPending",
         "protectedOfflineApply",
         "supplementalImportPendingWrites",
+        "supplementalImportWrites",
+        "supplementalImportOfflineWrites",
         "unsupportedProperties",
         "savedFieldsApplied",
         "packageModified",
@@ -725,19 +727,6 @@ fn compact_push_summary(
     }
     if result.contains_key("skippedByReview") || result.contains_key("heldForReview") {
         return result;
-    }
-    if let Some(count) = summary
-        .get("supplementalImportWrites")
-        .and_then(Value::as_u64)
-    {
-        result.insert("supplementalImportWrites".into(), json!(count));
-    }
-    if let Some(count) = summary
-        .get("supplementalImportOfflineWrites")
-        .and_then(Value::as_u64)
-        .filter(|n| *n > 0)
-    {
-        result.insert("supplementalImportOfflineWrites".into(), json!(count));
     }
     let counts = push_counts(summary);
     if summary
