@@ -54,12 +54,14 @@ require("./coregui-dismiss-workloads")
 require("./play-session-workloads")
 require("./long-run-workloads")
 require("./play-names-workloads")
+require("./servers-workloads")
 require("./wait-reason-workloads")
 require("./device-simulator-workloads")
 require("./walk-workloads")
 require("./player-workloads")
 require("./looks-ui-workloads")
 require("./looks-workloads")
+require("./motion-workloads")
 require("./sibling-order-workloads")
 require("./review-tree-workloads")
 require("./settings-id-scan-workloads")
@@ -140,12 +142,13 @@ do
 		{ property = "CollisionFidelity", class = "Part", delay = 3, ok = false },
 	} do
 		local waits, elapsed, cancelled, sampled = 0, 0, 0, 0
-		local current = "Box"
+		local current, expected = "Box", {}
 		local instance = { IsA = function(_, class)
 			return class == case.class or class == "TriangleMeshPart" and case.class == "MeshPart"
 		end }
 		local write = luau.load(source, { environment = {
 			writeProperty = function()
+				equal(expected.writing, true, "an event inside the setter is of the write")
 				if case.delay == 0 then current = "Hull" end
 				return true, nil
 			end,
@@ -153,7 +156,7 @@ do
 			valuesEqual = function(a, b) return a == b end,
 			propertyValuesEqual = function(_, _, a, b) return a == b end,
 			markLiveMutation = function() end,
-			cancelExpectedEvent = function(_, token) equal(token, "expected", "write token"); cancelled += 1 end,
+			cancelExpectedEvent = function(_, token) equal(token, expected, "write token"); cancelled += 1 end,
 			os = { clock = function() return elapsed end },
 			RunService = { Heartbeat = { Wait = function()
 				waits += 1
@@ -162,7 +165,7 @@ do
 			end } },
 		} })()
 		local ok = write(instance, case.property, "Hull", {
-			expectPropertyEvent = function() return "expected" end,
+			expectPropertyEvent = function() return expected end,
 			samplePropertyChange = function(target, property)
 				equal(target, instance, "sample verified instance")
 				equal(property, "CollisionFidelity", "sample asynchronous geometry only")

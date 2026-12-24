@@ -38,6 +38,9 @@ const MAX_SCRIPT_BYTES: u64 = 2 * 1024 * 1024;
 /// In text mode a script of this many lines or more, read without lines,
 /// prints as its outline.
 const OUTLINE_FROM_LINES: usize = 120;
+/// Of several scripts that share a name, `--all` prints one from this length
+/// on as its outline: its path is what asks for all of it.
+const SHARED_NAME_OUTLINE_FROM_LINES: usize = 600;
 
 /// In text mode a function grep prints a function longer than this many lines
 /// as its hits with `EXCERPT_CONTEXT` lines around each.
@@ -754,10 +757,10 @@ fn outline_only_line(value: &Value) -> String {
     let total = &value["totalLines"];
     match value.get("parseError").and_then(Value::as_str) {
         Some(error) => format!(
-            "{total} lines, does not parse ({error}): FILE:A-B reads a part, --all everything\n"
+            "{total} lines, does not parse ({error}): FILE:A-B reads a part, FILE --all everything\n"
         ),
         None => format!(
-            "{total} lines, outline only: sr FILE:A-B or FILE:NAME reads a part, --all everything\n"
+            "{total} lines, outline only: sr FILE:A-B or FILE:NAME reads a part, FILE --all everything\n"
         ),
     }
 }
@@ -996,6 +999,8 @@ pub(crate) fn script_read_command(
             Err(error) => {
                 let shared = same_named(&mapping, request);
                 if !shared.is_empty() {
+                    let outline_from = outline_from.or(crate::app::output::compact_text_output()
+                        .then_some(SHARED_NAME_OUTLINE_FROM_LINES));
                     for request in &shared {
                         let read = script_read_with(&mapping, request, outline_from);
                         values.push(read.map_err(|error| anyhow::anyhow!("{}", error.0.m))?);

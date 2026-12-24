@@ -33,18 +33,23 @@ use crate::system::files::{
 mod adapter_format;
 mod jsonc;
 mod model_json;
+mod parts;
 mod projection;
 mod projection_references;
 mod syncback;
 mod validation;
+mod write_back;
 
 use crate::system::LockRecover;
 use adapter_format::{AdapterFormat, adapter_format, adapter_output_path, format_of_file};
-pub(crate) use jsonc::parse_jsonc_value;
 use jsonc::{format_jsonc, has_jsonc_comments};
+pub(crate) use jsonc::{jsonc_holding, merged_json, parse_jsonc_value};
+pub(crate) use parts::{
+    DescribedFiles, ProjectParts, is_described_json, only_gives_values, project_part,
+    remembered_files, services_given_values, syncs_parts, write_project_parts,
+};
+pub(crate) use write_back::{Unheld, absent_folders, composed_services};
 
-#[cfg(any(windows, target_os = "macos"))]
-pub(crate) use projection::maps_into_service;
 use projection::{
     adapter_target_script_path, compile_projection, file_target_destination, is_metadata_sidecar,
     metadata_sidecar_target, nested_project_targets, path_is_ignored, sync_rule_instance_name,
@@ -56,7 +61,9 @@ pub use projection::{
     project_structural_store_path, stage_project, stage_project_cached,
     staged_target_is_declarative, unbuilt_sources_note,
 };
-pub(crate) use projection::{projection_source_owner_paths, rewrite_staged_stores};
+pub(crate) use projection::{
+    maps_into_service, projection_source_owner_paths, rewrite_staged_stores,
+};
 use syncback::{
     build_adapters, is_nested_project_path, plan_adapter_syncback, projection_instance_paths,
     stage_adapter_syncback_projection, watch_adapters,
@@ -878,6 +885,16 @@ struct ProjectionTransform {
     target: Vec<String>,
     source: PathBuf,
     script_class_name: Option<&'static str>,
+    /// What the file is where it is no script.
+    format: Option<AdapterFormat>,
+}
+
+impl ProjectionTransform {
+    /// Whether the file is a project of its own, which takes its instances
+    /// back into the files it maps.
+    fn is_project(&self) -> bool {
+        self.format == Some(AdapterFormat::NestedProject)
+    }
 }
 
 struct ProjectionIdentity {
@@ -925,6 +942,13 @@ impl ProjectionStage {
     pub(crate) fn adopted(&self) -> HashSet<String> {
         (self.services.values())
             .flat_map(|record| record.adopted.iter().cloned())
+            .collect()
+    }
+
+    /// The targets the files of sync rules make.
+    fn made_targets(&self) -> Vec<ProjectTarget> {
+        (self.transforms())
+            .map(|made| ProjectTarget::from_parts(made.target.clone(), Vec::new()))
             .collect()
     }
 
@@ -977,7 +1001,7 @@ impl ProjectionStage {
         let made = (self.transforms()).find(|made| is(&made.target, true));
         let described = || self.sidecars().find(|owner| is(&owner.target, false));
         made.map(|made| made.source.as_path())
-            .or_else(|| described()?.sidecar.as_deref())
+            .or_else(|| Some(described()?.file.as_path()))
     }
 }
 
@@ -1152,19 +1176,14 @@ struct ReverseOwner {
     optional: bool,
 }
 
-/// A file of the project whose instances Studio holds otherwise than the file
-/// says, with what a pull that cannot write them back answers.
-pub(crate) struct DriftedSource {
-    pub(crate) path: PathBuf,
-    pub(crate) error: anyhow::Error,
-}
-
 #[derive(Clone)]
 struct ProjectionFieldOwner {
     target: Vec<String>,
-    source: String,
-    /// The metadata sidecar that gives the fields, unless the project file does.
-    sidecar: Option<PathBuf>,
+    /// The file that gives the fields, for a node of the project's own tree
+    /// the part of the project file its service has.
+    file: PathBuf,
+    /// The names of the nodes that lead to this one in the tree of the file.
+    pointer: Vec<String>,
     class_name: bool,
     settings_id: bool,
     properties: BTreeSet<String>,

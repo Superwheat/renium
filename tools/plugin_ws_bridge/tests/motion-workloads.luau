@@ -1,0 +1,157 @@
+-- What a rig and a camera are told about how they move.
+local fs = require("@lune/fs")
+local luau = require("@lune/luau")
+local roblox = require("@lune/roblox")
+
+local Vector3, CFrame = roblox.Vector3, roblox.CFrame
+local Motion = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeMotion.module.luau"), {
+	debugName = "BridgeMotion",
+	environment = { Vector3 = Vector3, CFrame = CFrame, Enum = roblox.Enum },
+})()
+
+local function part(name, size, from, at, joint)
+	return { name = name, size = size, from = from, c0 = at, c1 = joint and CFrame.new(joint), foot = name:find("Foot") ~= nil, leaf = name:find("Foot") ~= nil or name:find("Hand") ~= nil }
+end
+local up = Vector3.new(0, 1, 0)
+local PARTS = {
+	part("HumanoidRootPart", Vector3.new(2, 2, 1)),
+	part("LeftUpperLeg", Vector3.new(1, 1, 1), 1, CFrame.new(-0.5, -1, 0), up / 2),
+	part("LeftLowerLeg", Vector3.new(1, 1, 1), 2, CFrame.new(0, -0.5, 0), up / 2),
+	part("LeftFoot", Vector3.new(1, 0, 1), 3, CFrame.new(0, -0.5, 0), Vector3.zero),
+	part("RightUpperLeg", Vector3.new(1, 1, 1), 1, CFrame.new(0.5, -1, 0), up / 2),
+	part("RightLowerLeg", Vector3.new(1, 1, 1), 5, CFrame.new(0, -0.5, 0), up / 2),
+	part("RightFoot", Vector3.new(1, 0, 1), 6, CFrame.new(0, -0.5, 0), Vector3.zero),
+	part("RightUpperArm", Vector3.new(0.4, 1, 0.4), 1, CFrame.new(1.5, 1, 0), up / 2),
+	part("RightWrist", Vector3.new(0.4, 0.1, 0.4), 8, CFrame.new(0, -0.5, 0), up / 20),
+	part("RightHand", Vector3.new(0.4, 0.4, 0.4), 9, CFrame.new(0, -0.05, 0), up / 5),
+}
+local ROOT = CFrame.new(0, 3, 0)
+
+-- `poses(t)` gives the X angle of a part by its index, or a CFrame.
+local function told(poses, options)
+	options = options or {}
+	local rig = { parts = PARTS, height = 5, inPlace = not options.world, loops = options.loops }
+	local frames, lines = {}, {}
+	for number = 0, 60 do
+		local t, turned = number / 60, {}
+		for index, by in poses(t) do
+			turned[index] = if type(by) == "number" then CFrame.Angles(math.rad(by), 0, 0) else by
+		end
+		local root = if options.world then options.world(t) else ROOT
+		frames[number + 1] = { t = t, places = Motion.pose(PARTS, root, turned), floors = table.create(#PARTS, options.floor or 0) }
+	end
+	local facts = Motion.judge(rig, frames, function(weight, text)
+		table.insert(lines, { weight, text })
+	end)
+	table.sort(lines, function(a, b)
+		return a[1] > b[1]
+	end)
+	for index, line in lines do
+		lines[index] = line[2]
+	end
+	return table.concat(lines, " | "), facts
+end
+
+local function holds(name, text, ...)
+	for _, wanted in { ... } do
+		assert(text:find(wanted, 1, true), `{name}: no "{wanted}" in "{text}"`)
+	end
+end
+local function clean(name, text)
+	assert(text == "", `{name}: {text}`)
+end
+
+local function swing(t, phase)
+	return 30 * math.cos(2 * math.pi * (t + phase))
+end
+-- The foot goes back while it is down and is lifted on its way forward.
+local function walk(sign)
+	return function(t)
+		local function knee(phase)
+			return -50 * math.max(0, math.sin(2 * math.pi * (t + phase + 0.5)))
+		end
+		local left, right = sign * swing(t, 0), sign * swing(t, 0.5)
+		return { [2] = left, [3] = knee(0), [4] = -left - knee(0), [5] = right, [6] = knee(0.5), [7] = -right - knee(0.5) }
+	end
+end
+local still = function()
+	return {}
+end
+
+do
+	local text, facts = told(walk(1), { loops = true })
+	assert(facts.stride and facts.stride > 3 and facts.stride < 12, `a walk has a pace: {facts.stride}`)
+	assert(not text:find("backward"), text)
+	holds("legs that swing the wrong way", (told(walk(-1), { loops = true })), "walks backward")
+	holds("nothing moves", (told(still)), "nothing in it moves")
+	clean("a body that stands still in a running game says no more than that", (string.gsub((told(still, { world = function()
+		return ROOT
+	end })), "nothing in it moves", "")))
+	holds("a knee bent forward", (told(function(t)
+		return { [3] = 60 * t }
+	end)), "LeftLowerLeg bends 60 degrees the wrong way at 1.00 s", "negative")
+	holds("a loop that does not close", (told(function(t)
+		return { [10] = 40 * t }
+	end, { loops = true })), "RightHand jumps 40 degrees where the loop starts again")
+	holds("a turn within one frame", (told(function(t)
+		return { [10] = if t > 0.5 then 80 else 0 }
+	end)), "RightHand turns 80 degrees within one frame at 0.52 s")
+	holds("a linear swing", (told(function(t)
+		return { [10] = 60 * math.abs(1 - 4 * math.abs(t - 0.5)) }
+	end, { loops = true })), "RightHand turns back at full speed at 0.25", "EasingStyle Cubic")
+	holds("a hand in the body", (told(function(t)
+		return { [8] = CFrame.new(-1.5 * math.sin(math.pi * t), 0, 0) }
+	end)), "RightHand goes through HumanoidRootPart")
+	holds("a crouch without knees", (told(function(t)
+		return { [2] = CFrame.new(0, -0.5 * math.sin(math.pi * t), 0) }
+	end)), "LeftFoot goes 0.5 studs into the ground at 0.50 s")
+	holds("a rig that hangs in the air", (told(function(t)
+		return { [10] = swing(t, 0) }
+	end, { floor = -1 })), "its lowest foot stays 1.0 studs above it")
+	holds("feet that slide in the world", (told(function(t)
+		return { [10] = swing(t, 0) }
+	end, { world = function(t)
+		return ROOT * CFrame.new(0, 0, -4 * t)
+	end })), "LeftFoot slides 4.0 studs while it is on the ground, 0.00 to 1.00 s; RightFoot too")
+	clean("a landing in a running game", (told(function(t)
+		return { [10] = swing(t, 0) }
+	end, { world = function(t)
+		local after = math.max(t - 0.5, 0)
+		return ROOT * CFrame.new(0, if after > 0 and after < 0.15 then -0.5 else 0, -20 * math.min(after, 0.15))
+	end })))
+end
+
+local function filmed(path)
+	local frames, lines = {}, {}
+	for number = 0, 120 do
+		local t = number / 60
+		local place, through = path(t, number)
+		frames[number + 1] = { t = t, place = place, scripted = true, through = through }
+	end
+	local facts = Motion.camera(frames, function(_, text, other)
+		table.insert(lines, if other then text:format(other) else text)
+	end)
+	return table.concat(lines, " | "), facts
+end
+do
+	local function eased(t)
+		return t * t * (3 - 2 * t)
+	end
+	local text, facts = filmed(function(t)
+		return CFrame.new(20 * eased(math.min(t, 1)), 5, if t > 1.5 then 300 else 0)
+	end)
+	clean("a smooth move and a cut", text)
+	assert(#facts.shots == 2 and facts.shots[2] == "1.5 to 2.0 s", table.concat(facts.shots, ", "))
+	holds("a move without easing", (filmed(function(t)
+		return CFrame.new(20 * math.clamp(t - 0.5, 0, 1), 5, 0)
+	end)), "starts dead at 0.52 s, at 20 studs a second", "stops dead at 1.50 s")
+	holds("a camera moved every second frame", (filmed(function(_, number)
+		return CFrame.new(0.3 * (number // 2 + number % 2 * 0.02), 5, 0)
+	end)), "stands still in 5", "BindToRenderStep")
+	holds("a wall and a tilt", (filmed(function(t, number)
+		return CFrame.new(20 * eased(t / 2), 5, 0) * CFrame.Angles(0, 0, math.rad(20 * t)), if number == 60 then "Workspace.Wall" else nil
+	end)), "the camera goes through Workspace.Wall at 1.00 s", "tilted 40 degrees at 2.00 s")
+	assert(select(2, filmed(function()
+		return CFrame.new()
+	end)) ~= nil, "a still shot is a shot")
+end

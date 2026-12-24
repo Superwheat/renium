@@ -56,6 +56,8 @@ mod properties;
 mod publish_as;
 #[path = "windows_saves.rs"]
 mod saves;
+#[path = "windows_texture_memory.rs"]
+mod texture_memory;
 #[path = "windows_undo_selection.rs"]
 mod undo_selection;
 pub(crate) use audio::{AudioOutputGate, AudioPacket, AudioSampleFormat, AudioTap};
@@ -73,6 +75,7 @@ pub(crate) use observation::{AttributeGuard, begin_attribute_guard, begin_attrib
 pub(crate) use package_notice::suppress_package_notices;
 pub(crate) use publish_as::prepare_publish_as;
 pub(crate) use saves::{restore_saves, separate_saves, separate_saves_port};
+pub(super) use texture_memory::set_permission;
 pub(crate) use undo_selection::keep_selection_across_undo;
 #[cfg(test)]
 #[path = "windows_tests.rs"]

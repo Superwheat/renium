@@ -21,10 +21,12 @@ local CFrame = setmetatable({
 local PARENTS = {
 	Part = { "BasePart", "PVInstance" },
 	MeshPart = { "BasePart", "PVInstance" },
+	UnionOperation = { "BasePart", "PVInstance" },
 	SpawnLocation = { "BasePart", "PVInstance" },
 	Shirt = { "Clothing" },
 	Model = { "PVInstance" },
 	Frame = { "GuiObject" },
+	CanvasGroup = { "GuiObject" },
 	TextLabel = { "GuiObject" },
 	TextButton = { "GuiObject", "GuiButton" },
 	ImageLabel = { "GuiObject" },
@@ -34,9 +36,25 @@ local PARENTS = {
 }
 
 local Fake = {}
-Fake.__index = Fake
+Fake.__index = function(self, key)
+	return if key == "Parent" then rawget(self, "parent") else Fake[key]
+end
+Fake.__newindex = function(self, key, value)
+	if key ~= "Parent" then
+		rawset(self, key, value)
+		return
+	end
+	local old = rawget(self, "parent")
+	if old then
+		table.remove(old.children, table.find(old.children, self))
+	end
+	rawset(self, "parent", value)
+	if value then
+		table.insert(value.children, self)
+	end
+end
 local function new(class, parent, props)
-	local instance = setmetatable({ ClassName = class, Name = class, children = {}, Parent = parent }, Fake)
+	local instance = setmetatable({ ClassName = class, Name = class, children = {}, parent = parent }, Fake)
 	for key, value in props or {} do
 		instance[key] = value
 	end
@@ -59,10 +77,11 @@ function Fake:GetDescendants()
 	end
 	return found
 end
-function Fake:QueryDescendants(class)
+function Fake:QueryDescendants(selector)
+	local class, off = string.match(selector, "^(%w+)(.*)$")
 	local found = {}
 	for _, instance in self:GetDescendants() do
-		if instance:IsA(class) then
+		if instance:IsA(class) and (off == "" or instance.CanQuery == false) then
 			table.insert(found, instance)
 		end
 	end
@@ -113,8 +132,30 @@ function Fake:GetExtentsSize()
 	end
 	return high - low
 end
+function Fake:Clone()
+	local copy = setmetatable(table.clone(self), Fake)
+	copy.children, copy.parent = {}, nil
+	for _, child in self.children do
+		child:Clone().Parent = copy
+	end
+	return copy
+end
+function Fake:PivotTo(place)
+	local from = self:GetPivot()
+	for _, part in self:QueryDescendants("BasePart") do
+		part.CFrame = place * from:ToObjectSpace(part.CFrame)
+		part.Position = part.CFrame.Position
+	end
+end
+function Fake:GetTags()
+	return {}
+end
+function Fake:Destroy()
+	self.Parent = nil
+end
 function Fake:GetPivot()
-	return self.CFrame or if self.children[1] then self.children[1].CFrame else CFrame.new()
+	local part = self:QueryDescendants("BasePart")[1]
+	return self.CFrame or self.WorldPivot or if part then part.CFrame else CFrame.new()
 end
 
 local function signal()
@@ -155,6 +196,7 @@ local function solid(filter)
 		for _, ignored in filter do
 			out = out or part == ignored or part:IsDescendantOf(ignored)
 		end
+		out = out or part.CanQuery == false
 		if not out then
 			table.insert(parts, part)
 		end
@@ -236,6 +278,8 @@ function Run.Heartbeat.Wait()
 	frame()
 end
 
+local arriving = {}
+local ReplicatedStorage = new("ReplicatedStorage", nil)
 local StarterGui = new("StarterGui", new("DataModel"), { ShowDevelopmentGui = true })
 local CoreGui = new("CoreGui", nil)
 local services = {
@@ -243,6 +287,7 @@ local services = {
 	Players = Players,
 	StarterGui = StarterGui,
 	CoreGui = CoreGui,
+	AnimationClipProvider = {},
 	UserInputService = { TouchEnabled = false },
 	GuiService = {
 		TopbarInset = { Height = 0, Min = Vector2.new(), Max = Vector2.new() },
@@ -250,9 +295,15 @@ local services = {
 			return { Min = Vector2.new(0, -58), Max = Vector2.new(1874, 1022) }
 		end,
 	},
+	Lighting = new("Lighting", new("DataModel"), { Brightness = 0, ClockTime = 0, Ambient = Color3.new() }),
 	ContentProvider = {
 		GetAssetFetchStatus = function(_, content)
-			return { Name = if content == "rbxassetid://404" then "Failure" else "Success" }
+			return { Name = if content == "rbxassetid://404" then "Failure" elseif arriving[content] then "Loading" else "Success" }
+		end,
+		PreloadAsync = function(_, objects)
+			for _, object in objects do
+				arriving[object.MeshId] = nil
+			end
 		end,
 	},
 	TextService = {
@@ -273,17 +324,23 @@ local services = {
 }
 local delayed = {}
 local environment = {
-	game = { ItemChanged = signal(), GetService = function(_, name)
-		return (assert(services[name], name))
-	end },
+	game = {
+		ItemChanged = signal(),
+		GetService = function(_, name)
+			return (assert(services[name], name))
+		end,
+		FindFirstChild = function(_, name)
+			return if name == "ReplicatedStorage" then ReplicatedStorage else nil
+		end,
+	},
 	workspace = Workspace,
 	Enum = Enum, Vector3 = Vector3, Vector2 = Vector2, CFrame = CFrame, Color3 = Color3, Region3 = roblox.Region3,
 	RaycastParams = { new = filterParams }, OverlapParams = { new = filterParams },
 	Content = { fromUri = function(uri)
 		return uri
 	end },
-	Instance = { new = function()
-		return {}
+	Instance = { new = function(class)
+		return new(class, nil)
 	end },
 	task = {
 		spawn = function(job)
@@ -312,6 +369,9 @@ end
 local Looks, View = load("BridgeLooks"), load("BridgeView")
 local cutout = 0
 local looks = Looks.create({
+	rigFaults = function(target)
+		return if target.Name == "Beast" then { { t = "its Head is anchored", w = 83 } } else {}
+	end,
 	rules = load("BridgeUiFaults"),
 	screenArea = function()
 		return cutout, 58, Vector2.new(1920, 1080)
@@ -325,8 +385,9 @@ local looks = Looks.create({
 		return at
 	end,
 	resolve = function(path)
-		local at = Workspace
-		for name in string.gmatch(string.gsub(path, "^Workspace%.", ""), "[^%.]+") do
+		local rest, stored = string.gsub(path, "^game%.ReplicatedStorage%.", "")
+		local at = if stored == 1 then ReplicatedStorage else Workspace
+		for name in string.gmatch(string.gsub(rest, "^Workspace%.", ""), "[^%.]+") do
 			at = at:FindFirstChild(name)
 			if at == nil then
 				return nil, `Path segment '{name}' not found`
@@ -335,10 +396,27 @@ local looks = Looks.create({
 		return at
 	end,
 })
+local watched = true
+local motion = load("BridgeMotion").create({ pathOf = pathOf })
+function motion.watch(target)
+	return function(start)
+		return { { t = `{pathOf(target)} slides`, w = 70 } }, { played = { "Walk" }, from = start }
+	end, function()
+		watched = false
+	end
+end
 local view = View.create({
 	find = looks.find,
 	box = looks.box,
+	motion = motion,
+	load = looks.load,
+	move = function(instance, parent)
+		instance.Parent = parent
+	end,
 	pathOf = pathOf,
+	ground = function(x, z)
+		return if x < 1000 then Vector3.new(x, 7, z) else nil
+	end,
 	set = function(instance, property, value)
 		instance[property] = value
 	end,
@@ -348,7 +426,7 @@ local GRAY = Color3.fromRGB(163, 162, 165)
 local function part(parent, name, position, size, props)
 	local fields = {
 		Name = name, CFrame = CFrame.new(position), Size = size, Transparency = 0, CanCollide = true, Anchored = true,
-		Color = Color3.fromRGB(200, 120, 60), Material = Enum.Material.Plastic, MaterialVariant = "", TextureID = "", Shape = Enum.PartType.Block,
+		Color = Color3.fromRGB(200, 120, 60), Material = Enum.Material.Plastic, MaterialVariant = "", TextureID = "", MeshId = "", Shape = Enum.PartType.Block,
 	}
 	for key, value in props or {} do
 		fields[key] = value
@@ -407,6 +485,12 @@ expect("a fish in the water", part(Workspace, "Fish", Vector3.new(140, 30, 140),
 voxel = { Enum.Material.Grass, 1 }
 expect("a chest in the hill", part(Workspace, "Chest", Vector3.new(140, 30, 150), Vector3.new(3, 2, 2), { CanCollide = false }), "Workspace.Chest: is completely inside Workspace.Terrain, nobody can see it")
 voxel = { Enum.Material.Air, 0 }
+expect("a crate three studs up", part(Workspace, "Crate3", Vector3.new(230, 5, 100), Vector3.new(4, 4, 4)), "Workspace.Crate3: floats 3.0 studs above Workspace.Baseplate")
+local unseen = { CanCollide = false, CanQuery = false, class = "MeshPart" }
+expect("a creature that nothing can touch, high up", part(Workspace, "Hound", Vector3.new(240, 10, 100), Vector3.new(3, 3, 5), unseen), "Workspace.Hound: floats 8.5 studs above Workspace.Baseplate")
+part(Workspace, "Table", Vector3.new(260, 4.4, 100), Vector3.new(6, 0.2, 6), unseen)
+expect("a vase on a table that no query finds", part(Workspace, "Jug", Vector3.new(260, 6.5, 100), Vector3.new(1, 4, 1)), "")
+expect("a mesh that did not come", part(Workspace, "Bust", Vector3.new(270, 1, 100), Vector3.new(2, 2, 2), { class = "MeshPart", MeshId = "rbxassetid://404" }), "Workspace.Bust: its meshes did not load, so nothing shows there")
 expect("a cloud", part(Workspace, "Cloud", Vector3.new(130, 80, 100), Vector3.new(30, 8, 30)), "")
 local shelf = part(Workspace, "Wall", Vector3.new(150, 10, 100), Vector3.new(20, 20, 2))
 expect("a sign on a wall", part(Workspace, "Sign", Vector3.new(150, 3, 98.5), Vector3.new(4, 3, 1)), "")
@@ -416,6 +500,10 @@ expect("a mesh whose texture failed", part(Workspace, "Vase", Vector3.new(180, 4
 local board = part(Workspace, "Board", Vector3.new(150, 5, 101.6), Vector3.new(6, 4, 1))
 new("Frame", new("SurfaceGui", board, { Enabled = true, Face = Enum.NormalId.Front }))
 expect("a board with its text against the wall", board, "Workspace.Board: the Front side with its SurfaceGui is against Workspace.Wall")
+local framed = part(Workspace, "Framed", Vector3.new(300, 2, 100), Vector3.new(6, 4, 1))
+new("Frame", new("SurfaceGui", framed, { Enabled = true, Face = Enum.NormalId.Front }))
+part(Workspace, "Frame", Vector3.new(300, 2.5, 100), Vector3.new(8, 5, 2), { class = "UnionOperation" })
+expect("a board in a union that is open in front of it", framed, "")
 
 -- A folder is asked about for the things in it.
 local props = new("Folder", Workspace, { Name = "Props" })
@@ -425,6 +513,7 @@ end
 part(props, "Barrier", Vector3.new(-200, 10, 180), Vector3.new(8, 3, 1))
 part(props, "Keg", Vector3.new(-180, 1, 180), Vector3.new(2, 2, 2))
 part(props, "Pole", Vector3.new(-160, -1, 180), Vector3.new(1, 5, 1))
+part(props, "Sky", Vector3.new(-160, 300, 180), Vector3.new(1, 5, 1))
 expect(
 	"the props of a map",
 	props,
@@ -517,12 +606,37 @@ part(crate, "Crate", Vector3.new(0, 2, -40), Vector3.new(4, 4, 4))
 local nested = view.cameraCapture({ action = "prepare", path = "Workspace.Crate", position = { 0, 10, -60 }, fov = 30 }, nil, nil)
 assert(nested.ok and nested.lookAt == "Workspace.Map.Crate" and nested.fov == 30 and math.abs(nested.from[3] + 60) < 1e-3, "The only Crate in the place, from the given point")
 assert(view.release() == 1 and eye.FieldOfView == 70)
+local eyes = view.cameraCapture({ action = "prepare", position = { 40, 60 }, lookAt = { 40, 20 } }, nil, nil)
+assert(eyes.ok and table.concat(eyes.from, " ") == "40 12 60", "From the eyes of a player on the ground")
+view.release()
+assert(string.find(view.cameraCapture({ action = "prepare", lookAt = { 2000, 20 } }, nil, nil).error, "there is no ground at 2000,20", 1, true))
+
+-- What is stored outside Workspace is copied beside the map for the picture.
+local models = new("Folder", ReplicatedStorage, { Name = "Models" })
+local axe = part(models, "Axe", Vector3.new(5, 5, 5), Vector3.new(1, 4, 1), { class = "MeshPart", MeshId = "axe", Anchored = false })
+part(models, "Mug", Vector3.new(5, 5, 5), Vector3.new(1, 1, 1))
+arriving.axe = true
+shot = view.cameraCapture({ action = "prepare", path = "ReplicatedStorage.Models.Axe", light = true }, nil, "lease")
+assert(shot.ok and shot.lookAt == "ReplicatedStorage.Models.Axe" and not arriving.axe and shot.note == nil, shot.error or shot.note)
+local copy = eye.children[1].children[1].children[1]
+assert(copy.Name == "Axe" and copy ~= axe and copy.Anchored and copy.Position.X > 1000 and services.Lighting.Brightness > 0, "A lit copy far from the map")
+assert(Vector3.new(shot.from[1], shot.from[2], shot.from[3]).Magnitude < 20, "Told from the thing itself")
+expect("a stored thing is not judged by what stands where it is stored", axe, "")
+assert(view.cameraCapture({ action = "restore", token = shot.token }, nil, "lease").ok)
+assert(#eye.children == 0 and services.Lighting.Brightness == 0 and axe.Position == Vector3.new(5, 5, 5))
+shot = view.cameraCapture({ action = "prepare", path = "ReplicatedStorage.Models" }, nil, "lease")
+assert(shot.ok and shot.note == "from the top left: Axe, Mug", shot.error or shot.note)
+local left, right = eye.children[1].children[1].children[1], eye.children[1].children[2].children[1]
+assert(left.Position.X - right.Position.X >= 1 and math.abs(left.Position.Y - right.Position.Y) < 2, "Side by side")
+view.release()
+local lost = view.cameraCapture({ action = "prepare", path = "ReplicatedStorage.Models.Bow" }, nil, "lease")
+assert(lost.error == "Path segment 'Bow' not found", lost.error)
 
 Run.running = true
 eye.CFrame = CFrame.new(0, 10, -300)
 local beast = dummy("Beast", Vector3.new(0, -1.5, -240), 180)
 expect("a rig of its own kind, whose box may reach lower than what is drawn", nil, "")
-expect("the same one asked about", beast, "Workspace.Beast: stands 1.5 studs deep in Workspace.Baseplate")
+expect("the same one asked about", beast, "Workspace.Beast: stands 1.5 studs deep in Workspace.Baseplate\nits Head is anchored")
 beast:FindFirstChild("Legs").Name = "Left Leg"
 expect("a character whose feet are known", nil, "Workspace.Beast: stands 1.5 studs deep in Workspace.Baseplate")
 table.remove(Workspace.children, table.find(Workspace.children, beast))
@@ -535,7 +649,7 @@ local closed = new("ScreenGui", gui, { Name = "Closed", Enabled = false })
 local rival = Run.RenderStepped:Connect(function()
 	eye.CFrame = CFrame.new(0, 50, 0)
 end)
-local lent = view.cameraCapture({ action = "prepare", path = "Good", hideUi = true, seconds = 60 }, nil, "lease")
+local lent = view.cameraCapture({ action = "prepare", path = "Good", hideUi = true, seconds = 60, watch = true }, nil, "lease")
 assert(lent.ok and lent.held, "The game's camera script does not win a frame")
 assert(eye.CFrame == CFrame.new(0, 50, 0) and eye.CameraType == Enum.CameraType.Custom, "Between frames the game has its own camera")
 assert(not hud.Enabled and not closed.Enabled)
@@ -549,6 +663,10 @@ assert(math.abs(frame().Position.X - lent.from[1] - 10) < 0.01, "It follows what
 assert(view.release("lease") == 0, "A recording keeps its view when its request ends")
 delayed[#delayed]()
 assert(frame() == CFrame.new(0, 50, 0) and hud.Enabled and not closed.Enabled, "Put back after its time")
+assert(not watched, "Nothing is watched after its time")
+local told = view.cameraCapture({ action = "restore", token = lent.token, start = 0.5 }, nil, nil)
+assert(told.ok and told.lines[1].t == "Workspace.Good slides" and told.motion.from == 0.5, "What was seen is told after its time")
+assert(not view.cameraCapture({ action = "restore", token = lent.token }, nil, nil).ok, "And once")
 rival:Disconnect()
 assert(next(bound) == nil and Run.RenderStepped.count() == 0, "Nothing stays connected")
 
@@ -558,7 +676,7 @@ local function object(class, parent, name, x, y, w, h, props)
 	local fields = {
 		Name = name, AbsolutePosition = Vector2.new(x, y - 58), AbsoluteSize = Vector2.new(w, h), AbsoluteRotation = 0, ZIndex = 1, Visible = true,
 		BackgroundTransparency = 0, BackgroundColor3 = GRAY, ClipsDescendants = false, Interactable = true, AnchorPoint = Vector2.new(),
-		ContentText = "", TextTransparency = 0, TextColor3 = Color3.new(1, 1, 1), TextFits = true, TextWrapped = false, TextScaled = false, TextSize = 24, MaxVisibleGraphemes = -1,
+		ContentText = "", TextTransparency = 0, TextColor3 = Color3.new(1, 1, 1), TextFits = true, TextWrapped = false, TextScaled = false, TextSize = 24, TextStrokeTransparency = 1, MaxVisibleGraphemes = -1,
 		TextTruncate = Enum.TextTruncate.None, TextXAlignment = Enum.TextXAlignment.Center, TextYAlignment = Enum.TextYAlignment.Center, FontFace = "", RichText = false,
 		Image = "", ImageTransparency = 0, ImageRectSize = Vector2.new(), ScaleType = Enum.ScaleType.Stretch, IsLoaded = true, Size = UDim2.new(),
 	}
@@ -615,13 +733,34 @@ object("TextButton", hud, "Menu", 100, 10, 36, 36)
 lines = screenTold("Hud.Pause") .. screenTold("Hud.Menu")
 assert(lines == "Hud.Menu: under Roblox's top bar buttons", "On a phone with a cutout: " .. lines)
 
+local title = object("TextLabel", hud, "Title", 20, 200, 60, 30, { ContentText = "Welcome back" })
+hud.ClipToDeviceSafeArea, hud.ScreenInsets = true, Enum.ScreenInsets.CoreUISafeInsets
+assert(screenTold("Hud.Title") == "Hud.Title: 22 px off the left of the screen", "A phone draws no letters beside its cutout: " .. screenTold("Hud.Title"))
+title.Visible = false
+local shop = new("ScreenGui", gui, { Name = "Shop", Enabled = true })
+local window = object("CanvasGroup", object("Frame", shop, "Root", 0, 0, 900, 600, { BackgroundTransparency = 1 }), "Win", 100, 100, 300, 200, { GroupTransparency = 1 })
+assert(table.concat(looks.closed(shop), ",") == "Root.Win.GroupTransparency=0", looks.closed(shop)[1])
+window.GroupTransparency = 0
+assert(looks.closed(shop) == nil, "An open window shows")
+local scale = new("UIScale", window, { Scale = 0 })
+local closed, itself = looks.closed(shop, window)
+assert(table.concat(closed, ",") == "Root.Win.UIScale.Scale=1" and itself, "A window shrunk to nothing is closed: " .. table.concat(closed, ","))
+scale.Scale = 1
+assert(looks.closed(shop, window) == nil, "An open window shows in an open screen")
+
+local players = object("Frame", new("ScreenGui", CoreGui, { Name = "PlayerList", Enabled = true }), "Children", 1600, 62, 300, 260, { BackgroundTransparency = 1 })
+object("Frame", players, "Body", 1600, 80, 300, 40, { BackgroundTransparency = 0.3 })
+object("TextButton", hud, "Map", 1700, 60, 60, 30)
+object("TextButton", hud, "Bag", 1700, 90, 60, 30)
+assert(screenTold("Hud.Map") == "Hud.Map: under Roblox's player list", screenTold("Hud.Map"))
+
 -- A picture the plugin takes shows a preview, crosses the bridge in pieces and
 -- is let go of.
 local released = 0
 local preview = { Parent = services.CoreGui }
 services.CaptureService = {
 	CaptureScreenshot = function(_, taken)
-		assert(preview.Parent == StarterGui)
+		assert(preview.Parent == gui)
 		taken("rbxtemp://7")
 	end,
 }

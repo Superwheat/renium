@@ -288,6 +288,9 @@ fn handshake(
     let ack = peer.read().ok()?;
     let ack: Value = serde_json::from_str(&ack.into_text().ok()?).ok()?;
     assert_eq!(ack["method"], "bridgeRegistered");
+    // Only the handshake is bounded: on a loaded machine the next request can
+    // take longer than its two seconds.
+    peer.get_ref().set_read_timeout(None).unwrap();
     #[cfg(target_os = "macos")]
     {
         // macOS's real owner lookup deliberately accepts only Studio processes.
@@ -690,10 +693,7 @@ fn parallel_status_and_edit_profiling_leave_foreground_routing_untouched() {
                     assert_eq!(response.r.unwrap()["runtimeId"], format!("status-{place}"));
                     completed.send(false).unwrap();
                 }
-                for (id, action) in ["snapshot", "micro-start", "micro", "micro-stop"]
-                    .into_iter()
-                    .enumerate()
-                {
+                for (id, action) in ["snapshot", "start", "stop"].into_iter().enumerate() {
                     let response = automation_parse_response_with_lease(
                         &signed_fixture_request(
                             state,

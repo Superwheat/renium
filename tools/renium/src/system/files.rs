@@ -455,11 +455,21 @@ fn publish_sibling_temp_with_permissions(
 /// Windows refuses to replace a file another process holds open for a
 /// moment (an antivirus scan of the file just written, a reader that has not
 /// closed yet) with "Access is denied"; the replacement is retried briefly.
-fn rename_with_retries(from: &Path, to: &Path) -> std::io::Result<()> {
+fn rename_with_retries(from: &Path, to: &Path) -> io::Result<()> {
+    retry_denied(|| fs::rename(from, to))
+}
+
+/// What `act` answers once Windows no longer denies it, asked for a second:
+/// it denies access to a file held open for a moment or about to be gone.
+pub(crate) fn retry_denied<T>(mut act: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let mut attempt = 0;
     loop {
-        match fs::rename(from, to) {
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied && attempt < 20 => {
+        match act() {
+            Err(error)
+                if cfg!(windows)
+                    && error.kind() == io::ErrorKind::PermissionDenied
+                    && attempt < 20 =>
+            {
                 attempt += 1;
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }

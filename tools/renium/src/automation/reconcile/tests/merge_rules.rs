@@ -421,6 +421,67 @@ fn only_a_script_with_a_last_sync_text_is_merged_by_line() {
     assert_eq!(conflicts.open().len(), 1);
 }
 
+/// A file of values is merged value by value, in the layout the files have.
+#[test]
+fn a_file_of_values_is_merged_by_what_it_gives() {
+    let model = r#"{ "children": [ // lights
+  { "name": "Lamp", "properties": { "Range": 8 } },
+  { "name": "Bulb", "attributes": { "A": 1 } }
+], "tags": ["x"] }"#;
+    let replaced = |pairs: &[(&str, &str)]| {
+        (pairs.iter()).fold(model.to_string(), |text, (old, new)| text.replace(old, new))
+    };
+    let (range, a, tags) = (
+        ("8", "9"),
+        ("\"A\": 1", "\"A\": 2, \"B\": 3"),
+        ("\"x\"", "\"x\", \"y\""),
+    );
+    let added = ("} }\n]", "} },\n  {\n    \"name\": \"New\"\n  }\n]");
+    let cases: [(&[_], &[_], &[_], bool); 4] = [
+        (&[a], &[range], &[a, range], false),
+        (&[tags, a], &[added], &[tags, a, added], false),
+        (&[range], &[("8", "10"), tags], &[range, tags], true),
+        (
+            &[range],
+            &[(
+                "\n  { \"name\": \"Lamp\", \"properties\": { \"Range\": 8 } },",
+                "",
+            )],
+            &[range],
+            true,
+        ),
+    ];
+    for (files, studio, merged, clashes) in cases {
+        let mut conflicts = ConflictLog::new(ConflictPreference::Editor);
+        let entry = merge_entry(
+            Path::new("src/Kit.model.json"),
+            Some(&text(model)),
+            Some(&text(&replaced(files))),
+            Some(&text(&replaced(studio))),
+            false,
+            &mut conflicts,
+        );
+        assert!(
+            entry.value == Some(text(&replaced(merged))),
+            "{files:?} {studio:?}"
+        );
+        let mut conflicts = ConflictLog::new(ConflictPreference::None);
+        merge_entry(
+            Path::new("src/Kit.model.json"),
+            Some(&text(model)),
+            Some(&text(&replaced(files))),
+            Some(&text(&replaced(studio))),
+            false,
+            &mut conflicts,
+        );
+        assert_eq!(
+            !conflicts.open().is_empty(),
+            clashes,
+            "{files:?} {studio:?}"
+        );
+    }
+}
+
 /// The merged text goes into the file with the line endings the file had;
 /// Studio's line feeds do not rewrite every line of it.
 #[test]

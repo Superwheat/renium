@@ -14,6 +14,7 @@ pub(crate) enum StepKind {
     Read,
     /// Judges files, which later pushes build on.
     Check,
+    /// Shows or measures a running Studio. Nothing builds on it.
     Look,
     /// Acts in Studio or in a running Play.
     Session,
@@ -133,8 +134,8 @@ pub(crate) fn usual_kind(command: &str) -> StepKind {
         "--version" | "help" | "ss" | "sg" | "sr" | "f" | "tr" | "in" | "bg" | "bb" | "q" | "v"
         | "xp" | "docs" | "ui" | "cs" | "as" | "js" | "lst" | "status" | "lks" | "dr" => Read,
         "ck" | "pv" => Check,
-        "l" | "lc" | "wait" | "sc" | "co" | "rf" | "perf" => Look,
-        "inp" | "pr" | "ty" | "go" | "rs" | "re" | "pf" | "dev" | "audio" | "fps" | "gfx"
+        "sc" | "rs" | "re" | "rf" | "co" | "perf" | "pf" => Look,
+        "l" | "lc" | "wait" | "inp" | "pr" | "ty" | "go" | "dev" | "audio" | "fps" | "gfx"
         | "net" | "so" => Session,
         "play" | "test" | "do" => Start,
         "ps" | "se" | "me" | "prop" | "del" | "rv" | "rp" | "lon" | "st" | "collab" | "publish"
@@ -170,7 +171,7 @@ pub(crate) fn step_kind(args: &[String]) -> StepKind {
     let reads = match cli.command {
         Commands::StartStopPlay(play) => return play_kind(&play),
         Commands::Test(test) => return play_kind(&test.into_play_args()),
-        Commands::Input(input) if commands::input_only_waits(&input) => return StepKind::Look,
+        Commands::Input(input) if commands::input_only_waits(&input) => return StepKind::Session,
         Commands::ScriptEdit(edit) => return if edit.stays_local() { Edit } else { Push },
         Commands::PushEditorChanges(push) if push.verify => return StepKind::Check,
         Commands::ComparePlace(cmp) if !cmp.copy => return StepKind::Check,
@@ -183,6 +184,7 @@ pub(crate) fn step_kind(args: &[String]) -> StepKind {
             };
         }
         Commands::ExecuteLuau(luau) => luau.read_output.is_some(),
+        Commands::Terrain(terrain) => terrain.only_reads(),
         Commands::GetConsoleOutput(console) => !console.clear && !console.follow,
         Commands::RecordReview(args) => args.review.output.is_none(),
         Commands::StudioDevice(args) => {

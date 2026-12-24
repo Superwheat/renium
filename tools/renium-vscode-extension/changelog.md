@@ -12,15 +12,31 @@
 - **One search language everywhere.** `rbx f`, `rbx q`, every `--where` and the Explorer search take queries such as `is:BasePart Size.Y>50 not tag:Keep`, `Text=*Buy*`, quotes, `or` and parentheses, for every property, attribute and tag. A misspelled property, class or enum item is an error with the nearest valid name.
 - **Undo the last command.** `rbx rev --sync latest` takes back the newest command whole, whatever it was: script and instance edits, batches, deletions, moves, renames and copies. What you changed afterwards stays, and `rbx rev --service NAME` undoes the newest change of one service.
 - **Every overwritten script can be brought back.** Each command that overwrites, moves or deletes a script keeps its text first. `rbx rev --list` shows them by time and command, `rbx rev --path FILE` brings one back, and running it again takes that back.
-- `rbx sg --requires MODULE` shows who requires a module, and `--unrequired` lists the modules nobody requires. Renaming, moving or removing a script lists the `require` lines that no longer find it.
+- **Moving code no longer breaks it.** When a script or a folder of scripts is renamed, moved or copied, Renium rewrites the `require` lines that lead to it and its own. What it cannot follow is listed, and so are names that are defined nowhere.
+- **Split a big script in one command.** `rbx se Shop:Buy,Sell,120-310 --to Trade` moves functions and lines into another module together with what only they use, and the old script goes on offering what others call.
+- `rbx sg --remotes` prints what clients can call: each remote with its server handler, who fires it and the functions behind it. `rbx sg --unkept` finds event connections that pile up while the game runs.
+- `rbx sg --requires MODULE` shows who requires a module, and `--unrequired` lists the modules nobody requires.
+- `rbx oc server logs --severity error` groups the errors of the servers that run now.
 - `rbx cmp` and `rbx q` read model files, and `rbx cmp` takes a Git revision such as `HEAD` or a project folder on either side.
 - `rbx sc --look-at Workspace.Dummy` fills the picture with one thing from a free side, without moving the player's camera. `--from`, `--fov` and `--no-ui` adjust it, and it works for recordings too.
+- `rbx sc --look-at ReplicatedStorage.Models.Axe` photographs a stored model, and a whole folder of them side by side. It waits up to 5 s for meshes and textures and says when some did not load.
+- `--lit` on `rbx sc` and `rbx rs` lights a dark place for the picture, and a picture that is almost black says so.
+- `rbx sc --preview` opens the closed window of a screen by itself, or names the windows to choose from.
 - `rbx inp` waits for a still screen and answers with what the input changed: opened and closed windows, texts, stats, attributes, health and position. `--read PATH` reads values without Luau.
 - Luau in Play knows the players and your modules by name: `DataService.get(me).Coins` needs no `require` or `GetPlayers`. `stand`, `change`, `till`, `rec` and `saved` cover the usual test steps.
 - `rbx docs Humanoid.MoveTo` prints Roblox's current documentation for a class, member, enum or datatype, and `rbx docs data stores retry` the matching part of a creator guide.
 - `rbx ui StarterGui.Shop` prints a whole UI with its layout, text and colors. Add `-p 1` for the running client, with sizes in pixels.
 - `rbx go A B C` walks and jumps through several targets in order and says where the character fell, died or got stuck.
-- `rbx perf -p 1 --seconds 5` (or `--server`) answers in one call: frame rate, slowest frames, slowest scripts and memory.
+- `rbx perf -p 1 --seconds 5` (or `--server`) says in one call what limits the frame (CPU, GPU or a frame cap), splits it into scripts, physics, rendering, network and waiting, lists each script's exact time and allocations with its functions and `debug.profilebegin` labels, and tells what made the slowest frames long.
+- `rbx perf -p 1 --seconds 20 --a LUAU --b LUAU` lets two variants take turns and says which is faster and by how much, or that no difference can be measured. `rbx perf compare` does the same for saved captures.
+- Measuring works in a Studio window nobody clicked. On Windows `rbx perf`, recordings and Luau that times frames lift Studio's limit on unfocused windows only while they measure. Where that is not possible the reply says that the window was held.
+- `rbx perf scene -p 1` lists what in view costs drawing (models, looks, materials, shadows, particles) and what physics moves. `rbx perf assets -p 1` lists textures, meshes, sounds and animations in memory with the instances that use them. `rbx perf network -p 1` names the remotes and replicated changes that send the most, with rate and size, the kilobytes each way and every player's ping.
+- **Animations without the Animation Editor.** An agent writes key poses in degrees or as places for hands and feet, and Renium makes the KeyframeSequence, mirrors the second half of a walk and keeps the feet from sliding. `rbx sc --look-at R15 --play Walk` shows eight poses side by side and says what is wrong with the motion: sliding feet, jumps in the loop, joints that bend the wrong way. Recordings in Play judge moving rigs and scripted cameras the same way.
+- **Large worlds from one file.** `rbx terrain world.luau --push` builds the ground from a height function or a PNG height map, adds water, caves, roads and scattered props, draws a map and names holes, places out of reach and things in the air.
+- **A design becomes Roblox UI.** `rbx mip StarterGui -m Shop.html --push` turns an HTML page into a ScreenGui in Scale, and `rbx sc -p 1 --like Shop.html` names every box and text that is off from the design, or from a picture of it.
+- **NPCs and values over time.** `rec(workspace.Enemies)` in Play says which NPCs got stuck, fell, stood in walls, shook or turned back and forth, and where. `rec("boss", function() return { phase = boss.Phase } end)` lists how any value changed.
+- **Several servers without Play.** `rbx l "local a, b = server(), server() ..."` loads your modules once per server in Edit, with memory stores, data stores and messages the servers share for that run. Test parties, matchmaking, global events and session locks there, with players who join, a server that crashes and time that is skipped.
+- **A client that cheats.** `rbx lc 'return fuzz(REMOTE, GOOD ARGUMENTS)'` sends a remote every kind of wrong argument and 50 calls at once, and returns what the server answered.
 - `rbx init --with baseplate` starts a new game in an empty folder with the floor, spawn, sky, light, chat and settings of a new place in Studio.
 - `rbx cmp main..feature` compares two Git revisions, `rbx cmp lobby arena` two places of a project, and `rbx cmp MODEL --path SERVICE.PATH` a model file with an instance.
 - `rbx oc place list`, `rbx oc badge list` and `rbx oc badge get` need no API key. Users can be named by username or ID, and `rbx oc restriction logs USER` shows one user's bans.
@@ -34,11 +50,16 @@
 - `rbx mip` and `rbx bim` take `--push`, which puts the imported model into Studio too.
 - Starting, stopping and restarting Play no longer adds waits of its own. In an empty place Play starts in about 2 seconds and stops in half a second.
 - Starting Play returns when every player stands in the game with stats, tools and UI. `rbx play -r` repeats the last start's options, and `--remember` keeps a start condition for the project.
+- Lag set with `rbx net set -p 2` stays with that player over `rbx play -r` and `rbx test --push`, and a start names the ping of a player from 80 ms on. On a Mac the lag of a test no longer stays in Studio's settings.
 - Commands open the project's place by themselves, or wait while Studio starts. `-w 60` waits for a turn when another session uses Studio.
 - `rbx wait` and `--until` take plain paths and values, such as `'Main.Shop and me@Coins>=50'` or `'RoundService.State == "Playing"'`.
+- `rbx wait` and `rbx inp` find a control by its name alone, however deep it is in the GUI: `rbx inp click ClaimBtn`.
+- `rbx bs PATH -p ClassName=ScrollingFrame --push` changes the class of an instance and keeps its values and children.
+- `rbx go 1500,900` walks to a place on the ground there, however high it is, and `--look-at -300,-300` looks at it.
+- `rbx dev set NAME NAME --preview StarterGui.Shop` shows a closed window on several devices, in Edit too. Input with a gamepad says what is selected after each press.
 - Captures cost an agent about half the tokens and stay readable. A point read off a picture is clicked as `click X,Y@WIDTH`.
 - Common spellings such as `co --tail`, `play stop` and `sr FILE:NAME` work, and a refused call says in one line what to type.
-- The agent guide is half as long.
+- The agent guide is half as long, and `RENIUM/best-practices/` has nine short guides for the kind of work: performance, UI, worlds, gameplay, saves, security, debugging, refactoring and effects.
 - Luau runs, waits and walks last as long as their `-t`, up to an hour. A run that times out still prints what it had logged.
 - A Luau run returns everything it returned and printed. Long output shows its first and last lines and names the file with the rest, and `print` shows what is in a table.
 - Errors and timeouts of Luau runs name your own line, what was nil or still waited for, and the nearest name that exists. In Edit, an error in `task.spawn` now fails the run.
@@ -70,10 +91,15 @@
 - Setting `Position`, `Orientation` or `CFrame` of a Model or Folder in the files moves its parts together.
 - `rbx sg` shows where a word is used across the whole project, not only the first scripts, and names the remote handler a line is in. It takes `-e TEXT`, file patterns such as `--in '*.server.luau'`, and patterns without `-E`.
 - The outline of a long script lists its remote handlers, big tables and types too, and `rbx sr FILE:NAME` reads any of them.
+- `rbx sr NAME --all` prints a script of 600 lines or more as its outline when several share the name, so a screen script no longer comes along with the config it is named after.
 - Script files that another tool creates, renames or deletes are picked up at once by every command.
+- **Scripts and folders moved outside Renium stay the same instances.** Move or rename them in your editor, the shell or Git, also into another service, and they keep their attributes, tags, children and the references to them.
+- A conflict between two instances of different classes names both classes and the instance.
 - Editing files never opens Studio or waits for it. With the place closed, an edit that asks for a push is kept and the reply says at once that it was not pushed.
 - `rbx docs undo a change` finds the Renium command for a job, and an unknown command names the one that does it.
 - `rbx docs` alone lists the guides, and `rbx docs readme` prints the full reference.
+- **Rojo projects sync both ways.** A change made in Studio lands in the project file, `.meta.json`, `.model.json` or text file that gives the value, with its comments kept, and a change in that file lands in Studio. Live Sync merges such a file value by value when both sides edited it, and one value a file cannot hold is named instead of stopping everything else.
+- Deleting a `.txt`, `.json` or `.model.json` file removes its instance from Studio with the next push, and a value taken out of a `.meta.json` or the project file goes back to its default there.
 - A Rojo project converted with `rbx init` builds the same instances as Rojo, packages with their own project file included.
 - In such a project, and in any that maps folders one by one, `rbx ba`, `bs`, `rn`, `mv`, `cp`, `br` and `mip` reach the scripts and instances in a mapped folder by their path in the place, such as `ServerScriptService.Server.Main`. Pushes and pulls there take a few seconds at most, however big the place is.
 - `-r DIR` means exactly that folder, never a project above it, and file arguments always start from the folder you type the command in.
@@ -86,7 +112,7 @@
 - Moving, renaming and copying work in services that so far have only script files, and `rbx lka` and the other link commands take the service from the path.
 - Buttons on billboards and signs can be clicked by path. Every click moves the pointer there first, so hover effects play as for a player, and a refused click names what covers or disables the button.
 - `rbx inp` presses what a player would press: the text beside a button finds the button, and a slider drags by its knob. If a window is in the way, the error names the button that closes it.
-- `rbx inp key Slash text "hello" key Return` types into the Roblox chat box, and the reply says when a Roblox menu opened over the game.
+- `rbx inp key Slash text "hello" key Return` writes in the Roblox chat and sends it, and the reply says when a Roblox menu opened over the game.
 - `rbx inp` can press the keys Roblox uses itself (`1` to `0`, `Tab`, `Escape`, `F9`) and click hotbar slots.
 - Clicking a part, or a player with a ClickDetector, waits until the game sees the pointer there and reports whether the click arrived.
 - In a test with several clients, `--device` and `dev set` reach every client, and a client window that opens too small is enlarged once.
@@ -94,7 +120,9 @@
 - Each result of an MCP batch starts with its step number, and a step that is held back names the command that caused it. A failed lookup holds nothing back.
 - A frozen or blocked Studio is named as such, with how long it has been silent and the commands that wait for it or close it. `rbx status` shows which command keeps Studio busy.
 - Code timed in `rbx l` and `rbx lc` is no longer spread over many frames. Loops run up to 0.2 seconds before they yield, and the reply says when they did.
-- `rbx perf heap` groups what repeats and leaves out Renium's own scripts. `rbx perf read`, `stop` and `export` need no capture ID.
+- `rbx perf heap` groups what repeats and leaves out Renium's own scripts.
+- `rbx perf analyze` reads a recording without downloading a parser, and finds a scope, script or label with its callers. `perf start` and `stop` record everything; `perf read`, `export`, `micro`, `micro-start` and `micro-stop` are gone.
+- Renium's change watcher no longer runs in Play, where it cost a big game up to 0.8 ms a frame.
 - The MCP tool takes numbers, a whole command line as one string and objects as `stdin`, and answers unclear input with the step and the form that works.
 - `rbx oc` lists all take `-l`, `--all`, `--pages` and `--cursor` and say when they are cut. Options an operation has no use for are refused, words such as `ban`, `bans`, `datastore`, `gamepass` and `players` lead to the right command, and no read opens Studio.
 - `rbx oc server list` covers the servers of every version in one request, and `rbx oc server find` finds servers that have ended.
@@ -136,6 +164,12 @@
 
 ### Bug fixes
 
+- Opening a project in the editor no longer deletes `RENIUM/map.md`.
+- When a service's store file is gone, its edited scripts are still merged and keep their instances once Studio's copy of the store is taken. A push whose stores are all missing is refused and changes no file.
+- A place built with `rbx build` from a project that sets Lighting opens in Studio with exactly those values, without an added ColorGrading or Bloom.
+- A pull that changed the project file can be undone with `rbx rev --sync latest`.
+- A push that changed an instance's class and gave it a value Studio limits, such as a Sound with Volume 50, was refused every time. It goes through and names the value.
+- On a Mac the background audio worker no longer leaves an ended process behind for every Studio it handled.
 - `rbx play --leave` and `--add-players` no longer fail when the test server is slow although the player left or joined.
 - A condition of `rbx wait` that still had quotes around it was true at once.
 - Copying a model into the open place keeps the data of its unions, curves and 2D paths and the text of its scripts.
@@ -181,6 +215,9 @@
 - `rbx inp dismiss` closes the Roblox menu. It used to hide it only, so the menu kept the keyboard.
 - Devices set for a test no longer stay on in the Edit window afterwards.
 - `rbx sc --preview-set Enabled=true` works on the screen itself.
+- `looksWrong` also finds text in the color of its background, text too small to read, buttons hidden under a box, meshes that did not load and floating models that nothing can touch. New faults come first, and letters that look centered or boards inside an open frame no longer count.
+- A failed picture or recording no longer holds back later pushes or a Play start.
+- On the Mac, `rbx dev set` and `rbx dev off` no longer stall for up to 15 seconds.
 - Screenshots and recordings of the game no longer pick up Studio's panels while they open, close or resize. If a script tab covers the game, the capture says so right away.
 
 ## 0.7.6 - 2026-12-21

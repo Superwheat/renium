@@ -9,6 +9,7 @@ use serde_json::{Map, Value, json};
 use walkdir::WalkDir;
 
 use crate::app::output::print_json_output;
+use crate::automation::reconcile::SentEdit;
 use crate::automation::requires::{Placed, note_requires, placed_path};
 use crate::bytecode::answer::{EXAMPLES, LISTED, Refusals, listed_paths, unshared};
 use crate::bytecode::assign::{Assigned, assign, is_assignment};
@@ -22,7 +23,7 @@ use crate::bytecode::target::{
 };
 use crate::bytecode::value_text::rounded_degrees;
 use crate::bytecode::{
-    FolderSpellings, SettingsFileLock, SourcePathsBefore, collect_source_path_updates,
+    FolderSpellings, ScriptFiles, SettingsFileLock, SourcePathsBefore, collect_source_path_updates,
     lock_existing_service_store, lock_or_create_service_store, preserve_source_path_extension,
     resolve_bytecode_cli_settings_file,
 };
@@ -63,7 +64,7 @@ use crate::system::files::{ensure_existing_ancestor_inside, exact_path_key};
 /// service); a store holding one makes every push of that service fail, and
 /// an imported Player leaves the Studio window unusable. A name that is no
 /// class would leave an instance Studio drops.
-fn ensure_creatable_class(class_name: &str) -> Result<()> {
+pub(crate) fn ensure_creatable_class(class_name: &str) -> Result<()> {
     let database = rbx_reflection_database::get().context("Failed to load Roblox reflection DB")?;
     // The reflection database does not tag Player or Terrain; both are
     // engine-owned and break the push that carries them.
@@ -425,6 +426,43 @@ fn middle_of(document: &SettingsBytecode, parts: &[(usize, LinkCFrame)]) -> Link
     }
 }
 
+/// Where the part `instance` stands.
+pub(crate) fn place_of(instance: &SettingsBytecodeInstance) -> LinkCFrame {
+    let place = instance.properties.get("CFrame");
+    place
+        .and_then(LinkCFrame::from_json)
+        .unwrap_or(LinkCFrame::IDENTITY)
+}
+
+/// Whether `instance` is a joint of two parts that lacks a C0 or a C1.
+pub(crate) fn is_unseated_joint(instance: &SettingsBytecodeInstance) -> bool {
+    let has = |name| instance.properties.contains_key(name);
+    has("Part0")
+        && has("Part1")
+        && !(has("C0") && has("C1"))
+        && rbx_reflection_database::get().is_ok_and(|database| {
+            rbx_reflection_class_is_a(database, &instance.class_name, "JointInstance")
+        })
+}
+
+/// Gives a joint the C0 or C1 it lacks so that its parts stay where they are.
+pub(crate) fn seat_joint(
+    joint: &mut SettingsBytecodeInstance,
+    part0: LinkCFrame,
+    part1: LinkCFrame,
+) {
+    let given = |name| joint.properties.get(name).and_then(LinkCFrame::from_json);
+    let between = part0.inverse().then(part1);
+    let (name, place) = match given("C0") {
+        Some(c0) => ("C1", between.inverse().then(c0)),
+        None => (
+            "C0",
+            between.then(given("C1").unwrap_or(LinkCFrame::IDENTITY)),
+        ),
+    };
+    (joint.properties).insert(name.to_string(), place.to_json(false));
+}
+
 /// The rows of the rotation matrix of Euler angles in degrees about X, Y and
 /// Z, applied in `order`.
 pub(crate) fn rotation_rows([rx, ry, rz]: [f64; 3], order: [usize; 3]) -> [[f64; 3]; 3] {
@@ -602,11 +640,11 @@ pub(crate) struct ReadBack {
 
 impl ReadBack {
     /// Adds the property or attribute `name`; the path read of an instance
-    /// tells its name and parent, and the push itself checks a script's text.
+    /// tells its name, class and parent, and the push itself checks a script's text.
     pub(crate) fn add(&mut self, name: &str, attribute: bool) {
         let names = match attribute {
             true => &mut self.attributes,
-            false if matches!(name, "Name" | "Parent" | "Source") => return,
+            false if matches!(name, "Name" | "ClassName" | "Parent" | "Source") => return,
             false => &mut self.properties,
         };
         if !names.iter().any(|held| held == name) {
@@ -1010,12 +1048,16 @@ pub(crate) fn unless_closed(answer: Result<Value>) -> Result<Value> {
 
 /// The push `push_stored_instances` sends, for the project in the working
 /// directory: the instances `whole` with what stands below them, and the
-/// `edited` values of others.
+/// `edited` values of others. Studio makes one anew that got another class, so
+/// it goes whole too.
 pub(crate) fn stored_instances_push(
     settings_file: PathBuf,
-    whole: Vec<String>,
+    mut whole: Vec<String>,
     edited: Vec<EditedValues>,
 ) -> crate::cli::PushEditorChangesArgs {
+    let (remade, edited): (Vec<_>, Vec<_>) =
+        (edited.into_iter()).partition(|edit| edit.names.contains("ClassName"));
+    whole.extend(remade.into_iter().flat_map(|edit| edit.ids));
     let mut args = crate::cli::PushEditorChangesArgs::new(
         crate::cli::ProjectSourceArgs::current(),
         crate::cli::BridgeConnectionArgs::default_connection(),
@@ -1031,6 +1073,7 @@ pub(crate) fn stored_instances_push(
     settings_ids.extend(edited_ids);
     args.changed_paths = changed_paths;
     args.target_settings_ids = settings_ids;
+    args.sent_edit = SentEdit::of(&settings_file, &[]);
     args.exact_target_ids = exact;
     args.edited_values = edited;
     args.yes = true;
@@ -1394,7 +1437,8 @@ fn add_store_instance(_lock: SettingsFileLock, request: StoreInstanceRequest) ->
                 .map(|(name, value)| (format!("@{name}"), value)),
         ),
     )?;
-    let (mut document, mut stored) = super::read_store_for_structure(&settings_file)?;
+    let (mut document, mut stored) =
+        super::read_store_for_structure(&settings_file, ScriptFiles::TakenIn)?;
     let service = bytecode_service_name(&document, &settings_file, &service_hint);
     let service_directory = crate::project::storage::source_directory(&settings_file);
     let service_dir = service_directory.as_path();
@@ -1474,6 +1518,17 @@ fn add_store_instance(_lock: SettingsFileLock, request: StoreInstanceRequest) ->
         document.instances[added.index]
             .properties
             .insert(name, value);
+    }
+    if is_unseated_joint(&document.instances[added.index]) {
+        let parts = ["Part0", "Part1"].map(|name| {
+            let part = document.instances[added.index].properties[name]["settingsId"].as_str()?;
+            (document.instances.iter()).position(|instance| instance.settings_id == part)
+        });
+        if let [Some(part0), Some(part1)] = parts {
+            stored.materialize(&mut document, &[part0, part1])?;
+            let [part0, part1] = [part0, part1].map(|part| place_of(&document.instances[part]));
+            seat_joint(&mut document.instances[added.index], part0, part1);
+        }
     }
     let mut refusals = Refusals::default();
     refused.iter().for_each(|error| refusals.add(0, "", error));
@@ -1612,7 +1667,8 @@ pub(crate) fn clone_stored_instance(
         project_stores.insert(source_file.to_path_buf());
     }
     let locks = super::lock_existing_service_stores(project_stores.iter().map(PathBuf::as_path))?;
-    let (mut document, mut stored) = super::read_store_for_structure(&settings_file)?;
+    let (mut document, mut stored) =
+        super::read_store_for_structure(&settings_file, ScriptFiles::TakenIn)?;
     let service = bytecode_service_name(&document, &settings_file, &service_hint);
     let index_of = |document: &SettingsBytecode, settings_id: &str| {
         let mut instances = document.instances.iter();
@@ -1623,7 +1679,8 @@ pub(crate) fn clone_stored_instance(
     let mut index = StoreIndex::new(&document);
     let mut original = match across {
         true => {
-            let (document, stored) = super::read_store_for_structure(source_file)?;
+            let (document, stored) =
+                super::read_store_for_structure(source_file, ScriptFiles::TakenIn)?;
             let index = StoreIndex::new(&document);
             Some((document, stored, index))
         }
@@ -2597,7 +2654,8 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
     )?;
     let store_files = super::project_store_files(&settings_file)?;
     let locks = super::lock_existing_service_stores(store_files.iter().map(PathBuf::as_path))?;
-    let (mut document, mut stored) = super::read_store_for_structure(&settings_file)?;
+    let (mut document, mut stored) =
+        super::read_store_for_structure(&settings_file, ScriptFiles::TakenIn)?;
     let keeping = crate::app::profile::span("removal before kept");
     let before_document = document.clone();
     drop(keeping);
@@ -2748,7 +2806,8 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
         result["truncated"] = json!(true);
     }
     if args.push {
-        let studio = destroy_in_studio(&in_studio, kept_moves.as_deref())?;
+        let edit = SentEdit::of(&settings_file, &[]);
+        let studio = destroy_in_studio(&in_studio, kept_moves.as_deref(), edit)?;
         let destroyed = studio.get("destroyed").and_then(Value::as_u64).unwrap_or(0);
         let missing = studio
             .get("missing")
@@ -2875,22 +2934,25 @@ pub(crate) fn kept_instance_moves(
         .collect()
 }
 
-/// Destroys the instances at `paths` in the open place as one undo step;
-/// `destroyed` counts them and `missing` lists the paths Studio no longer had.
+/// Destroys the instances at `paths` in the open place; `destroyed` counts them
+/// and `missing` lists the paths Studio no longer had.
 fn destroy_in_studio(
     paths: &[EditorInstancePath],
     kept: Option<&[(EditorInstancePath, EditorInstancePath)]>,
+    edit: Option<SentEdit>,
 ) -> Result<Value> {
-    change_in_studio(&destroy_luau(paths, kept))
+    change_in_studio(&destroy_luau(paths, kept), edit)
         .context("The store was updated but Studio could not remove the instances; push the store with `rbx ps`")
 }
 
-pub(crate) fn change_in_studio(code: &str) -> Result<Value> {
+/// Has Studio take `edit`, which `code` does there. Studio's undo keeps out of
+/// it, as of every push: it would take back one part of a command.
+pub(crate) fn change_in_studio(code: &str, edit: Option<SentEdit>) -> Result<Value> {
     unless_closed(
         crate::daemon::daemon_control_request(
             crate::automation::op::LUAU,
             None,
-            json!({ "code": code, "edit": true, "changesPlace": true, "bridgeWaitSeconds": 8.0, "bridgePorts": "8781,8782" }),
+            json!({ "code": code, "edit": true, "changesPlace": true, "sentEdit": edit, "bridgeWaitSeconds": 8.0, "bridgePorts": "8781,8782" }),
             false,
         )
         .map(|result| result["results"][0].clone()),

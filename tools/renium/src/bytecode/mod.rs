@@ -28,6 +28,7 @@ pub(crate) mod value_text;
 use crate::app::mcp::checks::quoted;
 use crate::app::output::{OutputMode, ReportedFailure, print_json_output};
 use crate::automation::reconcile::history::{KeptFiles, keep_files, record_published_files};
+use crate::automation::reconcile::{InLine, follow_moves_offline};
 use crate::automation::requires::{note_requires, placed_path};
 use crate::automation::tools::{has_script_extension, script_named};
 use crate::bytecode::answer::{EXAMPLES, Refusals, listed, listed_paths, unshared};
@@ -402,14 +403,28 @@ fn read_decoded_store(path: &Path) -> Result<SettingsBytecode> {
     Ok(merged.map_or(document, |(document, _)| document))
 }
 
+/// What the script files are to an edit of the store of their instances.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScriptFiles {
+    /// The edit takes in what other tools did to them, then moves them along.
+    TakenIn,
+    /// They stand where the edit puts their instances.
+    Moved,
+}
+
 /// A store as a command that adds, removes or moves instances reads it
 /// (`read_for_structural_edit`): a store read by its instances gives each
 /// Script its RunContext, which names its source file.
 pub(crate) fn read_store_for_structure(
     path: &Path,
+    files: ScriptFiles,
 ) -> Result<(SettingsBytecode, RetainedPropertyColumns)> {
     let _span = crate::app::profile::span("store read by instances");
-    read_store_for_edit(path, read_for_structural_edit(path)?)
+    let read = read_for_structural_edit(path)?;
+    match files {
+        ScriptFiles::TakenIn => read_store_for_edit(path, read),
+        ScriptFiles::Moved => with_script_contexts(read),
+    }
 }
 
 /// `read`, a store read for an edit that holds its lock, with the scripts
@@ -3069,7 +3084,9 @@ pub(super) fn bytecode_set_property(mut args: BytecodeSetPropertyArgs) -> Result
         None
     };
     if args.push && previous_path.is_none() && !studio.is_empty() {
-        result["studioApplied"] = studio.apply_in_studio()?;
+        let store = result["settingsFile"].as_str().map(PathBuf::from);
+        let pushed = store.iter().map(PathBuf::as_path).collect::<Vec<_>>();
+        result["studioApplied"] = studio.apply_in_studio(&pushed)?;
     }
     finish_set_property(args, result, edits, previous_path)
 }
@@ -3100,7 +3117,7 @@ fn parse_set_assignments(args: &BytecodeSetPropertyArgs) -> Result<(Vec<(String,
     {
         bail!("Give values as -p NAME=VALUE or with one -p NAME and a value flag, not both");
     }
-    let assignments = args
+    let mut assignments = args
         .property
         .iter()
         .map(|assignment| {
@@ -3110,6 +3127,7 @@ fn parse_set_assignments(args: &BytecodeSetPropertyArgs) -> Result<(Vec<(String,
             Ok((name.to_string(), given(value)))
         })
         .collect::<Result<Vec<_>>>()?;
+    assignments.sort_by_key(|(name, _)| !assign::is_class(name));
     Ok((assignments, true))
 }
 
@@ -3229,7 +3247,7 @@ impl PushedMatches<'_> {
         let mut args =
             edit::stored_instances_push(self.settings_file.to_path_buf(), Vec::new(), self.edited);
         if !studio.is_empty() {
-            result["studioApplied"] = studio.apply_in_studio()?;
+            result["studioApplied"] = studio.apply_in_studio(&[self.settings_file])?;
             edit::settles_changed_paths(&mut args, result);
         }
         result["push"] = edit::push_stored_instances(args, self.slow_import)?;
@@ -3756,9 +3774,6 @@ impl EditedStores {
         assignments: &[(String, Value)],
     ) -> Result<Self> {
         let names = || assignments.iter().map(|(property, _)| property);
-        if names().any(|property| property.eq_ignore_ascii_case("classname")) {
-            bail!("ClassName is read-only");
-        }
         let (edited, service_hint) = resolve_bytecode_cli_settings_file(
             args.input.settings_file.as_deref(),
             args.input.service_or_file.as_deref(),
@@ -3818,7 +3833,7 @@ fn set_store_properties(
             property_affects_source_path(scope, property) || property.eq_ignore_ascii_case("source")
         });
     let (mut document, mut stored) = if paths_change {
-        read_store_for_structure(&settings_file)?
+        read_store_for_structure(&settings_file, ScriptFiles::TakenIn)?
     } else {
         let _span = crate::app::profile::span("store read for values");
         read_store_for_edit(&settings_file, read_for_property_edit(&settings_file)?)?
@@ -4427,7 +4442,10 @@ pub(super) fn bytecode_apply_property_batch(args: BytecodeApplyPropertyBatchArgs
                 *source_path = loaded.root.join(canonical_relative);
             }
         }
-        stage.finish_projection(true, false)?;
+        stage.finish_projection(true)?;
+        if let Some(note) = stage.unheld_note() {
+            bail!(note);
+        }
         let operations = stage.preview_operations(&loaded.root)?;
         result.changed_paths = operations
             .iter()
@@ -5852,6 +5870,7 @@ fn write_file_mutations(
         ]
     });
     let history = keep_files(replaced.chain(recased))?;
+    let in_line = InLine::before_write(writes.keys().chain(removals));
     let mut permission_paths = paths.clone();
     for (from, to, _) in &case_moves {
         permission_paths.push((*from).clone());
@@ -5922,6 +5941,9 @@ fn write_file_mutations(
         Ok(())
     })();
     let Err(error) = apply else {
+        if let Some(in_line) = in_line {
+            in_line.after_write(writes.keys().chain(removals));
+        }
         return Ok(());
     };
     history.into_iter().for_each(KeptFiles::withdraw);
@@ -6123,6 +6145,7 @@ pub(super) fn lock_or_create_service_store(
     service_hint: &str,
 ) -> Result<SettingsFileLock> {
     pull_missing_service_store(settings_file)?;
+    follow_moves_offline(settings_file)?;
     let service = service_hint.trim();
     let is_service = crate::project::storage::names_above(settings_file).is_empty();
     if is_service && !service.is_empty() && !settings_file.exists() {
@@ -6137,8 +6160,8 @@ pub(super) fn lock_or_create_service_store(
 }
 
 pub(super) fn lock_existing_service_store(settings_file: &Path) -> Result<SettingsFileLock> {
-    find_service_store(settings_file)?;
-    acquire_settings_file_lock(settings_file)
+    let mut locks = lock_existing_service_stores([settings_file])?;
+    locks.pop().context("A store has a lock")
 }
 
 /// Gets a service the store its instances are changed in: Studio's, or a new
@@ -6168,6 +6191,7 @@ pub(super) fn lock_existing_service_stores<'a>(
     for settings_file in &settings_files {
         find_service_store(settings_file)?;
     }
+    (settings_files.first()).map_or(Ok(()), |file| follow_moves_offline(file))?;
     acquire_settings_file_locks(settings_files)
 }
 
@@ -6233,8 +6257,10 @@ pub(super) fn acquire_settings_file_lock(settings_file: &Path) -> Result<Setting
     let locked = || -> io::Result<same_file::Handle> {
         loop {
             let mut options = OpenOptions::new();
-            let file = options.create(true).truncate(false).write(true).open(&path);
-            let file = same_file::Handle::from_file(file?)?;
+            options.create(true).truncate(false).write(true);
+            // Denied while the holder before removes the file.
+            let file = crate::system::files::retry_denied(|| options.open(&path))?;
+            let file = same_file::Handle::from_file(file)?;
             file.as_file().lock()?;
             // The holder before removed the file; one made since is another lock.
             if same_file::Handle::from_path(&path).is_ok_and(|current| current == file) {

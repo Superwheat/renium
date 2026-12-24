@@ -5,6 +5,7 @@ local serde = require("@lune/serde")
 
 local Vector3, CFrame, Enum = roblox.Vector3, roblox.CFrame, roblox.Enum
 local SOURCE = fs.readFile("tools/plugin_ws_bridge/BridgePlayNames.module.luau")
+local UNITS = fs.readFile("tools/plugin_ws_bridge/BridgeUnits.module.luau")
 local FRAME = 1 / 60
 local SUPER = {
 	Part = "BasePart",
@@ -13,13 +14,15 @@ local SUPER = {
 	Model = "PVInstance",
 	Workspace = "Model",
 	IntValue = "ValueBase",
+	ModuleScript = "LuaSourceContainer",
 }
 local EVENTS = {
 	"ChildAdded", "ChildRemoved", "AttributeChanged", "HealthChanged", "Died", "Touched", "Changed", "CharacterAdded",
-	"OnServerEvent",
+	"OnServerEvent", "DescendantAdded", "DescendantRemoving",
 }
 
-local clock, waiting, onFrame
+local NOW = 1_800_000_000_000
+local clock, waiting, onFrame, onHeartbeat
 local world
 
 local function resume(thread, ...)
@@ -50,6 +53,9 @@ local function during(callback)
 		if onFrame then
 			onFrame()
 		end
+		for _, handler in table.clone(onHeartbeat) do
+			handler(FRAME)
+		end
 		local due = waiting
 		waiting = {}
 		for _, entry in due do
@@ -65,7 +71,7 @@ end
 
 local Fake = {}
 local function new(class, parent, props)
-	local fields = { ClassName = class, Name = class }
+	local fields = { ClassName = class, Name = class, Source = "" }
 	local instance = setmetatable({ fields = fields, children = {}, attributes = {}, signals = {} }, Fake)
 	for _, event in EVENTS do
 		local handlers = {}
@@ -80,6 +86,9 @@ local function new(class, parent, props)
 				}
 			end,
 		}
+	end
+	if class == "Humanoid" then
+		fields.MoveDirection, fields.WalkToPoint, fields.WalkSpeed = Vector3.zero, Vector3.zero, 16
 	end
 	for key, value in props or {} do
 		fields[key] = value
@@ -110,10 +119,15 @@ Fake.__newindex = function(instance, key, value)
 		if old then
 			table.remove(rawget(old, "children"), table.find(rawget(old, "children"), instance))
 			fire(old, "ChildRemoved", instance)
+			fire(old, "DescendantRemoving", instance)
 		end
 		if value then
 			table.insert(rawget(value, "children"), instance)
 			fire(value, "ChildAdded", instance)
+			fire(value, "DescendantAdded", instance)
+			for _, item in instance:GetDescendants() do
+				fire(value, "DescendantAdded", item)
+			end
 		end
 	elseif key == "Health" then
 		fire(instance, "HealthChanged", value)
@@ -160,6 +174,9 @@ function Fake:FindFirstChild(name)
 	return nil
 end
 Fake.WaitForChild = Fake.FindFirstChild
+function Fake:FindFirstChildWhichIsA(class)
+	return self:QueryDescendants(class)[1]
+end
 function Fake:FindFirstChildOfClass(class)
 	for _, child in self:GetChildren() do
 		if child.ClassName == class then
@@ -174,6 +191,13 @@ function Fake:IsDescendantOf(ancestor)
 		parent = parent.Parent
 	end
 	return parent == ancestor
+end
+function Fake:FindFirstAncestorWhichIsA(class)
+	local parent = self.Parent
+	while parent and not parent:IsA(class) do
+		parent = parent.Parent
+	end
+	return parent
 end
 function Fake:FindFirstAncestor(name)
 	local parent = self.Parent
@@ -196,7 +220,8 @@ function Fake:SetAttribute(name, value)
 	fire(self, "AttributeChanged", name)
 end
 function Fake:GetPivot()
-	return self:FindFirstChild("HumanoidRootPart").CFrame
+	local root = self:FindFirstChild("HumanoidRootPart")
+	return if root then root.CFrame else CFrame.new()
 end
 function Fake:PivotTo(place)
 	local root = self:FindFirstChild("HumanoidRootPart")
@@ -218,7 +243,7 @@ local function load(module)
 	return module.loaded()
 end
 local function studio(role)
-	clock, waiting, onFrame = 0, {}, nil
+	clock, waiting, onFrame, onHeartbeat = 0, {}, nil, {}
 	local game = new("DataModel")
 	world = { game = game, services = {}, stored = {} }
 	for _, name in {
@@ -254,6 +279,27 @@ local function studio(role)
 		end
 		return best
 	end
+	world.Workspace.Spherecast = function(self, from, _, direction, cast)
+		return self:Raycast(from, direction, cast)
+	end
+	world.Workspace.GetPartBoundsInRadius = function(_, point)
+		local found = {}
+		for _, item in world.Workspace:GetDescendants() do
+			local away = if item:IsA("BasePart") and item.CanCollide then item.Position - point else nil
+			if away and math.abs(away.X) < item.Size.X / 2 and math.abs(away.Y) < item.Size.Y / 2 and math.abs(away.Z) < item.Size.Z / 2 then
+				table.insert(found, item)
+			end
+		end
+		return found
+	end
+	world.Players.GetPlayerFromCharacter = function(self, model)
+		for _, player in self:GetPlayers() do
+			if player.Character == model then
+				return player
+			end
+		end
+		return nil
+	end
 	world.Players.CharacterAutoLoads, world.Players.RespawnTime = true, 5
 	world.Players.GetPlayers = function(self)
 		local list = {}
@@ -265,7 +311,14 @@ local function studio(role)
 	world.services.RunService = {
 		IsServer = function() return role ~= "client" end,
 		IsRunning = function() return role ~= "edit" end,
-		Heartbeat = { Wait = function() return task.wait() end },
+		IsClient = function() return role == "client" end,
+		Heartbeat = {
+			Wait = function() return task.wait() end,
+			Connect = function(_, handler)
+				table.insert(onHeartbeat, handler)
+				return { Disconnect = function() table.remove(onHeartbeat, table.find(onHeartbeat, handler)) end }
+			end,
+		},
 	}
 	world.services.HttpService = {
 		JSONEncode = function(_, value) return serde.encode("json", value) end,
@@ -284,32 +337,114 @@ local function studio(role)
 			end,
 		}
 	end
+	local function pages(list)
+		return { IsFinished = true, GetCurrentPage = function() return list end }
+	end
+	-- Every version of a live key, the newest last.
+	local function liveStore(name)
+		local keys = world.live[name]
+		local function told(version)
+			if version then
+				return version.value, {
+					Version = version.id,
+					UpdatedTime = version.at,
+					GetUserIds = function() return { 7 } end,
+					GetMetadata = function() return {} end,
+				}
+			end
+			return nil
+		end
+		local function newest(key, at)
+			local versions = keys[key] or {}
+			for index = #versions, 1, -1 do
+				if versions[index].at <= (at or math.huge) then
+					return versions[index]
+				end
+			end
+			return nil
+		end
+		return {
+			ListKeysAsync = function()
+				local list = {}
+				for key in keys or error("404: DataStoreNotFound") do
+					table.insert(list, { KeyName = key })
+				end
+				return pages(list)
+			end,
+			GetAsync = function(_, key) return told(newest(key)) end,
+			ListVersionsAsync = function(_, key)
+				local list = {}
+				for index = #keys[key], math.max(#keys[key] - 1, 1), -1 do
+					table.insert(list, { Version = keys[key][index].id })
+				end
+				return pages(list)
+			end,
+			GetVersionAsync = function(_, key, id)
+				for _, version in keys[key] do
+					if version.id == id then
+						return told(version)
+					end
+				end
+				return nil
+			end,
+			GetVersionAtTimeAsync = function(_, key, at) return told(newest(key, at)) end,
+			UpdateAsync = function(_, key, change)
+				if world.meanwhile then
+					world.meanwhile()
+				end
+				local value = change(told(newest(key)))
+				if value ~= nil then
+					table.insert(keys[key], { id = `v{#keys[key] + 1}`, at = NOW, value = value })
+				end
+			end,
+		}
+	end
 	world.services.DataStoreService = {
-		GetDataStore = function(_, name, scope) return store(name, scope) end,
+		ListDataStoresAsync = function()
+			local list = {}
+			for name in world.live do
+				table.insert(list, { DataStoreName = name })
+			end
+			return pages(list)
+		end,
+		GetDataStore = function(_, name, scope, options)
+			return if options then liveStore(name) else store(name, scope)
+		end,
 		GetOrderedDataStore = function(_, name, scope) return store("ordered", name, scope) end,
 	}
 	game.GetService = function(_, name)
 		return world.services[name] or error(`'{name}' is not a valid Service name`)
 	end
 	world.script = new("ModuleScript", new("Folder", world.ServerScriptService, { Name = "__Renium" }), { Name = "BridgePlayNames" })
-	world.names = luau.load(SOURCE, {
-		environment = {
-			game = game,
-			workspace = world.Workspace,
-			script = world.script,
-			task = task,
-			os = { clock = function() return clock end },
-			Enum = Enum,
-			Vector3 = Vector3,
-			CFrame = CFrame,
-			RaycastParams = { new = function() return {} end },
-			Instance = { new = function() return {} end },
-			typeof = function(value)
-				return if getmetatable(value) == Fake then "Instance" else typeof(value)
+	world.script.Parent.BridgeUnits = { loaded = function() return world.units end }
+	local function run(source)
+		return luau.load(source, { environment = world.environment })()
+	end
+	world.environment = {
+		game = game,
+		workspace = world.Workspace,
+		script = world.script,
+		task = task,
+		os = { clock = function() return clock end },
+		DateTime = {
+			now = function() return { UnixTimestampMillis = NOW } end,
+			fromUnixTimestampMillis = function(millis)
+				return { ToIsoDate = function() return `{(NOW - millis) / 3600000} h ago.000Z` end }
 			end,
-			require = load,
 		},
-	})()
+		Enum = Enum,
+		Vector3 = Vector3,
+		CFrame = CFrame,
+		RaycastParams = { new = function() return {} end },
+		OverlapParams = { new = function() return {} end },
+		Instance = { new = function() return {} end },
+		typeof = function(value)
+			return if getmetatable(value) == Fake then "Instance" else typeof(value)
+		end,
+		require = load,
+	}
+	world.units = run(UNITS)
+	world.names = run(SOURCE)
 	return world
 end
 
@@ -559,7 +694,7 @@ during(function()
 	spawnCharacter(player)
 	player.Character:FindFirstChildOfClass("Humanoid").Health = 80
 	new("Part", box, { Name = "Coin" })
-	fire(buy, "OnServerEvent", player, "Sword", { 1 })
+	fire(buy, "OnServerEvent", player, "Sword", { 1 }, buffer.create(12))
 	player:SetAttribute("Level", 2)
 	coins.Value = 4
 	data:Add(player, 5)
@@ -578,7 +713,7 @@ for _, line in {
 	"Ann spawned",
 	"Ann health 100 -> 80",
 	"Coins children 0 -> 1 (+Coin)",
-	'Buy (Ann, "Sword", [1])',
+	'Buy (Ann, "Sword", [1], a buffer of 12 bytes)',
 	"Ann@Level nil -> 2",
 	"Ann Gold 1 -> 4",
 	'Add (Ann, 5) -> "Ann", 5',
@@ -600,6 +735,74 @@ equal(table.concat(rec(), "\n"), "0 s Coins children 1 -> 2 (+Gem)", "only what 
 refused(function() rec(new("RemoteFunction", nil)) end, "nothing can listen in on the RemoteFunction", "a remote function")
 refused(function() rec(nil) end, "its argument 1 is nil", "nothing to record")
 refused(function() rec(table.freeze({ Add = original }), "Add") end, "its table is frozen", "a frozen module")
+
+-- Units are told by how they moved, and values of a function by their changes.
+studio("server")
+player, _, humanoid = join("Ann", 7)
+rec = select(2, get({ "rec" }))
+part(world.Workspace, "Ground", Vector3.new(0, -5, 0), Vector3.new(400, 10, 400))
+part(world.Workspace, "Tower", Vector3.new(60, 10, 0), Vector3.new(24, 20, 10))
+local raiders = new("Folder", world.Workspace, { Name = "Raiders" })
+local function raider(at, name)
+	local model = new("Model", nil, { Name = name or "Raider" })
+	local root = part(model, "HumanoidRootPart", at, Vector3.new(2, 2, 1))
+	local walks = new("Humanoid", model, { RootPart = root, Health = 80, HipHeight = 2, WalkSpeed = 16, WalkToPoint = Vector3.new(900, 0, 0) })
+	model.Parent = raiders
+	return root, walks
+end
+local state, gap = "Patrol", 0
+during(function()
+	rec(raiders, "squad", function() return { state = state, size = 5 } end, "gap", function() return gap end)
+	local walker = raider(Vector3.new(0, 3, 0))
+	raider(Vector3.new(0, 3, 40))
+	raider(Vector3.new(0.5, 3, 40))
+	local jerks = raider(Vector3.new(-90, 3, 90))
+	raider(Vector3.new(150, 9, 90))
+	local falls = raider(Vector3.new(250, 3, 60))
+	local pooled, dies = raider(Vector3.new(-50, 3, 0), "Leader")
+	onFrame = function()
+		walker.Position += Vector3.new(16 * FRAME, 0, 0)
+		if clock % 0.6 < 0.35 then
+			jerks.Position += Vector3.new(16 * FRAME, 0, 0)
+		end
+		if clock > 2 then
+			falls.Position -= Vector3.new(0, 60 * FRAME, 0)
+		end
+		gap = 10 + math.sin(clock * 9)
+	end
+	task.wait(1)
+	dies.Health = 0
+	state = "Chase"
+	task.wait(1)
+	pooled.Parent.Parent = world.ServerStorage
+	task.wait(1)
+	dies.Health, pooled.Position, dies.WalkToPoint = 80, Vector3.new(-90, 3, 0), Vector3.zero
+	pooled.Parent.Parent = raiders
+	task.wait(3)
+	onFrame = nil
+end)
+log = table.concat(rec(), "\n")
+for _, line in {
+	"Raiders: 7 units in 6 s, 7 at once at 0.1 s, 7 now; each walked ",
+	" studs/s, 8 spawns, 1 died",
+	"Raiders: 1 of 7 fell, Raider #6 237 studs at 5.9 s; at 250,3,60",
+	"Raiders: 3 of 7 walked on the spot for 3 s or more, most Raider #",
+	"x2",
+	"Raiders: 1 of 7 stood inside something solid, Raider #1; at ",
+	"(Workspace.Tower)",
+	"Raiders: 1 of 7 stopped for a moment again and again on the way, Raider #4; at ",
+	",90 (Workspace.Ground)",
+	"Raiders: 1 of 7 floated above the floor, Raider #5 by 6 studs; at 150,9,90 (Workspace.Ground)",
+	"stood within 1 stud of another on average, 2 of ",
+	"unchanged: squad size 5",
+	's squad state "Patrol" -> "Chase"',
+	"gap 10.15 -> 9.44, lowest 9 at ", "highest 11 at ",
+} do
+	has(log, line, "how the units moved")
+end
+for _, part in { "children", "changed place" } do
+	assert(not string.find(log, part, 1, true), `a unit that comes back from a pool is a spawn: {log}`)
+end
 
 -- What the stores hold for a player.
 studio("server")
@@ -634,6 +837,25 @@ _, me, p1, saved = get({ "me", "p1", "saved" })
 assert(me == player and p1.Name == "Aaron", "me is the player of this client")
 has(saved(player), "rbx l --server", "saves on a client")
 assert(select(2, get({ "PlayerGui" })) == nil and select(2, get({ "LocalPlayer" })) == player, "names only a client has")
+player.GetNetworkPing = function() return 0.1 end
+local fuzz = select(2, get({ "fuzz" }))
+local got = {}
+local answers = new("RemoteFunction", world.ReplicatedStorage, { Name = "Buy" })
+answers.InvokeServer = function(_, item, amount)
+	table.insert(got, { item, amount })
+	task.wait(0.1)
+	return item == "Sword" and amount == 2
+end
+local ran, tried = during(function() return fuzz(answers, "Sword", 2) end)
+assert(ran, tried)
+assert(tried.sent == #got and tried.answers["true"] == tried.flood and tried.answers["false"] == #got - tried.flood, "each call is sent and its answer told")
+local odd = {}
+for _, call in got do
+	odd[`{call[1]} {call[2]}`] = true
+end
+assert(odd["nil nil"] and odd["Sword nan"] and odd["Sword -2"] and odd["nil 2"] and odd["sword 2"] == nil and odd["SWORD 2"], "one argument at a time is wrong")
+refused(function() fuzz(player) end, "remote is a RemoteEvent or RemoteFunction", "not a remote")
+has(whyOf((get({ "server" })), "server").why, "only the Edit window can", "servers beside a running one")
 
 studio("edit")
 new("ModuleScript", world.StarterPlayer, { Name = "MenuController", loaded = function() return "menu" end })
@@ -641,4 +863,56 @@ notes, me, menu, till, stand, lighting = get({ "me", "MenuController", "till", "
 assert(me == nil and stand == nil and menu == "menu" and till and lighting == world.Lighting, "Edit has the names that need no Play")
 has(whyOf(notes, "me").why, "works only in Play", "a player in Edit")
 assert(whyOf(notes, "stand").lasting and #notes == 2, "which does not change")
+
+-- The live saves of a player, from the Edit window.
+_, saved = get({ "saved" })
+local HOUR = 3600000
+local function v(id, hours, value)
+	return { id = id, at = NOW - hours * HOUR, value = value }
+end
+world.game.GameId = 0
+refused(function() saved("Ann") end, "this place is not published", "an unpublished place")
+world.game.GameId = 5
+world.Players.GetUserIdFromNameAsync = function(_, name) return if name == "Ann" then 7 else error("no") end
+world.Players.GetNameFromUserIdAsync = function() return "Ann" end
+refused(function() saved("Nobody") end, "Roblox has no user called Nobody", "a player who does not exist")
+world.live = {
+	Main_v2 = {
+		["global/player_7"] = { v("v1", 800, { coins = 1 }), v("v2", 30, { coins = 5200, hat = "Party" }), v("v3", 0.5, { coins = 140, hat = "Party" }) },
+		["global/Player7"] = { v("v1", 900, { coins = 5200 }) },
+		["global/Player7123456"] = { v("v1", 1, { coins = 2 }) },
+	},
+	Old = { ["global/Player7"] = { v("v1", 1, 3) } },
+}
+new("ModuleScript", world.ServerScriptService, {
+	Name = "Data",
+	Source = 'local store = DataStoreService:GetDataStore(Config.Name) local Config = { Name = "Main_v2" } DataStoreService:GetDataStore("Codes") local key = "player_" .. player.UserId',
+})
+local found = held("Ann")
+local now = found["Main_v2/player_7"]
+assert(now.now.coins == 140 and now.savedAt == "0.5 h agoZ, 30 min ago", now.savedAt)
+local was = now.was["30 h agoZ"]
+assert(was.coins == 5200 and was.hat == nil, "an earlier value has only what differs")
+assert(now.was["800 h agoZ"].coins == 1, "the value of last week is asked for by its time")
+assert(found["Main_v2/Player7"].now.coins == 5200 and found["Main_v2/Player7"].was == nil, "a spelling only other keys have")
+assert(found["Old/Player7"] == nil and found.Codes == nil and found["Main_v2/Player7123456"] == nil, "only the stores the scripts name")
+has(held(12345), "no key with Ann or 12345 in ", "a player without a save")
+
+local function give(saves)
+	saves["Main_v2/player_7"].coins += saves["Main_v2/Player7"].coins
+end
+local ran, report = during(function() return saved("7", give) end)
+assert(ran and report["Main_v2/player_7"].before.coins == 140 and report["Main_v2/player_7"].after.coins == 5340, report)
+assert(report["Main_v2/player_7"].note == nil, "half an hour without a save")
+ran, report = during(function() return saved("Ann", give) end)
+has(report["Main_v2/player_7"].note, "0 min ago: if the player is in the game, that server overwrites this", "a save of right now")
+assert(held("Ann")["Main_v2/player_7"].now.coins == 10540 and report["Main_v2/Player7"] == nil, "only what changed is written")
+world.meanwhile = function()
+	table.insert(world.live.Main_v2["global/player_7"], v("v9", 0, { coins = 1 }))
+end
+ran, report = during(function() return saved("Ann", give) end)
+has(report["Main_v2/player_7"], "not written: the game saved it in between", "a save that changed")
+world.meanwhile = nil
+refused(function() saved("Ann", function(saves) saves["Main_v2/player_7"] = nil end) end, "is nil after the change", "a key without a value")
+refused(function() saved("Ann", function(saves) saves.coins = 5 end) end, "This player has no key coins, so nothing was written; there are Main_v2/", "a key he does not have")
 print("Play chunks find players, modules and what happened by name")
