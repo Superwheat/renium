@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use super::http::{Answer, Request};
 use super::memory::MemoryStores;
 use crate::app::timing::current_millis;
+use crate::cli::Seed;
 use crate::system::LockRecover;
 
 pub(super) trait Real {
@@ -68,6 +69,8 @@ struct State {
     memory: MemoryStores,
     listings: HashMap<String, Listing>,
     used: BTreeSet<UsedKey>,
+    /// The keys asked for since the test started.
+    asked: BTreeSet<String>,
     last_id: u64,
 }
 
@@ -84,6 +87,9 @@ pub(super) struct Stores {
 
 impl State {
     fn use_key(&mut self, store: &str, scope: &str, key: &str, ordered: bool) {
+        if !store.starts_with("renium") && self.asked.len() < USED_KEYS {
+            self.asked.insert(key.into());
+        }
         if self.used.len() < USED_KEYS && !store.starts_with("renium") {
             self.used
                 .insert((store.into(), scope.into(), key.into(), ordered));
@@ -158,10 +164,48 @@ impl Object {
 }
 
 impl Stores {
-    /// Gives the first of several test players the saves of `user`, so what
-    /// one test saves is there when the user plays alone, and the other way.
+    /// Begins a test. The first of several test players gets the saves of
+    /// `user`, so what one test saves is there when the user plays alone, and
+    /// the other way.
     pub(super) fn play_as(&self, user: Option<String>) {
         *self.user.lock_recover() = user;
+        self.state.lock_recover().asked.clear();
+    }
+
+    /// The `players`, by user id, of whom the test asked for no key yet; none
+    /// when the game asked for no key at all.
+    pub(super) fn unread<'a>(&self, players: &'a [String]) -> Vec<&'a str> {
+        let state = self.state.lock_recover();
+        let holds = |key: &str, id: &str| {
+            key.match_indices(id).any(|(at, _)| {
+                let digit = |byte: Option<&u8>| byte.is_some_and(u8::is_ascii_digit);
+                let bytes = key.as_bytes();
+                !digit(at.checked_sub(1).and_then(|at| bytes.get(at)))
+                    && !digit(bytes.get(at + id.len()))
+            })
+        };
+        let unread = |id: &&str| !state.asked.iter().any(|key| holds(key, id));
+        let players = players.iter().map(String::as_str);
+        players
+            .filter(|_| !state.asked.is_empty())
+            .filter(unread)
+            .collect()
+    }
+
+    /// Puts a save in place of the one a key has; null leaves the key empty.
+    pub(super) fn seed(&self, universe: &str, seed: &Seed) {
+        let mut state = self.state.lock_recover();
+        let mut object = Object::default();
+        if !seed.value.is_null() {
+            let body = seed.value.to_string().into_bytes();
+            object.push(state.next_version(Some(body), &Request::default()));
+        }
+        let key = ObjectKey {
+            universe: universe.to_string(),
+            store: seed.store.clone(),
+            key: format!("global/{}", seed.key),
+        };
+        state.objects.insert(key, object);
     }
 
     fn key_of_user(&self, key: &str) -> String {
@@ -1140,6 +1184,16 @@ mod tests {
                 .0,
             204
         );
+
+        for (save, answered) in [
+            (r#"Coins/7={"Gold":5}"#, (200, r#"{"Gold":5}"#)),
+            ("Coins/7=null", (204, "")),
+        ] {
+            stores.seed("5", &crate::cli::seed_argument(save).unwrap());
+            let read = send(&stores, real, ("GET", &target), &[], "");
+            let (status, _, text) = read.unwrap().unwrap();
+            assert_eq!((status, text.as_str()), answered, "{save}");
+        }
     }
 
     #[test]
@@ -1162,6 +1216,10 @@ mod tests {
             (store.to_string(), global, "7".to_string(), ordered)
         };
         assert_eq!(stores.used(), [key("Coins", false), key("Top", true)]);
+        let players = ["7".to_string(), "71".to_string()];
+        assert_eq!(stores.unread(&players), ["71"]);
+        stores.play_as(None);
+        assert!(stores.unread(&players).is_empty());
     }
 
     #[test]

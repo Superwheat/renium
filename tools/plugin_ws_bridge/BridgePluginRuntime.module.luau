@@ -438,7 +438,12 @@ function BridgePluginRuntime.start(context)
 		transactionExpectations[transactionId] = nil
 		task.defer(Config.studioChanges.endSuppress)
 	end
+	local BridgePerformance = requireChildModule("BridgePerformance")
+	local function watchDrawing()
+		return if RunService:IsClient() then BridgePerformance.watchDrawing(RunService, os.clock) else function() end
+	end
 	local RuntimeApi = requireChildModule("BridgeRuntimeApi").create(plugin, {
+		watchDrawing = watchDrawing,
 		runtimeId = Config.bridgeRuntimeId,
 		bridgeRole = Config.bridgeRole,
 		watchdog = Config.watchdog,
@@ -473,11 +478,21 @@ function BridgePluginRuntime.start(context)
 		lookAt = function(scope)
 			return Config.looks.ui(scope)
 		end,
-		closedIn = function(screen)
-			return Config.looks.closed(screen)
+		closedIn = function(screen, window)
+			return Config.looks.closed(screen, window)
+		end,
+	})
+	local motion = requireChildModule("BridgeMotion").create({
+		find = function(path)
+			return Config.looks.find(path)
+		end,
+		pathOf = RuntimeApi.pathOf,
+		move = function(instance, parent)
+			Config.moveQuietly(instance, parent)
 		end,
 	})
 	Config.looks = requireChildModule("BridgeLooks").create({
+		rigFaults = motion.rigFaults,
 		rules = requireChildModule("BridgeUiFaults"),
 		screenArea = RuntimeApi.guiScreenArea,
 		pathOf = RuntimeApi.pathOf,
@@ -505,7 +520,9 @@ function BridgePluginRuntime.start(context)
 		find = Config.looks.find,
 		box = Config.looks.box,
 		isPlace = Config.looks.isPlace,
+		motion = motion,
 		load = Config.looks.load,
+		ground = requireChildModule("BridgeWalk").ground,
 		move = Config.moveQuietly,
 		pathOf = RuntimeApi.pathOf,
 		set = function(instance, property, value)
@@ -537,7 +554,7 @@ function BridgePluginRuntime.start(context)
 	-- Roblox's version() global is available in Studio but absent from Selene's stdlib.
 	-- selene: allow(undefined_variable)
 	local studioVersion = version()
-	local performance = requireChildModule("BridgePerformance").create({
+	local performance = BridgePerformance.create({
 		stats = game:GetService("Stats"), runService = RunService,
 		studioVersion = studioVersion, bridgeVersion = BRIDGE_VERSION,
 		timestamp = function() return DateTime.now():ToIsoDate() end,
@@ -568,6 +585,12 @@ function BridgePluginRuntime.start(context)
 			return if run.ok then run.results[1] else nil
 		end,
 		localPlayer = function() return game:GetService("Players").LocalPlayer end,
+		viewport = function()
+			local size = workspace.CurrentCamera.ViewportSize
+			local settings = renderQuality.handle({}).settings
+			local level = if Config.bridgeRole == "edit" then settings.edit else settings.play
+			return `{size.X}x{size.Y}{if level > 0 then `, quality {level}` else ""}`
+		end,
 	})
 	function Config.applyBridgeRuntimeSettings(runtimeSettings: { [string]: any })
 		Config.studioChanges.setOptions({
@@ -4723,7 +4746,7 @@ function BridgePluginRuntime.start(context)
 	Config.bridgeMethodHandlers.explainMissing = RuntimeApi.explainMissing
 	Config.bridgeMethodHandlers.findModules = RuntimeApi.findModules
 	if Config.bridgeRole == "play-client" then
-		local ownPlayer = requireChildModule("BridgePlayer").create()
+		local ownPlayer = requireChildModule("BridgePlayer").create(RuntimeApi.coveredBy)
 		local readScreen, followScreen = requireChildModule("BridgeScreen").create(RuntimeApi.gui)
 		Config.bridgeMethodHandlers.playerState = ownPlayer.playerState
 		Config.bridgeMethodHandlers.readScreen = readScreen
@@ -4775,7 +4798,24 @@ function BridgePluginRuntime.start(context)
 		return action(p)
 	end
 	Config.bridgeMethodHandlers.captureViewportProbe = RuntimeApi.captureViewportProbe
-	Config.bridgeMethodHandlers.executeLuau = RuntimeApi.executeLuau
+	Config.bridgeMethodHandlers.executeLuau = function(p)
+		if not p.timesFrames then
+			return RuntimeApi.executeLuau(p)
+		end
+		local drawing, started = watchDrawing(), os.clock()
+		local ok, result = pcall(RuntimeApi.executeLuau, p)
+		-- A chunk that only connects its counters returns at once.
+		local left = 0.2 - (os.clock() - started)
+		if left > 0 then
+			task.wait(left)
+		end
+		local held = drawing()
+		if not ok then
+			error(result, 0)
+		end
+		result.held = held
+		return result
+	end
 	Config.bridgeMethodHandlers.collectLuauRunner = RuntimeApi.collectLuauRunner
 	Config.bridgeMethodHandlers.startStopPlay = RuntimeApi.startStopPlay
 	Config.bridgeMethodHandlers.getStudioState = RuntimeApi.studioState

@@ -7,6 +7,7 @@ use std::fs::{self, File};
 use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 
+use crate::bytecode::add_batch::{apply_store_batch, moves_between};
 use crate::bytecode::bytecode_set_property;
 use crate::bytecode::edit::{
     bytecode_desync_package_link, bytecode_remove_instance, clone_stored_instance,
@@ -29,7 +30,6 @@ use crate::editor::types::{
     EditorChangeSet, EditorInstanceChange, EditorInstanceDescriptor, EditorInstancePath,
     EditorPropertyFilter,
 };
-use crate::project::structural::move_instances_between_service_stores;
 use crate::project::version_control::merge_settings_documents;
 use crate::rbx::decode::rbx_variant_to_persisted_settings_json;
 use crate::rbx::encode::{
@@ -578,14 +578,16 @@ fn check_cross_service_move(separate_stores: bool) {
     .write_file(&target_file)
     .unwrap();
 
-    move_instances_between_service_stores(
-        &source_file,
-        &["widget".to_string()],
-        &target_file,
-        "public",
-        crate::bytecode::ScriptFiles::TakenIn,
-    )
-    .unwrap();
+    let ops = moves_between(
+        (&source_file.to_string_lossy(), &["widget".to_string()]),
+        (&target_file.to_string_lossy(), "public"),
+    );
+    let store = |file: &str| {
+        let service = crate::project::storage::store_service_name(Path::new(file));
+        Ok((PathBuf::from(file), service.unwrap_or_default()))
+    };
+    let files = crate::bytecode::ScriptFiles::TakenIn;
+    apply_store_batch(ops, &store, files, &Default::default(), false, false).unwrap();
 
     let remaining = SettingsBytecode::read_file(&source_file).unwrap();
     let moved = SettingsBytecode::read_file(&target_file).unwrap();

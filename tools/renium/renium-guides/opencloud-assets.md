@@ -37,11 +37,13 @@ rbx oc pass create "VIP" --form price=99 --form isForSale=true --file imageFile=
 rbx oc asset create Model "Street Lamp" "A lamp model" lamp.fbx --field creationContext.creator.userId=USER_ID
 rbx oc asset create Model "Street Lamp" "A lamp model" lamp.fbx --field creationContext.creator.groupId=GROUP_ID
 rbx oc asset create Model "Car" "Group car" car.glb --field creationContext.creator.groupId=GROUP_ID --content-type model/gltf-binary
+rbx mep ReplicatedStorage Anims.Walk --output walk.rbxm
+rbx oc asset create Animation "Walk" "Walk cycle" walk.rbxm --field creationContext.creator.groupId=GROUP_ID
 rbx iu reference.png --user USER_ID --name Reference
 rbx oc --anonymous asset search --limit 5 -q query=car -q searchCategoryType=Model
 ```
 
-Pass images use `--file imageFile=PATH`. Asset creation takes metadata/file positionally and requires a creator owner.
+A published game plays only uploaded animations, and only those its owner owns: put the new id in the `AnimationId`. Pass images use `--file imageFile=PATH`. Asset creation takes metadata/file positionally and requires a creator owner.
 
 `iu` uploads local images as assets. With an API key (`rbx oc key add NAME`, or `ROBLOX_API_KEY`) it goes through Open Cloud. Without a key it goes under the login of the open Studio (Windows); `--login` asks for that route when a key is stored too. Without `--user`/`--group` the creator is Studio's signed-in user. A refused upload names the creator and the route or key it went with.
 

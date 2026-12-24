@@ -23,6 +23,7 @@ mod row_edits_sim;
 mod row_reads_sim;
 mod stores;
 mod structure_edits_sim;
+mod terrain;
 
 /// What one captured command run produced.
 pub(super) struct Outcome {

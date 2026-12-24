@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{Action, Reply, Status};
+use super::{Action, Reply, Status, open_lock};
 use crate::app::{timing::current_millis, update};
 use crate::system::files::atomic_write_file;
 
@@ -74,15 +74,6 @@ fn read_setting() -> Result<Setting> {
     setting_from_value(crate::project::config::user_studio_fps_mode()?)
 }
 
-fn open_lock(path: &Path) -> Result<File> {
-    Ok(OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(path)?)
-}
-
 fn start_worker(dir: &Path) -> Result<()> {
     fs::create_dir_all(dir)?;
     let lock = open_lock(&dir.join("worker.lock"))?;
@@ -125,7 +116,7 @@ pub(crate) fn resume() -> Result<()> {
 }
 
 pub(crate) fn command(action: Action) -> Result<Value> {
-    anyhow::ensure!(cfg!(windows), "Studio FPS control is supported on Windows");
+    anyhow::ensure!(cfg!(windows), super::WINDOWS_ONLY);
     if super::helpers_disabled() {
         bail!("Studio FPS helpers are disabled by RENIUM_NO_FPS_HELPERS");
     }

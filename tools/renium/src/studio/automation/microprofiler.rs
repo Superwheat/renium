@@ -1,6 +1,8 @@
 //! MicroProfiler captures on disk: a `.gprx` as Studio recorded it, with what
 //! else was measured beside it, and the analysis of both.
 use super::*;
+use std::collections::BTreeSet;
+
 mod compare;
 mod gprx;
 mod study;
@@ -136,6 +138,34 @@ fn earlier(measured: &Value) -> u64 {
     measured["earlierFrames"].as_u64().unwrap_or(0)
 }
 
+/// Says before the answer what keeps these captures from telling which variant
+/// is faster: a window Studio held, or pictures that differ.
+fn name_doubts(result: &mut Value, captures: &[(String, Value)]) {
+    let held = |(_, measured): &&(String, Value)| measured["held"].is_string();
+    let named: Vec<_> = (captures.iter().filter(held))
+        .map(|(name, _)| name.as_str())
+        .collect();
+    let pictures: BTreeSet<_> = (captures.iter())
+        .filter_map(|(_, measured)| measured["viewport"].as_str())
+        .collect();
+    let mut told = Vec::new();
+    if let Some((_, measured)) = captures.iter().find(held) {
+        result["held"] = measured["held"].clone();
+        told.push(format!(
+            "Studio held the window during {} (see held), so this does not tell which is faster in the game",
+            named.join(", ")
+        ));
+    }
+    if pictures.len() > 1 {
+        let pictures = Vec::from_iter(pictures).join(" and ");
+        told.push(format!(
+            "The pictures differ, {pictures}, which changes the times by itself"
+        ));
+    }
+    told.extend(result["answer"].as_str().map(str::to_owned));
+    result["answer"] = json!(told.join(". "));
+}
+
 /// Compares captures measured in turns, as A B A B.
 pub(super) fn compare(paths: &[PathBuf]) -> Result<Value> {
     if paths.len() < 2 || paths.len() % 2 == 1 {
@@ -144,16 +174,20 @@ pub(super) fn compare(paths: &[PathBuf]) -> Result<Value> {
         );
     }
     let mut captures = Vec::new();
+    let mut conditions = Vec::new();
     for path in paths {
         let (bytes, measured) = read_capture(path)?;
         let rows = study::rows(&bytes, earlier(&measured));
         captures.push(rows.with_context(|| path.display().to_string())?);
+        conditions.push((path.display().to_string(), measured));
     }
     let turns = captures
         .chunks_exact(2)
         .map(|pair| (pair[0].clone(), pair[1].clone()))
         .collect();
-    Ok(compare::answer(turns))
+    let mut result = compare::answer(turns);
+    name_doubts(&mut result, &conditions);
+    Ok(result)
 }
 
 /// Compares the two variants that took turns while one capture ran.
@@ -164,8 +198,23 @@ pub(super) fn compare_variants(path: &Path) -> Result<Value> {
         bail!("The capture holds too few turns of A and B; measure longer, as with --seconds 20");
     }
     let mut result = compare::answer(turns);
+    if measured["viewport"].is_string() {
+        result["viewport"] = measured["viewport"].clone();
+    }
+    name_doubts(&mut result, &[("this recording".to_owned(), measured)]);
     result["capture"] = json!(path);
     Ok(result)
+}
+
+/// A held window waits because Studio holds it, not for a frame cap or the
+/// display, and what its frames lack hides what the CPU and the GPU would do.
+fn limit_by_hold(result: &mut Value, measured: &Value) {
+    if measured["held"].is_string() && result.get("limit").is_some() {
+        result["limit"] = json!(
+            "Studio, which held the window and left out the drawing of most frames: held says how to measure the game"
+        );
+        result["held"] = measured["held"].clone();
+    }
 }
 
 pub(super) fn analyze(path: &Path, mut question: Question, output: Option<&Path>) -> Result<Value> {
@@ -187,6 +236,7 @@ pub(super) fn analyze(path: &Path, mut question: Question, output: Option<&Path>
     question.every = output.is_some();
     let mut result = study::study(&bytes, &question, measured["scripts"].as_array())?;
     result["capture"] = json!(std::path::absolute(path)?);
+    limit_by_hold(&mut result, &measured);
     if question.asks_all()
         && let Value::Object(measured) = measured
     {
@@ -239,6 +289,43 @@ mod tests {
         })();
         fs::remove_dir_all(dir)?;
         checks
+    }
+
+    #[test]
+    fn a_held_window_is_named_wherever_its_frames_are_judged() {
+        let held = json!({"held": "Studio drew 15 of 60 frames a second", "viewport": "800x600"});
+        let free = json!({"viewport": "1153x520, quality 21"});
+        let mut told = json!({"limit": "A frame cap or the display"});
+        limit_by_hold(&mut told, &free);
+        assert_eq!(told, json!({"limit": "A frame cap or the display"}));
+        limit_by_hold(&mut told, &held);
+        assert!(
+            told["limit"]
+                .as_str()
+                .unwrap()
+                .starts_with("Studio, which held")
+        );
+        assert_eq!(told["held"], held["held"]);
+
+        let compared = |captures: &[(&str, &Value)]| {
+            let captures: Vec<_> = (captures.iter())
+                .map(|(name, measured)| ((*name).to_owned(), (*measured).clone()))
+                .collect();
+            let mut result = json!({"answer": "CPU: B takes 2 ms less"});
+            name_doubts(&mut result, &captures);
+            result
+        };
+        let same = compared(&[("a.gprx", &free), ("b.gprx", &free)]);
+        assert_eq!(same, json!({"answer": "CPU: B takes 2 ms less"}));
+        let mixed = compared(&[("a.gprx", &free), ("b.gprx", &held)]);
+        assert_eq!(mixed["held"], held["held"]);
+        let answer = mixed["answer"].as_str().unwrap();
+        assert!(
+            answer.starts_with("Studio held the window during b.gprx (see held)")
+                && answer.contains("1153x520, quality 21 and 800x600")
+                && answer.ends_with("CPU: B takes 2 ms less"),
+            "{answer}"
+        );
     }
 
     #[test]

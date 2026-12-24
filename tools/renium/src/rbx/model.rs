@@ -3300,6 +3300,7 @@ pub(crate) fn bytecode_import_model(mut args: BytecodeImportModelArgs) -> Result
     )?;
     if let Some(parent) = args.parent.typed() {
         crate::bytecode::missing::add_missing_parents(&settings_file, &[parent], args.push)?;
+        crate::bytecode::edit::make_parent_folders(&settings_file, parent)?;
     }
     let lock = lock_or_create_service_store(&settings_file, &service_hint)?;
     let (mut document, mut stored) = crate::bytecode::read_store_for_structure(

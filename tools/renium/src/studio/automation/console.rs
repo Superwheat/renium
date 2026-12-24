@@ -9,7 +9,8 @@ use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde_json::{Value, json};
 
-use super::{console_entry_level, wait_for_player_bridge};
+use super::pushed::awaited_child;
+use super::{console_entry_level, explain_missing, wait_for_player_bridge};
 use crate::app::output::{ensure_plugin_api_ok, print_json_output};
 use crate::automation::op;
 use crate::cli::PluginConsoleOutputArgs;
@@ -657,7 +658,38 @@ fn fetch_single_console(
         player,
     )?;
     ensure_plugin_api_ok(&result)?;
-    filtered_console_result(args, result)
+    let mut result = filtered_console_result(args, result)?;
+    let asks = |wanted: &str| args.level.iter().any(|level| level == wanted);
+    if let Some(entries) = result["entries"].as_array_mut()
+        && (asks(STALLS) || asks(STUCK))
+    {
+        entries.retain_mut(|entry| {
+            still_waits(entry, asks(STUCK), |parent, name| {
+                explain_missing(bridge, target, player, parent, name, STALL_SECONDS, true)
+            })
+        });
+        result["count"] = json!(entries.len());
+    }
+    Ok(result)
+}
+
+/// Whether an entry is no warning about a wait for a child, or one for a child
+/// that `explain` finds missing still, with `stuck` only where none can come.
+/// The entry then tells why.
+fn still_waits(
+    entry: &mut Value,
+    stuck: bool,
+    explain: impl FnOnce(&str, &str) -> Option<(String, bool)>,
+) -> bool {
+    let message = entry["message"].as_str().unwrap_or_default();
+    let Some((parent, name)) = awaited_child(message) else {
+        return true;
+    };
+    let Some((reason, lasting)) = explain(&parent, &name) else {
+        return false;
+    };
+    entry["message"] = json!(format!("{message}; {reason}"));
+    lasting || !stuck
 }
 
 fn get_all_console_outputs(args: &PluginConsoleOutputArgs, bridge: &BridgeServer) -> Result<Value> {
@@ -683,9 +715,13 @@ fn get_all_console_outputs(args: &PluginConsoleOutputArgs, bridge: &BridgeServer
 }
 
 const CONSOLE_FILTER_SCAN_LIMIT: usize = 1000;
-/// The level that a failed start adds to `error`: the warnings about waits that
-/// may never end.
+/// The level that a failed start adds to `error`: the warnings about waits for
+/// a child that is missing still.
 pub(super) const STALLS: &str = "stalls";
+/// The one any other start adds: of those the waits that can never end.
+pub(super) const STUCK: &str = "stuck";
+/// How long a script has waited when Studio warns about it.
+const STALL_SECONDS: f64 = 5.0;
 
 fn update_console_follow_epoch(
     result: &Value,
@@ -909,7 +945,7 @@ impl ConsoleMatcher {
             // `output` is the level word the help lists for ordinary prints.
             let wanted = if level.eq_ignore_ascii_case("output") {
                 "print"
-            } else if level == STALLS {
+            } else if level == STALLS || level == STUCK {
                 return is_infinite_yield(entry);
             } else if level.eq_ignore_ascii_case("warning") {
                 "warn"
@@ -954,6 +990,28 @@ fn print_followed_console_entries(args: &PluginConsoleOutputArgs, result: &Value
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_start_tells_the_waits_whose_child_is_missing_still() {
+        let warning = "Infinite yield possible on 'Workspace:WaitForChild(\"Chest\")'";
+        let missing = |lasting| Some(("Workspace has Shop, no Chest".to_string(), lasting));
+        for (message, stuck, found, kept) in [
+            (warning, true, missing(true), true),
+            (warning, true, missing(false), false),
+            (warning, false, missing(false), true),
+            (warning, false, None, false),
+            ("attempt to index nil", true, None, true),
+        ] {
+            let mut entry = json!({ "message": message });
+            let told = still_waits(&mut entry, stuck, |parent, name| {
+                assert_eq!((parent, name), ("Workspace", "Chest"));
+                found
+            });
+            assert_eq!(told, kept, "{message}");
+            let tells = entry["message"].as_str().unwrap().ends_with("no Chest");
+            assert!(!kept || tells == (message == warning), "{entry}");
+        }
+    }
 
     #[test]
     fn similar_messages_become_one_line_that_names_what_differs() {
