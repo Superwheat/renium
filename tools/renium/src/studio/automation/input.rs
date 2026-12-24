@@ -1050,20 +1050,20 @@ pub(super) fn release_natively(bridge: &BridgeServer, player: Option<&str>) {
 }
 
 #[cfg(not(windows))]
+const EQUIPS: &str = "; `rbx lc 'hum(me):EquipTool(me.Backpack.NAME)'` takes a tool into the hand";
+
+#[cfg(not(windows))]
 pub(super) fn play_natively(
     _bridge: &BridgeServer,
     _player: Option<&str>,
     native: &Value,
     _only_open: bool,
 ) -> Result<bool> {
-    let digits = 48..58;
-    let hotbar = native["slot"].is_string()
-        || native["code"]
-            .as_u64()
-            .is_some_and(|code| digits.contains(&code));
-    let instead = match hotbar {
-        true => "; `rbx lc 'hum(me):EquipTool(me.Backpack.NAME)'` takes a tool into the hand",
-        false => "",
+    let instead = match native["code"].as_u64() {
+        Some(27) => "; close an open Roblox menu in Studio's window, or `rbx play -r` starts anew",
+        Some(48..58) => EQUIPS,
+        _ if native["slot"].is_string() => EQUIPS,
+        _ => "",
     };
     bail!(
         "Roblox takes it from no plugin, and Renium has another way only in Studio on Windows{instead}"
