@@ -101,6 +101,9 @@ impl Build {
         }
         let build = Arc::new(Self::new(Image::open(path)?));
         builds.insert(path.to_path_buf(), (state.0, state.1, build.clone()));
+        // The first pull waits for these two, which take longest to find.
+        let ahead = build.clone();
+        std::thread::spawn(move || drop((ahead.queue(), ahead.stream_writer())));
         Ok(build)
     }
 

@@ -693,7 +693,11 @@ static bool FindDataModel(
         const auto instance = cached + CachedDataModelInstanceOffset;
         std::vector<SharedInstance> children;
         std::size_t readableClasses = 0;
-        if ((!expectedModel || cached == expectedModel) && CachedDataModelTitle == title && CachedDataModelInstanceOffset &&
+        std::string name;
+        // A place goes by its file, its window and its own name.
+        const auto named = CachedDataModelTitle == title ||
+            ReadExpectedInstanceName(instance, ExpectedDataModelNames(title), name);
+        if ((!expectedModel || cached == expectedModel) && named && CachedDataModelInstanceOffset &&
             CachedDataModelChildrenOffset &&
             IsDataModelInstance(instance) &&
             ReadChildren(instance, CachedDataModelChildrenOffset, children) &&
@@ -704,7 +708,7 @@ static bool FindDataModel(
             layout = {CachedDataModelInstanceOffset, CachedDataModelChildrenOffset};
             return true;
         }
-        if (timing) timing->cache = CachedDataModelTitle == title ? 3 : 2;
+        if (timing) timing->cache = named ? 3 : 2;
         CachedDataModel = nullptr;
         CachedDataModelInstanceOffset = 0;
         CachedDataModelChildrenOffset = 0;
