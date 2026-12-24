@@ -6176,7 +6176,7 @@ thread_local! {
 }
 
 /// Writes a store the project lacks, with its root alone in it.
-fn make_store(settings_file: &Path, service: &str) -> Result<()> {
+pub(crate) fn make_store(settings_file: &Path, service: &str) -> Result<()> {
     let bytes = encode_settings_bytecode(&add_batch::new_store_document(settings_file, service)?)?;
     let written = BTreeMap::from([(settings_file.to_path_buf(), bytes.clone())]);
     apply_file_mutations(&written, &[])?;
