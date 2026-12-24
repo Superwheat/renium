@@ -1604,14 +1604,6 @@ pub(crate) fn normalize_export_dom(dom: &mut RbxWeakDom, database: &ReflectionDa
             }
         }
     }
-    for referent in by_class.get(&"WeldConstraint".into()).into_iter().flatten() {
-        let offset = dom
-            .get_by_ref(*referent)
-            .and_then(|weld| weld_offset(dom, weld));
-        if let (Some(offset), Some(weld)) = (offset, dom.get_by_ref_mut(*referent)) {
-            weld.properties.insert("CFrame0".into(), offset);
-        }
-    }
     let scanned = by_class
         .into_iter()
         .collect::<Vec<_>>()
@@ -2247,33 +2239,6 @@ pub(crate) fn finish_place_dom(dom: &mut RbxWeakDom) {
             ),
         );
     }
-}
-
-/// The offset between the parts of a WeldConstraint. Studio puts them where the
-/// saved one says, so it is taken from where they are.
-fn weld_offset(dom: &RbxWeakDom, weld: &rbx_dom_weak::Instance) -> Option<RbxVariant> {
-    let place = |part: &str| {
-        let Some(RbxVariant::Ref(part)) = weld.properties.get(&part.into()) else {
-            return None;
-        };
-        let Some(RbxVariant::CFrame(place)) =
-            dom.get_by_ref(*part)?.properties.get(&"CFrame".into())
-        else {
-            return None;
-        };
-        let numbers = |vector: RbxVector3| [vector.x, vector.y, vector.z].map(f64::from);
-        let turn = place.orientation;
-        Some(LinkCFrame {
-            position: numbers(place.position),
-            rotation: [turn.x, turn.y, turn.z].map(numbers),
-        })
-    };
-    let LinkCFrame { position, rotation } = place("Part0")?.inverse().then(place("Part1")?);
-    let [x, y, z] = rotation.map(vector3);
-    Some(RbxVariant::CFrame(RbxCFrame::new(
-        vector3(position),
-        RbxMatrix3::new(x, y, z),
-    )))
 }
 
 fn is_empty_unscriptable_blob(
@@ -3291,8 +3256,8 @@ impl ScalarType {
             Self::Int64 => json_i64(&number()?).map(Value::from),
             // The stores keep a non-finite number as a typed object.
             Self::Float => number().or_else(|| {
-                let text = value.as_str().map(|text| text.trim().parse::<f64>().ok());
-                let endless = text.unwrap_or_else(|| nonfinite_float_from_json(value));
+                let endless = value.as_str().map(number_in_text);
+                let endless = endless.unwrap_or_else(|| nonfinite_float_from_json(value));
                 endless.map(json_number_f64)
             }),
             Self::String => match value {
@@ -3501,12 +3466,17 @@ fn json_list(value: &Value) -> Option<Cow<'_, [Value]>> {
     Some(Cow::Owned(items))
 }
 
-/// A number of a composite value; JSON has none for `"inf"`.
+/// A number given as text, as `inf` has to be: JSON has none for it.
+fn number_in_text(text: &str) -> Option<f64> {
+    let number = text.trim().parse::<f64>().ok();
+    number.filter(|number| !number.is_nan())
+}
+
+/// A number of a composite value.
 fn json_component(value: &Value) -> Option<f64> {
-    match value.as_str() {
-        Some(text) => text.trim().parse().ok(),
-        None => json_f64(value),
-    }
+    value
+        .as_str()
+        .map_or_else(|| json_f64(value), number_in_text)
 }
 
 /// The numbers of a list and of the lists in it.

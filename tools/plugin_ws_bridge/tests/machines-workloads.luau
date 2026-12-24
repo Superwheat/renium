@@ -278,18 +278,21 @@ end), {
 	"6 s, 29 studs, top speed 10", "rested at 0,5,0 for 1.1 s, 30,5,0 for 1.8 s", "and was left behind at 1.5 s: Deck is anchored and moved by CFrame, which carries nobody along",
 })
 
--- A wall whose welds go after a second.
+-- A wall whose welds, and the hinge of its door, go after a second.
 machines = studio(true)
 model = new("Model", Workspace, { Name = "Wall" })
 local bricks = {}
 for index = 1, 12 do
 	bricks[index] = part(model, "Brick", Vector3.new(4 * index, 2, 0), Vector3.new(4, 4, 2), { weldedTo = bricks[1] })
 end
+bricks[2].weldedTo = nil
+local hinge = joint("HingeConstraint", bricks[1], bricks[2])
 has("a wall that breaks", run(machines.watch(model), bricks[12], 5, function(t)
 	for _, brick in bricks do
-		brick.weldedTo = if t < 1 and brick ~= bricks[1] then bricks[1] else nil
+		brick.weldedTo = if t < 1 and brick ~= bricks[1] and brick ~= bricks[2] then bricks[1] else nil
 		brick.AssemblyLinearVelocity = if t > 1 and t < 3 then Vector3.yAxis * -5 else Vector3.zero
 	end
+	hinge.Enabled = t < 1
 	return bricks[12].CFrame
 end), { "broke from 1 into 12 pieces by 1.1 s, all at rest at 3 s" }, { "did not move" })
 
