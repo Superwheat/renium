@@ -217,6 +217,10 @@ says(explain("Towr", nil, false, 20), "no Towr", false)
 rounds.Source = source .. [[ workspace.Lobby:WaitForChild("Towr")]]
 says(explain("Towr"), "no Towr", false)
 says(explain("Towr", nil, false, 5, true), "no Towr", true)
+local run = new("Folder", services.ServerScriptService, "__Renium")
+new("ModuleScript", run, "BridgePlayNames", { Source = "store:GetAsync(key)" })
+new("Script", services.ServerScriptService, "__ReniumServerRunner_1", { Source = "return JSONDecode" })
+says(explain("Towr", nil, false, 5, true), "no Towr", true)
 rounds.Source = ""
 says(explain("Towr"), "no Towr", false)
 rounds.Source = source

@@ -42,6 +42,7 @@ mod write_back;
 
 use crate::system::LockRecover;
 use adapter_format::{AdapterFormat, adapter_format, adapter_output_path, format_of_file};
+pub(crate) use adapter_format::{localization_csv_to_json, localization_json_to_csv};
 use jsonc::{format_jsonc, has_jsonc_comments};
 pub(crate) use jsonc::{jsonc_holding, merged_json, parse_jsonc_value};
 pub(crate) use parts::{
@@ -62,7 +63,7 @@ pub use projection::{
     staged_target_is_declarative, unbuilt_sources_note,
 };
 pub(crate) use projection::{
-    maps_into_service, projection_source_owner_paths, rewrite_staged_stores,
+    files_of_service, maps_into_service, projection_source_owner_paths, rewrite_staged_stores,
 };
 use syncback::{
     build_adapters, is_nested_project_path, plan_adapter_syncback, projection_instance_paths,

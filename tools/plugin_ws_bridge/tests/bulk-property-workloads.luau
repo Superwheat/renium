@@ -913,10 +913,20 @@ do
 		ws.children[i] = fake({ Name = kind[1], ClassName = kind[2], Parent = ws, [kind[3]] = grey }, { IsDescendantOf = always }, byteColor)
 		changes[i] = change(kind[1], kind[2], { [kind[3]] = target })
 	end
-	local api = sync({ workspace = ws }).api
+	local h = sync({ workspace = ws })
+	local api, parallel, slices = h.api, h.world.require("BridgeParallel"), 0
+	local newWorkBudget = parallel.newWorkBudget
 
 	local call = transaction(api, "tx-p2-inst", nil, true)
+	parallel.newWorkBudget = function()
+		return function()
+			slices += 1
+			return true
+		end
+	end
 	local single = call("applyChanges", { services = { "Workspace" }, propertyChanges = changes })
+	parallel.newWorkBudget = newWorkBudget
+	assert(slices >= #changes, `P2: {slices} turns for Studio in {#changes} rows`)
 	assert(single.propertyUpdated == 4 and single.noops == 0, `P2: per-instance 100/255->101/255 must update all 4 (got updated={single.propertyUpdated}, noops={single.noops}, errors={tostring(single.errors)})`)
 	for i, kind in kinds do
 		assert(red(i) == 101, `P2: per-instance write must move {kind[2]}.{kind[3]} to 101/255`)

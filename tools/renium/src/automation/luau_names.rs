@@ -2,12 +2,15 @@
 //! functions and the calls it makes, and the names nothing defines.
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::path::Path;
 
 use full_moon::ast;
 use full_moon::ast::punctuated::Punctuated;
 use full_moon::node::Node;
 use full_moon::tokenizer::{TokenReference, TokenType};
 use full_moon::visitors::Visitor;
+
+use crate::project::unit_tests::is_test;
 
 /// The names Luau and Roblox give every script.
 const GIVEN: &str = "_G _VERSION assert collectgarbage error gcinfo getfenv getmetatable ipairs loadstring \
@@ -530,7 +533,7 @@ pub(super) fn with_names<T: Send>(source: &str, work: impl FnOnce(Names) -> T + 
 /// lines it is read on. A script that sets its environment, or that a test
 /// runner gives one, may have any.
 pub(super) fn undefined(path: &str, source: &str) -> Vec<(String, Vec<usize>)> {
-    if path.contains(".spec.") || source.contains("setfenv") || source.contains("getfenv") {
+    if is_test(Path::new(path)) || source.contains("setfenv") || source.contains("getfenv") {
         return Vec::new();
     }
     let Some(names) = names(source) else {

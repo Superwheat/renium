@@ -8,13 +8,13 @@ Good: nobody loses anything and every deal counts once. The costliest mistake is
 2. Add what applies.
    - A key, field or type changes: convert the old form on load and keep the old key. Start on an old save, in the exact spelling and shape the game used: `play -r --seed 'Main/OLDKEY_{id}={"coins":5}' --seed 'Main/NEWKEY_{id}=null'`. Rejoin twice: nothing lost, nothing granted again.
    - Trade: `-p 2`, one full swap, `play --leave -p 2` in the middle of the next, `play -r`, read both players.
-   - Robux: `ProcessReceipt` cannot be called, so grant in a module and call that twice with one `PurchaseId`. Without a product, a made-up id shows the offer; 0 hides it.
+   - Robux: keep `ProcessReceipt` in a module. `l --edit "local a, b = server(), server() a.require('Shop') b.require('Shop') local ann = a.join('Ann', 1) a.lose.ProcessReceipt = 1 a.buy(ann, 123) a.crash() b.join('Ann', 1) task.wait(1) return b.require('Shop').Load(1)"` loses the server between grant and acknowledgement, and the receipt comes again on the next one: granted once. Also with `a.lose.UpdateAsync = 1` (saved, answer lost) and `a.fail.UpdateAsync = 1` (not saved). Without a product, a made-up id shows the offer; 0 hides it.
    - "They lost their coins", in the published place:
      1. `l --edit 'return saved("NAME")'` finds the player's possible keys, each with what it holds now and held before.
      2. Confirm the exact store, scope and key in the script that loads the saves.
      3. Once the user has approved the change and the player has left every server: `l --edit 'return saved("NAME", function(saves) local save = saves["Main/KEY"] assert(save.coins == 140) save.coins = 5200 end)'`, with the reviewed value in the `assert` and the save in the form today's code reads.
      4. Check the result of each key: `before` and `after`, or `not written` and why. Name who else was hit, and offer the fix in code.
 
-A copy of the saves does not hold back purchases, badges or messages of a published game.
+`--saves copy` holds back badges too, but not messages to the servers of a published game. Studio only mocks purchases: nobody pays.
 
 Done: the value is right after `play -r`. No waiting for autosaves.

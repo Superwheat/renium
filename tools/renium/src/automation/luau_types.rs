@@ -4,12 +4,10 @@
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io::{Cursor, Read};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
@@ -24,8 +22,10 @@ use super::tools::{ScriptMapping, read_script, relative};
 use crate::app::mcp::checks::quoted;
 use crate::project::config;
 use crate::project::sourcemap::SourcemapNode;
+use crate::project::unit_tests::is_test;
 use crate::settings::bytecode::SettingsBytecode;
-use crate::system::files::{atomic_write_file, path_key, service_settings_path, sha256_hex};
+use crate::system::files::{path_key, service_settings_path};
+use crate::system::tools::{fetched, fetched_program};
 
 /// The analyzer and the types of Roblox's API of this release, which
 /// `tools/generate-type-checker.mjs` renews.
@@ -48,12 +48,6 @@ const BUILD: &str = if cfg!(windows) {
 } else {
     "linux-x86_64"
 };
-const PROGRAM: &str = if cfg!(windows) {
-    "luau-lsp.exe"
-} else {
-    "luau-lsp"
-};
-const MOST_BYTES: u64 = 64 * 1024 * 1024;
 /// What Roblox still takes and the definitions leave out: a function, and the
 /// old methods of signals, which go before `SIGNAL`. These ask for so many
 /// arguments that each call of one is told, and still give the types of what
@@ -201,44 +195,6 @@ fn pattern(text: &str) -> Regex {
     Regex::new(text).expect("a pattern of this file")
 }
 
-fn download(url: &str) -> Result<Vec<u8>> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(120))
-        .build();
-    let response = agent
-        .get(url)
-        .set("User-Agent", "Renium")
-        .call()
-        .with_context(|| format!("Could not download {url}"))?;
-    let mut bytes = Vec::new();
-    let mut body = response.into_reader().take(MOST_BYTES);
-    body.read_to_end(&mut bytes)?;
-    Ok(bytes)
-}
-
-/// The file with this SHA-256, downloaded where it is not at `file`.
-fn pinned(file: &Path, hash: &str, url: &str) -> Result<Vec<u8>> {
-    if let Ok(kept) = fs::read(file)
-        && sha256_hex(&kept) == hash
-    {
-        return Ok(kept);
-    }
-    let mut bytes = download(url).context(
-        "The type checker has to be downloaded once before it works without internet, and is not here yet",
-    )?;
-    if url.ends_with(".zip") {
-        let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
-        bytes = Vec::new();
-        let mut program = archive.by_name(PROGRAM)?.take(MOST_BYTES);
-        program.read_to_end(&mut bytes)?;
-    }
-    if sha256_hex(&bytes) != hash {
-        bail!("{url} is not what this release of Renium knows; nothing of it was used");
-    }
-    atomic_write_file(file, &bytes)?;
-    Ok(bytes)
-}
-
 /// The analyzer and the types it reads.
 fn tools() -> Result<(PathBuf, String)> {
     let pins = serde_json::from_str::<Pinned>(include_str!("../../type-checker.json"))?;
@@ -247,29 +203,23 @@ fn tools() -> Result<(PathBuf, String)> {
         .join("luau-lsp");
     fs::create_dir_all(&folder)?;
     let version = &pins.version;
-    let file = folder.join(format!("{version}-{PROGRAM}"));
     let releases = "https://github.com/JohnnyMorganz/luau-lsp/releases/download";
     let program = format!("{releases}/{version}/luau-lsp-{BUILD}.zip");
     let types = format!(
         "https://raw.githubusercontent.com/JohnnyMorganz/luau-lsp/{}/scripts/globalTypes.None.d.luau",
         pins.commit
     );
-    let (had, types) = rayon::join(
-        || pinned(&file, &pins.programs[BUILD], &program),
-        || pinned(&folder.join("roblox.d.luau"), &pins.types, &types),
+    let kept = folder.join("roblox.d.luau");
+    let (program, types) = rayon::join(
+        || fetched_program("luau-lsp", version, &program, &pins.programs[BUILD]),
+        || fetched(&kept, &types, None, &pins.types),
     );
-    had?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o755))?;
-    }
     let mut types = String::from_utf8(types?)?;
     if let Some(at) = types.find(SIGNAL) {
         types.insert_str(at, OLD_SIGNAL);
     }
     types.push_str(SPAWN);
-    Ok((file, types))
+    Ok((program?, types))
 }
 
 /// What stands before the first token of a script.
@@ -450,7 +400,10 @@ fn read_told(printed: &str, scripts: &[Checked]) -> (Vec<Told>, BTreeSet<usize>)
         if found[5].contains(MARK_TOLD) {
             checked.insert(script);
         } else if script < scripts.len() && seen.insert(line) {
-            goes_on = true;
+            // A test finds describe, it and expect where it runs.
+            goes_on = !(found[5].starts_with("Unknown global '") && is_test(&scripts[script].file));
+        }
+        if goes_on {
             told.push(Told {
                 script,
                 line: at,
@@ -1334,20 +1287,6 @@ mod tests {
         ] {
             assert_eq!(copy_of(source, true).replace(MARK, "MARK"), strict);
         }
-    }
-
-    #[test]
-    fn a_file_other_than_the_release_knows_is_not_used() {
-        let root = crate::tests::support::temp_dir("type-checker");
-        let file = root.join("types");
-        fs::write(&file, "known").unwrap();
-        let nowhere = "http://127.0.0.1:1/types";
-        let known = sha256_hex(b"known");
-        assert_eq!(pinned(&file, &known, nowhere).unwrap(), b"known");
-        fs::write(&file, "changed").unwrap();
-        let error = format!("{:#}", pinned(&file, &known, nowhere).unwrap_err());
-        assert!(error.contains("has to be downloaded once"), "{error}");
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

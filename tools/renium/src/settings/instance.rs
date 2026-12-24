@@ -538,30 +538,10 @@ fn parent_settings_id<'a>(
 }
 
 fn next_editor_settings_id(document: &SettingsBytecode) -> String {
-    next_editor_settings_id_avoiding(document, &HashSet::new())
-}
-
-/// Fresh identities are numbered from the store's size, so a row removed
-/// earlier in the same edit would hand its identity to the next addition;
-/// `reserved` holds such identities and keeps them out of reach.
-pub(crate) fn next_editor_settings_id_avoiding(
-    document: &SettingsBytecode,
-    reserved: &HashSet<String>,
-) -> String {
     crate::settings::tree::count_whole_store_pass();
-    let existing = document
-        .instances
-        .iter()
-        .map(|instance| instance.settings_id.as_str())
-        .chain(reserved.iter().map(String::as_str))
-        .collect::<HashSet<_>>();
-    for index in document.instances.len()..usize::MAX {
-        let candidate = format!("editor:{index:x}");
-        if !existing.contains(candidate.as_str()) {
-            return candidate;
-        }
-    }
-    "editor:new".to_string()
+    let ids = document.instances.iter().map(|row| row.settings_id.clone());
+    let mut seed = crate::bytecode::edit::fresh_id_start(document.instances.len());
+    crate::bytecode::edit::next_editor_settings_id_fast(&mut ids.collect(), &mut seed)
 }
 
 #[cfg(test)]
