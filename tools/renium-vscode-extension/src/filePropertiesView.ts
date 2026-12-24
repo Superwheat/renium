@@ -38,6 +38,21 @@ import {
   settingsFileForService,
 } from "./fileExplorerCore";
 
+type PropertiesMessage = {
+  type?: string;
+  propertyName?: string;
+  propertyValue?: unknown;
+  tagName?: string;
+  attributeName?: string;
+  attributeValue?: unknown;
+  attributeType?: string;
+  oldName?: string;
+  newName?: string;
+  instanceId?: string;
+  nodeTreeId?: string;
+  live?: boolean;
+};
+
 const MUTATION_MESSAGE_TYPES = new Set([
   "setProperty", "undo", "redo", "addTag", "removeTag", "addAttribute", "setAttribute", "removeAttribute",
   "renameAttribute",
@@ -332,20 +347,7 @@ export class FilePropertiesViewProvider implements vscode.WebviewViewProvider {
     return this.model.getNode(node.parentTreeId)?.name ?? node.parentTreeId;
   }
 
-  private async onMessage(message: {
-    type?: string;
-    propertyName?: string;
-    propertyValue?: unknown;
-    tagName?: string;
-    attributeName?: string;
-    attributeValue?: unknown;
-    attributeType?: string;
-    oldName?: string;
-    newName?: string;
-    instanceId?: string;
-    nodeTreeId?: string;
-    live?: boolean;
-  }): Promise<void> {
+  private async onMessage(message: PropertiesMessage): Promise<void> {
     if (message.type === "ready") {
       this.webviewReady = true;
       this.pushCurrent();
@@ -362,77 +364,58 @@ export class FilePropertiesViewProvider implements vscode.WebviewViewProvider {
       }
       return;
     }
-    if (!this.currentNode || !message.type) {
+    if (!message.type || !MUTATION_MESSAGE_TYPES.has(message.type)) {
       return;
-    }
-    if (!this.mutationAdmissionOpen && MUTATION_MESSAGE_TYPES.has(message.type)) {
-      return;
-    }
-    const messageNode = typeof message.nodeTreeId === "string" && message.nodeTreeId.length > 0
-      ? this.model.getNode(message.nodeTreeId)
-      : this.currentNode;
-    if (MUTATION_MESSAGE_TYPES.has(message.type)) {
-      if (!messageNode) {
-        return;
-      }
-      if (message.type !== "setProperty" && messageNode.treeId !== this.currentNode.treeId) {
-        return;
-      }
     }
     try {
-      let shouldPush = true;
-      switch (message.type) {
-        case "setProperty":
-          await this.queuePropertyFromWebview(messageNode, message.propertyName, message.propertyValue, message.live === true);
-          if (message.live !== true) {
-            this.webviewView?.webview.postMessage({ type: "propertyCommitDone", propertyName: message.propertyName });
-          }
-          shouldPush = false;
-          break;
-        case "undo":
-          await this.undoPropertyEdit(message.propertyName);
-          this.webviewView?.webview.postMessage({ type: "propertyCommitDone", propertyName: message.propertyName });
-          shouldPush = false;
-          break;
-        case "redo":
-          await this.redoPropertyEdit(message.propertyName);
-          this.webviewView?.webview.postMessage({ type: "propertyCommitDone", propertyName: message.propertyName });
-          shouldPush = false;
-          break;
-        case "addTag":
-          await this.addTag(message.tagName);
-          break;
-        case "removeTag":
-          await this.removeTag(message.tagName);
-          break;
-        case "addAttribute":
-          await this.addAttribute(message.attributeName, message.attributeType);
-          break;
-        case "setAttribute":
-          await this.setAttribute(message.attributeName, message.attributeValue);
-          break;
-        case "removeAttribute":
-          await this.removeAttribute(message.attributeName);
-          break;
-        case "renameAttribute":
-          await this.renameAttribute(message.oldName, message.newName);
-          break;
-        default:
-          return;
-      }
-      if (shouldPush) {
-        this.pushCurrent();
+      // An edit left by choosing another instance arrives while that one loads.
+      const target = message.nodeTreeId ? this.model.getNode(message.nodeTreeId) : this.currentNode;
+      if (target && this.mutationAdmissionOpen) {
+        await this.applyMutation(target, message);
       }
     } catch (error) {
-      if (
-        (message.type === "setProperty" && message.live !== true)
-        || message.type === "undo"
-        || message.type === "redo"
-      ) {
+      vscode.window.showErrorMessage(`Failed to update property. ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      if ((message.type === "setProperty" && message.live !== true) || message.type === "undo" || message.type === "redo") {
         this.webviewView?.webview.postMessage({ type: "propertyCommitDone", propertyName: message.propertyName });
       }
-      vscode.window.showErrorMessage(`Failed to update property. ${error instanceof Error ? error.message : String(error)}`);
     }
+  }
+
+  private async applyMutation(target: FileExplorerNode, message: PropertiesMessage): Promise<void> {
+    switch (message.type) {
+      case "setProperty":
+        await this.queuePropertyFromWebview(target, message.propertyName, message.propertyValue, message.live === true);
+        return;
+      case "undo":
+        await this.undoPropertyEdit(message.propertyName);
+        return;
+      case "redo":
+        await this.redoPropertyEdit(message.propertyName);
+        return;
+    }
+    const node = await this.model.loadDetails(target);
+    switch (message.type) {
+      case "addTag":
+        await this.addTag(node, message.tagName);
+        break;
+      case "removeTag":
+        await this.removeTag(node, message.tagName);
+        break;
+      case "addAttribute":
+        await this.addAttribute(node, message.attributeName, message.attributeType);
+        break;
+      case "setAttribute":
+        await this.setAttribute(node, message.attributeName, message.attributeValue);
+        break;
+      case "removeAttribute":
+        await this.removeAttribute(node, message.attributeName);
+        break;
+      case "renameAttribute":
+        await this.renameAttribute(node, message.oldName, message.newName);
+        break;
+    }
+    this.pushCurrent();
   }
 
   private async queuePropertyFromWebview(node: FileExplorerNode | undefined, name: string | undefined, value: unknown, live: boolean): Promise<void> {
@@ -825,61 +808,61 @@ export class FilePropertiesViewProvider implements vscode.WebviewViewProvider {
       });
   }
 
-  private async setAttribute(name: string | undefined, value: unknown): Promise<void> {
-    if (!this.currentNode || !name) {
+  private async setAttribute(node: FileExplorerNode, name: string | undefined, value: unknown): Promise<void> {
+    if (!name) {
       return;
     }
-    const currentValue = this.currentNode.attributes[name];
+    const currentValue = node.attributes[name];
     const type = verdeTypeForValue(currentValue);
     const rawValue = bytecodeValueFromVerde(value, type, currentValue);
-    await this.model.setValue(this.currentNode, "attribute", name, JSON.stringify(rawValue));
+    await this.model.setValue(node, "attribute", name, JSON.stringify(rawValue));
     await this.reloadCurrent();
   }
 
-  private async addAttribute(name: string | undefined, type: string | undefined): Promise<void> {
-    if (!this.currentNode || !name) {
+  private async addAttribute(node: FileExplorerNode, name: string | undefined, type: string | undefined): Promise<void> {
+    if (!name) {
       return;
     }
-    await this.model.setValue(this.currentNode, "attribute", name, JSON.stringify(defaultAttributeValue(type ?? "string")));
+    await this.model.setValue(node, "attribute", name, JSON.stringify(defaultAttributeValue(type ?? "string")));
     await this.reloadCurrent();
   }
 
-  private async removeAttribute(name: string | undefined): Promise<void> {
-    if (!this.currentNode || !name) {
+  private async removeAttribute(node: FileExplorerNode, name: string | undefined): Promise<void> {
+    if (!name) {
       return;
     }
-    await this.model.setValue(this.currentNode, "attribute", name, "null");
+    await this.model.setValue(node, "attribute", name, "null");
     await this.reloadCurrent();
   }
 
-  private async renameAttribute(oldName: string | undefined, newName: string | undefined): Promise<void> {
-    if (!this.currentNode || !oldName || !newName || oldName === newName) {
+  private async renameAttribute(node: FileExplorerNode, oldName: string | undefined, newName: string | undefined): Promise<void> {
+    if (!oldName || !newName || oldName === newName) {
       return;
     }
-    const currentValue = this.currentNode.attributes[oldName];
-    await this.model.setValue(this.currentNode, "attribute", newName, JSON.stringify(currentValue ?? ""));
-    await this.model.setValue(this.currentNode, "attribute", oldName, "null");
+    const currentValue = node.attributes[oldName];
+    await this.model.setValue(node, "attribute", newName, JSON.stringify(currentValue ?? ""));
+    await this.model.setValue(node, "attribute", oldName, "null");
     await this.reloadCurrent();
   }
 
-  private async addTag(tagName: string | undefined): Promise<void> {
-    if (!this.currentNode || !tagName) {
+  private async addTag(node: FileExplorerNode, tagName: string | undefined): Promise<void> {
+    if (!tagName) {
       return;
     }
-    const tags = searchTagsFromNode(this.currentNode);
+    const tags = searchTagsFromNode(node);
     if (!tags.includes(tagName)) {
       tags.push(tagName);
-      await this.model.setValue(this.currentNode, "property", "Tags", JSON.stringify(tags));
+      await this.model.setValue(node, "property", "Tags", JSON.stringify(tags));
       await this.reloadCurrent();
     }
   }
 
-  private async removeTag(tagName: string | undefined): Promise<void> {
-    if (!this.currentNode || !tagName) {
+  private async removeTag(node: FileExplorerNode, tagName: string | undefined): Promise<void> {
+    if (!tagName) {
       return;
     }
-    const tags = searchTagsFromNode(this.currentNode).filter((tag) => tag !== tagName);
-    await this.model.setValue(this.currentNode, "property", "Tags", JSON.stringify(tags));
+    const tags = searchTagsFromNode(node).filter((tag) => tag !== tagName);
+    await this.model.setValue(node, "property", "Tags", JSON.stringify(tags));
     await this.reloadCurrent();
   }
 
