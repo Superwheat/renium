@@ -5,7 +5,7 @@ use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use rbx_dom_weak::types::VariantType as RbxVariantType;
 use rbx_reflection::DataType as RbxDataType;
 use serde::Deserialize;
@@ -16,6 +16,7 @@ pub(crate) mod answer;
 pub(crate) mod assign;
 pub(crate) mod edit;
 pub(crate) mod explorer;
+mod ground;
 pub(crate) mod missing;
 pub(crate) mod query;
 pub(crate) mod references;
@@ -3068,7 +3069,7 @@ pub(super) fn bytecode_set_property(mut args: BytecodeSetPropertyArgs) -> Result
         }
     }
     let query = args.where_query.take();
-    if targets.len() > 1 || query.is_some() {
+    if targets.len() > 1 || query.is_some() || args.ground {
         return set_property_of_several(args, &targets, query.as_deref());
     }
     args.selector.target = targets.pop();
@@ -3300,7 +3301,10 @@ fn set_property_of_several(
     targets: &[String],
     query: Option<&str>,
 ) -> Result<()> {
-    let (mut assignments, inline_values) = parse_set_assignments(&args)?;
+    let (mut assignments, inline_values) = match args.ground {
+        true => (Vec::new(), true),
+        false => parse_set_assignments(&args)?,
+    };
     let told = settle_assets(&args, &mut assignments)?;
     let named = targets.iter().map(String::as_str).collect::<Vec<_>>();
     let named = query.is_none().then_some(named.as_slice());
@@ -3309,7 +3313,7 @@ fn set_property_of_several(
     let (mut document, rows) = read_whole_store(&settings_file)?;
     let service = bytecode_service_name(&document, &settings_file, &stores.service_hint);
     let mut result = json!({ "ok": true });
-    let edited = if let Some(query) = query {
+    let mut edited = if let Some(query) = query {
         let ([_] | []) = targets else {
             bail!("--where edits what matches under one target; give one");
         };
@@ -3352,13 +3356,31 @@ fn set_property_of_several(
         refusals.check()?;
         found
     };
+    let mut shifts = Vec::new();
+    if args.ground {
+        ensure!(
+            !edited.is_empty(),
+            "--ground takes what to set down: `rbx bs {service} Map.Props.Bench --ground`, or a folder for what stands out in it"
+        );
+        let paths = target::place_texts(&document, &settings_file, &edited);
+        let moves = ground::moves(&settings_file, &paths, query.is_some(), &mut result)?;
+        if moves.is_empty() {
+            return print_json_output(&result, args.pretty);
+        }
+        edited = (moves.iter())
+            .map(|(path, _)| Target::path(path).find(&document, &settings_file))
+            .collect::<Result<_>>()?;
+        let shift = |(_, by)| ("Position.Y+=".to_string(), json!(by));
+        shifts = moves.into_iter().map(shift).collect();
+    }
     let mut paths = instance_paths(&document, &settings_file, &edited);
     let ids = edited
         .iter()
         .map(|&index| document.instances[index].settings_id.clone())
         .collect::<Vec<_>>();
-    let edits = (ids.iter())
-        .map(|id| (Edited::Id(id), assignments.as_slice()))
+    let own = |item| shifts.get(item).map(std::slice::from_ref);
+    let edits = (ids.iter().enumerate())
+        .map(|(item, id)| (Edited::Id(id), own(item).unwrap_or(&assignments)))
         .collect::<Vec<_>>();
     let (outcomes, studio, noted) = set_store_properties(&args, stores, &edits)?;
     let mut stands = Vec::with_capacity(paths.len());
@@ -3382,16 +3404,18 @@ fn set_property_of_several(
     // One write covers them all, so the outcome of the first names the
     // properties set and every changed path.
     let outcome = assignments_result(outcomes[0].clone(), &args.property, inline_values);
-    result["instances"] = json!(instances);
-    result["set"] = match outcome.get("set") {
-        Some(names) => names.clone(),
-        None => json!([outcome["property"]]),
-    };
+    if !args.ground {
+        result["instances"] = json!(instances);
+        result["set"] = match outcome.get("set") {
+            Some(names) => names.clone(),
+            None => json!([outcome["property"]]),
+        };
+    }
     result["changedPaths"] = outcome["changedPaths"].clone();
     result["settingsFile"] = json!(settings_file);
     add_attribute_types(&mut result, outcomes.iter().flatten());
     note_settled(&mut result, told);
-    if truncated {
+    if truncated && !args.ground {
         result["truncated"] = json!(true);
     }
     let moved = (outcomes.iter())
@@ -3400,7 +3424,7 @@ fn set_property_of_several(
                 .find_map(|outcome| outcome.get("moved")?.as_u64())
         })
         .reduce(|sum, count| sum + count);
-    if let Some(moved) = moved {
+    if let Some(moved) = moved.filter(|_| !args.ground) {
         result["moved"] = json!(moved);
     }
     if args.push {
@@ -3450,6 +3474,7 @@ pub(crate) fn bytecode_rename_where(
         value_bool: None,
         value_null: false,
         scope: "metadata".to_string(),
+        ground: false,
         // Every rename is checked against the read-only links below.
         override_packages: true,
         push,

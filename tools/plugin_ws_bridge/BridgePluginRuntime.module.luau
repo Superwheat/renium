@@ -484,6 +484,9 @@ function BridgePluginRuntime.start(context)
 		resolve = RuntimeApi.resolveWorldInstance,
 		element = RuntimeApi.resolveGui,
 		preview = RuntimeApi.previewOf,
+		standIn = function(place, make)
+			return Config.view.standIn(place, make)
+		end,
 	})
 	if RunService:IsEdit() then
 		task.delay(5, Config.looks.watch)
@@ -501,6 +504,7 @@ function BridgePluginRuntime.start(context)
 	Config.view = requireChildModule("BridgeView").create({
 		find = Config.looks.find,
 		box = Config.looks.box,
+		isPlace = Config.looks.isPlace,
 		load = Config.looks.load,
 		move = Config.moveQuietly,
 		pathOf = RuntimeApi.pathOf,
@@ -4787,6 +4791,7 @@ function BridgePluginRuntime.start(context)
 	Config.bridgeMethodHandlers.takePicture = picture.takePicture
 	Config.bridgeMethodHandlers.readPicture = picture.readPicture
 	Config.bridgeMethodHandlers.looks = Config.looks.looks
+	Config.bridgeMethodHandlers.groundMoves = Config.looks.ground
 	Config.bridgeMethodHandlers.insertAsset = Config.creatorApi.insertAsset
 	Config.bridgeMethodHandlers.generateModel = Config.creatorApi.generateModel
 	Config.bridgeMethodHandlers.creatorJob = Config.creatorApi.creatorJob

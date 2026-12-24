@@ -6221,6 +6221,7 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
         && !args.view.no_ui
         && (gui_target == BridgeTarget::Client || args.preview.is_some());
     let thing = view.as_ref().and_then(|view| view.said["lookAt"].as_str());
+    let looked = std::cell::Cell::new(Value::Null);
     let see = |token: Option<&Value>| {
         let look = json!({
             "ui": sees_ui,
@@ -6230,6 +6231,7 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
             "target": thing,
         });
         let mut seen = looks::ask(bridge, gui_target, player, look);
+        looked.set(seen["looked"].take());
         if !args.view.lit {
             seen["shown"] = json!(thing.or(args.view.look_at.as_deref()));
         }
@@ -6276,6 +6278,10 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     if let Some(wrong) = looks::told(bridge, picture.wrong, named) {
         result["looksWrong"] = json!(wrong);
     }
+    let looked = looked.take();
+    if !looked.is_null() {
+        result["looked"] = looked;
+    }
     Ok(result)
 }
 
@@ -6298,18 +6304,31 @@ impl View {
         args: &CameraArgs,
         seconds: Option<f64>,
     ) -> Result<Option<Self>> {
-        if args.look_at.is_none() && !args.no_ui && !args.lit {
+        let nothing = args.look_at.is_none() && args.from.is_none();
+        anyhow::ensure!(
+            args.fov.is_none() || !nothing,
+            "--fov goes with --look-at or --from"
+        );
+        if nothing && !args.no_ui && !args.lit {
             return Ok(None);
         }
         let point = args
             .look_at
             .as_deref()
             .and_then(|text| parse_vector3(text, "--look-at").ok());
-        let from = args
-            .from
-            .as_deref()
+        // What names no number is a place to stand on.
+        let stand = (args.from.as_deref()).filter(|text| {
+            text.split(',')
+                .all(|part| part.trim().parse::<f64>().is_err())
+        });
+        let from = (args.from.as_deref())
+            .filter(|_| stand.is_none())
             .map(|text| parse_vector3(text, "--from"))
             .transpose()?;
+        anyhow::ensure!(
+            from.is_none() || args.look_at.is_some(),
+            "--from X,Y,Z needs --look-at PATH or X,Y,Z; `--from spawn` looks the way the spawn faces"
+        );
         if let Some(fov) = args.fov {
             anyhow::ensure!((1.0..=120.).contains(&fov), "Use --fov 1 to 120");
         }
@@ -6325,6 +6344,7 @@ impl View {
                 "path": args.look_at.as_ref().filter(|_| point.is_none()),
                 "lookAt": point,
                 "position": from,
+                "stand": stand,
                 "fov": args.fov,
                 "hideUi": args.no_ui,
                 "light": args.lit,

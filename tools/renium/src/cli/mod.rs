@@ -3269,19 +3269,17 @@ pub(super) struct CameraArgs {
     )]
     pub(super) look_at: Option<String>,
     #[arg(
-        help = "Look from here instead of the chosen side",
+        help = "Look from here instead of the chosen side: a point, or `spawn` or a path for the eyes of a player who stands there; without --look-at the way the spawn faces",
         long,
         alias = "camera-position",
-        value_name = "X,Y,Z",
-        allow_hyphen_values = true,
-        requires = "look_at"
+        value_name = "X,Y,Z|spawn|PATH",
+        allow_hyphen_values = true
     )]
     pub(super) from: Option<String>,
     #[arg(
-        help = "Field of view for --look-at, 1 to 120 degrees",
+        help = "Field of view for --look-at and --from, 1 to 120 degrees",
         long,
-        value_name = "DEGREES",
-        requires = "look_at"
+        value_name = "DEGREES"
     )]
     pub(super) fov: Option<f64>,
     #[arg(help = "Hide the interface for the picture and put it back", long)]
@@ -4337,9 +4335,15 @@ pub(super) struct BytecodeSetPropertyArgs {
         long,
         alias = "prop",
         value_name = "NAME=VALUE",
-        required = true
+        required_unless_present = "ground"
     )]
     pub(super) property: Vec<String>,
+    #[arg(
+        help = "Set the targets down on what is below them, measured in Studio, or lift them out of the ground; what stands on them goes along. Of a folder those go that stand out from what is around them",
+        long,
+        conflicts_with = "property"
+    )]
+    pub(super) ground: bool,
     #[arg(
         help = "Push the edited instance to the open Studio place right away (scoped to it, no review)",
         long

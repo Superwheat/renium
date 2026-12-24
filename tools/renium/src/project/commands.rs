@@ -603,6 +603,7 @@ fn metadata_property_change(
     };
     BytecodeSetPropertyArgs {
         more_targets: settings_ids,
+        ground: false,
         slow_import: false,
         where_query: None,
         input: BytecodeFileArgs::settings_file(settings_file),

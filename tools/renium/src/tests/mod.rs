@@ -760,6 +760,7 @@ fn ordinary_remove_rejects_package_bearing_instances_and_links() {
 
     let error = bytecode_set_property(BytecodeSetPropertyArgs {
         more_targets: Vec::new(),
+        ground: false,
         slow_import: false,
         where_query: None,
         input: BytecodeFileArgs::settings_file(settings_path.clone()),
