@@ -3437,9 +3437,7 @@ updateMouse()
 					end
 				end
 			end
-			local okHide = pcall(StarterGui.SetCoreGuiEnabled, StarterGui, Enum.CoreGuiType.All, false)
-			task.wait()
-			return okHide
+			return (pcall(StarterGui.SetCoreGuiEnabled, StarterGui, Enum.CoreGuiType.All, false))
 		end
 		local function restoreCoreGui()
 			if coreGuiStates == nil then
@@ -3556,19 +3554,18 @@ updateMouse()
 			if press then
 				refusePromptPress(position)
 			end
-			local okSend, sendError = pcall(send)
-			if okSend then
-				return
-			end
-			if not string.find(tostring(sendError), "hits CoreGUI", 1, true) then
-				error(sendError, 0)
-			end
-			if hideCoreGui() then
-				local okRetry, retryError = pcall(send)
-				if okRetry then
-					return
+			local sendError
+			local function passes(): boolean
+				local okSend
+				okSend, sendError = pcall(send)
+				if not okSend and not string.find(tostring(sendError), "hits CoreGUI", 1, true) then
+					error(sendError, 0)
 				end
-				sendError = retryError
+				return okSend
+			end
+			-- The chat window takes some frames to go.
+			if passes() or (hideCoreGui() and observed(POINTER_OBSERVE_SECONDS, passes)) then
+				return
 			end
 			local element = sendThroughSystemUi(position, send, press)
 			if element == nil then

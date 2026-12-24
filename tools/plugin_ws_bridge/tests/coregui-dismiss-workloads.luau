@@ -550,7 +550,15 @@ local starterGui = {
 		for name, overlay in engine.overlays do
 			if kind == Enum.CoreGuiType.All or kind.Name == name then
 				engine.hiddenCore[name] = not enabled
-				overlay.Visible = enabled
+				if enabled or not engine.slowOverlays then
+					overlay.Visible = enabled
+				else
+					table.insert(engine.nextFrame, function()
+						table.insert(engine.nextFrame, function()
+							overlay.Visible = false
+						end)
+					end)
+				end
 			end
 		end
 	end,
@@ -606,6 +614,11 @@ players.LocalPlayer = localPlayer
 rawget(localPlayer, "props").GetMouse = function()
 	return { X = engine.lastMove.X - INSET.X, Y = engine.lastMove.Y - INSET.Y }
 end
+			local due = engine.nextFrame
+			engine.nextFrame = {}
+			for _, happens in due do
+				happens()
+			end
 local runtimeGame = {
 	GetService = function(_, name)
 		return assert(services[name], name)
@@ -706,6 +719,8 @@ local function reset(options)
 	engine.published = false
 	engine.boundKeys = { Escape = BOUND }
 	engine.focusRefusal = "VirtualInput::SendKey: CoreGUI has keyboard focus. VirtualInput cannot process this key."
+	engine.nextFrame = {}
+	engine.slowOverlays = false
 	engine.keysDown = {}
 	engine.overlays = {}
 	engine.hiddenCore = {}
@@ -2008,10 +2023,14 @@ for _, toggles in { 2, 0 } do
 	assert(result.heldButtons == nil and result.throughSystemUi == nil and engine.overlays.Backpack.Visible)
 end
 
-hotbar()
-result = daemon(clickPoint(100, 100))
-assert(result.ok and played() == "" and delivered() == GAME_CLICK, "a click under the chat reaches the game: " .. delivered())
-assert(engine.overlays.Backpack.Visible and engine.overlays.Chat.Visible, "and Roblox UI is back")
+for _, slow in { false, true } do
+	hotbar()
+	engine.slowOverlays = slow
+	result = daemon(clickPoint(100, 100))
+	assert(result.ok and played() == "" and delivered() == GAME_CLICK, "a click under the chat reaches the game: " .. delivered())
+	assert(result.throughSystemUi == nil, "and names no other Roblox UI as hidden")
+	assert(engine.overlays.Backpack.Visible and engine.overlays.Chat.Visible, "and Roblox UI is back")
+end
 
 hotbar()
 daemon(chain(clickPoint(100, 100), { press("One") }))
