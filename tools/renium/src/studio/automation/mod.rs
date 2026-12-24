@@ -32,6 +32,7 @@ use crate::studio::bridge::{
 use crate::studio::fps::Lift;
 use crate::studio::input as input_inject;
 use crate::system::captures;
+use crate::system::picture_diff::{Comparison, Picture};
 
 mod console;
 pub(crate) mod device;
@@ -43,6 +44,7 @@ mod likeness;
 mod looks;
 mod microprofiler;
 pub(crate) mod monitor;
+mod movers;
 pub(crate) mod network;
 mod own_lines;
 mod play_names;
@@ -56,6 +58,7 @@ mod recording_media;
 pub(crate) mod recording_review;
 pub(crate) mod render_quality;
 pub(crate) mod result_text;
+mod samples;
 #[cfg(windows)]
 pub(crate) mod saves;
 pub(crate) mod sessions;
@@ -69,6 +72,7 @@ pub(crate) use console::{
     attach_step_errors, console_entry_line, get_console_output_command, get_console_output_result,
 };
 pub(crate) use input::input_result;
+pub(crate) use movers::attach_movers;
 use network::Preset;
 pub(crate) use pushed::PushedScripts;
 pub(crate) use recording::{end as record_end_result, start as record_start_result};
@@ -636,8 +640,16 @@ fn runner_name(name: &str) -> Result<&str> {
     Ok(name)
 }
 
-fn runner_lift(player: Option<&str>, name: &str) -> String {
-    format!("runner {} {name}", player.unwrap_or_default())
+/// The frame rate a runner holds, by where it runs: a player has several names.
+pub(crate) fn runner_lift(
+    bridge: &BridgeServer,
+    target: BridgeTarget,
+    player: Option<&str>,
+    name: &str,
+) -> String {
+    let runtime = bridge.runtime_pin_for_selector(target, player);
+    let runtime = runtime.map(|pin| pin.runtime_id).unwrap_or_default();
+    format!("runner {runtime} {name}")
 }
 
 pub(crate) const EDIT_WINDOW: &str = "Edit window";
@@ -748,7 +760,7 @@ const SAVED_SECONDS: f64 = 60.0;
 /// or a loop bounded by `os.clock() - started < 40` is not stopped at 10 s.
 fn default_luau_run_timeout(code: &str) -> f64 {
     static STEP: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?:^|[^\w.:])(?:char|root|hum|stand|change|till)\s*\(")
+        regex::Regex::new(r"(?:^|[^\w.:])(?:char|root|hum|stand|dummy|change|till)\s*\(")
             .expect("valid step pattern")
     });
     static SAVES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -887,6 +899,7 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
     }
     if let Some(name) = args.runner.collect.as_deref() {
         let payload = json!({ "name": runner_name(name)?, "stop": args.runner.stop });
+        let mut ran_on = target;
         let mut result = bridge.call_for_selector_with_timeout(
             "collectLuauRunner",
             payload.clone(),
@@ -906,9 +919,10 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
             && !is_missing_detached_runner(&client_result)
         {
             result = client_result;
+            ran_on = BridgeTarget::Client;
         }
         if args.runner.stop {
-            crate::studio::fps::put_back(&runner_lift(player, name));
+            crate::studio::fps::put_back(&runner_lift(bridge, ran_on, player, name));
         }
         if let Some(results) = result.get_mut("results") {
             play_names::Explainer::new(bridge, target, player).explain_fields("", results);
@@ -969,10 +983,14 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
     }
     if let Some(lift) = lift {
         match args.runner.detach.as_deref() {
-            Some(name) => lift.leave_on(runner_lift(player, name), args.runner.lifetime),
-            None if kept && frames::goes_on(&written) => {
-                lift.leave_on(runner_lift(player, ""), LUAU_KEEP_ALIVE_SECONDS)
-            }
+            Some(name) => lift.leave_on(
+                runner_lift(bridge, target, player, name),
+                args.runner.lifetime,
+            ),
+            None if kept && frames::goes_on(&written) => lift.leave_on(
+                runner_lift(bridge, target, player, ""),
+                LUAU_KEEP_ALIVE_SECONDS,
+            ),
             None => {}
         }
     }
@@ -5817,6 +5835,42 @@ fn fixed_wait_result(seconds: f64) -> Value {
     })
 }
 
+/// A player's death that is just over when a wait for it begins: they have
+/// respawned, so the condition would wait for the next one.
+fn past_death(args: &WaitUntilArgs, bridge: &BridgeServer) -> Option<LuauTaskOutcome> {
+    static DEATH: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?:\bhum\((?:me|p(\d+))?\)|\b(?:me|LocalPlayer|p(\d+))\.Character\b[^<=]*)\.Health\s*(?:<=?|==)\s*[01]\b",
+        )
+        .expect("valid death pattern")
+    });
+    let named = DEATH.captures(&args.condition)?;
+    if args.waited > 0. {
+        return None;
+    }
+    let player = named.get(1).or(named.get(2)).map(|number| number.as_str());
+    let player = player.or(args.player.as_deref());
+    let state = bridge.call_for_selector_with_timeout(
+        "playerState",
+        json!({}),
+        BridgeTarget::Client,
+        player,
+        Some(Duration::from_secs(2)),
+    );
+    let mut died = state.ok()?["respawned"].take();
+    let after = died["after"].as_f64().filter(|after| *after < 15.)?;
+    let name = died["name"].take();
+    let ago = after.round();
+    Some(LuauTaskOutcome {
+        success: true,
+        detail: json!(format!(
+            "{} died {ago} s ago and has respawned",
+            name.as_str()?
+        )),
+        ..Default::default()
+    })
+}
+
 /// Runs a wait, or with `slice` the part of an Edit wait after `waited`
 /// seconds, which answers `polling` while the wait goes on. A condition that
 /// has to run elsewhere answers `runWith` with the parameters for that. A wait
@@ -5836,18 +5890,19 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
         bail!("--timeout and --interval must be finite numbers");
     }
     let on_screen = target == BridgeTarget::Client && screen_condition(&args.condition);
-    let body = if on_screen {
-        String::new()
-    } else {
-        wait_condition_body(&args.condition)?
-    };
+    let body = (!on_screen).then(|| wait_condition_body(&args.condition));
+    let body = body.transpose()?.unwrap_or_default();
     let result_body = args
         .result
         .as_deref()
         .map(|result| wait_result_body(result).map(play_names::keeps_good_values))
         .transpose()?;
     let settles = target == BridgeTarget::Client && result_body.is_some() && !args.screen.no_settle;
-    let in_probe = result_body.as_deref().filter(|_| !settles && !on_screen);
+    let play = bridge.play_runtime_for_selector(target, player);
+    let mut past = play.as_ref().and_then(|_| past_death(args, bridge));
+    let in_probe = result_body
+        .as_deref()
+        .filter(|_| !settles && !on_screen && past.is_none());
     let explains = || play_names::Explainer::new(bridge, target, player);
     let mut explainer = explains();
     let timeout = args.timeout.max(0.1);
@@ -5864,7 +5919,6 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
     };
     let mut first = true;
     let mut watch = pushed::Watch::default();
-    let play = bridge.play_runtime_for_selector(target, player);
     let lane = play.map(|runtime| format!("{runtime}/wait"));
     let mut near_module = None;
     let read_result = |body: &str| {
@@ -5897,15 +5951,15 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
         } else {
             (polled - elapsed()).clamp(0.0, WAIT_PROBE_SLICE_SECONDS)
         };
-        let probed = if on_screen {
+        let probed = if let Some(died) = past.take() {
+            Ok((died, Value::Null))
+        } else if on_screen {
             let request = json!({ "wait": args.condition, "seconds": slice, "first": first });
             read_screen(bridge, player, request).map(|mut seen| {
                 let outcome = LuauTaskOutcome {
                     success: seen["met"] == true,
                     detail: seen["state"].take(),
-                    results: Vec::new(),
-                    unnamed: Vec::new(),
-                    held: Value::Null,
+                    ..Default::default()
                 };
                 (outcome, seen)
             })
@@ -6392,6 +6446,7 @@ const FIRST_PLAYER_SECONDS: f64 = 5.0;
 
 /// What a chunk of Renium's own returned: whether it held, what about, and
 /// the names in it that nothing has.
+#[derive(Default)]
 struct LuauTaskOutcome {
     success: bool,
     detail: Value,
@@ -6432,7 +6487,9 @@ fn run_luau_task(
     })
 }
 
-pub(crate) fn goto_result(args: &GotoArgs, bridge: &BridgeServer) -> Result<Value> {
+/// Lets a Play character go to the targets, or unless it `walks` looks for the
+/// way in Edit.
+pub(crate) fn goto_result(args: &GotoArgs, bridge: &BridgeServer, walks: bool) -> Result<Value> {
     let player = args.player.as_deref();
     if let Some(player) = player {
         wait_for_player_bridge(bridge, player, args.bridge.wait_seconds)?;
@@ -6448,7 +6505,7 @@ pub(crate) fn goto_result(args: &GotoArgs, bridge: &BridgeServer) -> Result<Valu
     }
     let timeout = args.timeout.max(1.0);
     let result = bridge.call_for_selector_with_timeout(
-        "walkCharacter",
+        if walks { "walkCharacter" } else { "planCourse" },
         json!({
             "targets": targets,
             "near": args.near.max(0.0),
@@ -6456,7 +6513,11 @@ pub(crate) fn goto_result(args: &GotoArgs, bridge: &BridgeServer) -> Result<Valu
             "timeout": timeout,
             "speedMultiplier": args.speed_multiplier.clamp(0.1, 10.0),
         }),
-        BridgeTarget::Client,
+        if walks {
+            BridgeTarget::Client
+        } else {
+            BridgeTarget::Edit
+        },
         player,
         Some(Duration::from_secs_f64(timeout + 30.0)),
     )?;
@@ -6528,6 +6589,14 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     } else {
         BridgeTarget::Edit
     };
+    let (before, taken_from) = match &args.same_as {
+        Some(before) => {
+            let (before, view) = Picture::read(before)?;
+            (Some(before), view)
+        }
+        None => (None, None),
+    };
+    let wanted = taken_from.as_ref().unwrap_or(&args.view);
     // On a Mac the window's picture has its frame around the view.
     let only_the_view = (cfg!(target_os = "macos") && args.like.is_some())
         .then(|| anyhow!("--like measures the 3D view alone"));
@@ -6537,6 +6606,11 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
             use_studio || client_is_in_studio(),
             "{refused}. A test client in a window of its own needs that; in `rbx play -s`, which has one player in Studio's window, `rbx sc` works without it"
         );
+        gui_capture::Source::View
+    } else if cfg!(target_os = "macos")
+        && (wanted.look_at.is_some() || before.is_some())
+        && (use_studio || client_is_in_studio())
+    {
         gui_capture::Source::View
     } else if use_studio {
         gui_capture::Source::Window(resolve_edit_window(bridge, probe_target)?)
@@ -6556,13 +6630,14 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     } else {
         BridgeTarget::Client
     };
-    let view = View::take(bridge, gui_target, player, &args.view, None)?;
+    let view = View::take(bridge, gui_target, player, wanted, None)?;
     // A picture of one thing is about that thing; another one also says what
     // is wrong on the screen and with what was built since the last one.
     let sees_ui = args.view.look_at.is_none()
         && !args.view.no_ui
         && (gui_target == BridgeTarget::Client || args.preview.is_some() || args.like.is_some());
     let thing = view.as_ref().and_then(|view| view.said["lookAt"].as_str());
+    let looked = std::cell::Cell::new(Value::Null);
     let see = |token: Option<&Value>| {
         let look = json!({
             "ui": sees_ui,
@@ -6573,6 +6648,7 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
             "target": thing,
         });
         let mut seen = looks::ask(bridge, gui_target, player, look);
+        looked.set(seen["looked"].take());
         if !args.view.lit {
             seen["shown"] = json!(thing.or(args.view.look_at.as_deref()));
         }
@@ -6581,7 +6657,26 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
         }
         seen
     };
-    let picture = gui_capture::capture(args, bridge, gui_target, &source, &output, see);
+    let look = || {
+        let (width, height, rgba) = source.pixels(bridge, gui_target, player, &Value::Null)?;
+        anyhow::Ok(Picture {
+            width: width as usize,
+            height: height as usize,
+            rgba,
+        })
+    };
+    if let Some(before) = before {
+        let token = view.as_ref().map(|view| &view.token);
+        let compared = same_as((bridge, gui_target, player), &output, before, token, look);
+        view.map(|view| view.give_back(bridge, None)).transpose()?;
+        return compared;
+    }
+    let taken_from = view.as_ref().and_then(|view| view.exact.as_deref());
+    let picture = (taken_from.filter(|_| args.output.is_some()))
+        .map_or(Ok(()), |_| wait_for_still_view(look))
+        .and_then(|()| {
+            gui_capture::capture(args, bridge, gui_target, &source, &output, taken_from, see)
+        });
     let said = view.map(|view| view.give_back(bridge, None)).transpose();
     let mut picture = picture?;
     let named = args.view.look_at.is_some() || args.crop.is_some() || args.preview.is_some();
@@ -6627,6 +6722,67 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     if let Some(wrong) = looks::told(bridge, picture.wrong, named) {
         result["looksWrong"] = json!(wrong);
     }
+    let looked = looked.take();
+    if !looked.is_null() {
+        result["looked"] = looked;
+    }
+    Ok(result)
+}
+
+/// How often a view that differs is looked at again, to leave out what moves.
+const LOOKS_AGAIN: usize = 3;
+
+/// What comes into view with the camera loads its textures and details first.
+/// A picture that is kept to be compared with later ones waits for them.
+fn wait_for_still_view(look: impl Fn() -> Result<Picture>) -> Result<()> {
+    let mut last = look()?;
+    for _ in 0..LOOKS_AGAIN {
+        let comparison = Comparison::new(last, look()?);
+        if comparison.is_same() {
+            break;
+        }
+        last = comparison.after;
+    }
+    Ok(())
+}
+
+/// Whether the view still shows what the picture `before` does. A picture of
+/// both at the places that differ is all it leaves.
+fn same_as(
+    (bridge, target, player): (&BridgeServer, BridgeTarget, Option<&str>),
+    output: &Path,
+    before: Picture,
+    token: Option<&Value>,
+    look: impl Fn() -> Result<Picture>,
+) -> Result<Value> {
+    let mut comparison = Comparison::new(before, look()?);
+    for _ in 0..LOOKS_AGAIN {
+        if comparison.is_same() {
+            break;
+        }
+        comparison.look_again(look()?);
+    }
+    let (mut result, both) = comparison.told(|points| {
+        let mut said = bridge.call_for_selector(
+            "cameraCapture",
+            json!({ "action": "name", "token": token, "points": points }),
+            target,
+            player,
+        )?;
+        ensure_plugin_api_ok(&said)?;
+        Ok(serde_json::from_value(said["names"].take())?)
+    })?;
+    result["ok"] = json!(true);
+    if let Some(both) = both {
+        let (width, height) = (both.width as u32, both.height as u32);
+        input_inject::write_png(output, width, height, &both.rgba, None)?;
+        result["path"] = json!(output.display().to_string());
+        result["shows"] = json!(if width > height {
+            "before above, now below"
+        } else {
+            "before on the left, now on the right"
+        });
+    }
     Ok(result)
 }
 
@@ -6641,6 +6797,7 @@ pub(super) struct Watched {
 /// A camera the plugin holds, or an interface it hides, until given back.
 pub(super) struct View {
     token: Value,
+    exact: Option<String>,
     runtime: String,
     target: BridgeTarget,
     player: Option<String>,
@@ -6657,18 +6814,35 @@ impl View {
         args: &CameraArgs,
         watched: Option<Watched>,
     ) -> Result<Option<Self>> {
-        if args.look_at.is_none() && !args.no_ui && !args.lit && watched.is_none() {
+        let nothing = args.look_at.is_none() && args.from.is_none();
+        anyhow::ensure!(
+            args.fov.is_none() || !nothing,
+            "--fov goes with --look-at or --from"
+        );
+        if nothing && !args.no_ui && !args.lit && watched.is_none() {
             return Ok(None);
         }
         let point = args
             .look_at
             .as_deref()
             .and_then(|text| parse_point(text, "--look-at").ok());
-        let from = args
-            .from
-            .as_deref()
+        // What names no number is a place to stand on.
+        let stand = (args.from.as_deref()).filter(|text| {
+            text.split(',')
+                .all(|part| part.trim().parse::<f64>().is_err())
+        });
+        let from = (args.from.as_deref())
+            .filter(|_| stand.is_none())
             .map(|text| parse_point(text, "--from"))
             .transpose()?;
+        anyhow::ensure!(
+            from.is_none() || args.look_at.is_some(),
+            "--from X,Z needs --look-at PATH or X,Z; `--from spawn` looks the way the spawn faces"
+        );
+        anyhow::ensure!(
+            stand.is_none() || args.play.is_empty(),
+            "--from with --play takes a point: X,Y,Z"
+        );
         anyhow::ensure!(
             point.is_none() || args.play.is_empty(),
             "--play moves a rig: --look-at takes its path, or R15 or R6 for a plain character"
@@ -6688,6 +6862,7 @@ impl View {
                 "path": args.look_at.as_ref().filter(|_| point.is_none()),
                 "lookAt": point,
                 "position": from,
+                "stand": stand,
                 "fov": args.fov,
                 "hideUi": args.no_ui,
                 "play": Some(&args.play).filter(|play| !play.is_empty()),
@@ -6713,12 +6888,24 @@ impl View {
             });
         }
         let token = said["token"].take();
+        // A stored thing is shown by a copy, which has a path and no point.
+        let point = |value: &Value, given: &Option<String>| {
+            let axes = value.as_array().filter(|axes| axes.len() == 3);
+            let axes = axes.map(|axes| axes.iter().map(Value::to_string).collect::<Vec<_>>());
+            axes.map(|axes| axes.join(",")).or(given.clone())
+        };
+        let exact = args.look_at.is_some().then(|| CameraArgs {
+            look_at: point(&said["at"], &args.look_at),
+            from: point(&said["from"], &args.from),
+            fov: said["fov"].as_f64().or(args.fov),
+            ..args.clone()
+        });
         if said["held"] == false {
             said["note"] = json!(
                 "Studio did not hold this view; look at the picture before using it. Make the 3D view the active tab and retry"
             );
         }
-        for key in ["ok", "token", "held"] {
+        for key in ["ok", "token", "held", "at"] {
             said[key].take();
         }
         if let Some(from) = said["from"].as_array_mut() {
@@ -6728,6 +6915,7 @@ impl View {
         }
         Ok(Some(Self {
             token,
+            exact: exact.as_ref().map(serde_json::to_string).transpose()?,
             runtime,
             target,
             player: player.map(str::to_string),
@@ -6800,6 +6988,15 @@ fn test_launch_clients(bridge: &BridgeServer, launch: &TestLaunch) -> Vec<Value>
                     || entry["role"] == BRIDGE_ROLE_PLAY_CLIENT)
         })
         .collect()
+}
+
+/// The Edit window a request works in, for what is remembered from one request
+/// to the next.
+fn edit_runtime(bridge: &BridgeServer) -> String {
+    bridge
+        .runtime_pin_for_selector(BridgeTarget::Edit, None)
+        .map(|pin| pin.runtime_id)
+        .unwrap_or_default()
 }
 
 /// The parent and the name in the plugin's word that a path leads nowhere.
@@ -6893,7 +7090,10 @@ pub(crate) fn compact_input_result(
     if let Some(mut review) = map.remove("framesReview") {
         map.insert("framesReview".to_string(), review["path"].take());
         for key in ["video", "actionMs"] {
-            map.insert(key.to_string(), review[key].take());
+            let value = review[key].take();
+            if !value.is_null() {
+                map.insert(key.to_string(), value);
+            }
         }
     }
     if map.get("ok") == Some(&Value::Bool(false)) {
@@ -7094,6 +7294,7 @@ pub(crate) fn shot_command(args: ShotArgs) -> Result<()> {
     run_input_command(
         op::SHOT,
         json!({
+            "sameAs": args.same_as.map(absolute_from_cwd),
             "output": output,
             "player": args.player,
             "studio": args.studio,
@@ -9094,6 +9295,25 @@ mod wait_condition_tests {
     }
 
     #[test]
+    fn a_wait_for_a_death_that_is_over_ends_at_once() {
+        let bridge = play_session(|_, request| match request["code"].as_str() {
+            Some(_) => json!({ "ok": true, "results": [true, "later"] }),
+            None => json!({ "ok": true, "respawned": { "name": "Ann", "after": 6.2 } }),
+        });
+        let past = "Ann died 6 s ago and has respawned";
+        for (condition, told) in [
+            ("hum(me).Health <= 0", past),
+            ("LocalPlayer.Character.Humanoid.Health == 0", past),
+            ("p2.Character.Humanoid.Health <= 0", "later"),
+            ("workspace.Boss.Humanoid.Health <= 0", "later"),
+            ("hum(me).Health > 0", "later"),
+        ] {
+            let met = client_wait(&bridge, condition, "-t 1 --no-settle");
+            assert_eq!(met["value"], told, "{condition}: {met}");
+        }
+    }
+
+    #[test]
     fn a_failed_chunk_says_what_it_could_have_meant() {
         use crate::studio::bridge::{bind_request_edit_runtime, bind_request_play_runtime};
         let bridge = play_session(|_, request| {
@@ -9719,7 +9939,7 @@ mod virtual_input_tests {
         for message in [
             "Path segment 'Shop' not found under Players.A.PlayerGui.Main",
             "Path segment 'Redeem' matched nothing under Main.Shop. Nearby: Main.Shop.Close",
-            "Workspace.Door is not on screen; turn the camera or go there first (rbx go)",
+            "Workspace.Door is not on screen; go there first (rbx go)",
         ] {
             assert!(later(message) && !first(message));
         }

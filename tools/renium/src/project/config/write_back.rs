@@ -611,16 +611,23 @@ pub(super) fn described_as_held(
     for path in differing {
         let earlier = before.get(&path);
         let (start, made, given, places) = match (earlier, &then, own.get(path.as_path())) {
-            (Some(Some(bytes)), Some((then, files, places)), _) => {
-                let told = files.get(path.as_path());
-                let Some(given) = told.filter(|given| given.finds(places)) else {
-                    continue;
-                };
-                side.insert(path.clone(), Some(bytes.clone()));
-                if studio.holds(given, then, places) {
+            (Some(Some(bytes)), Some((then, files, then_places)), given) => {
+                let found = |given: &&Given<'_>| given.finds(then_places);
+                let changed = |given: &&Given<'_>| !studio.holds(given, then, then_places);
+                let (told, given) = (files.get(path.as_path()).filter(found), given.filter(found));
+                if told.or(given).is_none() {
                     continue;
                 }
-                (bytes.clone(), *then, given, places)
+                side.insert(path.clone(), Some(bytes.clone()));
+                match (told.filter(changed), given.filter(changed)) {
+                    (Some(told), _) => (bytes.clone(), *then, told, then_places),
+                    // Studio changed what the file gives only since then.
+                    (None, Some(given)) if sent.is_none() => {
+                        let bytes = current(loaded, &path)?.context("The file is gone")?;
+                        (bytes, &now, given, &places)
+                    }
+                    _ => continue,
+                }
             }
             (Some(None), _, Some(given))
                 if !(given.made.iter()).any(|made| studio.services.held(&made.target).is_ok()) =>

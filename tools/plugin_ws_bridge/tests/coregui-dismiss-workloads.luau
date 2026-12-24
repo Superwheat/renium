@@ -611,6 +611,7 @@ local RuntimeApi = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeRuntimeAp
 		Enum = Enum,
 		Vector2 = Vector2,
 		Vector3 = Vector3,
+		CFrame = CFrame,
 		RaycastParams = {
 			new = function()
 				return {
@@ -1002,6 +1003,7 @@ end
 
 do
 	local sampler
+	local played, wrong = {}, {}
 	local readScreen, follow = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeScreen.module.luau"), {
 		environment = {
 			game = runtimeGame,
@@ -1016,11 +1018,19 @@ do
 				wait = coroutine.yield,
 			},
 		},
-	})().create(api.gui)
+	})().create(api.gui, function()
+		return function()
+			return played, wrong
+		end, function() end, function()
+			return #played > 0
+		end
+	end)
 	local heartbeat = services.RunService.Heartbeat
 	local onFrame, sampledAt
-	services.RunService.Heartbeat = { Wait = function()
+	local beat = newSignal()
+	services.RunService.Heartbeat = { Connect = beat.Connect, Wait = function()
 		heartbeat.Wait()
+		beat:Fire()
 		if onFrame then
 			onFrame(virtualClock)
 		end
@@ -1156,6 +1166,13 @@ do
 	result = input({ type = "click", path = "Main.Window.Close" })
 	assert(lines(result) == "closed Main.Window", lines(result))
 
+	stage()
+	buy.MouseButton1Click:Connect(function()
+		played, wrong = { "Workspace.Click: 0.02, volume 0.25", "Workspace.Gone: 0.02, volume 0.5" }, { "Workspace.Gone: never loaded rbxassetid://3" }
+	end)
+	result = input(click)
+	assert(lines(result) == "played Workspace.Click: 0.02, volume 0.25; Workspace.Gone: 0.02, volume 0.5|wrong with the sounds: Workspace.Gone: never loaded rbxassetid://3", lines(result))
+	played, wrong = {}, {}
 	stage()
 	buy.MouseButton1Click:Connect(function()
 		buy.BackgroundColor3 = GREEN
@@ -2377,10 +2394,22 @@ userInput.MouseBehavior, virtualInput.SendMousePosition = Enum.MouseBehavior.Def
 part("Behind", workspace, 300, 300, -50, 60)
 part("Aside", workspace, -200, 300, 50, 60)
 part("Glow", workspace, 300, 300, 50, 60, { CanQuery = false })
+camera.CameraType, camera.Focus = Enum.CameraType.Scriptable, CFrame.new()
 for _, name in { "Behind", "Aside" } do
 	message = failure({ clickPath("Workspace." .. name) })
-	assert(message == `Workspace.{name} is not on screen; turn the camera or go there first (rbx go)`, message)
+	assert(message == `Workspace.{name} is not on screen; the game holds the camera, so go there first (rbx go)`, message)
 end
+local facing, behind = camera.CFrame, workspace:FindFirstChild("Behind")
+camera.CameraType = Enum.CameraType.Custom
+services.RunService.RenderStepped = { Wait = function()
+	if camera.CFrame ~= facing then
+		behind.Position, behind.CFrame = Vector3.new(500, 300, 50), CFrame.new(500, 300, 50)
+	end
+end }
+result = send({ clickPath("Workspace.Behind") })
+assert(result.ok and result.hits[1].path == "Workspace.Behind", result.error or `the camera turns to what is clicked behind it: {result.hits[1].path}`)
+camera.CameraType, camera.CFrame = Enum.CameraType.Scriptable, facing
+behind.Position, behind.CFrame = Vector3.new(300, 300, -50), CFrame.new(300, 300, -50)
 message = failure({ clickPath("Workspace.Glow") })
 assert(string.find(message, "The mouse passes through Workspace.Glow: ", 1, true), message)
 result = send({ clickPath("Workspace.Behind", { optional = true }), clickPath("Workspace.Gone", { optional = true }) })

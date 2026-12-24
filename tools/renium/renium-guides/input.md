@@ -14,6 +14,7 @@ rbx inp -p 1 drag "Settings.Volume.Knob" 315,430
 rbx go "Workspace.Shop.Door" -p 1
 rbx go Obby.Stage1 Obby.Stage2 Obby.Finish -p 1   # a course, in order
 rbx go 745,40,510 -p 1             # a position; --pos=-745,40,510 when it starts with a minus
+rbx go Obby.Stage1 Obby.Finish     # without Play: the way as planned in Edit
 rbx go 1500,900 -p 1               # X,Z: onto the ground there, however high it is
 rbx wait "workspace:GetAttribute('Ready') ~= nil" -c -t 20
 ```
@@ -29,10 +30,12 @@ While the game holds the mouse (first person, a camera turned with the right but
 
 `go PATH...` walks and jumps to each part or model in order at the character's own speed and jump height, over gaps, steps and moving platforms, and never teleports without `--tp`, so a pass proves the course can be finished.
 It keeps clear of parts whose `Touched` is connected where another way exists, jumps over kill bricks, and does not climb trusses or time moving kill parts and vanishing platforms.
-`reached` says `on PART` when the character stands on it, `touched PART` when it got to its side or it has no collision, and `near PART` with `--near STUDS`; `falls` lists jumps it missed and recovered from. A failure names the target and where the character fell, died (with the part it touched) or got stuck.
+`reached` says `on PART` when the character stands on it, `touched PART` when it got to its side or it has no collision, and `near PART` with `--near STUDS`; `falls` lists jumps it missed and recovered from. A failure names the target and where the character fell, died (with the part it touched) or got stuck. It is then put on that target and goes on to the next, so one call lists every place of a course that does not work.
 
-`click`, `right`, `down` and `drag` on a `Workspace.` part or model (or `pr PATH --world`) need it on screen; use `go PATH --near 8` first. The pointer goes to its middle, or to where it shows when something stands before the middle, and follows it when it moves. The press waits until the game reports the pointer over the `ClickDetector`, at any frame rate.
-A character, or all that one `ClickDetector` covers, counts as one target, and the mouse passes through the player's own character. A target that is off screen or covered is not pressed, and the error says why: `Workspace.Player2.UpperTorso is covered by Workspace.Door`. `hits` names the part that was pressed, and `verifiedClicks` counts the clicks a `ClickDetector` took.
+Without Play, `go` looks for the same way in Edit in a second or two, from the spawn over the named targets, with the walk speed and jump of StarterPlayer or StarterCharacter: how much of a jump's reach the tightest gap of each part takes, what kill part it touches or passes within a stud of, or how far short it ends. It tells kill parts by words such as Kill, Lava or Spike in their name, tag or folder, and proves nothing: walk the course in Play once it reads well.
+
+`click`, `right`, `down` and `drag` on a `Workspace.` part or model (or `pr PATH --world`) turn the player's camera to it when it is off the screen; use `go PATH --near 8` first where it is far or hidden. The pointer goes to its middle, or to where it shows when something stands before the middle, and follows it when it moves. The press waits until the game reports the pointer over the `ClickDetector`, at any frame rate.
+A character, or all that one `ClickDetector` covers, counts as one target, and the mouse passes through the player's own character. A target that is covered, or off screen while the game holds the camera, is not pressed, and the error says why: `Workspace.Player2.UpperTorso is covered by Workspace.Door`. `hits` names the part that was pressed, and `verifiedClicks` counts the clicks a `ClickDetector` took.
 When none did, a `note` on the hit says so: `no ClickDetector` (a tool or a script that reads the mouse still sees the press), `its ClickDetector reaches 32 studs; the player is 60 away`, `its ClickDetector takes no clicks while the player holds Sword` or `its ClickDetector did not take the click`; `unconfirmedClicks` counts all but the first. A press at `X,Y` waits for the game too, and is counted where a `ClickDetector` is.
 
 Input goes through the game's own input pipeline: the cursor, window focus and physical input stay untouched. Keys that Roblox binds itself act as they do for a player: `key 1` equips the first hotbar tool and unequips it again, `key Tab` toggles the player list, `key Escape` opens and closes the Roblox menu, `key F9` opens the console.
@@ -59,7 +62,21 @@ The answer says what the input did in `changed`, nearest to the pressed element 
 {"changed":["opened Main.Shop 'Item Shop'; buttons: Close, List.Sword.Buy, List.Shield.Buy","Main.HUD.Coins.Text: '100' -> '50'","me.leaderstats.Coins 100 -> 50"],"verifiedClicks":1}
 ```
 
-It holds up to 12 lines: a Roblox menu that opened or closed over the game, windows that opened and closed, texts (long ones from the word that differs), leaderstats, other values and attributes of the player, where the character went, its health and the tool in its hand, and what a gamepad selected (`selected Shop.Buy -> Shop.Close`, `selected Shop.Buy, as before`, `the gamepad's pointer is on Shop.Buy`); with little else, also what moved or changed color. Without an effect within 0.7 s, the server's answer included, it is one line: `nothing on screen or on the player`, `only the camera turned`, `nothing but the look of PATH` (only the pressed element reacted), or `nothing but what changes by itself: ...` with the timers and counters that went on meanwhile. What the input did to the world is not in it: ask with `--result` or on the server.
+It holds up to 12 lines: a Roblox menu that opened or closed over the game, windows that opened and closed, texts (long ones from the word that differs), leaderstats, other values and attributes of the player, where the character went, its health and the tool in its hand, the sounds that started, with ID, loudness (0 to 1000 before the volume) and volume (`played Workspace.Sword.Hit rbxassetid://123 (loudness 310 at volume 0.5)`), and what a gamepad selected (`selected Shop.Buy -> Shop.Close`, `selected Shop.Buy, as before`, `the gamepad's pointer is on Shop.Buy`); with little else, also what moved or changed color. Without an effect within 0.7 s, the server's answer included, it is one line: `nothing on screen or on the player`, `only the camera turned`, `nothing but the look of PATH` (only the pressed element reacted), or `nothing but what changes by itself: ...` with the timers and counters that went on meanwhile. What the input did to the world is not in it: ask with `--result` or on the server.
+
+`--sample LUAU` reads an expression on that client every frame while the actions run and says in `samples` what it did, with the keys at their times: a table of names gives several, a condition the time it held. The first run of the same call stands under it, so after an edit the same line again is the comparison:
+
+```powershell
+rbx inp -p 1 hold W 2s wait 1s --sample "{speed = root(me).AssemblyLinearVelocity.Magnitude, fast = root(me).AssemblyLinearVelocity.Magnitude > 30}"
+```
+
+```text
+3 s, every 0.2 s from the first input; W 0 to 2
+fast: false 0, true 0.6 s; true for 1.42 s
+  first run, 4 min ago: false 0
+speed: highest 41.2 at 1.9 s, lowest 0 at 0 s, end 0.1; 0 8.1 16 ...
+  first run, 4 min ago: highest 16 at 0.31 s, lowest 0 at 0 s, end 0; 0 13.2 16 ...
+```
 
 ## Read and wait by path
 
@@ -106,5 +123,5 @@ rbx inp -p 1 stick L 0,1 wait 500 stick L 0,0
 Coordinate clicks and moves include `hits` with the top GUI path, the hotbar slot a click selects, the part under the pointer, or false.
 
 `rbx inp click Menu.Play --profile 1` samples a baseline, input window and steady state, each one second, including graphics settings, sample counts, FPS and frame times. Use a profiler capture for a deeper investigation.
-`rbx inp click Menu.Play --frames-ms 0,100,250,600` records the interaction and returns the contact sheet (`framesReview`), the `video` and `actionMs`, the moment of the input in that video; the sheet labels each frame with its time in the same video. Timing and profiling begin at the first input after leading waits. Use integer milliseconds without suffixes.
+`rbx inp click Menu.Play --frames-ms 0,100,250,600` records the interaction and returns the contact sheet (`framesReview`), the `video` and `actionMs`, the moment of the input in that video; the sheet labels each frame with its time in the same video. Timing and profiling begin at the first input after leading waits. Use integer milliseconds without suffixes. `--look-at PATH`, `--from X,Y,Z` and `--no-ui` show the action from the side (also for `--shot`), and on Windows the video has its sound, with the level in `audioSignal`.
 Trailing options also accept `=`, as in `rbx inp -p 1 key ButtonA --frames-ms=0,250 --profile=1 --failure-shot=miss.png` on Windows.

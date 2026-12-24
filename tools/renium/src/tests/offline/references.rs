@@ -1,6 +1,8 @@
 //! References between stores: how commands complete them, keep them on
 //! their targets, lock the stores they read, and build them into a place.
 
+use rbx_dom_weak::types::Variant as RbxVariant;
+
 use super::edits::run_batch;
 use super::*;
 
@@ -264,4 +266,41 @@ fn a_batch_checks_the_unresolved_references_its_copies_carry() {
         run_batch(&fx, refused).unwrap_err(),
         "Batch op 0 (add #rack): PrimaryPart takes a part inside the Model, and it holds no Pole and no other part"
     );
+    // A place holds welded parts where they stand, also after one was moved.
+    let place = fx.path("welds.rbxl");
+    let bolt = r##"[
+        {"parent":"Workspace","name":"Bolt","class":"Part","ref":"bolt","props":{"CFrame":"4,2,0;0,90,0"}},
+        {"parent":"#bolt","name":"Nut","class":"Part","ref":"nut","props":{"Position":[4,3,0]}},
+        {"parent":"#bolt","name":"Weld","class":"WeldConstraint","props":{"Part0":"#bolt","Part1":"#nut"}}
+    ]"##;
+    run_batch(&fx, bolt).unwrap();
+    for (height, enabled) in [(3, true), (7, false)] {
+        let moved = format!("Position.Y={height}");
+        fx.text(&["bs", "-f", &store, "Bolt.Nut", "-p", &moved])
+            .ok();
+        let on = format!("Enabled={enabled}");
+        fx.text(&["bs", "-f", &store, "Bolt.Weld", "-p", &on]).ok();
+        fx.text(&["bep", "-r", &fx.path(""), "-o", &place]).ok();
+        let bytes = std::fs::read(&place).unwrap();
+        let dom = rbx_binary::from_reader(bytes.as_slice()).unwrap();
+        let weld = (dom.descendants())
+            .find(|item| {
+                item.name == "Weld" && dom.get_by_ref(item.parent()).unwrap().name == "Bolt"
+            })
+            .unwrap();
+        let held = |name: &str| weld.properties.get(&name.into()).cloned();
+        let Some(RbxVariant::CFrame(offset)) = held("CFrame0") else {
+            panic!("the weld holds no offset");
+        };
+        let up = offset.position.y;
+        assert!(
+            (up - (height - 2) as f32).abs() < 1e-3,
+            "{height}: {offset:?}"
+        );
+        assert!((offset.orientation.x.z + 1.0).abs() < 1e-3, "{offset:?}");
+        let state = if enabled { 3 } else { 0 };
+        assert_eq!(held("State"), Some(RbxVariant::Int32(state)));
+        // As Studio saves it, and as an import brings it.
+        fx.text(&["pi", &place, "-r", &fx.path("")]).ok();
+    }
 }

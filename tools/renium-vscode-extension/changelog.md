@@ -10,6 +10,9 @@
 - **Studio remembers your layout and settings right away.** Moving or resizing a window, panel or toolbar is saved within a second, also in the server and player windows of a test. Closing, crashing or updating Studio no longer loses it, and another open Studio no longer puts old values back. Windows only for now.
 - **Tests you can run again by name.** An agent adds `"keep":"shop: buying takes the price"` to steps that worked. `rbx do shop` runs them again after a later change and answers `same as before` or only what changed.
 - **Pictures say what looks wrong.** Captures of a running game, `dev set` and `ui PATH -p 1` name cut-off or overlapping text, controls that are off the screen or too small to tap, stretched images, and parts that float or are sunk into the ground. `rbx sc --look-at Workspace.Map` checks every model in a folder or a whole map.
+- `rbx sc --look-at` names joints that cannot work: a missing attachment, an anchored part, a motor too weak for its load, a wheel that rubs inside the body.
+- `rbx bs TARGET --ground --push` sets floating or sunk parts and models down on what is below them, with what stands on them. `rbx sc --look-at Workspace.Map` names first what floats unlike others of its kind.
+- `rbx sc --from spawn` shows what a player sees at the spawn, and `--from PATH` what one sees who stands there.
 - **See what changed.** `rbx cmp studio` says what differs between the open place and your files, `rbx cmp Old.rbxl` what differs from an older version: the changed lines of each script, changed values, and what was moved, added or removed.
 - **One search language everywhere.** `rbx f`, `rbx q`, every `--where` and the Explorer search take queries such as `is:BasePart Size.Y>50 not tag:Keep`, `Text=*Buy*`, quotes, `or` and parentheses, for every property, attribute and tag. A misspelled property, class or enum item is an error with the nearest valid name.
 - **Undo the last command.** `rbx rev --sync latest` takes back the newest command whole, whatever it was: script and instance edits, batches, deletions, moves, renames and copies. What you changed afterwards stays, and `rbx rev --service NAME` undoes the newest change of one service.
@@ -17,6 +20,9 @@
 - **Moving code no longer breaks it.** When a script or a folder of scripts is renamed, moved or copied, Renium rewrites the `require` lines that lead to it and its own. What it cannot follow is listed, and so are names that are defined nowhere.
 - **Split a big script in one command.** `rbx se Shop:Buy,Sell,120-310 --to Trade` moves functions and lines into another module together with what only they use, and the old script goes on offering what others call.
 - `rbx sg --remotes` prints what clients can call: each remote with its server handler, who fires it and the functions behind it. `rbx sg --unkept` finds event connections that pile up while the game runs.
+- **Old code becomes modern.** `rbx ck --types` finds type errors without Studio and lists old Roblox names with their newer ones. `rbx se FOLDER --modernize` writes every newer name that does the same, `--strict` puts `--!strict` where a script has no type error, and `rbx f is:Deprecated` lists instances of given up classes.
+- `rbx sg --backdoors` finds what backdoors in free models are made of, each line with the reason.
+- `rbx se -E` replaces by regular expression, `-w` whole words only.
 - `rbx sg --requires MODULE` shows who requires a module, and `--unrequired` lists the modules nobody requires.
 - `rbx oc server logs --severity error` groups the errors of the servers that run now.
 - `rbx cmp` and `rbx q` read model files, and `rbx cmp` takes a Git revision such as `HEAD` or a project folder on either side.
@@ -24,12 +30,15 @@
 - `rbx sc --look-at ReplicatedStorage.Models.Axe` photographs a stored model, and a whole folder of them side by side. It waits up to 5 s for meshes and textures and says when some did not load.
 - **Effects can be seen and judged.** `rbx sc --look-at ReplicatedStorage.VFX.Hit --frames-ms 0,60,120,250,500` plays an effect, also a stored one without Play, and shows those moments side by side. `rbx sc -p 1 --run LUAU --frames-ms 0,100,250` does the same for a moment your code starts. Effects that draw nothing are named with the reason.
 - `--lit` on `rbx sc` and `rbx rs` lights a dark place for the picture, and a picture that is almost black says so.
+- `rbx sc --same-as before.png` tells whether a view still looks the same after a change.
 - `rbx sc --preview` opens the closed window of a screen by itself, or names the windows to choose from.
-- `rbx inp` waits for a still screen and answers with what the input changed: opened and closed windows, texts, stats, attributes, health and position. `--read PATH` reads values without Luau.
-- Luau in Play knows the players and your modules by name: `DataService.get(me).Coins` needs no `require` or `GetPlayers`. `stand`, `change`, `till`, `rec` and `saved` cover the usual test steps.
+- `rbx inp` waits for a still screen and answers with what the input changed: opened and closed windows, texts, stats, attributes, health, position and the sounds it played. `--read PATH` reads values without Luau.
+- `rbx inp ... --sample LUAU` reads a value every frame while the keys run and shows it beside the first run of the same call. `--frames-ms` and `--shot` take `--look-at`, `--from` and `--no-ui`.
+- Luau in Play knows the players and your modules by name: `DataService.get(me).Coins` needs no `require` or `GetPlayers`. `stand`, `dummy`, `change`, `till`, `rec` and `saved` cover the usual test steps.
 - `rbx docs Humanoid.MoveTo` prints Roblox's current documentation for a class, member, enum or datatype, and `rbx docs data stores retry` the matching part of a creator guide.
 - `rbx ui StarterGui.Shop` prints a whole UI with its layout, text and colors. Add `-p 1` for the running client, with sizes in pixels.
 - `rbx go A B C` walks and jumps through several targets in order and says where the character fell, died or got stuck.
+- `rbx go` without Play plans the course in Edit and names the tightest jumps and the kill parts in the way.
 - `rbx perf -p 1 --seconds 5` (or `--server`) says in one call what limits the frame (CPU, GPU or a frame cap), splits it into scripts, physics, rendering, network and waiting, lists each script's exact time and allocations with its functions and `debug.profilebegin` labels, and tells what made the slowest frames long.
 - `rbx perf -p 1 --seconds 20 --a LUAU --b LUAU` lets two variants take turns and says which is faster and by how much, or that no difference can be measured. `rbx perf compare` does the same for saved captures.
 - Measuring works in a Studio window nobody clicked. On Windows `rbx perf`, recordings and Luau that times frames lift Studio's limit on unfocused windows only while they measure. Where that is not possible the reply says that the window was held.
@@ -39,6 +48,7 @@
 - **A design becomes Roblox UI.** `rbx mip StarterGui -m Shop.html --push` turns an HTML page into a ScreenGui in Scale, and `rbx sc -p 1 --like Shop.html` names every box and text that is off from the design, or from a picture of it.
 - **NPCs and values over time.** `rec(workspace.Enemies)` in Play says which NPCs got stuck, fell, stood in walls, shook or turned back and forth, and where. `rec("boss", function() return { phase = boss.Phase } end)` lists how any value changed.
 - **What a game sounds like.** `rbx rf SoundService` and `rbx rf FILE|ASSET_ID` tell length, loudness, hits, loops and faults of sounds without Studio. `rbx re` lists the sounds that played, when, how loud at the player's ear and what was wrong with them, and when the camera shook. On Windows it also hears clicks and crackling in the recording.
+- **Cars, lifts and ragdolls in numbers.** `rec(workspace.Car)` in Play tells top speed, acceleration, stopping distance, turning circle, whether it shakes, tips or stutters on a client, where a lift stops, what broke off and who was left behind.
 - **Several servers without Play.** `rbx l "local a, b = server(), server() ..."` loads your modules once per server in Edit, with memory stores, data stores and messages the servers share for that run. Test parties, matchmaking, global events and session locks there, with players who join, a server that crashes and time that is skipped.
 - **A client that cheats.** `rbx lc 'return fuzz(REMOTE, GOOD ARGUMENTS)'` sends a remote every kind of wrong argument and 50 calls at once, and returns what the server answered.
 - `rbx lc --times 5 LUAU` runs the same code five times at once and counts the answers, and `--server LUAU` shows a server value before and after it: `server: 500 -> 400`.
@@ -51,9 +61,11 @@
 - **Studio on Linux.** `rbx so`, `rbx ro` and every command that opens the place start Studio through Vinegar, and `rbx setup` installs the plugin there once Studio has run. `rbx gfx` and `rbx net` work too.
 - `rbx sc` works on Linux, and on a Mac without the Screen Recording permission: Studio itself takes the picture of the 3D view with the game's interface.
 - Edits can change a value from what it is: `Position.Y+=2`, `Position+=0,2,0`, `Size*=1.5`, `@Price*=2` or `Tags+=Lava`, for one instance or every `--where` match.
+- `ba` and `bs` place attachments with `WorldPosition`, `WorldCFrame`, `WorldAxis`, `Axis` and `SecondaryAxis`, and take `inf` for forces and torques (`MaxAxesForce=inf,0,inf`).
 
 ### Improvements
 
+- `rbx f --count-by` counts by several fields at once, and queries can follow references, such as `Part0.Anchored=true`.
 - `rbx mip` and `rbx bim` take `--push`, which puts the imported model into Studio too.
 - Starting, stopping and restarting Play no longer adds waits of its own. In an empty place Play starts in about 2 seconds and stops in half a second.
 - Starting Play returns when every player stands in the game with stats, tools and UI. `rbx play -r` repeats the last start's options, and `--remember` keeps a start condition for the project.
@@ -174,6 +186,11 @@
 
 ### Bug fixes
 
+- Pushes go through while other programs write script files, and what a command did not send stays a change of the files.
+- A value newly added to a project file that Studio changed as well is named as a conflict instead of overwriting Studio's.
+- Editing one of several instances with the same name changes the right one, also when Studio lists them in another order. An edit that could mean several is refused, and Studio stays unchanged.
+- Pushing an edit no longer fails because a sibling of the same name was deleted in Studio.
+- Setting `Friction`, `Density` or `Mass` of a part is refused with the `CustomPhysicalProperties` form that works, and places built from the files hold welded parts where they stand.
 - Opening a project in the editor no longer deletes `RENIUM/map.md`.
 - When a service's store file is gone, its edited scripts are still merged and keep their instances once Studio's copy of the store is taken. A push whose stores are all missing is refused and changes no file.
 - A place built with `rbx build` from a project that sets Lighting opens in Studio with exactly those values, without an added ColorGrading or Bloom.
