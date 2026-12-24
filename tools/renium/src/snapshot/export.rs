@@ -1076,6 +1076,9 @@ impl ExportProjectStage {
             staged.insert(relative.clone(), current[&relative].clone());
         }
         let guard = self.pull_guard.take();
+        if let Some(guard) = &guard {
+            guard.leave_unkept(project_root, &self.project_root, (&current, &mut staged))?;
+        }
         if self.stops_at_local_work
             && let Some(guard) = &guard
         {
@@ -1717,6 +1720,8 @@ type SyncedCheck = dyn Fn(&Path, Option<&PublishEntryState>) -> bool + Send + Sy
 pub(crate) struct PullGuard {
     synced: Arc<SyncedCheck>,
     last_sync: Option<SyncedFiles>,
+    leaves_missing_stores: bool,
+    unkept: Option<PathBuf>,
 }
 
 #[derive(Clone, Default)]
@@ -1740,7 +1745,7 @@ pub(crate) fn is_store_path(path: &Path) -> bool {
 }
 
 /// A store file the project lost holds no local work and its absence can
-/// never reach Studio, so a pull writes it again.
+/// never reach Studio, so a pull that was asked for writes it again.
 fn missing_store(path: &Path, local: &BTreeMap<PathBuf, PublishEntryState>) -> bool {
     !local.contains_key(path) && is_store_path(path)
 }
@@ -1752,7 +1757,50 @@ impl PullGuard {
         Self {
             synced: Arc::new(synced),
             last_sync: None,
+            leaves_missing_stores: false,
+            unkept: None,
         }
+    }
+
+    /// As the pulls of a Live Sync take Studio's changes: they write no store
+    /// the project lost, whose file may be on its way back, and leave the
+    /// values that `unkept` lists.
+    pub(crate) fn of_live_sync(self, unkept: PathBuf) -> Self {
+        Self {
+            leaves_missing_stores: true,
+            unkept: Some(unkept),
+            ..self
+        }
+    }
+
+    /// Keeps the files' values in the staged stores where Studio holds what
+    /// it kept instead of them.
+    fn leave_unkept(
+        &self,
+        project_root: &Path,
+        stage_root: &Path,
+        (current, staged): (
+            &BTreeMap<PathBuf, PublishEntryState>,
+            &mut BTreeMap<PathBuf, PublishEntryState>,
+        ),
+    ) -> Result<()> {
+        let Some(unkept) = &self.unkept else {
+            return Ok(());
+        };
+        let mut known = crate::automation::reconcile::KnownUnkept::read(unkept.clone())?;
+        let mut left = Vec::new();
+        for (path, state) in staged.iter() {
+            if !is_store_path(path) || current.get(path).is_none_or(|held| held == state) {
+                continue;
+            }
+            let read = |root: &Path| Ok(fs::read(root.join(path))?);
+            if let Some(bytes) = known.stand_in(path, || read(project_root), || read(stage_root))? {
+                crate::system::files::atomic_write_file(&stage_root.join(path), &bytes)?;
+                left.push(path.clone());
+            }
+        }
+        known.save()?;
+        refresh_publish_hashes(stage_root, staged, &left)
     }
 
     pub(crate) fn synced(&self, path: &Path, state: Option<&PublishEntryState>) -> bool {
@@ -1772,7 +1820,7 @@ impl PullGuard {
         {
             if crate::automation::reconcile::derived_project_path(path)
                 || local.get(path) == incoming.get(path)
-                || missing_store(path, local)
+                || !self.leaves_missing_stores && missing_store(path, local)
                 || self.synced(path, local.get(path))
             {
                 continue;
@@ -1809,6 +1857,8 @@ impl SyncedFiles {
                 publish_digest(state) == hashes.get(path).map(String::as_str)
             }),
             last_sync: Some(self.clone()),
+            leaves_missing_stores: false,
+            unkept: Some(self.path.with_extension("").with_extension("unkept")),
         }
     }
 
@@ -1879,8 +1929,47 @@ impl SyncedFiles {
             .ok()
             .filter(intact)
             .or_else(|| {
-                crate::automation::reconcile::recorded_store(&self.path, path).filter(intact)
+                use crate::automation::reconcile::{SnapshotEntry, recorded_files};
+                let recorded = recorded_files(&self.path, &[path.to_path_buf()]);
+                match recorded?.entries.remove(path)? {
+                    SnapshotEntry::File(bytes) => Some(bytes).filter(intact),
+                    _ => None,
+                }
             })
+    }
+
+    /// The same files as the state at `path`, with the stores they name kept.
+    pub(crate) fn copy_to(&self, path: &Path) -> Result<Self> {
+        use crate::automation::reconcile::{SnapshotEntry, recorded_files};
+        crate::system::files::atomic_write_file(path, &rmp_serde::to_vec(&*self.hashes)?)?;
+        let kept = synced_stores(&self.path);
+        let unkept = (self.hashes.iter())
+            .filter(|(path, digest)| is_store_path(path) && !kept.join(digest).exists())
+            .map(|(path, _)| path.clone())
+            .collect::<Vec<_>>();
+        let recorded = (!unkept.is_empty())
+            .then(|| recorded_files(&self.path, &unkept))
+            .flatten();
+        for (path, entry) in recorded.into_iter().flat_map(|files| files.entries) {
+            if let SnapshotEntry::File(bytes) = entry
+                && self.hashes.get(&path) == Some(&sha256_hex(&bytes))
+            {
+                self.keep_store(&bytes)?;
+            }
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            hashes: Arc::clone(&self.hashes),
+        })
+    }
+
+    pub(crate) fn keep_store(&self, bytes: &[u8]) -> Result<()> {
+        let copy = synced_stores(&self.path).join(sha256_hex(bytes));
+        if copy.exists() {
+            return Ok(());
+        }
+        fs::create_dir_all(synced_stores(&self.path))?;
+        crate::system::files::atomic_write_file(&copy, bytes)
     }
 }
 
@@ -4924,6 +5013,18 @@ mod publication_tests {
             );
         }
         assert!(!fixture.root.join(&gone).exists());
+        let store = PathBuf::from("instances/ReplicatedStorage.renium");
+        let lost = SyncedFiles {
+            path: PathBuf::new(),
+            hashes: Arc::new([(store.clone(), sha256_hex(b"store"))].into()),
+        };
+        let incoming = [(store.clone(), file_publish_state(b"store"))].into();
+        for (guard, left) in [
+            (lost.guard(), vec![]),
+            (lost.guard().of_live_sync(PathBuf::new()), vec![store]),
+        ] {
+            assert_eq!(guard.changes(&BTreeMap::new(), &incoming).0, left);
+        }
         assert!(published.changed_roots.contains(&gone));
         assert!(published.expected[&gone].is_none());
     }

@@ -2,13 +2,17 @@
 //! how to start it again, the scripts that changed since, and the agents that
 //! work in it.
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
 use super::{PlayLaunchPlan, Saves, SavesMode};
-use crate::daemon::{Caller, request_caller};
+use crate::daemon::{Caller, is_process_alive, request_caller};
+use crate::studio::bridge::BridgeServer;
 use crate::system::LockRecover;
+
+/// What a session that ended with its Studio is said to have done.
+pub(crate) const STUDIO_CLOSED: &str = "ended when its Studio closed";
 
 struct Event {
     at: Instant,
@@ -32,22 +36,30 @@ impl Event {
     }
 }
 
+enum End {
+    Command(&'static str, Event),
+    StudioClosed,
+}
+
 struct Session {
+    project: Option<PathBuf>,
+    studio: u32,
     plan: PlayLaunchPlan,
     saves: Saves,
     began: Event,
-    ended: Option<(&'static str, Event)>,
+    ended: Option<End>,
     outdated: bool,
     changed: Vec<String>,
     /// The agents in it, each with how many of `changed` it was told of.
     agents: HashMap<String, usize>,
-    /// The agents of the session before this one that were not told yet.
+    /// The agents that were not told yet that the session they worked in, the
+    /// one before this or this one with its Studio, is gone.
     lost: HashSet<String>,
 }
 
 static SESSIONS: LazyLock<Mutex<HashMap<String, Session>>> = LazyLock::new(Default::default);
 
-pub(super) fn began(edit_runtime_id: &str, plan: PlayLaunchPlan, mut saves: Saves) {
+pub(super) fn began(studio: u32, edit_runtime_id: &str, plan: PlayLaunchPlan, mut saves: Saves) {
     if saves.mode == SavesMode::Fresh {
         saves.mode = SavesMode::Copy;
     }
@@ -63,6 +75,8 @@ pub(super) fn began(edit_runtime_id: &str, plan: PlayLaunchPlan, mut saves: Save
     sessions.insert(
         edit_runtime_id.to_string(),
         Session {
+            project: crate::app::context::project_override(),
+            studio,
             plan,
             saves,
             agents: HashMap::from([(began.by.agent.clone(), 0)]),
@@ -85,15 +99,64 @@ pub(super) fn ended(edit_runtime_id: &str, restarts: bool) {
             session.lost.remove(&event.by.agent);
         }
         let how = if restarts { "restarted" } else { "stopped" };
-        session.ended = Some((how, event));
+        session.ended = Some(End::Command(how, event));
+    }
+}
+
+impl Session {
+    fn how_it_ended(&self) -> Option<String> {
+        Some(match self.ended.as_ref()? {
+            End::Command(how, event) => format!("Play was {how} {}", event.told()),
+            End::StudioClosed => format!("The Play started {} {STUDIO_CLOSED}", self.began.told()),
+        })
     }
 }
 
 /// When and by which command the last session of a window ended.
 pub(crate) fn how_it_ended(edit_runtime_id: &str) -> Option<String> {
-    let sessions = SESSIONS.lock_recover();
-    let (how, event) = sessions.get(edit_runtime_id)?.ended.as_ref()?;
-    Some(format!("Play was {how} {}", event.told()))
+    SESSIONS.lock_recover().get(edit_runtime_id)?.how_it_ended()
+}
+
+/// The window a project works in takes over the session of the project's
+/// Studio that closed, so a restart starts it as it was. An agent that worked
+/// in it while it ran is told once that it is gone.
+pub(crate) fn lost_with_studio(
+    bridge: &BridgeServer,
+    edit_runtime_id: &str,
+    project: &Path,
+) -> Option<String> {
+    let runs = |window: &str, studio: u32| bridge.is_connected(window) || is_process_alive(studio);
+    take_over_closed(edit_runtime_id, project, runs)
+}
+
+fn take_over_closed(
+    edit_runtime_id: &str,
+    project: &Path,
+    runs: impl Fn(&str, u32) -> bool,
+) -> Option<String> {
+    let mut sessions = SESSIONS.lock_recover();
+    let closed = sessions.iter().find(|(window, session)| {
+        *window != edit_runtime_id
+            && session.project.as_deref() == Some(project)
+            && !runs(window, session.studio)
+    });
+    if let Some(window) = closed.map(|(window, _)| window.clone()) {
+        let mut session = sessions.remove(&window)?;
+        if session.ended.is_none() {
+            session.ended = Some(End::StudioClosed);
+            session
+                .lost
+                .extend(session.agents.drain().map(|(agent, _)| agent));
+        }
+        sessions
+            .entry(edit_runtime_id.to_string())
+            .or_insert(session);
+    }
+    let session = sessions.get_mut(edit_runtime_id)?;
+    let agent = request_caller().unwrap_or_default().agent;
+    (matches!(session.ended, Some(End::StudioClosed)) && session.lost.remove(&agent))
+        .then(|| session.how_it_ended())
+        .flatten()
 }
 
 /// The place changed, so a session of this window plays what it was before.
@@ -198,7 +261,7 @@ mod tests {
                 mode: SavesMode::Real,
                 block_http: false,
             };
-            began(window, PlayLaunchPlan::Play, saves);
+            began(7, window, PlayLaunchPlan::Play, saves);
         };
         let hears = |agent: &str, process: u32| by(agent, process, "l", || news(window, false));
         let nothing = Vec::<String>::new();
@@ -230,5 +293,48 @@ mod tests {
         by("", 12, "play -r", begin);
         assert_eq!(hears("", 12), nothing);
         assert_eq!(hears("", 13), [restart]);
+    }
+
+    #[test]
+    fn the_next_window_of_a_project_takes_over_the_session_of_a_closed_studio() {
+        let start = |agent: &str, window: &str, project: &str| {
+            let _selection =
+                crate::app::context::select_automation_for_thread(None, project.into(), None);
+            let saves = Saves {
+                mode: SavesMode::Copy,
+                block_http: false,
+            };
+            by(agent, 1, "play -s", || {
+                began(7, window, PlayLaunchPlan::Multi(2), saves)
+            });
+        };
+        let hears = |agent: &str, window: &str, project: &str, runs: bool| {
+            by(agent, 2, "sc", || {
+                take_over_closed(window, Path::new(project), |_, _| runs)
+            })
+        };
+        let gone = Some("The Play started 0 s ago by `rbx play -s` ended when its Studio closed");
+
+        start("ann", "closed-1", "game");
+        by("bob", 1, "l", || news("closed-1", false));
+        assert_eq!(hears("ann", "closed-2", "game", true), None);
+        assert_eq!(hears("ann", "closed-2", "other", false), None);
+        assert_eq!(hears("eve", "closed-2", "game", false), None);
+        assert_eq!(hears("ann", "closed-2", "game", false).as_deref(), gone);
+        assert_eq!(hears("ann", "closed-2", "game", false), None);
+        assert_eq!(how_it_ended("closed-2").as_deref(), gone);
+        let (plan, saves) = launched_as("closed-2").unwrap();
+        assert_eq!(
+            (plan, saves.mode),
+            (PlayLaunchPlan::Multi(2), SavesMode::Copy)
+        );
+
+        // A new start tells the others that theirs is gone, and a stopped
+        // session only leaves how it was started.
+        start("ann", "closed-2", "game");
+        assert_eq!(by("bob", 3, "l", || news("closed-2", false)).len(), 1);
+        by("ann", 4, "play -x", || ended("closed-2", false));
+        assert_eq!(hears("bob", "closed-3", "game", false), None);
+        assert!(launched_as("closed-3").is_some());
     }
 }

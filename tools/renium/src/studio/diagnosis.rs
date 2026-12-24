@@ -288,6 +288,89 @@ fn studio_log_startup(pid: u32, started_unix: Option<u64>) -> Option<String> {
     Some(String::from_utf8_lossy(&head).into_owned())
 }
 
+/// Closing a test logs far less than this.
+const LOG_END_BYTES: u64 = 4 * 1024 * 1024;
+
+fn studio_log_end(pid: u32) -> Option<String> {
+    let log = studio_log_for_process(pid, studio_process_started_unix(pid))?;
+    let mut file = std::fs::File::open(log).ok()?;
+    let length = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(length.saturating_sub(LOG_END_BYTES)))
+        .ok()?;
+    let mut end = Vec::new();
+    file.read_to_end(&mut end).ok()?;
+    Some(String::from_utf8_lossy(&end).into_owned())
+}
+
+/// What held up the end of a test that was stopped at `began`, such as a
+/// script's `BindToClose`. The log of a Studio on a Mac does not say it.
+pub(crate) fn close_waits(pid: u32, began: SystemTime) -> Vec<String> {
+    let began = crate::app::report::utc_stamp(began);
+    studio_log_end(pid).map_or_else(Vec::new, |text| close_waits_in_log(&text, &began))
+}
+
+struct CloseWait<'a> {
+    what: &'a str,
+    since: f64,
+    ended: Option<(f64, &'a str)>,
+}
+
+/// Longer than any stop: such a wait is one of an earlier test.
+const LONGEST_CLOSE_SECONDS: f64 = 60.0;
+
+fn close_waits_in_log(text: &str, began: &str) -> Vec<String> {
+    let mut waits = Vec::<CloseWait>::new();
+    let mut now = 0.0;
+    for line in text.lines() {
+        let mut columns = line.splitn(3, ',');
+        let (Some(stamp), Some(clock), Some(rest)) =
+            (columns.next(), columns.next(), columns.next())
+        else {
+            continue;
+        };
+        let Ok(clock) = clock.parse::<f64>() else {
+            continue;
+        };
+        now = clock;
+        let Some((_, event)) = rest.split_once("[FLog::CloseDataModel] Drain: ") else {
+            continue;
+        };
+        if let Some(what) = event.strip_prefix("waiting on ") {
+            waits.push(CloseWait {
+                what: what.strip_prefix("shutdown participant ").unwrap_or(what),
+                since: clock,
+                ended: None,
+            });
+            continue;
+        }
+        let ended = event.strip_prefix("completed ").map(|what| (what, "took"));
+        let cut = event.strip_prefix("failed ");
+        if let Some((what, how)) = ended.or(cut.map(|what| (what, "was cut off after")))
+            && let Some(at) = waits
+                .iter()
+                .position(|wait| wait.what == what && wait.ended.is_none())
+        {
+            if stamp.get(..19) < began.get(..19) {
+                waits.remove(at);
+            } else {
+                waits[at].ended = Some((clock, how));
+            }
+        }
+    }
+    let mut said = waits
+        .iter()
+        .filter_map(|wait| {
+            let (end, how) = wait.ended.unwrap_or((now, "was still running after"));
+            let seconds = end - wait.since;
+            (1.0..LONGEST_CLOSE_SECONDS)
+                .contains(&seconds)
+                .then(|| format!("{} {how} {seconds:.0} s", wait.what))
+        })
+        .collect::<Vec<_>>();
+    said.dedup();
+    said
+}
+
 pub(crate) fn studio_open_failure(pid: u32, started_unix: Option<u64>) -> Option<String> {
     open_failure_in_log(&studio_log_startup(pid, started_unix)?)
 }
@@ -700,6 +783,8 @@ fn prompt_note(prompts: &PermissionPrompts) -> String {
     }
 }
 
+pub(crate) const NOT_OPEN: &str = "is not open in Studio";
+
 fn verdict_text(observation: &Observation<'_>) -> String {
     if !observation.studio_running
         && let Some(reason) = &observation.prompts.launch_block
@@ -729,9 +814,7 @@ fn failure_verdict(observation: &Observation<'_>) -> Option<String> {
                 open.join(", ")
             ),
         };
-        return Some(format!(
-            "{place} is not open in Studio; `rbx ro` opens it.{others}"
-        ));
+        return Some(format!("{place} {NOT_OPEN}; `rbx ro` opens it.{others}"));
     }
     if !observation.studio_running {
         return Some(
@@ -1385,6 +1468,40 @@ mod tests {
         assert!(super::last_progress(&log).unwrap().starts_with("Opening"));
         log.push_str("2026-12-20T23:33:48Z,27 [telemetryLog] State: OpenPlaceSuccess\n");
         assert_eq!(super::place_open_pending_in_log(&log), None);
+    }
+
+    #[test]
+    fn a_slow_stop_names_what_it_waited_for() {
+        let line = |second: u32, event: &str| {
+            let clock = second + 100;
+            format!(
+                "2026-12-24T00:{:02}:{:02}.786Z,{clock}.786957,448c,6,Warning [FLog::CloseDataModel] Drain: {event}\n",
+                second / 60,
+                second % 60
+            )
+        };
+        let log = [
+            line(1, "waiting on BindToClose in ServerScriptService.Lost"),
+            line(2, "waiting on BindToClose in ServerScriptService.Old"),
+            line(9, "completed BindToClose in ServerScriptService.Old"),
+            line(80, "waiting on shutdown participant DataStoreService"),
+            line(80, "waiting on BindToClose in ServerScriptService.Saves"),
+            line(80, "waiting on BindToClose in ServerScriptService.Bye"),
+            line(80, "completed BindToClose in ServerScriptService.Bye"),
+            line(80, "waiting on BindToClose in ServerScriptService.Stats"),
+            line(80, "asked 21 participants, 1 reported outstanding work"),
+            line(84, "completed DataStoreService"),
+            line(110, "failed BindToClose in ServerScriptService.Saves"),
+        ]
+        .concat();
+        assert_eq!(
+            super::close_waits_in_log(&log, "2026-12-24T00:01:19Z"),
+            [
+                "DataStoreService took 4 s",
+                "BindToClose in ServerScriptService.Saves was cut off after 30 s",
+                "BindToClose in ServerScriptService.Stats was still running after 30 s",
+            ]
+        );
     }
 
     #[test]

@@ -3178,7 +3178,6 @@ pub(crate) fn bytecode_export_place(mut args: BytecodeExportPlaceArgs) -> Result
         .parent()
         .and_then(|folder| canonical_path(folder).ok())
         .is_some_and(|folder| folder.starts_with(&project_root));
-    let replaced = output.exists();
     let built_from = kept_in_project
         .then(|| crate::snapshot::export::collect_publish_hashes(&project_root, &scopes))
         .transpose()?;
@@ -3197,13 +3196,7 @@ pub(crate) fn bytecode_export_place(mut args: BytecodeExportPlaceArgs) -> Result
     place.notes.extend(unbuilt);
     let instances = place.write(&project_root, &args.output, format)?;
     if let Some(files) = built_from {
-        crate::automation::reconcile::remember_place(
-            &project_root,
-            &output,
-            replaced,
-            &scopes,
-            &files,
-        )?;
+        crate::automation::reconcile::remember_place(&project_root, &output, &scopes, &files)?;
     }
     let base_source = match args.base {
         Some(_) => "argument",

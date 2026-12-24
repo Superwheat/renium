@@ -11,7 +11,7 @@ pub(crate) struct PairIdentity {
     pub(crate) local_file: Option<String>,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct LocalFileStamp {
     pub(crate) length: u64,
     pub(crate) modified_seconds: u64,
@@ -40,45 +40,6 @@ pub(crate) fn local_file_stamp(path: Option<&str>) -> Result<Option<LocalFileSta
         modified_seconds: modified.as_secs(),
         modified_nanos: modified.subsec_nanos(),
     }))
-}
-
-pub(crate) fn local_file_digest(path: Option<&str>) -> Result<Option<String>> {
-    let Some(path) = path else {
-        return Ok(None);
-    };
-    let mut file = match fs::File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error).with_context(|| format!("Failed to open local place file {path}"));
-        }
-    };
-    let mut digest = Sha256::new();
-    let mut buffer = vec![0; 1024 * 1024];
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .with_context(|| format!("Failed to read local place file {path}"))?;
-        if read == 0 {
-            break;
-        }
-        digest.update(&buffer[..read]);
-    }
-    Ok(Some(format!("{:x}", digest.finalize())))
-}
-
-pub(crate) fn should_bootstrap_studio_from_editor(
-    mode: PairMode,
-    previous_runtime_id: Option<&str>,
-    current_runtime_id: Option<&str>,
-    previous_local_file_digest: Option<&str>,
-    current_local_file_digest: Option<&str>,
-) -> bool {
-    mode == PairMode::Reconcile
-        && previous_runtime_id.is_some()
-        && previous_runtime_id != current_runtime_id
-        && previous_local_file_digest.is_some()
-        && previous_local_file_digest == current_local_file_digest
 }
 
 impl PairIdentity {
@@ -257,6 +218,8 @@ pub(crate) struct PairRecord {
     pub(crate) resolution_required: bool,
     #[serde(default)]
     pub(crate) last_runtime_id: Option<String>,
+    /// The place file as an older Renium saw it. Nothing reads these; the
+    /// fields after them are found by their position.
     #[serde(default)]
     pub(crate) local_file_stamp: Option<LocalFileStamp>,
     #[serde(default)]
@@ -397,6 +360,14 @@ pub(crate) fn record_path(context: &BoundContext, key: &str) -> PathBuf {
 }
 
 pub(crate) fn load_record(context: &BoundContext, key: &str) -> Result<Option<PairRecord>> {
+    let record = read_record(context, key)?;
+    if let Some(record) = &record {
+        super::open_place::follow_save(context, key, record)?;
+    }
+    Ok(record)
+}
+
+pub(super) fn read_record(context: &BoundContext, key: &str) -> Result<Option<PairRecord>> {
     let path = record_path(context, key);
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
@@ -412,8 +383,6 @@ pub(crate) fn load_record(context: &BoundContext, key: &str) -> Result<Option<Pa
         && baseline.migrate_store_paths(Path::new(&context.root))?
     {
         record.studio_checkpoint = None;
-        record.local_file_stamp = None;
-        record.local_file_digest = None;
         write_record(context, key, &record)?;
     }
     if let Some(baseline) = record.baseline.as_ref()

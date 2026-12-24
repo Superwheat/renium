@@ -152,14 +152,35 @@ impl<'a> NewInstanceValues<'a> {
     }
 
     /// What differs between an instance of the files and Studio's once the
-    /// capture's instance holds the values left out of it. The instance is
-    /// left as it was captured.
+    /// capture's instance holds the values left out of it.
     pub(super) fn mismatch(
         &self,
         before: Option<(&SettingsBytecode, usize)>,
         (desired, desired_index): (&SettingsBytecode, usize),
         (observed, observed_index): (&mut SettingsBytecode, usize),
     ) -> Option<String> {
+        let sides = (desired, desired_index);
+        self.with_left_out(sides, (observed, observed_index), |observed| match before {
+            Some((before, before_index)) => changed_instance_mismatch(
+                before,
+                before_index,
+                desired,
+                desired_index,
+                observed,
+                observed_index,
+            ),
+            None => added_instance_mismatch(desired, desired_index, observed, observed_index),
+        })
+    }
+
+    /// `read` of Studio's side while the capture's instance holds the values
+    /// left out of it. The instance is left as it was captured.
+    pub(super) fn with_left_out<T>(
+        &self,
+        (desired, desired_index): (&SettingsBytecode, usize),
+        (observed, observed_index): (&mut SettingsBytecode, usize),
+        read: impl FnOnce(&SettingsBytecode) -> T,
+    ) -> T {
         let wanted = &desired.instances[desired_index];
         let held = &mut observed.instances[observed_index];
         let left_out = wanted
@@ -176,22 +197,12 @@ impl<'a> NewInstanceValues<'a> {
         for (name, value) in &restored {
             held.properties.insert(name.clone(), value.clone());
         }
-        let mismatch = match before {
-            Some((before, before_index)) => changed_instance_mismatch(
-                before,
-                before_index,
-                desired,
-                desired_index,
-                observed,
-                observed_index,
-            ),
-            None => added_instance_mismatch(desired, desired_index, observed, observed_index),
-        };
+        let answer = read(observed);
         let held = &mut observed.instances[observed_index].properties;
         for (name, _) in restored.iter().rev() {
             held.remove(name);
         }
-        mismatch
+        answer
     }
 }
 
@@ -266,6 +277,16 @@ pub(crate) fn snapshots_equivalent(
     Ok(snapshot_differences(left, right)?.is_empty())
 }
 
+/// Whether `path` is a folder on one side and nothing on the other. A folder
+/// is no more than what is in it: a capture of Studio has one for every
+/// service, and Git keeps no empty one.
+pub(crate) fn only_a_folder(left: &ProjectSnapshot, right: &ProjectSnapshot, path: &Path) -> bool {
+    matches!(
+        (left.entries.get(path), right.entries.get(path)),
+        (Some(SnapshotEntry::Directory), None) | (None, Some(SnapshotEntry::Directory))
+    )
+}
+
 pub(crate) fn snapshot_path_differences(
     left: &ProjectSnapshot,
     right: &ProjectSnapshot,
@@ -288,71 +309,6 @@ pub(crate) fn snapshot_path_differences(
             None => snapshot_entry_equivalent(path, ours, theirs, None)?,
         };
         if !equivalent {
-            differences.push(path.clone());
-        }
-    }
-    differences.sort();
-    Ok(differences)
-}
-
-/// Full reconciliation comparison, with only this commit's reported pending
-/// fields masked in a temporary document. Extra instances and unrelated fields
-/// still use the ordinary whole-store comparison. Nothing masked is published.
-pub(crate) fn reconciled_path_differences(
-    observed: &ProjectSnapshot,
-    desired: &ProjectSnapshot,
-    paths: &HashSet<PathBuf>,
-    pending: &[PendingImportFields],
-) -> Result<Vec<PathBuf>> {
-    if pending.is_empty() {
-        let mut differences = snapshot_path_differences(desired, observed, paths)?;
-        differences.retain(|path| {
-            let is_store = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(is_service_settings_file_name);
-            if !is_store {
-                return true;
-            }
-            let (Some(expected), Some(actual)) =
-                (desired.entries.get(path), observed.entries.get(path))
-            else {
-                return true;
-            };
-            let (Ok(expected), Ok(actual)) = (
-                settings_document(Some(expected)),
-                settings_document(Some(actual)),
-            ) else {
-                return true;
-            };
-            !differs_only_in_externally_managed_fields(&expected, &actual)
-        });
-        return Ok(differences);
-    }
-    let mut differences = Vec::new();
-    for path in paths {
-        let actual = observed.entries.get(path);
-        let expected = desired.entries.get(path);
-        let comparison = if path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(is_service_settings_file_name)
-            && actual.is_some()
-            && expected.is_some()
-        {
-            let expected = settings_document(expected)?;
-            let mut actual = settings_document(actual)?;
-            if align_settings_ids_to_reference(&expected, &mut actual) {
-                mask_reported_pending_fields(path, &expected, &mut actual, pending)?;
-                align_externally_managed_root_properties(&expected, &mut actual);
-                Some(SnapshotEntry::File(encode_settings_bytecode(&actual)?))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if !snapshot_entry_equivalent(path, comparison.as_ref().or(actual), expected, None)? {
             differences.push(path.clone());
         }
     }
@@ -653,6 +609,7 @@ fn verify_snapshot_delta(
         .iter()
         .filter(|path| {
             !entries_equivalent(path, before.entries.get(*path), desired.entries.get(*path))
+                && !only_a_folder(before, desired, path)
         })
         .collect::<HashSet<_>>();
     let mut job_paths = asked
@@ -1224,7 +1181,7 @@ fn keep_reference_externally_managed_properties(
     }
 }
 
-fn mask_reported_pending_fields(
+pub(super) fn mask_reported_pending_fields(
     path: &Path,
     desired: &SettingsBytecode,
     observed: &mut SettingsBytecode,
@@ -1676,12 +1633,57 @@ pub(crate) fn expected_map_mismatch(
     properties: bool,
     instance: &SettingsBytecodeInstance,
 ) -> Option<String> {
+    let name = unlike_expected(expected, actual, properties, instance).next()?;
+    let actual = verification_value(actual, name, properties);
+    Some(retention_mismatch(name, expected.get(name), actual))
+}
+
+/// The attributes (`true`) and properties in which Studio's instance has not
+/// what the files have, of those that changed since `before`.
+pub(super) fn unlike_fields(
+    before: Option<&SettingsBytecodeInstance>,
+    wanted: &SettingsBytecodeInstance,
+    held: &SettingsBytecodeInstance,
+) -> Vec<(bool, String)> {
+    if before.is_some_and(|before| crate::settings::held::stands_unchanged(&before.properties)) {
+        return Vec::new();
+    }
+    let mut unlike = Vec::new();
+    for attribute in [false, true] {
+        let values = |instance: &'_ SettingsBytecodeInstance| {
+            if attribute {
+                instance.attributes.clone()
+            } else {
+                instance.properties.clone()
+            }
+        };
+        let (wanted_values, held_values) = (values(wanted), values(held));
+        let names = match before.map(values) {
+            Some(was) => unlike_changed(&was, &wanted_values, &held_values, !attribute, wanted)
+                .cloned()
+                .collect::<Vec<_>>(),
+            None => unlike_expected(&wanted_values, &held_values, !attribute, wanted)
+                .cloned()
+                .collect(),
+        };
+        unlike.extend(names.into_iter().map(|name| (attribute, name)));
+    }
+    unlike
+}
+
+/// The names under which `actual` holds something else than `expected`.
+fn unlike_expected<'a>(
+    expected: &'a Map<String, Value>,
+    actual: &'a Map<String, Value>,
+    properties: bool,
+    instance: &'a SettingsBytecodeInstance,
+) -> impl Iterator<Item = &'a String> {
     let class_name = &instance.class_name;
-    expected.iter().find_map(|(name, value)| {
+    let unlike = move |name: &String, value: &Value| {
         // A value Studio holds as the files spell it is retained, whatever
         // the rules below say of its property.
         if actual.get(name) == Some(value) {
-            return None;
+            return false;
         }
         if properties
             && name == "PhysicsGrid"
@@ -1689,16 +1691,16 @@ pub(crate) fn expected_map_mismatch(
                 class_name, expected, actual,
             )
         {
-            return None;
+            return false;
         }
         if !properties && crate::settings::equivalence::is_engine_managed_attribute(name) {
-            return None;
+            return false;
         }
         if properties
             && (verification_skips_property(instance, name, expected)
                 || crate::settings::equivalence::reconciliation_property_is_metadata(name, value))
         {
-            return None;
+            return false;
         }
         let actual = verification_value(actual, name, properties);
         if properties
@@ -1706,14 +1708,16 @@ pub(crate) fn expected_map_mismatch(
             && (crate::settings::equivalence::capture_may_omit(class_name, name)
                 || root_field_push_never_sends(instance, name))
         {
-            return None;
+            return false;
         }
         if properties && saved_field_without_plugin_api(class_name, name) {
-            return None;
+            return false;
         }
-        (!verification_values_equal(properties, class_name, name, Some(value), actual))
-            .then(|| retention_mismatch(name, Some(value), actual))
-    })
+        !verification_values_equal(properties, class_name, name, Some(value), actual)
+    };
+    (expected.iter())
+        .filter(move |(name, value)| unlike(name, value))
+        .map(|(name, _)| name)
 }
 
 fn is_blank_scalar(value: &Value) -> bool {
@@ -1744,14 +1748,31 @@ pub(crate) fn changed_map_mismatch(
     properties: bool,
     instance: &SettingsBytecodeInstance,
 ) -> Option<String> {
-    if before == desired {
-        return None;
-    }
-    let mut names = before.keys().chain(desired.keys()).collect::<Vec<_>>();
+    let name = unlike_changed(before, desired, observed, properties, instance).next()?;
+    let (expected, actual) = (
+        verification_value(desired, name, properties),
+        verification_value(observed, name, properties),
+    );
+    Some(retention_mismatch(name, expected, actual))
+}
+
+/// The names whose change from `before` to `desired` `observed` has not.
+fn unlike_changed<'a>(
+    before: &'a Map<String, Value>,
+    desired: &'a Map<String, Value>,
+    observed: &'a Map<String, Value>,
+    properties: bool,
+    instance: &'a SettingsBytecodeInstance,
+) -> impl Iterator<Item = &'a String> {
+    let mut names = if before == desired {
+        Vec::new()
+    } else {
+        before.keys().chain(desired.keys()).collect::<Vec<_>>()
+    };
     names.sort();
     names.dedup();
     let class_name = &instance.class_name;
-    names.into_iter().find_map(|name| {
+    let unlike = move |name: &String| {
         // Voxel replacement schedules a collision-cache rebuild. A physics-only
         // write still needs exact readback; matching voxels alone cannot verify it.
         if properties
@@ -1761,18 +1782,18 @@ pub(crate) fn changed_map_mismatch(
                 class_name, desired, observed,
             )
         {
-            return None;
+            return false;
         }
         if !properties && crate::settings::equivalence::is_engine_managed_attribute(name) {
-            return None;
+            return false;
         }
         if properties && verification_skips_property(instance, name, desired) {
-            return None;
+            return false;
         }
         let previous = verification_value(before, name, properties);
         let expected = verification_value(desired, name, properties);
         if verification_values_equal(properties, class_name, name, previous, expected) {
-            return None;
+            return false;
         }
         let actual = verification_value(observed, name, properties);
         if properties
@@ -1780,10 +1801,10 @@ pub(crate) fn changed_map_mismatch(
             && (crate::settings::equivalence::capture_may_omit(class_name, name)
                 || root_field_push_never_sends(instance, name))
         {
-            return None;
+            return false;
         }
         if properties && saved_field_without_plugin_api(class_name, name) {
-            return None;
+            return false;
         }
         if properties
             && expected.is_none()
@@ -1791,7 +1812,7 @@ pub(crate) fn changed_map_mismatch(
                 crate::editor::review::is_engine_managed_editor_property(class_name, name, database)
             })
         {
-            return None;
+            return false;
         }
         // A record that leaves the field out says nothing about it: the files
         // never state a field that does not serialize (HumanoidDescription's
@@ -1804,7 +1825,7 @@ pub(crate) fn changed_map_mismatch(
                 name,
             )
         {
-            return None;
+            return false;
         }
         // A field the reflection database does not know yet (a Sound's
         // IsMutedForCapture on Studio 0.746) is enumerated by no capture, so
@@ -1818,13 +1839,13 @@ pub(crate) fn changed_map_mismatch(
                 crate::rbx::encode::rbx_property_descriptor(database, class_name, name).is_none()
             })
         {
-            return None;
+            return false;
         }
         // Property equivalence already accepts omitted class defaults.
         // Attribute absence still means deletion, including false/zero values.
-        (!verification_values_equal(properties, class_name, name, expected, actual))
-            .then(|| retention_mismatch(name, expected, actual))
-    })
+        !verification_values_equal(properties, class_name, name, expected, actual)
+    };
+    names.into_iter().filter(move |name| unlike(name))
 }
 
 pub(crate) fn snapshot_entry_equivalent(
@@ -1967,259 +1988,6 @@ pub(crate) fn retention_failure(
             .map(|details| format!(" ({details})"))
             .unwrap_or_default()
     )
-}
-
-pub(crate) fn snapshot_mismatch_details(
-    observed: &ProjectSnapshot,
-    expected: &ProjectSnapshot,
-    paths: &[PathBuf],
-) -> Result<Option<String>> {
-    let Some(path) = paths.iter().find(|path| {
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(is_service_settings_file_name)
-    }) else {
-        return Ok(None);
-    };
-    let database = rbx_reflection_database::get()?;
-    let observed_document = settings_document(observed.entries.get(path))?;
-    let mut expected_document = settings_document(expected.entries.get(path))?;
-    if observed_document.instances.len() != expected_document.instances.len() {
-        return Ok(Some(format!(
-            "Studio returned {} instances; expected {}",
-            observed_document.instances.len(),
-            expected_document.instances.len()
-        )));
-    }
-    if !align_settings_ids_to_reference(&observed_document, &mut expected_document) {
-        return Ok(Some(
-            "Studio returned instance identities that could not be aligned".to_string(),
-        ));
-    }
-    let expected_by_id = expected_document
-        .instances
-        .iter()
-        .enumerate()
-        .map(|(index, instance)| (instance.settings_id.as_str(), index))
-        .collect::<HashMap<_, _>>();
-    for (observed_index, observed) in observed_document.instances.iter().enumerate() {
-        let Some(expected_index) = expected_by_id.get(observed.settings_id.as_str()).copied()
-        else {
-            return Ok(Some(format!(
-                "Studio returned an unexpected instance identity at {}",
-                observed.name
-            )));
-        };
-        let expected = &expected_document.instances[expected_index];
-        if observed.name != expected.name
-            || observed.class_name != expected.class_name
-            || settings_parent_id(&observed_document, observed_index)
-                != settings_parent_id(&expected_document, expected_index)
-        {
-            return Ok(Some(format!(
-                "Studio returned a different structure at {}",
-                expected.name
-            )));
-        }
-        if is_reconciliation_protected_workspace_camera(&expected_document, expected_index) {
-            continue;
-        }
-        let instance_name = &expected.name;
-        let class_name = &expected_document.instances[expected_index].class_name;
-        for (kind, observed, expected) in [
-            ("property", &observed.properties, &expected.properties),
-            ("attribute", &observed.attributes, &expected.attributes),
-        ] {
-            let mut names = observed.keys().chain(expected.keys()).collect::<Vec<_>>();
-            names.sort();
-            names.dedup();
-            for name in names {
-                if kind == "attribute"
-                    && crate::settings::equivalence::is_engine_managed_attribute(name)
-                {
-                    continue;
-                }
-                if kind == "property"
-                    && expected_document.instances[expected_index]
-                        .parent_index
-                        .is_none()
-                    && is_externally_managed_editor_property(
-                        instance_name,
-                        class_name,
-                        std::slice::from_ref(instance_name),
-                        name,
-                    )
-                {
-                    continue;
-                }
-                if kind == "property"
-                    && !crate::settings::equivalence::reconciliation_property_compares(
-                        Some(database),
-                        class_name,
-                        name,
-                        observed
-                            .get(name)
-                            .or_else(|| expected.get(name))
-                            .unwrap_or(&Value::Null),
-                        observed.contains_key(name),
-                        expected.contains_key(name),
-                    )
-                {
-                    continue;
-                }
-                let observed_value = if kind == "property" {
-                    reconciliation_property_value(observed, name)
-                } else {
-                    observed.get(name)
-                };
-                let expected_value = if kind == "property" {
-                    reconciliation_property_value(expected, name)
-                } else {
-                    expected.get(name)
-                };
-                let retained = match (observed_value, expected_value) {
-                    (Some(observed), Some(expected)) if kind == "property" => {
-                        reconciliation_property_values_equal(
-                            &expected_document.instances[expected_index].class_name,
-                            name,
-                            Some(observed),
-                            Some(expected),
-                        )
-                    }
-                    (Some(observed), Some(expected)) => {
-                        reconciliation_values_equal(observed, expected, false)
-                    }
-                    (None, None) => true,
-                    (Some(observed), None) if kind == "property" => {
-                        crate::settings::equivalence::reconciliation_property_value_is_default(
-                            class_name, name, observed,
-                        )
-                    }
-                    (None, Some(expected)) if kind == "property" => {
-                        crate::settings::equivalence::reconciliation_property_value_is_default(
-                            class_name, name, expected,
-                        )
-                    }
-                    _ => false,
-                };
-                if !retained {
-                    let detail = match (observed_value, expected_value) {
-                        (None, Some(expected)) => format!(
-                            "is missing from Studio; the files have {}",
-                            reconcile_value_label(expected)
-                        ),
-                        (Some(observed), None) => {
-                            format!("was added by Studio as {}", reconcile_value_label(observed))
-                        }
-                        (Some(observed), Some(expected)) => format!(
-                            "is {}; expected {}",
-                            reconcile_value_label(observed),
-                            reconcile_value_label(expected)
-                        ),
-                        (None, None) => continue,
-                    };
-                    let mut path = Vec::new();
-                    let mut current = Some(expected_index);
-                    while let Some(index) = current {
-                        path.push(expected_document.instances[index].name.as_str());
-                        current = expected_document.instances[index].parent_index;
-                    }
-                    path.reverse();
-                    let _ = instance_name;
-                    return Ok(Some(format!("{}.{name} {kind} {detail}", path.join("/"))));
-                }
-            }
-        }
-        if !reconciliation_maps_equal(class_name, &expected.properties, &observed.properties)
-            || !reconciliation_values_map_equal(&expected.attributes, &observed.attributes)
-        {
-            let mut path = Vec::new();
-            let mut current = Some(expected_index);
-            while let Some(index) = current {
-                path.push(expected_document.instances[index].name.as_str());
-                current = expected_document.instances[index].parent_index;
-            }
-            path.reverse();
-            let mut one_sided = expected
-                .properties
-                .keys()
-                .filter(|name| !observed.properties.contains_key(*name))
-                .map(|name| format!("{name} (files only)"))
-                .chain(
-                    observed
-                        .properties
-                        .keys()
-                        .filter(|name| !expected.properties.contains_key(*name))
-                        .map(|name| format!("{name} (Studio only)")),
-                )
-                .collect::<Vec<_>>();
-            one_sided.sort();
-            return Ok(Some(format!(
-                "{} differs from the files: {}",
-                path.join("/"),
-                if one_sided.is_empty() {
-                    "same property set with different values".to_string()
-                } else {
-                    one_sided.join(", ")
-                }
-            )));
-        }
-    }
-    Ok(None)
-}
-
-pub(crate) fn reconcile_value_label(value: &Value) -> String {
-    match value {
-        Value::Null => "null".to_string(),
-        Value::Bool(value) => value.to_string(),
-        Value::Number(value) => value.to_string(),
-        Value::String(value) => format!("{value:?}"),
-        Value::Array(value) => format!("an array of {} values", value.len()),
-        Value::Object(value) if value.get("_type").and_then(Value::as_str) == Some("CFrame") => {
-            let components = value.get("components").and_then(Value::as_array);
-            format!(
-                "CFrame({})",
-                components
-                    .map(|values| values
-                        .iter()
-                        .map(reconcile_value_label)
-                        .collect::<Vec<_>>()
-                        .join(", "))
-                    .unwrap_or_else(|| "missing components".into())
-            )
-        }
-        Value::Object(value) if value.get("_type").and_then(Value::as_str) == Some("Float") => {
-            value
-                .get("value")
-                .and_then(Value::as_str)
-                .unwrap_or("invalid Float")
-                .to_string()
-        }
-        Value::Object(value) if value.get("_type").and_then(Value::as_str) == Some("Ref") => {
-            let id = value
-                .get("settingsId")
-                .or_else(|| value.get("instanceId"))
-                .and_then(Value::as_str)
-                .unwrap_or("none");
-            let path = value
-                .get("pathSegments")
-                .and_then(Value::as_array)
-                .map(|segments| {
-                    segments
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join(".")
-                })
-                .unwrap_or_default();
-            format!("Ref({id}, {path})")
-        }
-        Value::Object(value) => value
-            .get("name")
-            .and_then(Value::as_str)
-            .or_else(|| value.get("_type").and_then(Value::as_str))
-            .map_or_else(|| "an object".to_string(), |value| value.to_string()),
-    }
 }
 
 #[cfg(test)]

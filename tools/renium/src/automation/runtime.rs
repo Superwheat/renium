@@ -888,6 +888,7 @@ fn automation_pull_operation(
         &published.preserved,
         &published.settled,
     )?;
+    crate::automation::reconcile::learn_pulled(context, bridge, &published.settled)?;
     let mut result = pull_summary(&parsed_services, &published);
     if let Some((seq, runtime_id)) = pending_ack {
         let confirmed = pulled_services(context, parsed_services, &published.conflicts);
@@ -1720,7 +1721,10 @@ fn reuse_or_launch(
     own: bool,
 ) -> Result<Value> {
     let connected = connected_edit_studios(bridge);
-    if let Some(studio) = connected.iter().find(|studio| studio.target == target) {
+    // One that was just killed counts as connected until its memory is gone.
+    if let Some(studio) = (connected.iter())
+        .find(|studio| studio.target == target && crate::daemon::is_process_alive(studio.pid))
+    {
         return Ok(json!({
             "ok": true,
             "alreadyOpen": true,
@@ -2354,6 +2358,56 @@ fn luau_operation(
     Ok(answer)
 }
 
+fn push_operation(
+    context: &automation::BoundContext,
+    parameters: &Value,
+    bridge: &BridgeServer,
+    bridge_wait_seconds: f64,
+    reviewed: bool,
+) -> Result<Value> {
+    IMPORT_REPLY_PARAMETERS.with(|slot| *slot.borrow_mut() = Some(parameters.clone()));
+    let _reply = crate::system::files::OnDrop::new(|| {
+        IMPORT_REPLY_PARAMETERS.with(|slot| slot.borrow_mut().take());
+    });
+    bridge.wait_for_all_target(bridge_wait_seconds, BridgeTarget::Main)?;
+    let args = {
+        let _span = crate::app::profile::span("push arguments");
+        automation_push_args(context, parameters, reviewed)?
+    };
+    if args.verify {
+        let summary = push_editor_changes_with_warm_bridge(args, bridge)?;
+        return Ok(Value::Object(compact_push_summary(
+            &summary, parameters, false,
+        )));
+    }
+    let whole = !push_is_filtered(parameters);
+    let delta_services = if whole {
+        None
+    } else {
+        let _span = crate::app::profile::span("push delta services");
+        selected_push_delta_services(context, &args)?
+    };
+    let read_back = whole || delta_services.is_some();
+    let mut summary = crate::automation::reconcile::retry_where_studio_changed(|| {
+        let args = args.clone();
+        if whole {
+            push_project_replacement(context, bridge, &sync_services(), args)
+        } else if let Some(services) = &delta_services {
+            push_project_delta(context, bridge, services, args, None)
+        } else {
+            #[cfg(any(windows, target_os = "macos"))]
+            return crate::automation::reconcile::push_targeted(context, bridge, args);
+            #[cfg(not(any(windows, target_os = "macos")))]
+            push_editor_changes_with_warm_bridge(args, bridge)
+        }
+    })?;
+    crate::automation::reconcile::settle_unkept(context, bridge, &mut summary, Vec::new())?;
+    crate::automation::reconcile::note_sent_again(context, bridge, &mut summary)?;
+    Ok(Value::Object(compact_push_summary(
+        &summary, parameters, read_back,
+    )))
+}
+
 fn automation_dispatch_operation(
     operation: u16,
     context: &automation::BoundContext,
@@ -2454,46 +2508,7 @@ fn automation_dispatch_operation(
         }
         op::PULL => automation_pull_operation(context, parameters, bridge, bridge_wait_seconds)
             .map(|(result, _)| result),
-        op::PUSH => {
-            IMPORT_REPLY_PARAMETERS.with(|slot| *slot.borrow_mut() = Some(parameters.clone()));
-            let _reply = crate::system::files::OnDrop::new(|| {
-                IMPORT_REPLY_PARAMETERS.with(|slot| slot.borrow_mut().take());
-            });
-            bridge.wait_for_all_target(bridge_wait_seconds, BridgeTarget::Main)?;
-            let args = {
-                let _span = crate::app::profile::span("push arguments");
-                automation_push_args(context, parameters, reviewed)?
-            };
-            if args.verify {
-                let summary = push_editor_changes_with_warm_bridge(args, bridge)?;
-                return Ok(Value::Object(compact_push_summary(
-                    &summary, parameters, false,
-                )));
-            }
-            if !push_is_filtered(parameters) {
-                let summary = push_project_replacement(context, bridge, &sync_services(), args)?;
-                return Ok(Value::Object(compact_push_summary(
-                    &summary, parameters, true,
-                )));
-            }
-            let delta_services = {
-                let _span = crate::app::profile::span("push delta services");
-                selected_push_delta_services(context, &args)?
-            };
-            if let Some(services) = delta_services {
-                let summary = push_project_delta(context, bridge, &services, args, None)?;
-                return Ok(Value::Object(compact_push_summary(
-                    &summary, parameters, true,
-                )));
-            }
-            #[cfg(any(windows, target_os = "macos"))]
-            let summary = crate::automation::reconcile::push_targeted(context, bridge, args)?;
-            #[cfg(not(any(windows, target_os = "macos")))]
-            let summary = push_editor_changes_with_warm_bridge(args, bridge)?;
-            Ok(Value::Object(compact_push_summary(
-                &summary, parameters, false,
-            )))
-        }
+        op::PUSH => push_operation(context, parameters, bridge, bridge_wait_seconds, reviewed),
         op::SET_PROPERTY if parameters.get("editor").and_then(Value::as_bool) == Some(true) => {
             bridge.wait_for_target(bridge_wait_seconds, BridgeTarget::Edit)?;
             refuse_direct_edit_during_play(bridge, context, "prop")?;
@@ -2785,6 +2800,48 @@ fn automation_dispatch_with_retry(
     }
 }
 
+/// Sends a place that just opened the files it had taken and was not saved
+/// with. The answer's note names them, or what a push that did not go through
+/// left missing.
+fn push_lost_work(
+    context: &automation::BoundContext,
+    state: &automation::State,
+    bridge: &BridgeServer,
+    bridge_wait_seconds: f64,
+) -> std::result::Result<Value, automation::Failure> {
+    let find = || automation::reconcile::lost_work(context, bridge).map_err(automation_failure);
+    let lost = find()?;
+    if lost.paths.is_empty() {
+        return Ok(json!({ "ok": true, "unchanged": true }));
+    }
+    let root = Path::new(&context.root);
+    let paths = lost.paths.iter().map(|path| root.join(path));
+    let push = json!({
+        "changedPaths": paths.collect::<Vec<_>>(),
+        "yes": lost.as_synced,
+        "reviewReport": true,
+    });
+    if let Err(failure) = automation_dispatch_managed(
+        op::PUSH,
+        context,
+        &push,
+        state,
+        bridge,
+        bridge_wait_seconds,
+        true,
+    ) {
+        log_global(
+            2,
+            format_args!("[renium] lost work was not sent again: {}", failure.0.m),
+        );
+    }
+    let left = find()?;
+    Ok(match left.paths.is_empty() {
+        true => json!({ "ok": true, "note": lost.sent_again() }),
+        false => json!({ "ok": false, "note": left.told() }),
+    })
+}
+
 fn automation_dispatch_managed(
     operation: u16,
     context: &automation::BoundContext,
@@ -2817,6 +2874,9 @@ fn automation_dispatch_managed(
             bridge_wait_seconds,
             false,
         );
+    }
+    if operation == op::PUSH_LOST {
+        return push_lost_work(context, state, bridge, bridge_wait_seconds);
     }
     if operation == op::STUDIO_CLOSE {
         return close_studio(context, parameters, state, bridge, bridge_wait_seconds)
@@ -3912,7 +3972,9 @@ fn restore_persisted_live_sync(
     }
 }
 
-fn restore_persisted_live_sync_for_request(
+/// A Studio that opened since the last request starts from its place file: the
+/// Play that ran in the one before it is gone, and so is what was not saved.
+fn restore_studio_for_request(
     request: &automation::Request,
     state: &automation::State,
     bridge: &Arc<BridgeServer>,
@@ -3941,6 +4003,7 @@ fn restore_persisted_live_sync_for_request(
             | op::STUDIO_OPEN
             | op::STUDIO_CLOSE
             | op::PLACE_PUBLISH
+            | op::PUSH_LOST
             | op::REVIEW_PREPARE
             | op::REVIEW_APPLY
             | op::REVIEW_REJECT
@@ -3951,7 +4014,47 @@ fn restore_persisted_live_sync_for_request(
         return Ok(());
     };
     let context = bound_context::resolve(state, bridge, context_id)?;
-    restore_persisted_live_sync(&context, state, bridge, bridge_wait_seconds)
+    let Some(runtime_id) = context.runtime_id.as_deref() else {
+        return Ok(());
+    };
+    if let Some(ended) = sessions::lost_with_studio(bridge, runtime_id, Path::new(&context.project))
+    {
+        if shows_edit_without_play(operation.id, &request.p) {
+            return Err(automation_failure(anyhow::anyhow!(
+                "{ended}. `rbx play -s` starts it again; repeat this command to use the Edit window"
+            )));
+        }
+        crate::daemon::emit_request_notice(&ended);
+    }
+    restore_persisted_live_sync(&context, state, bridge, bridge_wait_seconds)?;
+    if state.first_request_to(runtime_id)
+        && !state
+            .live_sync()
+            .enabled(&context, bridge)
+            .map_err(automation_failure)?
+    {
+        let lost =
+            automation::reconcile::lost_work(&context, bridge).map_err(automation_failure)?;
+        if !lost.paths.is_empty() {
+            crate::daemon::emit_request_notice(&lost.told());
+        }
+    }
+    Ok(())
+}
+
+/// Whether a request that works in the running game answers from the Edit
+/// window where none runs.
+fn shows_edit_without_play(operation: u16, parameters: &Value) -> bool {
+    match operation {
+        op::DEVICE => parameters["action"] == "set",
+        op::RECORD_START => {
+            parameters["studio"] != true
+                && parameters["client"] != true
+                && parameters["player"].is_null()
+        }
+        _ => play_target_selector(operation, parameters)
+            .is_some_and(|(target, _)| target == BridgeTarget::Main),
+    }
 }
 
 /// Claims Live Sync of the Edit window's Team Create place for this session;
@@ -5006,7 +5109,7 @@ fn automation_response(
             ));
         }
         {
-            restore_persisted_live_sync_for_request(&request, state, bridge, bridge_wait_seconds)?;
+            restore_studio_for_request(&request, state, bridge, bridge_wait_seconds)?;
         }
         if request.op == op::WAIT {
             send_wait_to_its_client(&mut request.p);

@@ -1787,12 +1787,12 @@ fn game_settings_properties_are_not_sent_or_patched() {
 
 #[test]
 fn editor_review_payload_keeps_every_instance_row() {
-    let instances = (0..5001)
+    let instances = (0..5002)
         .map(|index| EditorInstanceDescriptor {
             settings_id: format!("editor:{index}"),
             path_segments: vec!["Workspace".to_string(), format!("Part{index}")],
             path_ordinals: Vec::new(),
-            class_name: "Part".to_string(),
+            class_name: if index == 0 { "Terrain" } else { "Part" }.to_string(),
             ..EditorInstanceDescriptor::default()
         })
         .collect();
