@@ -77,6 +77,8 @@
 - Editing files never opens Studio or waits for it. With the place closed, an edit that asks for a push is kept and the reply says at once that it was not pushed.
 - `rbx docs undo a change` finds the Renium command for a job, and an unknown command names the one that does it.
 - `rbx docs` alone lists the guides, and `rbx docs readme` prints the full reference.
+- **Rojo projects sync both ways.** A change made in Studio lands in the project file, `.meta.json`, `.model.json` or text file that gives the value, with its comments kept, and a change in that file lands in Studio. Live Sync merges such a file value by value when both sides edited it, and one value a file cannot hold is named instead of stopping everything else.
+- Deleting a `.txt`, `.json` or `.model.json` file removes its instance from Studio with the next push, and a value taken out of a `.meta.json` or the project file goes back to its default there.
 - A Rojo project converted with `rbx init` builds the same instances as Rojo, packages with their own project file included.
 - In such a project, and in any that maps folders one by one, `rbx ba`, `bs`, `rn`, `mv`, `cp`, `br` and `mip` reach the scripts and instances in a mapped folder by their path in the place, such as `ServerScriptService.Server.Main`. Pushes and pulls there take a few seconds at most, however big the place is.
 - `-r DIR` means exactly that folder, never a project above it, and file arguments always start from the folder you type the command in.
@@ -140,6 +142,9 @@
 ### Bug fixes
 
 - Opening a project in the editor no longer deletes `RENIUM/map.md`.
+- A place built with `rbx build` from a project that sets Lighting opens in Studio with exactly those values, without an added ColorGrading or Bloom.
+- A pull that changed the project file can be undone with `rbx rev --sync latest`.
+- A push that changed an instance's class and gave it a value Studio limits, such as a Sound with Volume 50, was refused every time. It goes through and names the value.
 - On a Mac the background audio worker no longer leaves an ended process behind for every Studio it handled.
 - `rbx play --leave` and `--add-players` no longer fail when the test server is slow although the player left or joined.
 - A condition of `rbx wait` that still had quotes around it was true at once.
