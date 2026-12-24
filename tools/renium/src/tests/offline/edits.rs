@@ -403,6 +403,13 @@ fn batches_and_single_adds_build_rigs_and_their_keyframes() {
         {"parent":"#crab","name":"Right","class":"Weld","props":{"Part0":"#crab.Body","Part1":"#crab.RightLeg","C0":[-1,0,0]}}
     ]"##;
     run_batch(&fx, rig).unwrap();
+    let feet = r##"[
+        {"parent":"Workspace.Crab","name":"Foot","class":"Part","props":{"Position":[1,2,0]}},
+        {"parent":"Workspace.Crab","name":"Foot","class":"Part","props":{"Position":[9,2,0]}}
+    ]"##;
+    run_batch(&fx, feet).unwrap();
+    let paw = r##"[{"parent":"Workspace.Crab","name":"Paw","class":"Motor6D","props":{"Part0":"Workspace.Crab.Body","Part1":"Workspace.Crab.Foot[1]"}}]"##;
+    run_batch(&fx, paw).unwrap();
     let store = fx.store_arg("Workspace");
     let single = "ba -n Two -c Motor6D -I Workspace.Crab -p Part0=Workspace.Crab.Body -p Part1=Workspace.Crab.RightLeg";
     let single = single.split(' ').collect::<Vec<_>>();
@@ -417,6 +424,7 @@ fn batches_and_single_adds_build_rigs_and_their_keyframes() {
         ("Left", "C0", "[3,-1,0,0,0,1,0,1,0,-1,0,0]"),
         ("Right", "C1", "[2,1,0,1,0,0,0,1,0,0,0,1]"),
         ("Two", "C0", "[-3,-1,0,1,0,0,0,1,0,0,0,1]"),
+        ("Paw", "C0", "[1,-3,0,1,0,0,0,1,0,0,0,1]"),
     ] {
         let place = serde_json::from_str::<Vec<f64>>(place).unwrap();
         assert_eq!(saved("Workspace", joint, property), json!(place), "{joint}");
