@@ -6,28 +6,6 @@ use super::*;
 const ROOT_SIZE: usize = 1680;
 pub(super) const RECEIPT_SIZE: usize = 88;
 
-pub(crate) struct NativeCaptureRoot<'a> {
-    pub path: NativePropertyPath<'a>,
-    pub descendants: bool,
-    /// GetDebugId(32) from the caller's existing row; paths alone cannot detect
-    /// a deleted instance replaced by an identically named sibling.
-    pub expected_debug_id: &'a str,
-}
-
-#[derive(Debug, PartialEq)]
-pub(crate) enum NativeCaptureRootResult {
-    Captured {
-        identity_row: usize,
-        sibling_index: usize,
-        /// Always true until a nonrecursive serializer ABI is discovered.
-        subtree: bool,
-        /// Same 72-byte identity record as capture.identities; parent=MAX.
-        parent: [u8; CAPTURE_ROW_SIZE],
-    },
-    Missing,
-    Moved,
-}
-
 // This primitive is intentionally separate from service export: its caller
 // must join identities, obtain the existing conditional-reference overlay and
 // fence the plugin epoch before replacing store rows. An Err permits the
@@ -110,6 +88,7 @@ pub(super) fn encode(
     deadline: Instant,
 ) -> Result<Vec<u8>> {
     let database = rbx_reflection_database::get()?;
+    let _search = memory.search();
     let mut bytes = vec![0; 8 + roots.len() * ROOT_SIZE];
     put_u32(&mut bytes, 0, roots.len() as u32);
     for (index, root) in roots.iter().enumerate() {
@@ -217,7 +196,7 @@ pub(super) fn decode(bytes: &[u8], rows: usize) -> Result<Vec<NativeCaptureRootR
                         identity_row: row,
                         sibling_index: read_u32(receipt, 8)? as usize,
                         subtree: true,
-                        parent,
+                        parent: parent.to_vec(),
                     })
                 }
                 1 | 2 if row == u32::MAX as usize => Ok(if status == 1 {

@@ -3297,7 +3297,10 @@ pub(crate) fn set_user_studio_fps_mode(mode: Value) -> Result<()> {
 }
 
 fn apply_user_fps_change(scope: ConfigScope, key: Option<&str>) -> Result<()> {
-    if cfg!(windows) && scope == ConfigScope::User && key.is_none_or(|key| key == "studioFpsMode") {
+    if !cfg!(target_os = "macos")
+        && scope == ConfigScope::User
+        && key.is_none_or(|key| key == "studioFpsMode")
+    {
         if crate::studio::fps::helpers_disabled()
             && (key.is_none() || user_studio_fps_mode().ok() == Some(json!("default")))
         {

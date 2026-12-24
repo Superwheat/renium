@@ -988,7 +988,7 @@ previous_install="$install_parent/.renium-previous-$transaction_id"
 mkdir -p "$install_parent"
 mkdir "$staged_install"
 cp "$cli" "$staged_install/renium"
-for support_file in rbx renium-agents.md Renium.rbxm; do
+for support_file in rbx renium-agents.md Renium.rbxm renium.exe; do
   if [ -f "$(dirname "$cli")/$support_file" ]; then
     cp "$(dirname "$cli")/$support_file" "$staged_install/$support_file"
   fi

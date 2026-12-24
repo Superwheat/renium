@@ -149,7 +149,11 @@ fn main() -> ExitCode {
 }
 
 fn main_result() -> ExitCode {
-    match run_cli() {
+    #[cfg(windows)]
+    let ended = studio::native::serializer::host::asked().unwrap_or_else(run_cli);
+    #[cfg(not(windows))]
+    let ended = run_cli();
+    match ended {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             report_cli_error(&error);

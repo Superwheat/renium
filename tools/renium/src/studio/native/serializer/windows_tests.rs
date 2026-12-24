@@ -8,8 +8,25 @@ fn unopened(verified: bool) -> std::mem::ManuallyDrop<ProcessMemory> {
         start_identity: None,
         verified: Cell::new(verified),
         task_abi: Cell::new(None),
+        pages: RefCell::default(),
         file: None,
     })
+}
+
+#[test]
+fn a_search_reads_a_page_once_and_forgets_it_at_its_end() {
+    let memory = ProcessMemory::open_read_only(std::process::id()).unwrap();
+    let value = Box::new(Cell::new(1u32));
+    let address = value.as_ptr() as usize;
+    {
+        let _search = memory.search();
+        assert_eq!(memory.read_u32(address).unwrap(), 1);
+        value.set(2);
+        drop(memory.search());
+        assert_eq!(memory.read_u32(address).unwrap(), 1);
+        assert!(memory.read_u32(8).is_err());
+    }
+    assert_eq!(memory.read_u32(address).unwrap(), 2);
 }
 
 #[test]

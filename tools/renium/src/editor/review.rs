@@ -1,10 +1,7 @@
 use std::collections::HashMap;
-#[cfg(any(windows, target_os = "macos"))]
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-#[cfg(any(windows, target_os = "macos"))]
-#[cfg(any(windows, target_os = "macos"))]
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -23,12 +20,10 @@ use crate::cli::PushEditorChangesArgs;
 use crate::editor::paths::{build_editor_instance_paths, build_editor_instance_paths_for_indices};
 use crate::editor::types::{BulkColumnKind, EditorChangeSet, EditorInstancePath};
 use crate::rbx::decode::rbx_variant_to_settings_json;
-#[cfg(any(windows, target_os = "macos", test))]
 use crate::rbx::encode::{
     json_to_rbx_attribute_variant, json_to_rbx_property_variant, rbx_model_top_level_refs,
 };
 use crate::rbx::encode::{rbx_model_property_descriptor, rbx_property_descriptor};
-#[cfg(any(windows, target_os = "macos", test))]
 use crate::rbx::model::BytecodeModelExportRefs;
 use crate::rbx::model::{
     RbxPlaceFormat, rbx_dom_instance_by_path_unique, rbx_dom_path_import_refs,
@@ -40,12 +35,9 @@ use crate::roblox::schema::{
 use crate::settings::bytecode::SettingsBytecode;
 use crate::studio::bridge::BridgeServer;
 use crate::studio::bridge::BridgeTarget;
-#[cfg(any(windows, target_os = "macos"))]
 use crate::studio::input as input_inject;
 use crate::studio::native::editor::wait_for_editor_review_decision;
-#[cfg(any(windows, target_os = "macos"))]
 use crate::studio::native::editor::write_live_editor_place_snapshot;
-#[cfg(any(windows, target_os = "macos"))]
 use crate::studio::native::editor::{
     merge_live_service_root_property_values, read_live_service_root_property_values,
 };
@@ -1366,7 +1358,6 @@ fn protected_write_rows_from_dom(
     Ok(out)
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 fn is_material_service_root_write(row: &Value) -> bool {
     row["service"] == MATERIAL_SERVICE_CLASS
         && row["className"] == MATERIAL_SERVICE_CLASS
@@ -1382,7 +1373,6 @@ fn is_material_service_root_write(row: &Value) -> bool {
         && row["name"].is_string()
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 fn enrich_material_service_root_writes(rows: &mut [Value], values: &Map<String, Value>) {
     for row in rows
         .iter_mut()
@@ -1401,7 +1391,6 @@ fn enrich_material_service_root_writes(rows: &mut [Value], values: &Map<String, 
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn protected_root_write_rows_with_live_values(
     bridge: &BridgeServer,
     mut rows: Vec<Value>,
@@ -1436,23 +1425,15 @@ pub(crate) fn protected_root_write_rows_with_live_values(
     Ok(rows)
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
-pub(crate) fn protected_root_write_rows_with_live_values(
-    _bridge: &BridgeServer,
-    rows: Vec<Value>,
-) -> std::result::Result<Vec<Value>, Vec<Value>> {
-    Err(rows)
-}
-
 pub(crate) fn studio_pid_for_bridge(bridge: &BridgeServer) -> Result<u32> {
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     let target = BridgeTarget::Main;
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     let target = BridgeTarget::Edit;
     bridge.studio_pid_for_selector(target, None)
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn studio_title_for_bridge(_bridge: &BridgeServer, pid: u32) -> Result<String> {
     input_inject::studio_window_title(pid)
 }
@@ -1477,7 +1458,6 @@ fn local_place_path_from_studio_title(title: &str) -> Option<PathBuf> {
         })
 }
 
-#[cfg(windows)]
 pub(crate) fn local_place_path_for_bridge(bridge: &BridgeServer) -> Option<PathBuf> {
     let pid = studio_pid_for_bridge(bridge).ok()?;
     local_place_path_for_pid(pid)
@@ -1487,12 +1467,6 @@ pub(crate) fn local_place_path_for_bridge(bridge: &BridgeServer) -> Option<PathB
 pub(crate) fn local_place_path_for_pid(pid: u32) -> Option<PathBuf> {
     let title = input_inject::studio_window_title(pid).ok()?;
     local_place_path_from_studio_title(&title)
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn local_place_path_for_bridge(bridge: &BridgeServer) -> Option<PathBuf> {
-    let pid = studio_pid_for_bridge(bridge).ok()?;
-    local_place_path_for_pid(pid)
 }
 
 #[cfg(target_os = "macos")]
@@ -1509,11 +1483,6 @@ pub(crate) fn local_place_path_for_pid(pid: u32) -> Option<PathBuf> {
     crate::project::workflows::vinegar::place_file(pid)
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
-pub(crate) fn local_place_path_for_bridge(_bridge: &BridgeServer) -> Option<PathBuf> {
-    None
-}
-
 pub(crate) fn local_place_path_for_runtime(
     bridge: &BridgeServer,
     runtime_id: &str,
@@ -1524,7 +1493,6 @@ pub(crate) fn local_place_path_for_runtime(
     local_place_path_for_pid(pid)
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn patch_place_protected_writes(path: &Path, rows: &[Value]) -> Result<usize> {
     let format = RbxPlaceFormat::from_path(path)?;
     let mut dom = format.read(path)?;
@@ -1620,6 +1588,11 @@ pub(crate) fn patch_place_protected_writes(path: &Path, rows: &[Value]) -> Resul
     Ok(applied)
 }
 
+#[cfg(target_os = "linux")]
+fn protected_write_studio_target(_pid: u32) -> Result<PathBuf> {
+    crate::project::workflows::studio_executable()
+}
+
 #[cfg(windows)]
 fn protected_write_studio_target(pid: u32) -> Result<PathBuf> {
     input_inject::process_executable_path(pid)
@@ -1630,7 +1603,6 @@ fn protected_write_studio_target(_pid: u32) -> Result<PathBuf> {
     crate::studio::native::serializer::patched_studio_path()
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn reopen_protected_write_studio(target: &Path, place: &Path) -> Result<()> {
     let name = place.file_stem().and_then(|name| name.to_str());
     crate::project::workflows::spawn_studio(target, &[place.as_os_str()], name)
@@ -1638,7 +1610,6 @@ fn reopen_protected_write_studio(target: &Path, place: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn wait_for_reopened_local_studio(
     bridge: &BridgeServer,
     place: &Path,
@@ -1685,7 +1656,7 @@ fn wait_for_reopened_local_studio(
 }
 
 #[cfg(windows)]
-fn protected_write_place_path(_bridge: &BridgeServer, pid: u32, rows: &[Value]) -> Result<PathBuf> {
+fn protected_write_place_path(pid: u32, rows: &[Value]) -> Result<PathBuf> {
     let title = input_inject::studio_window_title(pid)?;
     local_place_path_from_studio_title(&title).with_context(|| {
         format!(
@@ -1695,8 +1666,8 @@ fn protected_write_place_path(_bridge: &BridgeServer, pid: u32, rows: &[Value]) 
     })
 }
 
-#[cfg(target_os = "macos")]
-fn protected_write_place_path(_bridge: &BridgeServer, pid: u32, rows: &[Value]) -> Result<PathBuf> {
+#[cfg(not(windows))]
+fn protected_write_place_path(pid: u32, rows: &[Value]) -> Result<PathBuf> {
     local_place_path_for_pid(pid).with_context(|| {
         format!(
             "Protected property writes require a local place file; the published Studio place was not changed: {}",
@@ -1705,7 +1676,6 @@ fn protected_write_place_path(_bridge: &BridgeServer, pid: u32, rows: &[Value]) 
     })
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn apply_protected_writes_offline(
     bridge: &BridgeServer,
     args: &PushEditorChangesArgs,
@@ -1717,7 +1687,7 @@ pub(crate) fn apply_protected_writes_offline(
         .runtime_id;
     let pid = studio_pid_for_bridge(bridge)?;
     let target = protected_write_studio_target(pid)?;
-    let original_path = protected_write_place_path(bridge, pid, rows)?;
+    let original_path = protected_write_place_path(pid, rows)?;
     let extension = original_path
         .extension()
         .and_then(|value| value.to_str())
@@ -1823,7 +1793,6 @@ pub(crate) fn apply_protected_writes_offline(
     Ok(receipt)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn offline_recovery_advice(phase: &str, pid: u32, recovery: &Path, backup: &Path) -> String {
     let close = if phase == "closing Studio" {
         format!(
@@ -1838,16 +1807,6 @@ fn offline_recovery_advice(phase: &str, pid: u32, recovery: &Path, backup: &Path
         recovery.display(),
         backup.display()
     )
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-pub(crate) fn apply_protected_writes_offline(
-    _bridge: &BridgeServer,
-    _args: &PushEditorChangesArgs,
-    _rows: &[Value],
-    _finish_transaction: impl FnOnce() -> Result<()>,
-) -> Result<Value> {
-    bail!("Protected offline place writes currently require Windows")
 }
 
 #[test]

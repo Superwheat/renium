@@ -78,7 +78,7 @@ impl Fixture {
                 .collect(),
             targets,
             identities,
-            #[cfg(windows)]
+            #[cfg(not(target_os = "macos"))]
             properties: None,
         }
     }

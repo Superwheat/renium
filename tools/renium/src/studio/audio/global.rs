@@ -46,7 +46,9 @@ const ASKED: &str = "asked";
 const OLDER_COMMANDS_WAIT_MILLIS: u128 = 5_000;
 
 fn directory() -> Result<PathBuf> {
-    Ok(update::user_data_dir()?.join("studio-audio").join("global"))
+    Ok(update::lifecycle_state_dir()?
+        .join("studio-audio")
+        .join("global"))
 }
 
 fn setting_from_value(value: Value) -> Result<Setting> {
@@ -165,10 +167,6 @@ fn no_stream_is_idle_but_other_failures_remain_visible() {
 }
 
 pub(crate) fn command(action: Action) -> Result<Value> {
-    anyhow::ensure!(
-        cfg!(any(windows, target_os = "macos")),
-        "Studio audio control is supported on Windows and macOS"
-    );
     let dir = directory()?;
     fs::create_dir_all(&dir)?;
     let lock = open_lock(&dir.join("command.lock"))?;

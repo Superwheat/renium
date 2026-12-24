@@ -6,7 +6,7 @@
 
 **Testing**
 
-- **Test saving without touching real saves.** `rbx play --saves copy` and `rbx test --saves copy` start the unchanged game from its real saves and send every DataStore and MemoryStore write to a throwaway copy, and no badge is awarded for real. The next test goes on with that copy, `--saves fresh` starts over. `--seed 'Main/Player_{id}={"Coins":5}'` starts on a save you write, and `--rejoin LUAU` joins again and reads what was saved. Windows only.
+- **Test saving without touching real saves.** `rbx play --saves copy` and `rbx test --saves copy` start the unchanged game from its real saves and send every DataStore and MemoryStore write to a throwaway copy, and no badge is awarded for real. The next test goes on with that copy, `--saves fresh` starts over. `--seed 'Main/Player_{id}={"Coins":5}'` starts on a save you write, and `--rejoin LUAU` joins again and reads what was saved. Not on a Mac.
 - `saved("NAME")` in Edit shows a player's real saves under every spelling of the key, now and earlier, and repairs them unless the game has saved in between.
 - **Tests you can run again by name.** An agent adds `"keep":"shop: buying takes the price"` to steps that worked. `rbx do shop` runs them again after a later change and answers `same as before` or only what changed.
 - **Luau in Play knows the players and your modules.** `DataService.get(me).Coins` needs no `require` or `GetPlayers`, and `stand`, `dummy`, `change`, `till`, `rec` and `saved` cover the usual test steps.
@@ -33,7 +33,7 @@
 - `rbx perf scene` gives the milliseconds of each model, look and effect in view, `perf assets` the memory of textures, meshes and sounds with who uses them, and `perf network` the remotes and changes that send the most.
 - `rbx perf --server` says how long the server works in each heartbeat, `rbx play -s --join` what a joining player waits for, and `rbx perf --repeat 300 LUAU` what every run of an action leaves behind in memory.
 - **Captures from phones and live servers.** `rbx perf analyze` and `rbx perf compare` read the files a phone's MicroProfiler page and the Developer Console save.
-- On Windows, measuring works in a Studio window nobody clicked. Elsewhere the reply says that Studio held the window back.
+- On Windows and Linux, measuring works in a Studio window nobody clicked. Elsewhere the reply says that Studio held the window back.
 
 **Code**
 
@@ -45,13 +45,14 @@
 
 **Places and files**
 
-- **Studio remembers your layout and settings right away.** Moving or resizing a window, panel or toolbar is saved within a second. Closing, crashing or updating Studio no longer loses it, and another open Studio no longer puts old values back. Windows only for now.
+- **Studio remembers your layout and settings right away.** Moving or resizing a window, panel or toolbar is saved within a second. Closing, crashing or updating Studio no longer loses it, and another open Studio no longer puts old values back. Not on a Mac yet.
 - **See what changed.** `rbx cmp studio` says what differs between the open place and your files, `rbx cmp Old.rbxl` or `rbx cmp main..feature` between two versions: the changed lines of each script, changed values, and what was moved, added or removed. `rbx cmp HEAD Workspace.Map.Door --log` lists who changed one instance, and when.
 - **Undo the last command.** `rbx rev --sync latest` takes back the newest command whole, and what you changed afterwards stays. Every command that overwrites, moves or deletes a script keeps its text first; `rbx rev --path FILE` brings it back.
 - **One search language everywhere.** `rbx f`, `rbx q`, every `--where` and the Explorer search take queries such as `is:BasePart Size.Y>50 not tag:Keep` or `Text=*Buy*`, for every property, attribute and tag. A misspelled name is an error with the nearest valid one.
 - **Large worlds from one file.** `rbx terrain world.luau --push` builds the ground from a height function or a PNG height map, adds water, caves, roads and scattered props, draws a map and names holes, places out of reach and things in the air.
 - `rbx init --with baseplate` starts a new game in an empty folder with the floor, spawn, sky, light, chat and settings of a new place in Studio.
 - **Studio on Linux.** The first `rbx so FILE` sets everything up: Vinegar downloads Wine and Studio, the plugin is put in place and Studio opens. After that, commands that need the place start Studio by themselves. When Vinegar cannot start it, or nobody is signed in, the command says so at once. `rbx sc` works there, and on a Mac without the Screen Recording permission.
+- **Linux has what Windows has.** Pulling, pushing and Live Sync read a big place in seconds, protected properties can be read and written, and `--saves copy`, `rbx fps`, `rbx audio`, the gamepad and publishing under Studio's login work. Studio keeps its layout and sign-in, and Renium's pushes stay out of its undo history. The Windows Renium in the package does this in the Wine of each Studio; `rbx native-probe` says what works.
 - `rbx oc server logs --severity error` groups the errors of the servers that run now. `rbx oc place list` and `rbx oc badge list` need no API key, and users can be named by username.
 
 ### Improvements

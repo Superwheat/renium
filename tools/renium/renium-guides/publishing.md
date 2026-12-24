@@ -17,7 +17,7 @@ If a collaborator still sees the old behavior, suspect the code, not the sync; `
 rbx publish --dry-run
 rbx publish                                        # the open place, under the user's Studio login
 rbx --place lobby publish
-rbx publish --as 456 --universe 123                # to another place (Windows); --saved only stores a version
+rbx publish --as 456 --universe 123                # to another place (not on a Mac); --saved only stores a version
 ```
 
 - It publishes what Studio's Edit window holds, so push file edits first. It refuses while Live Sync has changes pending or a conflict (`--allow-pending` publishes Studio as it is) and during a Play (`rbx play -x` ends it, `--as` also takes `--allow-play`).

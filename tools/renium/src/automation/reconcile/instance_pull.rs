@@ -42,7 +42,7 @@ fn names_refused(entry: &TouchedInstance) -> Option<&str> {
 /// One store's part of a pull of the instances Studio changed values of
 /// alone: the store as held, read under the touched instances, and the roots
 /// a capture takes.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) struct StoreInstancePull {
     service: String,
     document: SettingsBytecode,
@@ -57,7 +57,7 @@ pub(crate) struct StoreInstancePull {
 
 /// A touched instance no other touched one stands above, which a capture
 /// takes with its subtree.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) struct InstanceRoot {
     pub(crate) segments: Vec<String>,
     pub(crate) ordinals: Vec<usize>,
@@ -67,7 +67,7 @@ pub(crate) struct InstanceRoot {
 
 /// One captured instance: its place among the instances of its root's
 /// capture, and its values as a capture of its service converts them.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) struct CapturedInstance {
     pub(crate) name: String,
     pub(crate) class_name: String,
@@ -75,7 +75,7 @@ pub(crate) struct CapturedInstance {
     pub(crate) values: CapturedValues,
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) struct CapturedValues {
     pub(crate) properties: Map<String, Value>,
     pub(crate) attributes: Map<String, Value>,
@@ -87,7 +87,7 @@ pub(crate) struct CapturedValues {
 /// How a capture of a service converts the instances of one class: with
 /// the native filter of the class where the plugin's schema of it names a
 /// property, and with what the plugin reads in place of the bytes.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) struct ClassConversion {
     pub(crate) filter: Option<crate::rbx::decode::NativePropertyFilter>,
     pub(crate) overlaid: Arc<HashSet<String>>,
@@ -95,7 +95,7 @@ pub(crate) struct ClassConversion {
 
 /// The conversion of each of `classes` by the plugin's schema `schemas` of
 /// them, as `studio::native::editor` derives it for a capture of a service.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) fn class_conversions<'c>(
     database: &rbx_reflection::ReflectionDatabase<'_>,
     schemas: &crate::roblox::schema::PropertySchemaMap,
@@ -125,7 +125,7 @@ pub(crate) fn class_conversions<'c>(
         .collect()
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 impl StoreInstancePull {
     /// Plans the pull of the touched instances `entries` of `service` over
     /// its held store `bytes`, or says why there is none.
@@ -540,7 +540,7 @@ fn names_property(
 
 /// The premise of a pull of chosen instances once Studio moved as `now`
 /// says since its proof: inside where it changed only what `pulls` capture.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) fn instance_premise(
     now: &ProofScope,
     pulls: &BTreeMap<String, &StoreInstancePull>,
@@ -564,7 +564,7 @@ pub(crate) fn instance_premise(
     }
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 impl ScopedPull {
     /// Where Studio changed only values it named of instances it named,
     /// captures those instances and the instances under them alone and
@@ -722,7 +722,7 @@ impl ScopedPull {
 /// Publishes the stores `written`, each with the bytes the pull read and
 /// those it writes, as a pull publishes: staged, with `check` before the
 /// files are written, its undo entry and its completion.
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn publish_instance_stores(
     args: &crate::cli::PullArgs,
     services: &BTreeSet<String>,
@@ -769,7 +769,7 @@ fn publish_instance_stores(
 
 /// The instances under each root of `plans`, from one native capture of
 /// them all, each root's breadth first.
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn capture_touched_instances(
     bridge: &BridgeServer,
     runtime: &str,
@@ -804,13 +804,13 @@ fn capture_touched_instances(
 
 /// The instances of one root's capture, breadth first, each with its parent
 /// among them.
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 pub(crate) type CapturedSubtree = Vec<(rbx_binary::FlatInstance, Option<usize>)>;
 
 /// The subtree each root of a native capture stands at the top of: the bytes
 /// decoded as a capture of a service decodes them, each root told by its
 /// UniqueId.
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn captured_subtrees(
     capture: crate::studio::native::serializer::NativeCapture,
     roots: usize,
@@ -896,7 +896,7 @@ pub(crate) fn captured_subtrees(
 
 /// The captured instances of one store as a capture of its service converts
 /// them, each class by its conversion in `conversions`.
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn captured_instances(
     service: &str,
     subtree: &[(rbx_binary::FlatInstance, Option<usize>)],
@@ -931,7 +931,7 @@ pub(crate) fn captured_instances(
 /// The rows of a store of the captured instances alone under their
 /// service's root, each converted with the native filter `filter` gives
 /// its class as `studio::native::editor` converts a service's capture.
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn converted_rows<'f>(
     service: &str,
     subtree: &[(rbx_binary::FlatInstance, Option<usize>)],

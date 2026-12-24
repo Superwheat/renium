@@ -266,7 +266,6 @@ pub(crate) fn apply(
     Ok(())
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn apply_write(bridge: &BridgeServer, write: &GeometryWrite, text: &str) -> Result<()> {
     use crate::studio::bridge::BridgeTarget;
     let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?;
@@ -294,11 +293,6 @@ fn apply_write(bridge: &BridgeServer, write: &GeometryWrite, text: &str) -> Resu
         property.write(text)?;
     }
     Ok(())
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-fn apply_write(_: &BridgeServer, _: &GeometryWrite, _: &str) -> Result<()> {
-    anyhow::bail!("Native mesh geometry sync requires Windows or macOS")
 }
 
 #[cfg(test)]

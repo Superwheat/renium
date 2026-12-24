@@ -324,14 +324,9 @@ pub(super) fn prepare(
 fn enlarge_small_view(bridge: &BridgeServer, client: &Value, screen: &Value) -> Result<()> {
     let view = ["width", "height"].map(|side| screen[side].as_f64().unwrap_or_default());
     anyhow::ensure!(view[1] > 1.0, "its game view is not drawn yet");
-    #[cfg(any(windows, target_os = "macos"))]
-    {
-        let runtime = client["runtimeId"].as_str().unwrap_or_default();
-        let pid = bridge.studio_pid_for_runtime(BridgeTarget::Client, runtime)?;
-        input_inject::enlarge_small_view(pid, view)?;
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let _ = (bridge, client);
+    let runtime = client["runtimeId"].as_str().unwrap_or_default();
+    let pid = bridge.studio_pid_for_runtime(BridgeTarget::Client, runtime)?;
+    input_inject::enlarge_small_view(pid, view)?;
     Ok(())
 }
 

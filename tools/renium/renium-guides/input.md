@@ -37,7 +37,7 @@ T is a GUI path, a `Workspace.` path or a point `X,Y`. C is a condition as in th
 | `click-if-visible PATH` | click it, or go on without it |
 | `dismiss`, `press LABEL` | Roblox's own prompts, see below |
 
-`key 1` takes the first hotbar tool, `key Tab`, `key Escape` and `key F9` act on Roblox's own UI; these need Studio on Windows. A failed action lets go of everything that is held.
+`key 1` takes the first hotbar tool, `key Tab`, `key Escape` and `key F9` act on Roblox's own UI; these do not work on a Mac. A failed action lets go of everything that is held.
 
 ## Paths and conditions
 
@@ -98,7 +98,7 @@ rbx inp -p 1 pinch 450,200 80 240 400
 
 ## Gamepad
 
-Only in Studio on Windows.
+Not on a Mac.
 
 ```powershell
 rbx inp -p 1 key DPadDown wait 200 key DPadDown   # changed: selected Shop.Sword -> Shop.Shield -> Shop.Close

@@ -1081,7 +1081,7 @@ fn source_settings_document(
         .iter()
         .map(|path| {
             let key = exact_path_key(path);
-            if cfg!(windows) || cfg!(target_os = "macos") {
+            if cfg!(not(target_os = "macos")) || cfg!(target_os = "macos") {
                 key.to_ascii_lowercase()
             } else {
                 key
@@ -1179,7 +1179,7 @@ fn append_source_only_children(
     for entry in entries {
         let path = entry.path();
         let physical_key = exact_path_key(&path);
-        let physical_key = if cfg!(windows) || cfg!(target_os = "macos") {
+        let physical_key = if cfg!(not(target_os = "macos")) || cfg!(target_os = "macos") {
             physical_key.to_ascii_lowercase()
         } else {
             physical_key

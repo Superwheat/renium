@@ -1,6 +1,7 @@
 //! Native reader invocation for an already-staged editor transaction. The
 //! plugin holds its original objects; this boundary checks those exact identities
 //! again under Studio's DataModel lock before the engine reads the payload.
+use super::super::types::CREATED_ROW;
 use super::*;
 use crate::editor::types::EditorNativeReplacement;
 use serde::Deserialize;
@@ -12,16 +13,6 @@ const TARGET: usize = 80;
 const RESPONSE: usize = 320;
 const READER_TIMING: usize = 136;
 const NATIVE_BATCH_PAUSE_MS: u32 = 1;
-pub(crate) const CREATED_ROW: usize = 56;
-
-pub(crate) struct NativeReadReceipt {
-    pub status: u32,
-    pub state: u32,
-    pub error: String,
-    pub created: Vec<u8>,
-    pub engine_removed: Vec<u32>,
-    pub engine_created: Vec<String>,
-}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]

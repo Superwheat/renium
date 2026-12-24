@@ -1,35 +1,34 @@
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 use std::collections::BTreeMap;
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 use std::sync::{Mutex, PoisonError};
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 use std::thread;
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-#[cfg(windows)]
-use super::{
-    MAX_KEY_HOLD_MS, call_execute_luau, ensure_luau_ok_in_context, ensure_plugin_api_ok,
-    input_delta, os_input_preferred, resolve_player_window,
-};
+#[cfg(not(target_os = "macos"))]
+use super::{MAX_KEY_HOLD_MS, call_execute_luau, ensure_luau_ok_in_context, ensure_plugin_api_ok};
 use super::{
     VirtualInputFailure, add_screen, client_viewport_size, frames, input_target,
     merge_virtual_input_results, note_system_ui, put_returned, read_screen, samples,
     send_virtual_input, virtual_wait_actions, wait_for_player_bridge,
 };
+#[cfg(windows)]
+use super::{input_delta, os_input_preferred, resolve_player_window};
 use crate::cli::ScreenReadArgs;
 use crate::studio::bridge::{BridgeServer, BridgeTarget};
 use crate::studio::input as input_inject;
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 use crate::studio::native::serializer::{
     GamepadAction, GamepadInitialState, GamepadSessionReady, GamepadStateReport, NativeInput,
-    VIRTUAL_DEVICE_ID, connect_gamepad_session, execute_gamepad_actions, has_live_gamepad_session,
+    VIRTUAL_DEVICE_ID, connect_gamepad_session, execute_gamepad_actions, live_gamepad,
     open_native_input, prune_gamepad_sessions, release_gamepad_inputs, release_native_inputs,
     send_native_input, set_gamepad_connected, set_gamepad_slot,
 };
@@ -601,7 +600,7 @@ fn resolve_gamepad_action(action: &InputAction) -> Result<input_inject::GamepadB
     }
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ParsedGamepadStep {
     ButtonDown(&'static str, i32),
@@ -611,7 +610,7 @@ enum ParsedGamepadStep {
     Trigger(&'static str, i32, f32),
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn parse_gamepad_step(action: &InputAction) -> Result<ParsedGamepadStep> {
     let spec = resolve_gamepad_action(action)?;
     match action.action {
@@ -637,23 +636,23 @@ fn parse_gamepad_step(action: &InputAction) -> Result<ParsedGamepadStep> {
     }
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 static GAMEPAD_NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 static GAMEPAD_CONNECT: Mutex<()> = Mutex::new(());
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn next_gamepad_nonce() -> String {
     let seq = GAMEPAD_NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
     format!("__ReniumGamepadNonce_{}_{seq}", std::process::id())
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn gamepad_slot_attribute() -> String {
     format!("__ReniumGamepadSlot_{VIRTUAL_DEVICE_ID}")
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn gamepad_init_luau(nonce: &str, slot_attr: &str) -> String {
     format!(
         "local vim = game:GetService('VirtualInputManager') \
@@ -690,13 +689,13 @@ fn gamepad_init_luau(nonce: &str, slot_attr: &str) -> String {
     )
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 struct GamepadInitSnapshot {
     initial: GamepadInitialState,
     connected_before: Vec<String>,
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn parse_gamepad_initial_state(value: &Value, nonce: String) -> Result<GamepadInitSnapshot> {
     let player_name = value
         .get("player")
@@ -719,36 +718,32 @@ fn parse_gamepad_initial_state(value: &Value, nonce: String) -> Result<GamepadIn
         .and_then(Value::as_str)
         .filter(|name| !name.is_empty())
         .map(str::to_string);
-    let mut held_buttons = Vec::new();
-    let mut sticks = Vec::new();
-    let mut triggers = Vec::new();
-    if existing_slot.is_some() {
-        parse_saved_gamepad_controls(value, &mut held_buttons, &mut sticks, &mut triggers);
-    }
+    let held = existing_slot
+        .as_ref()
+        .map(|_| parse_saved_gamepad_controls(value))
+        .unwrap_or_default();
     Ok(GamepadInitSnapshot {
         initial: GamepadInitialState {
             player_name,
             nonce,
             existing_slot,
-            held_buttons,
-            sticks,
-            triggers,
+            held,
         },
         connected_before,
     })
 }
 
-#[cfg(windows)]
-fn parse_saved_gamepad_controls(
-    value: &Value,
-    held_buttons: &mut Vec<(&'static str, i32)>,
-    sticks: &mut Vec<(&'static str, i32, f32, f32)>,
-    triggers: &mut Vec<(&'static str, i32, f32)>,
-) {
+#[cfg(not(target_os = "macos"))]
+fn parse_saved_gamepad_controls(value: &Value) -> Vec<GamepadAction> {
+    let mut held = Vec::new();
     if let Some(buttons) = value.get("buttons").and_then(Value::as_array) {
         for item in buttons {
             if let Some(spec) = item.as_str().and_then(input_inject::resolve_gamepad_button) {
-                held_buttons.push((spec.name, spec.key_code));
+                held.push(GamepadAction::Button {
+                    name: spec.name,
+                    key_code: spec.key_code,
+                    pressed: true,
+                });
             }
         }
     }
@@ -759,7 +754,12 @@ fn parse_saved_gamepad_controls(
                 && values.len() >= 2
                 && let (Some(x), Some(y)) = (values[0].as_f64(), values[1].as_f64())
             {
-                sticks.push((spec.name, spec.key_code, x as f32, y as f32));
+                held.push(GamepadAction::Stick {
+                    name: spec.name,
+                    key_code: spec.key_code,
+                    x: x as f32,
+                    y: y as f32,
+                });
             }
         }
     }
@@ -768,13 +768,18 @@ fn parse_saved_gamepad_controls(
             if let Ok(spec) = input_inject::resolve_gamepad_trigger(name)
                 && let Some(val) = amount.as_f64()
             {
-                triggers.push((spec.name, spec.key_code, val as f32));
+                held.push(GamepadAction::Trigger {
+                    name: spec.name,
+                    key_code: spec.key_code,
+                    value: val as f32,
+                });
             }
         }
     }
+    held
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn fetch_gamepad_init(
     bridge: &BridgeServer,
     player: Option<&str>,
@@ -801,7 +806,7 @@ fn fetch_gamepad_init(
     parse_gamepad_initial_state(snapshot, nonce.to_string())
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn remove_gamepad_nonce(bridge: &BridgeServer, player: Option<&str>, nonce: &str) {
     let code = format!(
         "local m = game:GetService('VirtualInputManager'):FindFirstChild('{nonce}') \
@@ -818,10 +823,10 @@ fn remove_gamepad_nonce(bridge: &BridgeServer, player: Option<&str>, nonce: &str
     );
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 const GAMEPAD_SLOT_WAIT_SECONDS: f64 = 1.0;
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn detect_connected_gamepad_slot(
     bridge: &BridgeServer,
     player: Option<&str>,
@@ -872,7 +877,7 @@ fn detect_connected_gamepad_slot(
         .map(str::to_string))
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn wait_connected_gamepads_after_disconnect(
     bridge: &BridgeServer,
     player: Option<&str>,
@@ -918,7 +923,7 @@ fn wait_connected_gamepads_after_disconnect(
         .unwrap_or_default())
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn ensure_gamepad_ready(
     bridge: &BridgeServer,
     player: Option<&str>,
@@ -928,7 +933,7 @@ fn ensure_gamepad_ready(
     let _connecting = GAMEPAD_CONNECT
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    if let Some(slot) = has_live_gamepad_session(pid, runtime_id) {
+    if let Some(slot) = live_gamepad(pid, runtime_id)? {
         return Ok(slot);
     }
     let nonce = next_gamepad_nonce();
@@ -973,7 +978,7 @@ fn ensure_gamepad_ready(
                     "Virtual gamepad connected but no free gamepad slot appeared on the Play client"
                 ),
             };
-            set_gamepad_slot(pid, runtime_id, slot.clone());
+            set_gamepad_slot(pid, runtime_id, &slot)?;
             Ok(slot)
         }
         Err(error) => {
@@ -983,7 +988,7 @@ fn ensure_gamepad_ready(
     }
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn play_client(bridge: &BridgeServer, player: Option<&str>) -> Result<(u32, String)> {
     let active_runtimes: Vec<String> = bridge
         .list_bridge_clients()
@@ -1005,7 +1010,7 @@ fn play_client(bridge: &BridgeServer, player: Option<&str>) -> Result<(u32, Stri
 /// Plays the key or mouse button that the client's plugin cannot send. The
 /// first one of a client opens its session, which takes a while: `only_open`
 /// stops there and returns false.
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 pub(super) fn play_natively(
     bridge: &BridgeServer,
     player: Option<&str>,
@@ -1042,14 +1047,14 @@ pub(super) fn play_natively(
 
 /// Lets go of what `play_natively` holds in the client. It makes no bridge
 /// call, so it works for a request that was cancelled too.
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 pub(super) fn release_natively(bridge: &BridgeServer, player: Option<&str>) {
     if let Ok(pin) = bridge.runtime_pin_for_selector(BridgeTarget::Client, player) {
         release_native_inputs(&pin.runtime_id);
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 pub(super) fn play_natively(
     _bridge: &BridgeServer,
     _player: Option<&str>,
@@ -1057,14 +1062,14 @@ pub(super) fn play_natively(
     _only_open: bool,
 ) -> Result<bool> {
     bail!(
-        "Roblox refuses it from a plugin, and only on Windows does Renium have another way; `inp dismiss` hides a Roblox prompt or menu"
+        "Roblox refuses it from a plugin, and Renium has no other way on macOS; `inp dismiss` hides a Roblox prompt or menu"
     )
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 pub(super) fn release_natively(_bridge: &BridgeServer, _player: Option<&str>) {}
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 #[derive(Clone, Copy)]
 enum ExpectedGamepadInput {
     Button(bool),
@@ -1072,7 +1077,7 @@ enum ExpectedGamepadInput {
     Trigger(f32),
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn build_gamepad_observe_luau(slot: &str, batch: &[(usize, GamepadAction)]) -> Option<String> {
     let mut expected: BTreeMap<&'static str, ExpectedGamepadInput> = BTreeMap::new();
     for &(_, action) in batch {
@@ -1139,7 +1144,7 @@ fn build_gamepad_observe_luau(slot: &str, batch: &[(usize, GamepadAction)]) -> O
     ))
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn observe_gamepad_batch(
     bridge: &BridgeServer,
     player: Option<&str>,
@@ -1173,7 +1178,7 @@ fn observe_gamepad_batch(
     Ok(())
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn merge_segment_result(previous: Option<Value>, next: Value) -> Value {
     let Some(prev) = previous else {
         return next;
@@ -1200,7 +1205,7 @@ fn merge_segment_result(previous: Option<Value>, next: Value) -> Value {
     merged
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn apply_gamepad_state(
     result: &mut Value,
     slot: &str,
@@ -1225,7 +1230,7 @@ fn apply_gamepad_state(
         let sticks: BTreeMap<_, _> = state
             .sticks
             .iter()
-            .map(|(&name, &[x, y])| (name, [reported_axis(x), reported_axis(y)]))
+            .map(|(name, &[x, y])| (name, [reported_axis(x), reported_axis(y)]))
             .collect();
         result["gamepadSticks"] = json!(sticks);
     }
@@ -1233,18 +1238,18 @@ fn apply_gamepad_state(
         let triggers: BTreeMap<_, _> = state
             .triggers
             .iter()
-            .map(|(&name, &value)| (name, reported_axis(value)))
+            .map(|(name, &value)| (name, reported_axis(value)))
             .collect();
         result["gamepadTriggers"] = json!(triggers);
     }
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn reported_axis(value: f32) -> f64 {
     (f64::from(value) * 1000.0).round() / 1000.0
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn client_has_held_virtual_gamepad(bridge: &BridgeServer, player: Option<&str>) -> bool {
     let slot_attr = gamepad_slot_attribute();
     let code = format!(
@@ -1286,7 +1291,7 @@ fn client_has_held_virtual_gamepad(bridge: &BridgeServer, player: Option<&str>) 
         == Some(true)
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn release_all_held_on_failure(bridge: &BridgeServer, player: Option<&str>, release_virtual: bool) {
     if release_virtual {
         let _ = send_virtual_input(bridge, player, vec![json!({ "type": "release" })]);
@@ -1297,17 +1302,17 @@ fn release_all_held_on_failure(bridge: &BridgeServer, player: Option<&str>, rele
     let Ok(pid) = bridge.studio_pid_for_selector(BridgeTarget::Client, player) else {
         return;
     };
-    if release_gamepad_inputs(pid, &pin.runtime_id) {
+    if release_gamepad_inputs(pid, &pin.runtime_id).unwrap_or(false) {
         return;
     }
     if client_has_held_virtual_gamepad(bridge, player)
         && ensure_gamepad_ready(bridge, player, pid, &pin.runtime_id).is_ok()
     {
-        release_gamepad_inputs(pid, &pin.runtime_id);
+        let _ = release_gamepad_inputs(pid, &pin.runtime_id);
     }
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn flush_non_gamepad_actions(
     actions: Vec<InputAction>,
     step_offset: usize,
@@ -1328,18 +1333,14 @@ fn flush_non_gamepad_actions(
         _bridge_ports: None,
         _bridge_wait_seconds: None,
     };
-    if os_input_preferred()
-        && !sub.time_action
-        && sub.profile_seconds.is_none()
-        && sub.actions.iter().any(needs_window)
-    {
-        os_input_result_at(&sub, bridge, step_offset, sent)
-    } else {
-        virtual_input_result_at(&sub, bridge, step_offset, false, sent)
+    #[cfg(windows)]
+    if prefers_window(&sub) {
+        return os_input_result_at(&sub, bridge, step_offset, sent);
     }
+    virtual_input_result_at(&sub, bridge, step_offset, false, sent)
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn gamepad_step_error(error: anyhow::Error, step_index: usize) -> anyhow::Error {
     anyhow::Error::from(VirtualInputFailure {
         message: format!("{error:#}"),
@@ -1347,7 +1348,7 @@ fn gamepad_step_error(error: anyhow::Error, step_index: usize) -> anyhow::Error 
     })
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn combined_input_method(used_virtual: bool, used_os: bool) -> &'static str {
     match (used_virtual, used_os) {
         (false, false) => "gamepad",
@@ -1357,7 +1358,7 @@ fn combined_input_method(used_virtual: bool, used_os: bool) -> &'static str {
     }
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn record_other_method(result: &Value, used_virtual: &mut bool, used_os: &mut bool) {
     match result.get("inputMethod").and_then(Value::as_str) {
         Some("os") => *used_os = true,
@@ -1369,7 +1370,7 @@ fn record_other_method(result: &Value, used_virtual: &mut bool, used_os: &mut bo
     }
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 struct GamepadRunContext<'a> {
     request: &'a InputRequest,
     pid: u32,
@@ -1378,7 +1379,7 @@ struct GamepadRunContext<'a> {
     bridge: &'a BridgeServer,
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 impl GamepadRunContext<'_> {
     fn profile(&self, id: &str, seconds: Option<f64>) -> Result<Value> {
         let mut params = json!({"gamepadProfile": id});
@@ -1398,7 +1399,7 @@ impl GamepadRunContext<'_> {
     }
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 #[derive(Default)]
 struct GamepadSequenceState {
     measured: bool,
@@ -1414,7 +1415,7 @@ struct GamepadSequenceState {
     last_gamepad_state: Option<GamepadStateReport>,
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 impl GamepadSequenceState {
     fn flush_gamepad(&mut self, ctx: &GamepadRunContext<'_>, sent: &mut bool) -> Result<()> {
         if self.pending_gamepad.is_empty() {
@@ -1472,7 +1473,7 @@ impl GamepadSequenceState {
     }
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn gamepad_input_result(request: &InputRequest, bridge: &BridgeServer) -> Result<Value> {
     let mut parsed = Vec::with_capacity(request.actions.len());
     for action in &request.actions {
@@ -1511,7 +1512,7 @@ fn gamepad_input_result(request: &InputRequest, bridge: &BridgeServer) -> Result
     }
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn run_gamepad_sequence(
     actions: &[InputAction],
     parsed: &[Option<ParsedGamepadStep>],
@@ -1567,7 +1568,7 @@ fn run_gamepad_sequence(
     Ok(result)
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn queue_gamepad_step(
     state: &mut GamepadSequenceState,
     ctx: &GamepadRunContext<'_>,
@@ -1643,7 +1644,7 @@ fn queue_gamepad_step(
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn gamepad_input_result(request: &InputRequest, _bridge: &BridgeServer) -> Result<Value> {
     let mut first = None;
     for action in &request.actions {
@@ -1653,7 +1654,7 @@ fn gamepad_input_result(request: &InputRequest, _bridge: &BridgeServer) -> Resul
         }
     }
     bail!(
-        "Renium plays a gamepad ({}) in Studio on Windows only; here press the key or click the button that does the same",
+        "Renium plays no gamepad ({}) in Studio on macOS; press the key or click the button that does the same",
         first.unwrap_or("gamepad")
     )
 }
@@ -1853,26 +1854,30 @@ fn sent_input_result(request: &InputRequest, bridge: &BridgeServer) -> Result<Va
     if request.actions.iter().any(is_gamepad_action) {
         return gamepad_input_result(request, bridge);
     }
+    let mut sent = false;
     #[cfg(windows)]
-    {
-        let mut sent = false;
-        let use_os = os_input_preferred()
-            && !request.time_action
-            && request.profile_seconds.is_none()
-            && !request.actions.iter().any(|a| a.optional || a.actionable)
-            && request.actions.iter().any(needs_window);
-        let outcome = if use_os {
-            os_input_result_at(request, bridge, 0, &mut sent)
-        } else {
-            virtual_input_result_at(request, bridge, 0, true, &mut sent)
-        };
-        if outcome.is_err() && sent {
-            release_all_held_on_failure(bridge, request.player.as_deref(), use_os);
-        }
-        outcome
-    }
+    let use_os =
+        prefers_window(request) && !request.actions.iter().any(|a| a.optional || a.actionable);
     #[cfg(not(windows))]
-    virtual_input_result(request, bridge)
+    let use_os = false;
+    let outcome = match use_os {
+        #[cfg(windows)]
+        true => os_input_result_at(request, bridge, 0, &mut sent),
+        _ => virtual_input_result_at(request, bridge, 0, true, &mut sent),
+    };
+    #[cfg(not(target_os = "macos"))]
+    if outcome.is_err() && sent {
+        release_all_held_on_failure(bridge, request.player.as_deref(), use_os);
+    }
+    outcome
+}
+
+#[cfg(windows)]
+fn prefers_window(request: &InputRequest) -> bool {
+    os_input_preferred()
+        && !request.time_action
+        && request.profile_seconds.is_none()
+        && request.actions.iter().any(needs_window)
 }
 
 /// Verified clicks and waits run in the client and need no Studio window.
@@ -2133,12 +2138,6 @@ fn predates_gui_path_input(clients: &[Value]) -> bool {
     predates(clients, GUI_PATH_INPUT_BUILD_UNIX)
 }
 
-#[cfg(not(windows))]
-fn virtual_input_result(request: &InputRequest, bridge: &BridgeServer) -> Result<Value> {
-    let mut sent = false;
-    virtual_input_result_at(request, bridge, 0, true, &mut sent)
-}
-
 fn virtual_input_result_at(
     request: &InputRequest,
     bridge: &BridgeServer,
@@ -2207,12 +2206,12 @@ fn virtual_input_result_at(
 mod tests {
     use super::*;
 
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     fn action(value: Value) -> InputAction {
         serde_json::from_value(value).unwrap()
     }
 
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn gamepad_hold_uses_sixty_second_cap_and_merges_mixed_fields() {
         let long_press = action(json!({ "action": "key-press", "key": "ButtonA", "ms": 30_000 }));
@@ -2259,9 +2258,9 @@ mod tests {
             slot: "Gamepad2".to_string(),
             ..Default::default()
         };
-        state.held_buttons.push("ButtonA");
-        state.sticks.insert("Thumbstick1", [0.0, 1.0]);
-        state.triggers.insert("ButtonR2", 0.7);
+        state.held_buttons.push("ButtonA".into());
+        state.sticks.insert("Thumbstick1".into(), [0.0, 1.0]);
+        state.triggers.insert("ButtonR2".into(), 0.7);
         let mut observed = serde_json::Map::new();
         observed.insert("ButtonA".to_string(), json!(true));
         apply_gamepad_state(&mut reported, "Gamepad2", &state, &observed);
@@ -2275,7 +2274,7 @@ mod tests {
         assert_eq!(reported["gamepadTriggers"], json!({ "ButtonR2": 0.7 }));
     }
 
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn gamepad_init_slot_recovery_and_error_chain() {
         // Fresh connect (no savedSlot) never seeds real-controller state.
@@ -2293,9 +2292,7 @@ mod tests {
         .unwrap();
         assert_eq!(fresh.connected_before, vec!["Gamepad1"]);
         assert!(fresh.initial.existing_slot.is_none());
-        assert!(fresh.initial.held_buttons.is_empty());
-        assert!(fresh.initial.sticks.is_empty());
-        assert!(fresh.initial.triggers.is_empty());
+        assert!(fresh.initial.held.is_empty());
 
         // Daemon restart recovery (savedSlot present) seeds only Renium's own slot.
         let recovered = parse_gamepad_initial_state(
@@ -2312,15 +2309,29 @@ mod tests {
         .unwrap();
         assert_eq!(recovered.initial.player_name, "Player1");
         assert_eq!(recovered.initial.existing_slot.as_deref(), Some("Gamepad2"));
+        let button = |name, key_code| GamepadAction::Button {
+            name,
+            key_code,
+            pressed: true,
+        };
         assert_eq!(
-            recovered.initial.held_buttons,
-            vec![("ButtonA", 1002), ("ButtonL2", 1007)]
+            recovered.initial.held,
+            [
+                button("ButtonA", 1002),
+                button("ButtonL2", 1007),
+                GamepadAction::Stick {
+                    name: "Thumbstick1",
+                    key_code: 1016,
+                    x: 0.5,
+                    y: -1.0
+                },
+                GamepadAction::Trigger {
+                    name: "ButtonR2",
+                    key_code: 1006,
+                    value: 0.75
+                },
+            ]
         );
-        assert_eq!(
-            recovered.initial.sticks,
-            vec![("Thumbstick1", 1016, 0.5, -1.0)]
-        );
-        assert_eq!(recovered.initial.triggers, vec![("ButtonR2", 1006, 0.75)]);
 
         let chained = anyhow::anyhow!("inner cause").context("outer failure");
         let step_err = gamepad_step_error(chained, 2);

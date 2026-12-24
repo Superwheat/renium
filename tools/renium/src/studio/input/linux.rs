@@ -1,4 +1,5 @@
 use super::StudioWindow;
+pub(super) use crate::studio::native::serializer::{enlarge_small_view, studio_window_title};
 use anyhow::{Result, bail};
 
 const HELPER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/renium-input-shield"));
@@ -39,6 +40,6 @@ pub fn capture_window_rgba(_handle: &WindowHandle) -> Result<(u32, u32, Vec<u8>)
     bail!("Window capture is only supported on Windows and macOS")
 }
 
-pub fn studio_window_title(_pid: u32) -> Result<String> {
-    bail!("Studio's window title is only read on Windows and macOS")
+pub fn watch_auto_recovery_dialog_for_pid(pid: u32) {
+    std::thread::spawn(move || crate::studio::native::serializer::watch_auto_recovery_dialog(pid));
 }

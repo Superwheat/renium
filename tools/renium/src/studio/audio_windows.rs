@@ -73,7 +73,7 @@ impl RestoreJournal {
     }
 }
 
-pub(super) struct Backend {
+pub(crate) struct Backend {
     pid: u32,
     process: HANDLE,
     changes: HANDLE,
@@ -104,7 +104,7 @@ impl Backend {
         }
     }
 
-    pub(super) fn new(pid: u32, dir: &Path) -> Result<Self> {
+    pub(crate) fn new(pid: u32, dir: &Path) -> Result<Self> {
         use windows_sys::Win32::System::Threading::{
             OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
         };
@@ -243,7 +243,7 @@ impl Backend {
         }
     }
 
-    pub(super) fn step(&mut self, action: Action) -> Result<Status> {
+    pub(crate) fn step(&mut self, action: Action) -> Result<Status> {
         let mut pid = 0;
         unsafe {
             GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);

@@ -511,7 +511,7 @@ fn verified_import(
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(super) struct AdditiveSettleRoot {
     pub(super) service: String,
     pub(super) path_segments: Vec<String>,
@@ -520,7 +520,7 @@ pub(super) struct AdditiveSettleRoot {
     pub(super) debug_id: String,
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(super) struct AdditiveSettleScope<'a> {
     pub(super) roots: &'a [AdditiveSettleRoot],
     pub(super) field_verified: &'a HashSet<String>,
@@ -617,14 +617,14 @@ pub(super) fn settle(
         .filter(|path| scopes.contains(path))
         .collect::<Vec<_>>();
     crate::daemon::memory::release_between_phases();
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     let subtree_readback = match additive {
         Some(scope) => {
             try_settle_additive_subtrees(context, bridge, services, scope, &mut stage, work, proof)?
         }
         None => None,
     };
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     let subtree_readback: Option<ProjectSnapshot> = {
         let _ = additive;
         None
@@ -749,14 +749,14 @@ pub(super) fn holds_sourcemap(root: &Path, sourcemap: &SourcemapState) -> bool {
         .is_ok_and(|held| held == *sourcemap)
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 const ADDITIVE_SETTLE_MAX_ROWS: usize = 4_096;
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 const ADDITIVE_SETTLE_MAX_ROOTS: usize = 256;
 
 /// A store whose push only added the subtrees under `roots`, each with the
 /// row of its root, and deleted rows nothing still refers to.
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 struct AdditiveServicePlan {
     service: String,
     store_rel: PathBuf,
@@ -766,7 +766,7 @@ struct AdditiveServicePlan {
     roots: Vec<(AdditiveSettleRoot, usize)>,
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn plan_additive_service_settle(
     service: &str,
     store_rel: PathBuf,
@@ -893,7 +893,7 @@ fn plan_additive_service_settle(
 
 /// The store of `plan` with the values Studio holds for its added rows, or
 /// nothing where the captured subtrees are not the rows the push added.
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn apply_captured_additive_subtrees(
     plan: &mut AdditiveServicePlan,
     captured_roots: &[Vec<super::types::instance_pull::CapturedInstance>],
@@ -994,7 +994,7 @@ fn apply_captured_additive_subtrees(
 /// What Studio holds of `services` after a push that added roots, read from
 /// the added subtrees alone where a store's push did nothing else; the other
 /// services are read back whole. Nothing where no store can be read so.
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn try_settle_additive_subtrees(
     context: &BoundContext,
     bridge: &BridgeServer,
@@ -1696,11 +1696,11 @@ fn recover(
     mut work: ImportWork,
     input: Option<Value>,
 ) -> Result<bool> {
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     let mut attributes = None;
     let (guard, _) =
         current_studio_change_guard_verifying(context, bridge, Some(services), None, |state| {
-            #[cfg(windows)]
+            #[cfg(not(target_os = "macos"))]
             super::push_flow::arm_native_attribute_relay(
                 state,
                 bridge,
@@ -1708,13 +1708,13 @@ fn recover(
                 &mut None,
                 &mut attributes,
             )?;
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
             let _ = state;
             Ok(())
         })?;
     let mut release =
         StudioTrackingGuardRelease::new(bridge, &guard.runtime_id, guard.tracking_guard_id.clone());
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     {
         release.retain_until = attributes.as_ref().map(|relay: &NativeRelay| relay.ends);
     }
@@ -1733,7 +1733,7 @@ fn recover(
         &work.paths,
         current,
         &release,
-        #[cfg(windows)]
+        #[cfg(not(target_os = "macos"))]
         &mut attributes,
     );
     Ok(true)
@@ -2725,7 +2725,7 @@ mod tests {
         });
         let context = context(&root);
         // A drive prefix is a path of its own only on Windows.
-        let outside: &[&str] = if cfg!(windows) {
+        let outside: &[&str] = if cfg!(not(target_os = "macos")) {
             &["../outside", "C:/outside", "/outside"]
         } else {
             &["../outside", "/outside"]
@@ -2753,7 +2753,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn additive_subtree_settle_splices_engine_values_and_rejects_outside_changes() -> Result<()> {
         use crate::settings::bytecode::encode_settings_bytecode;

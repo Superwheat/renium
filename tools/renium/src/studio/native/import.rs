@@ -1428,7 +1428,7 @@ fn capture_editor_package_preflight_live<'a>(
     let mut finish_guard = EditorBinaryExportFinishGuard {
         bridge,
         export_id: export.export_id.clone(),
-        #[cfg(windows)]
+        #[cfg(not(target_os = "macos"))]
         attribute_guard: None,
     };
     let captured_services = export
@@ -2276,10 +2276,10 @@ pub(crate) fn select_editor_binary_import(
         None
     };
     let disabled = service_reader_disabled(args);
-    let fallback_reason = reader_fallback(cfg!(windows), disabled, || {
+    let fallback_reason = reader_fallback(cfg!(not(target_os = "macos")), disabled, || {
         #[cfg(test)]
         READER_PREFLIGHTS.set(READER_PREFLIGHTS.get() + 1);
-        #[cfg(windows)]
+        #[cfg(not(target_os = "macos"))]
         {
             let started = Instant::now();
             let result = crate::editor::review::studio_pid_for_bridge(bridge)
@@ -2287,7 +2287,7 @@ pub(crate) fn select_editor_binary_import(
             log_timing("native service reader preflight", started);
             result
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
         {
             let _ = bridge;
             unreachable!("platform handled before probe")

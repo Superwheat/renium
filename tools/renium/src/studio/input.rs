@@ -264,7 +264,6 @@ pub fn recover_stalled_window_for_pid(pid: u32) -> Result<()> {
     platform::recover_stalled_window_for_pid(pid)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub fn enlarge_small_view(pid: u32, view: [f64; 2]) -> Result<()> {
     platform::enlarge_small_view(pid, view)
 }
@@ -420,7 +419,6 @@ pub fn watch_studio_windows() {
     platform::watch_studio_windows();
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub fn watch_auto_recovery_dialog_for_pid(pid: u32) {
     platform::watch_auto_recovery_dialog_for_pid(pid);
 }
@@ -642,14 +640,14 @@ pub fn resolve_key(name: &str) -> Result<KeySpec> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GamepadButtonSpec {
     pub name: &'static str,
-    #[cfg(any(windows, test))]
+    #[cfg(any(not(target_os = "macos"), test))]
     pub key_code: i32,
 }
 
 pub fn resolve_gamepad_button(name: &str) -> Option<GamepadButtonSpec> {
     let spec = |canonical: &'static str, _code: i32| GamepadButtonSpec {
         name: canonical,
-        #[cfg(any(windows, test))]
+        #[cfg(any(not(target_os = "macos"), test))]
         key_code: _code,
     };
     match name.trim().to_ascii_uppercase().as_str() {
@@ -678,12 +676,12 @@ pub fn resolve_gamepad_stick(name: &str) -> Result<GamepadButtonSpec> {
     match trimmed.to_ascii_uppercase().as_str() {
         "L" | "LEFT" | "THUMBSTICK1" => Ok(GamepadButtonSpec {
             name: "Thumbstick1",
-            #[cfg(any(windows, test))]
+            #[cfg(any(not(target_os = "macos"), test))]
             key_code: 1016,
         }),
         "R" | "RIGHT" | "THUMBSTICK2" => Ok(GamepadButtonSpec {
             name: "Thumbstick2",
-            #[cfg(any(windows, test))]
+            #[cfg(any(not(target_os = "macos"), test))]
             key_code: 1017,
         }),
         _ => bail!("Unsupported gamepad stick '{trimmed}'; use L or R"),
@@ -695,12 +693,12 @@ pub fn resolve_gamepad_trigger(name: &str) -> Result<GamepadButtonSpec> {
     match trimmed.to_ascii_uppercase().as_str() {
         "L2" | "BUTTONL2" => Ok(GamepadButtonSpec {
             name: "ButtonL2",
-            #[cfg(any(windows, test))]
+            #[cfg(any(not(target_os = "macos"), test))]
             key_code: 1007,
         }),
         "R2" | "BUTTONR2" => Ok(GamepadButtonSpec {
             name: "ButtonR2",
-            #[cfg(any(windows, test))]
+            #[cfg(any(not(target_os = "macos"), test))]
             key_code: 1006,
         }),
         _ => bail!("Unsupported gamepad trigger '{trimmed}'; use L2 or R2"),

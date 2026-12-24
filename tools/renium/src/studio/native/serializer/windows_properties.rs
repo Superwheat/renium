@@ -954,7 +954,7 @@ pub(super) fn validate_property_path(segments: &[String], ordinals: &[usize]) ->
 
 #[path = "windows_property_batch.rs"]
 mod batch;
-pub(crate) use batch::{NativePropertyBatch, NativePropertyPath};
+pub(crate) use batch::NativePropertyBatch;
 
 pub(super) fn resolve_path(
     memory: &ProcessMemory,
@@ -963,6 +963,7 @@ pub(super) fn resolve_path(
     ordinals: &[usize],
 ) -> Result<Vec<SharedEntry>> {
     validate_property_path(segments, ordinals)?;
+    let _search = memory.search();
     let mut children = model.roots.clone();
     let mut ancestors = Vec::with_capacity(segments.len());
     for (index, name) in segments.iter().enumerate() {

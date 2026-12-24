@@ -469,7 +469,7 @@ fn pull_protection_tracks_the_latest_sync_of_each_path() -> Result<()> {
             sourcemap: None,
             pushed_from_pull: None,
             left: LeftAlone::default(),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "macos"))]
             relay: None,
         },
     );
@@ -1192,7 +1192,7 @@ fn start_over_seeded_edits(seed: u64, hold: bool) -> Result<(Started, Sent, Vec<
                 sourcemap: Some(Box::default()),
                 pushed_from_pull: None,
                 left: LeftAlone::default(),
-                #[cfg(windows)]
+                #[cfg(not(target_os = "macos"))]
                 relay: None,
             },
         );
@@ -1513,7 +1513,7 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: bool) -> 
                 sourcemap: Some(Box::default()),
                 pushed_from_pull: None,
                 left: LeftAlone::default(),
-                #[cfg(windows)]
+                #[cfg(not(target_os = "macos"))]
                 relay: None,
             },
         );
@@ -2236,7 +2236,7 @@ fn settle_import(
             sourcemap: (elsewhere != Elsewhere::Respelled).then(|| Box::new(held_sourcemap)),
             pushed_from_pull: None,
             left: LeftAlone::default(),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "macos"))]
             relay: None,
         };
         if elsewhere == Elsewhere::PushedScript {
@@ -2978,7 +2978,6 @@ fn zero_capture_verification_paths_checks_all_normal_route_guards() {
     let _ = fs::remove_dir_all(&root);
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn try_zero_capture_bulk_restore_handles_terrain_fallback_without_retry_and_commits_history()
 -> Result<()> {
@@ -3060,14 +3059,14 @@ fn try_zero_capture_bulk_restore_handles_terrain_fallback_without_retry_and_comm
     let mut scoped_a = Some(held_project.clone());
     let mut sm_a = None;
     let mut release_a = StudioTrackingGuardRelease::new(bridge, &runtime, None);
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     let mut relay_a = None;
     let res_a = try_zero_capture_bulk_restore(
         &zctx,
         &mut scoped_a,
         &mut sm_a,
         &mut release_a,
-        #[cfg(windows)]
+        #[cfg(not(target_os = "macos"))]
         &mut relay_a,
     )?;
     assert!(
@@ -3120,14 +3119,14 @@ fn try_zero_capture_bulk_restore_handles_terrain_fallback_without_retry_and_comm
     let mut scoped_b = Some(held_project);
     let mut sm_b = None;
     let mut release_b = StudioTrackingGuardRelease::new(bridge, &runtime, None);
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     let mut relay_b = None;
     let summary_b = try_zero_capture_bulk_restore(
         &zctx,
         &mut scoped_b,
         &mut sm_b,
         &mut release_b,
-        #[cfg(windows)]
+        #[cfg(not(target_os = "macos"))]
         &mut relay_b,
     )?
     .expect("Earlier 2: zero-capture bulk restore must succeed and return summary");

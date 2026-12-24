@@ -1,4 +1,5 @@
 //! Read-only structural probes and previously confirmed process-scoped answers.
+use super::super::host;
 use super::*;
 use serde_json::{Value, json};
 use std::cell::RefCell;
@@ -98,6 +99,12 @@ fn check_locators(
         NativeOperation::Input | NativeOperation::ViewportCapture => {
             if from_file {
                 return Err(Unjudged::RunningOnly("its windows").into());
+            }
+            if host::serves() {
+                return Err(Unjudged::Unsupported(
+                    "On Linux inputs and pictures go through the plugin, not through the window",
+                )
+                .into());
             }
             let (window, _) = capture_window(pid, title)?;
             return Ok(

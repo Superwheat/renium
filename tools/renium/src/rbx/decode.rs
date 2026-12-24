@@ -257,7 +257,6 @@ pub(crate) fn loaded_fields(class_name: &str) -> &'static [&'static str] {
 
 /// The fields of a service that `native_unscriptable_root_fields` keeps and a
 /// native read gives as text.
-#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn unscriptable_root_names(
     database: &'static ReflectionDatabase<'static>,
     class_name: &str,

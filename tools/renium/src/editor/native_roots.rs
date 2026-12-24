@@ -6,11 +6,9 @@ use std::collections::HashMap;
 use crate::editor::types::EditorChangeSet;
 use crate::studio::bridge::BridgeServer;
 
-#[cfg(any(windows, target_os = "macos", test))]
 #[path = "native_root_access.rs"]
 mod access;
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn available(bridge: &BridgeServer) -> Result<bool> {
     use crate::studio::{bridge::BridgeTarget, native::serializer};
     #[cfg(test)]
@@ -19,7 +17,7 @@ pub(crate) fn available(bridge: &BridgeServer) -> Result<bool> {
     }
     let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?;
     let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &info.runtime_id)?;
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     if serializer::probes::has_passed(pid, serializer::probes::NativeOperation::DescriptorBinding) {
         return Ok(true);
     }
@@ -30,11 +28,6 @@ pub(crate) fn available(bridge: &BridgeServer) -> Result<bool> {
         serializer::probes::NativeOperation::DescriptorBinding,
     ))?
     .is_some())
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-pub(crate) fn available(_bridge: &BridgeServer) -> Result<bool> {
-    Ok(true)
 }
 
 // Saved service fields unavailable to plugin property reads. Technology must
@@ -65,7 +58,6 @@ fn history_capture_properties(class: &str) -> &'static [&'static str] {
 }
 
 /// Every saved field of a service that plugins cannot read.
-#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn root_fields(class: &str) -> Result<std::collections::BTreeSet<&'static str>> {
     let database = rbx_reflection_database::get()?;
     let mut fields = crate::rbx::decode::unscriptable_root_names(database, class);
@@ -175,7 +167,6 @@ pub(crate) fn normalize_resets(changes: &mut super::types::EditorChangeSet) -> R
     Ok(())
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn terrain_default_grid(name: &str) -> Result<Value> {
     default_value("Terrain", name)
 }
@@ -435,7 +426,6 @@ impl NativeRootVerification {
         }
     }
 
-    #[cfg(any(windows, target_os = "macos", test))]
     fn record_verified_field(
         &mut self,
         class_name: &str,
@@ -503,7 +493,6 @@ impl NativeRootVerification {
     }
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 fn decode_terrain_grid_value(value: &Value) -> Result<Vec<u8>> {
     let value = crate::settings::held::resolve(value);
     ensure!(
@@ -518,7 +507,6 @@ fn decode_terrain_grid_value(value: &Value) -> Result<Vec<u8>> {
     .context("Invalid Terrain grid encoding")
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 fn terrain_fingerprint_matches(
     fingerprint_base64: &str,
     expected_smooth: Option<&[u8]>,
@@ -538,7 +526,6 @@ fn terrain_fingerprint_matches(
 /// runs, so pre-import writes cannot be credited before import completes. This
 /// re-reads their live SHA-256 fingerprint after the loader finishes; any
 /// mismatch or query error leaves them uncredited so full readback decides.
-#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn verify_terrain_grids_after_import(
     bridge: &BridgeServer,
     pre_import_changes: &[crate::editor::types::EditorPropertyChange],
@@ -557,12 +544,10 @@ pub(crate) fn verify_terrain_grids_after_import(
     }
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 fn try_verify_terrain_grids_after_import(
     bridge: &BridgeServer,
     pre_import_changes: &[crate::editor::types::EditorPropertyChange],
 ) -> Result<NativeRootVerification> {
-    #[cfg(any(windows, target_os = "macos"))]
     use crate::studio::bridge::BridgeTarget;
     let mut verified = NativeRootVerification::default();
     let terrain_rows = pre_import_changes
@@ -583,18 +568,10 @@ fn try_verify_terrain_grids_after_import(
     let (pid, title) = if mocked {
         (0, String::new())
     } else {
-        #[cfg(any(windows, target_os = "macos"))]
-        {
-            let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?;
-            let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &info.runtime_id)?;
-            let title = crate::studio::native::serializer::target_name(pid, &info.place_name)?;
-            (pid, title)
-        }
-        #[cfg(not(any(windows, target_os = "macos")))]
-        {
-            let _ = bridge;
-            anyhow::bail!("Native Terrain verification is not supported on this platform");
-        }
+        let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?;
+        let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &info.runtime_id)?;
+        let title = crate::studio::native::serializer::target_name(pid, &info.place_name)?;
+        (pid, title)
     };
     for row in terrain_rows {
         let mut ordinals = row.path_ordinals.clone();
@@ -653,15 +630,6 @@ fn try_verify_terrain_grids_after_import(
     Ok(verified)
 }
 
-#[cfg(not(any(windows, target_os = "macos", test)))]
-pub(crate) fn verify_terrain_grids_after_import(
-    _bridge: &BridgeServer,
-    _pre_import_changes: &[crate::editor::types::EditorPropertyChange],
-) -> NativeRootVerification {
-    NativeRootVerification::default()
-}
-
-#[cfg(any(windows, target_os = "macos", test))]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PreparedRootTarget {
@@ -674,7 +642,6 @@ struct PreparedRootTarget {
     debug_id: Option<String>,
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 fn prepared_targets(response: Value, writes: &[RootWrite]) -> Result<Vec<PreparedRootTarget>> {
     let targets: Vec<PreparedRootTarget> = serde_json::from_value(response["nativeRootTargets"].clone())
         .context("Studio did not return the native target batch; update the Renium plugin and reopen the selected place")?;
@@ -708,19 +675,17 @@ fn prepared_targets(response: Value, writes: &[RootWrite]) -> Result<Vec<Prepare
         .collect()
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 struct PreparedRootWrites {
     runtime_id: String,
     pid: u32,
     title: String,
     targets: Vec<PreparedRootTarget>,
     positions: HashMap<usize, usize>,
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     properties: Option<crate::studio::native::serializer::NativePropertyBatch>,
     identities: Option<Vec<String>>,
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 impl PreparedRootWrites {
     fn new(bridge: &BridgeServer, transaction_id: &str, writes: &[RootWrite]) -> Result<Self> {
         use crate::studio::{bridge::BridgeTarget, native::serializer};
@@ -742,7 +707,7 @@ impl PreparedRootWrites {
             .enumerate()
             .map(|(index, target)| (target.index, index))
             .collect();
-        #[cfg(windows)]
+        #[cfg(not(target_os = "macos"))]
         let properties = if targets.is_empty() {
             None
         } else {
@@ -766,14 +731,13 @@ impl PreparedRootWrites {
             title,
             targets,
             positions,
-            #[cfg(windows)]
+            #[cfg(not(target_os = "macos"))]
             properties,
             identities,
         })
     }
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 fn check_prepared_identity(expected: &str, actual: &str) -> Result<()> {
     ensure!(
         !expected.is_empty() && expected == actual,
@@ -834,7 +798,6 @@ fn prepare_identity_batch(
     }
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 fn log_batch_fallback(error: &anyhow::Error) {
     crate::app::output::log_global(
         3,
@@ -844,7 +807,6 @@ fn log_batch_fallback(error: &anyhow::Error) {
     );
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 fn identity_batch_scope_supported(writes: &[RootWrite], capture_available: bool) -> Result<bool> {
     let database = rbx_reflection_database::get()?;
     Ok(capture_available
@@ -874,7 +836,6 @@ fn bind_target_identities(
     }).collect()
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 fn supports_target_batch(
     info: &crate::studio::bridge::BridgeInfoPayload,
     needs_identity: bool,
@@ -882,7 +843,6 @@ fn supports_target_batch(
     info.native_root_target_batch && (!needs_identity || info.native_root_target_ids)
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 fn describe_root_batch(
     bridge: &BridgeServer,
     info: &crate::studio::bridge::BridgeInfoPayload,
@@ -915,7 +875,6 @@ fn describe_root_batch(
     }
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 fn describe_root_write(
     bridge: &BridgeServer,
     runtime_id: &str,
@@ -964,21 +923,17 @@ pub(crate) fn apply(
     let mocked = RECORDED_WRITES.with_borrow(Option::is_some);
     #[cfg(not(test))]
     let mocked = false;
-    #[cfg(any(windows, target_os = "macos"))]
     let mut prepared = if writes.is_empty() || mocked {
         None
     } else {
         Some(PreparedRootWrites::new(bridge, transaction_id, &writes)?)
     };
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let _ = (mocked, changes.known_before_terrain());
     for (write, text) in writes.into_iter().zip(texts) {
         #[cfg(test)]
         if record_test_write(&write) {
             verified.record(write);
             continue;
         }
-        #[cfg(any(windows, target_os = "macos"))]
         if let Some(before) = apply_write(
             bridge,
             transaction_id,
@@ -991,21 +946,11 @@ pub(crate) fn apply(
         )? {
             verified.before_terrain_grids = Some(before);
         }
-        #[cfg(not(any(windows, target_os = "macos")))]
-        {
-            let _ = (bridge, transaction_id, text);
-            unavailable_root_write()?;
-        }
         // Keep exact native readback local to this transaction and requested
         // values. Terrain also rechecks both grids at the native commit boundary.
         verified.record(write);
     }
     Ok(verified)
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-fn unavailable_root_write() -> Result<()> {
-    anyhow::bail!("Native root property sync requires Windows or macOS")
 }
 
 pub(crate) fn smooth_grid_chunks(
@@ -1099,7 +1044,6 @@ pub(crate) fn smooth_grids_match(left: &[u8], right: &[u8]) -> bool {
     left == right || matches!((solid(left), solid(right)), (Ok(left), Ok(right)) if left == right)
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 fn removed_smooth_grid_chunks(before: &[u8], target: &[u8]) -> Result<Vec<[i32; 3]>> {
     let old = smooth_grid_chunks(before)?;
     let desired = smooth_grid_chunks(target)?;
@@ -1112,7 +1056,6 @@ fn removed_smooth_grid_chunks(before: &[u8], target: &[u8]) -> Result<Vec<[i32; 
         .collect())
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 fn decode_before_terrain_grids(payload_b64: &str) -> Result<(Value, Option<Vec<u8>>)> {
     use rbx_dom_weak::types::Variant;
     let bytes = base64::decode(payload_b64).context("Invalid before-Terrain payload base64")?;
@@ -1147,7 +1090,6 @@ fn decode_before_terrain_grids(payload_b64: &str) -> Result<(Value, Option<Vec<u
     Ok((Value::Object(map), smooth_raw))
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 fn apply_write(
     bridge: &BridgeServer,
     transaction_id: &str,
@@ -1213,7 +1155,7 @@ fn apply_write(
         "Terrain transfer has no grids"
     );
     let mut terrain = if is_terrain {
-        #[cfg(windows)]
+        #[cfg(not(target_os = "macos"))]
         let terrain = if let Some(properties) = &mut prepared.properties {
             properties
                 .prepare_terrain(
@@ -1232,7 +1174,7 @@ fn apply_write(
                 std::time::Duration::from_secs(3),
             )?
         };
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
         let terrain = access::prepare_terrain(
             pid,
             title,
@@ -1247,7 +1189,7 @@ fn apply_write(
     let mut property = if is_terrain {
         None
     } else {
-        #[cfg(windows)]
+        #[cfg(not(target_os = "macos"))]
         let property = if let Some(properties) = &mut prepared.properties {
             properties
                 .prepare(
@@ -1267,7 +1209,7 @@ fn apply_write(
                 std::time::Duration::from_secs(2),
             )
         };
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
         let property = access::prepare_property(
             pid,
             title,
@@ -1345,13 +1287,13 @@ fn apply_write(
             .context("Studio omitted the native write recording")?;
         // A native import can start a new recording after its insertion phase.
         if is_terrain || !token.starts_with("__RTx:") {
-            #[cfg(windows)]
+            #[cfg(not(target_os = "macos"))]
             if let Some(properties) = &mut prepared.properties {
                 properties.register_history_token(pid, title, token, is_terrain)?;
             } else {
                 access::register_history(pid, title, token, is_terrain)?;
             }
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
             access::register_history(pid, title, token, is_terrain)?;
         }
         if let Some(terrain) = &mut terrain {
@@ -1499,15 +1441,12 @@ fn apply_write(
     Ok(before_terrain)
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 const SKIPPED_NATIVE_TASK_RETRIES: usize = 1;
 
 // The plugin's rollback fence around one native write (BridgeEditorSync
 // task.delay(5, ...)), less the time its expiry callback needs.
-#[cfg(any(windows, target_os = "macos", test))]
 const NATIVE_WRITE_FENCE: std::time::Duration = std::time::Duration::from_millis(4500);
 
-#[cfg(any(windows, target_os = "macos", test))]
 fn write_native_property(
     property: &mut access::Property,
     write: &RootWrite,
@@ -1533,7 +1472,6 @@ fn write_native_property(
 
 /// The helper reports 0xE40F when Studio never ran the queued task before its
 /// deadline, as the status of a discarded task or as the wait's own exit code.
-#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn studio_skipped_native_task(error: &anyhow::Error) -> bool {
     error
         .chain()

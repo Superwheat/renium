@@ -1,12 +1,10 @@
 //! Engine access for native-root writes. The routing, identity checks and
 //! transaction fences remain in apply_write and run unchanged in its tests.
-#[cfg(any(windows, target_os = "macos"))]
 use crate::studio::native::serializer;
 use anyhow::Result;
 use std::time::Duration;
 
 pub(super) enum Property {
-    #[cfg(any(windows, target_os = "macos"))]
     Engine(Box<serializer::NativeProperty>),
     #[cfg(test)]
     Test {
@@ -19,7 +17,6 @@ pub(super) enum Property {
 impl Property {
     pub(super) fn class_name(&self) -> &str {
         match self {
-            #[cfg(any(windows, target_os = "macos"))]
             Self::Engine(property) => &property.class_name,
             #[cfg(test)]
             Self::Test { class, .. } => class,
@@ -27,7 +24,6 @@ impl Property {
     }
     pub(super) fn instance_id(&self) -> &str {
         match self {
-            #[cfg(any(windows, target_os = "macos"))]
             Self::Engine(property) => &property.instance_id,
             #[cfg(test)]
             Self::Test { identity, .. } => identity,
@@ -35,7 +31,6 @@ impl Property {
     }
     pub(super) fn ensure_writable(&self) -> Result<()> {
         match self {
-            #[cfg(any(windows, target_os = "macos"))]
             Self::Engine(property) => property.ensure_writable(),
             #[cfg(test)]
             Self::Test { .. } => Ok(()),
@@ -43,7 +38,6 @@ impl Property {
     }
     pub(super) fn restart_deadline(&mut self, duration: Duration) {
         match self {
-            #[cfg(any(windows, target_os = "macos"))]
             Self::Engine(property) => property.restart_deadline(duration),
             #[cfg(test)]
             Self::Test { .. } => {
@@ -53,7 +47,6 @@ impl Property {
     }
     pub(super) fn read(&mut self) -> Result<String> {
         match self {
-            #[cfg(any(windows, target_os = "macos"))]
             Self::Engine(property) => property.read(),
             #[cfg(test)]
             Self::Test { state, .. } => Ok(state.borrow().value.clone()),
@@ -61,7 +54,6 @@ impl Property {
     }
     pub(super) fn write(&mut self, value: &str) -> Result<String> {
         match self {
-            #[cfg(any(windows, target_os = "macos"))]
             Self::Engine(property) => property.write(value),
             #[cfg(test)]
             Self::Test { state, .. } => {
@@ -75,7 +67,6 @@ impl Property {
 }
 
 pub(super) enum Terrain {
-    #[cfg(any(windows, target_os = "macos"))]
     Engine(Box<serializer::NativeTerrain>),
     #[cfg(test)]
     Test {
@@ -90,7 +81,7 @@ impl Terrain {
         match self {
             #[cfg(target_os = "macos")]
             Self::Engine(terrain) => terrain.instance_id(),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "macos"))]
             Self::Engine(_) => "", // Windows retains the prepared object itself.
             #[cfg(test)]
             Self::Test { identity, .. } => identity,
@@ -98,7 +89,6 @@ impl Terrain {
     }
     pub(super) fn expect(&mut self, baseline: &str) -> Result<()> {
         match self {
-            #[cfg(any(windows, target_os = "macos"))]
             Self::Engine(terrain) => terrain.expect(baseline),
             #[cfg(test)]
             Self::Test { .. } => {
@@ -109,7 +99,6 @@ impl Terrain {
     }
     pub(super) fn lock_baseline(&mut self, token: &str) -> Result<()> {
         match self {
-            #[cfg(any(windows, target_os = "macos"))]
             Self::Engine(terrain) => terrain.lock_baseline(token),
             #[cfg(test)]
             Self::Test { .. } => {
@@ -125,7 +114,6 @@ impl Terrain {
         physics: Option<&[u8]>,
     ) -> Result<bool> {
         match self {
-            #[cfg(any(windows, target_os = "macos"))]
             Self::Engine(terrain) => terrain.write_after_clear(token, smooth, physics),
             #[cfg(test)]
             Self::Test { state, queried, .. } => {
@@ -144,7 +132,6 @@ impl Terrain {
         physics: Option<&[u8]>,
     ) -> Result<bool> {
         match self {
-            #[cfg(any(windows, target_os = "macos"))]
             Self::Engine(terrain) => terrain.write(token, smooth, physics),
             #[cfg(test)]
             Self::Test { state, queried, .. } => {
@@ -158,7 +145,6 @@ impl Terrain {
     }
     pub(super) fn fingerprint(&self) -> String {
         match self {
-            #[cfg(any(windows, target_os = "macos"))]
             Self::Engine(terrain) => terrain.fingerprint(),
             #[cfg(test)]
             Self::Test { state, queried, .. } => {
@@ -194,17 +180,9 @@ pub(super) fn prepare_property(
             state,
         });
     }
-    #[cfg(any(windows, target_os = "macos"))]
-    {
-        serializer::prepare_property(pid, title, segments, ordinals, name, timeout)
-            .map(Box::new)
-            .map(Property::Engine)
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        let _ = (pid, title, segments, ordinals, name, timeout);
-        anyhow::bail!("Native property access requires Windows or macOS")
-    }
+    serializer::prepare_property(pid, title, segments, ordinals, name, timeout)
+        .map(Box::new)
+        .map(Property::Engine)
 }
 
 pub(super) fn prepare_terrain(
@@ -223,17 +201,9 @@ pub(super) fn prepare_terrain(
             queried: false,
         });
     }
-    #[cfg(any(windows, target_os = "macos"))]
-    {
-        serializer::prepare_terrain(pid, title, segments, ordinals, timeout)
-            .map(Box::new)
-            .map(Terrain::Engine)
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        let _ = (pid, title, segments, ordinals, timeout);
-        anyhow::bail!("Native Terrain access requires Windows or macOS")
-    }
+    serializer::prepare_terrain(pid, title, segments, ordinals, timeout)
+        .map(Box::new)
+        .map(Terrain::Engine)
 }
 
 pub(super) fn register_history(pid: u32, title: &str, token: &str, terrain: bool) -> Result<()> {
@@ -241,15 +211,7 @@ pub(super) fn register_history(pid: u32, title: &str, token: &str, terrain: bool
     if TEST_ACCESS.with_borrow(Option::is_some) {
         return Ok(());
     }
-    #[cfg(any(windows, target_os = "macos"))]
-    {
-        serializer::register_history_if_available(pid, title, token, terrain).map(|_| ())
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        let _ = (pid, title, token, terrain);
-        anyhow::bail!("Native history access requires Windows or macOS")
-    }
+    serializer::register_history_if_available(pid, title, token, terrain).map(|_| ())
 }
 
 #[cfg(test)]

@@ -3,11 +3,6 @@
 use super::*;
 use std::rc::Rc;
 
-pub(crate) struct NativePropertyPath<'a> {
-    pub(crate) segments: &'a [String],
-    pub(crate) ordinals: &'a [usize],
-}
-
 #[derive(Clone, Copy)]
 struct Binding {
     descriptor: usize,
@@ -384,6 +379,7 @@ fn resolve_paths(
     paths: &[NativePropertyPath<'_>],
     deadline: Instant,
 ) -> Result<Vec<Vec<SharedEntry>>> {
+    let _search = memory.search();
     let roots = model
         .roots
         .iter()

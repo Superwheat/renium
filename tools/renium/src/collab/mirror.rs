@@ -953,7 +953,6 @@ mod tests {
         join(Side::new("collab-host", 1), Side::new("collab-guest", 2))
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn background_collaboration_keeps_remote_edits_queued_during_settlement() {
         let (mut host, mut guest) = joined_pair();

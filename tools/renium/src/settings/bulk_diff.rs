@@ -36,7 +36,6 @@ enum ExtractedValue {
 enum BulkEdit {
     Property(usize, String, ExtractedValue),
     Attribute(usize, String, Option<Value>),
-    #[cfg(any(windows, target_os = "macos", test))]
     AttributesReplace(usize, serde_json::Map<String, Value>),
     Tag(usize, String, bool),
 }
@@ -45,7 +44,6 @@ impl BulkEdit {
     fn row(&self) -> usize {
         match self {
             Self::Property(r, _, _) | Self::Attribute(r, _, _) | Self::Tag(r, _, _) => *r,
-            #[cfg(any(windows, target_os = "macos", test))]
             Self::AttributesReplace(r, _) => *r,
         }
     }
@@ -1901,7 +1899,6 @@ fn build_bulk_property_patch_with_rows<'a>(
     let field_count = all_edits.len();
     let mut by_property: BTreeMap<String, Vec<(u32, &'a str, ExtractedValue)>> = BTreeMap::new();
     let mut by_attribute: BTreeMap<String, Vec<(u32, Value)>> = BTreeMap::new();
-    #[cfg(any(windows, target_os = "macos", test))]
     let mut attr_replaces: Vec<(u32, Value)> = Vec::new();
     let mut by_tag: BTreeMap<String, Vec<(u32, u8)>> = BTreeMap::new();
     for edit in all_edits {
@@ -1924,7 +1921,6 @@ fn build_bulk_property_patch_with_rows<'a>(
                     value.unwrap_or_else(|| json!({"_type": "AttributeDelete"})),
                 ));
             }
-            #[cfg(any(windows, target_os = "macos", test))]
             BulkEdit::AttributesReplace(_, map) => {
                 attr_replaces.push((node_id, Value::Object(map)));
             }
@@ -1952,7 +1948,6 @@ fn build_bulk_property_patch_with_rows<'a>(
             vals,
         ));
     }
-    #[cfg(any(windows, target_os = "macos", test))]
     if !attr_replaces.is_empty() {
         attr_replaces.sort_unstable_by_key(|(node_id, _)| *node_id);
         let (rows, vals): (Vec<u32>, Vec<Value>) = attr_replaces.into_iter().unzip();
@@ -2250,14 +2245,11 @@ fn build_indexed_column(
     }
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) struct BulkExtractedPatch {
     pub(crate) patch: EditorBulkPropertyPatch,
-    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     pub(crate) node_to_row: Vec<usize>,
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) enum BulkExtractOutcome {
     Patch(BulkExtractedPatch),
     Fallback,
@@ -2433,7 +2425,6 @@ impl BulkPropertyValues {
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) struct ExtractedTerrainVoxels {
     pub(crate) row_index: usize,
     pub(crate) settings_id: Option<String>,
@@ -2443,7 +2434,6 @@ pub(crate) struct ExtractedTerrainVoxels {
     pub(crate) physics_grid: Value,
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn extract_v12_workspace_terrain_voxels(
     desired_bytes: &[u8],
 ) -> Result<Option<ExtractedTerrainVoxels>> {
@@ -2501,7 +2491,6 @@ pub(crate) fn extract_v12_workspace_terrain_voxels(
     }))
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn patch_v12_terrain_voxels(
     base_bytes: &[u8],
     terrain_row: usize,
@@ -2739,7 +2728,6 @@ fn encode_extracted_columns<'a>(
 /// The names a zero-capture restore of `class_props` writes, each a bit, and
 /// the bits of each class. Studio reports a part's color and placement under
 /// several names; a placement change may move every part of the service.
-#[cfg(any(windows, target_os = "macos", test))]
 fn zero_capture_props(
     rows: &[SettingsBytecodeInstance],
     class_props: &[(String, String)],
@@ -2809,7 +2797,6 @@ fn zero_capture_props(
 
 /// The patch that gives every instance of the classes of `class_props` the
 /// values `desired_bytes` holds for those properties, without a capture.
-#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn extract_v12_bulk_properties_for_classes(
     desired_bytes: &[u8],
     service: &str,
@@ -2933,7 +2920,6 @@ pub(crate) fn extract_v12_bulk_properties_for_classes(
 /// The scale and pivot the store holds for each model among the nodes of a
 /// patch, as columns the plugin checks before it writes: a model that stands
 /// otherwise in Studio moved its parts, and the push captures after all.
-#[cfg(any(windows, target_os = "macos", test))]
 fn model_assertions(
     store: &BlockStore<'_>,
     rows: &[SettingsBytecodeInstance],
@@ -3027,7 +3013,6 @@ fn model_assertions(
 }
 
 /// One value a bulk patch found in Studio before it wrote.
-#[cfg(any(windows, target_os = "macos", test))]
 enum Old<'c> {
     Typed(ExtractedValue),
     Json(&'c Value),
@@ -3037,7 +3022,6 @@ enum Old<'c> {
 
 /// The store `base_bytes` with the old values a bulk patch returned in
 /// `columns` in place of the values it wrote: the state before the push.
-#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn patch_v12_bulk_old_value_columns(
     base_bytes: &[u8],
     columns: &[Value],

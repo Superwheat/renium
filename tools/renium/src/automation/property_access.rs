@@ -1,7 +1,6 @@
 //! Permission state for protected properties only. Ordinary edits do not enter
 //! this gate, and a permission grant never changes Roblox's global security.
 use std::collections::HashMap;
-#[cfg(any(windows, target_os = "macos", test))]
 use std::time::Duration;
 use std::time::Instant;
 
@@ -11,9 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub(crate) const WRITE_WARNING: &str = "Protected property writes can change engine-managed state. Running unknown scripts or plugins in this session may be dangerous. Enable read-write only at the user's explicit request.";
-#[cfg(any(windows, target_os = "macos", test))]
 const APPROVAL_TTL: Duration = Duration::from_secs(300);
-#[cfg(any(windows, target_os = "macos", test))]
 const MAX_PENDING: usize = 128;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ValueEnum)]
@@ -54,7 +51,6 @@ pub(crate) struct Intent {
     pub(crate) operation: Operation,
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 #[derive(Debug, Serialize)]
 #[serde(
     tag = "status",
@@ -73,7 +69,6 @@ pub(crate) enum Decision {
 
 // Studio prints numbers canonically (and rounds float properties to f32).
 // Do not apply numeric coercion to strings or enums: "01" is not string "1".
-#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn property_text_matches(
     class: &str,
     property: &str,
@@ -162,12 +157,10 @@ impl Policy {
         });
     }
 
-    #[cfg(any(windows, target_os = "macos", test))]
     pub(crate) fn check(&mut self, scope: &Scope, intent: &Intent) -> Result<Decision> {
         self.check_many(scope, std::slice::from_ref(intent))
     }
 
-    #[cfg(any(windows, target_os = "macos", test))]
     pub(crate) fn check_many(&mut self, scope: &Scope, intents: &[Intent]) -> Result<Decision> {
         anyhow::ensure!(!intents.is_empty(), "Nothing to check");
         let mut trusted = true;
@@ -249,7 +242,6 @@ impl Policy {
 // The class/identity come from native resolution, never from a caller's claim.
 // Keep this explicit: adding a member is a security policy decision, not a
 // wildcard or a trusted flag that requests can supply.
-#[cfg(any(windows, target_os = "macos", test))]
 fn trusted_property(intent: &Intent) -> Result<bool> {
     if matches!(
         intent.operation,

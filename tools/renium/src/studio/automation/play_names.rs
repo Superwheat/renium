@@ -184,7 +184,7 @@ pub(super) fn add_play_names(
     if names.is_empty() {
         return;
     }
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     if names.iter().any(|name| name == "saved") {
         request["stores"] = json!(saves::used_keys(bridge));
     }

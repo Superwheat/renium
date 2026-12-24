@@ -31,6 +31,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetWindowsHookExW, UnhookWindowsHookEx, WH_CALLWNDPROC, WH_CBT, WM_NULL,
 };
 
+use crate::studio::native::serializer::host;
+
 /// How a Studio that answers its messages is asked, and how long, in ms.
 const ANSWER: (u32, u32) = (SMTO_ABORTIFHUNG | SMTO_BLOCK, 2000);
 const UOI_NAME: u32 = 2;
@@ -494,8 +496,10 @@ pub(crate) fn protect_process(pid: u32) -> Result<()> {
     arm_process(pid, c"ReniumBootstrapOpened")
 }
 
+/// On Linux the window manager decides who gets the focus, and the guard would
+/// refuse what the user picks in its taskbar, which is no window of Wine.
 fn arm_process(pid: u32, hook: &std::ffi::CStr) -> Result<()> {
-    if is_process_armed(pid) {
+    if host::serves() || is_process_armed(pid) {
         return Ok(());
     }
     call_on_ui_thread(pid, hook, 0, ANSWER)

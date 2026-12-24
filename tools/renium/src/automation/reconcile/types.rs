@@ -28,13 +28,13 @@ impl ScopeSet {
 
 /// How long the native helper observes attributes for a Windows proof: it
 /// refuses a longer lifetime, and a proof ends with its observer.
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 pub(crate) const NATIVE_RELAY_LIFETIME: Duration = Duration::from_secs(120);
 
 /// A baseline on a native observer ends this long before the observer, so
 /// Studio stops the tracking it kept for the baseline before the observer's
 /// end would hand every instance to local listeners.
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 const NATIVE_RELAY_MARGIN: Duration = Duration::from_secs(5);
 
 /// How long a baseline on local observation lasts unused. Its proof does not
@@ -44,13 +44,13 @@ pub(crate) const BASELINE_IDLE: Duration = Duration::from_secs(30 * 60);
 
 /// The native attribute observer a Windows proof stands on, and when the
 /// baseline on it ends.
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 pub(crate) struct NativeRelay {
     _guard: crate::studio::native::serializer::AttributeGuard,
     pub(crate) ends: Instant,
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 impl NativeRelay {
     /// An observer the helper started after `armed`.
     pub(crate) fn armed(
@@ -64,7 +64,6 @@ impl NativeRelay {
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum StructuralPathChange {
     WholeService,
@@ -74,7 +73,6 @@ pub(crate) enum StructuralPathChange {
     },
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 impl StructuralPathChange {
     fn whole() -> Vec<Self> {
         vec![Self::WholeService]
@@ -113,10 +111,8 @@ impl StructuralPathChange {
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) type StructuralChanges = BTreeMap<String, Vec<StructuralPathChange>>;
 
-#[cfg(any(windows, target_os = "macos"))]
 #[derive(Clone)]
 pub(crate) struct PushedFromPull {
     pub(crate) sourcemap: SourcemapState,
@@ -125,7 +121,6 @@ pub(crate) struct PushedFromPull {
     pub(crate) structural: StructuralChanges,
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) struct VerifiedFullPush {
     pub(crate) connections: Vec<usize>,
     pub(crate) input: Value,
@@ -145,7 +140,7 @@ pub(crate) struct VerifiedFullPush {
     pub(crate) sourcemap: Option<Box<SourcemapState>>,
     pub(crate) pushed_from_pull: Option<Box<PushedFromPull>>,
     pub(crate) left: LeftAlone,
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     pub(crate) relay: Option<NativeRelay>,
 }
 
@@ -213,7 +208,6 @@ impl LeftAlone {
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 impl VerifiedFullPush {
     pub(crate) fn expired(&self) -> bool {
         Instant::now() >= self.expires
@@ -222,7 +216,7 @@ impl VerifiedFullPush {
     /// A baseline used again lasts as long as a new one on its observer.
     pub(crate) fn renew(&mut self) {
         self.expires = baseline_expiry(
-            #[cfg(windows)]
+            #[cfg(not(target_os = "macos"))]
             self.relay.as_ref(),
         );
     }
@@ -256,19 +250,18 @@ impl VerifiedFullPush {
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
-pub(crate) fn baseline_expiry(#[cfg(windows)] relay: Option<&NativeRelay>) -> Instant {
-    #[cfg(windows)]
+pub(crate) fn baseline_expiry(
+    #[cfg(not(target_os = "macos"))] relay: Option<&NativeRelay>,
+) -> Instant {
+    #[cfg(not(target_os = "macos"))]
     if let Some(relay) = relay {
         return relay.ends;
     }
     Instant::now() + BASELINE_IDLE
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) type VerifiedFullPushCache = Arc<Mutex<HashMap<String, VerifiedFullPush>>>;
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn full_push_cache_input(
     args: &PushEditorChangesArgs,
     services: &[String],
@@ -293,7 +286,6 @@ pub(crate) fn full_push_cache_input(
 
 /// The input of a whole push of the project `args` reads: a pull and a push
 /// of chosen paths keep and use the baseline of `rbx ps`.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn plain_push_input(args: &PushEditorChangesArgs) -> Result<Value> {
     let mut plain = PushEditorChangesArgs::new(args.project.clone(), args.bridge.clone());
     plain.link_cache_dir.clone_from(&args.link_cache_dir);
@@ -301,20 +293,16 @@ pub(crate) fn plain_push_input(args: &PushEditorChangesArgs) -> Result<Value> {
     full_push_cache_input(&plain, &sync_services())
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) struct VerifiedFullPushCandidate {
     pub(crate) cached: VerifiedFullPush,
     pub(crate) files_unchanged: bool,
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 type PendingBaselines = HashMap<(usize, String), std::thread::JoinHandle<Option<VerifiedFullPush>>>;
 
-#[cfg(any(windows, target_os = "macos"))]
 static PENDING_TARGETED_BASELINES: std::sync::LazyLock<Mutex<PendingBaselines>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn defer_targeted_baseline(
     bridge: &BridgeServer,
     runtime_id: String,
@@ -329,7 +317,6 @@ pub(crate) fn defer_targeted_baseline(
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn join_pending_targeted_baseline(bridge: &BridgeServer, runtime: &str) {
     let key = (bridge as *const BridgeServer as usize, runtime.to_string());
     let handle = PENDING_TARGETED_BASELINES.lock_recover().remove(&key);
@@ -484,7 +471,6 @@ pub(super) fn file_digests(project: &ProjectSnapshot) -> Vec<(PathBuf, String)> 
 }
 
 /// Takes the runtime's baseline when it still applies to a push of `input`.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn take_baseline(
     context: &BoundContext,
     bridge: &BridgeServer,
@@ -515,7 +501,6 @@ pub(crate) fn take_baseline(
 // push. Those files are then a complete baseline: an unchanged tree needs no
 // push at all, and a changed tree needs only a file diff instead of a fresh
 // Studio capture.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn take_verified_full_push(
     context: &BoundContext,
     bridge: &BridgeServer,
@@ -538,7 +523,6 @@ pub(crate) fn take_verified_full_push(
     }))
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn verified_full_push_proof_matches(
     context: &BoundContext,
     bridge: &BridgeServer,
@@ -547,7 +531,6 @@ pub(crate) fn verified_full_push_proof_matches(
     verified_full_push_proof_matches_with_options(context, bridge, proof, false)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn verified_full_push_proof_matches_with_options(
     context: &BoundContext,
     bridge: &BridgeServer,
@@ -605,7 +588,6 @@ pub(crate) fn capture_push_proof(
         .cloned())
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn capture_push_proof_for_settlement(
     bridge: &BridgeServer,
     guard: &StudioChangeGuard,
@@ -626,7 +608,6 @@ pub(crate) fn capture_push_proof_for_settlement(
 
 /// Holds `entry` as the runtime's baseline, dropping expired ones and the
 /// oldest past eight.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn keep_baseline(
     bridge: &BridgeServer,
     runtime: &str,
@@ -668,14 +649,13 @@ pub(crate) fn keep_baseline(
     drop(evicted);
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn retain_verified_full_push(
     bridge: &BridgeServer,
     input: Option<&Value>,
     paths: &[PathBuf],
     project: ProjectSnapshot,
     release: &StudioTrackingGuardRelease<'_>,
-    #[cfg(windows)] relay: &mut Option<NativeRelay>,
+    #[cfg(not(target_os = "macos"))] relay: &mut Option<NativeRelay>,
 ) {
     retain_full_push(
         bridge,
@@ -683,12 +663,11 @@ pub(crate) fn retain_verified_full_push(
         paths,
         (project, None),
         release,
-        #[cfg(windows)]
+        #[cfg(not(target_os = "macos"))]
         relay,
     );
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) struct RetainedPushScope {
     pub(crate) project: ProjectSnapshot,
     pub(crate) sourcemap: Option<Box<SourcemapState>>,
@@ -696,14 +675,13 @@ pub(crate) struct RetainedPushScope {
     pub(crate) left: LeftAlone,
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn retain_full_push(
     bridge: &BridgeServer,
     input: Option<&Value>,
     paths: &[PathBuf],
     (project, sourcemap): (ProjectSnapshot, Option<Box<SourcemapState>>),
     release: &StudioTrackingGuardRelease<'_>,
-    #[cfg(windows)] relay: &mut Option<NativeRelay>,
+    #[cfg(not(target_os = "macos"))] relay: &mut Option<NativeRelay>,
 ) {
     retain_full_push_scoped(
         bridge,
@@ -716,19 +694,18 @@ pub(crate) fn retain_full_push(
             left: LeftAlone::default(),
         },
         release,
-        #[cfg(windows)]
+        #[cfg(not(target_os = "macos"))]
         relay,
     );
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn retain_full_push_scoped(
     bridge: &BridgeServer,
     input: Option<&Value>,
     paths: &[PathBuf],
     retained: RetainedPushScope,
     release: &StudioTrackingGuardRelease<'_>,
-    #[cfg(windows)] relay: &mut Option<NativeRelay>,
+    #[cfg(not(target_os = "macos"))] relay: &mut Option<NativeRelay>,
 ) {
     let (Some(input), Some(proof)) = (input, release.retained_proof.as_ref()) else {
         log_global(
@@ -748,9 +725,9 @@ pub(crate) fn retain_full_push_scoped(
         );
         return;
     }
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     let relay = relay.take();
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     if relay.is_none() && !release.retained_proof_local {
         log_global(
             5,
@@ -765,28 +742,25 @@ pub(crate) fn retain_full_push_scoped(
         paths: paths.to_vec(),
         proof: proof.clone(),
         expires: baseline_expiry(
-            #[cfg(windows)]
+            #[cfg(not(target_os = "macos"))]
             relay.as_ref(),
         ),
         sourcemap: retained.sourcemap,
         pushed_from_pull: retained.pushed_from_pull,
         left: retained.left,
-        #[cfg(windows)]
+        #[cfg(not(target_os = "macos"))]
         relay,
     };
     keep_baseline(bridge, &release.runtime_id, entry, "full push");
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 const SOURCEMAP: &str = "sourcemap.json";
 
 /// What the project's sourcemap path holds, as a publish records it.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) type SourcemapState = BTreeMap<PathBuf, PublishEntryState>;
 
 /// The sourcemap a baseline keeps after `published`: as the publish left
 /// it, or `held` where it did not write one.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn settled_sourcemap(
     published: &crate::snapshot::export::PublishedProjectChanges,
     held: Option<Box<SourcemapState>>,
@@ -808,7 +782,6 @@ pub(crate) fn settled_sourcemap(
 /// The sourcemap a baseline keeps after a push of chosen paths left its
 /// files as `project`. A pull maps stores and file names; a push that
 /// changed only script sources changes neither.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn sourcemap_after_push(
     held: &VerifiedFullPush,
     project: &ProjectSnapshot,
@@ -823,7 +796,6 @@ pub(crate) fn sourcemap_after_push(
 /// script sources, each of which a pull would leave as its file is. A pull
 /// keeps the file where Studio holds its text under other line breaks, so
 /// the push's `summary` must say only that none lost its file's final one.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn sources_alone_as_pulled(
     before: &ProjectSnapshot,
     project: &ProjectSnapshot,
@@ -856,7 +828,6 @@ pub(crate) fn sources_alone_as_pulled(
 
 /// Whether the project's sourcemap is as `held` says the last pull on it
 /// left it.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn sourcemap_as_left(root: &Path, held: &VerifiedFullPush) -> Result<bool> {
     let Some(left) = held.sourcemap.as_ref() else {
         return Ok(false);
@@ -864,7 +835,6 @@ pub(crate) fn sourcemap_as_left(root: &Path, held: &VerifiedFullPush) -> Result<
     sourcemap_state_as_left(root, left)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn sourcemap_state_as_left(root: &Path, left: &SourcemapState) -> Result<bool> {
     Ok(
         crate::snapshot::export::collect_publish_hashes(root, &[PathBuf::from(SOURCEMAP)])?
@@ -873,7 +843,6 @@ pub(crate) fn sourcemap_state_as_left(root: &Path, left: &SourcemapState) -> Res
 }
 
 /// A pull's use of the held baseline.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) enum PullBaseline<'a> {
     /// Studio and the files still hold the baseline: the pull writes nothing.
     Unchanged,
@@ -887,20 +856,18 @@ pub(crate) enum PullBaseline<'a> {
 /// The tracking lease of a capturing pull and the proof it took before the
 /// capture. Its fields drop in order: Lua tracking ends before native
 /// observation.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) struct PullLease<'a> {
     guard: StudioChangeGuard,
     release: StudioTrackingGuardRelease<'a>,
     root: PathBuf,
     input: Value,
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     relay: Option<NativeRelay>,
 }
 
 /// Whether a pull writes Studio's whole export as it stands, which only then
 /// is a baseline of `rbx ps`: every synced service, no file kept back,
 /// nothing made from the export beside it (adapters, linked packages).
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn pull_is_whole(args: &crate::cli::PullArgs) -> Result<bool> {
     let mut services = crate::snapshot::import::parse_services(&args.services)?;
     services.sort();
@@ -916,7 +883,6 @@ pub(crate) fn pull_is_whole(args: &crate::cli::PullArgs) -> Result<bool> {
 /// How a pull uses the held baseline: it answers from one Studio and the
 /// files still hold, and otherwise takes a lease and a proof before its
 /// capture. `None` where the pull cannot keep one.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn pull_baseline<'a>(
     context: &BoundContext,
     bridge: &'a BridgeServer,
@@ -1014,9 +980,9 @@ pub(crate) fn pull_baseline<'a>(
         }
     }
     let services = sync_services();
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     let mut previous = held.as_mut().and_then(|entry| entry.relay.take());
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     let mut relay = None;
     let (guard, state) = current_studio_change_guard_verifying(
         context,
@@ -1024,7 +990,7 @@ pub(crate) fn pull_baseline<'a>(
         Some(services.as_slice()),
         held.as_ref().map(|entry| &entry.proof),
         |state| {
-            #[cfg(windows)]
+            #[cfg(not(target_os = "macos"))]
             super::push_flow::arm_native_attribute_relay(
                 state,
                 bridge,
@@ -1032,20 +998,20 @@ pub(crate) fn pull_baseline<'a>(
                 &mut previous,
                 &mut relay,
             )?;
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
             let _ = state;
             Ok(())
         },
     )?;
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     if state["nativeRelayContinued"] == true {
         relay = previous.take();
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     let _ = state;
     let mut release =
         StudioTrackingGuardRelease::new(bridge, &guard.runtime_id, guard.tracking_guard_id.clone());
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     {
         release.retain_until = relay.as_ref().map(|relay| relay.ends);
     }
@@ -1055,12 +1021,11 @@ pub(crate) fn pull_baseline<'a>(
         release,
         root: args.project_root.clone(),
         input,
-        #[cfg(windows)]
+        #[cfg(not(target_os = "macos"))]
         relay,
     }))))
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 impl PullLease<'_> {
     /// Keeps the files `published` wrote as the baseline when Studio held the
     /// proof from before the capture until now.
@@ -1100,7 +1065,7 @@ impl PullLease<'_> {
             not_kept("Studio changed during the pull");
             return Ok(());
         }
-        #[cfg(windows)]
+        #[cfg(not(target_os = "macos"))]
         if self.relay.is_none() && !self.release.retained_proof_local {
             not_kept("no native attribute guard");
             return Ok(());
@@ -1115,13 +1080,13 @@ impl PullLease<'_> {
             paths: published.publish_paths.clone(),
             proof,
             expires: baseline_expiry(
-                #[cfg(windows)]
+                #[cfg(not(target_os = "macos"))]
                 self.relay.as_ref(),
             ),
             sourcemap: settled_sourcemap(published, None),
             pushed_from_pull: None,
             left: LeftAlone::default(),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "macos"))]
             relay: self.relay,
         };
         keep_baseline(bridge, &self.release.runtime_id, entry, "pull");
@@ -1130,7 +1095,6 @@ impl PullLease<'_> {
 }
 
 /// Whether `files` holds exactly what a publish left at its paths.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn publish_settled(
     files: &ProjectSnapshot,
     settled: &BTreeMap<PathBuf, PublishEntryState>,
@@ -1156,7 +1120,6 @@ pub(crate) fn publish_settled(
         })
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 /// What Studio holds against a held proof, as the plugin answers: the
 /// services it moved in, each with the instances touched since the proof,
 /// or why it cannot say.
@@ -1170,7 +1133,6 @@ pub(crate) enum ProofScope {
     },
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 /// An instance touched since a proof, by where it stands now: its `values`,
 /// its `subtree`, or the set of its `children`. The daemon logs these.
 #[derive(Debug, PartialEq)]
@@ -1182,7 +1144,6 @@ pub(crate) struct TouchedInstance {
     pub(crate) fields: Option<TouchedFields>,
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 /// What changed of an instance whose values alone changed: its properties by
 /// the names Studio announced them under, its attributes, its tags; with the
 /// instance's debug id.
@@ -1194,7 +1155,6 @@ pub(crate) struct TouchedFields {
     pub(crate) tags: bool,
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) struct ProofBulkScope {
     pub(crate) services: BTreeSet<String>,
     pub(crate) values_only: BTreeSet<String>,
@@ -1204,7 +1164,6 @@ pub(crate) struct ProofBulkScope {
     pub(crate) terrain_only_workspace: bool,
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 impl ProofBulkScope {
     pub(crate) fn parse(answer: &Value) -> Option<Self> {
         if answer.get("unknown").and_then(Value::as_str).is_some() {
@@ -1261,7 +1220,6 @@ impl ProofBulkScope {
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 impl ProofScope {
     pub(crate) fn parse(answer: &Value) -> Self {
         if let Some(reason) = answer["unknown"].as_str() {
@@ -1296,7 +1254,6 @@ impl ProofScope {
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 /// A service's touched instances, or `None` for the whole service.
 fn touched_instances(entries: &Value) -> Option<Vec<TouchedInstance>> {
     entries
@@ -1313,7 +1270,6 @@ fn touched_instances(entries: &Value) -> Option<Vec<TouchedInstance>> {
         .collect()
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn touched_fields(entry: &Value) -> Option<TouchedFields> {
     let properties = match &entry["properties"] {
         // Studio writes an empty list as an empty table.
@@ -1328,7 +1284,6 @@ fn touched_fields(entry: &Value) -> Option<TouchedFields> {
     })
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn log_touched(touched: &BTreeMap<String, Option<Vec<TouchedInstance>>>) {
     for (service, instances) in touched {
         let Some(instances) = instances else {
@@ -1361,7 +1316,6 @@ fn log_touched(touched: &BTreeMap<String, Option<Vec<TouchedInstance>>>) {
 }
 
 /// The stores a project holds, each with its service.
-#[cfg(any(windows, target_os = "macos"))]
 fn held_stores(project: &ProjectSnapshot) -> Vec<(String, &PathBuf, &SnapshotEntry)> {
     (project.entries.iter())
         .filter(|(path, _)| crate::snapshot::export::is_store_path(path))
@@ -1372,7 +1326,6 @@ fn held_stores(project: &ProjectSnapshot) -> Vec<(String, &PathBuf, &SnapshotEnt
         .collect()
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn structural_changes_from_touched(
     paths_moved: &BTreeSet<String>,
     touched: &BTreeMap<String, Option<Vec<TouchedInstance>>>,
@@ -1413,7 +1366,6 @@ pub(crate) fn structural_changes_from_touched(
         .collect()
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn merge_structural_changes(dst: &mut StructuralChanges, src: StructuralChanges) {
     for (service, changes) in src {
         let entry = dst.entry(service).or_default();
@@ -1428,7 +1380,6 @@ pub(crate) fn merge_structural_changes(dst: &mut StructuralChanges, src: Structu
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn referring_services_for_changes(
     project: &ProjectSnapshot,
     changes: &StructuralChanges,
@@ -1467,7 +1418,6 @@ pub(crate) fn referring_services_for_changes(
 
 /// The tree of a store: its rows without their values, the children of
 /// each, and the UniqueIds where the store gives them.
-#[cfg(any(windows, target_os = "macos"))]
 struct StoreTree {
     document: SettingsBytecode,
     unique_ids: Option<Vec<Option<Box<str>>>>,
@@ -1475,7 +1425,6 @@ struct StoreTree {
     children: Vec<Vec<usize>>,
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 impl StoreTree {
     fn of(bytes: &[u8]) -> Option<Self> {
         let mut document = SettingsBytecode::decode_structure(bytes).ok()?;
@@ -1583,7 +1532,6 @@ impl StoreTree {
 
 /// Where the tree of `service` differs between two copies of its store, or
 /// nothing where it cannot be told by path.
-#[cfg(any(windows, target_os = "macos"))]
 fn store_structure_changes(
     service: &str,
     before: &[u8],
@@ -1607,7 +1555,6 @@ fn store_structure_changes(
     Some(changes)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn structural_changes_between_snapshots(
     context: &BoundContext,
     services: &BTreeSet<String>,
@@ -1686,7 +1633,6 @@ pub(crate) fn structural_changes_between_snapshots(
         .collect()
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 /// Puts what a scoped publish left under its paths in place of what the
 /// held files hold there.
 pub(crate) fn rescope(held: &mut ProjectSnapshot, written: ProjectSnapshot, paths: &[PathBuf]) {
@@ -1695,7 +1641,6 @@ pub(crate) fn rescope(held: &mut ProjectSnapshot, written: ProjectSnapshot, path
     held.entries.extend(written.entries);
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 /// What Studio did since a scoped pull's proof, as its publication sees it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScopedPremise {
@@ -1709,14 +1654,13 @@ pub(crate) enum ScopedPremise {
     False,
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 /// The services among `services` where Studio may have moved what another
 /// store refers to. A store writes a reference by its target's path, sibling
 /// ordinals, export and identity; values alone (properties but a name, a
 /// parent or Archivable, attributes, tags, script buffers, voxels) move none,
 /// but for the attribute that makes a folder named as the session lock one,
 /// which leaves it out of the export.
-#[cfg(all(test, any(windows, target_os = "macos")))]
+#[cfg(test)]
 pub(crate) fn paths_moved_in(
     services: &BTreeSet<String>,
     touched: &BTreeMap<String, Option<Vec<TouchedInstance>>>,
@@ -1724,7 +1668,6 @@ pub(crate) fn paths_moved_in(
     paths_moved_in_with(services, touched, &BTreeSet::new())
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn paths_moved_in_with(
     services: &BTreeSet<String>,
     touched: &BTreeMap<String, Option<Vec<TouchedInstance>>>,
@@ -1752,7 +1695,6 @@ pub(crate) fn paths_moved_in_with(
         .collect()
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 /// The premise of a pull scoped to `scope` once Studio moved as `now`
 /// says since its proof.
 pub(crate) fn scoped_premise(
@@ -1786,7 +1728,6 @@ pub(crate) fn scoped_premise(
     )
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 /// The baseline a scoped pull keeps, from the files under its publish paths
 /// as read back: the held files with those in their place. The capture came
 /// after the pull's proof and Studio held that proof until the files were
@@ -1811,7 +1752,6 @@ pub(crate) fn scoped_baseline(
 
 /// Captures and publishes the services `args` names, running `check` before
 /// the publish.
-#[cfg(any(windows, target_os = "macos"))]
 fn export_scoped(
     args: &crate::cli::PullArgs,
     bridge: &BridgeServer,
@@ -1827,7 +1767,6 @@ fn export_scoped(
 
 /// A pull of the services Studio moved in since the held baseline, with
 /// those whose stores refer into them.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) struct ScopedPull {
     held: VerifiedFullPush,
     /// The proof Studio took under the held one's observation before the
@@ -1835,11 +1774,10 @@ pub(crate) struct ScopedPull {
     proof: Value,
     services: BTreeSet<String>,
     /// What Studio touched in each service between the two proofs.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     touched: BTreeMap<String, Option<Vec<TouchedInstance>>>,
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn plan_scoped_pull_after_push(held: &mut Option<VerifiedFullPush>) -> Result<Option<ScopedPull>> {
     let Some(entry) = held.as_ref() else {
         return Ok(None);
@@ -1884,7 +1822,6 @@ fn plan_scoped_pull_after_push(held: &mut Option<VerifiedFullPush>) -> Result<Op
 
 /// Has Studio take a new proof under the held proof's observation and, where
 /// it can say which services moved between the two, plans a pull of those.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn plan_scoped_pull(
     context: &BoundContext,
     bridge: &BridgeServer,
@@ -1966,7 +1903,6 @@ pub(crate) fn plan_scoped_pull(
     }))
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 impl ScopedPull {
     /// Whether the held files hold a PackageLink in the store of a service
     /// the pull writes.
@@ -2006,7 +1942,7 @@ impl ScopedPull {
             &bound_context::source_dir(context)?,
             &self.services.iter().cloned().collect::<Vec<_>>(),
         )?;
-        #[cfg(windows)]
+        #[cfg(not(target_os = "macos"))]
         if let Some((published, premise)) = self.pull_instances(bridge, runtime, args)? {
             if let Err(error) = self.keep(bridge, runtime, &args.project_root, &published, premise)
             {
@@ -2108,7 +2044,7 @@ impl ScopedPull {
             return Ok(());
         }
         let expires = baseline_expiry(
-            #[cfg(windows)]
+            #[cfg(not(target_os = "macos"))]
             self.held.relay.as_ref(),
         );
         let retain = expires
@@ -2132,7 +2068,7 @@ impl ScopedPull {
             not_kept("Studio changed during the pull");
             return Ok(());
         }
-        #[cfg(windows)]
+        #[cfg(not(target_os = "macos"))]
         if self.held.relay.is_none() && state["retainedPushProofLocal"] != true {
             not_kept("no native attribute guard");
             return Ok(());
@@ -2164,7 +2100,7 @@ impl ScopedPull {
             sourcemap: settled_sourcemap(published, prior_sourcemap),
             pushed_from_pull: None,
             left: LeftAlone::default(),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "macos"))]
             relay: self.held.relay,
         };
         keep_baseline(bridge, runtime, entry, "scoped pull");
@@ -2172,10 +2108,9 @@ impl ScopedPull {
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 #[path = "instance_pull.rs"]
 pub(super) mod instance_pull;
-#[cfg(all(test, any(windows, target_os = "macos")))]
+#[cfg(test)]
 pub(crate) use instance_pull::*;
 
 #[derive(Clone, Default)]
@@ -2323,7 +2258,7 @@ impl ReconcilePushPlan {
     }
 }
 
-#[cfg(all(test, any(windows, target_os = "macos")))]
+#[cfg(test)]
 mod structural_diff_tests {
     use super::*;
     use crate::settings::bytecode::{
@@ -2393,7 +2328,6 @@ mod structural_diff_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn plan_scoped_pull_after_push_scopes_to_pushed_and_referring_services() {
         let ws_doc = SettingsBytecode {
@@ -2473,7 +2407,7 @@ mod structural_diff_tests {
                 paths_moved: BTreeSet::from(["Workspace".into()]),
                 structural,
             })),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "macos"))]
             relay: None,
         };
         let mut held = Some(entry);

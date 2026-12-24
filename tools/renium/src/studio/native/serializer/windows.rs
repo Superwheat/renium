@@ -1,4 +1,9 @@
 use super::probes::{NativeOperation, Unjudged};
+use super::types::{
+    CAPTURE_ROW_SIZE, GamepadAction, GamepadInitialState, GamepadSessionReady, GamepadStateReport,
+    NativeCapture, NativeCaptureRoot, NativeCaptureRootResult, NativeInput, NativePropertyPath,
+    NativeReadReceipt, VIRTUAL_DEVICE_ID,
+};
 use super::x64;
 use super::x64::engine::{self, ContinuationAbi, SerializerTrace, TASK_MANAGER, TaskQueue};
 use super::x64::image::{PeImage, PeSection, read_i32, read_u32, read_u64, slice};
@@ -7,15 +12,12 @@ use super::x64::{accessors, flow, frames, history, loader, reflection, requests,
 mod task_abi;
 #[path = "windows_task_context.rs"]
 mod task_context;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use task_context::*;
 #[path = "windows_capture_roots.rs"]
 mod capture_roots;
-#[allow(unused_imports)]
-pub(crate) use capture_roots::{
-    NativeCaptureRoot, NativeCaptureRootResult, capture_live_instances,
-};
+pub(crate) use capture_roots::capture_live_instances;
 #[path = "windows_probes.rs"]
 mod probes;
 pub(super) use probes::{probe_file, probe_operation};
@@ -63,17 +65,15 @@ mod undo_selection;
 pub(crate) use audio::{AudioOutputGate, AudioPacket, AudioSampleFormat, AudioTap};
 pub(crate) use fps::{FpsController, helper_loaded as fps_helper_loaded};
 pub(crate) use gamepad::{
-    GamepadAction, GamepadInitialState, GamepadSessionReady, GamepadStateReport, NativeInput,
-    VIRTUAL_DEVICE_ID, connect_gamepad_session, disconnect_gamepad_runtimes,
-    execute_gamepad_actions, has_live_gamepad_session, open_native_input, prune_gamepad_sessions,
-    release_gamepad_inputs, release_native_inputs, send_native_input, set_gamepad_connected,
-    set_gamepad_slot,
+    connect_gamepad_session, disconnect_gamepad_runtimes, execute_gamepad_actions, live_gamepad,
+    open_native_input, prune_gamepad_sessions, release_gamepad_inputs, release_native_inputs,
+    send_native_input, set_gamepad_connected, set_gamepad_slot,
 };
-pub(crate) use import::{CREATED_ROW, read_service_payload};
-pub(crate) use layout::keep_layout;
+pub(crate) use import::read_service_payload;
+pub(crate) use layout::{keep_layout, lift_instance_limit, note_settings_change};
 pub(crate) use observation::{AttributeGuard, begin_attribute_guard, begin_attribute_relay};
 pub(crate) use package_notice::suppress_package_notices;
-pub(crate) use publish_as::prepare_publish_as;
+pub(crate) use publish_as::{PreparedPublishAs, prepare_publish_as};
 pub(crate) use saves::{restore_saves, separate_saves, separate_saves_port};
 pub(super) use texture_memory::set_permission;
 pub(crate) use undo_selection::keep_selection_across_undo;
@@ -81,8 +81,8 @@ pub(crate) use undo_selection::keep_selection_across_undo;
 #[path = "windows_tests.rs"]
 mod tests;
 pub(crate) use properties::{
-    NativeProperty, NativePropertyBatch, NativePropertyPath, NativeTerrain, observe_terrain,
-    prepare_property, prepare_terrain, read_property, register_history, studio_post,
+    NativeProperty, NativePropertyBatch, NativeTerrain, observe_terrain, prepare_property,
+    prepare_terrain, read_property, register_history, studio_post,
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT,
@@ -141,7 +141,6 @@ const PARAM_WINDOW: usize = 5888;
 const PARAM_PROCESS_ID: usize = 5896;
 const CAPTURE_MAX_BYTES: usize = 512 * 1024 * 1024;
 const CAPTURE_MAX_ROWS: usize = 2_000_000;
-const CAPTURE_ROW_SIZE: usize = 72;
 const MAX_ROOTS: usize = 256;
 const REMOTE_TIMEOUT: u32 = 20_000;
 const PACKAGE_UNMODIFIED_STATE: i64 = u32::MAX as i64;
@@ -194,12 +193,17 @@ struct ActiveDataModel {
     layout: InstanceLayout,
 }
 
+/// The pages a search has read, by their address; nothing where one cannot be.
+type Pages = HashMap<usize, Option<Vec<u8>>>;
+const PAGE: usize = 4096;
+
 struct ProcessMemory {
     handle: HANDLE,
     pid: u32,
     start_identity: Option<String>,
     verified: Cell<bool>,
     task_abi: Cell<Option<u32>>,
+    pages: RefCell<Option<Pages>>,
     /// Set when this is a build that only exists as files.
     file: Option<file::FileMemory>,
 }
@@ -237,6 +241,7 @@ impl ProcessMemory {
             start_identity: crate::app::update::process_start_identity(pid),
             verified: Cell::new(false),
             task_abi: Cell::new(None),
+            pages: RefCell::default(),
             file: None,
         })
     }
@@ -248,6 +253,7 @@ impl ProcessMemory {
             start_identity: None,
             verified: Cell::new(false),
             task_abi: Cell::new(None),
+            pages: RefCell::default(),
             file: Some(file),
         }
     }
@@ -299,7 +305,23 @@ impl ProcessMemory {
             start_identity: crate::app::update::process_start_identity(pid),
             verified: Cell::new(false),
             task_abi: Cell::new(None),
+            pages: RefCell::default(),
             file: None,
+        })
+    }
+
+    /// Until its end a search through Studio's objects reads each page once.
+    /// Their fields and names lie beside each other, and every single read
+    /// takes a fifth of a millisecond in Wine.
+    fn search(&self) -> impl Drop {
+        let first = self.pages.borrow().is_none();
+        if first {
+            self.pages.replace(Some(Pages::new()));
+        }
+        crate::system::files::OnDrop::new(move || {
+            if first {
+                self.pages.take();
+            }
         })
     }
 
@@ -307,6 +329,21 @@ impl ProcessMemory {
         if let Some(file) = &self.file {
             return file.read(address, output);
         }
+        let start = address % PAGE;
+        if let Some(pages) = self.pages.borrow_mut().as_mut()
+            && let Some(end) = Some(start + output.len()).filter(|end| *end <= PAGE)
+            && let Some(page) = pages.entry(address - start).or_insert_with(|| {
+                let mut page = vec![0; PAGE];
+                (self.read_now(address - start, &mut page).ok()).map(|()| page)
+            })
+        {
+            output.copy_from_slice(&page[start..end]);
+            return Ok(());
+        }
+        self.read_now(address, output)
+    }
+
+    fn read_now(&self, address: usize, output: &mut [u8]) -> Result<()> {
         let mut read = 0;
         let ok = unsafe {
             ReadProcessMemory(
@@ -1212,6 +1249,7 @@ fn active_data_model_for_path(
     if let Some(file) = &memory.file {
         return Ok(file.data_model());
     }
+    let _search = memory.search();
     // Bridge selectors use a file name; native property calls may use the full
     // window caption. Cache the uniquely resolved window, not either spelling.
     let (_, title) = capture_window(pid, title)?;
@@ -1670,6 +1708,7 @@ fn resolve_package_target(
     {
         bail!("Package service root ordinal must be 1");
     }
+    let _search = memory.search();
     let service = &target.path_segments[0];
     let roots = matching_roots(memory, data_model, service)?;
     if roots.len() != 1 {
@@ -1944,7 +1983,7 @@ pub(super) fn platform_package_status(
     let (status, version, _) = package_status(&memory, package.link.instance, status_layout)
         .context("PackageLink status read")?;
     Ok(super::PackageActionResult {
-        action: "status",
+        action: "status".into(),
         changed: false,
         path: package.path,
         status,
@@ -2172,7 +2211,8 @@ pub(super) fn platform_package_action(
             super::PackageAction::Restore => "restore",
             super::PackageAction::Publish => "publish",
             super::PackageAction::Update => "update",
-        },
+        }
+        .into(),
         changed,
         path: current_package.path,
         status,
@@ -2249,22 +2289,6 @@ fn error_text(bytes: &[u8]) -> String {
         .position(|byte| *byte == 0)
         .unwrap_or(value.len());
     String::from_utf8_lossy(&value[..end]).into_owned()
-}
-
-/// One task's flag-64 RBXL plus exact live identities. No native allocation is
-/// transferred to the caller. The decoder must check the serialized UID/parent
-/// bijection before using this capture (flag 64 excludes non-Archivable trees).
-pub(crate) struct NativeCapture {
-    pub attempts: usize,
-    pub bytes: Vec<u8>,
-    /// Headerless 72-byte rows: native UniqueId[16], NUL/zero-padded debug ID[48],
-    /// LE parent row u32, reserved zero u32. Selected roots come first in request
-    /// order with parent=u32::MAX; remaining rows are breadth-first, in engine
-    /// child order, and every parent precedes its children. These are identities,
-    /// not creation/ownership receipts. Includes selected roots themselves, not Game.
-    pub identities: Vec<u8>,
-    #[allow(dead_code)]
-    pub roots: Vec<NativeCaptureRootResult>,
 }
 
 fn capture_remaining_ms(started: Instant, timeout: Duration) -> Result<u32> {

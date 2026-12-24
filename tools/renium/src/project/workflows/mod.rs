@@ -2208,7 +2208,11 @@ pub(crate) fn spawn_studio(
         );
     }
     #[cfg(target_os = "linux")]
-    vinegar::spawn(executable, arguments)
+    {
+        let pid = vinegar::spawn(executable, arguments)?;
+        crate::studio::input::watch_auto_recovery_dialog_for_pid(pid);
+        Ok(pid)
+    }
 }
 
 fn detect_init_source_root(root: &Path) -> Result<PathBuf> {
@@ -4023,7 +4027,7 @@ fn find_command(name: &str) -> Option<PathBuf> {
     find_command_in(&env::var_os("PATH")?, name)
 }
 
-fn find_command_in(path: &OsStr, name: &str) -> Option<PathBuf> {
+pub(crate) fn find_command_in(path: &OsStr, name: &str) -> Option<PathBuf> {
     let extensions: &[&str] = if cfg!(windows) {
         &[".exe", ".cmd", ".bat", ""]
     } else {

@@ -27,7 +27,6 @@ use crate::cli::{
 };
 use crate::daemon::transport::MAX_DAEMON_LINE_BYTES;
 use crate::editor::review::local_place_path_for_pid;
-#[cfg(any(windows, target_os = "macos"))]
 use crate::editor::sync::resolve_editor_package_target;
 use crate::editor::sync::{
     apply_editor_delete_with_warm_bridge, apply_editor_property_with_warm_bridge,
@@ -57,7 +56,6 @@ thread_local! {
     static IMPORT_REPLY_PARAMETERS: std::cell::RefCell<Option<Value>> = const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn respond_to_verified_import(
     context: &automation::BoundContext,
     bridge: &BridgeServer,
@@ -819,7 +817,6 @@ pub(super) fn push_is_filtered(parameters: &Value) -> bool {
 
 /// A pull's export and publication, answered from the held baseline where
 /// Studio and the files still hold it.
-#[cfg(any(windows, target_os = "macos"))]
 fn pull_publication(
     context: &automation::BoundContext,
     bridge: &BridgeServer,
@@ -873,16 +870,6 @@ fn pull_publication(
         );
     }
     Ok(published)
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-fn pull_publication(
-    _context: &automation::BoundContext,
-    bridge: &BridgeServer,
-    info: &crate::studio::bridge::BridgeInfoPayload,
-    args: PullArgs,
-) -> Result<PublishedProjectChanges> {
-    export_snapshots_with_warm_bridge(args, bridge, info, 0.0, false, ExportPurpose::Pull)
 }
 
 pub(crate) fn automation_pull_operation(
@@ -1117,7 +1104,6 @@ fn studio_clients(bridge: &BridgeServer) -> Vec<Value> {
     clients
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn save_local_studio(studio: &ConnectedStudio, bridge: &BridgeServer) -> Result<()> {
     let _save = crate::app::profile::span("save local Studio");
     let file = studio
@@ -1150,13 +1136,6 @@ fn save_local_studio(studio: &ConnectedStudio, bridge: &BridgeServer) -> Result<
         return Err(error);
     }
     Ok(())
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-fn save_local_studio(_studio: &ConnectedStudio, _bridge: &BridgeServer) -> Result<()> {
-    bail!(
-        "Renium cannot save a place on Linux. Save it in Studio with Ctrl+S; `rbx sx --terminate` then closes it"
-    )
 }
 
 /// An unattended update closes no Studio and ends no request: it is refused
@@ -1296,7 +1275,6 @@ fn close_studio_by_pid(
         // The requesting context only names a project. Settle or cancel the
         // window's pending import by its own runtime, never by that project.
         let terminate = local_action == Some("terminate");
-        #[cfg(any(windows, target_os = "macos"))]
         if let Some(target) = affected.first() {
             automation::reconcile::import_settle::yield_to_close(target, terminate, None)?;
         }
@@ -2171,28 +2149,25 @@ fn studio_status_result(
     if controller_play_running == Some(false) && controller_play_starting == Some(false) {
         clients.retain(|client| client["role"] == "edit");
     }
-    #[cfg(any(windows, target_os = "macos"))]
-    {
-        let mut pids = clients
-            .iter()
-            .filter(|client| client["role"] == "edit")
-            .filter_map(|client| {
-                client["pid"]
-                    .as_u64()
-                    .and_then(|pid| u32::try_from(pid).ok())
-            })
-            .collect::<Vec<_>>();
-        pids.sort_unstable();
-        pids.dedup();
-        if pids.len() == 1 {
-            result["nativeOperations"] = crate::studio::native::serializer::probes::cached(pids[0]);
-        } else if !pids.is_empty() {
-            result["nativeSessions"] = json!(
-                pids.into_iter()
-                    .map(crate::studio::native::serializer::probes::cached)
-                    .collect::<Vec<_>>()
-            );
-        }
+    let mut pids = clients
+        .iter()
+        .filter(|client| client["role"] == "edit")
+        .filter_map(|client| {
+            client["pid"]
+                .as_u64()
+                .and_then(|pid| u32::try_from(pid).ok())
+        })
+        .collect::<Vec<_>>();
+    pids.sort_unstable();
+    pids.dedup();
+    if pids.len() == 1 {
+        result["nativeOperations"] = crate::studio::native::serializer::probes::cached(pids[0]);
+    } else if !pids.is_empty() {
+        result["nativeSessions"] = json!(
+            pids.into_iter()
+                .map(crate::studio::native::serializer::probes::cached)
+                .collect::<Vec<_>>()
+        );
     }
     note_busy(bridge, &mut clients);
     crate::studio::diagnosis::note_outdated(&mut clients);
@@ -2454,10 +2429,7 @@ fn push_operation(
         } else if let Some(services) = &delta_services {
             push_project_delta(context, bridge, services, args, None)
         } else {
-            #[cfg(any(windows, target_os = "macos"))]
-            return crate::automation::reconcile::push_targeted(context, bridge, args);
-            #[cfg(not(any(windows, target_os = "macos")))]
-            push_editor_changes_with_warm_bridge(args, bridge)
+            crate::automation::reconcile::push_targeted(context, bridge, args)
         }
     })?;
     crate::automation::reconcile::settle_unkept(context, bridge, &mut summary, Vec::new())?;
@@ -2593,10 +2565,7 @@ fn automation_dispatch_operation(
             Ok(result)
         }
         op::PLACE_PUBLISH => crate::project::publish::studio_result(context, parameters, bridge),
-        #[cfg(any(windows, target_os = "macos"))]
         op::PLACE_SNAPSHOT => crate::project::publish::snapshot_result(context, parameters, bridge),
-        #[cfg(not(any(windows, target_os = "macos")))]
-        op::PLACE_SNAPSHOT => bail!("Snapshots of the open Studio place require Windows or macOS"),
         op::FIND
         | op::TREE
         | op::INSPECT
@@ -2677,13 +2646,8 @@ fn automation_dispatch_operation(
             bridge_wait_seconds,
             None,
         ),
-        #[cfg(any(windows, target_os = "macos"))]
         op::PACKAGE_DESYNC | op::PACKAGE_PUBLISH | op::PACKAGE_UPDATE => {
             package_action_result(operation, parameters, bridge, bridge_wait_seconds)
-        }
-        #[cfg(not(any(windows, target_os = "macos")))]
-        op::PACKAGE_DESYNC | op::PACKAGE_PUBLISH | op::PACKAGE_UPDATE => {
-            bail!("Native Roblox package actions require Windows or macOS")
         }
         op::UI => {
             if parameters.get("player").is_none() {
@@ -2927,7 +2891,6 @@ fn automation_dispatch_managed(
     bridge_wait_seconds: f64,
     reviewed: bool,
 ) -> std::result::Result<Value, automation::Failure> {
-    #[cfg(any(windows, target_os = "macos"))]
     if !is_pid_studio_close(operation, parameters)
         && let Some(result) = automation::reconcile::import_settle::before_request(
             context, bridge, operation, parameters,
@@ -3654,7 +3617,6 @@ fn automation_live_operation(
     bridge: &Arc<BridgeServer>,
     bridge_wait_seconds: f64,
 ) -> std::result::Result<Value, automation::Failure> {
-    #[cfg(any(windows, target_os = "macos"))]
     automation::reconcile::import_settle::before_request(context, bridge, operation, parameters)
         .map_err(automation_failure)?;
     let mut result = automation_live_operation_result(
@@ -3743,7 +3705,6 @@ fn automation_live_operation_result(
             let _gate =
                 bridge.acquire_edit_gate(context.runtime_id.as_deref(), operation_name(operation));
             // Before the plugin stops tracking: its proof must cover the stop.
-            #[cfg(any(windows, target_os = "macos"))]
             state.live_sync().hold_last_sync(context, bridge);
             automation_dispatch_with_retry(
                 operation,
@@ -4009,7 +3970,6 @@ fn restore_persisted_live_sync(
 ) -> std::result::Result<(), automation::Failure> {
     // Do not let restoring a persisted watcher reconcile an import whose
     // accepted file state has not yet been published (including after restart).
-    #[cfg(any(windows, target_os = "macos"))]
     if automation::reconcile::import_settle::pending(context) {
         return Ok(());
     }
@@ -4388,7 +4348,6 @@ fn resolve_connected_context(
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn package_action_result(
     operation: u16,
     parameters: &Value,
@@ -4802,7 +4761,6 @@ fn automation_execute_request_inner(
         op::PERFORMANCE_PROFILE => bridge
             .performance_profile_command(&request.p)
             .map_err(automation_failure),
-        #[cfg(any(windows, target_os = "macos"))]
         op::PACKAGE_DESYNC | op::PACKAGE_PUBLISH | op::PACKAGE_UPDATE
             if request.p.get("pid").and_then(Value::as_u64).is_some() =>
         {
@@ -4886,7 +4844,6 @@ fn automation_execute_request_inner(
             } else {
                 bound_context::resolve(state, bridge, context_id)?
             };
-            #[cfg(any(windows, target_os = "macos"))]
             if !is_studio_review_decision(request) && !pid_close_request(request, state) {
                 automation::reconcile::import_settle::wait(&context, bridge)
                     .map_err(automation_failure)?;
@@ -4935,9 +4892,11 @@ fn automation_execute_request_inner(
             if operation.id == op::IMAGE_UPLOAD {
                 let _selection = bound_context::select(&context);
                 bridge.clear_runtime_pins();
-                // On Windows a web image is fetched here and uploaded as a
-                // file is, with a key or under the Studio login.
-                return if !cfg!(windows) && crate::cloud::assets::studio_upload(&request.p) {
+                // A web image is fetched here and uploaded as a file is, with a
+                // key or under the Studio login, which macOS leaves to Studio.
+                return if cfg!(target_os = "macos")
+                    && crate::cloud::assets::studio_upload(&request.p)
+                {
                     bridge
                         .wait_for_target(bridge_wait_seconds, BridgeTarget::Edit)
                         .map_err(automation_failure)?;
@@ -5299,7 +5258,6 @@ fn execute_gated(
     bridge_wait_seconds: f64,
     request_lease: Option<&Arc<BridgeRequestLease>>,
 ) -> std::result::Result<Value, automation::Failure> {
-    #[cfg(any(windows, target_os = "macos"))]
     if !is_studio_review_decision(request)
         && !pid_close_request(request, state)
         && let Some(context) = request.cx.and_then(|id| state.context(id))
@@ -5407,7 +5365,6 @@ fn execute_gated(
         ),
         None => None,
     };
-    #[cfg(any(windows, target_os = "macos"))]
     let _settlement_cleanup = automation::reconcile::import_settle::RequestCleanup;
     drop(queued);
     let mut result = automation_execute_request(request, state, bridge, bridge_wait_seconds);
@@ -5417,7 +5374,6 @@ fn execute_gated(
     {
         failure.0.m = format!("{ended}, and what this command ran there ended with it");
     }
-    #[cfg(any(windows, target_os = "macos"))]
     if automation::reconcile::import_settle::active() {
         automation::reconcile::import_settle::finish_gated_request(
             result.as_ref().err().map(|failure| failure.0.m.as_str()),
@@ -5556,7 +5512,6 @@ fn edit_request_guard<'a>(
         automation::Failure::new("cancelled", error.to_string(), false, "retry")
     };
     let runtime_id = edit_gate_runtime(request, state, bridge, bridge_wait_seconds)?;
-    #[cfg(any(windows, target_os = "macos"))]
     if let Some(mut context) = request.cx.and_then(|id| state.context(id)) {
         context.runtime_id.clone_from(&runtime_id);
         automation::reconcile::import_settle::wait_for_request(&context, lease)
@@ -5909,7 +5864,6 @@ mod tests {
         }
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn only_services_without_pull_conflicts_are_acknowledged() {
         use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
@@ -6809,7 +6763,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&studios.root);
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn studio_review_decisions_bypass_a_running_import_and_its_gate() {
         if !runs_in_its_own_process("studio_review_decisions_bypass_a_running_import_and_its_gate")
@@ -6881,7 +6834,6 @@ mod tests {
         let _ = fs::remove_dir_all(&studios.root);
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn close_request_cancels_settlement_before_waiting_for_its_gate() {
         if !runs_in_its_own_process("close_request_cancels_settlement_before_waiting_for_its_gate")
@@ -6934,7 +6886,6 @@ mod tests {
         let _ = fs::remove_dir_all(&studios.root);
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn failed_recovery_pull_preserves_the_original_settlement_failure() {
         if !runs_in_its_own_process(
@@ -7387,7 +7338,6 @@ mod tests {
         assert!(validate_unconnected_close_pid(35716, Some("terminate"), &[19776, 35716]).is_ok());
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn collaboration_without_context_waits_for_import_settlement() {
         if !runs_in_its_own_process("collaboration_without_context_waits_for_import_settlement") {

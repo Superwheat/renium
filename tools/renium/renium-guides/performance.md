@@ -27,7 +27,7 @@ To see how the game plays at a low frame rate, let a chunk connect a `Heartbeat`
 
 ## Unfocused windows: `held` and `rbx fps`
 
-Studio draws one frame in four in a window nobody focuses. On Windows `perf`, recordings, `inp --profile` and chunks that time `RenderStepped` or `Heartbeat` lift that while they measure. A reply with `held` measured such a window all the same: do what it says and take none of its numbers.
+Studio draws one frame in four in a window nobody focuses. On Windows and Linux `perf`, recordings, `inp --profile` and chunks that time `RenderStepped` or `Heartbeat` lift that while they measure. A reply with `held` measured such a window all the same: do what it says and take none of its numbers.
 
 - `rbx fps unlock` keeps the full rate also while nothing measures (`-p 1`, `--server`, `--global` for every window now and later). `rbx fps default` puts Studio's behavior back. The window must not be minimized.
 - On a Mac nothing lifts it, but a window nobody has clicked since Studio opened is not held. `perf --server` cannot tell it there: measure with `-p 1`.

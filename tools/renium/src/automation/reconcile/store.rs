@@ -98,7 +98,6 @@ impl StoredSnapshot {
 
     /// What says whether files are those of `entries`, without their bytes:
     /// nothing loads from it.
-    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     pub(super) fn digests<'a>(
         entries: impl Iterator<Item = (&'a PathBuf, &'a SnapshotEntry)>,
     ) -> Self {
@@ -140,7 +139,6 @@ impl StoredSnapshot {
     }
 
     /// Whether this copy holds what `snapshot` holds under `scopes`.
-    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     pub(super) fn holds_within(&self, scopes: &[PathBuf], snapshot: &ProjectSnapshot) -> bool {
         let scopes = ScopeSet::new(scopes);
         let within = |path: &&PathBuf| scopes.contains(path);
@@ -174,7 +172,6 @@ impl StoredSnapshot {
 
     /// A process can stop between atomic file replacements. Every path must
     /// still be one of the two journaled states; an unrelated edit never fits.
-    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     pub(super) fn matches_partial_publication(
         &self,
         accepted: &Self,
@@ -200,7 +197,6 @@ impl StoredSnapshot {
     /// Whether `snapshot`, a read of `path` alone, holds what this holds at
     /// `path` and under it: nothing where this holds nothing. Paths order by
     /// their components, so those under one follow it.
-    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     pub(super) fn matches_at(&self, path: &Path, snapshot: &ProjectSnapshot) -> bool {
         use std::ops::Bound;
         let mut stored = self

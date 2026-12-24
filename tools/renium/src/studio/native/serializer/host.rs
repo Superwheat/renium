@@ -1,0 +1,650 @@
+//! The Windows Renium that Renium on Linux keeps in a Studio's Wine: it does
+//! what `linux` passes on, and ends with that Studio or with who started it.
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::BufReader;
+use std::os::windows::io::FromRawHandle;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use windows_sys::Win32::Foundation::CloseHandle;
+use windows_sys::Win32::System::Console::{
+    GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+};
+use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+use windows_sys::Win32::System::Threading::{
+    INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_VM_READ, WaitForSingleObject,
+};
+
+use super::probes::NativeOperation;
+use super::types::{NativePropertyPath, PassedRoot};
+use super::windows::{
+    AttributeGuard, NativeProperty, NativePropertyBatch, NativeTerrain, PreparedPublishAs,
+};
+use super::wire::{self, GREETING, Parts, Problem};
+use super::{
+    GamepadAction, GamepadInitialState, GamepadSessionReady, GamepadStateReport, NativeInput,
+    PackageAction, PackageActionResult, PackageTarget, StudioActionOutcome,
+};
+use crate::editor::types::{EditorNativeBatch, EditorNativePlan, EditorNativeReplacement};
+use crate::studio::{audio, fps};
+use crate::system::LockRecover;
+
+/// Where Wine keeps the address of its system calls in every process.
+const SYSTEM_CALLS: usize = 0x7ffe_1000;
+/// As much as the main thread has, where these calls run on Windows.
+const STACK: usize = 8 * 1024 * 1024;
+
+/// What a call answers: its value, packed, and the bytes that go beside it.
+type Answer = Result<(Vec<u8>, Parts)>;
+
+/// Whether this program runs in a Studio's Wine, for Renium on Linux.
+pub(crate) fn serves() -> bool {
+    std::env::args().nth(1).as_deref() == Some(wire::COMMAND)
+}
+
+/// Serves if this program was started for that.
+pub(crate) fn asked() -> Option<Result<()>> {
+    serves().then(|| serve(&std::env::args().nth(2).unwrap_or_default()))
+}
+
+/// Serves the Studio whose Wine library lies in `library` until its Studio
+/// ends or nobody asks any more.
+fn serve(library: &str) -> Result<()> {
+    // SAFETY: the two handles are this process's own, and what it prints by
+    // itself goes to its log from here on.
+    let (input, output) = unsafe {
+        let streams = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE].map(|stream| GetStdHandle(stream));
+        SetStdHandle(STD_OUTPUT_HANDLE, GetStdHandle(STD_ERROR_HANDLE));
+        let [input, output] = streams.map(|stream| File::from_raw_handle(stream));
+        (input, Mutex::new(output))
+    };
+    let studio = studio_with(library).and_then(|pid| end_with(pid).map(|()| pid));
+    let greeting = studio.as_ref().map(|_| ()).map_err(Problem::from);
+    wire::send(
+        &mut *output.lock_recover(),
+        GREETING,
+        &[&wire::encode(&greeting)?],
+    )?;
+    let Ok(pid) = studio else { return Ok(()) };
+    crate::studio::input::watch_studio_windows();
+    let mut input = BufReader::with_capacity(1 << 16, input);
+    let output = Arc::new(output);
+    let mut lines = HashMap::<u32, mpsc::Sender<Parts>>::new();
+    while let Some((line, parts)) = wire::receive(&mut input)? {
+        if parts.is_empty() {
+            lines.remove(&line);
+            continue;
+        }
+        let requests = lines.entry(line).or_insert_with(|| {
+            let (sender, requests) = mpsc::channel();
+            let output = Arc::clone(&output);
+            thread::Builder::new()
+                .stack_size(STACK)
+                .spawn(move || Desk::new(pid).answer_all(requests, line, &output))
+                .expect("a thread starts");
+            sender
+        });
+        let _ = requests.send(parts);
+    }
+    Ok(())
+}
+
+fn studio_with(library: &str) -> Result<u32> {
+    let range = library.split_once('-').and_then(|(start, end)| {
+        let address = |text| u64::from_str_radix(text, 16).ok();
+        Some(address(start)?..address(end)?)
+    });
+    let range = range.context("The helper was started without its Studio")?;
+    let started = Instant::now();
+    loop {
+        let studios = crate::studio::performance::process_entries()?;
+        let found = studios
+            .into_iter()
+            .filter(|entry| entry.studio)
+            .find(|entry| system_calls(entry.pid).is_some_and(|address| range.contains(&address)));
+        if let Some(studio) = found {
+            return Ok(studio.pid);
+        }
+        anyhow::ensure!(
+            started.elapsed() < Duration::from_secs(3),
+            "Studio was not found among the programs of its Wine"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn system_calls(pid: u32) -> Option<u64> {
+    let mut address = [0; 8];
+    // SAFETY: the read stays within `address`, and the handle is closed.
+    let read = unsafe {
+        let process = OpenProcess(PROCESS_VM_READ, 0, pid);
+        let read = ReadProcessMemory(
+            process,
+            SYSTEM_CALLS as _,
+            address.as_mut_ptr().cast(),
+            address.len(),
+            std::ptr::null_mut(),
+        );
+        CloseHandle(process);
+        read
+    };
+    (read != 0).then(|| u64::from_le_bytes(address))
+}
+
+/// Ends this process with Studio: whatever a call still waits for is gone.
+fn end_with(pid: u32) -> Result<()> {
+    // SAFETY: the handle stays open for as long as the thread waits on it.
+    let studio = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    anyhow::ensure!(!studio.is_null(), "Studio has ended");
+    let studio = studio as usize;
+    thread::spawn(move || {
+        unsafe { WaitForSingleObject(studio as _, INFINITE) };
+        std::process::exit(0);
+    });
+    Ok(())
+}
+
+fn watch_auto_recovery_dialog(pid: u32) -> Result<()> {
+    crate::studio::input::watch_auto_recovery_dialog_for_pid(pid);
+    Ok(())
+}
+
+fn probe_studio_file(_: u32, studio: &Path, operation: NativeOperation) -> Result<Value> {
+    super::windows::probe_file(studio, operation)
+}
+
+fn studio_file_build(_: u32, studio: &Path) -> Result<u32> {
+    super::windows::file_build_number(studio)
+}
+
+fn evidence(pid: u32) -> Result<Value> {
+    Ok(super::probes::cached(pid))
+}
+
+type Played = std::result::Result<GamepadStateReport, (usize, Problem)>;
+
+fn play_gamepad(pid: u32, runtime: &str, actions: &[(usize, GamepadAction)]) -> Result<Played> {
+    let played = super::execute_gamepad_actions(pid, runtime, actions);
+    Ok(played.map_err(|(step, error)| (step, Problem::from(&error))))
+}
+
+fn prune_gamepads(_: u32, active: &[String]) -> Result<()> {
+    super::prune_gamepad_sessions(active);
+    Ok(())
+}
+
+fn disconnect_gamepads(_: u32, runtimes: &[String]) -> Result<()> {
+    super::disconnect_gamepad_runtimes(runtimes);
+    Ok(())
+}
+
+fn release_inputs(_: u32, runtime: &str) -> Result<()> {
+    super::release_native_inputs(runtime);
+    Ok(())
+}
+
+fn said(value: &impl Serialize) -> Answer {
+    beside(value, Vec::new())
+}
+
+fn beside(value: &impl Serialize, blobs: Parts) -> Answer {
+    Ok((wire::encode(&Ok::<_, Problem>(value))?, blobs))
+}
+
+/// What a call takes, and what the helper holds it in while it runs.
+trait Passed<'a>: Serialize {
+    type Held: DeserializeOwned;
+    fn lend(held: &'a Self::Held) -> Self;
+}
+
+macro_rules! passed_by_value {
+    ($($kind:ty),*) => {$(
+        impl Passed<'_> for $kind {
+            type Held = Self;
+            fn lend(held: &Self) -> Self {
+                *held
+            }
+        }
+    )*};
+}
+passed_by_value!(
+    bool,
+    [f64; 2],
+    u8,
+    u16,
+    i32,
+    i64,
+    Option<i64>,
+    Duration,
+    NativeInput,
+    NativeOperation,
+    PackageAction
+);
+
+macro_rules! passed_by_reference {
+    ($($kind:ty => $held:ty),*) => {$(
+        impl<'a> Passed<'a> for &'a $kind {
+            type Held = $held;
+            fn lend(held: &'a $held) -> Self {
+                held
+            }
+        }
+    )*};
+}
+passed_by_reference!(
+    str => String,
+    Path => PathBuf,
+    [String] => Vec<String>,
+    [usize] => Vec<usize>,
+    [(usize, GamepadAction)] => Vec<(usize, GamepadAction)>,
+    GamepadInitialState => GamepadInitialState,
+    Value => Value,
+    PackageTarget => PackageTarget
+);
+
+macro_rules! answered_plainly {
+    ($($name:ident($($argument:ident: $kind:ty),*) -> $answer:ty = $($windows:ident)::+;)*) => {
+        fn plainly(pid: u32, name: &str, arguments: &[u8]) -> Answer {
+            match name {
+                $(stringify!($name) => {
+                    let ($($argument,)*): ($(<$kind as Passed<'_>>::Held,)*) =
+                        wire::decode(arguments)?;
+                    let answer: $answer =
+                        $($windows)::+(pid, $(<$kind as Passed<'_>>::lend(&$argument)),*)?;
+                    said(&answer)
+                })*
+                _ => anyhow::bail!("The Renium in Studio's Wine does not know `{name}`"),
+            }
+        }
+    };
+}
+wire::calls!(answered_plainly);
+
+/// What was prepared on a line and stays until it is dropped there.
+enum Kept {
+    Property(Box<NativeProperty>),
+    Terrain(Box<NativeTerrain>),
+    Batch(Box<NativePropertyBatch>),
+    Guard(Box<AttributeGuard>),
+    Publish(Box<PreparedPublishAs>),
+    Fps(Box<fps::platform::Backend>),
+    Audio(Box<audio::platform::Backend>),
+}
+
+struct Desk {
+    pid: u32,
+    kept: HashMap<u32, Kept>,
+}
+
+macro_rules! held {
+    ($($name:ident -> $kind:ident, $type:ty;)*) => {$(
+        fn $name(&mut self, id: u32) -> Result<&mut $type> {
+            match self.kept.get_mut(&id) {
+                Some(Kept::$kind(kept)) => Ok(kept),
+                _ => anyhow::bail!("Nothing was prepared for this call"),
+            }
+        }
+    )*};
+}
+
+impl Desk {
+    fn new(pid: u32) -> Self {
+        Self {
+            pid,
+            kept: HashMap::new(),
+        }
+    }
+
+    held! {
+        property -> Property, NativeProperty;
+        terrain -> Terrain, NativeTerrain;
+        batch -> Batch, NativePropertyBatch;
+        guard -> Guard, AttributeGuard;
+        fps -> Fps, fps::platform::Backend;
+        audio -> Audio, audio::platform::Backend;
+    }
+
+    fn answer_all(mut self, requests: mpsc::Receiver<Parts>, line: u32, output: &Mutex<File>) {
+        for mut parts in requests {
+            let blobs = parts.split_off(2.min(parts.len()));
+            let [name, arguments] =
+                [0, 1].map(|part| parts.get(part).map_or(&[][..], Vec::as_slice));
+            let name = String::from_utf8_lossy(name);
+            if name == "drop" {
+                if let Ok(id) = wire::decode(arguments) {
+                    self.kept.remove(&id);
+                }
+                continue;
+            }
+            let answer = catch_unwind(AssertUnwindSafe(|| self.answer(&name, arguments, blobs)));
+            let answer = answer.unwrap_or_else(|_| {
+                Err(anyhow::anyhow!(
+                    "Renium failed in Studio's Wine at `{name}`"
+                ))
+            });
+            let (said, blobs) = answer.unwrap_or_else(|error| {
+                let problem = Err::<(), _>(Problem::from(&error));
+                (wire::encode(&problem).unwrap_or_default(), Vec::new())
+            });
+            let mut answer = vec![said.as_slice()];
+            answer.extend(blobs.iter().map(Vec::as_slice));
+            if wire::send(&mut *output.lock_recover(), line, &answer).is_err() {
+                return;
+            }
+        }
+    }
+
+    fn answer(&mut self, name: &str, arguments: &[u8], blobs: Parts) -> Answer {
+        match name.split_once('.').map_or(name, |(kind, _)| kind) {
+            "property" => self.answer_property(name, arguments),
+            "terrain" => self.answer_terrain(name, arguments, &blobs),
+            "batch" => self.answer_batch(name, arguments),
+            "guard" | "publish" => self.answer_studio(name, arguments),
+            "fps" | "audio" => self.answer_control(name, arguments),
+            _ => answer_bytes(self.pid, name, arguments, &blobs)
+                .unwrap_or_else(|| plainly(self.pid, name, arguments)),
+        }
+    }
+
+    fn keep_property(&mut self, id: u32, property: NativeProperty) -> Answer {
+        let answer = said(&(&property.class_name, &property.instance_id));
+        self.kept.insert(id, Kept::Property(property.into()));
+        answer
+    }
+
+    fn keep_terrain(&mut self, id: u32, terrain: NativeTerrain) -> Answer {
+        let answer = said(&terrain.fingerprint());
+        self.kept.insert(id, Kept::Terrain(terrain.into()));
+        answer
+    }
+
+    fn answer_property(&mut self, name: &str, arguments: &[u8]) -> Answer {
+        let pid = self.pid;
+        match name {
+            "property" => {
+                type Asked = (String, Vec<String>, Vec<usize>, String, Duration);
+                let (id, (title, segments, ordinals, property, timeout)) =
+                    wire::decode::<(u32, Asked)>(arguments)?;
+                let property =
+                    super::prepare_property(pid, &title, &segments, &ordinals, &property, timeout)?;
+                self.keep_property(id, property)
+            }
+            "property.function" => {
+                let (id, (title, name, arguments)) =
+                    wire::decode::<(u32, (String, String, Vec<Value>))>(arguments)?;
+                said(&(self.property(id)?).prepare_function(pid, &title, &name, &arguments)?)
+            }
+            "property.call" => {
+                let (id, timeout) = wire::decode(arguments)?;
+                said(&self.property(id)?.call_function_answer(timeout)?)
+            }
+            "property.deadline" => {
+                let (id, timeout) = wire::decode(arguments)?;
+                self.property(id)?.restart_deadline(timeout);
+                said(&())
+            }
+            "property.write" => {
+                let (id, text) = wire::decode::<(u32, String)>(arguments)?;
+                said(&self.property(id)?.write(&text)?)
+            }
+            _ => {
+                let (id, ()) = wire::decode(arguments)?;
+                let property = self.property(id)?;
+                match name {
+                    "property.writable" => said(&property.ensure_writable()?),
+                    "property.remaining" => said(&property.remaining()?),
+                    _ => said(&property.read()?),
+                }
+            }
+        }
+    }
+
+    fn answer_terrain(&mut self, name: &str, arguments: &[u8], blobs: &[Vec<u8>]) -> Answer {
+        let text = |arguments| wire::decode::<(u32, String)>(arguments);
+        let id = match name {
+            "terrain" => {
+                type Asked = (String, Vec<String>, Vec<usize>, Duration);
+                let (id, (title, path, ordinals, timeout)) =
+                    wire::decode::<(u32, Asked)>(arguments)?;
+                let terrain = super::prepare_terrain(self.pid, &title, &path, &ordinals, timeout)?;
+                return self.keep_terrain(id, terrain);
+            }
+            "terrain.expect" => {
+                let (id, encoded) = text(arguments)?;
+                self.terrain(id)?.expect(&encoded)?;
+                id
+            }
+            "terrain.lock" => {
+                let (id, token) = text(arguments)?;
+                self.terrain(id)?.lock_baseline(&token)?;
+                id
+            }
+            _ => {
+                let (id, (token, has_smooth, has_physics, cleared)) =
+                    wire::decode::<(u32, (String, bool, bool, bool))>(arguments)?;
+                let mut grids = blobs.iter().map(Vec::as_slice);
+                let mut grid = |has: bool| has.then(|| grids.next()).flatten();
+                let (smooth, physics) = (grid(has_smooth), grid(has_physics));
+                let terrain = self.terrain(id)?;
+                let written = if cleared {
+                    terrain.write_after_clear(&token, smooth, physics)?
+                } else {
+                    terrain.write(&token, smooth, physics)?
+                };
+                return said(&(written, terrain.fingerprint()));
+            }
+        };
+        said(&self.terrain(id)?.fingerprint())
+    }
+
+    fn answer_batch(&mut self, name: &str, arguments: &[u8]) -> Answer {
+        match name {
+            "batch" => {
+                type Asked = (
+                    String,
+                    Vec<(Vec<String>, Vec<usize>)>,
+                    Duration,
+                    Option<Vec<String>>,
+                );
+                let (id, (title, paths, timeout, model)) = wire::decode::<(u32, Asked)>(arguments)?;
+                let paths = paths
+                    .iter()
+                    .map(|(segments, ordinals)| NativePropertyPath { segments, ordinals });
+                let batch = NativePropertyBatch::new(
+                    self.pid,
+                    &title,
+                    &paths.collect::<Vec<_>>(),
+                    timeout,
+                    model.as_deref(),
+                )?;
+                self.kept.insert(id, Kept::Batch(batch.into()));
+                said(&())
+            }
+            "batch.property" => {
+                let (id, (batch, index, property, timeout)) =
+                    wire::decode::<(u32, (u32, usize, String, Duration))>(arguments)?;
+                let property = self.batch(batch)?.prepare(index, &property, timeout)?;
+                self.keep_property(id, property)
+            }
+            "batch.terrain" => {
+                let (id, (batch, index, title, timeout)) =
+                    wire::decode::<(u32, (u32, usize, String, Duration))>(arguments)?;
+                let terrain = self.batch(batch)?.prepare_terrain(index, &title, timeout)?;
+                self.keep_terrain(id, terrain)
+            }
+            "batch.history" => {
+                let (id, (title, token, terrain)) =
+                    wire::decode::<(u32, (String, String, bool))>(arguments)?;
+                let pid = self.pid;
+                said(&(self.batch(id)?).register_history_token(pid, &title, &token, terrain)?)
+            }
+            _ => {
+                let (id, (fields, timeout)) =
+                    wire::decode::<(u32, (Vec<(String, String)>, Duration))>(arguments)?;
+                let fields = fields
+                    .iter()
+                    .map(|(class, property)| (class.as_str(), property.as_str()))
+                    .collect::<Vec<_>>();
+                let read = self.batch(id)?.read_many(&fields, timeout, |_, value| {
+                    value.map_err(|error| Problem::from(&error))
+                });
+                said(&read?)
+            }
+        }
+    }
+
+    fn answer_control(&mut self, name: &str, arguments: &[u8]) -> Answer {
+        use fps::FpsBackend;
+        match name {
+            "fps.step" => {
+                let (id, action) = wire::decode(arguments)?;
+                return said(&self.fps(id)?.step(action)?);
+            }
+            "audio.step" => {
+                let (id, action) = wire::decode(arguments)?;
+                return said(&self.audio(id)?.step(action)?);
+            }
+            _ => {}
+        }
+        let (id, ()) = wire::decode(arguments)?;
+        let kept = if name == "fps" {
+            Kept::Fps(fps::platform::Backend::new(self.pid)?.into())
+        } else {
+            let folder = crate::app::update::user_data_dir()?.join("studio-audio");
+            std::fs::create_dir_all(&folder)?;
+            Kept::Audio(audio::platform::Backend::new(self.pid, &folder)?.into())
+        };
+        self.kept.insert(id, kept);
+        said(&())
+    }
+
+    fn answer_studio(&mut self, name: &str, arguments: &[u8]) -> Answer {
+        match name {
+            "guard" => {
+                type Asked = (String, Vec<String>, Duration, Option<Vec<String>>);
+                let (id, (title, services, lifetime, relay)) =
+                    wire::decode::<(u32, Asked)>(arguments)?;
+                let guard = match relay {
+                    None => super::begin_attribute_guard(self.pid, &title, &services, lifetime),
+                    Some(path) => {
+                        super::begin_attribute_relay(self.pid, &title, &services, lifetime, &path)
+                    }
+                };
+                self.kept.insert(id, Kept::Guard(guard?.into()));
+                said(&())
+            }
+            "guard.finish" => {
+                let (id, ()) = wire::decode(arguments)?;
+                said(&self.guard(id)?.finish()?)
+            }
+            "publish" => {
+                let (id, (title, universe, place, is_publish)) =
+                    wire::decode::<(u32, (String, i64, i64, bool))>(arguments)?;
+                let prepared =
+                    super::prepare_publish_as(self.pid, &title, universe, place, is_publish)?;
+                let answer = said(&prepared.window_title);
+                self.kept.insert(id, Kept::Publish(prepared.into()));
+                answer
+            }
+            _ => {
+                let (id, ()) = wire::decode(arguments)?;
+                let Some(Kept::Publish(prepared)) = self.kept.remove(&id) else {
+                    anyhow::bail!("No publish was prepared")
+                };
+                said(&prepared.publish()?)
+            }
+        }
+    }
+}
+
+fn decoded<T: DeserializeOwned>(arguments: &[u8]) -> Result<T> {
+    wire::decode(arguments)
+}
+
+/// The calls that take or give bytes of their own.
+fn answer_bytes(pid: u32, name: &str, arguments: &[u8], blobs: &[Vec<u8>]) -> Option<Answer> {
+    let body = blobs.first().map_or(&[][..], Vec::as_slice);
+    Some(match name {
+        "studio_post" => {
+            decoded(arguments).and_then(|(url, content_type, declared): (String, String, Value)| {
+                said(&super::studio_post(
+                    pid,
+                    (&url, &content_type),
+                    body,
+                    &declared,
+                )?)
+            })
+        }
+        "write_snapshot" => write_snapshot(pid, arguments),
+        "capture_live_services" | "capture_live_instances" => capture(pid, name, arguments),
+        "read_service_payload" => read_service_payload(pid, arguments, body),
+        _ => return None,
+    })
+}
+
+fn write_snapshot(pid: u32, arguments: &[u8]) -> Answer {
+    let (title, service, file) = decoded::<(String, Option<String>, String)>(arguments)?;
+    let output = std::env::current_exe()?.with_file_name(file);
+    said(&match service {
+        None => super::write_live_place(pid, &title, &output)?,
+        Some(service) => super::write_live_service(pid, &title, &service, &output)?,
+    })
+}
+
+fn capture(pid: u32, name: &str, arguments: &[u8]) -> Answer {
+    let capture = if name == "capture_live_services" {
+        let (title, services, timeout) = decoded::<(String, Vec<String>, Duration)>(arguments)?;
+        super::capture_live_services(pid, &title, &services, timeout)?
+    } else {
+        let (title, roots, timeout) = decoded::<(String, Vec<PassedRoot>, Duration)>(arguments)?;
+        let roots = roots.iter().map(PassedRoot::lend).collect::<Vec<_>>();
+        super::capture_live_instances(pid, &title, &roots, timeout)?
+    };
+    beside(
+        &(capture.attempts, capture.roots),
+        vec![capture.bytes, capture.identities],
+    )
+}
+
+fn read_service_payload(pid: u32, arguments: &[u8], payload: &[u8]) -> Answer {
+    type Asked = (
+        String,
+        EditorNativePlan,
+        Vec<std::ops::Range<usize>>,
+        Value,
+        Duration,
+    );
+    let (title, plan, batches, held, timeout) = decoded::<Asked>(arguments)?;
+    let batches = batches.into_iter().map(|bytes| EditorNativeBatch { bytes });
+    let replacement = EditorNativeReplacement {
+        plan,
+        batches: batches.collect(),
+        additive_roots: Vec::new(),
+    };
+    let mut invoked = false;
+    let receipt = super::read_service_payload(
+        pid,
+        &title,
+        payload,
+        &replacement,
+        &held,
+        timeout,
+        &mut invoked,
+    );
+    let mut created = Vec::new();
+    let receipt = receipt
+        .map_err(|error| Problem::from(&error))
+        .map(|mut receipt| {
+            created = std::mem::take(&mut receipt.created);
+            receipt
+        });
+    beside(&(invoked, receipt), vec![created])
+}

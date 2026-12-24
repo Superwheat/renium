@@ -356,12 +356,9 @@ mod transaction_recovery_tests {
                 "prepare" => tx.prepare_snapshot(),
                 _ => tx.commit().map(|_| ()),
             };
-            #[cfg(any(windows, target_os = "macos"))]
             assert!(
                 format!("{:#}", result.unwrap_err()).contains("package runtime was not retained")
             );
-            #[cfg(not(any(windows, target_os = "macos")))]
-            let _ = result;
             assert!(!tx.active && tx.package_dialog.is_none());
             drop(tx);
             peer.join().unwrap();
@@ -950,7 +947,6 @@ fn batch_of_whole_groups(targets: &[Value]) -> &[Value] {
     &targets[..end]
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn resolve_editor_package_target(
     bridge: &BridgeServer,
     path_segments: &[String],
@@ -992,25 +988,17 @@ pub(crate) fn keeps_out_of_undo(bridge: &BridgeServer) -> bool {
     if crate::editor::native_roots::RECORDED_WRITES.with_borrow(Option::is_some) {
         return false;
     }
-    #[cfg(any(windows, target_os = "macos"))]
-    {
-        use crate::studio::native::serializer::{ensure_history_suppression, target_name};
-        let edit = || {
-            let info = bridge
-                .cached_bridge_info_for_target(BridgeTarget::Edit)
-                .ok()?;
-            let pid = bridge
-                .studio_pid_for_runtime(BridgeTarget::Edit, &info.runtime_id)
-                .ok()?;
-            Some((pid, target_name(pid, &info.place_name).ok()?))
-        };
-        edit().is_some_and(|(pid, title)| ensure_history_suppression(pid, &title))
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        let _ = bridge;
-        false
-    }
+    use crate::studio::native::serializer::{ensure_history_suppression, target_name};
+    let edit = || {
+        let info = bridge
+            .cached_bridge_info_for_target(BridgeTarget::Edit)
+            .ok()?;
+        let pid = bridge
+            .studio_pid_for_runtime(BridgeTarget::Edit, &info.runtime_id)
+            .ok()?;
+        Some((pid, target_name(pid, &info.place_name).ok()?))
+    };
+    edit().is_some_and(|(pid, title)| ensure_history_suppression(pid, &title))
 }
 
 impl<'a> EditorTransaction<'a> {
@@ -1360,7 +1348,7 @@ impl<'a> EditorTransaction<'a> {
         if let Some(started) = mutation_started {
             started.store(true, std::sync::atomic::Ordering::Release);
         }
-        #[cfg(windows)]
+        #[cfg(not(target_os = "macos"))]
         let terrain_prewarm = {
             #[cfg(test)]
             let mocked = crate::editor::native_roots::RECORDED_WRITES.with_borrow(Option::is_some);
@@ -1395,7 +1383,7 @@ impl<'a> EditorTransaction<'a> {
                 ))
             })
         };
-        #[cfg(windows)]
+        #[cfg(not(target_os = "macos"))]
         let (result, mut prewarmed_terrain) = std::thread::scope(|scope| {
             let id = &id;
             let begin_handle =
@@ -1420,7 +1408,7 @@ impl<'a> EditorTransaction<'a> {
                 .expect("beginEditorTransaction thread panicked");
             (result, prewarmed)
         });
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
         let result = begin_editor_transaction(bridge, &id, parameters);
         let result = result?;
         if result.get("studioChanged").and_then(Value::as_bool) == Some(true) {
@@ -1491,7 +1479,6 @@ impl<'a> EditorTransaction<'a> {
             );
         }
 
-        #[cfg(any(windows, target_os = "macos"))]
         if (!native_history_suppress
             && (binary_import.is_some()
                 || package_mutation
@@ -1540,9 +1527,9 @@ impl<'a> EditorTransaction<'a> {
                         bridge.studio_pid_for_runtime(BridgeTarget::Edit, &info.runtime_id)?;
                     let title =
                         crate::studio::native::serializer::target_name(pid, &info.place_name)?;
-                    #[cfg(windows)]
+                    #[cfg(not(target_os = "macos"))]
                     let mut registered_terrain = false;
-                    #[cfg(windows)]
+                    #[cfg(not(target_os = "macos"))]
                     if terrain_write
                         && native_properties_available
                         && let Some(change) = changes.property_changes.iter().find(|change| {
@@ -1583,7 +1570,7 @@ impl<'a> EditorTransaction<'a> {
                         bridge.call_for_runtime_with_timeout("getEditorTransactionState", json!({"transactionId":transaction.id,"nativeTerrainBaseline":terrain.fingerprint()}), BridgeTarget::Edit, &info.runtime_id, Some(Duration::from_secs(2)))?;
                         registered_terrain = true;
                     }
-                    #[cfg(not(windows))]
+                    #[cfg(target_os = "macos")]
                     let registered_terrain = false;
                     if !registered_terrain {
                         crate::studio::native::serializer::register_history_if_available(
@@ -1655,7 +1642,6 @@ impl<'a> EditorTransaction<'a> {
                 ),
             );
         }
-        #[cfg(any(windows, target_os = "macos"))]
         if !packages.packages.is_empty() {
             let started = Instant::now();
             let timeout = Duration::from_secs(20);
@@ -1705,17 +1691,9 @@ impl<'a> EditorTransaction<'a> {
             }
             transaction.auto_desync_confirmed = true;
         }
-        if package_mutation && !cfg!(any(windows, target_os = "macos")) {
-            transaction.auto_desynced_packages = packages
-                .packages
-                .iter()
-                .map(|package| package.path_segments.join("."))
-                .collect();
-        }
         Ok(Some(transaction))
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     fn restore_auto_desynced_packages(&mut self) -> Result<()> {
         if self.auto_desynced_package_targets.is_empty() {
             return Ok(());
@@ -1744,11 +1722,6 @@ impl<'a> EditorTransaction<'a> {
         }
         self.auto_desynced_package_targets.clear();
         self.auto_desynced_packages.clear();
-        Ok(())
-    }
-
-    #[cfg(not(any(windows, target_os = "macos")))]
-    fn restore_auto_desynced_packages(&mut self) -> Result<()> {
         Ok(())
     }
 
@@ -4853,7 +4826,7 @@ fn push_with_root_availability(
         options,
         root_writes_available,
         place,
-        cfg!(windows),
+        cfg!(not(target_os = "macos")),
     )
 }
 
@@ -6578,7 +6551,6 @@ fn script_files_of<'a>(
 
 impl SentParts {
     /// The values `edited` of the instances of `service`, and nothing else.
-    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn edited(service: &str, edited: &[EditedValues]) -> Self {
         let sent = edited.iter().flat_map(|edit| {
             let names = edit.names.iter().cloned().collect::<HashSet<_>>();

@@ -209,7 +209,6 @@ pub(crate) struct ExportProjectStage {
 /// A step of a publication, where a test can stop it as a killed daemon
 /// would or change the files as a user would.
 #[cfg(test)]
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum PublicationStep {
     /// The settlement journal does not yet hold what recovery needs.
@@ -276,7 +275,6 @@ const STAMP_SETTLES: Duration = Duration::from_secs(2);
 impl ExportProjectStage {
     /// The directory of the stage, which holds what its publication moved
     /// aside under `previous`.
-    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     pub(crate) fn container(&self) -> &Path {
         &self.container
     }
@@ -289,7 +287,6 @@ impl ExportProjectStage {
     /// paths taken from `baseline` instead of hashing the files again, for a
     /// caller that has just read them. Publication still compares the files
     /// on disk with it, so a baseline older than the copy fails closed.
-    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn create_with_baseline(
         project_root: &Path,
         src_dir: &Path,
@@ -362,7 +359,7 @@ impl ExportProjectStage {
         self.copy.as_ref().map_or(Ok(()), StageCopy::wait)
     }
 
-    #[cfg(all(test, any(windows, target_os = "macos")))]
+    #[cfg(test)]
     pub(crate) fn holds_project_files(&self) -> bool {
         self.holds_project_files
     }
@@ -1319,7 +1316,6 @@ impl ExportProjectStage {
             publish_paths: std::mem::take(&mut self.publish_paths),
             settled: staged,
             both,
-            #[cfg(any(windows, target_os = "macos"))]
             after_snapshot: None,
         })
     }
@@ -1987,15 +1983,12 @@ pub(crate) struct PublishedProjectChanges {
     pub(crate) settled: BTreeMap<PathBuf, PublishEntryState>,
     /// What both sides hold where a merged service's files hold more.
     pub(crate) both: SettledFiles,
-    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) after_snapshot: Option<Box<AfterPullSnapshotSlot>>,
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) type AfterPullSnapshotSlot =
     Mutex<Option<crate::automation::reconcile::ProjectSnapshot>>;
 
-#[cfg(any(windows, target_os = "macos"))]
 impl PublishedProjectChanges {
     pub(crate) fn take_after_snapshot(
         &self,
@@ -2009,7 +2002,6 @@ impl PublishedProjectChanges {
 #[derive(Clone, Copy)]
 pub(crate) enum ExportPurpose {
     Pull,
-    #[cfg(any(windows, target_os = "macos"))]
     PullKeepingSnapshot,
     Readback,
 }
@@ -2018,13 +2010,11 @@ impl ExportPurpose {
     fn is_pull(self) -> bool {
         match self {
             Self::Pull => true,
-            #[cfg(any(windows, target_os = "macos"))]
             Self::PullKeepingSnapshot => true,
             Self::Readback => false,
         }
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     fn retain_after_snapshot(self) -> bool {
         matches!(self, Self::PullKeepingSnapshot)
     }
@@ -2286,7 +2276,6 @@ impl SyncedFiles {
 
     /// Adds to `settled` the stores a push wrote itself where the last sync
     /// is what they were before.
-    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     pub(crate) fn wrote(&self, root: &Path, stores: &[StoreWrite], settled: &mut SettledFiles) {
         let hex = |hash: Option<[u8; 32]>| -> Option<String> {
             Some(hash?.iter().map(|byte| format!("{byte:02x}")).collect())
@@ -3363,7 +3352,6 @@ pub(crate) fn export_snapshots_with_warm_bridge(
 
 /// A pull's export whose publication waits on `before_publish`: an error
 /// from it leaves the project's files as they were.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn export_pull_checked(
     args: &PullArgs,
     bridge: &BridgeServer,
@@ -3811,7 +3799,6 @@ fn export_snapshots_core(
         dispatcher_drain_ms,
         sourcemap_finalize_ms,
     } = finish_export_import(direct_import_dispatcher, sourcemap_writer)?;
-    #[cfg_attr(not(any(windows, target_os = "macos")), allow(unused_mut))]
     let (mut published, sync_completion_ms) = finish_export_publication(
         Some(project_stage),
         &project_root,
@@ -3825,7 +3812,6 @@ fn export_snapshots_core(
         },
         || record_bridge_sync_completion(bridge),
     )?;
-    #[cfg(any(windows, target_os = "macos"))]
     finalize_published_after_snapshot(&mut published, purpose);
 
     let total_run_ms = elapsed_ms(total_started);
@@ -3865,7 +3851,6 @@ fn export_snapshots_core(
     Ok(published)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn finalize_published_after_snapshot(
     published: &mut PublishedProjectChanges,
     purpose: ExportPurpose,
@@ -3889,12 +3874,9 @@ fn record_pull_undo_history(
     ) {
         Ok((id, snapshot)) => {
             published.history_id = id;
-            #[cfg(any(windows, target_os = "macos"))]
             if let Some(snapshot) = snapshot {
                 published.after_snapshot = Some(Box::new(Mutex::new(Some(snapshot))));
             }
-            #[cfg(not(any(windows, target_os = "macos")))]
-            let _ = snapshot;
             return;
         }
         Err(error) => error,
@@ -5115,72 +5097,69 @@ mod publication_tests {
             "R4: source root '.' must delete files removed in Studio instead of putting them back"
         );
 
-        #[cfg(any(windows, target_os = "macos"))]
-        {
-            let mut case_fixture = Fixture::new();
-            drop(case_fixture.stage.take());
-            let case_dir = case_fixture.root.join("src/ReplicatedStorage");
-            fs::create_dir_all(&case_dir).unwrap();
-            fs::write(case_dir.join("foo.luau"), "return 1\n").unwrap();
-            let stage = ExportProjectStage::create_with_background_copy(
-                &case_fixture.root,
-                Path::new("src"),
-                &["ReplicatedStorage".to_string()],
-            )
-            .unwrap();
-            stage.wait_for_copy().unwrap();
-            let vs = stage.virtual_scripts.clone().unwrap();
-            let stage_src = stage.import_project_root.join(&stage.import_src_dir);
-            let state = build_service_state_from_instances(
-                "ReplicatedStorage",
-                None,
-                vec![
-                    SnapshotInstance {
-                        name: "ReplicatedStorage".into(),
-                        class_name: "ReplicatedStorage".into(),
-                        instance_index: Some(1),
-                        ..Default::default()
-                    },
-                    SnapshotInstance {
-                        name: "Foo".into(),
-                        class_name: "ModuleScript".into(),
-                        instance_index: Some(2),
-                        parent_index: Some(1),
-                        properties: serde_json::Map::from_iter([(
-                            "Source".into(),
-                            json!("return 1\n"),
-                        )]),
-                        ..Default::default()
-                    },
-                ],
-                HashMap::new(),
-                true,
-            )
-            .unwrap();
-            let store_gate = Mutex::new(());
-            import_service_state_with_sourcemap_virtual(
-                state,
-                &stage.import_project_root,
-                &stage_src,
-                Some(&case_fixture.root),
-                "ReplicatedStorage",
-                &store_gate,
-                Some(&vs),
-            )
-            .unwrap();
-            let published = stage.publish(&case_fixture.root, false).unwrap();
-            assert!(
-                case_dir.join("foo.luau").is_file() || case_dir.join("Foo.luau").is_file(),
-                "R4: case-only script difference must not delete the file during publish"
-            );
-            assert!(
-                !published
-                    .changed_roots
-                    .iter()
-                    .any(|p| p.ends_with("foo.luau") || p.ends_with("Foo.luau")),
-                "R4: unchanged case-only match on case-insensitive FS must not emit add+delete"
-            );
-        }
+        let mut case_fixture = Fixture::new();
+        drop(case_fixture.stage.take());
+        let case_dir = case_fixture.root.join("src/ReplicatedStorage");
+        fs::create_dir_all(&case_dir).unwrap();
+        fs::write(case_dir.join("foo.luau"), "return 1\n").unwrap();
+        let stage = ExportProjectStage::create_with_background_copy(
+            &case_fixture.root,
+            Path::new("src"),
+            &["ReplicatedStorage".to_string()],
+        )
+        .unwrap();
+        stage.wait_for_copy().unwrap();
+        let vs = stage.virtual_scripts.clone().unwrap();
+        let stage_src = stage.import_project_root.join(&stage.import_src_dir);
+        let state = build_service_state_from_instances(
+            "ReplicatedStorage",
+            None,
+            vec![
+                SnapshotInstance {
+                    name: "ReplicatedStorage".into(),
+                    class_name: "ReplicatedStorage".into(),
+                    instance_index: Some(1),
+                    ..Default::default()
+                },
+                SnapshotInstance {
+                    name: "Foo".into(),
+                    class_name: "ModuleScript".into(),
+                    instance_index: Some(2),
+                    parent_index: Some(1),
+                    properties: serde_json::Map::from_iter([(
+                        "Source".into(),
+                        json!("return 1\n"),
+                    )]),
+                    ..Default::default()
+                },
+            ],
+            HashMap::new(),
+            true,
+        )
+        .unwrap();
+        let store_gate = Mutex::new(());
+        import_service_state_with_sourcemap_virtual(
+            state,
+            &stage.import_project_root,
+            &stage_src,
+            Some(&case_fixture.root),
+            "ReplicatedStorage",
+            &store_gate,
+            Some(&vs),
+        )
+        .unwrap();
+        let published = stage.publish(&case_fixture.root, false).unwrap();
+        assert!(
+            case_dir.join("foo.luau").is_file() || case_dir.join("Foo.luau").is_file(),
+            "R4: case-only script difference must not delete the file during publish"
+        );
+        assert!(
+            !published
+                .changed_roots
+                .iter()
+                .any(|p| p.ends_with("foo.luau") || p.ends_with("Foo.luau")),
+            "R4: unchanged case-only match on case-insensitive FS must not emit add+delete"
+        );
     }
 
     #[test]

@@ -3,6 +3,8 @@
 //! needs no permission.
 use anyhow::{Result, ensure};
 
+#[cfg(target_os = "linux")]
+use super::linux::set_permission;
 #[cfg(target_os = "macos")]
 use super::macos::set_permission;
 #[cfg(windows)]
@@ -10,6 +12,7 @@ use super::windows::set_permission;
 
 /// The function, one that everybody may call and one for plugins, with their
 /// classes. What the three need tells where a function keeps it.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub(super) const FUNCTIONS: [(&str, &str); 3] = [
     ("StatsService", "GetPaginatedMemoryByTexture"),
     ("StatsService", "GetTotalMemoryUsageMb"),
@@ -19,10 +22,12 @@ const NOTHING: u8 = 0;
 const PLUGIN: u8 = 1;
 const ROBLOX: u8 = 8;
 /// As much of a function's descriptor as all kinds of members share.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub(super) const SHARED: usize = 0x70;
 
 /// Where the three descriptors hold the permission their function needs, and
 /// what the first one needs now.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub(super) fn permission(held: &[Vec<u8>]) -> Result<(usize, u8)> {
     let [asked, free, plugin] = held else {
         anyhow::bail!("Studio's functions cannot be read")
