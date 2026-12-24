@@ -21,7 +21,7 @@ import {
   decodeSettingsStoreToTree,
   type DecodeResult,
 } from "./settingsStoreDecode";
-import { pickWorkspaceRoot, safeObject } from "./utils";
+import { pickWorkspaceRoot, safeObject, shownFailures } from "./utils";
 import { FileExplorerModel } from "./fileExplorerModel";
 import { FilePropertiesViewProvider } from "./filePropertiesView";
 import { withPausedFileWrites } from "./pausedFileWrites";
@@ -386,6 +386,9 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
     };
     webviewView.webview.onDidReceiveMessage((message) => {
       const task = this.onMessage(message).catch((error) => {
+        if (shownFailures.has(error)) {
+          return;
+        }
         const text = error instanceof Error ? error.message : String(error);
         this.pushError(text);
         vscode.window.showErrorMessage(`Explorer action failed. ${text}`);
