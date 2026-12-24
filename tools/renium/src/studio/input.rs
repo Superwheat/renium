@@ -1976,11 +1976,29 @@ mod platform {
             window = unsafe { GetAncestor(window as HWND, GA_PARENT) } as isize;
         }
         around.push(top);
+        let all = unsafe { automation.CreateTrueCondition()? };
+        let cache = unsafe { automation.CreateCacheRequest()? };
+        unsafe {
+            cache.SetTreeScope(TreeScope_Children)?;
+            cache.AddProperty(UIA_AutomationIdPropertyId)?;
+        }
         let Some(device_list) = around.into_iter().find_map(|window| unsafe {
-            automation
-                .ElementFromHandle(AutomationHwnd(window as *mut core::ffi::c_void))
-                .and_then(|root| root.FindFirst(TreeScope_Descendants, &device_list_condition))
-                .ok()
+            let root = automation
+                .ElementFromHandle(AutomationHwnd(window as HWND))
+                .ok()?;
+            if let Ok(list) = root.FindFirst(TreeScope_Children, &device_list_condition) {
+                return Some(list);
+            }
+            let bars = root
+                .FindAllBuildCache(TreeScope_Children, &all, &cache)
+                .ok()?;
+            (0..bars.Length().ok()?).find_map(|i| {
+                let items = bars.GetElement(i).ok()?.GetCachedChildren().ok()?;
+                (0..items.Length().ok()?).find_map(|j| {
+                    let item = items.GetElement(j).ok()?;
+                    (item.CachedAutomationId().ok()? == "DeviceList").then_some(item)
+                })
+            })
         }) else {
             return Ok(None);
         };
@@ -1988,7 +2006,9 @@ mod platform {
             .context("Could not inspect the device toolbar")?;
         let toolbar = unsafe { walker.GetParentElement(&device_list) }
             .context("Could not locate the device toolbar")?;
-        Ok(unsafe { toolbar.FindFirst(TreeScope_Children, &identified("CloseButton")?) }.ok())
+        unsafe { toolbar.FindFirst(TreeScope_Children, &identified("CloseButton")?) }
+            .map(Some)
+            .context("Device toolbar has no close button")
     }
 
     fn package_changes_ok_button(
@@ -2049,7 +2069,17 @@ mod platform {
                 .context("The device emulator close button is not invokable")?;
         // SAFETY: invoking the accessibility action is equivalent to pressing the visible button.
         unsafe { invoke.Invoke() }.context("Could not close the device emulator toolbar")?;
-        Ok(true)
+        use windows::Win32::UI::Accessibility::UIA_E_ELEMENTNOTAVAILABLE;
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            match unsafe { button.CurrentIsOffscreen() } {
+                Ok(hidden) if hidden.as_bool() => return Ok(true),
+                Err(e) if e.code().0 as u32 == UIA_E_ELEMENTNOTAVAILABLE => return Ok(true),
+                Err(e) => return Err(e.into()),
+                _ if std::time::Instant::now() >= until => bail!("Device toolbar still visible"),
+                _ => std::thread::sleep(std::time::Duration::from_millis(25)),
+            }
+        }
     }
 
     pub fn close_device_emulator_toolbar_when_visible(pid: u32) -> Result<bool> {
