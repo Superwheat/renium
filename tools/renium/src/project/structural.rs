@@ -17,9 +17,10 @@ use crate::bytecode::references::{
     materialize_for_moves, names_of_moved, names_row_of, read_referring_stores,
 };
 use crate::bytecode::{
-    FolderSpellings, SourcePathsBefore, collect_source_path_updates, first_of_each_file,
-    lock_existing_service_stores, preserve_source_path_extension, read_store_for_structure,
-    release_settings_file_locks, source_folders_by_index,
+    FolderSpellings, ScriptFiles, SourcePathsBefore, acquire_settings_file_locks,
+    collect_source_path_updates, first_of_each_file, lock_existing_service_stores,
+    preserve_source_path_extension, read_store_for_structure, release_settings_file_locks,
+    source_folders_by_index,
 };
 use crate::editor::document::is_protected_engine_container;
 use crate::editor::paths::{
@@ -479,6 +480,7 @@ pub(crate) fn move_instance_between_service_stores(
     target_file: &Path,
     target_service: &str,
     target_parent_settings_id: &str,
+    script_files: ScriptFiles,
 ) -> Result<Value> {
     let move_started = Instant::now();
     let src_root = source_root_for_stores(source_file, target_file)?;
@@ -497,11 +499,15 @@ pub(crate) fn move_instance_between_service_stores(
         );
     }
     files.retain(|_, path| kept.contains(path));
-    let locks = lock_existing_service_stores(files.values().map(PathBuf::as_path))?;
+    let stores = files.values().map(PathBuf::as_path);
+    let locks = match script_files {
+        ScriptFiles::TakenIn => lock_existing_service_stores(stores)?,
+        ScriptFiles::Moved => acquire_settings_file_locks(stores)?,
+    };
     let load_started = Instant::now();
     let (source_before, target_before) = rayon::join(
-        || read_store_for_structure(source_file),
-        || read_store_for_structure(target_file),
+        || read_store_for_structure(source_file, script_files),
+        || read_store_for_structure(target_file, script_files),
     );
     let (mut source_before, mut source_stored) = source_before?;
     let (mut target_before, mut target_stored) = target_before?;
@@ -579,11 +585,16 @@ pub(crate) fn move_instance_between_service_stores(
         source_service,
         &super::storage::source_directory(source_file),
     );
-    let mut target_ids = target
+    let target_ids = target
         .instances
         .iter()
         .map(|instance| instance.settings_id.clone())
         .collect::<HashSet<_>>();
+    let mut taken_ids = target_ids.clone();
+    let moved_ids = subtree
+        .iter()
+        .map(|row| &source.instances[*row].settings_id);
+    taken_ids.extend(moved_ids.cloned());
     let mut next_id_seed = target.instances.len();
     let mut new_index_by_old = HashMap::with_capacity(subtree.len());
 
@@ -599,8 +610,8 @@ pub(crate) fn move_instance_between_service_stores(
                     .context("Moved subtree is missing its parent")?,
             )
         };
-        if !target_ids.insert(moved.settings_id.clone()) {
-            moved.settings_id = next_editor_settings_id_fast(&mut target_ids, &mut next_id_seed);
+        if target_ids.contains(&moved.settings_id) {
+            moved.settings_id = next_editor_settings_id_fast(&mut taken_ids, &mut next_id_seed);
         }
         let new_index = target.instances.len();
         target.instances.push(moved);
@@ -701,15 +712,10 @@ pub(crate) fn move_instance_between_service_stores(
     });
     sources_before.collect_other_file_moves(moved, &mut writes, &mut removals)?;
 
-    let source_store_removed = source_after.instances.is_empty()
-        || (source_after.instances.len() == 1
-            && editor_service_root_index(source_after, source_service).is_some());
     for service in &changed_services {
         let document = &documents[service];
         let path = &files[service];
-        if service == source_service && source_store_removed {
-            removals.push(path.clone());
-        } else if service == source_service {
+        if service == source_service {
             writes.insert(path.clone(), source_stored.encode_restructured(document)?);
         } else if service == target_service {
             writes.insert(path.clone(), target_stored.encode_restructured(document)?);
@@ -744,7 +750,6 @@ pub(crate) fn move_instance_between_service_stores(
         "pathSegments": root_path.map(|path| &path.path_segments),
         "pathOrdinals": root_path.map(|path| &path.path_ordinals),
         "movedInstances": subtree.len(),
-        "sourceStoreRemoved": source_store_removed,
         "changedPaths": changed_paths,
     });
     let read = (source_before, source_stored, target_stored, other_stores);

@@ -38,7 +38,7 @@ Live Sync compares each side with their last common Renium state: one-sided chan
 
 A place closed without saving can reopen older than the files: set `rbx cfg set liveSync.initialSyncPriority verify` before `rbx ro`, then read `rbx lst --details`.
 
-`rbx lon`/`rbx lst` list open conflicts as records: `id`, `kind`, `path`, `instance`, `field`, values `base` (last sync), `files`, `studio` (scripts: `filesDiff`/`studioDiff`), `absent`, evidence `filesChangedAt`/`studioChanged`.
+`rbx lon`/`rbx lst` list each open conflict as one line: ID, file, instance, field, and what Studio, the files and the last sync hold (scripts: `filesDiff`/`studioDiff`). `rbx lst --details` has the records with whole values and evidence (`filesChangedAt`/`studioChanged`, `decidable`).
 Decide each from its values: `rbx lon --resolve ID=studio|editor`, repeated, all in one run (any conflict left open: nothing applies); `--prefer studio|editor` decides all. Compare both edits to the base and propose a merge for the user to confirm. For example, “In the shop script, Studio added a purchase limit and the file fixes a price. I’d keep both.
 Apply that?” If both changed the same script, combine the compatible edits in the file before choosing `editor`. `decidable: false` (PackageLink edits, ambiguous pairings): fix by hand. Decisions settle only what both sides changed; one-sided changes go over.
 Files you cannot account for (older copies, foreign folders): ask, or take Studio's service with `rbx lof`, `rbx pl -s SERVICE --replace-local`, `rbx lon`. That pull removes scripts Studio lacks, and `rbx rev --sync ID` (IDs from `rbx rev --list`) restores them.
@@ -50,7 +50,8 @@ Files you cannot account for (older copies, foreign folders): ask, or take Studi
 Without Live Sync, pass files or directories to `ps`; Renium batches them by service.
 A store edit pushes what it changed with `--push`. Later, pass its changed paths and settings IDs (`-i Service/ID`, since IDs repeat per store; `--output-mode json` shows them) to keep the push scoped.
 `rbx ps` without paths sends every file edit since the last sync; with a store file or `-s SERVICE`, every edit in that service. Studio's own changes and content the files never had stay in Studio, and `note` names their services: `rbx pl -s SERVICE` brings them into the files.
-A file that could not be matched with Studio's version is not sent; `note` names it with the command for each side. Only `--replace-studio` makes Studio hold exactly what the files hold; it undoes Studio's changes and deletes content the files lack.
+Where Studio changed the same script or value too, both edits merge; if they changed something differently, nothing is sent, and the answer is `ok:false` with the `conflicts` and their IDs for `rbx lon --resolve`. `rbx ps FILE` sends nothing if Studio changed that script since the last sync. Only `--replace-studio` makes Studio hold exactly what the files hold; it undoes Studio's changes and deletes content the files lack, with a FILE only that script's.
+A script file or folder you move or rename on disk keeps its instance with attributes, tags and children, as `rbx mv` does; one you also rewrote for the most part under another name counts as a new script. Without its `init` file a script that holds instances becomes a Folder with them.
 
 Pulls restore read-only `.renium` link mirrors from their saved packages (`readOnlyLinksRestored` lists them; a difference does not tell which copy is newer). Push the link path to apply the package in Studio, or edit the source and run `lk`. Restores are not user edits in Live Sync. `ps --override-packages` bypasses push protection; a later pull restores the package again. See [links](links.md) for stray files.
 
@@ -74,10 +75,10 @@ Pushes into Roblox packages this account does not own are refused. Revert to the
 
 `rbx pl -s StarterGui --wait 30` (several services: `-s StarterGui,Workspace` or `-s StarterGui -s Workspace`) checks each script, store and adapter source against its latest pull, push or Live Sync; a place file that `pi` read or `bep -o` wrote counts as a sync once Studio opens it.
 `rbx pi PLACE` over a project stops and lists the files that changed since the last import or sync; `rbx pi PLACE --replace-local` overwrites and deletes them, and `rbx rev` brings them back.
-Local additions, edits, deletions, restored files and files that were never synced stay, listed in `keptFiles`, and `next` gives the `rbx ps` that sends them. When Studio's copy differs too, `conflicts` lists the file and its service stays dirty. `removedPaths` lists synced files that went away because Studio no longer has them.
+Local additions, edits, deletions, restored files and files that were never synced stay, listed in `keptFiles`, and `next` gives the `rbx ps` that sends them. When Studio's copy differs too, `conflicts` lists the file, `ok` is false and its service stays dirty; `rbx ps` merges those. A store stays too where Studio removed or moved a script the files edited. `removedPaths` lists synced files that went away because Studio no longer has them.
 The result shows the first 20 paths in each list and totals in `changedPathCount`, `removedPathCount`, `keptFileCount` and `conflictCount`.
 
-Inspect the differences before choosing a side. Use `rbx ps PATH` to send local edits. To take Studio's copy of the entire selected service, use `rbx pl -s StarterGui --replace-local`. A deleted store file is written again by a plain `rbx pl`. `--wait 30` means `--wait-seconds 30` wherever the command has no other `--wait` option.
+Inspect the differences before choosing a side. Use `rbx ps` to send local edits. To take Studio's copy of the entire selected service, use `rbx pl -s StarterGui --replace-local`. A deleted store file is written again by a plain `rbx pl`. `--wait 30` means `--wait-seconds 30` wherever the command has no other `--wait` option.
 
 `rbx rev --list` shows the newest 20 entries and the total. Use `rbx rev --list --limit 50` for more. `rbx rev --preview ID` checks and records the chain from the newest entry through ID. `rbx rev --through ID` rechecks and applies that chain locally. If the chain changed, it shows the current entries and stops. Review them with a fresh preview. Inspect one file with `rbx rev --sync ID --path FILE --print`.
 

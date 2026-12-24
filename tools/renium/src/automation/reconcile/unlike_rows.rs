@@ -5,7 +5,8 @@ use super::replacement::{instances_read, rows_read, sparse_document};
 use super::*;
 use crate::project::version_control::{RowsBeside, rows_beside};
 use crate::settings::bytecode::blocks::{
-    BlockStore, EditedStore, decode_rows_with_structure, is_block_store, same_structure_frame,
+    BlockStore, EditedStore, decode_rows_with_structure, instance_count, is_block_store,
+    same_structure_frame,
 };
 use crate::settings::equivalence::{
     align_instance_values, canonicalize_instances, match_block_stores_compact,
@@ -32,7 +33,8 @@ pub(super) struct UnlikeRows {
 /// whole documents have to be merged: a copy is no store in blocks, the files
 /// hold an id of the last sync for an instance of another class, or nothing
 /// pairs the instances of two copies. `paired` is the change a push found
-/// between the files and Studio.
+/// between the files and Studio, of all Studio holds or of what an import
+/// keeps of it.
 pub(super) fn unlike_rows(
     [base, files, studio]: [Option<&SnapshotEntry>; 3],
     paired: Option<&PreparedEditorSettingsChange>,
@@ -53,7 +55,10 @@ pub(super) fn unlike_rows(
     {
         return Ok(None);
     }
-    let studio = match paired.filter(|_| files == base) {
+    let all_of_studio = |change: &&PreparedEditorSettingsChange| {
+        files == base && instance_count(studio) == Some(change.previous.instances.len())
+    };
+    let studio = match paired.filter(all_of_studio) {
         Some(change) => Some(with_ids(studio, &ids_of(&change.previous))?),
         None => under_ids_of(base, studio)?,
     };
@@ -253,6 +258,43 @@ impl CopyRead {
         }
         document
     }
+}
+
+/// The instances of `store` at `rows`, and the store with those as `change`
+/// makes them.
+pub(super) fn rows_changed(
+    store: &SnapshotEntry,
+    rows: Vec<usize>,
+    change: impl Fn(usize, &mut SettingsBytecodeInstance),
+) -> Result<(Vec<SettingsBytecodeInstance>, SnapshotEntry)> {
+    let read = |document: &SettingsBytecode, rows: &[usize]| {
+        let rows = rows.iter().map(|row| document.instances[*row].clone());
+        rows.collect::<Vec<_>>()
+    };
+    let changed = |document: &SettingsBytecode, rows: &[usize]| {
+        let mut document = document.clone();
+        for row in rows {
+            change(*row, &mut document.instances[*row]);
+        }
+        document
+    };
+    let SnapshotEntry::File(bytes) = store else {
+        bail!("A store of the project is not a file");
+    };
+    if !is_block_store(bytes) {
+        let document = settings_document(Some(store))?;
+        let bytes = encode_settings_bytecode(&changed(&document, &rows))?;
+        return Ok((read(&document, &rows), SnapshotEntry::File(bytes)));
+    }
+    let structure = SettingsBytecode::decode_structure(bytes)?;
+    let held = decode_rows_with_structure(bytes, &structure.instances, &rows)?;
+    let document = rows_read(structure, &rows, held, false)?;
+    let copy = CopyRead {
+        store: bytes.clone(),
+        rows,
+    };
+    let bytes = copy.encoded(&changed(&document, &copy.rows))?;
+    Ok((read(&document, &copy.rows), SnapshotEntry::File(bytes)))
 }
 
 /// The store the merge wrote, read where `previous`, Studio's document of

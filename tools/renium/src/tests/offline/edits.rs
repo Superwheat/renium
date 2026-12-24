@@ -276,12 +276,14 @@ fn batch_outcome(
     input: &str,
     push: bool,
 ) -> Result<crate::bytecode::add_batch::BatchOutcome, String> {
+    use crate::bytecode::ScriptFiles;
     use crate::bytecode::add_batch::{apply_store_batch, parse_batch_ops, read_batch_input};
     let run = || {
         let ops = parse_batch_ops(&read_batch_input(Path::new(input))?)?;
         apply_store_batch(
             ops,
             &|service| Ok((fx.store(service), service.to_string())),
+            ScriptFiles::TakenIn,
             push,
             false,
         )
@@ -1450,7 +1452,6 @@ fn move_command_reparents_within_and_across_services() {
             "settingsId": "lobby",
             "sourceService": "Workspace",
             "sourceSettingsFile": STORE,
-            "sourceStoreRemoved": false,
             "targetService": "ReplicatedStorage",
             "targetSettingsFile": "<root>/instances/ReplicatedStorage.renium",
         })
@@ -1736,6 +1737,7 @@ fn store_edits_refuse_changes_inside_a_read_only_link() {
     crate::bytecode::add_batch::apply_store_batch(
         ops,
         &|service| Ok((fx.store(service), service.to_string())),
+        crate::bytecode::ScriptFiles::TakenIn,
         false,
         true,
     )

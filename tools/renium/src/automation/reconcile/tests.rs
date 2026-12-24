@@ -202,8 +202,12 @@ fn load_record_drops_a_baseline_whose_packs_are_missing() -> Result<()> {
     let intact = load_record(&context, "pair")?.unwrap();
     assert!(intact.baseline.is_some());
     assert!(intact.studio_checkpoint.is_some());
-    let recorded = || recorded_store(&pull_state_path(&root, "pair"), Path::new("src/A.luau"));
-    assert_eq!(recorded(), Some(b"return 1".to_vec()));
+    let recorded = || {
+        let path = PathBuf::from("src/A.luau");
+        recorded_files(&pull_state_path(&root, "pair"), std::slice::from_ref(&path))
+            .and_then(|mut files| files.entries.remove(&path))
+    };
+    assert!(recorded() == Some(SnapshotEntry::File(b"return 1".to_vec())));
     let packs = root.join(".renium/reconcile/pair/packs");
     for entry in fs::read_dir(&packs)? {
         fs::remove_file(entry?.path())?;
@@ -287,7 +291,19 @@ fn pulled_baseline_records_studio_bytes_even_when_restoration_publishes_no_file_
         .load(&root, "pull-test")?;
     assert!(recorded.entries[&source] == studio);
     assert!(!recorded.entries.contains_key(&added));
-    assert_eq!(fs::read(root.join(source))?, b"return 'later user edit'");
+    assert_eq!(fs::read(root.join(&source))?, b"return 'later user edit'");
+    // A push of the file settles its conflict and with that the review.
+    let mut record = load_record(&context, "pull-test")?.unwrap();
+    let detail = format!("{} changed on both sides", conflict_path(&source));
+    record.conflicts = vec![Conflict::new(ConflictKind::Script, &source, detail)];
+    write_record(&context, "pull-test", &record)?;
+    let pushed = [root.join(&source)];
+    assert!(Coordinator::default().advance_baseline(
+        &context,
+        "pull-test",
+        &pushed,
+        BaselineSide::Editor
+    )?);
     let _ = fs::remove_dir_all(root);
     Ok(())
 }
@@ -1183,6 +1199,19 @@ fn a_merge_settles_a_reference_to_an_instance_the_other_side_removed_from_anothe
     assert_eq!(names, ["Workspace"]);
     assert_eq!(value, Some(json!({"_type": "Ref"})));
     assert!(changes.editor.contains(&replicated_path));
+    // The files removed Kit, and the reference still says where Target was
+    // before Studio renamed that.
+    let mut stale = reference.clone();
+    stale["pathSegments"][1] = json!("Box");
+    let (_, conflicts, _) = merge_snapshots_with_changes(
+        Some(&snapshot(true, Some(&stale))),
+        &snapshot(false, Some(&stale)),
+        &snapshot(true, Some(&reference)),
+        ConflictPreference::None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(conflicts.len(), 1, "{conflicts:?}");
 }
 
 fn reference_merge_instance(

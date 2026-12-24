@@ -72,6 +72,34 @@ pub(crate) fn ensure_editor_source_target_in_bytecode(
     ensure_editor_source_target_with_index(document, spec, &HashSet::new(), &mut index)
 }
 
+/// Gives an instance another class, without the properties only its old one
+/// has.
+pub(crate) fn change_class(instance: &mut SettingsBytecodeInstance, class_name: &str) {
+    let old = std::mem::replace(&mut instance.class_name, class_name.to_string());
+    if let Ok(database) = rbx_reflection_database::get() {
+        let has = |class: &str, name: &str| {
+            crate::rbx::encode::rbx_logical_property_name(database, class, name).is_some()
+        };
+        (instance.properties).retain(|name, _| has(class_name, name) || !has(&old, name));
+    }
+}
+
+/// Gives a folder that was the script `was` its class back, with what only
+/// that has.
+pub(crate) fn restore_script(
+    instance: &mut SettingsBytecodeInstance,
+    was: &SettingsBytecodeInstance,
+) {
+    let mut folder = was.clone();
+    change_class(&mut folder, "Folder");
+    let of_script = was.properties.iter();
+    let of_script = of_script.filter(|(name, _)| !folder.properties.contains_key(*name));
+    instance
+        .properties
+        .extend(of_script.map(|(name, value)| (name.clone(), value.clone())));
+    instance.class_name.clone_from(&was.class_name);
+}
+
 /// The children and settings ids of a document, kept up to date with the
 /// instances an ensure adds, so that ensuring many sources reads the whole
 /// document once. The ids are read when an ensure first adds an instance.
@@ -254,9 +282,7 @@ pub(crate) fn ensure_editor_source_target_with_index(
     {
         if document.instances[child_index].class_name != spec.class_name {
             target_previous_class_name = Some(document.instances[child_index].class_name.clone());
-            document.instances[child_index]
-                .class_name
-                .clone_from(&spec.class_name);
+            change_class(&mut document.instances[child_index], &spec.class_name);
             changed = true;
             target_class_replaced = true;
         }

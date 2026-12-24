@@ -199,9 +199,14 @@ pub(crate) fn push_staged_project(
         .map(|(service, document)| (service.clone(), Arc::clone(document)))
         .collect::<HashMap<_, _>>();
     #[cfg(all(test, any(windows, target_os = "macos")))]
-    if let Some(result) =
-        super::push_flow_tests::mutation(context, &push_args, &plan, &prepared_documents)
-    {
+    if let Some(result) = super::push_flow_tests::mutation(
+        context,
+        &push_args,
+        &plan,
+        &prepared_documents,
+        (expected_project, &kept_stores),
+        &virtual_files,
+    ) {
         return result;
     }
     let mut generated = ProjectSnapshot::default();

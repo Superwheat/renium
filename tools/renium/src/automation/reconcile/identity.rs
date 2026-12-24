@@ -280,6 +280,16 @@ impl PairRecord {
         self.differences.clear();
     }
 
+    /// Whether the push or pull that `settle` records decided the last of an
+    /// open review, after which both sides wait for a whole comparison.
+    pub(crate) fn settle_review(&mut self, settle: impl FnOnce(&mut Self)) -> bool {
+        let open = self.has_open_review();
+        settle(self);
+        let settled = open && !self.has_open_review();
+        self.resolution_required &= !settled;
+        settled
+    }
+
     /// Brings a record that kept conflicts as sentences to this version:
     /// verify mode's difference lines go back to `differences`, and every
     /// other sentence stays a conflict no side can be chosen for, so the

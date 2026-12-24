@@ -197,7 +197,7 @@ fn a_decision_for_values_that_changed_since_is_refused_with_what_is_open_now() {
     assert!(
         message.contains(&format!("No open conflict has the id {listed}"))
             && message.contains(&format!(
-                "open now: {} Workspace/Door: property Transparency: Studio has 0.3",
+                "open now: {} Workspace/Door: property Transparency: Studio has .3",
                 now.id
             ))
             && message.ends_with("nothing was applied"),

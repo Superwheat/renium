@@ -349,11 +349,12 @@ pub(super) fn project_properties_as_saved(dom: &mut WeakDom) -> Result<BTreeMap<
         .collect())
 }
 
-/// Fields of a service root that `rbx pi` leaves out of a project: Studio's
-/// own saved state the reflection database does not describe (Workspace's
-/// CSGAsyncDynamicCollision, StarterPlayer's avatar settings) and the pivot
-/// override Studio always writes. A saved place carries them, so comparing a
-/// project with one drops them from the place first and reports the count.
+/// Fields of a service root that no sync brings into a project: Studio saves
+/// them and neither a script nor Renium's own access reads them (Workspace's
+/// SignalBehavior and CSGAsyncDynamicCollision, StarterPlayer's avatar
+/// settings), and the pivot override Studio always writes. A saved place
+/// carries them, so comparing a project with one drops them from the place
+/// first and reports the count.
 pub(super) fn omit_unsaved_service_properties(
     dom: &mut WeakDom,
 ) -> Result<BTreeMap<String, usize>> {
@@ -366,11 +367,14 @@ pub(super) fn omit_unsaved_service_properties(
         };
         let class_name = node.class.to_string();
         node.properties.retain(|name, _| {
-            let unsaved = crate::rbx::decode::is_unsaved_service_property(
-                database,
-                &class_name,
-                name.as_str(),
-            ) || class_name == "Workspace" && name.as_str() == "WorldPivotData";
+            let read = crate::editor::native_roots::capture_properties(&class_name);
+            let unsaved = !read.contains(&name.as_str())
+                && crate::rbx::decode::is_unexposed_service_property(
+                    database,
+                    &class_name,
+                    name.as_str(),
+                )
+                || class_name == "Workspace" && name.as_str() == "WorldPivotData";
             if unsaved {
                 *omitted.entry(name.to_string()).or_default() += 1;
             }
@@ -628,7 +632,7 @@ fn records(
                     }
                     if elide_defaults
                         && current_camera == Some(*id)
-                        && matches!(key, "CFrame" | "Focus")
+                        && matches!(key, "CFrame" | "Focus" | "OrthographicSize")
                     {
                         continue;
                     }

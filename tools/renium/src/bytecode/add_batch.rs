@@ -25,7 +25,7 @@ use crate::bytecode::target::{
     Route, SEPARATORS, Target, check_service, leading_service, split_number,
 };
 use crate::bytecode::{
-    FolderSpellings, SettingsFileLock, SourcePathsBefore, acquire_settings_file_locks,
+    FolderSpellings, ScriptFiles, SettingsFileLock, SourcePathsBefore, acquire_settings_file_locks,
     check_link_path, check_new_source_file, collect_source_path_updates, fold_derived_property,
     locked_store_key, missing_service_store_error, names_property, preserve_source_path_extension,
     read_decoded_store, read_store_for_structure, reject_owned_instance,
@@ -343,6 +343,7 @@ pub(crate) fn bytecode_add_batch(
     } = apply_store_batch(
         ops,
         &|service| resolve_bytecode_cli_settings_file(None, Some(service), None),
+        ScriptFiles::TakenIn,
         push,
         override_packages,
     )?;
@@ -422,6 +423,7 @@ pub(crate) fn parse_batch_ops(raw: &str) -> Result<Vec<BatchOp>> {
 pub(crate) fn apply_store_batch(
     ops: Vec<BatchOp>,
     resolve_store: &StoreResolver<'_>,
+    script_files: ScriptFiles,
     push: bool,
     override_packages: bool,
 ) -> Result<BatchOutcome> {
@@ -429,8 +431,9 @@ pub(crate) fn apply_store_batch(
     loop {
         let mut batch = BatchState {
             resolve_store,
+            script_files,
             override_packages,
-            locks: BatchLocks::acquire(&ops, resolve_store)?,
+            locks: BatchLocks::acquire(&ops, resolve_store, script_files)?,
             stores: Vec::new(),
             positions: HashMap::new(),
             services: HashMap::new(),
@@ -519,7 +522,11 @@ impl BatchLocks {
     /// lead into any service that has a store, and an op that changes paths
     /// or a reference by settings id alone reaches every store of the
     /// project.
-    fn acquire(ops: &[BatchOp], resolve_store: &StoreResolver<'_>) -> Result<Self> {
+    fn acquire(
+        ops: &[BatchOp],
+        resolve_store: &StoreResolver<'_>,
+        script_files: ScriptFiles,
+    ) -> Result<Self> {
         let mut files = Vec::new();
         let mut seen = HashSet::new();
         let named = (ops.iter().flat_map(BatchOp::store_targets))
@@ -539,6 +546,9 @@ impl BatchLocks {
             if let Some(root) = crate::project::storage::source_directory(file).parent() {
                 source_roots.insert(root.to_path_buf());
             }
+        }
+        if let (ScriptFiles::TakenIn, Some(file)) = (script_files, files.first()) {
+            crate::automation::reconcile::follow_moves_offline(file)?;
         }
         let mut services = BTreeSet::new();
         let mut every_store = ops.iter().any(BatchOp::restructures);
@@ -648,6 +658,7 @@ struct PendingReference {
 
 struct BatchState<'a> {
     resolve_store: &'a StoreResolver<'a>,
+    script_files: ScriptFiles,
     override_packages: bool,
     locks: BatchLocks,
     stores: Vec<StoreState>,
@@ -1283,7 +1294,7 @@ impl BatchState<'_> {
             None if crate::settings::bytecode::blocks::damaged(&settings_file) => {
                 whole(read_decoded_store(&settings_file)?)
             }
-            None => read_store_for_structure(&settings_file)?,
+            None => read_store_for_structure(&settings_file, self.script_files)?,
         };
         let service = bytecode_service_name(&document, &settings_file, service_hint);
         let service_dir = crate::project::storage::source_directory(&settings_file);
@@ -2387,7 +2398,7 @@ fn with_tags(props: &mut Map<String, Value>, tags: Option<Vec<String>>) -> Resul
     Ok(())
 }
 
-pub(super) fn new_service_document(service: &str) -> SettingsBytecode {
+pub(crate) fn new_service_document(service: &str) -> SettingsBytecode {
     let mut document = SettingsBytecode {
         version: SETTINGS_BINARY_VERSION,
         instances: Vec::new(),
@@ -2422,7 +2433,8 @@ mod tests {
     }
 
     fn run(root: &Path, raw: &str) -> Result<Value> {
-        apply_store_batch(parse_batch_ops(raw)?, &resolver(root), false, false)
+        let ops = parse_batch_ops(raw)?;
+        apply_store_batch(ops, &resolver(root), ScriptFiles::TakenIn, false, false)
             .map(|outcome| outcome.result)
     }
 

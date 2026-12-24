@@ -571,6 +571,7 @@ fn check_cross_service_move(separate_stores: bool) {
         &target_file,
         "ReplicatedStorage",
         "public",
+        crate::bytecode::ScriptFiles::TakenIn,
     )
     .unwrap();
 

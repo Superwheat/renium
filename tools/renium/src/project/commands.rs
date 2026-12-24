@@ -687,6 +687,7 @@ fn move_between_stores(
         target.0,
         target.1,
         parent_settings_id,
+        crate::bytecode::ScriptFiles::TakenIn,
     )?;
     if push {
         result["settingsFile"] = result["targetSettingsFile"].clone();

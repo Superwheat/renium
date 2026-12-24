@@ -50,10 +50,16 @@ fn changed_field_scan_knows_class_defaults_and_asset_spellings() {
                 "CSGAsyncDynamicCollision",
                 rbx_dom_weak::types::Enum::from_u32(0),
             )
+            .with_property("SignalBehavior", rbx_dom_weak::types::Enum::from_u32(2))
             .with_property(
                 "WorldPivotData",
                 CFrame::new(Vector3::new(0.0, 0.0, 0.0), Matrix3::identity()),
             ),
+    );
+    place.insert(
+        place.root_ref(),
+        InstanceBuilder::new("Lighting")
+            .with_property("Technology", rbx_dom_weak::types::Enum::from_u32(3)),
     );
     place.insert(
         place.root_ref(),
@@ -67,6 +73,7 @@ fn changed_field_scan_knows_class_defaults_and_asset_spellings() {
         BTreeMap::from([
             ("CSGAsyncDynamicCollision".to_string(), 1),
             ("GameSettingsAssetIDFace".to_string(), 1),
+            ("SignalBehavior".to_string(), 1),
             ("WorldPivotData".to_string(), 1),
         ]),
         "Studio's own service state the project never carries"

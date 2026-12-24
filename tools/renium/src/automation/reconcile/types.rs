@@ -334,6 +334,29 @@ pub(crate) fn import_guard(root: &Path) -> Result<PullGuard> {
     }))
 }
 
+/// What the latest sync of the project left, with whichever place that was.
+pub(super) fn latest_sync(root: &Path) -> Result<Option<SyncedFiles>> {
+    let states = fs::read_dir(root.join(".renium").join(RECORD_DIR));
+    let latest = (states.into_iter().flatten().flatten())
+        .filter(|entry| entry.path().extension().is_some_and(|kind| kind == "rmp"))
+        .max_by_key(|entry| entry.metadata().and_then(|state| state.modified()).ok());
+    let Some(name) = latest.map(|state| state.file_name().to_string_lossy().into_owned()) else {
+        return Ok(None);
+    };
+    let key = name.split('.').next().unwrap_or_default();
+    if let Some(files) = saved_synced_files(root, key)? {
+        return Ok(Some(files));
+    }
+    let record = fs::read(root.join(".renium").join(RECORD_DIR).join(&name))?;
+    let baseline = (rmp_serde::from_slice::<PairRecord>(&record).ok())
+        .and_then(|record| record.baseline)
+        .map(|baseline| SyncedFiles {
+            path: pull_state_path(root, key),
+            hashes: Arc::new(baseline.file_digests(|_| true).collect()),
+        });
+    Ok(baseline)
+}
+
 pub(crate) fn synced_files(context: &BoundContext, bridge: &BridgeServer) -> Result<SyncedFiles> {
     let key = PairIdentity::from_context(context, bridge)?.pair_key();
     let root = Path::new(&context.root);
@@ -361,18 +384,15 @@ pub(crate) fn synced_files(context: &BoundContext, bridge: &BridgeServer) -> Res
     })
 }
 
-pub(crate) fn recorded_store(state: &Path, store: &Path) -> Option<Vec<u8>> {
+/// What the copy of the last Live Sync holds at `paths`.
+pub(crate) fn recorded_files(state: &Path, paths: &[PathBuf]) -> Option<ProjectSnapshot> {
     let key = state.file_name()?.to_str()?.strip_suffix(".pull.rmp")?;
     let record = fs::read(state.with_file_name(format!("{key}.rmp"))).ok()?;
-    let mut held = rmp_serde::from_slice::<PairRecord>(&record)
+    rmp_serde::from_slice::<PairRecord>(&record)
         .ok()?
         .baseline?
-        .load_scopes(state.ancestors().nth(3)?, key, &[store.to_path_buf()])
-        .ok()?;
-    match held.entries.remove(store)? {
-        SnapshotEntry::File(bytes) => Some(bytes),
-        _ => None,
-    }
+        .load_scopes(state.ancestors().nth(3)?, key, paths)
+        .ok()
 }
 
 pub(super) fn remember_pushed(

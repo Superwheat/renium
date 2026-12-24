@@ -50,6 +50,50 @@ fn reference_service(reference: &Map<String, Value>) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
+/// The store of `project` at `path` where a reference to an instance the
+/// project has nowhere names none, which is all Studio can hold of it.
+/// `None` where it has no such reference.
+pub(super) fn without_lost_references(
+    project: &ProjectSnapshot,
+    path: &Path,
+) -> Result<Option<SnapshotEntry>> {
+    let mut held = HashMap::new();
+    for (path, entry) in &project.entries {
+        if let SnapshotEntry::File(bytes) = entry
+            && is_store_path(path)
+        {
+            let instances = SettingsBytecode::decode_structure(bytes)?.instances;
+            let ids = instances.into_iter().map(|instance| instance.settings_id);
+            let service = crate::project::storage::store_service_name(path);
+            held.insert(service, ids.collect::<HashSet<_>>());
+        }
+    }
+    let own = crate::project::storage::store_service_name(path);
+    let mut document = settings_document(project.entries.get(path))?;
+    let mut lost = false;
+    let records = (document.instances.iter_mut())
+        .flat_map(|instance| [&mut instance.properties, &mut instance.attributes]);
+    for value in records.flat_map(|record| record.values_mut()) {
+        for_each_reference_mut(value, &mut |reference| {
+            let service = reference_service(reference).map(str::to_string);
+            let ids = held.get(&service.or_else(|| own.clone()));
+            if reference_id(reference)
+                .zip(ids)
+                .is_some_and(|(id, ids)| !ids.contains(id))
+            {
+                lost = true;
+                for selector in SETTINGS_REFERENCE_SELECTOR_KEYS {
+                    reference.remove(selector);
+                }
+            }
+        });
+    }
+    let store = lost
+        .then(|| encode_settings_bytecode(&document))
+        .transpose()?;
+    Ok(store.map(SnapshotEntry::File))
+}
+
 fn exact_path_keys(document: &SettingsBytecode, service: &str) -> HashSet<String> {
     build_editor_instance_paths(document, service)
         .into_iter()
@@ -242,7 +286,8 @@ impl<'a> Side<'a> {
                 .is_some_and(|path| classes.get(&path) == Some(&target.class_name)))
     }
 
-    /// Whether the side's copy of a store holds this reference.
+    /// Whether the side's copy of a store holds this reference: its path is
+    /// the one the target had when that store was written.
     fn has_reference(&mut self, store: &Path, reference: &Map<String, Value>) -> Result<bool> {
         if !self.documents.contains_key(store) {
             let document = match self.snapshot.entries.get(store) {
@@ -262,8 +307,10 @@ impl<'a> Side<'a> {
                 .chain(instance.attributes.values())
             {
                 for_each_reference(value, &mut |held| {
-                    found |= held.get("pathSegments") == reference.get("pathSegments")
-                        && reference_id(held) == reference_id(reference);
+                    found |= reference_id(held) == reference_id(reference)
+                        && (held.get("pathSegments") == reference.get("pathSegments")
+                            || reference_id(held).is_some()
+                                && reference_service(held) == reference_service(reference));
                 });
             }
         }

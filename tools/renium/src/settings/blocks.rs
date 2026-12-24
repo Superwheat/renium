@@ -1474,6 +1474,7 @@ impl<'a> BlockStore<'a> {
 
     /// Whether the structure holds `text`, read without building an
     /// instance: where it does not, none has it as its id, name or class.
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     pub(crate) fn structure_holds(&self, text: &str) -> Result<bool> {
         let content = self.content(self.structure)?;
         Ok(memmem::find(&content, text.as_bytes()).is_some())

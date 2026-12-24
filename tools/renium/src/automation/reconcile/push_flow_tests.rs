@@ -8,11 +8,16 @@ use tungstenite::{Message, WebSocket, protocol::Role};
 
 use crate::snapshot::export::{PublicationStep, hook_publication_steps};
 
+mod day_sim;
+
 type Capture = Box<dyn FnOnce(&BoundContext) -> Result<ProjectSnapshot>>;
 struct MutationInput<'a> {
     plan: &'a ReconcilePushPlan,
     args: &'a PushEditorChangesArgs,
     prepared: &'a HashMap<String, Arc<SettingsBytecode>>,
+    expected_project: Option<&'a ProjectSnapshot>,
+    kept_stores: &'a HashSet<PathBuf>,
+    virtual_files: &'a Option<Arc<crate::editor::types::VirtualStageFiles>>,
 }
 type Mutation = Box<dyn FnOnce(&BoundContext, MutationInput<'_>) -> Result<StagedPushResult>>;
 type Published = crate::snapshot::export::PublishedProjectChanges;
@@ -61,6 +66,8 @@ pub(super) fn mutation(
     args: &PushEditorChangesArgs,
     plan: &ReconcilePushPlan,
     prepared: &HashMap<String, Arc<SettingsBytecode>>,
+    (expected_project, kept_stores): (Option<&ProjectSnapshot>, &HashSet<PathBuf>),
+    virtual_files: &Option<Arc<crate::editor::types::VirtualStageFiles>>,
 ) -> Option<Result<StagedPushResult>> {
     MUTATION
         .with(|slot| slot.borrow_mut().take())
@@ -71,6 +78,9 @@ pub(super) fn mutation(
                     plan,
                     args,
                     prepared,
+                    expected_project,
+                    kept_stores,
+                    virtual_files,
                 },
             )
         })
@@ -3248,17 +3258,24 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
         studio: Rows<'a>,
         edits_a_script: bool,
         deletes: &'a [&'a str],
-        unsettled: bool,
+        /// The text of `Shared` at the last sync, in the files and in
+        /// Studio; empty where it has none.
+        shared: [&'a str; 3],
+        /// The text of `Shared` this sends, or the conflict that keeps
+        /// everything back.
+        sends: std::result::Result<Option<&'a str>, &'a str>,
     }
     let store = PathBuf::from("instances/ReplicatedStorage.renium");
+    let shared = PathBuf::from("src/ReplicatedStorage/Shared.luau");
     let mine = PathBuf::from("src/ReplicatedStorage/Mine.luau");
     let theirs = PathBuf::from("src/ReplicatedStorage/Theirs.luau");
-    let document = |instances: &[(&str, &str)], ids: &str| {
+    let document = |instances: &[(&str, &str)], text: &str, ids: &str| {
         let root = settings_instance("root", "ReplicatedStorage", "ReplicatedStorage", None);
+        let shared = (!text.is_empty()).then_some(("Shared", "ModuleScript"));
         encode_settings_bytecode(&SettingsBytecode {
             version: SETTINGS_BINARY_VERSION,
             instances: std::iter::once(root)
-                .chain(instances.iter().map(|(name, class)| {
+                .chain(shared.iter().chain(instances).map(|(name, class)| {
                     settings_instance(format!("{ids}{name}"), *name, *class, Some(0))
                 }))
                 .collect(),
@@ -3275,7 +3292,13 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
         studio,
         edits_a_script: true,
         deletes: &["Removed"],
-        unsettled: false,
+        shared: [""; 3],
+        sends: Ok(None),
+    };
+    let of_script = |shared, sends| Case {
+        shared,
+        sends,
+        ..first
     };
     let cases = [
         first,
@@ -3294,7 +3317,7 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
             synced: None,
             studio: another_class,
             deletes: &[],
-            unsettled: true,
+            sends: Err("Kept: ClassName: the files have \"Folder\", Studio has \"Model\""),
             ..first
         },
         Case {
@@ -3303,6 +3326,27 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
             deletes: &[],
             ..first
         },
+        of_script(
+            [
+                "one\ntwo\nthree\n",
+                "ONE\ntwo\nthree\n",
+                "one\ntwo\nTHREE\n",
+            ],
+            Ok(Some("ONE\ntwo\nTHREE\n")),
+        ),
+        of_script(
+            ["one\n", "files\n", "studio\n"],
+            Err("src/ReplicatedStorage/Shared.luau"),
+        ),
+        of_script(["one\n", "one\n", ""], Ok(None)),
+        of_script(
+            ["one\n", "files\n", ""],
+            Err("Shared.luau: the files changed it and Studio removed it"),
+        ),
+        of_script(
+            ["one\n", "", "studio\n"],
+            Err("Shared.luau: Studio changed it and the files removed it"),
+        ),
     ];
     for (index, case) in cases.into_iter().enumerate() {
         let fixture = Fixture::new()?;
@@ -3313,19 +3357,31 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
         let write = |path: &Path, content: &[u8]| {
             crate::system::files::atomic_write_file(&root.join(path), content)
         };
+        let [synced, edited, live] = case.shared;
+        let write_shared = |text: &str| match text {
+            "" => remove_path(&root.join(&shared)),
+            text => write(&shared, text.as_bytes()),
+        };
+        write_shared(synced)?;
         if let Some(rows) = case.synced {
-            write(&store, &document(rows, "")?)?;
+            write(&store, &document(rows, synced, "")?)?;
             remember_pushed(context, bridge, &scopes, &capture_snapshot(root, &scopes)?)?;
         }
         match case.files {
-            Some(rows) => write(&store, &document(rows, "")?)?,
+            Some(rows) => write(&store, &document(rows, edited, "")?)?,
             None => remove_path(&root.join(&store))?,
         }
+        write_shared(edited)?;
         let mut held = capture_snapshot(root, &scopes)?;
         held.entries.insert(
             store.clone(),
-            SnapshotEntry::File(document(case.studio, "live-")?),
+            SnapshotEntry::File(document(case.studio, live, "live-")?),
         );
+        held.entries.remove(&shared);
+        if !live.is_empty() {
+            let text = SnapshotEntry::File(live.as_bytes().to_vec());
+            held.entries.insert(shared.clone(), text);
+        }
         held.entries
             .insert(theirs.clone(), SnapshotEntry::File(b"return 1".to_vec()));
         replace_capture(held);
@@ -3334,6 +3390,7 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
         }
         let sent = Arc::new(Mutex::new(None));
         let seen = Arc::clone(&sent);
+        let file = shared.clone();
         MUTATION.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(move |_, input| {
                 let deleted = input
@@ -3343,7 +3400,10 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
                     .flat_map(|change| &change.instances)
                     .filter_map(|instance| instance.path_segments.last().cloned())
                     .collect::<Vec<_>>();
-                *seen.lock().unwrap() = Some((input.plan.changed_paths.clone(), deleted));
+                let changed = input.plan.changed_paths.clone();
+                let text = fs::read_to_string(input.args.project.project_root.join(&file));
+                let text = text.ok().filter(|_| changed.contains(&file));
+                *seen.lock().unwrap() = Some((changed, deleted, text));
                 Ok(StagedPushResult {
                     generated: ProjectSnapshot::default(),
                     summary: Map::from_iter([("heldForReview".into(), json!(true))]),
@@ -3358,6 +3418,17 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
             std::slice::from_ref(&fixture.service),
             args,
         )?;
+        let sent = sent.lock().unwrap().take();
+        let text = match case.sends {
+            Ok(text) => text,
+            Err(conflict) => {
+                assert!(sent.is_none(), "{index}");
+                assert_eq!(answer["ok"], false, "{index}");
+                let listed = answer["conflicts"].to_string().replace("\\\"", "\"");
+                assert!(listed.contains(conflict), "{index}: {listed}");
+                continue;
+            }
+        };
         let note = answer["note"].as_str().unwrap();
         assert!(
             note.starts_with(
@@ -3365,19 +3436,14 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
             ),
             "{index}: {note}"
         );
-        assert_eq!(
-            note.contains("matched with Studio's version: instances/ReplicatedStorage.renium."),
-            case.unsettled,
-            "{index}: {note}"
-        );
-        let sent = sent.lock().unwrap().take();
         assert_eq!(sent.is_some(), case.edits_a_script, "{index}");
         assert_eq!(
             answer.contains_key("unchanged"),
             !case.edits_a_script,
             "{index}"
         );
-        if let Some((paths, deleted)) = sent {
+        if let Some((paths, deleted, merged)) = sent {
+            assert_eq!(merged.as_deref(), text, "{index}");
             assert!(paths.contains(&mine), "{index}: {paths:?}");
             assert!(!paths.contains(&theirs), "{index}: {paths:?}");
             assert_eq!(deleted, case.deletes, "{index}");

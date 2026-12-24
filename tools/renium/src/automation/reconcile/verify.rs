@@ -258,6 +258,31 @@ pub(crate) fn verify_committed_push_readback(
     Ok((result.mismatches, result.detail))
 }
 
+/// Whether a side has more than a folder at `path`: a capture keeps an empty
+/// one of the files, and Studio's own stands in a store.
+pub(super) fn holds_a_file(sides: [&ProjectSnapshot; 2], path: &Path) -> bool {
+    let entries = sides.map(|side| side.entries.get(path));
+    let mut held = entries.into_iter().flatten();
+    held.any(|entry| !matches!(entry, SnapshotEntry::Directory))
+}
+
+/// Whether Studio's store at `path` is that of the project but for references
+/// to instances the project has nowhere.
+pub(super) fn alike_but_for_lost_references(
+    project: &ProjectSnapshot,
+    studio: &ProjectSnapshot,
+    path: &Path,
+) -> Result<bool> {
+    if !crate::snapshot::export::is_store_path(path) {
+        return Ok(false);
+    }
+    let store = super::reference_settlement::without_lost_references(project, path)?;
+    let Some(store) = store else {
+        return Ok(false);
+    };
+    snapshot_entry_equivalent(path, studio.entries.get(path), Some(&store), None)
+}
+
 #[cfg(test)]
 pub(crate) fn snapshots_equivalent(
     left: &ProjectSnapshot,
@@ -326,6 +351,7 @@ pub(crate) fn reconciled_path_differences(
                 return true;
             };
             !differs_only_in_externally_managed_fields(&expected, &actual)
+                && !alike_but_for_lost_references(desired, observed, path).unwrap_or(false)
         });
         return Ok(differences);
     }
@@ -688,17 +714,21 @@ fn verify_snapshot_delta(
                       observed_doc: Option<SettingsBytecode>| {
         let desired_entry = desired.entries.get(path);
         let result = if settings_path(path) {
-            settings_delta_verification(
-                path,
-                (
-                    before.entries.get(path),
-                    desired_entry,
-                    observed.entries.get(path),
-                ),
-                prepared,
-                observed_doc,
-                policy,
-            )?
+            let (before, observed) = (before.entries.get(path), observed.entries.get(path));
+            let sides = (before, desired_entry, observed);
+            let result = settings_delta_verification(path, sides, prepared, observed_doc, policy)?;
+            let reachable = match &result.mismatch {
+                Some(_) if observed.is_some() => {
+                    super::reference_settlement::without_lost_references(desired, path)?
+                }
+                _ => None,
+            };
+            if reachable.is_some() {
+                let sides = (before, reachable.as_ref(), observed);
+                settings_delta_verification(path, sides, None, None, policy)?
+            } else {
+                result
+            }
         } else if entries_equivalent(path, observed.entries.get(path), desired_entry) {
             SettingsVerification::default()
         } else {
