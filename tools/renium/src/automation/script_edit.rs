@@ -1496,8 +1496,23 @@ pub(crate) fn no_studio(error: &anyhow::Error) -> bool {
 
 /// What became of the push, as the result's `push`: `pushed` with the push
 /// summary, or the `reason` nothing was pushed. Without a Studio the files
-/// stay written and the command succeeds; any other push failure fails it.
+/// stay written and the command succeeds; any other push failure fails it, and
+/// so do conflicts with what Studio holds, of which the summary tells.
 fn push_outcome(pushed: Result<Value>) -> Result<Value> {
+    let pushed = pushed.and_then(|summary| {
+        if summary["ok"] != json!(false) {
+            return Ok(summary);
+        }
+        let conflicts = summary["conflicts"].as_array().into_iter().flatten();
+        let conflicts = conflicts.filter_map(|told| told.as_str().or(told["conflict"].as_str()));
+        let text = |key: &str| summary[key].as_str().unwrap_or_default();
+        bail!(
+            "{}: {}. {}",
+            text("error"),
+            conflicts.collect::<Vec<_>>().join("; "),
+            text("next")
+        )
+    });
     let summary = match pushed {
         Ok(summary) => summary,
         Err(error) if no_studio(&error) => {
@@ -2479,6 +2494,20 @@ mod tests {
         assert_eq!(ran.error, None);
         assert_eq!(project.read("A.luau"), A.replace("= 1", "= 2"));
         assert_eq!(project.read("B.luau"), B.replace("b = 1", "b = 2"));
+
+        let edit = ["src/A.luau", "a = 2", "a = 3"];
+        let ran = project.run(CaptureMode::Text, &edit, &|| {
+            Ok(json!({
+                "ok": false,
+                "unchanged": true,
+                "error": "Nothing was sent",
+                "conflicts": ["1f src/A.luau changed on both sides"],
+                "next": "Decide it",
+            }))
+        });
+        let error = ran.error.unwrap_or_default();
+        let told = "Nothing was sent: 1f src/A.luau changed on both sides. Decide it";
+        assert!(error.ends_with(told), "{error}");
     }
 
     #[test]

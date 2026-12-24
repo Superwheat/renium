@@ -2550,12 +2550,21 @@ fn a_csv_file_fills_a_localization_table_and_the_rest_is_listed() {
     );
     assert_eq!(untranslated().0, ["You won {prize} coins\\nand more"]);
     let out = fx.path("out.csv");
-    fx.json(&["mep", "LocalizationService.Texts", "-o", &out, "-r", &root])
-        .ok();
-    assert_eq!(
-        fs::read_to_string(&out).unwrap(),
-        "Key,Source,Context,Example,ar,de\n,Shop,,,متجر,Laden\n,Day {n},,,اليوم {n},Tag {n}\n"
-    );
+    for (before, written) in [
+        (
+            "",
+            "Key,Source,Context,Example,ar,de\n,Shop,,,متجر,Laden\n,Day {n},,,اليوم {n},Tag {n}\n",
+        ),
+        (
+            "\u{feff}Source,de,Location\nDay {n},,Hud\nGone,Weg,\n",
+            "\u{feff}Source,de,Location,ar\nDay {n},Tag {n},Hud,اليوم {n}\nShop,Laden,,متجر\n",
+        ),
+    ] {
+        fs::write(&out, before).unwrap();
+        fx.json(&["mep", "LocalizationService.Texts", "-o", &out, "-r", &root])
+            .ok();
+        assert_eq!(fs::read_to_string(&out).unwrap(), written);
+    }
 }
 
 #[test]

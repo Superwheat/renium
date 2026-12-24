@@ -788,6 +788,7 @@ during(function()
 		fire(buy, "OnServerEvent", player, "Helmet")
 	end
 	player:SetAttribute("Level", 2)
+	player:SetAttribute("_ReniumFacing", Vector3.zAxis)
 	coins.Value = 4
 	data:Add(player, 5)
 end)
@@ -823,8 +824,8 @@ for _, line in {
 } do
 	has(log, line, "a recorded line")
 end
-for _, line in { "Guard: moved", "Workspace: moved", "Ann health 0 -> 1" } do
-	assert(not string.find(log, line, 1, true), `a unit or the whole Workspace is no machine, and the dead do not heal: {log}`)
+for _, line in { "Guard: moved", "Workspace: moved", "Ann health 0 -> 1", "_Renium" } do
+	assert(not string.find(log, line, 1, true), `{line} is not the game's: {log}`)
 end
 equal(#rec(), #lines, "a log can be read again")
 refused(function() rec(player, "Health") end, 'rec takes "Health" only after the module', "a property of a player")
