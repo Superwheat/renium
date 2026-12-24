@@ -119,6 +119,7 @@
 **Nothing gets lost**
 
 - Edits made in Studio, in your files and by several agents at the same time are all kept, also while a push or pull runs. `rbx pl` keeps every local file you haven't pushed yet, and `rbx ps` leaves changes made in Studio alone.
+- A push of single files, instances or values (`-s`, `-i`, `--target-property`) no longer counts the rest as sent, which the next pull then overwrote. Values that a filter keeps out of Studio are no longer deleted or reset there.
 - Work that was pushed but not saved before Studio crashed or closed comes back when a command opens the place again. It used to be taken for your own deletion.
 - Live Sync waits while Git moves files, so `git stash -u` and switching branches lose nothing on either side.
 - Editing or deleting one of several instances with the same name reaches the right one, also when Studio lists them in another order.

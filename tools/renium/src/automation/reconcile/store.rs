@@ -256,6 +256,59 @@ impl StoredSnapshot {
         Ok(())
     }
 
+    /// `replace_scopes` after a push, whose record says what Studio has of the
+    /// files: one that it did not get as `current` holds it stays as both sides
+    /// held it last. Gives those.
+    pub(super) fn replace_pushed(
+        &mut self,
+        root: &Path,
+        key: &str,
+        scopes: &[PathBuf],
+        current: &ProjectSnapshot,
+    ) -> Result<Vec<PathBuf>> {
+        let Some(synced) = super::saved_synced_files(root, key)? else {
+            self.replace_scopes(root, key, scopes, current)?;
+            return Ok(Vec::new());
+        };
+        let _span = crate::app::profile::span("last-sync copy: replace pushed part");
+        let directory = pack_directory(root, key);
+        let scopes = ScopeSet::new(scopes);
+        let within = |path: &Path| scopes.contains(path) && !super::derived_project_path(path);
+        let mut now = Self {
+            entries: store_entries(&directory, current.entries.iter())?,
+        };
+        let has = now.file_digests(within).collect::<BTreeMap<_, _>>();
+        let held = synced.hashes.keys().filter(|path| within(path));
+        let left = (has.keys().chain(held))
+            .filter(|path| has.get(*path) != synced.hashes.get(*path))
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
+        if !left.is_empty() {
+            let texts = [&*self, &now].into_iter().flat_map(|files| {
+                let digests = files.file_digests(|_| true);
+                digests.map(|(path, digest)| (digest, files.entries[&path].clone()))
+            });
+            let texts = texts.collect::<HashMap<_, _>>();
+            now.entries.retain(|path, _| !left.contains(path));
+            for (path, digest) in left
+                .iter()
+                .filter_map(|path| synced.hashes.get_key_value(path))
+            {
+                let empty = || (*digest == sha256_hex(b"")).then(Vec::new);
+                if let Some(entry) = texts.get(digest) {
+                    now.entries.insert(path.clone(), entry.clone());
+                } else if let Some(bytes) = synced.kept(path).or_else(empty) {
+                    let entry = SnapshotEntry::File(bytes);
+                    let entries = std::iter::once((path, &entry));
+                    now.entries.extend(store_entries(&directory, entries)?);
+                }
+            }
+        }
+        self.entries.retain(|path, _| !scopes.contains(path));
+        self.entries.extend(now.entries);
+        Ok(left.into_iter().collect())
+    }
+
     pub(super) fn packs_present(&self, root: &Path, key: &str) -> bool {
         let directory = pack_directory(root, key);
         self.entries

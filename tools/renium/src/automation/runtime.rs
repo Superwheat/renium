@@ -2393,11 +2393,14 @@ fn luau_operation(
             let synced = synced_files(context, bridge)?;
             settled_while(context, &synced, (Some(edit), None), execute)?
         }
-        None => (execute()?, Default::default()),
+        None => (execute()?, None),
     };
     let outcome = &answer["results"][0];
     let found = outcome["missing"].as_array().is_none_or(Vec::is_empty);
-    if found && outcome["refused"].is_null() {
+    if let Some(settled) = settled
+        && found
+        && outcome["refused"].is_null()
+    {
         let synced = synced_files(context, bridge)?;
         synced.advance(&[], &[], std::iter::empty(), settled)?;
     }
@@ -3165,7 +3168,7 @@ fn automation_dispatch_managed(
                         context,
                         bridge,
                         captured,
-                        BaselineSide::Editor,
+                        BaselineSide::Pushed,
                     )
                     .map_err(automation_failure)?;
             } else {

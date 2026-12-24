@@ -293,17 +293,36 @@ fn pulled_baseline_records_studio_bytes_even_when_restoration_publishes_no_file_
     assert!(!recorded.entries.contains_key(&added));
     assert_eq!(fs::read(root.join(&source))?, b"return 'later user edit'");
     // A push of the file settles its conflict and with that the review.
-    let mut record = load_record(&context, "pull-test")?.unwrap();
     let detail = format!("{} changed on both sides", conflict_path(&source));
-    record.conflicts = vec![Conflict::new(ConflictKind::Script, &source, detail)].into();
-    write_record(&context, "pull-test", &record)?;
-    let pushed = [root.join(&source)];
-    assert!(Coordinator::default().advance_baseline(
-        &context,
-        "pull-test",
-        &pushed,
-        BaselineSide::Editor
-    )?);
+    let conflicts = Arc::from(vec![Conflict::new(ConflictKind::Script, &source, detail)]);
+    let synced = || SyncedFiles {
+        path: pull_state_path(&root, "pull-test"),
+        ..Default::default()
+    };
+    let sent = std::slice::from_ref(&source);
+    synced().remember(
+        sent,
+        &[],
+        &crate::snapshot::export::collect_publish_hashes(&root, sent)?,
+        BTreeMap::new(),
+    )?;
+    for (text, left) in [
+        ("return 'later user edit'", Vec::new()),
+        ("return 'not sent'", vec![source.clone()]),
+    ] {
+        fs::write(root.join(&source), text)?;
+        let mut record = load_record(&context, "pull-test")?.unwrap();
+        record.conflicts = Arc::clone(&conflicts);
+        write_record(&context, "pull-test", &record)?;
+        let (pushed, side) = ([root.join(&source)], BaselineSide::Pushed);
+        let advanced =
+            Coordinator::default().advance_baseline(&context, "pull-test", &pushed, side)?;
+        assert_eq!(advanced, (left.is_empty(), left), "{text}");
+        let recorded = load_record(&context, "pull-test")?.unwrap();
+        let held = recorded.baseline.unwrap().load(&root, "pull-test")?;
+        let sent = SnapshotEntry::File(b"return 'later user edit'".to_vec());
+        assert!(held.entries[&source] == sent, "{text}");
+    }
     let _ = fs::remove_dir_all(root);
     Ok(())
 }

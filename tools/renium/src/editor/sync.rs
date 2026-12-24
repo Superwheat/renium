@@ -54,7 +54,8 @@ use crate::editor::types::{
     EditedValues, EditorBinaryImport, EditorChangeSet, EditorHistoryEntry, EditorInstanceChange,
     EditorInstanceDescriptor, EditorInstancePath, EditorPreserveDescriptor, EditorPropertyChange,
     EditorPropertyFilter, EditorSettingsWrite, EditorSourceChange, EditorSourceTarget,
-    PreparedEditorDocuments, ServiceReaderFallback, StoreWrite, take_pre_routed_protected_writes,
+    PreparedEditorDocuments, SentParts, ServiceReaderFallback, StoreWrite,
+    take_pre_routed_protected_writes,
 };
 use crate::project::config;
 use crate::project::layout::{apply_configured_project_layout, configured_project_layout};
@@ -3064,6 +3065,7 @@ fn collect_project_editor_changes_with_documents(
         log_editor_collection_timing("changes", phase_started);
         return Ok((changes, Some(projection)));
     }
+    let mut staged_scripts = Vec::new();
     let mut projected_instance_paths = Vec::new();
     let mut projected_whole_instance_paths = Vec::new();
     let mut projected_paths = if full_selection {
@@ -3121,6 +3123,10 @@ fn collect_project_editor_changes_with_documents(
                 }
                 instance_paths.extend(produced.staged);
             }
+            if source_file {
+                let source = |path: &PathBuf| (path.clone(), absolute.clone());
+                staged_scripts.extend(mapped.iter().map(source));
+            }
             paths.extend(mapped);
         }
         paths.extend(instance_paths.iter().cloned());
@@ -3158,6 +3164,12 @@ fn collect_project_editor_changes_with_documents(
             ..PreparedEditorDocuments::default()
         },
     )?;
+    changes.staged_scripts = (staged_scripts.into_iter())
+        .map(|(staged, source)| {
+            let staged = canonical_editor_changed_path(&project_root, &staged);
+            (path_key(&staged), source)
+        })
+        .collect();
     // The staged stores are written as the push leaves them, for the import
     // that reads them; the project gets what each of its stores holds of that.
     let mut rewritten = BTreeMap::new();
@@ -4073,6 +4085,49 @@ fn attach_live_filter_preserves(
     })
 }
 
+/// Leaves of `change` the values that the filters let through. Attributes that
+/// only Studio has are named, as those left are no longer the whole map.
+fn filter_values(
+    change: &mut EditorPropertyChange,
+    rules: &[config::FilterRule],
+    candidate: &OwnedEditorFilterCandidate,
+    current: Option<&OwnedEditorFilterCandidate>,
+) -> Result<()> {
+    if let Some(current) = current.filter(|_| change.attributes_complete) {
+        let gone = (current.attributes.iter())
+            .filter(|name| !change.attributes.contains_key(*name) && !name.starts_with("RBX_"));
+        change.deleted_attributes.extend(gone.cloned());
+        change.attributes_complete = false;
+    }
+    let sides = || std::iter::once(candidate).chain(current);
+    let mut left_out = HashSet::new();
+    for name in change.properties.keys().chain(&change.reset_properties) {
+        for side in sides() {
+            if !side.allows_property(rules, name)? {
+                left_out.insert(name.clone());
+            }
+        }
+    }
+    change.properties.retain(|name, _| !left_out.contains(name));
+    change
+        .reset_properties
+        .retain(|name| !left_out.contains(name));
+    left_out.clear();
+    for name in change.attributes.keys().chain(&change.deleted_attributes) {
+        for side in sides() {
+            if !side.allows_attribute(rules, name)? {
+                left_out.insert(name.clone());
+            }
+        }
+    }
+    change.attributes_complete &= left_out.is_empty();
+    change.attributes.retain(|name, _| !left_out.contains(name));
+    change
+        .deleted_attributes
+        .retain(|name| !left_out.contains(name));
+    Ok(())
+}
+
 fn apply_files_to_studio_filters(
     args: &PushEditorChangesArgs,
     bridge: &BridgeServer,
@@ -4202,54 +4257,7 @@ fn apply_files_to_studio_filters(
         {
             continue;
         }
-        let mut kept_properties = Map::new();
-        for (name, value) in change.properties {
-            if candidate.allows_property(&rules, &name)?
-                && current
-                    .map(|candidate| candidate.allows_property(&rules, &name))
-                    .transpose()?
-                    .unwrap_or(true)
-            {
-                kept_properties.insert(name, value);
-            }
-        }
-        change.properties = kept_properties;
-        let mut kept_reset_properties = Vec::new();
-        for name in change.reset_properties {
-            if candidate.allows_property(&rules, &name)?
-                && current
-                    .map(|candidate| candidate.allows_property(&rules, &name))
-                    .transpose()?
-                    .unwrap_or(true)
-            {
-                kept_reset_properties.push(name);
-            }
-        }
-        change.reset_properties = kept_reset_properties;
-        let mut kept_attributes = Map::new();
-        for (name, value) in change.attributes {
-            if candidate.allows_attribute(&rules, &name)?
-                && current
-                    .map(|candidate| candidate.allows_attribute(&rules, &name))
-                    .transpose()?
-                    .unwrap_or(true)
-            {
-                kept_attributes.insert(name, value);
-            }
-        }
-        change.attributes = kept_attributes;
-        let mut kept_deleted_attributes = Vec::new();
-        for name in change.deleted_attributes {
-            if candidate.allows_attribute(&rules, &name)?
-                && current
-                    .map(|candidate| candidate.allows_attribute(&rules, &name))
-                    .transpose()?
-                    .unwrap_or(true)
-            {
-                kept_deleted_attributes.push(name);
-            }
-        }
-        change.deleted_attributes = kept_deleted_attributes;
+        filter_values(&mut change, &rules, candidate, current)?;
         if !change.properties.is_empty()
             || !change.reset_properties.is_empty()
             || !change.attributes.is_empty()
@@ -4835,10 +4843,13 @@ fn push_with_reader_platform(
         finalize_settings,
     } = options;
     super::native_roots::normalize_resets(&mut changes)?;
+    changes.keep_edited(&args.edited_values);
     let phase_started = Instant::now();
     apply_files_to_studio_filters(&args, bridge, &mut changes, projection)?;
     announce_unreviewed_deletions(&args, &changes);
     log_timing("native editor push filters", phase_started);
+    let sent_scripts =
+        (args.told.as_ref()).map(|_| SentParts::scripts_of(&changes, &args.project.project_root));
     let phase_started = Instant::now();
     let unchanged_sources = if prepared_binary_import.is_none() {
         drop_unchanged_source_changes(bridge, &mut changes, &args)?
@@ -4847,7 +4858,6 @@ fn push_with_reader_platform(
     };
     log_timing("native editor unchanged source filter", phase_started);
     let phase_started = Instant::now();
-    changes.keep_edited(&args.edited_values);
     let mut missing = HashSet::new();
     let ownership_targets = if args.edited_values.is_empty() {
         editor_mutation_package_targets(&changes, None)
@@ -4868,6 +4878,15 @@ fn push_with_reader_platform(
                 Ok((path.path_segments, path.path_ordinals))
             })
             .collect::<Result<_>>()?;
+    }
+    if let (Some(told), Some(scripts)) = (&args.told, sent_scripts) {
+        let instances = SentParts::instances_of(&changes, projection);
+        let filtered = changes.files_to_studio_filters_active;
+        _ = told.send(SentParts {
+            scripts,
+            instances,
+            filtered,
+        });
     }
     let edited_saved_fields = if args.edited_values.is_empty() {
         None
@@ -6509,21 +6528,84 @@ fn removed_scripts(changes: &EditorChangeSet) -> Vec<EditorSourceChange> {
         .collect()
 }
 
+/// The scripts of `changes`, each with its file in the project at `root`.
+fn script_files_of<'a>(
+    changes: &'a EditorChangeSet,
+    root: &Path,
+) -> Vec<(&'a EditorHistoryEntry, &'a Path)> {
+    let canonical = canonical_path(root).map(strip_extended_prefix);
+    let entries = changes.history_entries.iter().filter_map(|entry| {
+        let path = entry.source_path.as_deref()?;
+        let staged = changes.staged_scripts.get(&path_key(path));
+        let path = staged.map_or(path, PathBuf::as_path);
+        let file = (path.strip_prefix(root).ok())
+            .or_else(|| path.strip_prefix(canonical.as_deref().ok()?).ok())?;
+        Some((entry, file))
+    });
+    entries.collect()
+}
+
+impl SentParts {
+    /// The script files that `changes` send of the project at `root`.
+    pub(crate) fn scripts_of(changes: &EditorChangeSet, root: &Path) -> HashSet<String> {
+        let texts = (changes.source_changes.iter())
+            .map(|change| (&change.service, &change.settings_id))
+            .collect::<HashSet<_>>();
+        let sent = |entry: &EditorHistoryEntry| {
+            texts.contains(&(&entry.service, &entry.settings_id))
+                || (entry.source_path.as_deref()).is_some_and(|path| !path.exists())
+        };
+        (script_files_of(changes, root).into_iter())
+            .filter(|(entry, _)| sent(entry))
+            .map(|(_, file)| path_key(file))
+            .collect()
+    }
+
+    /// What `changes` send of the instances, which have other ids in the
+    /// `stage` they were read from.
+    pub(crate) fn instances_of(
+        changes: &EditorChangeSet,
+        stage: Option<&config::ProjectionStage>,
+    ) -> HashMap<(String, String), Option<HashSet<String>>> {
+        let key = |service: &String, id: &str| {
+            let own = stage.and_then(|stage| stage.canonical_identity(service, id));
+            (service.clone(), own.map_or(id, |(_, id)| id).to_owned())
+        };
+        let made = (changes.instance_changes.iter()).flat_map(|change| {
+            let imported = (changes.native_property_documents).contains_key(&change.service);
+            let rows = change.instances.iter().filter(|row| !row.anchor_only);
+            rows.map(move |row| (&change.service, &row.settings_id, imported))
+        });
+        let mut instances = made
+            .map(|(service, id, all)| (key(service, id), (!all).then(HashSet::new)))
+            .collect::<HashMap<_, _>>();
+        for change in &changes.property_changes {
+            let Some(id) = &change.settings_id else {
+                continue;
+            };
+            let names =
+                (instances.entry(key(&change.service, id))).or_insert_with(|| Some(HashSet::new()));
+            if change.attributes_complete && !changes.files_to_studio_filters_active {
+                *names = None;
+            } else if let Some(names) = names {
+                let attributes = change.attributes.keys().chain(&change.deleted_attributes);
+                names.extend(change.properties.keys().cloned());
+                names.extend(change.reset_properties.iter().cloned());
+                names.extend(attributes.map(|name| format!("@{name}")));
+            }
+        }
+        instances
+    }
+}
+
 fn refuse_studio_edits<'a>(
     changes: &EditorChangeSet,
     edited: impl Iterator<Item = &'a usize>,
     sources: &HashMap<usize, std::result::Result<LiveSource, String>>,
     (args, last_sync): (&PushEditorChangesArgs, &BTreeMap<PathBuf, String>),
 ) -> Result<()> {
-    let root = &args.project.project_root;
-    let canonical = canonical_path(root).map(strip_extended_prefix);
-    let files = (changes.history_entries.iter())
-        .filter_map(|entry| {
-            let path = entry.source_path.as_deref()?;
-            let relative = (path.strip_prefix(root).ok())
-                .or_else(|| path.strip_prefix(canonical.as_deref().ok()?).ok())?;
-            Some(((&entry.path_segments, &entry.path_ordinals), relative))
-        })
+    let files = (script_files_of(changes, &args.project.project_root).into_iter())
+        .map(|(entry, file)| ((&entry.path_segments, &entry.path_ordinals), file))
         .collect::<HashMap<_, _>>();
     let changed = edited
         .filter_map(|index| {
@@ -8697,7 +8779,7 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
 /// scripts arrive through the source scopes), but a model or folder carries
 /// its whole subtree, so a newly added model is pushed complete rather than
 /// as an empty root. One an edit gave values goes alone.
-pub(crate) fn widen_target_ids_to_subtrees(
+fn widen_target_ids_to_subtrees(
     filter: &mut EditorPropertyFilter,
     documents: &HashMap<String, Option<Arc<SettingsBytecode>>>,
     args: &PushEditorChangesArgs,
@@ -8998,6 +9080,65 @@ mod sync_tests {
             attributes: Map::new(),
             deleted_attributes: Vec::new(),
             attributes_complete: false,
+        }
+    }
+
+    #[test]
+    fn a_push_leaves_what_a_filter_keeps_from_studio_as_studio_has_it() {
+        let rules = serde_json::from_value::<Vec<config::FilterRule>>(json!([
+            { "direction": "files-to-studio", "attribute": "Held" },
+            { "direction": "files-to-studio", "property": "Transparency" },
+        ]))
+        .unwrap();
+        let side = |attributes: &[&str]| OwnedEditorFilterCandidate {
+            id: "part".into(),
+            path: "Workspace/Part".into(),
+            name: "Part".into(),
+            class_name: "Part".into(),
+            tags: BTreeSet::new(),
+            attributes: attributes.iter().map(|name| (*name).into()).collect(),
+            properties: BTreeSet::new(),
+        };
+        let (files, studio) = (side(&["Given", "Held"]), side(&["Gone", "Held", "RBX_Own"]));
+        let values = |names: &[&str]| -> Map<String, Value> {
+            names
+                .iter()
+                .map(|name| ((*name).into(), json!(1)))
+                .collect()
+        };
+        for (edited, held, given, deleted, complete) in [
+            (None, Some(&studio), vec!["Given"], vec!["Gone"], false),
+            (None, None, vec!["Given"], vec![], false),
+            (Some(vec!["@Held"]), Some(&studio), vec![], vec![], false),
+            (
+                Some(vec!["@Gone", "@Held"]),
+                Some(&studio),
+                vec![],
+                vec!["Gone"],
+                false,
+            ),
+        ] {
+            let mut change = model_pivot(&["Workspace", "Part"]);
+            change.class_name = "Part".into();
+            change.settings_id = Some("part".into());
+            change.properties = values(&["Transparency", "Reflectance"]);
+            change.attributes = values(&["Given", "Held"]);
+            change.attributes_complete = true;
+            let mut changes = EditorChangeSet::default();
+            changes.property_changes.push(change);
+            let edits = edited.iter().map(|names| EditedValues {
+                names: names.iter().map(|name| (*name).into()).collect(),
+                ids: vec!["part".into()],
+            });
+            changes.keep_edited(&edits.collect::<Vec<_>>());
+            let change = &mut changes.property_changes[0];
+            filter_values(change, &rules, &files, held).unwrap();
+            assert_eq!(change.attributes, values(&given), "{edited:?}");
+            assert_eq!(change.deleted_attributes, deleted, "{edited:?}");
+            assert_eq!(change.attributes_complete, complete, "{edited:?}");
+            let sent = edited.map_or(vec!["Reflectance"], |_| vec![]);
+            assert_eq!(change.properties, values(&sent));
+            assert!(change.reset_properties.is_empty());
         }
     }
 

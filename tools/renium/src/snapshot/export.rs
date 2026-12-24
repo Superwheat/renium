@@ -2224,7 +2224,11 @@ impl SyncedFiles {
         }
         let mut files = Arc::unwrap_or_clone(self.hashes);
         let selected = ScopeSet::new(scopes);
-        let kept = ScopeSet::new(kept);
+        // The files may have a script in another form than both sides held.
+        let scripts = kept.iter().filter(|path| is_source_path(path));
+        let other_forms = scripts.filter_map(|path| other_file_form(path));
+        let kept = (kept.iter().cloned().chain(other_forms)).collect::<Vec<_>>();
+        let kept = ScopeSet::new(&kept);
         let covers = |path: &Path| selected.contains(path) && !kept.contains(path);
         files.retain(|p, _| !covers(p));
         let mut synced = hashes

@@ -3689,7 +3689,8 @@ pub(crate) fn push_targeted(
     let sends_part_of_a_store = !args.target_settings_ids.is_empty()
         || !args.target_settings_id_files.is_empty()
         || !args.target_properties.is_empty()
-        || args.upsert_instances_only;
+        || args.upsert_instances_only
+        || crate::editor::sync::files_to_studio_filter_rules(root)?.is_some();
     let partly_sent = paths
         .iter()
         .filter(|path| sends_part_of_a_store && crate::snapshot::export::is_store_path(path))
@@ -3706,11 +3707,16 @@ pub(crate) fn push_targeted(
         args.last_sync = Some(Arc::clone(&synced.hashes));
     }
     args.dropped = dropped_since_last_sync(context, &synced, &args, &paths)?.map(Arc::new);
-    let (chosen, edit) = (args.clone(), args.sent_edit.clone());
-    let push = Some((&chosen, &sent, partly_sent.as_slice()));
+    let edit = args.sent_edit.clone();
+    let (tell, told) = std::sync::mpsc::channel();
+    args.told = Some(tell);
+    let push = SentPush::of((&paths, &sent), &partly_sent, told);
     let send = || push_targeted_inner(context, bridge, args);
-    let (summary, mut settled) = settled_while(context, &synced, (edit.as_ref(), push), send)?;
-    if !push_applied_nothing(&summary) && summary.get("verified") != Some(&Value::Bool(false)) {
+    let (summary, settled) = settled_while(context, &synced, (edit.as_ref(), Some(push)), send)?;
+    if let Some(mut settled) = settled
+        && !push_applied_nothing(&summary)
+        && summary.get("verified") != Some(&Value::Bool(false))
+    {
         let synced = synced_files(context, bridge)?;
         synced.wrote(root, &written.lock_recover(), &mut settled);
         synced.remember(&paths, &partly_sent, &sent, settled)?;

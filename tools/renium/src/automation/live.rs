@@ -399,6 +399,8 @@ pub(crate) struct CapturedState {
     full: bool,
     scopes: BTreeSet<PathBuf>,
     entries: BTreeMap<PathBuf, Option<FileStamp>>,
+    /// The files that a push left to be sent.
+    left: BTreeSet<PathBuf>,
 }
 
 impl Control {
@@ -1548,6 +1550,7 @@ impl Manager {
             full,
             scopes,
             entries,
+            left: BTreeSet::new(),
         }))
     }
 
@@ -1648,21 +1651,13 @@ impl Manager {
         &self,
         context: &BoundContext,
         bridge: &BridgeServer,
-        captured: CapturedState,
+        mut captured: CapturedState,
         side: BaselineSide,
         request_gate_held: bool,
     ) -> Result<Value> {
         let full = captured.full;
         let paths = captured.scopes.iter().cloned().collect::<Vec<_>>();
         if let Some(control) = self.control(context.id) {
-            if let Err(error) = control.rebase_without_resume(Rebase::Captured(captured)) {
-                control.set_mode(PairMode::Verify);
-                control.fail(format!(
-                    "Live sync could not rebase its file watcher: {error:#}"
-                ));
-                control.release_pause();
-                return Err(error);
-            }
             let result = (|| {
                 if full {
                     log_global(
@@ -1678,12 +1673,23 @@ impl Manager {
                     self.coordinator
                         .record_full_editor_push_with_gate_held(context, &key, bridge)
                 } else if let Some(key) = self.session_key(context.id) {
-                    self.coordinator
-                        .advance_baseline(context, &key, &paths, side)
+                    let (settled, left) = self
+                        .coordinator
+                        .advance_baseline(context, &key, &paths, side)?;
+                    captured.left = left.iter().map(|path| control.root.join(path)).collect();
+                    Ok(settled)
                 } else {
                     Ok(false)
                 }
             })();
+            if let Err(error) = control.rebase_without_resume(Rebase::Captured(captured)) {
+                control.set_mode(PairMode::Verify);
+                control.fail(format!(
+                    "Live sync could not rebase its file watcher: {error:#}"
+                ));
+                control.release_pause();
+                return Err(error);
+            }
             control.note_recorded(&result);
             control.release_pause();
             result?;
@@ -2891,6 +2897,7 @@ fn apply_captured_rebase(
             .keys()
             .chain(snapshot.keys())
             .filter(|path| captured.scopes.iter().any(|scope| path.starts_with(scope)))
+            .filter(|path| !captured.left.contains(*path))
             .cloned()
             .collect::<BTreeSet<_>>();
         for path in candidates {

@@ -43,7 +43,7 @@ pub(super) fn untold_changes(
     }
     let services = services_for_snapshot_paths(context, &new).join(",");
     Ok(Some(format!(
-        "Studio has changes of its own, which this push left alone; `rbx pl -s {services}` brings them into the files."
+        "Studio has changes of its own, or values that the files no longer give, which this push left alone; `rbx pl -s {services}` brings them into the files."
     )))
 }
 

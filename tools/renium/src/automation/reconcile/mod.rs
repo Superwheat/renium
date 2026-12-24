@@ -206,4 +206,6 @@ pub(crate) struct PairConfiguration {
 pub(crate) enum BaselineSide {
     Editor,
     Studio,
+    /// The files, as far as the push that just ran says it sent them.
+    Pushed,
 }

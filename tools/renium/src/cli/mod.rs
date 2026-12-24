@@ -4219,6 +4219,9 @@ pub(super) struct PushEditorChangesArgs {
     #[arg(skip)]
     pub(crate) written_stores:
         Option<std::sync::Arc<std::sync::Mutex<Vec<crate::editor::types::StoreWrite>>>>,
+    /// Is told what the push sends.
+    #[arg(skip)]
+    pub(crate) told: Option<std::sync::mpsc::Sender<crate::editor::types::SentParts>>,
     /// What the named files no longer give.
     #[arg(skip)]
     pub(crate) dropped: Option<std::sync::Arc<crate::automation::reconcile::ReconcilePushPlan>>,
@@ -4282,6 +4285,7 @@ impl PushEditorChangesArgs {
             inline_release_tracking: None,
             last_sync: None,
             written_stores: None,
+            told: None,
             dropped: None,
             lost_stores: Vec::new(),
             no_review: false,
