@@ -606,7 +606,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		if folder == nil then
 			folder = Instance.new("Folder")
 			folder.Name = RUN_MODULES_NAME
-			for _, module in { "BridgeRun", "BridgePlayNames", "BridgeValueCodec" } do
+			for _, module in { "BridgeRun", "BridgePlayNames", "BridgeMachines", "BridgeValueCodec" } do
 				script.Parent[module]:Clone().Parent = folder
 			end
 			folder.Parent = parent

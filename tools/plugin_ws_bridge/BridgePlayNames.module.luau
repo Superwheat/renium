@@ -5,6 +5,8 @@ local HttpService = game:GetService("HttpService")
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 
+local BridgeMachines = require(script.Parent.BridgeMachines)
+
 local SPAWN_SECONDS = 5
 local REST_SECONDS = 0.2
 local ACT_SECONDS = 30
@@ -547,6 +549,11 @@ local function follow(object)
 		end
 	elseif object.Parent then
 		local parent = object.Parent
+		if object:IsA("PVInstance") then
+			local machine = BridgeMachines.watch(object)
+			table.insert(recording.groups, { subject = subject, lines = machine.lines })
+			on(RunService.Heartbeat, machine.step)
+		end
 		local function replace(child)
 			if object == nil and child and child.Name == subject then
 				object = child
@@ -605,9 +612,14 @@ end
 local function recordedLines()
 	recording.isRead = true
 	local entries, lines = recording.entries, {}
+	for _, group in recording.groups do
+		for _, line in group.lines() do
+			table.insert(lines, `{group.subject}: {line}`)
+		end
+	end
 	local first = math.max(#entries - LOG_LINES + 1, 1)
 	if first > 1 then
-		lines[1] = `... {first - 1} earlier lines`
+		table.insert(lines, `... {first - 1} earlier lines`)
 	end
 	for index = first, #entries do
 		local entry = entries[index]
@@ -669,7 +681,7 @@ function steps.rec(...)
 			for _, undo in if recording then recording.undo else {} do
 				undo()
 			end
-			recording = { started = os.clock(), entries = {}, latest = {}, calls = {}, followed = {}, undo = {} }
+			recording = { started = os.clock(), entries = {}, latest = {}, calls = {}, followed = {}, undo = {}, groups = {} }
 		end
 		for _, start in starts do
 			start[1](start[2], start[3])

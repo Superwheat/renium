@@ -312,6 +312,7 @@ end
 local Looks, View = load("BridgeLooks"), load("BridgeView")
 local cutout = 0
 local looks = Looks.create({
+	jointFaults = load("BridgeMachines").faults,
 	rules = load("BridgeUiFaults"),
 	screenArea = function()
 		return cutout, 58, Vector2.new(1920, 1080)

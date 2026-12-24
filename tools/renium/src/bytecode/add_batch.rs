@@ -11,7 +11,9 @@ use serde_json::{Map, Value, json};
 use crate::app::mcp::checks::quoted;
 use crate::app::output::print_json_output;
 use crate::bytecode::answer::{LISTED, Refusals, listed, listed_paths, unshared};
-use crate::bytecode::assign::{Assigned, Edits, assign, places, split_sign};
+use crate::bytecode::assign::{
+    Assigned, Edits, assign, carriers, place_in_world, places, split_sign, world_place,
+};
 use crate::bytecode::edit::{
     LUAU_AT, NewInstanceValues, bytecode_service_name, change_in_studio, clone_store_subtree,
     luau_target, new_script_source, prepare_new_instance_values,
@@ -900,13 +902,19 @@ impl BatchState<'_> {
             props.insert("Source".to_string(), Value::String(source));
         }
         self.stores[store].check_links(parent, false)?;
+        let mut holder = None;
+        if (props.keys()).any(|name| place_in_world(&item.class, name).is_some()) {
+            let state = &mut self.stores[store];
+            state.read_values(&carriers(&state.document, Some(parent)))?;
+            holder = world_place(&state.document, Some(parent));
+        }
         let mut refused = Vec::new();
         let NewInstanceValues {
             properties,
             attributes,
             attribute_types,
             given_source,
-        } = prepare_new_instance_values(&item.class, props, item.attrs, &mut refused)?;
+        } = prepare_new_instance_values(&item.class, holder, props, item.attrs, &mut refused)?;
         refused.iter().for_each(|error| self.refuse(error));
         let references = (properties.iter())
             .filter(|(_, value)| !WrittenReferences::of(value).is_empty())
@@ -1642,6 +1650,9 @@ impl BatchState<'_> {
             }
             false => vec![at.1],
         };
+        if place_in_world(&state.document.instances[at.1].class_name, name).is_some() {
+            state.read_values(&carriers(&state.document, Some(at.1)))?;
+        }
         let mut assigned = assign(&mut state.document, &rows, name, value, scope)?;
         match &mut assigned {
             Assigned::Moved {

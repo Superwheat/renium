@@ -10,7 +10,9 @@ use walkdir::WalkDir;
 
 use crate::app::output::print_json_output;
 use crate::bytecode::answer::{EXAMPLES, LISTED, Refusals, listed_paths, unshared};
-use crate::bytecode::assign::{Assigned, assign, is_assignment};
+use crate::bytecode::assign::{
+    Assigned, assign, carriers, is_assignment, place_in_world, world_place,
+};
 use crate::bytecode::missing::{add_missing_parents, reject_second_container};
 use crate::bytecode::query::parse_property_assignments;
 use crate::bytecode::references::{Holder, ReferencedStores, Unresolved, WrittenReferences};
@@ -87,12 +89,18 @@ fn ensure_creatable_class(class_name: &str) -> Result<()> {
 /// not take is left out and told in `refused`.
 fn assign_to_new_instance(
     class_name: &str,
+    holder: Option<LinkCFrame>,
     properties: Map<String, Value>,
     attributes: Map<String, Value>,
     refused: &mut Vec<anyhow::Error>,
 ) -> Result<NewInstanceValues> {
     let class = class_name.to_string();
-    let parent = SettingsBytecodeInstance::new(String::new(), String::new(), String::new(), None);
+    let mut parent =
+        SettingsBytecodeInstance::new(String::new(), String::new(), String::new(), None);
+    if let Some(holder) = holder {
+        parent.class_name = "Part".to_string();
+        set_stored_place(&mut parent, "CFrame", holder.to_json(false));
+    }
     let instance = SettingsBytecodeInstance::new(String::new(), class.clone(), class, Some(0));
     let mut document = SettingsBytecode {
         version: SETTINGS_BINARY_VERSION,
@@ -138,12 +146,18 @@ fn assign_to_new_instance(
 
 /// The CFrame property that saves the part of it `name` names, which Studio
 /// never saves by itself: Position and Orientation of anything with a CFrame,
-/// Rotation of a part, GripPos of a Tool and AttachmentPos of an accessory.
+/// Rotation of a part, the axes of an Attachment, GripPos of a Tool and
+/// AttachmentPos of an accessory.
 pub(crate) fn cframe_of_part(class_name: &str, name: &str) -> Option<&'static str> {
     let database = rbx_reflection_database::get().ok()?;
     let cframe = match name.to_ascii_lowercase().as_str() {
         "position" | "orientation" => "CFrame",
         "rotation" if rbx_reflection_class_is_a(database, class_name, "BasePart") => "CFrame",
+        "axis" | "secondaryaxis"
+            if rbx_reflection_class_is_a(database, class_name, "Attachment") =>
+        {
+            "CFrame"
+        }
         "grippos" => "Grip",
         "attachmentpos" => "AttachmentPoint",
         _ => return None,
@@ -172,7 +186,8 @@ pub(crate) fn time_of_day_from_hours(value: &Value) -> Result<Value> {
 pub(crate) const ORIENTATION_ORDER: [usize; 3] = [1, 0, 2];
 
 /// The stored CFrame `current` with the part of it `name` names replaced: a
-/// place as a Vector3, or a turn as degrees about X, Y and Z.
+/// place as a Vector3, a turn as degrees about X, Y and Z, or the direction of
+/// an axis.
 pub(crate) fn cframe_with_part(
     current: Option<&Value>,
     name: &str,
@@ -196,6 +211,17 @@ pub(crate) fn cframe_with_part(
         _ => None,
     };
     let numbers = json_numbers(value, "Vector3", ["x", "y", "z"]);
+    let axis = ["axis", "secondaryaxis"]
+        .iter()
+        .position(|axis| axis.eq_ignore_ascii_case(name));
+    if let Some(axis) = axis {
+        let turned = numbers.and_then(|direction| {
+            LinkCFrame::from_json(&json!(components))?.with_axis(axis, direction)
+        });
+        let needs = ["a direction", "a direction across Axis"][axis];
+        let turned = turned.ok_or_else(|| refused_value(name, value, needs, "[0,1,0]"))?;
+        return Ok(turned.to_json(false));
+    }
     if let Some(order) = order {
         let degrees = numbers
             .ok_or_else(|| refused_value(name, value, "x, y and z in degrees", "[0,90,0]"))?;
@@ -490,6 +516,8 @@ pub(crate) fn part_of_value(whole: &Value, name: &str) -> Option<Value> {
     let rows = [[a, b, c], [d, e, f], [g, h, i]];
     let [x, y, z] = match name.to_ascii_lowercase().as_str() {
         "position" | "grippos" | "attachmentpos" => [x, y, z],
+        "axis" => [a, d, g],
+        "secondaryaxis" => [b, e, h],
         "orientation" => orientation_from_rotation_rows(rows).map(rounded_degrees),
         "rotation" => [(-f).atan2(i), c.clamp(-1.0, 1.0).asin(), (-b).atan2(a)]
             .map(|angle| rounded_degrees(angle.to_degrees())),
@@ -1299,9 +1327,10 @@ pub(crate) struct NewInstanceValues {
 /// A script stores the external-source marker and keeps the given source for
 /// its file. References are left as written; the caller completes them
 /// against the stores it works on. A value that cannot be stored is left out
-/// and told in `refused`.
+/// and told in `refused`. `holder` is where its parent is in the world.
 pub(crate) fn prepare_new_instance_values(
     class_name: &str,
+    holder: Option<LinkCFrame>,
     properties: Map<String, Value>,
     attributes: Map<String, Value>,
     refused: &mut Vec<anyhow::Error>,
@@ -1310,7 +1339,7 @@ pub(crate) fn prepare_new_instance_values(
         bail!("PackageLink instances can only be created by Roblox package workflows");
     }
     ensure_creatable_class(class_name)?;
-    let mut values = assign_to_new_instance(class_name, properties, attributes, refused)?;
+    let mut values = assign_to_new_instance(class_name, holder, properties, attributes, refused)?;
     if is_lua_source_class(class_name) {
         let marker = Value::String(EXTERNAL_SOURCE_MARKER.to_string());
         values.given_source = match values.properties.insert("Source".to_string(), marker) {
@@ -1373,13 +1402,19 @@ fn add_store_instance(_lock: SettingsFileLock, request: StoreInstanceRequest) ->
     if let Some(parent) = parent_index {
         reject_second_container(&document, parent, &name, &class_name)?;
     }
+    let mut holder = None;
+    if (properties.keys()).any(|name| place_in_world(&class_name, name).is_some()) {
+        let rows = carriers(&document, parent_index);
+        stored.materialize(&mut document, &rows)?;
+        holder = world_place(&document, parent_index);
+    }
     let mut refused = Vec::new();
     let NewInstanceValues {
         mut properties,
         attributes,
         attribute_types,
         given_source,
-    } = prepare_new_instance_values(&class_name, properties, attributes, &mut refused)?;
+    } = prepare_new_instance_values(&class_name, holder, properties, attributes, &mut refused)?;
     let references = (properties.iter())
         .filter(|(_, value)| !WrittenReferences::of(value).is_empty())
         .map(|(name, _)| name.clone())

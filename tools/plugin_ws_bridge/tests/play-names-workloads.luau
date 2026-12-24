@@ -265,7 +265,10 @@ local function studio(role)
 	world.services.RunService = {
 		IsServer = function() return role ~= "client" end,
 		IsRunning = function() return role ~= "edit" end,
-		Heartbeat = { Wait = function() return task.wait() end },
+		Heartbeat = {
+			Wait = function() return task.wait() end,
+			Connect = function() return { Disconnect = function() end } end,
+		},
 	}
 	world.services.HttpService = {
 		JSONEncode = function(_, value) return serde.encode("json", value) end,
@@ -292,6 +295,11 @@ local function studio(role)
 		return world.services[name] or error(`'{name}' is not a valid Service name`)
 	end
 	world.script = new("ModuleScript", new("Folder", world.ServerScriptService, { Name = "__Renium" }), { Name = "BridgePlayNames" })
+	world.script.Parent.BridgeMachines = { loaded = function()
+		return { watch = function(target)
+			return { step = function() end, lines = function() return { `moved {target.Name}` } end }
+		end }
+	end }
 	world.names = luau.load(SOURCE, {
 		environment = {
 			game = game,
@@ -544,6 +552,7 @@ local data = { Add = original, Never = function() end }
 during(function()
 	rec(player, dummy, box, buy)
 	rec(data, "Add", "Never")
+	rec(new("Model", world.Workspace, { Name = "Car" }))
 	dummyHumanoid.Health = 75
 	dummyHumanoid.Health = 50
 	for health = 51, 55 do

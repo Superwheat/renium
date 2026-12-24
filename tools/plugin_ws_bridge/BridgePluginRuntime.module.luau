@@ -475,6 +475,7 @@ function BridgePluginRuntime.start(context)
 		end,
 	})
 	Config.looks = requireChildModule("BridgeLooks").create({
+		jointFaults = requireChildModule("BridgeMachines").faults,
 		rules = requireChildModule("BridgeUiFaults"),
 		screenArea = RuntimeApi.guiScreenArea,
 		pathOf = RuntimeApi.pathOf,

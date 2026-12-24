@@ -48,8 +48,9 @@ function BridgeLooks.wrongInWorld(thing, say)
 	end
 end
 
--- `context`: `rules` is BridgeUiFaults, `screenArea` and `pathOf` are the
--- runtime's own, `find(path)` gives an instance or nil and an error.
+-- `context`: `rules` is BridgeUiFaults, `jointFaults` that of BridgeMachines,
+-- `screenArea` and `pathOf` are the runtime's own, `find(path)` gives an
+-- instance or nil and an error.
 function BridgeLooks.create(context)
 	local RunService = game:GetService("RunService")
 	local ContentProvider = game:GetService("ContentProvider")
@@ -555,13 +556,17 @@ function BridgeLooks.create(context)
 
 	local function linesFor(targets, spawn, named)
 		local faults = {}
+		local function add(weight, element, text, other)
+			table.insert(faults, { element = element, weight = weight, text = text, other = other, group = text })
+		end
 		for _, target in targets do
 			local thing = measure(target, spawn, named)
 			if thing then
 				BridgeLooks.wrongInWorld(thing, function(weight, text, other)
-					table.insert(faults, { element = target, weight = weight, text = text, other = other, group = text })
+					add(weight, target, text, other)
 				end)
 			end
+			context.jointFaults(target, add)
 		end
 		table.sort(faults, function(a, b)
 			return a.weight > b.weight
@@ -592,6 +597,13 @@ function BridgeLooks.create(context)
 	-- have it, and the next ones with their numbers.
 	local function linesInside(holder)
 		local kinds, order = {}, {}
+		local function add(weight, element, text, other, amount)
+			if kinds[weight] == nil then
+				kinds[weight] = {}
+				table.insert(order, weight)
+			end
+			table.insert(kinds[weight], { element = element, weight = weight, text = text, other = other, amount = amount or 0 })
+		end
 		local things, deadline = thingsIn(holder), os.clock() + 2
 		local looked = 0
 		for _, target in things do
@@ -599,17 +611,14 @@ function BridgeLooks.create(context)
 				break
 			end
 			looked += 1
+			context.jointFaults(target, add)
 			local thing = measure(target, nil, false)
 			if thing == nil then
 				continue
 			end
 			thing.listed = true
 			BridgeLooks.wrongInWorld(thing, function(weight, text, other, amount)
-				if kinds[weight] == nil then
-					kinds[weight] = {}
-					table.insert(order, weight)
-				end
-				table.insert(kinds[weight], { element = target, weight = weight, text = text, other = other, amount = amount or 0 })
+				add(weight, target, text, other, amount)
 			end)
 		end
 		table.sort(order, function(a, b)
