@@ -87,7 +87,7 @@ rbx dp                         # discard pending edits
 
 Live Sync mirrors the whole place both ways. In a new folder it pulls every service; in an existing project it reconciles against the last common sync baseline. Unsaved editor buffers do not sync, and file edits made during Play wait for Edit mode.
 
-- **First-connection conflicts**: independent edits merge automatically. If both sides changed the same value differently, Live Sync pauses without overwriting either side and lists each conflict with its id, `base`, `files`, and `studio` values. Decide individually with `rbx lon --resolve ID=studio|editor` (repeatable) or resolve all at once with `rbx lon --prefer studio|editor`.
+- **First-connection conflicts**: independent edits merge automatically. If both sides changed the same value differently, Live Sync pauses without overwriting either side and lists each conflict on one line with its ID and what Studio, the files and the last sync hold. Decide individually with `rbx lon --resolve ID=studio|editor` (repeatable) or resolve all at once with `rbx lon --prefer studio|editor`.
 - **Verify before applying**: start with `rbx lon --initial-sync-priority verify --wait 120` (or `rbx cfg set liveSync.initialSyncPriority verify`) to list differences in `rbx lst --details` without writing to either side until you choose.
 - **Team Create**: every collaborator can stay connected and pull, push, run Luau, and playtest, while one Renium at a time runs Live Sync (`liveSyncHolder`). `rbx lon --take-over` moves Live Sync to your session and stops the other holder's.
 
@@ -100,7 +100,7 @@ rbx ps --verify                # compare script sources against Studio without p
 ```
 
 - **`pl` (pull)**: brings Studio changes into files and keeps every local file, edit, and deletion it has not synced (`keptFiles`, `conflicts`); files it removes because Studio no longer has them are listed in `removedPaths`. Use `rbx pl -s SERVICE --replace-local` to take Studio's copy of an entire service.
-- **`ps` (push)**: pass specific scripts, folders, or stores (`-s SERVICE`, `-i ID` for scoped store edits, `-u` to upsert without deleting). Pushing with no paths sends every file edit and leaves Studio's own changes and content alone; `--replace-studio` makes Studio hold exactly what the files hold. Every script push checks Luau syntax (`--no-check` to skip) and automatically verifies all pushed script sources against Studio.
+- **`ps` (push)**: pass specific scripts, folders, or stores (`-s SERVICE`, `-i ID` for scoped store edits, `-u` to upsert without deleting). Pushing with no paths sends every file edit and leaves Studio's own changes and content alone; if both changed the same thing differently, nothing is sent and the answer lists the `conflicts`. `--replace-studio` makes Studio hold exactly what the files hold. Every script push checks Luau syntax (`--no-check` to skip) and automatically verifies all pushed script sources against Studio.
 - **Push review holds**: pushes above `liveSync.changesThreshold` (default `5`; `0` holds all) fail with `heldForReview` without applying; rerun with `--yes` or decide with `rbx rv apply|skip`. Script files named explicitly on `rbx ps` bypass the hold once they pass syntax checks.
 
 ### File-backed undo
@@ -263,17 +263,17 @@ rbx dev set "iPhone 16 Pro" "iPad 10th Generation" --shot ui.png   # in Edit or 
 rbx audio auto --global        # mute unfocused Studio windows automatically (mute|unmute|auto|off|status)
 rbx fps unlock --global        # Windows: keep unfocused Studio at full FPS (unlock|default|status)
 rbx net set --player 1 --preset mid
-rbx perf --player 1 --seconds 5   # frame rate, slowest frames and scripts, memory
+rbx perf --player 1 --seconds 5   # what limits the frame, slowest frames, scopes and scripts, memory
+rbx perf --player 1 --seconds 20 --a 'LUAU' --b 'LUAU'   # is B faster than A
+rbx perf scene --player 1         # what of the view costs drawing (assets, network)
 rbx perf heap --server
-rbx perf micro-start --player 1 --frames 256
-rbx perf micro-stop --player 1 --out reports/spike.gprx
-rbx perf analyze reports/spike.gprx --frame 84 --scope '*Script*'
+rbx perf analyze FILE.gprx --frame 84 --scope '*Script*'
 rbx pf use iphone-11           # Windows: constrain Studio CPU/cores/memory (ls|cal|use|show|off|adv)
 ```
 
 - `audio` and `fps` accept `-p N`, `--pid PID`, or `--global` (synced with user settings `studioAudioMode` and `studioFpsMode`).
 - `net` applies per-client latency, jitter, and packet loss (`normal`, `mid`, `high`, `poor`, or custom `--in-delay`/`--out-loss`/etc.) without restarting Play (`rbx net restore --player 1` reverts).
-- `perf` reads the current counters, measures with `--seconds N` (or `start`, `read`, `stop` and `export` while you act), and takes Luau heap snapshots with unparented instance references (`heap`), and `.gprx` MicroProfiler dumps (`micro-start`, `micro-stop`, `micro`, offline `analyze`).
+- `perf --seconds N` (or `start` and `stop` while you act) records every frame with the MicroProfiler and says what limits it, with the time of scripts, physics, rendering and GPU, the slowest frames and what made them long. `--a`/`--b` and `compare` tell whether a change is faster, `scene`, `assets` and `network` name what costs drawing, memory and traffic, `heap` finds what Luau keeps, and `analyze` reads a saved `.gprx` offline.
 
 ## Packages, publishing, Open Cloud, and Git
 
@@ -364,8 +364,8 @@ Agents and humans share the same topic guides, starting from the [agent guide](r
 | Per-client network latency, jitter, and packet loss (`net`) | [network.md](renium-guides/network.md) |
 | Visible UI inspection (`ui`), background keyboard/mouse/gamepad input (`inp`) | [input.md](renium-guides/input.md) |
 | Screenshots, 60 FPS video/audio recordings, render quality, device simulator | [capture-device.md](renium-guides/capture-device.md) |
-| Frame counters, Luau heap snapshots, unfocused Studio FPS (`fps`) | [performance.md](renium-guides/performance.md) |
-| MicroProfiler captures and offline analysis, resource limits (`pf`) | [performance-profiler.md](renium-guides/performance-profiler.md) |
+| What limits the frame, comparing variants, cost of drawing, assets and traffic, Luau heap snapshots, unfocused Studio FPS (`fps`) | [performance.md](renium-guides/performance.md) |
+| Reading saved MicroProfiler recordings (`perf analyze`), resource limits (`pf`) | [performance-profiler.md](renium-guides/performance-profiler.md) |
 | Open Cloud keys, finding and fetching experiences, bulk DataStore reads | [opencloud.md](renium-guides/opencloud.md) |
 | Open Cloud resources, live server logs, migrations, Team Create publishing | [opencloud-resources.md](renium-guides/opencloud-resources.md) |
 | Open Cloud analytics, products, passes, assets, image uploads (`iu`), Creator Store | [opencloud-assets.md](renium-guides/opencloud-assets.md) |

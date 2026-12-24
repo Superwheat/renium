@@ -583,6 +583,7 @@ fn check_cross_service_move(separate_stores: bool) {
         &["widget".to_string()],
         &target_file,
         "public",
+        crate::bytecode::ScriptFiles::TakenIn,
     )
     .unwrap();
 

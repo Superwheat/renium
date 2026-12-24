@@ -84,6 +84,7 @@ fn check_locators(
     match operation {
         NativeOperation::UndoSelection => return undo_selection::probe(memory, studio),
         NativeOperation::PackageNotices => return package_notice::probe(memory, studio),
+        NativeOperation::TextureMemory => return texture_memory::probe(memory, studio),
         NativeOperation::AudioGate => return audio_probe(memory, loaded),
         NativeOperation::FpsUnlock => return fps::probe(memory, studio),
         NativeOperation::SeparateSaves => return saves::probe(memory, loaded, studio),

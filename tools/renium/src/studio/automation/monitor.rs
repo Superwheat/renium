@@ -1,59 +1,65 @@
 use super::*;
+#[cfg(any(windows, target_os = "macos"))]
+use crate::studio::native::serializer::with_texture_memory;
 use anyhow::ensure;
 use clap::Args;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::studio::fps;
 
 #[derive(Args)]
 pub(crate) struct MonitorArgs {
-    #[arg(default_value = "snapshot", value_parser = ["snapshot", "start", "stop", "read", "export", "micro", "micro-start", "micro-stop", "heap", "analyze"])]
+    #[arg(default_value = "snapshot", value_parser = ["snapshot", "start", "stop", "scene", "assets", "network", "heap", "analyze", "compare"])]
     action: String,
-    #[arg(help = "Saved .gprx capture for offline analyze")]
-    file: Option<PathBuf>,
-    #[arg(long, help = "Analyze one MicroProfiler frame ID")]
+    #[arg(
+        value_name = "FILE",
+        help = "Saved .gprx captures: one for analyze; for compare two or more, in turns of A and B"
+    )]
+    files: Vec<PathBuf>,
+    #[arg(
+        long,
+        help = "Measure for 0.1–120 seconds and answer; `start` returns at once instead (10 seconds by default)"
+    )]
+    seconds: Option<f64>,
+    #[arg(
+        long,
+        value_name = "LUAU",
+        requires = "b",
+        requires = "seconds",
+        help = "Compare two variants while measuring: this Luau switches to A, --b to B; they take turns and A stays"
+    )]
+    a: Option<String>,
+    #[arg(long, value_name = "LUAU", requires = "a")]
+    b: Option<String>,
+    #[arg(long, help = "Entries in each list, 1–50: 10 by default, 5 in heap")]
+    top: Option<usize>,
+    #[arg(long, help = "analyze: one frame, by the number the lists give")]
     frame: Option<u32>,
     #[arg(
         long,
-        help = "Entries in each list, 1–50: 10 in an analysis, 5 in heap"
-    )]
-    top: Option<usize>,
-    #[arg(
-        long,
-        help = "MicroProfiler rolling frame limit (1–256), micro-start only"
-    )]
-    frames: Option<u32>,
-    #[arg(
-        long,
-        help = "Analyze scopes whose name holds this; * wildcard and | alternatives"
+        help = "analyze: scopes whose name holds this, with callers and contents; * wildcard, | alternatives"
     )]
     scope: Option<String>,
-    #[arg(long, help = "Analyze threads whose name holds this")]
+    #[arg(
+        long,
+        help = "analyze: threads whose name holds this, e.g. main or workers"
+    )]
     thread: Option<String>,
     #[arg(
         long,
-        help = "List counters whose path holds this, e.g. Luau or **/Luau/**"
+        help = "analyze: counters whose path holds this, e.g. memorygpu/"
     )]
     counter: Option<String>,
-    #[arg(
-        long,
-        help = "Capture to read, stop or export; without it the latest of that runtime"
-    )]
+    #[arg(long, help = "Capture to stop; without it the latest of that runtime")]
     capture: Option<String>,
-    #[arg(
-        long,
-        help = "Measure for 0.1–120 seconds and answer with frames, slowest scripts and memory; `start` returns at once instead (10 seconds by default)"
-    )]
-    seconds: Option<f64>,
-    #[arg(long, help = "Read one page of 1000 frames")]
-    page: Option<usize>,
     #[arg(short, long, conflicts_with = "server", help = "Measure a play client")]
     player: Option<String>,
     #[arg(long, help = "Measure the play server; default is Edit mode")]
     server: bool,
     #[arg(
         long,
-        help = "File to keep: JSON for export/analyze/heap, .gprx for micro"
+        help = "File to keep: the capture as .gprx, or the JSON of heap, or of analyze with every frame"
     )]
     out: Option<PathBuf>,
     #[command(flatten)]
@@ -64,10 +70,8 @@ pub(crate) struct MonitorArgs {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Parameters {
     action: String,
-    frames: Option<u32>,
     capture_id: Option<String>,
     seconds: Option<f64>,
-    page: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     top: Option<usize>,
     player: Option<String>,
@@ -79,32 +83,31 @@ struct Parameters {
     output_path: Option<PathBuf>,
 }
 
-/// How long the plugin measures when `start` names no `--seconds`.
+/// How long the plugin records when `start` names no `--seconds`.
 const DEFAULT_SECONDS: f64 = 10.0;
-/// How long a `micro-start` nobody stops keeps an unfocused window at its full
-/// frame rate.
-const MICRO_SECONDS: f64 = 600.0;
 /// Studio answers a heap request within HeapProfilerTimeoutSeconds (20 s)
 /// and the plugin gives up at 30 s; the bridge waits a little longer.
 const HEAP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(45);
-/// The plugin gives Studio's script profiler 2 s to report on a capture that
-/// ended and 1 s to read the game's Luau memory.
-const ENDED_CAPTURE_TIMEOUT: Duration = Duration::from_secs(6);
+/// The plugin gives the MicroProfiler 5 s to finish a recording, the script
+/// profiler 2 s to report and the game 1 s to say its Luau memory.
+const ENDED_CAPTURE_TIMEOUT: Duration = Duration::from_secs(12);
+/// Finding the users of every asset takes as long as the place is large.
+const ASSETS_TIMEOUT: Duration = Duration::from_secs(30);
+const PAGE_BYTES: u64 = 3 * 1024 * 1024;
+const PAGES_AT_ONCE: usize = 4;
 
 impl Parameters {
     fn validate(&self) -> Result<()> {
         if !matches!(
             self.action.as_str(),
-            "snapshot"
-                | "start"
-                | "stop"
-                | "read"
-                | "micro"
-                | "micro-start"
-                | "micro-stop"
-                | "heap"
+            "snapshot" | "start" | "stop" | "heap" | "assets"
         ) {
             bail!("Unknown performance action");
+        }
+        if self.action == "assets" && self.server {
+            bail!(
+                "A server loads no textures, meshes or sounds; give --player N, or neither for Edit"
+            );
         }
         if self.action == "heap" && self.player.is_none() && !self.server {
             bail!(
@@ -115,11 +118,6 @@ impl Parameters {
             (self.action == "heap") == self.target.is_some(),
             "Only heap carries a target"
         );
-        if self.frames.is_some_and(|n| !(1..=256).contains(&n))
-            || self.frames.is_some() && self.action != "micro-start"
-        {
-            bail!("Only micro-start accepts --frames (1–256)");
-        }
         if self
             .seconds
             .is_some_and(|s| !s.is_finite() || !(0.1..=120.0).contains(&s))
@@ -129,15 +127,12 @@ impl Parameters {
                 "--seconds takes 0.1–120, as `rbx perf --seconds N` (measures and answers) or `rbx perf start --seconds N` (returns at once)"
             );
         }
-        if self.page.is_some_and(|p| !(1..=60).contains(&p))
-            || self.page.is_some() && self.action != "read"
+        if self
+            .capture_id
+            .as_ref()
+            .is_some_and(|id| id.is_empty() || id.len() > 128 || self.action != "stop")
         {
-            bail!("Only read accepts --page (1–60)");
-        }
-        if self.capture_id.as_ref().is_some_and(|id| {
-            id.is_empty() || id.len() > 128 || !matches!(self.action.as_str(), "stop" | "read")
-        }) {
-            bail!("--capture takes the ID that start returned, and goes with read, stop or export");
+            bail!("--capture takes the ID that start returned, and goes with stop");
         }
         if self.top.is_some_and(|top| !(1..=50).contains(&top)) {
             bail!("--top takes 1–50");
@@ -152,9 +147,8 @@ impl Parameters {
         }
         if let Some(path) = &self.output_path {
             ensure!(
-                matches!(self.action.as_str(), "micro" | "micro-stop" | "heap")
-                    && path.is_absolute(),
-                "Only MicroProfiler and heap captures accept an absolute output path"
+                matches!(self.action.as_str(), "stop" | "heap") && path.is_absolute(),
+                "Only captures and heap reports accept an absolute output path"
             );
         }
         Ok(())
@@ -162,79 +156,81 @@ impl Parameters {
 }
 
 pub(crate) fn command(args: MonitorArgs) -> Result<()> {
-    if args.action == "analyze" {
-        if args.capture.is_some()
-            || args.seconds.is_some()
-            || args.page.is_some()
-            || args.player.is_some()
-            || args.server
-            || args.frames.is_some()
+    let question = super::microprofiler::Question {
+        frame: args.frame,
+        top: args.top.unwrap_or(10),
+        scope: args.scope.as_deref(),
+        thread: args.thread.as_deref(),
+        counter: args.counter.as_deref(),
+        ..Default::default()
+    };
+    if matches!(args.action.as_str(), "analyze" | "compare") {
+        if args.capture.is_some() || args.seconds.is_some() || args.player.is_some() || args.server
         {
-            bail!("analyze reads a saved capture offline; live capture options do not apply");
+            bail!(
+                "{} reads saved captures offline; live capture options do not apply",
+                args.action
+            );
         }
-        let path = args
-            .file
-            .as_deref()
-            .context("analyze requires a .gprx capture file")?;
-        return print_json_output(
-            &super::microprofiler::analyze(
-                path,
-                args.frame,
-                args.top.unwrap_or(10),
-                [
-                    args.scope.as_deref(),
-                    args.thread.as_deref(),
-                    args.counter.as_deref(),
-                ],
-                args.out.as_deref(),
-            )?,
-            false,
+        let result = if args.action == "compare" {
+            super::microprofiler::compare(&args.files)?
+        } else {
+            let [path] = args.files.as_slice() else {
+                bail!("analyze takes one capture, as in `rbx perf analyze FILE.gprx`");
+            };
+            super::microprofiler::analyze(path, question, args.out.as_deref())?
+        };
+        return print_json_output(&result, false);
+    }
+    if !args.files.is_empty() || !question.asks_all() || args.thread.is_some() {
+        bail!(
+            "FILE, --frame, --scope, --thread and --counter go with `rbx perf analyze FILE.gprx`"
         );
     }
-    let export = args.action == "export";
+    let looks = matches!(args.action.as_str(), "scene" | "network");
+    let measured = args.seconds.filter(|_| args.action == "snapshot");
+    let stops = measured.is_some() || args.action == "stop";
     let heap = args.action == "heap";
-    if args.file.is_some()
-        || args.frame.is_some()
-        || args.top.is_some() && !heap
-        || args.scope.is_some()
-        || args.thread.is_some()
-        || args.counter.is_some()
+    let assets = args.action == "assets";
+    if args.out.is_some() && !(stops || heap)
+        || args.top.is_some() && !(stops || heap || looks || assets)
     {
         bail!(
-            "FILE, --frame, --scope, --thread and --counter go with `rbx perf analyze FILE.gprx`, --top with it or `rbx perf heap`"
+            "--out goes with `rbx perf --seconds N`, stop, heap and analyze, --top with every list"
         );
     }
-    let measured = args.seconds.filter(|_| args.action == "snapshot");
-    let saved = heap || matches!(args.action.as_str(), "micro" | "micro-stop");
-    if args.out.is_some() && !(export || saved) || export && args.page.is_some() {
-        bail!("--out applies to export/micro/heap; export reads every frame");
+    if args.a.is_some() && measured.is_none() {
+        bail!(
+            "--a and --b go with `rbx perf --seconds N`, as in `rbx perf -p 1 --seconds 20 --a LUAU --b LUAU`"
+        );
     }
-    let out = match args.out {
+    if looks {
+        return print_json_output(&look(&args, question.top)?, false);
+    }
+    let out = match args.out.clone() {
         Some(path) => Some(std::path::absolute(path)?),
-        None if export || saved => {
-            let kind = if export || heap { "json" } else { "gprx" };
-            Some(captures::new_file(&format!(
-                "{}.{kind}",
-                automation_token(&args.action)
-            ))?)
-        }
+        None if heap => Some(captures::new_file("heap.json")?),
+        None if stops => Some(captures::new_file("perf.gprx")?),
         None => None,
     };
     let mut parameters = Parameters {
-        frames: args.frames,
         action: match measured {
             Some(_) => "start".into(),
-            None if export => "read".into(),
-            None => args.action,
+            None => args.action.clone(),
         },
-        capture_id: args.capture,
-        seconds: args.seconds,
-        page: if export { Some(1) } else { args.page },
-        top: args.top,
-        player: args.player,
+        capture_id: args.capture.clone(),
+        // Each switch takes time of its own; stop ends the recording.
+        seconds: match args.a {
+            Some(_) => args
+                .seconds
+                .map(|seconds| (seconds * 1.5 + 10.0).min(120.0)),
+            None => args.seconds,
+        },
+        top: args.top.filter(|_| heap).or(assets.then_some(question.top)),
+        player: args.player.clone(),
         server: args.server,
         target: heap.then(|| if args.server { "server" } else { "client" }.to_string()),
-        output_path: out.clone().filter(|_| saved),
+        output_path: out.clone().filter(|_| measured.is_none()),
     };
     parameters.validate()?;
     let call = |parameters: &Parameters| {
@@ -248,66 +244,106 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
     };
     let mut result = call(&parameters)?;
     if let Some(seconds) = measured {
-        thread::sleep(Duration::from_secs_f64(seconds));
+        match (&args.a, &args.b) {
+            (Some(a), Some(b)) => take_turns(&args, seconds, [a, b])?,
+            _ => thread::sleep(Duration::from_secs_f64(seconds)),
+        }
         parameters.action = "stop".into();
         parameters.seconds = None;
         parameters.capture_id = result["captureId"].as_str().map(str::to_owned);
+        parameters.output_path = out;
         result = call(&parameters)?;
     }
-    if saved {
-        return print_json_output(&result, false);
-    }
-    if let Some(path) = out {
-        if result["state"] != "complete" {
-            bail!("This capture is still recording; `rbx perf stop` ends it");
-        }
-        let runtime = result["runtimeId"].clone();
-        let capture = result["captureId"].clone();
-        let expected_count = result["frameCount"]
-            .as_u64()
-            .context("Capture omitted frame count")?;
-        let mut frames = result["frames"]
-            .as_array()
-            .context("Capture omitted frames")?
-            .clone();
-        let mut next = result["nextPage"].as_u64();
-        while let Some(page) = next {
-            if page > 60
-                || parameters
-                    .page
-                    .is_some_and(|previous| page <= previous as u64)
-            {
-                bail!("Invalid performance capture pagination");
-            }
-            parameters.page = Some(page as usize);
-            let more = call(&parameters)?;
-            if more["runtimeId"] != runtime
-                || more["captureId"] != capture
-                || more["state"] != "complete"
-                || more["frameCount"].as_u64() != Some(expected_count)
-            {
-                bail!("Performance capture changed while exporting; no file was written");
-            }
-            frames.extend_from_slice(
-                more["frames"]
-                    .as_array()
-                    .context("Capture page omitted frames")?,
-            );
-            next = more["nextPage"].as_u64();
-        }
-        if frames.len() as u64 != expected_count {
-            bail!("Performance capture omitted frames; no file was written");
-        }
-        result["frames"] = json!(frames);
-        let object = result.as_object_mut().context("Invalid capture response")?;
-        object.remove("nextPage");
-        object.remove("page");
-        crate::system::files::atomic_write_file(&path, &serde_json::to_vec(&result)?)?;
-        let mut said = json!({"path":path,"runtimeId":runtime,"captureId":capture,"frameCount":expected_count});
-        add_held(&mut said, &result["held"]);
-        return print_json_output(&said, false);
+    if stops && let Some(path) = result["path"].as_str() {
+        let path = Path::new(path);
+        result = match args.a {
+            Some(_) => super::microprofiler::compare_variants(path)?,
+            None => super::microprofiler::analyze(path, question, None)?,
+        };
     }
     print_json_output(&result, false)
+}
+
+/// Runs Luau on the measured side, or on the server.
+fn run(args: &MonitorArgs, server: bool, code: &str, timeout: f64) -> Result<Value> {
+    let mut parameters = json!({"code": code, "timeout": timeout});
+    match &args.player {
+        Some(player) if !server => parameters["player"] = json!(player),
+        _ if server => parameters["server"] = json!(true),
+        _ => parameters["edit"] = json!(true),
+    }
+    daemon_result(op::LUAU, None, parameters, false, Some(&args.bridge))
+}
+
+/// Switches between two variants while a capture runs, each switch marked by
+/// a scope, and leaves the first.
+fn take_turns(args: &MonitorArgs, seconds: f64, variants: [&str; 2]) -> Result<()> {
+    let pairs = (seconds / 2.0).clamp(2.0, 10.0) as usize;
+    let turn = Duration::from_secs_f64(seconds / (pairs * 2) as f64);
+    let switch = |variant: usize| {
+        let scope = super::microprofiler::VARIANTS[variant];
+        let code = format!(
+            "debug.profilebegin(\"{scope}\") debug.profileend() {}",
+            variants[variant]
+        );
+        run(args, args.server, &code, 10.0)
+    };
+    for index in 0..pairs * 2 {
+        // A B, B A, A B: a trend over the whole capture evens out.
+        switch((index + index / 2) % 2)?;
+        thread::sleep(turn);
+    }
+    switch(0)?;
+    Ok(())
+}
+
+const SCENE: &str = include_str!("monitor/scene.luau");
+const BODIES: &str = include_str!("monitor/bodies.luau");
+const TRAFFIC: &str = include_str!("monitor/traffic.luau");
+
+/// What of the game costs drawing, physics or traffic, by name.
+fn look(args: &MonitorArgs, top: usize) -> Result<Value> {
+    let client = args.player.is_some();
+    if !client && !args.server {
+        bail!(
+            "{} looks at a running Play: `rbx perf {} -p 1`",
+            args.action,
+            args.action
+        );
+    }
+    let code = |code: &str| format!("local TOP = {top} {code}");
+    match args.action.as_str() {
+        "scene" => {
+            let mut result = json!({});
+            if client {
+                let drawing = run(args, false, &code(SCENE), 60.0)?;
+                put_returned(&mut result, "drawing", &drawing);
+            }
+            let physics = run(args, !client, &code(BODIES), 10.0)?;
+            put_returned(&mut result, "physics", &physics);
+            Ok(result)
+        }
+        _ => {
+            let seconds = args.seconds.unwrap_or(5.0);
+            let code = code(&format!("local SECONDS = {seconds} {TRAFFIC}"));
+            let side = |server| {
+                run(args, server, &code, seconds + 10.0).map(|answer| returned_value(&answer))
+            };
+            thread::scope(|scope| {
+                let server = scope.spawn(|| side(true));
+                let to_client = client.then(|| side(false)).transpose()?;
+                let mut result = server.join().expect("the server's count")?;
+                let sent =
+                    |side: &mut Value| side.as_object_mut().and_then(|side| side.remove("remotes"));
+                result["toServer"] = sent(&mut result).into();
+                if let Some(mut to_client) = to_client {
+                    result["toClient"] = sent(&mut to_client).into();
+                    result["engine"] = to_client["engine"].take();
+                }
+                Ok(result)
+            })
+        }
+    }
 }
 
 // Edit diagnostics use an explicit bound runtime and never change place data or
@@ -370,14 +406,9 @@ pub(crate) fn result(
     {
         bail!("No play server is connected; omit --server to sample Edit mode");
     }
-    let mut request = serde_json::to_value(&parameters)?;
-    request["runtimeId"] = json!(runtime_id);
     let heap = parameters.action == "heap";
-    let micro = heap || matches!(parameters.action.as_str(), "micro" | "micro-stop");
-    if micro && !heap {
-        request["chunked"] = json!(true);
-    }
-    let call = |request| -> Result<Value> {
+    let call = |mut request: Value| -> Result<Value> {
+        request["runtimeId"] = json!(runtime_id);
         let result = bridge.call_for_selector_runtime_with_timeout(
             "performance",
             request,
@@ -386,7 +417,8 @@ pub(crate) fn result(
             Some(&runtime_id),
             Some(match parameters.action.as_str() {
                 "heap" => HEAP_RESPONSE_TIMEOUT,
-                "stop" | "read" => ENDED_CAPTURE_TIMEOUT,
+                "stop" => ENDED_CAPTURE_TIMEOUT,
+                "assets" => ASSETS_TIMEOUT,
                 _ => Duration::from_secs(3),
             }),
         )?;
@@ -398,81 +430,75 @@ pub(crate) fn result(
         Ok(result)
     };
     let pid = bridge.studio_pid_for_runtime(target, &runtime_id)?;
-    let lifted = |kind: &str| format!("{kind} {runtime_id}");
-    let starts = match parameters.action.as_str() {
-        "start" => Some(("frames", parameters.seconds.unwrap_or(DEFAULT_SECONDS))),
-        "micro-start" => Some(("micro", MICRO_SECONDS)),
+    // A recording holds what the whole process draws, so the server's needs the
+    // lift as well.
+    let recording = format!("recording {runtime_id}");
+    let lift = match parameters.action.as_str() {
+        "start" => fps::lift(pid).ok(),
         _ => None,
     };
-    let lift = starts
-        .filter(|_| target != BridgeTarget::Server)
-        .and_then(|_| fps::lift(pid).ok());
-    let mut result = call(request)?;
-    if let Some((lift, (kind, seconds))) = lift.zip(starts) {
-        lift.leave_on(lifted(kind), seconds);
+    let ask = || call(serde_json::to_value(&parameters)?);
+    let mut result = match parameters.action.as_str() {
+        "assets" => with_texture_memory(pid, ask)?,
+        _ => ask()?,
+    };
+    if let Some(lift) = lift {
+        lift.leave_on(recording, parameters.seconds.unwrap_or(DEFAULT_SECONDS));
+    } else if parameters.action == "stop" {
+        fps::put_back(&recording);
     }
-    match parameters.action.as_str() {
-        "stop" => fps::put_back(&lifted("frames")),
-        "micro-stop" => fps::put_back(&lifted("micro")),
-        _ => {}
-    }
-    super::frames::say_held(&mut result, parameters.player.as_deref());
-    if micro && result["captureId"].is_string() {
-        const CHUNK: u64 = 3 * 1024 * 1024;
-        let total = result["bytes"]
-            .as_u64()
-            .context("Capture omitted its size")?;
-        ensure!(
-            (1..=128 * 1024 * 1024).contains(&total),
-            "Capture size is invalid"
-        );
-        let id = result["captureId"].clone();
-        let pages = total.div_ceil(CHUNK);
-        let mut encoded = String::with_capacity(total.div_ceil(3) as usize * 4);
-        for page in 1..=pages {
-            let more;
-            let chunk = if page == 1 {
-                &result
-            } else {
-                more = call(
-                    json!({"action":"micro-read", "runtimeId":runtime_id, "captureId":id, "page":page}),
-                )?;
-                &more
-            };
-            ensure!(
-                chunk["captureId"] == id
-                    && chunk["bytes"].as_u64() == Some(total)
-                    && chunk["page"].as_u64() == Some(page)
-                    && if page < pages {
-                        chunk["nextPage"].as_u64() == Some(page + 1)
-                    } else {
-                        chunk["nextPage"].is_null()
-                    },
-                "MicroProfiler snapshot changed or omitted a page; no file was written"
-            );
-            let data = chunk["data"]
-                .as_str()
-                .context("MicroProfiler page omitted bytes")?;
-            let expected = (total - (page - 1) * CHUNK).min(CHUNK).div_ceil(3) * 4;
-            ensure!(
-                data.len() as u64 == expected,
-                "MicroProfiler snapshot page is incomplete"
-            );
-            encoded.push_str(data);
-        }
-        result["data"] = json!(encoded);
-        result.as_object_mut().unwrap().remove("page");
-        result.as_object_mut().unwrap().remove("nextPage");
+    if let Some(measured) = result.get_mut("measured") {
+        super::frames::say_held(measured, parameters.player.as_deref());
     }
     result["pid"] = json!(pid);
-    if heap && result.get("target").is_none_or(Value::is_null) {
-        result["target"] = json!(parameters.target.clone());
+    let Some(path) = output_path.filter(|_| result["bytes"].is_u64()) else {
+        let answer = ["measured", "assets"]
+            .iter()
+            .find_map(|part| result.get_mut(*part).map(Value::take));
+        return Ok(answer.unwrap_or(result));
+    };
+    let bytes = download(&result, call)?;
+    if heap {
+        super::heap::save_report(&path, &bytes, parameters.target.as_deref(), parameters.top)
+    } else {
+        super::microprofiler::save_capture(&path, &bytes, &result)
     }
-    match output_path {
-        Some(path) if heap => super::heap::save_report(&path, &result, parameters.top),
-        Some(path) => super::microprofiler::save_capture(&path, &result),
-        None => Ok(result),
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn with_texture_memory<T>(_: u32, _: impl FnOnce() -> Result<T>) -> Result<T> {
+    bail!("Studio tells the memory of its textures on Windows and macOS only")
+}
+
+/// The capture or report an answer brought the first page of.
+fn download(first: &Value, call: impl Fn(Value) -> Result<Value> + Sync) -> Result<Vec<u8>> {
+    let total = first["bytes"].as_u64().unwrap_or(0);
+    ensure!(
+        (1..=super::microprofiler::MAX_CAPTURE_BYTES).contains(&total),
+        "Capture size is invalid"
+    );
+    let id = &first["captureId"];
+    let decoded = |part: &Value| {
+        ensure!(part["captureId"] == *id, "Studio's capture changed");
+        base64::decode(part["data"].as_str().unwrap_or_default())
+            .context("Invalid capture encoding")
+    };
+    let mut bytes = decoded(first)?;
+    let pages: Vec<_> = (2..=total.div_ceil(PAGE_BYTES)).collect();
+    let page = |page| {
+        decoded(&call(
+            json!({"action": "page", "captureId": id, "page": page}),
+        )?)
+    };
+    for pages in pages.chunks(PAGES_AT_ONCE) {
+        let parts: Result<Vec<_>> = pages.par_iter().map(|number| page(*number)).collect();
+        bytes.extend(parts?.concat());
     }
+    ensure!(
+        bytes.len() as u64 == total,
+        "Studio's capture is incomplete; no file was written"
+    );
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -482,7 +508,7 @@ mod tests {
     #[test]
     fn only_explicit_edit_diagnostics_bypass_the_mutation_gate() {
         for parameters in [
-            json!({"action":"micro"}),
+            json!({"action":"start"}),
             json!({"action":"snapshot", "player":null, "server":false}),
         ] {
             assert!(is_edit_request(&parameters));
@@ -499,8 +525,8 @@ mod tests {
         }
         for parameters in [
             json!({"action":"executeLuau"}),
-            json!({"action":"micro", "code":"return 1"}),
-            json!({"action":"micro-start", "frames":257}),
+            json!({"action":"start", "code":"return 1"}),
+            json!({"action":"start", "seconds":121}),
         ] {
             let decoded = serde_json::from_value::<Parameters>(parameters);
             assert!(decoded.is_err() || decoded.unwrap().validate().is_err());
@@ -510,18 +536,44 @@ mod tests {
     #[test]
     fn one_command_measures_and_a_heap_snapshot_needs_no_file_name() {
         use clap::Parser;
-        crate::daemon::TEST_DAEMON.set(Some(
-            |_, params| json!({"path":params["outputPath"], "captureId":"one", "asked":params}),
-        ));
-        let run = |words: &[&str]| {
+        crate::daemon::TEST_DAEMON.set(Some(|_, params| match params["action"].as_str() {
+            Some("heap") => json!({"path":params["outputPath"], "asked":params}),
+            _ => json!({"captureId":"one", "asked":params}),
+        }));
+        let ran = |words: &[&str]| {
             let args = ["rbx", "perf"].iter().chain(words);
             let crate::cli::Commands::PerformanceMonitor(args) =
                 crate::cli::Cli::try_parse_from(args).unwrap().command
             else {
                 panic!("expected perf")
             };
-            crate::app::output::capture_json_output(|| command(args)).unwrap()
+            crate::app::output::capture_json_output(|| command(args))
         };
+        for (words, problem) in [
+            (
+                &[
+                    "start",
+                    "-p",
+                    "1",
+                    "--seconds",
+                    "4",
+                    "--a",
+                    "x()",
+                    "--b",
+                    "y()",
+                ][..],
+                "--a and --b go with",
+            ),
+            (&["assets", "--server"], "give --player N"),
+            (&["scene"], "`rbx perf scene -p 1`"),
+            (&["--frame", "3"], "`rbx perf analyze FILE.gprx`"),
+            (&["analyze", "a.gprx", "-p", "1"], "offline"),
+        ] {
+            let told = ran(words).unwrap_err().to_string();
+            assert!(told.contains(problem), "{told}");
+        }
+        let run = |words: &[&str]| ran(words).unwrap();
+        assert_eq!(run(&["assets"])["asked"]["top"], 10);
         let measured = run(&["-p", "1", "--seconds", "0.1"]);
         assert_eq!(measured["asked"]["action"], "stop");
         assert_eq!(measured["asked"]["captureId"], "one");
@@ -539,28 +591,36 @@ mod tests {
     }
 
     #[test]
+    fn the_scripts_a_look_runs_are_whole() {
+        let lua = mlua::Lua::new();
+        for code in [SCENE, BODIES, TRAFFIC] {
+            lua.load(code).into_function().unwrap();
+        }
+        // What a held window draws cannot be told from what is hidden there.
+        assert!(super::super::frames::times_frames(SCENE));
+    }
+
+    #[test]
     fn monitor_rejects_invalid_or_ambiguous_requests_before_studio() {
-        for (action, capture, seconds, page, player, server, valid) in [
-            ("snapshot", None, None, None, None, false, true),
-            ("start", None, Some(10.), None, Some("1"), false, true),
-            ("stop", Some("id"), None, None, None, true, true),
-            ("read", Some("id"), None, Some(2), None, false, true),
-            ("start", None, Some(f64::NAN), None, None, false, false),
-            ("start", None, Some(121.), None, None, false, false),
-            ("stop", None, None, None, None, false, true),
-            ("start", Some("id"), None, None, None, false, false),
-            ("heap", None, Some(5.), None, None, true, false),
-            ("read", Some("id"), None, Some(0), None, false, false),
-            ("read", Some("id"), None, None, Some("1"), true, false),
-            ("snapshot", None, Some(10.), None, None, false, false),
+        for (action, capture, seconds, player, server, valid) in [
+            ("snapshot", None, None, None, false, true),
+            ("start", None, Some(10.), Some("1"), false, true),
+            ("stop", Some("id"), None, None, true, true),
+            ("stop", None, None, None, false, true),
+            ("start", None, Some(f64::NAN), None, false, false),
+            ("start", None, Some(121.), None, false, false),
+            ("start", Some("id"), None, None, false, false),
+            ("heap", None, Some(5.), None, true, false),
+            ("stop", Some("id"), None, Some("1"), true, false),
+            ("snapshot", None, Some(10.), None, false, false),
+            ("assets", None, None, Some("1"), false, true),
+            ("assets", None, None, None, true, false),
         ] {
             assert_eq!(
                 Parameters {
                     action: action.into(),
-                    frames: None,
                     capture_id: capture.map(str::to_owned),
                     seconds,
-                    page,
                     top: None,
                     player: player.map(str::to_owned),
                     target: (action == "heap").then(|| "server".into()),

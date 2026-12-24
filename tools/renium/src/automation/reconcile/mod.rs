@@ -77,7 +77,10 @@ mod identity;
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod import_settle;
 mod kept_scripts;
+mod lost_files;
 mod merge;
+mod moved_files;
+mod moves_across;
 mod open_place;
 mod pairing;
 mod push_flow;
@@ -101,9 +104,14 @@ pub(crate) mod verify;
 
 pub(crate) use conflict::*;
 pub(crate) use coordinator::*;
+pub(crate) use file_edits::holds_digest;
 pub(crate) use guards::*;
 pub(crate) use identity::*;
 pub(crate) use merge::*;
+pub(crate) use moved_files::{
+    InLine, follow_before_push, follow_moved_files, follow_moves_offline, place_script_files,
+    script_file_form, with_moved,
+};
 pub(crate) use open_place::{learn_pulled, lost_work, note_sent_again, remember_place, sent_again};
 pub(crate) use pairing::*;
 pub(crate) use push_flow::*;

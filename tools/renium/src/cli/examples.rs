@@ -25,7 +25,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "perf",
-        "Examples:\n  rbx perf --player 1 --seconds 5   frame rate, slowest frames and scripts, memory\n  rbx perf --server --seconds 5\n  rbx perf heap --server --top 10   what stays in memory, and which script holds it\n\nTo act meanwhile:\n  rbx perf start --player 1 --seconds 60\n  rbx perf stop --player 1   the same answer; export writes every frame to a file\n\nOne frame in detail:\n  rbx perf micro-start --player 1\n  rbx perf micro-stop --player 1\n  rbx perf analyze PATH.gprx --scope ShopGlow",
+        "Examples:\n  rbx perf --player 1 --seconds 5    what limits the frame, slowest frames, scopes and scripts, memory\n  rbx perf --server --seconds 5\n  rbx perf scene --player 1          what of the view costs drawing, and what physics moves\n  rbx perf assets --player 1         textures, meshes, sounds and animations in memory, by asset\n  rbx perf network --player 1        remotes and replicated changes by name\n  rbx perf heap --server --top 10    what stays in memory, and which script holds it\n\nTo act meanwhile:\n  rbx perf start --player 1 --seconds 60\n  rbx perf stop --player 1           the same answer\n\nIs it faster:\n  rbx perf --player 1 --seconds 20 --a 'game.Lighting.GlobalShadows = true' --b 'game.Lighting.GlobalShadows = false'\n  rbx perf compare a1.gprx b1.gprx a2.gprx b2.gprx\n\nMore of a recording, by the capture path it answered:\n  rbx perf analyze FILE.gprx --scope ShopGlow\n  rbx perf analyze FILE.gprx --frame 84",
     ),
     (
         "gfx",

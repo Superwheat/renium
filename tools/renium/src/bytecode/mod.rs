@@ -28,6 +28,7 @@ pub(crate) mod value_text;
 use crate::app::mcp::checks::quoted;
 use crate::app::output::{OutputMode, ReportedFailure, print_json_output};
 use crate::automation::reconcile::history::{KeptFiles, keep_files, record_published_files};
+use crate::automation::reconcile::{InLine, follow_moves_offline};
 use crate::automation::tools::{has_script_extension, script_named};
 use crate::bytecode::answer::{EXAMPLES, Refusals, listed, listed_paths, unshared};
 use crate::bytecode::assign::{Assigned, Edits};
@@ -401,14 +402,28 @@ fn read_decoded_store(path: &Path) -> Result<SettingsBytecode> {
     Ok(merged.map_or(document, |(document, _)| document))
 }
 
+/// What the script files are to an edit of the store of their instances.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScriptFiles {
+    /// The edit takes in what other tools did to them, then moves them along.
+    TakenIn,
+    /// They stand where the edit puts their instances.
+    Moved,
+}
+
 /// A store as a command that adds, removes or moves instances reads it
 /// (`read_for_structural_edit`): a store read by its instances gives each
 /// Script its RunContext, which names its source file.
 pub(crate) fn read_store_for_structure(
     path: &Path,
+    files: ScriptFiles,
 ) -> Result<(SettingsBytecode, RetainedPropertyColumns)> {
     let _span = crate::app::profile::span("store read by instances");
-    read_store_for_edit(path, read_for_structural_edit(path)?)
+    let read = read_for_structural_edit(path)?;
+    match files {
+        ScriptFiles::TakenIn => read_store_for_edit(path, read),
+        ScriptFiles::Moved => with_script_contexts(read),
+    }
 }
 
 /// `read`, a store read for an edit that holds its lock, with the scripts
@@ -3817,7 +3832,7 @@ fn set_store_properties(
             property_affects_source_path(scope, property) || property.eq_ignore_ascii_case("source")
         });
     let (mut document, mut stored) = if paths_change {
-        read_store_for_structure(&settings_file)?
+        read_store_for_structure(&settings_file, ScriptFiles::TakenIn)?
     } else {
         let _span = crate::app::profile::span("store read for values");
         read_store_for_edit(&settings_file, read_for_property_edit(&settings_file)?)?
@@ -5843,6 +5858,7 @@ fn write_file_mutations(
         ]
     });
     let history = keep_files(replaced.chain(recased))?;
+    let in_line = InLine::before_write(writes.keys().chain(removals));
     let mut permission_paths = paths.clone();
     for (from, to, _) in &case_moves {
         permission_paths.push((*from).clone());
@@ -5913,6 +5929,9 @@ fn write_file_mutations(
         Ok(())
     })();
     let Err(error) = apply else {
+        if let Some(in_line) = in_line {
+            in_line.after_write(writes.keys().chain(removals));
+        }
         return Ok(());
     };
     history.into_iter().for_each(KeptFiles::withdraw);
@@ -6114,6 +6133,7 @@ pub(super) fn lock_or_create_service_store(
     service_hint: &str,
 ) -> Result<SettingsFileLock> {
     pull_missing_service_store(settings_file)?;
+    follow_moves_offline(settings_file)?;
     let service = service_hint.trim();
     let is_service = crate::project::storage::names_above(settings_file).is_empty();
     if is_service && !service.is_empty() && !settings_file.exists() {
@@ -6128,8 +6148,8 @@ pub(super) fn lock_or_create_service_store(
 }
 
 pub(super) fn lock_existing_service_store(settings_file: &Path) -> Result<SettingsFileLock> {
-    find_service_store(settings_file)?;
-    acquire_settings_file_lock(settings_file)
+    let mut locks = lock_existing_service_stores([settings_file])?;
+    locks.pop().context("A store has a lock")
 }
 
 /// Gets a service the store its instances are changed in: Studio's, or a new
@@ -6159,6 +6179,7 @@ pub(super) fn lock_existing_service_stores<'a>(
     for settings_file in &settings_files {
         find_service_store(settings_file)?;
     }
+    (settings_files.first()).map_or(Ok(()), |file| follow_moves_offline(file))?;
     acquire_settings_file_locks(settings_files)
 }
 

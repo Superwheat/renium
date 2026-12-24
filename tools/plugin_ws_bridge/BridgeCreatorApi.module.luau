@@ -85,31 +85,6 @@ local function instanceResult(instance: Instance): { [string]: any }
 	}
 end
 
-local PAUSE_HISTORY_TOKEN = "__ReniumPause"
-local RESUME_HISTORY_TOKEN = "__ReniumResume"
-
-local function withNoUndoHistory(history: ChangeHistoryService, callback, ...)
-	local paused = pcall(
-		history.FinishRecording,
-		history,
-		PAUSE_HISTORY_TOKEN,
-		Enum.FinishRecordingOperation.Cancel
-	)
-	local results = table.pack(pcall(callback, ...))
-	if paused then
-		pcall(
-			history.FinishRecording,
-			history,
-			RESUME_HISTORY_TOKEN,
-			Enum.FinishRecordingOperation.Commit
-		)
-	end
-	if not results[1] then
-		error(results[2], 0)
-	end
-	return table.unpack(results, 2, results.n)
-end
-
 local function replaceText(source: string, old: string, new: string, replaceAll: boolean): string
 	local start = string.find(source, old, 1, true)
 	if start == nil then
@@ -132,7 +107,7 @@ end
 
 function BridgeCreatorApi.create(runtimeContext)
 	local api = {}
-	local history = game:GetService("ChangeHistoryService")
+	local withoutUndo = runtimeContext.withoutUndo
 	local HttpService = game:GetService("HttpService")
 	local jobs = {}
 	local jobOrder = {}
@@ -238,7 +213,7 @@ function BridgeCreatorApi.create(runtimeContext)
 			end
 			loadedInstance = instance
 			assertRequestLeaseActive()
-			return withNoUndoHistory(history, function()
+			return withoutUndo(function()
 				instance.Name = name
 				instance.Parent = parent
 				return instanceResult(instance)
@@ -246,7 +221,7 @@ function BridgeCreatorApi.create(runtimeContext)
 		end)
 		if not ok then
 			if loadedInstance ~= nil then
-				withNoUndoHistory(history, function()
+				withoutUndo(function()
 					loadedInstance:Destroy()
 				end)
 			end
@@ -317,7 +292,7 @@ function BridgeCreatorApi.create(runtimeContext)
 		local ok, result = pcall(function()
 			if created then
 				assertRequestLeaseActive()
-				withNoUndoHistory(history, function()
+				withoutUndo(function()
 					local writableScript = script :: any
 					writableScript.Source = applyEdits("")
 					assertRequestLeaseActive()
@@ -338,7 +313,7 @@ function BridgeCreatorApi.create(runtimeContext)
 		end)
 		if not ok then
 			if created then
-				withNoUndoHistory(history, function()
+				withoutUndo(function()
 					script:Destroy()
 				end)
 			elseif updateApplied and originalSource ~= nil then
@@ -427,7 +402,7 @@ function BridgeCreatorApi.create(runtimeContext)
 			local ok, generated, metadata = pcall(function()
 				local model, generationMetadata = game:GetService("GenerationService")
 					:GenerateModelAsync(inputs, schema)
-				return withNoUndoHistory(history, function()
+				return withoutUndo(function()
 					if params.anchored ~= false then
 						for _, descendant in ipairs(model:GetDescendants()) do
 							if descendant:IsA("BasePart") then

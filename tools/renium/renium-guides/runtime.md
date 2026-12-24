@@ -76,7 +76,7 @@ To sample for longer or keep output, detach a runner: `rbx lc --detach NAME CODE
 The result carries `state`, captured `output`, `done` and the final `results`. A Renium call takes about 30 ms inside the process; the rest of what you measure is your shell.
 
 To time code, take `os.clock` around it in `lc` or `l --server`: a chunk's loop runs as in a game script and yields only after 0.2 s without a yield, which stops runaway loops. The answer then has a `warning` with the frames let through and their milliseconds; time less at once. Each turn of a loop costs about 3 ns more than in a game script.
-Edit runs the same code several times slower, so its times say nothing about the game. For the frame rate and the slowest scripts use `rbx perf -p 1 --seconds 5` ([performance](performance.md)).
+Edit runs the same code several times slower, so its times say nothing about the game. For what limits the frame rate and the slowest scripts use `rbx perf -p 1 --seconds 5` ([performance](performance.md)).
 
 For larger programs, pipe code to `rbx l -` or `rbx lc - PLAYER`, or run a file with `-f FILE`. In PowerShell, single-quote code and double an embedded apostrophe. Windows PowerShell 5.1 also drops double quotes inside an argument; Renium notices and runs nothing. There, put a backslash before each one (`'return game:GetService(\"Players\")'`), write Luau strings as `[[text]]` or pipe the code.
 

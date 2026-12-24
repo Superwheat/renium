@@ -3,7 +3,9 @@ local BridgePerformance = {}
 -- Engine timings overlap and can describe different pipeline frames. They are
 -- measurements, not additive slices of Heartbeat or proof of a lag cause.
 local FRAME_FIELDS = { "HeartbeatTime", "PhysicsStepTime" }
-local RENDER_FIELDS = { "FrameTime", "RenderCPUFrameTime", "RenderGPUFrameTime" }
+-- FrameTime is left out: the time between drawn frames, which one reading cannot
+-- tell from that of a window Studio holds back.
+local RENDER_FIELDS = { "RenderCPUFrameTime", "RenderGPUFrameTime" }
 local COUNTER_FIELDS = {
 	"InstanceCount", "PrimitivesCount", "MovingPrimitivesCount", "ContactsCount",
 	"DataReceiveKbps", "DataSendKbps", "PhysicsReceiveKbps", "PhysicsSendKbps",
@@ -12,14 +14,12 @@ local DRAW_FIELDS = {
 	"SceneDrawcallCount", "SceneTriangleCount", "ShadowsDrawcallCount", "ShadowsTriangleCount",
 	"UI2DDrawcallCount", "UI2DTriangleCount", "UI3DDrawcallCount", "UI3DTriangleCount",
 }
-local MAX_FRAMES = 60000
-local PAGE_SIZE = 1000
-local MICRO_CHUNK_BYTES = 3 * 1024 * 1024
+local PAGE_BYTES = 3 * 1024 * 1024
 local MAX_HEAP_BYTES = 128 * 1024 * 1024
 local HEAP_WAIT_SECONDS = 30
 local SCRIPT_WAIT_SECONDS = 2
 local TOP_CATEGORIES = 8
-local TOP_SCRIPTS = 8
+local MAX_SCRIPTS = 40
 local TOP_FUNCTIONS = 3
 local PLUGIN_FUNCTION = 2
 
@@ -27,12 +27,12 @@ local function rounded(value)
 	return math.round(value * 100) / 100
 end
 
--- The scripts that took the most time in a report of Roblox's script profiler.
--- Every function counts with its own lines and the engine calls it made; what
--- plugins ran is left out.
-local function slowestScripts(report, frames)
+-- The time of the game's functions, by script, in a report of Roblox's script
+-- profiler. Every function counts with its own lines and the engine calls it
+-- made; what plugins and Roblox's own scripts ran is left out.
+local function functionTimes(report, isGame)
 	local functions, nodes = report.Functions or {}, report.Nodes or {}
-	local scripts, bySource = {}, {}
+	local bySource = {}
 	local function walk(nodeId, owner)
 		local node = nodes[nodeId]
 		local own = node.TotalDuration
@@ -41,21 +41,36 @@ local function slowestScripts(report, frames)
 			own -= nodes[childId].TotalDuration
 			walk(childId, if called.Source and called.Source ~= "[C]" then called else owner)
 		end
-		if own <= 0 or not owner or bit32.btest(owner.Flags or 0, PLUGIN_FUNCTION) then
+		if own <= 0 or not owner or bit32.btest(owner.Flags or 0, PLUGIN_FUNCTION) or not isGame(owner.Source) then
 			return
 		end
-		local entry = bySource[owner.Source]
-		if not entry then
-			entry = { script = owner.Source, total = 0, functions = {} }
-			bySource[owner.Source] = entry
-			scripts[#scripts + 1] = entry
-		end
+		local times = bySource[owner.Source] or {}
+		bySource[owner.Source] = times
 		local label = `{owner.Name or "anonymous"}:{owner.Line or 0}`
-		entry.total += own
-		entry.functions[label] = (entry.functions[label] or 0) + own
+		times[label] = (times[label] or 0) + own
 	end
 	for _, category in report.Categories or {} do
 		walk(category.NodeId, nil)
+	end
+	return bySource
+end
+
+-- What the scripts took between two reports, slowest first. The profiler may
+-- go on from an earlier session, whose time is in both.
+local function slowestScripts(before, after, frames)
+	local scripts = {}
+	for source, times in after do
+		local entry = { script = source, total = 0, functions = {} }
+		for label, time in times do
+			local own = time - (before[source] and before[source][label] or 0)
+			if own > 0 then
+				entry.total += own
+				entry.functions[label] = own
+			end
+		end
+		if entry.total > 0 then
+			scripts[#scripts + 1] = entry
+		end
 	end
 	local function msPerFrame(microseconds)
 		return math.round(microseconds / frames) / 1000
@@ -64,7 +79,7 @@ local function slowestScripts(report, frames)
 		return a.total > b.total
 	end)
 	local result = {}
-	for index = 1, math.min(#scripts, TOP_SCRIPTS) do
+	for index = 1, math.min(#scripts, MAX_SCRIPTS) do
 		local entry = scripts[index]
 		local labels = {}
 		for label in entry.functions do
@@ -78,7 +93,7 @@ local function slowestScripts(report, frames)
 			local label = labels[position]
 			slowest[position] = `{label} {msPerFrame(entry.functions[label])}`
 		end
-		result[index] = { script = entry.script, msPerFrame = msPerFrame(entry.total), functions = slowest }
+		result[index] = { script = entry.script, ms = msPerFrame(entry.total), functions = slowest }
 	end
 	return result
 end
@@ -112,8 +127,8 @@ function BridgePerformance.create(context)
 	local runService = context.runService
 	local clock = context.clock or os.clock
 	local capture = nil
-	local microCapture = nil
-	local microTimer = nil
+	local pages = nil
+	local pagesTimer = nil
 	local api = {}
 	local function metadata()
 		return { studioVersion = context.studioVersion, bridgeVersion = context.bridgeVersion,
@@ -172,9 +187,9 @@ function BridgePerformance.create(context)
 		return result
 	end
 
-	local function memory()
-		local scriptKb = context.scriptMemoryKb()
-		return { luauMb = if scriptKb then rounded(scriptKb / 1024) else nil, studioProcess = processMemory() }
+	local function luauMb()
+		local kb = context.scriptMemoryKb()
+		return if kb then rounded(kb / 1024) else nil
 	end
 
 	local function readFields(names, scale)
@@ -187,39 +202,32 @@ function BridgePerformance.create(context)
 
 	function api.snapshot()
 		local frames, counters, unavailable = fields()
-		local timings = readFields(frames, 1000)
-		-- The time between drawn frames, which one reading cannot tell from
-		-- that of a window Studio holds back.
-		timings.FrameTime = nil
 		return {
 			ok = true, runtimeId = context.runtimeId,
-			timingsMs = timings, counters = readFields(counters, 1),
-			memory = memory(), unavailable = unavailable,
+			timingsMs = readFields(frames, 1000), counters = readFields(counters, 1),
+			memory = { luauMb = luauMb(), studioProcess = processMemory() }, unavailable = unavailable,
 			networkRateUnit = "kilobytes/second",
 		}
 	end
 
-	local function clearMicro()
-		microCapture = nil
-		if microTimer then
-			context.cancel(microTimer)
-			microTimer = nil
+	local function clearPages()
+		pages = nil
+		if pagesTimer then
+			context.cancel(pagesTimer)
+			pagesTimer = nil
 		end
 	end
 
-	function api.microRead(params)
-		local current = microCapture
-		assert(current and current.id == params.captureId, "MicroProfiler snapshot expired or changed")
-		local page = params.page
-		local pages = math.ceil(current.bytes / MICRO_CHUNK_BYTES)
-		assert(type(page) == "number" and page % 1 == 0 and page >= 1 and page <= pages, "Invalid MicroProfiler snapshot page")
-		local start = (page - 1) * MICRO_CHUNK_BYTES
-		local length = math.min(MICRO_CHUNK_BYTES, current.bytes - start)
-		local part = buffer.create(length)
-		buffer.copy(part, 0, current.data, start, length)
+	-- What a capture or a heap report is fetched with, a page at a time.
+	function api.page(params)
+		local current = pages
+		assert(current and current.id == params.captureId, "This capture is no longer in Studio; measure again")
+		local page, last = params.page, math.ceil(current.bytes / PAGE_BYTES)
+		assert(type(page) == "number" and page % 1 == 0 and page >= 1 and page <= last, "Invalid capture page")
+		local start = (page - 1) * PAGE_BYTES
+		local part = current.read(start, math.min(PAGE_BYTES, current.bytes - start))
 		return { ok = true, runtimeId = context.runtimeId, captureId = current.id, bytes = current.bytes,
-			data = context.encodeBuffer(part), page = page, nextPage = if page < pages then page + 1 else nil,
-			format = current.format or "gprx", target = current.target, metadata = current.metadata }
+			data = context.encodeBuffer(part), page = page, nextPage = if page < last then page + 1 else nil }
 	end
 
 	-- The report behind Studio's Luau Heap tool. HeapProfilerService answers
@@ -256,45 +264,17 @@ function BridgePerformance.create(context)
 		assert(ok, `Luau heap request failed: {data}`)
 		assert(type(data) == "string" and #data > 0, "Luau heap request returned no data")
 		assert(#data <= MAX_HEAP_BYTES, "Luau heap report exceeds 128 MiB")
-		clearMicro()
-		microCapture = { id = context.newId(), data = buffer.fromstring(data), bytes = #data,
-			metadata = metadata(), format = "luau-heap-json", target = target }
-		microTimer = context.delay(60, function()
-			microTimer = nil
-			microCapture = nil
-		end)
-		return api.microRead({ captureId = microCapture.id, page = 1 })
-	end
-
-	function api.micro(params)
-		-- Take one immutable snapshot without yielding between the size and copy.
-		-- Parsing and aggregation belong in the host, never the Studio frame loop.
-		local service = context.microProfiler()
-		local size = service:GetDataSize(0)
-		assert(size > 0 and size <= 128 * 1024 * 1024, "MicroProfiler capture is empty or exceeds 128 MiB")
-		local data = buffer.create(size)
-		local copied = service:GetDataInRange(0, 0, size, data, 0)
-		assert(copied == size, "MicroProfiler snapshot was incomplete; no capture was returned")
-		if params and params.chunked then
-			clearMicro()
-			microCapture = { id = context.newId(), data = data, bytes = size, metadata = metadata() }
-			microTimer = context.delay(60, function()
-				microTimer = nil
-				microCapture = nil
-			end)
-			return api.microRead({ captureId = microCapture.id, page = 1 })
-		end
-		return { ok = true, runtimeId = context.runtimeId, bytes = size, data = context.encodeBuffer(data), format = "gprx", metadata = metadata() }
-	end
-
-	local function summary(current)
-		return {
-			ok = true, captureId = current.id, runtimeId = context.runtimeId,
-			state = if current.active then "recording" else "complete",
-			seconds = rounded((current.finished or clock()) - current.started),
-			frameCount = #current.frames, stopReason = current.stopReason,
-			viewport = current.viewport, held = current.held,
-		}
+		clearPages()
+		local report = buffer.fromstring(data)
+		pages = { id = context.newId(), bytes = #data, read = function(offset, length)
+			local part = buffer.create(length)
+			buffer.copy(part, 0, report, offset, length)
+			return part
+		end }
+		pagesTimer = context.delay(60, clearPages)
+		local result = api.page({ captureId = pages.id, page = 1 })
+		result.format, result.target, result.metadata = "luau-heap-json", target, metadata()
+		return result
 	end
 
 	local function profileScripts(action)
@@ -306,202 +286,155 @@ function BridgePerformance.create(context)
 		end
 	end
 
-	local function settle(current)
-		while current.profiling and not current.active do
-			context.wait()
-		end
+	local function startScripts(current)
+		current.reports = {}
+		current.reported = context.scriptProfiler().OnNewData:Connect(function(player, report)
+			if (player ~= nil) == context.client then
+				table.insert(current.reports, report)
+			end
+		end)
+		profileScripts("Start")
+		profileScripts("RequestData")
+	end
+
+	local function stopScripts(current)
+		current.profiling = false
+		current.reported:Disconnect()
+		pcall(profileScripts, "Stop")
 	end
 
 	-- The report is asked for while the profiler still runs: a server drops it
 	-- when the profiler stops.
 	local function collectScripts(current)
-		local connection
-		local function finish(scripts, problem)
-			if current.profiling then
-				current.profiling = false
-				connection:Disconnect()
-				pcall(profileScripts, "Stop")
-				current.scripts, current.scriptsMissing = scripts, problem
-			end
+		local reports = current.reports
+		local deadline = clock() + SCRIPT_WAIT_SECONDS
+		while #reports < 2 and clock() < deadline do
+			context.wait()
 		end
-		connection = context.scriptProfiler().OnNewData:Connect(function(player, report)
-			if (player ~= nil) == context.client then
-				local ok, result = pcall(function()
-					return slowestScripts(context.decode(report), math.max(#current.frames, 1))
-				end)
-				finish(if ok then result else nil, if ok then nil else `Studio's script profile could not be read: {result}`)
-			end
-		end)
-		context.delay(SCRIPT_WAIT_SECONDS, function()
-			finish(nil, "Studio's script profiler did not answer")
-		end)
-		profileScripts("RequestData")
+		assert(#reports > current.known, "it did not answer")
+		local function times(report)
+			return functionTimes(context.decode(report), context.isGame)
+		end
+		current.scripts = slowestScripts(if #reports > 1 then times(reports[1]) else {}, times(reports[#reports]), math.max(#current.intervals, 1))
 	end
 
-	local function stop(current, reason)
-		if current.active then
-			current.active = false
-			current.finished = clock()
-			current.stopReason = reason
-			current.connection:Disconnect()
-			current.held = current.drawing and current.drawing()
-			if current.timer then
-				context.cancel(current.timer)
-				current.timer = nil
+	local function finish(current)
+		if not current.active then
+			while not current.done do
+				context.wait()
 			end
-			if current.profiling then
-				context.spawn(collectScripts, current)
-			end
+			return
 		end
+		current.active = false
+		current.seconds = rounded(clock() - current.started)
+		current.connection:Disconnect()
+		current.held = current.drawing and current.drawing()
+		if current.timer then
+			context.cancel(current.timer)
+			current.timer = nil
+		end
+		if current.profiling then
+			current.known = #current.reports
+			pcall(profileScripts, "RequestData")
+		end
+		if current.tracing then
+			local ok, bytes = pcall(context.trace.stop)
+			current.bytes, current.traceMissing = if ok then bytes else nil, if ok then nil else bytes
+		end
+		if current.profiling then
+			local ok, problem = pcall(collectScripts, current)
+			current.scriptsMissing = if ok then nil else `Studio's script profiler failed: {problem}`
+			stopScripts(current)
+		end
+		current.done = true
 	end
 
 	function api.start(params)
 		local seconds = params.seconds or 10
-		assert(type(seconds) == "number" and seconds >= 0.1 and seconds <= 120, "Capture duration must be 0.1–120 seconds")
-		assert(not capture or not capture.active, "A performance capture is already recording here; `rbx perf stop` ends it and returns what it measured")
+		assert(type(seconds) == "number" and seconds >= 0.1 and seconds <= 120, "--seconds takes 0.1–120")
 		if capture then
-			settle(capture)
+			assert(not capture.active, "A performance capture is already recording here; `rbx perf stop` ends it and returns what it measured")
+			finish(capture)
 		end
-		local frameFields, counterFields, unavailable = fields()
-		local columns = { "elapsedMs", "heartbeatIntervalMs" }
-		for _, name in frameFields do
-			columns[#columns + 1] = name .. "Ms"
+		clearPages()
+		local current = { id = context.newId(), active = true, intervals = {}, metadata = metadata() }
+		local ok, problem = pcall(context.trace.start)
+		current.tracing, current.traceMissing = ok, if ok then nil else problem
+		if not context.edit then
+			ok, problem = pcall(startScripts, current)
+			if ok then
+				current.profiling = true
+			else
+				pcall(stopScripts, current)
+				current.scriptsMissing = `Studio's script profiler did not start: {problem}`
+			end
 		end
-		local counterColumns = { "elapsedMs", "totalMemoryMb" }
-		for _, name in counterFields do
-			counterColumns[#counterColumns + 1] = name
-		end
-		local current = {
-			id = context.newId(), active = true, started = clock(), frames = {}, counters = {},
-			columns = columns, counterColumns = counterColumns, unavailable = unavailable,
-			overheadMs = 0, memoryStart = processMemory(), nextCounter = 0,
-			metadata = metadata(),
-		}
+		current.started = clock()
 		if context.client or context.edit then
 			current.viewport = context.viewport()
 			current.drawing = BridgePerformance.watchDrawing(runService, clock)
 		end
 		current.connection = runService.Heartbeat:Connect(function(delta)
-			local started = clock()
-			local elapsed = started - current.started
-			local row = { elapsed * 1000, delta * 1000 }
-			for _, name in frameFields do
-				row[#row + 1] = stats[name] * 1000
-			end
-			current.frames[#current.frames + 1] = row
-			if elapsed >= current.nextCounter then
-				local counter = { elapsed * 1000, stats:GetTotalMemoryUsageMb() }
-				for _, name in counterFields do
-					counter[#counter + 1] = stats[name]
-				end
-				current.counters[#current.counters + 1] = counter
-				current.nextCounter = elapsed + 0.2
-			end
-			current.overheadMs += (clock() - started) * 1000
-			if #current.frames >= MAX_FRAMES then
-				stop(current, "frame-limit")
-			elseif elapsed >= seconds then
-				stop(current, "duration")
+			current.intervals[#current.intervals + 1] = delta * 1000
+			if current.tracing and not current.earlierFrames then
+				-- A recording begins with frames the profiler still had.
+				current.earlierFrames = context.trace.recorded()
 			end
 		end)
-		capture = current
-		-- Also bounds captures while Play is paused (no Heartbeat).
 		current.timer = context.delay(seconds, function()
 			current.timer = nil
-			if capture == current and current.active then
-				stop(current, "duration")
-			end
+			finish(current)
 		end)
-		if not context.edit then
-			local ok, problem = pcall(profileScripts, "Start")
-			current.profiling = ok
-			current.scriptsMissing = if ok then nil else `Studio's script profiler did not start: {problem}`
-		end
+		capture = current
 		return { ok = true, captureId = current.id, runtimeId = context.runtimeId, state = "recording", seconds = seconds }
 	end
 
-	local function selected(params)
-		assert(capture, "Nothing was measured in this runtime; `rbx perf --seconds 5` with --player 1, --server or neither (Edit) measures")
-		assert(params.captureId == nil or params.captureId == capture.id, `This runtime holds capture {capture.id}, not {params.captureId}; leave --capture out to use it`)
-		return capture
-	end
-
 	function api.stop(params)
-		stop(selected(params), "requested")
-		return api.read(params)
-	end
-
-	function api.read(params)
-		local current = selected(params)
-		settle(current)
-		local result = summary(current)
-		if params.page ~= nil then
-			result.columns, result.counterColumns = current.columns, current.counterColumns
-			result.unavailable, result.overheadMs = current.unavailable, current.overheadMs
-			result.metadata = current.metadata
-			local page = params.page
-			assert(type(page) == "number" and page >= 1 and page <= MAX_FRAMES / PAGE_SIZE and page % 1 == 0, "Page must be an integer from 1 to 60")
-			local start = (page - 1) * PAGE_SIZE + 1
-			local finish = math.min(start + PAGE_SIZE - 1, #current.frames)
-			result.frames = table.create(math.max(0, finish - start + 1))
-			for index = start, finish do
-				result.frames[#result.frames + 1] = current.frames[index]
-			end
-			result.page = page
-			result.nextPage = if finish < #current.frames then page + 1 else nil
-			if page == 1 then
-				result.counters = table.clone(current.counters)
-				result.memoryStart = current.memoryStart
-			end
-			return result
+		local current = capture
+		assert(current, "Nothing was measured in this runtime; `rbx perf --seconds 5` with --player 1, --server or neither (Edit) measures")
+		assert(params.captureId == nil or params.captureId == current.id, `This runtime holds capture {current.id}, not {params.captureId}; leave --capture out to use it`)
+		finish(current)
+		local result = {}
+		if current.bytes then
+			pages = { id = current.id, bytes = current.bytes, read = context.trace.read }
+			result = api.page({ captureId = current.id, page = 1 })
 		end
-		local intervals = table.create(#current.frames)
-		local total = 0
-		local slowest = {}
-		for index, row in current.frames do
-			local interval = row[2]
-			intervals[index] = interval
+		result.ok, result.runtimeId, result.captureId, result.metadata = true, context.runtimeId, current.id, current.metadata
+		local intervals, total = current.intervals, 0
+		for _, interval in intervals do
 			total += interval
-			local position = #slowest + 1
-			while position > 1 and interval > slowest[position - 1].intervalMs do
-				position -= 1
-			end
-			if position <= 5 then
-				local frame = { frame = index, elapsedMs = rounded(row[1]), intervalMs = rounded(interval) }
-				for column = 3, #row do
-					frame[current.columns[column]] = rounded(row[column])
-				end
-				table.insert(slowest, position, frame)
-				if #slowest > 5 then
-					table.remove(slowest)
-				end
-			end
 		end
 		table.sort(intervals)
-		if #intervals > 0 then
-			result.fps = rounded(#intervals * 1000 / total)
-			result.heartbeatMs = {
-				mean = rounded(total / #intervals), p50 = rounded(intervals[math.ceil(#intervals * 0.5)]),
-				p95 = rounded(intervals[math.ceil(#intervals * 0.95)]), max = rounded(intervals[#intervals]),
-			}
-		end
-		result.slowestFrames = slowest
-		if not current.active then
-			result.slowestScripts, result.scriptsMissing = current.scripts, current.scriptsMissing
-			result.memory = memory()
-		end
+		local _, counters, unavailable = fields()
+		result.measured = {
+			seconds = current.seconds, side = if context.edit then "edit" elseif context.client then "client" else "server",
+			viewport = current.viewport, held = current.held,
+			heartbeat = if #intervals > 0 then {
+				fps = rounded(#intervals * 1000 / total), p50Ms = rounded(intervals[math.ceil(#intervals * 0.5)]),
+				p95Ms = rounded(intervals[math.ceil(#intervals * 0.95)]), maxMs = rounded(intervals[#intervals]),
+			} else nil,
+			counters = readFields(counters, 1), unavailable = unavailable, luauMb = luauMb(),
+			earlierFrames = current.earlierFrames, scripts = current.scripts, scriptsMissing = current.scriptsMissing, traceMissing = current.traceMissing,
+		}
 		return result
 	end
 
 	function api.cleanup()
-		clearMicro()
-		if capture then
-			if capture.profiling then
-				capture.profiling = false
-				pcall(profileScripts, "Stop")
+		clearPages()
+		if capture and capture.active then
+			capture.active = false
+			capture.connection:Disconnect()
+			if capture.drawing then
+				capture.drawing()
 			end
-			stop(capture, "runtime-ended")
+			if capture.timer then
+				context.cancel(capture.timer)
+			end
+			if capture.profiling then
+				stopScripts(capture)
+			end
 		end
+		pcall(context.trace.release)
 		capture = nil
 	end
 

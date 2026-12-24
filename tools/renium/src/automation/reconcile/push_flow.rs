@@ -3693,6 +3693,9 @@ pub(crate) fn push_targeted(
         || args.upsert_instances_only;
     let written = Arc::default();
     args.written_stores = Some(Arc::clone(&written));
+    if !args.replace_studio {
+        args.last_sync = Some(synced_files(context, bridge)?.hashes);
+    }
     args.dropped = dropped_since_last_sync(context, bridge, &args, &paths)?.map(Arc::new);
     let summary = push_targeted_inner(context, bridge, args)?;
     if !push_applied_nothing(&summary) && summary.get("verified") != Some(&Value::Bool(false)) {

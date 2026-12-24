@@ -78,7 +78,7 @@ pub(super) fn say_held(result: &mut Value, player: Option<&str>) {
         )
     };
     *held = json!(format!(
-        "Studio drew {drawn} of {fps} frames a second, as its window is not the active one. These times leave out the drawing of the others and compare only with times held like this. {way}"
+        "Studio drew {drawn} of {fps} frames a second, as its window is not the active one. What was measured leaves out the drawing of the others and compares only with what was held like this. {way}"
     ));
 }
 
