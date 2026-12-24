@@ -3313,9 +3313,8 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
         /// The text of `Shared` at the last sync, in the files and in
         /// Studio; empty where it has none.
         shared: [&'a str; 3],
-        /// The text of `Shared` this sends, or the conflict that keeps
-        /// everything back.
-        sends: std::result::Result<Option<&'a str>, &'a str>,
+        /// The conflict that keeps everything back.
+        conflict: Option<&'a str>,
     }
     let store = PathBuf::from("instances/ReplicatedStorage.renium");
     let shared = PathBuf::from("src/ReplicatedStorage/Shared.luau");
@@ -3345,11 +3344,11 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
         edits_a_script: true,
         deletes: &["Removed"],
         shared: [""; 3],
-        sends: Ok(None),
+        conflict: None,
     };
-    let of_script = |shared, sends| Case {
+    let of_script = |shared, conflict| Case {
         shared,
-        sends,
+        conflict,
         ..first
     };
     let cases = [
@@ -3369,8 +3368,8 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
             synced: None,
             studio: another_class,
             deletes: &[],
-            sends: Err(
-                "different classes for ReplicatedStorage.Kept: Studio has \"Model\", the files have \"Folder\"",
+            conflict: Some(
+                "has different classes for ReplicatedStorage.Kept: Studio has \"Model\", the files have \"Folder\"",
             ),
             ..first
         },
@@ -3381,25 +3380,17 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
             ..first
         },
         of_script(
-            [
-                "one\ntwo\nthree\n",
-                "ONE\ntwo\nthree\n",
-                "one\ntwo\nTHREE\n",
-            ],
-            Ok(Some("ONE\ntwo\nTHREE\n")),
-        ),
-        of_script(
             ["one\n", "files\n", "studio\n"],
-            Err("src/ReplicatedStorage/Shared.luau"),
+            Some("src/ReplicatedStorage/Shared.luau changed on both sides"),
         ),
-        of_script(["one\n", "one\n", ""], Ok(None)),
+        of_script(["one\n", "one\n", ""], None),
         of_script(
             ["one\n", "files\n", ""],
-            Err("Shared.luau: the files changed it and Studio removed it"),
+            Some("Shared.luau: the files changed it and Studio removed it"),
         ),
         of_script(
             ["one\n", "", "studio\n"],
-            Err("Shared.luau: Studio changed it and the files removed it"),
+            Some("Shared.luau: Studio changed it and the files removed it"),
         ),
     ];
     for (index, case) in cases.into_iter().enumerate() {
@@ -3444,7 +3435,6 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
         }
         let sent = Arc::new(Mutex::new(None));
         let seen = Arc::clone(&sent);
-        let file = shared.clone();
         MUTATION.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(move |_, input| {
                 let deleted = input
@@ -3454,10 +3444,7 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
                     .flat_map(|change| &change.instances)
                     .filter_map(|instance| instance.path_segments.last().cloned())
                     .collect::<Vec<_>>();
-                let changed = input.plan.changed_paths.clone();
-                let text = fs::read_to_string(input.args.project.project_root.join(&file));
-                let text = text.ok().filter(|_| changed.contains(&file));
-                *seen.lock().unwrap() = Some((changed, deleted, text));
+                *seen.lock().unwrap() = Some((input.plan.changed_paths.clone(), deleted));
                 Ok(StagedPushResult {
                     generated: ProjectSnapshot::default(),
                     summary: Map::from_iter([("heldForReview".into(), json!(true))]),
@@ -3473,22 +3460,19 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
             args,
         )?;
         let sent = sent.lock().unwrap().take();
-        let text = match case.sends {
-            Ok(text) => text,
-            Err(conflict) => {
-                assert!(sent.is_none(), "{index}");
-                assert_eq!(answer["ok"], false, "{index}");
-                let listed = answer["conflicts"].to_string().replace("\\\"", "\"");
-                assert!(listed.contains(conflict), "{index}: {listed}");
-                continue;
-            }
-        };
-        let note = answer["note"].as_str().unwrap();
+        if let Some(conflict) = case.conflict {
+            assert!(sent.is_none(), "{index}");
+            assert_eq!(answer["ok"], false, "{index}");
+            let listed = answer["conflicts"].to_string().replace("\\\"", "\"");
+            assert!(listed.contains(conflict), "{index}: {listed}");
+            continue;
+        }
+        let note = answer.get("note").and_then(Value::as_str);
         assert!(
-            note.starts_with(
+            note.is_some_and(|note| note.starts_with(
                 "Studio has changes of its own in ReplicatedStorage, which this push left alone. `rbx pl -s ReplicatedStorage`"
-            ),
-            "{index}: {note}"
+            )),
+            "{index}: {answer:?}"
         );
         assert_eq!(sent.is_some(), case.edits_a_script, "{index}");
         assert_eq!(
@@ -3496,8 +3480,8 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
             !case.edits_a_script,
             "{index}"
         );
-        if let Some((paths, deleted, merged)) = sent {
-            assert_eq!(merged.as_deref(), text, "{index}");
+        if let Some((paths, deleted)) = sent {
+            assert!(!paths.contains(&shared), "{index}: {paths:?}");
             assert!(paths.contains(&mine), "{index}: {paths:?}");
             assert!(!paths.contains(&theirs), "{index}: {paths:?}");
             assert_eq!(deleted, case.deletes, "{index}");

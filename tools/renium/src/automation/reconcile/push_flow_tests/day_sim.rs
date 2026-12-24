@@ -1147,8 +1147,14 @@ impl<'a> Day<'a> {
         match kind {
             0..=5 if !lost.paths.is_empty() => {
                 let mut args = automation_push_args(self.context, &json!({}), false)?;
-                let paths = lost.paths.iter().map(|path| self.root.join(path));
-                args.changed_paths = paths.collect();
+                // Scripts alone go by the route of single files; the push of
+                // everything sends them again too.
+                let by_store = lost
+                    .paths
+                    .iter()
+                    .any(|path| crate::snapshot::export::is_store_path(path));
+                let paths = lost.paths.iter().filter(|_| by_store);
+                args.changed_paths = paths.map(|path| self.root.join(path)).collect();
                 log.push(format!("lost work {:?}", lost.paths));
                 self.push(args, None, true)
             }
@@ -1197,11 +1203,14 @@ impl<'a> Day<'a> {
         lost: bool,
     ) -> Result<Answer> {
         let replaces = args.replace_studio;
-        follow_before_push(self.context, self.bridge, &mut args)?;
-        let answer = match selected_push_delta_services(self.context, &args)? {
-            Some(services) => push_project_delta(self.context, self.bridge, &services, args, None),
-            None => push_project_replacement(self.context, self.bridge, &sync_services(), args),
-        };
+        let answer = follow_before_push(self.context, self.bridge, &mut args).and_then(|()| {
+            match selected_push_delta_services(self.context, &args)? {
+                Some(services) => {
+                    push_project_delta(self.context, self.bridge, &services, args, None)
+                }
+                None => push_project_replacement(self.context, self.bridge, &sync_services(), args),
+            }
+        });
         let (held, text) = match answer {
             Ok(mut answer) => {
                 note_sent_again(self.context, self.bridge, &mut answer)?;
@@ -1466,6 +1475,7 @@ impl<'a> Day<'a> {
             .filter(|mark| after[1].contains_key(*mark) && !self.leaving.contains(*mark))
         {
             self.synced.insert(mark.clone());
+            self.saved_own.remove(mark);
             for dropped in &mut self.dropped {
                 dropped.remove(mark);
             }
