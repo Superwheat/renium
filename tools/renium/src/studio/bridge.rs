@@ -2472,7 +2472,7 @@ impl BridgeServer {
                     request.get("action").and_then(Value::as_str) == Some("stop");
                 apply(&request).map(|peer| (peer, should_close_toolbar))
             })();
-            #[cfg(any(windows, target_os = "macos"))]
+            #[cfg(windows)]
             let applied = applied.and_then(|(peer, should_close_toolbar)| {
                 if !should_close_toolbar {
                     return Ok(());
@@ -2490,7 +2490,7 @@ impl BridgeServer {
                     Ok(())
                 })()
             });
-            #[cfg(not(any(windows, target_os = "macos")))]
+            #[cfg(not(windows))]
             let applied = applied.map(|_| ());
             if let Err(error) = &applied {
                 eprintln!("[renium] failed to restore device simulator state: {error:#}");

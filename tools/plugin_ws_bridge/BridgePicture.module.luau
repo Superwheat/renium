@@ -2,6 +2,8 @@ local AssetService = game:GetService("AssetService")
 local CaptureService = game:GetService("CaptureService")
 local CoreGui = game:GetService("CoreGui")
 local EncodingService = game:GetService("EncodingService")
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
 local StarterGui = game:GetService("StarterGui")
 local StudioService = game:GetService("StudioService")
 
@@ -34,7 +36,7 @@ function BridgePicture.create(chunking, context)
 		if screen == nil then
 			return take()
 		end
-		context.move(screen, StarterGui)
+		context.move(screen, if RunService:IsRunning() then Players.LocalPlayer.PlayerGui else StarterGui)
 		local taken = take()
 		context.move(screen, CoreGui)
 		return taken

@@ -191,7 +191,7 @@ local playerScripts = newInstance("PlayerScripts")
 local services = {
 	ServerScriptService = newInstance("ServerScriptService"),
 	Players = { LocalPlayer = { FindFirstChildOfClass = function() return playerScripts end } },
-	ChangeHistoryService = { GetCanRedo = function() return false end, SetWaypoint = function() end },
+	ChangeHistoryService = { GetCanRedo = function() return false end, GetCanUndo = function() return false end, SetWaypoint = function() end },
 	HttpService = HttpService,
 	LogService = {
 		MessageOut = {
@@ -230,6 +230,7 @@ local function run(role, code, timeoutSeconds, names, file)
 		BridgeWatchdog = moduleNamed("BridgeWatchdog"),
 		BridgePlayNames = moduleNamed("BridgePlayNames"),
 		BridgeMachines = moduleNamed("BridgeMachines"),
+		BridgeUnits = moduleNamed("BridgeUnits"),
 		BridgeRun = moduleNamed("BridgeRun"),
 	}
 	local values = {

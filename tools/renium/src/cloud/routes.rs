@@ -2262,8 +2262,8 @@ const METRIC_SHAPES: &[&str] = &["--compact", "--nonzero", "--summary", "--group
 static COMPOSITES: &[(&str, &str, &str, &[&str])] = &[
     (
         "server",
-        "logs VERSION [JOB...]",
-        "group duplicate logs across up to 128 jobs, --active for active jobs only",
+        "logs [VERSION] [JOB...]",
+        "group duplicate logs across up to 128 jobs, --active for active jobs only; without VERSION those of the servers that run now",
         &["--grep TEXT", "--severity LEVEL", "--active"],
     ),
     (

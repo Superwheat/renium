@@ -3085,7 +3085,7 @@ fn target_has_inline_scripts(
         })
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct LinkCFrame {
     pub(crate) position: [f64; 3],
     pub(crate) rotation: [[f64; 3]; 3],
@@ -3245,7 +3245,7 @@ impl LinkCFrame {
 /// built from them by transposition spreads that drift to every part it
 /// moves, growing with each propagation. Rebuilds the matrix from its right
 /// vector so moved models are placed by proper rotations.
-fn orthonormalized(rotation: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+pub(crate) fn orthonormalized(rotation: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
     let column = |index: usize| [rotation[0][index], rotation[1][index], rotation[2][index]];
     let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
     let normalized = |a: [f64; 3]| {

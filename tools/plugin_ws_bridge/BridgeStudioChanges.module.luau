@@ -72,6 +72,7 @@ type ExpectedValue = {
 type ExpectedValueQueue = { ExpectedValue }
 type ExpectedInstanceEvent = {
 	active: boolean,
+	writing: boolean?,
 	fingerprint: string?,
 	cameraFovProperty: string?,
 	cameraFovValue: number?,
@@ -1346,7 +1347,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 					then BridgeValueEquality.valuesEqual((instance :: any)[event.cameraFovProperty], event.cameraFovValue)
 					elseif event.tolerantProperty
 					then BridgeValueEquality.valuesEqual((instance :: any)[event.tolerantProperty], event.tolerantValue)
-					else event.fingerprint == nil or event.fingerprint == fingerprint)
+					else event.writing or event.fingerprint == nil or event.fingerprint == fingerprint)
 				and (not event.matchParent or event.parent == parent)
 			then
 				event.active = false
@@ -6136,6 +6137,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			response.nativeAttributeRelay = prepareNativeAttributeRelay(services)
 		end
 		if params.includeGenerations == true then
+			local history = game:GetService("ChangeHistoryService")
+			local canUndo, last = history:GetCanUndo()
+			response.edited = canUndo and last ~= "rbx l (read)" or history:GetCanRedo()
 			local generations = {}
 			local checkpointGenerations = {}
 			for _, serviceName in ipairs(responseServices) do

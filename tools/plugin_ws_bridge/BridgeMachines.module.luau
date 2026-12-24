@@ -45,15 +45,17 @@ end
 
 -- How far a joint's two attachments are from where it holds them.
 local function apart(joint)
-	local from, to = joint.Attachment0, joint.Attachment1
-	if from == nil or to == nil then
+	local from, to, onLine = joint.Attachment0, joint.Attachment1, ON_LINE[joint.ClassName]
+	if from == nil or to == nil or not (onLine or ON_POINT[joint.ClassName]) then
 		return 0
 	end
 	local way = to.WorldPosition - from.WorldPosition
-	if ON_LINE[joint.ClassName] then
-		way -= from.WorldAxis * way:Dot(from.WorldAxis)
-	end
-	return way.Magnitude
+	return (if onLine then way - from.WorldAxis * way:Dot(from.WorldAxis) else way).Magnitude
+end
+
+local function rootOf(attachment)
+	local part = attachment and attachment:FindFirstAncestorWhichIsA("BasePart")
+	return part and part.AssemblyRootPart
 end
 
 -- How far a joint turns its second part over when the game runs.
@@ -164,6 +166,7 @@ end
 -- runs each frame, `lines()` tells what it did.
 function BridgeMachines.watch(target)
 	local seat, onServer = seatOf(target), RunService:IsServer()
+	local isBody = target:FindFirstChildOfClass("Humanoid") ~= nil
 	local body, parts, joints, homes = nil, {}, {}, {}
 	local elapsed, sinceStep, sinceRead = 0, 0, 1
 	local last, way, upright, push = nil, nil, nil, nil
@@ -197,7 +200,7 @@ function BridgeMachines.watch(target)
 	local function readParts()
 		parts, joints = partsOf(target), {}
 		for _, joint in target:QueryDescendants("Constraint") do
-			if ON_POINT[joint.ClassName] or ON_LINE[joint.ClassName] then
+			if not ALONE[joint.ClassName] then
 				table.insert(joints, joint)
 			end
 		end
@@ -235,14 +238,29 @@ function BridgeMachines.watch(target)
 		return swing.flips > 6
 	end
 
+	-- What welds and joints hold together is one piece.
 	local function countPieces()
-		local roots, count, moving = {}, 0, false
+		local holders, count, moving = {}, 0, false
 		for _, part in parts do
 			local root = part.Parent and part.AssemblyRootPart
-			if root and not roots[root] then
-				roots[root] = true
+			if root and not holders[root] then
+				holders[root] = root
 				count += 1
 				moving = moving or not root.Anchored and root.AssemblyLinearVelocity.Magnitude > 0.5
+			end
+		end
+		local function pieceOf(root)
+			while root and holders[root] ~= root do
+				root = holders[root]
+			end
+			return root
+		end
+		for _, joint in joints do
+			local one = joint.Parent and joint.Enabled and pieceOf(rootOf(joint.Attachment0))
+			local other = one and pieceOf(rootOf(joint.Attachment1))
+			if other and one ~= other then
+				holders[one] = other
+				count -= 1
 			end
 		end
 		pieces.from, pieces.of = pieces.from or count, pieces.of or #parts
@@ -591,7 +609,7 @@ function BridgeMachines.watch(target)
 			table.insert(lines, speedLine(top))
 			table.insert(lines, turnLine(top))
 			table.insert(lines, airLine())
-			table.insert(lines, tiltLine())
+			table.insert(lines, if isBody then nil else tiltLine())
 			table.insert(lines, if seat then nil else stopLine(false))
 		elseif not (body.Anchored or broke or worst.held) then
 			table.insert(lines, `did not move in {rounded(elapsed)} s`)

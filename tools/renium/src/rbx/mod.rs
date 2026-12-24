@@ -1,4 +1,5 @@
 pub(crate) mod decode;
+pub(crate) mod design;
 pub(crate) mod encode;
 pub(crate) mod given;
 pub(crate) mod model;

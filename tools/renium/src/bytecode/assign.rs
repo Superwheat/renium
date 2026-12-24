@@ -13,8 +13,8 @@ use rbx_reflection::DataType;
 use serde_json::{Value, json};
 
 use crate::bytecode::edit::{
-    ReadBack, cframe_with_part, container_place, is_whole_place, move_container, part_of_property,
-    part_of_value, place_name, places_container,
+    ReadBack, cframe_with_part, container_place, ensure_creatable_class, is_whole_place,
+    move_container, part_of_property, part_of_value, place_name, places_container,
 };
 use crate::bytecode::search::{ClassProperty, entry, part_of, with_part, without_part};
 use crate::bytecode::value_text::{Place, value_text};
@@ -22,14 +22,16 @@ use crate::bytecode::{
     closest_property_names, fold_derived_property, instance_paths, names_property,
     reflected_property_names, stored_property_edit,
 };
+use crate::editor::document::is_protected_engine_container;
 use crate::editor::paths::StorePaths;
 use crate::editor::review::is_engine_managed_editor_property;
+use crate::editor::sync::is_lua_source_class;
 use crate::editor::types::EditedValues;
 use crate::project::package_links::LinkCFrame;
 use crate::rbx::decode::{json_number_f64, rbx_reflection_class_is_a};
 use crate::rbx::encode::{
-    guessed_type, json_numbers, physical_hint, rbx_property_descriptor, typed_like,
-    typed_store_property_value,
+    guessed_type, json_numbers, physical_hint, rbx_logical_property_name, rbx_property_descriptor,
+    typed_like, typed_store_property_value,
 };
 use crate::rbx::given::{Reads, given_text};
 use crate::settings::bytecode::{SettingsBytecode, SettingsBytecodeInstance};
@@ -140,6 +142,13 @@ impl Edits {
         self.read.add(place, false);
         let id = document.instances[container].settings_id.clone();
         self.read.places.insert(id, pivot.clone());
+    }
+
+    /// Notes what this has of the instance `id` in `others`, where it is `now`.
+    pub(crate) fn give(&mut self, id: &str, others: &mut Self, now: &str) {
+        if let Some(set) = self.ids.remove(id) {
+            others.note(now, self.sets[set].iter().cloned());
+        }
     }
 
     /// Forgets the instances whose ids are not among `left`.
@@ -338,6 +347,50 @@ pub(crate) fn places(
     places_container(instance, base) && names_property(instance, base, scope)
 }
 
+/// Whether an assignment changes the class of its instance. It comes before
+/// the others, which may give values only the new class has.
+pub(crate) fn is_class(name: &str) -> bool {
+    name.eq_ignore_ascii_case("ClassName")
+}
+
+/// Gives the instance at `index` the class `value` names, and takes the values
+/// that class does not have.
+fn change_class(document: &mut SettingsBytecode, index: usize, value: Value) -> Result<Assigned> {
+    let class = (given_text(&value).or_else(|| value.as_str()))
+        .context("ClassName takes the name of a class")?;
+    let class = class.trim_matches('"');
+    ensure_creatable_class(class)?;
+    let instance = &document.instances[index];
+    let (name, held) = (&instance.name, &instance.class_name);
+    if instance.parent_index.is_none() || is_protected_engine_container(document, index) {
+        bail!("{name} is Roblox's own {held} and stays one");
+    }
+    if is_lua_source_class(held) != is_lua_source_class(class) {
+        bail!(
+            "{name} is a {held}, which cannot become a {class}: only one of the two holds a script. Add the {class} and move what is in {name}"
+        );
+    }
+    let database = rbx_reflection_database::get().context("Failed to load Roblox reflection DB")?;
+    let has = |class: &str, name: &str| rbx_logical_property_name(database, class, name).is_some();
+    let others = (instance.properties.keys())
+        .filter(|name| has(held, name) && !has(class, name))
+        .cloned()
+        .collect::<Vec<_>>();
+    let properties = &mut document.instances[index].properties;
+    properties.retain(|name, _| !others.contains(name));
+    let class_name = || "ClassName".to_string();
+    Ok(Assigned::Value {
+        named: class_name(),
+        stored: class_name(),
+        live: class_name(),
+        value: json!(class),
+        scope: PropertyScope::Auto,
+        others,
+        renamed: false,
+        guessed: None,
+    })
+}
+
 /// Reads one assignment to the instance at `rows[0]`; where it `places` that
 /// one, `rows` is its whole subtree.
 pub(crate) fn assign(
@@ -356,6 +409,9 @@ pub(crate) fn assign(
         sign,
         scope,
     } = read_name(instance, name, scope);
+    if scope != PropertyScope::Attribute && is_class(name) {
+        return change_class(document, index, value);
+    }
     let of_property = || names_property(instance, base, scope);
     if let Some(own) = place_in_world(class_name, base).filter(|_| of_property()) {
         let base = base.to_string();
