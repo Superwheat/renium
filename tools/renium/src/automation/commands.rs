@@ -1229,6 +1229,10 @@ fn record_action(
     let offsets = frame_offsets(times)?;
     let last = offsets.iter().max().copied().unwrap_or_default();
     let started = Instant::now();
+    let instead = match what["view"].is_null() {
+        true => "`rbx inp click PATH shot A.png`",
+        false => "`rbx l LUAU` and then `rbx sc --no-settle`",
+    };
     what["audio"] = json!(false);
     what["maxSeconds"] = json!(120);
     let recording = daemon_result(op::RECORD_START, project, what, false, None)?;
@@ -1241,9 +1245,8 @@ fn record_action(
     };
     if let Some(no_video) = recording["note"].as_str() {
         end(None)?;
-        bail!(
-            "Nothing was done: {no_video}. Take pictures instead, as `rbx inp click PATH shot A.png`"
-        );
+        let why = no_video.split(';').next().unwrap_or(no_video);
+        bail!("Nothing was done: {why}. Take pictures instead, as {instead}");
     }
     let action = Instant::now();
     let mut outcome = dispatch(&recording);
@@ -1937,6 +1940,19 @@ mod open_check_tests {
         let outcome = record_action("0", None, json!({}), |_| bail!("no input"));
         crate::daemon::TEST_DAEMON.set(None);
         assert_eq!(outcome.unwrap_err().to_string(), "no input");
+
+        crate::daemon::TEST_DAEMON.set(Some(|_, _| {
+            json!({ "recordingId": "r", "note": "Not allowed, so there is no video; `rbx re` tells more" })
+        }));
+        for (what, instead) in [
+            (json!({}), "`rbx inp click PATH shot A.png`"),
+            (json!({ "view": {} }), "`rbx sc --no-settle`"),
+        ] {
+            let refused = record_action("0", None, what, |_| unreachable!()).unwrap_err();
+            let refused = refused.to_string();
+            assert!(refused.contains("so there is no video. Take") && refused.ends_with(instead));
+        }
+        crate::daemon::TEST_DAEMON.set(None);
     }
 
     #[test]
