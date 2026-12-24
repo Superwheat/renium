@@ -217,6 +217,17 @@ int main()
     REQUIRE(shownAs == SW_HIDE);
     observedForegroundPid = selfPid;
     REQUIRE(asks() && shownAs == SW_SHOW && movedWith == SWP_NOSIZE && ownCalls == 1);
+
+    // Nor does one the user opened give a view the focus, with which its game holds the mouse.
+    rootPid = 0;
+    for (DWORD front : {selfPid + 1, DWORD{0}})
+    {
+        observedForegroundPid = front;
+        REQUIRE(!Own::onFocus(mainWindow) && Own::onRaise(mainWindow));
+    }
+    observedForegroundPid = selfPid;
+    REQUIRE(Own::onFocus(mainWindow) == mainWindow);
+    rootPid = selfPid;
     observedForegroundPid = selfPid + 1;
 
     CREATESTRUCTW cs{};
@@ -525,57 +536,30 @@ int main()
     observedTime += 15001;
     REQUIRE(ReniumLaunchHook(HCBT_ACTIVATE, reinterpret_cast<WPARAM>(replacementWindow), reinterpret_cast<LPARAM>(&activation)) == 1);
 
-    // A game in the background neither holds, moves nor hides the mouse. It gets
-    // what it asked for with the user's first move over it in front.
+    // A game in the background neither holds, moves nor hides the mouse, nor
+    // frees it for the game in front; nothing in front counts as the background.
     using Mouse = OwnCalls<0>;
-    static RECT held{};
     static bool holds = false;
     static int pointed = 0;
     static HCURSOR drawn = nullptr;
-    Mouse::hold = [](const RECT* area) -> BOOL {
-        holds = area != nullptr;
-        held = area ? *area : RECT{};
-        return TRUE;
-    };
-    Mouse::point = [](int, int) -> BOOL { return ++pointed > 0; };
+    Mouse::hold = [](const RECT* area) -> BOOL { holds = area; return TRUE; };
+    Mouse::point = [](int, int) -> BOOL { return ++pointed; };
     Mouse::draw = [](HCURSOR cursor) -> HCURSOR { return std::exchange(drawn, cursor); };
-    const HWND view = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 100, 100, 400, 300, nullptr, nullptr, nullptr, nullptr);
-    REQUIRE(view);
-    const auto move = [](HWND over) {
-        MSG message{over, WM_MOUSEMOVE};
-        followMouse(HC_ACTION, PM_REMOVE, reinterpret_cast<LPARAM>(&message));
-    };
+    const HCURSOR arrow = LoadCursorW(nullptr, IDC_ARROW), blank = LoadCursorW(nullptr, IDC_CROSS);
     const RECT middle{300, 250, 301, 251};
-    observedForegroundPid = selfPid + 1;
-    move(view);
-    REQUIRE(Mouse::onHold(&middle) && !holds);
-    REQUIRE(Mouse::onPoint(300, 250) && !pointed);
-    Mouse::onDraw(nullptr);
-    REQUIRE(drawn == LoadCursorW(nullptr, IDC_ARROW));
-    move(view);
-    REQUIRE(!holds);
-    SetWindowPos(view, nullptr, 150, 120, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-    observedForegroundPid = selfPid;
-    move(mainWindow);
-    REQUIRE(!holds);
-    move(view);
-    REQUIRE(holds && held.left == 350 && held.top == 270 && held.right == 351 && held.bottom == 271);
-    REQUIRE(Mouse::onPoint(300, 250) && pointed == 1);
-    Mouse::onDraw(nullptr);
-    REQUIRE(!drawn);
-    // Asked for and given up again in the background.
-    REQUIRE(Mouse::onHold(nullptr) && !holds);
-    observedForegroundPid = selfPid + 1;
-    Mouse::onHold(&middle);
-    Mouse::onHold(nullptr);
-    observedForegroundPid = selfPid;
-    move(view);
-    REQUIRE(!holds);
-    REQUIRE(Mouse::onHold(&middle) && holds);
-    // A release in the background leaves the mouse to the program in front.
-    observedForegroundPid = selfPid + 1;
-    REQUIRE(Mouse::onHold(nullptr) && holds);
-    DestroyWindow(view);
+    for (DWORD front : {selfPid + 1, DWORD{0}, selfPid})
+    {
+        const bool own = front == selfPid;
+        observedForegroundPid = front;
+        holds = false;
+        pointed = 0;
+        REQUIRE(Mouse::onHold(&middle) && holds == own);
+        holds = true;
+        REQUIRE(Mouse::onHold(nullptr) && holds == !own);
+        REQUIRE(Mouse::onPoint(300, 250) && pointed == own);
+        Mouse::onDraw(blank);
+        REQUIRE(drawn == (own ? blank : arrow));
+    }
 
     // WM_NCDESTROY removes the window subclass cleanly.
     launchWindowProc(mainWindow, WM_NCDESTROY, 0, 0, 1, 0);
