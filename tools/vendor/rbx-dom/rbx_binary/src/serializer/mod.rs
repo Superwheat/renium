@@ -163,10 +163,7 @@ impl<'db> Serializer<'db> {
         let bindings = serializer.instance_bindings()?;
         serializer.write_header()?;
         serializer.serialize_metadata()?;
-        serializer.serialize_shared_strings()?;
-        serializer.serialize_instances()?;
-        serializer.serialize_properties()?;
-        serializer.serialize_parents()?;
+        serializer.serialize_chunks()?;
         serializer.serialize_end()?;
 
         Ok(bindings)
