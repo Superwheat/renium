@@ -308,14 +308,6 @@ static bool savedMaximized()
     return maximized(reinterpret_cast<const BYTE*>(data), size);
 }
 
-// Studio can save a maximized frame as a work-area-sized normal window.
-// Qt shifts it down to keep the title bar on screen, so compare sizes.
-static bool matchesWorkArea(RECT rect, RECT work)
-{
-    return rect.right - rect.left == work.right - work.left
-        && rect.bottom - rect.top == work.bottom - work.top;
-}
-
 // ShowWindow cannot maximize a window without activating it.
 static void maximize(HWND window)
 {
@@ -339,11 +331,7 @@ static void maximize(HWND window)
 
 static void restoreMaximized(HWND window)
 {
-    MONITORINFO info{sizeof(info)};
-    RECT rect{};
-    if (!IsIconic(window) && GetWindowRect(window, &rect)
-        && GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &info)
-        && (matchesWorkArea(rect, info.rcWork) || savedMaximized()))
+    if (!IsIconic(window) && (renium_layout::fillsWorkArea(window) || (!userSelectedStudio && savedMaximized())))
         maximize(window);
 }
 
@@ -526,7 +514,7 @@ static LRESULT CALLBACK launchWindowProc(
     {
         restoreEditLayout = false;
         const LRESULT result = DefSubclassProc(window, message, wparam, lparam);
-        if (!userSelectedStudio && IsWindowVisible(window))
+        if (IsWindowVisible(window))
             restoreMaximized(window);
         return result;
     }
@@ -869,6 +857,7 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumBootstrapCbtHook(
         STARTUPINFOW startup{};
         GetStartupInfoW(&startup);
         restoreEditLayout = (startup.dwFlags & STARTF_USESHOWWINDOW) && startup.wShowWindow == SW_SHOWNA;
+        renium_layout::repairSavedFrame();
         armCurrentThread();
         renium_layout::install();
         return handleCbtEvent(code, wparam, lparam);
@@ -920,7 +909,10 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumKeepSignIn(
     LPARAM lparam)
 {
     if (code >= 0 && !renium_sign_in::mainThread && pinModule())
+    {
+        renium_layout::repairSavedFrame();
         renium_sign_in::install();
+    }
     return CallNextHookEx(nullptr, code, wparam, lparam);
 }
 

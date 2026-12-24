@@ -415,9 +415,7 @@ impl ExportProjectStage {
         let publish_baseline = match baseline {
             _ if !clone_project_data => BTreeMap::new(),
             Some(baseline) => baseline(&publish_paths)?,
-            None => {
-                collect_publish_entries(project_root, &publish_paths, Some(SystemTime::now()))?.0
-            }
+            None => collect_publish_entries(project_root, &publish_paths)?.0,
         };
         // Loading the staged project below reads its configuration files, and a
         // temporary projection, tree nodes or mounts can read staged data too.
@@ -1195,8 +1193,7 @@ impl ExportProjectStage {
             .map(|path| project_root.join(path))
             .collect::<Vec<_>>();
         let _locks = acquire_settings_file_locks(stores.iter().map(PathBuf::as_path))?;
-        let (latest, stamps) =
-            collect_publish_entries(project_root, &concurrency_paths, Some(SystemTime::now()))?;
+        let (latest, stamps) = collect_publish_entries(project_root, &concurrency_paths)?;
         ensure_publish_entries_unchanged(&current, &latest, &concurrency_paths)?;
         log_phase("concurrency check", phase);
         let phase = Instant::now();
@@ -2586,85 +2583,130 @@ pub(crate) fn collect_publish_hashes(
     root: &Path,
     publish_paths: &[PathBuf],
 ) -> Result<BTreeMap<PathBuf, PublishEntryState>> {
-    Ok(collect_publish_entries(root, publish_paths, None)?.0)
+    PublishFiles::find(root, publish_paths)?.hashed()
 }
 
-/// What `collect_publish_hashes` finds and, where `stamped_at` is the time
-/// of this read, the stamp of each file a later write is sure to change. A
-/// stamp is read before the file's bytes, so a write after it changes the
-/// stamp or the bytes read.
+/// The files of a project that go to Studio, each with the stamp it had when
+/// it was found.
+pub(crate) struct PublishFiles {
+    states: BTreeMap<PathBuf, PublishEntryState>,
+    candidates: Vec<PublishCandidate>,
+}
+
+impl PublishFiles {
+    pub(crate) fn find(root: &Path, publish_paths: &[PathBuf]) -> Result<Self> {
+        let mut candidates = Vec::new();
+        let mut parts = config::ProjectParts::default();
+        let mut states = BTreeMap::new();
+        for relative in publish_paths {
+            if let Some(part) = parts.read(root, relative)? {
+                states.insert(relative.clone(), file_publish_state(&part));
+                continue;
+            }
+            let path = root.join(relative);
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if metadata.file_type().is_symlink() {
+                candidates.push((relative.clone(), path, PublishEntryKind::Symlink, None));
+                continue;
+            }
+            if metadata.is_file() {
+                candidates.push((
+                    relative.clone(),
+                    path,
+                    PublishEntryKind::File,
+                    file_stamp(&metadata),
+                ));
+                continue;
+            }
+            if !metadata.is_dir() {
+                continue;
+            }
+            candidates.extend(walk_publish_dir_parallel(root, &path)?);
+        }
+        Ok(Self { states, candidates })
+    }
+
+    pub(crate) fn hashed(self) -> Result<BTreeMap<PathBuf, PublishEntryState>> {
+        Ok(self.read(|_, stamp, _| Some(stamp))?.0)
+    }
+
+    /// Without those written since they were found.
+    pub(crate) fn unchanged(self) -> Result<BTreeMap<PathBuf, PublishEntryState>> {
+        let unchanged = |path: &Path, stamp, _| {
+            let now = fs::symlink_metadata(path).ok()?;
+            (file_stamp(&now) == stamp).then_some(None)
+        };
+        Ok(self.read(unchanged)?.0)
+    }
+
+    /// Reads the files. `stamped` gets the path, stamp and length read of each
+    /// and gives the stamp to go on with, or `None` to leave the file out.
+    fn read(
+        self,
+        stamped: impl Fn(&Path, Option<FileStamp>, usize) -> Option<Option<FileStamp>> + Sync,
+    ) -> Result<(
+        BTreeMap<PathBuf, PublishEntryState>,
+        BTreeMap<PathBuf, FileStamp>,
+    )> {
+        let Self {
+            mut states,
+            candidates,
+        } = self;
+        let read = |(relative, path, kind, stamp): PublishCandidate| {
+            let (state, stamp) = match kind {
+                PublishEntryKind::Directory => (PublishEntryState::Directory, None),
+                PublishEntryKind::Symlink => match unless_gone(fs::read_link(path))? {
+                    Some(target) => (PublishEntryState::Symlink(target), None),
+                    None => return Ok(None),
+                },
+                PublishEntryKind::File => {
+                    let Some(bytes) = unless_gone(fs::read(&path))? else {
+                        return Ok(None);
+                    };
+                    let Some(stamp) = stamped(&path, stamp, bytes.len()) else {
+                        return Ok(None);
+                    };
+                    (file_publish_state(&bytes), stamp)
+                }
+            };
+            Ok(Some((relative, state, stamp)))
+        };
+        let entries = crate::snapshot::import::script_io_pool().install(|| {
+            candidates
+                .into_par_iter()
+                .map(read)
+                .collect::<Result<Vec<_>>>()
+        })?;
+        let mut stamps = BTreeMap::new();
+        for (relative, state, stamp) in entries.into_iter().flatten() {
+            if let Some(stamp) = stamp {
+                stamps.insert(relative.clone(), stamp);
+            }
+            states.insert(relative, state);
+        }
+        Ok((states, stamps))
+    }
+}
+
+/// What `collect_publish_hashes` finds and the stamp of each file a later
+/// write is sure to change. A stamp is read before the file's bytes, so a
+/// write after it changes the stamp or the bytes read.
 fn collect_publish_entries(
     root: &Path,
     publish_paths: &[PathBuf],
-    stamped_at: Option<SystemTime>,
 ) -> Result<(
     BTreeMap<PathBuf, PublishEntryState>,
     BTreeMap<PathBuf, FileStamp>,
 )> {
-    let mut candidates = Vec::new();
-    let mut parts = config::ProjectParts::default();
-    let mut states = BTreeMap::new();
-    for relative in publish_paths {
-        if let Some(part) = parts.read(root, relative)? {
-            states.insert(relative.clone(), file_publish_state(&part));
-            continue;
-        }
-        let path = root.join(relative);
-        let Ok(metadata) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if metadata.file_type().is_symlink() {
-            candidates.push((relative.clone(), path, PublishEntryKind::Symlink, None));
-            continue;
-        }
-        if metadata.is_file() {
-            candidates.push((
-                relative.clone(),
-                path,
-                PublishEntryKind::File,
-                file_stamp(&metadata),
-            ));
-            continue;
-        }
-        if !metadata.is_dir() {
-            continue;
-        }
-        candidates.extend(walk_publish_dir_parallel(root, &path)?);
-    }
-    let entries = crate::snapshot::import::script_io_pool().install(|| {
-        candidates
-            .into_par_iter()
-            .map(|(relative, path, kind, quick_stamp)| {
-                let (state, stamp) = match kind {
-                    PublishEntryKind::Directory => (PublishEntryState::Directory, None),
-                    PublishEntryKind::Symlink => match unless_gone(fs::read_link(path))? {
-                        Some(target) => (PublishEntryState::Symlink(target), None),
-                        None => return Ok(None),
-                    },
-                    PublishEntryKind::File => {
-                        let Some(bytes) = unless_gone(fs::read(&path))? else {
-                            return Ok(None);
-                        };
-                        let stamp = quick_stamp.zip(stamped_at).and_then(|(stamp, read_at)| {
-                            let (len, modified) = stamp;
-                            let age = read_at.duration_since(modified).ok()?;
-                            (len == bytes.len() as u64 && age > STAMP_SETTLES).then_some(stamp)
-                        });
-                        (file_publish_state(&bytes), stamp)
-                    }
-                };
-                Ok(Some((relative, state, stamp)))
-            })
-            .collect::<Result<Vec<_>>>()
-    })?;
-    let mut stamps = BTreeMap::new();
-    for (relative, state, stamp) in entries.into_iter().flatten() {
-        if let Some(stamp) = stamp {
-            stamps.insert(relative.clone(), stamp);
-        }
-        states.insert(relative, state);
-    }
-    Ok((states, stamps))
+    let read_at = SystemTime::now();
+    PublishFiles::find(root, publish_paths)?.read(|_, stamp, read| {
+        Some(stamp.filter(|(length, modified)| {
+            let age = read_at.duration_since(*modified);
+            *length == read as u64 && age.is_ok_and(|age| age > STAMP_SETTLES)
+        }))
+    })
 }
 
 type PublishCandidate = (PathBuf, PathBuf, PublishEntryKind, Option<FileStamp>);

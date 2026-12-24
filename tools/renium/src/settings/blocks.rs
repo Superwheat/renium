@@ -5285,6 +5285,22 @@ impl RowBlocks {
         Ok(())
     }
 
+    /// `RetainedRowColumns::give` of this store: only the blocks of those
+    /// rows are read.
+    pub(super) fn give(
+        &self,
+        document: &mut SettingsBytecode,
+        rows: &[usize],
+        name: &str,
+    ) -> Result<()> {
+        let named = |held: &str| held == name;
+        self.store
+            .read(rows, READ_AHEAD_BLOCKS, named, |row, values| {
+                document.instances[row].properties.extend(values.properties);
+                Ok(true)
+            })
+    }
+
     /// `RetainedRowColumns::project_properties` of this store, read on a
     /// budget of its own as the v11 columns are. Only the named properties
     /// are decoded, and of the pool only the entries their values name.

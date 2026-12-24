@@ -2131,7 +2131,6 @@ pub(crate) fn fill_engine_geometry_from_cache(dom: &mut RbxWeakDom, geometry: &E
 /// Gives the parts without a collision hull that `takes` picks the one Studio
 /// stores for a Box part.
 pub(crate) fn fill_box_hulls(dom: &mut RbxWeakDom, takes: fn(&rbx_dom_weak::Instance) -> bool) {
-    let key = rbx_dom_weak::Ustr::from(COLLISION_HULL_PROPERTY);
     let boxed = dom
         .descendants()
         .filter(|instance| {
@@ -2140,13 +2139,17 @@ pub(crate) fn fill_box_hulls(dom: &mut RbxWeakDom, takes: fn(&rbx_dom_weak::Inst
                 && takes(instance)
         })
         .map(|instance| instance.referent())
-        .collect::<Vec<_>>();
-    for referent in boxed {
-        if let Some(instance) = dom.get_by_ref_mut(referent) {
-            instance.properties.insert(
-                key,
-                RbxVariant::SharedString(RbxSharedString::new(BOX_COLLISION_HULL.to_vec())),
-            );
+        .collect();
+    give_box_hulls(dom, boxed);
+}
+
+fn give_box_hulls(dom: &mut RbxWeakDom, parts: Vec<RbxRef>) {
+    let key = rbx_dom_weak::Ustr::from(COLLISION_HULL_PROPERTY);
+    let hull = RbxSharedString::new(BOX_COLLISION_HULL.to_vec());
+    for part in parts {
+        if let Some(part) = dom.get_by_ref_mut(part) {
+            let hull = RbxVariant::SharedString(hull.clone());
+            part.properties.insert(key, hull);
         }
     }
 }
@@ -2190,30 +2193,58 @@ fn saves_switch(
     true
 }
 
-/// Gives each WeldConstraint the offset its two parts stand at, which Studio
-/// saves with it and holds them to once the game runs: a new one has none, and
-/// that of one whose part was moved is out of date.
-fn settle_weld_offsets(dom: &mut RbxWeakDom) {
+const WELD_PROPERTIES: [&str; 4] = ["CFrame0", "Part0", "Part1", "CFrame"];
+
+/// The offset the two parts of a WeldConstraint stand at, where the weld does
+/// not hold it. Studio saves it with the weld and holds the parts to it once
+/// the game runs: a new weld has none, and that of one whose part was moved is
+/// out of date. `names` are those of `WELD_PROPERTIES`.
+fn weld_offset(
+    dom: &RbxWeakDom,
+    weld: &rbx_dom_weak::Instance,
+    [offset, part0, part1, cframe]: &[rbx_dom_weak::Ustr; 4],
+) -> Option<LinkCFrame> {
     const NEAR: f64 = 0.02;
-    let [offset, part0, part1, state, cframe] =
-        ["CFrame0", "Part0", "Part1", "State", "CFrame"].map(rbx_dom_weak::Ustr::from);
     let place = |instance: &rbx_dom_weak::Instance, name| match instance.properties.get(name)? {
         RbxVariant::CFrame(place) => Some(LinkCFrame::from(place)),
         _ => None,
     };
     let part = |weld: &rbx_dom_weak::Instance, name| match weld.properties.get(name)? {
-        RbxVariant::Ref(part) => place(dom.get_by_ref(*part)?, &cframe),
+        RbxVariant::Ref(part) => place(dom.get_by_ref(*part)?, cframe),
         _ => None,
     };
-    let welds = dom
-        .descendants()
-        .filter(|instance| instance.class == "WeldConstraint")
-        .filter_map(|weld| {
-            let stands = part(weld, &part0)?.inverse().then(part(weld, &part1)?);
-            let holds = place(weld, &offset).is_some_and(|held| held.is_near(stands, NEAR));
-            (!holds).then_some((weld.referent(), stands))
-        })
-        .collect::<Vec<_>>();
+    let stands = part(weld, part0)?.inverse().then(part(weld, part1)?);
+    let holds = place(weld, offset).is_some_and(|held| held.is_near(stands, NEAR));
+    (!holds).then_some(stands)
+}
+
+/// The last step before a place or model is written: welds hold their parts as
+/// they stand, and Box parts take their hull. Every other part keeps the hull
+/// it has; one without a hull loads in Studio as a Box part whatever the file
+/// says of it, since Studio reads the fidelity from the hull alone and cooks
+/// none on load, so the parts left that way are counted in the log.
+pub(crate) fn finish_place_dom(dom: &mut RbxWeakDom) {
+    let weld_names = WELD_PROPERTIES.map(rbx_dom_weak::Ustr::from);
+    let (mut welds, mut boxed) = (Vec::new(), Vec::new());
+    let mut by_class = std::collections::BTreeMap::<&str, (usize, usize)>::new();
+    for instance in dom.descendants() {
+        if instance.class == "WeldConstraint" {
+            let offset = weld_offset(dom, instance, &weld_names);
+            welds.extend(offset.map(|offset| (instance.referent(), offset)));
+        }
+        if !carries_collision_hull(instance.class.as_str()) {
+            continue;
+        }
+        let takes_box = !has_collision_hull(instance) && collides_as_box(instance);
+        if takes_box {
+            boxed.push(instance.referent());
+        }
+        let entry = by_class.entry(instance.class.as_str()).or_default();
+        entry.0 += 1;
+        entry.1 += usize::from(takes_box || has_collision_hull(instance));
+    }
+    let [offset, ..] = weld_names;
+    let state = rbx_dom_weak::Ustr::from("State");
     for (weld, stands) in welds {
         if let Some(weld) = dom.get_by_ref_mut(weld) {
             let properties = &mut weld.properties;
@@ -2223,25 +2254,7 @@ fn settle_weld_offsets(dom: &mut RbxWeakDom) {
             }
         }
     }
-}
-
-/// The last step before a place or model is written: welds hold their parts as
-/// they stand, and Box parts take their hull. Every other part keeps the hull
-/// it has; one without a hull loads in Studio as a Box part whatever the file
-/// says of it, since Studio reads the fidelity from the hull alone and cooks
-/// none on load, so the parts left that way are counted in the log.
-pub(crate) fn finish_place_dom(dom: &mut RbxWeakDom) {
-    settle_weld_offsets(dom);
-    fill_box_hulls(dom, collides_as_box);
-    let mut by_class = std::collections::BTreeMap::<&str, (usize, usize)>::new();
-    for instance in dom.descendants() {
-        if !carries_collision_hull(instance.class.as_str()) {
-            continue;
-        }
-        let entry = by_class.entry(instance.class.as_str()).or_default();
-        entry.0 += 1;
-        entry.1 += usize::from(has_collision_hull(instance));
-    }
+    give_box_hulls(dom, boxed);
     for (class, (parts, with_hull)) in by_class {
         if with_hull == parts {
             continue;

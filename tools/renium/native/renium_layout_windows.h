@@ -4,16 +4,20 @@
 
 #include <Windows.h>
 #include <shellapi.h>
+#include <shellscalingapi.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <cwchar>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <utility>
 
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "shcore.lib")
 #pragma comment(lib, "user32.lib")
 
 static bool holdsForeground();
@@ -225,6 +229,70 @@ static void* dockManager()
     return nullptr;
 }
 
+// In what Qt's saveGeometry writes: a big-endian frame, inclusive of its last
+// pixels, and whether the window was maximized.
+constexpr std::size_t kSavedFrame = 8, kSavedMaximized = 44;
+constexpr char kMaximized = 2;
+
+// Qt shifts a frame down to keep its title bar on screen, so only sizes count.
+static bool fillsWorkArea(LONG width, LONG height, const MONITORINFO& monitor, double scale)
+{
+    const RECT& work = monitor.rcWork;
+    return std::abs(width - (work.right - work.left) / scale) <= 1
+        && std::abs(height - (work.bottom - work.top) / scale) <= 1;
+}
+
+static bool fillsWorkArea(HWND target)
+{
+    RECT rect{};
+    MONITORINFO monitor{sizeof(monitor)};
+    return GetWindowRect(target, &rect)
+        && GetMonitorInfoW(MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST), &monitor)
+        && fillsWorkArea(rect.right - rect.left, rect.bottom - rect.top, monitor, 1);
+}
+
+static bool savedFrameFills(const wchar_t* saved, const MONITORINFO& monitor, double scale)
+{
+    LONG frame[4]{};
+    for (std::size_t at = 0; at < sizeof(frame); ++at)
+        frame[at / 4] = static_cast<LONG>(static_cast<ULONG>(frame[at / 4]) << 8 | (saved[kSavedFrame + at] & 0xFF));
+    return fillsWorkArea(frame[2] - frame[0] + 1, frame[3] - frame[1] + 1, monitor, scale);
+}
+
+// A Studio can save its maximized window as a normal one of that size. Each
+// one that opens later would then stay so, and save it again.
+static void repairSavedFrame()
+{
+    constexpr wchar_t kKey[] = L"Software\\Roblox\\RobloxStudio\\LayoutSettings", kName[] = L"window_geometry_ribbon";
+    constexpr std::wstring_view kPrefix = L"@ByteArray(";
+    wchar_t data[128]{};
+    DWORD size = sizeof(data);
+    if (RegGetValueW(HKEY_CURRENT_USER, kKey, kName, RRF_RT_REG_BINARY, nullptr, data, &size) != ERROR_SUCCESS
+        || size / sizeof(wchar_t) <= kPrefix.size() + kSavedMaximized || !std::wstring_view(data).starts_with(kPrefix))
+        return;
+    wchar_t* saved = data + kPrefix.size();
+    if (saved[kSavedMaximized] & kMaximized)
+        return;
+    std::pair<const wchar_t*, bool> wanted{saved, false};
+    EnumDisplayMonitors(
+        nullptr,
+        nullptr,
+        [](HMONITOR handle, HDC, LPRECT, LPARAM value) -> BOOL {
+            auto& [frame, fills] = *reinterpret_cast<decltype(wanted)*>(value);
+            MONITORINFO monitor{sizeof(monitor)};
+            UINT dpi = USER_DEFAULT_SCREEN_DPI, vertical = dpi;
+            GetDpiForMonitor(handle, MDT_EFFECTIVE_DPI, &dpi, &vertical);
+            fills = GetMonitorInfoW(handle, &monitor)
+                && savedFrameFills(frame, monitor, static_cast<double>(dpi) / USER_DEFAULT_SCREEN_DPI);
+            return !fills;
+        },
+        reinterpret_cast<LPARAM>(&wanted));
+    if (!wanted.second)
+        return;
+    saved[kSavedMaximized] |= kMaximized;
+    RegSetKeyValueW(HKEY_CURRENT_USER, kKey, kName, REG_BINARY, data, size);
+}
+
 static bool showsPlace()
 {
     wchar_t title[1024]{};
@@ -258,7 +326,10 @@ struct StudioKeeper : Keeper
             qt.saveGeometry(main, &layout);
         else
             qt.saveToolbars(main, &layout, 0);
-        return layout.value();
+        auto value = layout.value();
+        if (part == Geometry && value.size() > kSavedMaximized && (IsZoomed(window) || fillsWorkArea(window)))
+            value[kSavedMaximized] |= kMaximized;
+        return value;
     }
 
     void store(Part part, const std::string& value) override
