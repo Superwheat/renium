@@ -100,8 +100,8 @@ rbx rf src/ReplicatedStorage/Sounds.luau 9120386436 step.ogg     # the sounds a 
 ```
 
 - `sounds` lists what played in the clip, when, how often, how loud at the player's ear and from how far. `soundsWrong` names what did not load, played twice, was cut off or crackles.
-- `heard` is measured from the sound itself: loudness in LUFS, `hits` (the seconds at which something sets in, to compare with the frames), and gaps. Only it has what `SoundService:PlayLocalSound` and `PlayOnRemove` play.
-- Only recordings on Windows have a sound track, so only they have `heard`. It is recorded while Renium mutes Studio too; with `rbx audio off` the speakers play it meanwhile. Read `audio` and `audioError` before you hand over a clip that needs sound. `--no-audio` leaves it out.
+- `heard` is measured from the sound itself: loudness in LUFS, `hits` (the seconds at which something sets in, to compare with the frames) and `silent`, the stretches without a sound. Only it has what `SoundService:PlayLocalSound` and `PlayOnRemove` play.
+- Only recordings on Windows have a sound track, so only they have `heard`. It is recorded wherever the focus goes and while Renium mutes Studio too; with `rbx audio off` the speakers play it meanwhile. Read `audio` and `audioError` before you hand over a clip that needs sound. `--no-audio` leaves it out.
 - `rf` names sounds far louder or quieter than the rest with the `Volume` that evens them, sounds without the SoundGroup they are kept in, and in `notPublic` those that play only in their owner's games.
 
 ## Phones, tablets and screen sizes: `rbx dev`

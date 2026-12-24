@@ -7,6 +7,9 @@
 #include <cwchar>
 #include <utility>
 
+#include "../renium_audio_policy.h"
+
+static DWORD observedPid = GetCurrentProcessId();
 static DWORD observedForegroundPid = 0;
 static const wchar_t* observedForegroundClass = L"Chrome_WidgetWin_1";
 static const wchar_t* observedCursorRootClass = L"Chrome_WidgetWin_1";
@@ -30,6 +33,7 @@ static HWND const kCursorChildHwnd = reinterpret_cast<HWND>(21);
 static HWND const kCursorRootHwnd = reinterpret_cast<HWND>(22);
 static HWND const kWinEventHwnd = reinterpret_cast<HWND>(23);
 
+static DWORD fakeProcessId() { return observedPid; }
 static ULONGLONG WINAPI fakeTickCount64() { return observedTime; }
 static HWND fakeForeground() { return observedForegroundPid ? kForegroundHwnd : nullptr; }
 static DWORD fakeWindowProcess(HWND window, DWORD* pid)
@@ -112,6 +116,7 @@ static BOOL WINAPI fakeRemoveWindowSubclass(HWND, SUBCLASSPROC, UINT_PTR)
     return TRUE;
 }
 
+#define GetCurrentProcessId fakeProcessId
 #define GetForegroundWindow fakeForeground
 #define GetTickCount64 fakeTickCount64
 #define GetWindowThreadProcessId fakeWindowProcess
@@ -159,6 +164,110 @@ static LRESULT CALLBACK fakeDefault(HWND window, UINT message, WPARAM, LPARAM)
             return 1;                                                          \
         }                                                                      \
     } while (false)
+
+// A Studio as Qt tells it, and those that listen to it, of its focus.
+struct Listening
+{
+    DWORD pid;
+    int state = 2;
+    renium_layout::Slot* renium = nullptr;
+    bool playsBefore = false, playsAfter = false;
+    HANDLE recording = nullptr;
+
+    static Listening* told;
+
+    void tell(int next)
+    {
+        void* arguments[] = {nullptr, &next};
+        playsBefore = next == kActive;
+        if (renium)
+            renium->run(1, renium, this, arguments, nullptr);
+        playsAfter = next == kActive;
+    }
+
+    void enter()
+    {
+        told = this;
+        observedPid = pid;
+    }
+
+    void focus(bool focused)
+    {
+        const int next = focused ? kActive : 2;
+        if (std::exchange(state, next) == next)
+            return;
+        enter();
+        tell(next);
+    }
+
+    // Whether Studio answered the recording that begins.
+    bool record()
+    {
+        enter();
+        if (recording)
+        {
+            CloseHandle(std::exchange(recording, nullptr));
+            recordingChanged();
+            return true;
+        }
+        wchar_t name[64]{};
+        std::swprintf(name, ARRAYSIZE(name), L"Local\\renium-recorded-%lu", pid);
+        recording = CreateEventW(nullptr, TRUE, FALSE, name);
+        recordingChanged();
+        return WaitForSingleObject(recording, 0) == WAIT_OBJECT_0;
+    }
+};
+Listening* Listening::told = nullptr;
+
+// Every order in which the focus goes to Studio A, Studio B or elsewhere and a
+// recording of either (a, b) begins or ends.
+static int recordingsKeepTheirSound(DWORD selfPid)
+{
+    auto& qt = renium_layout::qt;
+    static renium_layout::Slot* slot = nullptr;
+    qt.application = []() -> void* { return Listening::told; };
+    qt.applicationState = [] { return Listening::told->state; };
+    qt.stateChanged = [](void* studio, int state) { static_cast<Listening*>(studio)->tell(state); };
+    qt.connect = [](void* connection, const void*, void**, const void*, void**, renium_layout::Slot* connected, int, const int*, const void*) {
+        slot = connected;
+        return *static_cast<void**>(connection) = connected, connection;
+    };
+    constexpr char steps[] = {'A', 'B', '-', 'a', 'b'};
+    constexpr int kSteps = 6;
+    for (int order = 0; order < 5 * 5 * 5 * 5 * 5 * 5; ++order)
+    {
+        // No process has these numbers: Windows counts them in fours.
+        Listening studios[]{{selfPid + 1}, {selfPid + 2}};
+        char taken[kSteps + 1]{};
+        for (int step = 0, rest = order; step < kSteps; ++step, rest /= 5)
+        {
+            const char what = taken[step] = steps[rest % 5];
+            bool answered = true;
+            if (what == 'a' || what == 'b')
+                answered = studios[what - 'a'].record();
+            else
+                for (int at : {0, 1})
+                    studios[at].focus(what == 'A' + at);
+            for (auto& studio : studios)
+            {
+                studio.renium = slot;
+                const bool focused = studio.state == kActive;
+                const bool plays = focused || studio.recording;
+                const bool heard = plays && !renium_audio::Muted(4, 2, 1, focused);
+                if (answered && studio.playsBefore == plays && studio.playsAfter == plays && heard == focused)
+                    continue;
+                std::fprintf(stderr, "FAILED after %s: Studio %c plays %d and %d\n",
+                    taken, static_cast<char>('A' + (&studio - studios)), studio.playsBefore, studio.playsAfter);
+                return 1;
+            }
+        }
+        for (auto& studio : studios)
+            if (studio.recording)
+                CloseHandle(studio.recording);
+    }
+    observedPid = selfPid;
+    return 0;
+}
 
 int main()
 {
@@ -564,6 +673,8 @@ int main()
         Mouse::onDraw(blank);
         REQUIRE(drawn == (own ? blank : arrow));
     }
+
+    REQUIRE(recordingsKeepTheirSound(selfPid) == 0);
 
     // WM_NCDESTROY removes the window subclass cleanly.
     launchWindowProc(mainWindow, WM_NCDESTROY, 0, 0, 1, 0);

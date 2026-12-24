@@ -629,6 +629,7 @@ fn build_windows(out_dir: &Path, native_digest: &str) {
         "native/renium_layout_policy.h".to_string(),
         "native/renium_layout_windows.h".to_string(),
         "native/renium_sign_in_windows.h".to_string(),
+        "native/renium_shader_cache_windows.h".to_string(),
         source.display().to_string(),
         "native/renium_studio_reader.h".to_string(),
         "native/renium_studio_observation.h".to_string(),
@@ -1113,6 +1114,8 @@ fn main() {
         "windows" => {
             let sign_in = Path::new("native/tests/sign_in_windows.cpp");
             build_native_test(&out_dir, "sign-in", sign_in, &native_digest);
+            let shader_cache = Path::new("native/tests/shader_cache_windows.cpp");
+            build_native_test(&out_dir, "shader-cache", shader_cache, &native_digest);
             build_windows(&out_dir, &native_digest);
             embed_windows_manifest(&out_dir);
         }
