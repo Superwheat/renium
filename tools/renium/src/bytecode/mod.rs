@@ -475,6 +475,14 @@ fn placed_scripts(path: &Path, document: &SettingsBytecode) -> Result<Option<Set
         let removals = from.filter(|from| !writes.contains_key(from));
         apply_file_mutations(&writes, &removals.collect::<Vec<_>>())?;
     }
+    let rows = |store: &SettingsBytecode| {
+        let rows = store.instances.iter();
+        rows.map(|row| (row.settings_id.clone(), row.class_name.clone()))
+            .collect::<BTreeSet<_>>()
+    };
+    let (before, after) = (rows(document), rows(&merged));
+    let taken_in = before.symmetric_difference(&after);
+    crate::app::context::note_taken_in(taken_in.map(|(id, _)| id.clone()));
     Ok(Some(merged))
 }
 
