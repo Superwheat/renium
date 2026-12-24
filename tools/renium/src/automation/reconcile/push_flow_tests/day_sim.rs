@@ -87,7 +87,7 @@ fn names_of(file: &Path) -> Vec<String> {
     let mut names = file
         .components()
         .filter_map(|part| part.as_os_str().to_str())
-        .map(|part| part.split('.').next().unwrap_or(part).to_string())
+        .map(|part| part.split(['.', '_']).next().unwrap_or(part).to_string())
         .collect::<Vec<_>>();
     names.retain(|name| name != "init");
     names
@@ -750,12 +750,28 @@ impl<'a> Day<'a> {
             let document = SettingsBytecode::read_file(&self.root.join(store))?;
             for row in self.fileless(&document, store)? {
                 let instance = &document.instances[row];
+                marks.extend(self.folders_gone(&document, row));
                 marks.insert(instance.name.clone());
                 let values = instance.attributes.values().filter_map(text);
                 marks.extend(values.map(str::to_string));
             }
         }
         Ok(marks)
+    }
+
+    /// The names of what stands above such a script without its folder.
+    fn folders_gone(&self, document: &SettingsBytecode, row: usize) -> Vec<String> {
+        let above = |row: &usize| document.instances[*row].parent_index;
+        let mut names = std::iter::successors(above(&row), above)
+            .map(|row| document.instances[row].name.clone())
+            .collect::<Vec<_>>();
+        names.reverse();
+        let mut folder = self.root.join("src");
+        names.retain(|name| {
+            folder.push(name);
+            !folder.is_dir()
+        });
+        names
     }
 
     fn fileless(&self, document: &SettingsBytecode, store: &Path) -> Result<HashSet<usize>> {
@@ -1320,6 +1336,7 @@ impl<'a> Day<'a> {
             let told = answer.prefers
                 || !self.away.is_empty()
                 || twins.contains(mark) && named
+                || answer.lost && self.saved_own.contains(mark)
                 || self.revived.contains(mark)
                 || kept.lines().any(|line| line == mark);
             if !told && *times > had(1).max(1).max(in_files(mark)).max(had(0)) {
@@ -1383,8 +1400,15 @@ impl<'a> Day<'a> {
                 }
             }
         }
+        if !self.away.is_empty() {
+            // What a push leaves out for a missing store, it says so.
+            let only_there =
+                |mark: &String| after[0].contains_key(mark) && !after[1].contains_key(mark);
+            self.synced.retain(|mark| !only_there(mark));
+        }
         self.leaving.extend(self.fileless_marks()?);
-        self.leaving.retain(|mark| after[0].contains_key(mark));
+        self.leaving
+            .retain(|mark| after[0].contains_key(mark) || away.contains_key(mark));
         self.dropped[0].extend(self.leaving.iter().cloned());
         for mark in after[0]
             .keys()

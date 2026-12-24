@@ -265,6 +265,79 @@ fn merge_sides(
     conflicts: &mut ConflictLog,
     known_differences: Option<&HashSet<PathBuf>>,
 ) -> Result<(ProjectSnapshot, MergeChanges)> {
+    let Some((files, given)) = with_lost_stores(sides, conflicts)? else {
+        return merge_each_path(sides, conflicts, known_differences);
+    };
+    let differences = known_differences.map(|paths| paths.union(&given).cloned().collect());
+    let sides = SnapshotSides {
+        editor: &files,
+        paired: None,
+        ..*sides
+    };
+    let (merged, mut changes) = merge_each_path(&sides, conflicts, differences.as_ref())?;
+    for path in given {
+        if merged.entries.contains_key(&path) {
+            changes.editor.insert(path);
+        } else {
+            changes.editor.remove(&path);
+        }
+    }
+    Ok((merged, changes))
+}
+
+/// The files with each store they lost and its missing scripts as the last
+/// sync left them, and the paths of those: they say nothing of the service.
+/// Only Studio's store may stand then, never an empty service, so that is
+/// asked.
+fn with_lost_stores(
+    sides: &SnapshotSides<'_>,
+    conflicts: &mut ConflictLog,
+) -> Result<Option<(ProjectSnapshot, HashSet<PathBuf>)>> {
+    let Some(baseline) = sides.baseline else {
+        return Ok(None);
+    };
+    let files = &sides.editor.entries;
+    let lost = (baseline.entries.keys())
+        .filter(|path| {
+            is_store_path(path)
+                && !files.contains_key(*path)
+                && sides.studio.entries.contains_key(*path)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut given = HashSet::new();
+    for store in lost {
+        let message = missing_store_message(&[&store]);
+        let mut conflict =
+            Conflict::new(ConflictKind::Store, &store, message).only(ConflictSide::Studio);
+        conflict.absent = vec!["files".to_string()];
+        conflicts.settle(conflict);
+        let scripts = script_paths_by_settings_id(&baseline.entries, &store)?;
+        let missing = |path: &PathBuf| {
+            let other = [true, false].map(|holds| script_file_form(path, holds));
+            baseline.entries.contains_key(path)
+                && !(other.iter().flatten().chain([path])).any(|path| files.contains_key(path))
+        };
+        given.extend(scripts.into_values().filter(missing));
+        given.insert(store);
+    }
+    if given.is_empty() {
+        return Ok(None);
+    }
+    let mut files = sides.editor.clone();
+    for path in &given {
+        files
+            .entries
+            .insert(path.clone(), baseline.entries[path].clone());
+    }
+    Ok(Some((files, given)))
+}
+
+fn merge_each_path(
+    sides: &SnapshotSides<'_>,
+    conflicts: &mut ConflictLog,
+    known_differences: Option<&HashSet<PathBuf>>,
+) -> Result<(ProjectSnapshot, MergeChanges)> {
     let SnapshotSides {
         baseline,
         editor,
@@ -866,15 +939,11 @@ pub(crate) fn settle_script_paths(
             placed.push(desired.clone());
         }
         let desired_paths = merged_paths.values().collect::<HashSet<_>>();
-        // Files that lost their store have no instance for a script they keep.
-        let kept = |path: &PathBuf| {
-            !editor.entries.contains_key(&settings_path) && merged.contains_key(path)
-        };
         let stale = baseline_paths
             .values()
             .chain(editor_paths.values())
             .chain(studio_paths.values())
-            .filter(|path| !desired_paths.contains(path) && !kept(path))
+            .filter(|path| !desired_paths.contains(path))
             .cloned()
             .collect::<BTreeSet<_>>();
         for path in stale {
@@ -1339,21 +1408,6 @@ pub(crate) fn merge_settings_entry(
         });
     }
     let open_before = conflicts.open().len();
-    if !first_pairing && editor.is_none() && studio.is_some() {
-        // Studio's store may stand; the files' deletion may not empty the
-        // service, so only Studio can be chosen.
-        let mut conflict = Conflict::new(ConflictKind::Store, path, missing_store_message(&[path]))
-            .only(ConflictSide::Studio);
-        conflict.absent = vec!["files".to_string()];
-        conflicts.settle(conflict);
-        return Ok(MergedEntry {
-            value: studio.cloned(),
-            editor_changed: true,
-            studio_changed: false,
-            aligned_studio: None,
-            editor_script_paths: None,
-        });
-    }
     let unlike = pass("store merge: instances that differ read", || {
         if first_pairing {
             Ok(None)
