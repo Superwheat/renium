@@ -433,6 +433,7 @@ local function shown(value)
 		then value.Name
 		elseif kind == "string" then `"{value}"`
 		elseif kind == "number" then tostring(rounded(value))
+		elseif kind == "buffer" then `a buffer of {buffer.len(value)} bytes`
 		else tostring(value)
 	if kind == "table" then
 		local ok, json = pcall(HttpService.JSONEncode, HttpService, value)
@@ -876,6 +877,68 @@ function steps.rec(...)
 	return nil
 end
 
+-- What no honest client sends in place of `good`; `nil` stands for itself.
+local function oddFor(good)
+	local kind = typeof(good)
+	local odd = { "nil", 0 / 0, math.huge, -1, "", string.rep("x", 5000), true, {}, workspace, Vector3.zero }
+	local more = if kind == "number" then { -good, good + 0.5, good + 1e9, tostring(good) }
+		elseif kind == "string" then { `{good} `, string.upper(good), "__index", "..", { good } }
+		elseif kind == "Vector3" then { good * (0 / 0), good + Vector3.one * 1e6, -good }
+		elseif kind == "CFrame" then { good * CFrame.new(0 / 0, 0, 0), good + Vector3.one * 1e6 }
+		elseif kind == "buffer" then { buffer.create(0), buffer.create(buffer.len(good)), buffer.create(buffer.len(good) + 1) }
+		elseif kind == "Instance" then { Players.LocalPlayer, Players.LocalPlayer.Character, game }
+		elseif kind == "table" then { { good }, { [1] = good, [3] = "gap" } }
+		else {}
+	return table.move(more, 1, #more, #odd + 1, odd)
+end
+
+local FLOOD = 50
+
+function steps.fuzz(remote, ...)
+	if onServer then
+		error("fuzz plays the client that cheats: rbx lc 'return fuzz(REMOTE, GOOD ARGUMENTS)'", 0)
+	elseif typeof(remote) ~= "Instance" or not (remote:IsA("RemoteFunction") or remote:IsA("RemoteEvent") or remote:IsA("UnreliableRemoteEvent")) then
+		error("fuzz(remote, ...): remote is a RemoteEvent or RemoteFunction, then the arguments an honest client sends", 0)
+	end
+	local good = table.pack(...)
+	local report = { sent = 0, flood = FLOOD }
+	local open = 0
+	local function send(...)
+		report.sent += 1
+		if not remote:IsA("RemoteFunction") then
+			remote:FireServer(...)
+			return
+		end
+		open += 1
+		task.spawn(function(...)
+			local answer = table.pack(pcall(remote.InvokeServer, remote, ...))
+			local text = if answer[1] then list(table.unpack(answer, 2, answer.n)) else `error: {answer[2]}`
+			report.answers = report.answers or {}
+			report.answers[text] = (report.answers[text] or 0) + 1
+			open -= 1
+		end, ...)
+	end
+	send()
+	for index = 1, good.n do
+		for _, odd in oddFor(good[index]) do
+			local values = table.clone(good)
+			values[index] = if odd == "nil" then nil else odd
+			send(table.unpack(values, 1, good.n))
+		end
+		task.wait()
+	end
+	for _ = 1, FLOOD do
+		send(table.unpack(good, 1, good.n))
+	end
+	-- Errors of the server's handlers are in the reply once they had time to come.
+	task.wait(0.5 + 2 * Players.LocalPlayer:GetNetworkPing())
+	steps.till(function()
+		return open == 0
+	end, 3)
+	report.unanswered = if open > 0 then open else nil
+	return report
+end
+
 local function titleOf(name, key)
 	return `{if name == "" then "global store" else name}/{key}`
 end
@@ -1254,12 +1317,33 @@ local function gameModules()
 	return modulesIn(homes)
 end
 
+-- What `load` gives for the module called `name`, or nil without one.
+local function moduleCalled(byName, name, load)
+	local same = byName[name]
+	if same == nil then
+		return nil
+	elseif #same > 1 then
+		local paths = {}
+		for _, module in same do
+			table.insert(paths, module:GetFullName())
+		end
+		error(`{#same} modules are called {name}: {table.concat(paths, ", ")}; require the one you mean by its path`, 0)
+	end
+	local value = load(same[1])
+	if type(value) == "table" then
+		moduleNames[value] = name
+	end
+	return value
+end
+
 -- Gives the names in `wanted` that have no value yet, and first the ones that
 -- nothing here has, with `why` when that is known and whether that is `lasting`.
--- `load` is the chunk's `require`, and `wanted.me` names the player `me` is.
+-- `load` is the chunk's `require`, `wanted.me` names the player `me` is, and in
+-- Edit `wanted.apart` makes a `load` with globals and modules of its own.
 return function(load, wanted, ...)
 	local values, unnamed, met = table.pack(...), {}, {}
 	local modules, inWorld = nil, nil
+	local servers = nil
 	local function missing(name, why, lasting)
 		table.insert(unnamed, { name = name, why = why, lasting = lasting })
 	end
@@ -1271,6 +1355,23 @@ return function(load, wanted, ...)
 		local ofClient = name == "PlayerGui" or name == "LocalPlayer"
 		if not inPlay and (name == "me" or number or ofClient or BODY[name] or steps[name]) and not (name == "change" or name == "till" or name == "saved") then
 			missing(name, "works only in Play; `rbx play -s` starts it", true)
+			continue
+		elseif name == "server" or name == "skip" then
+			if wanted.apart == nil then
+				missing(name, "makes servers beside the running one, which only the Edit window can: rbx l --edit", true)
+				continue
+			end
+			modules = modules or gameModules()
+			servers = servers or {
+				require(script.Parent.BridgeServers)({
+					task = wanted.task,
+					load = wanted.apart,
+					module = function(called, apart)
+						return moduleCalled(modules, called, apart) or error(`no ModuleScript is called {called}`, 0)
+					end,
+				}),
+			}
+			values[index] = servers[if name == "server" then 1 else 2]
 			continue
 		elseif name == "me" or number then
 			local started = os.clock()
@@ -1315,31 +1416,20 @@ return function(load, wanted, ...)
 			continue
 		end
 		modules = modules or gameModules()
-		local same = modules[name]
-		if same == nil then
+		local value = moduleCalled(modules, name, load)
+		if value == nil then
 			inWorld = inWorld or modulesIn({ workspace })
-			same = inWorld[name]
+			value = moduleCalled(inWorld, name, load)
 		end
-		if same == nil then
+		if value == nil then
 			local isService, service = pcall(game.GetService, game, name)
 			if isService and service then
-				values[index] = service
+				value = service
 			else
 				missing(name)
 			end
-		elseif #same > 1 then
-			local paths = {}
-			for _, module in same do
-				table.insert(paths, module:GetFullName())
-			end
-			error(`{#same} modules are called {name}: {table.concat(paths, ", ")}; require the one you mean by its path`, 0)
-		else
-			local value = load(same[1])
-			values[index] = value
-			if type(value) == "table" then
-				moduleNames[value] = name
-			end
 		end
+		values[index] = value
 	end
 	return unnamed, table.unpack(values, 1, #wanted)
 end

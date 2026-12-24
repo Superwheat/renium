@@ -116,6 +116,7 @@ for side, answers in { server = true, client = false } do
 			IsRunning = function() return true end,
 		},
 		viewport = function() return "1153x520, quality 21" end,
+		pings = function() return { Ann = 120 } end,
 		scriptProfiler = function() return profiler end,
 		trace = MicroProfiler.create(function() return studio end, function() return now end, function() now += 0.01 end),
 		isGame = function(source) return string.find(source, "^ServerScriptService") ~= nil end,
@@ -149,7 +150,7 @@ for side, answers in { server = true, client = false } do
 	end
 	assert(not listening(), "the count ends with the capture")
 	assert(measured.heartbeat.fps == 62 and measured.heartbeat.p50Ms == 10 and measured.heartbeat.maxMs == 200)
-	assert(measured.luauMb == 17 and measured.traceMissing == nil and measured.earlierFrames == 20, measured.traceMissing)
+	assert(measured.luauMb == 17 and measured.pingMs.Ann == 120 and measured.traceMissing == nil and measured.earlierFrames == 20, measured.traceMissing)
 	assert(result.bytes == 4 * 1024 * 1024 and buffer.len(result.data) == 3 * 1024 * 1024 and result.nextPage == 2)
 	local last = api.page({ captureId = "one", page = 2 })
 	assert(buffer.len(last.data) == 1024 * 1024 and last.nextPage == nil and not pcall(api.page, { captureId = "one", page = 3 }))
@@ -225,3 +226,111 @@ assert(listed.meshes.count == 3 and listed.meshes.sameSize == 1)
 assert(listed.meshes.perhapsOneMesh[1] == "2 IDs for size 1.000, 2.000, 3.000: rbxassetid://20 of Workspace.Rock; rbxassetid://21 of Workspace.Stone")
 assert(listed.sounds.largest[1] == "2.0 KB rbxassetid://30: Horn and 1 more" and listed.animations.count == 0)
 print("Assets: each is named once, with its memory and its users")
+
+-- A second in which a remote arrives 60 times and two parts of one name move.
+for side, server in { server = true, client = false } do
+	local now, connected = 0, {}
+	local function signal(name)
+		return { Connect = function(_, handler)
+			connected[name] = handler
+			return { Disconnect = function() connected[name] = nil end }
+		end }
+	end
+	local under = {}
+	local function thing(root, path, class, values)
+		values.ClassName = class
+		values.GetFullName = function() return path end
+		values.IsA = function(_, asked) return asked == class end
+		values.IsDescendantOf = function(_, home) return home == under[root] end
+		values.GetAttributes = function() return values.attributes or {} end
+		return values
+	end
+	local shots = thing("ReplicatedStorage", "ReplicatedStorage.Shots", "RemoteEvent", { OnServerEvent = signal("arrives"), OnClientEvent = signal("arrives") })
+	local zombies = {
+		thing("Workspace", "Workspace.Zombie", "Part", { CFrame = "CFrame", Position = "Vector3", attributes = { State = "idle" }, AttributeChanged = signal("attribute"),
+			GetAttribute = function() return "walking" end }),
+		thing("Workspace", "Workspace.Zombie", "Part", { CFrame = "CFrame" }),
+	}
+	local stored = thing("ServerStorage", "ServerStorage.Zombie", "Part", { CFrame = "CFrame" })
+	local place = setmetatable({
+		GetService = function(self, name) return self[name] end,
+		ItemChanged = signal("changed"), DescendantAdded = signal("added"),
+		RunService = { IsServer = function() return server end, Heartbeat = signal("beat") },
+		Stats = { DataReceiveKbps = 0, DataSendKbps = 12.5, PhysicsReceiveKbps = 0, PhysicsSendKbps = 3 },
+		ReflectionService = { GetPropertiesOfClass = function()
+			return { { Name = "CFrame", Permits = { Write = 1 } }, { Name = "Position", Permits = { Write = 1 } }, { Name = "Mass", Permits = {} } }
+		end },
+	}, { __index = function(self, name)
+		under[name] = { QueryDescendants = function(_, query)
+			return if name == "Workspace" and query == "Instance" then zombies
+				elseif name == "ReplicatedStorage" and query ~= "Instance" then { shots }
+				else {}
+		end, GetPlayers = function() return { { Name = "Ann", GetNetworkPing = function() return 0.1204 end } } end }
+		self[name] = under[name]
+		return under[name]
+	end })
+	local kinds = { CFrame = true, Vector3 = true }
+	local traffic = luau.load("local TOP, SECONDS = 5, 1 " .. fs.readFile("tools/renium/src/studio/automation/monitor/traffic.luau"), {
+		environment = {
+			game = place, os = { clock = function() return now end },
+			typeof = function(value) return if kinds[value] then value elseif type(value) == "table" and value.ClassName then "Instance" else type(value) end,
+			task = { wait = function(seconds)
+				for beat = 1, 60 do
+					now += seconds / 60
+					if beat > 48 then place.Stats.DataSendKbps = 40 end
+					connected.beat()
+					local sent = { buffer.create(97), "Vector3", { 1, 2 } }
+					if server then connected.arrives("Ann", table.unpack(sent)) else connected.arrives(table.unpack(sent)) end
+					for _, item in if server then { zombies[1], zombies[2], stored } else {} do
+						connected.changed(item, "CFrame")
+						connected.changed(item, "Position")
+						connected.changed(item, "Mass")
+					end
+				end
+				if server then connected.attribute("State") end
+			end },
+		},
+	})()
+	assert(next(connected) == nil, "nothing listens on")
+	assert(traffic.remotes.list[1] == "ReplicatedStorage.Shots: 60.0 a second, 134 bytes each, 7.85 KB a second", traffic.remotes.list[1])
+	local away, here = if server then "ToClient" else "ToServer", if server then "ToServer" else "ToClient"
+	assert(traffic.engine[`data{away}`].kbPerSecond == 18 and traffic.engine[`data{away}`].most == 40 and traffic.engine[`physics{away}`].most == 3)
+	assert(traffic.engine[`data{here}`] == nil, "what is not measured is not zero")
+	if server then
+		assert(#traffic.changes.list == 2 and traffic.changes.list[1] == "Workspace.Zombie.CFrame: 120.0 a second, 24 bytes each, 2.81 KB a second", traffic.changes.list[1])
+		assert(traffic.changes.list[2] == "Workspace.Zombie attribute State: 1.0 a second, 20 bytes each, 0.02 KB a second", traffic.changes.list[2])
+		assert(traffic.pingMs.Ann == 120 and traffic.framesPerSecond == 60)
+	else
+		assert(traffic.changes == nil and traffic.pingMs == nil)
+	end
+end
+print("Traffic: remotes and changes by name, with the connection's own rates and pings")
+
+do
+	local shared, parts, look = {}, {}, nil
+	local function standing(count, home)
+		local parent = { GetFullName = function() return home end }
+		for _ = 1, count do
+			parts[#parts + 1] = { ClassName = "Part", Parent = parent }
+		end
+	end
+	local function counted(after)
+		return luau.load(`local AFTER, LEAST = {after}, 25 {look}`, { environment = {
+			shared = shared,
+			game = { GetService = function(_, name)
+				return { GetDescendants = function() return if name == "Workspace" then parts else {} end }
+			end },
+		} })()
+	end
+	look = fs.readFile("tools/renium/src/studio/automation/monitor/instances.luau")
+	standing(9, "Workspace.Slow")
+	standing(400, "Workspace.Map")
+	assert(counted(false) == nil)
+	standing(21, "Workspace.Slow")
+	standing(25, "Workspace.Shots")
+	local grown = counted(true)
+	assert(grown.now["Part in Workspace.Shots"] == 25 and grown.was["Part in Workspace.Shots"] == 0)
+	assert(grown.now["Part in Workspace.Slow"] == nil and grown.now["Part in Workspace.Map"] == nil, "9 to 30 is 21 more, not 30")
+	assert(next(shared) == nil, "nothing stays in the game")
+end
+print("Instances: what grew is counted before it is left out")

@@ -636,8 +636,8 @@ fn runner_name(name: &str) -> Result<&str> {
     Ok(name)
 }
 
-fn runner_lift(name: &str) -> String {
-    format!("runner {name}")
+fn runner_lift(player: Option<&str>, name: &str) -> String {
+    format!("runner {} {name}", player.unwrap_or_default())
 }
 
 pub(crate) const EDIT_WINDOW: &str = "Edit window";
@@ -887,9 +887,6 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
     }
     if let Some(name) = args.runner.collect.as_deref() {
         let payload = json!({ "name": runner_name(name)?, "stop": args.runner.stop });
-        if args.runner.stop {
-            crate::studio::fps::put_back(&runner_lift(name));
-        }
         let mut result = bridge.call_for_selector_with_timeout(
             "collectLuauRunner",
             payload.clone(),
@@ -909,6 +906,9 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
             && !is_missing_detached_runner(&client_result)
         {
             result = client_result;
+        }
+        if args.runner.stop {
+            crate::studio::fps::put_back(&runner_lift(player, name));
         }
         if let Some(results) = result.get_mut("results") {
             play_names::Explainer::new(bridge, target, player).explain_fields("", results);
@@ -969,9 +969,9 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
     }
     if let Some(lift) = lift {
         match args.runner.detach.as_deref() {
-            Some(name) => lift.leave_on(runner_lift(name), args.runner.lifetime),
+            Some(name) => lift.leave_on(runner_lift(player, name), args.runner.lifetime),
             None if kept && frames::goes_on(&written) => {
-                lift.leave_on(runner_lift(""), LUAU_KEEP_ALIVE_SECONDS)
+                lift.leave_on(runner_lift(player, ""), LUAU_KEEP_ALIVE_SECONDS)
             }
             None => {}
         }
@@ -1429,6 +1429,8 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
             args.restart && !args.start && !args.plain && !args.no_ready && args.mode.is_none()
         })
         .map(LastStart::read);
+    // One given anew is for every client, also those `rbx net set` changed.
+    let forget_connections = args.plain || args.net.is_some();
     let repeated = last.as_ref().and_then(|last| last.repeat_in(&mut args));
     let fixture = check_play(&args)?;
     if !args.seed.is_empty() {
@@ -1478,6 +1480,7 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         "orientation": args.orientation,
         "scalingMode": args.scaling_mode,
         "restart": args.restart,
+        "plain": forget_connections,
         "noReady": args.no_ready,
         "bridgeWaitSeconds": args.bridge.wait_seconds,
         "bridgePorts": args.bridge.ports,
@@ -4188,6 +4191,11 @@ fn start_play_with_retries(
         .runtime_pin_for_selector(BridgeTarget::Edit, None)?
         .runtime_id;
     let (closed_orphans, orphan_errors) = close_same_place_orphans(bridge, &edit_runtime_id);
+    let connections = if args.restart && !args.plain {
+        sessions::connections(&edit_runtime_id)
+    } else {
+        Default::default()
+    };
     let mut first_request: Option<Instant> = None;
     let mut last_reason = String::new();
     let mut attempts = 0;
@@ -4239,6 +4247,14 @@ fn start_play_with_retries(
         if !orphan_errors.is_empty() {
             result["orphanErrors"] = json!(orphan_errors);
         }
+        if let Some(clients) = result["clients"].as_array() {
+            // Windows of their own do not share the Edit window's network.
+            let every = args.net.filter(|_| plan.players().is_some());
+            let connected = network::connect(bridge, &connections, every, clients);
+            if !connected.is_empty() {
+                result["network"] = json!(connected);
+            }
+        }
         attach_play_readiness(bridge, &edit_runtime_id, plan, args, wait, &mut result);
         if let Some(net) = args.net {
             result["net"] = json!(net);
@@ -4288,6 +4304,18 @@ fn ensure_same_players(running: &Value, players: Option<u32>) -> Result<()> {
     )
 }
 
+/// Refuses a start whose players or network the running session does not have.
+fn ensure_same_session(running: &Value, args: &StartStopPlayArgs) -> Result<()> {
+    ensure_same_players(running, args.players)?;
+    if let Some(net) = args.net {
+        bail!(
+            "--net goes with a start, and a session is running: `rbx play -r --net {0}` restarts it with that network, and `rbx net set -p 1 --preset {0}` changes client 1 without a restart",
+            net.name()
+        );
+    }
+    Ok(())
+}
+
 /// One start of `launch` in its Edit window, addressed by the launch's
 /// runtime id throughout.
 fn start_attempt(
@@ -4301,7 +4329,7 @@ fn start_attempt(
 ) -> Result<AttemptOutcome> {
     let waited = Instant::now();
     if let Some(mut running) = wait_for_studio_play_ready(bridge, &launch.edit_runtime_id, wait)? {
-        ensure_same_players(&running, args.players)?;
+        ensure_same_session(&running, args)?;
         #[cfg(windows)]
         saves::ensure_running(bridge, &launch.edit_runtime_id, saves.mode, &args.seed)?;
         if let Some(device) = device {
@@ -4312,7 +4340,6 @@ fn start_attempt(
                 device.clone(),
             )?)?;
         }
-        network::on_every_client(bridge, &launch.edit_runtime_id, launch.net)?;
         return Ok(AttemptOutcome::AlreadyRunning(running));
     }
     let closed = close_leftover_test_processes(
@@ -4350,7 +4377,6 @@ fn start_attempt(
                 .collect::<Vec<_>>();
             applied_device =
                 device::open_clients(bridge, &launch.edit_runtime_id, &clients, device, wait)?;
-            network::on_every_client(bridge, &launch.edit_runtime_id, launch.net)?;
         }
         Ok(outcome)
     });
@@ -4385,7 +4411,7 @@ fn start_attempt(
                 let state = PlayState::read(bridge, &launch.edit_runtime_id, None)?;
                 if state.is_running() {
                     let running = state.into_status(bridge);
-                    ensure_same_players(&running, args.players)?;
+                    ensure_same_session(&running, args)?;
                     #[cfg(windows)]
                     saves::ensure_running(bridge, &launch.edit_runtime_id, saves.mode, &args.seed)?;
                     return Ok(AttemptOutcome::AlreadyRunning(running));
@@ -6636,6 +6662,10 @@ impl View {
             .as_deref()
             .map(|text| parse_point(text, "--from"))
             .transpose()?;
+        anyhow::ensure!(
+            point.is_none() || args.play.is_empty(),
+            "--play moves a rig: --look-at takes its path, or R15 or R6 for a plain character"
+        );
         if let Some(fov) = args.fov {
             anyhow::ensure!((1.0..=120.).contains(&fov), "Use --fov 1 to 120");
         }
@@ -7597,6 +7627,9 @@ pub(crate) fn stop_play_session(
         Duration::from_secs(5),
         wait,
     );
+    if own_processes {
+        network::keep_out_of_settings(bridge, edit_runtime_id);
+    }
     if session_device.is_object() {
         if !own_processes {
             match device::restore(bridge, edit_runtime_id) {
@@ -7901,11 +7934,19 @@ mod play_state_tests {
 
     #[test]
     fn a_start_for_other_players_names_the_command_that_gets_them() {
+        use clap::Parser;
         let session = |mode: &str, players: usize| json!({ "mode": mode, "clients": vec![json!({ "role": BRIDGE_ROLE_PLAY_CLIENT }); players] });
         let start = |running: Value, players| {
             ensure_same_players(&running, Some(players)).map_err(|error| error.to_string())
         };
         assert!(ensure_same_players(&session("multi", 2), None).is_ok());
+        let slow = StartStopPlayArgs::try_parse_from(["play", "-s", "--net", "high"]).unwrap();
+        assert_eq!(
+            ensure_same_session(&session("play", 1), &slow)
+                .unwrap_err()
+                .to_string(),
+            "--net goes with a start, and a session is running: `rbx play -r --net high` restarts it with that network, and `rbx net set -p 1 --preset high` changes client 1 without a restart"
+        );
         assert!(start(session("multi", 2), 2).is_ok());
         assert!(start(session("play", 1), 1).is_ok());
         for (running, players, error) in [

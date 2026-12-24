@@ -1610,7 +1610,8 @@ pub(crate) fn end(parameters: &Value, bridge: &BridgeServer) -> Result<Value> {
     active.stop.store(true, Ordering::Relaxed);
     // Gone with its Play when that has stopped.
     let video_of = Some((active.started, active.max_seconds));
-    let said = (active.view.take()).and_then(|view| view.give_back(bridge, video_of).ok());
+    let said = active.view.take();
+    let said = said.map(|view| view.give_back(bridge, video_of));
     let mut result = match active.worker.take() {
         Some(worker) => {
             let finished = worker
@@ -1620,7 +1621,12 @@ pub(crate) fn end(parameters: &Value, bridge: &BridgeServer) -> Result<Value> {
         }
         None => json!({ "recordingId": active.id, "target": active.target, "video": false }),
     };
-    if let Some(mut said) = said {
+    if let Some(Err(error)) = &said
+        && result["video"] == false
+    {
+        result["error"] = json!(format!("nothing was judged: {error:#}"));
+    }
+    if let Some(Ok(mut said)) = said {
         let (wrong, motion) = looks::judged(&mut said);
         if !motion.is_null() {
             result["motion"] = motion;

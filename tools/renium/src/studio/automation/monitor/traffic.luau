@@ -1,6 +1,6 @@
 -- Which remotes and which changes replicate, counted on the side that receives
 -- a remote and on the server for changes. Sizes are what the values take when
--- written plainly; `engine` is what really went over the connection.
+-- written plainly; `engine` is what really went over the connection each way.
 local RunService, Stats, Reflection = game:GetService("RunService"), game:GetService("Stats"), game:GetService("ReflectionService")
 local SERVER = RunService:IsServer()
 local PLACES = { "Workspace", "ReplicatedStorage", "ReplicatedFirst", "Players", "Teams", "Lighting", "SoundService", "StarterGui", "StarterPack", "StarterPlayer", "TextChatService", "MaterialService" }
@@ -39,13 +39,16 @@ local function size(value, depth)
 	return SIZES[kind] or 9
 end
 
-local function count(list, name, bytes)
+local function entryOf(list, name)
 	local entry = list[name]
 	if not entry then
 		entry = { name = name, times = 0, bytes = 0 }
 		list[name] = entry
 		list[#list + 1] = entry
 	end
+	return entry
+end
+local function count(entry, bytes)
 	entry.times += 1
 	entry.bytes += bytes
 end
@@ -56,13 +59,14 @@ end
 
 local function listen(instance)
 	if instance:IsA("RemoteEvent") or instance:IsA("UnreliableRemoteEvent") then
-		local signal = if SERVER then instance.OnServerEvent else instance.OnClientEvent
+		local signal, entry = if SERVER then instance.OnServerEvent else instance.OnClientEvent, nil
 		connections[#connections + 1] = signal:Connect(function(...)
-			local bytes = 2
-			for index = if SERVER then 2 else 1, select("#", ...) do
-				bytes += size((select(index, ...)), 0)
+			local values, bytes = table.pack(...), 2
+			for index = if SERVER then 2 else 1, values.n do
+				bytes += size(values[index], 0)
 			end
-			count(remotes, path(instance), bytes)
+			entry = entry or entryOf(remotes, path(instance))
+			count(entry, bytes)
 		end)
 	end
 end
@@ -87,26 +91,34 @@ if SERVER then
 	end
 	local function attributes(instance)
 		if next(instance:GetAttributes()) ~= nil then
+			local entries = {}
 			connections[#connections + 1] = instance.AttributeChanged:Connect(function(name)
-				count(changes, `{path(instance)} attribute {name}`, size(instance:GetAttribute(name), 0) + #name + 6)
+				local entry = entries[name] or entryOf(changes, `{path(instance)} attribute {name}`)
+				entries[name] = entry
+				count(entry, size(instance:GetAttribute(name), 0) + #name + 6)
 			end)
 		end
+	end
+	local function read(instance, property)
+		return instance[property]
 	end
 	for _, root in roots do
 		for _, instance in root:QueryDescendants("Instance") do
 			attributes(instance)
 		end
 	end
-	local added = {}
+	-- The changes of each instance, so that only its first makes a name.
+	local added, changed = {}, {}
 	connections[#connections + 1] = game.ItemChanged:Connect(function(instance, property)
 		if property == "Parent" and added[instance] then
 			added[instance] = nil
 		elseif typeof(instance) == "Instance" and isSent(instance.ClassName, property) and replicates(instance) then
-			local ok, value = pcall(function()
-				return instance[property]
-			end)
+			local ok, value = pcall(read, instance, property)
 			if ok then
-				count(changes, `{path(instance)}.{property}`, size(value, 0) + 4)
+				local entries = changed[instance] or {}
+				local entry = entries[property] or entryOf(changes, `{path(instance)}.{property}`)
+				changed[instance], entries[property] = entries, entry
+				count(entry, size(value, 0) + 4)
 			end
 		end
 	end)
@@ -115,17 +127,26 @@ if SERVER then
 		if replicates(instance) then
 			added[instance] = true
 			attributes(instance)
-			count(changes, `new {instance.ClassName} in {path(instance.Parent)}`, 40)
+			count(entryOf(changes, `new {instance.ClassName} in {path(instance.Parent)}`), 40)
 		end
 	end)
 end
-local RATES = { receivedKbPerSecond = "DataReceiveKbps", sentKbPerSecond = "DataSendKbps", physicsReceivedKbPerSecond = "PhysicsReceiveKbps",
-	physicsSentKbPerSecond = "PhysicsSendKbps" }
-local engine, beats, started = {}, 0, os.clock()
+local HERE, AWAY = if SERVER then "ToServer" else "ToClient", if SERVER then "ToClient" else "ToServer"
+local RATES = { [`data{HERE}`] = "DataReceiveKbps", [`data{AWAY}`] = "DataSendKbps", [`physics{HERE}`] = "PhysicsReceiveKbps",
+	[`physics{AWAY}`] = "PhysicsSendKbps" }
+local sums, most, beats, samples, started, due = {}, {}, 0, 0, os.clock(), 0
 connections[#connections + 1] = RunService.Heartbeat:Connect(function()
 	beats += 1
+	local now = os.clock()
+	if now < due then
+		return
+	end
+	due = now + 0.2
+	samples += 1
 	for name, member in RATES do
-		engine[name] = (engine[name] or 0) + Stats[member]
+		local rate = Stats[member]
+		sums[name] = (sums[name] or 0) + rate
+		most[name] = math.max(most[name] or 0, rate)
 	end
 end)
 task.wait(SECONDS)
@@ -142,13 +163,20 @@ local function listed(list)
 		times += entry.times
 		bytes += entry.bytes
 		if index <= TOP then
-			lines[index] = string.format("%s: %.1f a second, %.2f KB", entry.name, entry.times / seconds, entry.bytes / 1024 / seconds)
+			lines[index] = string.format("%s: %.1f a second, %.0f bytes each, %.2f KB a second", entry.name, entry.times / seconds, entry.bytes / entry.times,
+				entry.bytes / 1024 / seconds)
 		end
 	end
 	return { list = lines, perSecond = math.round(times / seconds * 10) / 10, kbPerSecond = math.round(bytes / 1024 / seconds * 100) / 100 }
 end
-for name, sum in engine do
-	-- A client of Studio on Windows reports 0 for all it receives.
-	engine[name] = if sum == 0 and not SERVER and name:find("eceived") then "unavailable" else math.round(sum / beats * 100) / 100
+local engine, pingMs = {}, {}
+for name, sum in sums do
+	if most[name] > 0 then
+		engine[name] = { kbPerSecond = math.round(sum / samples * 100) / 100, most = math.round(most[name] * 100) / 100 }
+	end
 end
-return { framesPerSecond = math.round(beats / seconds), engine = engine, remotes = listed(remotes), changes = if SERVER then listed(changes) else nil }
+for _, player in if SERVER then game:GetService("Players"):GetPlayers() else {} do
+	pingMs[player.Name] = math.round(player:GetNetworkPing() * 1000)
+end
+return { framesPerSecond = math.round(beats / seconds), engine = engine, remotes = listed(remotes), changes = if SERVER then listed(changes) else nil,
+	pingMs = if SERVER then pingMs else nil }

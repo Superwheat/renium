@@ -2278,7 +2278,7 @@ pub(crate) enum SavesMode {
 }
 
 const SAVES_HELP: &str = "Data stores and memory stores the test changes: `copy` reads the real saves and keeps every change in a throwaway copy, which later starts go on with; `fresh` starts that copy over from the real saves; `real` changes the real saves, the default. A restart keeps the choice (Windows)";
-const NET_HELP: &str = "Delay, jitter and loss of every client from its first frame on, loading included: a preset of `rbx net presets`, or off. Studio's own values return when Play ends";
+const NET_HELP: &str = "Delay, jitter and loss of every client of this test, loading included: a preset of `rbx net presets`, or off. Studio's own values return when Play ends";
 const SEED_HELP: &str = "Put this save into the copy after the last session ended and before this one starts; {id} is the user id of the first player, null takes the key away. Starts with --saves copy unless fresh is given (Windows)";
 const BLOCK_HTTP_HELP: &str = "With --saves copy or fresh: start a game that can send data to other sites, and let those requests fail";
 
@@ -3369,6 +3369,7 @@ pub(super) struct ShotArgs {
     #[arg(
         long,
         value_name = "DESIGN",
+        conflicts_with_all = ["look_at", "no_ui"],
         help = "Compare the screen with its design, an HTML file or a picture: names what is more than 2 px off and puts the design under the screen in the PNG"
     )]
     pub(super) like: Option<PathBuf>,

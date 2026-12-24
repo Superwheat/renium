@@ -4,8 +4,10 @@ use super::*;
 
 pub(super) const INSTANCES: &str = include_str!("instances.luau");
 const RUNS: std::ops::RangeInclusive<u64> = 20..=2000;
-/// Runs before the first look: they fill what the game keeps once.
+/// The runs before the first look: they fill what the game keeps once.
 const FIRST_RUNS: u64 = 5;
+/// What of a run at least stays behind of a thing that grows with the runs.
+const LEAST_A_RUN: f64 = 0.25;
 /// How long what the runs started may take to end by itself.
 const SETTLE: Duration = Duration::from_secs(2);
 const MEASURED_SECONDS: f64 = 1.0;
@@ -17,7 +19,8 @@ struct Side {
     server: bool,
     heap: PathBuf,
     held: Holdings,
-    instances: Amounts,
+    /// How many there were at the look before and are now, of what grew.
+    instances: [Amounts; 2],
     times: Amounts,
 }
 
@@ -36,16 +39,17 @@ pub(super) fn command(args: &MonitorArgs, runs: &str, code: &str) -> Result<Valu
         );
     }
     validate_luau_syntax(code)?;
+    let measured = runs - FIRST_RUNS;
     repeat(args, FIRST_RUNS, code)?;
-    let before = sides(args, runs)?;
+    let before = sides(args, None)?;
     let started = Instant::now();
-    repeat(args, runs, code)?;
+    repeat(args, measured, code)?;
     let seconds = started.elapsed().as_secs_f64().round();
-    let after = sides(args, runs)?;
-    let mut result = json!({"runs": runs, "seconds": seconds});
+    let after = sides(args, Some(measured))?;
+    let mut result = json!({"runs": runs, "measured": measured, "seconds": seconds});
     for (before, after) in before.iter().zip(&after) {
         let side = if after.server { "server" } else { "client" };
-        result[side] = match grown(before, after, runs, args.top.unwrap_or(5)) {
+        result[side] = match grown(before, after, measured, args.top.unwrap_or(5)) {
             grown if grown.is_empty() => json!("nothing grew with the runs"),
             mut grown => {
                 grown.insert("heap".into(), json!(after.heap));
@@ -69,13 +73,17 @@ fn repeat(args: &MonitorArgs, runs: u64, code: &str) -> Result<()> {
     run_with(args, args.server, parameters).map(drop)
 }
 
-fn sides(args: &MonitorArgs, runs: u64) -> Result<Vec<Side>> {
+/// Looks at every side, `after` that many runs or before them.
+fn sides(args: &MonitorArgs, after: Option<u64>) -> Result<Vec<Side>> {
     thread::sleep(SETTLE);
-    let client = args.player.is_some().then(|| side(args, false, runs));
-    client.into_iter().chain([side(args, true, runs)]).collect()
+    let client = args.player.is_some().then(|| side(args, false, after));
+    client
+        .into_iter()
+        .chain([side(args, true, after)])
+        .collect()
 }
 
-fn side(args: &MonitorArgs, server: bool, runs: u64) -> Result<Side> {
+fn side(args: &MonitorArgs, server: bool, after: Option<u64>) -> Result<Side> {
     let mut parameters = Parameters {
         action: "start".into(),
         capture_id: None,
@@ -93,6 +101,18 @@ fn side(args: &MonitorArgs, server: bool, runs: u64) -> Result<Side> {
     parameters.capture_id = started["captureId"].as_str().map(str::to_owned);
     let measured = ask(args, &parameters)?;
     let times = measured["scripts"].as_array().into_iter().flatten();
+    let count = || -> Result<[Amounts; 2]> {
+        let least = after.unwrap_or(0) as f64 * LEAST_A_RUN;
+        let code = format!(
+            "local AFTER, LEAST = {}, {least} {INSTANCES}",
+            after.is_some()
+        );
+        let mut counts = returned_value(&run(args, server, &code, 30.0)?);
+        Ok(["was", "now"]
+            .map(|look| serde_json::from_value(counts[look].take()).unwrap_or_default()))
+    };
+    // The game keeps the counts between the looks, and both heaps hold them.
+    let first = after.is_none().then(count).transpose()?;
     let heap = captures::new_file("heap.json")?;
     ask(
         args,
@@ -104,21 +124,20 @@ fn side(args: &MonitorArgs, server: bool, runs: u64) -> Result<Side> {
             ..parameters
         },
     )?;
-    let instances = format!("local LEAST = {} {INSTANCES}", runs / 10);
-    let instances = returned_value(&run(args, server, &instances, 30.0)?);
+    let instances = first.map_or_else(count, Ok)?;
     Ok(Side {
         server,
         held: heap::holdings(&heap)?,
         heap,
-        instances: serde_json::from_value(instances).unwrap_or_default(),
+        instances,
         times: times
             .filter_map(|script| Some((script["script"].as_str()?.into(), script["ms"].as_f64()?)))
             .collect(),
     })
 }
 
-/// What grew by at least a quarter of the runs, or by the smallest table a
-/// run can leave behind.
+/// What grew with the runs, script memory by the smallest table that one can
+/// leave behind.
 fn grown(before: &Side, after: &Side, runs: u64, top: usize) -> Map<String, Value> {
     let each = |amount: f64| amount / runs as f64;
     let lines = |before: &Amounts, after: &Amounts, least: f64, shown: &dyn Fn(f64) -> String| {
@@ -153,15 +172,20 @@ fn grown(before: &Side, after: &Side, runs: u64, top: usize) -> Map<String, Valu
     [
         (
             "instances",
-            lines(&before.instances, &after.instances, 0.25, &count),
+            lines(
+                &after.instances[0],
+                &after.instances[1],
+                LEAST_A_RUN,
+                &count,
+            ),
         ),
         (
             "unparentedInstances",
-            lines(&was.unparented, &is.unparented, 0.25, &count),
+            lines(&was.unparented, &is.unparented, LEAST_A_RUN, &count),
         ),
         (
             "luauObjects",
-            lines(&was.objects, &is.objects, 0.25, &count),
+            lines(&was.objects, &is.objects, LEAST_A_RUN, &count),
         ),
         (
             "scriptMemory",
@@ -206,7 +230,7 @@ mod tests {
                 .map(|(name, amount)| (name.to_string(), *amount));
             pairs.collect::<Amounts>()
         };
-        let side = |runs: f64| Side {
+        let side = |had: f64, runs: f64| Side {
             server: false,
             heap: PathBuf::new(),
             held: Holdings {
@@ -217,11 +241,12 @@ mod tests {
                 scripts: amounts(&[("Shop:4 open", 2048.0 + 512.0 * runs), ("Core:1", 9e5)]),
                 unparented: amounts(&[("Frame held by rows > Shop:4 open", runs)]),
             },
-            instances: amounts(&[("Part in Workspace.Shots", runs / 2.0)]),
+            instances: [had / 2.0, runs / 2.0]
+                .map(|parts| amounts(&[("Part in Workspace.Shots", parts)])),
             times: amounts(&[("Shop", 0.02 + runs / 1e3), ("Core", 2.0 + runs / 1e3)]),
         };
         assert_eq!(
-            Value::Object(grown(&side(0.0), &side(100.0), 100, 5)),
+            Value::Object(grown(&side(0.0, 0.0), &side(0.0, 100.0), 100, 5)),
             json!({
                 "instances": ["Part in Workspace.Shots: 0.5 a run, 50 now"],
                 "unparentedInstances": ["Frame held by rows > Shop:4 open: 1 a run, 100 now"],
@@ -230,6 +255,6 @@ mod tests {
                 "scriptMsPerFrame": ["Shop: 0.02 -> 0.12"],
             })
         );
-        assert!(grown(&side(100.0), &side(100.0), 100, 5).is_empty());
+        assert!(grown(&side(0.0, 100.0), &side(100.0, 100.0), 100, 5).is_empty());
     }
 }

@@ -366,7 +366,11 @@ fn look(args: &MonitorArgs, top: usize) -> Result<Value> {
             let seconds = args.seconds.unwrap_or(5.0);
             let code = code(&format!("local SECONDS = {seconds} {TRAFFIC}"));
             let side = |server| {
-                run(args, server, &code, seconds + 10.0).map(|answer| returned_value(&answer))
+                run(args, server, &code, seconds + 10.0).map(|answer| {
+                    let mut seen = returned_value(&answer);
+                    add_held(&mut seen, &answer["held"]);
+                    seen
+                })
             };
             thread::scope(|scope| {
                 let server = scope.spawn(|| side(true));
@@ -381,8 +385,14 @@ fn look(args: &MonitorArgs, top: usize) -> Result<Value> {
                 }
                 if let Some(mut to_client) = to_client {
                     result["toClient"] = sent(&mut to_client).into();
-                    result["engine"] =
-                        json!({"server": result["engine"], "client": to_client["engine"]});
+                    add_held(&mut result, &to_client["held"]);
+                    // Studio on Windows does not measure what a client
+                    // receives, so there the server's number stays.
+                    let mut engine = result["engine"].as_object().cloned().unwrap_or_default();
+                    if let Some(measured) = to_client["engine"].as_object_mut() {
+                        engine.append(measured);
+                    }
+                    result["engine"] = json!(engine);
                 }
                 Ok(result)
             })

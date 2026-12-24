@@ -178,8 +178,14 @@ do
 	end
 	assert(delays() == "100 5", "the end of an earlier test leaves a running one alone")
 	edit.finishTest()
-	edit.later[#edit.later]()
 	assert(delays() == "0 5", "the end of the test brings Studio's own values back")
+	edit.play({ start = true, launchNonce = "changed", network = { inDelay = 100, outDelay = 90 } })
+	edit.network.InboundNetworkMinDelayMs = 400
+	edit.finishTest()
+	assert(delays() == "400 5", "what a client changed waits for its own plugin")
+	edit.network.InboundNetworkMinDelayMs = 100
+	edit.later[#edit.later]()
+	assert(delays() == "0 5", "and comes back after it")
 
 	edit = studio("edit")
 	edit.play({ start = true, players = 2, launchNonce = "windows" })
