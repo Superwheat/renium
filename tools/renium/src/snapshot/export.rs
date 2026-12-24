@@ -1442,7 +1442,8 @@ impl ExportProjectStage {
 
     /// Merges the files under `scope` into what the stage holds of them: what
     /// Studio changed since the last sync beside what the files did. A script
-    /// that both have in another of the `forms` stays in the files' one.
+    /// that Studio has in another form, as one of `forms` or since it moved in
+    /// the files, stays in the files' one.
     fn merge_edits(
         &self,
         files: &SyncedFiles,
@@ -1477,6 +1478,20 @@ impl ExportProjectStage {
             }
         }
         pulled.settled = both;
+        let merged = &mut pulled.files.entries;
+        let left_out = keep_file_forms(merged, current);
+        pulled.own.retain(|path| !left_out.contains(path));
+        let folders = (forms.iter().map(|(_, studio)| studio))
+            .chain(&left_out)
+            .filter_map(|path| path.parent())
+            .filter(|folder| !current.contains_key(*folder));
+        for folder in folders {
+            let below = (Bound::Excluded(folder), Bound::Unbounded);
+            let next = merged.range::<Path, _>(below).next();
+            if next.is_none_or(|(path, _)| !path.starts_with(folder)) {
+                merged.remove(folder);
+            }
+        }
         let merged = &pulled.files.entries;
         let unlike = (studio.entries.keys().chain(merged.keys()))
             .filter(|path| studio.entries.get(*path) != merged.get(*path))
@@ -1737,6 +1752,25 @@ fn scripts_in_another_form(
             Some((path.clone(), (*studio).clone()))
         })
         .collect()
+}
+
+/// Leaves each script that the files moved the form of its file that `current`
+/// has, with its merged text, and answers with the files of the other form.
+fn keep_file_forms(
+    merged: &mut BTreeMap<PathBuf, SnapshotEntry>,
+    current: &BTreeMap<PathBuf, PublishEntryState>,
+) -> Vec<PathBuf> {
+    use crate::automation::reconcile::{is_source_path, other_file_form};
+    let twice = (merged.keys())
+        .filter(|path| is_source_path(path) && current.contains_key(*path))
+        .filter_map(|path| Some((path.clone(), other_file_form(path)?)))
+        .filter(|(_, other)| merged.contains_key(other) && !current.contains_key(other))
+        .collect::<Vec<_>>();
+    for (path, other) in &twice {
+        let text = merged.remove(other);
+        merged.extend(text.map(|text| (path.clone(), text)));
+    }
+    twice.into_iter().map(|(_, other)| other).collect()
 }
 
 /// Operations on a preserved path stay out of the publish. An operation that
@@ -5557,6 +5591,73 @@ mod publication_tests {
             let left = left.iter().map(|(name, value)| (*name, json!(value)));
             assert_eq!(values, left.collect::<Vec<_>>(), "{case}");
         }
+        Ok(())
+    }
+
+    /// Git gave the file of a script the other form, and then its folder moved.
+    #[test]
+    fn a_pull_leaves_a_moved_script_the_one_file_it_has() -> Result<()> {
+        use crate::tests::support::{settings_document, settings_instance};
+        let store = PathBuf::from("instances/ReplicatedStorage.renium");
+        let document = |folder: &str, value: u8| {
+            let service = "ReplicatedStorage";
+            let mut instances = vec![
+                settings_instance("root", service, service, None),
+                settings_instance("a", folder, "Folder", Some(0)),
+                settings_instance("b", "Main", "ModuleScript", Some(1)),
+                settings_instance("c", "Below", "Folder", Some(2)),
+            ];
+            instances[3].attributes.insert("Value".into(), json!(value));
+            settings_document(instances)
+        };
+        let mut fixture = Fixture::new();
+        drop(fixture.stage.take());
+        let project = fixture.root.join("renium.project.jsonc");
+        let _selection = crate::app::context::select_automation_for_thread(None, project, None);
+        fs::remove_file(fixture.root.join(SOURCE))?;
+        let folder = Path::new("src/ReplicatedStorage");
+        let source = fixture.root.join(folder);
+        let [synced, moved, second] =
+            ["Old/Main/init.luau", "New/Main.luau", "New/Main"].map(|path| source.join(path));
+        fs::create_dir_all(fixture.root.join("instances"))?;
+        document("Old", 0).write_file(&fixture.root.join(&store))?;
+        crate::system::files::atomic_write_file(&synced, b"return 1")?;
+        let state = fixture.root.join(".renium/reconcile/pair.pull.rmp");
+        let scopes = [store.clone(), folder.into()];
+        SyncedFiles {
+            path: state.clone(),
+            ..Default::default()
+        }
+        .remember(
+            &scopes,
+            &[],
+            &collect_publish_hashes(&fixture.root, &scopes)?,
+            SettledFiles::new(),
+        )?;
+        document("New", 0).write_file(&fixture.root.join(&store))?;
+        fs::remove_dir_all(source.join("Old"))?;
+        crate::system::files::atomic_write_file(&moved, b"return 2")?;
+        let mut stage = ExportProjectStage::create(
+            &fixture.root,
+            Path::new("src"),
+            &["ReplicatedStorage".into()],
+        )?;
+        document("Old", 1).write_file(&stage.project_root.join(&store))?;
+        let studio = stage.project_root.join(folder).join("Old/Main/init.luau");
+        crate::system::files::atomic_write_file(&studio, b"return 1")?;
+        stage.pull_guard = Some(SyncedFiles::read(state)?.unwrap().guard());
+        let published = stage.publish(&fixture.root, false)?;
+        assert_eq!(fs::read(&moved)?, b"return 2");
+        assert!(!second.exists() && !source.join("Old").exists());
+        assert!(
+            !published
+                .preserved
+                .iter()
+                .any(|path| path.ends_with("New/Main/init.luau"))
+        );
+        let files = SettingsBytecode::read_file(&fixture.root.join(&store))?;
+        assert_eq!(files.instances[1].name, "New");
+        assert_eq!(files.instances[3].attributes["Value"], json!(1));
         Ok(())
     }
 
