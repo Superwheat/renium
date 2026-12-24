@@ -256,7 +256,13 @@ fn follow_moves(
     reach: Reach,
 ) -> Result<Vec<Followed>> {
     let whole = reach != Reach::Moves;
-    let files = script_files(source)?;
+    let new = |path: &PathBuf| {
+        (path.strip_prefix(root)).is_ok_and(|path| !synced.hashes.contains_key(path))
+    };
+    let mut files = script_files(source)?;
+    if join_forms(root, synced, files.iter().filter(|path| new(path)))? {
+        files = script_files(source)?;
+    }
     let held = files.iter().collect::<HashSet<_>>();
     let gone = (synced.hashes.iter())
         .filter(|(path, _)| is_source_path(path) && !held.contains(&root.join(path)))
@@ -275,9 +281,6 @@ fn follow_moves(
     if reach != Reach::Replacing {
         edited.clone_from(&changed);
     }
-    let new = |path: &PathBuf| {
-        (path.strip_prefix(root)).is_ok_and(|path| !synced.hashes.contains_key(path))
-    };
     let (some_gone, some_new) = (!gone.is_empty(), files.iter().any(new));
     let moved = match whole {
         true => some_gone || some_new,
@@ -471,6 +474,36 @@ pub(crate) fn script_file_form(path: &Path, holds: bool) -> Option<PathBuf> {
 /// The form of its file that a script does not have.
 pub(crate) fn other_file_form(path: &Path) -> Option<PathBuf> {
     (script_file_form(path, true)).or_else(|| script_file_form(path, false))
+}
+
+/// Puts each of the new `files` that an editor saved where the file of its
+/// script stood before into the one the script has now. Whether any did.
+pub(super) fn join_forms<'a>(
+    root: &Path,
+    synced: &SyncedFiles,
+    files: impl Iterator<Item = &'a PathBuf>,
+) -> Result<bool> {
+    let mut joined = false;
+    for path in files {
+        let Some(form) = other_file_form(path).filter(|form| form.is_file()) else {
+            continue;
+        };
+        let place = form.strip_prefix(root)?;
+        if !synced.hashes.contains_key(place) || !path.is_file() {
+            continue;
+        }
+        let held = SnapshotEntry::File(fs::read(&form)?);
+        if !held_at_last_sync(synced, place, Some(&held)) {
+            bail!(
+                "{} and {} are files of the same script, and both were edited; bring them together in one and remove the other",
+                path.strip_prefix(root)?.display(),
+                place.display()
+            );
+        }
+        fs::rename(path, &form)?;
+        joined = true;
+    }
+    Ok(joined)
 }
 
 fn script_files(source: &Path) -> Result<Vec<PathBuf>> {

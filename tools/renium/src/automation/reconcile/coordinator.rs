@@ -2301,6 +2301,13 @@ impl Coordinator {
         let _selection = bound_context::select(context);
         let root = Path::new(&context.root);
         let mut paths = std::borrow::Cow::Borrowed(paths);
+        let saved = (paths.iter().map(|path| absolutize_under(root, path)))
+            .filter(|path| !path.strip_prefix(root).is_ok_and(|path| baseline.holds(path)))
+            .filter(|path| other_file_form(path).is_some_and(|form| form.is_file()))
+            .collect::<Vec<_>>();
+        if !saved.is_empty() {
+            super::moved_files::join_forms(root, &synced_files(context, bridge)?, saved.iter())?;
+        }
         if (paths.iter()).any(|path| !absolutize_under(root, path).exists()) {
             let synced = synced_files(context, bridge)?;
             let followed = follow_moved_files(context, bridge, &synced)?;
