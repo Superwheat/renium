@@ -992,27 +992,34 @@ pub(crate) fn conflict_line(record: &Value) -> Value {
 }
 
 /// What a push answers that sent nothing because Studio changed the same
-/// thing since the last sync.
-pub(super) fn unsent_answer(conflicts: &[Conflict], services: &[String]) -> Map<String, Value> {
+/// thing since the last sync, or differs and never `synced`.
+pub(super) fn unsent_answer(
+    conflicts: &[Conflict],
+    services: &[String],
+    synced: bool,
+) -> Map<String, Value> {
     let shown = (conflicts.iter().take(SHOWN_CONFLICTS))
         .map(|conflict| conflict_line(&json!(conflict)))
         .collect::<Vec<_>>();
     let list = services.join(",");
+    let why = if synced {
+        "Studio changed the same thing since the last sync"
+    } else {
+        "Studio differs, and no sync yet tells which side is newer"
+    };
+    let counts = conflict_counts(conflicts);
     Map::from_iter([
         ("ok".into(), json!(false)),
         (
             "error".into(),
-            json!(format!(
-                "Nothing was sent: Studio changed the same thing since the last sync, {}",
-                conflict_counts(conflicts)
-            )),
+            json!(format!("Nothing was sent: {why}, {counts}")),
         ),
         ("conflicts".into(), json!(shown)),
         ("conflictCount".into(), json!(conflicts.len())),
         (
             "next".into(),
             json!(format!(
-                "`rbx lon --resolve ID=studio|editor` (files = editor) decides each conflict and syncs; `rbx ps FILE` sends another file by itself; `rbx pl -s {list} --replace-local` takes Studio's whole service, `rbx ps -s {list} --replace-studio` the files'."
+                "`rbx lon --resolve ID=studio|editor` (files = editor) decides each conflict and syncs, `--prefer studio|editor` all of them; `rbx cmp studio` shows the differences; `rbx ps FILE` sends another file by itself; `rbx pl -s {list} --replace-local` takes Studio's whole service, `rbx ps -s {list} --replace-studio` the files'."
             )),
         ),
     ])

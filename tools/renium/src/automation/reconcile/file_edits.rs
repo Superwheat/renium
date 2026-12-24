@@ -7,7 +7,10 @@ use crate::system::files::sha256_hex;
 pub(super) enum FileEdits {
     Merged(Box<MergedEdits>),
     /// Nothing is sent: a decision may concern more than its own instance.
-    Held(Vec<Conflict>),
+    Held {
+        conflicts: Vec<Conflict>,
+        synced: bool,
+    },
 }
 
 pub(super) struct MergedEdits {
@@ -215,7 +218,8 @@ pub(super) fn edits_over_studio(
     let (merged, conflicts, mut changes) =
         merge_snapshot_sides(&sides, ConflictPreference::None.into(), Some(differences))?;
     if !conflicts.is_empty() {
-        return Ok(Some(FileEdits::Held(conflicts)));
+        let synced = !files.hashes.is_empty();
+        return Ok(Some(FileEdits::Held { conflicts, synced }));
     }
     changes.editor.extend(kept.iter().cloned());
     changes.editor.retain(|path| {
@@ -264,12 +268,12 @@ impl FileEdits {
     ) -> Result<(Map<String, Value>, Option<ProjectSnapshot>)> {
         match self {
             Self::Merged(edits) => edits.push(context, bridge, push, tracking),
-            Self::Held(conflicts) => {
+            Self::Held { conflicts, synced } => {
                 let paths = conflicts
                     .iter()
                     .map(|conflict| conflict.path.clone().into());
                 let services = services_for_snapshot_paths(context, &paths.collect());
-                let answer = unsent_answer(&conflicts, &services);
+                let answer = unsent_answer(&conflicts, &services, synced);
                 Ok((answer, Some(push.studio.clone())))
             }
         }
