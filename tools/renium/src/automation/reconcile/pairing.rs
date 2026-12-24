@@ -1201,7 +1201,7 @@ pub(crate) fn settings_instances_equal(
 
 /// `settings_instances_equal` for two copies of the store of `service`, where
 /// a reference without a path names an instance of that store.
-fn store_instances_equal(
+pub(crate) fn store_instances_equal(
     service: Option<&str>,
     left: &SettingsBytecode,
     left_index: usize,
