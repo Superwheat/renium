@@ -51,14 +51,14 @@ use super::{
     ProjectScriptNaming, ProjectTarget, ProjectionEntry, ProjectionFieldOwner,
     ProjectionInputStamp, ProjectionInputs, ProjectionStage, ProjectionTransform,
     ScriptExtensionPolicy, StageRecord, StageRoot, SyncRule, absolute_path, active_target_ordinals,
-    cache_script_naming, compile_glob, filter_allows_scope, filter_path_segments, folder_project,
-    keep_stage_document, load_nested_project, mapped_sources, maps_folder_projects,
-    nested_project_name, note_stage, path_segments, path_slash, project_script_naming,
-    project_source_to_staged_relative, project_source_to_staged_relatives, project_tree_nodes,
-    projection_path_key, read_metadata_sidecar, record_projection_identity, recording_stage,
-    remove_cached_script_naming, resolve_project_write_path, rojo_default_sync_rules,
-    share_cached_script_naming, source_owner_relative_path, take_stage_document,
-    validate_instance_target, with_project_target,
+    cache_script_naming, compile_glob, default_project_in, filter_allows_scope,
+    filter_path_segments, folder_project, keep_stage_document, load_nested_project, mapped_sources,
+    maps_folder_projects, nested_project_name, note_stage, path_segments, path_slash,
+    project_script_naming, project_source_to_staged_relative, project_source_to_staged_relatives,
+    project_tree_nodes, projection_path_key, read_metadata_sidecar, record_projection_identity,
+    recording_stage, remove_cached_script_naming, resolve_project_write_path,
+    rojo_default_sync_rules, share_cached_script_naming, source_owner_relative_path,
+    take_stage_document, validate_instance_target, with_project_target,
 };
 use crate::system::LockRecover;
 
@@ -2545,7 +2545,7 @@ fn files_without_a_rule(loaded: &LoadedProject) -> Result<(Vec<String>, Vec<Sync
                 let wanted = match entry.file_type().is_dir() {
                     true => {
                         !(entry.file_name().to_string_lossy().starts_with('.')
-                            || nested && path.join("default.project.json").is_file())
+                            || nested && default_project_in(path).is_some())
                     }
                     false => usual_rule(&usual, path).is_some(),
                 };

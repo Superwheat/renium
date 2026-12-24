@@ -1442,14 +1442,21 @@ fn path_segments(path: &Path) -> Vec<String> {
 /// The project a folder describes with its own default.project.json, as Rojo
 /// reads it: the folder is the instance of that project.
 fn folder_project(loaded: &LoadedProject, folder: &Path) -> Result<Option<LoadedProject>> {
-    let project = folder.join("default.project.json");
-    if !project.is_file()
-        || absolute_path(folder) == absolute_path(&loaded.root)
-        || !maps_folder_projects(loaded)?
-    {
+    let Some(project) = default_project_in(folder) else {
+        return Ok(None);
+    };
+    if absolute_path(folder) == absolute_path(&loaded.root) || !maps_folder_projects(loaded)? {
         return Ok(None);
     }
     load_nested_project(&project).map(Some)
+}
+
+/// The project file Rojo reads for a folder.
+pub(crate) fn default_project_in(folder: &Path) -> Option<PathBuf> {
+    ["default.project.json", "default.project.jsonc"]
+        .map(|name| folder.join(name))
+        .into_iter()
+        .find(|path| path.is_file())
 }
 
 fn maps_folder_projects(loaded: &LoadedProject) -> Result<bool> {
@@ -1470,7 +1477,7 @@ pub(crate) fn nested_project_name(nested: &LoadedProject) -> String {
             .file_name()
             .unwrap_or_default()
             .to_string_lossy();
-        match file.strip_suffix(".project.json") {
+        match file.trim_end_matches('c').strip_suffix(".project.json") {
             Some(name) if name != "default" => name.to_string(),
             _ => folder_name(Some(&nested.root)),
         }
@@ -3220,11 +3227,10 @@ pub(crate) fn renium_project_file(directory: &Path) -> Result<Option<PathBuf>> {
 /// only one there is.
 pub(crate) fn rojo_project_in(directory: &Path) -> Result<Option<PathBuf>> {
     let directory = absolute_path(directory);
-    let mut projects = rojo_project_files(&directory)?;
-    if let Some(default) = (projects.iter()).position(|path| path.ends_with("default.project.json"))
-    {
-        return Ok(Some(projects.swap_remove(default)));
+    if let Some(default) = default_project_in(&directory) {
+        return Ok(Some(default));
     }
+    let mut projects = rojo_project_files(&directory)?;
     if projects.len() > 1 {
         let names = projects
             .iter()
@@ -3268,8 +3274,10 @@ pub(crate) fn is_rojo_project(path: &Path) -> bool {
     path.file_name()
         .and_then(OsStr::to_str)
         .is_some_and(|name| {
-            ends_with_ignore_ascii_case(name, ".project.json")
+            (ends_with_ignore_ascii_case(name, ".project.json")
+                || ends_with_ignore_ascii_case(name, ".project.jsonc"))
                 && !name.eq_ignore_ascii_case(PROJECT_JSON_FILE_NAME)
+                && !name.eq_ignore_ascii_case(PROJECT_FILE_NAME)
         })
 }
 

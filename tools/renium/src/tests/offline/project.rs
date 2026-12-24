@@ -990,8 +990,8 @@ fn a_converted_rojo_project_builds_what_rojo_builds() {
         &library,
         &[
             (
-                "default.project.json",
-                r#"{"name": "lib", "tree": {"$path": "src"}}"#,
+                "default.project.jsonc",
+                r#"{"name": "lib", /* alone */ "tree": {"$path": "src"}}"#,
             ),
             ("src/init.lua", "return {}\n"),
             ("src/B.lua", "return {}\n"),
