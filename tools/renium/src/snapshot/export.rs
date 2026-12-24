@@ -2806,6 +2806,7 @@ fn stamps_hold(
 ) -> Result<bool> {
     let entries = WalkDir::new(root.join(relative))
         .follow_links(false)
+        .follow_root_links(false)
         .into_iter()
         .collect::<Result<Vec<_>, _>>()?;
     if entries.len() != entries_at(current, relative).count() {
@@ -2820,6 +2821,9 @@ fn stamps_hold(
                 Some(PublishEntryState::File { .. }) if entry.file_type().is_file() => {
                     let stamp = file_stamp(&fs::symlink_metadata(entry.path())?);
                     stamp.is_some() && stamp.as_ref() == stamps.get(path)
+                }
+                Some(PublishEntryState::Symlink(target)) => {
+                    fs::read_link(entry.path()).is_ok_and(|now| now == *target)
                 }
                 _ => false,
             })

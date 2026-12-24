@@ -241,21 +241,6 @@ pub(crate) fn studio_log_for_process(pid: u32, started_unix: Option<u64>) -> Opt
     found.map(|(_, path)| path)
 }
 
-/// The place a Studio opened last, as its log names it.
-#[cfg(target_os = "linux")]
-pub(crate) fn opened_place(pid: u32) -> Option<String> {
-    let log = studio_log_startup(pid, vinegar::started_unix(pid))?;
-    opened_place_in_log(&log).map(str::to_string)
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn opened_place_in_log(text: &str) -> Option<&str> {
-    text.lines()
-        .filter_map(|line| line.split_once("open place (identifier = "))
-        .filter_map(|(_, place)| place.trim_end().strip_suffix(") [start]"))
-        .next_back()
-}
-
 /// Why the latest place open of this Studio failed, read from its log, or None
 /// when it opened a place or has not finished trying.
 /// The startup part of a Studio log: every state the diagnosis reads (place
@@ -910,6 +895,13 @@ fn prompt_note(prompts: &PermissionPrompts) -> String {
 
 pub(crate) const NOT_OPEN: &str = "is not open in Studio";
 
+/// What to try after a Studio window that ended while it started.
+pub(crate) const IF_IT_ENDS_AGAIN: &str = if cfg!(target_os = "linux") {
+    "; if it ends again, the graphics driver may have no room for another window: close a Studio nobody needs"
+} else {
+    ""
+};
+
 fn verdict_text(observation: &Observation<'_>) -> String {
     if !observation.studio_running
         && let Some(reason) = &observation.prompts.launch_block
@@ -1465,8 +1457,8 @@ pub(crate) fn may_still_connect(diagnosis: &Value, clients: &[Value]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        Observation, PermissionPrompts, StartupHang, open_failure_in_log, opened_place_in_log,
-        startup_hang_in_log, verdict_text,
+        Observation, PermissionPrompts, StartupHang, open_failure_in_log, startup_hang_in_log,
+        verdict_text,
     };
 
     #[test]
@@ -1820,11 +1812,6 @@ mod tests {
                 instances_at_launch: 1,
                 signed_in: true
             })
-        );
-        let opened = "x [FLog::StudioKeyEvents] open place (identifier = ) [start]\nx [FLog::StudioKeyEvents] open place (identifier = Z:/home/u/My (new) Game.rbxl) [start]\r\nx [FLog::StudioKeyEvents] open place (identifier = Z:/home/u/My (new) Game.rbxl) [end]\n";
-        assert_eq!(
-            opened_place_in_log(opened),
-            Some("Z:/home/u/My (new) Game.rbxl")
         );
         let stall_while_loading = "x,Warning [FLog::StudioHangMonitor] Hang Detected. HangId: 3\nx [telemetryLog] State: OpenPlaceSuccess\n";
         assert_eq!(startup_hang_in_log(stall_while_loading), None);

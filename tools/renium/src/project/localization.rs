@@ -19,10 +19,14 @@ pub(crate) fn is_table(file: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("csv"))
 }
 
-/// The entries of a table's `Contents`, without what is empty in them.
+/// The entries of a table's `Contents`, without what is empty in them. Studio
+/// saves an example as `examples`.
 pub(crate) fn entries(contents: &Value) -> Option<Vec<Entry>> {
     let mut entries = serde_json::from_str::<Vec<Entry>>(contents.as_str()?).ok()?;
     for entry in &mut entries {
+        if let Some(example) = entry.remove("examples") {
+            entry.insert("example".to_string(), example);
+        }
         if let Some(values) = entry.get_mut("values").and_then(Value::as_object_mut) {
             values.retain(|_, text| text != "");
         }
@@ -134,7 +138,7 @@ pub(crate) struct Merged {
 /// with its key, or with its source and context, and a cell left empty changes
 /// nothing.
 pub(crate) fn merged(csv: &str, held: Option<&Value>) -> Result<Merged> {
-    let rows = localization_csv_to_json(csv.trim_start_matches('\u{feff}'))?;
+    let rows = localization_csv_to_json(csv)?;
     let rows = rows.replace(r"\\n", r"\n").replace(r"\\r", r"\r");
     let rows = entries(&json!(rows)).unwrap_or_default();
     if rows.is_empty() {
@@ -234,8 +238,8 @@ mod tests {
             json!({ "de": "Kaufen, jetzt", "ar": "اشتر الآن" })
         );
 
-        let studio = r#"[{"key":"","source":"B","context":"","example":"","values":{"fr":"b","de":""}},{"source":"A","values":{}}]"#;
-        let ours = r#"[{"source":"A"},{"values":{"fr":"b"},"source":"B"}]"#;
+        let studio = r#"[{"key":"","source":"B","context":"","examples":"e","values":{"fr":"b","de":""}},{"source":"A","values":{}}]"#;
+        let ours = r#"[{"source":"A"},{"values":{"fr":"b"},"example":"e","source":"B"}]"#;
         assert!(same_entries(&json!(studio), &json!(ours)));
         assert!(!same_entries(&json!(studio), &json!(r#"[{"source":"A"}]"#)));
 

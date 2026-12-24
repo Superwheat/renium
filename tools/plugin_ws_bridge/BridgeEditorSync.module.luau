@@ -1698,6 +1698,10 @@ local function propertyValuesEqual(instance: Instance, name: string, current: an
 			return BridgeValueEquality.assetTextsEqual(current, expected)
 		end
 	end
+	if name == "Contents" and instance:IsA("LocalizationTable") then
+		local ok, same = pcall(BridgeValueEquality.localizationsEqual, current, expected)
+		return ok and same
+	end
 	if name == "TimeOfDay" and type(current) == "string" and type(expected) == "string" then
 		local currentSeconds = timeOfDaySeconds(current)
 		if currentSeconds ~= nil and currentSeconds == timeOfDaySeconds(expected) then
