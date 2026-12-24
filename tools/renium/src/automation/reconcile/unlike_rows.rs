@@ -349,7 +349,8 @@ impl CopyRead {
             Some(own) => self.merged_with_the_rest(own, merged)?,
             None => self.with_the_rest(merged),
         };
-        EditedStore::with_rows(&self.store, &self.read)?
+        let structure = SettingsBytecode::decode_structure(&self.store)?;
+        EditedStore::with_rows(&self.store, Arc::new(structure), &self.read)?
             .rewriting_moved_blocks()
             .encode_restructured(&merged)
     }
@@ -530,18 +531,14 @@ pub(super) fn rows_changed(
     rows: &[usize],
     change: impl FnOnce(&mut SettingsBytecode) -> Result<()>,
 ) -> Result<Vec<u8>> {
-    let structure = match is_block_store(store) {
-        true => SettingsBytecode::decode_structure(store)?,
-        false => SettingsBytecode::default(),
-    };
-    store_changed(store, structure, rows, change)
+    let structure = Arc::new(SettingsBytecode::decode_structure(store)?);
+    store_changed(store, &structure, rows, change)
 }
 
-/// `rows_changed` of a store that holds `structure`, where it is one in
-/// blocks.
+/// `rows_changed` of a store that holds the instances of `structure`.
 pub(super) fn store_changed(
     store: &[u8],
-    structure: SettingsBytecode,
+    structure: &Arc<SettingsBytecode>,
     rows: &[usize],
     change: impl FnOnce(&mut SettingsBytecode) -> Result<()>,
 ) -> Result<Vec<u8>> {
@@ -551,11 +548,9 @@ pub(super) fn store_changed(
         return encode_settings_bytecode(&document);
     }
     let held = decode_rows_with_structure(store, &structure.instances, rows)?;
-    let mut document = rows_read(structure, rows, held, false)?;
+    let mut document = rows_read(SettingsBytecode::clone(structure), rows, held, false)?;
     change(&mut document)?;
-    EditedStore::with_rows(store, rows)?
-        .rewriting_moved_blocks()
-        .encode_restructured(&document)
+    EditedStore::with_rows(store, Arc::clone(structure), rows)?.encode_restructured(&document)
 }
 
 /// The store the merge wrote, read where `previous`, Studio's document of
