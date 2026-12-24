@@ -86,7 +86,7 @@ local playerGui
 local services
 
 local Fake = {}
-local OPTIONAL = { Attributes = true, Active = true, Parent = true, Adornee = true, Destroyed = true, Character = true, PlayerToHideFrom = true, CurrentCamera = true }
+local OPTIONAL = { Attributes = true, Active = true, Parent = true, Adornee = true, Destroyed = true, Character = true, PlayerToHideFrom = true, CurrentCamera = true, SoundGroup = true }
 Fake.__index = function(instance, key)
 	local value = rawget(instance, "props")[key]
 	if value ~= nil then
@@ -569,6 +569,8 @@ local runtimeGame = {
 	GetChildren = function() return { players, services.Workspace } end,
 	GetAttribute = function() return nil end,
 	SetAttribute = function() end,
+	QueryDescendants = function(_, class) return services.Workspace:QueryDescendants(class) end,
+	DescendantAdded = newSignal(),
 }
 local codec = {}
 local RuntimeApi = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeRuntimeApi.module.luau"), {
@@ -578,6 +580,7 @@ local RuntimeApi = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeRuntimeAp
 		Enum = Enum,
 		Vector2 = Vector2,
 		Vector3 = Vector3,
+		CFrame = CFrame,
 		RaycastParams = {
 			new = function()
 				return {
@@ -961,8 +964,10 @@ do
 	})().create(api.gui)
 	local heartbeat = services.RunService.Heartbeat
 	local onFrame, sampledAt
-	services.RunService.Heartbeat = { Wait = function()
+	local beat = newSignal()
+	services.RunService.Heartbeat = { Connect = beat.Connect, Wait = function()
 		heartbeat.Wait()
+		beat:Fire()
 		if onFrame then
 			onFrame(virtualClock)
 		end
@@ -1070,6 +1075,26 @@ do
 	result = input({ type = "click", path = "Main.Window.Close" })
 	assert(lines(result) == "closed Main.Window", lines(result))
 
+	stage()
+	local function sound(name, id, props)
+		local made = new("Sound", services.Workspace, { Name = name, SoundId = `rbxassetid://{id}`, Volume = 0.5, PlaybackLoudness = 0, TimeLength = 0.2, Played = newSignal(), Playing = false })
+		for key, value in props or {} do
+			made[key] = value
+		end
+		return made
+	end
+	local tick, steps = sound("Click", 1, { SoundGroup = new("SoundGroup", nil, { Volume = 0.5 }) }), sound("Steps", 2, { SoundId = "rbxasset://steps.mp3" })
+	buy.MouseButton1Click:Connect(function()
+		tick.Played:Fire()
+		steps.Played:Fire()
+		tick.PlaybackLoudness = 310.4
+		runtimeGame.DescendantAdded:Fire(sound("Gone", 3, { Playing = true, TimeLength = 0 }))
+	end)
+	result = input(click)
+	assert(
+		lines(result) == "played Workspace.Click rbxassetid://1 (loudness 310 at volume 0.25), Workspace.Gone rbxassetid://3 (silent: not loaded at volume 0.5)",
+		lines(result)
+	)
 	stage()
 	buy.MouseButton1Click:Connect(function()
 		buy.BackgroundColor3 = GREEN
@@ -2248,10 +2273,22 @@ userInput.MouseBehavior, virtualInput.SendMousePosition = Enum.MouseBehavior.Def
 part("Behind", workspace, 300, 300, -50, 60)
 part("Aside", workspace, -200, 300, 50, 60)
 part("Glow", workspace, 300, 300, 50, 60, { CanQuery = false })
+camera.CameraType, camera.Focus = Enum.CameraType.Scriptable, CFrame.new()
 for _, name in { "Behind", "Aside" } do
 	message = failure({ clickPath("Workspace." .. name) })
-	assert(message == `Workspace.{name} is not on screen; turn the camera or go there first (rbx go)`, message)
+	assert(message == `Workspace.{name} is not on screen; the game holds the camera, so go there first (rbx go)`, message)
 end
+local facing, behind = camera.CFrame, workspace:FindFirstChild("Behind")
+camera.CameraType = Enum.CameraType.Custom
+services.RunService.RenderStepped = { Wait = function()
+	if camera.CFrame ~= facing then
+		behind.Position, behind.CFrame = Vector3.new(500, 300, 50), CFrame.new(500, 300, 50)
+	end
+end }
+result = send({ clickPath("Workspace.Behind") })
+assert(result.ok and result.hits[1].path == "Workspace.Behind", result.error or `the camera turns to what is clicked behind it: {result.hits[1].path}`)
+camera.CameraType, camera.CFrame = Enum.CameraType.Scriptable, facing
+behind.Position, behind.CFrame = Vector3.new(300, 300, -50), CFrame.new(300, 300, -50)
 message = failure({ clickPath("Workspace.Glow") })
 assert(string.find(message, "The mouse passes through Workspace.Glow: ", 1, true), message)
 result = send({ clickPath("Workspace.Behind", { optional = true }), clickPath("Workspace.Gone", { optional = true }) })

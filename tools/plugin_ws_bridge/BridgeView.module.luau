@@ -36,9 +36,12 @@ end
 -- A place to look at a box from, in the box's own space (its front is -Z):
 -- the first from its front around that nothing stands in front of, nearer with
 -- a wider lens in a tight room, else the one that shows the most.
--- `blocker(from, to)` names what is between two points.
-function BridgeView.choose(size: Vector3, fov: number?, aspect: number, blocker)
+-- `blocker(from, to)` names what is between two points. `inner` and `solid`
+-- are the middle and size of what has to be seen of it, all of it by default:
+-- effects may reach into the ground.
+function BridgeView.choose(size: Vector3, fov: number?, aspect: number, blocker, inner: Vector3?, solid: Vector3?)
 	local half = size / 2
+	local middle, core = inner or Vector3.zero, (solid or size) / 2
 	local heights = if size.Y < 0.25 * math.max(size.X, size.Z) then FLAT else STANDING
 	local best
 	for _, lens in if fov then { fov } else { 70, 100 } do
@@ -49,7 +52,7 @@ function BridgeView.choose(size: Vector3, fov: number?, aspect: number, blocker)
 				local position = out * BridgeView.distance(half, out, lens, aspect)
 				local seen, hidden = 0, nil
 				for _, sample in SAMPLES do
-					local by = blocker(half * sample, position)
+					local by = blocker(middle + core * sample, position)
 					seen += if by then 0 else 1
 					hidden = hidden or by
 				end
@@ -78,8 +81,9 @@ local function numbers(value, count: number): boolean
 end
 
 -- `context`: `find(path)` gives an instance or nil and an error, `box(target)`
--- the place and size of its visible parts, `set` writes a property without a
--- Live Sync change.
+-- the place and size of its visible parts with their effects and then the
+-- middle and size of the parts alone, `set` writes a property without a Live
+-- Sync change.
 function BridgeView.create(context)
 	local RunService = game:GetService("RunService")
 	local HttpService = game:GetService("HttpService")
@@ -217,12 +221,12 @@ function BridgeView.create(context)
 		end
 		assert(params.lookAt == nil or numbers(params.lookAt, 3), "--look-at takes a path or X,Y,Z")
 		assert(params.position == nil or numbers(params.position, 3), "--from takes X,Y,Z")
-		local target, box, size
+		local target, box, size, inner, solid
 		if params.path then
 			local problem
 			target, problem = context.find(params.path)
 			assert(target, problem)
-			box, size = context.box(target)
+			box, size, inner, solid = context.box(target)
 			assert(box, `{context.pathOf(target)} has no visible parts {if RunService:IsRunning() then "on this client " else ""}to look at`)
 		else
 			box, size = CFrame.new(params.lookAt[1], params.lookAt[2], params.lookAt[3]), Vector3.one * 12
@@ -233,7 +237,7 @@ function BridgeView.create(context)
 			view.fov = params.fov or camera.FieldOfView
 			offset = box:PointToObjectSpace(Vector3.new(params.position[1], params.position[2], params.position[3]))
 		else
-			local chosen = BridgeView.choose(size, params.fov, viewport.X / math.max(viewport.Y, 1), blockerFor(target, box))
+			local chosen = BridgeView.choose(size, params.fov, viewport.X / math.max(viewport.Y, 1), blockerFor(target, box), inner, solid)
 			view.fov, offset = chosen.fov, chosen.position
 			if chosen.hidden then
 				note = `{context.pathOf(chosen.hidden)} hides part of it from every side; this is the clearest`

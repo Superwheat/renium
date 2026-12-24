@@ -24,6 +24,9 @@ local MAX_OTHERS = 40
 local MAX_LINES = 12
 local MAX_WEAK_LINES = 4
 local MAX_BUTTONS = 6
+local MAX_SOUNDS = 4
+-- How long after its start a sound can still be loading or silent.
+local HEARD_SECONDS = 0.3
 local TEXT_CHARS = 40
 
 -- The settings a picture of an element depends on, by what a change in one
@@ -220,6 +223,93 @@ function BridgeScreen.create(gui)
 		end
 	end
 
+	local function listed(names, limit: number): { string }
+		if #names > limit then
+			local rest = #names - limit + 1
+			names = table.move(names, 1, limit - 1, 1, {})
+			table.insert(names, `+{rest} more`)
+		end
+		return names
+	end
+
+	-- Remembers the sounds that start from now on, and how loud each gets. The
+	-- engine's own ones, such as the footsteps of every character, are left out.
+	local function listen()
+		local connections, started, known = {}, {}, {}
+		local function played(sound)
+			local place = sound.Parent
+			place = if place and place:IsA("Attachment") then place.WorldPosition elseif place and place:IsA("BasePart") then place.Position else nil
+			local far = place and (place - workspace.CurrentCamera.CFrame.Position).Magnitude > sound.RollOffMaxDistance
+			if far or string.find(sound.SoundId, "^rbxasset:") then
+				return
+			end
+			local key = `{sound.Name} {sound.SoundId}`
+			local entry = known[key]
+			if entry == nil then
+				entry = { path = gui.pathOf(sound), id = sound.SoundId, count = 0, loudness = 0, volume = 0 }
+				known[key] = entry
+				table.insert(started, entry)
+			end
+			entry.sound, entry.at, entry.count = sound, os.clock(), entry.count + 1
+		end
+		local function follow(sound)
+			if sound:IsA("Sound") then
+				table.insert(connections, sound.Played:Connect(function()
+					played(sound)
+				end))
+			end
+		end
+		for _, sound in game:QueryDescendants("Sound") do
+			follow(sound)
+		end
+		table.insert(connections, game.DescendantAdded:Connect(function(object)
+			follow(object)
+			if object:IsA("Sound") and object.Playing then
+				played(object)
+			end
+		end))
+		table.insert(connections, RunService.Heartbeat:Connect(function()
+			for _, entry in started do
+				local volume, group = entry.sound.Volume, entry.sound.SoundGroup
+				while group do
+					volume *= group.Volume
+					group = group:FindFirstAncestorWhichIsA("SoundGroup")
+				end
+				entry.loudness = math.max(entry.loudness, entry.sound.PlaybackLoudness)
+				entry.volume = math.max(entry.volume, volume)
+			end
+		end))
+		local heard = {}
+		function heard.any(): boolean
+			return #started > 0
+		end
+		function heard.forget()
+			table.clear(started)
+			table.clear(known)
+		end
+		function heard.stop()
+			for _, connection in connections do
+				connection:Disconnect()
+			end
+		end
+		function heard.line(): string?
+			local names = {}
+			for _, entry in started do
+				while entry.loudness == 0 and os.clock() - entry.at < HEARD_SECONDS do
+					RunService.Heartbeat:Wait()
+				end
+				local how = if entry.loudness > 0
+					then `loudness {math.round(entry.loudness)}`
+					elseif entry.sound.TimeLength == 0 then "silent: not loaded"
+					else "silent"
+				local times = if entry.count > 1 then `, {entry.count} times` else ""
+				table.insert(names, `{entry.path} {entry.id} ({how} at volume {brief(entry.volume)}{times})`)
+			end
+			return if #names > 0 then `played {table.concat(listed(names, MAX_SOUNDS), ", ")}` else nil
+		end
+		return heard
+	end
+
 	local function stats()
 		local player = game:GetService("Players").LocalPlayer
 		local values, count = {}, 0
@@ -379,15 +469,6 @@ function BridgeScreen.create(gui)
 		return table.concat(names, ".")
 	end
 
-	local function listed(names, limit: number): { string }
-		if #names > limit then
-			local rest = #names - limit + 1
-			names = table.move(names, 1, limit - 1, 1, {})
-			table.insert(names, `+{rest} more`)
-		end
-		return names
-	end
-
 	local watched
 	local function within(object, scope): boolean
 		return scope ~= nil and (object == scope or object:IsDescendantOf(scope))
@@ -437,7 +518,7 @@ function BridgeScreen.create(gui)
 			restless = restless,
 			ownLook = ownLook,
 			menu = if menu ~= watched.menu then menu else nil,
-			any = menu ~= watched.menu or #shown + #texts + #weak + #values > 0,
+			any = menu ~= watched.menu or watched.heard.any() or #shown + #texts + #weak + #values > 0,
 		}
 	end
 
@@ -649,6 +730,10 @@ function BridgeScreen.create(gui)
 			end
 		end
 		local values = listed(found.values, MAX_LINES // 2)
+		local sounds = watched.heard.line()
+		if sounds then
+			table.insert(values, sounds)
+		end
 		texts = listed(texts, MAX_LINES - #values)
 		table.move(values, 1, #values, #texts + 1, texts)
 		if found.menu ~= nil then
@@ -667,7 +752,15 @@ function BridgeScreen.create(gui)
 		return "nothing on screen or on the player"
 	end
 
+	local function forget()
+		if watched then
+			watched.heard.stop()
+			watched = nil
+		end
+	end
+
 	local function watch(paths)
+		forget()
 		local fresh = not sampling or os.clock() - samplingSince < 3 * SAMPLE_SECONDS
 		quietFrom = os.clock() + SAMPLING_SECONDS
 		table.clear(layersInWorld)
@@ -700,13 +793,14 @@ function BridgeScreen.create(gui)
 				end
 			end
 		end
-		watched = { state = state, stats = stats(), menu = gui.menuOpen(), pressed = gui.lastPress.object }
+		watched = { state = state, stats = stats(), menu = gui.menuOpen(), pressed = gui.lastPress.object, heard = listen() }
 		gui.lastPress.object = nil
 		-- What came while the first press waited for its target is no effect of it.
 		gui.lastPress.begins = function()
 			gui.lastPress.begins = nil
 			if watched and os.clock() - watched.state.at > LATE_SECONDS and (gui.lastPress.at or 0) < watched.state.at then
 				watched.state, watched.stats = look(), stats()
+				watched.heard.forget()
 			end
 		end
 	end
@@ -755,7 +849,7 @@ function BridgeScreen.create(gui)
 			if answers then
 				awaitTicks(state)
 				result.changed = describe(effects(state, held), state)
-				watched = nil
+				forget()
 			end
 			quietFrom = os.clock() + 1
 			keepSampling()

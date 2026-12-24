@@ -39,6 +39,7 @@ mod input;
 mod looks;
 mod microprofiler;
 pub(crate) mod monitor;
+mod movers;
 pub(crate) mod network;
 mod own_lines;
 mod play_names;
@@ -52,6 +53,7 @@ mod recording_media;
 pub(crate) mod recording_review;
 pub(crate) mod render_quality;
 pub(crate) mod result_text;
+mod samples;
 #[cfg(windows)]
 pub(crate) mod saves;
 pub(crate) mod sessions;
@@ -64,6 +66,7 @@ pub(crate) use console::{
     attach_step_errors, console_entry_line, get_console_output_command, get_console_output_result,
 };
 pub(crate) use input::input_result;
+pub(crate) use movers::attach_movers;
 pub(crate) use pushed::PushedScripts;
 pub(crate) use recording::{end as record_end_result, start as record_start_result};
 pub(crate) use recording_review::command as record_review_command;
@@ -697,7 +700,7 @@ const PLAY_STEP_SECONDS: f64 = 7.0;
 /// or a loop bounded by `os.clock() - started < 40` is not stopped at 10 s.
 fn default_luau_run_timeout(code: &str) -> f64 {
     static STEP: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?:^|[^\w.:])(?:char|root|hum|stand|change|till)\s*\(")
+        regex::Regex::new(r"(?:^|[^\w.:])(?:char|root|hum|stand|dummy|change|till)\s*\(")
             .expect("valid step pattern")
     });
     let code = luau_without_strings_and_comments(code);
@@ -5480,6 +5483,43 @@ fn fixed_wait_result(seconds: f64) -> Value {
     })
 }
 
+/// A player's death that is just over when a wait for it begins: he has
+/// respawned, so the condition would wait for the next one.
+fn past_death(args: &WaitUntilArgs, bridge: &BridgeServer) -> Option<LuauTaskOutcome> {
+    static DEATH: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?:\bhum\((?:me|p(\d+))?\)|\bCharacter\b[^<=]*)\.Health\s*(?:<=?|==)\s*[01]\b",
+        )
+        .expect("valid death pattern")
+    });
+    let named = DEATH.captures(&args.condition)?;
+    if args.waited > 0. {
+        return None;
+    }
+    let player = named.get(1).map(|number| number.as_str());
+    let player = player.or(args.player.as_deref());
+    let state = bridge.call_for_selector_with_timeout(
+        "playerState",
+        json!({}),
+        BridgeTarget::Client,
+        player,
+        Some(Duration::from_secs(2)),
+    );
+    let mut died = state.ok()?["respawned"].take();
+    let after = died["after"].as_f64().filter(|after| *after < 15.)?;
+    let name = died["name"].take();
+    let ago = after.round();
+    Some(LuauTaskOutcome {
+        success: true,
+        detail: json!(format!(
+            "{} died {ago} s ago and has respawned",
+            name.as_str()?
+        )),
+        results: Vec::new(),
+        unnamed: Vec::new(),
+    })
+}
+
 /// Runs a wait, or with `slice` the part of an Edit wait after `waited`
 /// seconds, which answers `polling` while the wait goes on. A condition that
 /// has to run elsewhere answers `runWith` with the parameters for that. A wait
@@ -5499,18 +5539,19 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
         bail!("--timeout and --interval must be finite numbers");
     }
     let on_screen = target == BridgeTarget::Client && screen_condition(&args.condition);
-    let body = if on_screen {
-        String::new()
-    } else {
-        wait_condition_body(&args.condition)?
-    };
+    let body = (!on_screen).then(|| wait_condition_body(&args.condition));
+    let body = body.transpose()?.unwrap_or_default();
     let result_body = args
         .result
         .as_deref()
         .map(|result| wait_result_body(result).map(play_names::keeps_good_values))
         .transpose()?;
     let settles = target == BridgeTarget::Client && result_body.is_some() && !args.screen.no_settle;
-    let in_probe = result_body.as_deref().filter(|_| !settles && !on_screen);
+    let play = bridge.play_runtime_for_selector(target, player);
+    let mut past = play.as_ref().and_then(|_| past_death(args, bridge));
+    let in_probe = result_body
+        .as_deref()
+        .filter(|_| !settles && !on_screen && past.is_none());
     let explains = || play_names::Explainer::new(bridge, target, player);
     let mut explainer = explains();
     let timeout = args.timeout.max(0.1);
@@ -5527,7 +5568,6 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
     };
     let mut first = true;
     let mut watch = pushed::Watch::default();
-    let play = bridge.play_runtime_for_selector(target, player);
     let lane = play.map(|runtime| format!("{runtime}/wait"));
     let mut near_module = None;
     let read_result = |body: &str| {
@@ -5560,7 +5600,9 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
         } else {
             (polled - elapsed()).clamp(0.0, WAIT_PROBE_SLICE_SECONDS)
         };
-        let probed = if on_screen {
+        let probed = if let Some(died) = past.take() {
+            Ok((died, Value::Null))
+        } else if on_screen {
             let request = json!({ "wait": args.condition, "seconds": slice, "first": first });
             read_screen(bridge, player, request).map(|mut seen| {
                 let outcome = LuauTaskOutcome {
@@ -6088,7 +6130,9 @@ fn run_luau_task(
     })
 }
 
-pub(crate) fn goto_result(args: &GotoArgs, bridge: &BridgeServer) -> Result<Value> {
+/// Lets a Play character go to the targets, or unless it `walks` looks for the
+/// way in Edit.
+pub(crate) fn goto_result(args: &GotoArgs, bridge: &BridgeServer, walks: bool) -> Result<Value> {
     let player = args.player.as_deref();
     if let Some(player) = player {
         wait_for_player_bridge(bridge, player, args.bridge.wait_seconds)?;
@@ -6104,7 +6148,7 @@ pub(crate) fn goto_result(args: &GotoArgs, bridge: &BridgeServer) -> Result<Valu
     }
     let timeout = args.timeout.max(1.0);
     let result = bridge.call_for_selector_with_timeout(
-        "walkCharacter",
+        if walks { "walkCharacter" } else { "planCourse" },
         json!({
             "targets": targets,
             "near": args.near.max(0.0),
@@ -6112,7 +6156,11 @@ pub(crate) fn goto_result(args: &GotoArgs, bridge: &BridgeServer) -> Result<Valu
             "timeout": timeout,
             "speedMultiplier": args.speed_multiplier.clamp(0.1, 10.0),
         }),
-        BridgeTarget::Client,
+        if walks {
+            BridgeTarget::Client
+        } else {
+            BridgeTarget::Edit
+        },
         player,
         Some(Duration::from_secs_f64(timeout + 30.0)),
     )?;
@@ -6392,6 +6440,15 @@ fn test_launch_clients(bridge: &BridgeServer, launch: &TestLaunch) -> Vec<Value>
         .collect()
 }
 
+/// The Edit window a request works in, for what is remembered from one request
+/// to the next.
+fn edit_runtime(bridge: &BridgeServer) -> String {
+    bridge
+        .runtime_pin_for_selector(BridgeTarget::Edit, None)
+        .map(|pin| pin.runtime_id)
+        .unwrap_or_default()
+}
+
 /// The parent and the name in the plugin's word that a path leads nowhere.
 fn missing_step(error: &str) -> Option<(&str, &str)> {
     let (_, step) = error.split_once("Path segment '")?;
@@ -6485,8 +6542,11 @@ pub(crate) fn compact_input_result(
     }
     if let Some(mut review) = map.remove("framesReview") {
         map.insert("framesReview".to_string(), review["path"].take());
-        for key in ["video", "actionMs"] {
-            map.insert(key.to_string(), review[key].take());
+        for key in ["video", "actionMs", "looksWrong"] {
+            let value = review[key].take();
+            if !value.is_null() {
+                map.insert(key.to_string(), value);
+            }
         }
     }
     if map.get("ok") == Some(&Value::Bool(false)) {
@@ -9159,7 +9219,7 @@ mod virtual_input_tests {
         for message in [
             "Path segment 'Shop' not found under Players.A.PlayerGui.Main",
             "Path segment 'Redeem' matched nothing under Main.Shop. Nearby: Main.Shop.Close",
-            "Workspace.Door is not on screen; turn the camera or go there first (rbx go)",
+            "Workspace.Door is not on screen; go there first (rbx go)",
         ] {
             assert!(later(message) && !first(message));
         }

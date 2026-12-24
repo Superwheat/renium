@@ -13,6 +13,7 @@ local SUPER = {
 	Model = "PVInstance",
 	Workspace = "Model",
 	IntValue = "ValueBase",
+	Script = "LuaSourceContainer",
 }
 local EVENTS = {
 	"ChildAdded", "ChildRemoved", "AttributeChanged", "HealthChanged", "Died", "Touched", "Changed", "CharacterAdded",
@@ -195,6 +196,22 @@ function Fake:SetAttribute(name, value)
 	rawget(self, "attributes")[name] = value
 	fire(self, "AttributeChanged", name)
 end
+function Fake:Clone()
+	local fields = table.clone(rawget(self, "fields"))
+	fields.Parent = nil
+	local copy = new(self.ClassName, nil, fields)
+	for _, child in self:GetChildren() do
+		child:Clone().Parent = copy
+	end
+	local humanoid = copy:FindFirstChildOfClass("Humanoid")
+	if humanoid then
+		humanoid.RootPart = copy:FindFirstChild("HumanoidRootPart")
+	end
+	return copy
+end
+function Fake:Destroy()
+	self.Parent = nil
+end
 function Fake:GetPivot()
 	return self:FindFirstChild("HumanoidRootPart").CFrame
 end
@@ -316,7 +333,7 @@ end
 local function spawnCharacter(player, position)
 	local model = new("Model", nil, { Name = player.Name })
 	local root = part(model, "HumanoidRootPart", position or Vector3.new(0, 3, 0), Vector3.new(2, 2, 1))
-	local humanoid = new("Humanoid", model, { RootPart = root, Health = 100, HipHeight = 2 })
+	local humanoid = new("Humanoid", model, { RootPart = root, Health = 100, MaxHealth = 100, HipHeight = 2 })
 	model.Parent = world.Workspace
 	player.Character = model
 	fire(player, "CharacterAdded", model)
@@ -441,7 +458,12 @@ local function stood(where)
 	assert(moved, report)
 	return report
 end
+local turned = {}
+player.AttributeChanged:Connect(function()
+	table.insert(turned, player:GetAttribute("_ReniumFacing") or "done")
+end)
 local onPad = stood(pad)
+assert(turned[1] == Vector3.new(0, 0, 1) and turned[2] == "done", `his client is told where he faces: {turned[1]}, {turned[2]}`)
 assert(onPad.on == pad and onPad.at == Vector3.new(20, 5, 0), `stands on the top: {onPad.at}`)
 assert(body.AssemblyLinearVelocity == Vector3.zero and onPad.touched == false, "no speed is left")
 equal(stood(Vector3.new(5, 0, 5)).at, Vector3.new(5, 3, 5), "a position on the floor")
@@ -477,6 +499,15 @@ local bob = world.Players:FindFirstChild("Bob")
 local beside = stood(bob)
 equal(math.round((beside.at - Vector3.new(0, 3, 0)).Magnitude), 4, "beside another player")
 refused(function() stand(player, world.ReplicatedStorage) end, "has no place to stand on", "a folder")
+humanoid.Health = 30
+new("ForceField", player.Character)
+new("Script", player.Character, { Name = "Health" })
+local _, dummy = get({ "dummy" })
+local _, target = during(function() return dummy(pad) end)
+assert(target.Name == "Dummy" and target.Parent == world.Workspace and target ~= player.Character, "a copy to hit")
+assert(target:FindFirstChildOfClass("Humanoid").Health == 100 and #target:GetChildren() == 2, "whole, without shield and scripts")
+equal(target:FindFirstChild("HumanoidRootPart").Position, Vector3.new(20, 5, 0), "it stands where it was asked to")
+humanoid.Health = 100
 onFrame = function()
 	if humanoid.Health > 0 and body.Position.X > 15 then
 		humanoid.Health = 0

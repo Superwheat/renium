@@ -855,7 +855,7 @@ pub(super) enum Commands {
     #[command(
         name = "go",
         alias = "goto",
-        about = "Walk and jump the character to parts or positions in order"
+        about = "Walk and jump the character to parts or positions in order; without Play, plan that way in Edit"
     )]
     Goto(GotoArgs),
     #[command(
@@ -1830,8 +1830,11 @@ pub(super) struct StudioDeviceArgs {
 
 #[derive(Parser)]
 pub(super) struct AssetSearchArgs {
-    #[arg(help = "Search text")]
-    pub(super) query: String,
+    #[arg(
+        help = "Search text; with --type Audio also the IDs of sounds, which are measured beside the results",
+        required = true
+    )]
+    pub(super) query: Vec<String>,
     #[arg(help = "Maximum results", short, long, default_value_t = 5)]
     pub(super) limit: u32,
     #[arg(
@@ -3254,7 +3257,7 @@ pub(super) struct ShotArgs {
 
 // Not a doc comment: clap would take it for the help of each command that
 // flattens this.
-#[derive(Args, Default, Deserialize, serde::Serialize)]
+#[derive(Args, Default, Debug, PartialEq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub(super) struct CameraArgs {
     #[arg(
@@ -3360,7 +3363,7 @@ pub(super) struct ReviewSelection {
     pub(super) frame: Option<u32>,
     #[arg(long,value_delimiter=',',conflicts_with_all=["page","frame","at_ms"],help="Contact sheet of up to 12 numbered frames")]
     pub(super) frames: Vec<u32>,
-    #[arg(long,value_delimiter=',',conflicts_with_all=["page","frame"],help="Contact sheet at these elapsed milliseconds")]
+    #[arg(long,value_delimiter=',',conflicts_with_all=["page","frame"],help="Contact sheet at these milliseconds of the video; with re, after the last input sent while it recorded")]
     pub(super) at_ms: Vec<u64>,
     #[arg(help = "PNG path to write; only to keep the image", short, long)]
     pub(super) output: Option<PathBuf>,

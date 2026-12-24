@@ -167,23 +167,44 @@ fn store_result(item: &Value, details: bool) -> Value {
 }
 
 pub(crate) fn asset_search_command(args: AssetSearchArgs) -> anyhow::Result<()> {
+    let sounds = matches!(args.asset_type, named::StoreType::Audio);
     let asset_type = args.asset_type.to_possible_value();
     let asset_type = asset_type.as_ref().map(PossibleValue::get_name);
-    let mut result = crate::cloud::assets::search(
-        &json!({
-            "scope": "creator-store",
-            "query": args.query,
-            "assetType": asset_type,
-            "maxResults": args.limit,
-            "cursor": args.cursor,
-        }),
-        None,
-    )
-    .map_err(|failure| anyhow::anyhow!(failure.0.m))?;
-    result["assetType"] = json!(asset_type);
-    let records = (items(&result, "results").iter())
-        .map(|item| store_result(item, args.details))
+    let given = |word: &String| named::asset_id(word).filter(|_| sounds);
+    let mut records = (args.query.iter().filter_map(given))
+        .map(|id| json!({ "id": id }))
         .collect::<Vec<_>>();
+    let words = (args.query.iter().filter(|word| given(word).is_none()))
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    let named = !records.is_empty();
+    let mut result = json!({});
+    if !words.is_empty() {
+        result = crate::cloud::assets::search(
+            &json!({
+                "scope": "creator-store",
+                "query": words.join(" "),
+                "assetType": asset_type,
+                "maxResults": args.limit,
+                "cursor": args.cursor,
+            }),
+            None,
+        )
+        .map_err(|failure| anyhow::anyhow!(failure.0.m))?;
+        let found = items(&result, "results").iter();
+        records.extend(found.map(|item| store_result(item, args.details)));
+    }
+    result["assetType"] = json!(asset_type);
+    if sounds && !records.is_empty() {
+        match crate::cloud::assets::sounds::measure(&mut records) {
+            Ok(false) if named => anyhow::bail!(
+                "Sounds are measured in Studio and none is open for this project. Open it with rbx so"
+            ),
+            Err(error) if named => return Err(error),
+            Err(error) => result["measureError"] = json!(format!("{error:#}")),
+            Ok(_) => {}
+        }
+    }
     result["results"] = json!(records);
     print_json_output(&result, false)
 }

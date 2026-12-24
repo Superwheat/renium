@@ -49,8 +49,33 @@ pub(super) fn lines(seen: &Value, picture: Option<Pixels<'_>>) -> Vec<Line> {
     }
     if let Some(picture) = picture {
         off_center(seen, picture, &mut lines);
+        lines.extend(washed_out(seen, picture));
     }
     lines
+}
+
+/// Whether nothing is left of a pixel but light.
+pub(super) fn is_burnt(pixel: &[u8]) -> bool {
+    pixel[..3].iter().all(|channel| *channel >= 250)
+}
+
+/// A thing with effects or light of its own that fills the middle of its
+/// picture with plain white.
+fn washed_out(seen: &Value, (width, height, rgba): Pixels<'_>) -> Option<Line> {
+    let glows = seen["glows"].as_str()?;
+    let (across, down) = (width as usize, height as usize);
+    let rows = rgba.chunks_exact(across * 4).skip(down / 4).take(down / 2);
+    let middle = rows.flat_map(|row| row[across..across * 3].chunks_exact(4).step_by(3));
+    let (mut all, mut burnt) = (0, 0);
+    for pixel in middle {
+        all += 1;
+        burnt += usize::from(is_burnt(pixel));
+    }
+    let share = burnt * 100 / all.max(1);
+    let line = format!(
+        "{glows}: washed out, {share}% of the middle of the picture is plain white; less LightEmission, Brightness, Rate or Size shows its colors"
+    );
+    (share >= 40).then_some((75., line))
 }
 
 /// The lines for a reply, worst first. One that this Studio was told in the
@@ -66,10 +91,7 @@ pub(super) fn told(
     }
     lines.sort_by(|a, b| b.0.total_cmp(&a.0));
     lines.truncate(MOST_LINES);
-    let studio = bridge
-        .runtime_pin_for_selector(BridgeTarget::Edit, None)
-        .map(|pin| pin.runtime_id)
-        .unwrap_or_default();
+    let studio = edit_runtime(bridge);
     let mut memory = TOLD.lock_recover();
     memory.retain(|(at, _, _)| at.elapsed() < REMEMBERED);
     let (mut full, mut again) = (Vec::new(), Vec::new());
@@ -385,6 +407,20 @@ mod tests {
             told_of(&[square, bag(240, 230)], icon),
             ["Hud.Bag: its picture is drawn 5 px right of the middle"]
         );
+    }
+
+    #[test]
+    fn a_glowing_thing_is_washed_out_where_its_middle_is_white() {
+        let told = |area, seen: Value| {
+            let mut canvas = Canvas::new(400, 200, BLUE);
+            canvas.fill(area, WHITE);
+            lines(&seen, Some((canvas.0, canvas.1, &canvas.2)))
+        };
+        let glows = json!({ "glows": "Workspace.Egg" });
+        let white = told([120, 40, 160, 120], glows.clone());
+        assert!(white[0].1.starts_with("Workspace.Egg: washed out, 79% of"));
+        assert!(told([120, 40, 160, 120], json!({})).is_empty());
+        assert!(told([0, 0, 170, 200], glows).is_empty());
     }
 
     #[test]

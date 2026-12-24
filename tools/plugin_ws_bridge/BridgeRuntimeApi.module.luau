@@ -2871,7 +2871,21 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		return under
 	end
 
-	local function aimAtWorld(target, at: Vector2?)
+	-- Turns the camera to a place as the player would with his mouse. One the
+	-- game moves itself stays as it is.
+	local function turnCamera(camera, place: Vector3): boolean
+		local way = place - camera.Focus.Position
+		if camera.CameraType ~= Enum.CameraType.Custom or way.Magnitude < 1 then
+			return false
+		end
+		camera.CFrame = CFrame.lookAt(camera.CFrame.Position, camera.CFrame.Position + way)
+		for _ = 1, 2 do
+			RunService.RenderStepped:Wait()
+		end
+		return true
+	end
+
+	local function aimAtWorld(target, at: Vector2?, turned: boolean?)
 		local camera = workspace.CurrentCamera
 		local viewport, cutout = camera.ViewportSize, viewportCutout()
 		local scope = clickScope(target)
@@ -2935,8 +2949,12 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		if best ~= nil then
 			return best
 		end
+		if center == nil and not turned and turnCamera(camera, cframe.Position) then
+			return aimAtWorld(target, nil, true)
+		end
 		local name = pathOf(target)
-		local problem = `{name} is not on screen; turn the camera or go there first (rbx go)`
+		local held = if turned then "" else "the game holds the camera, so "
+		local problem = `{name} is not on screen; {held}go there first (rbx go)`
 		if center then
 			local under, eye = center.under, camera.CFrame.Position
 			local inTheWay = under.gui or under.part
@@ -4333,7 +4351,7 @@ updateMouse()
 			local resumed = actions[1].sent ~= nil
 			local finishProfile = if resumed then pausedProfile else nil
 			pausedProfile = nil
-			local measure = not resumed and (actions[1].timed or actions[1].profileSeconds)
+			local measure = not resumed
 			if not resumed then
 				for keyCode, held in table.clone(heldKeys) do
 					if held == "native" and gameHoldsKey(keyCode) == false then
@@ -4361,9 +4379,7 @@ updateMouse()
 				if measure and actionType ~= "wait" and actionType ~= "wait-for" then
 					finishProfile = frameProfile(actions[1].profileSeconds)
 					assertOperationOwnership(operationGeneration)
-					if actions[1].timed then
-						actionUnixMs = DateTime.now().UnixTimestampMillis
-					end
+					actionUnixMs = DateTime.now().UnixTimestampMillis
 					measure = false
 				end
 				if actionType == "wait" then

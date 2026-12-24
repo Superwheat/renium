@@ -8,6 +8,9 @@ local MOST_NAMED = 12
 -- A model wider than this is a place that holds things, not one of them.
 local ONE_THING = 80
 local MOST_CHANGES = 2000
+-- How far out an effect still is something around the thing.
+local WIDEST_EFFECT = 16
+local SEEN_EFFECT = 100
 local ROBLOX_SCREENS = { TouchGui = true, Freecam = true, BubbleChat = true, Chat = true }
 local DEFAULT_GRAY = Color3.fromRGB(163, 162, 165)
 
@@ -48,13 +51,39 @@ function BridgeLooks.wrongInWorld(thing, say)
 	end
 end
 
+local function withDescendants(thing)
+	local all = thing:GetDescendants()
+	table.insert(all, thing)
+	return all
+end
+
+-- Where the particles of an emitter get to before they fade, from the place
+-- they leave: their ways to the middle and the rim of the cone they fly in.
+local function particleEnds(emitter, frame: CFrame): { Vector3 }
+	local seconds, drag = 0.7 * emitter.Lifetime.Max, emitter.Drag
+	local far = emitter.Speed.Max * (if drag > 0 then (1 - 2 ^ (-drag * seconds)) / (drag * math.log(2)) else seconds)
+	local fall = emitter.Acceleration * seconds * seconds / 2
+	local ends = { frame.Position }
+	for across = -1, 1, 0.5 do
+		for along = -1, 1, 0.5 do
+			local spread = CFrame.Angles(math.rad(across * emitter.SpreadAngle.X), 0, math.rad(along * emitter.SpreadAngle.Y))
+			local out = Vector3.FromNormalId(emitter.EmissionDirection)
+			-- The spread is around the two axes beside the way out.
+			local turned = CFrame.fromMatrix(Vector3.zero, Vector3.new(out.Y, out.Z, out.X), out) * spread * Vector3.yAxis
+			local way = frame:VectorToWorldSpace(turned) * far + fall
+			table.insert(ends, frame.Position + (if way.Magnitude > WIDEST_EFFECT then way.Unit * WIDEST_EFFECT else way))
+		end
+	end
+	return ends
+end
+
 -- `context`: `rules` is BridgeUiFaults, `screenArea` and `pathOf` are the
 -- runtime's own, `find(path)` gives an instance or nil and an error.
 function BridgeLooks.create(context)
 	local RunService = game:GetService("RunService")
 	local ContentProvider = game:GetService("ContentProvider")
 	local rests = setmetatable({}, { __mode = "k" })
-	local ratios = {}
+	local images = {}
 	local api = {}
 
 	local function clearness(gui, transparency: number): number
@@ -74,22 +103,26 @@ function BridgeLooks.create(context)
 		return if ok and (status.Name == "Failure" or status.Name == "TimedOut") then status.Name else nil
 	end
 
-	-- Width to height of the whole image. Nothing gives a plugin the size of
-	-- an image but its pixels, so each image is decoded once.
-	local function askRatio(image, element, jobs)
-		local part, content = image.ImageRectSize, image.Image
-		if part.X > 0 and part.Y > 0 then
-			element.ratio = part.X / part.Y
-		elseif ratios[content] == nil and #jobs < 6 then
+	-- Gives `use` the `ratio` of width to height of the whole image, and whether
+	-- it is `boxed`: opaque and black in every corner. Nothing gives a plugin
+	-- these but the pixels, so each image is decoded once.
+	local function ask(content, jobs, use)
+		if images[content] then
+			use(images[content])
+		elseif images[content] == nil and #jobs < 6 then
 			table.insert(jobs, function()
-				ratios[content] = false
+				images[content] = false
 				local pixels = game:GetService("AssetService"):CreateEditableImageAsync(Content.fromUri(content))
-				ratios[content] = pixels.Size.X / pixels.Size.Y
+				local last, boxed = pixels.Size - Vector2.one, true
+				for _, corner in { Vector2.zero, Vector2.xAxis, Vector2.yAxis, Vector2.one } do
+					local color = pixels:ReadPixelsBuffer(corner * last, Vector2.one)
+					boxed = boxed and buffer.readu8(color, 3) > 250
+						and math.max(buffer.readu8(color, 0), buffer.readu8(color, 1), buffer.readu8(color, 2)) < 40
+				end
+				images[content] = { ratio = pixels.Size.X / pixels.Size.Y, boxed = boxed }
 				pixels:Destroy()
-				element.ratio = ratios[content]
+				use(images[content])
 			end)
-		else
-			element.ratio = ratios[content] or nil
 		end
 	end
 
@@ -167,7 +200,14 @@ function BridgeLooks.create(context)
 				element.failed = not gui.IsLoaded and fetchFailure(gui.Image) or nil
 				element.stretch = gui.ScaleType == Enum.ScaleType.Stretch
 				if element.stretch and element.art >= 0.35 and element.h > 0 and math.abs(element.w / element.h - 1) > 0.05 then
-					askRatio(gui, element, jobs)
+					local part = gui.ImageRectSize
+					if part.X > 0 and part.Y > 0 then
+						element.ratio = part.X / part.Y
+					else
+						ask(gui.Image, jobs, function(image)
+							element.ratio = image.ratio
+						end)
+					end
 				end
 			end
 		elseif gui:IsA("ViewportFrame") or gui:IsA("VideoFrame") and gui.Video ~= "" then
@@ -256,7 +296,7 @@ function BridgeLooks.create(context)
 		end
 	end
 
-	local function run(jobs)
+	local function run(jobs, seconds: number?)
 		local open = #jobs
 		for _, job in jobs do
 			task.spawn(function()
@@ -264,7 +304,7 @@ function BridgeLooks.create(context)
 				open -= 1
 			end)
 		end
-		local deadline = os.clock() + 0.3
+		local deadline = os.clock() + (seconds or 0.3)
 		while open > 0 and os.clock() < deadline do
 			task.wait()
 		end
@@ -398,9 +438,7 @@ function BridgeLooks.create(context)
 
 	-- The upright box around the visible parts, turned the way the thing faces.
 	local function boxOf(target, parts)
-		if target:IsA("Attachment") then
-			return CFrame.new(target.WorldPosition), Vector3.one * 4
-		elseif #parts == 0 then
+		if #parts == 0 then
 			return nil
 		end
 		local facing = if target:IsA("PVInstance") then target:GetPivot().LookVector else -Vector3.zAxis
@@ -416,14 +454,75 @@ function BridgeLooks.create(context)
 		return frame * CFrame.new((low + high) / 2), high - low
 	end
 
+	-- What the effects of a thing fill, each as a box. One that is off belongs
+	-- to it only when it is asked for by itself: `Emit` shows it.
+	local function effectsOf(target, named: boolean)
+		local boxes = {}
+		local function add(points, reach: number)
+			local low, high = points[1], points[1]
+			for _, point in points do
+				low, high = low:Min(point), high:Max(point)
+			end
+			table.insert(boxes, { CFrame = CFrame.new((low + high) / 2), Size = high - low + Vector3.one * 2 * reach })
+		end
+		local function widest(sequence): number
+			local most = 0
+			for _, point in sequence.Keypoints do
+				most = math.max(most, point.Value + point.Envelope)
+			end
+			return most
+		end
+		for _, effect in withDescendants(target) do
+			local holder = effect.Parent
+			if effect:IsA("ParticleEmitter") and (named or effect.Enabled) and (holder:IsA("Attachment") or holder:IsA("BasePart")) then
+				local part = holder:IsA("BasePart")
+				local ends = particleEnds(effect, if part then holder.CFrame else holder.WorldCFrame)
+				add(ends, widest(effect.Size) / 2 + (if part then holder.Size.Magnitude / 2 else 0))
+			elseif (effect:IsA("Beam") or effect:IsA("Trail")) and (named or effect.Enabled) then
+				local first, second = effect.Attachment0, effect.Attachment1
+				if first == nil or second == nil then
+					continue
+				end
+				local from, to = first.WorldPosition, second.WorldPosition
+				if effect:IsA("Trail") then
+					local base = first:FindFirstAncestorWhichIsA("BasePart")
+					local behind = if base then base.AssemblyLinearVelocity * -effect.Lifetime else Vector3.zero
+					behind = if behind.Magnitude > WIDEST_EFFECT then behind.Unit * WIDEST_EFFECT else behind
+					add({ from, to, from + behind, to + behind }, 0)
+				elseif named or (to - from).Magnitude <= WIDEST_EFFECT then
+					local points = {}
+					local bend, back = from + first.WorldAxis * effect.CurveSize0, to - second.WorldAxis * effect.CurveSize1
+					for step = 0, 1, 0.25 do
+						local start, turn, finish = from:Lerp(bend, step), bend:Lerp(back, step), back:Lerp(to, step)
+						table.insert(points, start:Lerp(turn, step):Lerp(turn:Lerp(finish, step), step))
+					end
+					add(points, math.max(effect.Width0, effect.Width1) / 2)
+				end
+			end
+		end
+		return boxes
+	end
+
+	-- The place and size of the visible parts with their effects, and of the
+	-- parts alone in the space of the first.
 	function api.box(target)
-		return boxOf(target, partsOf(target))
+		local parts = partsOf(target)
+		if #parts == 0 and target:IsA("Attachment") then
+			parts = { { CFrame = CFrame.new(target.WorldPosition), Size = Vector3.one * 4 } }
+		end
+		local place, size = boxOf(target, parts)
+		local effects = effectsOf(target, place == nil or target:IsA("Attachment"))
+		local box, whole = boxOf(target, table.move(effects, 1, #effects, #parts + 1, parts))
+		if place == nil then
+			return box, whole, Vector3.zero, Vector3.one
+		end
+		return box, whole, box:PointToObjectSpace(place.Position), size
 	end
 
 	local function measure(target, spawn, named)
 		local parts = partsOf(target)
 		local box, size = boxOf(target, parts)
-		if box == nil or target:IsA("Attachment") then
+		if box == nil then
 			return nil
 		end
 		local thing = { size = size, meshes = 0, gray = 0, anchored = true, named = named }
@@ -569,6 +668,59 @@ function BridgeLooks.create(context)
 		return context.rules.lines(faults, context.pathOf, MOST_LINES)
 	end
 
+	-- The emitters in `emitters` whose particles show as black squares.
+	local function squares(emitters, seconds: number?)
+		local jobs, faults = {}, {}
+		for _, emitter in emitters do
+			if emitter.LightEmission < 0.9 then
+				ask(emitter.Texture, jobs, function(image)
+					if image.boxed then
+						table.insert(faults, {
+							element = emitter, weight = 76, group = "squares",
+							text = `each particle shows as a black square: its texture has a black background instead of a clear one, which LightEmission {rounded(emitter.LightEmission)} does not hide; LightEmission=1 does, or take a texture with a clear background`,
+						})
+					end
+				end)
+			end
+		end
+		run(jobs, seconds)
+		return context.rules.lines(faults, context.pathOf, MOST_LINES)
+	end
+
+	local function withSquares(lines, emitters, seconds: number?)
+		local more = squares(emitters, seconds)
+		return table.move(more, 1, #more, #lines + 1, lines)
+	end
+
+	local function emittersIn(things)
+		local found = {}
+		for _, thing in things do
+			if thing:IsA("ParticleEmitter") then
+				table.insert(found, thing)
+			end
+			for _, emitter in thing:QueryDescendants("ParticleEmitter") do
+				table.insert(found, emitter)
+			end
+		end
+		return found
+	end
+
+	-- What of a thing gives light of its own, which can wash out its picture.
+	local function glows(target): boolean
+		for _, item in withDescendants(target) do
+			if
+				item:IsA("BasePart") and item.Material == Enum.Material.Neon
+				or item:IsA("ParticleEmitter")
+				or item:IsA("Beam")
+				or item:IsA("Trail")
+				or item:IsA("Light")
+			then
+				return true
+			end
+		end
+		return false
+	end
+
 	-- A folder, a map or a village holds things: the models and parts in it.
 	local function thingsIn(holder)
 		local things = {}
@@ -668,7 +820,7 @@ function BridgeLooks.create(context)
 		end
 		watching = {
 			workspace.DescendantAdded:Connect(function(instance)
-				if instance:IsA("PVInstance") and not instance:IsA("Camera") then
+				if instance:IsA("PVInstance") and not instance:IsA("Camera") or instance:IsA("ParticleEmitter") then
 					note("added", instance)
 				end
 			end),
@@ -720,7 +872,7 @@ function BridgeLooks.create(context)
 	function api.world(target)
 		if target then
 			local holds = target:IsA("Folder") or target == workspace or target:IsA("Model") and target:GetExtentsSize().Magnitude > ONE_THING
-			return if holds then linesInside(target) else linesFor({ target }, onlySpawn(), true)
+			return withSquares(if holds then linesInside(target) else linesFor({ target }, onlySpawn(), true), emittersIn({ target }), 1)
 		elseif RunService:IsRunning() then
 			local near = {}
 			local eye = workspace.CurrentCamera.CFrame.Position
@@ -735,11 +887,18 @@ function BridgeLooks.create(context)
 					table.insert(near, model)
 				end
 			end
-			return linesFor(near, nil)
+			local emitters = {}
+			for _, emitter in workspace:QueryDescendants("ParticleEmitter") do
+				local holder = emitter:FindFirstAncestorWhichIsA("BasePart")
+				if emitter.Enabled and holder and (holder.Position - eye).Magnitude < SEEN_EFFECT then
+					table.insert(emitters, emitter)
+				end
+			end
+			return withSquares(linesFor(near, nil), emitters)
 		end
-		local lines = if changes and changes.count > 0 then linesFor(changedThings(), onlySpawn()) else {}
+		local things = if changes and changes.count > 0 then changedThings() else {}
 		api.watch()
-		return lines
+		return withSquares(linesFor(things, onlySpawn()), emittersIn(things), 1)
 	end
 
 	-- Both halves for a picture that was just taken, with the size of the screen
@@ -762,7 +921,9 @@ function BridgeLooks.create(context)
 		end
 		if params.world then
 			local ok, lines = pcall(function()
-				return api.world(if params.target then assert(api.find(params.target)) else nil)
+				local target = if params.target then assert(api.find(params.target)) else nil
+				result.glows = if target and glows(target) then context.pathOf(target) else nil
+				return api.world(target)
 			end)
 			if ok then
 				result.world = lines

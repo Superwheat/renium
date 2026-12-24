@@ -2348,6 +2348,7 @@ fn luau_operation(
         parsed.runner.keep_alive && (parsed.server || parsed.client || parsed.player.is_some());
     let mut answer = execute_luau_result(parsed, bridge)?;
     if step {
+        crate::studio::automation::attach_movers(&mut answer, Path::new(&context.root));
         crate::studio::automation::attach_step_errors(
             &mut answer,
             bridge,
@@ -2658,10 +2659,13 @@ fn automation_dispatch_operation(
             Ok(answer)
         }
         op::GOTO => {
-            if parameters.get("player").is_none() {
+            let args = studio_args::goto(parameters)?;
+            // Without Play the way over a course is looked for in Edit.
+            let walks = args.player.is_some() || args.tp || plays(bridge);
+            if walks && args.player.is_none() {
                 wait_for_play_target(bridge, bridge_wait_seconds, BridgeTarget::Client)?;
             }
-            goto_result(&studio_args::goto(parameters)?, bridge)
+            goto_result(&args, bridge, walks)
         }
         op::INPUT => {
             if parameters.get("player").is_none() {
@@ -5552,6 +5556,13 @@ enum PlayGate {
 /// yet is resolved again while its connection wait runs.
 const PLAY_GATE_POLL: Duration = Duration::from_millis(50);
 
+/// Whether the request's Edit window has a play server or client connected.
+fn plays(bridge: &BridgeServer) -> bool {
+    let owner = request_edit_runtime();
+    let runs = |target| !bridge.play_runtimes(target, owner.as_deref()).is_empty();
+    runs(BridgeTarget::Server) || runs(BridgeTarget::Client)
+}
+
 /// Waits for the plugin channel of a request's target. A Play target of a
 /// window with no Play runtime connected at all fails at once: the wait could
 /// only end in the same error.
@@ -5565,11 +5576,10 @@ fn wait_for_play_target(
         BridgeTarget::Client => ("client", ""),
         _ => return bridge.wait_for_target(wait_seconds, target),
     };
-    let owner = request_edit_runtime();
-    let runs = |target| !bridge.play_runtimes(target, owner.as_deref()).is_empty();
-    if runs(BridgeTarget::Server) || runs(BridgeTarget::Client) {
+    if plays(bridge) {
         return bridge.wait_for_target(wait_seconds, target);
     }
+    let owner = request_edit_runtime();
     let ended = owner.as_deref().and_then(sessions::how_it_ended);
     let why = ended.unwrap_or_else(|| "Play is stopped or still starting".to_string());
     bail!("No play {side} is connected: {why}. Start it with rbx play -s{instead}")

@@ -20,7 +20,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    BridgeServer, BridgeTarget, View, client_viewport_size, drawn_viewport_size,
+    BridgeServer, BridgeTarget, View, client_viewport_size, drawn_viewport_size, edit_runtime,
     recover_client_viewport, studio_capture_status, wait_for_player_bridge,
 };
 use crate::app::output::automation_token;
@@ -69,6 +69,22 @@ struct ActiveRecording {
     stop: Arc<AtomicBool>,
     worker: JoinHandle<Result<FinishedRecording>>,
     view: Option<View>,
+    studio: String,
+    started_unix_ms: u64,
+    input_ms: Option<u64>,
+}
+
+/// Keeps when the last input was sent, which the times asked for in a review
+/// count from.
+pub(super) fn note_input(bridge: &BridgeServer, unix_ms: u64) {
+    let mut active = ACTIVE.lock_recover();
+    if active.is_empty() {
+        return;
+    }
+    let studio = edit_runtime(bridge);
+    for recording in active.iter_mut().filter(|one| one.studio == studio) {
+        recording.input_ms = Some(unix_ms.saturating_sub(recording.started_unix_ms));
+    }
 }
 
 /// Frames per second the file actually holds, and whether the recording fell
@@ -1527,7 +1543,7 @@ pub(crate) fn start(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .saturating_sub(started.elapsed())
-        .as_millis();
+        .as_millis() as u64;
     let said = view.as_ref().map(|view| view.said.clone());
     active.push(ActiveRecording {
         id: id.clone(),
@@ -1538,6 +1554,9 @@ pub(crate) fn start(
         stop,
         worker,
         view,
+        studio: edit_runtime(bridge),
+        started_unix_ms,
+        input_ms: None,
     });
     let mut result = json!({
         "recordingId": id,
@@ -1610,6 +1629,9 @@ pub(crate) fn end(parameters: &Value, bridge: &BridgeServer) -> Result<Value> {
         "mimeType": "video/mp4",
         "audio": finished.audio,
     });
+    if let Some(at) = active.input_ms {
+        result["inputMs"] = json!(at);
+    }
     if let Some(warning) = finished.frame_cap_warning {
         result["frameCapWarning"] = json!(warning);
     }
@@ -1820,17 +1842,29 @@ mod tests {
                 stop,
                 worker,
                 view: None,
+                studio: edit_runtime(&bridge),
+                started_unix_ms: 1_000,
+                input_ms: None,
             });
+            if name == "normal" {
+                note_input(&bridge, 1_040);
+            }
             assert!(end(&json!({"recordingId":"wrong"}), &bridge).is_err());
             done_rx.recv().unwrap();
             let mut result = end(&json!({"recordingId":name}), &bridge).unwrap();
             if review {
                 let selection = crate::cli::ReviewSelection {
                     output: bad_review.then(|| root.join("sheet.txt")),
+                    at_ms: if name == "normal" {
+                        vec![0]
+                    } else {
+                        Vec::new()
+                    },
                     ..Default::default()
                 };
                 super::super::recording_review::attach_review(&mut result, &selection);
             }
+            assert_eq!(result["inputMs"].as_u64(), (name == "normal").then_some(40));
             assert_eq!(result["width"], 64);
             assert_eq!(result["height"], 32);
             assert_eq!(result["resizedFrames"], 1);

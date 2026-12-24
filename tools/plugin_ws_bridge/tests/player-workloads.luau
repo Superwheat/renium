@@ -29,6 +29,7 @@ local function new(class, parent, name, props)
 		Name = name or class,
 		children = {},
 		attributes = {},
+		changed = {},
 		ChildAdded = signal(),
 		AttributeChanged = signal(),
 	}, Fake)
@@ -76,6 +77,16 @@ end
 function Fake:SetAttribute(name, value)
 	self.attributes[name] = value
 	self.AttributeChanged.fire(name)
+	if self.changed[name] then
+		self.changed[name].fire()
+	end
+end
+function Fake:GetAttribute(name)
+	return self.attributes[name]
+end
+function Fake:GetAttributeChangedSignal(name)
+	self.changed[name] = signal()
+	return self.changed[name]
 end
 function Fake:GetPivot()
 	return CFrame.new(self.position or Vector3.zero)
@@ -102,6 +113,7 @@ local function client()
 			os = { clock = function() return clock end },
 			Enum = Enum,
 			Vector3 = Vector3,
+			CFrame = CFrame,
 			RaycastParams = { new = function() return {} end },
 		},
 	})()
@@ -110,6 +122,7 @@ local function client()
 		local character = new("Model", nil, "Player1", { position = Vector3.new(0, 3, 0) })
 		local root = new("Part", character, "HumanoidRootPart", { Position = Vector3.new(0, 3, 0), Anchored = false })
 		new("Humanoid", character, "Humanoid", {
+			Died = signal(),
 			Health = 100,
 			MaxHealth = 100,
 			RootPart = root,
@@ -223,7 +236,19 @@ do
 	character:FindFirstChild("HumanoidRootPart").Anchored = true
 	assert(waiting() == nil, "a character held by a menu is no fall")
 	humanoid.Health = 0
-	assert(waiting() == "is dead")
+	humanoid.Died.fire()
+	assert(waiting() == "is dead" and game.watcher.playerState({}).respawned == nil)
+	clock = 7
+	game.spawn(0)
+	local respawned = game.watcher.playerState({}).respawned
+	assert(respawned.name == "Player1" and respawned.after == 6, "a death that is over is told")
+	local camera = { CameraType = Enum.CameraType.Custom, CFrame = CFrame.new(0, 10, 0) }
+	workspace.CurrentCamera = camera
+	game.player:SetAttribute("_ReniumFacing", Vector3.new(1, 0, 0))
+	assert(camera.CFrame.LookVector.X > 0.9 and camera.CFrame.Position.Y == 10, "the camera turns with who is put somewhere")
+	camera.CameraType, camera.CFrame = Enum.CameraType.Scriptable, CFrame.new()
+	game.player:SetAttribute("_ReniumFacing", Vector3.new(1, 0, 0))
+	assert(camera.CFrame == CFrame.new(), "a camera the game holds stays")
 end
 
 do

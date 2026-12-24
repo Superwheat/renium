@@ -4709,10 +4709,12 @@ function BridgePluginRuntime.start(context)
 			return listing
 		end
 	end
-	Config.bridgeMethodHandlers.walkCharacter = requireChildModule("BridgeWalk").create({
+	local walker = requireChildModule("BridgeWalk").create({
 		guard = RuntimeApi.operationGuard,
 		resolve = RuntimeApi.resolveWorldInstance,
-	}).walkCharacter
+	})
+	Config.bridgeMethodHandlers.walkCharacter = walker.walkCharacter
+	Config.bridgeMethodHandlers.planCourse = walker.planCourse
 	Config.bridgeMethodHandlers.getMouseLocation = RuntimeApi.getMouseLocation
 	Config.bridgeMethodHandlers.sendVirtualInput = RuntimeApi.sendVirtualInput
 	Config.bridgeMethodHandlers.deviceSimulator = RuntimeApi.deviceSimulator

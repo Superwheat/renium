@@ -49,7 +49,7 @@ Creator Store search and Studio insertion/generation:
 
 ```powershell
 rbx as "wooden crate" --limit 5
-rbx as "sword hit" --type Audio
+rbx as "sword hit" 123456789 --type Audio   # results and a sound you name, measured
 rbx ai ASSET_ID --parent Workspace --name Crate
 rbx gm "small wooden crate" --parent Workspace --name GeneratedCrate --wait-job
 rbx js JOB_ID --wait-seconds 30
@@ -57,7 +57,7 @@ rbx js JOB_ID --wait-seconds 30
 
 `--wait-job [SECONDS]` returns the result as soon as the job finishes (default and maximum 120 seconds). For parallel work omit the flag, then batch `js JOB_ID --wait-seconds 120` for running jobs. A failed or cancelled job reports a failure. If only the status check fails, the result keeps the job ID with `waitError`; continue with `js JOB_ID`. Never submit the same generation again just to check progress.
 
-`as --type` takes Model, Decal (also image), Audio (sound), MeshPart (mesh), Plugin, Video and FontFamily. A result shows `hasScripts`, the `price` of one that costs money and the `textureId` of a picture; check them before inserting. `--details` gives everything the store says of each result, also for `--fields id,name,description`.
+`as --type` takes Model, Decal (also image), Audio (sound), MeshPart (mesh), Plugin, Video and FontFamily. A result shows `hasScripts`, the `price` of one that costs money and the `textureId` of a picture; check them before inserting. With Studio open each sound has its length in `seconds`, its `peak` (0 to 1) and `heardAfterMs`, the silence before it is heard, or `loads: false`; give the IDs of sounds, such as the one in use, to compare them. `--details` gives everything the store says of each result, also for `--fields id,name,description`.
 
 `ai` takes an ID, `rbxassetid://ID` or a store link, and finds the type itself. What `ai`, or `gm` once its job is done, made is in the project files too (`filesPulled`), so its path works in `bs`, `in` and `rm` at once; `filesError` says why not. Delete what you inserted only to look at.
 

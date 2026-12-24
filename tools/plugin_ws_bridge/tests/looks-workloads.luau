@@ -8,7 +8,7 @@ local Vector2, Color3, Enum = roblox.Vector2, roblox.Color3, roblox.Enum
 -- Lune has no FromNormalId, and its lookAt gives no turn for a look along +Z.
 local Vector3 = setmetatable({
 	FromNormalId = function(side)
-		return if side == Enum.NormalId.Front then -roblox.Vector3.zAxis else error(side.Name)
+		return if side == Enum.NormalId.Front then -roblox.Vector3.zAxis elseif side == Enum.NormalId.Top then roblox.Vector3.yAxis else error(side.Name)
 	end,
 }, { __index = roblox.Vector3 })
 local CFrame = setmetatable({
@@ -95,6 +95,13 @@ end
 function Fake:FindFirstAncestor(name)
 	local parent = self.Parent
 	while parent and parent.Name ~= name do
+		parent = parent.Parent
+	end
+	return parent
+end
+function Fake:FindFirstAncestorWhichIsA(class)
+	local parent = self.Parent
+	while parent and not parent:IsA(class) do
 		parent = parent.Parent
 	end
 	return parent
@@ -261,8 +268,11 @@ local services = {
 		end,
 	},
 	AssetService = {
-		CreateEditableImageAsync = function()
-			return { Size = Vector2.new(512, 512), Destroy = function() end }
+		CreateEditableImageAsync = function(_, content)
+			local corner = buffer.fromstring(if content == "rbxassetid://boxed" then "\0\0\0\255" else "\0\0\0\0")
+			return { Size = Vector2.new(512, 512), Destroy = function() end, ReadPixelsBuffer = function()
+				return corner
+			end }
 		end,
 	},
 	HttpService = {
@@ -417,6 +427,35 @@ local board = part(Workspace, "Board", Vector3.new(150, 5, 101.6), Vector3.new(6
 new("Frame", new("SurfaceGui", board, { Enabled = true, Face = Enum.NormalId.Front }))
 expect("a board with its text against the wall", board, "Workspace.Board: the Front side with its SurfaceGui is against Workspace.Wall")
 
+-- Effects: what shows as black squares, and how much room they take.
+local spring = part(Workspace, "Spring", Vector3.new(-120, 1, 120), Vector3.new(2, 2, 2))
+local burst = new("Attachment", spring, { Name = "Burst", WorldCFrame = CFrame.new(-120, 2, 120), WorldPosition = Vector3.new(-120, 2, 120) })
+local sequence = { Keypoints = { { Value = 1, Envelope = 0 }, { Value = 2, Envelope = 0 } } }
+local sparks = new("ParticleEmitter", burst, {
+	Name = "Sparks", Enabled = true, Texture = "rbxassetid://boxed", LightEmission = 0.2, Lifetime = { Max = 1 }, Speed = { Max = 10 }, Drag = 0,
+	Acceleration = Vector3.zero, SpreadAngle = Vector2.new(), EmissionDirection = Enum.NormalId.Top, Size = sequence,
+})
+expect(
+	"black squares",
+	spring,
+	"Workspace.Spring.Burst.Sparks: each particle shows as a black square: its texture has a black background instead of a clear one, which LightEmission 0.2 does not hide; LightEmission=1 does, or take a texture with a clear background"
+)
+sparks.LightEmission = 1
+expect("the same in the light of its own", spring, "")
+sparks.LightEmission, sparks.Texture = 0.2, "rbxassetid://clear"
+expect("a texture with a clear background", spring, "")
+local function boxed(target)
+	local box, size, inner, solid = looks.box(target)
+	return `{box.Position} {size} {inner} {solid}`
+end
+local around = boxed(spring)
+assert(around == "-120, 5, 120 2, 10, 2 0, -4, 0 2, 2, 2", `what rises from it is in the picture: {around}`)
+sparks.Enabled = false
+around = boxed(spring)
+assert(around == "-120, 1, 120 2, 2, 2 0, 0, 0 2, 2, 2", `one that is off is not: {around}`)
+around = boxed(sparks)
+assert(around == "-120, 5.5, 120 2, 9, 2 0, 0, 0 1, 1, 1", `unless it is asked for: {around}`)
+
 -- A folder is asked about for the things in it.
 local props = new("Folder", Workspace, { Name = "Props" })
 for index = 1, 15 do
@@ -502,6 +541,7 @@ local function camera()
 end
 local eye = camera()
 Workspace.CurrentCamera = eye
+assert(looks.looks({ world = true, target = "Spring" }).glows == "Workspace.Spring" and looks.looks({ world = true, target = "Good" }).glows == nil)
 local shot = view.cameraCapture({ action = "prepare", path = "Good", hideUi = true }, nil, "lease")
 assert(shot.ok and shot.held and shot.lookAt == "Workspace.Good" and shot.note == nil, shot.error or "The camera holds in Edit")
 assert(eye.CameraType == Enum.CameraType.Scriptable and not StarterGui.ShowDevelopmentGui)
