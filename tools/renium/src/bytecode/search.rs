@@ -1717,7 +1717,8 @@ impl Test {
                 tests.iter().try_for_each(|test| test.check(found))
             }
             Self::Any(tests) => tests.iter().try_for_each(|test| test.check(found)),
-            Self::Not(test) => test.check(found),
+            // `not Anchored` finds everything where nothing goes by the word.
+            Self::Not(test) => test.check(found && !matches!(**test, Self::Word(_))),
             Self::Word(word) => match &word.hint {
                 Some(hint) if !found && !word.matched.get() => bail!("{hint}"),
                 _ => Ok(()),

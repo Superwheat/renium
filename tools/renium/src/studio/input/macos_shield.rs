@@ -1,8 +1,11 @@
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::{self, BufRead, BufReader, Read};
+use std::os::unix::fs::PermissionsExt;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
 
 const HELPER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/renium-input-shield"));
-
-pub(super) type InputShield = super::unix_shield::InputShield;
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
@@ -22,17 +25,89 @@ fn may_be_active(pid: i32) -> bool {
     !known || active == pid
 }
 
+fn helper_path() -> Result<std::path::PathBuf> {
+    let mut hasher = DefaultHasher::new();
+    HELPER.hash(&mut hasher);
+    let path = std::env::temp_dir().join(format!(
+        "renium-input-shield-macOS-{:016x}",
+        hasher.finish()
+    ));
+    if !path.is_file() {
+        let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+        std::fs::write(&temporary, HELPER)
+            .with_context(|| format!("Could not write {}", temporary.display()))?;
+        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("Could not make {} executable", temporary.display()))?;
+        if let Err(error) = std::fs::rename(&temporary, &path)
+            && !path.is_file()
+        {
+            return Err(error).with_context(|| format!("Could not install {}", path.display()));
+        }
+        let _ = std::fs::remove_file(temporary);
+    }
+    Ok(path)
+}
+
+pub(super) struct InputShield {
+    child: Child,
+    started: mpsc::Receiver<io::Result<String>>,
+}
+
+impl Drop for InputShield {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl InputShield {
+    /// Waits until the shield is up.
+    fn ready(mut self) -> Result<Self> {
+        // The helper is tiny, but a loaded machine can take seconds to start it.
+        let outcome = self.started.recv_timeout(std::time::Duration::from_secs(5));
+        if matches!(&outcome, Ok(Ok(line)) if line.trim() == "ready") {
+            return Ok(self);
+        }
+        let _ = self.child.kill();
+        let mut said = String::new();
+        if let Some(mut stderr) = self.child.stderr.take() {
+            let _ = stderr.read_to_string(&mut said);
+        }
+        if said.trim().is_empty() {
+            said = match outcome {
+                Ok(Ok(line)) => line,
+                Ok(Err(error)) => error.to_string(),
+                Err(_) => "startup timed out".to_string(),
+            };
+        }
+        bail!("Could not create the macOS input shield: {}", said.trim())
+    }
+}
+
 pub(super) fn input_shield(target_pid: i32, window_number: u32) -> Result<InputShield> {
-    let shield = super::unix_shield::start(
-        HELPER,
-        "macOS",
-        [
+    let mut child = Command::new(helper_path()?)
+        .args([
             target_pid.to_string(),
             window_number.to_string(),
             std::process::id().to_string(),
             concat!("Renium ", env!("CARGO_PKG_VERSION")).to_string(),
-        ],
-    )?;
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("Could not start the macOS input shield")?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("Could not read the macOS input shield status")?;
+    let (sender, started) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let result = BufReader::new(stdout).read_line(&mut line).map(|_| line);
+        let _ = sender.send(result);
+    });
+    let shield = InputShield { child, started };
     match may_be_active(target_pid) {
         true => shield.ready(),
         false => Ok(shield),

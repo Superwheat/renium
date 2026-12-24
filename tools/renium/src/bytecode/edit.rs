@@ -2701,6 +2701,17 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
     let words = args.selector.target.take().into_iter();
     let words = words.chain(std::mem::take(&mut args.more_targets));
     let more_targets = place_store_words(&mut args.input, None, words, true)?;
+    if args.where_query.is_none()
+        && !args.no_recursive
+        && let Some(result) = super::add_batch::run_across_services(
+            args.input.service_or_file.as_deref(),
+            &more_targets,
+            |path| json!({ "op": "remove", "path": path }),
+            (args.push, args.override_packages),
+        )?
+    {
+        return print_json_output(&result, args.pretty);
+    }
     let (settings_file, service_hint) = resolve_bytecode_cli_settings_file(
         args.input.settings_file.as_deref(),
         args.input.service_or_file.as_deref(),

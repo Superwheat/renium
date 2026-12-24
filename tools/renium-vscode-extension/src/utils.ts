@@ -11,6 +11,22 @@ const MODEL_FILE_FORMATS = ["rbxm", "rbxmx"] as const;
 export type RobloxPlaceFormat = typeof PLACE_FILE_FORMATS[number];
 export type RobloxModelFormat = typeof MODEL_FILE_FORMATS[number];
 
+/** Failures that a message has already told the user about. */
+export const shownFailures = new WeakSet<object>();
+
+/** Registers a command of the menus, whose failure VS Code shows unless a message already did. */
+export function registerCommand(id: string, run: (...args: any[]) => unknown): vscode.Disposable {
+  return vscode.commands.registerCommand(id, async (...args: unknown[]) => {
+    try {
+      return await run(...args);
+    } catch (error) {
+      if (!shownFailures.has(error as object)) {
+        throw error;
+      }
+    }
+  });
+}
+
 export function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -167,7 +183,8 @@ export function robloxModelFormatFromPath(filePath: string): RobloxModelFormat |
 export function resolveConfigPath(raw: string, root: string): string {
   const replaced = raw
     .replaceAll("${workspaceFolder}", root)
-    .replaceAll("${userHome}", os.homedir());
+    .replaceAll("${userHome}", os.homedir())
+    .replace(/^~(?=[\\/]|$)/, () => os.homedir());
   return path.isAbsolute(replaced) ? path.normalize(replaced) : path.normalize(path.join(root, replaced));
 }
 

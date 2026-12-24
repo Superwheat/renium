@@ -315,9 +315,21 @@ impl MergedEdits {
         let mut own = own_changes(push.project, &self.merged, &self.own)?;
         own.extend(std::mem::take(&mut push.left.told));
         let paths = push.stage.publish_paths().to_vec();
+        let links = (self.changes.editor.iter())
+            .filter(|path| {
+                matches!(
+                    self.merged.entries.get(*path),
+                    Some(SnapshotEntry::Symlink { .. })
+                )
+            })
+            .map(PathBuf::as_path);
+        let links = super::push_plan::link_message(links);
         let (mut summary, mut held) = self.send(context, bridge, push, tracking)?;
-        let note = untold_changes(context, bridge, &paths, &own)?;
-        summary.extend(note.map(|note| ("note".into(), json!(note))));
+        let notes = [untold_changes(context, bridge, &paths, &own)?, links];
+        let note = notes.into_iter().flatten().collect::<Vec<_>>().join(" ");
+        if !note.is_empty() {
+            summary.insert("note".into(), json!(note));
+        }
         if let Some((left, _)) = &mut held {
             left.told = own;
         }
