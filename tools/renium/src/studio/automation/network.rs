@@ -289,10 +289,11 @@ fn told(answer: &Value) -> Value {
     summary[short].clone()
 }
 
-/// A test window writes what it simulates into the settings every Studio
-/// starts with. The Edit window writes its own over them once the test is
-/// over; on Windows a test window cannot write them.
-pub(super) fn forget(bridge: &BridgeServer, edit_runtime: &str) {
+/// A test window on a Mac writes what it simulates into the settings every
+/// Studio starts with. The Edit window writes nothing while a test runs, so it
+/// puts its own back once the test is over. On Windows a test window cannot
+/// write them.
+pub(super) fn keep_out_of_settings(bridge: &BridgeServer, edit_runtime: &str) {
     if cfg!(target_os = "macos") && !sessions::connections(edit_runtime).is_empty() {
         let _ = bridge.call_for_runtime_with_timeout(
             "networkSimulation",

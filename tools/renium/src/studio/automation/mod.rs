@@ -7263,7 +7263,7 @@ pub(crate) fn stop_play_session(
         wait,
     );
     if own_processes {
-        network::forget(bridge, edit_runtime_id);
+        network::keep_out_of_settings(bridge, edit_runtime_id);
     }
     if session_device.is_object() {
         if !own_processes {

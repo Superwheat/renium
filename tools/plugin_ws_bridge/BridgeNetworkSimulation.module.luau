@@ -46,7 +46,7 @@ function NetworkSimulation.create(getSettings)
 		end
 	end
 
-	-- Studio writes its settings when one of them changes.
+	-- Studio writes its settings a second after one of them changed.
 	local function save(service)
 		local name = properties[1][2]
 		local value = service[name]
