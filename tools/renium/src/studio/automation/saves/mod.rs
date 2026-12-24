@@ -195,6 +195,10 @@ pub(super) fn with_report(mut result: Value, bridge: &BridgeServer) -> Value {
     if !activity.refused.is_empty() {
         report["refused"] = json!(activity.refused);
     }
+    let badges = session.copy.badges();
+    if !badges.is_empty() {
+        report["badges"] = json!(badges);
+    }
     let unread = session.copy.unread(&activity.players);
     if result["playersReady"] == true && !unread.is_empty() {
         report["notRead"] = json!(format!(

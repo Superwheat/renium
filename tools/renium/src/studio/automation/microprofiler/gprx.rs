@@ -1,12 +1,17 @@
 //! Reads what Roblox's MicroProfiler records (`.gprx`): a chain of blocks that
 //! hold hash tables of descriptions, the frames, and one log of 64-bit entries
-//! per thread and frame. Roblox publishes the format in github.com/Roblox/libmp.
+//! per thread and frame. The page a phone or a server saves (`.x.html`) holds the
+//! same blocks as text, in the comment it begins with. Roblox publishes the format
+//! in github.com/Roblox/libmp.
 use ahash::HashMap;
 use anyhow::{Context, Result, bail, ensure};
+use std::borrow::Cow;
 use std::io::Read;
 use std::ops::Range;
 
-const MAGIC: u64 = 0x4642_3041_0000_0000;
+const MAGIC: &[u8] = b"\0\0\0\0A0BF";
+const PAGE_MAGIC: &[u8] = b"<!--A0BF";
+const PAGE_END: &[u8] = b"-->";
 const HEADER: usize = 32;
 const CONTAINER_VERSION: u16 = 1;
 const MAX_BLOCK_BYTES: usize = 1 << 30;
@@ -26,6 +31,7 @@ mod kind {
 
 mod query {
     pub const GLOBAL: u32 = 1;
+    pub const PLATFORM: u32 = 2;
     pub const COUNTER_IDS: u32 = 10;
     pub const COUNTER: u32 = 11;
     pub const GROUP: u32 = 13;
@@ -43,6 +49,7 @@ const VALUE: u32 = 0x3fff_ffff;
 
 struct Header {
     kind: u16,
+    base64: bool,
     lz4: bool,
     id: u32,
     start: usize,
@@ -97,6 +104,8 @@ pub(super) struct Segment {
     labels: Vec<(u64, u64, u32, usize)>,
     pub cpu_ms: f64,
     pub gpu_ms: f64,
+    /// The device in JSON, if the capture names it.
+    pub platform: String,
     pub timers: HashMap<u32, Timer>,
     pub threads: HashMap<u32, Thread>,
     pub counters: Vec<Counter>,
@@ -147,21 +156,35 @@ fn u64_at(bytes: &[u8], at: usize) -> Result<u64> {
     Ok(u64::from_le_bytes(number(bytes, at)?))
 }
 
+/// What stands in a capture outside its payloads, which a page writes in
+/// hexadecimal digits.
+fn plain(stored: &[u8], page: bool) -> Option<Cow<'_, [u8]>> {
+    if !page {
+        return Some(Cow::Borrowed(stored));
+    }
+    let byte = |digits| u8::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok();
+    stored.chunks_exact(2).map(byte).collect()
+}
+
 impl<'a> Capture<'a> {
     pub fn open(bytes: &'a [u8]) -> Result<Self> {
+        let page = bytes.starts_with(PAGE_MAGIC);
         ensure!(
-            bytes.len() >= HEADER && u64_at(bytes, 0)? == MAGIC,
-            "This is no binary MicroProfiler capture (.gprx)"
+            page || bytes.starts_with(MAGIC),
+            "This is no MicroProfiler capture: neither a .gprx nor the .x.html that a phone's MicroProfiler page or the Developer Console saves"
         );
+        let width = 1 + usize::from(page);
         let mut blocks = Vec::new();
         let mut at = 0;
-        while at + HEADER <= bytes.len() {
-            let kind = u16_at(bytes, at + 16)?;
-            let encoding = bytes[at + 19];
-            let size = u32_at(bytes, at + 28)?;
-            let begin = at + HEADER;
+        while at + HEADER * width <= bytes.len() && !bytes[at..].starts_with(PAGE_END) {
+            let begin = at + HEADER * width;
+            let header = plain(&bytes[at + MAGIC.len() * width..begin], page)
+                .context("A block of this capture is damaged")?;
+            let kind = u16_at(&header, 8)?;
+            let encoding = header[11];
+            let size = u32_at(&header, 20)?;
             let (payload, next) = if size == DEFERRED_SIZE {
-                deferred_payload(bytes, begin)?
+                deferred_payload(bytes, begin, page)?
             } else {
                 let end = begin + size as usize;
                 (begin..end, end.next_multiple_of(8))
@@ -170,16 +193,13 @@ impl<'a> Capture<'a> {
                 payload.end <= bytes.len(),
                 "The capture ends inside a block; it was not saved whole"
             );
-            ensure!(
-                encoding == 0 || encoding == 2,
-                "This capture is stored as text; save it in Roblox's binary format"
-            );
             blocks.push(Header {
                 kind,
-                lz4: encoding == 2,
-                id: u32_at(bytes, at + 20)?,
-                start: u32_at(bytes, at + 8)? as usize,
-                unpacked: u32_at(bytes, at + 24)? as usize,
+                base64: encoding & 1 != 0,
+                lz4: encoding & 2 != 0,
+                id: u32_at(&header, 12)?,
+                start: u32_at(&header, 0)? as usize,
+                unpacked: u32_at(&header, 16)? as usize,
                 payload,
             });
             if kind == kind::TERMINATOR {
@@ -216,9 +236,14 @@ impl<'a> Capture<'a> {
     }
 
     fn payload(&self, block: &Header) -> Result<Vec<u8>> {
-        let stored = &self.bytes[block.payload.clone()];
+        let mut stored = Cow::Borrowed(&self.bytes[block.payload.clone()]);
+        if block.base64 {
+            stored = base64::decode(&stored)
+                .context("A block of this capture is damaged")?
+                .into();
+        }
         if !block.lz4 {
-            return Ok(stored.to_vec());
+            return Ok(stored.into_owned());
         }
         ensure!(
             block.unpacked <= MAX_BLOCK_BYTES,
@@ -226,7 +251,7 @@ impl<'a> Capture<'a> {
             block.unpacked
         );
         let mut bytes = Vec::with_capacity(block.unpacked);
-        lz4_flex::frame::FrameDecoder::new(stored)
+        lz4_flex::frame::FrameDecoder::new(&stored[..])
             .take(block.unpacked as u64)
             .read_to_end(&mut bytes)
             .context("A compressed block of this capture is damaged")?;
@@ -250,18 +275,16 @@ impl<'a> Capture<'a> {
 
 /// A block written before its size was known ends with its sizes and a mark, at
 /// a multiple of 512 bytes.
-fn deferred_payload(bytes: &[u8], begin: usize) -> Result<(Range<usize>, usize)> {
+fn deferred_payload(bytes: &[u8], begin: usize, page: bool) -> Result<(Range<usize>, usize)> {
     let mut end = begin + TRAILER_STEP;
     while end <= bytes.len() {
-        let trailer = end - TRAILER;
-        if bytes[trailer + 8..end] == TRAILER_ID
-            && u32_at(bytes, trailer + 4)? as usize == end - begin
+        let at = end - TRAILER * (1 + usize::from(page));
+        if let Some(trailer) = plain(&bytes[at..end], page)
+            && trailer[8..] == TRAILER_ID
+            && u32_at(&trailer, 4)? as usize == end - begin
         {
-            let size = u32_at(bytes, trailer)? as usize;
-            ensure!(
-                size <= trailer - begin,
-                "A block of this capture is damaged"
-            );
+            let size = u32_at(&trailer, 0)? as usize;
+            ensure!(size <= at - begin, "A block of this capture is damaged");
             return Ok((begin..begin + size, end));
         }
         end += TRAILER_STEP;
@@ -459,6 +482,10 @@ impl Segment {
         let (scale, at) = place(store.values(NO_ARGUMENT | query::GLOBAL))?;
         let ticks = |at| Ok::<_, anyhow::Error>(f32::from_le_bytes(number(scale, at)?).into());
         let (cpu_ms, gpu_ms) = (ticks(at)?, ticks(at + 4)?);
+        let platform = match store.values(NO_ARGUMENT | query::PLATFORM) {
+            [] => String::new(),
+            values => table(values)?.text(0),
+        };
         let mut groups = HashMap::default();
         for (id, values) in store.all(query::GROUP) {
             groups.insert(id, table(values)?.text(1));
@@ -536,6 +563,7 @@ impl Segment {
             labels,
             cpu_ms,
             gpu_ms,
+            platform,
             timers,
             threads,
             counters,
@@ -788,6 +816,7 @@ pub(super) fn sample(
         labels: Vec::new(),
         cpu_ms: 0.01,
         gpu_ms: 0.01,
+        platform: String::new(),
         timers: HashMap::default(),
         threads: HashMap::default(),
         counters: Vec::new(),
@@ -855,4 +884,51 @@ pub(super) fn sample(
     segment.labels.push((0, texts.len() as u64, 2, 0));
     segment.payloads.insert(2, (0, texts));
     segment
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Written by Roblox's own library, in the form of a phone's page.
+    const PAGE: &[u8] = include_bytes!("../fixtures/microprofiler.x.html");
+
+    #[test]
+    fn a_page_holds_what_a_recording_holds() {
+        let capture = Capture::open(PAGE).unwrap();
+        let segment = capture.segment(0).unwrap();
+        let [frame] = &segment.frames[..] else {
+            panic!("one frame")
+        };
+        assert_eq!((frame.absolute, frame.end - frame.begin), (1, 99));
+        let threads = Walk::default().frame(&segment, frame);
+        assert_eq!(segment.threads[&threads[0].thread].name, "Label thread");
+        let spans = threads[0].spans.iter().map(|span| {
+            let timer = &segment.timers[&span.timer];
+            let label = segment.label(span.labels[0]).unwrap();
+            (timer.name.as_str(), label, span.begin, span.end)
+        });
+        assert_eq!(
+            spans.collect::<Vec<_>>(),
+            [
+                ("$Scope", "alpha", 9, 19),
+                ("$Scope", "beta", 29, 39),
+                ("$ScriptOverflow", "gamma", 49, 59)
+            ]
+        );
+        let used = |counter: &&Counter| counter.path == "frame_stats/basic/memory_used_bytes";
+        let used = segment.counters.iter().find(used).unwrap();
+        assert_eq!(used.samples, [(1, 64.0 * 1024.0 * 1024.0)]);
+
+        for (bytes, problem) in [
+            (&PAGE[..PAGE.len() / 2], "not saved whole"),
+            (
+                &b"<!DOCTYPE html><html></html>"[..],
+                "no MicroProfiler capture",
+            ),
+        ] {
+            let told = Capture::open(bytes).err().unwrap().to_string();
+            assert!(told.contains(problem), "{told}");
+        }
+    }
 }

@@ -10,12 +10,14 @@ const SLOW_FRAMES: usize = 3;
 const SCRIPT: &str = "Script_";
 /// The node that holds every script once, beside the threads they ran on.
 const SCRIPTS: u32 = 1;
-/// The scopes that mark a switch to one of two variants.
+/// The scopes that mark where one of two variants has taken effect, and where
+/// the switch to the other begins.
 pub(in crate::studio::automation) const VARIANTS: [&str; 2] = ["renium a", "renium b"];
 /// Begins the label of a frame that shows a scene without one thing.
 const VIEW: &str = "'renium:";
 /// What a live server has for one of its heartbeats, 60 a second.
 const LIVE_HEARTBEAT_MS: f64 = 1000.0 / 60.0;
+pub(in crate::studio::automation) const SWITCH: &str = "renium switch";
 const GPU_TIME: &str = "frame_stats/basic/gpu_device_time_microsec";
 const MAX_LABELS: usize = 64;
 
@@ -113,6 +115,22 @@ struct Node {
     now: f64,
     allocated: u64,
     labels: HashMap<String, Tally>,
+    beside: Beside,
+}
+
+/// How a script ran in Parallel Luau.
+#[derive(Default)]
+struct Beside {
+    most: usize,
+    elapsed: f64,
+    work: f64,
+}
+
+/// A stay in a script or a label of Parallel Luau.
+struct Run {
+    node: u32,
+    begin: i64,
+    end: i64,
 }
 
 #[derive(Clone)]
@@ -120,45 +138,74 @@ pub(super) struct Row {
     id: u32,
     pub ms: f64,
     split: [f64; PARTS.len()],
-    pub gpu: f64,
+    pub gpu: Option<f64>,
 }
 
 impl Row {
+    /// A frame that waits for the display, which comes every 16 ms.
     #[cfg(test)]
-    pub fn of(cpu: f64, gpu: f64) -> Self {
+    pub fn of(cpu: f64, gpu: Option<f64>) -> Self {
+        let ms = cpu.max(16.0);
         let mut split = [0.0; PARTS.len()];
-        split[Part::Waiting as usize] = 16.0 - cpu;
-        Self {
-            id: 0,
-            ms: 16.0,
-            split,
-            gpu,
-        }
+        split[Part::Waiting as usize] = ms - cpu;
+        let id = 0;
+        Self { id, ms, split, gpu }
     }
 
     pub fn cpu(&self) -> f64 {
         self.ms - self.split[Part::Waiting as usize]
     }
+
+    /// What the frame needed, however long a cap or the display made it wait: the
+    /// longer of its work on the CPU and the GPU. A frame that hardly waited had
+    /// no longer work on a GPU that is not timed.
+    pub fn work(&self) -> Option<f64> {
+        let cpu = self.cpu();
+        match self.gpu {
+            Some(gpu) => Some(cpu.max(gpu)),
+            None => (cpu >= self.ms * 0.9).then_some(cpu),
+        }
+    }
+}
+
+/// A value of the frames, when it is known of most of them.
+pub(super) fn known(rows: &[Row], value: impl Fn(&Row) -> Option<f64>) -> Option<Vec<f64>> {
+    let known: Vec<_> = rows.iter().filter_map(value).collect();
+    (known.len() * 2 > rows.len()).then_some(known)
+}
+
+/// The value that this share of them does not exceed.
+pub(super) fn quantile(mut values: Vec<f64>, share: f64) -> f64 {
+    values.sort_by(f64::total_cmp);
+    let at = (values.len() as f64 * share).ceil().max(1.0) as usize - 1;
+    values.get(at).copied().unwrap_or(0.0)
+}
+
+/// The percentage of frames that needed longer than the budget.
+pub(super) fn over(work: &[f64], budget: f64) -> f64 {
+    let over = work.iter().filter(|ms| **ms > budget).count();
+    over as f64 * 100.0 / work.len().max(1) as f64
 }
 
 #[derive(Default)]
-struct Study {
+pub(super) struct Study {
     nodes: Vec<Node>,
     names: Vec<String>,
     name_ids: HashMap<String, u32>,
     children: HashMap<(u32, u32), u32>,
-    rows: Vec<Row>,
+    pub rows: Vec<Row>,
+    pub platform: String,
     walk: Walk,
     whose: Whose,
     /// How many frames were not recorded whole, all their time and the longest.
     lost: (u32, f64, f64),
-    /// Where the frames of each variant begin, and whether it is B.
-    turns: Vec<(bool, usize)>,
+    /// The frames that switched, and whether to B or away from a variant.
+    turns: Vec<(Option<bool>, usize)>,
     /// The view of a scene that a frame shows.
     views: Vec<(usize, usize)>,
     slow: Vec<(usize, f64, HashMap<u32, f64>)>,
     traffic: HashMap<(bool, u8), (u64, u64)>,
-    counters: HashMap<String, Vec<f64>>,
+    counters: HashMap<String, Vec<(u32, f64)>>,
     first: Option<u32>,
     last: u32,
 }
@@ -205,6 +252,7 @@ struct Scope {
     timer: Timer,
     carrier: bool,
     script: bool,
+    parallel: bool,
 }
 
 impl Study {
@@ -271,6 +319,7 @@ impl Study {
                     }),
                     carrier: carrier(&timer),
                     script,
+                    parallel: timer.name == "resumeVMThreads",
                     timer,
                 };
                 (id, scope)
@@ -282,8 +331,12 @@ impl Study {
             .iter()
             .filter(|counter| counter.path == GPU_TIME)
             .flat_map(|counter| &counter.samples)
+            .filter(|(_, time)| *time > 0.0)
             .map(|(frame, time)| (*frame, time / 1000.0))
             .collect();
+        if self.platform.is_empty() {
+            self.platform = std::mem::take(&mut segment.platform);
+        }
         for frame in &segment.frames {
             self.first.get_or_insert(frame.id);
             self.last = frame.id;
@@ -298,13 +351,20 @@ impl Study {
                 continue;
             }
             if ms > 0.0 {
-                let gpu = gpu.get(&frame.id).copied().unwrap_or(0.0);
+                let gpu = gpu.get(&frame.id).copied();
                 self.frame(&segment, &scopes, (frame.id, ms, gpu), &threads, question);
             }
         }
+        // A segment begins with samples of the frames before it.
+        let Some(first) = self.first else { return };
         for Counter { path, samples } in counters {
             let known = self.counters.entry(path).or_default();
-            known.extend(samples.into_iter().map(|(_, value)| value));
+            let last = known.last().map(|(frame, _)| *frame);
+            known.extend(samples.into_iter().filter(|(frame, _)| {
+                *frame >= first
+                    && Some(*frame) > last
+                    && question.frame.is_none_or(|asked| asked == *frame)
+            }));
         }
     }
 
@@ -312,12 +372,13 @@ impl Study {
         &mut self,
         segment: &Segment,
         scopes: &HashMap<u32, Scope>,
-        (id, ms, whole_gpu): (u32, f64, f64),
+        (id, ms, whole_gpu): (u32, f64, Option<f64>),
         threads: &[ThreadFrame],
         question: &Question,
     ) {
         let mut touched = Vec::new();
         let mut changes: Vec<(i64, usize, Part)> = Vec::new();
+        let mut runs: Vec<Run> = Vec::new();
         let mut gpu = 0.0;
         for (slot, thread) in threads.iter().enumerate() {
             let Some(known) = segment.threads.get(&thread.thread) else {
@@ -347,15 +408,18 @@ impl Study {
             let mut open: Vec<usize> = Vec::new();
             // When each job ended, and what it did outside of the scopes in it.
             let mut jobs: Vec<(u32, i64, f64)> = Vec::new();
+            // When what runs in parallel on this thread ends, by its entry.
+            let mut ends: HashMap<u32, i64> = HashMap::default();
             for (index, span) in thread.spans.iter().enumerate() {
-                let (outer, outer_part) = match span.parent {
+                let (outer, outer_part, parallel) = match span.parent {
                     Some(parent) => places[parent as usize],
-                    None => (root, Part::Other),
+                    None => (root, Part::Other, false),
                 };
                 let Some(scope) = scopes.get(&span.timer) else {
-                    places.push((outer, outer_part));
+                    places.push((outer, outer_part, parallel));
                     continue;
                 };
+                let parallel = parallel || scope.parallel;
                 let part = Part::of(&scope.timer, outer_part);
                 if timed {
                     while open.last().map(|top| *top as u32) != span.parent
@@ -380,7 +444,7 @@ impl Study {
                         }
                         _ => outer,
                     };
-                    places.push((outer, part));
+                    places.push((outer, part, parallel));
                     continue;
                 }
                 if outer == root
@@ -408,7 +472,18 @@ impl Study {
                     node.times += 1;
                     node.label(segment, span, part);
                 }
-                places.push((place, part));
+                if parallel && counted && (scope.script || scope.timer.user) {
+                    let (begin, end) = (span.begin, span.end);
+                    for node in [Some(place), scope.script.then_some(SCRIPTS)] {
+                        let Some(node) = node else { continue };
+                        let last = ends.entry(node).or_insert(i64::MIN);
+                        if end > *last {
+                            *last = end;
+                            runs.push(Run { node, begin, end });
+                        }
+                    }
+                }
+                places.push((place, part, parallel));
             }
             while let Some(top) = open.pop() {
                 let below = open.last().map_or(Part::Idle, |index| places[*index].1);
@@ -433,7 +508,7 @@ impl Study {
                     }
                     20 => {
                         if let Some(span) = event.span
-                            && let (node, Part::Scripts) = places[span as usize]
+                            && let (node, Part::Scripts, _) = places[span as usize]
                         {
                             self.nodes[node as usize].allocated += event.extra >> 32;
                         }
@@ -452,10 +527,31 @@ impl Study {
         changes.sort_by_key(|(at, ..)| *at);
         let length = (ms / segment.cpu_ms) as i64;
         let split = split(&changes, threads.len() + 1, length).map(|ticks| ticks * segment.cpu_ms);
-        if gpu == 0.0 {
-            gpu = whole_gpu;
-        }
+        let gpu = match self.whose {
+            Whose::Server => None,
+            _ if gpu > 0.0 => Some(gpu),
+            _ => whole_gpu,
+        };
+        self.end_parallel(runs, segment.cpu_ms);
         self.end_frame(Row { id, ms, split, gpu }, touched);
+    }
+
+    /// Adds what ran in parallel in a frame, by when it ran.
+    fn end_parallel(&mut self, mut runs: Vec<Run>, scale: f64) {
+        runs.sort_unstable_by_key(|run| (run.node, run.begin));
+        for runs in runs.chunk_by(|a, b| a.node == b.node) {
+            let beside = &mut self.nodes[runs[0].node as usize].beside;
+            let mut open: Vec<i64> = Vec::new();
+            let mut until = i64::MIN;
+            for Run { begin, end, .. } in runs {
+                open.retain(|other| other > begin);
+                open.push(*end);
+                beside.most = beside.most.max(open.len());
+                beside.work += (end - begin) as f64 * scale;
+                beside.elapsed += (end - until.max(*begin)).max(0) as f64 * scale;
+                until = until.max(*end);
+            }
+        }
     }
 
     /// Adds a frame that took `touched` scopes to what is known of them.
@@ -463,8 +559,9 @@ impl Study {
         for node in &touched {
             let node = &mut self.nodes[*node as usize];
             if self.names[node.name as usize].starts_with("'renium ") {
-                let b = self.names[node.name as usize].trim_matches('\'') == VARIANTS[1];
-                self.turns.push((b, self.rows.len()));
+                let mark = self.names[node.name as usize].trim_matches('\'');
+                let turn = (mark != SWITCH).then_some(mark == VARIANTS[1]);
+                self.turns.push((turn, self.rows.len()));
             }
             if let Some(view) = self.names[node.name as usize].strip_prefix(VIEW)
                 && let Ok(view) = view.trim_end_matches('\'').parse()
@@ -535,7 +632,7 @@ fn split(changes: &[(i64, usize, Part)], threads: usize, length: i64) -> [f64; P
     let mut working = [0u32; PARTS.len()];
     let mut split = [0.0; PARTS.len()];
     let mut last = 0;
-    for (at, slot, part) in changes.iter().copied().chain([(length, 1, Part::Idle)]) {
+    for (at, slot, part) in changes.iter().copied().chain([(length, 0, Part::Idle)]) {
         let passed = (at - last) as f64;
         last = at;
         let others: u32 = working.iter().sum();
@@ -573,6 +670,8 @@ fn longest(split: &[f64; PARTS.len()]) -> (&'static str, f64) {
             |most, part| if part.1 > most.1 { part } else { most },
         )
 }
+/// The frames in which A was on and those in which B was.
+pub(super) type Pair = (Vec<Row>, Vec<Row>);
 
 fn mean(values: impl ExactSizeIterator<Item = f64>) -> f64 {
     let count = values.len().max(1) as f64;
@@ -762,21 +861,61 @@ impl Study {
         found.into_iter().take(3).map(|(_, text)| text).collect()
     }
 
+    /// The turns two variants took, two by two. A frame that switched belongs to
+    /// neither, nor do those between two marks.
+    pub fn turns(&self) -> Vec<Pair> {
+        let turns: Vec<_> = self
+            .turns
+            .windows(2)
+            .filter_map(|marks| {
+                let rows = self.rows.get(marks[0].1 + 1..marks[1].1)?;
+                Some((marks[0].0?, rows))
+            })
+            .collect();
+        turns
+            .chunks_exact(2)
+            .filter(|pair| pair[0].0 != pair[1].0 && pair.iter().all(|(_, rows)| !rows.is_empty()))
+            .map(|pair| {
+                let [first, second] = [pair[0].1.to_vec(), pair[1].1.to_vec()];
+                if pair[0].0 {
+                    (second, first)
+                } else {
+                    (first, second)
+                }
+            })
+            .collect()
+    }
+
+    /// Where a counter of memory settled, by the middle of its last quarter, and
+    /// its peak, in megabytes.
+    pub fn memory(&self, path: &str) -> Option<[f64; 2]> {
+        let values = self.counters.get(path).filter(|known| !known.is_empty())?;
+        let mb = |values: &[(u32, f64)], share| {
+            let values = values.iter().map(|(_, bytes)| bytes / 1048576.0);
+            quantile(values.collect(), share)
+        };
+        Some([mb(&values[values.len() * 3 / 4..], 0.5), mb(values, 1.0)])
+    }
+
     /// The largest counters under a path, in megabytes.
     fn largest(&self, path: &str, top: usize) -> Value {
         let mut sizes: Vec<_> = self
             .counters
-            .iter()
-            .filter_map(|(name, values)| {
-                Some((name.strip_prefix(path)?, *values.last()? / 1048576.0))
-            })
-            .filter(|(_, mb)| *mb >= 1.0)
+            .keys()
+            .filter_map(|name| Some((name.strip_prefix(path)?, self.memory(name)?)))
+            .filter(|(_, [_, peak])| *peak >= 1.0)
             .collect();
-        sizes.sort_by(|a, b| b.1.total_cmp(&a.1));
+        sizes.sort_by(|a, b| b.1[0].total_cmp(&a.1[0]));
         sizes
             .into_iter()
             .take(top)
-            .map(|(name, mb)| json!(format!("{name} {}", rounded(mb))))
+            .map(|(name, [settled, peak])| {
+                let mut line = format!("{name} {}", rounded(settled));
+                if peak - settled >= settled.mul_add(0.01, 1.0) {
+                    line += &format!(", peak {}", rounded(peak));
+                }
+                json!(line)
+            })
             .collect()
     }
 
@@ -836,10 +975,12 @@ impl Study {
         ways.into()
     }
 
-    fn limit(&self, ms: f64, split: &[f64; PARTS.len()], gpu: f64) -> String {
+    fn limit(&self, ms: f64, split: &[f64; PARTS.len()], gpu: Option<f64>) -> String {
         let waiting = split[Part::Waiting as usize];
         let cpu = ms - waiting;
-        if waiting > ms * 0.1 && gpu > ms * 0.85 {
+        if waiting > ms * 0.1
+            && let Some(gpu) = gpu.filter(|gpu| *gpu > ms * 0.85)
+        {
             return format!(
                 "The GPU: it works {} of the {} ms of a frame, the CPU {}",
                 rounded(gpu),
@@ -856,12 +997,18 @@ impl Study {
                 rounded(most)
             );
         }
-        let gpu = match gpu > 0.0 {
-            true => format!(", the GPU's {} ms {:.0}", rounded(gpu), 1000.0 / gpu),
-            false => String::new(),
+        let (cause, gpu) = match gpu {
+            Some(gpu) => {
+                let gpu = format!(", the GPU's {} ms {:.0}", rounded(gpu), 1000.0 / gpu);
+                ("A frame cap or the display", gpu)
+            }
+            None => (
+                "A frame cap, the display or the GPU, whose time is not in this capture",
+                String::new(),
+            ),
         };
         format!(
-            "A frame cap or the display: {} of the {} ms of a frame are waiting. The CPU's {} ms would allow {:.0} fps{gpu}",
+            "{cause}: {} of the {} ms of a frame are waiting. The CPU's {} ms would allow {:.0} fps{gpu}",
             rounded(waiting),
             rounded(ms),
             rounded(cpu),
@@ -956,11 +1103,12 @@ impl Study {
         let count = found.len();
         let counters: Vec<_> = found
             .into_iter()
-            .filter(|(_, values)| values.iter().any(|value| *value != 0.0))
+            .filter(|(_, values)| values.iter().any(|(_, value)| *value != 0.0))
             .take(top)
             .map(|(path, values)| {
-                let most = values.iter().copied().fold(f64::MIN, f64::max);
-                json!({"path": path, "mean": rounded(mean(values.iter().copied())), "max": rounded(most), "last": values.last()})
+                let (at, most) = values.iter().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap_or(&(0, 0.0));
+                let mean = mean(values.iter().map(|(_, value)| *value));
+                json!({"path": path, "mean": rounded(mean), "max": rounded(*most), "maxFrame": at, "last": values.last().map(|(_, value)| value)})
             })
             .collect();
         Ok(json!({"found": count, "counters": counters}))
@@ -1028,6 +1176,51 @@ impl Study {
         lines
     }
 
+    /// What ran in Parallel Luau: how many at once at most, how long that kept
+    /// the frame for how much work, and what its scripts and their labels took
+    /// outside it.
+    fn parallel(&self, tree: &[Vec<u32>], top: usize) -> Vec<String> {
+        let frames = self.frames();
+        let line = |node: u32, name: &str| {
+            let Beside {
+                most,
+                elapsed,
+                work,
+            } = &self.nodes[node as usize].beside;
+            let mut parts = Vec::new();
+            if *most > 0 {
+                parts.push(format!(
+                    "up to {most} at once, {} ms for {} ms of work",
+                    rounded(elapsed / frames),
+                    rounded(work / frames)
+                ));
+            }
+            let serial = (self.ms(node) - work) / frames;
+            if serial >= 0.005 {
+                parts.push(format!("{} ms serial", rounded(serial)));
+            }
+            format!("{name}: {}", parts.join(", "))
+        };
+        let ran = |node: &&u32| self.nodes[**node as usize].beside.most > 0;
+        let scripts: Vec<_> = tree[SCRIPTS as usize].iter().filter(ran).collect();
+        let mut lines = Vec::new();
+        if scripts.len() > 1 {
+            lines.push(line(SCRIPTS, "together"));
+        }
+        for script in scripts.into_iter().take(top) {
+            lines.push(line(*script, self.title(*script)));
+            let mut open: Vec<_> = tree[*script as usize].iter().rev().collect();
+            while let Some(node) = open.pop() {
+                let title = self.title(*node);
+                if title.starts_with('\'') {
+                    lines.push(format!("  {}", line(*node, title)));
+                }
+                open.extend(tree[*node as usize].iter().rev());
+            }
+        }
+        lines
+    }
+
     /// Gives a caller what its scopes allocated, and a thread their time.
     fn summed(mut self) -> Self {
         let frames = self.rows.len() as u64;
@@ -1083,17 +1276,13 @@ impl Study {
             answer["scripts"] = json!(self.scripts(&tree, profile, question.top));
             return Ok(answer);
         }
-        let gpu = match self.whose {
-            Whose::Server => 0.0,
-            _ => mean(self.rows.iter().map(|row| row.gpu)),
-        };
+        let gpu = known(&self.rows, |row| row.gpu).map(|times| mean(times.into_iter()));
         let spread = |value: fn(&Row) -> f64| {
-            let mut sorted: Vec<f64> = self.rows.iter().map(value).collect();
-            sorted.sort_by(f64::total_cmp);
-            let at =
-                |share: f64| rounded(sorted[(sorted.len() as f64 * share).ceil() as usize - 1]);
-            let mean = rounded(mean(sorted.iter().copied()));
-            json!({"mean": mean, "p50": at(0.5), "p95": at(0.95), "max": at(1.0)})
+            let values: Vec<f64> = self.rows.iter().map(value).collect();
+            let mean = rounded(mean(values.iter().copied()));
+            let [p50, p95, max] =
+                [0.5, 0.95, 1.0].map(|share| rounded(quantile(values.clone(), share)));
+            json!({"mean": mean, "p50": p50, "p95": p95, "max": max})
         };
         answer["frameMs"] = spread(|row| row.ms);
         answer["splitMs"] = shown_split(&split);
@@ -1110,14 +1299,21 @@ impl Study {
             ));
             answer["workMs"] = work;
         }
-        if gpu > 0.0 {
+        if let Some(gpu) = gpu {
             answer["gpuMs"] = json!(rounded(gpu));
+        }
+        if let Some(work) = known(&self.rows, Row::work) {
+            let share = rounded(over(&work, question.budget));
+            answer["overBudget"] = json!(format!(
+                "{share}% of the frames need more than {} ms",
+                question.budget
+            ));
         }
         if question.every {
             answer["everyFrame"] = self
                 .rows
                 .iter()
-                .map(|row| json!({"frame": row.id, "ms": rounded(row.ms), "gpuMs": rounded(row.gpu), "splitMs": shown_split(&row.split)}))
+                .map(|row| json!({"frame": row.id, "ms": rounded(row.ms), "gpuMs": row.gpu.map(rounded), "splitMs": shown_split(&row.split)}))
                 .collect();
         }
         if let Some(mask) = question.scope {
@@ -1127,6 +1323,10 @@ impl Study {
         let roots = &tree[0];
         answer["scopes"] = json!(self.lines(&tree, roots, question.top * 2));
         answer["scripts"] = json!(self.scripts(&tree, profile, question.top));
+        let parallel = self.parallel(&tree, question.top);
+        if !parallel.is_empty() {
+            answer["parallel"] = json!(parallel);
+        }
         answer["network"] = self.traffic(ms * self.frames() / 1000.0);
         answer["memoryMb"] = json!({"cpu": self.largest("memory/", question.top / 2 + 1)});
         if self.whose != Whose::Server {
@@ -1147,45 +1347,21 @@ impl Study {
                     .collect();
                 let waiting = Part::Waiting as usize;
                 let longer = self.excess(&tree, taken, row.split[waiting] - split[waiting]);
-                json!({"frame": row.id, "ms": rounded(*ms), "gpuMs": (self.whose != Whose::Server).then(|| rounded(row.gpu)), "split": parts.join(", "), "longer": longer})
+                json!({"frame": row.id, "ms": rounded(*ms), "gpuMs": row.gpu.map(rounded), "split": parts.join(", "), "longer": longer})
             })
             .collect();
         Ok(answer)
     }
 }
 
-fn frames_of(bytes: &[u8], earlier: u64) -> Result<Study> {
+/// The frames of a whole capture.
+pub(super) fn frames(bytes: &[u8], earlier: u64) -> Result<Study> {
     let question = Question {
         top: 1,
         earlier,
         ..Question::default()
     };
     Study::of(bytes, &question)
-}
-
-/// The frames of a whole capture.
-pub(super) fn rows(bytes: &[u8], earlier: u64) -> Result<Vec<Row>> {
-    Ok(frames_of(bytes, earlier)?.rows)
-}
-
-/// The frames of a capture in which two variants took turns, a pair of turns
-/// each. The first quarter of a turn is what the switch itself did.
-pub(super) fn turns(bytes: &[u8], earlier: u64) -> Result<Vec<(Vec<Row>, Vec<Row>)>> {
-    let Study { rows, turns, .. } = frames_of(bytes, earlier)?;
-    let ends = turns.iter().skip(1).map(|(_, start)| *start);
-    let turns: Vec<_> = turns
-        .iter()
-        .zip(ends)
-        .map(|((b, start), end)| (*b, rows[start + (end - start).div_ceil(4)..end].to_vec()))
-        .collect();
-    Ok(turns
-        .chunks_exact(2)
-        .filter(|pair| pair[0].0 != pair[1].0 && pair.iter().all(|(_, rows)| !rows.is_empty()))
-        .map(|pair| match pair[0].0 {
-            false => (pair[0].1.clone(), pair[1].1.clone()),
-            true => (pair[1].1.clone(), pair[0].1.clone()),
-        })
-        .collect())
 }
 
 /// The frames of a turn of a scene by view, 0 with everything.
@@ -1207,15 +1383,15 @@ fn scene_turns(study: &Study) -> Vec<Turn> {
 
 /// The turns of a recorded scene.
 pub(super) fn views(bytes: &[u8], earlier: u64) -> Result<Vec<Turn>> {
-    Ok(scene_turns(&frames_of(bytes, earlier)?))
+    Ok(scene_turns(&frames(bytes, earlier)?))
 }
 
 pub(super) fn study(
     bytes: &[u8],
     question: &Question,
     profile: Option<&Vec<Value>>,
-) -> Result<Value> {
-    let study = Study::of(bytes, question)?;
+) -> Result<(Value, String)> {
+    let mut study = Study::of(bytes, question)?;
     if let (Some(frame), Some(first)) = (question.frame, study.first) {
         ensure!(
             !study.rows.is_empty(),
@@ -1227,7 +1403,8 @@ pub(super) fn study(
         !study.rows.is_empty(),
         "The capture holds no whole frame; measure longer with `rbx perf --seconds 5`"
     );
-    study.summed().answer(question, profile)
+    let platform = std::mem::take(&mut study.platform);
+    Ok((study.summed().answer(question, profile)?, platform))
 }
 
 #[cfg(test)]
@@ -1241,6 +1418,7 @@ mod tests {
             scope,
             earlier: 1,
             every: true,
+            budget: 16.7,
             ..Question::default()
         }
     }
@@ -1416,8 +1594,8 @@ mod tests {
             .filter_map(|turn| Some((turn.get(&0)?.clone(), turn.get(&1)?.clone())))
             .collect();
         assert_eq!(beside.len(), 2);
-        let (sure, words) = super::super::compare::cost(&beside);
-        assert_eq!((sure, words.as_str()), (3.0, "GPU 0 ±0 ms, CPU 3 ±0 ms"));
+        let (sure, words) = super::super::compare::cost(beside);
+        assert_eq!((sure, words.as_str()), (3.0, "GPU not timed, CPU 3 ±0 ms"));
     }
 
     #[test]
@@ -1435,7 +1613,9 @@ mod tests {
             json!({"scripts": 3.5, "physics": 2.25, "render": 3.0, "waiting": 3.75})
         );
         let limit = study["limit"].as_str().unwrap();
-        assert!(limit.starts_with("A frame cap or the display: 3.75 of the 12.5 ms"));
+        let unknown = "A frame cap, the display or the GPU, whose time is not in this capture";
+        assert!(limit.starts_with(&format!("{unknown}: 3.75 of the 12.5 ms")));
+        assert!(study["overBudget"].is_null(), "waiting may be for the GPU");
         assert_eq!(
             study["scripts"],
             json!([
@@ -1460,6 +1640,133 @@ mod tests {
         assert_eq!(pets["inside"][1], "  0.2 'popper' allocates 4 KB");
         let missing = studied(Some("popperr"), None).unwrap_err().to_string();
         assert!(missing.contains("near it: 'popper'"), "{missing}");
+    }
+
+    #[test]
+    fn what_ran_in_parallel_is_more_than_its_sum() {
+        use Did::{Enter, Leave};
+        const TIMERS: [(&str, &str); 5] = [
+            ("Script", "resumeVMThreads"),
+            ("Script", "runSerial"),
+            ("Script", "Script_Crowd"),
+            ("User", "crunch"),
+            ("User", "commit"),
+        ];
+        let stay = |begin, end, timers: [usize; 3]| {
+            let enter = timers.map(|timer| Enter(begin, timer));
+            enter
+                .into_iter()
+                .chain(timers.map(|timer| Leave(end, timer)))
+        };
+        let frame = || {
+            let main = stay(700, 900, [1, 2, 4]).collect();
+            let workers = [(100, 500), (300, 700)];
+            let workers = workers.map(|(begin, end)| stay(begin, end, [0, 2, 3]).collect());
+            (1000, Vec::from_iter([main].into_iter().chain(workers)))
+        };
+        let threads = ["RBX Main", "RBX Worker 1", "RBX Worker 2"];
+        let mut study = Study::new();
+        let segment = sample(&TIMERS, &threads, &[frame(), frame(), frame()]);
+        study.segment(segment, &question(None));
+        assert_eq!(
+            study.summed().answer(&question(None), None).unwrap()["parallel"],
+            json!([
+                "Crowd: up to 2 at once, 6 ms for 8 ms of work, 2 ms serial",
+                "  'crunch': up to 2 at once, 6 ms for 8 ms of work",
+                "  'commit': 2 ms serial",
+            ])
+        );
+    }
+
+    #[test]
+    fn a_counter_keeps_its_frames_and_a_gpu_may_be_what_is_slow() {
+        let segment = |after: u32, counters: &[(&str, &[(u32, f64)])]| {
+            let frame = || (1000, vec![vec![Did::Enter(0, 0), Did::Leave(400, 0)]]);
+            let mut segment = sample(
+                &[("Render", "Prepare")],
+                &["RBX Main"],
+                &[frame(), frame(), frame()],
+            );
+            for frame in &mut segment.frames {
+                (frame.id, frame.absolute) = (frame.id + after, frame.absolute + after);
+            }
+            segment.counters = (counters.iter())
+                .map(|(path, samples)| Counter {
+                    path: (*path).into(),
+                    samples: samples.to_vec(),
+                })
+                .collect();
+            segment
+        };
+        const MB: f64 = 1024.0 * 1024.0;
+        let total = "memory/total";
+        let mut study = Study::new();
+        let first = [(1, 900.0 * MB), (2, 100.0 * MB), (3, 500.0 * MB)];
+        let gpu = [(2, 5e3), (3, 5e3)];
+        let mut one = segment(0, &[(total, &first), (GPU_TIME, &gpu)]);
+        one.leave_out(&mut 1);
+        study.segment(one, &question(None));
+        // Studio repeats what the segment before it held.
+        let then = [
+            (2, 100.0 * MB),
+            (3, 500.0 * MB),
+            (4, 200.0 * MB),
+            (5, 200.0 * MB),
+            (6, 200.0 * MB),
+        ];
+        let gpu = [(4, 20e3), (5, 5e3), (6, 5e3)];
+        study.segment(
+            segment(3, &[(total, &then), (GPU_TIME, &gpu)]),
+            &question(None),
+        );
+        assert_eq!(study.memory(total), Some([200.0, 500.0]));
+        let counted = &study.counters(total, 1).unwrap()["counters"][0];
+        assert_eq!(counted["mean"], 240.0 * MB);
+        assert_eq!(
+            (&counted["maxFrame"], &counted["last"]),
+            (&json!(3), &json!(200.0 * MB))
+        );
+        let answer = study.summed().answer(&question(None), None).unwrap();
+        assert_eq!(answer["memoryMb"]["cpu"], json!(["total 200, peak 500"]));
+        assert_eq!(
+            answer["overBudget"],
+            "25% of the frames need more than 16.7 ms"
+        );
+    }
+
+    #[test]
+    fn a_turn_begins_when_its_switch_has_taken_effect() {
+        let timers = [SWITCH, VARIANTS[0], VARIANTS[1]].map(|name| ("User", name));
+        let frame = |length: u64, mark: Option<usize>| {
+            let mark = mark.map(|timer| vec![Did::Enter(0, timer), Did::Leave(1, timer)]);
+            (length, vec![mark.unwrap_or_default()])
+        };
+        let turn = |variant: usize, length: u64| {
+            [
+                (700, Some(0)),
+                (3000, None),
+                (length, Some(variant)),
+                (length, None),
+                (length, None),
+            ]
+            .map(|(length, mark)| frame(length, mark))
+        };
+        let frames = [frame(700, None)].into_iter();
+        let frames = frames
+            .chain(turn(1, 1000))
+            .chain(turn(2, 500))
+            .chain([frame(700, Some(0))]);
+        let mut study = Study::new();
+        study.segment(
+            sample(&timers, &["RBX Main"], &Vec::from_iter(frames)),
+            &question(None),
+        );
+        let lengths = |rows: &[Row]| Vec::from_iter(rows.iter().map(|row| row.ms));
+        let turns = study.turns();
+        let [(a, b)] = &turns[..] else {
+            panic!("one turn each")
+        };
+        assert_eq!((lengths(a), lengths(b)), (vec![10.0; 2], vec![5.0; 2]));
     }
 
     #[test]

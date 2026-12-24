@@ -141,13 +141,15 @@ int main(int count, char**) {
     CHECK(Sent(setopt, "https://apis.roblox.com/datastores/v1/universes/5/standard-datastores").starts_with("http://127.0.0.1:4321/"));
     for (const char* save : {"https://APIS.roblox.com/cloud/v2/universes/5/data%2Dstores/A/entries",
              "https://user@apis.roblox.com:443/ordered-data-stores/v1/x", "https://apis.roblox.com/ums-service/distributed-counter/v1/value",
-             "https://apis.roblox.qq.com/memory-store/v1/x", "gamepersistence.roblox.com/v3/anything"})
+             "https://apis.roblox.qq.com/memory-store/v1/x", "gamepersistence.roblox.com/v3/anything",
+             "https://badges.roblox.com/v1/users/7/badges/50/award-badge"})
         CHECK(Sent(setopt, save).starts_with("http://127.0.0.1:4321/secret/") && calls.back().text.find("/web/") == std::string::npos);
     for (const char* web : {"https://example.com/save?a=b", "http://notroblox.com/", "https://roblox.com.example.com/",
              "https://apis.roproxy.com/datastores/v1/x", "https://localhost@example.com/", "https://127.0.0.1%2F@example.com/",
              "https://127.example.com/", "wss://example.com/socket"})
         CHECK(Sent(setopt, web) == std::string("http://127.0.0.1:4321/secret/web/") + web);
     for (const char* other : {"https://apis.roblox.com/assets/v1/1?next=/datastores", "https://c0.rbxcdn.com/1",
+             "https://badges.roblox.com/v1/users/7/badges/50/awarded-date",
              "http://localhost:8080/datastore", "http://127.0.0.1:5/x", "http://[::1]:5/x"})
         CHECK(Sent(setopt, other) == other && calls.size() == 1);
 

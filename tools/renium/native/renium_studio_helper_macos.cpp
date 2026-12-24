@@ -53,6 +53,8 @@ void ReniumStudioWindow(const std::string&, std::vector<unsigned char>&);
 void ReniumStudioAction(const std::string&, std::vector<unsigned char>&);
 void ReniumStudioUiTask(void*, void (*)(void*));
 extern "C" void ReniumInitializeLaunchGuard();
+extern "C" bool ReniumSignInKept();
+extern "C" void ReniumKeepSignIn();
 extern "C" bool ReniumStudioAudio(unsigned, unsigned*, unsigned*, unsigned*, bool*, char*, std::size_t);
 
 #if defined(_WIN32)
@@ -2075,12 +2077,12 @@ static bool HandleClient(int client)
     {
         // No Studio engine calls or global application changes: arm this
         // process's AppKit guard before it starts its own test processes.
-        if (request.pathLength != 0 || request.titleLength != 0 || request.reserved > 1)
+        if (request.pathLength != 0 || request.titleLength != 0 || request.reserved > 2)
             SetError(response, "invalid background launch request");
-        else if (request.reserved == 1 ? ReniumLaunchGuardInstalled() : ReniumArmLaunchGuard())
+        else if (request.reserved == 2 ? ReniumSignInKept() : request.reserved == 1 ? ReniumLaunchGuardInstalled() : ReniumArmLaunchGuard())
             response.status = 0;
         else
-            SetError(response, "could not arm background launch");
+            SetError(response, request.reserved == 2 ? "Studio does not keep its sign-in in the cookie store" : "could not arm background launch");
         WriteExact(client, &response, sizeof(response));
         return false;
     }
@@ -2257,6 +2259,7 @@ __attribute__((constructor)) static void StartReniumHelper()
 {
     unsetenv("DYLD_INSERT_LIBRARIES");
     ReniumInitializeLaunchGuard();
+    ReniumKeepSignIn();
     pthread_t thread;
     if (pthread_create(&thread, nullptr, RunServer, nullptr) == 0)
         pthread_detach(thread);

@@ -68,7 +68,7 @@ function BridgePlayer.create(coveredBy: () -> string?)
 	local shieldedAt = 0
 	local restsAt, restsSince = Vector3.zero, 0
 	local spawns = true
-	local diedAt = nil
+	local died = nil
 	local cover, lookedAt = nil, -LOOK_SECONDS
 
 	-- When this client got what a player waits for, in Unix milliseconds.
@@ -117,6 +117,9 @@ function BridgePlayer.create(coveredBy: () -> string?)
 	local function characterAdded(character)
 		arrived("the character")
 		joined.character = joined.character or now()
+		if died then
+			died.respawned = true
+		end
 		watch(character, "the character's ", function(child, name)
 			if child:IsA("Tool") then
 				arrived(name)
@@ -124,7 +127,7 @@ function BridgePlayer.create(coveredBy: () -> string?)
 				shieldedAt = os.clock()
 			elseif child:IsA("Humanoid") then
 				child.Died:Connect(function()
-					diedAt = os.clock()
+					died = { name = player.Name, at = os.clock() }
 				end)
 			end
 		end)
@@ -192,7 +195,13 @@ function BridgePlayer.create(coveredBy: () -> string?)
 			ok = true,
 			waiting = waiting,
 			joined = if params.joined then joined else nil,
-			respawned = if diedAt and humanoid and humanoid.Health > 0 then { name = player.Name, after = os.clock() - diedAt } else nil,
+			died = if died
+				then {
+					name = died.name,
+					after = os.clock() - died.at,
+					respawned = died.respawned or humanoid ~= nil and humanoid.Health > 0,
+				}
+				else nil,
 		}
 		if waiting == nil and params.cover then
 			if os.clock() - lookedAt >= LOOK_SECONDS then

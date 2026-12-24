@@ -159,7 +159,7 @@ function BridgePerformance.create(context)
 			table.move(RENDER_FIELDS, 1, #RENDER_FIELDS, #frames + 1, frames)
 			table.move(DRAW_FIELDS, 1, #DRAW_FIELDS, #counters + 1, counters)
 		else
-			notes[1] = "render times, draw calls and triangles exist only in Edit and on a play client (--player 1)"
+			notes[1] = "the counters of drawing exist only in Edit and on a play client (--player 1)"
 		end
 		frames, counters = selectFields(frames, missing), selectFields(counters, missing)
 		if context.client and table.find(counters, "DataReceiveKbps") and stats.DataReceiveKbps == 0 then
@@ -423,7 +423,7 @@ function BridgePerformance.create(context)
 				fps = rounded(#intervals * 1000 / total), p50Ms = rounded(intervals[math.ceil(#intervals * 0.5)]),
 				p95Ms = rounded(intervals[math.ceil(#intervals * 0.95)]), maxMs = rounded(intervals[#intervals]),
 			} else nil,
-			counters = readFields(counters, 1), unavailable = unavailable, luauMb = luauMb(),
+			counters = readFields(counters, 1), unavailable = unavailable, luauMb = luauMb(), totalMb = rounded(stats:GetTotalMemoryUsageMb()),
 			pingMs = if context.edit then nil else context.pings(),
 			earlierFrames = current.earlierFrames, startedAt = current.startedAt, scripts = current.scripts, scriptsMissing = current.scriptsMissing, traceMissing = current.traceMissing,
 		}

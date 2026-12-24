@@ -8,6 +8,7 @@ Good: the mechanic works with a player's real input, and everything else feels a
    - **Course:** `go Obby.Pad1 Obby.Pad2 Obby.Finish` without Play names the tightest jumps, with `-p 1` every fall and death in one run. Kill parts: `l --server "return stand(me, workspace.Lava)"`.
    - **Feel:** `inp -p 1 kd W wait 3000 hold D 900 wait 2000 ku W wait 1000 --sample "root(me).CFrame:VectorToObjectSpace(root(me).AssemblyLinearVelocity)"`, from the same start before and after the edit: the first run stands under the new one. Compare the part with the key held and the part after its release.
    - **Two players:** `stand(p2, me)`; `play --leave -p 2` and `play --add-players 1` for one who leaves or joins late.
+   - **Several servers** (party, teleport, matchmaking, invites, weekly winners, first-win badge): `server()` in Edit, no Play, as the runtime guide shows. Lose what can be lost once each: `a.fail[ann] = 1` before the teleport, `a.crash()` after the queue is read, `skip(86400)` for midnight with two servers that both want to pay.
 3. Tune in the running game (`lc "DriveConfig.Grip = 2"`, fields of modules only), then write the value into the file once.
 
 - `stand` turns the player's camera to where the character faces, a click on something in the world to that.

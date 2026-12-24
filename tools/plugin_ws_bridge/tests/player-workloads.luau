@@ -277,11 +277,11 @@ do
 	assert(waiting() == nil, "a character held by a menu is no fall")
 	humanoid.Health = 0
 	humanoid.Died.fire()
-	assert(waiting() == "is dead" and game.watcher.playerState({}).respawned == nil)
+	assert(waiting() == "is dead" and not game.watcher.playerState({}).died.respawned)
 	clock = 7
 	game.spawn(0)
-	local respawned = game.watcher.playerState({}).respawned
-	assert(respawned.name == "Player1" and respawned.after == 6, "a death that is over is told")
+	local died = game.watcher.playerState({}).died
+	assert(died.name == "Player1" and died.after == 6 and died.respawned, "a death that is over is told")
 	local camera = { CameraType = Enum.CameraType.Custom, CFrame = CFrame.new(0, 10, 0) }
 	workspace.CurrentCamera = camera
 	game.player:SetAttribute("_ReniumFacing", Vector3.new(1, 0, 0))

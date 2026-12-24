@@ -22,7 +22,7 @@ Scopes of different threads overlap in time, so only `splitMs` adds up to the fr
 Name your own code with `debug.profilebegin("spawnPets")` and `debug.profileend()`: the label appears under its script with its exact time and allocations.
 
 The MicroProfiler belongs to the whole Studio process: one recording at a time, and none while its window is in use. Edit can be recorded during a sync; a busy engine delays the answer.
-The first frames of a recording are older than its start and are left out. When you move a capture, move its `.gprx.json` along: it holds the script profile, the runtime, the versions and the file's hash. A `.gprx` that Studio saved itself is read too, with scripts by name only.
+The first frames of a recording are older than its start and are left out. When you move a capture, move its `.gprx.json` along: it holds the script profile, the runtime, the versions and the file's hash. A `.gprx` that Studio saved itself and the `.x.html` of a phone or a server ([how to get one](performance.md)) are read too, with scripts by name only; `device` names where it was recorded.
 
 ## Constrain resources
 

@@ -419,8 +419,8 @@ pub fn watch_package_changes_dialog(_pid: u32) -> Result<PackageChangesDialogWat
 }
 
 #[cfg(windows)]
-pub fn watch_auto_recovery_dialogs() {
-    platform::watch_auto_recovery_dialogs();
+pub fn watch_studio_windows() {
+    platform::watch_studio_windows();
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -818,8 +818,8 @@ mod platform {
         GetWindowThreadProcessId, IsChild, IsIconic, IsWindowVisible, IsZoomed, MSG, OBJID_WINDOW,
         SMTO_ABORTIFHUNG, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
         SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SetWindowPos, ShowWindow,
-        WINEVENT_OUTOFCONTEXT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS,
+        WINEVENT_OUTOFCONTEXT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+        WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
     };
 
     #[link(name = "user32")]
@@ -1041,6 +1041,19 @@ mod platform {
         DISMISSING.lock_recover().retain(|active| *active != window);
     }
 
+    /// The Studio that shows its first window here. A starting one shows its
+    /// start picture seconds before it reads the user's sign-in.
+    fn newly_seen_studio(hwnd: HWND) -> Option<u32> {
+        static SEEN: std::sync::Mutex<std::collections::BTreeMap<u32, u32>> =
+            std::sync::Mutex::new(std::collections::BTreeMap::new());
+        let mut pid = 0;
+        let thread = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if SEEN.lock_recover().insert(pid, thread) == Some(thread) {
+            return None;
+        }
+        studio_window_pid(hwnd)
+    }
+
     unsafe extern "system" fn recovery_event_proc(
         _hook: *mut core::ffi::c_void,
         event: u32,
@@ -1050,12 +1063,21 @@ mod platform {
         _thread: u32,
         _time: u32,
     ) {
-        if matches!(event, EVENT_OBJECT_SHOW | EVENT_OBJECT_NAMECHANGE)
-            && object == OBJID_WINDOW
-            && child == CHILDID_SELF as i32
-            && unsafe { GetAncestor(hwnd, GA_ROOT) } == hwnd
-            && startup_notice_candidate(hwnd)
+        if !matches!(event, EVENT_OBJECT_SHOW | EVENT_OBJECT_NAMECHANGE)
+            || object != OBJID_WINDOW
+            || child != CHILDID_SELF as i32
+            || unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd
         {
+            return;
+        }
+        if event == EVENT_OBJECT_SHOW
+            && let Some(pid) = newly_seen_studio(hwnd)
+        {
+            std::thread::spawn(move || {
+                let _ = crate::project::workflows::windows_launch::keep_sign_in(pid);
+            });
+        }
+        if startup_notice_candidate(hwnd) {
             let window = hwnd as isize;
             std::thread::spawn(move || dismiss_auto_recovery_until_closed(window as HWND));
         }
@@ -1112,7 +1134,7 @@ mod platform {
         });
     }
 
-    pub fn watch_auto_recovery_dialogs() {
+    pub fn watch_studio_windows() {
         std::thread::spawn(|| {
             let hooks = [EVENT_OBJECT_SHOW, EVENT_OBJECT_NAMECHANGE].map(|event| unsafe {
                 SetWinEventHook(
@@ -2238,59 +2260,39 @@ mod platform {
         })
     }
 
-    static HEARD_WINDOWS: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
+    static HEARD: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 
-    fn foreground_pid() -> u32 {
-        let mut pid = 0;
-        unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut pid) };
-        pid
-    }
-
-    fn tell_focus(root: isize, message: u32) {
-        let mut result = 0;
-        unsafe {
-            SendMessageTimeoutW(
-                root as HWND,
-                message,
-                0,
-                0,
-                SMTO_ABORTIFHUNG,
-                2000,
-                &mut result,
-            )
-        };
+    fn say_active(pid: u32, active: bool) {
+        let mut front = 0;
+        unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut front) };
+        if front != pid {
+            let _ = crate::project::workflows::windows_launch::say_active(pid, active);
+        }
     }
 
     /// Studio mutes its sound once its application turns inactive. While this
-    /// lives, a background Studio believes it is the active application, so a
-    /// recording hears it; the real foreground window does not change.
-    pub struct HeardInBackground {
-        root: isize,
-        pid: u32,
-    }
+    /// lives, a background Studio counts as active, so a recording hears it;
+    /// neither the window in front nor the focus of its game view changes.
+    pub struct HeardInBackground(u32);
 
     pub fn hear_in_background(window: &StudioWindow) -> Option<HeardInBackground> {
         let pid = window.recording_pid()?;
-        let root = unsafe { GetAncestor(window.handle.capture as HWND, GA_ROOT) } as isize;
-        if root == 0 {
-            return None;
+        let mut heard = HEARD.lock_recover();
+        if !heard.contains(&pid) {
+            say_active(pid, true);
         }
-        let mut heard = HEARD_WINDOWS.lock_recover();
-        if !heard.contains(&root) && foreground_pid() != pid {
-            tell_focus(root, WM_SETFOCUS);
-        }
-        heard.push(root);
-        Some(HeardInBackground { root, pid })
+        heard.push(pid);
+        Some(HeardInBackground(pid))
     }
 
     impl Drop for HeardInBackground {
         fn drop(&mut self) {
-            let mut heard = HEARD_WINDOWS.lock_recover();
-            if let Some(index) = heard.iter().position(|root| *root == self.root) {
+            let mut heard = HEARD.lock_recover();
+            if let Some(index) = heard.iter().position(|pid| *pid == self.0) {
                 heard.swap_remove(index);
             }
-            if !heard.contains(&self.root) && foreground_pid() != self.pid {
-                tell_focus(self.root, WM_KILLFOCUS);
+            if !heard.contains(&self.0) {
+                say_active(self.0, false);
             }
         }
     }

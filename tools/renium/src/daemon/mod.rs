@@ -148,7 +148,7 @@ pub(super) fn bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
     release_freed_memory_when_idle();
     #[cfg(windows)]
     if is_default_daemon() {
-        crate::studio::input::watch_auto_recovery_dialogs();
+        crate::studio::input::watch_studio_windows();
     }
     let automation_state = Arc::new(automation::State::default());
     let update_check_running = Arc::new(AtomicBool::new(false));
@@ -1598,9 +1598,8 @@ fn ask_daemon(
                     }
                 } else {
                     absent_since = None;
-                    if let Presence::Starting = found {
-                        deadline = deadline.max(started + presence::STUDIO_CONNECT_WAIT);
-                    }
+                    deadline = deadline
+                        .max(started + presence::starting_wait(&found, bridge_wait_seconds));
                     let limit = deadline.duration_since(started).as_secs_f64();
                     note.tell(|| crate::studio::diagnosis::awaited(&diagnosis, limit));
                 }

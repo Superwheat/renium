@@ -104,7 +104,7 @@ local function keyOf(entry, kind: string): string
 	return table.concat(names, "/")
 end
 
-function BridgeScreen.create(gui, followSounds)
+function BridgeScreen.create(gui, followSounds, followed)
 	local classes = {}
 	local function classOf(object)
 		local class = classes[object.ClassName]
@@ -286,6 +286,7 @@ function BridgeScreen.create(gui, followSounds)
 			values["Character.Humanoid.Health"] = humanoid and humanoid.Health
 			values["Character tool"] = tool and tool.Name
 		end
+		values["the camera follows"] = followed(workspace.CurrentCamera)
 		for name, humanoid in others do
 			values[name] = if humanoid:IsDescendantOf(workspace) then humanoid.Health else "gone"
 		end
@@ -377,8 +378,11 @@ function BridgeScreen.create(gui, followSounds)
 							note(change.key)
 						end
 					end
+					local character = game:GetService("Players").LocalPlayer.Character
+					local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+					local walks = humanoid ~= nil and humanoid.MoveDirection.Magnitude > 0
 					for name, value in holds do
-						if differs(held[name], value) then
+						if differs(held[name], value) and not (walks and name == "Character") then
 							note(name)
 						end
 					end
@@ -417,6 +421,11 @@ function BridgeScreen.create(gui, followSounds)
 		return scope ~= nil and (object == scope or object:IsDescendantOf(scope))
 	end
 
+	local function placeText(entry, inset): string
+		local center = entry.place + inset + entry.size / 2
+		return `{math.round(entry.size.X)}x{math.round(entry.size.Y)}@{math.round(center.X)},{math.round(center.Y)}`
+	end
+
 	-- What an input did since `watch`: the lines that say it, and the element
 	-- that was pressed when only its look changed.
 	local function effects(after, held)
@@ -433,7 +442,10 @@ function BridgeScreen.create(gui, followSounds)
 				table.insert(texts, change)
 			elseif within(entry.object, gui.lastPress.object) then
 				ownLook = gui.lastPress.object
-			elseif not within(entry.object, watched.pressed) then
+			elseif
+				not within(entry.object, watched.pressed)
+				and (change.kind ~= "place" or placeText(change.old, after.inset) ~= placeText(entry, after.inset))
+			then
 				table.insert(weak, change)
 			end
 		end
@@ -579,11 +591,6 @@ function BridgeScreen.create(gui, followSounds)
 		return state, held, if #names > 0 then listed(names, 4) else nil
 	end
 
-	local function placeText(entry, inset): string
-		local center = entry.place + inset + entry.size / 2
-		return `{math.round(entry.size.X)}x{math.round(entry.size.Y)}@{math.round(center.X)},{math.round(center.Y)}`
-	end
-
 	local function describe(found, after): any
 		local steps, depth = {}, 0
 		local current = gui.lastPress.object
@@ -706,7 +713,9 @@ function BridgeScreen.create(gui, followSounds)
 			table.insert(texts, selected)
 			return texts
 		end
-		local nothing = if found.ownLook then `nothing but the look of {gui.pathOf(found.ownLook)}`
+		local turned = (workspace.CurrentCamera.CFrame.LookVector - watched.facing).Magnitude > 0.01
+		local nothing = if turned then "only the camera turned"
+			elseif found.ownLook then `nothing but the look of {gui.pathOf(found.ownLook)}`
 			elseif #found.restless > 0 then `nothing but what changes by itself: {table.concat(listed(found.restless, 4), "; ")}`
 			else "nothing on screen or on the player"
 		return if selected then `{nothing}; {selected}` else nothing
@@ -769,6 +778,7 @@ function BridgeScreen.create(gui, followSounds)
 		watched = {
 			state = state,
 			stats = stats(),
+			facing = workspace.CurrentCamera.CFrame.LookVector,
 			menu = gui.menuOpen(),
 			selected = followSelection(),
 			pressed = gui.lastPress.object,

@@ -1,10 +1,12 @@
 -- Which remotes and which changes replicate, counted on the side that receives
 -- a remote and on the server for changes. Sizes are what the values take when
--- written plainly; `engine` is what really went over the connection each way.
+-- written plainly, and a buffer compressed, as the engine sends it; `engine` is
+-- what really went over the connection each way.
 local RunService, Stats, Reflection = game:GetService("RunService"), game:GetService("Stats"), game:GetService("ReflectionService")
+local EncodingService = game:GetService("EncodingService")
 local SERVER = RunService:IsServer()
 local PLACES = { "Workspace", "ReplicatedStorage", "ReplicatedFirst", "Players", "Teams", "Lighting", "SoundService", "StarterGui", "StarterPack", "StarterPlayer", "TextChatService", "MaterialService" }
-local connections, remotes, changes = {}, {}, {}
+local connections, remotes, changes, counting = {}, {}, {}, false
 
 local SIZES = { ["nil"] = 1, boolean = 1, number = 9, Vector3 = 13, CFrame = 20, Vector2 = 9, Color3 = 13, UDim2 = 17, UDim = 9,
 	BrickColor = 3, EnumItem = 3, Instance = 5 }
@@ -28,7 +30,11 @@ local function size(value, depth)
 	if kind == "string" then
 		return #value + 2
 	elseif kind == "buffer" then
-		return buffer.len(value) + 2
+		local length = buffer.len(value)
+		if length > 16 then
+			length = math.min(length, buffer.len(EncodingService:CompressBuffer(value, Enum.CompressionAlgorithm.Zstd, 1)))
+		end
+		return length + 2
 	elseif kind == "table" and depth < 8 then
 		local sum = 2
 		for key, item in value do
@@ -61,6 +67,9 @@ local function listen(instance)
 	if instance:IsA("RemoteEvent") or instance:IsA("UnreliableRemoteEvent") then
 		local signal, entry = if SERVER then instance.OnServerEvent else instance.OnClientEvent, nil
 		connections[#connections + 1] = signal:Connect(function(...)
+			if not counting then
+				return
+			end
 			local values, bytes = table.pack(...), 2
 			for index = if SERVER then 2 else 1, values.n do
 				bytes += size(values[index], 0)
@@ -131,6 +140,9 @@ if SERVER then
 		end
 	end)
 end
+-- A remote that nothing listened to hands its whole queue to the first listener.
+task.wait()
+counting = true
 local HERE, AWAY = if SERVER then "ToServer" else "ToClient", if SERVER then "ToClient" else "ToServer"
 local RATES = { [`data{HERE}`] = "DataReceiveKbps", [`data{AWAY}`] = "DataSendKbps", [`physics{HERE}`] = "PhysicsReceiveKbps",
 	[`physics{AWAY}`] = "PhysicsSendKbps" }
