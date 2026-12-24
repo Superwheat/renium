@@ -962,11 +962,11 @@ fn set_property_where_writes_every_match_or_none() {
     }
     crate::daemon::TEST_DAEMON.set(Some(|operation, params| {
         assert_eq!(operation, crate::automation::op::GROUND_MOVES);
-        let door = params["paths"] == json!(["Workspace.Lobby.Door"]);
-        let goes = |path: &str, by: f64| json!({"p": path, "by": by, "part": path, "y": if door { 4. } else { 9. }, "on": "Workspace.Floor"});
+        let goes = |path: &str, by: f64, parts: Value| json!({"p": path, "by": by, "parts": parts, "on": "Workspace.Floor"});
         match params["found"] == true {
             true => json!({"ok": true, "moves": [], "stands": 1, "left": ["Workspace.Lobby.Border[2]: 9.0 studs up, but not anchored"]}),
-            false => json!({"ok": true, "stands": 0, "left": [], "moves": [goes("Workspace.Lobby.Door", -1.5), goes("Workspace.Lobby.Border[2]", 0.25)]}),
+            false if params["paths"] == json!(["Workspace.Lobby"]) => json!({"ok": true, "stands": 0, "left": [], "moves": [goes("Workspace.Lobby", -1.0, json!([[1, 2.5, 3], [1, 4, 3], [1, 9, 3]]))]}),
+            false => json!({"ok": true, "stands": 0, "left": [], "moves": [goes("Workspace.Lobby.Door", -1.5, json!([[1, 4, 3]])), goes("Workspace.Lobby.Border[2]", 0.25, json!([[1, 4, 3]]))]}),
         }
     }));
     let ground = |args: &[&str]| fx.text(&[&["bs", "-f", &store, "--ground"], args].concat());
@@ -988,7 +988,7 @@ fn set_property_where_writes_every_match_or_none() {
     );
     assert_eq!(
         ground(&["Lobby"]).err(),
-        "Workspace.Lobby.Door is at Y 2.5 in the files and at Y 9.0 in Studio; push or pull that first, then set it down"
+        "Workspace.Lobby has parts that stand elsewhere in the files than in Studio; push or pull that first, then set it down"
     );
     let nothing = ground(&[]).err();
     assert!(

@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 
 use super::files::{atomic_write_file, sha256_hex};
 
+const MOST_BYTES: u64 = 64 * 1024 * 1024;
+
 pub(crate) fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let command = Command::new(program);
     #[cfg(windows)]
@@ -31,13 +33,41 @@ pub(crate) fn download(url: &str) -> Result<Vec<u8>> {
         .call()
         .with_context(|| format!("Could not download {url}"))?;
     let mut bytes = Vec::new();
-    let mut body = response.into_reader().take(64 * 1024 * 1024);
+    let mut body = response.into_reader().take(MOST_BYTES);
     body.read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
-/// A program Renium runs and does not hold, downloaded where it is not here:
-/// the one in the zip file at `url` if that has this digest.
+/// The bytes with this SHA-256 that `file` keeps, downloaded where it does
+/// not: what is at `url`, or what the zip file there has `within` it.
+pub(crate) fn fetched(
+    file: &Path,
+    url: &str,
+    within: Option<&str>,
+    digest: &str,
+) -> Result<Vec<u8>> {
+    if let Ok(kept) = fs::read(file)
+        && sha256_hex(&kept) == digest
+    {
+        return Ok(kept);
+    }
+    let mut bytes = download(url)
+        .context("This needs a download the first time, and works without internet from then on")?;
+    if let Some(within) = within {
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
+        bytes = Vec::new();
+        let mut unpacked = archive.by_name(within)?.take(MOST_BYTES);
+        unpacked.read_to_end(&mut bytes)?;
+    }
+    if sha256_hex(&bytes) != digest {
+        bail!("{url} is not what this release of Renium knows; nothing of it was used");
+    }
+    atomic_write_file(file, &bytes)?;
+    Ok(bytes)
+}
+
+/// A program Renium runs and does not hold, from the zip file at `url`; the
+/// digest is that of the program.
 pub(crate) fn fetched_program(
     name: &str,
     version: &str,
@@ -48,19 +78,9 @@ pub(crate) fn fetched_program(
     let folder = crate::app::update::user_data_dir()?
         .join("cache")
         .join(name);
-    let program = folder.join(format!("{version}-{file}"));
-    if program.is_file() {
-        return Ok(program);
-    }
     fs::create_dir_all(&folder)?;
-    let bytes = download(url)?;
-    if sha256_hex(&bytes) != digest {
-        bail!("{url} is not the {name} Renium knows; nothing of it was run");
-    }
-    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
-    let mut unpacked = Vec::new();
-    archive.by_name(&file)?.read_to_end(&mut unpacked)?;
-    atomic_write_file(&program, &unpacked)?;
+    let program = folder.join(format!("{version}-{file}"));
+    fetched(&program, url, Some(&file), digest)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -262,10 +282,11 @@ fn tail_text(text: &str, max_chars: usize) -> String {
         .collect()
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn hidden_children_have_no_console() {
         const MARK: &str = "RENIUM_TEST_NO_CONSOLE";
@@ -285,5 +306,19 @@ mod tests {
                 .unwrap()
                 .success()
         );
+    }
+
+    #[test]
+    fn a_file_other_than_the_release_knows_is_not_used() {
+        let root = crate::tests::support::temp_dir("fetched");
+        let file = root.join("types");
+        fs::write(&file, "known").unwrap();
+        let nowhere = "http://127.0.0.1:1/types";
+        let known = sha256_hex(b"known");
+        assert_eq!(fetched(&file, nowhere, None, &known).unwrap(), b"known");
+        fs::write(&file, "changed").unwrap();
+        let error = format!("{:#}", fetched(&file, nowhere, None, &known).unwrap_err());
+        assert!(error.contains("needs a download the first time"), "{error}");
+        fs::remove_dir_all(root).unwrap();
     }
 }

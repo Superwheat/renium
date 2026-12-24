@@ -2170,7 +2170,7 @@ pub(super) struct ScriptGrepArgs {
     )]
     pub(super) untranslated: bool,
     #[arg(
-        help = "Find what backdoors and viruses in free models are made of: code required by an id or a computed value, run from a text, pushed out of sight or spelled in codes, data sent out, sales of a fixed id, teleports away; the same script in many models comes once",
+        help = "Find what backdoors and viruses in free models are made of: code required by an id or a computed value, run from a text, pushed out of sight or spelled in codes, assets inserted by id, web requests; fixed ids for sale and of teleports come apart from it, the same script in many models comes once",
         long,
         conflicts_with_all = ["query", "texts", "requires", "unrequired", "remotes", "unkept", "count", "functions", "body", "only_matching", "regex", "word", "offset", "context", "before_context", "after_context"]
     )]
