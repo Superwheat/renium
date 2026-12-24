@@ -129,11 +129,7 @@ pub(super) fn render_adapter(source: &Path, format: AdapterFormat) -> Result<Vec
     if format == AdapterFormat::ModelJson {
         return Ok((serde_json::to_string_pretty(&value)? + "\n").into_bytes());
     }
-    let mut rendered = String::new();
-    if value_contains_null(&value) {
-        rendered.push_str("local null = table.freeze({})\n");
-    }
-    rendered.push_str("return ");
+    let mut rendered = String::from("return ");
     write_value_to_luau(&mut rendered, &value, 0)?;
     rendered.push('\n');
     Ok(rendered.into_bytes())
@@ -384,7 +380,7 @@ fn write_value_to_luau(output: &mut String, value: &Value, depth: usize) -> Resu
         bail!("Adapter data is nested too deeply");
     }
     match value {
-        Value::Null => output.push_str("null"),
+        Value::Null => output.push_str("nil"),
         Value::Bool(value) => output.push_str(if *value { "true" } else { "false" }),
         Value::Number(value) => {
             const MAX_EXACT_INTEGER: u64 = 9_007_199_254_740_992;
@@ -416,10 +412,8 @@ fn write_value_to_luau(output: &mut String, value: &Value, depth: usize) -> Resu
                 if index > 0 {
                     output.push_str(", ");
                 }
-                // A long-bracket key right after `[` would open a long string
-                // (`[[[k]]]`), so keys are quoted.
                 output.push('[');
-                write_luau_quoted_string(output, key);
+                write_luau_string(output, key);
                 output.push_str("] = ");
                 write_value_to_luau(output, value, depth + 1)?;
             }
@@ -429,7 +423,7 @@ fn write_value_to_luau(output: &mut String, value: &Value, depth: usize) -> Resu
     Ok(())
 }
 
-fn write_luau_quoted_string(output: &mut String, value: &str) {
+fn write_luau_string(output: &mut String, value: &str) {
     output.push('"');
     for character in value.chars() {
         match character {
@@ -445,34 +439,6 @@ fn write_luau_quoted_string(output: &mut String, value: &str) {
         }
     }
     output.push('"');
-}
-
-fn value_contains_null(value: &Value) -> bool {
-    match value {
-        Value::Null => true,
-        Value::Array(values) => values.iter().any(value_contains_null),
-        Value::Object(values) => values.values().any(value_contains_null),
-        _ => false,
-    }
-}
-
-fn write_luau_string(output: &mut String, value: &str) {
-    let bytes = value.as_bytes();
-    let mut equals = 0;
-    while bytes.windows(equals + 2).any(|window| {
-        window[0] == b']'
-            && window[window.len() - 1] == b']'
-            && window[1..window.len() - 1].iter().all(|byte| *byte == b'=')
-    }) {
-        equals += 1;
-    }
-    output.push('[');
-    output.extend(std::iter::repeat_n('=', equals));
-    output.push('[');
-    output.push_str(value);
-    output.push(']');
-    output.extend(std::iter::repeat_n('=', equals));
-    output.push(']');
 }
 
 fn csv_to_value(text: &str) -> Result<Value> {
@@ -700,11 +666,11 @@ mod luau_writer_tests {
     }
 
     #[test]
-    fn object_keys_are_quoted_so_a_key_never_opens_a_long_string() {
+    fn keys_and_texts_are_quoted_as_no_text_fits_every_long_string() {
         assert_eq!(rendered(json!({ "k": 1 })), r#"{["k"] = 1}"#);
         assert_eq!(
-            rendered(json!({ "a b": [1, "x"], "n": { "q": true } })),
-            r#"{["a b"] = {1, [[x]]}, ["n"] = {["q"] = true}}"#
+            rendered(json!({ "a b": [1, "[x]"], "n": { "q": null } })),
+            r#"{["a b"] = {1, "[x]"}, ["n"] = {["q"] = nil}}"#
         );
         assert_eq!(
             rendered(json!({ "he\"l\\lo\n": 2 })),
