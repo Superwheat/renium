@@ -15,6 +15,9 @@
 - `rbx sg --requires MODULE` shows who requires a module, and `--unrequired` lists the modules nobody requires. Renaming, moving or removing a script lists the `require` lines that no longer find it.
 - `rbx cmp` and `rbx q` read model files, and `rbx cmp` takes a Git revision such as `HEAD` or a project folder on either side.
 - `rbx sc --look-at Workspace.Dummy` fills the picture with one thing from a free side, without moving the player's camera. `--from`, `--fov` and `--no-ui` adjust it, and it works for recordings too.
+- `rbx sc --look-at ReplicatedStorage.Models.Axe` photographs a stored model, and a whole folder of them side by side. It waits up to 5 s for meshes and textures and says when some did not load.
+- `--lit` on `rbx sc` and `rbx rs` lights a dark place for the picture, and a picture that is almost black says so.
+- `rbx sc --preview` opens the closed window of a screen by itself, or names the windows to choose from.
 - `rbx inp` waits for a still screen and answers with what the input changed: opened and closed windows, texts, stats, attributes, health and position. `--read PATH` reads values without Luau.
 - Luau in Play knows the players and your modules by name: `DataService.get(me).Coins` needs no `require` or `GetPlayers`. `stand`, `change`, `till`, `rec` and `saved` cover the usual test steps.
 - `rbx docs Humanoid.MoveTo` prints Roblox's current documentation for a class, member, enum or datatype, and `rbx docs data stores retry` the matching part of a creator guide.
@@ -181,6 +184,9 @@
 - `rbx inp dismiss` closes the Roblox menu. It used to hide it only, so the menu kept the keyboard.
 - Devices set for a test no longer stay on in the Edit window afterwards.
 - `rbx sc --preview-set Enabled=true` works on the screen itself.
+- `looksWrong` also finds text in the color of its background, text too small to read, buttons hidden under a box, meshes that did not load and floating models that nothing can touch. New faults come first, and letters that look centered or boards inside an open frame no longer count.
+- A failed picture or recording no longer holds back later pushes or a Play start.
+- On the Mac, `rbx dev set` and `rbx dev off` no longer stall for up to 15 seconds.
 - Screenshots and recordings of the game no longer pick up Studio's panels while they open, close or resize. If a script tab covers the game, the capture says so right away.
 
 ## 0.7.6 - 2026-12-21
