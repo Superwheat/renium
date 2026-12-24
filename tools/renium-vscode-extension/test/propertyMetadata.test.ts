@@ -4,26 +4,22 @@ import fs from "node:fs";
 import path from "node:path";
 import Module from "node:module";
 
-test("metadata is read once across projects and invalidates on replacement", () => {
+test("defaults come from the bundled database, read once until it is replaced", () => {
   let revision = 1;
-  let metadataReads = 0;
-  const apiReads = new Map<string, number>();
+  const reads: string[] = [];
   const loader = Module as unknown as { _load(request: string, parent: NodeModule | null, isMain: boolean): unknown };
   const original = loader._load;
-  const isMetadata = (name: string) => name.endsWith("roblox-properties.generated.json");
-  const isApi = (name: string) => name.endsWith(`${path.sep}API-Dump.json`);
+  const bundled: Record<string, () => unknown> = {
+    "roblox-properties.generated.json": () => ({ classes: { Fixture: { Value: { type: "Bool", visible: true, displayName: `Value ${revision}` } } } }),
+    "rbx-dom-database.json": () => ({ Classes: { Fixture: { Properties: { Value: { Name: "Value", Scriptability: "ReadWrite", DataType: { Value: "Bool" } } }, DefaultProperties: { Value: { Bool: true } } } } }),
+  };
   const filesystem = {
     ...fs,
-    existsSync: (name: string) => isMetadata(name) || isApi(name),
-    statSync: (name: string) => ({ size: 100, mtimeMs: isMetadata(name) ? revision : 1 }),
+    statSync: () => ({ size: 100, mtimeMs: revision }),
     readFileSync: (name: string) => {
-      if (isMetadata(name)) {
-        metadataReads += 1;
-        return JSON.stringify({ classes: { Fixture: { Value: { type: "String", visible: true, displayName: `Value ${revision}` } } } });
-      }
-      assert.ok(isApi(name));
-      apiReads.set(name, (apiReads.get(name) ?? 0) + 1);
-      return JSON.stringify({ Classes: {}, Enums: {} });
+      assert.equal(path.basename(path.dirname(name)), "resources");
+      reads.push(path.basename(name));
+      return JSON.stringify(bundled[path.basename(name)]());
     },
   };
   loader._load = (request, parent, isMain) => request === "fs" ? filesystem
@@ -34,15 +30,11 @@ test("metadata is read once across projects and invalidates on replacement", () 
   } finally {
     loader._load = original;
   }
-  const node = { className: "Fixture", properties: {} } as never;
-  const rows = (project: string) => properties.propertyRowsForNode(node, { projectRoot: path.resolve(project) } as never);
-  for (const project of ["project-a", "project-b", "project-a"]) {
-    assert.equal(rows(project)[0].displayName, "Value 1");
+  const row = () => properties.propertyRowsForNode({ className: "Fixture", properties: {} } as never)[0];
+  for (const expected of [1, 1, 2]) {
+    revision = expected;
+    assert.equal(row().displayName, `Value ${expected}`);
+    assert.equal(row().value, true);
+    assert.equal(reads.length, expected * 2);
   }
-  assert.equal(metadataReads, 1);
-  assert.deepEqual([...apiReads.values()], [1, 1]);
-  revision = 2;
-  assert.equal(rows("project-a")[0].displayName, "Value 2");
-  assert.equal(rows("project-b")[0].displayName, "Value 2");
-  assert.equal(metadataReads, 2);
 });

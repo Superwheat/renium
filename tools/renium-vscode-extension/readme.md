@@ -5,6 +5,10 @@ scripts and instances in your editor. It bundles the matching CLI and puts `rbx`
 and `renium` on PATH in new terminals. The [main README](../../README.md) covers
 installing, and the [CLI guide](../renium/README.md) covers the CLI.
 
+It also runs in Windsurf, VSCodium and code-server. For a folder opened over
+Remote-SSH, run the installer in that window's terminal; Studio must run on the
+computer that holds the folder.
+
 ## Start
 
 Open the place in Studio and a folder for the project in your editor. For a new

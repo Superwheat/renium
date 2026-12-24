@@ -37,6 +37,10 @@ fn key_path(port: u16) -> Result<PathBuf> {
         .join(format!("control-{port}.key")))
 }
 
+pub(crate) fn has_key(port: u16) -> bool {
+    key_path(port).is_ok_and(|path| path.is_file())
+}
+
 pub(crate) fn random_id() -> Result<String> {
     let mut bytes = [0; 16];
     getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("OS random source failed: {e}"))?;
@@ -161,7 +165,11 @@ impl Authority {
             .context("Invalid Renium authorization")?;
         self.key
             .verify_strict(&message(request, &proof)?, &signature)
-            .map_err(|_| anyhow::anyhow!("Invalid Renium authorization"))?;
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "The Renium daemon that answers belongs to another user or home folder of this computer, and only one can run. End it there with `rbx dm stop`, then run this again"
+                )
+            })?;
         let mut seen = self.seen.lock_recover();
         seen.retain(|_, time| time.elapsed() < PROOF_LIFETIME + Duration::from_secs(5));
         if seen.contains_key(&signature.to_bytes()) {

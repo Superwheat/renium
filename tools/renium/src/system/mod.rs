@@ -1,4 +1,6 @@
 pub(crate) mod captures;
+#[cfg(target_os = "linux")]
+pub(crate) mod desktop;
 pub(crate) mod files;
 pub(crate) mod net;
 pub(crate) mod picture;

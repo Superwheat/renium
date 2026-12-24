@@ -1,11 +1,22 @@
 #!/usr/bin/env sh
 set -eu
 
+if [ -z "${HOME:-}" ]; then
+  HOME="$(eval "printf '%s' ~$(id -un)")"
+  export HOME
+fi
+if [ "$(id -u)" = 0 ] && [ "${SUDO_USER:-root}" != root ] && [ "${1:-}" != "--uninstall" ]; then
+  printf '%s\n' "Run this without sudo: Renium is installed for one user, in that user's home folder." >&2
+  exit 1
+fi
+
 repository="Superwheat/renium"
 install_root="${XDG_DATA_HOME:-$HOME/.local/share}/renium"
 bin_root="$HOME/.local/bin"
 stable_bin_root="$HOME/.renium/bin"
 script_root="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+bin_path_entry='export PATH="$HOME/.renium/bin:$PATH"'
+fish_path_file="${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/renium.fish"
 
 stop_recorded_daemons() {
   failed=0
@@ -25,14 +36,10 @@ stop_recorded_daemons() {
 renium_port_in_use() {
   port="$1"
   if [ -r /proc/net/tcp ]; then
-    hex_port="$(printf '%04X' "$port")"
-    if [ -r /proc/net/tcp6 ]; then
-      awk -v suffix=":$hex_port" '$2 ~ suffix "$" && $4 == "0A" { found=1 } END { exit !found }' \
-        /proc/net/tcp /proc/net/tcp6
-    else
-      awk -v suffix=":$hex_port" '$2 ~ suffix "$" && $4 == "0A" { found=1 } END { exit !found }' \
-        /proc/net/tcp
-    fi
+    # Field 8 is the user: another user's Renium may keep its ports.
+    cat /proc/net/tcp /proc/net/tcp6 2>/dev/null |
+      awk -v suffix=":$(printf '%04X' "$port")" -v user="$(id -u)" \
+        '$2 ~ suffix "$" && $4 == "0A" && $8 == user { found=1 } END { exit !found }'
     return
   fi
   if command -v lsof >/dev/null 2>&1; then
@@ -56,7 +63,7 @@ assert_renium_ports_released() {
     attempts=$((attempts + 1))
     sleep 0.05
   done
-  printf '%s\n' "Renium daemon ports are still in use:$occupied" >&2
+  printf '%s\n' "Another program of yours holds what Renium needs, port$occupied. End it and run this again; \`ss -ltnp\` or \`lsof -iTCP -sTCP:LISTEN\` names it." >&2
   return 1
 }
 
@@ -167,7 +174,11 @@ acquire_lifecycle_lock() {
   }
   lifecycle_token="$(printf '%s\t%s\t%s' "$$" "$lifecycle_start" "$(date +%s)")"
   lifecycle_temporary="$lifecycle_lock_root/.lifecycle.lock.$$.$(date +%s).tmp"
-  (umask 077 && printf '%s' "$lifecycle_token" > "$lifecycle_temporary") || return 1
+  (umask 077 && printf '%s' "$lifecycle_token" > "$lifecycle_temporary") || {
+    rm -f "$lifecycle_temporary"
+    printf '%s\n' "Could not write in $lifecycle_lock_root." >&2
+    return 1
+  }
   while :; do
     if [ -e "$lifecycle_cleanup" ]; then
       if [ "$(date +%s)" -ge "$lifecycle_deadline" ]; then
@@ -300,12 +311,16 @@ release_lifecycle_lock() {
   unset RENIUM_LIFECYCLE_LOCK_TOKEN
 }
 
+editors="cursor code code-insiders windsurf codium code-server"
+
 editor_extension_root() {
   case "$1" in
     cursor) printf '%s\n' "$HOME/.cursor/extensions" ;;
     code) printf '%s\n' "$HOME/.vscode/extensions" ;;
     code-insiders) printf '%s\n' "$HOME/.vscode-insiders/extensions" ;;
     windsurf) printf '%s\n' "$HOME/.windsurf/extensions" ;;
+    codium) printf '%s\n' "$HOME/.vscode-oss/extensions" ;;
+    code-server) printf '%s\n' "$HOME/.local/share/code-server/extensions" ;;
     *) return 1 ;;
   esac
 }
@@ -322,6 +337,7 @@ editor_cli() {
     code) app_name="Visual Studio Code" ;;
     code-insiders) app_name="Visual Studio Code - Insiders" ;;
     windsurf) app_name="Windsurf" ;;
+    codium) app_name="VSCodium" ;;
     *) return 1 ;;
   esac
   for applications in "/Applications" "$HOME/Applications"; do
@@ -340,6 +356,13 @@ is_renium_extension_dir() {
     local.renium|local.renium-*) return 0 ;;
     *) return 1 ;;
   esac
+}
+
+has_renium_extension() {
+  for extension in "$1"/local.renium "$1"/local.renium-*; do
+    if is_renium_extension_dir "$extension"; then return 0; fi
+  done
+  return 1
 }
 
 transaction_save_bin_entry() {
@@ -398,10 +421,7 @@ start_install_transaction() {
   transaction_save_bin_entry renium
   transaction_save_bin_entry rbx
   {
-    editor_extension_root cursor
-    editor_extension_root code
-    editor_extension_root code-insiders
-    editor_extension_root windsurf
+    for editor in $editors; do editor_extension_root "$editor"; done
     if [ -n "${RENIUM_EXTENSION_ROOT:-}" ]; then
       printf '%s\n' "$RENIUM_EXTENSION_ROOT"
     fi
@@ -440,6 +460,7 @@ restore_install_transaction() {
   for snapshot in "$transaction_root"/extensions/*; do
     [ -d "$snapshot" ] || continue
     extension_root="$(cat "$snapshot/root")"
+    [ -f "$snapshot/existed" ] || [ -d "$extension_root" ] || continue
     mkdir -p "$extension_root" || return 1
     for extension in "$extension_root"/local.renium "$extension_root"/local.renium-*; do
       is_renium_extension_dir "$extension" || continue
@@ -607,15 +628,17 @@ if [ "${1:-}" = "--uninstall" ]; then
   retire_update_state
   rm -f "$lifecycle_root/plugin-placed"
   start_install_transaction
-  for editor in cursor code code-insiders windsurf; do
-    if command -v "$editor" >/dev/null 2>&1; then
+  for editor in $editors; do
+    if command -v "$editor" >/dev/null 2>&1 &&
+      has_renium_extension "$(editor_extension_root "$editor")"
+    then
       "$editor" --extensions-dir "$(editor_extension_root "$editor")" \
         --uninstall-extension local.renium || extension_failure=1
     fi
   done
   if [ -n "${RENIUM_EXTENSION_ROOT:-}" ]; then
     custom_is_standard=0
-    for editor in cursor code code-insiders windsurf; do
+    for editor in $editors; do
       if command -v "$editor" >/dev/null 2>&1 &&
         [ "$(editor_extension_root "$editor")" = "$RENIUM_EXTENSION_ROOT" ]
       then
@@ -627,13 +650,8 @@ if [ "${1:-}" = "--uninstall" ]; then
         --uninstall-extension local.renium || extension_failure=1
     fi
   fi
-  for extension_root in \
-    "$HOME/.cursor/extensions" \
-    "$HOME/.vscode/extensions" \
-    "$HOME/.vscode-insiders/extensions" \
-    "$HOME/.windsurf/extensions" \
-    ${RENIUM_EXTENSION_ROOT:+"$RENIUM_EXTENSION_ROOT"}
-  do
+  for editor in $editors ${RENIUM_EXTENSION_ROOT:+custom}; do
+    extension_root="$(editor_extension_root "$editor")" || extension_root="$RENIUM_EXTENSION_ROOT"
     for extension in "$extension_root"/local.renium "$extension_root"/local.renium-*; do
       is_renium_extension_dir "$extension" || continue
       rm -rf "$extension" || extension_failure=1
@@ -652,7 +670,14 @@ if [ "${1:-}" = "--uninstall" ]; then
   if [ -L "$stable_bin_root/renium" ] && [ "$(readlink "$stable_bin_root/renium")" = "$install_root/renium" ]; then
     rm -f "$stable_bin_root/renium" || component_failure=1
   fi
-  rmdir "$stable_bin_root" 2>/dev/null || true
+  rm -f "$fish_path_file" || component_failure=1
+  for path_file in "${ZDOTDIR:-$HOME}/.zprofile" "${ZDOTDIR:-$HOME}/.zshrc" \
+    "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile" "$HOME/.bashrc"
+  do
+    grep -Fxq "$bin_path_entry" "$path_file" 2>/dev/null || continue
+    path_lines="$(grep -Fxv "$bin_path_entry" "$path_file" || true)"
+    printf '%s\n' "$path_lines" > "$path_file" || component_failure=1
+  done
   if [ "$extension_failure" -ne 0 ] || [ "$component_failure" -ne 0 ]; then
     if ! restore_install_transaction; then
       printf '%s\n' "Renium uninstall failed and rollback was incomplete." >&2
@@ -664,6 +689,13 @@ if [ "${1:-}" = "--uninstall" ]; then
   complete_install_transaction
   retire_update_state
   printf '%s\n' "Renium was uninstalled."
+  release_lifecycle_lock
+  rm -rf "$HOME/.renium/logs" "$lifecycle_root"/update-* "$lifecycle_root/legacy-update-results-indexed"
+  for user_root in "$stable_bin_root" "$HOME/.renium" "$lifecycle_root" "$lifecycle_lock_root"; do
+    rmdir "$user_root" 2>/dev/null || [ ! -d "$user_root" ] || printf '%s\n' "$user_root"
+  done | sort -u | while IFS= read -r user_root; do
+    printf '%s\n' "Your settings or saved keys stay in $user_root. Delete it to remove them too."
+  done
   exit 0
 fi
 
@@ -672,11 +704,23 @@ if [ "${1:-}" = "--interactive" ]; then
   interactive=1
   shift
 fi
+refuse_program() {
+  requirement=""
+  if [ "$(uname -s)" = "Linux" ]; then
+    requirement=" It needs glibc 2.28 or newer, as in Ubuntu 20.04, Debian 10 or Fedora 29. Alpine has musl instead: use Distrobox with one of those. NixOS runs it with \`programs.nix-ld.enable = true\`."
+  fi
+  printf '%s\n' "Renium $1 does not start on this system.$requirement" >&2
+  exit 1
+}
 local_cli="$script_root/renium"
-version="${1:-}"
+local_version=""
+if [ -f "$local_cli" ]; then
+  [ -x "$local_cli" ] || chmod +x "$local_cli"
+  local_version="$("$local_cli" --version | awk '{print $2; exit}')"
+fi
+version="${1:-$local_version}"
 if [ -z "$version" ] && [ -f "$local_cli" ]; then
-  chmod +x "$local_cli"
-  version="$("$local_cli" --version 2>/dev/null | awk '{print $2; exit}')"
+  refuse_program "of this package"
 fi
 if [ -z "$version" ]; then
   version="$(curl -fsSL "https://api.github.com/repos/$repository/releases/latest" | sed -n 's/.*"tag_name":[[:space:]]*"v\([^"]*\)".*/\1/p' | head -n 1)"
@@ -733,15 +777,10 @@ archive_name="renium-$version-$os-$arch.zip"
 studio_archive_name="renium-$version-$os-$studio_arch.zip"
 base_url="https://github.com/$repository/releases/download/v$version"
 use_local_package=0
-if [ -f "$local_cli" ]; then
-  chmod +x "$local_cli"
-  local_version="$("$local_cli" --version 2>/dev/null | awk '{print $2; exit}')"
-  if [ "$local_version" = "$version" ]; then
-    use_local_package=1
-  fi
+if [ "$local_version" = "$version" ]; then
+  use_local_package=1
 fi
 stage="$(mktemp -d "${TMPDIR:-/tmp}/renium-install.XXXXXX")"
-transaction_active=0
 committed=0
 staged_install=""
 release_manifest="$stage/update-manifest.json"
@@ -803,11 +842,11 @@ download_release_asset() {
 cleanup_install() {
   code=$?
   trap - EXIT HUP INT TERM
-  if [ "$transaction_active" -eq 1 ] && [ "$committed" -eq 0 ]; then
-    if ! rollback_install; then
-      printf '%s\n' "Renium installation failed and rollback was incomplete. Recovery files were kept in $lifecycle_root/install-transaction." >&2
-      code=1
-    fi
+  if [ "$committed" -eq 0 ] && ! restore_install_transaction; then
+    printf '%s\n' "Renium installation failed and rollback was incomplete. Recovery files were kept in $lifecycle_root/install-transaction." >&2
+    code=1
+  elif [ "$code" -ne 0 ] && [ "$code" -ne 3 ]; then
+    printf '%s\n' "Renium was not installed. Nothing was changed." >&2
   fi
   if [ -n "$staged_install" ] && [ -d "$staged_install" ]; then
     rm -rf "$staged_install" || printf '%s\n' "Could not remove incomplete install files at $staged_install." >&2
@@ -837,16 +876,13 @@ editor_architecture() {
     fi
     detected="$candidate"
   done
-  if [ -z "$detected" ]; then
-    printf '%s\n' "$editor_cli did not report a supported architecture." >&2
-    return 1
-  fi
-  printf '%s\n' "$detected"
+  # code-server names none; it runs on this system's own.
+  printf '%s\n' "${detected:-$arch}"
 }
 
 editor_installs="$stage/editor-installs"
 : > "$editor_installs"
-for candidate in cursor code code-insiders windsurf; do
+for candidate in $editors; do
   if candidate_cli="$(editor_cli "$candidate")"; then
     candidate_dir="$(dirname "$candidate_cli")"
     case ":$PATH:" in
@@ -877,16 +913,9 @@ if [ -n "${RENIUM_EXTENSION_ROOT:-}" ]; then
   fi
 fi
 if [ "$interactive" -eq 0 ]; then
-  for candidate in cursor code code-insiders windsurf; do
+  for candidate in $editors; do
     candidate_root="$(editor_extension_root "$candidate")"
-    has_renium=0
-    for extension in "$candidate_root"/local.renium "$candidate_root"/local.renium-*; do
-      if is_renium_extension_dir "$extension"; then
-        has_renium=1
-        break
-      fi
-    done
-    if [ "$has_renium" -eq 1 ] &&
+    if has_renium_extension "$candidate_root" &&
       ! awk -F '	' -v root="$candidate_root" '$2 == root { found=1 } END { exit !found }' "$editor_installs"
     then
       printf '%s\n' "Renium is installed in $candidate_root, but its exact editor CLI is unavailable. Set RENIUM_EXTENSION_ROOT to that path and RENIUM_EDITOR_CLI to the matching editor command." >&2
@@ -896,7 +925,7 @@ if [ "$interactive" -eq 0 ]; then
 fi
 editor_count="$(awk 'END { print NR }' "$editor_installs")"
 if [ "$editor_count" -eq 0 ]; then
-  printf '\n%s\n' "No editor was found, so the editor extension is left out. To add it later, install Cursor, Visual Studio Code, or Windsurf and run this installer again."
+  printf '\n%s\n' "No editor was found, so the editor extension is left out. To add it later, install Cursor, Visual Studio Code, VSCodium, or Windsurf and run this installer again."
 elif [ "$interactive" -eq 1 ]; then
   printf '\n%s\n' "Choose where to install the Renium extension:"
   awk -F '\t' '
@@ -904,8 +933,8 @@ elif [ "$interactive" -eq 1 ]; then
     $1 == "code" { name = "Visual Studio Code" }
     $1 == "code-insiders" { name = "Visual Studio Code Insiders" }
     $1 == "windsurf" { name = "Windsurf" }
-    $1 != "cursor" && $1 != "code" && $1 != "code-insiders" && $1 != "windsurf" { name = $1 }
-    { print NR ". " name }
+    $1 == "codium" { name = "VSCodium" }
+    { print NR ". " (name == "" ? $1 : name); name = "" }
   ' "$editor_installs"
   printf '%s\n' "0. Exit"
   while :; do
@@ -1010,8 +1039,7 @@ if [ -f "$staged_install/rbx" ]; then
   chmod +x "$staged_install/rbx"
 fi
 if ! "$staged_install/renium" --version >/dev/null; then
-  printf '%s\n' "Renium $version does not start on this system. Nothing was changed." >&2
-  exit 1
+  refuse_program "$version"
 fi
 ensure_daemons_stopped "$install_root/renium" "$staged_install/renium"
 retire_update_state
@@ -1031,11 +1059,7 @@ require_owned_or_missing_bin_entry renium
 if [ -f "$staged_install/rbx" ]; then
   require_owned_or_missing_bin_entry rbx
 fi
-rollback_install() {
-  restore_install_transaction
-}
 start_install_transaction
-transaction_active=1
 while IFS="$(printf '\t')" read -r editor editor_root editor_arch; do
   [ -n "$editor" ] || continue
   vsix_name="renium-$version-$target_os-$editor_arch.vsix"
@@ -1075,30 +1099,35 @@ if [ "$os" = "macos" ]; then
   if ! "$studio_cli" setup --file "$install_root/Renium.rbxm"; then
     exit 1
   fi
+elif ! registration="$("$install_root/renium" mcp --install)"; then
+  printf '%s\n' "$registration" >&2
 fi
 complete_install_transaction
 retire_update_state
 committed=1
-transaction_active=0
 rm -rf "$previous_install" || printf '%s\n' "Renium was installed, but the previous core could not be removed." >&2
 
 printf '%s\n' "Renium $version was installed in $install_root."
 case ":$PATH:" in
   *":$bin_root:"*|*":$stable_bin_root:"*) exit 0 ;;
 esac
-if [ "$os" = macos ]; then
-  profile=""
-  case "${SHELL:-/bin/zsh}" in
-    */zsh) profile="${ZDOTDIR:-$HOME}/.zprofile" ;;
-    */bash)
-      for profile in "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"; do
-        [ ! -f "$profile" ] || break
-      done ;;
-  esac
-  entry='export PATH="$HOME/.renium/bin:$PATH"'
-  if [ -n "$profile" ] && { grep -Fxq "$entry" "$profile" 2>/dev/null || printf '\n%s\n' "$entry" >> "$profile"; }; then
-    printf '%s\n' "Open a new terminal to use rbx."
-    exit 0
-  fi
+path_file=""
+path_entry="$bin_path_entry"
+case "$os${SHELL:-}" in
+  */fish)
+    path_file="$fish_path_file"
+    path_entry='contains -- "$HOME/.renium/bin" $PATH; or set -gx PATH "$HOME/.renium/bin" $PATH'
+    mkdir -p "$(dirname "$path_file")" ;;
+  macos|macos*/zsh) path_file="${ZDOTDIR:-$HOME}/.zprofile" ;;
+  linux*/zsh) path_file="${ZDOTDIR:-$HOME}/.zshrc" ;;
+  linux*/bash) path_file="$HOME/.bashrc" ;;
+  macos*/bash)
+    for path_file in "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"; do
+      [ ! -f "$path_file" ] || break
+    done ;;
+esac
+if [ -n "$path_file" ] && { grep -Fxq "$path_entry" "$path_file" 2>/dev/null || printf '\n%s\n' "$path_entry" >> "$path_file"; }; then
+  printf '%s\n' "Open a new terminal to use rbx."
+  exit 0
 fi
 printf '%s\n' "Add $bin_root to PATH before using rbx."
