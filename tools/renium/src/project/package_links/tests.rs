@@ -799,7 +799,10 @@ fn shared_link_live_sync_propagates_and_consumer_pushes_pass_enforcement() {
 
     let idle = propagate_shared_links_from(&fixture.lobby).unwrap();
     assert!(idle.summary.is_none() && idle.failure.is_none());
+    assert_eq!(behind_shared_note(&fixture.race).unwrap(), None);
     fs::write(&fixture.config_path, "return 3").unwrap();
+    let behind = behind_shared_note(&fixture.race).unwrap().unwrap();
+    assert!(behind.contains("public from lobby"), "{behind}");
     let outcome = propagate_shared_links_from(&fixture.lobby).unwrap();
     assert_eq!(
         outcome.summary.as_deref(),

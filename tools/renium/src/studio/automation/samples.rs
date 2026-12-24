@@ -178,11 +178,12 @@ impl Samples {
         for name in self.series.keys() {
             lines.push(format!("{name}: {}", self.line(name, step)));
             if let Some((age, earlier)) = before.filter(|(_, run)| run.series.contains_key(name)) {
-                lines.push(format!(
-                    "  first run, {} min ago: {}",
-                    age.as_secs().div_ceil(60),
-                    earlier.line(name, step)
-                ));
+                let ago = match age.as_secs() {
+                    seconds @ ..60 => format!("{seconds} s"),
+                    seconds => format!("{} min", seconds.div_ceil(60)),
+                };
+                let line = earlier.line(name, step);
+                lines.push(format!("  first run, {ago} ago: {line}"));
             }
         }
         lines
@@ -201,6 +202,9 @@ impl Samples {
         let by = |a: &&(f64, f64), b: &&(f64, f64)| a.1.total_cmp(&b.1);
         let high = numbers.iter().rev().max_by(by).unwrap_or(&numbers[0]);
         let low = numbers.iter().rev().min_by(by).unwrap_or(&numbers[0]);
+        if short(high.1) == short(low.1) {
+            return format!("always {}", short(*last));
+        }
         let mut rows = Vec::new();
         let mut index = 0;
         while let Some((at, value)) = numbers.get(index) {
@@ -230,6 +234,9 @@ impl Samples {
             if said.last().is_none_or(|(_, last)| *last != value) {
                 said.push((at.max(0.), value));
             }
+        }
+        if let [(_, only)] = said[..] {
+            return format!("always {only}");
         }
         let mut held = 0.;
         for (index, (at, value)) in said.iter().enumerate() {
@@ -261,19 +268,27 @@ mod tests {
                 "times": frames.clone().collect::<Vec<_>>(),
                 "series": {
                     "speed": frames.clone().map(speed).collect::<Vec<_>>(),
-                    "fast": frames.map(|at| (speed(at) > 5.).to_string()).collect::<Vec<_>>(),
+                    "fast": frames.clone().map(|at| (speed(at) > 5.).to_string()).collect::<Vec<_>>(),
+                    "grip": frames.clone().map(|_| 0.8).collect::<Vec<_>>(),
+                    "held": frames.map(|_| "true").collect::<Vec<_>>(),
                 },
                 "keys": [["W", 1.0, true], ["Space", 2.0, true], ["Space", 2.05, false], ["W", 4.5, false]],
             })
         };
         let now = Samples::read(&run(20.));
-        let before = (Duration::from_secs(90), Samples::read(&run(10.)));
+        let mut before = (Duration::from_secs(90), Samples::read(&run(10.)));
+        before
+            .1
+            .series
+            .retain(|name, _| !["grip", "held"].contains(&name.as_str()));
         assert_eq!(
             now.told(Some(&before)),
             [
                 "4 s, every 0.2 s from the first input; W 0 to 3.5, Space at 1",
                 "fast: false 0, true 0.52 s; true for 3.48 s",
                 "  first run, 2 min ago: false 0, true 1.02 s; true for 2.98 s",
+                "grip: always 0.8",
+                "held: always true",
                 "speed: highest 20 at 2 s, lowest 0 at 0 s, end 20; 0 2 4 6 8 10 12 14 16 18 20 20 20 20 20 20 20 20 20 20 20",
                 "  first run, 2 min ago: highest 10 at 2 s, lowest 0 at 0 s, end 10; 0 1 2 3 4 5 6 7 8 9 10 10 10 10 10 10 10 10 10 10 10",
             ]

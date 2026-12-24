@@ -750,6 +750,42 @@ pub(super) fn shares_links(start: &Path) -> Result<bool> {
     Ok(load_experience(start)?.is_some_and(|layout| !layout.shared_links.is_empty()))
 }
 
+/// Which shared links the place at `root` holds another copy of than the place
+/// they come from.
+pub(crate) fn behind_shared_note(root: &Path) -> Result<Option<String>> {
+    let Some(layout) = load_shared_experience(root)? else {
+        return Ok(None);
+    };
+    let Some(place) = layout.place_containing(root) else {
+        return Ok(None);
+    };
+    let mut behind = Vec::new();
+    for link in &layout.shared_links {
+        if link.source == place.alias {
+            continue;
+        }
+        let Some((package, fingerprint)) =
+            stored_package(&shared_package_path(&layout.root, &link.id))
+        else {
+            continue;
+        };
+        let Some((_, state)) = consumer_state(&layout, place, &link.id, &package, &fingerprint)?
+        else {
+            continue;
+        };
+        let source = status_entry(&layout, link, Some(&place.alias));
+        if state != ConsumerState::Current || source["stale"] == true {
+            behind.push(format!("{} from {}", link.id, link.source));
+        }
+    }
+    Ok((!behind.is_empty()).then(|| {
+        format!(
+            "Not as in the place they are shared from: {}. rbx lk --experience brings every place up to date.",
+            behind.join(", ")
+        )
+    }))
+}
+
 pub(super) fn shared_link_status(start: &Path) -> Result<Option<Value>> {
     let Some(layout) = load_shared_experience(start)? else {
         return Ok(None);

@@ -12,6 +12,7 @@ pub(crate) mod publish;
 pub(crate) mod sourcemap;
 pub(crate) mod storage;
 pub(crate) mod structural;
+pub(crate) mod unit_tests;
 pub(crate) mod version_control;
 #[cfg(test)]
 mod view_sim;

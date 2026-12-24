@@ -1,0 +1,11 @@
+{
+  "version": "1.71.0",
+  "programs": {
+    "win64": "745cb1210eeb6f4da1f83311e277a8ad65ea18b2f6fdfe6f02ba0c959cc2049e",
+    "macos": "3016bd3aa2a71e8138e8765fb5c0ab39937ae94739ff7c4de9ba4e6b4f6610f8",
+    "linux-x86_64": "e330286c638c05057e360e7e18c10087138f9a60e240639652a1b593e9a009c1",
+    "linux-arm64": "281e39f46315ab6481759af64911025f743d5e844c57a567cb084debcb2c58fe"
+  },
+  "commit": "a45442ae19fadbd1e64dd2de6ab1d3cdfbecf9df",
+  "types": "d3134643e2438b5de9302a6e1d51944d3ab7f56e8fdd3d69b7185ccf4cf36a00"
+}

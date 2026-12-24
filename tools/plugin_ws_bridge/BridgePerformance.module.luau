@@ -159,7 +159,7 @@ function BridgePerformance.create(context)
 			table.move(RENDER_FIELDS, 1, #RENDER_FIELDS, #frames + 1, frames)
 			table.move(DRAW_FIELDS, 1, #DRAW_FIELDS, #counters + 1, counters)
 		else
-			notes[1] = "render times, draw calls and triangles exist only in Edit and on a play client (--player 1)"
+			notes[1] = "the counters of drawing exist only in Edit and on a play client (--player 1)"
 		end
 		frames, counters = selectFields(frames, missing), selectFields(counters, missing)
 		if context.client and table.find(counters, "DataReceiveKbps") and stats.DataReceiveKbps == 0 then
@@ -277,7 +277,10 @@ function BridgePerformance.create(context)
 			buffer.copy(part, 0, report, offset, length)
 			return part
 		end }
-		pagesTimer = context.delay(60, clearPages)
+		pagesTimer = context.delay(60, function()
+			pagesTimer = nil
+			clearPages()
+		end)
 		local result = api.page({ captureId = pages.id, page = 1 })
 		result.format, result.target, result.metadata = "luau-heap-json", target, metadata()
 		return result

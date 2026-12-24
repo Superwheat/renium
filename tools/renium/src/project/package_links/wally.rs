@@ -29,7 +29,7 @@ use crate::system::files::{
     path_key, read_file_if_present, resolve_existing_project_root, service_settings_path,
     validate_filesystem_instance_name,
 };
-use crate::system::tools::run_checked_external_tool;
+use crate::system::tools::{fetched_program, run_checked_external_tool};
 
 use super::{
     LinkLock, LinkTargetRef, LinkTargetStorage, RENIUM_DIR_GITIGNORE,
@@ -807,7 +807,7 @@ pub(crate) struct WallyMissing;
 
 impl std::fmt::Display for WallyMissing {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("Wally is not installed, and the packages wally.toml asks for are not current. Add it with Aftman or to PATH, or take the packages that are there with `rbx wally --skip-install` or `rbx build --wally never`")
+        formatter.write_str("Wally is not installed and could not be downloaded, and the packages wally.toml asks for are not current. Add it with Aftman or to PATH, or take the packages that are there with `rbx wally --skip-install` or `rbx build --wally never`")
     }
 }
 
@@ -834,17 +834,55 @@ fn run_wally_install(
             "args": ["install"],
         }));
     }
-    run_checked_external_tool("wally install", wally_path, &["install"], project_root).map_err(
-        |error| {
-            let cause = error.downcast_ref::<std::io::Error>();
-            if cause.is_some_and(|cause| cause.kind() == std::io::ErrorKind::NotFound) {
-                return WallyMissing.into();
-            }
-            anyhow::anyhow!(
-                "{error:#}\n`rbx wally --skip-install` and `rbx build --wally never` take the packages that are there"
-            )
-        },
-    )
+    install_packages(wally_path, project_root)
+}
+
+pub(super) fn install_packages(wally_path: &str, project_root: &Path) -> Result<Value> {
+    let install =
+        |wally: &str| run_checked_external_tool("wally install", wally, &["install"], project_root);
+    let is_missing = |error: &anyhow::Error| {
+        let cause = error.downcast_ref::<std::io::Error>();
+        cause.is_some_and(|cause| cause.kind() == std::io::ErrorKind::NotFound)
+    };
+    let installed = install(wally_path).or_else(|error| match is_missing(&error) {
+        true if wally_path == WALLY => {
+            let program = fetched_wally().map_err(|_| WallyMissing)?;
+            install(&program.to_string_lossy())
+        }
+        true => Err(WallyMissing.into()),
+        false => Err(error),
+    });
+    installed.map_err(|error| match error.is::<WallyMissing>() {
+        true => error,
+        false => anyhow::anyhow!(
+            "{error:#}\n`rbx wally --skip-install` and `rbx build --wally never` take the packages that are there"
+        ),
+    })
+}
+
+/// The command by which Wally is run where none is named.
+pub(crate) const WALLY: &str = "wally";
+
+/// Wally itself, for a machine that has none, as a new one of a CI.
+fn fetched_wally() -> Result<PathBuf> {
+    let (build, digest) = match std::env::consts::OS {
+        "windows" => (
+            "win64",
+            "3c758cc15d67b96e71d6b53eed5510502a470ee12d9083954d98ded5f0b3cbf9",
+        ),
+        "macos" => (
+            "macos",
+            "fe32f4efcf13bbc7ed3e0772e337571de87b0bf0bbe0162dd66502698ab6205b",
+        ),
+        _ => (
+            "linux",
+            "97aac6fe084b6594d8c37875f19920a19e13b085184b33f988c66cc01973470d",
+        ),
+    };
+    let url = format!(
+        "https://github.com/UpliftGames/wally/releases/download/v0.3.2/wally-v0.3.2-{build}.zip"
+    );
+    fetched_program(WALLY, "0.3.2", &url, digest)
 }
 
 fn commit_wally_changes(

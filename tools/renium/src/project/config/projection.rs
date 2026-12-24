@@ -115,6 +115,24 @@ pub(super) fn compile_projection(loaded: &LoadedProject) -> CompiledProjection {
     }
 }
 
+/// The files and folders of the project that hold a service: its own, those
+/// mapped into it, and the project file.
+pub(crate) fn files_of_service(loaded: &LoadedProject, service: &str) -> Vec<PathBuf> {
+    let folder = loaded.root.join(&loaded.project.source_root).join(service);
+    let below = format!("{service}.");
+    let mapped = compile_projection(loaded)
+        .entries
+        .into_iter()
+        .filter(|entry| {
+            matches!(entry.kind.as_str(), "tree" | "mount" | "adapter")
+                && (entry.target == service || entry.target.starts_with(&below))
+        });
+    let mut files = (mapped.map(|entry| loaded.root.join(entry.source))).collect::<Vec<_>>();
+    let store = service_settings_path(&folder);
+    files.extend([store.with_extension(""), store, folder, loaded.path.clone()]);
+    files
+}
+
 fn projection_entry(
     kind: &str,
     source: &str,
@@ -2363,7 +2381,10 @@ pub fn sources_without_a_service(loaded: &LoadedProject) -> Result<Vec<String>> 
                     false => crate::rbx::model::is_service_class(&name),
                 };
             builds |= is_service && in_source_root;
+            let of_wally = ["Packages", "ServerPackages", "DevPackages"].contains(&&*name)
+                && loaded.root.join("wally.toml").is_file();
             if name.starts_with('.')
+                || !in_source_root && of_wally
                 || path_is_ignored(loaded, &path)?
                 || match in_source_root {
                     true => is_service,

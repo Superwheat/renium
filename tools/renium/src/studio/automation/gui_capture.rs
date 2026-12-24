@@ -157,21 +157,17 @@ pub(super) fn capture(
             Some(Duration::from_secs_f64(wait + 5.)),
         )
     };
-    let started = Instant::now();
     let mut info = call(
         json!({"preview":args.preview,"overrides":args.preview_set,"crop":args.crop,"annotate":args.annotate,"waitAssets":args.wait_assets}),
     )?;
     ensure_plugin_api_ok(&info)?;
     let languages = in_languages(&args.languages, &info["token"], &call, &see)?;
-    let prepared = Instant::now();
     let pixels = source.pixels(bridge, target, player, &info["token"]);
-    let captured = Instant::now();
     let token = info.as_object_mut().and_then(|o| o.remove("token"));
     let seen = see(token.as_ref());
     if let Some(token) = token {
         let restored=call(json!({"remove":token})).context("Preview cleanup could not be confirmed. The clone expires automatically. Check `rbx ro --check`")?;
         ensure_plugin_api_ok(&restored)?;
-        info["removed"] = json!(true);
     }
     let (width, height, mut pixels) = pixels?;
     let alone = source.is_the_view_alone();
@@ -188,32 +184,35 @@ pub(super) fn capture(
     let screen = (width, height, &pixels[..]);
     let likeness =
         (drawn.as_ref()).map(|design| likeness::off(&seen, screen, (width, height, design)));
-    let (mut w, mut h) = crop(&mut info, width, height, &mut pixels)?;
+    let (mut w, mut h) = crop(&info, width, height, &mut pixels)?;
     if let Some(mut design) = drawn {
-        crop(&mut info, width, height, &mut design)?;
+        crop(&info, width, height, &mut design)?;
         (pixels, (w, h)) = likeness::together((w, h, &pixels), &design);
     }
+    let shows_the_screen = alone
+        && args.crop.is_none()
+        && size.is_none()
+        && w == width
+        && has_its_shape(&info, (width, height));
+    let said = info.as_object_mut().context("The capture gave no answer")?;
+    said.retain(|key, _| matches!(key.as_str(), "opened" | "assets" | "crop" | "annotate"));
     if let Some(size) = size {
         let to = (size.0 as usize, size.1 as usize);
         let (cut, times) = crate::system::picture::cut_to(&pixels, (w as usize, h as usize), to);
         if times > 1.01 {
-            info["enlarged"] = json!(format!(
+            let enlarged = format!(
                 "{times:.2} times, the view has {w}x{h} pixels: a larger Studio window gives a sharper picture"
-            ));
+            );
+            said.insert("enlarged".into(), json!(enlarged));
         }
         (pixels, (w, h)) = (cut, size);
     }
     input_inject::write_png(output, w, h, &pixels, view.filter(|_| size.is_none()))?;
-    info["phasesMs"] = json!({"prepare":prepared.duration_since(started).as_millis(),"capture":captured.duration_since(prepared).as_millis(),"finish":captured.elapsed().as_millis()});
     Ok(Picture {
         width: w,
         height: h,
-        shows_the_screen: alone
-            && args.crop.is_none()
-            && size.is_none()
-            && w == width
-            && has_its_shape(&info, (width, height)),
-        gui: Some(info),
+        shows_the_screen,
+        gui: (!said.is_empty()).then_some(info),
         wrong,
         likeness,
         languages,
@@ -270,15 +269,13 @@ fn has_its_shape(screen: &Value, (width, height): (u32, u32)) -> bool {
     (across / down - 1.).abs() < 0.02
 }
 
-fn crop(info: &mut Value, width: u32, height: u32, rgba: &mut Vec<u8>) -> Result<(u32, u32)> {
+fn crop(info: &Value, width: u32, height: u32, rgba: &mut Vec<u8>) -> Result<(u32, u32)> {
     let sx = f64::from(width) / info["viewportWidth"].as_f64().unwrap_or_default();
     let sy = f64::from(height) / info["viewportHeight"].as_f64().unwrap_or_default();
     anyhow::ensure!(
         sx.is_finite() && sy.is_finite() && sx > 0. && sy > 0.,
         "Empty viewport. Check `rbx device status`"
     );
-    info["scale"] = json!([(sx * 1000.).round() / 1000., (sy * 1000.).round() / 1000.]);
-    info["captured"] = json!([width, height]);
     for key in ["annotate", "crop"] {
         let rect = &info[key];
         if rect.is_null() {
@@ -380,9 +377,9 @@ fn a_picture_of_the_view_is_unpacked_at_its_size() {
 
 #[test]
 fn scaled_clipped_gui_crop() {
-    let mut info = json!({"viewportWidth":4,"viewportHeight":4,"crop":{"left":-1,"top":2,"width":3,"height":3}});
+    let info = json!({"viewportWidth":4,"viewportHeight":4,"crop":{"left":-1,"top":2,"width":3,"height":3}});
     let mut pixels = (0..=255).collect::<Vec<u8>>();
-    assert_eq!(crop(&mut info, 8, 8, &mut pixels).unwrap(), (4, 4));
+    assert_eq!(crop(&info, 8, 8, &mut pixels).unwrap(), (4, 4));
     assert_eq!(pixels.len(), 64);
     assert_eq!(pixels[0], 128);
 }
