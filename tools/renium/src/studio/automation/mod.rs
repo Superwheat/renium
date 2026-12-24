@@ -620,8 +620,8 @@ fn runner_name(name: &str) -> Result<&str> {
     Ok(name)
 }
 
-fn runner_lift(name: &str) -> String {
-    format!("runner {name}")
+fn runner_lift(player: Option<&str>, name: &str) -> String {
+    format!("runner {} {name}", player.unwrap_or_default())
 }
 
 pub(crate) const EDIT_WINDOW: &str = "Edit window";
@@ -871,9 +871,6 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
     }
     if let Some(name) = args.runner.collect.as_deref() {
         let payload = json!({ "name": runner_name(name)?, "stop": args.runner.stop });
-        if args.runner.stop {
-            crate::studio::fps::put_back(&runner_lift(name));
-        }
         let mut result = bridge.call_for_selector_with_timeout(
             "collectLuauRunner",
             payload.clone(),
@@ -893,6 +890,9 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
             && !is_missing_detached_runner(&client_result)
         {
             result = client_result;
+        }
+        if args.runner.stop {
+            crate::studio::fps::put_back(&runner_lift(player, name));
         }
         if let Some(results) = result.get_mut("results") {
             play_names::Explainer::new(bridge, target, player).explain_fields("", results);
@@ -950,9 +950,9 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
     }
     if let Some(lift) = lift {
         match args.runner.detach.as_deref() {
-            Some(name) => lift.leave_on(runner_lift(name), args.runner.lifetime),
+            Some(name) => lift.leave_on(runner_lift(player, name), args.runner.lifetime),
             None if kept && frames::goes_on(&written) => {
-                lift.leave_on(runner_lift(""), LUAU_KEEP_ALIVE_SECONDS)
+                lift.leave_on(runner_lift(player, ""), LUAU_KEEP_ALIVE_SECONDS)
             }
             None => {}
         }
@@ -6550,6 +6550,10 @@ impl View {
             .as_deref()
             .map(|text| parse_point(text, "--from"))
             .transpose()?;
+        anyhow::ensure!(
+            point.is_none() || args.play.is_empty(),
+            "--play moves a rig: --look-at takes its path, or R15 or R6 for a plain character"
+        );
         if let Some(fov) = args.fov {
             anyhow::ensure!((1.0..=120.).contains(&fov), "Use --fov 1 to 120");
         }
