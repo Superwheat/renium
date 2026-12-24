@@ -724,7 +724,7 @@ function BridgeWalk.create(context)
 				lastPosition = root.Position
 			end
 			if os.clock() - startedAt > params.timeout then
-				error({ `the character was still walking at {place(lastPosition)} after {params.timeout} s; -t gives it longer`, ends = true })
+				error({ `the character was still walking at {place(lastPosition)} after {params.timeout} s; -t gives it longer`, true })
 			end
 			return seconds
 		end
@@ -1015,7 +1015,7 @@ function BridgeWalk.create(context)
 			if humanoid.Health <= 0 or not root:IsDescendantOf(workspace) then
 				touching:Disconnect()
 				if not enter() then
-					error({ "the player did not respawn", ends = true })
+					error({ "the player did not respawn", true })
 				end
 				local settled = os.clock() + 0.5
 				repeat
@@ -1044,7 +1044,8 @@ function BridgeWalk.create(context)
 					end
 				end)
 				if not arrived then
-					if type(miss) ~= "table" or miss.ends or index == #targets then
+					-- What a target was missed for, and whether the walk ends with it.
+					if type(miss) ~= "table" or miss[2] or index == #targets then
 						error(miss, 0)
 					end
 					table.insert(missed, `{label}: {miss[1]}`)

@@ -290,10 +290,10 @@ function BridgeLooks.create(context)
 				local pad = element.pad or { l = 0, r = 0, t = 0, b = 0 }
 				asked += 1
 				table.insert(jobs, function()
-					local ask = Instance.new("GetTextBoundsParams")
-					ask.Text, ask.Font, ask.Size, ask.RichText = gui.Text, gui.FontFace, size, gui.RichText
-					ask.Width = math.max((element.w - pad.l - pad.r) / scale, 1)
-					element.need = game:GetService("TextService"):GetTextBoundsAsync(ask).Y * scale + pad.t + pad.b
+					local text = Instance.new("GetTextBoundsParams")
+					text.Text, text.Font, text.Size, text.RichText = gui.Text, gui.FontFace, size, gui.RichText
+					text.Width = math.max((element.w - pad.l - pad.r) / scale, 1)
+					element.need = game:GetService("TextService"):GetTextBoundsAsync(text).Y * scale + pad.t + pad.b
 				end)
 			end
 		end
