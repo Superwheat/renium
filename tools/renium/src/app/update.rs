@@ -557,7 +557,7 @@ fn normalized_start_identity(text: &str) -> Option<String> {
 
 pub(crate) fn acquire_lifecycle_lock() -> Result<LifecycleLock> {
     let root = lifecycle_lock_dir()?;
-    fs::create_dir_all(&root)?;
+    fs::create_dir_all(&root).with_context(|| format!("Cannot create {}", root.display()))?;
     let path = root.join("lifecycle.lock");
     if let Ok(token) = env::var("RENIUM_LIFECYCLE_LOCK_TOKEN") {
         let owner = fs::read_to_string(&path)
@@ -590,7 +590,8 @@ pub(crate) fn acquire_lifecycle_lock() -> Result<LifecycleLock> {
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&temporary)?;
+            .open(&temporary)
+            .with_context(|| format!("Cannot write to {}", root.display()))?;
         file.write_all(token.as_bytes())?;
         file.sync_all()?;
     }
