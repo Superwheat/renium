@@ -551,47 +551,77 @@ pub(crate) fn localization_csv_to_json(text: &str) -> Result<String> {
     serde_json::to_string(&entries).context("Failed to encode LocalizationTable contents")
 }
 
-pub(crate) fn localization_json_to_csv(contents: &str) -> Result<Vec<u8>> {
-    let entries = serde_json::from_str::<Vec<Map<String, Value>>>(contents)
+/// The CSV file of a table, with the columns and the order of rows that the
+/// file had `before`.
+pub(crate) fn localization_json_to_csv(contents: &str, before: &str) -> Result<Vec<u8>> {
+    let mut entries = serde_json::from_str::<Vec<Map<String, Value>>>(contents)
         .context("LocalizationTable Contents is not valid JSON")?;
-    let mut languages = BTreeSet::new();
-    for entry in &entries {
-        if let Some(values) = entry.get("values").and_then(Value::as_object) {
-            languages.extend(values.keys().cloned());
+    let mut rows = parse_csv(before)?.into_iter();
+    let mut headers = rows.next().unwrap_or_else(|| {
+        ["Key", "Source", "Context", "Example"]
+            .map(String::from)
+            .into()
+    });
+    let languages = (entries.iter())
+        .filter_map(|entry| entry.get("values")?.as_object())
+        .flat_map(Map::keys)
+        .collect::<BTreeSet<_>>();
+    for name in ["Key", "Source", "Context", "Example"] {
+        let known = |header: &String| header.trim_end_matches('s') == name;
+        if !headers.iter().any(known) && entries.iter().any(|held| cell(held, name) != Some("")) {
+            headers.push(name.to_string());
         }
     }
-    let mut headers = vec![
-        "Key".to_string(),
-        "Source".to_string(),
-        "Context".to_string(),
-        "Example".to_string(),
-    ];
-    headers.extend(languages.iter().cloned());
-    let mut output = String::new();
-    write_csv_row(&mut output, headers.iter().map(String::as_str));
-    for entry in entries {
-        let values = entry.get("values").and_then(Value::as_object);
-        let mut row = vec![
-            entry.get("key").and_then(Value::as_str).unwrap_or(""),
-            entry.get("source").and_then(Value::as_str).unwrap_or(""),
-            entry.get("context").and_then(Value::as_str).unwrap_or(""),
-            entry
-                .get("example")
-                .or_else(|| entry.get("examples"))
-                .and_then(Value::as_str)
-                .unwrap_or(""),
-        ];
-        for language in &languages {
-            row.push(
-                values
-                    .and_then(|values| values.get(language))
-                    .and_then(Value::as_str)
-                    .unwrap_or(""),
-            );
+    for language in languages {
+        if !headers.contains(language) {
+            headers.push(language.clone());
         }
-        write_csv_row(&mut output, row);
+    }
+    let mut output = String::new();
+    if before.starts_with('\u{feff}') {
+        output.push('\u{feff}');
+    }
+    write_csv_row(&mut output, headers.iter().map(String::as_str));
+    for row in rows {
+        let had = |name: &str| {
+            let column = headers.iter().position(|header| header == name);
+            column
+                .and_then(|column| row.get(column))
+                .map_or("", String::as_str)
+        };
+        let same = |entry: &Map<String, Value>| match had("Key") {
+            "" => ["Source", "Context"]
+                .iter()
+                .all(|name| cell(entry, name) == Some(had(name))),
+            key => cell(entry, "Key") == Some(key),
+        };
+        if let Some(index) = entries.iter().position(same) {
+            let entry = entries.remove(index);
+            let cells = headers
+                .iter()
+                .map(|name| cell(&entry, name).unwrap_or_else(|| had(name)));
+            write_csv_row(&mut output, cells);
+        }
+    }
+    for entry in entries {
+        let cells = headers.iter().map(|name| cell(&entry, name).unwrap_or(""));
+        write_csv_row(&mut output, cells);
     }
     Ok(output.into_bytes())
+}
+
+/// What an entry has in a column of the CSV file, or nothing for a column no
+/// table holds.
+fn cell<'a>(entry: &'a Map<String, Value>, column: &str) -> Option<&'a str> {
+    let held = match column {
+        "" | "Location" => return None,
+        "Key" => entry.get("key"),
+        "Source" => entry.get("source"),
+        "Context" => entry.get("context"),
+        "Example" | "Examples" => entry.get("example").or_else(|| entry.get("examples")),
+        language => entry.get("values").and_then(|values| values.get(language)),
+    };
+    Some(held.and_then(Value::as_str).unwrap_or(""))
 }
 
 fn write_csv_row<'a>(output: &mut String, values: impl IntoIterator<Item = &'a str>) {
@@ -620,7 +650,7 @@ fn parse_csv(text: &str) -> Result<Vec<Vec<String>>> {
     let mut rows = Vec::new();
     let mut row = Vec::new();
     let mut field = String::new();
-    let mut chars = text.chars().peekable();
+    let mut chars = text.trim_start_matches('\u{feff}').chars().peekable();
     let mut quoted = false;
     while let Some(ch) = chars.next() {
         if quoted {

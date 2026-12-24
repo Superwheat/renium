@@ -2881,7 +2881,7 @@ pub(super) fn reversible_bytes(
                 .get("Contents")
                 .and_then(Value::as_str)
                 .context("LocalizationTable adapter target is missing string Contents")?;
-            localization_json_to_csv(contents)
+            localization_json_to_csv(contents, "")
         }
         AdapterFormat::ModelJson => {
             let hierarchical = match model_json_hierarchical {
