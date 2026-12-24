@@ -124,6 +124,9 @@ Fake.__newindex = function(instance, key, value)
 	props[key] = value
 	if key == "Text" then
 		props.ContentText = value
+		if props.ClassName == "TextBox" then
+			props.TextChanged:Fire()
+		end
 	end
 end
 function Fake:IsA(className)
@@ -229,6 +232,10 @@ function Fake:Destroy()
 end
 function Fake:WaitForChild()
 	return nil
+end
+function Fake:GetPropertyChangedSignal(name)
+	assert(name == "Text")
+	return self.TextChanged
 end
 function Fake:ReleaseFocus(submitted)
 	if engine.focusedTextBox == self then
@@ -359,7 +366,7 @@ local function new(className, parent, props)
 		raw.AbsoluteSize = Vector2.new(0, 0)
 	end
 	if className == "TextBox" then
-		raw.FocusLost = newSignal()
+		raw.FocusLost, raw.TextChanged = newSignal(), newSignal()
 	end
 	if instance:IsA("GuiButton") then
 		raw.Active, raw.Interactable = true, true
@@ -499,8 +506,9 @@ function virtualInput:SendKey(down, keyCode, repeated)
 	table.insert(engine.delivered, `{keyCode.Name} {if down then "down" else "up"}`)
 	engine.keysDown[keyCode.Name] = if down then true else nil
 end
--- Text reaches a game TextBox only from the frame after its focus landed,
--- and `dropTextSends` emulates the engine dropping that many sends outright.
+-- Text reaches a game TextBox only from the frame after its focus landed, on
+-- the frame after it was sent, and `dropTextSends` emulates the engine
+-- dropping that many sends outright.
 function virtualInput:SendTextInput(text)
 	if coreKeyboardFocus() then
 		error("VirtualInput::SendTextInput: CoreGUI has keyboard focus. VirtualInput cannot process this key.")
@@ -514,7 +522,11 @@ function virtualInput:SendTextInput(text)
 		engine.dropTextSends -= 1
 		return
 	end
-	box.Text = box.Text .. text
+	table.insert(engine.nextFrame, function()
+		if engine.focusedTextBox == box then
+			box.Text ..= text
+		end
+	end)
 end
 
 local players = new("Players", nil, { Name = "Players" })
@@ -602,6 +614,11 @@ services = {
 		Heartbeat = { Wait = function()
 			engine.frame += 1
 			virtualClock += 1 / 60
+			local due = engine.nextFrame
+			engine.nextFrame = {}
+			for _, happens in due do
+				happens()
+			end
 		end },
 	},
 	StudioTestService = { EditModeActive = false, CanLeaveTest = function() return false end },
@@ -614,11 +631,6 @@ players.LocalPlayer = localPlayer
 rawget(localPlayer, "props").GetMouse = function()
 	return { X = engine.lastMove.X - INSET.X, Y = engine.lastMove.Y - INSET.Y }
 end
-			local due = engine.nextFrame
-			engine.nextFrame = {}
-			for _, happens in due do
-				happens()
-			end
 local runtimeGame = {
 	GetService = function(_, name)
 		return assert(services[name], name)
@@ -707,6 +719,8 @@ local function reset(options)
 	engine.focusedTextBox = nil
 	engine.focusFrame = nil
 	engine.dropTextSends = 0
+	engine.nextFrame = {}
+	engine.slowOverlays = false
 	engine.refuseFocus = false
 	engine.swallowClicks = false
 	engine.workspaceGuis = false
@@ -719,8 +733,6 @@ local function reset(options)
 	engine.published = false
 	engine.boundKeys = { Escape = BOUND }
 	engine.focusRefusal = "VirtualInput::SendKey: CoreGUI has keyboard focus. VirtualInput cannot process this key."
-	engine.nextFrame = {}
-	engine.slowOverlays = false
 	engine.keysDown = {}
 	engine.overlays = {}
 	engine.hiddenCore = {}
@@ -1943,6 +1955,29 @@ do
 	assert(delivered() == "Slash down" and played() == "", "the chat keeps the keyboard")
 	chat:ReleaseFocus()
 	assert(delivered() == "Slash down,Slash up", "the key that opened the chat goes up once the chat gives the keyboard back")
+end
+do
+	reset()
+	local typed = function(text)
+		return { type = "text", text = text }
+	end
+	local box = new("TextBox", playerGui:FindFirstChildOfClass("ScreenGui"), { Name = "Name", Text = "" })
+	box:CaptureFocus()
+	result = send(chain({ typed("Sir "), typed("Lancelot") }, { press("Return") }))
+	assert(result.ok and result.textObserved and box.Text == "Sir Lancelot", `each text is in the box before what follows it: {box.Text}`)
+	engine.dropTextSends = 1
+	assert(send({ typed("!") }).textObserved and box.Text == "Sir Lancelot!", "a text the engine dropped is sent again")
+	engine.dropTextSends = 2
+	assert(send({ typed("!") }).textObserved == false)
+	engine.focusedTextBox = nil
+	result = send({ typed("lost") })
+	assert(not result.ok and string.find(result.error, "No text box has the focus", 1, true), "text with no box to take it fails")
+	table.insert(engine.nextFrame, function()
+		box:CaptureFocus()
+	end)
+	assert(send({ typed("?") }).ok and box.Text == "Sir Lancelot!?", "a box that the game focuses a frame later takes it")
+	result = send({ { type = "button", button = "left", x = 1300, y = 20, down = true } })
+	assert(not result.ok and string.find(result.error, "1300,20 is outside the screen, which is 1280x720", 1, true), result.error)
 end
 for _, unavailable in { false, true } do
 	reset()

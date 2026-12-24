@@ -3416,8 +3416,6 @@ updateMouse()
 			end
 			return true
 		end
-		local focusedTextBox = nil
-		local focusedTextBefore = nil
 		local textObserved = nil
 		local StarterGui = game:GetService("StarterGui")
 		local coreGuiStates = nil
@@ -3981,8 +3979,6 @@ updateMouse()
 			end
 			RunService.Heartbeat:Wait()
 			assertOperationOwnership(operationGeneration)
-			focusedTextBox = target
-			focusedTextBefore = target.Text
 		end
 		-- Why a press that fired no event may have missed, read after it, and
 		-- whether no such press can arrive.
@@ -4717,66 +4713,48 @@ updateMouse()
 					elseif not sendKey(action.down == true, keyCode, action.sent) then
 						native = { code = keyCode.Value }
 					end
-				elseif actionType == "text" and robloxTextBox() then
-					local box = robloxTextBox()
-					box.Text ..= action.text
-					box.CursorPosition = #box.Text + 1
-					coreGuiResult().typedInto = box:GetFullName()
 				elseif actionType == "text" then
 					local text = tostring(action.text or "")
-					-- A box that lost focus since (a click elsewhere, Return)
-					-- no longer takes the text, so it is not the one to check.
-					if focusedTextBox ~= nil and UserInputService:GetFocusedTextBox() ~= focusedTextBox then
-						focusedTextBox = nil
-					end
-					-- A box whose handler takes the text and puts its old value
-					-- back still changed; the signal sees that, the value does not.
-					local textChanged = false
-					local textConnection = nil
-					if focusedTextBox ~= nil then
-						local okSignal, signal = pcall(focusedTextBox.GetPropertyChangedSignal, focusedTextBox, "Text")
-						if okSignal and signal ~= nil then
-							textConnection = signal:Connect(function()
-								textChanged = true
-							end)
-						end
-					end
-					local function sendText()
-						local okSend, sendError = pcall(virtualInput.SendTextInput, virtualInput, text)
-						if not okSend then
-							if textConnection ~= nil then
-								textConnection:Disconnect()
+					-- A game may focus the box some frames after the action before.
+					observed(KEY_OBSERVE_SECONDS, function()
+						return UserInputService:GetFocusedTextBox() ~= nil
+					end)
+					local box = UserInputService:GetFocusedTextBox()
+					if box and box:IsDescendantOf(CoreGui) then
+						box.Text ..= text
+						box.CursorPosition = #box.Text + 1
+						coreGuiResult().typedInto = box:GetFullName()
+					else
+						local function sendText()
+							local okSend, sendError = pcall(virtualInput.SendTextInput, virtualInput, text)
+							if not okSend then
+								error(keyboardRefusal(sendError), 0)
 							end
-							error(keyboardRefusal(sendError), 0)
 						end
-					end
-					sendText()
-					-- Text sent in the frame a box took focus can be dropped by the
-					-- engine; a box focused in this batch is checked, and the text
-					-- is sent once more after refocusing when it did not arrive.
-					if focusedTextBox ~= nil and text ~= "" then
-						local function textArrived()
-							return textChanged or focusedTextBox.Text ~= focusedTextBefore
+						sendText()
+						if box == nil then
+							error("No text box has the focus, so nothing took the text; click one first", 0)
 						end
-						local function awaitText()
-							local deadline = os.clock() + 0.5
-							while not textArrived() and os.clock() < deadline do
-								RunService.Heartbeat:Wait()
-								assertOperationOwnership(operationGeneration)
-							end
-							return textArrived()
+						-- The engine types on a later frame, before which a Return
+						-- would close the box, and drops text sent in the frame the
+						-- box took focus. A handler that puts the old text back
+						-- changed it all the same: the signal sees that.
+						local arrived = text == ""
+						local connection = box:GetPropertyChangedSignal("Text"):Connect(function()
+							arrived = true
+						end)
+						local function hasArrived(): boolean
+							return arrived
 						end
-						textObserved = awaitText()
+						textObserved = observed(KEY_OBSERVE_SECONDS, hasArrived)
 						if not textObserved then
-							focusedTextBox:CaptureFocus()
+							box:CaptureFocus()
 							RunService.Heartbeat:Wait()
 							assertOperationOwnership(operationGeneration)
 							sendText()
-							textObserved = awaitText()
+							textObserved = observed(KEY_OBSERVE_SECONDS, hasArrived)
 						end
-					end
-					if textConnection ~= nil then
-						textConnection:Disconnect()
+						connection:Disconnect()
 					end
 				elseif actionType == "release" then
 					releaseHeldInput()
