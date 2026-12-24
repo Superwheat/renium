@@ -656,9 +656,9 @@ impl RuntimeRouting {
     /// Names the launch of a test window by the Edit window that started it.
     #[cfg(any(target_os = "linux", test))]
     fn name_launch(&self, info: &mut BridgeInfoPayload, edit: &str) {
+        info.launch_edit_runtime_id = edit.into();
         if let Some((_, nonce)) = self.launches.get(edit) {
             info.launch_nonce.clone_from(nonce);
-            info.launch_edit_runtime_id = edit.into();
         }
     }
 
@@ -2327,6 +2327,12 @@ impl BridgeServer {
                                     let registered_runtime = socket.bridge_info.runtime_id.clone();
                                     let registered_peer = socket.peer.clone();
                                     drop(socket);
+                                    #[cfg(target_os = "linux")]
+                                    if role == BRIDGE_ROLE_EDIT
+                                        && let Some(pid) = connection.studio_pid
+                                    {
+                                        Self::reconnect_early_tests(pid, &all_channels);
+                                    }
                                     if role == BRIDGE_ROLE_EDIT
                                         && let Ok(pid) = Self::studio_pid_for_peer(&registered_peer)
                                     {
@@ -2817,6 +2823,24 @@ impl BridgeServer {
                     && Self::bridge_role_key_base(&other.role_key) == BRIDGE_ROLE_EDIT
             })
             .map(|edit| edit.bridge_info.runtime_id)
+    }
+
+    /// A test window that came before its Edit window could not be named by it
+    /// and connects again.
+    #[cfg(target_os = "linux")]
+    fn reconnect_early_tests(edit_pid: u32, channels: &Mutex<Vec<Arc<BridgeChannel>>>) {
+        use crate::studio::automation::test_processes::{studio_process_table, test_descendants};
+        let tests = test_descendants(&studio_process_table(), edit_pid);
+        for channel in channels.lock_recover().clone() {
+            let mut unnamed = channel.sockets.lock_recover().clone();
+            unnamed.retain(|_, test| {
+                test.bridge_info.launch_edit_runtime_id.is_empty()
+                    && test.studio_pid.is_some_and(|pid| tests.contains(&pid))
+            });
+            for (key, test) in unnamed {
+                Self::remove_connection(&channel, &key, &test);
+            }
+        }
     }
 
     pub(crate) fn probe_bridge_info_on_socket_with_id(

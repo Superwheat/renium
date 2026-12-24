@@ -1,18 +1,22 @@
 //! Roblox Studio on Linux: Vinegar runs it in Wine, as a command of its own or
 //! as the Flatpak.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+
+use crate::system::LockRecover;
 
 const FLATPAK_APP: &str = "org.vinegarhq.Vinegar";
 const STUDIO_START_LIMIT: Duration = Duration::from_secs(120);
@@ -234,22 +238,52 @@ fn command_line(launcher: &Path) -> String {
 /// drive are named as Linux names them.
 pub(crate) fn studios() -> Vec<(u32, String)> {
     processes()
-        .filter_map(|(pid, line)| Some((pid, studio_command_line(&line)?)))
+        .filter_map(|(pid, line)| {
+            if line.is_empty() {
+                end_dead_window(pid);
+            }
+            Some((pid, studio_command_line(&line)?))
+        })
         .collect()
 }
 
-/// Every process with the arguments it was started with.
+/// A Studio whose main thread crashed has lost its command line, yet its
+/// window stays on the desktop until the other threads are ended too.
+fn end_dead_window(pid: u32) {
+    let mut threads = (fs::read_dir(format!("/proc/{pid}/task"))
+        .into_iter()
+        .flatten())
+    .flatten();
+    if threads.any(|thread| {
+        arguments_in(&thread.path()).is_some_and(|line| studio_command_line(&line).is_some())
+    }) {
+        let _ = crate::studio::input::terminate_studio_process(pid);
+    }
+}
+
+/// Every process of this user with the arguments it was started with.
 fn processes() -> impl Iterator<Item = (u32, String)> {
+    // SAFETY: getuid only reads the id of this process's user.
+    let user = unsafe { libc::getuid() };
     let processes = fs::read_dir("/proc").into_iter().flatten().flatten();
-    processes.filter_map(|process| {
+    processes.filter_map(move |process| {
         let pid = process.file_name().to_str()?.parse().ok()?;
-        Some((pid, arguments_of(pid)?))
+        let own = process.metadata().ok()?.uid() == user;
+        Some((pid, own.then(|| arguments_in(&process.path()))??))
     })
 }
 
-fn arguments_of(pid: u32) -> Option<String> {
-    let line = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+fn arguments_in(process: &Path) -> Option<String> {
+    let line = fs::read(process.join("cmdline")).ok()?;
     Some(String::from_utf8_lossy(&line).into_owned())
+}
+
+fn open_files(pid: u32) -> impl Iterator<Item = PathBuf> {
+    let files = (fs::read_dir(format!("/proc/{pid}/fd"))
+        .into_iter()
+        .flatten())
+    .flatten();
+    files.filter_map(|file| fs::read_link(file.path()).ok())
 }
 
 fn studio_command_line(line: &str) -> Option<String> {
@@ -283,14 +317,17 @@ fn wine_path(argument: &OsStr) -> OsString {
     format!("Z:{}", argument.to_string_lossy().replace('/', "\\")).into()
 }
 
-/// The place file a Studio has open: the one it was started with, else the one
-/// its log says it opened last.
+/// The place file a Studio has open: the one it holds a lock file beside,
+/// else the one it was started with.
 pub(crate) fn place_file(pid: u32) -> Option<PathBuf> {
-    let line = studio_command_line(&arguments_of(pid)?)?;
-    match super::launched_place(&line) {
-        Some(started_with) => started_with.file,
-        None => linux_path(&crate::studio::diagnosis::opened_place(pid)?),
-    }
+    let locked = open_files(pid).find_map(|file| {
+        let place = PathBuf::from(file.to_str()?.strip_suffix(".lock")?);
+        crate::studio::target::names_place_file(place.to_str()?).then_some(place)
+    });
+    locked.or_else(|| {
+        let line = arguments_in(Path::new(&format!("/proc/{pid}")))?;
+        super::launched_place(&studio_command_line(&line)?)?.file
+    })
 }
 
 /// The file a path on Wine's `Z:` drive, its name for `/`, leads to.
@@ -300,8 +337,41 @@ fn linux_path(path: &str) -> Option<PathBuf> {
         .then(|| PathBuf::from(path.replace('\\', "/")))
 }
 
+/// The log a running Studio writes.
+pub(crate) fn log_file(pid: u32) -> Option<PathBuf> {
+    fs::read_dir(format!("/proc/{pid}/fd"))
+        .ok()?
+        .flatten()
+        .filter_map(|open| fs::read_link(open.path()).ok())
+        .find(|file| {
+            file.file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|name| name.contains("_Studio_") && name.ends_with(".log"))
+        })
+}
+
+/// The session a running Studio names at the top of its log.
+pub(crate) fn session(pid: u32) -> Option<String> {
+    static KNOWN: Mutex<BTreeMap<(u32, u64), String>> = Mutex::new(BTreeMap::new());
+    const LOG_HEAD_BYTES: u64 = 64 * 1024;
+
+    let studio = (pid, start_ticks(pid)?);
+    let mut known = KNOWN.lock_recover();
+    if let Some(session) = known.get(&studio) {
+        return Some(session.clone());
+    }
+    let mut head = Vec::new();
+    let log = fs::File::open(log_file(pid)?).ok()?;
+    log.take(LOG_HEAD_BYTES).read_to_end(&mut head).ok()?;
+    let head = String::from_utf8_lossy(&head);
+    let (_, session) = head.split_once("Session GUID is ")?;
+    let session = session.split_whitespace().next()?.to_string();
+    known.insert(studio, session.clone());
+    Some(session)
+}
+
 /// When a process started, in clock ticks after the boot.
-pub(crate) fn start_ticks(pid: u32) -> Option<u64> {
+fn start_ticks(pid: u32) -> Option<u64> {
     crate::app::update::process_start_identity(pid)?
         .parse()
         .ok()
@@ -455,6 +525,49 @@ mod tests {
                 assert!(closed.elapsed() < Duration::from_secs(5));
                 thread::sleep(Duration::from_millis(10));
             }
+        }
+    }
+
+    #[test]
+    fn a_studio_has_the_place_open_that_it_holds_a_lock_beside() {
+        let home = StandIn::new("lock", "vinegar", "");
+        for (opens, expected) in [
+            ("", "My Game.rbxl"),
+            ("exec 3> 'An other.rbxl.lock'", "An other.rbxl"),
+        ] {
+            let mut studio = Command::new(home.0.join("RobloxStudioBeta.exe"))
+                .current_dir(&home.0)
+                .args(["-c", &format!("{opens}\necho opened\nread end")])
+                .arg(home.0.join("My Game.rbxl"))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut opened = [0; 6];
+            let said = studio.stdout.as_mut().unwrap();
+            said.read_exact(&mut opened).unwrap();
+            assert_eq!(place_file(studio.id()), Some(home.0.join(expected)));
+            studio.kill().unwrap();
+            studio.wait().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_studio_whose_main_thread_crashed_is_ended() {
+        let script = format!(
+            "import ctypes, threading, time\nthreading.Thread(target=time.sleep, args=(60,)).start()\nctypes.CDLL(None).syscall({}, 0)",
+            libc::SYS_exit
+        );
+        let mut studio = Command::new("python3")
+            .arg0("RobloxStudioBeta.exe")
+            .args(["-c", &script])
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        while studio.try_wait().unwrap().is_none() {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            studios();
+            thread::sleep(Duration::from_millis(20));
         }
     }
 
