@@ -16,6 +16,7 @@ import {
   reniumBinaryName,
 } from "./cliResolution";
 import {
+  commandFailure,
   parseCliJsonObject,
   parseEditorPushSummary,
   parseStudioChangeState,
@@ -1229,24 +1230,24 @@ class RobloxSyncController {
       } else {
         const cfg = this.getConfig();
         const result = await this.runAutomationOperation(cfg.cliPath, cfg, "audio", AUTOMATION_OP.studioAudio, { action });
-        if (result.code !== 0) { throw new Error(result.output); }
+        if (result.code !== 0) { throw commandFailure(result, "Studio setting"); }
       }
       void vscode.window.showInformationMessage(`Studio audio (${global ? "all windows" : "selected window"}): ${action === "auto" ? "mute while unfocused" : action}.`);
     } catch (error) {
-      void vscode.window.showErrorMessage(`Studio audio: ${String(error)}`);
+      void vscode.window.showErrorMessage(`Studio audio: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
   public async applyGlobalStudioAudio(mode: string): Promise<void> {
     const result = await this.runCommand(this.updateCli(), ["audio", mode, "--global"],
       this.context.extensionPath, "audio", 2, { quietLog: true, timeoutMs: 15000 });
-    if (result.code !== 0) { throw new Error(result.output); }
+    if (result.code !== 0) { throw commandFailure(result, "Studio setting"); }
   }
 
   public async applyGlobalStudioFps(mode: string): Promise<void> {
     const result = await this.runCommand(this.updateCli(), ["fps", mode, "--global"],
       this.context.extensionPath, "fps", 2, { quietLog: true, timeoutMs: 15000 });
-    if (result.code !== 0) { throw new Error(result.output); }
+    if (result.code !== 0) { throw commandFailure(result, "Studio setting"); }
   }
 
   private async connectedStudioPlaces(): Promise<ConnectedStudioPlace[]> {
@@ -1915,7 +1916,7 @@ class RobloxSyncController {
         );
         if (result.code !== 0) {
           void vscode.window.showErrorMessage(
-            `Studio plugin setup failed. ${result.output.trim() || `Exit code ${result.code}`}`,
+            `Studio plugin setup failed. ${commandFailure(result, "Setup").message}`,
           );
           return;
         }
@@ -2045,7 +2046,7 @@ class RobloxSyncController {
         cfg.progressHeartbeatSeconds,
       );
       if (result.code !== 0) {
-        throw new Error(`${cliCommand} exited with code ${result.code}`);
+        throw commandFailure(result, cliCommand);
       }
     });
     return result;
@@ -2175,7 +2176,7 @@ class RobloxSyncController {
         return;
       }
       if (result.code !== 0) {
-        throw new Error(`Console request exited with code ${result.code}`);
+        throw commandFailure(result, "Console request");
       }
       const value = recordValue(result.result);
       if (!value) {
@@ -2306,7 +2307,7 @@ class RobloxSyncController {
         { quietLog: true, timeoutMs: 30_000 },
       );
       if (result.code !== 0) {
-        throw new Error(`Update check exited with code ${result.code}.`);
+        throw commandFailure(result, "Update check");
       }
       const status = parseCliJsonObject<ReniumUpdateStatus>(result.output);
       if (!status || status.signature !== "verified") {
@@ -2462,7 +2463,7 @@ class RobloxSyncController {
         { quietLog: true, timeoutMs: 5 * 60 * 1000 },
       );
       if (result.code !== 0) {
-        throw new Error(`Update installation exited with code ${result.code}.`);
+        throw commandFailure(result, "Update installation");
       }
       const applied = parseCliJsonObject<{ resultPath?: string }>(result.output);
       if (applied?.resultPath) {
@@ -2642,7 +2643,7 @@ class RobloxSyncController {
       this.output.appendLine(`[renium] export game file command: ${command} ${renderCommandArgs(args)}`);
       const result = await this.runCommand(command, args, runCfg.projectRoot, "export-game-file", runCfg.progressHeartbeatSeconds);
       if (result.code !== 0) {
-        throw new Error(`Game file export exited with code ${result.code}`);
+        throw commandFailure(result, "Game file export");
       }
 
       const parsed = parseCliJsonObject<CliExportGameFileResult>(result.output);
@@ -2968,7 +2969,7 @@ class RobloxSyncController {
       { quietWait: true },
     );
     if (result.code !== 0) {
-      throw new Error(`Studio change state exited with code ${result.code}`);
+      throw commandFailure(result, "Studio change state");
     }
     return this.consumeStudioChangeState(result, cfg, services);
   }
@@ -3067,7 +3068,7 @@ class RobloxSyncController {
       { quietWait: true },
     );
     if (result.code !== 0) {
-      throw new Error(result.automationError?.m ?? `Live sync exited with code ${result.code}`);
+      throw commandFailure(result, "Live sync");
     }
     if (!running) {
       this.daemonFileSyncEnabled = false;
@@ -3373,7 +3374,7 @@ class RobloxSyncController {
         { quietWait: true },
       );
       if (result.code !== 0) {
-        throw new Error(result.automationError?.m ?? `Live sync file control exited with code ${result.code}`);
+        throw commandFailure(result, "Live sync file control");
       }
       const daemon = recordValue(recordValue(result.result)?.daemon);
       this.updateDaemonFileSyncStatus(daemon, cfg);
@@ -3862,7 +3863,7 @@ class RobloxSyncController {
     };
     if (result.code !== 0) {
       await retain();
-      throw new Error(`Editor ${kind} push exited with code ${result.code}`);
+      throw commandFailure(result, `Editor ${kind} push`);
     }
     const summary = parseEditorPushSummary(result.output, result.result);
     if (!summary) {
@@ -4111,7 +4112,7 @@ class RobloxSyncController {
       );
 
     if (result.code !== 0) {
-      throw new Error(result.automationError?.m ?? `Editor push exited with code ${result.code}`);
+      throw commandFailure(result, "Editor push");
     }
     const summary = parseEditorPushSummary(result.output, result.result);
     if (!summary) {
@@ -4435,7 +4436,7 @@ class RobloxSyncController {
         { quietWait: quietLog },
       );
     if (result.code !== 0) {
-      throw new Error(result.automationError?.m ?? `Export exited with code ${result.code}`);
+      throw commandFailure(result, "Export");
     }
 
     if (options.notifyOnSuccess) {
@@ -4938,7 +4939,7 @@ export function activate(context: vscode.ExtensionContext): void {
   const controller = new RobloxSyncController(context);
   context.subscriptions.push(watchStudioAudioSettings(
     mode => controller.applyGlobalStudioAudio(mode),
-    error => { void vscode.window.showErrorMessage(`Studio audio: ${String(error)}`); },
+    error => { void vscode.window.showErrorMessage(`Studio audio: ${error instanceof Error ? error.message : String(error)}`); },
   ));
   if (process.platform === "win32") {
     context.subscriptions.push(watchStudioFpsSettings(
