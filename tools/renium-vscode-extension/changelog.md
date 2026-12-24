@@ -41,7 +41,7 @@
 - `rbx wait` and `--until` take plain paths and values, such as `'Main.Shop and me@Coins>=50'` or `'RoundService.State == "Playing"'`.
 - Captures cost an agent about half the tokens and stay readable. A point read off a picture is clicked as `click X,Y@WIDTH`.
 - Common spellings such as `co --tail`, `play stop` and `sr FILE:NAME` work, and a refused call says in one line what to type.
-- The agent guide is half as long.
+- The agent guide is half as long, and `RENIUM/best-practices/` has nine short guides for the kind of work: performance, UI, worlds, gameplay, saves, security, debugging, refactoring and effects.
 - Luau runs, waits and walks last as long as their `-t`, up to an hour. A run that times out still prints what it had logged.
 - A Luau run returns everything it returned and printed. Long output shows its first and last lines and names the file with the rest, and `print` shows what is in a table.
 - Errors and timeouts of Luau runs name your own line, what was nil or still waited for, and the nearest name that exists. In Edit, an error in `task.spawn` now fails the run.
@@ -139,6 +139,8 @@
 
 ### Bug fixes
 
+- Opening a project in the editor no longer deletes `RENIUM/map.md`.
+- On a Mac the background audio worker no longer leaves an ended process behind for every Studio it handled.
 - `rbx play --leave` and `--add-players` no longer fail when the test server is slow although the player left or joined.
 - A condition of `rbx wait` that still had quotes around it was true at once.
 - Copying a model into the open place keeps the data of its unions, curves and 2D paths and the text of its scripts.

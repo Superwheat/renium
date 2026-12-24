@@ -2346,18 +2346,23 @@ pub(crate) fn refresh_agent_instructions(root: &Path) -> Result<()> {
     fs::create_dir_all(&destination)
         .with_context(|| format!("Failed to create {}", destination.display()))?;
     let guides = agent_guides()?;
+    let practices = destination.join(BEST_PRACTICES_DIRECTORY);
+    fs::create_dir_all(&practices)
+        .with_context(|| format!("Failed to create {}", practices.display()))?;
     let expected = guides
         .iter()
-        .map(|(name, _)| name.as_os_str())
+        .map(|(name, _)| destination.join(name))
+        .chain([destination.join(PROJECT_MAP_FILE)])
         .collect::<BTreeSet<_>>();
-    for entry in fs::read_dir(&destination)? {
-        let entry = entry?;
-        if entry.file_type()?.is_file()
-            && entry.path().extension().and_then(OsStr::to_str) == Some("md")
-            && !expected.contains(entry.file_name().as_os_str())
-            && entry.file_name() != PROJECT_MAP_FILE
-        {
-            fs::remove_file(entry.path())?;
+    for directory in [&destination, &practices] {
+        for entry in fs::read_dir(directory)? {
+            let path = entry?.path();
+            if path.is_file()
+                && path.extension().and_then(OsStr::to_str) == Some("md")
+                && !expected.contains(&path)
+            {
+                fs::remove_file(path)?;
+            }
         }
     }
     for (name, content) in guides {
@@ -2368,6 +2373,7 @@ pub(crate) fn refresh_agent_instructions(root: &Path) -> Result<()> {
     Ok(())
 }
 
+const BEST_PRACTICES_DIRECTORY: &str = "best-practices";
 const PROJECT_MAP_FILE: &str = "map.md";
 const PROJECT_MAP_CACHE_FILE: &str = "map-cache.json";
 const PROJECT_MAP_MAX_CHARS: usize = 16_000;
@@ -2888,6 +2894,42 @@ fn without_carriage_returns(bytes: &[u8]) -> Vec<u8> {
 
 const EMBEDDED_AGENT_INSTRUCTIONS: &str = include_str!("../../../renium-agents.md");
 const EMBEDDED_AGENT_GUIDES: &[(&str, &str)] = &[
+    (
+        "best-practices/debugging.md",
+        include_str!("../../../renium-guides/best-practices/debugging.md"),
+    ),
+    (
+        "best-practices/effects.md",
+        include_str!("../../../renium-guides/best-practices/effects.md"),
+    ),
+    (
+        "best-practices/gameplay.md",
+        include_str!("../../../renium-guides/best-practices/gameplay.md"),
+    ),
+    (
+        "best-practices/performance.md",
+        include_str!("../../../renium-guides/best-practices/performance.md"),
+    ),
+    (
+        "best-practices/refactoring.md",
+        include_str!("../../../renium-guides/best-practices/refactoring.md"),
+    ),
+    (
+        "best-practices/saves.md",
+        include_str!("../../../renium-guides/best-practices/saves.md"),
+    ),
+    (
+        "best-practices/security.md",
+        include_str!("../../../renium-guides/best-practices/security.md"),
+    ),
+    (
+        "best-practices/ui.md",
+        include_str!("../../../renium-guides/best-practices/ui.md"),
+    ),
+    (
+        "best-practices/world.md",
+        include_str!("../../../renium-guides/best-practices/world.md"),
+    ),
     (
         "native-compatibility.md",
         include_str!("../../../renium-guides/native-compatibility.md"),
@@ -4176,8 +4218,11 @@ mod tests {
             "outdated",
         )
         .unwrap();
-        let removed = root.join(PROJECT_GUIDES_DIRECTORY).join("removed.md");
-        fs::write(&removed, "old guide").unwrap();
+        let removed = ["removed.md", "best-practices/removed.md"]
+            .map(|name| root.join(PROJECT_GUIDES_DIRECTORY).join(name));
+        for path in &removed {
+            fs::write(path, "old guide").unwrap();
+        }
         let refreshed =
             || refresh_outdated_agent_instructions(Some(&root.join(PROJECT_FILE_NAME))).unwrap();
         assert_eq!(
@@ -4197,7 +4242,7 @@ mod tests {
                 *content
             );
         }
-        assert!(!removed.exists());
+        assert!(!removed.iter().any(|path| path.exists()));
         assert_eq!(refreshed(), None);
         let crlf = String::from_utf8(agent_instructions().unwrap())
             .unwrap()

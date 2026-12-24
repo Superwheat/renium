@@ -351,6 +351,7 @@ Agents and humans share the same topic guides, starting from the [agent guide](r
 
 | Topic | Guide |
 |---|---|
+| Best practices for performance, UI, worlds, gameplay, saves, security, debugging, refactoring and effects | [best-practices](renium-guides/best-practices) |
 | Pull, push, Live Sync, Team Create, conflicts, undo | [sync.md](renium-guides/sync.md) |
 | Saved instances, scripts (`sg`, `ss`, `sr`, `se`, `ck`), store edits | [data.md](renium-guides/data.md) |
 | Bulk store queries (`bb`), protected properties and functions (`access`) | [data-properties.md](renium-guides/data-properties.md) |
