@@ -172,6 +172,7 @@ fn find_filters_by_name_class_tag_property_attribute_and_fields() {
         ("is:Part,is:Folder", "write is:Part or is:Folder"),
         ("Part", "is:Part finds instances of that class"),
         ("Locked", "Locked=VALUE"),
+        ("is:Part !Locked", "Locked=VALUE"),
         ("Doorway|Window", "`Doorway or Window`"),
         ("Size>5", "such as Size.X>5"),
         ("Size.W=5", "its parts are Size.X, Size.Y, Size.Z"),
