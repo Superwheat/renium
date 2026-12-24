@@ -3328,6 +3328,7 @@ pub(super) struct ShotArgs {
     #[arg(
         long,
         value_name = "DESIGN",
+        conflicts_with_all = ["look_at", "no_ui"],
         help = "Compare the screen with its design, an HTML file or a picture: names what is more than 2 px off and puts the design under the screen in the PNG"
     )]
     pub(super) like: Option<PathBuf>,

@@ -270,7 +270,10 @@ impl<'w> Furnishing<'w> {
             copies.entry(&props.into).or_default().extend(names);
         }
         if let Some(walls) = &world.walls {
-            copies.entry(walls).or_default().insert("Wall");
+            ensure!(
+                copies.insert(walls, HashSet::from(["Wall"])).is_none(),
+                "walls and props both go into {walls}; name a folder for each"
+            );
         }
         for (into, names) in copies {
             ensure!(
@@ -278,6 +281,11 @@ impl<'w> Furnishing<'w> {
                 "what a world file makes goes into a folder of Workspace, as in \"Workspace.Trees\", not into {into}"
             );
             let Ok(row) = store.find(into) else { continue };
+            let class = &store.document.instances[row].class_name;
+            ensure!(
+                class == "Folder",
+                "{into} is a {class}, and what a world file makes goes into a folder that it fills anew each time; name one of its own"
+            );
             let own = store
                 .children(row)
                 .iter()
