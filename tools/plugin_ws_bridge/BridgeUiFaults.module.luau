@@ -105,6 +105,7 @@ local function prepare(elements, screen)
 		-- What the frames around it let through.
 		element.view = if parent == nil then EVERYWHERE elseif parent.clips then overlap(parent.view, parent) else parent.view
 		element.unseen = apart(element, element.view) or apart(element, screen)
+		element.whole = fills(element.view, element, 0.99)
 		if parent then
 			table.insert(parent.kids, element)
 		else
@@ -309,6 +310,17 @@ function rules.tinyText(element, say)
 	end
 end
 
+-- What Roblox draws lies on `box` by `least` pixels both ways.
+local function underRoblox(element, box, least, say, screen)
+	for _, taken in screen.taken or {} do
+		local above = taken.order ~= nil and element.layer.order > taken.order
+		if not above and shared(box, taken, ACROSS) >= least and shared(box, taken, DOWN) >= least then
+			say(element, if least > 6 then 59 else 60, `{if least > 6 then "its corner is " else ""}under {taken.name}`, { group = taken.name, at = element.front })
+			return
+		end
+	end
+end
+
 function rules.offScreen(element, say, screen)
 	if not readable(element) then
 		return
@@ -342,11 +354,17 @@ function rules.offScreen(element, say, screen)
 			end
 		end
 	end
-	for _, taken in screen.taken or {} do
-		if shared(box, taken, ACROSS) >= 6 and shared(box, taken, DOWN) >= 6 then
-			say(element, 60, `under {taken.name}`)
-			return
-		end
+	underRoblox(element, box, 6, say, screen)
+end
+
+-- A window that Roblox's own things lie on, though on no text or button of it.
+function rules.windowUnderRoblox(element, say, screen)
+	local holder = element.parent
+	while holder and (not holder.drawn or fills(holder, screen, 0.9)) do
+		holder = holder.parent
+	end
+	if holder == nil and element.solid and area(element) >= WINDOW_SHARE * area(screen) and element.w < 0.98 * screen.w then
+		underRoblox(element, element, 12, say, screen)
 	end
 end
 

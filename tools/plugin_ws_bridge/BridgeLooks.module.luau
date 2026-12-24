@@ -4,7 +4,6 @@ local BridgeLooks = {}
 local MOST_LINES = 12
 local MOST_ELEMENTS = 2500
 local MOST_THINGS = 200
-local MOST_INSIDE = 3000
 local MOST_NAMED = 12
 -- A model wider than this is a place that holds things, not one of them.
 local ONE_THING = 80
@@ -62,7 +61,8 @@ function BridgeLooks.wrongInWorld(thing, say)
 end
 
 -- `context`: `rules` is BridgeUiFaults, `screenArea` and `pathOf` are the
--- runtime's own, `find(path)` gives an instance or nil and an error.
+-- runtime's own, `find(path)` gives an instance or nil and an error,
+-- `rigFaults` is BridgeMotion's.
 function BridgeLooks.create(context)
 	local RunService = game:GetService("RunService")
 	local ContentProvider = game:GetService("ContentProvider")
@@ -310,7 +310,26 @@ function BridgeLooks.create(context)
 		local jump = touch and touch:IsA("ScreenGui") and touch.Enabled and touch:FindFirstChild("JumpButton", true)
 		if jump and jump.Visible then
 			local corner, size = jump.AbsolutePosition + inset, jump.AbsoluteSize
-			table.insert(taken, { x = corner.X, y = corner.Y, w = size.X, h = size.Y, name = "Roblox's jump button" })
+			table.insert(taken, { x = corner.X, y = corner.Y, w = size.X, h = size.Y, name = "Roblox's jump button", order = touch.DisplayOrder })
+		end
+		local list = game:GetService("CoreGui"):FindFirstChild("PlayerList")
+		if list and list.Enabled then
+			local low, high = Vector2.one * math.huge, Vector2.one * -math.huge
+			local function visit(parent)
+				for _, child in parent:GetChildren() do
+					if not child:IsA("GuiObject") or not child.Visible then
+						continue
+					elseif child:IsA("Frame") and child.BackgroundTransparency < 0.95 and child.AbsoluteSize.X > 1 then
+						low, high = low:Min(child.AbsolutePosition), high:Max(child.AbsolutePosition + child.AbsoluteSize)
+					else
+						visit(child)
+					end
+				end
+			end
+			visit(list)
+			if low.X < high.X then
+				table.insert(taken, { x = low.X + inset.X, y = low.Y + inset.Y, w = high.X - low.X, h = high.Y - low.Y, name = "Roblox's player list" })
+			end
 		end
 		return taken
 	end
@@ -329,17 +348,18 @@ function BridgeLooks.create(context)
 	end
 
 	-- What looks wrong on the screen, or in `scope`, one of its elements.
-	-- `inks` are the boxes whose letters or picture a capture can measure.
-	function api.ui(scope)
+	-- `inks` are the boxes whose letters or picture a capture can measure, and
+	-- with `all` `boxes` is everything that is drawn.
+	function api.ui(scope, all)
 		local player = game:GetService("Players").LocalPlayer
 		local insetX, insetY, area = context.screenArea()
 		local inset = Vector2.new(insetX, insetY)
-		local root = if player then player:FindFirstChildOfClass("PlayerGui") else nil
+		local root = if player then player:FindFirstChildOfClass("PlayerGui") else game:GetService("StarterGui")
 		local layers = {}
 		if scope and scope ~= root then
 			local layer = if scope:IsA("ScreenGui") then scope else scope:FindFirstAncestorOfClass("ScreenGui")
 			if layer == nil or not layer.Enabled then
-				return { lines = {}, inks = {} }
+				return { lines = {}, inks = {}, boxes = {} }
 			end
 			layers = { layer }
 		elseif root then
@@ -354,7 +374,7 @@ function BridgeLooks.create(context)
 		local screen = {
 			x = 0, y = 0, w = area.X, h = area.Y,
 			touch = game:GetService("UserInputService").TouchEnabled,
-			taken = if root then takenAreas(root, inset) else nil,
+			taken = if player and root then takenAreas(root, inset) else nil,
 		}
 		recallRests(elements, screen)
 		askNeeds(elements, jobs)
@@ -390,46 +410,67 @@ function BridgeLooks.create(context)
 		local function pathOf(element)
 			return (string.gsub(context.pathOf(element.i), "^CoreGui%.", "StarterGui."))
 		end
-		local boxes = {}
+		local function sides(box)
+			return if box then { box.x, box.y, box.w, box.h } else nil
+		end
+		local measured = {}
 		for _, ink in inks do
-			if #boxes < 30 and inScope(ink.p) and still(ink.p) then
-				local box, letters = ink.box, ink.ink
-				table.insert(boxes, {
-					p = pathOf(ink.p),
-					box = { box.x, box.y, box.w, box.h },
-					ink = { letters.x, letters.y, letters.w, letters.h },
+			if #measured < 30 and inScope(ink.p) and still(ink.p) then
+				table.insert(measured, {
+					p = pathOf(ink.p), box = sides(ink.box), ink = sides(ink.ink),
 					color = ink.color, text = ink.text, across = ink.w, down = ink.h,
 				})
 			end
 		end
-		return { lines = context.rules.lines(settled, pathOf, MOST_LINES), inks = boxes }
+		local boxes = {}
+		for _, element in if all then elements else {} do
+			if #boxes < 300 and (element.drawn or element.ink) and element.whole and inScope(element) then
+				table.insert(boxes, { p = pathOf(element), box = if element.drawn then sides(element) else nil, ink = sides(element.ink) })
+			end
+		end
+		return { lines = context.rules.lines(settled, pathOf, MOST_LINES), inks = measured, boxes = boxes }
 	end
 
 	-- What keeps all of `screen` out of sight, as the settings that show it: nil
-	-- where something of it is drawn.
-	function api.closed(screen)
+	-- where something of it is drawn. Those of `window` in it come first, with
+	-- true as a second result.
+	function api.closed(screen, window)
+		local from = #context.pathOf(screen) + 2
+		local closed = {}
+		local function add(item): boolean
+			local shrunk = item:FindFirstChildWhichIsA("UIScale")
+			local setting = if item:IsA("GuiObject") and not item.Visible then "Visible=true"
+				elseif item:IsA("CanvasGroup") and item.GroupTransparency >= 0.95 then "GroupTransparency=0"
+				elseif shrunk and shrunk.Scale < 0.05 then `{shrunk.Name}.Scale=1`
+				else nil
+			if setting then
+				table.insert(closed, `{string.sub(context.pathOf(item), from)}.{setting}`)
+			end
+			return setting ~= nil
+		end
+		while window and window ~= screen do
+			add(window)
+			window = window.Parent
+		end
+		if #closed > 0 then
+			return closed, true
+		end
 		local insetX, insetY, area = context.screenArea()
 		for _, element in gather({ screen }, Vector2.new(insetX, insetY), {}) do
 			local drawn = math.max(element.back, element.art) > 0.05 or element.text or element.stroke
-			if drawn and element.x < area.X and element.y < area.Y and element.x + element.w > 0 and element.y + element.h > 0 then
+			if drawn and math.min(element.w, element.h) > 1 and element.x < area.X and element.y < area.Y and element.x + element.w > 0 and element.y + element.h > 0 then
 				return nil
 			end
 		end
-		local closed, from = {}, #context.pathOf(screen) + 2
 		local function visit(parent)
 			for _, child in parent:GetChildren() do
-				local setting = if child:IsA("GuiObject") and not child.Visible then "Visible=true"
-					elseif child:IsA("CanvasGroup") and child.GroupTransparency >= 0.95 then "GroupTransparency=0"
-					else nil
-				if setting then
-					table.insert(closed, `{string.sub(context.pathOf(child), from)}.{setting}`)
-				elseif child:IsA("GuiObject") or child:IsA("Folder") then
+				if (child:IsA("GuiObject") or child:IsA("Folder")) and not add(child) then
 					visit(child)
 				end
 			end
 		end
 		visit(screen)
-		return closed
+		return closed, false
 	end
 
 	-- A union or a mesh can have a hole where its box is asked about.
@@ -715,9 +756,7 @@ function BridgeLooks.create(context)
 		local function walk(parent)
 			for _, child in parent:GetChildren() do
 				local model = child:IsA("Model")
-				if #things >= MOST_INSIDE then
-					return
-				elseif child:IsA("BasePart") and not child:IsA("Terrain") or model and child:GetExtentsSize().Magnitude <= ONE_THING then
+				if child:IsA("BasePart") and not child:IsA("Terrain") or model and child:GetExtentsSize().Magnitude <= ONE_THING then
 					table.insert(things, child)
 				elseif model or child:IsA("Folder") then
 					walk(child)
@@ -732,7 +771,8 @@ function BridgeLooks.create(context)
 	-- have it, and the next ones with their numbers.
 	local function linesInside(holder)
 		local kinds, order = {}, {}
-		local things, deadline = thingsIn(holder), os.clock() + 2
+		local deadline = os.clock() + 2
+		local things = thingsIn(holder)
 		local looked = 0
 		for _, target in things do
 			if os.clock() > deadline then
@@ -860,7 +900,11 @@ function BridgeLooks.create(context)
 		unqueried = nil
 		if target then
 			local holds = target:IsA("Folder") or target == workspace or target:IsA("Model") and target:GetExtentsSize().Magnitude > ONE_THING
-			return if holds then linesInside(target) else linesFor({ target }, onlySpawn(), "named")
+			local lines = if holds then linesInside(target) else linesFor({ target }, onlySpawn(), "named")
+			if not holds or target:FindFirstChildOfClass("Humanoid") or target:FindFirstChildOfClass("AnimationController") then
+				table.move(context.rigFaults(target), 1, MOST_LINES, #lines + 1, lines)
+			end
+			return lines
 		elseif RunService:IsRunning() then
 			local near = {}
 			local eye = workspace.CurrentCamera.CFrame.Position
@@ -892,10 +936,10 @@ function BridgeLooks.create(context)
 			local ok, looks = pcall(function()
 				local preview = if params.token then assert(context.preview(params.token), "The preview is gone") else nil
 				local player = game:GetService("Players").LocalPlayer
-				return api.ui(if params.path then context.element(preview or player.PlayerGui, params.path) else preview)
+				return api.ui(if params.path then context.element(preview or player.PlayerGui, params.path) else preview, params.boxes)
 			end)
 			if ok then
-				result.lines, result.inks = looks.lines, looks.inks
+				result.lines, result.inks, result.boxes = looks.lines, looks.inks, looks.boxes
 			else
 				result.problem = tostring(looks)
 			end

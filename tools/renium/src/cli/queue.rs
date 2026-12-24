@@ -184,6 +184,7 @@ pub(crate) fn step_kind(args: &[String]) -> StepKind {
             };
         }
         Commands::ExecuteLuau(luau) => luau.read_output.is_some(),
+        Commands::Terrain(terrain) => terrain.only_reads(),
         Commands::GetConsoleOutput(console) => !console.clear && !console.follow,
         Commands::RecordReview(args) => args.review.output.is_none(),
         Commands::StudioDevice(args) => {

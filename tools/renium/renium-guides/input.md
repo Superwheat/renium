@@ -14,6 +14,7 @@ rbx inp -p 1 drag "Settings.Volume.Knob" 315,430
 rbx go "Workspace.Shop.Door" -p 1
 rbx go Obby.Stage1 Obby.Stage2 Obby.Finish -p 1   # a course, in order
 rbx go 745,40,510 -p 1             # a position; --pos=-745,40,510 when it starts with a minus
+rbx go 1500,900 -p 1               # X,Z: onto the ground there, however high it is
 rbx wait "workspace:GetAttribute('Ready') ~= nil" -c -t 20
 ```
 
@@ -57,7 +58,7 @@ The answer says what the input did in `changed`, nearest to the pressed element 
 {"changed":["opened Main.Shop 'Item Shop'; buttons: Close, List.Sword.Buy, List.Shield.Buy","Main.HUD.Coins.Text: '100' -> '50'","me.leaderstats.Coins 100 -> 50"],"verifiedClicks":1}
 ```
 
-It holds up to 12 lines: a Roblox menu that opened or closed over the game, windows that opened and closed, texts (long ones from the word that differs), leaderstats, other values and attributes of the player, where the character went, its health and the tool in its hand; with little else, also what moved or changed color. Without an effect within 0.7 s, the server's answer included, it is one line: `nothing on screen or on the player`, `nothing but the look of PATH` (only the pressed element reacted), or `nothing but what changes by itself: ...` with the timers and counters that went on meanwhile. What the input did to the world is not in it: ask with `--result` or on the server.
+It holds up to 12 lines: a Roblox menu that opened or closed over the game, windows that opened and closed, texts (long ones from the word that differs), leaderstats, other values and attributes of the player, where the character went, its health and the tool in its hand, and what a gamepad selected (`selected Shop.Buy -> Shop.Close`, `selected Shop.Buy, as before`, `the gamepad's pointer is on Shop.Buy`); with little else, also what moved or changed color. Without an effect within 0.7 s, the server's answer included, it is one line: `nothing on screen or on the player`, `nothing but the look of PATH` (only the pressed element reacted), or `nothing but what changes by itself: ...` with the timers and counters that went on meanwhile. What the input did to the world is not in it: ask with `--result` or on the server.
 
 ## Read and wait by path
 
@@ -88,7 +89,7 @@ A gamepad works on a Windows Play client (`-p N`). Its buttons go through the ke
 A virtual controller connects on the first gamepad action, in the first free slot (`Gamepad1` unless a real controller holds it), and disconnects when Play ends. The result names the slot in `gamepad` and lists `heldGamepadButtons`, `gamepadSticks` and `gamepadTriggers`; `gamepadObserved` is what the client saw.
 
 ```powershell
-rbx inp -p 1 key DPadDown --result GuiService.SelectedObject   # what the pad selects
+rbx inp -p 1 key DPadDown wait 200 key DPadDown   # changed: selected Shop.Sword -> Shop.Shield -> Shop.Close
 rbx inp -p 1 key ButtonA
 rbx inp -p 1 stick L 0,1 wait 500 stick L 0,0
 ```

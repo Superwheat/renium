@@ -40,6 +40,8 @@ const JOBS: &[(&str, &str)] = &[
         "screenshot capture cap ca snap snapshot picture photo",
     ),
     ("sc --preview", "preview"),
+    ("sc --play", "animate animation walk cycle pose motion"),
+    ("sc --like", "design mockup compare"),
     ("l", "run ex exec eval e"),
     ("lon", "sync live conflict"),
     ("ps", "sync conflict"),
@@ -57,7 +59,7 @@ const JOBS: &[(&str, &str)] = &[
     ),
     ("bg", "property attribute"),
     ("ba", "new insert add mkdir"),
-    ("ba --batch", "html css figma convert import ui"),
+    ("ba --batch", "figma animate animation walk cycle keyframe"),
     ("cp", "duplicate copy"),
     ("mv", "reparent"),
     ("rn", "rename"),
@@ -78,11 +80,15 @@ const JOBS: &[(&str, &str)] = &[
     ("report", "feedback"),
     ("pi", "import turn unpack rbxl"),
     ("vcm", "git merge conflict"),
-    ("mip", "import"),
+    ("mip", "import html css convert ui"),
     ("ip", "import"),
     ("bep", "export save"),
     ("mep", "export"),
     ("fmt", "format"),
+    (
+        "terrain",
+        "heightmap height map world landscape ground voxel biome cave island mountain hill river scatter hole unreachable",
+    ),
     ("--version", "version"),
 ];
 
@@ -147,7 +153,7 @@ const PLAIN: &str = "something a an the all my of in into to from for on at with
 /// Words for a job that Roblox's documentation has pages on as well.
 const SHARED: &str = "start end run history property attribute click tap press button drag key \
     keyboard mouse walk jump phone tablet mobile memory lag profile marketplace share settings \
-    new create import export players color text point";
+    new create import export players color text point animation cycle motion";
 
 /// The most commands a misspelled name or a job is answered with.
 const SHOWN: usize = 4;

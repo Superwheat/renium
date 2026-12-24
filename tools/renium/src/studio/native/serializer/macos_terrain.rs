@@ -21,7 +21,8 @@ pub(crate) fn prepare_terrain(
     timeout: Duration,
 ) -> Result<NativeTerrain> {
     super::super::super::probes::run(pid, title, NativeOperation::Terrain)?;
-    let property = prepare_property(pid, title, path, ordinals, "Name", timeout)?;
+    let mut property = prepare_property(pid, title, path, ordinals, "Name", timeout)?;
+    property.property = "SmoothGrid".into();
     anyhow::ensure!(
         property.class_name == "Terrain",
         "Native voxel target is not Terrain"
