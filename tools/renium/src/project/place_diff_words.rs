@@ -604,9 +604,11 @@ fn changed_words(before: &str, after: &str) -> Vec<(String, String)> {
     found.collect()
 }
 
-/// The words each hunk of a script changes, by the hunk's lines, or the lines
-/// it only adds or removes, beside an empty text; none where it does both.
-fn hunks_words(lines: &[String]) -> Vec<(std::ops::Range<usize>, Vec<(String, String)>)> {
+/// The lines of a hunk and the words it changes, or the lines it only adds or
+/// removes, beside an empty text; none where it does both.
+type HunkWords = (std::ops::Range<usize>, Vec<(String, String)>);
+
+fn hunks_words(lines: &[String]) -> Vec<HunkWords> {
     let starts = (0..lines.len()).filter(|&at| lines[at].starts_with("@@"));
     let starts = starts.collect::<Vec<_>>();
     let ends = starts.iter().skip(1).copied().chain([lines.len()]);

@@ -1196,20 +1196,20 @@ fn rewritten(
     let mut left = Vec::new();
     for (index, (path, script)) in files.into_iter().zip(&analysis.scripts).enumerate() {
         let original = &script.text;
+        const STRICT: &str = "--!strict";
         let (text, spans) = match rewrite {
             Rewrite::Modernize => {
                 let olds = analysis.olds.iter().filter(|old| old.script == index);
                 modern(original, olds)
             }
             Rewrite::Strict if mistyped.contains(&index) => continue,
-            Rewrite::Strict => match MODE.find(original) {
-                Some(mode) => {
-                    let end = mode.start() + "--!strict".len();
-                    let text = MODE.replace(original, "--!strict").into_owned();
-                    (text, vec![mode.start()..end])
-                }
-                None => (format!("--!strict\n{original}"), vec![0..9]),
-            },
+            Rewrite::Strict => {
+                let (text, at) = match MODE.find(original) {
+                    Some(mode) => (MODE.replace(original, STRICT).into_owned(), mode.start()),
+                    None => (format!("{STRICT}\n{original}"), 0),
+                };
+                (text, std::iter::once(at..at + STRICT.len()).collect())
+            }
         };
         if text == *original {
             continue;

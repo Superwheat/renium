@@ -699,7 +699,19 @@ Workspace.Shop (Model): PrimaryPart none -> Workspace.Shop.Counter
     assert_eq!(
         words(before, after, Some(50)),
         "- Live.rbxl  + Mine.rbxl
-"
++--!strict: 6 times in 6 scripts
+spawn -> task.defer: 6 times in 6 scripts
+wait() -> task.wait(1/30): 6 times in 6 scripts
+ServerScriptService.Old7 (Script)
+@@ -1,4 +1,5 @@
++--!strict
+ local n = 7
+-while wait() do
+-\tspawn(n)
++while task.wait(1/30) do
++\ttask.defer(own)
+ end
+Everything else is the same"
     );
     let asked = |extra: &[&str]| {
         let mut args = self::args(extra);

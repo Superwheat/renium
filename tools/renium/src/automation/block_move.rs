@@ -221,12 +221,35 @@ impl<'a> Script<'a> {
         (!is_named).then(|| text[..equals].trim())
     }
 
-    /// Whether the script, or one that requires it, has a type of `block` from
-    /// elsewhere than there.
-    fn is_shared_type(&self, statement: usize, block: &Statements) -> bool {
-        let name = self.is_type(statement).unwrap_or_default();
-        let mut others = (0..self.names.statements.len()).filter(|held| !block.contains(held));
-        self.text(statement).starts_with("export ") || others.any(|held| self.has_type(held, name))
+    /// The types made in `block` that the rest of the script, or one that
+    /// requires it, uses.
+    fn shared_types(&self, block: &Statements) -> Statements {
+        let is_shared = |statement: &usize| {
+            let name = self.is_type(*statement).unwrap_or_default();
+            let others = 0..self.names.statements.len();
+            let mut others = others.filter(|held| !block.contains(held));
+            self.own_type(*statement).is_some()
+                && (self.text(*statement).starts_with("export ")
+                    || others.any(|held| self.has_type(held, name)))
+        };
+        block.iter().copied().filter(is_shared).collect()
+    }
+
+    /// A type's name, and the line that goes on giving it that name once it
+    /// stands in the module `local`.
+    fn type_alias(&self, statement: usize, local: &str) -> Option<(String, String)> {
+        let (name, head) = (self.is_type(statement)?, self.own_type(statement)?);
+        let takes = head.split_once('<').map_or("", |(_, takes)| takes);
+        let takes = takes.trim_end_matches('>').split(',');
+        let takes = takes.map(|one| one.split('=').next().unwrap_or_default().trim());
+        let given = match takes.collect::<Vec<_>>().join(", ") {
+            given if given.is_empty() => given,
+            given => format!("<{given}>"),
+        };
+        let exported = self.text(statement).starts_with("export ");
+        let export = if exported { "export " } else { "" };
+        let line = format!("{export}{head} = {local}.{name}{given}\n");
+        Some((name.to_string(), line))
     }
 
     /// Whether a statement has the word `name` where it is neither a value nor
@@ -746,10 +769,7 @@ pub(super) fn move_block(
     let fields = script.fields(&block);
     edits.extend(script.as_fields(&fields, &table, |home| block.contains(&home)));
     let start = |statement: &usize| script.names.statements[*statement].start;
-    let shared_types = block.iter().copied().filter(|statement| {
-        script.own_type(*statement).is_some() && script.is_shared_type(*statement, &block)
-    });
-    let shared_types = shared_types.collect::<Statements>();
+    let shared_types = script.shared_types(&block);
     let hidden = shared_types
         .iter()
         .filter(|statement| !script.text(**statement).starts_with("export "));
@@ -819,27 +839,8 @@ pub(super) fn move_block(
                 format!("{own}.{member} = {local}.{member}\n"),
             ));
         }
-        if shared_types.contains(&statement)
-            && let (Some(name), Some(head)) =
-                (script.is_type(statement), script.own_type(statement))
-        {
-            let takes = head.split_once('<').map_or("", |(_, takes)| takes);
-            let takes = takes.trim_end_matches('>').split(',').map(|one| {
-                let one = one.split('=').next().unwrap_or_default();
-                one.trim()
-            });
-            let given = match takes.collect::<Vec<_>>().join(", ") {
-                given if given.is_empty() => given,
-                given => format!("<{given}>"),
-            };
-            let export = match script.text(statement).starts_with("export ") {
-                true => "export ",
-                false => "",
-            };
-            lines.push((
-                name.to_string(),
-                format!("{export}{head} = {local}.{name}{given}\n"),
-            ));
+        if shared_types.contains(&statement) {
+            lines.extend(script.type_alias(statement, &local));
         }
         let (names, lines): (Vec<_>, Vec<_>) = lines.into_iter().unzip();
         aliases.extend(names);

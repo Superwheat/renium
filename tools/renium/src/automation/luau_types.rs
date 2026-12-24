@@ -19,7 +19,8 @@ use super::luau_names::{Call, Names, names};
 use super::tools::{ScriptMapping, read_script, relative};
 use crate::project::config;
 use crate::project::sourcemap::SourcemapNode;
-use crate::system::files::{atomic_write_file, path_key, sha256_hex};
+use crate::settings::bytecode::SettingsBytecode;
+use crate::system::files::{atomic_write_file, path_key, service_settings_path, sha256_hex};
 
 const VERSION: &str = "1.71.0";
 #[cfg(windows)]
@@ -57,7 +58,7 @@ const DEFINITIONS_LAST: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const SPAWN: &str = "\n@[deprecated { use = \"task.spawn\" }]\ndeclare function Spawn(callback: (dt: number, gt: number) -> ())\n";
 const SIGNAL: &str = "    Wait: (self: RBXScriptSignal<";
 const OLD_SIGNAL: &str = "    wait: (self: RBXScriptSignal<T...>, a: never, b: never, c: never, d: never, e: never, f: never, g: never, h: never) -> T...,\n    connect: (self: RBXScriptSignal<T...>, callback: (T...) -> (), a: never, b: never, c: never, d: never, e: never, f: never, g: never) -> RBXScriptConnection,\n";
-const LEFT_OUT_TOLD: &str = "Argument count mismatch. Function expects 9 arguments";
+const LEFT_OUT_TOLD: [&str; 2] = ["Argument count mismatch. Function", " expects 9 arguments"];
 /// The old methods of signals and their connections and the newer ones.
 const OF_SIGNALS: [(&str, &str); 3] = [
     ("connect", "Connect"),
@@ -231,13 +232,41 @@ fn read_told(printed: &str, scripts: &HashMap<String, usize>, root: &Path) -> Ve
     told
 }
 
-/// Runs the analyzer over the scripts, with `strict` as if each began with
-/// `--!strict`.
+/// Whether the place turned Luau's new type solver off, by which Studio then
+/// tells its errors.
+fn has_old_solver(source: &Path) -> Result<bool> {
+    let store = service_settings_path(&source.join("Workspace"));
+    if !store.exists() {
+        return Ok(false);
+    }
+    let (mut document, rows) = SettingsBytecode::read_by_rows(&store)?;
+    let mut instances = document.instances.iter();
+    let Some(root) = instances.position(|instance| instance.parent_index.is_none()) else {
+        return Ok(false);
+    };
+    if let Some(mut rows) = rows {
+        rows.fill(&mut document, &[root])?;
+    }
+    let setting = document.instances[root]
+        .properties
+        .get("UseNewLuauTypeSolver");
+    Ok(setting.is_some_and(|setting| setting["name"] == "Disabled"))
+}
+
+/// How the analyzer reads the scripts: as if each began with `--!strict`, and
+/// with the type solver from before 2025.
+#[derive(Clone, Copy)]
+struct Reading {
+    strict: bool,
+    old_solver: bool,
+}
+
+/// Runs the analyzer over the scripts.
 fn analyze(
     root: &Path,
     map: &SourcemapNode,
     scripts: &[Checked],
-    strict: bool,
+    Reading { strict, old_solver }: Reading,
     (program, types): (&Path, &Path),
 ) -> Result<Vec<Told>> {
     static RUNS: AtomicUsize = AtomicUsize::new(0);
@@ -281,6 +310,7 @@ fn analyze(
             .arg(option("sourcemap", &sourcemap))
             .arg(option("base-luaurc", &modes))
             .arg(format!("--definitions=@roblox={}", types.display()))
+            .arg(format!("--flag:LuauSolverV2={}", !old_solver))
             .args(asked)
             .current_dir(root)
             .output()
@@ -497,7 +527,7 @@ fn old_name(api: &Api, told: &Told, text: &str, lines: &Lines) -> Option<OldName
         let (_, newer) = known.find(|(old, _)| *old == name)?;
         old(name.to_string(), newer.to_string(), true)
     };
-    if told.text.starts_with(LEFT_OUT_TOLD) {
+    if LEFT_OUT_TOLD.iter().all(|part| told.text.contains(part)) {
         return of_signal(before.rsplit(':').next()?.trim());
     }
     let part = |found: &regex::Captures, at: usize| {
@@ -750,10 +780,21 @@ impl Analysis {
         let (program, types) = tools()?;
         let map = mapping.built().map_err(failed)?;
         let all = mapping.texts(|_| true).map_err(failed)?;
-        // The types that tell an old name are known in every script only where
-        // each is strict.
-        let run = |strict: bool| analyze(root, map, &scripts, strict, (&program, &types));
-        let (of_types, by_mode) = rayon::join(|| run(true), || (!strict).then(|| run(false)));
+        let run = |reading| analyze(root, map, &scripts, reading, (&program, &types));
+        // The new solver knows the most types where each script is strict, and
+        // so tells the most old names.
+        let most = Reading {
+            strict: true,
+            old_solver: false,
+        };
+        let asked = Reading {
+            strict,
+            old_solver: has_old_solver(&source)?,
+        };
+        let (of_types, as_asked) = rayon::join(
+            || run(most),
+            || (!strict || asked.old_solver).then(|| run(asked)),
+        );
         let api = Api::read(&fs::read_to_string(&types)?);
         let lines = scripts.par_iter().map(|script| Lines::of(&script.text));
         let lines = lines.collect::<Vec<_>>();
@@ -773,7 +814,7 @@ impl Analysis {
             olds_of(&api, (at, &script.text, &lines[at]), &of_script, &own)
         });
         let olds = olds.collect();
-        let told = by_mode.transpose()?.map_or(of_types, with_olds);
+        let told = as_asked.transpose()?.map_or(of_types, with_olds);
         Ok(Self {
             scripts,
             told,
@@ -976,7 +1017,7 @@ end
                 "connect",
                 vec![(
                     "b:connect",
-                    "Argument count mismatch. Function expects 9 arguments, but only 2 are specified",
+                    "Argument count mismatch. Function 'b.connect' expects 9 arguments, but only 2 are specified",
                 )],
                 "a:connect(f)\nb:Connect(f)",
                 "connect -> Connect (unless it is the game's own, as in Signal): A:1",
