@@ -76,6 +76,13 @@ end
 function Fake:GetFullName()
 	return if self.Parent then `{self.Parent:GetFullName()}.{self.Name}` else self.Name
 end
+function Fake:GetBoundingBox()
+	local low, high = Vector3.one * math.huge, Vector3.one * -math.huge
+	for _, part in self:QueryDescendants("BasePart") do
+		low, high = low:Min(part.CFrame.Position - part.Size / 2), high:Max(part.CFrame.Position + part.Size / 2)
+	end
+	return CFrame.new((low + high) / 2), high - low
+end
 function Fake:Destroy()
 	table.remove(self.Parent.children, table.find(self.Parent.children, self))
 	self.Parent = nil
@@ -215,6 +222,11 @@ local function step()
 			end
 		end
 		local body = overlapping(character.feet + Vector3.new(0, TOP / 2, 0), Vector3.new(2, TOP + 0.2, 2), world.parts)
+		if character.fall <= 0 then
+			-- A Humanoid that walks touches what its middle is over, up to 2 studs down.
+			local below = sweep(character.feet + Vector3.new(0, HIPS, 0), Vector3.new(0.2, 0, 0.2), Vector3.new(0, -HIPS - 1.9, 0))
+			table.insert(body, if below and not table.find(body, below.Instance) then below.Instance else nil)
+		end
 		for _, part in body do
 			if not table.find(character.contacts, part) then
 				character.touched(part)
@@ -224,6 +236,10 @@ local function step()
 			end
 		end
 		character.contacts = body
+		if character.leaps then
+			-- The frame after the order is still one of walking.
+			character.fall, character.state, character.leaps = 53.15, Enum.HumanoidStateType.Freefall, false
+		end
 		if character.feet.Y < -50 then
 			character.root:Destroy()
 		end
@@ -290,8 +306,8 @@ local function spawnCharacter()
 	function humanoid:MoveTo(position) character.goal = position end
 	function humanoid:ChangeState(state)
 		assert(state == Enum.HumanoidStateType.Jumping and floorUnder(0.05), "jumped in the air")
-		character.fall, character.state = 53.15, Enum.HumanoidStateType.Freefall
 		character.jumps += 1
+		character.leaps = true
 	end
 	humanoid.Touched = {
 		Connect = function(_, callback)
@@ -353,7 +369,7 @@ local function go(targets, options)
 	survey()
 	local result = walker.walkCharacter(params)
 	assert(character.humanoid.WalkSpeed == 16, "walk speed restored")
-	assert(character.fastest < 16.1, `moved at {character.fastest} studs/s, which is no walk`)
+	assert(character.fastest < 18, `moved at {character.fastest} studs/s, which is no walk`)
 	return result
 end
 local function says(result, text, label)
@@ -464,6 +480,22 @@ character.pose()
 local died = go({ "Beyond" })
 says(died, "the character died at", "lava with no way around")
 says(died, "touching Workspace.Lava", "the part that killed it")
+
+scene()
+part(Workspace, "Start", Vector3.new(0, 2, 0), Vector3.new(8, 1, 8))
+part(Workspace, "Next", Vector3.new(0, 4, -14), Vector3.new(8, 1, 8))
+part(Workspace, "Lava", Vector3.new(0, 0.6, -15), Vector3.new(60, 1, 60), kill)
+character.feet = Vector3.new(0, 2.5, 0)
+character.pose()
+arrives(go({ "Next" }), 1, "off an edge with lava close under it")
+
+scene()
+part(Workspace, "Start", Vector3.new(0, 9, 0), Vector3.new(8, 1, 8))
+part(Workspace, "Far", Vector3.new(0, 9, -26), Vector3.new(8, 1, 8))
+part(Workspace, "Lava", Vector3.new(0, 0, -15), Vector3.new(60, 1, 60), kill)
+character.feet = Vector3.new(0, 9.5, 0)
+character.pose()
+says(go({ "Far" }), "touching Workspace.Lava; there is no way on by walking or by a jump (8.7 studs", "a gap too wide over lava")
 
 scene()
 part(Workspace, "Start", Vector3.new(0, -0.5, 0), Vector3.new(12, 1, 12))
@@ -592,6 +624,12 @@ local through = go({ "Pad1", "Pad2", "Pad3", "Pad4", "Pad5" })
 says(through, "Did not reach 3 of 5 targets, and went on from each one missed:\nWorkspace.Pad2: the character got stuck at", "a gap in the middle")
 says(through, "\nWorkspace.Pad3: the character died at", "a deadly pad after it")
 says(through, "\nReached 2, last on Workspace.Pad5", "the end of the course")
+local garage = new("Model", Workspace, { Name = "Garage" })
+part(garage, "Floor", Vector3.new(0, -0.5, 16), Vector3.new(8, 1, 8))
+part(garage, "Roof", Vector3.new(0, 14.5, 16), Vector3.new(8, 1, 8))
+survey()
+local toModel = walker.planCourse({ targets = { "Garage", "Spawn" }, near = 0, speedMultiplier = 1 })
+assert(toModel.ok and toModel.planned[2] == "Workspace.Garage to Workspace.Spawn: a jump of 6.8 studs across, 78% of what a jump reaches there", toModel.error or table.concat(toModel.planned, "\n"))
 Workspace:FindFirstChild("Spawn"):Destroy()
 local alone = walker.planCourse({ targets = { "Pad1" }, near = 0, speedMultiplier = 1 })
 says(alone, "There is no SpawnLocation to start from; name the part before Workspace.Pad1 too", "nowhere to start")

@@ -1410,8 +1410,8 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 	local function guiTexts(instance): { string }
 		local texts = {}
 		local function read(label)
-			if label.Text ~= "" then
-				table.insert(texts, string.sub(label.Text, 1, 80))
+			if label.ContentText ~= "" then
+				table.insert(texts, string.sub(label.ContentText, 1, 80))
 			end
 		end
 		if instance:IsA("TextButton") or instance:IsA("TextBox") or instance:IsA("TextLabel") then

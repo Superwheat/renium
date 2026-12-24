@@ -710,6 +710,23 @@ local function watchMachine(subject, find)
 	end
 end
 
+-- What moves as one: a part or a model, and of a folder each model with joints
+-- of its own, or all of it.
+local function machinesIn(object)
+	if object:IsA("PVInstance") then
+		return { object }
+	elseif object:FindFirstChildWhichIsA("Humanoid", true) then
+		return {}
+	end
+	local machines = {}
+	for _, child in object:GetChildren() do
+		if child:IsA("Model") and #child:QueryDescendants("Constraint") > 0 then
+			table.insert(machines, child)
+		end
+	end
+	return if #machines == 0 and object:FindFirstChildWhichIsA("BasePart", true) then { object } else machines
+end
+
 local function follow(object)
 	if recording.followed[object] then
 		return
@@ -741,9 +758,10 @@ local function follow(object)
 				return { object }
 			end))
 		end
-		if object:IsA("PVInstance") then
-			on(RunService.Heartbeat, watchMachine(subject, function()
-				return object
+		for _, machine in machinesIn(object) do
+			local isWhole = machine == object
+			on(RunService.Heartbeat, watchMachine(if isWhole then subject else `{subject}.{machine.Name}`, function()
+				return if isWhole then object else machine
 			end))
 		end
 		local function replace(child)

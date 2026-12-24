@@ -283,13 +283,25 @@ function BridgeMotion.judge(rig, frames, say)
 	return facts
 end
 
+local function isCut(step, last): boolean
+	return step.studs > math.max(3, 6 * last.studs) or step.degrees > math.max(20, 6 * last.degrees)
+end
+
 -- When and how far a camera shakes: it turns back again and again within
 -- moments, as no path and no player moves it.
 local function shakes(frames)
 	local runs, run, ways, since = {}, nil, {}, {}
+	local last = nil
 	for number = 2, #frames do
 		local here, there = frames[number - 1].place, frames[number].place
-		local gone, _, spin = there.Position - here.Position, turn(here, there)
+		local gone, degrees, spin = there.Position - here.Position, turn(here, there)
+		local step = { studs = gone.Magnitude, degrees = degrees }
+		local cut = last and isCut(step, last)
+		last = step
+		if cut then
+			run, ways, since = nil, {}, {}
+			continue
+		end
 		for way, step in { gone.X, gone.Y, gone.Z, spin.X * 20, spin.Y * 20, spin.Z * 20 } do
 			if math.abs(step) < 0.02 then
 				continue
@@ -299,7 +311,8 @@ local function shakes(frames)
 					run = { first = if early then since[way] else number - 1, backs = 0 }
 					table.insert(runs, run)
 				end
-				run.last, run.backs = number, run.backs + 1
+				run.backs += if run.last == number then 0 else 1
+				run.last = number
 			end
 			if step * (ways[way] or 0) <= 0 then
 				ways[way], since[way] = step, number - 1
@@ -336,7 +349,7 @@ function BridgeMotion.camera(frames, say)
 		local before = frames[number - 1]
 		local step = shot and { from = before.t, t = frame.t, studs = (frame.place.Position - before.place.Position).Magnitude, degrees = (turn(before.place, frame.place)), through = frame.through }
 		local last = shot and shot[#shot]
-		if step and last and (step.studs > math.max(3, 6 * last.studs) or step.degrees > math.max(20, 6 * last.degrees)) then
+		if step and last and isCut(step, last) then
 			shot = nil
 		end
 		if shot == nil then
@@ -482,7 +495,7 @@ function BridgeMotion.create(context)
 	local function linesOf(target)
 		local lines, name = {}, target and `{api.nameOf(target)}: ` or ""
 		return lines, function(weight, text, other)
-			table.insert(lines, { w = weight, t = name .. if other then string.format(text, context.pathOf(other)) else text })
+			table.insert(lines, { w = weight, t = name .. if other then string.format(text, api.nameOf(other)) else text })
 		end
 	end
 
