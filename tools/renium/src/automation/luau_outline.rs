@@ -1,11 +1,13 @@
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 
 use full_moon::ast;
 use full_moon::ast::punctuated::Punctuated;
 use full_moon::node::Node;
 use full_moon::tokenizer::TokenReference;
 use full_moon::visitors::Visitor;
+
+use super::luau_statements::{Statement, statements};
 
 /// What a listed part of a script is, in the order a name is looked up in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -614,13 +616,16 @@ fn parse_parts(source: &str) -> Result<Vec<LuauPart>, String> {
 /// recursion limit turns excessive nesting away before the recursive parser,
 /// which runs on its own deep stack, meets it.
 pub(crate) fn luau_parts(source: &str) -> Result<Vec<LuauPart>, String> {
-    mlua::Compiler::new()
-        .set_optimization_level(0)
-        .set_debug_level(0)
-        .compile(source)
-        .map_err(compiler_error)?;
+    compiles(source)?;
     crate::studio::automation::on_luau_parser_stack(|| parse_parts(source))
         .map_err(|error| error.to_string())?
+}
+
+fn compiles(source: &str) -> Result<(), String> {
+    let compiler = mlua::Compiler::new()
+        .set_optimization_level(0)
+        .set_debug_level(0);
+    compiler.compile(source).map(drop).map_err(compiler_error)
 }
 
 /// The functions and callbacks among the parts of a script.
@@ -630,9 +635,105 @@ pub(crate) fn luau_functions(source: &str) -> Result<Vec<LuauPart>, String> {
     Ok(parts)
 }
 
+/// Of the functions `luau_functions` lists, those in the statements around
+/// `lines`, and after them those elsewhere whose last name one of them has
+/// too. Only these statements are parsed.
+pub(crate) fn luau_functions_around(
+    source: &str,
+    lines: &[usize],
+) -> Result<Vec<LuauPart>, String> {
+    let Some(statements) = statements(source) else {
+        return luau_functions(source);
+    };
+    let holds = |statement: &Statement| {
+        let first = lines.partition_point(|line| *line < statement.first_line);
+        lines
+            .get(first)
+            .is_some_and(|line| *line <= statement.last_line)
+    };
+    let (around, elsewhere) = statements
+        .iter()
+        .filter(|statement| statement.function)
+        .partition::<Vec<_>, _>(|statement| holds(statement));
+    let Ok(mut functions) = functions_in(source, &around) else {
+        return luau_functions(source);
+    };
+    let named = functions.iter().filter(|part| part.part == Part::Function);
+    let names = named.map(LuauPart::last_segment).collect::<HashSet<_>>();
+    let alike = elsewhere.into_iter().filter(|statement| {
+        let text = &source[statement.from..statement.to];
+        names.iter().any(|name| can_name(text, name))
+    });
+    let alike = functions_in(source, &alike.collect::<Vec<_>>());
+    let Ok(alike) = alike else {
+        return luau_functions(source);
+    };
+    functions.extend(alike);
+    Ok(functions)
+}
+
+/// The functions of these statements of a script, with their lines in it.
+fn functions_in(source: &str, statements: &[&Statement]) -> Result<Vec<LuauPart>, String> {
+    if statements.is_empty() {
+        return Ok(Vec::new());
+    }
+    let text = |statement: &Statement| &source[statement.from..statement.to];
+    for statement in statements {
+        compiles(text(statement))?;
+    }
+    let parse = |statement: &&Statement| {
+        let mut parts = parse_parts(text(statement))?;
+        parts.retain(|part| part.part <= Part::Callback);
+        for part in &mut parts {
+            part.first_line += statement.first_line - 1;
+            part.last_line += statement.first_line - 1;
+        }
+        Ok(parts)
+    };
+    let parsed = crate::studio::automation::on_luau_parser_stack(|| {
+        let parts = statements.iter().map(parse);
+        parts.collect::<Result<Vec<_>, String>>()
+    });
+    Ok(parsed.map_err(|error| error.to_string())??.concat())
+}
+
+/// Whether code can give a function a name that ends in `segment`, as
+/// `LuauPart::last_segment` gives it. An index that is no text can be written
+/// in many ways, and code with a function always passes for it.
+fn can_name(code: &str, segment: &str) -> bool {
+    let quotes = ['"', '\''];
+    let word = match segment.strip_prefix('[') {
+        Some(index) => {
+            let index = index.trim_end_matches(']');
+            let text = index
+                .strip_prefix(quotes)
+                .and_then(|text| text.strip_suffix(quotes));
+            match text {
+                Some(text) => text,
+                None => return true,
+            }
+        }
+        None => segment,
+    };
+    let part = |ch: char| ch.is_alphanumeric() || ch == '_';
+    code.match_indices(word).any(|(at, _)| {
+        let (before, after) = (&code[..at], &code[at + word.len()..]);
+        if before.ends_with(part) || after.starts_with(part) {
+            return false;
+        }
+        let after = after.trim_start_matches(['"', '\'', ']']).trim_start();
+        let declared = || {
+            let start = before.trim_end_matches(|ch| part(ch) || ch == '.' || ch == ':');
+            start.trim_end().ends_with("function")
+        };
+        after.starts_with(['=', ':', ',']) && !after.starts_with("==")
+            || after.starts_with(['(', '<']) && declared()
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Part, luau_functions, luau_parts};
+    use super::{LuauPart, Part, luau_functions, luau_functions_around, luau_parts};
 
     fn outline(source: &str) -> Vec<String> {
         luau_functions(source)
@@ -824,5 +925,61 @@ return {
                 " 12-12 Shop",
             ]
         );
+    }
+
+    /// Every line of a script gets the functions around it from the statements
+    /// alone as from the whole script, and as many others that share a name.
+    fn assert_same_around(source: &str) {
+        let whole = luau_functions(source).unwrap();
+        for line in 1..=source.lines().count() {
+            let part = luau_functions_around(source, &[line]).unwrap();
+            let around = |functions: &[LuauPart]| {
+                let around = functions.iter().filter(|function| function.holds(line));
+                let around = around.map(|function| {
+                    let alike = |other: &&LuauPart| {
+                        other.part == Part::Function
+                            && other.last_segment() == function.last_segment()
+                    };
+                    let alike = match function.part {
+                        Part::Function => functions.iter().filter(alike).count(),
+                        _ => 0,
+                    };
+                    (function.clone(), alike)
+                });
+                around.collect::<Vec<_>>()
+            };
+            assert_eq!(around(&part), around(&whole), "line {line}");
+        }
+    }
+
+    #[test]
+    fn the_functions_around_a_line_come_from_its_statement_alone() {
+        let source = "\
+local Shop, first = {}, `{if #\"}\" > 0 then \"`\" else `{1}`}` -- function
+function Shop.buy(player: Player): Array<string>
+\tlocal price = if player then if first then 1 else 2 elseif Shop then 3 else 4
+\tif price then return end repeat price -= 1e-3 until price < 0 or 0x1e-1 == 0
+\twhile price do for _ = 1, 2 do price = nil end end
+end
+Shop.sell = function() end Shop.buy = function() end
+local text = [==[
+function never() end ]] ]==]
+type Item = typeof(Shop.type) & (...any) -> ...any
+@native function Shop:refund() end
+export type function Kind() return types.any end
+local x: Array<number> local function sell<T>(...: T): (T?)
+\treturn (function() end :: any)
+end
+if first then
+\tShop.Kind = function() return \"\\z
+\t\t\\\"\" end
+end
+local Handlers = { sell = function() end; if x then 1 else 2, [\"buy\"] = function() end }
+return function(props) return Handlers.sell(props) end
+";
+        assert_same_around(source);
+        let parsed = luau_functions_around(source, &[21]).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert!(luau_functions_around("local f = function(", &[1]).is_err());
     }
 }

@@ -14,7 +14,9 @@ use serde_json::{Value, json};
 
 use crate::app::mcp::checks::quoted;
 use crate::app::output::{automation_token, print_json_output};
-use crate::automation::luau_outline::{LuauPart, Part, luau_functions, luau_parts};
+use crate::automation::luau_outline::{
+    LuauPart, Part, luau_functions, luau_functions_around, luau_parts,
+};
 use crate::automation::{BoundContext, Failure, op};
 use crate::bytecode::references::PlacedStores;
 use crate::cli::{
@@ -2823,7 +2825,7 @@ fn function_handle<'a>(function: &'a LuauPart, functions: &[LuauPart]) -> &'a st
 /// the name `--fn` takes and its lines. A script that does not parse, and one
 /// whose hits are all outside its functions, has none.
 fn enclosing_functions(source: &str, hits: &[usize]) -> Option<Value> {
-    let functions = luau_functions(source).ok()?;
+    let functions = luau_functions_around(source, hits).ok()?;
     let enclosing = hits_by_function(&functions, hits)
         .into_iter()
         .filter_map(|(function, _)| function)

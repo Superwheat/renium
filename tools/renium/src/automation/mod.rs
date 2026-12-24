@@ -20,6 +20,7 @@ pub(crate) mod local;
 mod luau_constants;
 mod luau_names;
 pub(crate) mod luau_outline;
+mod luau_statements;
 pub(crate) mod luau_types;
 pub(crate) mod places;
 pub(crate) mod presence;
