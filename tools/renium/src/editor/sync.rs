@@ -2054,12 +2054,15 @@ fn sort_post_commit_model_pivots(changes: &mut [EditorPropertyChange]) {
 
 /// The rows that bind parts to one another go after every other row, in
 /// their order. A joint bound while one of its parts still stands where it
-/// was created keeps that offset, and Studio then moves the parts to it.
-fn bind_joints_last(changes: &mut [EditorPropertyChange]) {
+/// was created keeps that offset, and Studio then moves the parts to it. So
+/// does a HumanoidDescription: its accessory lists are those of the
+/// descriptions below it, and Studio adds one for each asset they lack.
+fn dependent_rows_last(changes: &mut [EditorPropertyChange]) {
     changes.sort_by_key(|change| {
-        ["Part0", "Part1", "Attachment0", "Attachment1"]
-            .iter()
-            .any(|bound| change.properties.contains_key(*bound))
+        change.class_name == "HumanoidDescription"
+            || ["Part0", "Part1", "Attachment0", "Attachment1"]
+                .iter()
+                .any(|bound| change.properties.contains_key(*bound))
     });
 }
 
@@ -5058,7 +5061,7 @@ fn push_with_reader_platform(
         &stores_root,
     )?;
     defer_imported_native_root_rows(&mut changes, binary_import.as_ref());
-    bind_joints_last(&mut changes.property_changes);
+    dependent_rows_last(&mut changes.property_changes);
     if global_log_enabled(5) {
         log_change_set_composition(&changes, binary_import.as_ref());
     }
@@ -10284,7 +10287,7 @@ mod sync_tests {
     }
 
     #[test]
-    fn rows_that_bind_parts_follow_the_rows_that_place_them() {
+    fn rows_that_depend_on_others_follow_them() {
         let row = |name: &str, properties: &[&str]| {
             let mut row = model_pivot(&["Workspace", "Rig", name]);
             for property in properties {
@@ -10292,20 +10295,34 @@ mod sync_tests {
             }
             row
         };
+        let mut description = row("Description", &["HatAccessory"]);
+        description.class_name = "HumanoidDescription".into();
         let mut rows = vec![
             row("Torso", &["CFrame"]),
+            description,
             row("Neck", &["C0", "Part0", "Part1"]),
             row("Weld", &["Part1"]),
             row("Head", &["CFrame", "Anchored"]),
             row("Rigid", &["Attachment0"]),
             row("Arm", &[]),
         ];
-        bind_joints_last(&mut rows);
+        dependent_rows_last(&mut rows);
         let order = rows
             .iter()
             .map(|row| row.path_segments[2].as_str())
             .collect::<Vec<_>>();
-        assert_eq!(order, ["Torso", "Head", "Arm", "Neck", "Weld", "Rigid"]);
+        assert_eq!(
+            order,
+            [
+                "Torso",
+                "Head",
+                "Arm",
+                "Description",
+                "Neck",
+                "Weld",
+                "Rigid"
+            ]
+        );
     }
 
     #[test]
