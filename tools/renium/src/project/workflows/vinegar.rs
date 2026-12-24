@@ -118,7 +118,7 @@ fn run(launcher: &Path, arguments: &[OsString], logs: &Path) -> Result<u32> {
         .filter(|folder| !home.is_some_and(|home| folder.starts_with(home)));
     let mut command = Command::new(launcher);
     if is_flatpak(launcher) {
-        command.args(["run", "--filesystem=host"]);
+        command.args(["run", "--filesystem=home"]);
         if let Some(folder) = outside {
             let mut access = OsString::from("--filesystem=");
             access.push(folder);
@@ -174,7 +174,7 @@ fn run(launcher: &Path, arguments: &[OsString], logs: &Path) -> Result<u32> {
     {
         crate::studio::input::terminate_studio_process(pid)?;
         bail!(
-            "The Vinegar that already runs cannot read {}. Run `flatpak override --user --filesystem={} {FLATPAK_APP}`, close the Studios it has open, then retry",
+            "The Vinegar that already runs cannot read {}. Run `flatpak override --user \"--filesystem={}\" {FLATPAK_APP}`, close the Studios it has open, then retry",
             file.display(),
             outside.map_or("home".into(), |folder| folder.to_string_lossy())
         );
@@ -508,7 +508,7 @@ mod tests {
                 "flatpak",
                 "flatpak",
                 format!(
-                    r#"[ "$1" = info ] && exit 0; [ "$2 $3" = "--filesystem=host --filesystem=${{0%/*}}" ] || exit 3; shift 5; {STUDIO}"#
+                    r#"[ "$1" = info ] && exit 0; [ "$2 $3" = "--filesystem=home --filesystem=${{0%/*}}" ] || exit 3; shift 5; {STUDIO}"#
                 ),
             ),
         ] {
