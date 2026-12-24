@@ -240,7 +240,6 @@ fn persistent_worker_isolates_per_step_stdin_fields_and_cwd() {
 }
 
 /// Whether something accepts connections on this local port.
-#[cfg(windows)]
 fn listening(port: u16) -> bool {
     std::net::TcpStream::connect_timeout(
         &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
@@ -249,7 +248,6 @@ fn listening(port: u16) -> bool {
     .is_ok()
 }
 
-#[cfg(windows)]
 fn wait_until(what: &str, mut holds: impl FnMut() -> bool) {
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while !holds() {
@@ -260,7 +258,6 @@ fn wait_until(what: &str, mut holds: impl FnMut() -> bool) {
 
 /// `docs --serve` never ends by itself and is reachable on its port for as
 /// long as it runs.
-#[cfg(windows)]
 #[test]
 fn a_running_command_ends_when_the_server_is_killed() {
     let scratch = Scratch::new("killed");

@@ -481,9 +481,25 @@ pub(super) fn is_update_command(args: &[String]) -> bool {
     )
 }
 
+/// Ends this worker with its server, also in the middle of a command. On
+/// Windows the server's job does that.
+#[cfg(unix)]
+fn end_with_server() {
+    let mut server = libc::pollfd {
+        fd: libc::STDIN_FILENO,
+        events: libc::POLLHUP,
+        revents: 0,
+    };
+    // SAFETY: poll writes only `revents` of the one entry it is given.
+    while unsafe { libc::poll(&raw mut server, 1, -1) } < 1 {}
+    std::process::exit(1);
+}
+
 pub(crate) fn run_worker() -> Result<()> {
     #[cfg(windows)]
     crate::studio::audio::keep_standard_handles_private();
+    #[cfg(unix)]
+    thread::spawn(end_with_server);
     let token =
         std::env::var(WORKER_TOKEN_ENV).context("mcp-worker must be started by `rbx mcp`")?;
     let version = if std::env::var_os("RENIUM_MCP_VERSION_FRAME").is_some() {
