@@ -6598,8 +6598,8 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     };
     let wanted = taken_from.as_ref().unwrap_or(&args.view);
     // On a Mac the window's picture has its frame around the view.
-    let only_the_view = (cfg!(target_os = "macos") && args.like.is_some())
-        .then(|| anyhow!("--like measures the 3D view alone"));
+    let only_the_view = (cfg!(target_os = "macos") && (args.like.is_some() || args.size.is_some()))
+        .then(|| anyhow!("--like and --size take the 3D view alone"));
     let refused = only_the_view.or_else(|| input_inject::preflight_capture_access().err());
     let source = if let Some(refused) = refused {
         anyhow::ensure!(
@@ -6700,6 +6700,9 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     }
     if let Some(info) = picture.gui {
         result["gui"] = info;
+    }
+    if let Some(languages) = picture.languages {
+        result["languages"] = languages;
     }
     if let Some(likeness) = picture.likeness {
         result["design"] = likeness;
@@ -7300,7 +7303,7 @@ pub(crate) fn shot_command(args: ShotArgs) -> Result<()> {
             "studio": args.studio,
             "client": args.client,
             "view": args.view,
-            "preview":args.preview,"previewSet":args.preview_set,"crop":args.crop,"annotate":args.annotate,"waitAssets":args.wait_assets,"like":args.like.map(absolute_from_cwd),
+            "preview":args.preview,"previewSet":args.preview_set,"languages":args.languages,"crop":args.crop,"size":args.size,"annotate":args.annotate,"waitAssets":args.wait_assets,"like":args.like.map(absolute_from_cwd),
             "noSettle": args.no_settle,
         }),
         &args.bridge,

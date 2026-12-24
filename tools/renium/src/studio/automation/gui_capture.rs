@@ -86,6 +86,8 @@ pub(super) struct Picture {
     pub(super) wrong: Vec<(f64, String)>,
     /// What `--like` measured.
     pub(super) likeness: Option<Value>,
+    /// What each language does to a preview.
+    pub(super) languages: Option<Value>,
 }
 
 /// `see` tells what the captured runtime sees, in the preview a token names;
@@ -105,6 +107,7 @@ pub(super) fn capture(
         && args.annotate.is_none()
         && args.wait_assets.is_none()
         && args.like.is_none()
+        && args.size.is_none()
     {
         #[cfg(target_os = "macos")]
         if let (Source::Window(window), None) = (source, view) {
@@ -116,6 +119,7 @@ pub(super) fn capture(
                 shows_the_screen: false,
                 wrong: looks::lines(&see(None), None),
                 likeness: None,
+                languages: None,
             });
         }
         let (width, height, pixels) = source.pixels(bridge, target, player, &Value::Null)?;
@@ -133,8 +137,10 @@ pub(super) fn capture(
             shows_the_screen: has_its_shape(&seen, (width, height)),
             wrong: looks::lines(&seen, Some((width, height, &pixels))),
             likeness: None,
+            languages: None,
         });
     }
+    let size = args.size.as_deref().map(device::resolution).transpose()?;
     let wait = args.wait_assets.unwrap_or_default();
     anyhow::ensure!(
         (0.0..=60.).contains(&wait),
@@ -156,6 +162,7 @@ pub(super) fn capture(
         json!({"preview":args.preview,"overrides":args.preview_set,"crop":args.crop,"annotate":args.annotate,"waitAssets":args.wait_assets}),
     )?;
     ensure_plugin_api_ok(&info)?;
+    let languages = in_languages(&args.languages, &info["token"], &call, &see)?;
     let prepared = Instant::now();
     let pixels = source.pixels(bridge, target, player, &info["token"]);
     let captured = Instant::now();
@@ -168,7 +175,13 @@ pub(super) fn capture(
     }
     let (width, height, mut pixels) = pixels?;
     let alone = source.is_the_view_alone();
-    let wrong = looks::lines(&seen, alone.then_some((width, height, &pixels[..])));
+    let (wrong, languages) = match languages {
+        Some((wrong, languages)) => (wrong, Some(languages)),
+        None => {
+            let picture = alone.then_some((width, height, &pixels[..]));
+            (looks::lines(&seen, picture), None)
+        }
+    };
     let drawn = (args.like.as_ref())
         .map(|file| crate::rbx::design::picture(file, (width, height)))
         .transpose()?;
@@ -180,19 +193,74 @@ pub(super) fn capture(
         crop(&mut info, width, height, &mut design)?;
         (pixels, (w, h)) = likeness::together((w, h, &pixels), &design);
     }
-    input_inject::write_png(output, w, h, &pixels, view)?;
+    if let Some(size) = size {
+        let to = (size.0 as usize, size.1 as usize);
+        let (cut, times) = crate::system::picture::cut_to(&pixels, (w as usize, h as usize), to);
+        if times > 1.01 {
+            info["enlarged"] = json!(format!(
+                "{times:.2} times, the view has {w}x{h} pixels: a larger Studio window gives a sharper picture"
+            ));
+        }
+        (pixels, (w, h)) = (cut, size);
+    }
+    input_inject::write_png(output, w, h, &pixels, view.filter(|_| size.is_none()))?;
     info["phasesMs"] = json!({"prepare":prepared.duration_since(started).as_millis(),"capture":captured.duration_since(prepared).as_millis(),"finish":captured.elapsed().as_millis()});
     Ok(Picture {
         width: w,
         height: h,
         shows_the_screen: alone
             && args.crop.is_none()
+            && size.is_none()
             && w == width
             && has_its_shape(&info, (width, height)),
         gui: Some(info),
         wrong,
         likeness,
+        languages,
     })
+}
+
+type Lines = Vec<(f64, String)>;
+
+/// Shows a preview in one language after the other: what is wrong with it as
+/// it is, and what each language adds to that.
+fn in_languages(
+    languages: &[String],
+    token: &Value,
+    call: &impl Fn(Value) -> Result<Value>,
+    see: &impl Fn(Option<&Value>) -> Value,
+) -> Result<Option<(Lines, Value)>> {
+    if languages.is_empty() {
+        return Ok(None);
+    }
+    let kind = |line: &str| line.replace(|letter: char| letter.is_ascii_digit(), "");
+    let wrong = looks::lines(&see(Some(token)), None);
+    let known = wrong.iter().map(|(_, line)| kind(line)).collect::<Vec<_>>();
+    let mut told = Map::new();
+    for language in languages {
+        let shown = call(json!({ "token": token, "language": language }))?;
+        ensure_plugin_api_ok(&shown)?;
+        let mut lines = looks::lines(&see(Some(token)), None);
+        lines.retain(|(_, line)| !known.contains(&kind(line)));
+        lines.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut lines = lines.into_iter().map(|(_, line)| line).collect::<Vec<_>>();
+        let (texts, untranslated) = (&shown["texts"], &shown["untranslated"]);
+        if *untranslated != 0 {
+            let named = shown["named"].as_array().into_iter().flatten();
+            let named = named.filter_map(Value::as_str).collect::<Vec<_>>();
+            lines.push(format!(
+                "no LocalizationTable has {untranslated} of its {texts} texts: {}",
+                named.join(", ")
+            ));
+        }
+        let lines = if lines.is_empty() {
+            json!("nothing wrong")
+        } else {
+            json!(lines)
+        };
+        told.insert(language.clone(), lines);
+    }
+    Ok(Some((wrong, Value::Object(told))))
 }
 
 fn has_its_shape(screen: &Value, (width, height): (u32, u32)) -> bool {
@@ -260,6 +328,46 @@ fn a_capture_of_the_whole_screen_gives_click_points() {
         assert_eq!(has_its_shape(&info, captured), shows, "{screen:?}");
     }
     assert!(!has_its_shape(&json!({"ok":false}), (800, 600)));
+}
+
+#[test]
+fn a_language_tells_only_what_it_makes_wrong() {
+    let shown = std::cell::RefCell::new(String::new());
+    let call = |request: Value| {
+        shown.replace(request["language"].as_str().unwrap().to_string());
+        let lacks = request["language"] == "ar";
+        Ok(json!({
+            "ok": true, "texts": 9, "untranslated": i32::from(lacks),
+            "named": if lacks { json!(["Buy"]) } else { json!([]) },
+        }))
+    };
+    let see = |_: Option<&Value>| {
+        let own = json!({ "t": "Shop.Close: 20x20 px, too small to tap", "w": 50 });
+        let title = json!({ "t": "Shop.Title: text is cut off", "w": 80 });
+        let close = json!({ "t": "Shop.Close: 21x20 px, too small to tap", "w": 50 });
+        match shown.borrow().as_str() {
+            "de" => json!({ "lines": [close, title] }),
+            _ => json!({ "lines": [own] }),
+        }
+    };
+    let languages = ["de", "ar", "fr"].map(str::to_string);
+    let (wrong, told) = in_languages(&languages, &json!("t"), &call, &see)
+        .unwrap()
+        .unwrap();
+    assert_eq!(wrong.len(), 1);
+    assert_eq!(
+        told,
+        json!({
+            "de": ["Shop.Title: text is cut off"],
+            "ar": ["no LocalizationTable has 1 of its 9 texts: Buy"],
+            "fr": "nothing wrong",
+        })
+    );
+    assert!(
+        in_languages(&[], &json!("t"), &call, &see)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]

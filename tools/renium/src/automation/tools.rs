@@ -493,15 +493,19 @@ fn push_hit_line(text: &mut String, hit: &Value, range: Option<&str>) {
     };
     match range {
         Some(range) => text.push_str(&format!("{range}{mark} ")),
-        None => text.push_str(&format!("{}{mark} ", hit["line"])),
+        None => {
+            let line = hit["line"].as_str().map(str::to_string);
+            let line = line.unwrap_or_else(|| hit["line"].to_string());
+            text.push_str(&format!("{line}{mark} "));
+        }
     }
     match line.char_indices().nth(HIT_TEXT_LIMIT) {
-        Some(_) => {
+        Some(_) if hit["whole"] != json!(true) => {
             let indentation = whole.len() - whole.trim_start().len();
             let at = hit["at"].as_u64().unwrap_or(0) as usize;
             text.push_str(&excerpt(line, at.saturating_sub(indentation)));
         }
-        None => text.push_str(line),
+        _ => text.push_str(line),
     }
     push_mark(text, hit);
     text.push('\n');
@@ -781,6 +785,9 @@ pub(crate) fn script_grep_command(
     }
     if args.unkept {
         return print_script_hits(super::remotes::unkept(&root, &source, &args));
+    }
+    if args.untranslated {
+        return print_script_hits(super::texts::untranslated(&root, &source, &args));
     }
     if args.backdoors {
         return print_script_hits(super::backdoors::backdoors(&root, &source, &args));
