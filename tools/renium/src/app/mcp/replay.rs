@@ -158,15 +158,17 @@ fn without_earlier_saves(args: &mut [String]) {
 /// Captures get a file of their own again, not the one this call named.
 fn without_capture_names(args: &mut Vec<String>) {
     let media = |name: &str| is_image_file_name(name) || name.ends_with(".mp4");
-    let captures = matches!(
-        step_subcommand(args),
-        Some((_, "sc" | "shot" | "screenshot" | "rs" | "record-start"))
-    );
+    let written = match queue::read(args) {
+        Ok(Commands::Shot(shot)) => shot.path,
+        Ok(Commands::RecordStart(record)) => record.output,
+        _ => None,
+    };
     let (mut at, mut shot) = (0, false);
     while at < args.len() {
         let (flag, value) = args[at].split_once('=').unwrap_or((&args[at], ""));
         let takes = matches!(flag, "--shot" | "-o" | "--output");
-        let words = if takes && media(value) || captures && media(&args[at]) {
+        let names = written.as_deref() == Some(Path::new(&args[at]));
+        let words = if takes && media(value) || names {
             1
         } else if takes && args.get(at + 1).is_some_and(|next| media(next)) {
             2
@@ -202,6 +204,12 @@ fn repeatable(line: &Line, cwd: &Path, playing: bool) -> Option<Line> {
                     return None;
                 }
             }
+        }
+        Commands::Shot(shot)
+            if (shot.studio || !playing && !shot.client && shot.player.is_none())
+                && shot.run.as_deref().is_some_and(builds) =>
+        {
+            return None;
         }
         Commands::Do(_)
         | Commands::Help(_)
@@ -274,8 +282,8 @@ impl Memory {
     }
 }
 
-/// A restart goes on with the saves, players and device of the start before
-/// it: what the session of a start has and its line does not say.
+/// A restart goes on with the saves, players, device and network of the start
+/// before it: what the session of a start has and its line does not say.
 fn note_session(open: &mut Open, args: &[String], text: &str) -> Started {
     let mut started = Started::default();
     if is_play_stop_step(args) {
@@ -293,6 +301,7 @@ fn note_session(open: &mut Open, args: &[String], text: &str) -> Started {
         take(&PLAYERS, players.map(|players| players.to_string()));
         let device = answer["device"]["device"]["name"].as_str();
         take(&["--device"], device.map(str::to_owned));
+        take(&["--net"], answer["net"].as_str().map(str::to_owned));
         let running = answer["alreadyRunning"] == true;
         started.joined = running || separate && option_value(args, &["--saves"]) != "fresh";
         let session = || Session {
@@ -419,7 +428,7 @@ fn renew(args: &mut Vec<String>, running: bool) {
 /// Whether a session that is already open can stand in for the one the check
 /// starts.
 fn joinable(steps: &[Line], place: &str) -> bool {
-    const OWN_SESSION: [&str; 10] = [
+    const OWN_SESSION: [&str; 11] = [
         "--fixture",
         "--setup",
         "--teardown",
@@ -429,6 +438,7 @@ fn joinable(steps: &[Line], place: &str) -> bool {
         "--mode",
         "--saves",
         "--device",
+        "--net",
         "--at",
     ];
     let mut starts = steps
@@ -1341,10 +1351,15 @@ mod tests {
             "sr A",
             "l --edit Instance.new('Part',workspace)",
             "l --edit return(#workspace:GetChildren())",
+            "sc --frames-ms 0 --run Instance.new('Part',workspace)",
+            "sc --frames-ms 0,90 --run workspace.Fire:Emit(9)",
             "test --push A.luau B.luau --until X --shot a.png -t 5",
             "play -r --device iPad --saves copy",
             "lc return(1)",
             "sc -p 1 -o out/a.png",
+            "sc -p 1 --like design.png",
+            "sc -p 1 --like=design.png out/a.png",
+            "sc -p 1 --frames-ms 0 --run Instance.new('Part',workspace)",
             "inp -p 1 --shot=b.png click Shop wait 1",
             "ps",
             "play -x",
@@ -1362,15 +1377,19 @@ mod tests {
             kept.collect::<Vec<_>>(),
             [
                 "l --edit return(#workspace:GetChildren())",
+                "sc --frames-ms 0,90 --run workspace.Fire:Emit(9)",
                 "test --until X -t 5 --shot",
                 "play -r --device iPad --saves copy",
                 "lc return(1)",
                 "sc -p 1",
+                "sc -p 1 --like design.png",
+                "sc -p 1 --like=design.png",
+                "sc -p 1 --frames-ms 0 --run Instance.new('Part',workspace)",
                 "inp -p 1 click Shop wait 1 --shot",
                 "play -x",
             ]
         );
-        assert_eq!(left, [1, 2, 3, 10]);
+        assert_eq!(left, [1, 2, 3, 5, 15]);
     }
 
     #[test]
@@ -1399,14 +1418,12 @@ mod tests {
         );
         assert_eq!(starts(&["l return(1)"], &open), "play -r -p 2");
         let again = line("play -r", None).args;
-        let answer = r#"{"launchNonce":"b","players":2,"saves":{"separate":true},"device":{"device":{"name":"iPad"}}}"#;
+        let answer = r#"{"launchNonce":"b","players":2,"saves":{"separate":true},"net":"high","device":{"device":{"name":"iPad"}}}"#;
         let started = note_session(&mut open, &again, answer);
-        assert_eq!(started.taken.join(" "), "--saves copy -p 2 --device iPad");
+        let taken = "--saves copy -p 2 --device iPad --net high";
+        assert_eq!(started.taken.join(" "), taken);
         assert!(started.joined);
-        assert_eq!(
-            starts(&["l return(1)"], &open),
-            "play -r --saves copy -p 2 --device iPad"
-        );
+        assert_eq!(starts(&["l return(1)"], &open), format!("play -r {taken}"));
         note_session(&mut open, &line("play -x", None).args, "");
         assert_eq!(starts(&["l return(1)"], &open), "l return(1)");
     }

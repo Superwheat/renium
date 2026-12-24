@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::cloud::{API_ROOT, read_many};
 
-const ASKED_AT_ONCE: usize = 16;
+pub(super) const ASKED_AT_ONCE: usize = 16;
 
 /// The types the Creator Store searches.
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -89,7 +89,7 @@ fn address(id: u64) -> String {
 /// What `url` answers anyone, an error status included. An edit goes on
 /// without its check when that takes too long.
 #[cfg(not(test))]
-fn public(url: &str) -> Result<Value> {
+pub(super) fn public(url: &str) -> Result<Value> {
     const ANSWER_WITHIN: std::time::Duration = std::time::Duration::from_secs(3);
     let response = match crate::cloud::agent().get(url).timeout(ANSWER_WITHIN).call() {
         Ok(response) | Err(ureq::Error::Status(_, response)) => response,
@@ -100,7 +100,7 @@ fn public(url: &str) -> Result<Value> {
 }
 
 #[cfg(test)]
-use tests::public;
+pub(super) use tests::public;
 
 /// The Creator Store's record of the asset `id`.
 fn store_record(id: u64) -> Result<Value> {
@@ -226,6 +226,25 @@ fn finds(kind: &str) -> &'static str {
 pub(crate) struct Assets(HashMap<u64, Option<Asset>>);
 
 impl Assets {
+    /// What each of `ids` is, for a list of them.
+    pub(crate) fn records(ids: &[u64]) -> Vec<Value> {
+        let Self(told) = Self::asked(ids.iter().copied());
+        let record = |id: &u64| {
+            let Some(asset) = told.get(id) else {
+                return json!({ "id": id, "problem": "Roblox did not answer" });
+            };
+            let Some(asset) = asset else {
+                return json!({ "id": id, "problem": "Roblox has no such asset" });
+            };
+            let mut record = json!({ "id": id, "name": asset.name, "type": asset.kind });
+            if let Some(image) = asset.image {
+                record["textureId"] = json!(image);
+            }
+            record
+        };
+        ids.iter().map(record).collect()
+    }
+
     fn asked(ids: impl IntoIterator<Item = u64>) -> Self {
         let ids = ids.into_iter().collect::<BTreeSet<_>>();
         let ids = ids.into_iter().collect::<Vec<_>>();
@@ -425,7 +444,7 @@ mod tests {
     use super::*;
 
     /// Answers in the form of Roblox's own, for a few ids.
-    pub(super) fn public(url: &str) -> Result<Value> {
+    pub(in crate::cloud::assets) fn public(url: &str) -> Result<Value> {
         let mut ids = url.split('/').filter_map(|part| part.parse::<u64>().ok());
         let id = ids.next_back().unwrap();
         if url.contains("/toolbox-service/") {
@@ -459,7 +478,15 @@ mod tests {
             assert_eq!(listed_ids(words), None, "{words}");
         }
         let ids = listed_ids("rbxassetid://901, 904 999,1").unwrap();
-        assert_eq!(ids, [901, 904, 999, 1]);
+        assert_eq!(
+            Assets::records(&ids),
+            [
+                json!({ "id": 901, "name": "Coin", "type": "Decal", "textureId": 911 }),
+                json!({ "id": 904, "name": "Punch", "type": "Audio" }),
+                json!({ "id": 999, "problem": "Roblox has no such asset" }),
+                json!({ "id": 1, "problem": "Roblox did not answer" }),
+            ]
+        );
     }
 
     #[test]

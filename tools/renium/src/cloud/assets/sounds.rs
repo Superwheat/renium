@@ -41,7 +41,7 @@ return out";
 
 /// Adds to each of `records`, which name sounds by `id`, what the open Studio
 /// measures. False when no Studio is open.
-pub(crate) fn measure(records: &mut [Value]) -> Result<bool> {
+pub(crate) fn measure(records: &mut [&mut Value]) -> Result<bool> {
     let ids = records.iter().map(|record| record["id"].to_string());
     let code = format!(
         "local ids = {{ {} }}{MEASURE}",
@@ -87,7 +87,7 @@ mod tests {
             ]] })
         }));
         let mut records = [11, 12, 13].map(|id| json!({ "id": id }));
-        let measured = measure(&mut records);
+        let measured = measure(&mut records.iter_mut().collect::<Vec<_>>());
         crate::daemon::TEST_DAEMON.set(None);
         assert!(measured.unwrap());
         assert_eq!(

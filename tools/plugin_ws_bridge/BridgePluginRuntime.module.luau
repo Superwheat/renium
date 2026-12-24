@@ -438,11 +438,15 @@ function BridgePluginRuntime.start(context)
 		transactionExpectations[transactionId] = nil
 		task.defer(Config.studioChanges.endSuppress)
 	end
+	local networkSimulation = requireChildModule("BridgeNetworkSimulation").create(function()
+		return settings():GetService("NetworkSettings")
+	end)
 	local BridgePerformance = requireChildModule("BridgePerformance")
 	local function watchDrawing()
 		return if RunService:IsClient() then BridgePerformance.watchDrawing(RunService, os.clock) else function() end
 	end
 	local RuntimeApi = requireChildModule("BridgeRuntimeApi").create(plugin, {
+		networkSimulation = networkSimulation,
 		watchDrawing = watchDrawing,
 		runtimeId = Config.bridgeRuntimeId,
 		bridgeRole = Config.bridgeRole,
@@ -492,6 +496,7 @@ function BridgePluginRuntime.start(context)
 		end,
 	})
 	Config.looks = requireChildModule("BridgeLooks").create({
+		effects = requireChildModule("BridgeEffects"),
 		rigFaults = motion.rigFaults,
 		rules = requireChildModule("BridgeUiFaults"),
 		screenArea = RuntimeApi.guiScreenArea,
@@ -518,6 +523,7 @@ function BridgePluginRuntime.start(context)
 		box = Config.looks.box,
 		motion = motion,
 		load = Config.looks.load,
+		effects = requireChildModule("BridgeEffects"),
 		ground = requireChildModule("BridgeWalk").ground,
 		move = Config.moveQuietly,
 		pathOf = RuntimeApi.pathOf,
@@ -539,9 +545,6 @@ function BridgePluginRuntime.start(context)
 		withoutUndo = requireChildModule("BridgeRun").withoutUndo,
 	})
 	local Publish = requireChildModule("BridgePublish")
-	local networkSimulation = requireChildModule("BridgeNetworkSimulation").create(function()
-		return settings():GetService("NetworkSettings")
-	end)
 	local renderQuality = requireChildModule("BridgeRenderQuality").create(function()
 		return settings():GetService("RenderSettings")
 	end, function()
@@ -4751,7 +4754,7 @@ function BridgePluginRuntime.start(context)
 	Config.bridgeMethodHandlers.findModules = RuntimeApi.findModules
 	if Config.bridgeRole == "play-client" then
 		local ownPlayer = requireChildModule("BridgePlayer").create(RuntimeApi.coveredBy)
-		local readScreen, followScreen = requireChildModule("BridgeScreen").create(RuntimeApi.gui)
+		local readScreen, followScreen = requireChildModule("BridgeScreen").create(RuntimeApi.gui, requireChildModule("BridgeMotion").followSounds)
 		Config.bridgeMethodHandlers.playerState = ownPlayer.playerState
 		Config.bridgeMethodHandlers.readScreen = readScreen
 		Config.bridgeMethodHandlers.getGuiInventory = function(p)

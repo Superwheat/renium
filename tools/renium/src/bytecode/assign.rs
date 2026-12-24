@@ -220,7 +220,8 @@ fn read_name<'a>(
     name: &'a str,
     scope: PropertyScope,
 ) -> Named<'a> {
-    let (name, scope) = match name.strip_prefix('@') {
+    let attribute = (name.strip_prefix('@')).or_else(|| name.strip_prefix("Attributes."));
+    let (name, scope) = match attribute {
         Some(name) => (name, PropertyScope::Attribute),
         None => (name, scope),
     };

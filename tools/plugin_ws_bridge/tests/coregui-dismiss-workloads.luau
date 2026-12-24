@@ -595,8 +595,6 @@ local runtimeGame = {
 	GetChildren = function() return { players, services.Workspace } end,
 	GetAttribute = function() return nil end,
 	SetAttribute = function() end,
-	QueryDescendants = function(_, class) return services.Workspace:QueryDescendants(class) end,
-	DescendantAdded = newSignal(),
 }
 local codec = {}
 local RuntimeApi = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeRuntimeApi.module.luau"), {
@@ -997,7 +995,7 @@ do
 end
 
 do
-	local sampler
+	local sampler, soundStarts
 	local readScreen, follow = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeScreen.module.luau"), {
 		environment = {
 			game = runtimeGame,
@@ -1012,7 +1010,10 @@ do
 				wait = coroutine.yield,
 			},
 		},
-	})().create(api.gui)
+	})().create(api.gui, function(started)
+		soundStarts = started
+		return {}
+	end)
 	local heartbeat = services.RunService.Heartbeat
 	local onFrame, sampledAt
 	local beat = newSignal()
@@ -1156,18 +1157,17 @@ do
 
 	stage()
 	local function sound(name, id, props)
-		local made = new("Sound", services.Workspace, { Name = name, SoundId = `rbxassetid://{id}`, Volume = 0.5, PlaybackLoudness = 0, TimeLength = 0.2, Played = newSignal(), Playing = false })
+		local made = new("Sound", services.Workspace, { Name = name, SoundId = `rbxassetid://{id}`, Volume = 0.5, PlaybackLoudness = 0, TimeLength = 0.2 })
 		for key, value in props or {} do
 			made[key] = value
 		end
 		return made
 	end
-	local tick, steps = sound("Click", 1, { SoundGroup = new("SoundGroup", nil, { Volume = 0.5 }) }), sound("Steps", 2, { SoundId = "rbxasset://steps.mp3" })
+	local tick = sound("Click", 1, { SoundGroup = new("SoundGroup", nil, { Volume = 0.5 }) })
 	buy.MouseButton1Click:Connect(function()
-		tick.Played:Fire()
-		steps.Played:Fire()
+		soundStarts(tick)
 		tick.PlaybackLoudness = 310.4
-		runtimeGame.DescendantAdded:Fire(sound("Gone", 3, { Playing = true, TimeLength = 0 }))
+		soundStarts(sound("Gone", 3, { TimeLength = 0 }))
 	end)
 	result = input(click)
 	assert(

@@ -8,8 +8,7 @@ local MOST_NAMED = 12
 -- A model wider than this is a place that holds things, not one of them.
 local ONE_THING = 80
 local MOST_CHANGES = 2000
--- How far out an effect still is something around the thing.
-local WIDEST_EFFECT = 16
+-- How far off particles are still looked at for a picture of a running game.
 local SEEN_EFFECT = 100
 local MOST_LOADED = 300
 -- What of a thing the picture has to wait for.
@@ -18,6 +17,9 @@ local CONTENTS = {
 	SpecialMesh = { "MeshId", "TextureId" },
 	Decal = { "Texture" },
 	Texture = { "Texture" },
+	ParticleEmitter = { "Texture" },
+	Beam = { "Texture" },
+	Trail = { "Texture" },
 }
 local ROBLOX_SCREENS = { TouchGui = true, Freecam = true, BubbleChat = true, Chat = true }
 local DEFAULT_GRAY = Color3.fromRGB(163, 162, 165)
@@ -63,35 +65,9 @@ function BridgeLooks.wrongInWorld(thing, say)
 	end
 end
 
-local function withDescendants(thing)
-	local all = thing:GetDescendants()
-	table.insert(all, thing)
-	return all
-end
-
--- Where the particles of an emitter get to before they fade, from the place
--- they leave: their ways to the middle and the rim of the cone they fly in.
-local function particleEnds(emitter, frame: CFrame): { Vector3 }
-	local seconds, drag = 0.7 * emitter.Lifetime.Max, emitter.Drag
-	local far = emitter.Speed.Max * (if drag > 0 then (1 - 2 ^ (-drag * seconds)) / (drag * math.log(2)) else seconds)
-	local fall = emitter.Acceleration * seconds * seconds / 2
-	local ends = { frame.Position }
-	for across = -1, 1, 0.5 do
-		for along = -1, 1, 0.5 do
-			local spread = CFrame.Angles(math.rad(across * emitter.SpreadAngle.X), 0, math.rad(along * emitter.SpreadAngle.Y))
-			local out = Vector3.FromNormalId(emitter.EmissionDirection)
-			-- The spread is around the two axes beside the way out.
-			local turned = CFrame.fromMatrix(Vector3.zero, Vector3.new(out.Y, out.Z, out.X), out) * spread * Vector3.yAxis
-			local way = frame:VectorToWorldSpace(turned) * far + fall
-			table.insert(ends, frame.Position + (if way.Magnitude > WIDEST_EFFECT then way.Unit * WIDEST_EFFECT else way))
-		end
-	end
-	return ends
-end
-
--- `context`: `rules` is BridgeUiFaults, `screenArea` and `pathOf` are the
--- runtime's own, `find(path)` gives an instance or nil and an error,
--- `rigFaults` is BridgeMotion's.
+-- `context`: `rules` is BridgeUiFaults and `effects` BridgeEffects,
+-- `screenArea` and `pathOf` are the runtime's own, `find(path)` gives an
+-- instance or nil and an error, `rigFaults` is BridgeMotion's.
 function BridgeLooks.create(context)
 	local RunService = game:GetService("RunService")
 	local ContentProvider = game:GetService("ContentProvider")
@@ -553,89 +529,58 @@ function BridgeLooks.create(context)
 		return frame * CFrame.new((low + high) / 2), high - low
 	end
 
-	-- What the effects of a thing fill, each as a box. One that is off belongs
-	-- to it only when it is asked for by itself: `Emit` shows it.
-	local function effectsOf(target, named: boolean)
-		local boxes = {}
-		local function add(points, reach: number)
-			local low, high = points[1], points[1]
-			for _, point in points do
-				low, high = low:Min(point), high:Max(point)
-			end
-			table.insert(boxes, { CFrame = CFrame.new((low + high) / 2), Size = high - low + Vector3.one * 2 * reach })
-		end
-		local function widest(sequence): number
-			local most = 0
-			for _, point in sequence.Keypoints do
-				most = math.max(most, point.Value + point.Envelope)
-			end
-			return most
-		end
-		for _, effect in withDescendants(target) do
-			local holder = effect.Parent
-			if effect:IsA("ParticleEmitter") and (named or effect.Enabled) and (holder:IsA("Attachment") or holder:IsA("BasePart")) then
-				local part = holder:IsA("BasePart")
-				local ends = particleEnds(effect, if part then holder.CFrame else holder.WorldCFrame)
-				add(ends, widest(effect.Size) / 2 + (if part then holder.Size.Magnitude / 2 else 0))
-			elseif (effect:IsA("Beam") or effect:IsA("Trail")) and (named or effect.Enabled) then
-				local first, second = effect.Attachment0, effect.Attachment1
-				if first == nil or second == nil then
-					continue
-				end
-				local from, to = first.WorldPosition, second.WorldPosition
-				if effect:IsA("Trail") then
-					local base = first:FindFirstAncestorWhichIsA("BasePart")
-					local behind = if base then base.AssemblyLinearVelocity * -effect.Lifetime else Vector3.zero
-					behind = if behind.Magnitude > WIDEST_EFFECT then behind.Unit * WIDEST_EFFECT else behind
-					add({ from, to, from + behind, to + behind }, 0)
-				elseif named or (to - from).Magnitude <= WIDEST_EFFECT then
-					local points = {}
-					local bend, back = from + first.WorldAxis * effect.CurveSize0, to - second.WorldAxis * effect.CurveSize1
-					for step = 0, 1, 0.25 do
-						local start, turn, finish = from:Lerp(bend, step), bend:Lerp(back, step), back:Lerp(to, step)
-						table.insert(points, start:Lerp(turn, step):Lerp(turn:Lerp(finish, step), step))
-					end
-					add(points, math.max(effect.Width0, effect.Width1) / 2)
-				end
-			end
-		end
-		return boxes
-	end
-
-	-- The place and size of the visible parts with their effects, and of the
-	-- parts alone in the space of the first.
+	-- With what its effects reach, as far as the thing itself stays easy to see,
+	-- and then the middle and size of the thing alone in that box.
 	function api.box(target)
 		local parts = partsOf(target)
-		if #parts == 0 and target:IsA("Attachment") then
-			parts = { { CFrame = CFrame.new(target.WorldPosition), Size = Vector3.one * 4 } }
+		local box, size = boxOf(target, parts)
+		local low, high = context.effects.reach(context.effects.of(target))
+		if low == nil then
+			return box, size
+		elseif #parts == 0 then
+			return CFrame.new((low + high) / 2), high - low, Vector3.zero, Vector3.one
 		end
-		local place, size = boxOf(target, parts)
-		local effects = effectsOf(target, place == nil or target:IsA("Attachment"))
-		local box, whole = boxOf(target, table.move(effects, 1, #effects, #parts + 1, parts))
-		if place == nil then
-			return box, whole, Vector3.zero, Vector3.one
+		local half = size / 2
+		local most = half + Vector3.one * math.max(size.X, size.Y, size.Z)
+		local least, greatest = -half, half
+		for corner = 0, 7 do
+			local at = box:PointToObjectSpace(Vector3.new(
+				if corner % 2 == 0 then low.X else high.X,
+				if corner // 2 % 2 == 0 then low.Y else high.Y,
+				if corner // 4 == 0 then low.Z else high.Z
+			))
+			at = at:Max(-most):Min(most)
+			least, greatest = least:Min(at), greatest:Max(at)
 		end
-		return box, whole, box:PointToObjectSpace(place.Position), size
+		local middle = (least + greatest) / 2
+		return box * CFrame.new(middle), greatest - least, -middle, size
 	end
 
 	-- Waits up to `seconds` for what `target` is drawn with. Returns how much of
 	-- it is still on its way.
 	function api.load(target, seconds: number): number
 		local waiting, holders, asked = {}, {}, {}
-		for _, part in partsOf(target) do
-			for _, object in { part, table.unpack(part:GetChildren()) } do
-				for _, property in CONTENTS[object.ClassName] or {} do
-					local content = object[property]
-					if content ~= "" and not asked[content] and #holders < MOST_LOADED then
-						asked[content] = true
-						local status = fetchStatus(content)
-						if status == "None" or status == "Loading" then
-							table.insert(waiting, content)
-							table.insert(holders, object)
-						end
+		local function need(object)
+			for _, property in CONTENTS[object.ClassName] or {} do
+				local content = object[property]
+				if content ~= "" and not asked[content] and #holders < MOST_LOADED then
+					asked[content] = true
+					local status = fetchStatus(content)
+					if status == "None" or status == "Loading" then
+						table.insert(waiting, content)
+						table.insert(holders, object)
 					end
 				end
 			end
+		end
+		for _, part in partsOf(target) do
+			need(part)
+			for _, object in part:GetChildren() do
+				need(object)
+			end
+		end
+		for _, effect in context.effects.of(target) do
+			need(effect)
 		end
 		if #holders == 0 then
 			return 0
@@ -876,14 +821,49 @@ function BridgeLooks.create(context)
 	local function emittersIn(things)
 		local found = {}
 		for _, thing in things do
-			if thing:IsA("ParticleEmitter") then
-				table.insert(found, thing)
-			end
-			for _, emitter in thing:QueryDescendants("ParticleEmitter") do
-				table.insert(found, emitter)
+			for _, effect in context.effects.of(thing) do
+				if effect:IsA("ParticleEmitter") then
+					table.insert(found, effect)
+				end
 			end
 		end
 		return found
+	end
+
+	-- What an effect or a material of `target` was meant to show and does not.
+	local function unshown(target)
+		local faults = {}
+		local function sayOf(element)
+			return function(weight, text)
+				table.insert(faults, { element = element, weight = weight, text = text, group = text })
+			end
+		end
+		local stored = not target:IsDescendantOf(workspace)
+		for _, effect in context.effects.of(target) do
+			context.effects.wrong(effect, stored, fetchFailure, sayOf(effect))
+		end
+		for _, surface in target:QueryDescendants("SurfaceAppearance") do
+			if not surface.Parent:IsA("MeshPart") then
+				sayOf(surface)(68, `draws nothing: only a MeshPart takes a SurfaceAppearance, and its parent is a {surface.Parent.ClassName}`)
+			end
+		end
+		local materials, known = game:GetService("MaterialService"), {}
+		for _, part in partsOf(target) do
+			local variant = part.MaterialVariant
+			if variant ~= "" then
+				local key = `{part.Material.Name} {variant}`
+				if known[key] == nil then
+					known[key] = materials:GetMaterialVariant(part.Material, variant) ~= nil
+				end
+				if not known[key] then
+					sayOf(part)(66, `MaterialVariant {variant} does not show: MaterialService has none of that name for {part.Material.Name}`)
+				end
+			end
+		end
+		table.sort(faults, function(a, b)
+			return a.weight > b.weight
+		end)
+		return context.rules.lines(faults, context.pathOf, MOST_LINES)
 	end
 
 	-- A folder, a map or a village holds things: the models and parts in it.
@@ -1037,6 +1017,7 @@ function BridgeLooks.create(context)
 		if target then
 			local holds = target:IsA("Folder") or target == workspace or target:IsA("Model") and target:GetExtentsSize().Magnitude > ONE_THING
 			local lines = if holds then linesInside(target) else linesFor({ target }, onlySpawn(), "named")
+			table.move(unshown(target), 1, MOST_LINES, #lines + 1, lines)
 			if not holds or target:FindFirstChildOfClass("Humanoid") or target:FindFirstChildOfClass("AnimationController") then
 				table.move(context.rigFaults(target), 1, MOST_LINES, #lines + 1, lines)
 			end

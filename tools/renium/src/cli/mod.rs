@@ -32,6 +32,7 @@ use crate::daemon::transport::DEFAULT_DAEMON_CONTROL_PORT;
 use crate::project::config as project_config;
 use crate::project::workflows;
 use crate::roblox::services::{DEFAULT_SYNC_SERVICES, without_game};
+use crate::studio::automation::network::Preset;
 use crate::system::LockRecover;
 
 fn players_argument(value: &str) -> Result<u32, String> {
@@ -1617,6 +1618,11 @@ pub(super) struct ExecuteLuauArgs {
         conflicts_with = "collect"
     )]
     pub(super) arg: Vec<String>,
+    #[command(flatten)]
+    pub(super) at_once: AtOnceArgs,
+    /// The value `rbx lc --server` reads before and after the run.
+    #[arg(skip)]
+    pub(super) watched: Option<String>,
     #[arg(
         help = "Write the result to this file and print one line about it",
         short,
@@ -1674,6 +1680,16 @@ pub(super) struct ExecuteClientLuauArgs {
         conflicts_with = "collect"
     )]
     pub(super) arg: Vec<String>,
+    #[command(flatten)]
+    pub(super) at_once: AtOnceArgs,
+    #[arg(
+        help = "A value on the server, read before the run and once it has settled after it: 'me.leaderstats.Coins.Value', where `me` is this client",
+        long,
+        value_name = "LUAU",
+        allow_hyphen_values = true,
+        conflicts_with_all = ["collect", "detach"]
+    )]
+    pub(super) server: Option<String>,
     #[arg(
         help = "Write the result to this file and print one line about it",
         short,
@@ -1684,6 +1700,18 @@ pub(super) struct ExecuteClientLuauArgs {
     pub(super) out: Option<PathBuf>,
     #[command(flatten)]
     pub(super) runner: LuauRunnerArgs,
+}
+
+#[derive(Default, clap::Args)]
+pub(super) struct AtOnceArgs {
+    #[arg(
+        help = "Run the code N times at once and answer with how often each result came",
+        long,
+        value_name = "N",
+        value_parser = clap::value_parser!(u32).range(1..=1000),
+        conflicts_with_all = ["collect", "detach"]
+    )]
+    pub(super) times: Option<u32>,
 }
 
 impl ExecuteClientLuauArgs {
@@ -1776,6 +1804,8 @@ impl ExecuteClientLuauArgs {
             own_edit: false,
             timeout: self.timeout,
             arg: self.arg,
+            at_once: self.at_once,
+            watched: self.server,
             out: self.out,
             runner: self.runner,
         })
@@ -1899,7 +1929,7 @@ pub(super) struct StudioDeviceArgs {
 #[derive(Parser)]
 pub(super) struct AssetSearchArgs {
     #[arg(
-        help = "Search text; with --type Audio also the IDs of sounds, which are measured beside the results",
+        help = "Search text, or the ids of assets to tell what they are; sounds are measured in the open Studio",
         required = true
     )]
     pub(super) query: Vec<String>,
@@ -1919,6 +1949,12 @@ pub(super) struct AssetSearchArgs {
         long
     )]
     pub(super) details: bool,
+    #[arg(
+        help = "Show what the results look like, side by side in their order; pass FILE.png only to keep the picture",
+        long,
+        value_name = "FILE.png"
+    )]
+    pub(super) shot: Option<Option<PathBuf>>,
 }
 
 #[derive(Parser)]
@@ -2251,6 +2287,7 @@ pub(crate) enum SavesMode {
 }
 
 const SAVES_HELP: &str = "Data stores and memory stores the test changes: `copy` reads the real saves and keeps every change in a throwaway copy, which later starts go on with; `fresh` starts that copy over from the real saves; `real` changes the real saves, the default. A restart keeps the choice (Windows)";
+const NET_HELP: &str = "Delay, jitter and loss of every client of this test, loading included: a preset of `rbx net presets`, or off. Studio's own values return when Play ends";
 const SEED_HELP: &str = "Put this save into the copy after the last session ended and before this one starts; {id} is the user id of the first player, null takes the key away. Starts with --saves copy unless fresh is given (Windows)";
 const BLOCK_HTTP_HELP: &str = "With --saves copy or fresh: start a game that can send data to other sites, and let those requests fail";
 
@@ -2267,7 +2304,7 @@ pub(super) struct StartStopPlayArgs {
     #[arg(help = "Stop the session", short = 'x', long)]
     pub(super) stop: bool,
     #[arg(
-        help = "Stop the running session, then start it again as the last start was: its players and mode, --until and the other waits, --setup, --at, --device and --saves. A part given anew replaces that part; --plain drops them all but players and mode",
+        help = "Stop the running session, then start it again as the last start was: its players and mode, --until and the other waits, --setup, --at, --device, --net and --saves. A part given anew replaces that part; --plain drops them all but players and mode",
         short,
         long,
         conflicts_with = "stop"
@@ -2317,6 +2354,13 @@ pub(super) struct StartStopPlayArgs {
     pub(super) seed: Vec<Seed>,
     #[arg(help = BLOCK_HTTP_HELP, long)]
     pub(super) block_http: bool,
+    #[arg(
+        help = NET_HELP,
+        long,
+        value_name = "PRESET",
+        conflicts_with_all = ["stop", "add_players", "leave", "kill_orphans"]
+    )]
+    pub(super) net: Option<Preset>,
     #[arg(
         help = "After starting, wait until this Luau expression is true on the server, or on the client when it reads PlayerGui or LocalPlayer or is written in paths (Shop.Window, 'Shop.Title.Text~=\"\"')",
         long,
@@ -2563,6 +2607,8 @@ pub(super) struct TestPlayArgs {
     pub(super) seed: Vec<Seed>,
     #[arg(help = BLOCK_HTTP_HELP, long)]
     pub(super) block_http: bool,
+    #[arg(help = NET_HELP, long, value_name = "PRESET")]
+    pub(super) net: Option<Preset>,
     #[arg(
         help = "Stand the first player at this instance path or x,y,z before --until",
         long,
@@ -2669,6 +2715,7 @@ impl TestPlayArgs {
             saves: self.saves,
             seed: self.seed,
             block_http: self.block_http,
+            net: self.net,
             until: self.until,
             client_until: self.client_until,
             until_console: self.until_console,
@@ -3373,6 +3420,21 @@ pub(super) struct ShotArgs {
     pub(super) studio: bool,
     #[arg(help = "Capture a play client", long, conflicts_with = "studio")]
     pub(super) client: bool,
+    #[arg(
+        help = "Show these moments side by side, in ms from when the effect --look-at names is played or --run starts",
+        long,
+        value_name = "0,100,250,600",
+        conflicts_with_all = ["preview", "like", "crop", "annotate", "wait_assets", "output", "png"]
+    )]
+    pub(super) frames_ms: Option<String>,
+    #[arg(
+        help = "Luau to run in the client, or in Edit without Play, as --frames-ms starts to count",
+        long,
+        value_name = "LUAU",
+        requires = "frames_ms",
+        allow_hyphen_values = true
+    )]
+    pub(super) run: Option<String>,
     #[command(flatten)]
     pub(super) view: CameraArgs,
 }

@@ -15,6 +15,7 @@ use crate::studio::bridge::{BridgeServer, BridgeTarget};
 
 mod batch;
 pub(crate) mod named;
+pub(crate) mod pictures;
 pub(crate) mod sounds;
 pub(crate) use batch::{BatchOptions, prepare_batch};
 

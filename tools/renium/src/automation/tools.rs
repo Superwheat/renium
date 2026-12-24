@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use walkdir::WalkDir;
 
 use crate::app::mcp::checks::quoted;
-use crate::app::output::print_json_output;
+use crate::app::output::{automation_token, print_json_output};
 use crate::automation::luau_outline::{LuauPart, Part, luau_functions, luau_parts};
 use crate::automation::{BoundContext, Failure, op};
 use crate::bytecode::references::PlacedStores;
@@ -170,46 +170,79 @@ fn store_result(item: &Value, details: bool) -> Value {
 }
 
 pub(crate) fn asset_search_command(args: AssetSearchArgs) -> anyhow::Result<()> {
-    let sounds = matches!(args.asset_type, named::StoreType::Audio);
-    let asset_type = args.asset_type.to_possible_value();
-    let asset_type = asset_type.as_ref().map(PossibleValue::get_name);
-    let (mut records, mut words) = (Vec::new(), Vec::new());
+    let (mut ids, mut words) = (Vec::new(), Vec::new());
     for text in &args.query {
-        match named::listed_ids(text).filter(|_| sounds) {
-            Some(ids) => records.extend(ids.iter().map(|id| json!({ "id": id }))),
+        match named::listed_ids(text) {
+            Some(listed) => ids.extend(listed),
             None => words.push(text.as_str()),
         }
     }
-    let named = !records.is_empty();
-    let mut result = json!({});
-    if !words.is_empty() {
-        result = crate::cloud::assets::search(
-            &json!({
-                "scope": "creator-store",
-                "query": words.join(" "),
-                "assetType": asset_type,
-                "maxResults": args.limit,
-                "cursor": args.cursor,
-            }),
-            None,
-        )
-        .map_err(|failure| anyhow::anyhow!(failure.0.m))?;
-        let found = items(&result, "results").iter();
-        records.extend(found.map(|item| store_result(item, args.details)));
-    }
-    result["assetType"] = json!(asset_type);
-    if sounds && !records.is_empty() {
-        match crate::cloud::assets::sounds::measure(&mut records) {
-            Ok(false) if named => anyhow::bail!(
-                "Sounds are measured in Studio and none is open for this project. Open it with rbx so"
-            ),
-            Err(error) if named => return Err(error),
-            Err(error) => result["measureError"] = json!(format!("{error:#}")),
+    let mut result = match words.is_empty() {
+        true => json!({}),
+        false => store_search(&args, &words.join(" "))?,
+    };
+    let mut records = named::Assets::records(&ids);
+    let given = records.len();
+    records.extend(items(&result, "results").iter().cloned());
+    let found_sounds = result["assetType"] == "Audio";
+    let mut sounds = (records.iter_mut().enumerate())
+        .filter(|(at, record)| record["type"] == "Audio" || *at >= given && found_sounds)
+        .map(|(_, record)| record)
+        .collect::<Vec<_>>();
+    if !sounds.is_empty() {
+        match crate::cloud::assets::sounds::measure(&mut sounds) {
+            Ok(false) if given > 0 => {
+                result["notMeasured"] = json!(
+                    "sounds are measured in Studio and none is open for this project; open it with rbx so"
+                );
+            }
+            Err(error) => result["notMeasured"] = json!(format!("{error:#}")),
             Ok(_) => {}
+        }
+    }
+    if let Some(shot) = args.shot {
+        let shown = |record: &Value| record["textureId"].as_u64().or(record["id"].as_u64());
+        let ids = (records.iter().enumerate())
+            .filter(|(_, record)| record["problem"].is_null())
+            .filter_map(|(index, record)| Some((index + 1, shown(record)?)))
+            .collect::<Vec<_>>();
+        anyhow::ensure!(!ids.is_empty(), "Nothing was found for {:?}", args.query);
+        let output = match shot {
+            Some(file) => std::path::absolute(file)?,
+            None => {
+                crate::system::captures::new_file(&format!("{}.png", automation_token("assets")))?
+            }
+        };
+        let missing = crate::cloud::assets::pictures::sheet(&ids, &output)?;
+        result["shot"] = json!(output);
+        if !missing.is_empty() {
+            result["noPicture"] = json!(missing);
         }
     }
     result["results"] = json!(records);
     print_json_output(&result, false)
+}
+
+fn store_search(args: &AssetSearchArgs, words: &str) -> anyhow::Result<Value> {
+    let asset_type = args.asset_type.to_possible_value();
+    let asset_type = asset_type.as_ref().map(PossibleValue::get_name);
+    let mut result = crate::cloud::assets::search(
+        &json!({
+            "scope": "creator-store",
+            "query": words,
+            "assetType": asset_type,
+            "maxResults": args.limit,
+            "cursor": args.cursor,
+        }),
+        None,
+    )
+    .map_err(|failure| anyhow::anyhow!(failure.0.m))?;
+    result["assetType"] = json!(asset_type);
+    let records = (items(&result, "results").iter())
+        .map(|item| store_result(item, args.details))
+        .collect::<Vec<_>>();
+    result["results"] = json!(records);
+    Ok(result)
 }
 
 /// Adds what a creator command made in Studio to the project files, so that

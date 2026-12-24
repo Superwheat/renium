@@ -106,7 +106,7 @@ local function keyOf(entry, kind: string): string
 	return table.concat(names, "/")
 end
 
-function BridgeScreen.create(gui)
+function BridgeScreen.create(gui, followSounds)
 	local classes = {}
 	local function classOf(object)
 		local class = classes[object.ClassName]
@@ -233,17 +233,10 @@ function BridgeScreen.create(gui)
 		return names
 	end
 
-	-- Remembers the sounds that start from now on, and how loud each gets. The
-	-- engine's own ones, such as the footsteps of every character, are left out.
+	-- Remembers the sounds that start from now on, and how loud each gets.
 	local function listen()
-		local connections, started, known = {}, {}, {}
-		local function played(sound)
-			local place = sound.Parent
-			place = if place and place:IsA("Attachment") then place.WorldPosition elseif place and place:IsA("BasePart") then place.Position else nil
-			local far = place and (place - workspace.CurrentCamera.CFrame.Position).Magnitude > sound.RollOffMaxDistance
-			if far or string.find(sound.SoundId, "^rbxasset:") then
-				return
-			end
+		local started, known = {}, {}
+		local connections = followSounds(function(sound)
 			local key = `{sound.Name} {sound.SoundId}`
 			local entry = known[key]
 			if entry == nil then
@@ -252,23 +245,7 @@ function BridgeScreen.create(gui)
 				table.insert(started, entry)
 			end
 			entry.sound, entry.at, entry.count = sound, os.clock(), entry.count + 1
-		end
-		local function follow(sound)
-			if sound:IsA("Sound") then
-				table.insert(connections, sound.Played:Connect(function()
-					played(sound)
-				end))
-			end
-		end
-		for _, sound in game:QueryDescendants("Sound") do
-			follow(sound)
-		end
-		table.insert(connections, game.DescendantAdded:Connect(function(object)
-			follow(object)
-			if object:IsA("Sound") and object.Playing then
-				played(object)
-			end
-		end))
+		end)
 		table.insert(connections, RunService.Heartbeat:Connect(function()
 			for _, entry in started do
 				local volume, group = entry.sound.Volume, entry.sound.SoundGroup

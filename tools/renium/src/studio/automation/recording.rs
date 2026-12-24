@@ -21,8 +21,8 @@ use serde_json::{Value, json};
 
 use super::frames::MAC_WAY;
 use super::{
-    BridgeServer, BridgeTarget, View, client_viewport_size, drawn_viewport_size, looks,
-    recover_client_viewport, studio_capture_status, wait_for_player_bridge,
+    BridgeServer, BridgeTarget, View, client_viewport_size, compact_json, drawn_viewport_size,
+    looks, recover_client_viewport, studio_capture_status, wait_for_player_bridge,
 };
 use crate::app::output::automation_token;
 use crate::cli::CameraArgs;
@@ -53,6 +53,9 @@ struct StartRequest {
     audio: bool,
     #[serde(default)]
     view: CameraArgs,
+    /// Play the effects of what `view` shows once the recording runs.
+    #[serde(default)]
+    play: bool,
 }
 
 #[derive(Deserialize)]
@@ -1493,6 +1496,7 @@ pub(crate) fn start(
         None
     };
     let mut view = View::take(bridge, view_target, player, &request.view, held)?;
+    let faults = (view.as_ref().filter(|_| request.play)).and_then(|view| view.faults(bridge));
     let give_back = |view: &mut Option<View>| {
         if let Some(view) = view.take() {
             let _ = view.give_back(bridge, None);
@@ -1550,7 +1554,11 @@ pub(crate) fn start(
         .unwrap_or_default()
         .saturating_sub(started.elapsed())
         .as_millis();
-    let said = (view.as_ref().map(|view| view.said.clone())).filter(|said| *said != json!({}));
+    let mut said = view.as_ref().map(|view| view.said.clone());
+    let played = view
+        .as_ref()
+        .filter(|_| request.play)
+        .map(|view| view.play(bridge));
     active.push(ActiveRecording {
         id: id.clone(),
         output: output.clone(),
@@ -1571,8 +1579,24 @@ pub(crate) fn start(
         "fps": request.fps,
         "maxSeconds": request.max_seconds,
         "mimeType": "video/mp4",
+        "client": view_target == BridgeTarget::Client,
     });
-    if let Some(said) = said {
+    match played {
+        Some(Ok(mut played)) => {
+            for key in ["actionUnixMs", "effect"] {
+                result[key] = played[key].take();
+            }
+            if let Some(said) = &mut said {
+                said["effect"].take();
+            }
+        }
+        Some(Err(error)) => result["effect"] = json!(format!("not played: {error:#}")),
+        None => {}
+    }
+    if let Some(faults) = faults {
+        result["looksWrong"] = json!(faults);
+    }
+    if let Some(said) = said.map(compact_json).filter(|said| *said != json!({})) {
         result["view"] = said;
     }
     if let Some(warning) = start_warning {
