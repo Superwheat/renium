@@ -64,13 +64,13 @@ static int studio(bool helped, int delayMs, int pauseMs, int endMs)
 {
     if (helped)
         renium_sign_in::install();
-    const HANDLE renewal = CreateMutexW(nullptr, FALSE, (host + L"-RefreshingAccessTokenMutex-Studio").c_str());
     Sleep(delayMs);
     LONG access = load(L"accessToken");
     Sleep(pauseMs);
     bool signedIn = true;
     if (expired())
     {
+        const HANDLE renewal = CreateMutexW(nullptr, FALSE, (host + L"-RefreshingAccessTokenMutex-Studio").c_str());
         for (DWORD turn; (turn = WaitForSingleObject(renewal, 0)) != WAIT_OBJECT_0 && turn != WAIT_ABANDONED;)
             Sleep(5);
         std::thread worker([&] { signedIn = renew(access); });
