@@ -44,9 +44,6 @@ pub(crate) fn begin_attribute_relay(
     let mut memory = Memory::for_process(pid, timeout)?;
     // Found once in a build, outside of the time the preparation gets.
     memory.build.observation()?;
-    // Captures of the instances it tells of need this one.
-    let build = Arc::clone(&memory.build);
-    std::thread::spawn(move || drop(build.stream_writer()));
     memory.deadline = Instant::now() + timeout;
     let place = place_with_relay(&mut memory, title, relay_path)?;
     let mut relay = discover_property(
