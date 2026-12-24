@@ -71,7 +71,7 @@
 - **Who changed this door?** `rbx cmp HEAD Workspace.Map.Door --log` lists the commits that changed an instance or script, with author, date and what changed.
 - `rbx oc place list`, `rbx oc badge list` and `rbx oc badge get` need no API key. Users can be named by username or ID, and `rbx oc restriction logs USER` shows one user's bans.
 - `rbx dev set NAME... --shot` switches the device of a running Play session, with the open screen kept, and captures each one.
-- **Studio on Linux.** `rbx so`, `rbx ro` and every command that opens the place start Studio through Vinegar, and `rbx setup` installs the plugin there once Studio has run. `rbx gfx` and `rbx net` work too.
+- **Studio on Linux.** `rbx so`, `rbx ro` and every command that opens the place start Studio through Vinegar. The first `rbx` command after an install or an update puts the plugin there once Studio has run. `rbx gfx` and `rbx net` work too.
 - `rbx sc` works on Linux, and on a Mac without the Screen Recording permission: Studio itself takes the picture of the 3D view with the game's interface.
 - Edits can change a value from what it is: `Position.Y+=2`, `Position+=0,2,0`, `Size*=1.5`, `@Price*=2` or `Tags+=Lava`, for one instance or every `--where` match.
 - `ba` and `bs` place attachments with `WorldPosition`, `WorldCFrame`, `WorldAxis`, `Axis` and `SecondaryAxis`, and take `inf` for forces and torques (`MaxAxesForce=inf,0,inf`).
@@ -83,6 +83,8 @@
 - Starting, stopping and restarting Play no longer adds waits of its own. In an empty place Play starts in about 2 seconds and stops in half a second.
 - Starting Play returns when every player stands in the game with stats, tools and UI. `rbx play -r` repeats the last start's options, and `--remember` keeps a start condition for the project.
 - Lag set with `rbx net set -p 2` stays with that player over `rbx play -r` and `rbx test --push`, and a start names the ping of a player from 80 ms on. On a Mac the lag of a test no longer stays in Studio's settings.
+- After an update a Studio that still runs the plugin or the native helper of an older Renium is named in `rbx status`, `rbx dr` and the first answer, with the step that helps: restart Studio. `rbx upd apply` names the choices for open local places.
+- `rbx rev` also takes back what Renium 0.7.6 changed. Renium 0.7.6 goes on reading its own history in a project that a newer one has worked in.
 - Commands open the project's place by themselves, or wait while Studio starts. `-w 60` waits for a turn when another session uses Studio.
 - `rbx wait` and `--until` take plain paths and values, such as `'Main.Shop and me@Coins>=50'` or `'RoundService.State == "Playing"'`.
 - `rbx wait` and `rbx inp` find a control by its name alone, however deep it is in the GUI: `rbx inp click ClaimBtn`.
@@ -224,6 +226,9 @@
 - A place built with `rbx build` from a project that sets Lighting opens in Studio with exactly those values, without an added ColorGrading or Bloom.
 - A pull that changed the project file can be undone with `rbx rev --sync latest`.
 - A push that changed an instance's class and gave it a value Studio limits, such as a Sound with Volume 50, was refused every time. It goes through and names the value.
+- Updating on a Mac left Renium's old native helper in place, so Studio went on without its fixes. The new version replaces it by itself.
+- On Linux an update deleted the saved Open Cloud keys and collaboration settings. They are kept from this version on. `rbx upd apply` of 0.7.6 still deletes them: run the new `install.sh` over it instead, or add the key again with `rbx oc key add`.
+- An agent's connection goes on with the new version after an update on Linux or a Mac instead of failing to start the Renium daemon.
 - On a Mac the background audio worker no longer leaves an ended process behind for every Studio it handled.
 - `rbx play --leave` and `--add-players` no longer fail when the test server is slow although the player left or joined.
 - A condition of `rbx wait` that still had quotes around it was true at once.

@@ -111,6 +111,13 @@ pub(crate) fn command(uninstall: bool) -> Result<()> {
         if !registration.unchanged.is_empty() {
             response["present"] = json!(registration.unchanged);
         }
+        if !registration.changed.is_empty() {
+            response["note"] = json!("Agents see it in sessions started from now on");
+        } else if registration.unchanged.is_empty() && registration.failed.is_empty() {
+            response["note"] = json!(
+                "No settings of an agent were found here. Add this command with the argument `mcp` to your agent as an MCP server"
+            );
+        }
     }
     if !registration.failed.is_empty() {
         response["failed"] = registration.failures();

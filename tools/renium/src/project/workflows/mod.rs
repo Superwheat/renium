@@ -809,11 +809,7 @@ pub(crate) fn doctor_result(
             },
             None => DoctorCheck {
                 name: format!("tool:{tool}"),
-                status: if matches!(tool, "git" | "node") {
-                    "warn"
-                } else {
-                    "optional"
-                },
+                status: if tool == "git" { "warn" } else { "optional" },
                 detail: "Not found on PATH".to_string(),
                 action: Some(tool_install_action(tool)),
             },
@@ -875,14 +871,25 @@ pub(crate) fn doctor_result(
             .unwrap_or_default();
         checks.push(rbx_launcher_check(&stale_rbx_copies(directories, &current)));
     }
-    let native = crate::daemon::try_scoped_daemon_control_request(
+    let status = crate::daemon::try_scoped_daemon_control_request(
         crate::automation::op::STUDIO_STATUS,
         root,
         json!({"bridgeWaitSeconds": 1.0}),
     )
     .ok()
     .flatten()
-    .and_then(|status| status.get("nativeOperations").cloned());
+    .unwrap_or_default();
+    for studio in status["clients"].as_array().into_iter().flatten() {
+        if let Some(outdated) = studio["outdated"].as_str() {
+            checks.push(DoctorCheck {
+                name: "studio".to_string(),
+                status: "warn",
+                detail: outdated.to_string(),
+                action: None,
+            });
+        }
+    }
+    let native = status.get("nativeOperations").cloned();
     if let Some(rows) = native
         .as_ref()
         .and_then(|report| report["operations"].as_array())
@@ -3991,7 +3998,7 @@ fn find_command_in(path: &OsStr, name: &str) -> Option<PathBuf> {
 fn tool_install_action(tool: &str) -> String {
     match tool {
         "git" => "Install Git and restart the terminal".to_string(),
-        "node" => "Install the Node.js version listed in .node-version".to_string(),
+        "node" => "Install Node.js when TypeScript is used".to_string(),
         "wally" | "lune" => format!("Install {tool} through Aftman or add it to PATH"),
         "rbxtsc" => "Install roblox-ts in the project when TypeScript is used".to_string(),
         _ => format!("Install {tool} or add it to PATH"),

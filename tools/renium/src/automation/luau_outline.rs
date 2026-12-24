@@ -615,6 +615,8 @@ fn parse_parts(source: &str) -> Result<Vec<LuauPart>, String> {
 /// which runs on its own deep stack, meets it.
 pub(crate) fn luau_parts(source: &str) -> Result<Vec<LuauPart>, String> {
     mlua::Compiler::new()
+        .set_optimization_level(0)
+        .set_debug_level(0)
         .compile(source)
         .map_err(compiler_error)?;
     crate::studio::automation::on_luau_parser_stack(|| parse_parts(source))

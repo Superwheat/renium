@@ -41,8 +41,6 @@ struct Record {
     attempted_at_unix_ms: Option<u128>,
 }
 
-/// Beside the update's own state: on Linux the data folder is the install,
-/// which an update replaces.
 fn record_path() -> Result<PathBuf> {
     Ok(lifecycle_state_dir()?.join("auto-update.json"))
 }
