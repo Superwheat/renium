@@ -807,14 +807,24 @@ mod tests {
         );
         assert!(!in_folder.exists());
 
-        for folder in ["Child", "Gone/Below", "Noted"] {
-            fs::create_dir_all(root.join("src/shared").join(folder))?;
-            fs::write(root.join("src/shared").join(folder).join(".gitkeep"), "")?;
+        let kept = ["notes.md", ".luaurc", ".env"].map(|file| format!("With {file}/{file}"));
+        for file in [
+            "Child/.gitkeep",
+            "Gone/.DS_Store",
+            "Gone/Below/.gitkeep",
+            "Gone/Below/.keep",
+            "Gone/Else/Thumbs.db",
+        ]
+        .into_iter()
+        .chain(kept.iter().map(String::as_str))
+        {
+            let file = root.join("src/shared").join(file);
+            fs::create_dir_all(file.parent().context("a file has a folder")?)?;
+            fs::write(file, "kept")?;
         }
-        fs::write(root.join("src/shared/Noted/notes.md"), "kept")?;
         config::syncback_project_projection(&loaded, &next, None, &mut Default::default())?;
         let left = |folder: &str| root.join("src/shared").join(folder).exists();
-        assert!(left("Child/.gitkeep") && left("Noted/notes.md"));
+        assert!(left("Child/.gitkeep") && kept.iter().all(|file| left(file)));
         assert!(!left("Gone"));
         Ok(())
     }

@@ -644,6 +644,28 @@ fn settle_owners(
     Ok(elsewhere)
 }
 
+/// The files that only keep a folder in git or that a file browser leaves.
+const EMPTY_FOLDER_FILES: [&str; 4] = [".gitkeep", ".keep", ".DS_Store", "Thumbs.db"];
+
+fn marks_empty_folder(file: &Path) -> bool {
+    (file.file_name()).is_some_and(|name| EMPTY_FOLDER_FILES.iter().any(|empty| name == *empty))
+}
+
+/// Removes `folder` unless it holds anything but `EMPTY_FOLDER_FILES`.
+fn remove_empty_folder(folder: &Path) -> std::io::Result<()> {
+    let held = fs::read_dir(folder)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    if !held.iter().all(|file| marks_empty_folder(file)) {
+        return Ok(());
+    }
+    held.iter().try_for_each(fs::remove_file)?;
+    match fs::remove_dir(folder) {
+        Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(()),
+        removed => removed,
+    }
+}
+
 /// The files a changed staged copy gives the project.
 #[derive(Default)]
 struct ReversePlan {
@@ -675,15 +697,15 @@ impl ReversePlan {
             apply_file_mutations(&self.writes, &removals)?;
         }
         for folder in self.folders {
-            fs::remove_dir_all(&folder)
+            remove_empty_folder(&folder)
                 .with_context(|| format!("Failed to remove {}", folder.display()))?;
         }
         Ok(())
     }
 
     /// Plans to remove those of the `folders` in `place` that no instance of
-    /// `document` stands for and that hold nothing but hidden files, such as
-    /// a `.gitkeep`, once the plan is applied.
+    /// `document` stands for and that hold nothing, `EMPTY_FOLDER_FILES`
+    /// aside, once the plan is applied.
     fn drop_folders(
         &mut self,
         loaded: &LoadedProject,
@@ -691,12 +713,7 @@ impl ReversePlan {
         document: &SettingsBytecode,
         found: &Found,
     ) -> Result<()> {
-        let stays = |file: &&PathBuf| {
-            !file
-                .file_name()
-                .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
-                && !self.removals.contains(*file)
-        };
+        let stays = |file: &&PathBuf| !marks_empty_folder(file) && !self.removals.contains(*file);
         let mapped = projection_source_owner_paths(loaded);
         let mut filled = HashSet::new();
         for path in (found.files.iter().filter(stays))
