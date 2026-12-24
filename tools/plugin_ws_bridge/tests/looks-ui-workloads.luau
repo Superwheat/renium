@@ -6,7 +6,10 @@ local luau = require("@lune/luau")
 local Faults = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeUiFaults.module.luau"), { debugName = "BridgeUiFaults" })()
 
 local PC = { x = 0, y = 0, w = 1920, h = 1080 }
-local PHONE = { x = 0, y = 0, w = 874, h = 402, touch = true, taken = { { x = 0, y = 0, w = 164, h = 58, name = "Roblox's top bar buttons" } } }
+local MENU = { x = 0, y = 0, w = 164, h = 58, name = "Roblox's top bar buttons" }
+local PHONE = { x = 0, y = 0, w = 874, h = 402, touch = true, taken = { MENU } }
+local WITH_JUMP = table.clone(PHONE)
+WITH_JUMP.taken = { MENU, { x = 779, y = 312, w = 70, h = 70, name = "Roblox's jump button", order = 0 } }
 local LAYER = { order = 0, index = 1 }
 
 local function elementsOf(boxes)
@@ -109,6 +112,16 @@ local wrong = {
 		PHONE,
 		{ { "Coins", 20, 14, 120, 30, { back = 1, text = "1,250", size = 24 } } },
 		{ "Coins: under Roblox's top bar buttons" },
+	},
+	{
+		"a window with its corner under Roblox's menu, and one under the jump button of its own layer",
+		WITH_JUMP,
+		{
+			{ "Dim", 0, 0, 874, 402, { back = 0.5 }, { "Shop", 100, 20, 560, 360, PANEL, { "Close", 500, 60, 50, 50, button({}) } } },
+			{ "Bag", 690, 250, 100, 70, button({}) },
+			{ "Over", 800, 330, 60, 60, button({ layer = { order = 5, index = 2 } }) },
+		},
+		{ "Bag: under Roblox's jump button", "Dim.Shop: its corner is under Roblox's top bar buttons" },
 	},
 	{
 		"a button cut by the panel around it",

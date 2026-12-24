@@ -30,6 +30,7 @@ pub(crate) enum NativeOperation {
     AttributeObservation,
     UndoSelection,
     PackageNotices,
+    TextureMemory,
     PackageActions,
     StudioActions,
     PublishAs,
@@ -45,7 +46,7 @@ pub(crate) enum NativeOperation {
 }
 
 impl NativeOperation {
-    pub(crate) const ALL: [Self; 24] = [
+    pub(crate) const ALL: [Self; 25] = [
         Self::TaskQueue,
         Self::Snapshot,
         Self::Capture,
@@ -58,6 +59,7 @@ impl NativeOperation {
         Self::AttributeObservation,
         Self::UndoSelection,
         Self::PackageNotices,
+        Self::TextureMemory,
         Self::PackageActions,
         Self::StudioActions,
         Self::PublishAs,
@@ -89,6 +91,9 @@ impl NativeOperation {
             Self::AttributeObservation => "plugin attribute observation",
             Self::UndoSelection => "Studio default undo selection",
             Self::PackageNotices => "targeted dialog watcher",
+            Self::TextureMemory => {
+                "`rbx perf assets` is unavailable; `rbx perf --seconds N` still gives texture memory as a whole"
+            }
             Self::PackageActions => "plugin package actions where supported",
             Self::StudioActions => "bridge commands where supported",
             Self::PublishAs => "use Publish to Roblox As in Studio",

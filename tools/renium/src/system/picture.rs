@@ -55,6 +55,17 @@ pub(crate) fn for_reply(png: &[u8]) -> Result<Option<(Vec<u8>, usize, usize)>> {
     Ok(Some((bytes, from.0, to.0)))
 }
 
+/// The pixels of a PNG with four channels, and its size.
+pub(crate) fn rgba(png: &[u8]) -> Result<(Vec<u8>, (usize, usize))> {
+    let mut decoder = png::Decoder::new(png);
+    decoder.set_transformations(png::Transformations::ALPHA | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().context("Not a PNG")?;
+    let mut pixels = vec![0; reader.output_buffer_size()];
+    let frame = reader.next_frame(&mut pixels)?;
+    anyhow::ensure!(frame.color_type == png::ColorType::Rgba, "A PNG in gray");
+    Ok((pixels, (frame.width as usize, frame.height as usize)))
+}
+
 /// The pixels each output pixel covers, with how much of each it covers; the
 /// shares of one output pixel add up to `from`.
 fn covered(from: usize, to: usize) -> Vec<Vec<(usize, u64)>> {
@@ -111,6 +122,46 @@ pub(crate) fn area_average(
         output.extend(sums.iter().map(|sum| ((sum + whole / 2) / whole) as u8));
     }
     output
+}
+
+/// Writes a number into 8-bit pixels, 12 pixels a character and 14 high, with
+/// `#`, `:`, `.` and `-` beside the digits; no system fonts are needed.
+pub(crate) fn write_number(
+    pixels: &mut [u8],
+    (width, channels): (usize, usize),
+    (x, y): (usize, usize),
+    text: &str,
+) {
+    const GLYPHS: [(u8, [u8; 5]); 14] = [
+        (b'0', [62, 81, 73, 69, 62]),
+        (b'1', [0, 66, 127, 64, 0]),
+        (b'2', [66, 97, 81, 73, 70]),
+        (b'3', [33, 65, 69, 75, 49]),
+        (b'4', [24, 20, 18, 127, 16]),
+        (b'5', [39, 69, 69, 69, 57]),
+        (b'6', [60, 74, 73, 73, 48]),
+        (b'7', [1, 113, 9, 5, 3]),
+        (b'8', [54, 73, 73, 73, 54]),
+        (b'9', [6, 73, 73, 41, 30]),
+        (b'#', [20, 127, 20, 127, 20]),
+        (b':', [0, 54, 54, 0, 0]),
+        (b'.', [0, 96, 96, 0, 0]),
+        (b'-', [8, 8, 8, 8, 8]),
+    ];
+    for (index, byte) in text.bytes().enumerate() {
+        let Some((_, glyph)) = GLYPHS.iter().find(|(known, _)| *known == byte) else {
+            continue;
+        };
+        for (column, row) in (0..10).flat_map(|column| (0..14).map(move |row| (column, row))) {
+            let px = x + index * 12 + column;
+            if glyph[column / 2] & (1 << (row / 2)) != 0 && px < width {
+                let at = ((y + row) * width + px) * channels;
+                if let Some(pixel) = pixels.get_mut(at..at + 3) {
+                    pixel.fill(235);
+                }
+            }
+        }
+    }
 }
 
 #[test]
