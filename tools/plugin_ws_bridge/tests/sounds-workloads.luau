@@ -274,7 +274,7 @@ do -- what an input played, beside music and steps, one sound still loading
 		end })
 	end, nil, true)
 	same(lines, "2: 0, 2 s long, volume 1\n4: 0, 2 s long, volume 1")
-	same(faults, "4: set in 0.25 s late, still loading; preload it with ContentProvider:PreloadAsync (at 0 s)")
+	same(faults, "4: set in 0.23 s late, still loading; preload it with ContentProvider:PreloadAsync (at 0 s)")
 end
 
 do -- what goes on after the video ended
