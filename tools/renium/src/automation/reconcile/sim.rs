@@ -3328,6 +3328,9 @@ pub(super) struct DrawnStart {
     pub(super) files: ProjectSnapshot,
     pub(super) studio: ProjectSnapshot,
     pub(super) scope: Value,
+    /// Whether the files hold an instance the pull did not write where one
+    /// alike that it wrote is gone.
+    pub(super) replaced_alike: bool,
 }
 
 /// Draws a start in two services, with twins and a PackageLink now and then:
@@ -3386,7 +3389,13 @@ pub(super) fn drawn_start(rng: &mut Rng, files_move: bool, log: &mut Vec<String>
             }
         }
     }
+    let replaced_alike = (files.nodes.iter())
+        .filter(|(id, _)| !pulled.nodes.contains_key(*id))
+        .any(|(_, node)| {
+            (pulled.nodes.iter()).any(|(id, gone)| !files.nodes.contains_key(id) && gone == node)
+        });
     DrawnStart {
+        replaced_alike,
         older: older.snapshot(None),
         pulled: pulled.snapshot(None),
         files: files.snapshot(None),

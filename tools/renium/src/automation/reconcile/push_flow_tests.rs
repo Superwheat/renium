@@ -1382,6 +1382,49 @@ fn with_script_folders(studio: &mut ProjectSnapshot, folders: &[&PathBuf]) {
     );
 }
 
+/// The ordinals of the first of the siblings `studio` holds alike in `store`
+/// with the instance `removal` names, with nothing under them or naming them:
+/// which of them a push removes makes no difference.
+fn first_alike(
+    studio: &ProjectSnapshot,
+    store: &Path,
+    removal: &crate::editor::types::EditorInstanceDescriptor,
+) -> Result<Vec<usize>> {
+    let stores = (studio.entries.iter())
+        .filter(|(path, _)| crate::snapshot::export::is_store_path(path))
+        .map(|(_, entry)| settings_document(Some(entry)))
+        .collect::<Result<Vec<_>>>()?;
+    let named = |id: &str| {
+        (stores.iter().flat_map(|store| &store.instances))
+            .any(|row| (row.properties.values()).any(|value| value["settingsId"] == id))
+    };
+    let store = settings_document(studio.entries.get(store))?;
+    let paths =
+        crate::editor::paths::build_editor_instance_paths(&store, &removal.path_segments[0]);
+    let rows = &store.instances;
+    let gone = (paths.iter())
+        .position(|path| {
+            path.as_ref().is_some_and(|path| {
+                (&path.path_segments, &path.path_ordinals)
+                    == (&removal.path_segments, &removal.path_ordinals)
+            })
+        })
+        .context("a push removes what Studio does not hold")?;
+    let content = |row: usize| {
+        let row = &rows[row];
+        let place = (row.parent_index, &row.name, &row.class_name);
+        (place, &row.properties, &row.attributes)
+    };
+    let alone = |row: usize| {
+        !named(&rows[row].settings_id) && rows.iter().all(|other| other.parent_index != Some(row))
+    };
+    let first = (0..gone)
+        .find(|row| content(*row) == content(gone) && alone(*row) && alone(gone))
+        .unwrap_or(gone);
+    let path = paths[first].as_ref().context("an instance has no path")?;
+    Ok(path.path_ordinals.clone())
+}
+
 /// The kind and the model's start of `seed`.
 fn drawn_of(seed: u64, log: &mut Vec<String>) -> (Drawn, super::sim::DrawnStart) {
     let mut rng = crate::tests::support::SimRng(seed);
@@ -1563,21 +1606,26 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: bool) -> 
             let staged = capture_snapshot(&input.args.project.project_root, &changed)?;
             let sorted = |ids: Vec<String>| ids.into_iter().collect::<BTreeSet<_>>();
             let mut deleted_in = BTreeSet::new();
-            let deletes = (input.plan.instance_deletes.iter())
-                .map(|delete| {
-                    let mut delete = serde_json::to_value(delete)?;
-                    deleted_in.extend(delete["service"].as_str().map(str::to_string));
-                    let instances = delete.get_mut("instances").and_then(Value::as_array_mut);
-                    for instance in instances.into_iter().flatten() {
-                        if instance.get("previousSettingsId") == instance.get("settingsId")
-                            && let Some(instance) = instance.as_object_mut()
-                        {
-                            instance.remove("previousSettingsId");
-                        }
+            let mut deletes = BTreeSet::new();
+            for delete in &input.plan.instance_deletes {
+                deleted_in.insert(delete.service.clone());
+                let store = &scopes[&delete.service][0];
+                for instance in &delete.instances {
+                    let mut instance = instance.clone();
+                    let gone = first_alike(&pushed_to.borrow(), store, &instance)?;
+                    if gone != instance.path_ordinals
+                        || instance.previous_settings_id.as_ref() == Some(&instance.settings_id)
+                    {
+                        instance.previous_settings_id = None;
                     }
-                    Ok(delete.to_string())
-                })
-                .collect::<Result<BTreeSet<_>>>()?;
+                    instance.path_ordinals = gone;
+                    deletes.insert(format!(
+                        "{} {}",
+                        delete.mode,
+                        serde_json::to_string(&instance)?
+                    ));
+                }
+            }
             *seen.borrow_mut() = (
                 (changed.iter())
                     .map(|path| (path.clone(), staged.entries.get(path).cloned()))
@@ -1738,7 +1786,9 @@ fn run_drawn_start_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> 
     // which the one that captures Studio begins from the pull's files for.
     let same_sync = oracle.settled || !matches!(kind, Drawn::FilesOlder | Drawn::FilesFirst);
     let difference = started_difference(&held.started, &oracle.started, same_sync);
-    if !difference.is_empty() || held.sent != oracle.sent {
+    // A push by identity removes an instance and makes the alike one that
+    // took its place, which a merge takes for the same.
+    if !difference.is_empty() || held.sent != oracle.sent && !drawn.replaced_alike {
         return Err(format!(
             "{kind:?}: a start from the held pull ends otherwise than one that captures Studio: {difference}\nsent {:?} {}\nagainst {:?} {}",
             held.sent.0.keys().collect::<Vec<_>>(),
@@ -1775,7 +1825,10 @@ fn run_drawn_start_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> 
 /// pull would not write and a push would send nothing of.
 #[test]
 fn seeded_starts_over_a_held_pull_end_as_a_capture_and_merge_do() {
-    crate::tests::support::run_seeds(120, run_drawn_start_seed);
+    crate::tests::support::run_seeds_and(120, &[200, 440, 911, 1141, 1496], run_drawn_start_seed);
+    if std::env::var_os("RENIUM_SIM_SEED").is_some() {
+        return;
+    }
     for (count, what) in DRAWN_COUNTS.iter().zip(DRAWN_OUTCOMES) {
         assert!(
             count.load(std::sync::atomic::Ordering::Relaxed) > 0,

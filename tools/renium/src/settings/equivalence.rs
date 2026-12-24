@@ -10155,6 +10155,45 @@ pub(crate) fn align_equivalent_values(
     }
 }
 
+/// Has the last sync name the target of a reference by the path of the side
+/// that moved the target since, the files' before Studio's.
+pub(crate) fn follow_moved_targets(
+    synced: &mut SettingsBytecode,
+    [files, studio]: [&SettingsBytecode; 2],
+) {
+    fn path(value: &Value) -> Option<[Option<&Value>; 2]> {
+        let reference = value.as_object()?;
+        (reference.get("_type")? == "Ref")
+            .then(|| ["pathSegments", "pathOrdinals"].map(|key| reference.get(key)))
+    }
+    let sides = [files, studio].map(|side| {
+        (side.instances.iter())
+            .map(|instance| (instance.settings_id.as_str(), &instance.properties))
+            .collect::<AHashMap<_, _>>()
+    });
+    let service = store_service(files);
+    for instance in &mut synced.instances {
+        let sides = sides
+            .each_ref()
+            .map(|side| side.get(instance.settings_id.as_str()));
+        let moved = (instance.properties.iter())
+            .filter_map(|(name, value)| {
+                let synced = path(value)?;
+                let moved = (sides.iter().flatten())
+                    .filter_map(|properties| properties.get(name))
+                    .find(|other| {
+                        path(other).is_some_and(|path| path != synced)
+                            && reconciliation_store_values_equal(service, value, other, false)
+                    })?;
+                Some((name.clone(), moved.clone()))
+            })
+            .collect::<Vec<_>>();
+        for (name, value) in moved {
+            instance.properties.insert(name, value);
+        }
+    }
+}
+
 /// `align_equivalent_values` of one instance of a store of `service`.
 pub(crate) fn align_instance_values(
     service: Option<&str>,

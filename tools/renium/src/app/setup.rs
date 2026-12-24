@@ -29,29 +29,51 @@ fn response_with(mut response: Value, key: &str, value: Value) -> Value {
     response
 }
 
-pub(crate) fn roblox_plugins_dir() -> Result<PathBuf> {
+/// Where Studio keeps its user's own files: the Plugins folder, and beside it
+/// a folder per account with the settings of its plugins.
+pub(crate) fn studio_user_dir() -> Result<PathBuf> {
     #[cfg(windows)]
     {
         let local = std::env::var("LOCALAPPDATA")
             .context("LOCALAPPDATA is not set; cannot locate the Roblox Plugins folder")?;
-        Ok(PathBuf::from(local).join("Roblox").join("Plugins"))
+        Ok(PathBuf::from(local).join("Roblox"))
     }
     #[cfg(target_os = "macos")]
     {
         let home = std::env::var("HOME")
             .context("HOME is not set; cannot locate the Roblox Plugins folder")?;
-        Ok(PathBuf::from(home)
-            .join("Documents")
-            .join("Roblox")
-            .join("Plugins"))
+        Ok(PathBuf::from(home).join("Documents").join("Roblox"))
     }
     #[cfg(target_os = "linux")]
     {
-        let roblox = crate::project::workflows::vinegar::roblox_directory().context(
-            "No Roblox folder of Vinegar exists yet. Start Studio through Vinegar once, or pass --dir",
-        )?;
-        Ok(roblox.join("Plugins"))
+        crate::project::workflows::vinegar::user_directory().context(
+            "Vinegar has not started Studio yet. `rbx so FILE` does it and brings the plugin, or pass --dir",
+        )
     }
+}
+
+/// Where Studio loads local plugins from: the folder named in the settings it
+/// saved, else its own.
+pub(crate) fn roblox_plugins_dir() -> Result<PathBuf> {
+    let user = studio_user_dir()?;
+    #[cfg(windows)]
+    let settings = Some(user.clone());
+    #[cfg(target_os = "macos")]
+    let settings = crate::system::files::home_directory().map(|home| home.join("Library/Roblox"));
+    #[cfg(target_os = "linux")]
+    let settings = crate::project::workflows::vinegar::roblox_directory();
+    let chosen = settings
+        .and_then(|folder| fs::read_to_string(folder.join("GlobalSettings_13.xml")).ok())
+        .and_then(|settings| plugins_dir_in(&settings));
+    #[cfg(target_os = "linux")]
+    let chosen = chosen.and_then(|folder| crate::project::workflows::vinegar::drive_path(&folder));
+    Ok(chosen.map_or_else(|| user.join("Plugins"), PathBuf::from))
+}
+
+fn plugins_dir_in(settings: &str) -> Option<String> {
+    let (_, folder) = settings.split_once("<QDir name=\"PluginsDir\">")?;
+    let (folder, _) = folder.split_once("</QDir>")?;
+    (!folder.is_empty()).then(|| folder.replace("&amp;", "&"))
 }
 
 fn renium_plugin_source(bytes: &[u8]) -> Result<String> {
@@ -116,7 +138,8 @@ pub(crate) use serializer::replace_older_helper as finish_update;
 
 /// Renium 0.7.6 kept keys inside the installation, which updates replace, and
 /// its update has no plugin for the Studio Vinegar runs: the first run that
-/// finds that one puts the plugin there; `rbx setup` and updates keep it.
+/// finds that one puts the plugin there. The first run of a version that the
+/// installer brought replaces it.
 #[cfg(target_os = "linux")]
 pub(crate) fn finish_update() -> Result<()> {
     let state = update::lifecycle_state_dir()?;
@@ -124,7 +147,7 @@ pub(crate) fn finish_update() -> Result<()> {
     let Ok(plugins) = roblox_plugins_dir() else {
         return Ok(());
     };
-    place_plugin_once(&plugins, &state.join("plugin-placed"), bundled_plugin)
+    place_plugin(&plugins, &state.join("plugin-placed"), bundled_plugin)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -143,15 +166,18 @@ fn move_user_files(installation: &Path, state: &Path) -> Result<()> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn place_plugin_once(
+fn place_plugin(
     plugins: &Path,
     placed: &Path,
     bundled: impl FnOnce() -> Option<PathBuf>,
 ) -> Result<()> {
-    if !placed.exists()
-        && let Some(bundled) = bundled()
-    {
-        update::install_bytes(&plugins.join(PLUGIN_ASSET_NAME), &fs::read(bundled)?)?;
+    let installed = plugins.join(PLUGIN_ASSET_NAME);
+    let due = match fs::read_to_string(placed) {
+        Ok(version) => version != BUILD_VERSION && installed.exists(),
+        Err(_) => true,
+    };
+    if due && let Some(bundled) = bundled() {
+        update::install_bytes(&installed, &fs::read(bundled)?)?;
         update::install_bytes(placed, BUILD_VERSION.as_bytes())?;
     }
     Ok(())
@@ -624,23 +650,44 @@ mod tests {
     }
 
     #[test]
-    fn the_first_run_places_the_plugin_and_a_removed_one_stays_away() {
+    fn the_first_run_of_a_version_places_the_plugin_and_a_removed_one_stays_away() {
         let folder =
             std::env::temp_dir().join(format!("renium-first-plugin-{}", std::process::id()));
         let [bundled, plugins, placed] =
             ["own/plugin", "Roblox/Plugins", "state/plugin-placed"].map(|path| folder.join(path));
         let installed = plugins.join(PLUGIN_ASSET_NAME);
-        place_plugin_once(&plugins, &placed, || None).unwrap();
+        place_plugin(&plugins, &placed, || None).unwrap();
         assert!(!installed.exists() && !placed.exists());
         for (path, bytes) in [(&bundled, "new"), (&installed, "old")] {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, bytes).unwrap();
         }
-        place_plugin_once(&plugins, &placed, || Some(bundled.clone())).unwrap();
+        place_plugin(&plugins, &placed, || Some(bundled.clone())).unwrap();
+        assert_eq!(fs::read(&installed).unwrap(), b"new");
+        fs::write(&installed, "old").unwrap();
+        fs::write(&placed, "0.0.1").unwrap();
+        place_plugin(&plugins, &placed, || Some(bundled.clone())).unwrap();
         assert_eq!(fs::read(&installed).unwrap(), b"new");
         fs::remove_file(&installed).unwrap();
-        place_plugin_once(&plugins, &placed, || Some(bundled.clone())).unwrap();
-        assert!(!installed.exists());
+        for version in [BUILD_VERSION, "0.0.1"] {
+            fs::write(&placed, version).unwrap();
+            place_plugin(&plugins, &placed, || Some(bundled.clone())).unwrap();
+            assert!(!installed.exists());
+        }
         fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn the_plugins_folder_is_the_one_studio_was_told() {
+        for (settings, expected) in [
+            (
+                r#"<QDir name="LocalAssetsFolder">C:/a</QDir><QDir name="PluginsDir">D:/R&amp;D</QDir>"#,
+                Some("D:/R&D"),
+            ),
+            (r#"<QDir name="PluginsDir"></QDir>"#, None),
+            ("", None),
+        ] {
+            assert_eq!(plugins_dir_in(settings).as_deref(), expected);
+        }
     }
 }

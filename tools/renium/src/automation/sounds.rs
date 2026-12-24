@@ -155,6 +155,11 @@ fn saved(place: &str) -> Result<(Vec<Asked>, Vec<String>)> {
             volume,
         });
     }
+    if asked.is_empty() {
+        bail!(
+            "{place} holds only sounds that come with Studio (rbxasset://), which play in every game; `rbx rf` hears files and uploaded sounds"
+        );
+    }
     let faults = ungrouped.into_iter().map(|(group, names)| {
         format!(
             "{group}: its volume and effects do not reach {}, whose SoundGroup is not set",

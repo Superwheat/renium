@@ -1594,6 +1594,7 @@ pub(crate) fn merge_settings_entry(
             super::verify::align_externally_managed_root_properties(&editor_doc, &mut studio_doc);
         });
         pass("store merge: equivalent values aligned", || {
+            follow_moved_targets(&mut base_doc, [&editor_doc, &studio_doc]);
             align_equivalent_values(&base_doc, &mut editor_doc);
             align_equivalent_values(&base_doc, &mut studio_doc);
             align_equivalent_values(&editor_doc, &mut studio_doc);

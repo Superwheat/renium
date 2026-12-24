@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -30,6 +30,8 @@ fn helper_path(helper: &[u8], platform: &str) -> Result<std::path::PathBuf> {
 
 pub(super) struct InputShield {
     child: Child,
+    platform: &'static str,
+    started: mpsc::Receiver<io::Result<String>>,
 }
 
 impl Drop for InputShield {
@@ -39,9 +41,37 @@ impl Drop for InputShield {
     }
 }
 
+impl InputShield {
+    /// Waits until the shield is up.
+    pub(super) fn ready(mut self) -> Result<Self> {
+        // The helper is tiny, but a loaded machine can take seconds to start it.
+        let outcome = self.started.recv_timeout(std::time::Duration::from_secs(5));
+        if matches!(&outcome, Ok(Ok(line)) if line.trim() == "ready") {
+            return Ok(self);
+        }
+        let _ = self.child.kill();
+        let mut said = String::new();
+        if let Some(mut stderr) = self.child.stderr.take() {
+            let _ = stderr.read_to_string(&mut said);
+        }
+        if said.trim().is_empty() {
+            said = match outcome {
+                Ok(Ok(line)) => line,
+                Ok(Err(error)) => error.to_string(),
+                Err(_) => "startup timed out".to_string(),
+            };
+        }
+        let platform = self.platform;
+        bail!(
+            "Could not create the {platform} input shield: {}",
+            said.trim()
+        )
+    }
+}
+
 pub(super) fn start(
     helper: &[u8],
-    platform: &str,
+    platform: &'static str,
     arguments: impl IntoIterator<Item = String>,
 ) -> Result<InputShield> {
     let mut child = Command::new(helper_path(helper, platform)?)
@@ -55,28 +85,15 @@ pub(super) fn start(
         .stdout
         .take()
         .with_context(|| format!("Could not read the {platform} input shield status"))?;
-    let (sender, receiver) = mpsc::sync_channel(1);
+    let (sender, started) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let mut line = String::new();
         let result = BufReader::new(stdout).read_line(&mut line).map(|_| line);
         let _ = sender.send(result);
     });
-    // The helper is tiny, but a loaded machine can take seconds to start it.
-    match receiver.recv_timeout(std::time::Duration::from_secs(5)) {
-        Ok(Ok(line)) if line.trim() == "ready" => Ok(InputShield { child }),
-        outcome => {
-            let _ = child.kill();
-            let output = child.wait_with_output().ok();
-            let detail = output
-                .as_ref()
-                .map(|value| String::from_utf8_lossy(&value.stderr).trim().to_string())
-                .filter(|value| !value.is_empty())
-                .unwrap_or_else(|| match outcome {
-                    Ok(Ok(line)) => line.trim().to_string(),
-                    Ok(Err(error)) => error.to_string(),
-                    Err(_) => "startup timed out".to_string(),
-                });
-            bail!("Could not create the {platform} input shield: {detail}")
-        }
-    }
+    Ok(InputShield {
+        child,
+        platform,
+        started,
+    })
 }
