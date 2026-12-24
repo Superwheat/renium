@@ -687,13 +687,12 @@ impl<'a> PeImage<'a> {
         Ok(found)
     }
 
+    /// Where an exported function or value is.
     pub(crate) fn export(&self, name: &str) -> Result<usize> {
-        let target = *self
-            .exports()?
+        self.exports()?
             .get(name)
-            .with_context(|| format!("Required export {name} is absent"))?;
-        self.require_executable_rva(target)?;
-        Ok(target)
+            .copied()
+            .with_context(|| format!("Required export {name} is absent"))
     }
 }
 
