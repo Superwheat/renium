@@ -4457,7 +4457,7 @@ updateMouse()
 			local resumed = actions[1].sent ~= nil
 			local finishProfile = if resumed then pausedProfile else nil
 			pausedProfile = nil
-			local measure = not resumed
+			local measure = not resumed and (actions[1].timed or actions[1].profileSeconds)
 			if not resumed then
 				for keyCode, held in table.clone(heldKeys) do
 					if held == "native" and gameHoldsKey(keyCode) == false then
@@ -4485,7 +4485,9 @@ updateMouse()
 				if measure and actionType ~= "wait" and actionType ~= "wait-for" then
 					finishProfile = frameProfile(actions[1].profileSeconds)
 					assertOperationOwnership(operationGeneration)
-					actionUnixMs = DateTime.now().UnixTimestampMillis
+					if actions[1].timed then
+						actionUnixMs = DateTime.now().UnixTimestampMillis
+					end
 					measure = false
 				end
 				if actionType == "wait" then
@@ -5660,12 +5662,17 @@ updateMouse()
 			packed = table.pack(xpcall(function()
 				local names = params.names or {}
 				if #names > 0 then
+					local wanted = table.clone(names)
+					wanted.task = trackedTask
+					wanted.apart = function(globals)
+						return createRunRequire(setmetatable(globals, { __index = env }), baseEnv.require, instrumentSource)
+					end
 					local given = table.create(#names)
 					for index, name in names do
 						given[index] = env[name]
 					end
 					local values = table.pack(
-						require(script.Parent.BridgePlayNames)(env.require, names, table.unpack(given, 1, #names))
+						require(script.Parent.BridgePlayNames)(env.require, wanted, table.unpack(given, 1, #names))
 					)
 					unnamed = values[1]
 					for index, name in names do

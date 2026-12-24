@@ -623,8 +623,16 @@ fn runner_name(name: &str) -> Result<&str> {
     Ok(name)
 }
 
-fn runner_lift(name: &str) -> String {
-    format!("runner {name}")
+/// The frame rate a runner holds, by where it runs: a player has several names.
+pub(crate) fn runner_lift(
+    bridge: &BridgeServer,
+    target: BridgeTarget,
+    player: Option<&str>,
+    name: &str,
+) -> String {
+    let runtime = bridge.runtime_pin_for_selector(target, player);
+    let runtime = runtime.map(|pin| pin.runtime_id).unwrap_or_default();
+    format!("runner {runtime} {name}")
 }
 
 pub(crate) const EDIT_WINDOW: &str = "Edit window";
@@ -874,9 +882,7 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
     }
     if let Some(name) = args.runner.collect.as_deref() {
         let payload = json!({ "name": runner_name(name)?, "stop": args.runner.stop });
-        if args.runner.stop {
-            crate::studio::fps::put_back(&runner_lift(name));
-        }
+        let mut ran_on = target;
         let mut result = bridge.call_for_selector_with_timeout(
             "collectLuauRunner",
             payload.clone(),
@@ -896,6 +902,10 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
             && !is_missing_detached_runner(&client_result)
         {
             result = client_result;
+            ran_on = BridgeTarget::Client;
+        }
+        if args.runner.stop {
+            crate::studio::fps::put_back(&runner_lift(bridge, ran_on, player, name));
         }
         if let Some(results) = result.get_mut("results") {
             play_names::Explainer::new(bridge, target, player).explain_fields("", results);
@@ -953,10 +963,14 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
     }
     if let Some(lift) = lift {
         match args.runner.detach.as_deref() {
-            Some(name) => lift.leave_on(runner_lift(name), args.runner.lifetime),
-            None if kept && frames::goes_on(&written) => {
-                lift.leave_on(runner_lift(""), LUAU_KEEP_ALIVE_SECONDS)
-            }
+            Some(name) => lift.leave_on(
+                runner_lift(bridge, target, player, name),
+                args.runner.lifetime,
+            ),
+            None if kept && frames::goes_on(&written) => lift.leave_on(
+                runner_lift(bridge, target, player, ""),
+                LUAU_KEEP_ALIVE_SECONDS,
+            ),
             None => {}
         }
     }
@@ -1416,6 +1430,7 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         "orientation": args.orientation,
         "scalingMode": args.scaling_mode,
         "restart": args.restart,
+        "plain": args.plain,
         "noReady": args.no_ready,
         "bridgeWaitSeconds": args.bridge.wait_seconds,
         "bridgePorts": args.bridge.ports,
@@ -4111,6 +4126,11 @@ fn start_play_with_retries(
         .runtime_pin_for_selector(BridgeTarget::Edit, None)?
         .runtime_id;
     let (closed_orphans, orphan_errors) = close_same_place_orphans(bridge, &edit_runtime_id);
+    let connections = if args.restart && !args.plain {
+        sessions::connections(&edit_runtime_id)
+    } else {
+        Default::default()
+    };
     let mut first_request: Option<Instant> = None;
     let mut last_reason = String::new();
     let mut attempts = 0;
@@ -4161,6 +4181,11 @@ fn start_play_with_retries(
         }
         if !orphan_errors.is_empty() {
             result["orphanErrors"] = json!(orphan_errors);
+        }
+        if !connections.is_empty()
+            && let Some(clients) = result["clients"].as_array()
+        {
+            result["network"] = network::repeat(bridge, connections, clients);
         }
         attach_play_readiness(bridge, &edit_runtime_id, plan, args, wait, &mut result);
         return Ok(result);
@@ -5708,12 +5733,12 @@ fn fixed_wait_result(seconds: f64) -> Value {
     })
 }
 
-/// A player's death that is just over when a wait for it begins: he has
+/// A player's death that is just over when a wait for it begins: they have
 /// respawned, so the condition would wait for the next one.
 fn past_death(args: &WaitUntilArgs, bridge: &BridgeServer) -> Option<LuauTaskOutcome> {
     static DEATH: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r"(?:\bhum\((?:me|p(\d+))?\)|\bCharacter\b[^<=]*)\.Health\s*(?:<=?|==)\s*[01]\b",
+            r"(?:\bhum\((?:me|p(\d+))?\)|\b(?:me|LocalPlayer|p(\d+))\.Character\b[^<=]*)\.Health\s*(?:<=?|==)\s*[01]\b",
         )
         .expect("valid death pattern")
     });
@@ -5721,7 +5746,7 @@ fn past_death(args: &WaitUntilArgs, bridge: &BridgeServer) -> Option<LuauTaskOut
     if args.waited > 0. {
         return None;
     }
-    let player = named.get(1).map(|number| number.as_str());
+    let player = named.get(1).or(named.get(2)).map(|number| number.as_str());
     let player = player.or(args.player.as_deref());
     let state = bridge.call_for_selector_with_timeout(
         "playerState",
@@ -6596,6 +6621,10 @@ impl View {
             .as_deref()
             .map(|text| parse_point(text, "--from"))
             .transpose()?;
+        anyhow::ensure!(
+            point.is_none() || args.play.is_empty(),
+            "--play moves a rig: --look-at takes its path, or R15 or R6 for a plain character"
+        );
         if let Some(fov) = args.fov {
             anyhow::ensure!((1.0..=120.).contains(&fov), "Use --fov 1 to 120");
         }
@@ -7569,6 +7598,9 @@ pub(crate) fn stop_play_session(
         Duration::from_secs(5),
         wait,
     );
+    if own_processes {
+        network::keep_out_of_settings(bridge, edit_runtime_id);
+    }
     if session_device.is_object() {
         if !own_processes {
             match device::restore(bridge, edit_runtime_id) {
@@ -8906,6 +8938,25 @@ mod wait_condition_tests {
             "error: Dor is not a valid member of Folder \"Workspace.Lobby\"; nearest: Door"
         );
         assert_eq!(met["result"][1]["fine"], "error: kept as the game wrote it");
+    }
+
+    #[test]
+    fn a_wait_for_a_death_that_is_over_ends_at_once() {
+        let bridge = play_session(|_, request| match request["code"].as_str() {
+            Some(_) => json!({ "ok": true, "results": [true, "later"] }),
+            None => json!({ "ok": true, "respawned": { "name": "Ann", "after": 6.2 } }),
+        });
+        let past = "Ann died 6 s ago and has respawned";
+        for (condition, told) in [
+            ("hum(me).Health <= 0", past),
+            ("LocalPlayer.Character.Humanoid.Health == 0", past),
+            ("p2.Character.Humanoid.Health <= 0", "later"),
+            ("workspace.Boss.Humanoid.Health <= 0", "later"),
+            ("hum(me).Health > 0", "later"),
+        ] {
+            let met = client_wait(&bridge, condition, "-t 1 --no-settle");
+            assert_eq!(met["value"], told, "{condition}: {met}");
+        }
     }
 
     #[test]

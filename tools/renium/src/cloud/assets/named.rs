@@ -202,6 +202,13 @@ fn studio_images(assets: impl Iterator<Item = (u64, &'static str)>) -> Vec<Optio
 
 const UNTOLD_IMAGE: &str = "which loads as no picture, and only Studio can read its image: run this again with the place open, or take a decal that `rbx as` lists with a textureId";
 
+/// The assets `text` lists by their ids or links, or None for words to search.
+pub(crate) fn listed_ids(text: &str) -> Option<Vec<u64>> {
+    let words = text.split([',', ' ']).filter(|word| !word.is_empty());
+    let ids = words.map(asset_id).collect::<Option<Vec<_>>>()?;
+    (!ids.is_empty()).then_some(ids)
+}
+
 /// How to come by an asset of the type a property loads.
 fn finds(kind: &str) -> &'static str {
     match kind {
@@ -444,6 +451,15 @@ mod tests {
             _ => bail!("no answer"),
         };
         Ok(json!({"AssetId": id, "AssetTypeId": number, "Name": name}))
+    }
+
+    #[test]
+    fn a_list_of_ids_is_told_instead_of_searched() {
+        for words in ["smoke", "smoke 4x4", "901 coin", " "] {
+            assert_eq!(listed_ids(words), None, "{words}");
+        }
+        let ids = listed_ids("rbxassetid://901, 904 999,1").unwrap();
+        assert_eq!(ids, [901, 904, 999, 1]);
     }
 
     #[test]

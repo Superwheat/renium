@@ -3,7 +3,7 @@
 Good: one glance from where the player stands is enough, and it is cheap on a phone. The costliest mistake is choosing the glow before reading the lighting: bloom turns it white.
 
 1. Look, in one call: `rbx tr Lighting -F tree,props`, the object with `--depth 3`, `rbx sg -i -E 'fountain|:Emit\(|shake' -c` for effect code to reuse.
-2. Record it in Play. `looksWrong` names black squares and what is washed out to white.
+2. Record it in Play. `looksWrong` names black squares, and in a `sc --look-at` what turned white.
    - A moment: `inp -p 1 key E --frames-ms 0,100,200,300,500,800`, counted from the input. From the side with `--look-at Workspace.Fountain --no-ui`; this camera does not show shake and zoom.
    - A loop: `rs -p 1 --look-at Workspace.Fountain --no-ui`, `wait 3s`, `re`.
 3. Tune the running client with `lc`, write all values into the files once, record the final version, and read its cost with `perf -p 1 --seconds 3`.

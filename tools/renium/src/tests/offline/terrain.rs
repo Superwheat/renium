@@ -165,6 +165,16 @@ fn a_world_is_built_from_its_file_and_judged() {
                 "what a world file makes goes into a folder of Workspace, as in \"Workspace.Trees\", not into Workspace"
             ),
         ),
+        (
+            "walls = 'Workspace.Lamp'",
+            json!(
+                "Workspace.Lamp is a Part, and what a world file makes goes into a folder that it fills anew each time; name one of its own"
+            ),
+        ),
+        (
+            "walls = 'Workspace.New', props = { { copy = 'ServerStorage.Pine', into = 'Workspace.New', every = 32 } }",
+            json!("walls and props both go into Workspace.New; name a folder for each"),
+        ),
     ] {
         assert_eq!(told(&fx, world), expected, "{world}");
     }

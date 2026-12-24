@@ -20,7 +20,7 @@ use super::{
 };
 use super::{
     VirtualInputFailure, add_screen, client_viewport_size, frames, input_target,
-    merge_virtual_input_results, note_system_ui, put_returned, read_screen, recording, samples,
+    merge_virtual_input_results, note_system_ui, put_returned, read_screen, samples,
     send_virtual_input, virtual_wait_actions, wait_for_player_bridge,
 };
 use crate::cli::ScreenReadArgs;
@@ -1393,7 +1393,9 @@ impl GamepadSequenceState {
                 ctx.profile(&id, Some(seconds))?;
                 self.profile = Some(id);
             }
-            self.action_ms = Some(crate::app::timing::current_millis());
+            if ctx.request.time_action {
+                self.action_ms = Some(crate::app::timing::current_millis());
+            }
             self.measured = true;
         }
         *sent = true;
@@ -1759,14 +1761,6 @@ pub(crate) fn input_result(
         Some(Ok(lines)) => result["samples"] = json!(lines),
         Some(Err(error)) => result["samples"] = json!(format!("could not be read: {error:#}")),
         None => {}
-    }
-    if let Some(sent) = result["actionUnixMs"].as_u64() {
-        recording::note_input(bridge, sent);
-        if !request.time_action
-            && let Some(result) = result.as_object_mut()
-        {
-            result.remove("actionUnixMs");
-        }
     }
     if let Some(profile) = result.get_mut("profile") {
         frames::say_held(profile, player);

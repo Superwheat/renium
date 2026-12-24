@@ -173,13 +173,13 @@ pub(crate) fn asset_search_command(args: AssetSearchArgs) -> anyhow::Result<()> 
     let sounds = matches!(args.asset_type, named::StoreType::Audio);
     let asset_type = args.asset_type.to_possible_value();
     let asset_type = asset_type.as_ref().map(PossibleValue::get_name);
-    let given = |word: &String| named::asset_id(word).filter(|_| sounds);
-    let mut records = (args.query.iter().filter_map(given))
-        .map(|id| json!({ "id": id }))
-        .collect::<Vec<_>>();
-    let words = (args.query.iter().filter(|word| given(word).is_none()))
-        .map(String::as_str)
-        .collect::<Vec<_>>();
+    let (mut records, mut words) = (Vec::new(), Vec::new());
+    for text in &args.query {
+        match named::listed_ids(text).filter(|_| sounds) {
+            Some(ids) => records.extend(ids.iter().map(|id| json!({ "id": id }))),
+            None => words.push(text.as_str()),
+        }
+    }
     let named = !records.is_empty();
     let mut result = json!({});
     if !words.is_empty() {

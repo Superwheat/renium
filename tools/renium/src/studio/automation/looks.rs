@@ -49,44 +49,25 @@ pub(super) fn lines(seen: &Value, picture: Option<Pixels<'_>>) -> Vec<Line> {
     }
     if let Some(picture) = picture {
         off_center(seen, picture, &mut lines);
-        let white = share(picture, is_burnt);
-        if let Some(thing) = seen["glows"].as_str().filter(|_| white >= 0.4) {
-            lines.push((
-                75.,
-                format!("{thing}: washed out, {:.0}% of the middle of the picture is plain white; less LightEmission, Brightness, Rate or Size shows its colors", white * 100.),
-            ));
-        }
-        // A picture in which next to nothing can be made out.
-        let dark = |pixel: &[u8]| pixel[..3].iter().all(|channel| *channel < 28);
-        if let Some(thing) = seen["shown"].as_str()
-            && share(picture, dark) > 0.99
-        {
-            lines.push((
-                64.,
-                format!("{thing}: almost black in this picture; add --lit to see it in light"),
-            ));
+        if let Some(thing) = seen["shown"].as_str() {
+            let white = share_of_middle(picture, |pixel| pixel.iter().all(|part| *part >= 252));
+            if share_of_middle(picture, |pixel| pixel.iter().any(|part| *part >= 28)) < 0.01 {
+                lines.push((
+                    64.,
+                    format!("{thing}: almost black in this picture; add --lit to see it in light"),
+                ));
+            } else if white > 0.3 {
+                lines.push((
+                    62.,
+                    format!(
+                        "{thing}: {:.0}% of the middle of this picture is pure white with no color left; less LightEmission, Brightness, Neon or Bloom",
+                        white * 100.
+                    ),
+                ));
+            }
         }
     }
     lines
-}
-
-/// Whether nothing is left of a pixel but light.
-pub(super) fn is_burnt(pixel: &[u8]) -> bool {
-    pixel[..3].iter().all(|channel| *channel >= 250)
-}
-
-/// How much of the middle of a picture is as `kind` says, from 0 to 1.
-fn share((width, height, rgba): Pixels<'_>, kind: impl Fn(&[u8]) -> bool) -> f64 {
-    let (width, height) = (width as usize, height as usize);
-    let (mut some, mut all) = (0, 0);
-    for y in (height / 4..height * 3 / 4).step_by(4) {
-        for x in (width / 4..width * 3 / 4).step_by(4) {
-            let start = (y * width + x) * 4;
-            some += usize::from(kind(&rgba[start..start + 4]));
-            all += 1;
-        }
-    }
-    some as f64 / all.max(1) as f64
 }
 
 /// Takes what a view says about motion out of it: the faults, and the facts.
@@ -95,6 +76,20 @@ pub(super) fn judged(said: &mut Value) -> (Vec<Line>, Value) {
     let motion = said["motion"].take();
     *said = compact_json(said.take());
     (wrong, motion)
+}
+
+/// How much of the middle of a picture looks like `is`.
+fn share_of_middle((width, height, rgba): Pixels<'_>, is: impl Fn(&[u8]) -> bool) -> f64 {
+    let (width, height) = (width as usize, height as usize);
+    let (mut alike, mut all) = (0, 0);
+    for y in (height / 4..height * 3 / 4).step_by(4) {
+        for x in (width / 4..width * 3 / 4).step_by(4) {
+            let start = (y * width + x) * 4;
+            alike += usize::from(is(&rgba[start..start + 3]));
+            all += 1;
+        }
+    }
+    alike as f64 / all.max(1) as f64
 }
 
 /// The lines for a reply, worst first, what is new before what is not. One
@@ -431,36 +426,32 @@ mod tests {
     }
 
     #[test]
-    fn a_glowing_thing_is_washed_out_where_its_middle_is_white() {
-        let told = |area, seen: Value| {
-            let mut canvas = Canvas::new(400, 200, BLUE);
-            canvas.fill(area, WHITE);
-            lines(&seen, Some((canvas.0, canvas.1, &canvas.2)))
-        };
-        let glows = json!({ "glows": "Workspace.Egg" });
-        let white = told([120, 40, 160, 120], glows.clone());
-        assert!(white[0].1.starts_with("Workspace.Egg: washed out, 80% of"));
-        assert!(told([120, 40, 160, 120], json!({})).is_empty());
-        assert!(told([0, 0, 170, 200], glows).is_empty());
-    }
-
-    #[test]
-    fn a_thing_in_a_black_picture_is_said_to_need_light() {
-        let told_of = |ground: u8, lamp: u32, seen: Value| {
+    fn a_thing_in_a_black_picture_needs_light_and_in_a_white_one_less() {
+        let told_of = |ground: u8, (lamp, lamp_color): (u32, u8), seen: Value| {
             let mut rgba = [ground, ground, ground / 2, 255].repeat(400 * 300);
-            for y in 150..150 + lamp {
-                for x in 200..200 + lamp {
-                    rgba[((y * 400 + x) * 4) as usize] = 200;
+            for y in 100..100 + lamp {
+                for x in 150..150 + lamp {
+                    let at = ((y * 400 + x) * 4) as usize;
+                    rgba[at..at + 3].copy_from_slice(&[lamp_color, 9, 9]);
+                    if lamp_color == 255 {
+                        rgba[at..at + 3].fill(255);
+                    }
                 }
             }
             lines(&seen, Some((400, 300, &rgba))).len()
         };
         let cave = json!({ "shown": "Workspace.Cave" });
-        assert_eq!(told_of(9, 0, cave.clone()), 1);
-        assert_eq!(told_of(9, 8, cave.clone()), 1);
-        assert_eq!(told_of(9, 40, cave.clone()), 0, "a lamp shows it");
-        assert_eq!(told_of(35, 0, cave), 0, "night");
-        assert_eq!(told_of(9, 0, json!({})), 0);
+        assert_eq!(told_of(9, (0, 0), cave.clone()), 1);
+        assert_eq!(told_of(9, (8, 200), cave.clone()), 1);
+        assert_eq!(told_of(9, (40, 200), cave.clone()), 0, "a lamp shows it");
+        assert_eq!(told_of(35, (0, 0), cave.clone()), 0, "night");
+        assert_eq!(
+            told_of(90, (100, 255), cave.clone()),
+            1,
+            "a glow without color"
+        );
+        assert_eq!(told_of(90, (40, 255), cave), 0, "a white core");
+        assert_eq!(told_of(9, (0, 0), json!({})), 0);
     }
 
     #[test]

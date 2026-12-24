@@ -71,7 +71,11 @@ const JOBS: &[(&str, &str)] = &[
     ("go", "walk jump point"),
     ("do", "check kept again"),
     ("dev", "phone tablet mobile device switch"),
-    ("perf", "profile memory leak lag laggy slow frame rate fps"),
+    (
+        "perf",
+        "profile memory leak lag laggy slow frame rate fps traffic bandwidth",
+    ),
+    ("net", "simulate lag latency ping jitter"),
     ("publish", "deploy release"),
     ("as", "toolbox marketplace"),
     ("gm", "generate"),

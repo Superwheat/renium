@@ -3331,6 +3331,7 @@ pub(super) struct ShotArgs {
     #[arg(
         long,
         value_name = "DESIGN",
+        conflicts_with_all = ["look_at", "no_ui"],
         help = "Compare the screen with its design, an HTML file or a picture: names what is more than 2 px off and puts the design under the screen in the PNG"
     )]
     pub(super) like: Option<PathBuf>,
@@ -3496,7 +3497,7 @@ pub(super) struct ReviewSelection {
     pub(super) frame: Option<u32>,
     #[arg(long,value_delimiter=',',conflicts_with_all=["page","frame","at_ms"],help="Contact sheet of up to 12 numbered frames")]
     pub(super) frames: Vec<u32>,
-    #[arg(long,value_delimiter=',',conflicts_with_all=["page","frame"],help="Contact sheet at these milliseconds of the video; with re, after the last input sent while it recorded")]
+    #[arg(long,value_delimiter=',',conflicts_with_all=["page","frame"],help="Contact sheet at these elapsed milliseconds")]
     pub(super) at_ms: Vec<u64>,
     #[arg(help = "PNG path to write; only to keep the image", short, long)]
     pub(super) output: Option<PathBuf>,

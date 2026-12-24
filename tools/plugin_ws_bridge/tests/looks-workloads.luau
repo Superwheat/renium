@@ -630,7 +630,6 @@ local function camera()
 end
 local eye = camera()
 Workspace.CurrentCamera = eye
-assert(looks.looks({ world = true, target = "Spring" }).glows == "Workspace.Spring" and looks.looks({ world = true, target = "Good" }).glows == nil)
 local shot = view.cameraCapture({ action = "prepare", path = "Good", hideUi = true }, nil, "lease")
 assert(shot.ok and shot.held and shot.lookAt == "Workspace.Good" and shot.note == nil, shot.error or "The camera holds in Edit")
 assert(eye.CameraType == Enum.CameraType.Scriptable and not StarterGui.ShowDevelopmentGui)

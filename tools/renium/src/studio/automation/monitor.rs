@@ -327,7 +327,11 @@ fn look(args: &MonitorArgs, top: usize) -> Result<Value> {
             let seconds = args.seconds.unwrap_or(5.0);
             let code = code(&format!("local SECONDS = {seconds} {TRAFFIC}"));
             let side = |server| {
-                run(args, server, &code, seconds + 10.0).map(|answer| returned_value(&answer))
+                run(args, server, &code, seconds + 10.0).map(|answer| {
+                    let mut seen = returned_value(&answer);
+                    add_held(&mut seen, &answer["held"]);
+                    seen
+                })
             };
             thread::scope(|scope| {
                 let server = scope.spawn(|| side(true));
@@ -338,7 +342,11 @@ fn look(args: &MonitorArgs, top: usize) -> Result<Value> {
                 result["toServer"] = sent(&mut result).into();
                 if let Some(mut to_client) = to_client {
                     result["toClient"] = sent(&mut to_client).into();
-                    result["engine"] = to_client["engine"].take();
+                    add_held(&mut result, &to_client["held"]);
+                    // Some clients measure nothing of their own.
+                    if to_client["engine"].is_object() {
+                        result["engine"] = to_client["engine"].take();
+                    }
                 }
                 Ok(result)
             })

@@ -886,22 +886,6 @@ function BridgeLooks.create(context)
 		return found
 	end
 
-	-- What of a thing gives light of its own, which can wash out its picture.
-	local function glows(target): boolean
-		for _, item in withDescendants(target) do
-			if
-				item:IsA("BasePart") and item.Material == Enum.Material.Neon
-				or item:IsA("ParticleEmitter")
-				or item:IsA("Beam")
-				or item:IsA("Trail")
-				or item:IsA("Light")
-			then
-				return true
-			end
-		end
-		return false
-	end
-
 	-- A folder, a map or a village holds things: the models and parts in it.
 	local function thingsIn(holder)
 		local things = {}
@@ -1105,9 +1089,7 @@ function BridgeLooks.create(context)
 		end
 		if params.world then
 			local ok, lines = pcall(function()
-				local target = if params.target then assert(api.find(params.target)) else nil
-				result.glows = if target and glows(target) then context.pathOf(target) else nil
-				return api.world(target)
+				return api.world(if params.target then assert(api.find(params.target)) else nil)
 			end)
 			unqueried = nil
 			if ok then

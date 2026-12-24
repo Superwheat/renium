@@ -306,47 +306,6 @@ struct Sheet {
     tile: (usize, usize),
     columns: usize,
     labels: bool,
-    burnt: Vec<Burnt>,
-}
-
-/// How much of a frame is plain white, and how much runs out from there as
-/// light does and the edge of a white panel does not, in percent.
-#[derive(Clone, Copy)]
-struct Burnt {
-    frame: u32,
-    white: usize,
-    around: usize,
-}
-
-impl Burnt {
-    fn of(frame: u32, pixels: &[u8]) -> Self {
-        let (mut white, mut around) = (0, 0);
-        for pixel in pixels.chunks_exact(3) {
-            if super::looks::is_burnt(pixel) {
-                white += 1;
-            } else if pixel.iter().all(|channel| *channel >= 200) {
-                around += 1;
-            }
-        }
-        let share = |count: usize| count * 300 / pixels.len().max(1);
-        Self {
-            frame,
-            white: share(white),
-            around: share(around),
-        }
-    }
-}
-
-/// The frame that an effect turned the most white, against the clearest one.
-fn washed_out(frames: &[Burnt]) -> Option<String> {
-    let worst = frames.iter().max_by_key(|frame| frame.white)?;
-    let least = frames.iter().map(|frame| frame.white).min()?;
-    (worst.white >= least + 12 && worst.around * 6 >= worst.white).then(|| {
-        format!(
-            "frame {}: washed out, {}% of it is plain white against {least}% in the clearest; less LightEmission, Brightness, Rate or Size shows the colors",
-            worst.frame, worst.white
-        )
-    })
 }
 
 impl Sheet {
@@ -374,7 +333,6 @@ impl Sheet {
             tile,
             columns,
             labels,
-            burnt: Vec::with_capacity(count),
         }
     }
 
@@ -388,7 +346,6 @@ impl Sheet {
         } else {
             crate::system::picture::area_average(source, self.source, self.tile, 3).into()
         };
-        self.burnt.push(Burnt::of(frame, &tile));
         for (row, pixels) in tile.chunks_exact(self.tile.0 * 3).enumerate() {
             let offset = ((top + row) * self.width + left) * 3;
             self.pixels[offset..offset + pixels.len()].copy_from_slice(pixels);
@@ -533,7 +490,6 @@ pub(crate) fn review_selected(
         "totalFrames": total, "durationMs": video.duration_ms,
         "sampled": mode == "overview" && selected.len() < video.times.len(),
         "allFramesShown": selected.len() == video.times.len(),
-        "looksWrong": washed_out(&sheet.burnt).map(|line| [line]),
         "frames": frames, "page": page, "totalPages": pages, "framesPerPage": PAGE_SIZE,
         "nextPage": page.filter(|page| *page < pages).map(|page| page + 1),
         "inspect": { "pageArgs": ["rf", file.to_string_lossy(), "--page", "1"],
@@ -542,37 +498,25 @@ pub(crate) fn review_selected(
 }
 
 impl ReviewSelection {
-    /// `from` is the time in the recording that its times count from.
-    fn render(&self, file: &Path, from: u64) -> Result<Value> {
-        let at_ms = self.at_ms.iter().map(|ms| ms + from).collect::<Vec<_>>();
-        let mut review = review_selected(
+    fn render(&self, file: &Path) -> Result<Value> {
+        review_selected(
             file,
             self.page,
             self.frame,
             self.output.as_deref(),
             &self.frames,
-            &at_ms,
-        )?;
-        for frame in review["frames"].as_array_mut().into_iter().flatten() {
-            if from > 0 {
-                let at = frame["timestampMs"].as_i64().unwrap_or_default();
-                frame["relativeMs"] = json!(at - from as i64);
-            }
-        }
-        Ok(review)
+            &self.at_ms,
+        )
     }
 }
 
-/// Reviews a recording that has just ended; its times count from the last input
-/// sent while it ran.
-pub(crate) fn attach_review(recording: &mut Value, selection: &ReviewSelection) {
-    let input = recording["inputMs"].as_u64().unwrap_or(0);
+pub(super) fn attach_review(recording: &mut Value, selection: &ReviewSelection) {
     // Finalize first: review failures must leave a successful recording usable.
     let result = recording
         .get("path")
         .and_then(Value::as_str)
         .context("Recording response has no video path")
-        .and_then(|path| selection.render(Path::new(path), input));
+        .and_then(|path| selection.render(Path::new(path)));
     match result {
         Ok(review) => recording["review"] = review,
         Err(error) => recording["reviewError"] = json!(format!("{error:#}")),
@@ -580,7 +524,7 @@ pub(crate) fn attach_review(recording: &mut Value, selection: &ReviewSelection) 
 }
 
 pub(crate) fn command(args: RecordReviewArgs) -> Result<()> {
-    print_json_output(&args.review.render(&args.file, 0)?, false)
+    print_json_output(&args.review.render(&args.file)?, false)
 }
 
 #[cfg(test)]

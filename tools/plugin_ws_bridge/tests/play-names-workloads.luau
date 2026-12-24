@@ -598,7 +598,7 @@ player.AttributeChanged:Connect(function()
 	table.insert(turned, player:GetAttribute("_ReniumFacing") or "done")
 end)
 local onPad = stood(pad)
-assert(turned[1] == Vector3.new(0, 0, 1) and turned[2] == "done", `his client is told where he faces: {turned[1]}, {turned[2]}`)
+assert(turned[1] == Vector3.new(0, 0, 1) and turned[2] == "done", `their client is told where they face: {turned[1]}, {turned[2]}`)
 assert(onPad.on == pad and onPad.at == Vector3.new(20, 5, 0), `stands on the top: {onPad.at}`)
 assert(body.AssemblyLinearVelocity == Vector3.zero and onPad.touched == false, "no speed is left")
 equal(stood(Vector3.new(5, 0, 5)).at, Vector3.new(5, 3, 5), "a position on the floor")
@@ -725,7 +725,7 @@ during(function()
 	spawnCharacter(player)
 	player.Character:FindFirstChildOfClass("Humanoid").Health = 80
 	new("Part", box, { Name = "Coin" })
-	fire(buy, "OnServerEvent", player, "Sword", { 1 })
+	fire(buy, "OnServerEvent", player, "Sword", { 1 }, buffer.create(12))
 	player:SetAttribute("Level", 2)
 	coins.Value = 4
 	data:Add(player, 5)
@@ -744,7 +744,7 @@ for _, line in {
 	"Ann spawned",
 	"Ann health 100 -> 80",
 	"Coins children 0 -> 1 (+Coin)",
-	'Buy (Ann, "Sword", [1])',
+	'Buy (Ann, "Sword", [1], a buffer of 12 bytes)',
 	"Ann@Level nil -> 2",
 	"Ann Gold 1 -> 4",
 	'Add (Ann, 5) -> "Ann", 5',
@@ -868,6 +868,25 @@ _, me, p1, saved = get({ "me", "p1", "saved" })
 assert(me == player and p1.Name == "Aaron", "me is the player of this client")
 has(saved(player), "rbx l --server", "saves on a client")
 assert(select(2, get({ "PlayerGui" })) == nil and select(2, get({ "LocalPlayer" })) == player, "names only a client has")
+player.GetNetworkPing = function() return 0.1 end
+local fuzz = select(2, get({ "fuzz" }))
+local got = {}
+local answers = new("RemoteFunction", world.ReplicatedStorage, { Name = "Buy" })
+answers.InvokeServer = function(_, item, amount)
+	table.insert(got, { item, amount })
+	task.wait(0.1)
+	return item == "Sword" and amount == 2
+end
+local ran, tried = during(function() return fuzz(answers, "Sword", 2) end)
+assert(ran, tried)
+assert(tried.sent == #got and tried.answers["true"] == tried.flood and tried.answers["false"] == #got - tried.flood, "each call is sent and its answer told")
+local odd = {}
+for _, call in got do
+	odd[`{call[1]} {call[2]}`] = true
+end
+assert(odd["nil nil"] and odd["Sword nan"] and odd["Sword -2"] and odd["nil 2"] and odd["sword 2"] == nil and odd["SWORD 2"], "one argument at a time is wrong")
+refused(function() fuzz(player) end, "remote is a RemoteEvent or RemoteFunction", "not a remote")
+has(whyOf((get({ "server" })), "server").why, "only the Edit window can", "servers beside a running one")
 
 studio("edit")
 new("ModuleScript", world.StarterPlayer, { Name = "MenuController", loaded = function() return "menu" end })

@@ -21,8 +21,8 @@ use serde_json::{Value, json};
 
 use super::frames::MAC_WAY;
 use super::{
-    BridgeServer, BridgeTarget, View, client_viewport_size, drawn_viewport_size, edit_runtime,
-    looks, recover_client_viewport, studio_capture_status, wait_for_player_bridge,
+    BridgeServer, BridgeTarget, View, client_viewport_size, drawn_viewport_size, looks,
+    recover_client_viewport, studio_capture_status, wait_for_player_bridge,
 };
 use crate::app::output::automation_token;
 use crate::cli::CameraArgs;
@@ -59,6 +59,8 @@ struct StartRequest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct EndRequest {
     recording_id: Option<String>,
+    /// When what it was made for happened: the times it tells count from there.
+    action_ms: Option<u64>,
 }
 
 struct ActiveRecording {
@@ -74,22 +76,6 @@ struct ActiveRecording {
     /// is watched.
     worker: Option<JoinHandle<Result<FinishedRecording>>>,
     view: Option<View>,
-    studio: String,
-    started_unix_ms: u64,
-    input_ms: Option<u64>,
-}
-
-/// Keeps when the last input was sent, which the times asked for in a review
-/// count from.
-pub(super) fn note_input(bridge: &BridgeServer, unix_ms: u64) {
-    let mut active = ACTIVE.lock_recover();
-    if active.is_empty() {
-        return;
-    }
-    let studio = edit_runtime(bridge);
-    for recording in active.iter_mut().filter(|one| one.studio == studio) {
-        recording.input_ms = Some(unix_ms.saturating_sub(recording.started_unix_ms));
-    }
 }
 
 /// Frames per second the file actually holds, and whether the recording fell
@@ -1448,9 +1434,6 @@ pub(crate) fn start(
             stop: Arc::default(),
             worker: None,
             view: View::take(bridge, view_target, player, &request.view, held)?,
-            studio: String::new(),
-            started_unix_ms: 0,
-            input_ms: None,
         });
         return Ok(json!({
             "recordingId": id,
@@ -1566,7 +1549,7 @@ pub(crate) fn start(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .saturating_sub(started.elapsed())
-        .as_millis() as u64;
+        .as_millis();
     let said = (view.as_ref().map(|view| view.said.clone())).filter(|said| *said != json!({}));
     active.push(ActiveRecording {
         id: id.clone(),
@@ -1579,9 +1562,6 @@ pub(crate) fn start(
         stop,
         worker: Some(worker),
         view,
-        studio: edit_runtime(bridge),
-        started_unix_ms,
-        input_ms: None,
     });
     let mut result = json!({
         "recordingId": id,
@@ -1631,8 +1611,10 @@ pub(crate) fn end(parameters: &Value, bridge: &BridgeServer) -> Result<Value> {
     };
     active.stop.store(true, Ordering::Relaxed);
     // Gone with its Play when that has stopped.
-    let video_of = Some((active.started, active.max_seconds));
-    let said = (active.view.take()).and_then(|view| view.give_back(bridge, video_of).ok());
+    let action = active.started + Duration::from_millis(request.action_ms.unwrap_or_default());
+    let video_of = Some((action, active.max_seconds));
+    let said = active.view.take();
+    let said = said.map(|view| view.give_back(bridge, video_of));
     let mut result = match active.worker.take() {
         Some(worker) => {
             let finished = worker
@@ -1642,7 +1624,12 @@ pub(crate) fn end(parameters: &Value, bridge: &BridgeServer) -> Result<Value> {
         }
         None => json!({ "recordingId": active.id, "target": active.target, "video": false }),
     };
-    if let Some(mut said) = said {
+    if let Some(Err(error)) = &said
+        && result["video"] == false
+    {
+        result["error"] = json!(format!("nothing was judged: {error:#}"));
+    }
+    if let Some(Ok(mut said)) = said {
         let (wrong, motion) = looks::judged(&mut said);
         if !motion.is_null() {
             result["motion"] = motion;
@@ -1672,9 +1659,6 @@ fn video(active: &ActiveRecording, finished: FinishedRecording) -> Value {
         "mimeType": "video/mp4",
         "audio": finished.audio,
     });
-    if let Some(at) = active.input_ms {
-        result["inputMs"] = json!(at);
-    }
     if let Some(warning) = finished.frame_cap_warning {
         result["frameCapWarning"] = json!(warning);
     }
@@ -1892,29 +1876,17 @@ mod tests {
                 stop,
                 worker: Some(worker),
                 view: None,
-                studio: edit_runtime(&bridge),
-                started_unix_ms: 1_000,
-                input_ms: None,
             });
-            if name == "normal" {
-                note_input(&bridge, 1_040);
-            }
             assert!(end(&json!({"recordingId":"wrong"}), &bridge).is_err());
             done_rx.recv().unwrap();
             let mut result = end(&json!({"recordingId":name}), &bridge).unwrap();
             if review {
                 let selection = crate::cli::ReviewSelection {
                     output: bad_review.then(|| root.join("sheet.txt")),
-                    at_ms: if name == "normal" {
-                        vec![0]
-                    } else {
-                        Vec::new()
-                    },
                     ..Default::default()
                 };
                 super::super::recording_review::attach_review(&mut result, &selection);
             }
-            assert_eq!(result["inputMs"].as_u64(), (name == "normal").then_some(40));
             assert_eq!(result["width"], 64);
             assert_eq!(result["height"], 32);
             assert_eq!(result["resizedFrames"], 1);

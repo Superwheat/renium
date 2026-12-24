@@ -11,7 +11,7 @@ use super::presence::STUDIO_CONNECT_WAIT;
 use super::tools::{ScriptMapping, has_script_extension, resolve_read_target};
 use super::{client, op};
 use crate::app;
-use crate::cli::{BridgeConnectionArgs, CameraArgs, ReviewSelection, ScreenReadArgs};
+use crate::cli::{BridgeConnectionArgs, CameraArgs, ScreenReadArgs};
 use crate::cloud;
 use crate::daemon::{daemon_control_request, daemon_project_root};
 use crate::project::config;
@@ -1228,8 +1228,7 @@ fn lift_trailing_input_options(tokens: &[String]) -> Result<TrailingInputOptions
 }
 
 fn frame_offsets(times: &str) -> Result<Vec<u64>> {
-    const USAGE: &str =
-        "Use `rbx inp --frames-ms 0,100,250,600 click PATH` (at most 12 offsets within 60 seconds)";
+    const USAGE: &str = "Use --frames-ms 0,100,250,600 (at most 12 offsets within 60 seconds)";
     let offsets = times
         .split(',')
         .map(|s| s.trim().parse::<u64>())
@@ -1242,91 +1241,103 @@ fn frame_offsets(times: &str) -> Result<Vec<u64>> {
     Ok(offsets)
 }
 
-fn add_wrong(result: &mut Value, more: &Value) {
-    let lines = [&result["looksWrong"], more]
-        .into_iter()
-        .filter_map(Value::as_array)
-        .flatten()
-        .cloned()
-        .collect::<Vec<_>>();
-    if !lines.is_empty() {
-        result["looksWrong"] = json!(lines);
-    }
-}
-
-fn record_input(
+/// Records the client or view `what` names while `dispatch` acts on it, which
+/// is given the running recording and tells when it began, and shows the
+/// moments at `times` after that.
+fn record_action(
     times: &str,
     project: Option<&Path>,
-    player: Option<&str>,
-    view: &CameraArgs,
-    dispatch: impl FnOnce() -> Result<Value>,
+    mut what: Value,
+    dispatch: impl FnOnce(&Value) -> Result<Value>,
 ) -> Result<Value> {
     let offsets = frame_offsets(times)?;
     let last = offsets.iter().max().copied().unwrap_or_default();
-    let mut recording = daemon_result(
-        op::RECORD_START,
-        project,
-        json!({"player":player,"client":true,"fps":60,"audio":cfg!(windows),"maxSeconds":120,"view":view}),
-        false,
-        None,
-    )?;
+    let started = Instant::now();
+    what["audio"] = json!(cfg!(windows));
+    what["maxSeconds"] = json!(120);
+    let recording = daemon_result(op::RECORD_START, project, what, false, None)?;
     let id = recording["recordingId"]
         .as_str()
         .context("Missing recording ID. Run `rbx re`")?;
-    let end =
-        || crate::daemon::try_daemon_control_request(op::RECORD_END, json!({"recordingId":id}));
+    let end = |action_ms: Option<u64>| {
+        let which = json!({ "recordingId": id, "actionMs": action_ms });
+        crate::daemon::try_daemon_control_request(op::RECORD_END, which)
+    };
     if let Some(no_video) = recording["note"].as_str() {
-        end()?;
-        bail!(
-            "Nothing was done: {no_video}. Take pictures instead, as `rbx inp click PATH shot A.png`"
-        );
+        end(None)?;
+        let why = no_video.split(';').next().unwrap_or(no_video);
+        bail!("Nothing was done: {why}. Take pictures instead, as `rbx inp click PATH shot A.png`");
     }
-    let mut outcome = dispatch();
-    if let Ok(result) = &mut outcome
-        && let Some(sent) = result
-            .as_object_mut()
-            .and_then(|result| result.remove("actionUnixMs"))
-            .and_then(|sent| sent.as_u64())
-    {
+    let action = Instant::now();
+    let mut outcome = dispatch(&recording);
+    let sent = (outcome.as_mut().ok())
+        .and_then(|result| result.as_object_mut()?.remove("actionUnixMs")?.as_u64());
+    if let Some(sent) = sent {
         let elapsed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .saturating_sub(Duration::from_millis(sent));
         thread::sleep(Duration::from_millis(last + 50).saturating_sub(elapsed));
     }
-    let mut video = end()?.context("Recording ended before review. Use `rbx rf FILE`")?;
+    let ended = Instant::now();
+    let start = recording["startedUnixMs"].as_u64();
+    let at = sent
+        .zip(start)
+        .map(|(sent, start)| sent.saturating_sub(start));
+    let mut video = end(at)?.context("Recording ended before review. Use `rbx rf FILE`")?;
     let mut result = outcome?;
-    anyhow::ensure!(
-        video["inputMs"].is_u64(),
-        "No input was sent. Review the recording with `rbx rf {}`",
-        video["path"]
-    );
-    crate::studio::automation::recording_review::attach_review(
-        &mut video,
-        &ReviewSelection {
-            at_ms: offsets,
-            ..Default::default()
-        },
-    );
-    let mut sheet = video["review"].take();
-    if sheet.is_null() {
-        result["framesReviewError"] = video["reviewError"].take();
-        result["video"] = video["path"].take();
-    } else {
-        add_wrong(&mut result, &sheet["looksWrong"]);
-        sheet["actionMs"] = video["inputMs"].take();
-        sheet["video"] = video["path"].take();
-        result["framesReview"] = sheet;
+    for key in ["motion", "frameCapWarning", "audioSignal", "audioError"] {
+        if !video[key].is_null() {
+            result[key] = video[key].take();
+        }
     }
-    add_wrong(&mut result, &video["looksWrong"]);
-    result["view"] = recording["view"].take();
-    for key in ["frameCapWarning", "audioSignal", "audioError", "motion"] {
-        result[key] = video[key].take();
+    add_wrong(&mut result, &mut video);
+    let file = video["path"]
+        .as_str()
+        .context("Recording has no path. Check `rbx rf --help`")?;
+    let review = Instant::now();
+    let at = at.with_context(|| {
+        format!("No input was sent. Review the recording with `rbx rf \"{file}\"`")
+    })?;
+    let sample = offsets.iter().map(|delay| at + delay).collect::<Vec<_>>();
+    let mut sheet = match crate::studio::automation::recording_review::review_selected(
+        Path::new(file),
+        None,
+        None,
+        None,
+        &[],
+        &sample,
+    ) {
+        Ok(sheet) => sheet,
+        Err(error) => {
+            result["framesReviewError"] = json!(format!("{error:#}"));
+            result["video"] = json!(file);
+            return Ok(result);
+        }
+    };
+    for frame in sheet["frames"].as_array_mut().into_iter().flatten() {
+        frame["relativeMs"] = json!(frame["timestampMs"].as_i64().unwrap_or_default() - at as i64);
     }
-    if let Some(result) = result.as_object_mut() {
-        result.retain(|_, value| !value.is_null());
-    }
+    sheet["actionMs"] = json!(at);
+    sheet["requestedMs"] = json!(offsets);
+    sheet["phasesMs"] = json!({"start":action.duration_since(started).as_millis(),"actionsAndCapture":ended.duration_since(action).as_millis(),"encode":review.duration_since(ended).as_millis(),"review":review.elapsed().as_millis()});
+    sheet["video"] = json!(file);
+    result["framesReview"] = sheet;
     Ok(result)
+}
+
+fn add_wrong(result: &mut Value, more: &mut Value) {
+    let mut wrong = more["looksWrong"].take();
+    if let Some(lines) = wrong.as_array_mut() {
+        lines.extend(
+            result["looksWrong"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .cloned(),
+        );
+        result["looksWrong"] = wrong;
+    }
 }
 
 fn acts(actions: &[Value]) -> bool {
@@ -1476,7 +1487,14 @@ pub(crate) fn input(mut args: InputArgs, project: Option<&Path>) -> Result<()> {
         )
     };
     let input = if let Some(times) = args.frames_ms.as_deref() {
-        record_input(times, project, args.player.as_deref(), &args.view, dispatch)
+        let client = json!({"player":args.player,"client":true,"fps":60,"view":args.view});
+        record_action(times, project, client, |recording| {
+            let mut result = dispatch()?;
+            if !recording["view"].is_null() {
+                result["view"] = recording["view"].clone();
+            }
+            Ok(result)
+        })
     } else {
         dispatch()
     };
@@ -1524,13 +1542,13 @@ pub(crate) fn input(mut args: InputArgs, project: Option<&Path>) -> Result<()> {
             crate::studio::automation::put_returned(&mut result, "result", &observed);
         }
         if let Some(path) = &args.shot {
-            let shot = capture(path)
+            let mut shot = capture(path)
                 .context("Input completed. Retry just the capture with sc on the same player")?;
             result["shot"] = shot["path"].clone();
             if !shot["stillMoving"].is_null() {
                 result["stillMoving"] = shot["stillMoving"].clone();
             }
-            add_wrong(&mut result, &shot["looksWrong"]);
+            add_wrong(&mut result, &mut shot);
             if let Some(point) = shot.get("clickAs") {
                 result["clickAs"] = point.clone();
             }
@@ -1834,7 +1852,7 @@ mod open_check_tests {
             frame_offsets("0,100ms")
                 .unwrap_err()
                 .to_string()
-                .contains("rbx inp --frames-ms")
+                .contains("--frames-ms 0,100")
         );
         for (duration, ms) in [
             ("5.0", 5000),
@@ -1940,9 +1958,7 @@ mod open_check_tests {
             }
             json!({"recordingId":"r"})
         }));
-        let outcome = record_input("0", None, None, &CameraArgs::default(), || {
-            bail!("no input")
-        });
+        let outcome = record_action("0", None, json!({}), |_| bail!("no input"));
         crate::daemon::TEST_DAEMON.set(None);
         assert_eq!(outcome.unwrap_err().to_string(), "no input");
     }
