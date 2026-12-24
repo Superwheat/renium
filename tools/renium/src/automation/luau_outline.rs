@@ -1,3 +1,4 @@
+use rayon::prelude::*;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
@@ -672,15 +673,12 @@ pub(crate) fn luau_functions_around(
     Ok(functions)
 }
 
+/// How many bytes of a script one thread parses.
+const CODE_AT_ONCE: usize = 16 * 1024;
+
 /// The functions of these statements of a script, with their lines in it.
 fn functions_in(source: &str, statements: &[&Statement]) -> Result<Vec<LuauPart>, String> {
-    if statements.is_empty() {
-        return Ok(Vec::new());
-    }
     let text = |statement: &Statement| &source[statement.from..statement.to];
-    for statement in statements {
-        compiles(text(statement))?;
-    }
     let parse = |statement: &&Statement| {
         let mut parts = parse_parts(text(statement))?;
         parts.retain(|part| part.part <= Part::Callback);
@@ -690,11 +688,25 @@ fn functions_in(source: &str, statements: &[&Statement]) -> Result<Vec<LuauPart>
         }
         Ok(parts)
     };
-    let parsed = crate::studio::automation::on_luau_parser_stack(|| {
-        let parts = statements.iter().map(parse);
-        parts.collect::<Result<Vec<_>, String>>()
-    });
-    Ok(parsed.map_err(|error| error.to_string())??.concat())
+    let parse_some = |some: &[&Statement]| {
+        for statement in some {
+            compiles(text(statement))?;
+        }
+        let parsed = crate::studio::automation::on_luau_parser_stack(|| {
+            let parts = some.iter().map(parse);
+            parts.collect::<Result<Vec<_>, String>>()
+        });
+        Ok(parsed.map_err(|error| error.to_string())??.concat())
+    };
+    let near =
+        |one: &&Statement, next: &&Statement| one.from / CODE_AT_ONCE == next.from / CODE_AT_ONCE;
+    let parsed = statements
+        .chunk_by(near)
+        .collect::<Vec<_>>()
+        .into_par_iter()
+        .map(parse_some)
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(parsed.concat())
 }
 
 /// Whether code can give a function a name that ends in `segment`, as
